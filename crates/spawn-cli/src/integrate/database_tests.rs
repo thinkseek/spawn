@@ -1,14 +1,12 @@
 #![cfg(test)]
 #![allow(clippy::disallowed_methods)]
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
-use serde_json::{Value, json};
-use spawn_postgres::PostgresStore;
-
 use super::Integrator;
 use crate::sources::test_git as git;
+use serde_json::{Value, json};
+use spawn_postgres::PostgresStore;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 struct Db {
     store: Arc<PostgresStore>,
@@ -33,7 +31,6 @@ impl Db {
             schema,
         }
     }
-
     /// An owner connection in the schema.
     fn admin(&self) -> postgres::Client {
         let mut client =
@@ -43,7 +40,6 @@ impl Db {
             .expect("schema");
         client
     }
-
     /// A mission its gate alone accepts, on `source`.
     fn gated_mission(&self, source: &str, scenarios: &Path) -> i64 {
         let mission = self
@@ -62,7 +58,6 @@ impl Db {
             .expect("configure");
         mission
     }
-
     /// A task of `mission` for `worker`, delivered and reported.
     fn reported_task(&self, mission: i64, worker: &str) -> i64 {
         let task = self
@@ -73,11 +68,9 @@ impl Db {
         assert!(self.store.task_reported(task, "done").expect("reported"));
         task
     }
-
     fn record(&self, record: &Value) {
         self.store.integrator_record(record).expect("record");
     }
-
     fn mission(&self, id: i64) -> Value {
         let board = self.store.mission_board(50).expect("board");
         board["missions"]
@@ -144,6 +137,21 @@ fn source_main(source: &str) -> String {
     git(&["--git-dir", source, "rev-parse", "refs/heads/main"]).expect("main")
 }
 
+/// Point the source's `main` at `to`, optionally requiring it currently
+/// at `from` (the update-ref old value). Returns git's output so the
+/// call site keeps its own `.expect(…)` message.
+fn move_main_ref(
+    source: &str,
+    to: &str,
+    from: Option<&str>,
+) -> Result<String, spawn_core::port::WorkspaceError> {
+    let mut args = vec!["--git-dir", source, "update-ref", "refs/heads/main", to];
+    if let Some(from) = from {
+        args.push(from);
+    }
+    git(&args)
+}
+
 /// The stub gates' environment: PATH only, for `sleep` and `cat`.
 fn test_gate_env() -> Vec<(String, String)> {
     std::env::var("PATH")
@@ -171,6 +179,20 @@ fn push_work(base: &Path, source: &str, agent: &str, file: &str) -> String {
     git(&["-C", &clone_path, "rev-parse", "HEAD"]).expect("work")
 }
 
+/// The integrator's host-fault settings: an optional server log, the
+/// base backoff and the cap before a revision aborts.
+fn host_settings(
+    server_log: Option<PathBuf>,
+    backoff: std::time::Duration,
+    cap: u32,
+) -> super::HostSettings {
+    super::HostSettings {
+        server_log,
+        backoff,
+        cap,
+    }
+}
+
 /// A gate that notes the candidate it judges in `<marks>/started`, then
 /// holds until `<marks>/release` exists, and accepts.
 fn holding_gate(marks: &Path) -> String {
@@ -179,6 +201,15 @@ fn holding_gate(marks: &Path) -> String {
         "echo \"$3\" >>'{marks}/started'\n\
              while [ ! -e '{marks}/release' ]; do sleep 0.05; done\n\
              printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n"
+    )
+}
+
+/// A gate that records its start in `<marks>/started` and then accepts.
+fn started_accept_gate(marks: &Path) -> String {
+    format!(
+        "echo started >>'{}/started'\n\
+         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
+        marks.to_string_lossy()
     )
 }
 
@@ -245,6 +276,51 @@ fn wait_started(marks: &Path, count: usize) -> Vec<String> {
     }
 }
 
+/// The lines of a file, empty when it is missing or unreadable.
+fn read_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Remove several scratch directories, ignoring missing/already-gone
+/// ones, as the test endings do.
+fn cleanup_paths(paths: &[&Path]) {
+    for path in paths {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+/// One pass and, when it succeeds, settle its gates. Returns the pass
+/// error so each call site keeps its own `.expect("…")` message and the
+/// panic-before-settle order of the two separate statements.
+trait PassSettle {
+    fn pass_settle(&self, store: &Arc<PostgresStore>) -> Result<(), String>;
+}
+
+impl PassSettle for Integrator {
+    fn pass_settle(&self, store: &Arc<PostgresStore>) -> Result<(), String> {
+        self.pass_on(store)?;
+        self.settle();
+        Ok(())
+    }
+}
+
+/// Sleep until a host-fault backoff `due` instant is reached, plus the
+/// same 50 ms grace the round loops use; no-op when already due or None.
+fn wait_until_due(due: Option<i64>) {
+    if let Some(due) = due {
+        let left = due - super::now_ms();
+        if left > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(
+                u64::try_from(left).unwrap_or(0) + 50,
+            ));
+        }
+    }
+}
+
 /// The gate's environment names the shared test server (this test's
 /// own), so every gate that gets a test database shares it and
 /// `--gates` bounds them.
@@ -267,6 +343,24 @@ fn agent_of(db: &Db, mission: i64, task: i64) -> String {
         .to_string()
 }
 
+/// The first task's agent id in `mission` (the single reported `w` task in
+/// these fixtures), preserving the `[0]` lookup and its expect message.
+fn first_agent(db: &Db, mission: i64) -> String {
+    db.mission(mission)["tasks"][0]["agent_id"]
+        .as_str()
+        .expect("the task's agent")
+        .to_string()
+}
+
+/// The canonical one-task gate fixture: a gated mission over `source` and
+/// `scenarios`, one reported `w` task, and that task's agent id.
+fn reported_w(db: &Db, source: &str, scenarios: &Path) -> (i64, i64, String) {
+    let mission = db.gated_mission(source, scenarios);
+    let task = db.reported_task(mission, "w");
+    let agent = agent_of(db, mission, task);
+    (mission, task, agent)
+}
+
 /// An empty directory for a holding gate's marks.
 fn fresh_marks(name: &str) -> PathBuf {
     let marks = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
@@ -275,12 +369,57 @@ fn fresh_marks(name: &str) -> PathBuf {
     marks
 }
 
+/// A fresh per-process scratch directory `<temp>/<prefix>-<pid>`, cleared
+/// and created, for tests that manage their own `runs`/logs tree.
+fn scratch_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
 /// The integrator's mirror of `source`.
 fn mirror_of(integrator: &Integrator, source: &str) -> String {
     crate::sources::ensure_mirror(&integrator.judge.root, Some(source))
         .expect("mirror")
         .to_string_lossy()
         .to_string()
+}
+
+/// Open the mirror's read-only D6 store and import its bare git history as
+/// the "mission source" project, returning the opened store.
+fn import_mirror_d6(
+    mirror: &str,
+    root: &Path,
+    pg: &Arc<PostgresStore>,
+) -> spawn_host::LocalWorkspaceStore {
+    let repo = crate::sources::open_workspace_store_readonly(Path::new(mirror), root, pg)
+        .expect("open the mission's D6 store");
+    let d6 = repo.d6_workspace();
+    spawn_host::GitBorderAdapter::new()
+        .import_bare_repo(
+            d6.store(),
+            d6.ledger().as_ref(),
+            d6.project_name(),
+            Path::new(mirror),
+            "mission source",
+        )
+        .expect("import the mirror into D6");
+    repo
+}
+
+/// Fetch the source's `spawn/<agent>` branch into the mirror's own
+/// `refs/heads/<agent>` ref.
+fn fetch_agent_branch(mirror: &str, source: &str, agent: &str) {
+    git(&[
+        "--git-dir",
+        mirror,
+        "fetch",
+        "-q",
+        source,
+        &format!("+refs/heads/spawn/{agent}:refs/heads/{agent}"),
+    ])
+    .expect("fetch the branch into the mirror");
 }
 
 /// A landing commit's parent `n` (1: the main it lands on, 2: the agent's
@@ -324,9 +463,7 @@ fn gates_run_per_mission_concurrently() {
     let pushed_d = push_work(&base_a, &source_a, &agent_of(&db, d, d_task), "d1.txt");
     let hold = |count: usize| {
         for _ in 0..3 {
-            integrator
-                .pass_on(&db.store)
-                .expect("a pass while gates run");
+            pass_on_ok(&integrator, &db, "a pass while gates run");
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
         let now = started(&marks);
@@ -338,7 +475,6 @@ fn gates_run_per_mission_concurrently() {
         integrator.settle();
         std::fs::remove_file(marks.join("release")).expect("hold again");
     };
-
     integrator.pass_on(&db.store).expect("the first pass");
     let (mirror_a, mirror_b) = (
         mirror_of(&integrator, &source_a),
@@ -367,7 +503,6 @@ fn gates_run_per_mission_concurrently() {
         pushed_a_one,
         "A's first landed"
     );
-
     integrator.pass_on(&db.store).expect("the next pass");
     let second = wait_started(&marks, 3);
     assert_eq!(
@@ -384,7 +519,6 @@ fn gates_run_per_mission_concurrently() {
     release();
     assert_eq!(db.mission(d)["tasks"][0]["state"], "landed");
     let d_main = source_main(&source_a);
-
     integrator.pass_on(&db.store).expect("the pass after");
     let third = wait_started(&marks, 4);
     assert_eq!(parent(&repos, &third[3], 2), pushed_a_two, "A's second");
@@ -534,7 +668,6 @@ fn a_ready_mission_does_not_delay_another_missions_assignment() {
     let b = objective_mission(&db, &base_b, &source_b, &scenarios, "rb", 1);
     let tasks = |mission: i64| db.mission(mission)["tasks"].as_array().map_or(0, Vec::len);
     assert_eq!((tasks(a), tasks(b)), (1, 0));
-
     integrator.pass_on(&db.store).expect("one pass");
     assert_eq!(tasks(a), 2, "A assigned its objective");
     assert_eq!(tasks(b), 1, "B assigned its objective in the same pass");
@@ -544,9 +677,7 @@ fn a_ready_mission_does_not_delay_another_missions_assignment() {
         .to_string();
     let started = wait_started(&marks, 1);
     assert_eq!(parent(&[&mirror], &started[0], 2), pushed, "A's gate runs");
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass while A's gate holds");
+    pass_on_ok(&integrator, &db, "a pass while A's gate holds");
     assert_eq!(tasks(b), 1, "B's one slot stays filled, nothing doubled");
     std::fs::write(marks.join("release"), "").expect("release");
     integrator.settle();
@@ -610,7 +741,6 @@ fn a_cap_of_one_gates_one_mission_at_a_time() {
     let b_task = db.reported_task(b, "b1");
     let pushed_a_one = push_work(&base_a, &source_a, &agent_of(&db, a, a_one), "a1.txt");
     let pushed_b = push_work(&base_b, &source_b, &agent_of(&db, b, b_task), "b1.txt");
-
     integrator.pass_on(&db.store).expect("a pass");
     let (mirror_a, mirror_b) = (
         mirror_of(&integrator, &source_a),
@@ -630,8 +760,7 @@ fn a_cap_of_one_gates_one_mission_at_a_time() {
     assert_eq!(heads(), vec![pushed_a_one], "B waits for the one gate");
     std::fs::write(marks.join("release"), "").expect("release");
     integrator.settle();
-    integrator.pass_on(&db.store).expect("the pass after");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("the pass after");
     assert_eq!(heads().last(), Some(&pushed_b));
     assert_eq!(db.mission(b)["tasks"][0]["state"], "landed");
     for base in [base_a, base_b, marks] {
@@ -641,16 +770,14 @@ fn a_cap_of_one_gates_one_mission_at_a_time() {
 
 /// One event of `task`'s session at `at`, written straight into the log.
 fn session_event(db: &Db, task: &super::Task, at: i64, name: &str, detail: &Value) {
-    db.admin()
-        .execute(
-            "insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms)
+    db.admin().execute("insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms)
                  values ($1, $2, 'test', jsonb_build_object('name', $3::text, 'detail', $4::jsonb),
                          (select coalesce(max(session_seq), 0) + 1 from spawn_events
                            where session_id = $2),
                          $5)",
-            &[&task.agent_id, &task.session_id, &name, detail, &at],
-        )
-        .expect("write an event");
+        &[&task.agent_id, &task.session_id, &name, detail, &at],
+    )
+    .expect("write an event");
 }
 
 /// Tool calls every 30 s in `task`'s session from `from` to `to`, with
@@ -699,11 +826,7 @@ fn the_budget_pass_aborts_an_overrun_and_not_a_stop() {
     };
     let now = spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0;
     let min = 60_000;
-
-    let stopped = db
-        .store
-        .task_assign(mission, "ephemeral", "worker_stopped", "brief", "default")
-        .expect("assign");
+    let stopped = assign_ephemeral(&db, mission, "worker_stopped").expect("assign");
     db.store.task_delivered(stopped, 1).expect("delivered");
     let delivered = now - 5 * 60 * min - 13 * min;
     db.admin()
@@ -729,11 +852,7 @@ fn the_budget_pass_aborts_an_overrun_and_not_a_stop() {
         "five hours of wall clock, about 20 minutes of work"
     );
     assert_eq!(task_state(&db, mission, stopped), "delivered");
-
-    let overran = db
-        .store
-        .task_assign(mission, "ephemeral", "worker_overran", "brief", "default")
-        .expect("assign");
+    let overran = assign_ephemeral(&db, mission, "worker_overran").expect("assign");
     db.store.task_delivered(overran, 1).expect("delivered");
     let delivered = now - 70 * min;
     db.admin()
@@ -883,6 +1002,170 @@ fn checkpoint(db: &Db, task: &super::Task, at: i64, commit: &str, reason: &str) 
         .expect("a checkpoint");
 }
 
+/// Two tasks' `tool_completed` checkpoints at the same instant, each at
+/// its own pushed SHA: the paired setup the red-probe tests share.
+fn checkpoint_pair(db: &Db, a: i64, sha_a: &str, b: i64, sha_b: &str) {
+    checkpoint(
+        db,
+        &ready_task(db, a),
+        super::now_ms(),
+        sha_a,
+        "tool_completed",
+    );
+    checkpoint(
+        db,
+        &ready_task(db, b),
+        super::now_ms(),
+        sha_b,
+        "tool_completed",
+    );
+}
+
+/// Mark `task` reported `done` at `sha`, returning the store bool so the
+/// call site keeps its `assert!`/`.expect(…)` and message.
+fn report_done(db: &Db, task: i64, sha: &str) -> Result<bool, spawn_core::port::StoreError> {
+    db.store.task_reported_with(task, "done", Some(sha))
+}
+
+/// Assign an `ephemeral` task of `mission` to `worker` (the brief/model
+/// the tests use), returning the id so the call site keeps its expect.
+fn assign_ephemeral(
+    db: &Db,
+    mission: i64,
+    worker: &str,
+) -> Result<i64, spawn_core::port::StoreError> {
+    db.store
+        .task_assign(mission, "ephemeral", worker, "brief", "default")
+}
+
+/// Build B's stacked history in `base/agent-b-stacked`: the older `sha_old`
+/// is pushed as the source's `spawn/<agent_b>` head while the descendant
+/// `sha_reported` is the report/checkpoint commit, published on the side ref
+/// `refs/heads/<side_ref>` and fetched into the integrator mirror. Returns
+/// `(sha_old, sha_reported, mirror_git_dir, b_clone_path)`.
+fn stacked_behind_head(
+    base: &Path,
+    source: &str,
+    agent_b: &str,
+    side_ref: &str,
+    new_message: &str,
+) -> (String, String, String, String) {
+    let b_clone = base.join("agent-b-stacked");
+    let b_clone_path = b_clone.to_string_lossy().to_string();
+    git(&["clone", "-q", source, &b_clone_path]).expect("clone B");
+    std::fs::write(b_clone.join("work-b-old.txt"), "old\n").expect("write A_old");
+    super::tests::commit_in(&b_clone_path, "B old push");
+    let sha_old = git(&["-C", &b_clone_path, "rev-parse", "HEAD"]).expect("A_old");
+    git(&[
+        "-C",
+        &b_clone_path,
+        "push",
+        "-q",
+        "origin",
+        &format!("{sha_old}:refs/heads/spawn/{agent_b}"),
+    ])
+    .expect("push the older A as B's branch head");
+    std::fs::write(b_clone.join("work-b-new.txt"), "new\n").expect("write B_new");
+    super::tests::commit_in(&b_clone_path, new_message);
+    let sha_reported_b = git(&["-C", &b_clone_path, "rev-parse", "HEAD"]).expect("B_new");
+    assert!(
+        git(&[
+            "-C",
+            &b_clone_path,
+            "merge-base",
+            "--is-ancestor",
+            &sha_old,
+            &sha_reported_b,
+        ])
+        .is_ok(),
+        "A_old is an ancestor of B_new in the stacked clone"
+    );
+    git(&[
+        "-C",
+        &b_clone_path,
+        "push",
+        "-q",
+        "origin",
+        &format!("{sha_reported_b}:refs/heads/{side_ref}"),
+    ])
+    .expect("publish B_new on a side ref");
+    let mirror =
+        crate::sources::ensure_mirror(&base.join("host"), Some(source)).expect("the mirror");
+    let mirror_git = mirror.to_string_lossy().to_string();
+    git(&[
+        "--git-dir",
+        &mirror_git,
+        "fetch",
+        "-q",
+        "--",
+        source,
+        &format!("refs/heads/{side_ref}"),
+    ])
+    .expect("B_new is known to the mirror");
+    (sha_old, sha_reported_b, mirror_git, b_clone_path)
+}
+
+/// The first two shared red-probe passes of the R3 stale-pin / R4
+/// lost-push tests. Pass 1 runs Task A's unflagged gate and creates the
+/// source red; pass 2 spends A's fresh probe under RED_UNSOLVED and appends
+/// its SHA to the ledger. Returns the judged main SHA.
+fn red_probe_establish_a(
+    integrator: &Integrator,
+    db: &Db,
+    mission: i64,
+    task_a: i64,
+    sha_a: &str,
+    runs: &Path,
+    source: &str,
+) -> String {
+    integrator.pass_settle(&db.store).expect("a pass");
+    assert_eq!(read_lines(runs), ["base_check= red_unsolved="]);
+    assert_eq!(control_records(db, "source.main_red").len(), 1);
+    let main = source_main(source);
+    assert_eq!(gated(db, mission).red.expect("red").main, main);
+    integrator.pass_settle(&db.store).expect("a pass");
+    assert_eq!(
+        read_lines(runs),
+        ["base_check= red_unsolved=", "base_check= red_unsolved=1"]
+    );
+    let probes = control_records(db, "source.main_probe");
+    assert_eq!(probes.len(), 1, "A's probe spent");
+    assert_eq!(probes[0]["task"], json!(task_a));
+    assert_eq!(probes[0]["candidate"], json!(sha_a));
+    assert_eq!(
+        gated(db, mission).red.expect("red").probed_candidates,
+        vec![sha_a.to_string()],
+    );
+    main
+}
+
+/// The common reported-task setup: one gated mission, one reported `w`
+/// task, its agent's `work.txt` pushed. Returns `(mission, task, agent)`.
+fn seed_work(db: &Db, base: &Path, source: &str, scenarios: &Path) -> (i64, i64, String) {
+    let mission = db.gated_mission(source, scenarios);
+    let task = db.reported_task(mission, "w");
+    let agent = agent_of(db, mission, task);
+    push_work(base, source, &agent, "work.txt");
+    (mission, task, agent)
+}
+
+/// `seed_work` with an explicit worker/file and the pushed commit SHA
+/// returned as the third tuple element alongside `(mission, task)`.
+fn seed_work_push(
+    db: &Db,
+    base: &Path,
+    source: &str,
+    scenarios: &Path,
+    worker: &str,
+    file: &str,
+) -> (i64, i64, String) {
+    let mission = db.gated_mission(source, scenarios);
+    let task = db.reported_task(mission, worker);
+    let agent = agent_of(db, mission, task);
+    let sha = push_work(base, source, &agent, file);
+    (mission, task, sha)
+}
+
 /// The integrator cancels only an objective's task being worked, to
 /// yield: not without `yielded`, not `reported` (an objective's task
 /// waiting for its gate), not a task of a mission without objectives.
@@ -906,10 +1189,7 @@ fn integrator_refuses_other_cancels(db: &Db, base: &Path, objective_task: i64) {
         "it waits for its gate"
     );
     let plain = db.gated_mission("/nowhere.git", &base.join("scenarios"));
-    let plain_task = db
-        .store
-        .task_assign(plain, "ephemeral", "w", "brief", "default")
-        .expect("assign");
+    let plain_task = assign_ephemeral(db, plain, "w").expect("assign");
     assert!(cancel(plain_task, true).is_err(), "no objective");
 }
 
@@ -1001,7 +1281,6 @@ fn objectives_at_their_limit_yield_and_the_next_get_the_slots() {
     checkpoint(&db, &task_19, assigned_at + 1, before, "tool_completed");
     checkpoint(&db, &task_19, assigned_at + 2, work, "tool_completed");
     integrator_refuses_other_cancels(&db, &base, t23);
-
     assert_eq!(pass().len(), 2);
     assert_eq!(task_state(&db, mission, t19), "cancelled");
     assert_eq!(task_state(&db, mission, t21), "cancelled");
@@ -1023,7 +1302,6 @@ fn objectives_at_their_limit_yield_and_the_next_get_the_slots() {
     yields_recorded(&db, &[t19, t21]);
     let told = db.store.objective_yields().expect("the yields to tell");
     assert_eq!(told.as_array().map(Vec::len), Some(2));
-
     let again = objective_task(&db, mission, 19).brief;
     for part in [
         "Their reports below say what each did and found".to_string(),
@@ -1053,7 +1331,6 @@ fn objectives_at_their_limit_yield_and_the_next_get_the_slots() {
     );
     let fresh = objective_task(&db, mission, 25).brief;
     assert!(!fresh.contains("Earlier tasks"), "a first task has none");
-
     assert!(pass().is_empty(), "nothing more yields, no slot is free");
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -1108,7 +1385,6 @@ fn three_rejections_of_one_objective_yield_it_and_halt_nothing() {
         None,
         "one objective's rejections: no halt"
     );
-
     assert_eq!(pass().len(), 1, "21 takes the slot");
     assert_eq!(task_state(&db, mission, t19), "cancelled");
     yields_recorded(&db, &[t19]);
@@ -1132,7 +1408,6 @@ fn three_rejections_of_one_objective_yield_it_and_halt_nothing() {
         "the yield ends the run"
     );
     assert_eq!(db.mission(mission)["halted"], Value::Null);
-
     let t21 = objective_task(&db, mission, 21).id;
     sent_back(&db, t21, "rejected", 0, 1);
     assert_eq!(
@@ -1235,7 +1510,6 @@ fn rejections_across_objectives_halt_nothing() {
         Value::Null,
         "the refused resume leaves it unhalted"
     );
-
     // The refused resume cleared nothing: 21's two further rejections
     // continue the mixed run (19, 21, 19, 21, 21), which still names none.
     sent_back(&db, t21, "rejected", 1, 2);
@@ -1381,7 +1655,6 @@ fn an_overrun_at_the_limit_is_no_yield() {
         told.as_array().expect("a list").is_empty(),
         "an overrun yields nothing"
     );
-
     // The next pass assigns 023's continuation of the overrun, and 025
     // gets its slot when one is free.
     pass();
@@ -1515,10 +1788,7 @@ fn three_overruns_halt_nothing() {
     let mission = db.gated_mission(&source, &scenarios);
     let mut tasks = Vec::new();
     for worker in ["a", "b", "c"] {
-        let task = db
-            .store
-            .task_assign(mission, "ephemeral", worker, "brief", "default")
-            .expect("assign");
+        let task = assign_ephemeral(&db, mission, worker).expect("assign");
         db.store.task_delivered(task, 1).expect("delivered");
         db.record(&json!({"type": "task.over_budget", "id": task,
                           "reason": "the task made more than 5 tool calls",
@@ -1632,11 +1902,41 @@ fn verdicts(db: &Db, task: i64) -> Vec<String> {
         .collect()
 }
 
+/// The common `judged_or_aborted` arguments for one task on `main`: the
+/// default host-fault cap, no extra scenarios and empty scenario names.
+/// The `judging` closure stays at the call site (its panics/errors are
+/// the scenario under test).
+fn judge_aborted<F>(
+    db: &Db,
+    task: i64,
+    main: &str,
+    mission: i64,
+    silent: &super::SilentRepeatTracker,
+    backoff: std::time::Duration,
+    judging: F,
+) where
+    F: FnOnce() -> Result<bool, String>,
+{
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(db, task),
+        main,
+        mission,
+        silent,
+        backoff,
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
+        judging,
+    );
+}
+
 /// A judging that panics before any record of its own records an
 /// abort, so the three-aborts halt bounds a bug; one that returns an
 /// error records nothing (objective 008: an environment error is shown,
 /// not judged); one that recorded something gets no abort on top of it.
-#[allow(clippy::too_many_lines)] // one ordered panic/error/recorded scenario
+// one ordered panic/error/recorded scenario
+
 #[test]
 fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
     let (base, source, scenarios, integrator) = world("judging-fails", "exit 1\n");
@@ -1646,44 +1946,16 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
     let task = db.reported_task(mission, "w");
     let silent = super::SilentRepeatTracker::new();
     let backoff = std::time::Duration::from_mins(5);
-
-    super::judged_or_aborted(
-        &db.store,
-        &ready_task(&db, task),
-        &main,
-        mission,
-        &silent,
-        backoff,
-        super::HOST_FAULT_CAP,
-        0,
-        &[],
-        || Err("fetch the pushed branch: no such repository".to_string()),
-    );
+    judge_aborted(&db, task, &main, mission, &silent, backoff, || {
+        Err("fetch the pushed branch: no such repository".to_string())
+    });
     assert!(verdicts(&db, task).is_empty(), "an error is no verdict");
-    super::judged_or_aborted(
-        &db.store,
-        &ready_task(&db, task),
-        &main,
-        mission,
-        &silent,
-        backoff,
-        super::HOST_FAULT_CAP,
-        0,
-        &[],
-        || panic!("a bug in the judging"),
-    );
-    super::judged_or_aborted(
-        &db.store,
-        &ready_task(&db, task),
-        &main,
-        mission,
-        &silent,
-        backoff,
-        super::HOST_FAULT_CAP,
-        0,
-        &[],
-        || panic!("another bug, {}", "formatted"),
-    );
+    judge_aborted(&db, task, &main, mission, &silent, backoff, || {
+        panic!("a bug in the judging")
+    });
+    judge_aborted(&db, task, &main, mission, &silent, backoff, || {
+        panic!("another bug, {}", "formatted")
+    });
     assert_eq!(verdicts(&db, task), vec!["aborted", "aborted"]);
     let reasons: Vec<String> = db
         .admin()
@@ -1700,7 +1972,6 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
         .collect();
     assert!(reasons[0].contains("a bug in the judging"), "{reasons:?}");
     assert!(reasons[1].contains("another bug, formatted"), "{reasons:?}");
-
     // One that recorded its verdict, then failed: no abort on top.
     let judged = ready_task(&db, task);
     super::judged_or_aborted(
@@ -1725,33 +1996,18 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
         verdicts(&db, task),
         vec!["aborted", "aborted", "stale", "rejected"]
     );
-
     // The rejection reset the count: three aborts in a row from here
     // halt the mission.
     let other = db.reported_task(mission, "x");
     for _ in 0..3 {
-        super::judged_or_aborted(
-            &db.store,
-            &ready_task(&db, other),
-            &main,
-            mission,
-            &silent,
-            backoff,
-            super::HOST_FAULT_CAP,
-            0,
-            &[],
-            || panic!("again"),
-        );
+        judge_aborted(&db, other, &main, mission, &silent, backoff, || {
+            panic!("again")
+        });
     }
     assert_eq!(verdicts(&db, other), vec!["aborted"; 3]);
     integrator.pass_on(&db.store).expect("a pass");
     let halted = db.mission(mission)["halted"].clone();
-    assert!(
-        halted
-            .as_str()
-            .is_some_and(|reason| reason.contains("gate aborts in a row")),
-        "halted: {halted}"
-    );
+    assert_str_contains(&halted, "gate aborts in a row", "halted: {halted}");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -1781,7 +2037,6 @@ fn an_unrecorded_landing_holds_the_other_missions_on_its_source() {
     );
     // The mirror exists, as it did when the push went out.
     crate::sources::ensure_mirror(&integrator.judge.root, Some(&source)).expect("mirror");
-
     integrator.pass_on(&db.store).expect("a pass");
     let waited = db.mission(waiting);
     assert!(
@@ -1817,7 +2072,6 @@ fn a_landing_already_under_main_is_recorded_landed() {
     db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
                       "verdict": "accepted", "base": b0, "candidate": c1}));
     crate::sources::ensure_mirror(&integrator.judge.root, Some(&source)).expect("mirror");
-
     integrator.pass_on(&db.store).expect("a pass");
     let after = db.mission(mission);
     assert_eq!(after["tasks"][0]["state"], "landed", "{after}");
@@ -1885,12 +2139,7 @@ fn a_gated_mission_on_a_remote_source_is_halted() {
     );
     integrator.pass_on(&db.store).expect("a pass");
     let halted = db.mission(mission)["halted"].clone();
-    assert!(
-        halted
-            .as_str()
-            .is_some_and(|reason| reason.contains("never lands")),
-        "halted: {halted}"
-    );
+    assert_str_contains(&halted, "never lands", "halted: {halted}");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -2018,7 +2267,6 @@ fn no_room_counts_toward_no_halt_and_a_real_abort_still_does() {
         .map(crate::dispatch::Escalation::tag)
         .collect();
     assert_eq!(told, [tag.as_str()], "told, and the gate still has no room");
-
     // A no_room that names no free space or TMPDIR is refused.
     assert!(
         db.store
@@ -2026,7 +2274,6 @@ fn no_room_counts_toward_no_halt_and_a_real_abort_still_does() {
                                        "verdict": "no_room", "reason": "?"}))
             .is_err()
     );
-
     // Two more real aborts make three in a row: the halt still fires.
     for _ in 0..2 {
         db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
@@ -2085,7 +2332,6 @@ fn a_task_leaving_the_gate_ends_its_run_of_no_room() {
         "cancelled: the run ends"
     );
     assert!(after.gate_room_since_ms.is_none() && after.gate_room_last_ms.is_none());
-
     // A no_room on another task, while the run's task still waits (or
     // left without a record), starts a new run too.
     let second = db.reported_task(mission, "b");
@@ -2119,12 +2365,7 @@ fn a_gate_without_room_is_recorded_no_room_and_retried_later() {
                     exit 5\n";
     let (base, source, scenarios, integrator) = world("no-room-pass", gate);
     let db = Db::new("no_room_pass");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent_id = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent_id) = reported_w(&db, &source, &scenarios);
     let clone = base.join("agent");
     let clone_path = clone.to_string_lossy().to_string();
     git(&["clone", "-q", &source, &clone_path]).expect("clone");
@@ -2139,13 +2380,10 @@ fn a_gate_without_room_is_recorded_no_room_and_retried_later() {
         &format!("HEAD:refs/heads/spawn/{agent_id}"),
     ])
     .expect("push the agent's branch");
-
     // Judgings run on threads: settle each pass's before the next, as
     // `--once` does.
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
-    integrator.pass_on(&db.store).expect("a second pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
+    integrator.pass_settle(&db.store).expect("a second pass");
     let runs = std::fs::read_to_string(base.join("runs")).expect("the gate ran");
     assert_eq!(
         runs.lines().count(),
@@ -2181,12 +2419,7 @@ fn a_gate_without_room_is_recorded_no_room_and_retried_later() {
         (&record["check"], &record["measured"], &record["threshold"]),
         (&json!("disk"), &json!(2048), &json!(10 * 1_048_576))
     );
-    assert!(
-        record["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("0.0 GiB free in /data/tmp")),
-        "{record}"
-    );
+    assert_str_contains(&record["reason"], "0.0 GiB free in /data/tmp", "{record}");
     assert!(
         record["log"]
             .as_str()
@@ -2237,11 +2470,8 @@ fn judged_on_with(
     }
     integrator.judge.room = room;
     let db = Db::new(&tag.replace('-', "_"));
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    let (mission, task, _sha) = seed_work_push(&db, &base, &source, &scenarios, "w", "work.txt");
+    integrator.pass_settle(&db.store).expect("a pass");
     (db, mission, task, base)
 }
 
@@ -2337,12 +2567,7 @@ fn a_check_short_before_the_gate_records_no_room_and_runs_no_gate() {
             reason.contains(named) && reason.ends_with("not a verdict, judged again later"),
             "{reason}"
         );
-        assert!(
-            record["log"]
-                .as_str()
-                .is_some_and(|log| log.contains("the gate did not run")),
-            "{record}"
-        );
+        assert_str_contains(&record["log"], "the gate did not run", "{record}");
         assert!(!record.to_string().contains("hunter2"), "{record}");
         if check == "disk" {
             assert_eq!(
@@ -2425,7 +2650,6 @@ fn with_room_the_gate_runs_and_a_bad_threshold_is_an_abort() {
     assert_eq!(db.mission(mission)["tasks"][0]["state"], "landed");
     assert_eq!(verdicts(&db, task), vec!["accepted"]);
     let _ = std::fs::remove_dir_all(&base);
-
     let room = measured_room(&[("SPAWN_GATE_MIN_FREE_MEMORY_MB", "lots")], 0, 0, Ok(()));
     let (db, mission, task, base) = judged_on("room-bad", room);
     assert_eq!(gate_runs(&base), 0);
@@ -2434,11 +2658,10 @@ fn with_room_the_gate_runs_and_a_bad_threshold_is_an_abort() {
         (&record["id"], &record["verdict"]),
         (&json!(task), &json!("aborted"))
     );
-    assert!(
-        record["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("SPAWN_GATE_MIN_FREE_MEMORY_MB")),
-        "{record}"
+    assert_str_contains(
+        &record["reason"],
+        "SPAWN_GATE_MIN_FREE_MEMORY_MB",
+        "{record}",
     );
     assert_eq!(gated(&db, mission).gate_aborts, 1, "an abort counts");
     let _ = std::fs::remove_dir_all(&base);
@@ -2451,9 +2674,7 @@ fn with_room_the_gate_runs_and_a_bad_threshold_is_an_abort() {
 /// waiting for it.
 #[test]
 fn a_landing_starts_a_base_warm_of_the_new_main() {
-    let dir = std::env::temp_dir().join(format!("spawn-db-warm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
+    let dir = scratch_dir("spawn-db-warm");
     let args = dir.join("warm-args");
     // The warm's arguments appear whole (written aside, then moved): the
     // test waits for the file and reads it at once, and a `>` redirect
@@ -2468,16 +2689,9 @@ fn a_landing_starts_a_base_warm_of_the_new_main() {
     let (base, source, scenarios, integrator) = world("warm", &gate);
     let integrator = integrator.with_warm(dir.join("gate-warm"));
     let db = Db::new("landing_warm");
-    let mission = db.gated_mission(&source, &scenarios);
-    db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, _task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
-
-    integrator.pass_on(&db.store).expect("the judging's pass");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the judging's pass");
     assert_eq!(db.mission(mission)["tasks"][0]["state"], "landed");
     let main = source_main(&source);
     // The landing was made in the judging's thread, after that pass
@@ -2499,8 +2713,7 @@ fn a_landing_starts_a_base_warm_of_the_new_main() {
         super::pinned(&scenarios),
         "the mission's scenarios, as its gates read them"
     );
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup_paths(&[&base, &dir]);
 }
 
 /// A warm a predecessor's restart cut off (warm.rs, `Warms::take_over`):
@@ -2574,8 +2787,7 @@ fn a_warm_cut_off_by_a_restart_is_warmed_again_at_the_first_pass() {
             assert_eq!(words[2], main, "the source's main as it is");
             assert_eq!(Path::new(&words[3]), super::pinned(&scenarios));
         }
-        let _ = std::fs::remove_dir_all(&base);
-        let _ = std::fs::remove_dir_all(&dir);
+        cleanup_paths(&[&base, &dir]);
         said
     }
     assert!(
@@ -2596,9 +2808,7 @@ fn a_warm_cut_off_by_a_restart_is_warmed_again_at_the_first_pass() {
 /// directory is gone once they are recorded.
 #[test]
 fn a_judgings_outcomes_name_it_and_its_directory_goes_once_they_are_recorded() {
-    let dir = std::env::temp_dir().join(format!("spawn-judging-dir-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
+    let dir = scratch_dir("spawn-judging-dir");
     let seen = dir.join("seen");
     let gate = format!(
         "if [ \"$1\" = --base-only ]; then exit 0; fi\n\
@@ -2611,16 +2821,9 @@ fn a_judgings_outcomes_name_it_and_its_directory_goes_once_they_are_recorded() {
     );
     let (base, source, scenarios, integrator) = world("judging-dir", &gate);
     let db = Db::new("judging_dir");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
-
-    integrator.pass_on(&db.store).expect("the judging's pass");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the judging's pass");
     assert_eq!(db.mission(mission)["tasks"][0]["state"], "landed");
     let gated = control_records(&db, "task.gated");
     let landed = control_records(&db, "task.landed");
@@ -2667,8 +2870,7 @@ fn a_judgings_outcomes_name_it_and_its_directory_goes_once_they_are_recorded() {
         "nothing left under {}",
         judgings.display()
     );
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup_paths(&[&base, &dir]);
 }
 
 /// Gate v2 step 2 (6a): with gates in units, a judged task's gate runs
@@ -2688,15 +2890,9 @@ fn a_gate_in_a_unit_judges_and_lands_as_a_childs_does() {
     let (base, source, scenarios, integrator) = world("unit-gate", gate);
     let integrator = integrator.with_units(true);
     let db = Db::new("unit_gate");
-    let mission = db.gated_mission(&source, &scenarios);
-    db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, _task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
-    integrator.pass_on(&db.store).expect("the judging's pass");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the judging's pass");
     let after = db.mission(mission);
     assert_eq!(after["tasks"][0]["state"], "landed", "{after}");
     let _ = std::fs::remove_dir_all(&base);
@@ -2715,9 +2911,7 @@ fn a_gate_left_running_is_adopted_judged_once_and_lands_once() {
         eprintln!("no systemd user manager answers here: not tried");
         return;
     }
-    let marks = std::env::temp_dir().join(format!("spawn-adopt-marks-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&marks);
-    std::fs::create_dir_all(&marks).expect("marks");
+    let marks = scratch_dir("spawn-adopt-marks");
     let _release = Release(marks.clone());
     let (base, source, scenarios, first) = world("adopt", &holding_gate(&marks));
     let units = StopUnits(base.join("host"));
@@ -2731,14 +2925,8 @@ fn a_gate_left_running_is_adopted_judged_once_and_lands_once() {
     )
     .with_units(true);
     let db = Db::new("adopt_gate");
-    let mission = db.gated_mission(&source, &scenarios);
-    db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, _task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
-
     first
         .pass_on(&db.store)
         .expect("the first integrator's pass");
@@ -2794,8 +2982,7 @@ fn a_gate_left_running_is_adopted_judged_once_and_lands_once() {
     assert_eq!(started(&marks).len(), 1, "the gate ran once");
     // The units go before the scratch their judgings are in.
     drop(units);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// A reaped adopted gate normally has the starting integrator's outcome, and
@@ -2811,11 +2998,8 @@ fn a_reaped_gate_without_an_original_outcome_records_an_abort() {
     );
     let (base, source, scenarios, integrator) = world("reaped-no-outcome", &gate);
     let db = Db::new("reaped_no_outcome");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let pushed = push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    let (mission, task, pushed) = seed_work_push(&db, &base, &source, &scenarios, "w", "work.txt");
     let main = source_main(&source);
-
     for attempt in 1..=3 {
         let left = left_judging(
             &base.join("host"),
@@ -2843,11 +3027,7 @@ fn a_reaped_gate_without_an_original_outcome_records_an_abort() {
         )
         .expect("live runner");
         integrator.pass_on(&db.store).expect("adopt the gate");
-        assert_eq!(
-            integrator.running.borrow().len(),
-            1,
-            "the left gate is adopted"
-        );
+        assert_running_count(&integrator, 1, "the left gate is adopted");
         // The live runner keeps wait_unit waiting once it has read runner.json.
         // Give that read a moment before taking the directory away.
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -2855,7 +3035,6 @@ fn a_reaped_gate_without_an_original_outcome_records_an_abort() {
         runner.kill().expect("end the runner");
         runner.wait().expect("reap the runner process");
         integrator.settle();
-
         let records = control_records(&db, "task.gated");
         assert_eq!(records.len(), attempt, "one outcome per reap: {records:?}");
         let record = &records[attempt - 1];
@@ -2889,11 +3068,9 @@ fn a_reaped_gate_without_an_original_outcome_records_an_abort() {
             )
             .expect("clear abort backoff between compressed reap iterations");
     }
-
     // The next pass turns the third abort into the halt before ready work can
     // start another gate. The stub would leave a mark if a fourth gate ran.
-    integrator.pass_on(&db.store).expect("the bounded pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("the bounded pass");
     let after = gated(&db, mission);
     assert_eq!(after.gate_aborts, 3);
     assert!(
@@ -2906,8 +3083,7 @@ fn a_reaped_gate_without_an_original_outcome_records_an_abort() {
     );
     assert!(started(&marks).is_empty(), "no fourth gate started");
     assert_eq!(control_records(&db, "task.gated").len(), 3);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// Watchdog-1204 item 3, pin for the ordinary scheduler path (measured
@@ -2921,16 +3097,10 @@ fn a_reaped_gate_without_an_original_outcome_records_an_abort() {
 #[test]
 fn a_large_host_fault_backoff_is_pinned_until_its_due_time() {
     let marks = fresh_marks("spawn-host-due-pin");
-    let gate = format!(
-        "echo started >>'{}/started'\n\
-         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
-        marks.to_string_lossy()
-    );
+    let gate = started_accept_gate(&marks);
     let (base, source, scenarios, integrator) = world("host-due-pin", &gate);
     let db = Db::new("host_due_pin");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    let (mission, task, _sha) = seed_work_push(&db, &base, &source, &scenarios, "w", "work.txt");
     // The observed production state: a host-fault record carrying the
     // capped one-hour backoff (the store injects `due_ms` as its append
     // time plus `backoff_ms`), then the folded run advanced to 279 faults.
@@ -2962,22 +3132,17 @@ fn a_large_host_fault_backoff_is_pinned_until_its_due_time() {
         "about an hour must remain, got {wait:?}"
     );
     for _ in 0..3 {
-        integrator.pass_on(&db.store).expect("a held pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a held pass");
     }
     assert!(started(&marks).is_empty(), "no gate starts before due_ms");
-    assert_eq!(
-        integrator.running.borrow().len(),
-        0,
-        "the backed-off task takes no judging slot"
-    );
-    assert_eq!(
-        control_records(&db, "task.gated").len(),
+    assert_running_count(&integrator, 0, "the backed-off task takes no judging slot");
+    assert_record_count(
+        &db,
+        "task.gated",
         1,
-        "only the seeded host-fault record exists"
+        "only the seeded host-fault record exists",
     );
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// Watchdog-1204 item 3, the restart/adoption bypass: a leftover judging
@@ -2990,16 +3155,10 @@ fn a_large_host_fault_backoff_is_pinned_until_its_due_time() {
 #[test]
 fn a_left_gate_is_not_adopted_while_its_host_fault_backoff_is_due() {
     let marks = fresh_marks("spawn-adopt-due-pin");
-    let gate = format!(
-        "echo started >>'{}/started'\n\
-         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
-        marks.to_string_lossy()
-    );
+    let gate = started_accept_gate(&marks);
     let (base, source, scenarios, integrator) = world("adopt-due-pin", &gate);
     let db = Db::new("adopt_due_pin");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let pushed = push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    let (mission, task, pushed) = seed_work_push(&db, &base, &source, &scenarios, "w", "work.txt");
     db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
                       "verdict": "host_fault", "evidence": "cannot_judge",
                       "scenario": "integrator-silent-repeat",
@@ -3021,27 +3180,28 @@ fn a_left_gate_is_not_adopted_while_its_host_fault_backoff_is_due() {
         &pushed,
         true,
     );
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass that would adopt the leftover gate");
-    assert_eq!(
-        integrator.running.borrow().len(),
+    pass_on_ok(
+        &integrator,
+        &db,
+        "the pass that would adopt the leftover gate",
+    );
+    assert_running_count(
+        &integrator,
         0,
-        "the due backoff refuses adoption and keeps the slot free"
+        "the due backoff refuses adoption and keeps the slot free",
     );
     assert!(!left.exists(), "the leftover judging is abandoned");
     assert!(started(&marks).is_empty(), "the leftover gate never runs");
-    assert_eq!(
-        control_records(&db, "task.gated").len(),
+    assert_record_count(
+        &db,
+        "task.gated",
         1,
-        "adoption records no new verdict while held"
+        "adoption records no new verdict while held",
     );
     // A second pass finds nothing left to adopt and still starts no gate.
-    integrator.pass_on(&db.store).expect("a second held pass");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "a second held pass");
     assert!(started(&marks).is_empty());
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// Watchdog-1204 item 1: the measured loop 1 printed the same
@@ -3056,60 +3216,44 @@ fn a_left_gate_is_not_adopted_while_its_host_fault_backoff_is_due() {
 #[allow(clippy::too_many_lines)] // one ordered repeat/bound scenario: two shown failures, the bound record, fold/backoff, slot release
 fn three_identical_silent_judging_failures_are_bounded_with_one_host_fault() {
     let marks = fresh_marks("spawn-silent-bound");
-    let gate = format!(
-        "echo started >>'{}/started'\n\
-         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
-        marks.to_string_lossy()
-    );
+    let gate = started_accept_gate(&marks);
     let (base, source, scenarios, integrator) = world("silent-bound", &gate);
     let db = Db::new("silent_bound");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    let (mission, task, _sha) = seed_work_push(&db, &base, &source, &scenarios, "w", "work.txt");
     let main = source_main(&source);
     let silent = super::SilentRepeatTracker::new();
     let error = "workspace unavailable: commit 11a2ee73c369 missing from D6 RefLedger";
-
-    super::judged_or_aborted(
-        &db.store,
-        &ready_task(&db, task),
+    judge_aborted(
+        &db,
+        task,
         &main,
         mission,
         &silent,
         std::time::Duration::from_mins(5),
-        super::HOST_FAULT_CAP,
-        0,
-        &[],
         || Err(error.to_string()),
     );
-    super::judged_or_aborted(
-        &db.store,
-        &ready_task(&db, task),
+    judge_aborted(
+        &db,
+        task,
         &main,
         mission,
         &silent,
         std::time::Duration::from_mins(5),
-        super::HOST_FAULT_CAP,
-        0,
-        &[],
         || Err(error.to_string()),
     );
-    assert!(
-        control_records(&db, "task.gated").is_empty(),
-        "the first two identical failures stay the shown-only no-verdict path"
+    assert_no_records(
+        &db,
+        "task.gated",
+        "the first two identical failures stay the shown-only no-verdict path",
     );
     assert!(verdicts(&db, task).is_empty());
-
-    super::judged_or_aborted(
-        &db.store,
-        &ready_task(&db, task),
+    judge_aborted(
+        &db,
+        task,
         &main,
         mission,
         &silent,
         std::time::Duration::from_mins(5),
-        super::HOST_FAULT_CAP,
-        0,
-        &[],
         || Err(error.to_string()),
     );
     let records = control_records(&db, "task.gated");
@@ -3144,7 +3288,6 @@ fn three_identical_silent_judging_failures_are_bounded_with_one_host_fault() {
         reason.contains("repeated 3 times"),
         "the bound count is named: {reason}"
     );
-
     // The existing fold/backoff machinery now owns the release: the
     // projection carries the run and a live ~5 min wait for this task.
     let gated = gated(&db, mission);
@@ -3161,31 +3304,23 @@ fn three_identical_silent_judging_failures_are_bounded_with_one_host_fault() {
         wait.as_secs() >= 299,
         "about 300 s must remain, got {wait:?}"
     );
-
     // The task stops occupying the source's judging slot: passes run the
     // ready/adoption guards, start no gate, and record nothing new.
     for _ in 0..2 {
-        integrator
-            .pass_on(&db.store)
-            .expect("a pass after the bound");
-        integrator.settle();
+        pass_settle_ok(&integrator, &db, "a pass after the bound");
     }
     assert!(
         started(&marks).is_empty(),
         "the bounded task is held by its backoff"
     );
-    assert_eq!(
-        integrator.running.borrow().len(),
-        0,
-        "no judging slot is taken"
-    );
-    assert_eq!(
-        control_records(&db, "task.gated").len(),
+    assert_running_count(&integrator, 0, "no judging slot is taken");
+    assert_record_count(
+        &db,
+        "task.gated",
         1,
-        "the held task writes no further verdict before due"
+        "the held task writes no further verdict before due",
     );
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// The tracker's streak/ledger semantics: identical normalized
@@ -3201,7 +3336,6 @@ fn silent_repeat_tracker_counts_identical_streak_and_ledger() {
     let third = tracker.note(7, 0, "same error");
     assert_eq!(third.streak, 3);
     assert_eq!(third.bounds, 0, "no bound taken yet");
-
     // A bound record was taken: the streak restarts but the ledger grows.
     tracker.mark_bound(7);
     let next = tracker.note(7, 0, "same error");
@@ -3213,7 +3347,6 @@ fn silent_repeat_tracker_counts_identical_streak_and_ledger() {
     assert_eq!(at_cap.bounds, 1);
     tracker.mark_bound(7);
     assert_eq!(tracker.note(7, 0, "same error").bounds, 2);
-
     // A different normalized shape (here a different exact reason) restarts
     // the whole episode, including the bound ledger.
     let changed = tracker.note(7, 0, "a different error");
@@ -3230,7 +3363,6 @@ fn silent_repeat_tracker_counts_identical_streak_and_ledger() {
         1,
         "another task has its own episode"
     );
-
     // Prune keeps only the live task set.
     let live = std::collections::HashSet::from([8]);
     tracker.prune(&live);
@@ -3244,7 +3376,6 @@ fn silent_repeat_tracker_counts_identical_streak_and_ledger() {
         2,
         "task 8 survived prune"
     );
-
     tracker.reset(8);
     assert_eq!(
         tracker.note(8, 0, "same error").streak,
@@ -3291,7 +3422,6 @@ fn silent_repeat_key_collapses_loop2_criss_cross_hash_pairs() {
         !key_a.contains("aaaaaaaaaaaaaaaa"),
         "no digest survives the key"
     );
-
     let shape_a = "workspace unavailable: commit 11a2ee73c369 missing from D6 RefLedger \
                    at 2026-12-04T06:34:20Z after 12.7 s";
     let shape_b = "workspace unavailable: commit 99b88c1d4e20 missing from D6 RefLedger \
@@ -3305,7 +3435,6 @@ fn silent_repeat_key_collapses_loop2_criss_cross_hash_pairs() {
         "commit/timestamp/duration variation collapses too"
     );
     assert!(key_c.contains("<hex>") && key_c.contains("<ts>") && key_c.contains("<dur>"));
-
     // Absolute paths collapse as well.
     let path_a = "cannot open /data01/factory/repo-a/.git/objects/ab/c123456789abcdef";
     let path_b = "cannot open /home/tiger/factory/repo-b/.git/objects/de/ad9876543210fedc";
@@ -3314,7 +3443,6 @@ fn silent_repeat_key_collapses_loop2_criss_cross_hash_pairs() {
         super::silent_repeat_key(path_b),
         "absolute paths and their hex segments normalize"
     );
-
     // An all-decimal 64-hex digest (rare, but a valid sha256) must stay one
     // atomic <hex> token and share the key with mixed-letter hash pairs.
     let all_digit = criss_cross_error("1111111111111111", "2222222222222222");
@@ -3325,7 +3453,6 @@ fn silent_repeat_key_collapses_loop2_criss_cross_hash_pairs() {
         "digit-only digest pairs normalize to the same shape as mixed pairs"
     );
     assert_eq!(key_all_digit.matches("<hex>").count(), 2);
-
     // A 13-digit epoch millis is its own token but still collapses across
     // passes with different clock values.
     let ms_a = "stalled since 1733318000000 with no gate verdict";
@@ -3358,62 +3485,35 @@ fn criss_cross_error(pattern_a: &str, pattern_b: &str) -> String {
 /// key normalizes only for episode identity while the recorded reason keeps
 /// the exact last text.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn varying_hash_reasons_still_bound_on_the_third_attempt() {
     let marks = fresh_marks("spawn-silent-varying");
-    let gate = format!(
-        "echo started >>'{}/started'\n\
-         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
-        marks.to_string_lossy()
-    );
+    let gate = started_accept_gate(&marks);
     let (base, source, scenarios, _integrator) = world("silent-varying", &gate);
     let db = Db::new("silent_varying");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    let (mission, task, _sha) = seed_work_push(&db, &base, &source, &scenarios, "w", "work.txt");
     let main = source_main(&source);
     let silent = super::SilentRepeatTracker::new();
     let backoff = std::time::Duration::from_mins(5);
-
     let e1 = criss_cross_error("0123456789abcdef", "fedcba9876543210");
     let e2 = criss_cross_error("1111222233334444", "aaaabbbbccccdddd");
     let e3 = criss_cross_error("5555666677778888", "9999aaaabbbbcccc");
     let hash_e3_a = "5555666677778888".repeat(4);
     let hash_e3_b = "9999aaaabbbbcccc".repeat(4);
     let hash_e1_a = "0123456789abcdef".repeat(4);
-
     for error in [&e1, &e2] {
-        super::judged_or_aborted(
-            &db.store,
-            &ready_task(&db, task),
-            &main,
-            mission,
-            &silent,
-            backoff,
-            super::HOST_FAULT_CAP,
-            0,
-            &[],
-            || Err(error.clone()),
-        );
+        judge_aborted(&db, task, &main, mission, &silent, backoff, || {
+            Err(error.clone())
+        });
     }
-    assert!(
-        control_records(&db, "task.gated").is_empty(),
-        "the first two varying-hash failures stay shown-only"
+    assert_no_records(
+        &db,
+        "task.gated",
+        "the first two varying-hash failures stay shown-only",
     );
     assert!(verdicts(&db, task).is_empty());
-
-    super::judged_or_aborted(
-        &db.store,
-        &ready_task(&db, task),
-        &main,
-        mission,
-        &silent,
-        backoff,
-        super::HOST_FAULT_CAP,
-        0,
-        &[],
-        || Err(e3.clone()),
-    );
+    judge_aborted(&db, task, &main, mission, &silent, backoff, || {
+        Err(e3.clone())
+    });
     let records = control_records(&db, "task.gated");
     assert_eq!(
         records.len(),
@@ -3435,9 +3535,7 @@ fn varying_hash_reasons_still_bound_on_the_third_attempt() {
         !reason.contains(&hash_e1_a),
         "only the last error is quoted, not an earlier pass's digests: {reason}"
     );
-
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// Finding 3's terminal tooth: a permanently failing silent loop must not
@@ -3456,22 +3554,15 @@ fn varying_hash_reasons_still_bound_on_the_third_attempt() {
 #[allow(clippy::too_many_lines)]
 fn a_permanently_failing_silent_loop_reaches_terminal_aborted_at_the_ledger_cap() {
     let marks = fresh_marks("spawn-silent-terminal");
-    let gate = format!(
-        "echo started >>'{}/started'\n\
-         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
-        marks.to_string_lossy()
-    );
+    let gate = started_accept_gate(&marks);
     let (base, source, scenarios, _integrator) = world("silent-terminal", &gate);
     let db = Db::new("silent_terminal");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    let (mission, task, _sha) = seed_work_push(&db, &base, &source, &scenarios, "w", "work.txt");
     let main = source_main(&source);
     let silent = super::SilentRepeatTracker::new();
     let backoff = std::time::Duration::from_mins(5);
     let cap = 1_u32;
     let judged = ready_task(&db, task);
-
     // Six passes, each with wholly different criss-cross digests but the
     // same normalized shape (the real endless loop).
     let errors = [
@@ -3483,7 +3574,6 @@ fn a_permanently_failing_silent_loop_reaches_terminal_aborted_at_the_ledger_cap(
         criss_cross_error("6b6b6b6b6b6b6b6b", "7c7c7c7c7c7c7c7c"),
     ];
     let last_hash_a = "6b6b6b6b6b6b6b6b".repeat(4);
-
     for error in &errors {
         super::judged_or_aborted(
             &db.store,
@@ -3498,7 +3588,6 @@ fn a_permanently_failing_silent_loop_reaches_terminal_aborted_at_the_ledger_cap(
             || Err(error.clone()),
         );
     }
-
     assert_eq!(
         verdicts(&db, task),
         vec!["host_fault", "aborted"],
@@ -3514,7 +3603,6 @@ fn a_permanently_failing_silent_loop_reaches_terminal_aborted_at_the_ledger_cap(
     assert_eq!(bound["verdict"], "host_fault");
     assert_eq!(bound["scenario"], "integrator-silent-repeat");
     assert_eq!(bound["evidence"], "cannot_judge");
-
     let terminal = &records[1];
     assert_eq!(terminal["type"], "task.gated");
     assert_eq!(terminal["id"], task);
@@ -3550,7 +3638,6 @@ fn a_permanently_failing_silent_loop_reaches_terminal_aborted_at_the_ledger_cap(
             .contains(&last_hash_a),
         "the nested bound fault keeps the full last error reason"
     );
-
     // The terminal record folds as exactly one real gate abort; the
     // mission's host-fault run ends with it (the record trigger resets
     // `gate_host_faults`/`gate_host_task` on an `aborted` verdict), so the
@@ -3569,9 +3656,7 @@ fn a_permanently_failing_silent_loop_reaches_terminal_aborted_at_the_ledger_cap(
         folded.gate_host_task.is_none(),
         "no task waits on the ended host-fault run"
     );
-
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// A judging an earlier integrator left, made by hand as it leaves one:
@@ -3647,28 +3732,13 @@ fn left_accepted(
 fn an_adopted_verdict_on_a_main_that_moved_is_stale_and_lands_nothing() {
     let (base, source, scenarios, integrator) = world("adopt-moved", "exit 1\n");
     let db = Db::new("adopt_moved");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     let pushed = push_work(&base, &source, &agent, "work.txt");
     let left = left_accepted(&base.join("host"), &db, mission, task, &source, &pushed);
     // The owner's push while no integrator ran.
     let owner = push_work(&base, &source, "owner", "owner.txt");
-    git(&[
-        "--git-dir",
-        &source,
-        "update-ref",
-        "refs/heads/main",
-        &owner,
-    ])
-    .expect("main moves");
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass that adopts it");
-    integrator.settle();
+    move_main_ref(&source, &owner, None).expect("main moves");
+    pass_settle_ok(&integrator, &db, "the pass that adopts it");
     // Accepted as the gate found it, then stale when its landing finds
     // main elsewhere (an acceptance keeps the landing's compare-and-swap
     // as its guard), both naming the judging.
@@ -3689,22 +3759,13 @@ fn an_adopted_verdict_on_a_main_that_moved_is_stale_and_lands_nothing() {
     assert!(control_records(&db, "task.landed").is_empty());
     assert!(!left.exists());
     let _ = std::fs::remove_dir_all(&base);
-
     // The same, main untouched: it lands, once, naming the judging.
     let (base, source, scenarios, integrator) = world("adopt-lands", "exit 1\n");
     let db = Db::new("adopt_lands");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     let pushed = push_work(&base, &source, &agent, "work.txt");
     let left = left_accepted(&base.join("host"), &db, mission, task, &source, &pushed);
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass that adopts it");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the pass that adopts it");
     assert_eq!(db.mission(mission)["tasks"][0]["state"], "landed");
     let landed = control_records(&db, "task.landed");
     assert_eq!(landed.len(), 1);
@@ -3723,18 +3784,11 @@ fn an_adopted_verdict_on_a_main_that_moved_is_stale_and_lands_nothing() {
 /// and the judging's directory goes.
 #[test]
 fn an_adopted_gate_whose_runner_is_gone_is_abandoned_not_judged() {
-    let marks = std::env::temp_dir().join(format!("spawn-abandon-marks-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&marks);
-    std::fs::create_dir_all(&marks).expect("marks");
+    let marks = scratch_dir("spawn-abandon-marks");
     let _release = Release(marks.clone());
     let (base, source, scenarios, integrator) = world("abandon", &holding_gate(&marks));
     let db = Db::new("abandon_gate");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     let pushed = push_work(&base, &source, &agent, "work.txt");
     let main = source_main(&source);
     let left = left_judging(
@@ -3746,10 +3800,7 @@ fn an_adopted_gate_whose_runner_is_gone_is_abandoned_not_judged() {
         &pushed,
         true,
     );
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass that adopts it");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the pass that adopts it");
     let gated = control_records(&db, "task.gated");
     assert_eq!(gated.len(), 1, "{gated:?}");
     assert_eq!(gated[0]["verdict"], "host_fault", "{}", gated[0]);
@@ -3769,8 +3820,7 @@ fn an_adopted_gate_whose_runner_is_gone_is_abandoned_not_judged() {
     assert_eq!(source_main(&source), main, "nothing landed");
     assert!(started(&marks).is_empty(), "no gate started");
     assert!(!left.exists(), "the judging's directory is gone");
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// Gate v2 step 2 (6b): a left judging with no gate in it (its
@@ -3782,12 +3832,7 @@ fn a_left_judging_without_a_gate_is_removed_and_its_task_judged_anew() {
                     echo '{\"verdict\":\"accepted\"}'\n";
     let (base, source, scenarios, integrator) = world("left-empty", gate);
     let db = Db::new("left_empty");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     let pushed = push_work(&base, &source, &agent, "work.txt");
     let left = left_judging(
         &base.join("host"),
@@ -3798,8 +3843,7 @@ fn a_left_judging_without_a_gate_is_removed_and_its_task_judged_anew() {
         &pushed,
         false,
     );
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     assert!(!left.exists(), "removed");
     let gated = control_records(&db, "task.gated");
     assert_eq!(gated.len(), 1, "{gated:?}");
@@ -3824,10 +3868,7 @@ fn a_verdict_names_the_revision_it_judged_and_lands() {
     let b0 = source_main(&source);
     let mission = db.gated_mission(&source, &scenarios);
     let task = db.reported_task(mission, "w");
-    let agent_id = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let agent_id = first_agent(&db, mission);
     db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
                       "verdict": "rejected", "base": b0, "note": "again"}));
     db.store.task_delivered(task, 2).expect("delivered again");
@@ -3853,9 +3894,7 @@ fn a_verdict_names_the_revision_it_judged_and_lands() {
     ])
     .expect("push the agent's branch");
     let work = git(&["-C", &clone_path, "rev-parse", "HEAD"]).expect("work");
-
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let after = db.mission(mission);
     assert_eq!(after["tasks"][0]["state"], "landed", "{after}");
     // One landing commit on top of the base, the work its second parent,
@@ -3994,18 +4033,13 @@ fn the_integrator_down_alert_fires_once_and_clears_when_it_runs_again() {
     let (mut settings, _) = crate::alerts::Settings::from_env();
     settings.check_ms = 1;
     settings.integrator_down_ms = 300;
-    settings.memory_low_mb = 0;
-    settings.tmpfs_high_mb = 0;
-    settings.disk_low_gb = 0;
-    settings.test_log = None;
-    settings.live_log = None;
+    disable_test_limits(&mut settings);
     let mut monitor = crate::alerts::Monitor::with(settings);
     let mut check = || {
         std::thread::sleep(std::time::Duration::from_millis(5));
         monitor.check(&db.store).expect("a check");
     };
     let past_the_bound = || std::thread::sleep(std::time::Duration::from_millis(400));
-
     // An owner holds the source: no work waits, however long.
     db.admin()
         .execute(
@@ -4030,7 +4064,6 @@ fn the_integrator_down_alert_fires_once_and_clears_when_it_runs_again() {
     check();
     assert_eq!(integrator_alerts(&db), [], "a halted mission");
     db.store.mission_resume(mission).expect("resume");
-
     check();
     assert_eq!(integrator_alerts(&db), [], "not yet: the bound starts");
     past_the_bound();
@@ -4064,7 +4097,6 @@ fn the_integrator_down_alert_fires_once_and_clears_when_it_runs_again() {
     past_the_bound();
     check();
     assert_eq!(integrator_alerts(&db), fired, "once while it is open");
-
     // It runs again: the lock is held, the alert clears.
     assert!(db.store.integrator_try_lock().expect("the lock"));
     check();
@@ -4150,7 +4182,6 @@ fn a_host_fault_between_two_rejections_leaves_the_rejection_run() {
         "a real verdict ends the host faults"
     );
     assert_eq!(super::halt_reason(&after, 0), None);
-
     // The abort run, the same.
     db.store.task_delivered(task, 3).expect("delivered again");
     assert!(db.store.task_reported(task, "again").expect("reported"));
@@ -4179,9 +4210,7 @@ fn a_host_fault_between_two_rejections_leaves_the_rejection_run() {
 /// `cannot_judge`).
 #[test]
 fn a_scenario_the_host_cannot_judge_is_a_host_fault_never_a_rejection() {
-    let dir = std::env::temp_dir().join(format!("spawn-db-cannot-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
+    let dir = scratch_dir("spawn-db-cannot");
     let runs = dir.join("runs");
     let runs_path = runs.display();
     let gate = format!(
@@ -4193,26 +4222,15 @@ fn a_scenario_the_host_cannot_judge_is_a_host_fault_never_a_rejection() {
              exit 6\n"
     );
     let (base, source, scenarios, mut integrator) = world("cannot-judge", &gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_millis(1),
-        cap: 2,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_millis(1), 2);
     let db = Db::new("cannot_judge");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
     let count =
         || std::fs::read_to_string(&runs).map_or(0, |text| text.trim().parse::<u32>().unwrap_or(0));
     let pass = || {
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
     };
-
     pass();
     assert_eq!(count(), 1);
     let (record, _, at) = last_verdict(&db);
@@ -4237,11 +4255,10 @@ fn a_scenario_the_host_cannot_judge_is_a_host_fault_never_a_rejection() {
         record["cause"],
         "029: cannot be judged here: no systemd user manager is reachable"
     );
-    assert!(
-        record["log"]
-            .as_str()
-            .is_some_and(|log| log.contains("029: cannot be judged here")),
-        "the gate's log is kept"
+    assert_str_contains(
+        &record["log"],
+        "029: cannot be judged here",
+        "the gate's log is kept",
     );
     let after = gated(&db, mission);
     assert_eq!(
@@ -4255,7 +4272,6 @@ fn a_scenario_the_host_cannot_judge_is_a_host_fault_never_a_rejection() {
         "nothing went back to the worker"
     );
     assert!(after.halted.is_none());
-
     // Judged again after its due time (this test's backoff is 1 ms; the
     // hold itself is every host fault's, tested above): the second in a
     // row escalates, as any.
@@ -4267,7 +4283,6 @@ fn a_scenario_the_host_cannot_judge_is_a_host_fault_never_a_rejection() {
     assert_eq!(record["evidence"], "cannot_judge");
     assert_eq!(record["host_faults"], 2);
     assert_eq!(record["escalate"], true);
-
     // The cap (2 here) never reaches it: four faults in a row stay host
     // faults, and `gate_aborts` never moves.
     for _ in 0..2 {
@@ -4281,8 +4296,7 @@ fn a_scenario_the_host_cannot_judge_is_a_host_fault_never_a_rejection() {
     let after = gated(&db, mission);
     assert_eq!((after.gate_aborts, after.gate_rejections), (0, 0));
     assert!(after.halted.is_none(), "no halt counts a host fault");
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup_paths(&[&base, &dir]);
 }
 
 /// Wait until the database's clock is past the latest record's `due_ms`:
@@ -4349,11 +4363,10 @@ fn an_empty_base_is_an_abort_before_pregate_git_work() {
         assert_eq!(record["id"], task, "{record}");
         assert_eq!(record["verdict"], "aborted", "{record}");
         assert_eq!(record["evidence"], "parameter_error", "{record}");
-        assert!(
-            record["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("base revision is empty")),
-            "base={empty_base:?}: {record}"
+        assert_str_contains(
+            &record["reason"],
+            "base revision is empty",
+            "base={empty_base:?}: {record}",
         );
         assert_eq!(gated(&db, mission).gate_aborts, 1);
     }
@@ -4367,9 +4380,7 @@ fn an_empty_candidate_is_an_abort_before_pregate_git_work() {
     let mirror = mirror_of(&integrator, &source);
     let main = source_main(&source);
     for (index, empty_candidate) in ["", " ", "\u{3000}"].into_iter().enumerate() {
-        let mission = db.gated_mission(&source, &scenarios);
-        let task = db.reported_task(mission, "w");
-        let agent = agent_of(&db, mission, task);
+        let (mission, task, agent) = reported_w(&db, &source, &scenarios);
         let pushed = push_work(&base, &source, &agent, &format!("work-{index}.txt"));
         git(&[
             "--git-dir",
@@ -4405,11 +4416,10 @@ fn an_empty_candidate_is_an_abort_before_pregate_git_work() {
         assert_eq!(record["id"], task, "{record}");
         assert_eq!(record["verdict"], "aborted", "{record}");
         assert_eq!(record["evidence"], "parameter_error", "{record}");
-        assert!(
-            record["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("candidate revision is empty")),
-            "candidate={empty_candidate:?}: {record}"
+        assert_str_contains(
+            &record["reason"],
+            "candidate revision is empty",
+            "candidate={empty_candidate:?}: {record}",
         );
         assert_eq!(gated(&db, mission).gate_aborts, 1);
     }
@@ -4430,36 +4440,11 @@ fn a_d6_landing_candidate_is_in_the_mirror_when_the_gate_starts() {
     let db = Db::new("d6_gate_candidate");
     let mirror = mirror_of(&integrator, &source);
     let main = source_main(&source);
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     let pushed = push_work(&base, &source, &agent, "work.txt");
-    git(&[
-        "--git-dir",
-        &mirror,
-        "fetch",
-        "-q",
-        &source,
-        &format!("+refs/heads/spawn/{agent}:refs/heads/{agent}"),
-    ])
-    .expect("fetch the branch into the mirror");
+    fetch_agent_branch(&mirror, &source, &agent);
     // What a mission's first use does: the mirror's history into D6.
-    let repo = crate::sources::open_workspace_store_readonly(
-        Path::new(&mirror),
-        &integrator.judge.root,
-        &db.store,
-    )
-    .expect("open the mission's D6 store");
-    let d6 = repo.d6_workspace();
-    spawn_host::GitBorderAdapter::new()
-        .import_bare_repo(
-            d6.store(),
-            d6.ledger().as_ref(),
-            d6.project_name(),
-            Path::new(&mirror),
-            "mission source",
-        )
-        .expect("import the mirror into D6");
+    let repo = import_mirror_d6(&mirror, &integrator.judge.root, &db.store);
     let row = snapshot(&db, mission);
     integrator
         .judge
@@ -4535,25 +4520,13 @@ fn d6_catch_up_world(tag: &str) -> D6CatchUp {
     let db = Db::new(&tag.replace('-', "_"));
     let mirror = mirror_of(&integrator, &source);
     let first_main = source_main(&source);
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     let root = integrator.judge.root.clone();
     let import = || {
-        let repo =
-            crate::sources::open_workspace_store_readonly(Path::new(&mirror), &root, &db.store)
-                .expect("open the mission's D6 store");
-        let d6 = repo.d6_workspace();
-        spawn_host::GitBorderAdapter::new()
-            .import_bare_repo(
-                d6.store(),
-                d6.ledger().as_ref(),
-                d6.project_name(),
-                Path::new(&mirror),
-                "mission source",
-            )
-            .expect("import the mirror into D6");
-        d6.project_name().to_string()
+        import_mirror_d6(&mirror, &root, &db.store)
+            .d6_workspace()
+            .project_name()
+            .to_string()
     };
     // What the mission's first use does: the mirror's main into D6.
     let project = import();
@@ -4564,15 +4537,7 @@ fn d6_catch_up_world(tag: &str) -> D6CatchUp {
     import();
     // The agent's work on the moved main, in the mirror and in D6.
     let pushed = push_work(&base, &source, &agent, "work.txt");
-    git(&[
-        "--git-dir",
-        &mirror,
-        "fetch",
-        "-q",
-        &source,
-        &format!("+refs/heads/spawn/{agent}:refs/heads/{agent}"),
-    ])
-    .expect("fetch the branch into the mirror");
+    fetch_agent_branch(&mirror, &source, &agent);
     import();
     let repo = crate::sources::open_workspace_store_readonly(Path::new(&mirror), &root, &db.store)
         .expect("open the mission's D6 store");
@@ -4661,26 +4626,12 @@ fn an_accepted_landing_catches_up_a_d6_main_many_commits_behind() {
     let db = Db::new(&tag.replace('-', "_"));
     let mirror = mirror_of(&integrator, &source);
     let first_main = source_main(&source);
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     let root = integrator.judge.root.clone();
-    let project = {
-        let repo =
-            crate::sources::open_workspace_store_readonly(Path::new(&mirror), &root, &db.store)
-                .expect("open the mission's D6 store");
-        let d6 = repo.d6_workspace();
-        spawn_host::GitBorderAdapter::new()
-            .import_bare_repo(
-                d6.store(),
-                d6.ledger().as_ref(),
-                d6.project_name(),
-                Path::new(&mirror),
-                "mission source",
-            )
-            .expect("import the mirror into D6");
-        d6.project_name().to_string()
-    };
+    let project = import_mirror_d6(&mirror, &root, &db.store)
+        .d6_workspace()
+        .project_name()
+        .to_string();
     // The source's main moves on many commits while D6's main stays at the
     // first import: the fork path never moves an existing D6 main.
     let mut moved = first_main.clone();
@@ -4692,15 +4643,7 @@ fn an_accepted_landing_catches_up_a_d6_main_many_commits_behind() {
     // is a D6 snapshot, so the gate's candidate is a git merge, the live
     // shape of `judge_pushed`'s git branch.
     let pushed = push_work(&base, &source, &agent, "work.txt");
-    git(&[
-        "--git-dir",
-        &mirror,
-        "fetch",
-        "-q",
-        &source,
-        &format!("+refs/heads/spawn/{agent}:refs/heads/{agent}"),
-    ])
-    .expect("fetch the branch into the mirror");
+    fetch_agent_branch(&mirror, &source, &agent);
     let candidate = super::landing_candidate(&mirror, &moved, &pushed, "Land the work (task 0)")
         .expect("a git landing candidate")
         .expect("a clean merge");
@@ -4875,9 +4818,7 @@ fn d6_main_off_the_sources_line_refuses_before_any_push(tag: &str, decoy: bool) 
     let db = Db::new(&tag.replace('-', "_"));
     let mirror = mirror_of(&integrator, &source);
     let old_main = source_main(&source);
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     let root = integrator.judge.root.clone();
     let project = d6_import(&db, &root, &mirror);
     assert_eq!(d6_main_of(&db, &root, &mirror), old_main);
@@ -4900,15 +4841,7 @@ fn d6_main_off_the_sources_line_refuses_before_any_push(tag: &str, decoy: bool) 
     }
     crate::sources::refresh(Path::new(&mirror), &source).expect("refresh main");
     let pushed = push_work(&base, &source, &agent, "work.txt");
-    git(&[
-        "--git-dir",
-        &mirror,
-        "fetch",
-        "-q",
-        &source,
-        &format!("+refs/heads/spawn/{agent}:refs/heads/{agent}"),
-    ])
-    .expect("fetch the branch into the mirror");
+    fetch_agent_branch(&mirror, &source, &agent);
     let candidate =
         super::landing_candidate(&mirror, &rewritten, &pushed, "Land the work (task 0)")
             .expect("a git landing candidate")
@@ -4956,23 +4889,13 @@ fn d6_pushed_unrecorded_world(tag: &str) -> D6CatchUp {
     let db = Db::new(&tag.replace('-', "_"));
     let mirror = mirror_of(&integrator, &source);
     let first_main = source_main(&source);
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     let root = integrator.judge.root.clone();
     let project = d6_import(&db, &root, &mirror);
     let moved = main_moves(&base, &source, "moved.txt");
     crate::sources::refresh(Path::new(&mirror), &source).expect("refresh main");
     let pushed = push_work(&base, &source, &agent, "work.txt");
-    git(&[
-        "--git-dir",
-        &mirror,
-        "fetch",
-        "-q",
-        &source,
-        &format!("+refs/heads/spawn/{agent}:refs/heads/{agent}"),
-    ])
-    .expect("fetch the branch into the mirror");
+    fetch_agent_branch(&mirror, &source, &agent);
     let candidate = super::landing_candidate(&mirror, &moved, &pushed, "Land the work (task 0)")
         .expect("a git landing candidate")
         .expect("a clean merge");
@@ -5024,7 +4947,6 @@ fn retried_until_the_mirror_follows(w: &D6CatchUp) {
     assert_eq!(d6_main_of(&w.db, &w.root, &w.mirror), w.first_main);
     assert_eq!(task_state(&w.db, w.mission, w.task), "landing");
     assert!(task_records(&w.db, "task.landed", w.task).is_empty());
-
     std::fs::remove_file(&lock).expect("the lock clears");
     let landed = super::land(
         &w.db.store,
@@ -5125,9 +5047,7 @@ fn an_empty_adopted_candidate_is_an_abort_before_the_gate() {
     let mirror = mirror_of(&integrator, &source);
     let main = source_main(&source);
     for (index, empty_candidate) in ["", " ", "\u{3000}"].into_iter().enumerate() {
-        let mission = db.gated_mission(&source, &scenarios);
-        let task = db.reported_task(mission, "w");
-        let agent = agent_of(&db, mission, task);
+        let (mission, task, agent) = reported_w(&db, &source, &scenarios);
         let pushed = push_work(&base, &source, &agent, &format!("adopted-{index}.txt"));
         git(&[
             "--git-dir",
@@ -5163,11 +5083,10 @@ fn an_empty_adopted_candidate_is_an_abort_before_the_gate() {
         assert_eq!(record["id"], task, "{record}");
         assert_eq!(record["verdict"], "aborted", "{record}");
         assert_eq!(record["evidence"], "parameter_error", "{record}");
-        assert!(
-            record["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("candidate revision is empty")),
-            "candidate={empty_candidate:?}: {record}"
+        assert_str_contains(
+            &record["reason"],
+            "candidate revision is empty",
+            "candidate={empty_candidate:?}: {record}",
         );
         assert!(
             record["env"].is_null(),
@@ -5188,9 +5107,7 @@ fn an_empty_adopted_candidate_is_an_abort_before_the_gate() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_host_fault_is_held_until_due_then_judged_again() {
-    let dir = std::env::temp_dir().join(format!("spawn-db-host-fault-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
+    let dir = scratch_dir("spawn-db-host-fault");
     let runs = dir.join("runs");
     let server_log = dir.join("postgres.log");
     std::fs::write(
@@ -5220,34 +5137,19 @@ fn a_host_fault_is_held_until_due_then_judged_again() {
              printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n"
     );
     let (base, source, scenarios, mut integrator) = world("host-fault-pass", &gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: Some(server_log.clone()),
-        backoff: std::time::Duration::from_secs(2),
-        cap: super::HOST_FAULT_CAP,
-    };
+    integrator.judge.host = host_settings(
+        Some(server_log.clone()),
+        std::time::Duration::from_secs(2),
+        super::HOST_FAULT_CAP,
+    );
     let db = Db::new("host_fault_pass");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
     let count =
         || std::fs::read_to_string(&runs).map_or(0, |text| text.trim().parse::<u32>().unwrap_or(0));
     let pass = || {
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
     };
-    let wait_until = |due: i64| {
-        let left = due - super::now_ms();
-        if left > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(
-                u64::try_from(left).unwrap_or(0) + 50,
-            ));
-        }
-    };
-
     pass();
     assert_eq!(count(), 1);
     let (record, event, at) = last_verdict(&db);
@@ -5281,13 +5183,11 @@ fn a_host_fault_is_held_until_due_then_judged_again() {
         (spawn_core::mission::TaskState::Reported, 0)
     );
     assert!(after.halted.is_none());
-
     // Held until its due time.
     pass();
     assert_eq!(count(), 1, "not judged again before due_ms");
     assert_eq!(last_verdict(&db).1, event);
-    wait_until(at + 2000);
-
+    wait_until_due(Some(at + 2000));
     pass();
     assert_eq!(count(), 2);
     let (record, event, at) = last_verdict(&db);
@@ -5322,10 +5222,9 @@ fn a_host_fault_is_held_until_due_then_judged_again() {
         "the gate's log stays out"
     );
     assert_eq!(gated(&db, mission).gate_host_faults, 2);
-
     pass();
     assert_eq!(count(), 2, "held again, for the doubled backoff");
-    wait_until(at + 4000);
+    wait_until_due(Some(at + 4000));
     pass();
     assert_eq!(count(), 3);
     assert_eq!(db.mission(mission)["tasks"][0]["state"], "landed");
@@ -5346,8 +5245,7 @@ fn a_host_fault_is_held_until_due_then_judged_again() {
         (0, None, None),
         "the landing ends the run"
     );
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup_paths(&[&base, &dir]);
 }
 
 /// A sandbox that never started its command is recorded with its own
@@ -5429,9 +5327,7 @@ fn an_abandoned_gate_is_a_host_fault_that_counts_toward_the_cap() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn the_gates_own_host_faults_are_held_and_never_counted() {
-    let dir = std::env::temp_dir().join(format!("spawn-db-gate-fault-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
+    let dir = scratch_dir("spawn-db-gate-fault");
     let runs = dir.join("runs");
     let runs_path = runs.display();
     let gate = format!(
@@ -5449,34 +5345,19 @@ fn the_gates_own_host_faults_are_held_and_never_counted() {
              printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n"
     );
     let (base, source, scenarios, mut integrator) = world("gate-fault", &gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(2),
-        cap: super::HOST_FAULT_CAP,
-    };
+    integrator.judge.host = host_settings(
+        None,
+        std::time::Duration::from_secs(2),
+        super::HOST_FAULT_CAP,
+    );
     let db = Db::new("gate_host_fault");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
     let count =
         || std::fs::read_to_string(&runs).map_or(0, |text| text.trim().parse::<u32>().unwrap_or(0));
     let pass = || {
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
     };
-    let wait_until = |due: i64| {
-        let left = due - super::now_ms();
-        if left > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(
-                u64::try_from(left).unwrap_or(0) + 50,
-            ));
-        }
-    };
-
     // A scenario's harness error on the base.
     pass();
     assert_eq!(count(), 1);
@@ -5527,8 +5408,7 @@ fn the_gates_own_host_faults_are_held_and_never_counted() {
     pass();
     assert_eq!(count(), 1, "not judged again before due_ms");
     assert_eq!(last_verdict(&db).1, event);
-    wait_until(at + 2000);
-
+    wait_until_due(Some(at + 2000));
     // A check failing on the candidate and on the base.
     pass();
     assert_eq!(count(), 2);
@@ -5549,16 +5429,14 @@ fn the_gates_own_host_faults_are_held_and_never_counted() {
     let after = gated(&db, mission);
     assert_eq!((after.gate_host_faults, after.gate_aborts), (2, 0));
     assert_eq!(super::halt_reason(&after, 0), None);
-
     pass();
     assert_eq!(count(), 2, "held again, for the doubled backoff");
-    wait_until(at + 4000);
+    wait_until_due(Some(at + 4000));
     pass();
     assert_eq!(count(), 3);
     assert_eq!(db.mission(mission)["tasks"][0]["state"], "landed");
     assert_eq!(gated(&db, mission).gate_aborts, 0);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup_paths(&[&base, &dir]);
 }
 
 /// A sandbox that never started its command, recorded through the
@@ -5571,11 +5449,8 @@ fn the_gates_own_host_faults_are_held_and_never_counted() {
 /// host fault, a base one after it still is, and the candidate's second
 /// is capped, recorded `aborted`.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn a_sandbox_that_never_started_is_recorded_for_each_tree_and_capped_only_on_the_candidate() {
-    let dir = std::env::temp_dir().join(format!("spawn-db-never-started-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
+    let dir = scratch_dir("spawn-db-never-started");
     let runs = dir.join("runs");
     let runs_path = runs.display();
     let fact = |scenario: &str, tree: &str| {
@@ -5604,34 +5479,12 @@ fn a_sandbox_that_never_started_is_recorded_for_each_tree_and_capped_only_on_the
         fact("sh check-e2e.sh", "candidate"),
     );
     let (base, source, scenarios, mut integrator) = world("never-started", &gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_millis(300),
-        cap: 1,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_millis(300), 1);
     let db = Db::new("gate_never_started");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (_mission, task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
-    let count =
-        || std::fs::read_to_string(&runs).map_or(0, |text| text.trim().parse::<u32>().unwrap_or(0));
     // One judging: wait out the last record's due time, then pass.
-    let judged = |n: u32| -> Value {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while count() < n {
-            assert!(std::time::Instant::now() < deadline, "run {n} never came");
-            integrator.pass_on(&db.store).expect("a pass");
-            integrator.settle();
-            if count() < n {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-        last_verdict(&db).0
-    };
+    let judged = |n: u32| wait_run_verdict(&runs, &db, &integrator, n);
     for (n, tree) in [(1, "base"), (2, "gate"), (3, "candidate"), (4, "base")] {
         let record = judged(n);
         assert_eq!(record["verdict"], "host_fault", "run {n}: {record}");
@@ -5652,12 +5505,12 @@ fn a_sandbox_that_never_started_is_recorded_for_each_tree_and_capped_only_on_the
     }
     // Only the candidate's counted: one, at the cap, so the next
     // candidate fault is capped.
-    assert_eq!(
-        db.store
-            .task_host_faults(task, 0, &source_main(&source))
-            .expect("the count"),
+    assert_task_host_faults(
+        &db,
+        task,
+        &source_main(&source),
         1,
-        "the base's and the gate's own do not count"
+        "the base's and the gate's own do not count",
     );
     let record = judged(5);
     assert_eq!(record["verdict"], "aborted", "{record}");
@@ -5670,8 +5523,7 @@ fn a_sandbox_that_never_started_is_recorded_for_each_tree_and_capped_only_on_the
         record["host_fault"]["fact"]["tree"], "candidate",
         "{record}"
     );
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup_paths(&[&base, &dir]);
 }
 
 /// The gate's own test server that did not start (gate.sh
@@ -5712,33 +5564,11 @@ fn a_test_server_that_never_started_is_recorded_for_both_starts_and_never_counte
         fact("candidate", "the fresh test server of the candidate phase"),
     );
     let (base, source, scenarios, mut integrator) = world("server-never-started", &gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_millis(300),
-        cap: 1,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_millis(300), 1);
     let db = Db::new("gate_server_never_started");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (_mission, task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
-    let count =
-        || std::fs::read_to_string(&runs).map_or(0, |text| text.trim().parse::<u32>().unwrap_or(0));
-    let judged = |n: u32| -> Value {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while count() < n {
-            assert!(std::time::Instant::now() < deadline, "run {n} never came");
-            integrator.pass_on(&db.store).expect("a pass");
-            integrator.settle();
-            if count() < n {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-        last_verdict(&db).0
-    };
+    let judged = |n: u32| wait_run_verdict(&runs, &db, &integrator, n);
     for (n, tree) in [(1, "gate"), (2, "candidate")] {
         let record = judged(n);
         assert_eq!(record["verdict"], "host_fault", "run {n}: {record}");
@@ -5758,17 +5588,16 @@ fn a_test_server_that_never_started_is_recorded_for_both_starts_and_never_counte
             "{record}"
         );
     }
-    assert_eq!(
-        db.store
-            .task_host_faults(task, 0, &source_main(&source))
-            .expect("the count"),
+    assert_task_host_faults(
+        &db,
+        task,
+        &source_main(&source),
         0,
-        "no server start counts toward the task"
+        "no server start counts toward the task",
     );
     let record = judged(3);
     assert_eq!(record["verdict"], "accepted", "{record}");
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup_paths(&[&base, &dir]);
 }
 
 /// The host-fault cap (rev-e on gate-check-flakes): one report revision
@@ -5786,41 +5615,22 @@ fn host_faults_past_the_cap_on_one_revision_count_as_aborts() {
                     echo '| stage gate rejected 5ms regression: check-tests.sh must still pass'\n\
                     printf '{\"verdict\":\"rejected\",\"reason\":\"regression: check-tests.sh fails on the candidate\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
     let (base, source, scenarios, mut integrator) = world("gate-fault-cap", gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(1),
-        cap: 2,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 2);
     let db = Db::new("gate_host_fault_cap");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
     // One judging: a pass, its gate settled, after the last record's
     // due time (a host fault's backoff) has come.
     let judge_once = |due: Option<i64>| {
-        if let Some(due) = due {
-            let left = due - super::now_ms();
-            if left > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    u64::try_from(left).unwrap_or(0) + 50,
-                ));
-            }
-        }
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        wait_until_due(due);
+        integrator.pass_settle(&db.store).expect("a pass");
         last_verdict(&db).0
     };
-
     let first = judge_once(None);
     assert_eq!(first["verdict"], "host_fault", "{first}");
     let second = judge_once(first["due_ms"].as_i64());
     assert_eq!(second["verdict"], "host_fault", "the cap is 2: {second}");
     assert_eq!(gated(&db, mission).gate_aborts, 0, "no count yet");
-
     let third = judge_once(second["due_ms"].as_i64());
     assert_eq!(third["verdict"], "aborted", "past the cap: {third}");
     let reason = third["reason"].as_str().unwrap_or_default();
@@ -5850,7 +5660,6 @@ fn host_faults_past_the_cap_on_one_revision_count_as_aborts() {
         after.tasks[0].state,
         spawn_core::mission::TaskState::Reported
     );
-
     // The same revision's next host fault counts too.
     db.admin()
         .execute(
@@ -5867,7 +5676,6 @@ fn host_faults_past_the_cap_on_one_revision_count_as_aborts() {
             .expect("count"),
         2
     );
-
     assert_eq!(super::host_fault_cap(None), 3);
     assert_eq!(super::host_fault_cap(Some(" 5 ")), 5);
     assert_eq!(super::host_fault_cap(Some("0")), 3);
@@ -5955,18 +5763,10 @@ fn a_verdict_on_a_main_that_moved_while_the_gate_ran_is_stale() {
             &format!("stale-move-{found}"),
             &gate_holding_then(&marks, lines, verdict, exit),
         );
-        integrator.judge.host = super::HostSettings {
-            server_log: None,
-            backoff: std::time::Duration::from_secs(1),
-            cap: 3,
-        };
+        integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 3);
         let db = Db::new(&format!("stale_move_{found}"));
         let m0 = source_main(&source);
-        let mission = db.gated_mission(&source, &scenarios);
-        let task = db.reported_task(mission, "w");
-        let agent = agent_of(&db, mission, task);
-        push_work(&base, &source, &agent, "work.txt");
-
+        let (mission, task, _agent) = seed_work(&db, &base, &source, &scenarios);
         let m1 = judged_while_main_moves(&integrator, &db, &base, &source, &marks, "main.txt");
         let (record, _, _) = last_verdict(&db);
         assert_eq!(record["verdict"], "stale", "{found}: {record}");
@@ -6005,8 +5805,7 @@ fn a_verdict_on_a_main_that_moved_while_the_gate_ran_is_stale() {
             "{found}: no host fault for the cap"
         );
         drop(release);
-        let _ = std::fs::remove_dir_all(&base);
-        let _ = std::fs::remove_dir_all(&marks);
+        cleanup_paths(&[&base, &marks]);
     }
 }
 
@@ -6027,11 +5826,7 @@ fn a_capped_host_fault_on_a_main_that_moved_is_stale_and_halts_nothing() {
         0,
     );
     let (base, source, scenarios, mut integrator) = world("stale-114516", &gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_millis(1),
-        cap: 1,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_millis(1), 1);
     let db = Db::new("stale_114516");
     let a = source_main(&source);
     let mission = db.gated_mission(&source, &scenarios);
@@ -6044,14 +5839,12 @@ fn a_capped_host_fault_on_a_main_that_moved_is_stale_and_halts_nothing() {
     push_work(&base, &source, &agent, "work.txt");
     // The task's first host fault, on A: the cap (1) is reached.
     std::fs::write(marks.join("release"), "").expect("release");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let first = last_verdict(&db).0;
     assert_eq!(first["verdict"], "host_fault", "{first}");
     assert_eq!(db.store.task_host_faults(task, 0, &a).expect("count"), 1);
     assert_eq!(gated(&db, mission).gate_aborts, 2);
     past_due(&db);
-
     let b = judged_while_main_moves(&integrator, &db, &base, &source, &marks, "main.txt");
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["verdict"], "stale", "never capped: {record}");
@@ -6066,8 +5859,7 @@ fn a_capped_host_fault_on_a_main_that_moved_is_stale_and_halts_nothing() {
     assert_eq!(super::halt_reason(&after, 0), None, "no halt");
     assert!(after.halted.is_none());
     drop(release);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// An owner's landing requested while a gate of its source runs moves
@@ -6086,26 +5878,19 @@ fn an_owner_push_requested_while_a_gate_runs_moves_main_only_after_it() {
     let (base, source, scenarios, integrator) = world("owner-between", &gate);
     let db = Db::new("owner_between");
     let m0 = source_main(&source);
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
-    push_work(&base, &source, &agent, "work.txt");
+    let (mission, _, _agent) = seed_work(&db, &base, &source, &scenarios);
     let _ = std::fs::remove_file(marks.join("release"));
     integrator.pass_on(&db.store).expect("a pass");
     assert_eq!(wait_started(&marks, 1).len(), 1, "the task's gate started");
-
     let commit = owner_commit(&base, &source, "CONTRACT.md", "v1\n", "owner: the contract");
     let request = owner_request(&db, &source, &commit);
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass while the gate runs");
+    pass_on_ok(&integrator, &db, "a pass while the gate runs");
     assert_eq!(
         source_main(&source),
         m0,
         "no owner's landing moves main under a gate of its source"
     );
     assert!(control_records(&db, "source.moved").is_empty());
-
     std::fs::write(marks.join("release"), "").expect("release");
     integrator.settle();
     let (record, _, _) = last_verdict(&db);
@@ -6118,10 +5903,7 @@ fn an_owner_push_requested_while_a_gate_runs_moves_main_only_after_it() {
     let landing = landed[0]["to"].as_str().expect("the landing").to_string();
     assert_eq!(landed[0]["from"], m0.as_str());
     assert_eq!(source_main(&source), landing);
-
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass after the gate");
+    pass_on_ok(&integrator, &db, "the pass after the gate");
     let moved = control_records(&db, "source.moved");
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0]["request"], json!(request));
@@ -6139,8 +5921,7 @@ fn an_owner_push_requested_while_a_gate_runs_moves_main_only_after_it() {
     );
     assert!(halted(&db, mission).is_null(), "{}", halted(&db, mission));
     drop(release);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// The owner's commit with `files` (paths under the tree, directories
@@ -6186,6 +5967,45 @@ fn gated_request(db: &Db, source: &str, commit: &str, reason: &str) -> i64 {
         .expect("the owner's gated request")
 }
 
+/// Remember main, configure one gated mission, commit `files` on the
+/// owner ref and open a gated request for `reason`. Returns
+/// `(main before the push, pushed commit, request id)`.
+fn owner_push(
+    db: &Db,
+    base: &Path,
+    source: &str,
+    scenarios: &Path,
+    files: &[(&str, &str)],
+    subject: &str,
+    reason: &str,
+) -> (String, String, i64) {
+    let m0 = source_main(source);
+    db.gated_mission(source, scenarios);
+    let commit = owner_commit_files(base, source, files, subject);
+    let request = gated_request(db, source, &commit, reason);
+    (m0, commit, request)
+}
+
+/// The usual owner push: an empty protected scenario plus `A.md`,
+/// committed as "owner: a" and requested as `a`. Returns
+/// `(main before, commit, request)`.
+fn standard_owner_push(
+    db: &Db,
+    base: &Path,
+    source: &str,
+    scenarios: &Path,
+) -> (String, String, i64) {
+    owner_push(
+        db,
+        base,
+        source,
+        scenarios,
+        &[("scenarios/protected", ""), ("A.md", "a\n")],
+        "owner: a",
+        "a",
+    )
+}
+
 /// A gated owner's push (design-owner-push-between-gates.md) is a
 /// judging of its source: requested while a task's gate runs, it starts
 /// only after that gate, and ahead of the source's next ready task. Its
@@ -6211,14 +6031,10 @@ fn a_gated_owner_push_is_judged_after_the_running_gate_and_before_the_next_task(
     let (base, source, scenarios, integrator) = world("owner-gated", &gate);
     let db = Db::new("owner_gated");
     let m0 = source_main(&source);
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
-    push_work(&base, &source, &agent, "work.txt");
+    let (mission, _, _agent) = seed_work(&db, &base, &source, &scenarios);
     let _ = std::fs::remove_file(marks.join("release"));
     integrator.pass_on(&db.store).expect("a pass");
     assert_eq!(wait_started(&marks, 1).len(), 1, "the task's gate started");
-
     let commit = owner_commit_files(
         &base,
         &source,
@@ -6233,9 +6049,7 @@ fn a_gated_owner_push_is_judged_after_the_running_gate_and_before_the_next_task(
     let second = db.reported_task(mission, "w2");
     let second_agent = agent_of(&db, mission, second);
     push_work(&base, &source, &second_agent, "second.txt");
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass while the gate runs");
+    pass_on_ok(&integrator, &db, "a pass while the gate runs");
     assert_eq!(
         source_main(&source),
         m0,
@@ -6246,16 +6060,12 @@ fn a_gated_owner_push_is_judged_after_the_running_gate_and_before_the_next_task(
         1,
         "no other judging of the source starts"
     );
-
     std::fs::write(marks.join("release"), "").expect("release");
     integrator.settle();
     let landed = control_records(&db, "task.landed");
     assert_eq!(landed.len(), 1, "{landed:?}");
     let landing = landed[0]["to"].as_str().expect("the landing").to_string();
-
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass after the gate");
+    pass_on_ok(&integrator, &db, "the pass after the gate");
     assert_eq!(
         integrator
             .running
@@ -6305,9 +6115,7 @@ fn a_gated_owner_push_is_judged_after_the_running_gate_and_before_the_next_task(
         "the candidate's tree is removed after its gate"
     );
     assert!(verdicts(&db, second).is_empty(), "the second task waited");
-
-    integrator.pass_on(&db.store).expect("the next pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("the next pass");
     assert_eq!(verdicts(&db, second), vec!["accepted"]);
     assert_eq!(started(&marks)[2].len(), 40);
     assert_eq!(
@@ -6322,8 +6130,7 @@ fn a_gated_owner_push_is_judged_after_the_running_gate_and_before_the_next_task(
         "the second task landed on the owner's landing"
     );
     drop(release);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// A gated owner's push its gate rejects records `source.push_refused`
@@ -6346,8 +6153,7 @@ fn a_rejected_owner_judging_is_refused_and_moves_nothing() {
         "owner: breaks 046",
     );
     let request = gated_request(&db, &source, &commit, "a change");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(source_main(&source), m0, "nothing moves");
     assert!(control_records(&db, "source.moved").is_empty());
     let refused = control_records(&db, "source.push_refused");
@@ -6371,13 +6177,8 @@ fn a_rejected_owner_judging_is_refused_and_moves_nothing() {
         "no mission counts it"
     );
     assert_eq!(after.gate_aborts, before.gate_aborts);
-    integrator.pass_on(&db.store).expect("the next pass");
-    integrator.settle();
-    assert_eq!(
-        control_records(&db, "source.push_refused").len(),
-        1,
-        "judged once"
-    );
+    integrator.pass_settle(&db.store).expect("the next pass");
+    assert_record_count(&db, "source.push_refused", 1, "judged once");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -6391,11 +6192,7 @@ fn a_rejected_owner_judging_is_refused_and_moves_nothing() {
 fn an_owner_judging_on_a_red_main_it_does_not_fix_is_no_verdict() {
     let gate = "printf '%s\\n' '{\"host_fault\":true,\"scenario\":\"check-tests.sh\",\"on\":\"main\",\"runs\":\"1, then 1 on the candidate; 1, then 1 on the base\",\"reason\":\"r\",\"failures\":[{\"test\":\"api::slice_11\",\"message\":\"expected 23 to be 21\"}]}' >\"$SPAWN_GATE_VERDICT\"\nexit 6\n";
     let (base, source, scenarios, mut integrator) = world("owner-red", gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_mins(10),
-        cap: 3,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_mins(10), 3);
     let db = Db::new("owner_red");
     let m0 = source_main(&source);
     db.gated_mission(&source, &scenarios);
@@ -6406,24 +6203,15 @@ fn an_owner_judging_on_a_red_main_it_does_not_fix_is_no_verdict() {
         "owner: unrelated to the red check",
     );
     let request = gated_request(&db, &source, &commit, "b");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(source_main(&source), m0, "nothing moves");
-    assert!(
-        control_records(&db, "source.push_refused").is_empty(),
-        "not refused for a red it did not cause"
+    assert_no_records(
+        &db,
+        "source.push_refused",
+        "not refused for a red it did not cause",
     );
     assert!(control_records(&db, "source.moved").is_empty());
-    let backoff = Arc::clone(&integrator.owner.borrow().backoff);
-    assert_eq!(
-        backoff
-            .lock()
-            .expect("backoff")
-            .get(&request)
-            .map(|(faults, _)| *faults),
-        Some(1),
-        "judged again after its backoff"
-    );
+    assert_owner_backoff_once(&integrator, request);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -6442,15 +6230,9 @@ fn an_accepted_task_judging_keeps_its_gates_files_and_names_them() {
                     echo '{\"verdict\":\"accepted\"}'\n";
     let (base, source, scenarios, integrator) = world("kept-gates", gate);
     let db = Db::new("kept_gates");
-    let mission = db.gated_mission(&source, &scenarios);
-    db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, _task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
-    integrator.pass_on(&db.store).expect("the judging's pass");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the judging's pass");
     assert_eq!(db.mission(mission)["tasks"][0]["state"], "landed");
     let gated = control_records(&db, "task.gated");
     assert_eq!(gated.len(), 1, "{gated:?}");
@@ -6507,11 +6289,7 @@ fn an_owner_no_verdict_keeps_its_gates_log_and_names_it() {
                     printf '%s\\n' '{\"host_fault\":true,\"scenario\":\"check-tests.sh\",\"on\":\"base\",\"runs\":\"1, then 1 on the base\",\"reason\":\"r\"}' >\"$SPAWN_GATE_VERDICT\"\n\
                     exit 6\n";
     let (base, source, scenarios, mut integrator) = world("owner-kept", gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_mins(10),
-        cap: 3,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_mins(10), 3);
     let db = Db::new("owner_kept");
     let m0 = source_main(&source);
     db.gated_mission(&source, &scenarios);
@@ -6522,8 +6300,7 @@ fn an_owner_no_verdict_keeps_its_gates_log_and_names_it() {
         "owner: k",
     );
     let request = gated_request(&db, &source, &commit, "k");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(source_main(&source), m0, "nothing moves");
     assert!(control_records(&db, "source.moved").is_empty());
     assert!(control_records(&db, "source.push_refused").is_empty());
@@ -6531,11 +6308,10 @@ fn an_owner_no_verdict_keeps_its_gates_log_and_names_it() {
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(kept[0]["request"], json!(request));
     let judging = kept[0]["judging"].as_str().expect("names its judging");
-    assert!(
-        kept[0]["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("the host's fault on check-tests.sh")),
-        "{kept:?}"
+    assert_str_contains(
+        &kept[0]["reason"],
+        "the host's fault on check-tests.sh",
+        "{kept:?}",
     );
     let path = std::path::PathBuf::from(kept[0]["log"].as_str().expect("names its log"));
     assert_eq!(
@@ -6564,16 +6340,7 @@ fn an_owner_no_verdict_keeps_its_gates_log_and_names_it() {
             .exists(),
         "the judging's own directory is still removed"
     );
-    let backoff = Arc::clone(&integrator.owner.borrow().backoff);
-    assert_eq!(
-        backoff
-            .lock()
-            .expect("backoff")
-            .get(&request)
-            .map(|(faults, _)| *faults),
-        Some(1),
-        "judged again after its backoff"
-    );
+    assert_owner_backoff_once(&integrator, request);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -6595,29 +6362,16 @@ fn an_aborted_owner_gate_is_no_verdict() {
         "owner: c",
     );
     let request = gated_request(&db, &source, &commit, "c");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(source_main(&source), m0, "nothing moves");
-    assert!(
-        control_records(&db, "source.push_refused").is_empty(),
-        "an abort is no refusal"
-    );
+    assert_no_records(&db, "source.push_refused", "an abort is no refusal");
     assert!(control_records(&db, "source.moved").is_empty());
     let kept = control_records(&db, "source.push_no_verdict");
     assert_eq!(kept.len(), 1, "{kept:?}");
     let log = std::fs::read_to_string(kept[0]["log"].as_str().expect("names its log"))
         .expect("the abort's log reads");
     assert!(log.contains("half a run"), "{log}");
-    let backoff = Arc::clone(&integrator.owner.borrow().backoff);
-    assert_eq!(
-        backoff
-            .lock()
-            .expect("backoff")
-            .get(&request)
-            .map(|(faults, _)| *faults),
-        Some(1),
-        "judged again after its backoff"
-    );
+    assert_owner_backoff_once(&integrator, request);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -6644,22 +6398,20 @@ fn an_owner_gate_judges_a_red_check_as_unsolved_on_the_base_and_a_task_gate_does
         "owner: d",
     );
     gated_request(&db, &source, &commit, "d");
-    integrator.pass_on(&db.store).expect("the owner's judging");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the owner's judging");
     assert_eq!(control_records(&db, "source.moved").len(), 1);
     let task = db.reported_task(mission, "w");
     let agent = agent_of(&db, mission, task);
     push_work(&base, &source, &agent, "work.txt");
-    integrator.pass_on(&db.store).expect("the task's judging");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the task's judging");
     assert_eq!(verdicts(&db, task), vec!["accepted"]);
-    assert_eq!(
-        std::fs::read_to_string(marks.join("red-unsolved")).expect("seen"),
+    assert_mark_file(
+        &marks,
+        "red-unsolved",
         "1\nunset\n",
-        "the owner's gate only"
+        "the owner's gate only",
     );
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// An owner's gate runs with SPAWN_GATE_OWNER_CANDIDATE=1 and a task's
@@ -6690,8 +6442,7 @@ fn an_owner_gate_is_told_it_is_the_owners_and_a_validator_defect_is_named() {
         "owner: d",
     );
     gated_request(&db, &source, &commit, "d");
-    integrator.pass_on(&db.store).expect("the owner's judging");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the owner's judging");
     let moved = control_records(&db, "source.moved");
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0]["verdict"], "accepted");
@@ -6705,8 +6456,7 @@ fn an_owner_gate_is_told_it_is_the_owners_and_a_validator_defect_is_named() {
     let task = db.reported_task(mission, "w");
     let agent = agent_of(&db, mission, task);
     push_work(&base, &source, &agent, "work.txt");
-    integrator.pass_on(&db.store).expect("the task's judging");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the task's judging");
     assert_eq!(verdicts(&db, task), vec!["host_fault"]);
     let gated = control_records(&db, "task.gated");
     let fault = gated.last().expect("the task's record");
@@ -6719,13 +6469,8 @@ fn an_owner_gate_is_told_it_is_the_owners_and_a_validator_defect_is_named() {
             .is_some_and(|reason| reason.starts_with("validator defect: 028.sh fails")),
         "{fault}"
     );
-    assert_eq!(
-        std::fs::read_to_string(marks.join("owner")).expect("seen"),
-        "1\nunset\n",
-        "the owner's gate only"
-    );
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    assert_mark_file(&marks, "owner", "1\nunset\n", "the owner's gate only");
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// A gated owner's push whose candidate drops the scenarios directory
@@ -6751,8 +6496,7 @@ fn a_gated_owner_push_without_the_scenarios_directory_is_refused() {
     let refspec = format!("{commit}:{reference}");
     git(&["-C", &clone_path, "push", "-q", "origin", &refspec]).expect("owner ref");
     let request = gated_request(&db, &source, &commit, "e");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(source_main(&source), m0);
     let refused = control_records(&db, "source.push_refused");
     assert_eq!(refused.len(), 1, "{refused:?}");
@@ -6778,8 +6522,7 @@ fn a_gated_owner_push_is_judged_by_an_external_controllers_gate() {
     db.gated_mission(&source, &scenarios);
     let commit = owner_commit_files(&base, &source, &[("E.md", "e\n")], "owner: e");
     gated_request(&db, &source, &commit, "e");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(
         control_records(&db, "source.push_refused"),
         Vec::<Value>::new()
@@ -6821,7 +6564,6 @@ fn an_owner_judgings_tree_gets_the_controllers_web_node_modules() {
             .map(str::to_string)
             .collect::<Vec<_>>()
     };
-
     let commit = owner_commit_files(
         &base,
         &source,
@@ -6833,20 +6575,14 @@ fn an_owner_judgings_tree_gets_the_controllers_web_node_modules() {
         "owner: the ui",
     );
     gated_request(&db, &source, &commit, "the ui");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(
         seen_lines(),
         vec!["copied"],
         "the gate found the copy at its start"
     );
     assert!(pnpm.runs().is_empty(), "the controller's set: pnpm not run");
-    assert_eq!(
-        control_records(&db, "source.moved").len(),
-        1,
-        "judged, and landed"
-    );
-
+    assert_record_count(&db, "source.moved", 1, "judged, and landed");
     // Other dependencies than the installed ones: the candidate's own set,
     // installed.
     let commit = owner_commit_files(
@@ -6856,8 +6592,7 @@ fn an_owner_judgings_tree_gets_the_controllers_web_node_modules() {
         "owner: new dependencies",
     );
     gated_request(&db, &source, &commit, "new dependencies");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(
         pnpm.runs(),
         vec![super::owner::INSTALL_ARGS.join(" ")],
@@ -6873,12 +6608,7 @@ fn an_owner_judgings_tree_gets_the_controllers_web_node_modules() {
         vec!["copied", "installed"],
         "the gate found the installed set at its start"
     );
-    assert_eq!(
-        control_records(&db, "source.moved").len(),
-        2,
-        "judged, and landed"
-    );
-
+    assert_record_count(&db, "source.moved", 2, "judged, and landed");
     // A set the host's store lacks: no gate, and the no-verdict says so.
     let commit = owner_commit_files(
         &base,
@@ -6887,8 +6617,7 @@ fn an_owner_judgings_tree_gets_the_controllers_web_node_modules() {
         "owner: absent dependencies",
     );
     let request = gated_request(&db, &source, &commit, "absent dependencies");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(pnpm.runs().len(), 2, "pnpm ran for it");
     assert_eq!(seen_lines(), vec!["copied", "installed"], "no gate ran");
     let reasons: Vec<String> = no_verdict_records(&db, request)
@@ -6897,7 +6626,6 @@ fn an_owner_judgings_tree_gets_the_controllers_web_node_modules() {
         .collect();
     assert_eq!(reasons, vec![super::owner::NOT_IN_STORE.to_string()]);
     assert_eq!(control_records(&db, "source.moved").len(), 2);
-
     assert!(
         std::fs::symlink_metadata(modules.join("pkg/index.js")).is_ok()
             && std::fs::symlink_metadata(modules.join("pkg2")).is_err(),
@@ -6991,8 +6719,7 @@ fn an_owner_judging_refuses_web_config_that_could_run_code() {
         files.push(("web/pnpm-lock.yaml", "lock v2\n"));
         let commit = owner_commit_files(&base, &source, &files, subject);
         let request = gated_request(&db, &source, &commit, subject);
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
         let reasons: Vec<String> = no_verdict_records(&db, request)
             .into_iter()
             .map(|(reason, _)| reason)
@@ -7079,7 +6806,6 @@ impl StubPnpm {
             .map(str::to_string)
             .collect()
     }
-
     /// The last run's variable names, sorted, joined by spaces.
     fn names(&self) -> String {
         std::fs::read_to_string(&self.names)
@@ -7113,8 +6839,7 @@ fn an_owner_judging_names_its_gate_and_scenarios() {
         "owner: described",
     );
     gated_request(&db, &source, &commit, "described");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let described: Value =
         serde_json::from_str(&std::fs::read_to_string(&seen).expect("judging.json")).expect("json");
     assert_eq!(described["kind"], json!("owner"));
@@ -7186,38 +6911,19 @@ fn an_owner_judging_with_no_verdict_stays_pending_until_its_backoff() {
                     printf '{\"host_fault\":true,\"scenario\":\"check-%s.sh\",\"on\":\"base\",\"runs\":\"1, then 1 on the base\",\"reason\":\"r\"}\\n' \"$n\" >\"$SPAWN_GATE_VERDICT\"\n\
                     exit 6\n";
     let (base, source, scenarios, mut integrator) = world("owner-no-verdict", gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_mins(10),
-        cap: 3,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_mins(10), 3);
     let db = Db::new("owner_no_verdict");
-    let m0 = source_main(&source);
-    db.gated_mission(&source, &scenarios);
-    let commit = owner_commit_files(
-        &base,
-        &source,
-        &[("scenarios/protected", ""), ("A.md", "a\n")],
-        "owner: a",
-    );
-    let request = gated_request(&db, &source, &commit, "a");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    let (m0, _, request) = standard_owner_push(&db, &base, &source, &scenarios);
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(gate_runs(&base), 1);
     assert_eq!(source_main(&source), m0);
     assert!(control_records(&db, "source.moved").is_empty());
     assert!(control_records(&db, "source.push_refused").is_empty());
     assert_eq!(faults_of(&integrator, request), Some(1));
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass in its backoff");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "a pass in its backoff");
     assert_eq!(gate_runs(&base), 1, "not judged again inside its backoff");
     end_backoff(&integrator, request);
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass after its backoff");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "a pass after its backoff");
     assert_eq!(gate_runs(&base), 2, "judged again after it");
     assert_eq!(
         faults_of(&integrator, request),
@@ -7228,10 +6934,7 @@ fn an_owner_judging_with_no_verdict_stays_pending_until_its_backoff() {
     assert_eq!(found.len(), 2, "{found:?}");
     assert!(found[0].0.contains("check-1.sh"), "{found:?}");
     assert!(found[1].0.contains("check-2.sh"), "{found:?}");
-    assert!(
-        control_records(&db, "source.push_refused").is_empty(),
-        "another reason is no refusal"
-    );
+    assert_no_records(&db, "source.push_refused", "another reason is no refusal");
     assert_eq!(source_main(&source), m0);
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -7248,31 +6951,15 @@ fn an_owner_judging_with_no_verdict_stays_pending_until_its_backoff() {
 fn an_owner_judging_with_no_verdict_twice_for_one_reason_is_refused() {
     let (base, source, scenarios, mut integrator) =
         world("owner-no-verdict-twice", &gate_with_one_host_fault());
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_mins(10),
-        cap: 3,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_mins(10), 3);
     let db = Db::new("owner_no_verdict_twice");
-    let m0 = source_main(&source);
-    db.gated_mission(&source, &scenarios);
-    let commit = owner_commit_files(
-        &base,
-        &source,
-        &[("scenarios/protected", ""), ("A.md", "a\n")],
-        "owner: a",
-    );
-    let request = gated_request(&db, &source, &commit, "a");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    let (m0, commit, request) = standard_owner_push(&db, &base, &source, &scenarios);
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(gate_runs(&base), 1);
     assert!(control_records(&db, "source.push_refused").is_empty());
     assert_eq!(faults_of(&integrator, request), Some(1));
     end_backoff(&integrator, request);
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass after its backoff");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "a pass after its backoff");
     assert_eq!(gate_runs(&base), 2, "judged a second time");
     let found = no_verdict_records(&db, request);
     assert_eq!(found.len(), 2, "one per judging: {found:?}");
@@ -7296,12 +6983,10 @@ fn an_owner_judging_with_no_verdict_twice_for_one_reason_is_refused() {
         db.store.source_pushes_pending().expect("pending"),
         json!([])
     );
-    integrator.pass_on(&db.store).expect("the next pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("the next pass");
     assert_eq!(gate_runs(&base), 2, "never a third time");
     let next = gated_request(&db, &source, &commit, "a, again");
-    integrator.pass_on(&db.store).expect("the next request");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("the next request");
     assert_eq!(gate_runs(&base), 3, "the source's next request is judged");
     assert_eq!(
         faults_of(&integrator, next),
@@ -7319,24 +7004,11 @@ fn an_owner_judging_with_no_verdict_twice_for_one_reason_is_refused() {
 fn no_verdict_twice_for_one_reason_is_refused_across_an_integrator_restart() {
     let (base, source, scenarios, mut first) =
         world("owner-no-verdict-restart", &gate_with_one_host_fault());
-    let host = || super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_mins(10),
-        cap: 3,
-    };
+    let host = || host_settings(None, std::time::Duration::from_mins(10), 3);
     first.judge.host = host();
     let db = Db::new("owner_no_verdict_restart");
-    let m0 = source_main(&source);
-    db.gated_mission(&source, &scenarios);
-    let commit = owner_commit_files(
-        &base,
-        &source,
-        &[("scenarios/protected", ""), ("A.md", "a\n")],
-        "owner: a",
-    );
-    let request = gated_request(&db, &source, &commit, "a");
-    first.pass_on(&db.store).expect("a pass");
-    first.settle();
+    let (m0, _, request) = standard_owner_push(&db, &base, &source, &scenarios);
+    first.pass_settle(&db.store).expect("a pass");
     assert_eq!(gate_runs(&base), 1);
     assert_eq!(faults_of(&first, request), Some(1));
     let gate = first.judge.gate.clone();
@@ -7351,9 +7023,8 @@ fn no_verdict_twice_for_one_reason_is_refused_across_an_integrator_restart() {
     second.judge.host = host();
     assert_eq!(faults_of(&second, request), None, "it remembers nothing");
     second
-        .pass_on(&db.store)
+        .pass_settle(&db.store)
         .expect("the next integrator's pass");
-    second.settle();
     assert_eq!(gate_runs(&base), 2, "judged a second time, at once");
     let found = no_verdict_records(&db, request);
     assert_eq!(found.len(), 2, "{found:?}");
@@ -7362,8 +7033,7 @@ fn no_verdict_twice_for_one_reason_is_refused_across_an_integrator_restart() {
     assert_eq!(refused[0]["request"], json!(request));
     assert_eq!(refused[0]["reason"], twice(&found[0].0));
     assert_eq!(source_main(&source), m0);
-    second.pass_on(&db.store).expect("a pass after it");
-    second.settle();
+    second.pass_settle(&db.store).expect("a pass after it");
     assert_eq!(gate_runs(&base), 2, "never a third time");
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -7385,32 +7055,16 @@ fn an_owner_judging_without_room_twice_stays_pending_and_is_judged_again() {
                     printf '%s\\n' '{\"no_room\":true,\"free_kb\":2048,\"min_gb\":10,\"tmpdir\":\"/data/tmp\"}' >\"$SPAWN_GATE_VERDICT\"\n\
                     exit 5\n";
     let (base, source, scenarios, mut integrator) = world("owner-no-room-twice", gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_mins(10),
-        cap: 3,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_mins(10), 3);
     let db = Db::new("owner_no_room_twice");
-    let m0 = source_main(&source);
-    db.gated_mission(&source, &scenarios);
-    let commit = owner_commit_files(
-        &base,
-        &source,
-        &[("scenarios/protected", ""), ("A.md", "a\n")],
-        "owner: a",
-    );
-    let request = gated_request(&db, &source, &commit, "a");
+    let (m0, _, request) = standard_owner_push(&db, &base, &source, &scenarios);
     let judged_again = |runs: usize| {
         end_backoff(&integrator, request);
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
         assert_eq!(gate_runs(&base), runs, "judged again");
     };
     let pending = |faults: u32| {
-        assert!(
-            control_records(&db, "source.push_refused").is_empty(),
-            "not refused"
-        );
+        assert_no_records(&db, "source.push_refused", "not refused");
         let pending = db.store.source_pushes_pending().expect("pending");
         assert_eq!(pending[0]["request"], json!(request), "{pending}");
         assert_eq!(faults_of(&integrator, request), Some(faults));
@@ -7423,10 +7077,7 @@ fn an_owner_judging_without_room_twice_stays_pending_and_is_judged_again() {
     assert_eq!(found.len(), 2, "{found:?}");
     assert!(found[0].0.starts_with("no room to judge"), "{found:?}");
     assert_eq!(found[0].0, found[1].0, "no room twice, the same reason");
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass in its backoff");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "a pass in its backoff");
     assert_eq!(gate_runs(&base), 2, "not judged inside its backoff");
     judged_again(3); // the fault
     pending(3);
@@ -7473,7 +7124,6 @@ fn a_gate_that_never_started_or_was_reaped_twice_stays_pending() {
         reason: "r".to_string(),
         log: String::new(),
     }));
-
     let (base, source, scenarios, integrator) = world("owner-reaped", "exit 0\n");
     let db = Db::new("owner_reaped");
     db.gated_mission(&source, &scenarios);
@@ -7523,15 +7173,7 @@ fn a_request_main_already_holds_is_not_withdrawn() {
     let commit = owner_commit(&base, &source, "L.md", "l\n", "owner: l");
     let request = plain_request(&db, &source, &commit);
     // The landing's push, with no record of it.
-    git(&[
-        "--git-dir",
-        &source,
-        "update-ref",
-        "refs/heads/main",
-        &commit,
-        &m0,
-    ])
-    .expect("main moves");
+    move_main_ref(&source, &commit, Some(&m0)).expect("main moves");
     let refused = super::owner::withdraw(&db.store, request).expect_err("main holds it");
     assert_eq!(
         refused,
@@ -7571,10 +7213,7 @@ fn a_withdrawn_owner_request_leaves_a_task_held_by_the_nightly_as_it_was() {
     let gate = gate_holding_then(&marks, "", "{\"verdict\":\"accepted\"}", 0);
     let (base, source, scenarios, integrator) = world("withdrawn-nightly", &gate);
     let db = Db::new("withdrawn_nightly");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
-    push_work(&base, &source, &agent, "work.txt");
+    let (_mission, task, _agent) = seed_work(&db, &base, &source, &scenarios);
     let facts = integrator.judge.root.join("nightly");
     std::fs::create_dir_all(&facts).expect("facts");
     let m0 = source_main(&source);
@@ -7613,7 +7252,6 @@ fn a_withdrawn_owner_request_leaves_a_task_held_by_the_nightly_as_it_was() {
     integrator.pass_on(&db.store).expect("a pass while red");
     held("before the request");
     assert!(started(&marks).is_empty());
-
     let commit = owner_commit_files(
         &base,
         &source,
@@ -7632,10 +7270,7 @@ fn a_withdrawn_owner_request_leaves_a_task_held_by_the_nightly_as_it_was() {
         std::thread::sleep(std::time::Duration::from_mins(5));
         let _ = std::fs::write(watchdog, "");
     });
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass that stops it");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the pass that stops it");
     assert!(!marks.join("release").exists(), "never released");
     integrator.pass_on(&db.store).expect("a pass after it");
     integrator.pass_on(&db.store).expect("another");
@@ -7649,20 +7284,15 @@ fn a_withdrawn_owner_request_leaves_a_task_held_by_the_nightly_as_it_was() {
         "a withdrawal is no landing of the owner's"
     );
     assert_withdrawn_only(&db, request);
-
     fact(None);
     std::fs::write(marks.join("release"), "").expect("release");
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass after the green night");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the pass after the green night");
     assert_eq!(verdicts(&db, task), vec!["accepted"]);
     integrator.pass_on(&db.store).expect("the landing's pass");
     assert_eq!(control_records(&db, "task.landed").len(), 1);
     assert_withdrawn_only(&db, request);
     drop(release);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// A request as `spawn mission push` records it, not gated.
@@ -7683,6 +7313,125 @@ fn assert_withdrawn_only(db: &Db, request: i64) {
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0]["request"], json!(request));
     assert_eq!(refused[0]["reason"], super::owner::WITHDRAWN);
+}
+
+/// The `kind` control-record stream is empty, with the caller's message.
+fn assert_no_records(db: &Db, kind: &str, message: &str) {
+    assert!(control_records(db, kind).is_empty(), "{message}");
+}
+
+/// The `kind` control-record stream has exactly `n` rows, with the caller's
+/// message.
+fn assert_record_count(db: &Db, kind: &str, n: usize, message: &str) {
+    assert_eq!(control_records(db, kind).len(), n, "{message}");
+}
+
+/// The red and probe ledger tables hold `red`/`probe` rows, each with its
+/// own caller message.
+fn assert_table_counts(db: &Db, red: i64, probe: i64, red_message: &str, probe_message: &str) {
+    assert_eq!(red_table_count(db), red, "{red_message}");
+    assert_eq!(probe_table_count(db), probe, "{probe_message}");
+}
+
+/// A retirement pass that must be blocked: no `source.main_green` record and
+/// the red/probe ledgers still hold one row each, with the caller messages.
+fn assert_red_kept(db: &Db, green_message: &str, red_message: &str, probe_message: &str) {
+    assert_no_records(db, "source.main_green", green_message);
+    assert_table_counts(db, 1, 1, red_message, probe_message);
+}
+
+/// The task's revision-0 host-fault count on `main` equals `expected`, with
+/// the caller's message.
+fn assert_task_host_faults(db: &Db, task: i64, main: &str, expected: i64, message: &str) {
+    assert_eq!(
+        db.store.task_host_faults(task, 0, main).expect("the count"),
+        expected,
+        "{message}"
+    );
+}
+
+/// Every open/closed `controller_behind` alert currently in the store.
+fn controller_behind_alerts(db: &Db) -> Vec<Value> {
+    db.store
+        .alerts(0)
+        .expect("the alerts")
+        .as_array()
+        .expect("alerts")
+        .iter()
+        .filter(|row| row["kind"] == "controller_behind")
+        .cloned()
+        .collect()
+}
+
+/// Settle passes until the gate run-counter file reaches `n` runs (polling
+/// every 100 ms up to 30 s), then return the last verdict record.
+fn wait_run_verdict(runs: &Path, db: &Db, integrator: &Integrator, n: u32) -> Value {
+    let count =
+        || std::fs::read_to_string(runs).map_or(0, |text| text.trim().parse::<u32>().unwrap_or(0));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while count() < n {
+        assert!(std::time::Instant::now() < deadline, "run {n} never came");
+        integrator.pass_settle(&db.store).expect("a pass");
+        if count() < n {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    last_verdict(db).0
+}
+
+/// A JSON string field contains `needle`, with the caller's message.
+fn assert_str_contains(value: &Value, needle: &str, message: &str) {
+    assert!(
+        value.as_str().is_some_and(|text| text.contains(needle)),
+        "{message}"
+    );
+}
+
+/// A `Vec<String>` line log has exactly `n` lines, with the caller's message.
+fn assert_line_count(lines: &[String], n: usize, message: &str) {
+    assert_eq!(lines.len(), n, "{message}");
+}
+
+/// The integrator currently holds exactly `n` live judging slots.
+fn assert_running_count(integrator: &Integrator, n: usize, message: &str) {
+    assert_eq!(integrator.running.borrow().len(), n, "{message}");
+}
+
+/// One settle pass whose result must be `Ok`, with the caller's expect
+/// message, preserving the exact `pass_settle(...).expect(..)` call.
+fn pass_settle_ok(integrator: &Integrator, db: &Db, message: &str) {
+    integrator.pass_settle(&db.store).expect(message);
+}
+
+/// One non-settling pass whose result must be `Ok`, with the caller's
+/// expect message, preserving the exact `pass_on(...).expect(..)` call.
+fn pass_on_ok(integrator: &Integrator, db: &Db, message: &str) {
+    integrator.pass_on(&db.store).expect(message);
+}
+
+/// The content of `<marks>/<name>` equals `expected`, with the caller's
+/// message.
+fn assert_mark_file(marks: &Path, name: &str, expected: &str, message: &str) {
+    assert_eq!(
+        std::fs::read_to_string(marks.join(name)).expect("read the mark file"),
+        expected,
+        "{message}"
+    );
+}
+
+/// The owner backoff map holds exactly one fault for `request`: the push is
+/// judged again after its backoff.
+fn assert_owner_backoff_once(integrator: &Integrator, request: i64) {
+    let backoff = Arc::clone(&integrator.owner.borrow().backoff);
+    assert_eq!(
+        backoff
+            .lock()
+            .expect("backoff")
+            .get(&request)
+            .map(|(faults, _)| *faults),
+        Some(1),
+        "judged again after its backoff"
+    );
 }
 
 /// `spawn mission push --withdraw` on a request that waits: it ends
@@ -7716,8 +7465,7 @@ fn a_waiting_owner_request_is_withdrawn_and_an_ended_one_is_not() {
         super::owner::Outcome::Refused("withdrawn by the owner".to_string())
     );
     assert_eq!(source_main(&source), m0, "nothing moves");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(source_main(&source), m0, "nothing moves");
     assert!(control_records(&db, "source.moved").is_empty());
     assert_withdrawn_only(&db, request);
@@ -7725,7 +7473,6 @@ fn a_waiting_owner_request_is_withdrawn_and_an_ended_one_is_not() {
     assert_eq!(listed[0]["request"], json!(request), "{listed}");
     assert_eq!(listed[0]["state"], "refused", "{listed}");
     assert_eq!(listed[0]["outcome"]["reason"], "withdrawn by the owner");
-
     assert_eq!(
         super::owner::withdraw(&db.store, request).expect_err("ended"),
         format!(
@@ -7741,9 +7488,7 @@ fn a_waiting_owner_request_is_withdrawn_and_an_ended_one_is_not() {
         )
     );
     let applied = plain_request(&db, &source, &commit);
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass that applies");
+    pass_on_ok(&integrator, &db, "the pass that applies");
     assert_eq!(source_main(&source), commit, "the next request lands");
     assert_eq!(
         super::owner::withdraw(&db.store, applied).expect_err("applied"),
@@ -7764,37 +7509,21 @@ fn a_waiting_owner_request_is_withdrawn_and_an_ended_one_is_not() {
 fn an_owner_request_withdrawn_in_its_backoff_is_not_judged_again() {
     let (base, source, scenarios, mut integrator) =
         world("owner-withdrawn-backoff", &gate_with_one_host_fault());
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_mins(10),
-        cap: 3,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_mins(10), 3);
     let db = Db::new("owner_withdrawn_backoff");
-    let m0 = source_main(&source);
-    db.gated_mission(&source, &scenarios);
-    let commit = owner_commit_files(
-        &base,
-        &source,
-        &[("scenarios/protected", ""), ("A.md", "a\n")],
-        "owner: a",
-    );
-    let request = gated_request(&db, &source, &commit, "a");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    let (m0, commit, request) = standard_owner_push(&db, &base, &source, &scenarios);
+    integrator.pass_settle(&db.store).expect("a pass");
     assert_eq!(gate_runs(&base), 1);
     assert_eq!(faults_of(&integrator, request), Some(1), "in its backoff");
     super::owner::withdraw(&db.store, request).expect("withdrawn");
     assert_withdrawn_only(&db, request);
     end_backoff(&integrator, request);
-    integrator.pass_on(&db.store).expect("a pass after it");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass after it");
     assert_eq!(gate_runs(&base), 1, "not judged again");
     assert_eq!(faults_of(&integrator, request), None, "its backoff is gone");
     assert_eq!(source_main(&source), m0);
-
     let next = gated_request(&db, &source, &commit, "a, again");
-    integrator.pass_on(&db.store).expect("the next request");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("the next request");
     assert_eq!(gate_runs(&base), 2, "the source's next request is judged");
     assert_eq!(faults_of(&integrator, next), Some(1));
     assert_withdrawn_only(&db, request);
@@ -7812,15 +7541,7 @@ fn a_withdrawn_owner_request_whose_gate_then_accepts_does_not_land() {
     let gate = gate_holding_then(&marks, "", "{\"verdict\":\"accepted\"}", 0);
     let (base, source, scenarios, integrator) = world("owner-withdrawn-accepted", &gate);
     let db = Db::new("owner_withdrawn_accepted");
-    let m0 = source_main(&source);
-    db.gated_mission(&source, &scenarios);
-    let commit = owner_commit_files(
-        &base,
-        &source,
-        &[("scenarios/protected", ""), ("A.md", "a\n")],
-        "owner: a",
-    );
-    let request = gated_request(&db, &source, &commit, "a");
+    let (m0, commit, request) = standard_owner_push(&db, &base, &source, &scenarios);
     let _ = std::fs::remove_file(marks.join("release"));
     integrator.pass_on(&db.store).expect("a pass");
     assert_eq!(wait_started(&marks, 1).len(), 1, "its gate started");
@@ -7831,17 +7552,14 @@ fn a_withdrawn_owner_request_whose_gate_then_accepts_does_not_land() {
     assert!(control_records(&db, "source.moved").is_empty());
     assert_withdrawn_only(&db, request);
     assert_eq!(faults_of(&integrator, request), None);
-
     let next = gated_request(&db, &source, &commit, "a, again");
-    integrator.pass_on(&db.store).expect("the next request");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("the next request");
     let moved = control_records(&db, "source.moved");
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0]["request"], json!(next));
     assert_eq!(source_main(&source), commit);
     drop(release);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// The pass after a withdrawal stops the owner judging in flight for
@@ -7854,21 +7572,11 @@ fn a_withdrawal_stops_the_owner_judging_in_flight() {
     let gate = gate_holding_then(&marks, "", "{\"verdict\":\"accepted\"}", 0);
     let (base, source, scenarios, integrator) = world("owner-withdrawn-stopped", &gate);
     let db = Db::new("owner_withdrawn_stopped");
-    let m0 = source_main(&source);
-    db.gated_mission(&source, &scenarios);
-    let commit = owner_commit_files(
-        &base,
-        &source,
-        &[("scenarios/protected", ""), ("A.md", "a\n")],
-        "owner: a",
-    );
-    let request = gated_request(&db, &source, &commit, "a");
+    let (m0, commit, request) = standard_owner_push(&db, &base, &source, &scenarios);
     let _ = std::fs::remove_file(marks.join("release"));
     integrator.pass_on(&db.store).expect("a pass");
     assert_eq!(wait_started(&marks, 1).len(), 1, "its gate started");
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass while it is judged");
+    pass_on_ok(&integrator, &db, "a pass while it is judged");
     assert!(
         integrator
             .running
@@ -7885,27 +7593,21 @@ fn a_withdrawal_stops_the_owner_judging_in_flight() {
         std::thread::sleep(std::time::Duration::from_mins(5));
         let _ = std::fs::write(watchdog, "");
     });
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass that stops it");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the pass that stops it");
     assert!(!marks.join("release").exists(), "never released");
     assert_eq!(source_main(&source), m0, "nothing moves");
     assert!(control_records(&db, "source.moved").is_empty());
     assert_withdrawn_only(&db, request);
     assert_eq!(faults_of(&integrator, request), None, "no backoff");
-
     std::fs::write(marks.join("release"), "").expect("release");
     let next = gated_request(&db, &source, &commit, "a, again");
-    integrator.pass_on(&db.store).expect("the next request");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("the next request");
     let moved = control_records(&db, "source.moved");
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0]["request"], json!(next));
     assert_eq!(started(&marks).len(), 2, "judged at once");
     drop(release);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// An urgent owner's request (`spawn mission push --urgent`,
@@ -7932,7 +7634,6 @@ fn an_urgent_owner_push_stops_the_gate_in_flight_and_discards_it() {
     let _ = std::fs::remove_file(marks.join("release"));
     integrator.pass_on(&db.store).expect("a pass");
     assert_eq!(wait_started(&marks, 1).len(), 1, "the task's gate started");
-
     let commit = owner_commit(&base, &source, "FIX.md", "fix\n", "owner: fix 046");
     let request = db
         .store
@@ -7954,9 +7655,7 @@ fn an_urgent_owner_push_stops_the_gate_in_flight_and_discards_it() {
         std::thread::sleep(std::time::Duration::from_mins(5));
         let _ = std::fs::write(watchdog, "");
     });
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass that stops it");
+    pass_on_ok(&integrator, &db, "the pass that stops it");
     assert_eq!(source_main(&source), m0, "nothing moves under the gate");
     integrator.settle();
     assert!(!marks.join("release").exists(), "never released");
@@ -7972,7 +7671,6 @@ fn an_urgent_owner_push_stops_the_gate_in_flight_and_discards_it() {
     assert_eq!(after.gate_aborts, before.gate_aborts, "counted nowhere");
     assert_eq!(after.gate_rejections, before.gate_rejections);
     assert!(control_records(&db, "source.moved").is_empty());
-
     std::fs::write(marks.join("release"), "").expect("release");
     integrator.pass_on(&db.store).expect("the pass after it");
     let moved = control_records(&db, "source.moved");
@@ -7980,10 +7678,7 @@ fn an_urgent_owner_push_stops_the_gate_in_flight_and_discards_it() {
     assert_eq!(moved[0]["request"], json!(request));
     assert_eq!(moved[0]["from"], m0.as_str());
     let owner_main = source_main(&source);
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass that judges again");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the pass that judges again");
     assert_eq!(verdicts(&db, task), vec!["stale", "accepted"]);
     let judged = started(&marks);
     assert_eq!(judged.len(), 2, "{judged:?}");
@@ -7999,8 +7694,7 @@ fn an_urgent_owner_push_stops_the_gate_in_flight_and_discards_it() {
         "judged again and landed on the owner's main"
     );
     drop(release);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// A red main (design-main-red.md) is a fact about the main the gate
@@ -8018,16 +7712,9 @@ fn no_red_main_is_recorded_for_a_main_that_moved_while_the_gate_ran() {
         6,
     );
     let (base, source, scenarios, mut integrator) = world("stale-red", &gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(1),
-        cap: 3,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 3);
     let db = Db::new("stale_red");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
-    push_work(&base, &source, &agent, "work.txt");
+    let (mission, _, _agent) = seed_work(&db, &base, &source, &scenarios);
     judged_while_main_moves(&integrator, &db, &base, &source, &marks, "main.txt");
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["verdict"], "stale", "{record}");
@@ -8039,8 +7726,7 @@ fn no_red_main_is_recorded_for_a_main_that_moved_while_the_gate_ran() {
         db.mission(mission)
     );
     drop(release);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// A judging that panics after main moved (judged_or_aborted): no abort
@@ -8059,16 +7745,13 @@ fn a_judging_that_panics_after_main_moved_is_stale() {
     db.store.source_moved(&source, &m0, &m1).expect("moved");
     let silent = super::SilentRepeatTracker::new();
     for _ in 0..3 {
-        super::judged_or_aborted(
-            &db.store,
-            &ready_task(&db, task),
+        judge_aborted(
+            &db,
+            task,
             &m0,
             mission,
             &silent,
             std::time::Duration::from_mins(5),
-            super::HOST_FAULT_CAP,
-            0,
-            &[],
             || panic!("a bug in the judging"),
         );
     }
@@ -8076,15 +7759,9 @@ fn a_judging_that_panics_after_main_moved_is_stale() {
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["found"], "aborted", "{record}");
     assert_eq!(record["main_now"], m1.as_str());
-    assert!(
-        record["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("a bug in the judging")),
-        "{record}"
-    );
+    assert_str_contains(&record["reason"], "a bug in the judging", "{record}");
     assert_eq!(gated(&db, mission).gate_aborts, aborts, "none counted");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let board = db.mission(mission);
     assert!(board["halted"].is_null(), "{board}");
     let _ = std::fs::remove_dir_all(&base);
@@ -8127,20 +7804,16 @@ fn a_verdict_whose_main_cannot_be_read_is_recorded_as_found_with_main_read() {
         "{record}"
     );
     assert!(record.get("main_now").is_none(), "{record}");
-
     // A judging that panics while the source is away: aborted, as
     // before, and it says main was not read.
     let other = db.reported_task(mission, "x");
-    super::judged_or_aborted(
-        &db.store,
-        &ready_task(&db, other),
+    judge_aborted(
+        &db,
+        other,
         &m0,
         mission,
         &super::SilentRepeatTracker::new(),
         std::time::Duration::from_mins(5),
-        super::HOST_FAULT_CAP,
-        0,
-        &[],
         || panic!("a bug in the judging"),
     );
     let (record, _, _) = last_verdict(&db);
@@ -8148,8 +7821,7 @@ fn a_verdict_whose_main_cannot_be_read_is_recorded_as_found_with_main_read() {
     assert!(record["main_read"].is_string(), "{record}");
     std::fs::rename(&away, &source).expect("the source is back");
     drop(release);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// The cap counts per main: only the host faults judged against the main
@@ -8164,24 +7836,15 @@ fn host_faults_on_an_older_main_count_nothing_toward_the_cap_on_this_one() {
                     echo '| FAILED api::tests::one: error connecting to server: Connection refused (os error 111)'\n\
                     printf '{\"verdict\":\"rejected\",\"reason\":\"regression: check-tests.sh fails on the candidate\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
     let (base, source, scenarios, mut integrator) = world("cap-per-main", gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_millis(1),
-        cap: 1,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_millis(1), 1);
     let db = Db::new("cap_per_main");
     let a = source_main(&source);
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
-    push_work(&base, &source, &agent, "work.txt");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    let (mission, task, _agent) = seed_work(&db, &base, &source, &scenarios);
+    integrator.pass_settle(&db.store).expect("a pass");
     let first = last_verdict(&db).0;
     assert_eq!(first["verdict"], "host_fault", "{first}");
     assert_eq!(first["base"], a.as_str());
     assert_eq!(db.store.task_host_faults(task, 0, &a).expect("count"), 1);
-
     let b = main_moves(&base, &source, "main.txt");
     db.store.source_moved(&source, &a, &b).expect("moved");
     assert_eq!(
@@ -8190,8 +7853,7 @@ fn host_faults_on_an_older_main_count_nothing_toward_the_cap_on_this_one() {
         "none on B yet"
     );
     past_due(&db);
-    integrator.pass_on(&db.store).expect("a pass on B");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass on B");
     let second = last_verdict(&db).0;
     assert_eq!(
         second["verdict"], "host_fault",
@@ -8200,11 +7862,9 @@ fn host_faults_on_an_older_main_count_nothing_toward_the_cap_on_this_one() {
     assert_eq!(second["base"], b.as_str());
     assert_eq!(db.store.task_host_faults(task, 0, &b).expect("count"), 1);
     assert_eq!(gated(&db, mission).gate_aborts, 0);
-
     // On B, the cap holds as before: the next one is an abort.
     past_due(&db);
-    integrator.pass_on(&db.store).expect("a third pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a third pass");
     let third = last_verdict(&db).0;
     assert_eq!(third["verdict"], "aborted", "{third}");
     assert!(
@@ -8228,15 +7888,9 @@ fn a_verdicts_flakes_are_on_its_record() {
     let gate = "printf '{\"verdict\":\"rejected\",\"reason\":\"regression: check-tests.sh fails on the candidate\",\"flakes\":[\"check-e2e.sh\"]}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
     let (base, source, scenarios, integrator) = world("gate-flakes", gate);
     let db = Db::new("gate_flakes");
-    let mission = db.gated_mission(&source, &scenarios);
-    let _task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (_mission, _task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["flakes"], json!(["check-e2e.sh"]), "{record}");
     let _ = std::fs::remove_dir_all(&base);
@@ -8251,15 +7905,9 @@ fn a_verdicts_red_scenarios_are_on_its_record() {
     let gate = "printf '{\"verdict\":\"accepted\",\"main_red_scenarios\":[\"046.sh\"]}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
     let (base, source, scenarios, integrator) = world("gate-red-scenarios", gate);
     let db = Db::new("gate_red_scenarios");
-    let mission = db.gated_mission(&source, &scenarios);
-    let _task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (_mission, _task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["main_red_scenarios"], json!(["046.sh"]), "{record}");
     let _ = std::fs::remove_dir_all(&base);
@@ -8272,15 +7920,9 @@ fn a_verdicts_quarantined_are_on_its_record() {
     let gate = "printf '{\"verdict\":\"accepted\",\"quarantined\":[\"028.sh\"]}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
     let (base, source, scenarios, integrator) = world("gate-quarantined", gate);
     let db = Db::new("gate_quarantined");
-    let mission = db.gated_mission(&source, &scenarios);
-    let _task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (_mission, _task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["quarantined"], json!(["028.sh"]), "{record}");
     let _ = std::fs::remove_dir_all(&base);
@@ -8313,8 +7955,7 @@ fn an_owner_judgings_records_carry_its_gate_time_and_mission() {
         "owner: f",
     );
     gated_request(&db, &source, &first, "f");
-    integrator.pass_on(&db.store).expect("the first judging");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the first judging");
     let second = owner_commit_files(
         &base,
         &source,
@@ -8322,8 +7963,7 @@ fn an_owner_judgings_records_carry_its_gate_time_and_mission() {
         "owner: g",
     );
     gated_request(&db, &source, &second, "g");
-    integrator.pass_on(&db.store).expect("the second judging");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the second judging");
     let moved = control_records(&db, "source.moved");
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0]["mission"], mission, "{}", moved[0]);
@@ -8341,8 +7981,7 @@ fn an_owner_judgings_records_carry_its_gate_time_and_mission() {
         "{}",
         refused[0]
     );
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// Objective 056 (a): a verdict's `passed` and `reused` (the regressions
@@ -8366,8 +8005,7 @@ fn a_verdicts_passed_and_reused_reach_both_records() {
         "owner: e",
     );
     gated_request(&db, &source, &commit, "e");
-    integrator.pass_on(&db.store).expect("the owner's judging");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the owner's judging");
     let moved = control_records(&db, "source.moved");
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(
@@ -8380,8 +8018,7 @@ fn a_verdicts_passed_and_reused_reach_both_records() {
     let task = db.reported_task(mission, "w");
     let agent = agent_of(&db, mission, task);
     push_work(&base, &source, &agent, "work.txt");
-    integrator.pass_on(&db.store).expect("the task's judging");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the task's judging");
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["verdict"], "rejected", "{record}");
     assert_eq!(record["passed"], json!(["003.sh"]), "{record}");
@@ -8396,21 +8033,45 @@ fn a_verdict_without_red_scenarios_has_none_on_its_record() {
     let gate = "printf '{\"verdict\":\"rejected\",\"reason\":\"r\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
     let (base, source, scenarios, integrator) = world("gate-no-red-scenarios", gate);
     let db = Db::new("gate_no_red_scenarios");
-    let mission = db.gated_mission(&source, &scenarios);
-    let _task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (_mission, _task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let (record, _, _) = last_verdict(&db);
     assert!(record.get("main_red_scenarios").is_none(), "{record}");
     assert!(
         record.get("passed").is_none() && record.get("reused").is_none(),
         "{record}"
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A base-scope host fault (`on` `base` or `candidate and base`) never counts
+/// toward the cap: over four rounds every run is `host_fault`, the revision
+/// host-fault count stays 0, no abort and four gate host faults are folded.
+fn base_scope_faults_never_capped(
+    tag: &str,
+    case: &str,
+    gate: &str,
+    on: &str,
+    not_counted_message: &str,
+) {
+    let (base, source, scenarios, mut integrator) = world(tag, gate);
+    integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 2);
+    let db = Db::new(case);
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
+    push_work(&base, &source, &agent, "work.txt");
+    let mut due = None;
+    for round in 0..4 {
+        wait_until_due(due);
+        integrator.pass_settle(&db.store).expect("a pass");
+        let record = last_verdict(&db).0;
+        assert_eq!(record["verdict"], "host_fault", "round {round}: {record}");
+        assert_eq!(record["fact"]["on"], on, "{record}");
+        due = record["due_ms"].as_i64();
+    }
+    assert_task_host_faults(&db, task, &source_main(&source), 0, not_counted_message);
+    assert_eq!(gated(&db, mission).gate_aborts, 0);
+    assert_eq!(gated(&db, mission).gate_host_faults, 4, "each one a run");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -8424,47 +8085,13 @@ fn base_only_host_faults_never_reach_the_cap() {
     let gate = "echo '| == base: 012.sh'\n\
                     printf '{\"host_fault\":true,\"scenario\":\"012.sh\",\"on\":\"base\",\"runs\":\"1, then 0\",\"reason\":\"012.sh exited 1, then 0 on the base\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n\
                     exit 6\n";
-    let (base, source, scenarios, mut integrator) = world("gate-fault-base-cap", gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(1),
-        cap: 2,
-    };
-    let db = Db::new("gate_host_fault_base_cap");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
-    push_work(&base, &source, &agent, "work.txt");
-    let mut due = None;
-    for round in 0..4 {
-        if let Some(due) = due {
-            let left = due - super::now_ms();
-            if left > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    u64::try_from(left).unwrap_or(0) + 50,
-                ));
-            }
-        }
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
-        let record = last_verdict(&db).0;
-        assert_eq!(record["verdict"], "host_fault", "round {round}: {record}");
-        assert_eq!(record["fact"]["on"], "base", "{record}");
-        due = record["due_ms"].as_i64();
-    }
-    assert_eq!(
-        db.store
-            .task_host_faults(task, 0, &source_main(&source))
-            .expect("count"),
-        0,
-        "base-only faults are not counted"
+    base_scope_faults_never_capped(
+        "gate-fault-base-cap",
+        "gate_host_fault_base_cap",
+        gate,
+        "base",
+        "base-only faults are not counted",
     );
-    assert_eq!(gated(&db, mission).gate_aborts, 0);
-    assert_eq!(gated(&db, mission).gate_host_faults, 4, "each one a run");
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A check that failed on the candidate and on the base (the gate's fact
@@ -8478,47 +8105,13 @@ fn candidate_and_base_host_faults_never_reach_the_cap() {
     let gate = "echo '| == regression: check-e2e.sh must still pass'\n\
                     printf '{\"host_fault\":true,\"scenario\":\"check-e2e.sh\",\"on\":\"candidate and base\",\"runs\":\"1, then 1 on the candidate; 1 on the base\",\"reason\":\"check-e2e.sh failed twice on the candidate and on the base\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n\
                     exit 6\n";
-    let (base, source, scenarios, mut integrator) = world("gate-fault-both-cap", gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(1),
-        cap: 2,
-    };
-    let db = Db::new("gate_host_fault_both_cap");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
-    push_work(&base, &source, &agent, "work.txt");
-    let mut due = None;
-    for round in 0..4 {
-        if let Some(due) = due {
-            let left = due - super::now_ms();
-            if left > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    u64::try_from(left).unwrap_or(0) + 50,
-                ));
-            }
-        }
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
-        let record = last_verdict(&db).0;
-        assert_eq!(record["verdict"], "host_fault", "round {round}: {record}");
-        assert_eq!(record["fact"]["on"], "candidate and base", "{record}");
-        due = record["due_ms"].as_i64();
-    }
-    assert_eq!(
-        db.store
-            .task_host_faults(task, 0, &source_main(&source))
-            .expect("count"),
-        0,
-        "faults on the candidate and the base are not counted"
+    base_scope_faults_never_capped(
+        "gate-fault-both-cap",
+        "gate_host_fault_both_cap",
+        gate,
+        "candidate and base",
+        "faults on the candidate and the base are not counted",
     );
-    assert_eq!(gated(&db, mission).gate_aborts, 0);
-    assert_eq!(gated(&db, mission).gate_host_faults, 4, "each one a run");
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A gate that rejects a merge (`$3^2` exists) with check-tests.sh failing
@@ -8583,21 +8176,17 @@ fn a_judging_says_its_candidate_was_judged_before_its_head_is_judged_alone() {
     let m0 = source_main(&source);
     let mission = db.gated_mission(&source, &scenarios);
     db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let agent = first_agent(&db, mission);
     main_moves(&base, &source, "main.txt");
     push_work_on(&base, &source, &agent, &m0, "work.txt");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
-    assert_eq!(
-        std::fs::read_to_string(marks.join("said")).expect("said"),
+    integrator.pass_settle(&db.store).expect("a pass");
+    assert_mark_file(
+        &marks,
+        "said",
         "merge not\nhead judged\n",
-        "the merge is the candidate's gate; the head's comes after it is said"
+        "the merge is the candidate's gate; the head's comes after it is said",
     );
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// Supply PA's task 207 (2026-11-09): a rejected merge's head, judged
@@ -8612,33 +8201,18 @@ fn a_head_judged_alone_without_a_verdict_says_it_was_the_head_on_its_base() {
     let fault = "{\"host_fault\":true,\"scenario\":\"011.sh\",\"on\":\"base\",\"runs\":\"2\",\"reason\":\"a harness error\"}";
     let (base, source, scenarios, mut integrator) =
         world("head-alone-fault", &head_alone_gate(fault));
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(1),
-        cap: 3,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 3);
     let db = Db::new("head_alone_fault");
     let m0 = source_main(&source);
     let mission = db.gated_mission(&source, &scenarios);
     db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let agent = first_agent(&db, mission);
     let m1 = main_moves(&base, &source, "main.txt");
     let head = push_work_on(&base, &source, &agent, &m0, "work.txt");
     let mut due = None;
     for _ in 0..2 {
-        if let Some(due) = due {
-            let left = due - super::now_ms();
-            if left > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    u64::try_from(left).unwrap_or(0) + 50,
-                ));
-            }
-        }
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        wait_until_due(due);
+        integrator.pass_settle(&db.store).expect("a pass");
         due = last_verdict(&db).0["due_ms"].as_i64();
     }
     let (record, _, _) = last_verdict(&db);
@@ -8678,7 +8252,6 @@ fn a_head_judged_alone_without_a_verdict_says_it_was_the_head_on_its_base() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
-
 // --- objective 035: every verdict binds what it judged and where -------
 
 /// A controller tree under `base` (`<base>/ctl`, its gate directory
@@ -8690,6 +8263,17 @@ fn controller_tree(base: &Path, commit: &str) -> PathBuf {
     std::fs::write(scenarios.join("check-ok.sh"), "exit 0\n").expect("a check");
     std::fs::write(base.join("ctl/.controller"), format!("{commit}\n")).expect("the marker");
     scenarios
+}
+
+/// Create `controllers/spawn-<commit>/rsi/scenarios` and switch the
+/// `spawn` symlink to it atomically via `spawn.next` + rename.
+fn deploy_controller(controllers: &Path, commit: &str) {
+    std::fs::create_dir_all(controllers.join(format!("spawn-{commit}/rsi/scenarios")))
+        .expect("a controller");
+    let next = controllers.join("spawn.next");
+    let _ = std::fs::remove_file(&next);
+    std::os::unix::fs::symlink(format!("spawn-{commit}"), &next).expect("link");
+    std::fs::rename(&next, controllers.join("spawn")).expect("switch");
 }
 
 /// The gate's arguments, run by run: `(base, candidate)`.
@@ -8769,21 +8353,14 @@ fn every_verdict_has_its_class() {
 #[test]
 fn each_verdict_binds_the_inputs_and_environment_of_its_own_run() {
     let (base, source, _, mut integrator) = world("binding-runs", BINDING_GATE);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(1),
-        cap: 3,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 3);
     let first = "0123456789abcdef0123456789abcdef01234567";
     let second = "fedcba9876543210fedcba9876543210fedcba98";
     let scenarios = controller_tree(&base, first);
     let db = Db::new("binding_runs");
-    let mission = db.gated_mission(&source, &scenarios);
-    let one = db.reported_task(mission, "w1");
-    push_work(&base, &source, &agent_of(&db, mission, one), "one.txt");
+    let (mission, _one, _sha) = seed_work_push(&db, &base, &source, &scenarios, "w1", "one.txt");
     let digest_one = super::inputs::scenarios_sha256(&scenarios).expect("a digest");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let rejected = last_gated(&db);
     let runs = noted_args(&base);
     assert_eq!(runs.len(), 1, "{runs:?}");
@@ -8802,7 +8379,6 @@ fn each_verdict_binds_the_inputs_and_environment_of_its_own_run() {
         rejected.get("head_inputs").is_none(),
         "no head run: {rejected}"
     );
-
     // Between the runs: the marker names another commit, a file joins.
     std::fs::write(base.join("ctl/.controller"), format!("{second}\n")).expect("the marker");
     std::fs::write(scenarios.join("check-two.sh"), "exit 0\n").expect("another check");
@@ -8810,8 +8386,7 @@ fn each_verdict_binds_the_inputs_and_environment_of_its_own_run() {
     assert_ne!(digest_two, digest_one);
     let two = db.reported_task(mission, "w2");
     push_work(&base, &source, &agent_of(&db, mission, two), "two.txt");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let aborted = last_gated(&db);
     let runs = noted_args(&base);
     assert_eq!(runs.len(), 2, "{runs:?}");
@@ -8835,7 +8410,6 @@ fn each_verdict_binds_the_inputs_and_environment_of_its_own_run() {
     assert_eq!(aborted["env"]["host"], json!(super::inputs::host_name()));
     let after = gated(&db, mission);
     assert_eq!((after.gate_rejections, after.gate_aborts), (1, 1));
-
     // A marker gone, then a malformed one: null, never the last commit.
     for marker in [None, Some("not a commit\n")] {
         match marker {
@@ -8869,13 +8443,10 @@ fn an_incompatible_verdict_binds_the_head_run_too() {
     let scenarios = controller_tree(&base, commit);
     let db = Db::new("binding_head");
     let m0 = source_main(&source);
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
+    let (_mission, _task, agent) = reported_w(&db, &source, &scenarios);
     let m1 = main_moves(&base, &source, "main.txt");
     let head = push_work_on(&base, &source, &agent, &m0, "work.txt");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let record = last_gated(&db);
     let runs = noted_args(&base);
     assert_eq!(record["verdict"], "incompatible", "{record}");
@@ -8963,34 +8534,25 @@ fn a_head_whose_own_base_fails_the_check_leaves_the_merges_rejection_standing() 
     ] {
         let (base, source, scenarios, mut integrator) =
             world(&format!("head-unjudged-{tag}"), &head_alone_gate(fault));
-        integrator.judge.host = super::HostSettings {
-            server_log: None,
-            backoff: std::time::Duration::from_secs(1),
-            cap: 3,
-        };
+        integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 3);
         let db = Db::new(&format!("head_unjudged_{tag}"));
         let m0 = source_main(&source);
         let mission = db.gated_mission(&source, &scenarios);
         db.reported_task(mission, "w");
-        let agent = db.mission(mission)["tasks"][0]["agent_id"]
-            .as_str()
-            .expect("the task's agent")
-            .to_string();
+        let agent = first_agent(&db, mission);
         main_moves(&base, &source, "main.txt");
         let head = push_work_on(&base, &source, &agent, &m0, "work.txt");
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
         let (record, _, _) = last_verdict(&db);
         assert_eq!(record["verdict"], "rejected", "{tag}: {record}");
         assert_eq!(
             record["reason"], "regression: check-tests.sh fails on the candidate",
             "{tag}: the merge's reason"
         );
-        assert!(
-            record["log"]
-                .as_str()
-                .is_some_and(|log| log.contains("shifts what the server stamps")),
-            "{tag}: the merge's log, with its failing test: {record}"
+        assert_str_contains(
+            &record["log"],
+            "shifts what the server stamps",
+            "{tag}: the merge's log, with its failing test: {record}",
         );
         assert_eq!(record["head"], head.as_str());
         assert_eq!(record["head_base"], m0.as_str());
@@ -9020,9 +8582,10 @@ fn a_head_whose_own_base_fails_the_check_leaves_the_merges_rejection_standing() 
             board["tasks"][0]["state"], "revise",
             "{tag}: sent back: {board}"
         );
-        assert!(
-            control_records(&db, "source.main_red").is_empty(),
-            "{tag}: the head's old base is not the source's main"
+        assert_no_records(
+            &db,
+            "source.main_red",
+            "{tag}: the head's old base is not the source's main",
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -9047,9 +8610,7 @@ fn a_head_whose_own_base_fails_the_check_leaves_the_merges_rejection_standing() 
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
-    let dir = std::env::temp_dir().join(format!("spawn-db-main-red-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
+    let dir = scratch_dir("spawn-db-main-red");
     let (runs, green) = (dir.join("runs"), dir.join("green"));
     let (runs_path, green_path) = (runs.display(), green.display());
     let gate = format!(
@@ -9068,35 +8629,18 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
              exit 6\n"
     );
     let (base, source, scenarios, mut integrator) = world("main-red", &gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(1),
-        cap: 1,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 1);
     let db = Db::new("main_red");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     // The report names no checkpoint, but the pushed branch head is the
     // candidate identity the #373 ledger keys on (resolved from
     // spawn/<agent> at consideration time).
     let candidate_sha = push_work(&base, &source, &agent, "work.txt");
     let main = source_main(&source);
-    let gates = || {
-        std::fs::read_to_string(&runs)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect::<Vec<String>>()
-    };
+    let gates = || read_lines(&runs);
     let pass = |integrator: &Integrator| {
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
     };
-
     // The first gate finds main red: one red for the source, the task's
     // host_fault with no run, no backoff, no count.
     pass(&integrator);
@@ -9135,7 +8679,6 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
             .expect("count"),
         0
     );
-
     // Told once: the red's alert.
     let news = crate::dispatch::digest::main_red_news(
         db.store
@@ -9152,7 +8695,6 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
         "{}",
         news[0].line
     );
-
     // Issue #373 changes the next pass here: the task's pushed branch head
     // is a candidate this red main's empty ledger has never probed, so the
     // fresh-SHA bypass makes the very next pass a probe under
@@ -9161,7 +8703,6 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
     // `a_fresh_candidate_sha_probes_immediately_and_the_same_sha_waits`).
     // This test keeps the interval-backoff, CPU-room and green-transition
     // coverage below; the short probe interval makes the later re-probes due.
-
     // Past the probe interval: one gate anyway, a probe, given the red
     // check; still red, so a second red record, no alert, still no count.
     integrator.red_probe_ms = 1;
@@ -9192,10 +8733,7 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
     // No settle: it would wait for the holding thread.
     integrator.pass_on(&db.store).expect("a pass");
     assert_eq!(gates().len(), 1, "no CPU room: no probe gate");
-    assert!(
-        control_records(&db, "source.main_probe").is_empty(),
-        "no probe spent"
-    );
+    assert_no_records(&db, "source.main_probe", "no probe spent");
     integrator.cpu = None;
     drop(release);
     integrator.settle();
@@ -9252,7 +8790,6 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
                                        "failures": [], "task": task}))
             .is_err()
     );
-
     // The red check passes on the base, and the gate then ends with a
     // host fault on another check: green again all the same (the gate
     // says it in any fact), and the fault recorded as usual.
@@ -9310,8 +8847,7 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
                 && item.line.contains("passes check-tests.sh again")),
         "{news:?}"
     );
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup_paths(&[&base, &dir]);
 }
 
 /// Issue #373 Option (a), end to end through the store and the integrator:
@@ -9326,7 +8862,6 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
 /// for several distinct SHAs is covered by the inline
 /// `fresh_candidate_sha_bypasses_red_probe_interval_but_ledger_sha_waits`.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn a_fresh_candidate_sha_probes_immediately_and_the_same_sha_waits() {
     let dir = std::env::temp_dir().join(format!(
         "spawn-db-main-red-fresh-sha-{}",
@@ -9347,25 +8882,17 @@ fn a_fresh_candidate_sha_probes_immediately_and_the_same_sha_waits() {
              exit 6\n"
     );
     let (base, source, scenarios, mut integrator) = world("main-red-fresh-sha", &gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(1),
-        cap: 1,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 1);
     // The feature's bypass must work against the full default hour, with no
     // sleep anywhere in this test.
     integrator.red_probe_ms = 3_600_000;
     let db = Db::new("fresh_candidate_sha");
     let mission = db.gated_mission(&source, &scenarios);
-
     // The task reports a real pushed candidate SHA on its agent branch. An
     // ephemeral assignment's agent id is derived as
     // `agent_worker_<label>_<task id>`, so read it from the board rather
     // than assuming the worker label is the branch name.
-    let task = db
-        .store
-        .task_assign(mission, "ephemeral", "fresh-one", "brief", "default")
-        .expect("assign task");
+    let task = assign_ephemeral(&db, mission, "fresh-one").expect("assign task");
     db.store.task_delivered(task, 1).expect("delivered");
     let agent = db.mission(mission)["tasks"]
         .as_array()
@@ -9376,24 +8903,11 @@ fn a_fresh_candidate_sha_probes_immediately_and_the_same_sha_waits() {
         .expect("the task's agent")
         .to_string();
     let sha = push_work(&base, &source, &agent, "work-one.txt");
-    assert!(
-        db.store
-            .task_reported_with(task, "done", Some(&sha))
-            .expect("reported")
-    );
-
-    let gates = || {
-        std::fs::read_to_string(&runs)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect::<Vec<String>>()
-    };
+    assert!(report_done(&db, task, &sha).expect("reported"));
+    let gates = || read_lines(&runs);
     let pass = |integrator: &Integrator| {
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
     };
-
     // Pass 1: no red row yet. The first gate runs with neither flag and its
     // red fact creates the source's red (alert once).
     pass(&integrator);
@@ -9403,7 +8917,6 @@ fn a_fresh_candidate_sha_probes_immediately_and_the_same_sha_waits() {
     assert_eq!(reds[0]["alert"], true, "{}", reds[0]);
     let main = source_main(&source);
     assert_eq!(gated(&db, mission).red.expect("red").main, main);
-
     // Pass 2: the task's SHA is fresh on this red main -> immediate probe
     // under RED_UNSOLVED, no BASE_CHECK, despite the hour interval and no
     // sleep. The store's due guard accepts the record via the ledger clause.
@@ -9430,7 +8943,6 @@ fn a_fresh_candidate_sha_probes_immediately_and_the_same_sha_waits() {
     assert_eq!(reds[1]["alert"], false, "{}", reds[1]);
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["probe"], true, "{record}");
-
     // Pass 3: the same SHA is now in the ledger and the interval is an hour:
     // red_holds returns Held, so no gate starts and no probe is spent.
     pass(&integrator);
@@ -9446,9 +8958,7 @@ fn a_fresh_candidate_sha_probes_immediately_and_the_same_sha_waits() {
         vec![sha],
         "the ledger keeps the single SHA (no duplicate append)"
     );
-
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup_paths(&[&base, &dir]);
 }
 
 /// Codex High CR R2 P1: in one mission the selection used to take only the
@@ -9486,108 +8996,33 @@ fn an_older_probed_task_does_not_starve_a_fresh_sha_repair_task() {
         world_base, base,
         "world() uses the tag/pid base the logs live in"
     );
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(1),
-        cap: 1,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 1);
     // Keep the red ledger interval at the full hour: Task A's repeat is Held
     // by the probed_candidates ledger, not by a short probe timer.
     integrator.red_probe_ms = 3_600_000;
     let db = Db::new("main_red_starve_r2");
     let mission = db.gated_mission(&source, &scenarios);
-
     // Task A is the older assignment (lower task id, first in mission order);
     // Task B is the newer "make main green" repair with its own pushed SHA.
-    let task_a = db
-        .store
-        .task_assign(mission, "ephemeral", "old-one", "brief", "default")
-        .expect("assign old task");
-    let task_b = db
-        .store
-        .task_assign(mission, "ephemeral", "fresh-one", "brief", "default")
-        .expect("assign fresh task");
+    let task_a = assign_ephemeral(&db, mission, "old-one").expect("assign old task");
+    let task_b = assign_ephemeral(&db, mission, "fresh-one").expect("assign fresh task");
     db.store.task_delivered(task_a, 1).expect("delivered A");
     db.store.task_delivered(task_b, 1).expect("delivered B");
-    let agent_of = |task_id: i64| -> String {
-        db.mission(mission)["tasks"]
-            .as_array()
-            .expect("tasks")
-            .iter()
-            .find(|t| t["id"] == task_id)
-            .and_then(|t| t["agent_id"].as_str())
-            .expect("the task's agent")
-            .to_string()
-    };
-    let agent_a = agent_of(task_a);
-    let agent_b = agent_of(task_b);
+    let agent_a = agent_of(&db, mission, task_a);
+    let agent_b = agent_of(&db, mission, task_b);
     let sha_a = push_work(&base, &source, &agent_a, "work-a.txt");
     let sha_b = push_work(&base, &source, &agent_b, "work-b.txt");
-    assert!(
-        db.store
-            .task_reported_with(task_a, "done", Some(&sha_a))
-            .expect("reported A")
-    );
-    assert!(
-        db.store
-            .task_reported_with(task_b, "done", Some(&sha_b))
-            .expect("reported B")
-    );
+    assert!(report_done(&db, task_a, &sha_a).expect("reported A"));
+    assert!(report_done(&db, task_b, &sha_b).expect("reported B"));
     // Each task's report commit is also its latest artifact.committed
     // checkpoint, so the R3 shared validator exercises BOTH the report
     // commit and the agent latest-checkpoint checks on this happy path.
-    checkpoint(
-        &db,
-        &ready_task(&db, task_a),
-        super::now_ms(),
-        &sha_a,
-        "tool_completed",
-    );
-    checkpoint(
-        &db,
-        &ready_task(&db, task_b),
-        super::now_ms(),
-        &sha_b,
-        "tool_completed",
-    );
-
-    let read_lines = |path: &std::path::Path| -> Vec<String> {
-        std::fs::read_to_string(path)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect()
-    };
+    checkpoint_pair(&db, task_a, &sha_a, task_b, &sha_b);
     let pass = |integrator: &Integrator| {
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
     };
-
-    // Pass 1: the oldest ready Task A is selected. No red row exists yet, so
-    // the gate runs with neither flag and its main-red fact creates the
-    // source's red (alert once).
-    pass(&integrator);
-    assert_eq!(read_lines(&runs), ["base_check= red_unsolved="]);
-    assert_eq!(control_records(&db, "source.main_red").len(), 1);
-    let main = source_main(&source);
-    assert_eq!(gated(&db, mission).red.expect("red").main, main);
-
-    // Pass 2: Task A's SHA is fresh on the new red main -> its probe runs
-    // under RED_UNSOLVED and the ledger appends [shaA].
-    pass(&integrator);
-    assert_eq!(
-        read_lines(&runs),
-        ["base_check= red_unsolved=", "base_check= red_unsolved=1"]
-    );
-    let probes = control_records(&db, "source.main_probe");
-    assert_eq!(probes.len(), 1, "A's probe spent");
-    assert_eq!(probes[0]["task"], json!(task_a));
-    assert_eq!(probes[0]["candidate"], json!(sha_a));
-    assert_eq!(
-        gated(&db, mission).red.expect("red").probed_candidates,
-        vec![sha_a.clone()],
-    );
-
+    // Passes 1-2: A establishes the red and spends the first probe.
+    red_probe_establish_a(&integrator, &db, mission, task_a, &sha_a, &runs, &source);
     // Pass 3 (the R2 P1 scenario): A is still the oldest ready task, but its
     // SHA is already in the ledger and the hour interval has not elapsed, so
     // red_holds returns Held for A. The scan must skip A and select B, whose
@@ -9595,10 +9030,10 @@ fn an_older_probed_task_does_not_starve_a_fresh_sha_repair_task() {
     // first-ready-and-return code this pass starts no gate at all.
     pass(&integrator);
     let gate_lines = read_lines(&runs);
-    assert_eq!(
-        gate_lines.len(),
+    assert_line_count(
+        &gate_lines,
         3,
-        "held older A must not starve fresh newer B: {gate_lines:?}"
+        "held older A must not starve fresh newer B: {gate_lines:?}",
     );
     assert_eq!(gate_lines[2], "base_check= red_unsolved=1");
     let probes = control_records(&db, "source.main_probe");
@@ -9633,17 +9068,12 @@ fn an_older_probed_task_does_not_starve_a_fresh_sha_repair_task() {
     // P2 wiring smoke: the third gate judged a merge whose parents include
     // B's pinned selection SHA (record and judge bind the same SHA).
     let cand_lines = read_lines(&cands);
-    assert_eq!(
-        cand_lines.len(),
-        3,
-        "one candidate log per gate: {cand_lines:?}"
-    );
+    assert_line_count(&cand_lines, 3, "one candidate log per gate: {cand_lines:?}");
     assert!(
         cand_lines[2].contains(&sha_b),
         "B's gate candidate merge lists the pinned shaB as a parent: {}",
         cand_lines[2]
     );
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -9686,47 +9116,25 @@ fn a_reported_commit_behind_the_pushed_branch_is_not_probed_under_the_report() {
         world_base, base,
         "world() uses the tag/pid base the logs live in"
     );
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(1),
-        cap: 1,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 1);
     // Keep the red ledger interval at the full hour so Task A's repeat is
     // Held by the probed_candidates ledger, not a short timer.
     integrator.red_probe_ms = 3_600_000;
     let db = Db::new("main_red_stale_pin_r3");
     let mission = db.gated_mission(&source, &scenarios);
-
     // Task A is a healthy report/push parity task (lower id, first in
     // mission order): pass 1 runs its unflagged gate and establishes the
     // source's red row; pass 2 spends its probe. Task B is the regression
     // target: report + latest checkpoint name newer B, the pushed branch
     // still points at older ancestor A.
-    let task_a = db
-        .store
-        .task_assign(mission, "ephemeral", "healthy-one", "brief", "default")
-        .expect("assign healthy task");
-    let task_b = db
-        .store
-        .task_assign(mission, "ephemeral", "stale-report-one", "brief", "default")
-        .expect("assign stale-report task");
+    let task_a = assign_ephemeral(&db, mission, "healthy-one").expect("assign healthy task");
+    let task_b =
+        assign_ephemeral(&db, mission, "stale-report-one").expect("assign stale-report task");
     db.store.task_delivered(task_a, 1).expect("delivered A");
     db.store.task_delivered(task_b, 1).expect("delivered B");
-    let agent_of = |task_id: i64| -> String {
-        db.mission(mission)["tasks"]
-            .as_array()
-            .expect("tasks")
-            .iter()
-            .find(|t| t["id"] == task_id)
-            .and_then(|t| t["agent_id"].as_str())
-            .expect("the task's agent")
-            .to_string()
-    };
-    let agent_a = agent_of(task_a);
-    let agent_b = agent_of(task_b);
-
+    let agent_a = agent_of(&db, mission, task_a);
+    let agent_b = agent_of(&db, mission, task_b);
     let sha_a = push_work(&base, &source, &agent_a, "work-a-healthy.txt");
-
     // Build B's two stacked commits in one clone. The older A is pushed as
     // the agent branch head; the newer B (a descendant of A) is the
     // report/checkpoint commit and is NOT pushed to the agent ref. B is
@@ -9734,122 +9142,21 @@ fn a_reported_commit_behind_the_pushed_branch_is_not_probed_under_the_report() {
     // validator's object-known naming passes and the exact
     // "behind the report's checkpoint" rule (not the unknown-commit rewrite)
     // is the behavior under test.
-    let b_clone = base.join("agent-b-stacked");
-    let b_clone_path = b_clone.to_string_lossy().to_string();
-    git(&["clone", "-q", &source, &b_clone_path]).expect("clone B");
-    std::fs::write(b_clone.join("work-b-old.txt"), "old\n").expect("write A_old");
-    super::tests::commit_in(&b_clone_path, "B old push");
-    let sha_old = git(&["-C", &b_clone_path, "rev-parse", "HEAD"]).expect("A_old");
-    git(&[
-        "-C",
-        &b_clone_path,
-        "push",
-        "-q",
-        "origin",
-        &format!("{sha_old}:refs/heads/spawn/{agent_b}"),
-    ])
-    .expect("push the older A as B's branch head");
-    std::fs::write(b_clone.join("work-b-new.txt"), "new\n").expect("write B_new");
-    super::tests::commit_in(&b_clone_path, "B reported checkpoint");
-    let sha_reported_b = git(&["-C", &b_clone_path, "rev-parse", "HEAD"]).expect("B_new");
-    assert!(
-        git(&[
-            "-C",
-            &b_clone_path,
-            "merge-base",
-            "--is-ancestor",
-            &sha_old,
-            &sha_reported_b,
-        ])
-        .is_ok(),
-        "A_old is an ancestor of B_new in the stacked clone"
-    );
-    git(&[
-        "-C",
-        &b_clone_path,
-        "push",
-        "-q",
-        "origin",
-        &format!("{sha_reported_b}:refs/heads/r3-checkpoint-b"),
-    ])
-    .expect("publish B_new on a side ref");
-    let mirror =
-        crate::sources::ensure_mirror(&base.join("host"), Some(&source)).expect("the mirror");
-    let mirror_git = mirror.to_string_lossy().to_string();
-    git(&[
-        "--git-dir",
-        &mirror_git,
-        "fetch",
-        "-q",
-        "--",
+    let (sha_old, sha_reported_b, _mirror_git, b_clone_path) = stacked_behind_head(
+        &base,
         &source,
-        "refs/heads/r3-checkpoint-b",
-    ])
-    .expect("B_new is known to the mirror");
-
-    assert!(
-        db.store
-            .task_reported_with(task_a, "done", Some(&sha_a))
-            .expect("reported A")
+        &agent_b,
+        "r3-checkpoint-b",
+        "B reported checkpoint",
     );
-    assert!(
-        db.store
-            .task_reported_with(task_b, "done", Some(&sha_reported_b))
-            .expect("reported B")
-    );
-    checkpoint(
-        &db,
-        &ready_task(&db, task_a),
-        super::now_ms(),
-        &sha_a,
-        "tool_completed",
-    );
-    checkpoint(
-        &db,
-        &ready_task(&db, task_b),
-        super::now_ms(),
-        &sha_reported_b,
-        "tool_completed",
-    );
-
-    let read_lines = |path: &std::path::Path| -> Vec<String> {
-        std::fs::read_to_string(path)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect()
-    };
+    assert!(report_done(&db, task_a, &sha_a).expect("reported A"));
+    assert!(report_done(&db, task_b, &sha_reported_b).expect("reported B"));
+    checkpoint_pair(&db, task_a, &sha_a, task_b, &sha_reported_b);
     let pass = |integrator: &Integrator| {
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
     };
-
-    // Pass 1: no red row yet; the oldest ready Task A runs with neither red
-    // flag and its main-red fact creates the source's red (alert once). One
-    // Ready per pass means B is not touched.
-    pass(&integrator);
-    assert_eq!(read_lines(&runs), ["base_check= red_unsolved="]);
-    assert_eq!(control_records(&db, "source.main_red").len(), 1);
-    let main = source_main(&source);
-    assert_eq!(gated(&db, mission).red.expect("red").main, main);
-
-    // Pass 2: A's report/push/checkpoint parity SHA is fresh on the red
-    // main -> its probe runs under RED_UNSOLVED and the ledger appends
-    // [shaA].
-    pass(&integrator);
-    assert_eq!(
-        read_lines(&runs),
-        ["base_check= red_unsolved=", "base_check= red_unsolved=1"]
-    );
-    let probes = control_records(&db, "source.main_probe");
-    assert_eq!(probes.len(), 1, "A's probe spent");
-    assert_eq!(probes[0]["task"], json!(task_a));
-    assert_eq!(probes[0]["candidate"], json!(sha_a));
-    assert_eq!(
-        gated(&db, mission).red.expect("red").probed_candidates,
-        vec![sha_a.clone()],
-    );
-
+    // Passes 1-2: A establishes the red and spends the first probe.
+    let main = red_probe_establish_a(&integrator, &db, mission, task_a, &sha_a, &runs, &source);
     // Pass 3 (the R3 hole): A's SHA is ledger-Held at the full interval, so
     // the scan skips A and reaches B. B's fetched head is sha_old while its
     // report and latest checkpoint name the descendant sha_reported_b: the
@@ -9858,10 +9165,10 @@ fn a_reported_commit_behind_the_pushed_branch_is_not_probed_under_the_report() {
     // gate, no probe spend naming sha_old, no ledger append, no landing.
     pass(&integrator);
     let gate_lines = read_lines(&runs);
-    assert_eq!(
-        gate_lines.len(),
+    assert_line_count(
+        &gate_lines,
         2,
-        "the stale-report B must not start a gate: {gate_lines:?}"
+        "the stale-report B must not start a gate: {gate_lines:?}",
     );
     assert_eq!(
         read_lines(&cands).len(),
@@ -9896,7 +9203,6 @@ fn a_reported_commit_behind_the_pushed_branch_is_not_probed_under_the_report() {
         stale_record["inputs"]["candidate"].is_null(),
         "the stale record carries no judged candidate"
     );
-
     let probes = control_records(&db, "source.main_probe");
     assert_eq!(probes.len(), 1, "the stale B spends no probe");
     assert_eq!(probes[0]["candidate"], json!(sha_a));
@@ -9912,10 +9218,7 @@ fn a_reported_commit_behind_the_pushed_branch_is_not_probed_under_the_report() {
     );
     // Nothing lands under B's report: no source.moved control record and
     // the source main is unchanged.
-    assert!(
-        control_records(&db, "source.moved").is_empty(),
-        "no landing happened under B's report"
-    );
+    assert_no_records(&db, "source.moved", "no landing happened under B's report");
     assert_eq!(source_main(&source), main, "main did not move");
     // The judged candidate logs are A's two gates only; sha_old (B's stale
     // branch head) never appears in any judged merge.
@@ -9929,7 +9232,6 @@ fn a_reported_commit_behind_the_pushed_branch_is_not_probed_under_the_report() {
         !cand_lines.iter().any(|line| line.contains(&sha_old)),
         "stale A was never judged as B's candidate: {cand_lines:?}"
     );
-
     // Pass 4 (recovery): push the reported B to B's agent branch. The next
     // scan validates Fresh (pushed == report == latest checkpoint) and B is
     // probed once under RED_UNSOLVED: the stale hold is transient and does
@@ -9945,10 +9247,10 @@ fn a_reported_commit_behind_the_pushed_branch_is_not_probed_under_the_report() {
     .expect("push the reported B to B's agent branch");
     pass(&integrator);
     let gate_lines = read_lines(&runs);
-    assert_eq!(
-        gate_lines.len(),
+    assert_line_count(
+        &gate_lines,
         3,
-        "B's recovery probe runs exactly one gate: {gate_lines:?}"
+        "B's recovery probe runs exactly one gate: {gate_lines:?}",
     );
     assert_eq!(gate_lines[2], "base_check= red_unsolved=1");
     let probes = control_records(&db, "source.main_probe");
@@ -9965,11 +9267,7 @@ fn a_reported_commit_behind_the_pushed_branch_is_not_probed_under_the_report() {
         "the ledger appends the validated B, never the stale A"
     );
     let cand_lines = read_lines(&cands);
-    assert_eq!(
-        cand_lines.len(),
-        3,
-        "one candidate log per gate: {cand_lines:?}"
-    );
+    assert_line_count(&cand_lines, 3, "one candidate log per gate: {cand_lines:?}");
     assert!(
         cand_lines[2].contains(&sha_reported_b),
         "B's recovery gate judges a merge listing the pinned B: {}",
@@ -9978,7 +9276,6 @@ fn a_reported_commit_behind_the_pushed_branch_is_not_probed_under_the_report() {
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["id"], json!(task_b), "{record}");
     assert_eq!(record["probe"], true, "{record}");
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -10021,103 +9318,34 @@ fn a_lost_push_of_the_recorded_checkpoint_is_recovered_by_the_red_probe_selectio
         world_base, base,
         "world() uses the tag/pid base the logs live in"
     );
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(1),
-        cap: 1,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 1);
     // Keep the red ledger interval at the full hour so Task A's repeat is
     // Held by the probed_candidates ledger, not a short timer.
     integrator.red_probe_ms = 3_600_000;
     let db = Db::new("main_red_push_again_r4");
     let mission = db.gated_mission(&source, &scenarios);
-
     // Task A is the healthy parity task that establishes the red and spends
     // the first probe; Task B is the R4 recovery target.
-    let task_a = db
-        .store
-        .task_assign(mission, "ephemeral", "healthy-one", "brief", "default")
-        .expect("assign healthy task");
-    let task_b = db
-        .store
-        .task_assign(mission, "ephemeral", "lost-push-one", "brief", "default")
-        .expect("assign lost-push task");
+    let task_a = assign_ephemeral(&db, mission, "healthy-one").expect("assign healthy task");
+    let task_b = assign_ephemeral(&db, mission, "lost-push-one").expect("assign lost-push task");
     db.store.task_delivered(task_a, 1).expect("delivered A");
     db.store.task_delivered(task_b, 1).expect("delivered B");
-    let agent_of = |task_id: i64| -> String {
-        db.mission(mission)["tasks"]
-            .as_array()
-            .expect("tasks")
-            .iter()
-            .find(|t| t["id"] == task_id)
-            .and_then(|t| t["agent_id"].as_str())
-            .expect("the task's agent")
-            .to_string()
-    };
-    let agent_a = agent_of(task_a);
-    let agent_b = agent_of(task_b);
-
+    let agent_a = agent_of(&db, mission, task_a);
+    let agent_b = agent_of(&db, mission, task_b);
     let sha_a = push_work(&base, &source, &agent_a, "work-a-healthy.txt");
-
     // B's stacked history: older sha_old is pushed as the source's
     // spawn/<agent_b> head (the pusher died before publishing the newer B);
     // sha_reported_b is the report commit and the latest checkpoint.
-    let b_clone = base.join("agent-b-stacked");
-    let b_clone_path = b_clone.to_string_lossy().to_string();
-    git(&["clone", "-q", &source, &b_clone_path]).expect("clone B");
-    std::fs::write(b_clone.join("work-b-old.txt"), "old\n").expect("write A_old");
-    super::tests::commit_in(&b_clone_path, "B old push");
-    let sha_old = git(&["-C", &b_clone_path, "rev-parse", "HEAD"]).expect("A_old");
-    git(&[
-        "-C",
-        &b_clone_path,
-        "push",
-        "-q",
-        "origin",
-        &format!("{sha_old}:refs/heads/spawn/{agent_b}"),
-    ])
-    .expect("push the older A as B's branch head");
-    std::fs::write(b_clone.join("work-b-new.txt"), "new\n").expect("write B_new");
-    super::tests::commit_in(&b_clone_path, "B recorded checkpoint");
-    let sha_reported_b = git(&["-C", &b_clone_path, "rev-parse", "HEAD"]).expect("B_new");
-    assert!(
-        git(&[
-            "-C",
-            &b_clone_path,
-            "merge-base",
-            "--is-ancestor",
-            &sha_old,
-            &sha_reported_b,
-        ])
-        .is_ok(),
-        "A_old is an ancestor of B_new in the stacked clone"
-    );
-    // Publish B on a side ref so the mirror has the objects, then point the
-    // mirror's own Bridge agent ref refs/heads/<agent_b> at B: the exact
-    // lost-push precondition sources::push_recorded guards on (mirror head
-    // == the recorded checkpoint), which makes push_again republish B.
-    git(&[
-        "-C",
-        &b_clone_path,
-        "push",
-        "-q",
-        "origin",
-        &format!("{sha_reported_b}:refs/heads/r4-checkpoint-b"),
-    ])
-    .expect("publish B_new on a side ref");
-    let mirror =
-        crate::sources::ensure_mirror(&base.join("host"), Some(&source)).expect("the mirror");
-    let mirror_git = mirror.to_string_lossy().to_string();
-    git(&[
-        "--git-dir",
-        &mirror_git,
-        "fetch",
-        "-q",
-        "--",
+    let (sha_old, sha_reported_b, mirror_git, _b_clone_path) = stacked_behind_head(
+        &base,
         &source,
-        "refs/heads/r4-checkpoint-b",
-    ])
-    .expect("B_new is known to the mirror");
+        &agent_b,
+        "r4-checkpoint-b",
+        "B recorded checkpoint",
+    );
+    // Point the mirror's own Bridge agent ref refs/heads/<agent_b> at B: the
+    // exact lost-push precondition sources::push_recorded guards on (mirror
+    // head == the recorded checkpoint), which makes push_again republish B.
     git(&[
         "--git-dir",
         &mirror_git,
@@ -10126,82 +9354,26 @@ fn a_lost_push_of_the_recorded_checkpoint_is_recovered_by_the_red_probe_selectio
         &sha_reported_b,
     ])
     .expect("the mirror's Bridge agent head holds the recorded B");
-
     let source_b_ref = format!("refs/heads/spawn/{agent_b}");
     assert_eq!(
         git(&["--git-dir", &source, "rev-parse", &source_b_ref]).expect("source B ref"),
         sha_old,
         "precondition: the remote spawn/<agent_b> still points at older A"
     );
-
-    assert!(
-        db.store
-            .task_reported_with(task_a, "done", Some(&sha_a))
-            .expect("reported A")
-    );
-    assert!(
-        db.store
-            .task_reported_with(task_b, "done", Some(&sha_reported_b))
-            .expect("reported B")
-    );
-    checkpoint(
-        &db,
-        &ready_task(&db, task_a),
-        super::now_ms(),
-        &sha_a,
-        "tool_completed",
-    );
-    checkpoint(
-        &db,
-        &ready_task(&db, task_b),
-        super::now_ms(),
-        &sha_reported_b,
-        "tool_completed",
-    );
-
-    let read_lines = |path: &std::path::Path| -> Vec<String> {
-        std::fs::read_to_string(path)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect()
-    };
+    assert!(report_done(&db, task_a, &sha_a).expect("reported A"));
+    assert!(report_done(&db, task_b, &sha_reported_b).expect("reported B"));
+    checkpoint_pair(&db, task_a, &sha_a, task_b, &sha_reported_b);
     let pass = |integrator: &Integrator| {
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
     };
-
-    // Pass 1: no red row yet; the oldest ready Task A runs with neither red
-    // flag and its main-red fact creates the source's red.
-    pass(&integrator);
-    assert_eq!(read_lines(&runs), ["base_check= red_unsolved="]);
-    assert_eq!(control_records(&db, "source.main_red").len(), 1);
-    let main = source_main(&source);
-    assert_eq!(gated(&db, mission).red.expect("red").main, main);
-
-    // Pass 2: A's report/push/checkpoint parity SHA is fresh on the red
-    // main -> its probe runs under RED_UNSOLVED and the ledger appends
-    // [shaA], so pass 3's scan skips Held A and reaches B.
-    pass(&integrator);
-    assert_eq!(
-        read_lines(&runs),
-        ["base_check= red_unsolved=", "base_check= red_unsolved=1"]
-    );
-    let probes = control_records(&db, "source.main_probe");
-    assert_eq!(probes.len(), 1, "A's probe spent");
-    assert_eq!(probes[0]["task"], json!(task_a));
-    assert_eq!(probes[0]["candidate"], json!(sha_a));
-    assert_eq!(
-        gated(&db, mission).red.expect("red").probed_candidates,
-        vec![sha_a.clone()],
-    );
-
+    // Passes 1-2: A establishes the red and spends the first probe, so pass
+    // 3's scan skips Held A and reaches B.
+    let main = red_probe_establish_a(&integrator, &db, mission, task_a, &sha_a, &runs, &source);
     // Pass 3 (the R4 recovery): B's report and latest checkpoint name B
     // while the source branch is still A and the mirror agent head is B.
     // Selection's shared recovery must push B again, re-validate Fresh and
     // probe B in this same pass - with no stale record and no A spend.
     pass(&integrator);
-
     // The guarded recovery republished B to the source with no manual push
     // after the fixture setup.
     assert_eq!(
@@ -10209,20 +9381,15 @@ fn a_lost_push_of_the_recorded_checkpoint_is_recovered_by_the_red_probe_selectio
         sha_reported_b,
         "push_again recovery republishes the recorded B to spawn/<agent_b>"
     );
-
     let gate_lines = read_lines(&runs);
-    assert_eq!(
-        gate_lines.len(),
+    assert_line_count(
+        &gate_lines,
         3,
-        "the recovered B probe runs exactly one gate: {gate_lines:?}"
+        "the recovered B probe runs exactly one gate: {gate_lines:?}",
     );
     assert_eq!(gate_lines[2], "base_check= red_unsolved=1");
     let cand_lines = read_lines(&cands);
-    assert_eq!(
-        cand_lines.len(),
-        3,
-        "one candidate log per gate: {cand_lines:?}"
-    );
+    assert_line_count(&cand_lines, 3, "one candidate log per gate: {cand_lines:?}");
     assert!(
         cand_lines[2].contains(&sha_reported_b),
         "B's recovered gate judges the pinned B: {}",
@@ -10232,7 +9399,6 @@ fn a_lost_push_of_the_recorded_checkpoint_is_recovered_by_the_red_probe_selectio
         !cand_lines.iter().any(|line| line.contains(&sha_old)),
         "stale A is never judged as B's candidate: {cand_lines:?}"
     );
-
     let probes = control_records(&db, "source.main_probe");
     assert_eq!(probes.len(), 2, "B's recovered B spends the second probe");
     assert_eq!(probes[1]["task"], json!(task_b));
@@ -10251,7 +9417,6 @@ fn a_lost_push_of_the_recorded_checkpoint_is_recovered_by_the_red_probe_selectio
         !ledger.iter().any(|candidate| candidate == &json!(sha_old)),
         "the stale branch head A is never appended: {ledger:?}"
     );
-
     // Recovery succeeded: B is accounted neither stale nor moved/landed.
     assert!(
         !control_records(&db, "task.gated")
@@ -10259,16 +9424,11 @@ fn a_lost_push_of_the_recorded_checkpoint_is_recovered_by_the_red_probe_selectio
             .any(|record| { record["id"] == json!(task_b) && record["verdict"] == "stale" }),
         "a recoverable lost push must not write B a stale verdict"
     );
-    assert!(
-        control_records(&db, "source.moved").is_empty(),
-        "no landing in this probe pass"
-    );
+    assert_no_records(&db, "source.moved", "no landing in this probe pass");
     assert_eq!(source_main(&source), main, "main did not move");
-
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["id"], json!(task_b), "{record}");
     assert_eq!(record["probe"], true, "{record}");
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -10285,42 +9445,25 @@ fn base_disagreements_never_reach_the_cap() {
                     echo '| stage gate aborted 12003ms base: 011.sh again (unsolved needs two runs that agree)'\n\
                     exit 4\n";
     let (base, source, scenarios, mut integrator) = world("base-disagrees-cap", gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(1),
-        cap: 2,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_secs(1), 2);
     let db = Db::new("base_disagrees_cap");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
     let mut due = None;
     for round in 0..4 {
-        if let Some(due) = due {
-            let left = due - super::now_ms();
-            if left > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    u64::try_from(left).unwrap_or(0) + 50,
-                ));
-            }
-        }
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        wait_until_due(due);
+        integrator.pass_settle(&db.store).expect("a pass");
         let record = last_verdict(&db).0;
         assert_eq!(record["verdict"], "host_fault", "round {round}: {record}");
         assert_eq!(record["evidence"], "base_disagrees", "{record}");
         due = record["due_ms"].as_i64();
     }
-    assert_eq!(
-        db.store
-            .task_host_faults(task, 0, &source_main(&source))
-            .expect("count"),
+    assert_task_host_faults(
+        &db,
+        task,
+        &source_main(&source),
         0,
-        "a base's disagreement is not counted"
+        "a base's disagreement is not counted",
     );
     let after = gated(&db, mission);
     assert_eq!(after.gate_aborts, 0);
@@ -10341,15 +9484,9 @@ fn a_mission_without_the_test_database_has_no_host_faults() {
     let (base, source, scenarios, integrator) = world("host-fault-no-db", gate);
     std::fs::write(scenarios.join(super::NO_TEST_DATABASE), "").expect("the marker");
     let db = Db::new("host_fault_no_db");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["id"], task);
     assert_eq!(record["verdict"], "rejected", "{record}");
@@ -10370,9 +9507,7 @@ fn a_mission_without_the_test_database_has_no_host_faults() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_base_that_disagrees_with_itself_is_a_host_fault_judged_again() {
-    let dir = std::env::temp_dir().join(format!("spawn-db-base-disagrees-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
+    let dir = scratch_dir("spawn-db-base-disagrees");
     let runs = dir.join("runs");
     let runs_path = runs.display();
     let template = r#"
@@ -10411,32 +9546,18 @@ printf '{"verdict":"accepted"}\n' >"$SPAWN_GATE_VERDICT"
 "#;
     let gate = template.replace("RUNS", &runs_path.to_string());
     let (base, source, scenarios, mut integrator) = world("base-disagrees-pass", &gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_secs(2),
-        cap: super::HOST_FAULT_CAP,
-    };
+    integrator.judge.host = host_settings(
+        None,
+        std::time::Duration::from_secs(2),
+        super::HOST_FAULT_CAP,
+    );
     let db = Db::new("base_disagrees_pass");
-    let mission = db.gated_mission(&source, &scenarios);
-    let _task = db.reported_task(mission, "w");
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let (mission, _task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
     let count =
         || std::fs::read_to_string(&runs).map_or(0, |text| text.trim().parse::<u32>().unwrap_or(0));
     let pass = || {
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
-    };
-    let wait_until = |due: i64| {
-        let left = due - super::now_ms();
-        if left > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(
-                u64::try_from(left).unwrap_or(0) + 50,
-            ));
-        }
+        integrator.pass_settle(&db.store).expect("a pass");
     };
     let state = |db: &Db| {
         let after = gated(db, mission);
@@ -10450,7 +9571,6 @@ printf '{"verdict":"accepted"}\n' >"$SPAWN_GATE_VERDICT"
             )
             .expect("clear abort backoff between compressed runs");
     };
-
     // (1) Run 1: the base disagreed with itself.
     pass();
     assert_eq!(count(), 1);
@@ -10502,13 +9622,11 @@ printf '{"verdict":"accepted"}\n' >"$SPAWN_GATE_VERDICT"
         Some(0),
         "the first in a row is no alert"
     );
-
     // (2) Held until its due time, then judged again.
     pass();
     assert_eq!(count(), 1, "not judged again before due_ms");
     assert_eq!(last_verdict(&db).1, event);
-    wait_until(at + 2000);
-
+    wait_until_due(Some(at + 2000));
     // (3) Run 2: the second in a row, the backoff doubled, no escalation.
     pass();
     assert_eq!(count(), 2);
@@ -10531,11 +9649,10 @@ printf '{"verdict":"accepted"}\n' >"$SPAWN_GATE_VERDICT"
         Some(0),
         "a base disagreement is no escalation"
     );
-
     // (4) Run 3: three in a row, the alert, and no halt.
     pass();
     assert_eq!(count(), 2, "held again, for the doubled backoff");
-    wait_until(at + 4000);
+    wait_until_due(Some(at + 4000));
     pass();
     let (record, alert_event, at) = last_verdict(&db);
     assert_eq!(record["verdict"], "host_fault", "{record}");
@@ -10552,10 +9669,9 @@ printf '{"verdict":"accepted"}\n' >"$SPAWN_GATE_VERDICT"
     assert_eq!(alerts.as_array().map(Vec::len), Some(1), "{alerts}");
     assert_eq!(alerts[0]["event_id"], alert_event);
     assert_eq!(alerts[0]["scenario"], "011.sh");
-
     // (5) Control: a real harness error on the base is an abort, counts,
     // and ends both runs.
-    wait_until(at + 8000);
+    wait_until_due(Some(at + 8000));
     pass();
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["verdict"], "aborted", "{record}");
@@ -10575,7 +9691,6 @@ printf '{"verdict":"accepted"}\n' >"$SPAWN_GATE_VERDICT"
     assert_eq!(record["verdict"], "aborted", "1, then 2 is an abort too");
     assert_eq!(gated(&db, mission).gate_aborts, 2);
     assert!(gated(&db, mission).halted.is_none());
-
     // Run 6 accepts and lands, ending both runs.
     clear_abort_due();
     pass();
@@ -10592,10 +9707,8 @@ printf '{"verdict":"accepted"}\n' >"$SPAWN_GATE_VERDICT"
         (0, 0, 0)
     );
     assert!(after.halted.is_none());
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup_paths(&[&base, &dir]);
 }
-
 // --- the owner's hold (objective 034) --------------------------------
 
 /// A stub gate that accepts every candidate.
@@ -10664,9 +9777,7 @@ fn a_landing_on_a_held_source_pushes_nothing_and_waits_once_per_hold() {
     let (base, source, scenarios, integrator) = world("held-landing", "exit 1\n");
     let db = Db::new("held_landing");
     let b0 = source_main(&source);
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "l");
-    let work = push_work(&base, &source, &agent_of(&db, mission, task), "w.txt");
+    let (mission, task, work) = seed_work_push(&db, &base, &source, &scenarios, "l", "w.txt");
     db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
                       "verdict": "accepted", "base": b0, "candidate": work}));
     let held = hold(&db, &source, 600);
@@ -10715,7 +9826,6 @@ fn a_landing_already_under_main_is_recorded_landed_under_a_hold() {
                       "verdict": "accepted", "base": b0, "candidate": c1}));
     hold(&db, &source, 600);
     crate::sources::ensure_mirror(&integrator.judge.root, Some(&source)).expect("mirror");
-
     integrator.pass_on(&db.store).expect("a pass");
     assert_eq!(task_state(&db, mission, task), "landed");
     assert!(task_records(&db, "task.held", task).is_empty());
@@ -10781,9 +9891,7 @@ fn a_task_waiting_behind_a_hold_ends_nothing_early() {
     let db = Db::new("held_step");
     let b0 = source_main(&source);
     let a = objective_mission(&db, &base, &source, &scenarios, "rh", 2);
-    integrator
-        .pass_on(&db.store)
-        .expect("objective 1 is assigned");
+    pass_on_ok(&integrator, &db, "objective 1 is assigned");
     let tasks = |mission: i64| db.mission(mission)["tasks"].as_array().map_or(0, Vec::len);
     assert_eq!(tasks(a), 1);
     let first = db.mission(a)["tasks"][0]["id"].as_i64().expect("its task");
@@ -10792,19 +9900,14 @@ fn a_task_waiting_behind_a_hold_ends_nothing_early() {
     let work = push_work(&base, &source, &agent_of(&db, a, first), "a.txt");
     db.record(&json!({"type": "task.gated", "id": first, "revision": 0,
                       "verdict": "accepted", "base": b0, "candidate": work}));
-    let c = db.gated_mission(&source, &scenarios);
-    let ready = db.reported_task(c, "c");
-    let pushed = push_work(&base, &source, &agent_of(&db, c, ready), "c.txt");
+    let (c, ready, pushed) = seed_work_push(&db, &base, &source, &scenarios, "c", "c.txt");
     let held = hold(&db, &source, 600);
     std::fs::write(
         base.join("backlog-rh").join("002.json"),
         r#"{"id": 2, "title": "Two", "prompt": "Do two."}"#,
     )
     .expect("objective 2");
-
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass under the hold");
+    pass_on_ok(&integrator, &db, "a pass under the hold");
     assert_eq!(
         tasks(a),
         2,
@@ -10861,40 +9964,27 @@ fn after_the_release_a_waiting_task_lands_or_is_judged_again_on_a_moved_main() {
     let (base, source, scenarios, integrator) = world("held-release", ACCEPTING_GATE);
     let db = Db::new("held_release");
     let b0 = source_main(&source);
-    let mission = db.gated_mission(&source, &scenarios);
-    let first = db.reported_task(mission, "one");
-    push_work(&base, &source, &agent_of(&db, mission, first), "one.txt");
+    let (mission, first, _sha) = seed_work_push(&db, &base, &source, &scenarios, "one", "one.txt");
     hold(&db, &source, 600);
-    integrator
-        .pass_on(&db.store)
-        .expect("judged under the hold");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "judged under the hold");
     assert_eq!(verdicts(&db, first), ["accepted"]);
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass under the hold");
+    pass_on_ok(&integrator, &db, "a pass under the hold");
     assert_eq!(task_state(&db, mission, first), "landing");
     assert_eq!(task_records(&db, "task.held", first).len(), 1);
     assert_eq!(source_main(&source), b0);
     let released = db.store.source_release(&source).expect("the release");
     assert_eq!(released["waiting"], json!([first]));
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass after the release");
+    pass_on_ok(&integrator, &db, "the pass after the release");
     assert_eq!(task_state(&db, mission, first), "landed");
     let (release, _) = source_records(&db, "source.released")[0].clone();
     assert!(task_records(&db, "task.landed", first)[0] > release);
     let landed = source_main(&source);
     assert_ne!(landed, b0);
-
     // Held again; the owner moves main and records it; then the release.
     let second = db.reported_task(mission, "two");
     push_work(&base, &source, &agent_of(&db, mission, second), "two.txt");
     hold(&db, &source, 600);
-    integrator
-        .pass_on(&db.store)
-        .expect("judged under the hold");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "judged under the hold");
     assert_eq!(task_state(&db, mission, second), "landing");
     let deployed = main_moves(&base, &source, "deploy.txt");
     assert_eq!(
@@ -10904,19 +9994,14 @@ fn after_the_release_a_waiting_task_lands_or_is_judged_again_on_a_moved_main() {
         1
     );
     db.store.source_release(&source).expect("the release");
-    integrator
-        .pass_on(&db.store)
-        .expect("its landing finds main moved");
+    pass_on_ok(&integrator, &db, "its landing finds main moved");
     assert_eq!(verdicts(&db, second), ["accepted", "stale"]);
     assert_eq!(
         task_state(&db, mission, second),
         "reported",
         "judged again, not discarded"
     );
-    integrator
-        .pass_on(&db.store)
-        .expect("judged again on the new main");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "judged again on the new main");
     assert_eq!(verdicts(&db, second), ["accepted", "stale", "accepted"]);
     assert_eq!(task_state(&db, mission, second), "landed");
     assert_eq!(parent(&[&source], &source_main(&source), 1), deployed);
@@ -10938,20 +10023,14 @@ fn an_expired_hold_is_recorded_before_anything_lands_once() {
     let (base, source, scenarios, integrator) = world("held-expired", "exit 1\n");
     let db = Db::new("held_expired");
     let b0 = source_main(&source);
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "l");
-    let work = push_work(&base, &source, &agent_of(&db, mission, task), "w.txt");
+    let (mission, task, work) = seed_work_push(&db, &base, &source, &scenarios, "l", "w.txt");
     db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
                       "verdict": "accepted", "base": b0, "candidate": work}));
     let held = hold(&db, &source, 1);
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass under the hold");
+    pass_on_ok(&integrator, &db, "a pass under the hold");
     assert_eq!(task_state(&db, mission, task), "landing");
     std::thread::sleep(std::time::Duration::from_millis(1200));
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass after its bound");
+    pass_on_ok(&integrator, &db, "the pass after its bound");
     let expired = source_records(&db, "source.hold_expired");
     assert_eq!(expired.len(), 1);
     let (event, record) = &expired[0];
@@ -10968,7 +10047,6 @@ fn an_expired_hold_is_recorded_before_anything_lands_once() {
     assert_eq!(source_records(&db, "source.hold_expired").len(), 1, "once");
     let _ = std::fs::remove_dir_all(&base);
 }
-
 // Objective 21: the owner's landings (`spawn mission push`), step 0.
 
 /// A gated mission on `source` whose baseline is `baseline` (its first
@@ -11055,7 +10133,6 @@ fn an_owner_landing_is_applied_before_the_baseline_check() {
     let commit = owner_commit(&base, &source, "CONTRACT.md", "v1\n", "owner: the contract");
     assert_eq!(source_main(&source), b0, "the request moves no branch");
     let request = owner_request(&db, &source, &commit);
-
     integrator.pass_on(&db.store).expect("a pass");
     assert_eq!(source_main(&source), commit, "a fast-forward to the commit");
     let moved = control_records(&db, "source.moved");
@@ -11077,16 +10154,11 @@ fn an_owner_landing_is_applied_before_the_baseline_check() {
         db.store.source_pushes_pending().expect("pending"),
         json!([])
     );
-
     for _ in 0..2 {
         integrator.pass_on(&db.store).expect("another pass");
     }
     assert!(halted(&db, mission).is_null(), "{}", halted(&db, mission));
-    assert_eq!(
-        control_records(&db, "source.moved").len(),
-        1,
-        "applied once"
-    );
+    assert_record_count(&db, "source.moved", 1, "applied once");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -11105,7 +10177,6 @@ fn an_owner_landing_on_a_main_that_moved_is_a_merge() {
     let b1 = main_moves(&base, &source, "landed.txt");
     assert_eq!(db.store.source_moved(&source, &b0, &b1).expect("moved"), 1);
     let request = owner_request(&db, &source, &commit);
-
     integrator.pass_on(&db.store).expect("a pass");
     let main = source_main(&source);
     assert_eq!(parent(&[&source], &main, 1), b1, "first parent: main");
@@ -11179,7 +10250,6 @@ fn a_conflicting_owner_landing_is_refused_and_moves_nothing() {
     let request = owner_request(&db, &source, &commit);
     let missing = "0123456789abcdef0123456789abcdef01234567";
     let absent = owner_request(&db, &source, missing);
-
     integrator.pass_on(&db.store).expect("a pass");
     assert_eq!(source_main(&source), b1, "main stays");
     let refused = control_records(&db, "source.push_refused");
@@ -11233,7 +10303,6 @@ fn a_pending_owner_landing_holds_the_baseline_halt_of_its_source_only() {
     main_moves(&base_b, &source_b, "behind-b.txt");
     let commit = owner_commit(&base_a, &source_a, "CONTRACT.md", "v1\n", "owner: contract");
     let request = owner_request(&db, &source_a, &commit);
-
     let held = super::owner::pending_by_source(&db.store).expect("pending");
     assert_eq!(held.get(&source_a), Some(&request));
     assert_eq!(held.len(), 1);
@@ -11248,7 +10317,6 @@ fn a_pending_owner_landing_holds_the_baseline_halt_of_its_source_only() {
         "another source is not held: {}",
         halted(&db, b)
     );
-
     integrator.pass_on(&db.store).expect("a pass");
     assert_eq!(source_main(&source_a), commit, "applied");
     let moved = control_records(&db, "source.moved");
@@ -11288,15 +10356,10 @@ fn an_objective_solved_on_the_base_ends_its_task_without_a_rejection() {
     let task = objective_task(&db, mission, 23);
     db.store.task_delivered(task.id, 1).expect("delivered");
     assert!(db.store.task_reported(task.id, "done").expect("reported"));
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let agent = first_agent(&db, mission);
     let base_commit = source_main(&source);
     push_work(&base, &source, &agent, "work.txt");
-
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     let solved = control_records(&db, "objective.solved");
     assert_eq!(solved.len(), 1, "{solved:?}");
     assert_eq!(solved[0]["objective"], json!(23));
@@ -11313,10 +10376,7 @@ fn an_objective_solved_on_the_base_ends_its_task_without_a_rejection() {
     assert_eq!(cancelled.len(), 1, "{cancelled:?}");
     assert_eq!(cancelled[0]["id"], json!(task.id));
     assert!(cancelled[0]["solved"].is_number(), "{}", cancelled[0]);
-    assert!(
-        control_records(&db, "task.gated").is_empty(),
-        "no rejection is recorded"
-    );
+    assert_no_records(&db, "task.gated", "no rejection is recorded");
     let after = gated(&db, mission);
     assert_eq!((after.gate_rejections, after.gate_aborts), (0, 0));
     assert!(db.mission(mission)["halted"].is_null());
@@ -11353,10 +10413,7 @@ fn an_objective_solved_on_the_base_is_solved_unless_the_backlog_reads_it_recurri
         let task = objective_task(&db, mission, 23);
         db.store.task_delivered(task.id, 1).expect("delivered");
         assert!(db.store.task_reported(task.id, "done").expect("reported"));
-        let agent = db.mission(mission)["tasks"][0]["agent_id"]
-            .as_str()
-            .expect("the task's agent")
-            .to_string();
+        let agent = first_agent(&db, mission);
         push_work(&base, &source, &agent, "work.txt");
         let backlog = base.join("backlog");
         match case {
@@ -11372,9 +10429,7 @@ fn an_objective_solved_on_the_base_is_solved_unless_the_backlog_reads_it_recurri
             )
             .expect("recurring"),
         }
-
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
         let solved = control_records(&db, "objective.solved");
         let rejected = control_records(&db, "task.gated");
         let after = gated(&db, mission);
@@ -11417,10 +10472,7 @@ fn an_objective_task_whose_work_changes_nothing_is_judged_not_rejected() {
     let task = objective_task(&db, mission, 23);
     db.store.task_delivered(task.id, 1).expect("delivered");
     assert!(db.store.task_reported(task.id, "done").expect("reported"));
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let agent = first_agent(&db, mission);
     // A branch with a commit that changes no file: main's tree.
     let clone = base.join("empty-work");
     let clone_path = clone.to_string_lossy().to_string();
@@ -11444,9 +10496,7 @@ fn an_objective_task_whose_work_changes_nothing_is_judged_not_rejected() {
         &format!("HEAD:refs/heads/spawn/{agent}"),
     ])
     .expect("push the agent's branch");
-
-    integrator.pass_on(&db.store).expect("a pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a pass");
     assert!(
         control_records(&db, "task.gated").is_empty(),
         "not rejected at once: {:?}",
@@ -11478,7 +10528,6 @@ fn the_owners_hold_keeps_a_moved_main_from_halting() {
         .expect("held");
     drop(lock);
     let moved = main_moves(&base, &source, "owner-push.txt");
-
     integrator.pass_on(&db.store).expect("a pass");
     assert!(
         halted(&db, mission).is_null(),
@@ -11491,7 +10540,6 @@ fn the_owners_hold_keeps_a_moved_main_from_halting() {
         b0.as_str(),
         "nothing is judged against it"
     );
-
     // Then the move is recorded, as `spawn mission moved` does, and the
     // hold released: the mission takes the owner's main.
     assert_eq!(
@@ -11522,7 +10570,6 @@ fn a_main_move_is_recorded_over_a_halt_that_says_so() {
     db.record(&json!({"type": "mission.halted", "id": other,
                       "reason": "three gate rejections in a row"}));
     let moved = main_moves(&base, &source, "owner-push.txt");
-
     integrator.pass_on(&db.store).expect("a pass");
     assert!(
         halted(&db, mission)
@@ -11567,16 +10614,7 @@ fn an_owner_landing_whose_record_was_lost_is_recorded_from_where_it_began() {
     let commit = owner_commit(&base, &source, "CONTRACT.md", "v1\n", "owner: the contract");
     let request = owner_request(&db, &source, &commit);
     // The move went out; its record did not.
-    git(&[
-        "--git-dir",
-        &source,
-        "update-ref",
-        "refs/heads/main",
-        &commit,
-        &b0,
-    ])
-    .expect("moved");
-
+    move_main_ref(&source, &commit, Some(&b0)).expect("moved");
     integrator.pass_on(&db.store).expect("a pass");
     let moved = control_records(&db, "source.moved");
     assert_eq!(moved.len(), 1, "{moved:?}");
@@ -11585,7 +10623,6 @@ fn an_owner_landing_whose_record_was_lost_is_recorded_from_where_it_began() {
     assert_eq!(moved[0]["to"], commit.as_str());
     assert_eq!(db.mission(mission)["baseline"], commit.as_str());
     assert!(halted(&db, mission).is_null(), "{}", halted(&db, mission));
-
     // The same commit again: main holds it, nothing moves.
     let again = owner_request(&db, &source, &commit);
     integrator.pass_on(&db.store).expect("another pass");
@@ -11613,27 +10650,14 @@ fn an_owner_landing_main_holds_already_is_refused_while_a_mission_is_behind() {
     let commit = owner_commit(&base, &source, "CONTRACT.md", "v1\n", "owner: the contract");
     // The push went out by hand: main moves with no record, and the pass
     // halts the mission behind it.
-    git(&[
-        "--git-dir",
-        &source,
-        "update-ref",
-        "refs/heads/main",
-        &commit,
-        &b0,
-    ])
-    .expect("moved");
+    move_main_ref(&source, &commit, Some(&b0)).expect("moved");
     integrator.pass_on(&db.store).expect("a pass");
     let halt = halted(&db, mission);
-    assert!(
-        halt.as_str()
-            .is_some_and(|reason| reason.contains("but the last landing left")),
-        "{halt}"
-    );
+    assert_str_contains(&halt, "but the last landing left", "{halt}");
     let halt_record = control_records(&db, "mission.halted")
         .pop()
         .expect("the halt's record");
     assert_eq!(halt_record["cause"], json!("main_moved"), "{halt_record}");
-
     // The owner asks for the commit main holds already.
     let request = owner_request(&db, &source, &commit);
     integrator.pass_on(&db.store).expect("another pass");
@@ -11708,7 +10732,6 @@ fn a_drain_lets_the_running_gate_land_and_starts_none() {
     integrator.pass_on(&db.store).expect("the first pass");
     assert_eq!(wait_started(&marks, 1).len(), 1, "A's gate runs");
     let mark = last_event(&db);
-
     integrator.begin_drain(Some(&db.store), 7200);
     assert!(integrator.draining());
     assert_eq!(
@@ -11718,9 +10741,7 @@ fn a_drain_lets_the_running_gate_land_and_starts_none() {
     let b_task = db.reported_task(b, "b1");
     push_work(&base_b, &source_b, &agent_of(&db, b, b_task), "b1.txt");
     for _ in 0..3 {
-        integrator
-            .pass_on(&db.store)
-            .expect("a pass while draining");
+        pass_on_ok(&integrator, &db, "a pass while draining");
         assert!(
             !integrator.drained(Some(&db.store), true),
             "not drained while A's gate runs"
@@ -11728,7 +10749,6 @@ fn a_drain_lets_the_running_gate_land_and_starts_none() {
     }
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert_eq!(started(&marks).len(), 1, "no gate starts while draining");
-
     std::fs::write(marks.join("release"), "").expect("release");
     let deadline = std::time::Instant::now() + std::time::Duration::from_mins(1);
     loop {
@@ -11785,9 +10805,7 @@ fn a_drain_at_its_bound_stops_the_gate_and_records_nothing_for_it() {
     );
     let (base, source, scenarios, integrator) = world("drain-bound", &gate);
     let db = Db::new("drain_bound");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w1");
-    push_work(&base, &source, &agent_of(&db, mission, task), "w1.txt");
+    let (mission, task, _sha) = seed_work_push(&db, &base, &source, &scenarios, "w1", "w1.txt");
     integrator.pass_on(&db.store).expect("the first pass");
     assert_eq!(wait_started(&marks, 1).len(), 1, "the gate runs");
     let pid: u32 = std::fs::read_to_string(marks.join("pid"))
@@ -11795,7 +10813,6 @@ fn a_drain_at_its_bound_stops_the_gate_and_records_nothing_for_it() {
         .trim()
         .parse()
         .expect("a pid");
-
     integrator.begin_drain(Some(&db.store), 1);
     let now = std::time::Instant::now();
     assert!(!integrator.drain_expired(now));
@@ -11811,7 +10828,7 @@ fn a_drain_at_its_bound_stops_the_gate_and_records_nothing_for_it() {
     }
     assert!(super::warm::exited_unreaped(pid), "the gate {pid} is gone");
     std::thread::sleep(std::time::Duration::from_secs(1));
-    assert!(control_records(&db, "task.gated").is_empty(), "no verdict");
+    assert_no_records(&db, "task.gated", "no verdict");
     assert_eq!(db.mission(mission)["tasks"][0]["state"], "reported");
     assert!(control_records(&db, "integrator.drained").is_empty());
     for path in [base, marks] {
@@ -11836,9 +10853,7 @@ fn a_drain_at_its_bound_leaves_a_units_gate_for_the_next_integrator() {
     let units = StopUnits(base.join("host"));
     let first = first.with_units(true);
     let db = Db::new("drain_units");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w1");
-    push_work(&base, &source, &agent_of(&db, mission, task), "w1.txt");
+    let (mission, task, _sha) = seed_work_push(&db, &base, &source, &scenarios, "w1", "w1.txt");
     first.pass_on(&db.store).expect("the first pass");
     assert_eq!(wait_started(&marks, 1).len(), 1, "the gate runs");
     first.begin_drain(Some(&db.store), 1);
@@ -11851,10 +10866,7 @@ fn a_drain_at_its_bound_leaves_a_units_gate_for_the_next_integrator() {
         ]
     );
     std::thread::sleep(std::time::Duration::from_millis(500));
-    assert!(
-        control_records(&db, "task.gated").is_empty(),
-        "no verdict yet"
-    );
+    assert_no_records(&db, "task.gated", "no verdict yet");
     let second = Integrator::new(
         base.join("host"),
         first.judge.gate.clone(),
@@ -11928,31 +10940,18 @@ fn a_task_waits_for_the_controller_of_the_owners_landing() {
     // deploy/controller.sh's layout: controllers/<name>-<commit>, and
     // controllers/<name>, the symlink the mission's gate names.
     let controllers = base.join("controllers");
-    let deploy = |commit: &str| {
-        std::fs::create_dir_all(controllers.join(format!("spawn-{commit}/rsi/scenarios")))
-            .expect("a controller");
-        let next = controllers.join("spawn.next");
-        let _ = std::fs::remove_file(&next);
-        std::os::unix::fs::symlink(format!("spawn-{commit}"), &next).expect("link");
-        std::fs::rename(&next, controllers.join("spawn")).expect("switch");
-    };
-    deploy(&m0);
-    let mission = db.gated_mission(&source, &controllers.join("spawn/rsi/scenarios"));
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
+    deploy_controller(&controllers, &m0);
+    let (mission, task, agent) = reported_w(&db, &source, &controllers.join("spawn/rsi/scenarios"));
     push_work(&base, &source, &agent, "work.txt");
     let commit = owner_commit(&base, &source, "CONTRACT.md", "v1\n", "owner: the contract");
     owner_request(&db, &source, &commit);
-
     integrator.pass_on(&db.store).expect("the landing's pass");
     assert_eq!(
         source_main(&source),
         commit,
         "the owner's landing moved main"
     );
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass before the deploy");
+    pass_on_ok(&integrator, &db, "a pass before the deploy");
     integrator.pass_on(&db.store).expect("another");
     assert!(
         integrator.running.borrow().is_empty() && started(&marks).is_empty(),
@@ -11967,11 +10966,8 @@ fn a_task_waits_for_the_controller_of_the_owners_landing() {
             .contains(&(task, super::Wait::Controller)),
         "the wait is said (once: the set holds it)"
     );
-
-    deploy(&commit);
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass after the deploy");
+    deploy_controller(&controllers, &commit);
+    pass_on_ok(&integrator, &db, "the pass after the deploy");
     let judged = wait_started(&marks, 1);
     assert_eq!(judged.len(), 1, "{judged:?}");
     std::fs::write(marks.join("release"), "").expect("release");
@@ -11992,10 +10988,7 @@ fn a_task_waits_for_the_controller_of_the_owners_landing() {
     let next = db.reported_task(mission, "w2");
     let next_agent = agent_of(&db, mission, next);
     push_work(&base, &source, &next_agent, "next.txt");
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass after the landing");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the pass after the landing");
     assert_eq!(verdicts(&db, next), vec!["accepted"], "judged, not held");
     assert!(
         !integrator
@@ -12004,8 +10997,7 @@ fn a_task_waits_for_the_controller_of_the_owners_landing() {
             .contains(&(next, super::Wait::Controller))
     );
     drop(release);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// P22, on the store: a gated mission's reported task waits while the
@@ -12021,44 +11013,16 @@ fn the_controller_behind_alert_fires_once_and_clears_after_the_deploy() {
     let db = Db::new("controller_alert");
     let m0 = source_main(&source);
     let controllers = base.join("controllers");
-    let deploy = |commit: &str| {
-        std::fs::create_dir_all(controllers.join(format!("spawn-{commit}/rsi/scenarios")))
-            .expect("a controller");
-        let next = controllers.join("spawn.next");
-        let _ = std::fs::remove_file(&next);
-        std::os::unix::fs::symlink(format!("spawn-{commit}"), &next).expect("link");
-        std::fs::rename(&next, controllers.join("spawn")).expect("switch");
-    };
-    deploy(&m0);
+    deploy_controller(&controllers, &m0);
     let mission = db.gated_mission(&source, &controllers.join("spawn/rsi/scenarios"));
     db.reported_task(mission, "w");
-    let (mut settings, _) = crate::alerts::Settings::from_env();
-    settings.check_ms = 1;
-    settings.integrator_down_ms = 0;
-    settings.controller_behind_ms = 300;
-    settings.memory_low_mb = 0;
-    settings.tmpfs_high_mb = 0;
-    settings.disk_low_gb = 0;
-    settings.test_log = None;
-    settings.live_log = None;
-    let mut monitor = crate::alerts::Monitor::with(settings);
+    let mut monitor = retire_test_monitor();
     let mut check = || {
         std::thread::sleep(std::time::Duration::from_millis(5));
         monitor.check(&db.store).expect("a check");
     };
     let past_the_bound = || std::thread::sleep(std::time::Duration::from_millis(400));
-    let alerts = || -> Vec<Value> {
-        db.store
-            .alerts(0)
-            .expect("the alerts")
-            .as_array()
-            .expect("alerts")
-            .iter()
-            .filter(|row| row["kind"] == "controller_behind")
-            .cloned()
-            .collect()
-    };
-
+    let alerts = || controller_behind_alerts(&db);
     // Main is the controller's commit, then past it by a push that is
     // no owner's landing: nothing, however long.
     check();
@@ -12082,8 +11046,7 @@ fn the_controller_behind_alert_fires_once_and_clears_after_the_deploy() {
     assert_eq!(fired[0]["subject"], format!("mission #{mission}"));
     assert_eq!(fired[0]["evidence"]["controller"], m0.as_str());
     assert_eq!(fired[0]["evidence"]["landed"], m1.as_str());
-
-    deploy(&m1);
+    deploy_controller(&controllers, &m1);
     check();
     let cleared = alerts();
     assert_eq!(cleared.len(), 1, "{cleared:?}");
@@ -12111,31 +11074,19 @@ fn a_controller_from_before_the_rewrite_holds_the_task_through_the_map() {
         .commit_map_load(&[(old.clone(), Some(m0.clone())), (dropped.clone(), None)])
         .expect("the map");
     let controllers = base.join("controllers");
-    let deploy = |commit: &str| {
-        std::fs::create_dir_all(controllers.join(format!("spawn-{commit}/rsi/scenarios")))
-            .expect("a controller");
-        let next = controllers.join("spawn.next");
-        let _ = std::fs::remove_file(&next);
-        std::os::unix::fs::symlink(format!("spawn-{commit}"), &next).expect("link");
-        std::fs::rename(&next, controllers.join("spawn")).expect("switch");
-    };
-    deploy(&old);
-    let mission = db.gated_mission(&source, &controllers.join("spawn/rsi/scenarios"));
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
+    deploy_controller(&controllers, &old);
+    let (_mission, task, agent) =
+        reported_w(&db, &source, &controllers.join("spawn/rsi/scenarios"));
     push_work(&base, &source, &agent, "work.txt");
     let commit = owner_commit(&base, &source, "CONTRACT.md", "v1\n", "owner: the contract");
     owner_request(&db, &source, &commit);
-
     integrator.pass_on(&db.store).expect("the landing's pass");
     assert_eq!(
         source_main(&source),
         commit,
         "the owner's landing moved main"
     );
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass before the deploy");
+    pass_on_ok(&integrator, &db, "a pass before the deploy");
     assert!(
         integrator.running.borrow().is_empty() && started(&marks).is_empty(),
         "no gate judges past the controller built before the rewrite: {:?}",
@@ -12149,19 +11100,15 @@ fn a_controller_from_before_the_rewrite_holds_the_task_through_the_map() {
             .contains(&(task, super::Wait::Controller)),
         "the controller, read as m0, is behind the owner's landing"
     );
-
-    deploy(&dropped);
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass with a dropped controller");
+    deploy_controller(&controllers, &dropped);
+    pass_on_ok(&integrator, &db, "the pass with a dropped controller");
     let judged = wait_started(&marks, 1);
     assert_eq!(judged.len(), 1, "judged, never a wait: {judged:?}");
     std::fs::write(marks.join("release"), "").expect("release");
     integrator.settle();
     assert_eq!(verdicts(&db, task), vec!["accepted"]);
     drop(release);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// Objective 178, the alert: the loop's Monitor reads the controller
@@ -12181,44 +11128,16 @@ fn the_controller_behind_alert_reads_the_controller_through_the_map() {
         .commit_map_load(&[(old.clone(), Some(m0.clone())), (dropped.clone(), None)])
         .expect("the map");
     let controllers = base.join("controllers");
-    let deploy = |commit: &str| {
-        std::fs::create_dir_all(controllers.join(format!("spawn-{commit}/rsi/scenarios")))
-            .expect("a controller");
-        let next = controllers.join("spawn.next");
-        let _ = std::fs::remove_file(&next);
-        std::os::unix::fs::symlink(format!("spawn-{commit}"), &next).expect("link");
-        std::fs::rename(&next, controllers.join("spawn")).expect("switch");
-    };
-    deploy(&old);
+    deploy_controller(&controllers, &old);
     let mission = db.gated_mission(&source, &controllers.join("spawn/rsi/scenarios"));
     db.reported_task(mission, "w");
-    let (mut settings, _) = crate::alerts::Settings::from_env();
-    settings.check_ms = 1;
-    settings.integrator_down_ms = 0;
-    settings.controller_behind_ms = 300;
-    settings.memory_low_mb = 0;
-    settings.tmpfs_high_mb = 0;
-    settings.disk_low_gb = 0;
-    settings.test_log = None;
-    settings.live_log = None;
-    let mut monitor = crate::alerts::Monitor::with(settings);
+    let mut monitor = retire_test_monitor();
     let mut check = || {
         std::thread::sleep(std::time::Duration::from_millis(5));
         monitor.check(&db.store).expect("a check");
     };
     let past_the_bound = || std::thread::sleep(std::time::Duration::from_millis(400));
-    let alerts = || -> Vec<Value> {
-        db.store
-            .alerts(0)
-            .expect("the alerts")
-            .as_array()
-            .expect("alerts")
-            .iter()
-            .filter(|row| row["kind"] == "controller_behind")
-            .cloned()
-            .collect()
-    };
-
+    let alerts = || controller_behind_alerts(&db);
     let m1 = owner_commit(&base, &source, "CONTRACT.md", "v1\n", "owner: the contract");
     owner_request(&db, &source, &m1);
     integrator.pass_on(&db.store).expect("the landing's pass");
@@ -12236,8 +11155,7 @@ fn the_controller_behind_alert_reads_the_controller_through_the_map() {
         "the new id"
     );
     assert_eq!(fired[0]["evidence"]["landed"], m1.as_str());
-
-    deploy(&dropped);
+    deploy_controller(&controllers, &dropped);
     check();
     let cleared = alerts();
     assert_eq!(cleared.len(), 1, "{cleared:?}");
@@ -12259,10 +11177,7 @@ fn a_red_nightly_holds_task_landings_and_not_the_owners() {
     let release = Release(marks.clone());
     let (base, source, scenarios, integrator) = world("nightly-red", &holding_gate(&marks));
     let db = Db::new("nightly_red");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
-    push_work(&base, &source, &agent, "work.txt");
+    let (_mission, task, _agent) = seed_work(&db, &base, &source, &scenarios);
     // nightly.sh's fact for $SPAWN_LIVE/missions/source.git: red.
     let facts = integrator.judge.root.join("nightly");
     std::fs::create_dir_all(&facts).expect("facts");
@@ -12279,7 +11194,6 @@ fn a_red_nightly_holds_task_landings_and_not_the_owners() {
         .expect("the fact");
     };
     fact(Some(&m0));
-
     integrator.pass_on(&db.store).expect("a pass while red");
     integrator.pass_on(&db.store).expect("another");
     assert!(
@@ -12295,27 +11209,21 @@ fn a_red_nightly_holds_task_landings_and_not_the_owners() {
             .contains(&(task, super::Wait::NightlyRed)),
         "the hold is said (once: the set holds it)"
     );
-
     // The owner's push lands on the red source: a fix or a revert is one.
     let commit = owner_commit(&base, &source, "FIX.md", "fix\n", "owner: the fix");
     owner_request(&db, &source, &commit);
     integrator.pass_on(&db.store).expect("the owner's pass");
     assert_eq!(source_main(&source), commit, "the owner's push landed");
     assert!(started(&marks).is_empty(), "the task is still held");
-
     // A green nightly ends the red: the task is judged and lands.
     fact(None);
     std::fs::write(marks.join("release"), "").expect("release");
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass after the green night");
-    integrator.settle();
+    pass_settle_ok(&integrator, &db, "the pass after the green night");
     assert_eq!(verdicts(&db, task), vec!["accepted"]);
     integrator.pass_on(&db.store).expect("the landing's pass");
     assert_eq!(control_records(&db, "task.landed").len(), 1);
     drop(release);
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&marks);
+    cleanup_paths(&[&base, &marks]);
 }
 
 /// The load-sensitive bound (sync/design-load-sensitive-bound.md; the
@@ -12333,9 +11241,7 @@ fn a_red_nightly_holds_task_landings_and_not_the_owners() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_commit_load_sensitive_twice_is_parked_and_its_mission_goes_on() {
-    let dir = std::env::temp_dir().join(format!("spawn-db-parked-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
+    let dir = scratch_dir("spawn-db-parked");
     let runs = dir.join("runs");
     let runs_path = runs.display();
     // Odd runs find 099.sh load-sensitive, even runs 046.sh.
@@ -12347,11 +11253,7 @@ fn a_commit_load_sensitive_twice_is_parked_and_its_mission_goes_on() {
              exit 6\n"
     );
     let (base, source, scenarios, mut integrator) = world("load-sensitive-parked", &gate);
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_millis(1),
-        cap: 2,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_millis(1), 2);
     std::fs::create_dir_all(base.join("host")).expect("root");
     std::fs::write(
         base.join("host").join(super::SCENARIO_OWNERS),
@@ -12371,8 +11273,7 @@ fn a_commit_load_sensitive_twice_is_parked_and_its_mission_goes_on() {
     let count =
         || std::fs::read_to_string(&runs).map_or(0, |text| text.trim().parse::<u32>().unwrap_or(0));
     let pass = || {
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
     };
     let task_of = |id: i64| {
         gated(&db, mission)
@@ -12381,7 +11282,6 @@ fn a_commit_load_sensitive_twice_is_parked_and_its_mission_goes_on() {
             .find(|task| task.id == id)
             .expect("the task")
     };
-
     // The first: load_sensitive, a host fault as any, with its backoff.
     let source_main_before = source_main(&source);
     pass();
@@ -12400,7 +11300,6 @@ fn a_commit_load_sensitive_twice_is_parked_and_its_mission_goes_on() {
         Some(pushed.as_str())
     );
     assert_eq!(task.gate_parked_pushed, None);
-
     // An owner's landing between the two moves main (the gate's merge
     // candidate) but not the task's pushed commit: the key holds (rev-e N1).
     // Recorded `source.moved`, as `spawn mission moved` does.
@@ -12408,7 +11307,6 @@ fn a_commit_load_sensitive_twice_is_parked_and_its_mission_goes_on() {
     db.store
         .source_moved(&source, &source_main_before, &moved)
         .expect("moved");
-
     // The second on the same commit, another scenario: parked.
     past_due(&db);
     pass();
@@ -12465,7 +11363,6 @@ fn a_commit_load_sensitive_twice_is_parked_and_its_mission_goes_on() {
             items[0].line
         );
     }
-
     // The mission's other task is judged; the parked one is not.
     let second = db.reported_task(mission, "w2");
     push_work(&base, &source, &agent(1), "other.txt");
@@ -12480,7 +11377,6 @@ fn a_commit_load_sensitive_twice_is_parked_and_its_mission_goes_on() {
         second,
         "the parked task is not judged"
     );
-
     // A person releases it: judged again, its count from the start.
     db.record(&json!({"type": "task.released", "id": first, "by": "test",
                       "reason": "the root fix landed"}));
@@ -12498,7 +11394,6 @@ fn a_commit_load_sensitive_twice_is_parked_and_its_mission_goes_on() {
         record["evidence"], "load_sensitive",
         "the count starts again"
     );
-
     // Parked again; then a new commit on its branch releases it, by the
     // integrator, and the new commit is judged.
     past_due(&db);
@@ -12534,8 +11429,7 @@ fn a_commit_load_sensitive_twice_is_parked_and_its_mission_goes_on() {
         record["evidence"], "load_sensitive",
         "a new commit counts from the start"
     );
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup_paths(&[&base, &dir]);
 }
 
 /// Objective 173: a gate-accepted candidate that does not descend from its
@@ -12571,7 +11465,6 @@ fn a_landing_candidate_that_does_not_descend_from_its_base_is_never_pushed() {
     .expect("candidate");
     db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
                       "verdict": "accepted", "base": c1, "candidate": candidate}));
-
     integrator.pass_on(&db.store).expect("a pass");
     assert_eq!(source_main(&source), c1, "main is left at the base");
     let after = db.mission(mission);
@@ -12637,7 +11530,6 @@ fn a_parked_task_and_a_red_main_are_read_by_their_new_commits_after_a_rewrite() 
         before.tasks[0].gate_parked_pushed.as_deref(),
         Some(pushed.as_str())
     );
-
     db.store
         .commit_map_load(&[
             (pushed.clone(), Some(pushed_new.clone())),
@@ -12657,7 +11549,6 @@ fn a_parked_task_and_a_red_main_are_read_by_their_new_commits_after_a_rewrite() 
         after.red.as_ref().map(|red| red.main.as_str()),
         Some(main_new.as_str())
     );
-
     std::thread::sleep(std::time::Duration::from_millis(5));
     assert!(
         db.store
@@ -12721,7 +11612,6 @@ fn a_checkpoint_from_before_the_rewrite_is_never_pushed_again() {
     db.store
         .commit_map_load(&[(commit.as_str().to_string(), None)])
         .expect("the map drops it");
-
     for _ in 0..2 {
         let verdict =
             super::Judge::pushed_candidate(&db.store, &mirror, &source, &task).expect("judged");
@@ -12778,24 +11668,11 @@ fn gate_with_host_fault_reason(reason: &str) -> String {
 fn judged_twice_then_refused(tag: &str, reason: &str) -> (Vec<(String, String)>, Value) {
     let (base, source, scenarios, mut integrator) =
         world(tag, &gate_with_host_fault_reason(reason));
-    integrator.judge.host = super::HostSettings {
-        server_log: None,
-        backoff: std::time::Duration::from_mins(10),
-        cap: 3,
-    };
+    integrator.judge.host = host_settings(None, std::time::Duration::from_mins(10), 3);
     let db = Db::new(&tag.replace('-', "_"));
-    let m0 = source_main(&source);
-    db.gated_mission(&source, &scenarios);
-    let commit = owner_commit_files(
-        &base,
-        &source,
-        &[("scenarios/protected", ""), ("A.md", "a\n")],
-        "owner: a",
-    );
-    let request = gated_request(&db, &source, &commit, "a");
+    let (m0, _, request) = standard_owner_push(&db, &base, &source, &scenarios);
     for _ in 0..3 {
-        integrator.pass_on(&db.store).expect("a pass");
-        integrator.settle();
+        integrator.pass_settle(&db.store).expect("a pass");
         end_backoff(&integrator, request);
     }
     assert_eq!(gate_runs(&base), 2, "judged twice, never a third time");
@@ -12902,7 +11779,6 @@ fn a_second_integrator_is_refused_while_the_first_is_idle() {
         second.stopped.borrow().is_none(),
         "it never held it: no stop"
     );
-
     // A pass that fails on a live connection keeps the lock.
     let mut admin = db.admin();
     admin
@@ -12916,7 +11792,6 @@ fn a_second_integrator_is_refused_while_the_first_is_idle() {
     assert!(first.held.borrow().is_some(), "and keeps the lock");
     second.pass().expect("the second's pass does nothing");
     assert!(second.held.borrow().is_none(), "still refused");
-
     let started = std::time::Instant::now();
     let Err(refused) = super::take_lock_at_start(
         &|| Ok(connection(&db)),
@@ -12980,7 +11855,6 @@ fn a_lock_held_for_life_is_lost_only_to_another_integrator() {
     integrator.pass().expect("the lock taken again");
     assert!(integrator.held.borrow().is_some());
     assert!(integrator.stopped.borrow().is_none());
-
     end(integrator.lock_pid.get().expect("its connection"));
     assert!(integrator.pass().is_err());
     let other = connection(&db);
@@ -13190,7 +12064,6 @@ fn an_objective_without_a_catalog_that_takes_it_is_assigned_as_before() {
             (2, None, None, "default")
         );
     }
-
     // A catalog that takes only l1: an l2 objective falls back, assigned.
     let base_l1 = base.join("l1");
     let db = Db::new("objective_uncovered");
@@ -13279,11 +12152,10 @@ fn an_objective_is_classified_and_routed_through_the_catalog() {
     assert_eq!(record["classification"]["difficulty"], json!("l1"));
     // Classified from the objective's text alone: the brief's standing
     // rules are in the brief, not in the evidence.
-    assert!(
-        record["brief"]
-            .as_str()
-            .is_some_and(|brief| brief.contains("Work only inside this workspace")),
-        "{record}"
+    assert_str_contains(
+        &record["brief"],
+        "Work only inside this workspace",
+        "{record}",
     );
     let evidence = record["classification"]["signals"].to_string();
     assert!(!evidence.contains("Cargo.toml"), "{evidence}");
@@ -13295,7 +12167,6 @@ fn an_objective_is_classified_and_routed_through_the_catalog() {
         record.get("model").is_none(),
         "default is not named: {record}"
     );
-
     // The re-probe: by default (`SPAWN_GRADING_REPROBE_SECS` unset, `i64::MAX`),
     // routing stays on the cheapest sufficient preset (`mid`) even with
     // starved windows; when opt-in re-probing is active, a starved `l2`
@@ -13314,7 +12185,6 @@ fn an_objective_is_classified_and_routed_through_the_catalog() {
             "with re-probe off by default, the cheapest sufficient preset is chosen"
         );
         db.store.task_cancel(probed[0]).expect("cancel");
-
         let catalog = db.store.grading_catalog().expect("catalog");
         let mut activity = db.store.grading_activity().expect("activity");
         let now_ms = crate::grading::now_ms();
@@ -13331,7 +12201,6 @@ fn an_objective_is_classified_and_routed_through_the_catalog() {
             "the starved l2 preset is re-probed when opted in"
         );
         assert!(reprobed.reprobe);
-
         if let Some(entry) = activity.iter_mut().find(|entry| {
             entry.preset_id == "mid-dear"
                 && entry.difficulty == spawn_core::grading::TaskDifficulty::L2
@@ -13571,7 +12440,6 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
     let base = std::env::temp_dir().join(format!("spawn-db-obj-topdown-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let db = Db::new("objective_topdown_closure");
-
     // 1. Default 2-tier stack (T3 Fable + T2 Neon): L1 classifies as l1 but falls back upward to T2.
     crate::grading::init_topdown(&db.store, false, None).expect("init 2-tier topdown");
     let m2 = prompted_mission(
@@ -13588,7 +12456,6 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
     let assigned_2 = crate::objectives::assign_next(&db.store, None, &snapshot(&db, m2), &none)
         .expect("assign 2-tier");
     assert_eq!(assigned_2.len(), 3);
-
     let t_l1_up = objective_task(&db, m2, 1).id;
     let r_l1_up = assigned_record(&db, t_l1_up);
     assert_eq!(r_l1_up["difficulty"], json!("l1"));
@@ -13604,7 +12471,6 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
         "{r_l1_up}"
     );
     assert_eq!(r_l1_up["classification"]["rules"], json!("brief-v3"));
-
     let t_l2 = objective_task(&db, m2, 2).id;
     let r_l2 = assigned_record(&db, t_l2);
     assert_eq!(r_l2["difficulty"], json!("l2"));
@@ -13613,7 +12479,6 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
         json!(spawn_core::grading::TOPDOWN_L2_PRESET_ID)
     );
     assert_eq!(r_l2["tier_role"], json!("mainline"));
-
     let t_l3 = objective_task(&db, m2, 3).id;
     let r_l3 = assigned_record(&db, t_l3);
     assert_eq!(r_l3["difficulty"], json!("l3"));
@@ -13623,7 +12488,6 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
     );
     assert_eq!(r_l3["tier_role"], json!("top-decision"));
     assert_eq!(r_l3["execution_profile"], json!("fable-5-2"));
-
     // 2. Enable T1 (`init-topdown --with-l1`): pure mechanical L1 now offloads to T1,
     //    while explicit backlog `"model": "cheap"` bypasses catalog routing cleanly.
     crate::grading::init_topdown(&db.store, true, Some("deepseek-v4-1-flash"))
@@ -13652,7 +12516,6 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
     let assigned_3 = crate::objectives::assign_next(&db.store, None, &snapshot(&db, m3), &none)
         .expect("assign 3-tier");
     assert_eq!(assigned_3.len(), 2);
-
     let r_offload = assigned_record(&db, objective_task(&db, m3, 1).id);
     assert_eq!(r_offload["model"], json!("cheap"));
     assert_eq!(r_offload["difficulty"], json!("l1"));
@@ -13662,7 +12525,6 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
     );
     assert_eq!(r_offload["tier_role"], json!("mechanical-offload"));
     assert_eq!(r_offload["classification"]["rules"], json!("brief-v3"));
-
     let t_override = objective_task(&db, m3, 2).id;
     let r_override = assigned_record(&db, t_override);
     assert_eq!(r_override["model"], json!("cheap"));
@@ -13670,7 +12532,6 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
     assert!(r_override.get("tier_role").is_none(), "{r_override}");
     assert!(r_override.get("classification").is_none(), "{r_override}");
     assert_eq!(grading_of(&db, t_override).3, "cheap");
-
     // 3. Mission-level `objectives.model` bypasses catalog, and disabling T3 makes
     //    unflagged L3 fall back safely without downgrading to L2.
     let m_cfg = prompted_mission(
@@ -13692,7 +12553,6 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
     assert_eq!(r_cfg["model"], json!("cheap"));
     assert!(r_cfg.get("preset_id").is_none(), "{r_cfg}");
     assert!(r_cfg.get("tier_role").is_none(), "{r_cfg}");
-
     db.store
         .grading_record(&json!({
             "type": "preset.state_changed",
@@ -13717,7 +12577,6 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
     let r_nd = assigned_record(&db, assigned_nd[0]);
     assert!(r_nd.get("preset_id").is_none(), "{r_nd}");
     assert!(r_nd.get("tier_role").is_none(), "{r_nd}");
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -13877,17 +12736,12 @@ fn integrator_own_landing_is_not_external_main_advance_but_external_push_after_i
     let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
     let (base, source, scenarios, integrator) = world("ext-main-integrate", gate);
     let db = Db::new("ext_main_integrate");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db.reported_task(mission, "w");
-    let agent = agent_of(&db, mission, task);
+    let (mission, _task, agent) = reported_w(&db, &source, &scenarios);
     let pushed = push_work(&base, &source, &agent, "task.txt");
-
-    integrator.pass_on(&db.store).expect("start gate");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("start gate");
     assert_eq!(db.mission(mission)["tasks"][0]["state"], "landed");
     let c1 = source_main(&source);
     assert_eq!(parent(&[&source], &c1, 2), pushed);
-
     // Next integrator pass records the landing checkpoint silently (0 external advances).
     integrator.pass_on(&db.store).expect("post-land pass");
     let adv_rows = || -> Vec<Value> {
@@ -13902,7 +12756,6 @@ fn integrator_own_landing_is_not_external_main_advance_but_external_push_after_i
             .collect()
     };
     assert!(adv_rows().is_empty(), "own landing is never external");
-
     // External direct push onto refs/heads/main after spawn integrate landed c1.
     let c2 = main_moves(&base, &source, "external.txt");
     integrator.pass_on(&db.store).expect("detect external push");
@@ -13919,7 +12772,6 @@ fn integrator_own_landing_is_not_external_main_advance_but_external_push_after_i
             .any(|s| s.as_str().is_some_and(|line| line.contains("main moves"))),
         "{subjects:?}"
     );
-
     // Re-running passes without further main changes stays deduplicated.
     integrator.pass_on(&db.store).expect("dedup pass");
     assert_eq!(adv_rows().len(), 1);
@@ -13962,7 +12814,6 @@ fn a_linked_mirror_is_never_landed_in_imported_from_or_bundled() {
             "{what}: {why:?}"
         );
     };
-
     refused(
         "landing_candidate",
         super::landing_candidate(&mirror, &main, &moved, "Land the work (task 0)\n").map(|_| ()),
@@ -13996,7 +12847,6 @@ fn a_linked_mirror_is_never_landed_in_imported_from_or_bundled() {
         &std::collections::HashMap::new(),
     );
     assert!(matches!(read, Ok(super::Reading::Nothing)), "no reading");
-
     assert_eq!(objects(), before, "no object written behind the link");
     assert!(
         d6.ledger()
@@ -14007,8 +12857,17 @@ fn a_linked_mirror_is_never_landed_in_imported_from_or_bundled() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
-
 // ── Issue #523 exit path B: retired/renamed red checks are auto-greened ──
+
+/// Turn the noisy resource thresholds and log readers off so alert
+/// tests drive only the timing/state they assert.
+fn disable_test_limits(settings: &mut crate::alerts::Settings) {
+    settings.memory_low_mb = 0;
+    settings.tmpfs_high_mb = 0;
+    settings.disk_low_gb = 0;
+    settings.test_log = None;
+    settings.live_log = None;
+}
 
 /// Build the alert Monitor with the noisy resource/controller readers
 /// neutralised, as the other database alert tests do.
@@ -14017,11 +12876,7 @@ fn retire_test_monitor() -> crate::alerts::Monitor {
     settings.check_ms = 1;
     settings.integrator_down_ms = 0;
     settings.controller_behind_ms = 300;
-    settings.memory_low_mb = 0;
-    settings.tmpfs_high_mb = 0;
-    settings.disk_low_gb = 0;
-    settings.test_log = None;
-    settings.live_log = None;
+    disable_test_limits(&mut settings);
     crate::alerts::Monitor::with(settings)
 }
 
@@ -14094,6 +12949,39 @@ fn probe_table_count(db: &Db) -> i64 {
         .get(0)
 }
 
+/// A fresh `spawn-db-<tag>-<pid>` scratch tree, cleared and created.
+fn retire_scratch(tag: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!("spawn-db-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base dir");
+    base
+}
+
+/// The common retirement stage: scratch base, accepting gate, `world`, and
+/// the `world_base == base` pin. Returns `(base, source, scenarios, integrator)`.
+fn retire_world(tag: &str) -> (PathBuf, String, PathBuf, Integrator) {
+    let base = retire_scratch(tag);
+    let (world_base, source, scenarios, integrator) = world(tag, ACCEPTING_GATE);
+    assert_eq!(world_base, base);
+    (base, source, scenarios, integrator)
+}
+
+/// The common seeded retirement store: `Db`, one gated mission, an assigned
+/// `worker` task and a `seed_red_episode` naming `scenario`.
+fn retire_seed(
+    case: &str,
+    source: &str,
+    scenarios: &Path,
+    worker: &str,
+    scenario: &str,
+) -> (Db, i64, i64) {
+    let db = Db::new(case);
+    let mission = db.gated_mission(source, scenarios);
+    let task = assign_ephemeral(&db, mission, worker).expect("assign the retirement task");
+    seed_red_episode(&db, source, mission, task, scenario);
+    (db, mission, task)
+}
+
 /// #523 (B-1): a red episode naming `check-old.sh` whose file was deleted and
 /// renamed away in the mission's scenarios dir is auto-retired on the next
 /// pass: the integrator emits a scenario-scoped `source.main_green` with
@@ -14103,15 +12991,7 @@ fn probe_table_count(db: &Db) -> i64 {
 /// task); the retirement is the pass's outcome.
 #[test]
 fn a_retired_check_deleted_from_every_live_mission_is_auto_greened_and_clears_the_alert() {
-    let base = std::env::temp_dir().join(format!(
-        "spawn-db-retire-check-deleted-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).expect("base dir");
-    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
-    let (world_base, source, scenarios, integrator) = world("retire-check-deleted", gate);
-    assert_eq!(world_base, base);
+    let (base, source, scenarios, integrator) = retire_world("retire-check-deleted");
     // The owner renamed check-old.sh to check-renamed.sh before this pass:
     // the red's named check no longer exists, but the dir is readable and
     // still holds scenario files (so the empty/broken-dir guard does not fire).
@@ -14123,21 +13003,18 @@ fn a_retired_check_deleted_from_every_live_mission_is_auto_greened_and_clears_th
     .expect("rename the retired check");
     assert!(!scenarios.join("check-old.sh").exists());
     assert!(scenarios.join("check-renamed.sh").is_file());
-
-    let db = Db::new("retire_check_deleted_523");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db
-        .store
-        .task_assign(mission, "ephemeral", "worker-retire", "brief", "default")
-        .expect("assign a task to name the red record");
-    seed_red_episode(&db, &source, mission, task, "check-old.sh");
-    assert_eq!(red_table_count(&db), 1);
-    assert_eq!(probe_table_count(&db), 1);
+    let (db, mission, _task) = retire_seed(
+        "retire_check_deleted_523",
+        &source,
+        &scenarios,
+        "worker-retire",
+        "check-old.sh",
+    );
+    assert_table_counts(&db, 1, 1, "", "");
     assert_eq!(
         gated(&db, mission).red.expect("red projected").scenario,
         "check-old.sh"
     );
-
     // The alert is open while the ledger lists the episode.
     let mut monitor = retire_test_monitor();
     monitor
@@ -14146,11 +13023,8 @@ fn a_retired_check_deleted_from_every_live_mission_is_auto_greened_and_clears_th
     let fired = source_main_red_alerts(&db);
     assert_eq!(fired.len(), 1, "one source_main_red alert: {fired:?}");
     assert_eq!(fired[0]["state"], "open");
-
     // The pass retires the missing check and returns Ok(true) for the mission.
-    integrator.pass_on(&db.store).expect("the retirement pass");
-    integrator.settle();
-
+    pass_settle_ok(&integrator, &db, "the retirement pass");
     let greens = control_records(&db, "source.main_green");
     assert_eq!(greens.len(), 1, "exactly one retired green: {greens:?}");
     assert_eq!(greens[0]["type"], json!("source.main_green"));
@@ -14165,25 +13039,20 @@ fn a_retired_check_deleted_from_every_live_mission_is_auto_greened_and_clears_th
         "since_ms enriched"
     );
     assert_eq!(greens[0]["red_main"], json!(source_main(&source)));
-
     // The fold removed the episode and, as the last for the source, the probe
     // ledger (the source.main_probe EVENT remains in the control log).
-    assert_eq!(
-        red_table_count(&db),
+    assert_table_counts(
+        &db,
         0,
-        "red row deleted by the retired green"
-    );
-    assert_eq!(
-        probe_table_count(&db),
         0,
-        "probe ledger reaped with the last episode"
+        "red row deleted by the retired green",
+        "probe ledger reaped with the last episode",
     );
     assert_eq!(
         db.store.alert_source_reds().expect("red read")["reds"],
         json!([]),
         "the alert read is empty"
     );
-
     // The next Monitor reconciliation clears the open alert by its stable key.
     monitor
         .check(&db.store)
@@ -14198,7 +13067,6 @@ fn a_retired_check_deleted_from_every_live_mission_is_auto_greened_and_clears_th
         after[0]["state"], "cleared",
         "the source_main_red alert clears after retirement: {after:?}"
     );
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -14207,37 +13075,23 @@ fn a_retired_check_deleted_from_every_live_mission_is_auto_greened_and_clears_th
 /// is emitted and the red + probe ledger stay.
 #[test]
 fn a_red_check_still_present_in_its_mission_is_never_retired() {
-    let base = std::env::temp_dir().join(format!(
-        "spawn-db-retire-check-existing-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).expect("base dir");
-    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
-    let (world_base, source, scenarios, integrator) = world("retire-check-existing", gate);
-    assert_eq!(world_base, base);
+    let (base, source, scenarios, integrator) = retire_world("retire-check-existing");
     std::fs::write(scenarios.join("check-old.sh"), "#!/bin/sh\n").expect("the check still exists");
     std::fs::write(scenarios.join("check-keep.sh"), "#!/bin/sh\n").expect("a sibling check");
-
-    let db = Db::new("retire_check_existing_523");
-    let mission = db.gated_mission(&source, &scenarios);
-    let task = db
-        .store
-        .task_assign(mission, "ephemeral", "worker-keep", "brief", "default")
-        .expect("assign a task");
-    seed_red_episode(&db, &source, mission, task, "check-old.sh");
-
-    integrator
-        .pass_on(&db.store)
-        .expect("a pass that must not retire");
-    integrator.settle();
-
-    assert!(
-        control_records(&db, "source.main_green").is_empty(),
-        "an existing check file is never retired"
+    let (db, _mission, _task) = retire_seed(
+        "retire_check_existing_523",
+        &source,
+        &scenarios,
+        "worker-keep",
+        "check-old.sh",
     );
-    assert_eq!(red_table_count(&db), 1, "the red episode survives");
-    assert_eq!(probe_table_count(&db), 1, "the probe ledger survives");
+    pass_settle_ok(&integrator, &db, "a pass that must not retire");
+    assert_red_kept(
+        &db,
+        "an existing check file is never retired",
+        "the red episode survives",
+        "the probe ledger survives",
+    );
     assert_eq!(
         db.store.alert_source_reds().expect("red read")["reds"]
             .as_array()
@@ -14246,13 +13100,10 @@ fn a_red_check_still_present_in_its_mission_is_never_retired() {
         1,
         "the red remains alertable"
     );
-
     // A second pass is equally conservative.
-    integrator.pass_on(&db.store).expect("a second pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a second pass");
     assert!(control_records(&db, "source.main_green").is_empty());
     assert_eq!(red_table_count(&db), 1);
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -14262,16 +13113,7 @@ fn a_red_check_still_present_in_its_mission_is_never_retired() {
 /// the retirement for both missions; the shared red stays.
 #[test]
 fn a_shared_source_check_present_in_another_live_mission_is_not_retired() {
-    let base = std::env::temp_dir().join(format!(
-        "spawn-db-retire-check-shared-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).expect("base dir");
-    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
-    let (world_base, source, _scenarios, integrator) = world("retire-check-shared", gate);
-    assert_eq!(world_base, base);
-
+    let (base, source, _scenarios, integrator) = retire_world("retire-check-shared");
     let dir_a = base.join("scenarios-a");
     let dir_b = base.join("scenarios-b");
     std::fs::create_dir_all(&dir_a).expect("dir a");
@@ -14282,7 +13124,6 @@ fn a_shared_source_check_present_in_another_live_mission_is_not_retired() {
     // B: check-foo.sh is still present.
     std::fs::write(dir_b.join("check-foo.sh"), "#!/bin/sh\n").expect("foo in B");
     std::fs::write(dir_b.join("check-other.sh"), "#!/bin/sh\n").expect("sibling in B");
-
     let db = Db::new("retire_check_shared_523");
     let mission_a = db
         .store
@@ -14312,18 +13153,8 @@ fn a_shared_source_check_present_in_another_live_mission_is_not_retired() {
             &[],
         )
         .expect("configure B");
-    let task_a = db
-        .store
-        .task_assign(
-            mission_a,
-            "ephemeral",
-            "worker-shared-a",
-            "brief",
-            "default",
-        )
-        .expect("assign task to A");
+    let task_a = assign_ephemeral(&db, mission_a, "worker-shared-a").expect("assign task to A");
     seed_red_episode(&db, &source, mission_a, task_a, "check-foo.sh");
-
     // Both missions project the shared episode.
     assert_eq!(
         gated(&db, mission_a).red.expect("A red").scenario,
@@ -14333,27 +13164,17 @@ fn a_shared_source_check_present_in_another_live_mission_is_not_retired() {
         gated(&db, mission_b).red.expect("B red").scenario,
         "check-foo.sh"
     );
-
-    integrator
-        .pass_on(&db.store)
-        .expect("the shared-source pass");
-    integrator.settle();
-
-    assert!(
-        control_records(&db, "source.main_green").is_empty(),
-        "the check still exists in mission B, so no mission may retire it"
-    );
-    assert_eq!(red_table_count(&db), 1, "the shared red survives");
-    assert_eq!(
-        probe_table_count(&db),
-        1,
-        "the shared probe ledger survives"
+    pass_settle_ok(&integrator, &db, "the shared-source pass");
+    assert_red_kept(
+        &db,
+        "the check still exists in mission B, so no mission may retire it",
+        "the shared red survives",
+        "the shared probe ledger survives",
     );
     assert!(
         dir_b.join("check-foo.sh").is_file(),
         "B's check is untouched"
     );
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -14383,7 +13204,6 @@ fn stale_recovery_nothing_or_error_records_the_initial_reason_and_skips() {
     let main = "a1".repeat(20);
     let initial_reason = "the pushed branch (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) is behind the \
                          report's checkpoint (bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)";
-
     let nothing_outcome = super::stale_recovery_decision(
         &db.store,
         &main,
@@ -14396,7 +13216,6 @@ fn stale_recovery_nothing_or_error_records_the_initial_reason_and_skips() {
         nothing_outcome.is_err(),
         "Nothing recovery must skip the task"
     );
-
     let error_outcome = super::stale_recovery_decision(
         &db.store,
         &main,
@@ -14406,7 +13225,6 @@ fn stale_recovery_nothing_or_error_records_the_initial_reason_and_skips() {
         Err("the mirror fetch failed".to_string()),
     );
     assert!(error_outcome.is_err(), "an Err recovery must skip the task");
-
     let stale_records = control_records(&db, "task.gated");
     let reason_for = |task_id: i64| -> Option<String> {
         stale_records
@@ -14427,7 +13245,6 @@ fn stale_recovery_nothing_or_error_records_the_initial_reason_and_skips() {
     // No probe spend and no probe ledger row: the tasks never reach a gate.
     assert_eq!(control_records(&db, "source.main_probe").len(), 0);
     assert_eq!(probe_table_count(&db), 0);
-
     let _ = std::fs::remove_dir_all(&scenarios);
 }
 
@@ -14443,33 +13260,20 @@ fn stale_recovery_nothing_or_error_records_the_initial_reason_and_skips() {
 /// survives two passes.
 #[test]
 fn a_done_current_mission_still_scans_its_own_dir_and_keeps_a_present_check() {
-    let base =
-        std::env::temp_dir().join(format!("spawn-db-done-owns-check-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).expect("base dir");
-    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
-    let (world_base, source, _world_scenarios, integrator) = world("done-owns-check", gate);
-    assert_eq!(world_base, base);
-
+    let (base, source, _world_scenarios, integrator) = retire_world("done-owns-check");
     let dir = base.join("scenarios-done");
     std::fs::create_dir_all(&dir).expect("done mission dir");
     std::fs::write(dir.join("check-foo.sh"), "#!/bin/sh\n").expect("the owned check");
     std::fs::write(dir.join("check-other.sh"), "#!/bin/sh\n").expect("a sibling");
-
     let db = Db::new("done_owns_check");
     let mission = db.gated_mission(&source, &dir);
     // A delivered (not yet reported) task keeps the done mission in GATED via
     // `spawn_task_may_continue` but is not ready for gate judging, so no gate
     // runs in this focused pass.
-    let task = db
-        .store
-        .task_assign(mission, "ephemeral", "worker-done-owns", "brief", "default")
-        .expect("assign a task");
+    let task = assign_ephemeral(&db, mission, "worker-done-owns").expect("assign a task");
     db.store.task_delivered(task, 1).expect("deliver the task");
     seed_red_episode(&db, &source, mission, task, "check-foo.sh");
-    assert_eq!(red_table_count(&db), 1);
-    assert_eq!(probe_table_count(&db), 1);
-
+    assert_table_counts(&db, 1, 1, "", "");
     // The mission is done while its gate and continuing task remain.
     let mut admin = db.admin();
     admin
@@ -14487,28 +13291,21 @@ fn a_done_current_mission_still_scans_its_own_dir_and_keeps_a_present_check() {
             .scenario,
         "check-foo.sh"
     );
-
-    integrator
-        .pass_on(&db.store)
-        .expect("the done-mission retirement pass");
-    integrator.settle();
-    assert!(
-        control_records(&db, "source.main_green").is_empty(),
-        "the done current mission's own surviving check blocks retirement"
+    pass_settle_ok(&integrator, &db, "the done-mission retirement pass");
+    assert_red_kept(
+        &db,
+        "the done current mission's own surviving check blocks retirement",
+        "the red episode survives",
+        "the probe ledger survives",
     );
-    assert_eq!(red_table_count(&db), 1, "the red episode survives");
-    assert_eq!(probe_table_count(&db), 1, "the probe ledger survives");
     assert!(
         dir.join("check-foo.sh").is_file(),
         "the owned check is untouched"
     );
-
     // A second pass is equally conservative.
-    integrator.pass_on(&db.store).expect("a second pass");
-    integrator.settle();
+    integrator.pass_settle(&db.store).expect("a second pass");
     assert!(control_records(&db, "source.main_green").is_empty());
     assert_eq!(red_table_count(&db), 1);
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -14522,13 +13319,7 @@ fn peer_controller_freshness_blocks(unknown: bool) {
     } else {
         "peer-behind"
     };
-    let base = std::env::temp_dir().join(format!("spawn-db-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).expect("base dir");
-    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
-    let (world_base, source, _world_scenarios, integrator) = world(tag, gate);
-    assert_eq!(world_base, base);
-
+    let (base, source, _world_scenarios, integrator) = retire_world(tag);
     let main_old = source_main(&source);
     let controller_commit = if unknown {
         // A 40-hex commit in neither the commit map nor the mirror.
@@ -14539,13 +13330,11 @@ fn peer_controller_freshness_blocks(unknown: bool) {
         main_moves(&base, &source, "peer-behind-move");
         main_old
     };
-
     // Current mission A's dir: check-foo.sh absent, but the listing is
     // readable and non-empty.
     let dir_a = base.join("scenarios-a");
     std::fs::create_dir_all(&dir_a).expect("dir a");
     std::fs::write(dir_a.join("check-other.sh"), "#!/bin/sh\n").expect("A sibling");
-
     // Peer mission B's dir is a deployed controller tree
     // (`controllers/<name>-<40hex>`), the layout `controller_commit` parses.
     let peer_dir = base
@@ -14553,17 +13342,13 @@ fn peer_controller_freshness_blocks(unknown: bool) {
         .join(format!("peer-{controller_commit}"));
     std::fs::create_dir_all(&peer_dir).expect("peer controller dir");
     std::fs::write(peer_dir.join("check-other.sh"), "#!/bin/sh\n").expect("peer sibling");
-
     let db = Db::new(if unknown {
         "peer_controller_unknown"
     } else {
         "peer_controller_behind"
     });
     let mission_a = db.gated_mission(&source, &dir_a);
-    let task_a = db
-        .store
-        .task_assign(mission_a, "ephemeral", "worker-peer-a", "brief", "default")
-        .expect("assign A");
+    let task_a = assign_ephemeral(&db, mission_a, "worker-peer-a").expect("assign A");
     let mission_b = db
         .store
         .mission_add("peer controller mission B", &json!([source]), "human")
@@ -14578,28 +13363,21 @@ fn peer_controller_freshness_blocks(unknown: bool) {
             &[],
         )
         .expect("configure B");
-    db.store
-        .task_assign(mission_b, "ephemeral", "worker-peer-b", "brief", "default")
-        .expect("assign B task");
+    assign_ephemeral(&db, mission_b, "worker-peer-b").expect("assign B task");
     seed_red_episode(&db, &source, mission_a, task_a, "check-foo.sh");
-
-    integrator
-        .pass_on(&db.store)
-        .expect("the peer-controller pass");
-    integrator.settle();
-
+    pass_settle_ok(&integrator, &db, "the peer-controller pass");
     assert!(
         control_records(&db, "source.main_green").is_empty(),
         "a {} peer controller must block retirement",
         if unknown { "unknown" } else { "behind" }
     );
-    assert_eq!(
-        red_table_count(&db),
+    assert_table_counts(
+        &db,
         1,
-        "the red survives the controller guard"
+        1,
+        "the red survives the controller guard",
+        "the probe ledger survives",
     );
-    assert_eq!(probe_table_count(&db), 1, "the probe ledger survives");
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -14619,14 +13397,7 @@ fn a_peer_controller_behind_or_unknown_blocks_red_retirement() {
 #[test]
 fn a_non_notfound_stat_error_on_a_check_blocks_retirement() {
     use std::os::unix::fs::PermissionsExt;
-
-    let base = std::env::temp_dir().join(format!("spawn-db-stat-error-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).expect("base dir");
-    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
-    let (world_base, source, _world_scenarios, integrator) = world("stat-error", gate);
-    assert_eq!(world_base, base);
-
+    let (base, source, _world_scenarios, integrator) = retire_world("stat-error");
     let locked = base.join("scenarios-locked");
     std::fs::create_dir_all(&locked).expect("locked dir");
     std::fs::write(locked.join("check-other.sh"), "#!/bin/sh\n").expect("a sibling file");
@@ -14634,41 +13405,28 @@ fn a_non_notfound_stat_error_on_a_check_blocks_retirement() {
     // `read_dir` succeeds while `metadata(<child>)` fails EACCES.
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444))
         .expect("chmod the scenarios dir read-only");
-
     // Fixture precondition: the listing guard still sees the non-empty dir.
     let names = crate::gate::scenario_names(&locked).expect("read_dir under 0444");
     assert!(
         names.contains(&"check-other.sh".to_string()),
         "the listing is readable: {names:?}"
     );
-
     let db = Db::new("stat_error_fail_closed");
     let mission = db.gated_mission(&source, &locked);
-    let task = db
-        .store
-        .task_assign(
-            mission,
-            "ephemeral",
-            "worker-stat-error",
-            "brief",
-            "default",
-        )
-        .expect("assign a task");
+    let task = assign_ephemeral(&db, mission, "worker-stat-error").expect("assign a task");
     seed_red_episode(&db, &source, mission, task, "check-foo.sh");
-
     // The pass must not error: the metadata error arm returns Ok(false).
-    integrator
-        .pass_on(&db.store)
-        .expect("the pass fails closed rather than propagating");
-    integrator.settle();
-
-    assert!(
-        control_records(&db, "source.main_green").is_empty(),
-        "a non-NotFound stat error must not retire the check"
+    pass_settle_ok(
+        &integrator,
+        &db,
+        "the pass fails closed rather than propagating",
     );
-    assert_eq!(red_table_count(&db), 1, "the red survives the stat error");
-    assert_eq!(probe_table_count(&db), 1, "the probe ledger survives");
-
+    assert_red_kept(
+        &db,
+        "a non-NotFound stat error must not retire the check",
+        "the red survives the stat error",
+        "the probe ledger survives",
+    );
     // Restore write/search permissions so the temp tree can be removed.
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
         .expect("restore the scenarios dir permissions");
@@ -14681,27 +13439,17 @@ fn a_non_notfound_stat_error_on_a_check_blocks_retirement() {
 /// only considered `mission.red`) never saw it; the new source-wide read
 /// iterates every row and retires the old episode with its OWN main, clearing
 /// the source alert.
-#[allow(clippy::too_many_lines)] // setup, baseline projection, retirement and alert reconciliation
+// setup, baseline projection, retirement and alert reconciliation
+
 #[test]
 fn an_old_main_red_episode_with_a_deleted_check_is_retired_after_main_advances() {
-    let base =
-        std::env::temp_dir().join(format!("spawn-db-old-main-retire-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).expect("base dir");
-    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
-    let (world_base, source, scenarios, integrator) = world("old-main-retire", gate);
-    assert_eq!(world_base, base);
-
+    let (base, source, scenarios, integrator) = retire_world("old-main-retire");
     let main_old = source_main(&source);
     std::fs::write(scenarios.join("check-old.sh"), "#!/bin/sh\n").expect("the old check");
     std::fs::write(scenarios.join("check-other.sh"), "#!/bin/sh\n").expect("a sibling");
-
     let db = Db::new("old_main_baseline");
     let mission = db.gated_mission(&source, &scenarios);
-    let task = db
-        .store
-        .task_assign(mission, "ephemeral", "worker-old-main", "brief", "default")
-        .expect("assign a task");
+    let task = assign_ephemeral(&db, mission, "worker-old-main").expect("assign a task");
     seed_red_episode_on_main(
         &db,
         &source,
@@ -14711,9 +13459,7 @@ fn an_old_main_red_episode_with_a_deleted_check_is_retired_after_main_advances()
         &main_old,
         &"e1".repeat(20),
     );
-    assert_eq!(red_table_count(&db), 1);
-    assert_eq!(probe_table_count(&db), 1);
-
+    assert_table_counts(&db, 1, 1, "", "");
     // Main advances and the mission baseline takes the new main (the
     // production `source.moved` / gate-base path); the old row is outside the
     // GATED baseline projection.
@@ -14729,11 +13475,9 @@ fn an_old_main_red_episode_with_a_deleted_check_is_retired_after_main_advances()
         gated(&db, mission).red.is_none(),
         "the old-main episode is not the GATED representative"
     );
-
     // The old check is deleted; the dir still holds a sibling.
     std::fs::remove_file(scenarios.join("check-old.sh")).expect("delete the old check");
     assert!(scenarios.join("check-other.sh").is_file());
-
     // The source-wide alert read lists the old episode regardless of baseline.
     let mut monitor = retire_test_monitor();
     monitor
@@ -14744,12 +13488,7 @@ fn an_old_main_red_episode_with_a_deleted_check_is_retired_after_main_advances()
         1,
         "one open source_main_red alert"
     );
-
-    integrator
-        .pass_on(&db.store)
-        .expect("the old-episode retirement pass");
-    integrator.settle();
-
+    pass_settle_ok(&integrator, &db, "the old-episode retirement pass");
     let greens = control_records(&db, "source.main_green");
     assert_eq!(greens.len(), 1, "exactly one retired green: {greens:?}");
     assert_eq!(greens[0]["scenario"], json!("check-old.sh"));
@@ -14764,26 +13503,24 @@ fn an_old_main_red_episode_with_a_deleted_check_is_retired_after_main_advances()
         json!(main_old),
         "the validator enriches red_main from the deleted row"
     );
-
-    assert_eq!(red_table_count(&db), 0, "the old episode row is deleted");
-    assert_eq!(
-        probe_table_count(&db),
+    assert_table_counts(
+        &db,
         0,
-        "the last episode reaps the probe ledger"
+        0,
+        "the old episode row is deleted",
+        "the last episode reaps the probe ledger",
     );
     assert_eq!(
         db.store.alert_source_reds().expect("red read")["reds"],
         json!([]),
         "the source-wide red read is empty"
     );
-
     monitor
         .check(&db.store)
         .expect("the second monitor check reconciles");
     let after = source_main_red_alerts(&db);
     assert_eq!(after.len(), 1, "the alert row is reconciled: {after:?}");
     assert_eq!(after[0]["state"], "cleared", "the old-main alert clears");
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -14793,7 +13530,6 @@ fn an_old_main_red_episode_with_a_deleted_check_is_retired_after_main_advances()
 /// pass `SPAWN_GATE_BASE_CHECK` without `SPAWN_GATE_RED_UNSOLVED`, record
 /// `source.main_green` on the new main, clear the episode and probe ledgers,
 /// and reconcile the `source_main_red` alert to `cleared`.
-#[allow(clippy::too_many_lines)]
 #[test]
 fn an_old_main_red_episode_with_present_check_runs_base_check_and_clears_after_main_advances() {
     let base = std::env::temp_dir().join(format!(
@@ -14808,16 +13544,11 @@ fn an_old_main_red_episode_with_present_check_runs_base_check_and_clears_after_m
     );
     let (world_base, source, scenarios, integrator) = world("old-main-base-check", &gate);
     assert_eq!(world_base, base);
-
     let main_old = source_main(&source);
     std::fs::write(scenarios.join("check-tests.sh"), "#!/bin/sh\n").expect("the present check");
-
     let db = Db::new("old_main_base_check");
     let mission = db.gated_mission(&source, &scenarios);
-    let task = db
-        .store
-        .task_assign(mission, "ephemeral", "worker-old-base", "brief", "default")
-        .expect("assign a task");
+    let task = assign_ephemeral(&db, mission, "worker-old-base").expect("assign a task");
     seed_red_episode_on_main(
         &db,
         &source,
@@ -14827,9 +13558,7 @@ fn an_old_main_red_episode_with_present_check_runs_base_check_and_clears_after_m
         &main_old,
         &"e2".repeat(20),
     );
-    assert_eq!(red_table_count(&db), 1);
-    assert_eq!(probe_table_count(&db), 1);
-
+    assert_table_counts(&db, 1, 1, "", "");
     let main_new = main_moves(&base, &source, "old-base-advance");
     let mut admin = db.admin();
     admin
@@ -14842,7 +13571,6 @@ fn an_old_main_red_episode_with_present_check_runs_base_check_and_clears_after_m
         gated(&db, mission).red.is_none(),
         "the old-main episode is outside the GATED baseline projection"
     );
-
     let mut monitor = retire_test_monitor();
     monitor
         .check(&db.store)
@@ -14850,23 +13578,14 @@ fn an_old_main_red_episode_with_present_check_runs_base_check_and_clears_after_m
     let open = source_main_red_alerts(&db);
     assert_eq!(open.len(), 1, "one open source_main_red alert: {open:?}");
     assert_eq!(open[0]["state"], "open");
-
-    let agent = db.mission(mission)["tasks"][0]["agent_id"]
-        .as_str()
-        .expect("the task's agent")
-        .to_string();
+    let agent = first_agent(&db, mission);
     push_work(&base, &source, &agent, "work.txt");
     db.store.task_delivered(task, 1).expect("delivered");
     assert!(
         db.store.task_reported(task, "done").expect("reported"),
         "report task"
     );
-
-    integrator
-        .pass_on(&db.store)
-        .expect("the base-check judging pass");
-    integrator.settle();
-
+    pass_settle_ok(&integrator, &db, "the base-check judging pass");
     let recorded_runs: Vec<String> = std::fs::read_to_string(&runs)
         .unwrap_or_default()
         .lines()
@@ -14877,23 +13596,24 @@ fn an_old_main_red_episode_with_present_check_runs_base_check_and_clears_after_m
         ["base_check=check-tests.sh red_unsolved="],
         "stale old-main episode must trigger SPAWN_GATE_BASE_CHECK without RED_UNSOLVED"
     );
-
     let greens = control_records(&db, "source.main_green");
     assert_eq!(greens.len(), 1, "exactly one green record: {greens:?}");
     assert_eq!(greens[0]["scenario"], json!("check-tests.sh"));
     assert_eq!(greens[0]["main"], json!(main_new));
     assert_eq!(greens[0]["red_main"], json!(main_old));
-
-    assert_eq!(red_table_count(&db), 0, "the episode row is cleared");
-    assert_eq!(probe_table_count(&db), 0, "the probe ledger is reaped");
-
+    assert_table_counts(
+        &db,
+        0,
+        0,
+        "the episode row is cleared",
+        "the probe ledger is reaped",
+    );
     monitor
         .check(&db.store)
         .expect("the second monitor check reconciles");
     let after = source_main_red_alerts(&db);
     assert_eq!(after.len(), 1, "the alert row is reconciled: {after:?}");
     assert_eq!(after[0]["state"], "cleared", "the old-main alert clears");
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -14905,30 +13625,14 @@ fn an_old_main_red_episode_with_present_check_runs_base_check_and_clears_after_m
 #[allow(clippy::too_many_lines)] // two-episode setup, representative normalization and ledger assertions
 #[test]
 fn a_shadowed_deleted_scenario_is_retired_while_a_present_sibling_stays() {
-    let base = std::env::temp_dir().join(format!("spawn-db-shadow-keep-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).expect("base dir");
-    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
-    let (world_base, source, scenarios, integrator) = world("shadow-keep", gate);
-    assert_eq!(world_base, base);
-
+    let (base, source, scenarios, integrator) = retire_world("shadow-keep");
     let main = source_main(&source);
     std::fs::write(scenarios.join("check-keep.sh"), "#!/bin/sh\n").expect("the kept check");
     std::fs::write(scenarios.join("check-old.sh"), "#!/bin/sh\n").expect("the old check");
     std::fs::remove_file(scenarios.join("check-old.sh")).expect("delete the old check");
-
     let db = Db::new("shadow_keep");
     let mission = db.gated_mission(&source, &scenarios);
-    let task = db
-        .store
-        .task_assign(
-            mission,
-            "ephemeral",
-            "worker-shadow-keep",
-            "brief",
-            "default",
-        )
-        .expect("assign a task");
+    let task = assign_ephemeral(&db, mission, "worker-shadow-keep").expect("assign a task");
     seed_red_episode_on_main(
         &db,
         &source,
@@ -14947,13 +13651,7 @@ fn a_shadowed_deleted_scenario_is_retired_while_a_present_sibling_stays() {
         &main,
         &"o1".repeat(20),
     );
-    assert_eq!(red_table_count(&db), 2);
-    assert_eq!(
-        probe_table_count(&db),
-        1,
-        "the probe ledger is source-level upserted"
-    );
-
+    assert_table_counts(&db, 2, 1, "", "the probe ledger is source-level upserted");
     // Normalize the episode timestamps so the GATED pick's deterministic
     // tie-break (`red_ms desc, since_ms desc, scenario asc`) chooses
     // `check-keep.sh` as the representative — the shadowing condition.
@@ -14973,12 +13671,7 @@ fn a_shadowed_deleted_scenario_is_retired_while_a_present_sibling_stays() {
         "check-keep.sh",
         "the present keep episode is the GATED representative"
     );
-
-    integrator
-        .pass_on(&db.store)
-        .expect("the shadow-retirement pass");
-    integrator.settle();
-
+    pass_settle_ok(&integrator, &db, "the shadow-retirement pass");
     let greens = control_records(&db, "source.main_green");
     assert_eq!(
         greens.len(),
@@ -14987,7 +13680,6 @@ fn a_shadowed_deleted_scenario_is_retired_while_a_present_sibling_stays() {
     );
     assert_eq!(greens[0]["scenario"], json!("check-old.sh"));
     assert_eq!(greens[0]["retired"], json!(true));
-
     let remaining: Vec<String> = admin
         .query(
             "select scenario from mission_source_reds order by scenario",
@@ -15019,7 +13711,6 @@ fn a_shadowed_deleted_scenario_is_retired_while_a_present_sibling_stays() {
         .map(|row| row["scenario"].as_str().expect("scenario").to_string())
         .collect();
     assert_eq!(alert_scenarios, vec!["check-keep.sh".to_string()]);
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -15031,58 +13722,34 @@ fn a_shadowed_deleted_scenario_is_retired_while_a_present_sibling_stays() {
 /// member of `missions` (the GATED set) and its surviving check blocks the
 /// retirement; the episode stays. The earlier open/active-only peer filter
 /// skipped this done peer and could retire the check it still owned.
-#[allow(clippy::too_many_lines)] // two-mission shared-source scan with GATED projection setup
+// two-mission shared-source scan with GATED projection setup
+
 #[test]
 fn an_active_mission_does_not_retire_a_check_still_owned_by_a_done_peer() {
-    let base = std::env::temp_dir().join(format!(
-        "spawn-db-done-peer-owns-check-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).expect("base dir");
-    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n";
-    let (world_base, source, _world_scenarios, integrator) = world("done-peer-owns-check", gate);
-    assert_eq!(world_base, base);
-
+    let (base, source, _world_scenarios, integrator) = retire_world("done-peer-owns-check");
     // Active Mission A's dir lacks check-foo.sh (renamed away), but keeps a
     // sibling so the listing is readable and non-empty.
     let dir_a = base.join("scenarios-active-a");
     std::fs::create_dir_all(&dir_a).expect("dir a");
     std::fs::write(dir_a.join("check-other.sh"), "#!/bin/sh\n").expect("A sibling");
-
     // Done Peer Mission B still gates via a reported task and its deployed
     // dir still owns check-foo.sh.
     let dir_b = base.join("scenarios-done-b");
     std::fs::create_dir_all(&dir_b).expect("dir b");
     std::fs::write(dir_b.join("check-foo.sh"), "#!/bin/sh\n").expect("B owns foo");
     std::fs::write(dir_b.join("check-other.sh"), "#!/bin/sh\n").expect("B sibling");
-
     let db = Db::new("done_peer_owns_check");
     let mission_a = db.gated_mission(&source, &dir_a);
-    db.store
-        .task_assign(
-            mission_a,
-            "ephemeral",
-            "worker-active-a",
-            "brief",
-            "default",
-        )
-        .expect("assign A");
-
+    assign_ephemeral(&db, mission_a, "worker-active-a").expect("assign A");
     // B uses the default gate accept: its reported task is judged by the
     // stub gate below, whose accepted verdict names no base check and so
     // never emits a green; the GATED projection keeps B either way.
     let mission_b = db.gated_mission(&source, &dir_b);
-    let task_b = db
-        .store
-        .task_assign(mission_b, "ephemeral", "worker-done-b", "brief", "default")
-        .expect("assign B");
+    let task_b = assign_ephemeral(&db, mission_b, "worker-done-b").expect("assign B");
     db.store.task_delivered(task_b, 1).expect("deliver B");
     assert!(db.store.task_reported(task_b, "done").expect("report B"));
-
     seed_red_episode(&db, &source, mission_b, task_b, "check-foo.sh");
     assert_eq!(red_table_count(&db), 1);
-
     // Flip B to `done` directly in the fold table; the SQL lifecycle of a
     // close with a continuing reported task is covered in alert_reds. The
     // reported task survives the closure rule and keeps B in the GATED set.
@@ -15109,22 +13776,16 @@ fn an_active_mission_does_not_retire_a_check_still_owned_by_a_done_peer() {
             .scenario,
         "check-foo.sh"
     );
-
-    integrator
-        .pass_on(&db.store)
-        .expect("the shared-source pass");
-    integrator.settle();
-
-    assert!(
-        control_records(&db, "source.main_green").is_empty(),
-        "the done peer's surviving check blocks retirement by active A"
+    pass_settle_ok(&integrator, &db, "the shared-source pass");
+    assert_red_kept(
+        &db,
+        "the done peer's surviving check blocks retirement by active A",
+        "the shared red survives",
+        "the probe ledger survives",
     );
-    assert_eq!(red_table_count(&db), 1, "the shared red survives");
-    assert_eq!(probe_table_count(&db), 1, "the probe ledger survives");
     assert!(
         dir_b.join("check-foo.sh").is_file(),
         "B's check is untouched"
     );
-
     let _ = std::fs::remove_dir_all(&base);
 }
