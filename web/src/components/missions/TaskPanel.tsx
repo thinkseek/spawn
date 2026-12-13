@@ -20,6 +20,12 @@ import { VerdictBadge } from "../rsi/Phase";
 import { FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
 import { taskLiveness } from "../../taskActivity";
 import { taskRemoteLine } from "../../taskRemote";
+import {
+  attemptOutcomeLabel,
+  handlerDisplay,
+  recoveryToneClass,
+  type TaskRecoveryView,
+} from "../../taskRecovery";
 import { TaskText, useTaskTexts } from "./TaskTexts";
 import { AgentLink, Collapsible, TaskGradingDetails } from "./parts";
 import { TaskActivityLine } from "./TaskActivity";
@@ -299,6 +305,8 @@ export function TaskPanel({
 
         {!terminal && <HaltGuardChips guards={guards} />}
 
+        {task.recovery && <TaskRecoverySection recovery={task.recovery} now={now} locale={locale} />}
+
         {lastVerdict && (
           <section>
             <Label>{tr(locale, "最近门禁结论", "Last verdict")}</Label>
@@ -536,6 +544,124 @@ function TaskReviewCliPanel({ commands, locale }: { commands: readonly TaskRevie
         })}
       </ul>
     </Collapsible>
+  );
+}
+
+function TaskRecoverySection({
+  recovery,
+  now,
+  locale,
+}: {
+  recovery: TaskRecoveryView;
+  now: number;
+  locale: Locale;
+}) {
+  const disp = handlerDisplay(recovery.handler, locale, now);
+  const badgeTone = recoveryToneClass(disp.tone);
+
+  return (
+    <section className="space-y-2 rounded-md border border-surface-border bg-inset/25 px-3 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Label>{tr(locale, "续办与容错状态", "Recovery & Failover")}</Label>
+        <span
+          className={cx(
+            "inline-flex h-5 items-center rounded-md px-1.5 text-micro font-medium ring-1 ring-inset",
+            badgeTone,
+          )}
+        >
+          {disp.label}
+        </span>
+      </div>
+
+      {recovery.phase.kind === "needs_verification" && (
+        <p className="rounded bg-fail-tint px-2 py-1.5 text-caption text-destructive">
+          {tr(
+            locale,
+            `副作用状态不明（作业 ${recovery.phase.job_id}）：已停止自动重放，请先核对后再决定是否续办。`,
+            `Unknown side-effect state (job ${recovery.phase.job_id}): blind replay stopped; verify before continuing.`,
+          )}
+        </p>
+      )}
+
+      {recovery.phase.kind === "reauth_required" && (
+        <p className="rounded bg-fail-tint px-2 py-1.5 text-caption text-destructive">
+          {tr(
+            locale,
+            `额度池 ${recovery.phase.pool_id} 需要重新认证：${recovery.phase.reason}`,
+            `Quota pool ${recovery.phase.pool_id} requires re-authentication: ${recovery.phase.reason}`,
+          )}
+        </p>
+      )}
+
+      {recovery.phase.kind === "escalated" && (
+        <p className="rounded bg-fail-tint px-2 py-1.5 text-caption text-destructive">
+          {tr(
+            locale,
+            `自动重试已达上限 (${recovery.phase.attempts}/${recovery.phase.max_attempts})：${recovery.phase.reason}`,
+            `Automatic retry cap reached (${recovery.phase.attempts}/${recovery.phase.max_attempts}): ${recovery.phase.reason}`,
+          )}
+        </p>
+      )}
+
+      {recovery.billing_reconciliation && (
+        <div className="rounded border border-warning/30 bg-wait-tint px-2.5 py-2 text-caption">
+          <div className="font-medium text-warning">
+            {tr(
+              locale,
+              `待核对账单：保留 ${recovery.billing_reconciliation.bill_count} 笔上游扣费（合计 $${recovery.billing_reconciliation.total_usd}）`,
+              `Reconciliation required: ${recovery.billing_reconciliation.bill_count} preserved upstream bills ($${recovery.billing_reconciliation.total_usd})`,
+            )}
+          </div>
+          <ul className="mt-1 space-y-0.5 font-mono text-micro text-foreground/85">
+            {recovery.billing_reconciliation.preserved_bills.map((bill) => (
+              <li key={`${bill.execution_id}:${bill.message_id}`} className="flex justify-between gap-2">
+                <span className="truncate">
+                  {bill.execution_id} · {bill.message_id} ({bill.model})
+                </span>
+                <span className="tnum shrink-0">${bill.usd}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {recovery.attempts.length > 0 && (
+        <ol className="space-y-1">
+          {recovery.attempts.map((attempt, idx) => (
+            <li key={`${attempt.job_id}-${idx}`} className="flex items-start gap-2 text-caption">
+              <span className="tnum shrink-0 font-mono text-micro text-faint-foreground">
+                #{attempt.attempt}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="font-medium text-foreground">
+                  {attemptOutcomeLabel(attempt.outcome.kind, locale)}
+                </span>
+                {attempt.preset_id && (
+                  <span className="ml-1.5 font-mono text-micro text-muted-foreground">
+                    {attempt.preset_id}
+                    {attempt.quota_pool ? ` (${attempt.quota_pool})` : ""}
+                  </span>
+                )}
+                {attempt.fallback_to_preset && (
+                  <span className="ml-1 font-mono text-micro text-info">
+                    → {attempt.fallback_to_preset}
+                    {attempt.fallback_to_pool ? ` (${attempt.fallback_to_pool})` : ""}
+                  </span>
+                )}
+                {attempt.reason && (
+                  <span className="block truncate text-micro text-muted-foreground" title={attempt.reason}>
+                    {attempt.reason}
+                  </span>
+                )}
+              </span>
+              <span className="tnum shrink-0 text-micro text-faint-foreground">
+                {clockTime(attempt.at_ms)}
+              </span>
+            </li>
+          ))}
+        </ol>
+      )}
+    </section>
   );
 }
 

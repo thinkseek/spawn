@@ -276,6 +276,7 @@ mod replay_cache;
 mod row;
 mod scorecard;
 mod sessions;
+mod task_recovery;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod verifications;
@@ -349,6 +350,7 @@ pub use sessions::{
     ExecutionRow, Freshness, LivenessFacts, LogEntry, OpenTool, SessionLatest, SessionState,
     TimelineEntry,
 };
+pub use task_recovery::{ScheduledRecoveryTask, UsageReportFault};
 pub use wake::{
     COST_CHANNEL, CommittedWatermark, HEAR_BATCH_MAX, Hear, IntegrateWatermark, Listener,
     LoopWatermarks, WatermarkStatus,

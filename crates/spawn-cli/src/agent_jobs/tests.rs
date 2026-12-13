@@ -21,6 +21,8 @@ use super::*;
 
 #[path = "handoff_refusals.rs"]
 mod handoff_refusals;
+#[path = "recovery_tests.rs"]
+mod recovery_tests;
 
 const BASE: &str = "1111111111111111111111111111111111111111";
 const JOB: &str = "agent-111111111111-k3x9q2ma";

@@ -62,6 +62,8 @@ mod actions;
 mod fleet;
 mod missions;
 #[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
 pub(super) mod test_fixtures;
 #[cfg(test)]
 mod tests;

@@ -6702,6 +6702,9 @@ fn missions(query: &str) -> Result<Value, String> {
         &mut board,
         &store.home_task_jobs().unwrap_or_else(|_| json!([])),
     );
+    if let Ok(recoveries) = store.task_recovery_views() {
+        with_task_recovery(&mut board, &recoveries);
+    }
     with_task_liveness(&mut board, now_ms());
     labels::label_board(&mut board);
     if flag_param(query, "summary") {
@@ -6710,6 +6713,34 @@ fn missions(query: &str) -> Result<Value, String> {
         answers::slim_board(&mut board);
     }
     Ok(board)
+}
+
+fn with_task_recovery(
+    board: &mut Value,
+    views: &std::collections::BTreeMap<i64, spawn_core::task_recovery::TaskRecoveryView>,
+) {
+    if views.is_empty() {
+        return;
+    }
+    let Some(missions) = board.get_mut("missions").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for mission in missions {
+        let Some(tasks) = mission.get_mut("tasks").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for task in tasks {
+            let Some(id) = task.get("id").and_then(Value::as_i64) else {
+                continue;
+            };
+            if let Some(view) = views.get(&id)
+                && let Ok(val) = serde_json::to_value(view)
+                && let Some(obj) = task.as_object_mut()
+            {
+                obj.insert("recovery".to_string(), val);
+            }
+        }
+    }
 }
 
 /// `/api/verifications`: what `spawn verify list` prints (crate::verify),

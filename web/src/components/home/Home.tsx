@@ -17,6 +17,7 @@ import { peekApi } from "../../api";
 import { relativeTime } from "../../format";
 import { formatPct, hardwareUrl, normalizeHardware, type HardwareNode } from "../../hardware";
 import { conflictText, taskLabelText } from "../../home";
+import { handlerDisplay, recoveryToneClass } from "../../taskRecovery";
 import type {
   AgentsSummary,
   AlwaysOnSummary,
@@ -684,6 +685,7 @@ export function MissionCompletionCard({
   onOpenMission?: (missionId: number) => void;
 }) {
   const { locale } = useLocale();
+  const now = useNow();
   const visible = model.items.filter((row) => row.status.kind === "active" || row.status.kind === "halted" || row.total_tasks > 0);
   const quiet = model.items.filter((row) => !visible.includes(row));
 
@@ -760,6 +762,19 @@ export function MissionCompletionCard({
                               {task.task_id !== null ? `T${task.task_id}` : "T?"}
                             </span>
                             <span className="min-w-0 flex-1 truncate text-foreground">{task.title ?? tr(locale, "未命名任务", "untitled")}</span>
+                            {task.handler && (() => {
+                              const disp = handlerDisplay(task.handler, locale, now);
+                              return (
+                                <span
+                                  className={cx(
+                                    "inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-micro font-medium ring-1 ring-inset",
+                                    recoveryToneClass(disp.tone),
+                                  )}
+                                >
+                                  {disp.label}
+                                </span>
+                              );
+                            })()}
                             {conflict && (
                               <span className="min-w-0 max-w-[45%] truncate font-medium text-warning" title={conflict}>
                                 {conflict}

@@ -65,6 +65,19 @@ pub const SCRATCH_BUDGET_EXCEEDED: &str = "scratch_budget_exceeded";
 /// (`agent_jobs`' quota fallback).
 pub const QUOTA_EXHAUSTED: &str = "quota_exhausted";
 
+/// The `wrapper_error` of an agent session throttled by a transient HTTP 429 /
+/// rate limit: respects `Retry-After`, cools the quota pool, never strikes the
+/// node.
+pub const RATE_LIMITED: &str = "rate_limited";
+
+/// The `wrapper_error` of an agent session rejected with HTTP 401 / invalid
+/// credentials: never strikes the node; consecutive 401s trigger re-auth once.
+pub const AUTH_FAILURE: &str = "auth_failure";
+
+/// The `wrapper_error` of an agent session whose authorization/token was
+/// explicitly revoked: never strikes the node; triggers re-auth once.
+pub const AUTH_REVOKED: &str = "auth_revoked";
+
 /// The closed interpretation of a result's `wrapper_error` wire code. The
 /// unknown variant retains a newer node's code so callers can fail closed
 /// without discarding its diagnostic text.
@@ -104,6 +117,12 @@ pub enum WrapperErrorKind<'a> {
     UnsupportedKind {},
     /// The engine's account is out of quota (an external billing state).
     QuotaExhausted {},
+    /// The engine hit a transient HTTP 429 rate limit.
+    RateLimited {},
+    /// The engine failed authentication (HTTP 401 / invalid credentials).
+    AuthFailure {},
+    /// The engine's account/token authorization was revoked.
+    AuthRevoked {},
     /// A code this controller does not know, retained verbatim.
     Unknown {
         /// The unrecognized wire code.
@@ -132,6 +151,9 @@ impl<'a> WrapperErrorKind<'a> {
             "sandbox_failed" => WrapperErrorKind::SandboxFailed {},
             "unsupported_kind" => WrapperErrorKind::UnsupportedKind {},
             QUOTA_EXHAUSTED => WrapperErrorKind::QuotaExhausted {},
+            RATE_LIMITED => WrapperErrorKind::RateLimited {},
+            AUTH_FAILURE => WrapperErrorKind::AuthFailure {},
+            AUTH_REVOKED => WrapperErrorKind::AuthRevoked {},
             unknown => WrapperErrorKind::Unknown { code: unknown },
         }
     }
@@ -695,6 +717,9 @@ mod tests {
             ("sandbox_failed", WrapperErrorKind::SandboxFailed {}),
             ("unsupported_kind", WrapperErrorKind::UnsupportedKind {}),
             (QUOTA_EXHAUSTED, WrapperErrorKind::QuotaExhausted {}),
+            (RATE_LIMITED, WrapperErrorKind::RateLimited {}),
+            (AUTH_FAILURE, WrapperErrorKind::AuthFailure {}),
+            (AUTH_REVOKED, WrapperErrorKind::AuthRevoked {}),
         ];
         for (code, expected) in cases {
             assert_eq!(WrapperErrorKind::classify(code), expected, "{code}");

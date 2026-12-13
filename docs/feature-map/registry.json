@@ -4102,9 +4102,14 @@
         "crates/spawn-postgres/tests/attention_triage.rs",
         "crates/spawn-cli/src/serve/host_pressure.rs",
         "crates/spawn-postgres/src/watermark.rs",
-        "crates/spawn-postgres/tests/serve_watermark.rs"
+        "crates/spawn-postgres/tests/serve_watermark.rs",
+        "crates/spawn-cli/src/serve/home/recovery_tests.rs"
       ],
       "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-fleet-self-healing"
+        },
         {
           "kind": "depends_on",
           "target": "cap-postgres-event-log"
@@ -4718,7 +4723,9 @@
         "web/src/hooks/useOrderWhileOpen.ts",
         "web/test/clipboard.test.ts",
         "web/test/composerTypingGuard.test.ts",
-        "web/test/useOrderWhileOpen.test.ts"
+        "web/test/useOrderWhileOpen.test.ts",
+        "web/src/taskRecovery.ts",
+        "web/test/taskRecovery.test.ts"
       ],
       "relations": [],
       "provenance": {
@@ -6324,7 +6331,13 @@
         "crates/spawn-postgres/src/remote_jobs.rs",
         "crates/spawn-postgres/sql/schema.sql",
         "scripts/blackbox/test-e2e-stub.sh",
-        "scripts/e2e.sh"
+        "scripts/e2e.sh",
+        "crates/spawn-core/src/task_recovery.rs",
+        "crates/spawn-core/src/task_recovery_tests.rs",
+        "crates/spawn-postgres/src/task_recovery.rs",
+        "crates/spawn-postgres/tests/task_recovery.rs",
+        "crates/spawn-cli/src/agent_jobs/recovery.rs",
+        "crates/spawn-cli/src/agent_jobs/recovery_tests.rs"
       ],
       "relations": [
         {
@@ -6338,6 +6351,14 @@
         {
           "kind": "depends_on",
           "target": "cap-node-registry"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-agent-grading"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-bridge-events"
         }
       ],
       "provenance": {

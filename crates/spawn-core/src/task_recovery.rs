@@ -1,0 +1,1675 @@
+//! Closed-ADT automatic recovery, quota-pool failover, single-fire wake,
+//! unknown-side-effect verification, and billing-reconciliation logic for
+//! remote agent tasks (issue #735).
+//!
+//! All functions here are pure and integer-only: `spawn-postgres` persists the
+//! resulting [`TaskRecoveryEvent`] and [`QuotaPoolEvent`] records in the
+//! append-only event log (`spawn_events`), and `spawn-cli` drives collection,
+//! failover, scheduled wake, `/api/home`, and task detail from the folded
+//! [`TaskRecoveryView`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::grading::SkillGrade;
+use crate::node_proto::result::{ResultMeta, RunOutcome, WrapperErrorKind};
+
+/// Default cap on automatic bounded recovery retries before explicit human
+/// escalation.
+pub const DEFAULT_MAX_AUTO_RETRIES: u32 = 3;
+
+/// Number of consecutive HTTP 401 failures on one quota pool before triggering
+/// a single re-authentication request.
+pub const CONSECUTIVE_401_REAUTH_THRESHOLD: u32 = 2;
+
+/// Minimum transient `Retry-After` delay respected for HTTP 429 (1 second).
+pub const MIN_RATE_LIMIT_MS: i64 = 1_000;
+
+/// Default transient 429 cooldown when no `Retry-After` hint is present (30 s).
+pub const DEFAULT_RATE_LIMIT_MS: i64 = 30_000;
+
+/// Default hard quota-exhaustion cooldown when no reset timestamp is present (30 min).
+pub const DEFAULT_QUOTA_COOLDOWN_MS: i64 = 1_800_000;
+
+/// Upper bound on any single persisted cooldown or retry delay (24 hours).
+pub const MAX_COOLDOWN_MS: i64 = 86_400_000;
+
+/// Event-kind tag for persisted task recovery events in `spawn_events`.
+pub const TASK_RECOVERY_EVENT_KIND: &str = "task_recovery.event";
+
+/// Event-kind tag for persisted quota-pool cooldown/auth events in `spawn_events`.
+pub const QUOTA_POOL_EVENT_KIND: &str = "quota_pool.event";
+
+/// Why an authentication failure happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AuthFailureCause {
+    /// Explicit token/subscription revocation: triggers re-auth immediately once.
+    Revoked {},
+    /// Upstream HTTP 401 unauthorized: triggers re-auth once after consecutive 401s.
+    Http401 {},
+}
+
+/// Closed classification of a remote task execution fault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteFaultKind {
+    /// Transient HTTP 429 rate limit; respects `Retry-After`, cools pool, never strikes node.
+    RateLimited {
+        /// Parsed `Retry-After` delay in milliseconds, if supplied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_ms: Option<i64>,
+    },
+    /// Hard account/subscription quota exhaustion; cools pool until reset/recheck, never strikes node.
+    QuotaExhausted {
+        /// Persisted reset or recheck Unix timestamp in milliseconds, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reset_at_ms: Option<i64>,
+    },
+    /// Account authentication failure; never strikes node; triggers re-auth at most once per incident.
+    AuthFailure {
+        /// Whether credentials were revoked or returned HTTP 401.
+        auth_cause: AuthFailureCause,
+    },
+    /// Worker node disconnected, lease expired, or fenced.
+    NodeDisconnect {},
+    /// Process exited non-zero or by signal without committing work; never treated as quota exhaustion.
+    ExitNoCommits {
+        /// Exit code when terminated normally with non-zero status.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+    /// Outcome or external side effect is unknown; must ask for verification rather than blind replay.
+    UnknownSideEffect {
+        /// Human-readable reason side effects cannot be assumed absent.
+        why: String,
+    },
+}
+
+/// Structured side-channel hints read alongside [`ResultMeta`] (e.g. from
+/// `meta.env` or a negotiated #731 `usage_report` event).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FaultHints<'a> {
+    /// Structured fault tag from a `usage_report` (`rate_limited`, `quota_exhausted`, `auth_failure`).
+    pub usage_fault: Option<&'a str>,
+    /// Explicit quota reset timestamp in Unix epoch milliseconds.
+    pub reset_at_ms: Option<i64>,
+    /// Redacted quota pool identifier (`keep:<16hex>` or logical pool key).
+    pub quota_pool: Option<&'a str>,
+    /// Whether an unsettled push or external mutation leaves side effects unknown.
+    pub side_effect_state: SideEffectState,
+}
+
+/// Closed knowledge state of an interrupted run's external side effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SideEffectState {
+    /// No uncertain external side effect is known.
+    Clean {},
+    /// External or branch side effects are uncertain and require verification before replay.
+    Unknown {},
+}
+
+impl Default for SideEffectState {
+    fn default() -> Self {
+        Self::Clean {}
+    }
+}
+
+/// Parse an HTTP `Retry-After` value (delta seconds, RFC3339 UTC timestamp,
+/// IMF-fixdate HTTP date, or millisecond epoch) into a bounded delay in ms.
+pub fn parse_retry_after_ms(raw: &str, now_ms: i64) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = trimmed.parse::<i64>() {
+        if seconds <= 0 {
+            return Some(MIN_RATE_LIMIT_MS);
+        }
+        return Some(
+            seconds
+                .saturating_mul(1_000)
+                .clamp(MIN_RATE_LIMIT_MS, MAX_COOLDOWN_MS),
+        );
+    }
+    parse_utc_timestamp_ms(trimmed).map(|target| {
+        target
+            .saturating_sub(now_ms)
+            .clamp(MIN_RATE_LIMIT_MS, MAX_COOLDOWN_MS)
+    })
+}
+
+/// Parse an RFC3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`) or IMF-fixdate
+/// (`Wed, 21 Oct 2026 07:28:00 GMT`) string into Unix epoch milliseconds.
+pub fn parse_utc_timestamp_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Some(ms) = parse_rfc3339_utc_ms(s) {
+        return Some(ms);
+    }
+    parse_http_date_ms(s)
+}
+
+fn parse_rfc3339_utc_ms(s: &str) -> Option<i64> {
+    let body = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
+    let (date, time) = body.split_once('T').or_else(|| body.split_once('t'))?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if d.next().is_some() {
+        return None;
+    }
+    let time_whole = time.split('.').next()?;
+    let mut t = time_whole.split(':');
+    let hour: u32 = t.next()?.parse().ok()?;
+    let min: u32 = t.next()?.parse().ok()?;
+    let sec: u32 = t.next()?.parse().ok()?;
+    if t.next().is_some() {
+        return None;
+    }
+    utc_ymd_hms_to_ms(year, month, day, hour, min, sec)
+}
+
+fn parse_http_date_ms(s: &str) -> Option<i64> {
+    // Format: "Wed, 21 Oct 2026 07:28:00 GMT"
+    let after_comma = s.split_once(',')?.1.trim();
+    let parts: Vec<&str> = after_comma.split_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month: u32 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let mut t = parts[3].split(':');
+    let hour: u32 = t.next()?.parse().ok()?;
+    let min: u32 = t.next()?.parse().ok()?;
+    let sec: u32 = t.next()?.parse().ok()?;
+    if t.next().is_some() {
+        return None;
+    }
+    utc_ymd_hms_to_ms(year, month, day, hour, min, sec)
+}
+
+fn utc_ymd_hms_to_ms(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+) -> Option<i64> {
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse (exact Gregorian days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))?;
+    secs.checked_mul(1_000)
+}
+
+/// Extract structured [`RemoteFaultKind`] from `meta` and structured `hints`.
+///
+/// Ordinary non-zero exits with no commits are strictly classified as
+/// [`RemoteFaultKind::ExitNoCommits`] and are NEVER inferred to be quota
+/// exhaustion.
+pub fn classify_remote_fault(
+    meta: &ResultMeta,
+    hints: &FaultHints<'_>,
+    now_ms: i64,
+) -> Option<RemoteFaultKind> {
+    let env_get = |key: &str| {
+        meta.env
+            .as_ref()
+            .and_then(|env| env.get(key))
+            .map(String::as_str)
+    };
+    let side_effect_unknown = matches!(hints.side_effect_state, SideEffectState::Unknown {})
+        || env_get("side_effect_state").is_some_and(|v| v.trim().eq_ignore_ascii_case("unknown"));
+    if side_effect_unknown {
+        let why = env_get("side_effect_reason")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("side-effect state is unknown after interruption; verify before replay");
+        return Some(RemoteFaultKind::UnknownSideEffect {
+            why: why.to_string(),
+        });
+    }
+
+    let retry_after_raw = env_get("retry_after")
+        .or_else(|| env_get("retry_after_s"))
+        .or_else(|| env_get("quota_retry_after_s"));
+    let retry_after_ms = retry_after_raw.and_then(|raw| parse_retry_after_ms(raw, now_ms));
+    let reset_at_ms = hints
+        .reset_at_ms
+        .or_else(|| env_get("quota_reset_at_ms").and_then(|raw| raw.trim().parse::<i64>().ok()))
+        .filter(|ts| *ts > now_ms)
+        .map(|ts| ts.min(now_ms.saturating_add(MAX_COOLDOWN_MS)));
+
+    match meta.outcome().ok()? {
+        RunOutcome::WrapperError(wrapper) => match WrapperErrorKind::classify(wrapper) {
+            WrapperErrorKind::RateLimited {} => {
+                Some(RemoteFaultKind::RateLimited { retry_after_ms })
+            }
+            WrapperErrorKind::QuotaExhausted {} => Some(RemoteFaultKind::QuotaExhausted {
+                reset_at_ms: resolve_quota_reset_ms(reset_at_ms, retry_after_ms, now_ms),
+            }),
+            WrapperErrorKind::AuthRevoked {} => Some(RemoteFaultKind::AuthFailure {
+                auth_cause: AuthFailureCause::Revoked {},
+            }),
+            WrapperErrorKind::AuthFailure {} => Some(RemoteFaultKind::AuthFailure {
+                auth_cause: auth_cause_from_env(env_get("auth_cause")),
+            }),
+            _ => None,
+        },
+        RunOutcome::TimedOut => {
+            if env_get("side_effect_state").is_some_and(|v| v.trim().eq_ignore_ascii_case("clean"))
+            {
+                return None;
+            }
+            Some(RemoteFaultKind::UnknownSideEffect {
+                why: "remote agent timed out with unknown side-effect state; verify before replay"
+                    .to_string(),
+            })
+        }
+        RunOutcome::Exited { code, .. } if code != 0 => {
+            if !has_zero_work(meta) {
+                return None;
+            }
+            // Structured usage_report fault from #731 overrides only when explicit.
+            if let Some(explicit) = classify_structured_fault_tag(
+                hints.usage_fault,
+                retry_after_ms,
+                reset_at_ms,
+                now_ms,
+                env_get("auth_cause"),
+            ) {
+                return Some(explicit);
+            }
+            Some(RemoteFaultKind::ExitNoCommits {
+                exit_code: Some(i32::from(code)),
+            })
+        }
+        RunOutcome::Signalled(_) => {
+            has_zero_work(meta).then_some(RemoteFaultKind::ExitNoCommits { exit_code: None })
+        }
+        RunOutcome::SelfFenced | RunOutcome::Exited { .. } => None,
+    }
+}
+
+fn has_zero_work(meta: &ResultMeta) -> bool {
+    meta.agent_return
+        .as_ref()
+        .is_none_or(|ret| ret.head == ret.base && ret.bundle_bytes == 0)
+}
+
+fn auth_cause_from_env(raw: Option<&str>) -> AuthFailureCause {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("revoked" | "token_revoked" | "auth_revoked") => AuthFailureCause::Revoked {},
+        _ => AuthFailureCause::Http401 {},
+    }
+}
+
+fn resolve_quota_reset_ms(
+    reset_at_ms: Option<i64>,
+    retry_after_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<i64> {
+    reset_at_ms.or_else(|| retry_after_ms.map(|delay| now_ms.saturating_add(delay)))
+}
+
+fn classify_structured_fault_tag(
+    tag: Option<&str>,
+    retry_after_ms: Option<i64>,
+    reset_at_ms: Option<i64>,
+    now_ms: i64,
+    auth_cause_hint: Option<&str>,
+) -> Option<RemoteFaultKind> {
+    match tag.map(str::trim)? {
+        "rate_limited" => Some(RemoteFaultKind::RateLimited { retry_after_ms }),
+        "quota_exhausted" => Some(RemoteFaultKind::QuotaExhausted {
+            reset_at_ms: resolve_quota_reset_ms(reset_at_ms, retry_after_ms, now_ms),
+        }),
+        "auth_revoked" => Some(RemoteFaultKind::AuthFailure {
+            auth_cause: AuthFailureCause::Revoked {},
+        }),
+        "auth_failure" => Some(RemoteFaultKind::AuthFailure {
+            auth_cause: auth_cause_from_env(auth_cause_hint),
+        }),
+        _ => None,
+    }
+}
+
+/// Bounded exponential backoff delay in milliseconds for automatic retry
+/// `attempt` (1-based), honoring an explicit `hint_ms` (`Retry-After` / pool
+/// recheck) when present.
+pub fn bounded_retry_delay_ms(attempt: u32, hint_ms: Option<i64>) -> i64 {
+    if let Some(hint) = hint_ms {
+        return hint.clamp(MIN_RATE_LIMIT_MS, MAX_COOLDOWN_MS);
+    }
+    match attempt {
+        0 | 1 => 30_000,
+        2 => 60_000,
+        3 => 120_000,
+        4 => 240_000,
+        _ => 300_000,
+    }
+}
+
+/// Compute the persisted cooldown deadline for a rate limit or quota exhaustion.
+pub fn cooldown_until_ms(fault: &RemoteFaultKind, now_ms: i64) -> Option<i64> {
+    match fault {
+        RemoteFaultKind::RateLimited { retry_after_ms } => {
+            let delay = retry_after_ms
+                .unwrap_or(DEFAULT_RATE_LIMIT_MS)
+                .clamp(MIN_RATE_LIMIT_MS, MAX_COOLDOWN_MS);
+            Some(now_ms.saturating_add(delay))
+        }
+        RemoteFaultKind::QuotaExhausted { reset_at_ms } => {
+            Some(reset_at_ms.filter(|ts| *ts > now_ms).map_or_else(
+                || now_ms.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS),
+                |ts| ts.min(now_ms.saturating_add(MAX_COOLDOWN_MS)),
+            ))
+        }
+        RemoteFaultKind::AuthFailure { .. }
+        | RemoteFaultKind::NodeDisconnect {}
+        | RemoteFaultKind::ExitNoCommits { .. }
+        | RemoteFaultKind::UnknownSideEffect { .. } => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quota-pool cooldown and single-fire re-auth tracker
+
+/// Authentication standing of one quota pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PoolAuthState {
+    /// Credentials are valid and usable.
+    Authorized {},
+    /// Re-authentication has already been triggered once for this incident.
+    ReauthRequired {
+        /// Timestamp when re-auth was triggered.
+        triggered_at_ms: i64,
+        /// Cause of the re-auth trigger.
+        cause: AuthFailureCause,
+        /// Redacted human-readable reason.
+        reason: String,
+    },
+}
+
+impl Default for PoolAuthState {
+    fn default() -> Self {
+        Self::Authorized {}
+    }
+}
+
+/// Folded runtime state of one quota pool.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QuotaPoolState {
+    /// Pool identifier (redacted account/pool key, never plaintext secrets).
+    pub pool_id: String,
+    /// Pool cooldown expiration in epoch ms; skips every preset in this pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooling_until_ms: Option<i64>,
+    /// Consecutive HTTP 401 failures observed since last success or re-auth.
+    pub consecutive_401: u32,
+    /// Authentication standing (`Authorized` or `ReauthRequired`).
+    pub auth_state: PoolAuthState,
+    /// Count of times re-auth was triggered across the pool's history (for audit/tests).
+    pub reauth_triggers: u32,
+}
+
+impl QuotaPoolState {
+    /// Whether the pool is cooling at `now_ms`.
+    pub fn is_cooling_at(&self, now_ms: i64) -> bool {
+        self.cooling_until_ms.is_some_and(|until| until > now_ms)
+    }
+
+    /// Whether the pool is blocked awaiting re-authentication.
+    pub fn needs_reauth(&self) -> bool {
+        matches!(self.auth_state, PoolAuthState::ReauthRequired { .. })
+    }
+}
+
+/// Durable quota-pool event persisted to `spawn_events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QuotaPoolEvent {
+    /// Cool the entire quota pool until `cooling_until_ms`.
+    Cooled {
+        /// Pool identifier.
+        pool_id: String,
+        /// Cooldown expiration timestamp in ms.
+        cooling_until_ms: i64,
+        /// Reason (`rate_limited`, `quota_exhausted`).
+        reason: String,
+    },
+    /// Record an authentication failure (revoked or HTTP 401) on `pool_id`.
+    AuthFailed {
+        /// Pool identifier.
+        pool_id: String,
+        /// Failure cause (`revoked` or `http401`).
+        cause: AuthFailureCause,
+        /// Timestamp of the failure.
+        at_ms: i64,
+        /// Redacted reason.
+        reason: String,
+    },
+    /// Record a successful execution on `pool_id`, resetting consecutive 401s.
+    Succeeded {
+        /// Pool identifier.
+        pool_id: String,
+    },
+    /// Record completed re-authentication for `pool_id`, restoring authorization.
+    ReauthCompleted {
+        /// Pool identifier.
+        pool_id: String,
+        /// Actor who completed re-auth.
+        by: String,
+    },
+}
+
+/// Outcome of applying one [`QuotaPoolEvent`] to [`PoolTracker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PoolEventOutcome {
+    /// State updated with no new re-auth trigger.
+    Updated {},
+    /// This event transitioned the pool into `ReauthRequired` for the first time
+    /// in the current incident; the caller must emit the single re-auth alert/action.
+    TriggerReauthOnce {
+        /// Pool identifier requiring re-authentication.
+        pool_id: String,
+        /// Cause that triggered re-authentication.
+        cause: AuthFailureCause,
+    },
+}
+
+/// In-memory fold of durable [`QuotaPoolEvent`] records across all pools.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolTracker {
+    pools: BTreeMap<String, QuotaPoolState>,
+}
+
+impl PoolTracker {
+    /// Fold a sequence of durable events in order.
+    pub fn fold<'a>(events: impl IntoIterator<Item = &'a QuotaPoolEvent>) -> Self {
+        let mut tracker = Self::default();
+        for event in events {
+            let _ = tracker.apply(event);
+        }
+        tracker
+    }
+
+    /// Apply one event, returning [`PoolEventOutcome::TriggerReauthOnce`] ONLY on
+    /// the first transition into [`PoolAuthState::ReauthRequired`] for an incident.
+    pub fn apply(&mut self, event: &QuotaPoolEvent) -> PoolEventOutcome {
+        match event {
+            QuotaPoolEvent::Cooled {
+                pool_id,
+                cooling_until_ms,
+                ..
+            } => {
+                let entry = self.entry(pool_id);
+                entry.cooling_until_ms = Some(
+                    entry
+                        .cooling_until_ms
+                        .map_or(*cooling_until_ms, |prev| prev.max(*cooling_until_ms)),
+                );
+                PoolEventOutcome::Updated {}
+            }
+            QuotaPoolEvent::AuthFailed {
+                pool_id,
+                cause,
+                at_ms,
+                reason,
+            } => {
+                let entry = self.entry(pool_id);
+                let already_triggered = entry.needs_reauth();
+                let should_trigger = match cause {
+                    AuthFailureCause::Revoked {} => !already_triggered,
+                    AuthFailureCause::Http401 {} => {
+                        entry.consecutive_401 = entry.consecutive_401.saturating_add(1);
+                        !already_triggered
+                            && entry.consecutive_401 >= CONSECUTIVE_401_REAUTH_THRESHOLD
+                    }
+                };
+                if should_trigger {
+                    entry.auth_state = PoolAuthState::ReauthRequired {
+                        triggered_at_ms: *at_ms,
+                        cause: *cause,
+                        reason: reason.clone(),
+                    };
+                    entry.reauth_triggers = entry.reauth_triggers.saturating_add(1);
+                    PoolEventOutcome::TriggerReauthOnce {
+                        pool_id: pool_id.clone(),
+                        cause: *cause,
+                    }
+                } else {
+                    PoolEventOutcome::Updated {}
+                }
+            }
+            QuotaPoolEvent::Succeeded { pool_id } => {
+                let entry = self.entry(pool_id);
+                entry.consecutive_401 = 0;
+                PoolEventOutcome::Updated {}
+            }
+            QuotaPoolEvent::ReauthCompleted { pool_id, .. } => {
+                let entry = self.entry(pool_id);
+                entry.consecutive_401 = 0;
+                entry.auth_state = PoolAuthState::Authorized {};
+                entry.cooling_until_ms = None;
+                PoolEventOutcome::Updated {}
+            }
+        }
+    }
+
+    /// Look up one pool's folded state.
+    pub fn get(&self, pool_id: &str) -> Option<&QuotaPoolState> {
+        self.pools.get(pool_id)
+    }
+
+    fn entry(&mut self, pool_id: &str) -> &mut QuotaPoolState {
+        self.pools
+            .entry(pool_id.to_string())
+            .or_insert_with(|| QuotaPoolState {
+                pool_id: pool_id.to_string(),
+                ..QuotaPoolState::default()
+            })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Peer failover candidate admission
+
+/// Authorization standing of a failover candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CandidateAuth {
+    /// Authorized for the task/project.
+    Authorized {},
+    /// Not authorized for the task/project.
+    Unauthorized {},
+    /// Subscription/credential explicitly revoked.
+    Revoked {},
+}
+
+/// One candidate preset/account evaluated for peer failover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailoverCandidate {
+    /// Stable preset identifier.
+    pub preset_id: String,
+    /// Engine name (`claude`, `codex`, `agy`, ...).
+    pub engine: String,
+    /// Model name (`claude-sonnet-4-6`, ...).
+    pub model: String,
+    /// Independent quota pool key; presets sharing quota carry the same key.
+    pub quota_pool: String,
+    /// Proven skill grade.
+    pub grade: SkillGrade,
+    /// Authorization standing.
+    pub authorization: CandidateAuth,
+    /// Required capabilities advertised by this candidate.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Context window capacity in tokens, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
+    /// Sustained requests-per-minute limit, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpm_limit: Option<u32>,
+    /// Price ceiling metric in micro-USD per million tokens ($1.00 = 1_000_000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_per_mtok_micros: Option<u64>,
+    /// Routing cost rank (lower preferred).
+    pub cost_rank: u32,
+    /// Preset-level cooldown timestamp in ms, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooling_until_ms: Option<i64>,
+}
+
+/// Constraints a peer failover candidate must satisfy simultaneously.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateRequirements {
+    /// Minimum required skill grade.
+    pub required_grade: SkillGrade,
+    /// Allowed engines (empty means any authorized engine).
+    pub allowed_engines: Vec<String>,
+    /// Allowed models (empty means any authorized model).
+    pub allowed_models: Vec<String>,
+    /// Required capability tags (every tag must be present on the candidate).
+    pub required_capabilities: Vec<String>,
+    /// Minimum required context window in tokens.
+    pub min_context_tokens: Option<u64>,
+    /// Minimum required rate limit (RPM).
+    pub min_rpm: Option<u32>,
+    /// Maximum allowed price per million tokens in micro-USD (unknown fails closed).
+    pub max_price_per_mtok_micros: Option<u64>,
+    /// Pools excluded from selection (failed pool + already-tried pools).
+    pub exclude_pools: Vec<String>,
+    /// Presets excluded from selection.
+    pub exclude_presets: Vec<String>,
+}
+
+/// Why one candidate was rejected during peer failover admission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CandidateSkipReason {
+    /// Preset itself was already tried or excluded.
+    ExcludedPreset {},
+    /// Candidate shares a quota pool with the failed/tried attempt (prevents shared-pool loops).
+    SharedQuotaPool {
+        /// Shared pool identifier.
+        pool_id: String,
+    },
+    /// Candidate authorization is missing or revoked.
+    Unauthorized {},
+    /// Engine is outside the allowed engine list.
+    EngineNotAllowed {},
+    /// Model is outside the allowed model list.
+    ModelNotAllowed {},
+    /// Proven skill grade is below the task's required grade.
+    InsufficientGrade {},
+    /// Candidate is missing a required capability.
+    MissingCapability {
+        /// Name of the missing capability.
+        capability: String,
+    },
+    /// Candidate context window is unknown or below `min_context_tokens`.
+    InsufficientContext {},
+    /// Candidate rate limit is unknown or below `min_rpm`.
+    InsufficientRateLimit {},
+    /// Candidate price is unknown or exceeds `max_price_per_mtok_micros`.
+    ExceedsPriceCap {},
+    /// Candidate's pool requires re-authentication.
+    PoolReauthRequired {
+        /// Pool identifier awaiting re-auth.
+        pool_id: String,
+    },
+    /// Candidate or its quota pool is cooling until `until_ms`.
+    Cooling {
+        /// Cooldown expiration timestamp in ms.
+        until_ms: i64,
+    },
+}
+
+/// Audit record of a candidate skipped during failover selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedCandidate {
+    /// Rejected preset id.
+    pub preset_id: String,
+    /// Rejected candidate's quota pool.
+    pub quota_pool: String,
+    /// Why it was rejected.
+    pub reason: CandidateSkipReason,
+}
+
+/// Closed outcome of peer failover candidate selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailoverSelection {
+    /// An authorized, capable, independent-pool candidate was chosen.
+    Selected {
+        /// Chosen fallback candidate.
+        candidate: FailoverCandidate,
+        /// Audit list of candidates rejected before selecting `candidate`.
+        skipped: Vec<SkippedCandidate>,
+    },
+    /// No eligible candidate is currently available.
+    AllExhausted {
+        /// Earliest persisted cooldown expiration across otherwise-eligible candidates, if any.
+        earliest_recheck_at_ms: Option<i64>,
+        /// Audit list of why every candidate was rejected.
+        skipped: Vec<SkippedCandidate>,
+    },
+}
+
+/// Select the cheapest eligible peer failover candidate satisfying engine/model
+/// authorization, skill grade, capability, context, rate, price cap, and
+/// independent non-cooling quota pool constraints.
+pub fn select_failover_candidate(
+    candidates: &[FailoverCandidate],
+    req: &CandidateRequirements,
+    pools: &PoolTracker,
+    now_ms: i64,
+) -> FailoverSelection {
+    let mut eligible: Vec<&FailoverCandidate> = Vec::new();
+    let mut skipped: Vec<SkippedCandidate> = Vec::new();
+    let mut earliest_recheck: Option<i64> = None;
+
+    for candidate in candidates {
+        match check_candidate(candidate, req, pools, now_ms) {
+            Ok(()) => eligible.push(candidate),
+            Err(reason) => {
+                if let CandidateSkipReason::Cooling { until_ms } = &reason {
+                    earliest_recheck =
+                        Some(earliest_recheck.map_or(*until_ms, |prev| prev.min(*until_ms)));
+                }
+                skipped.push(SkippedCandidate {
+                    preset_id: candidate.preset_id.clone(),
+                    quota_pool: candidate.quota_pool.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+
+    eligible.sort_by(|a, b| {
+        a.cost_rank
+            .cmp(&b.cost_rank)
+            .then_with(|| a.preset_id.cmp(&b.preset_id))
+    });
+
+    if let Some(chosen) = eligible.first() {
+        FailoverSelection::Selected {
+            candidate: (*chosen).clone(),
+            skipped,
+        }
+    } else {
+        FailoverSelection::AllExhausted {
+            earliest_recheck_at_ms: earliest_recheck,
+            skipped,
+        }
+    }
+}
+
+fn check_candidate(
+    c: &FailoverCandidate,
+    req: &CandidateRequirements,
+    pools: &PoolTracker,
+    now_ms: i64,
+) -> Result<(), CandidateSkipReason> {
+    if req.exclude_presets.iter().any(|p| p == &c.preset_id) {
+        return Err(CandidateSkipReason::ExcludedPreset {});
+    }
+    if req.exclude_pools.iter().any(|p| p == &c.quota_pool) {
+        return Err(CandidateSkipReason::SharedQuotaPool {
+            pool_id: c.quota_pool.clone(),
+        });
+    }
+    if !matches!(c.authorization, CandidateAuth::Authorized {}) {
+        return Err(CandidateSkipReason::Unauthorized {});
+    }
+    if !req.allowed_engines.is_empty() && !req.allowed_engines.iter().any(|e| e == &c.engine) {
+        return Err(CandidateSkipReason::EngineNotAllowed {});
+    }
+    if !req.allowed_models.is_empty() && !req.allowed_models.iter().any(|m| m == &c.model) {
+        return Err(CandidateSkipReason::ModelNotAllowed {});
+    }
+    if c.grade < req.required_grade {
+        return Err(CandidateSkipReason::InsufficientGrade {});
+    }
+    if let Some(missing) = req
+        .required_capabilities
+        .iter()
+        .find(|cap| !c.capabilities.iter().any(|have| have == *cap))
+    {
+        return Err(CandidateSkipReason::MissingCapability {
+            capability: missing.clone(),
+        });
+    }
+    if let Some(min_ctx) = req.min_context_tokens
+        && c.context_window_tokens.is_none_or(|ctx| ctx < min_ctx)
+    {
+        return Err(CandidateSkipReason::InsufficientContext {});
+    }
+    if let Some(min_rpm) = req.min_rpm
+        && c.rpm_limit.is_none_or(|rpm| rpm < min_rpm)
+    {
+        return Err(CandidateSkipReason::InsufficientRateLimit {});
+    }
+    if let Some(max_price) = req.max_price_per_mtok_micros
+        && c.price_per_mtok_micros
+            .is_none_or(|price| price > max_price)
+    {
+        return Err(CandidateSkipReason::ExceedsPriceCap {});
+    }
+    if let Some(pool) = pools.get(&c.quota_pool)
+        && pool.needs_reauth()
+    {
+        return Err(CandidateSkipReason::PoolReauthRequired {
+            pool_id: c.quota_pool.clone(),
+        });
+    }
+    let pool_cool = pools
+        .get(&c.quota_pool)
+        .and_then(|pool| pool.cooling_until_ms)
+        .filter(|until| *until > now_ms);
+    let preset_cool = c.cooling_until_ms.filter(|until| *until > now_ms);
+    let cool_until = match (pool_cool, preset_cool) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(until_ms) = cool_until {
+        return Err(CandidateSkipReason::Cooling { until_ms });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Durable Task Recovery State Machine, Audit Trail & Home/Task Detail View
+
+/// Why automatic recovery was halted by explicit control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecoveryStopReason {
+    /// Task was cancelled.
+    Cancelled {},
+    /// Mission or task was paused.
+    Paused {},
+    /// Operator explicitly took over handling the task.
+    HumanTakeover {},
+}
+
+/// Why the task currently needs a human decision on Home and Task Detail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HumanDecisionReason {
+    /// Bounded automatic retries hit the retry cap.
+    RetriesExhausted {},
+    /// Credential revocation or consecutive 401s require re-authentication.
+    ReauthRequired {
+        /// Redacted quota pool identifier.
+        pool_id: String,
+    },
+    /// Interruption left external/push side effects unknown; blind replay refused.
+    VerifySideEffect {},
+    /// Upstream recorded multiple charges across the attempt chain; reconcile bills.
+    ReconcileBilling {},
+    /// Human explicitly took over the task.
+    HumanTakeover {},
+}
+
+/// Who is currently responsible for advancing the task (surfaced on Home and Task Detail).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HandlerKind {
+    /// Active worker executing on a node or local session.
+    Worker {
+        /// Node hosting the worker, if remote.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+        /// Engine running the worker.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<String>,
+        /// Model running the worker.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// Automatic recovery scheduler waiting for the persisted retry/recheck timestamp.
+    AutoRetry {
+        /// Persisted Unix epoch ms when the task will wake once.
+        next_retry_at_ms: i64,
+        /// Current automatic retry count.
+        attempt: u32,
+        /// Maximum allowed automatic retries.
+        max_attempts: u32,
+    },
+    /// Supervisor reviewing or coordinating the task.
+    Supervisor {},
+    /// Human decision or intervention required.
+    Human {
+        /// Closed reason explaining why a human is needed.
+        reason: HumanDecisionReason,
+    },
+}
+
+/// Closed outcome of one attempt in the task's recovery audit trail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AttemptOutcome {
+    /// Throttled by transient HTTP 429.
+    RateLimited {},
+    /// Primary account/pool exhausted hard quota.
+    QuotaExhausted {},
+    /// Primary account failed authentication (revoked or 401).
+    AuthFailure {},
+    /// Worker node disconnected or lease fenced.
+    NodeDisconnect {},
+    /// Agent exited non-zero without commits.
+    ExitNoCommits {},
+    /// Side-effect state unknown; verification requested.
+    UnknownSideEffect {},
+    /// Peer failover candidate dispatched.
+    FailoverDispatched {},
+    /// Scheduled retry woke once after cooldown/backoff.
+    ScheduledRetryWoken {},
+    /// Attempt succeeded and reported its work.
+    Succeeded {},
+    /// Retry cap reached and escalated to human.
+    Escalated {},
+    /// Stopped by cancel, pause, or human takeover.
+    Stopped {},
+}
+
+/// One durable audit entry recording an attempt (exhausted primary, failover,
+/// scheduled wake, or successful delivery).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryAttemptRecord {
+    /// 1-based attempt number in this recovery sequence.
+    pub attempt: u32,
+    /// Remote job id of this attempt.
+    pub job_id: String,
+    /// Timestamp when this event occurred in epoch ms.
+    pub at_ms: i64,
+    /// Engine used by this attempt, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Model used by this attempt, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Preset id used by this attempt, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    /// Redacted quota pool of this attempt, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_pool: Option<String>,
+    /// Closed outcome of this attempt.
+    pub outcome: AttemptOutcome,
+    /// Redacted human-readable reason.
+    pub reason: String,
+    /// Fallback preset chosen when failing over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_to_preset: Option<String>,
+    /// Fallback pool chosen when failing over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_to_pool: Option<String>,
+    /// Scheduled next retry timestamp when waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at_ms: Option<i64>,
+}
+
+/// Closed phase of a task's durable recovery state machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecoveryPhase {
+    /// No active recovery wait or escalation.
+    Clear {},
+    /// Waiting to wake once at `next_retry_at_ms`.
+    ScheduledRetry {
+        /// Retry attempt count scheduled (1-based).
+        attempt: u32,
+        /// Cap on automatic retries.
+        max_attempts: u32,
+        /// Persisted Unix epoch ms when wake becomes due.
+        next_retry_at_ms: i64,
+        /// Monotonic wake sequence fenced by an idempotency key.
+        wake_seq: u64,
+        /// Triggering fault classification.
+        fault: RemoteFaultKind,
+        /// Human-readable reason.
+        reason: String,
+    },
+    /// Escalated explicitly because automatic retries reached `max_attempts`.
+    Escalated {
+        /// Attempts spent before escalation.
+        attempts: u32,
+        /// Configured retry cap.
+        max_attempts: u32,
+        /// Last fault classification.
+        fault: RemoteFaultKind,
+        /// Human-readable escalation reason.
+        reason: String,
+    },
+    /// Waiting for human re-authentication (triggered once per incident).
+    ReauthRequired {
+        /// Redacted quota pool needing re-auth.
+        pool_id: String,
+        /// Cause of auth failure.
+        cause: AuthFailureCause,
+        /// Human-readable reason.
+        reason: String,
+    },
+    /// Side-effect state is unknown; blind replay refused until verified.
+    NeedsVerification {
+        /// Job whose side effects must be verified.
+        job_id: String,
+        /// Human-readable reason.
+        reason: String,
+    },
+    /// Stopped immediately by cancel, pause, or human takeover.
+    StoppedByControl {
+        /// Control reason that stopped automatic redispatch.
+        stop_reason: RecoveryStopReason,
+        /// Actor who stopped automatic redispatch.
+        by: String,
+    },
+}
+
+impl Default for RecoveryPhase {
+    fn default() -> Self {
+        Self::Clear {}
+    }
+}
+
+/// Durable task recovery event appended to `spawn_events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskRecoveryEvent {
+    /// Primary failed and immediately failed over to an independent candidate.
+    FailoverDispatched {
+        /// Task id.
+        task_id: i64,
+        /// Exhausted/failed primary attempt audit record.
+        primary: RecoveryAttemptRecord,
+        /// Newly dispatched fallback job id.
+        fallback_job_id: String,
+    },
+    /// All candidates exhausted or transient fault scheduled a bounded retry.
+    RetryScheduled {
+        /// Task id.
+        task_id: i64,
+        /// Attempt record for the fault that triggered the schedule.
+        record: RecoveryAttemptRecord,
+        /// Retry cap enforced for this task.
+        max_attempts: u32,
+        /// Persisted wake timestamp in ms.
+        next_retry_at_ms: i64,
+        /// Monotonic wake sequence fenced by `task-recovery:wake:{task}:{seq}`.
+        wake_seq: u64,
+        /// Classified fault.
+        fault: RemoteFaultKind,
+    },
+    /// A scheduled retry woke once and dispatched a replacement job.
+    WakeConsumed {
+        /// Task id.
+        task_id: i64,
+        /// Wake sequence consumed.
+        wake_seq: u64,
+        /// Replacement job id dispatched by this wake.
+        new_job_id: String,
+        /// Timestamp when woken.
+        at_ms: i64,
+        /// Preset id used on wake, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset_id: Option<String>,
+        /// Pool used on wake, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quota_pool: Option<String>,
+    },
+    /// Bounded automatic retries reached cap; explicitly escalated to human.
+    Escalated {
+        /// Task id.
+        task_id: i64,
+        /// Attempt record for the final fault.
+        record: RecoveryAttemptRecord,
+        /// Cap reached.
+        max_attempts: u32,
+        /// Classified fault.
+        fault: RemoteFaultKind,
+    },
+    /// Authentication failure with no fallback; awaiting re-auth once.
+    ReauthRequired {
+        /// Task id.
+        task_id: i64,
+        /// Attempt record.
+        record: RecoveryAttemptRecord,
+        /// Redacted pool id.
+        pool_id: String,
+        /// Auth failure cause.
+        cause: AuthFailureCause,
+    },
+    /// Side-effect state is unknown; blind replay blocked until verified.
+    VerificationRequired {
+        /// Task id.
+        task_id: i64,
+        /// Attempt record.
+        record: RecoveryAttemptRecord,
+    },
+    /// Operator verified an unknown side-effect state and cleared the block.
+    VerificationResolved {
+        /// Task id.
+        task_id: i64,
+        /// Job id verified.
+        job_id: String,
+        /// Actor who verified.
+        by: String,
+        /// Resolution note.
+        note: String,
+        /// Timestamp in ms.
+        at_ms: i64,
+    },
+    /// Automatic redispatch stopped immediately by cancel, pause, or takeover.
+    ControlStopped {
+        /// Task id.
+        task_id: i64,
+        /// Stop reason.
+        stop_reason: RecoveryStopReason,
+        /// Actor who stopped it.
+        by: String,
+        /// Timestamp in ms.
+        at_ms: i64,
+        /// Optional note.
+        reason: String,
+    },
+    /// An execution succeeded and reported work (completes audit trail).
+    AttemptSucceeded {
+        /// Task id.
+        task_id: i64,
+        /// Attempt record of the successful delivery.
+        record: RecoveryAttemptRecord,
+    },
+}
+
+impl TaskRecoveryEvent {
+    /// Task id owned by this event.
+    pub fn task_id(&self) -> i64 {
+        match self {
+            Self::FailoverDispatched { task_id, .. }
+            | Self::RetryScheduled { task_id, .. }
+            | Self::WakeConsumed { task_id, .. }
+            | Self::Escalated { task_id, .. }
+            | Self::ReauthRequired { task_id, .. }
+            | Self::VerificationRequired { task_id, .. }
+            | Self::VerificationResolved { task_id, .. }
+            | Self::ControlStopped { task_id, .. }
+            | Self::AttemptSucceeded { task_id, .. } => *task_id,
+        }
+    }
+}
+
+/// Folded durable recovery state for one task.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TaskRecoveryState {
+    /// Current phase.
+    pub phase: RecoveryPhase,
+    /// Number of bounded automatic retries consumed so far.
+    pub auto_retries: u32,
+    /// Highest wake sequence allocated so far.
+    pub last_wake_seq: u64,
+    /// Wake sequences already consumed (enforces at-most-once wake).
+    pub consumed_wakes: BTreeSet<u64>,
+    /// Job ids already handled by recovery (idempotency across restarts).
+    pub handled_jobs: BTreeSet<String>,
+    /// Pools already tried in this task's recovery chain (prevents loops).
+    pub tried_pools: Vec<String>,
+    /// Complete chronological audit trail of attempts.
+    pub attempts: Vec<RecoveryAttemptRecord>,
+    /// Last updated timestamp in ms.
+    pub updated_at_ms: Option<i64>,
+}
+
+impl TaskRecoveryState {
+    /// Fold durable events for one task in chronological order.
+    pub fn fold<'a>(events: impl IntoIterator<Item = &'a TaskRecoveryEvent>) -> Self {
+        let mut state = Self::default();
+        for event in events {
+            state.apply(event);
+        }
+        state
+    }
+
+    fn push_synthetic_attempt(
+        &mut self,
+        job_id: String,
+        at_ms: i64,
+        preset_id: Option<String>,
+        quota_pool: Option<String>,
+        outcome: AttemptOutcome,
+        reason: String,
+    ) {
+        let attempt = u32::try_from(self.attempts.len()).unwrap_or(0) + 1;
+        self.attempts.push(RecoveryAttemptRecord {
+            attempt,
+            job_id,
+            at_ms,
+            engine: None,
+            model: None,
+            preset_id,
+            quota_pool,
+            outcome,
+            reason,
+            fallback_to_preset: None,
+            fallback_to_pool: None,
+            next_retry_at_ms: None,
+        });
+    }
+
+    fn apply_failover(&mut self, primary: &RecoveryAttemptRecord, fallback_job_id: &str) {
+        self.handled_jobs.insert(primary.job_id.clone());
+        if let Some(pool) = &primary.quota_pool
+            && !self.tried_pools.contains(pool)
+        {
+            self.tried_pools.push(pool.clone());
+        }
+        self.attempts.push(primary.clone());
+        self.push_synthetic_attempt(
+            fallback_job_id.to_string(),
+            primary.at_ms,
+            primary.fallback_to_preset.clone(),
+            primary.fallback_to_pool.clone(),
+            AttemptOutcome::FailoverDispatched {},
+            format!("failed over from {}", primary.job_id),
+        );
+        self.phase = RecoveryPhase::Clear {};
+        self.updated_at_ms = Some(primary.at_ms);
+    }
+
+    fn record_job_phase(&mut self, record: &RecoveryAttemptRecord, phase: RecoveryPhase) {
+        self.handled_jobs.insert(record.job_id.clone());
+        self.attempts.push(record.clone());
+        self.phase = phase;
+        self.updated_at_ms = Some(record.at_ms);
+    }
+
+    fn apply_wake_consumed(
+        &mut self,
+        wake_seq: u64,
+        new_job_id: &str,
+        at_ms: i64,
+        preset_id: Option<&str>,
+        quota_pool: Option<&str>,
+    ) {
+        self.consumed_wakes.insert(wake_seq);
+        self.last_wake_seq = self.last_wake_seq.max(wake_seq);
+        self.push_synthetic_attempt(
+            new_job_id.to_string(),
+            at_ms,
+            preset_id.map(str::to_string),
+            quota_pool.map(str::to_string),
+            AttemptOutcome::ScheduledRetryWoken {},
+            format!("scheduled wake #{wake_seq} dispatched {new_job_id}"),
+        );
+        if matches!(self.phase, RecoveryPhase::ScheduledRetry { wake_seq: cur, .. } if cur == wake_seq)
+        {
+            self.phase = RecoveryPhase::Clear {};
+        }
+        self.updated_at_ms = Some(at_ms);
+    }
+
+    fn apply_control_stopped(
+        &mut self,
+        stop_reason: RecoveryStopReason,
+        by: &str,
+        at_ms: i64,
+        reason: &str,
+    ) {
+        self.push_synthetic_attempt(
+            "control".to_string(),
+            at_ms,
+            None,
+            None,
+            AttemptOutcome::Stopped {},
+            reason.to_string(),
+        );
+        self.phase = RecoveryPhase::StoppedByControl {
+            stop_reason,
+            by: by.to_string(),
+        };
+        self.updated_at_ms = Some(at_ms);
+    }
+
+    /// Apply one durable event to the state.
+    pub fn apply(&mut self, event: &TaskRecoveryEvent) {
+        match event {
+            TaskRecoveryEvent::FailoverDispatched {
+                primary,
+                fallback_job_id,
+                ..
+            } => self.apply_failover(primary, fallback_job_id),
+            TaskRecoveryEvent::RetryScheduled {
+                record,
+                max_attempts,
+                next_retry_at_ms,
+                wake_seq,
+                fault,
+                ..
+            } => {
+                self.auto_retries = self.auto_retries.max(record.attempt);
+                self.last_wake_seq = self.last_wake_seq.max(*wake_seq);
+                let phase = RecoveryPhase::ScheduledRetry {
+                    attempt: record.attempt,
+                    max_attempts: *max_attempts,
+                    next_retry_at_ms: *next_retry_at_ms,
+                    wake_seq: *wake_seq,
+                    fault: fault.clone(),
+                    reason: record.reason.clone(),
+                };
+                self.record_job_phase(record, phase);
+            }
+            TaskRecoveryEvent::WakeConsumed {
+                wake_seq,
+                new_job_id,
+                at_ms,
+                preset_id,
+                quota_pool,
+                ..
+            } => self.apply_wake_consumed(
+                *wake_seq,
+                new_job_id,
+                *at_ms,
+                preset_id.as_deref(),
+                quota_pool.as_deref(),
+            ),
+            TaskRecoveryEvent::Escalated {
+                record,
+                max_attempts,
+                fault,
+                ..
+            } => {
+                self.auto_retries = self.auto_retries.max(*max_attempts);
+                let phase = RecoveryPhase::Escalated {
+                    attempts: record.attempt,
+                    max_attempts: *max_attempts,
+                    fault: fault.clone(),
+                    reason: record.reason.clone(),
+                };
+                self.record_job_phase(record, phase);
+            }
+            TaskRecoveryEvent::ReauthRequired {
+                record,
+                pool_id,
+                cause,
+                ..
+            } => {
+                let phase = RecoveryPhase::ReauthRequired {
+                    pool_id: pool_id.clone(),
+                    cause: *cause,
+                    reason: record.reason.clone(),
+                };
+                self.record_job_phase(record, phase);
+            }
+            TaskRecoveryEvent::VerificationRequired { record, .. } => {
+                let phase = RecoveryPhase::NeedsVerification {
+                    job_id: record.job_id.clone(),
+                    reason: record.reason.clone(),
+                };
+                self.record_job_phase(record, phase);
+            }
+            TaskRecoveryEvent::VerificationResolved { at_ms, .. } => {
+                if matches!(self.phase, RecoveryPhase::NeedsVerification { .. }) {
+                    self.phase = RecoveryPhase::Clear {};
+                }
+                self.updated_at_ms = Some(*at_ms);
+            }
+            TaskRecoveryEvent::ControlStopped {
+                stop_reason,
+                by,
+                at_ms,
+                reason,
+                ..
+            } => self.apply_control_stopped(*stop_reason, by, *at_ms, reason),
+            TaskRecoveryEvent::AttemptSucceeded { record, .. } => {
+                self.record_job_phase(record, RecoveryPhase::Clear {});
+            }
+        }
+    }
+
+    /// Whether automatic redispatch is due right now, returning the `wake_seq`
+    /// to claim once. Immediately returns `None` if the task is terminal,
+    /// paused/halted, taken over, awaiting verification, escalated, or already woken.
+    pub fn due_wake_seq(
+        &self,
+        task_state: &str,
+        mission_active_unpaused: bool,
+        now_ms: i64,
+    ) -> Option<u64> {
+        if !mission_active_unpaused {
+            return None;
+        }
+        if matches!(task_state, "cancelled" | "landed" | "accepted") {
+            return None;
+        }
+        match &self.phase {
+            RecoveryPhase::ScheduledRetry {
+                next_retry_at_ms,
+                wake_seq,
+                ..
+            } if now_ms >= *next_retry_at_ms && !self.consumed_wakes.contains(wake_seq) => {
+                Some(*wake_seq)
+            }
+            _ => None,
+        }
+    }
+
+    /// Next monotonic wake sequence to allocate for this task.
+    pub fn next_wake_seq(&self) -> u64 {
+        self.last_wake_seq.saturating_add(1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream Double-Charge Billing Reconciliation
+
+/// One preserved upstream billing/cost record attached to a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskChargeRecord {
+    /// Task id billed.
+    pub task_id: i64,
+    /// Execution id (`exec_<job_id>` or local execution id).
+    pub execution_id: String,
+    /// Upstream provider message/bill identifier.
+    pub message_id: String,
+    /// Model billed.
+    pub model: String,
+    /// Preserved exact decimal USD string (e.g. `"0.300000"`).
+    pub usd: String,
+    /// Event timestamp in epoch ms.
+    pub at_ms: i64,
+}
+
+/// Reconciliation flag raised when upstream actually billed multiple distinct
+/// charges across a task's retry/recovery/unknown-outcome chain. Both bills
+/// are preserved verbatim and NEVER deleted or auto-reversed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BillingReconciliationAlert {
+    /// Task id with multiple preserved bills.
+    pub task_id: i64,
+    /// Number of preserved distinct bills.
+    pub bill_count: usize,
+    /// Sum of preserved bills in exact decimal USD.
+    pub total_usd: String,
+    /// Human-readable reconciliation explanation.
+    pub reason: String,
+    /// All preserved bills, kept verbatim for operator verification.
+    pub preserved_bills: Vec<TaskChargeRecord>,
+}
+
+/// Detect potential upstream double-billing on a task while preserving every
+/// bill verbatim. Flags reconciliation when distinct priced executions exist
+/// on a task that underwent retry/failover/recovery, OR when multiple distinct
+/// bill receipts exist for the same task across separate executions.
+pub fn detect_duplicate_charges(
+    task_id: i64,
+    charges: &[TaskChargeRecord],
+    had_recovery_or_retry: bool,
+) -> Option<BillingReconciliationAlert> {
+    let task_bills: Vec<TaskChargeRecord> = charges
+        .iter()
+        .filter(|c| c.task_id == task_id && parse_usd_nanos(&c.usd).is_some_and(|n| n > 0))
+        .cloned()
+        .collect();
+    if task_bills.len() < 2 {
+        return None;
+    }
+    let distinct_executions: BTreeSet<&str> =
+        task_bills.iter().map(|b| b.execution_id.as_str()).collect();
+    if distinct_executions.len() < 2 && !had_recovery_or_retry {
+        return None;
+    }
+    let total_nanos: i128 = task_bills
+        .iter()
+        .filter_map(|b| parse_usd_nanos(&b.usd))
+        .sum();
+    let total_usd = format_usd_nanos(total_nanos);
+    let reason = format!(
+        "upstream billed {} distinct charges across {} execution(s) for task #{task_id} (total \
+         ${total_usd}); both bills are preserved for manual reconciliation",
+        task_bills.len(),
+        distinct_executions.len()
+    );
+    Some(BillingReconciliationAlert {
+        task_id,
+        bill_count: task_bills.len(),
+        total_usd,
+        reason,
+        preserved_bills: task_bills,
+    })
+}
+
+fn parse_usd_nanos(raw: &str) -> Option<i128> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    let (whole_str, frac_str) = match s.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (s, ""),
+    };
+    let whole: i128 = whole_str.parse().ok()?;
+    let mut frac_scaled: i128 = 0;
+    let mut digits = 0usize;
+    for ch in frac_str.chars().take(9) {
+        let d = i128::from(ch.to_digit(10)?);
+        frac_scaled = frac_scaled * 10 + d;
+        digits += 1;
+    }
+    for _ in digits..9 {
+        frac_scaled *= 10;
+    }
+    whole.checked_mul(1_000_000_000)?.checked_add(frac_scaled)
+}
+
+fn format_usd_nanos(nanos: i128) -> String {
+    let whole = nanos / 1_000_000_000;
+    let frac = (nanos % 1_000_000_000).unsigned_abs();
+    let frac_str = format!("{frac:09}");
+    let trimmed = frac_str.trim_end_matches('0');
+    if trimmed.len() <= 2 {
+        format!("{whole}.{:02}", frac / 10_000_000)
+    } else {
+        format!("{whole}.{trimmed}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Home + Task Detail Projection
+
+/// Serialized recovery summary attached to a task on `/api/missions` and read
+/// by `/api/home` and Task Detail UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecoveryView {
+    /// Who is currently responsible for advancing this task.
+    pub handler: HandlerKind,
+    /// Current durable recovery phase.
+    pub phase: RecoveryPhase,
+    /// Chronological audit trail of recovery attempts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<RecoveryAttemptRecord>,
+    /// Billing reconciliation warning when upstream billed multiple distinct charges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_reconciliation: Option<BillingReconciliationAlert>,
+    /// Last recovery state update timestamp in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
+/// Active worker context passed when building a [`TaskRecoveryView`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveWorkerInfo {
+    /// Node hosting the active job, if remote.
+    pub node: Option<String>,
+    /// Engine name, if known.
+    pub engine: Option<String>,
+    /// Model name, if known.
+    pub model: Option<String>,
+}
+
+/// Project the durable recovery state + billing reconciliation into the single
+/// [`TaskRecoveryView`] rendered by both `/api/home` and Task Detail.
+///
+/// Returns `None` for clean tasks with no recovery history and no billing
+/// reconciliation flag so baseline responses stay unchanged.
+pub fn build_recovery_view(
+    state: &TaskRecoveryState,
+    billing: Option<BillingReconciliationAlert>,
+    worker: &ActiveWorkerInfo,
+) -> Option<TaskRecoveryView> {
+    let has_activity = !matches!(state.phase, RecoveryPhase::Clear {})
+        || !state.attempts.is_empty()
+        || billing.is_some();
+    if !has_activity {
+        return None;
+    }
+    let handler = match &state.phase {
+        RecoveryPhase::ScheduledRetry {
+            next_retry_at_ms,
+            attempt,
+            max_attempts,
+            ..
+        } => HandlerKind::AutoRetry {
+            next_retry_at_ms: *next_retry_at_ms,
+            attempt: *attempt,
+            max_attempts: *max_attempts,
+        },
+        RecoveryPhase::Escalated { .. } => HandlerKind::Human {
+            reason: HumanDecisionReason::RetriesExhausted {},
+        },
+        RecoveryPhase::ReauthRequired { pool_id, .. } => HandlerKind::Human {
+            reason: HumanDecisionReason::ReauthRequired {
+                pool_id: pool_id.clone(),
+            },
+        },
+        RecoveryPhase::NeedsVerification { .. } => HandlerKind::Human {
+            reason: HumanDecisionReason::VerifySideEffect {},
+        },
+        RecoveryPhase::StoppedByControl {
+            stop_reason: RecoveryStopReason::HumanTakeover {},
+            ..
+        } => HandlerKind::Human {
+            reason: HumanDecisionReason::HumanTakeover {},
+        },
+        RecoveryPhase::StoppedByControl { .. } => HandlerKind::Supervisor {},
+        RecoveryPhase::Clear {} => {
+            if billing.is_some() {
+                HandlerKind::Human {
+                    reason: HumanDecisionReason::ReconcileBilling {},
+                }
+            } else {
+                HandlerKind::Worker {
+                    node: worker.node.clone(),
+                    engine: worker.engine.clone(),
+                    model: worker.model.clone(),
+                }
+            }
+        }
+    };
+    Some(TaskRecoveryView {
+        handler,
+        phase: state.phase.clone(),
+        attempts: state.attempts.clone(),
+        billing_reconciliation: billing,
+        updated_at_ms: state.updated_at_ms,
+    })
+}
+
+#[cfg(test)]
+#[path = "task_recovery_tests.rs"]
+mod tests;

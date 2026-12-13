@@ -39,6 +39,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 use serde_json::Value;
+use spawn_core::task_recovery::{HandlerKind, RecoveryPhase, TaskRecoveryView};
 use spawn_postgres::{TriageMark, TriageMarks};
 
 use super::missions::{is_active_mission, mission_name};
@@ -292,6 +293,19 @@ pub(in crate::serve) enum ActionSubject {
         ask: Option<String>,
         text: Option<String>,
         label: String,
+    },
+    /// Automatic recovery / failover / escalation / billing reconciliation
+    /// state for a task (#735): makes clear on Home who handles it next, when
+    /// it retries, and which cases need a human decision.
+    TaskRecovery {
+        task_id: i64,
+        mission_name: String,
+        handler: HandlerKind,
+        phase_kind: String,
+        reason: String,
+        next_retry_at_ms: Option<i64>,
+        bill_count: Option<usize>,
+        total_usd: Option<String>,
     },
 }
 
@@ -1088,8 +1102,116 @@ fn supervisor_handling_alert(alert: &Value, sources: &Sources) -> bool {
     true
 }
 
+/// Tasks whose durable recovery state already surfaces a dedicated
+/// [`ActionSubject::TaskRecovery`] item on Home (suppressing redundant raw
+/// `remote_agent_dead_letter` / `model_auth` duplicates for those tasks).
+fn task_recoveries(sources: &Sources) -> (Vec<HomeActionItem>, BTreeSet<i64>) {
+    let mut out = Vec::new();
+    let mut covered_tasks = BTreeSet::new();
+    let Some(board) = sources.board else {
+        return (out, covered_tasks);
+    };
+    for mission in items(board, "missions").filter(|mission| is_active_mission(mission)) {
+        let m_name = mission_name(mission);
+        for task in items(mission, "tasks") {
+            let Some(task_id) = int(task, "id") else {
+                continue;
+            };
+            let state = text(task, "state").unwrap_or_default();
+            let Some(raw_rec) = task.get("recovery") else {
+                continue;
+            };
+            let Ok(view) = serde_json::from_value::<TaskRecoveryView>(raw_rec.clone()) else {
+                continue;
+            };
+            let terminal = TERMINAL_TASK_STATES.contains(&state);
+            let bill_count = view.billing_reconciliation.as_ref().map(|b| b.bill_count);
+            let total_usd = view
+                .billing_reconciliation
+                .as_ref()
+                .map(|b| b.total_usd.clone());
+
+            let (tone, phase_kind, reason, next_retry_at_ms, command) = match &view.phase {
+                RecoveryPhase::ScheduledRetry {
+                    next_retry_at_ms,
+                    reason,
+                    ..
+                } if !terminal => (
+                    ActionTone::Know,
+                    "scheduled_retry",
+                    reason.clone(),
+                    Some(*next_retry_at_ms),
+                    None,
+                ),
+                RecoveryPhase::Escalated { reason, .. } if !terminal => (
+                    ActionTone::Act,
+                    "escalated",
+                    reason.clone(),
+                    None,
+                    Some(format!(
+                        "spawn task restart --id {task_id} --reason 'escalated recovery'"
+                    )),
+                ),
+                RecoveryPhase::ReauthRequired { reason, .. } if !terminal => (
+                    ActionTone::Act,
+                    "reauth_required",
+                    reason.clone(),
+                    None,
+                    None,
+                ),
+                RecoveryPhase::NeedsVerification { reason, .. } if !terminal => (
+                    ActionTone::Act,
+                    "needs_verification",
+                    reason.clone(),
+                    None,
+                    Some(format!(
+                        "spawn task restart --id {task_id} --reason 'verified side effects'"
+                    )),
+                ),
+                RecoveryPhase::Clear {} if view.billing_reconciliation.is_some() => (
+                    ActionTone::Act,
+                    "reconcile_billing",
+                    view.billing_reconciliation
+                        .as_ref()
+                        .map_or_else(String::new, |b| b.reason.clone()),
+                    None,
+                    None,
+                ),
+                _ => continue,
+            };
+            covered_tasks.insert(task_id);
+            out.push(HomeActionItem {
+                attention: AttentionBucket::Active {},
+                key: format!("task_recovery:{task_id}:{phase_kind}"),
+                tone,
+                since_ms: view.updated_at_ms.or_else(|| int(task, "updated_at_ms")),
+                session_id: None,
+                agent_id: text(task, "agent_id").map(str::to_string),
+                subject: ActionSubject::TaskRecovery {
+                    task_id,
+                    mission_name: m_name.clone(),
+                    handler: view.handler,
+                    phase_kind: phase_kind.to_string(),
+                    reason,
+                    next_retry_at_ms,
+                    bill_count,
+                    total_usd,
+                },
+                capability: command.map_or(ActionCapability::InfoOnly, |cmd| {
+                    ActionCapability::ReadOnly { command: cmd }
+                }),
+            });
+        }
+    }
+    (out, covered_tasks)
+}
+
 /// The open alerts worth acting on.
-fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActionItem> {
+fn alerts(
+    sources: &Sources,
+    halted_missions: &BTreeSet<String>,
+    recovery_covered_tasks: &BTreeSet<i64>,
+) -> Vec<HomeActionItem> {
     // A halted or paused mission's task stalls are its own state's (the
     // queue already carries the resume); a mission's `controller_behind`
     // says why its gate waits, so each task's `task_gate_wait_stalled` is
@@ -1105,6 +1227,12 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
                 || stale(alert, sources.rows)
                 || (kind == "mission_halted" && halted_missions.contains(subject))
                 || supervisor_handling_alert(alert, sources)
+            {
+                return None;
+            }
+            if matches!(kind, "remote_agent_dead_letter" | "model_auth")
+                && alert_task_id(alert, subject)
+                    .is_some_and(|tid| recovery_covered_tasks.contains(&tid))
             {
                 return None;
             }
@@ -1410,11 +1538,15 @@ pub(in crate::serve) fn action_required(sources: &Sources) -> ActionRequiredSumm
         .collect();
     needs.extend(halted_items);
     needs.extend(holds(sources));
-    // One decision per task: the alert fold's stall alerts first (they carry
-    // the alert's own evidence), then any task the ledger says is stalled
-    // that no visible alert already covers.
-    let stall_alerts = dedupe_task_stalls(alerts(sources, &halted_subjects));
-    let covered: BTreeSet<i64> = stall_alerts.iter().filter_map(stall_item_task).collect();
+    // One decision per task: durable recovery/billing items first, then the
+    // alert fold's stall alerts (folding out tasks already covered by recovery),
+    // then any stalled task the ledger reports that neither already covers.
+    let (recovery_items, recovery_covered_tasks) = task_recoveries(sources);
+    needs.extend(recovery_items);
+    let stall_alerts =
+        dedupe_task_stalls(alerts(sources, &halted_subjects, &recovery_covered_tasks));
+    let mut covered: BTreeSet<i64> = stall_alerts.iter().filter_map(stall_item_task).collect();
+    covered.extend(&recovery_covered_tasks);
     needs.extend(stall_alerts);
     needs.extend(stalled_tasks(sources, &covered));
     let approvals: Vec<HomeActionItem> = sources

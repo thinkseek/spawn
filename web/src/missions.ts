@@ -23,6 +23,7 @@ import type {
 } from "./grading.ts";
 import { normalizeActivity, normalizeTaskLivenessState } from "./taskActivity.ts";
 import type { TaskActivity, TaskLivenessState } from "./taskActivity.ts";
+import { normalizeTaskRecovery, type TaskRecoveryView } from "./taskRecovery.ts";
 import { normalizeHolds } from "./attention.ts";
 import type { SourceHold } from "./attention.ts";
 import {
@@ -41,6 +42,7 @@ export type {
   TierRole,
 } from "./grading.ts";
 export type { TaskLivenessState } from "./taskActivity.ts";
+export type { TaskRecoveryView } from "./taskRecovery.ts";
 
 /** Formatted display view of a task's grading, preset routing, and step-up state. */
 export interface TaskGradingView {
@@ -223,6 +225,8 @@ export interface MissionTask extends Labels, TaskGradingInput {
   last_event_at_ms?: number | null;
   silence_ms?: number | null;
   liveness_state?: TaskLivenessState | null;
+  /** Durable automatic recovery state, attempt audit trail, and billing reconciliation (#735). */
+  recovery?: TaskRecoveryView | null;
 }
 
 /** The halt a mission is in (/api/missions' `halt`): its `mission.halted`
@@ -429,6 +433,7 @@ function normalizeTask(value: unknown): MissionTask | null {
     last_event_at_ms: optionalNumber(value.last_event_at_ms),
     silence_ms: optionalNumber(value.silence_ms),
     liveness_state: normalizeTaskLivenessState(value.liveness_state),
+    recovery: normalizeTaskRecovery(value.recovery),
   };
 }
 
