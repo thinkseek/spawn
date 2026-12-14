@@ -343,15 +343,49 @@ fn commits(store: &MemoryStore) -> usize {
 }
 
 #[test]
-fn ids_reject_empty_and_long_labels() {
+fn ids_arguments_and_memory_backend_contracts() {
     assert!(AgentId::new("").is_err());
     assert!(AgentId::new("x".repeat(257)).is_err());
     assert!(AgentId::new("agent_one").is_ok());
     assert!(TerminalName::new("spawn-exec_1").is_ok());
     let workspace = WorkspaceId::new("1:/workspaces/3").expect("valid workspace");
-    assert_eq!(workspace.sandbox(), "1");
-    assert_eq!(workspace.path(), "/workspaces/3");
+    assert_eq!(
+        (workspace.sandbox(), workspace.path()),
+        ("1", "/workspaces/3")
+    );
     assert!(WorkspaceId::new("1:workspaces/3").is_err());
+
+    let arguments = claude_arguments(
+        NativeSession::Resume("native-1"),
+        &claude_settings(None, ModelProfile::Default),
+    );
+    assert_eq!(
+        arguments[..3],
+        [
+            "--ax-screen-reader",
+            "--allow-dangerously-skip-permissions",
+            "--settings"
+        ]
+    );
+    let settings = &arguments[3];
+    assert!(
+        !settings.contains("hooks"),
+        "events come from the transcript"
+    );
+    assert!(settings.contains("skipDangerousModePermissionPrompt"));
+    assert_eq!(arguments[4..], ["--resume", "native-1"]);
+    let fresh = claude_arguments(NativeSession::New("native-2"), settings);
+    assert_eq!(fresh[4..], ["--session-id", "native-2"]);
+
+    let store = store();
+    let concrete: &MemoryStore = store.as_ref();
+    contract::event_log("mem_evt", concrete);
+    contract::one_execution("mem_one", concrete);
+    contract::command_queue("mem_cmd", concrete, concrete);
+    contract::workspace_store("mem_ws", concrete);
+    contract::terminal("mem_tty", concrete);
+    contract::terminal_files("mem_files", concrete, "/scratch");
+    contract::transcript_archive("mem_archive", concrete);
 }
 
 #[test]
@@ -500,40 +534,7 @@ fn screen_reads_the_tail_not_the_history() {
 }
 
 #[test]
-fn claude_arguments_name_the_session_and_install_no_hooks() {
-    let arguments = claude_arguments(
-        NativeSession::Resume("native-1"),
-        &claude_settings(None, ModelProfile::Default),
-    );
-    assert_eq!(arguments[0], "--ax-screen-reader");
-    assert_eq!(arguments[1], "--allow-dangerously-skip-permissions");
-    assert_eq!(arguments[2], "--settings");
-    let settings = &arguments[3];
-    assert!(
-        !settings.contains("hooks"),
-        "events come from the transcript"
-    );
-    assert!(settings.contains("skipDangerousModePermissionPrompt"));
-    assert_eq!(arguments[4..], ["--resume", "native-1"]);
-    let fresh = claude_arguments(NativeSession::New("native-2"), settings);
-    assert_eq!(fresh[4..], ["--session-id", "native-2"]);
-}
-
-#[test]
-fn memory_backend_passes_the_contract() {
-    let store = store();
-    let concrete: &MemoryStore = store.as_ref();
-    contract::event_log("mem_evt", concrete);
-    contract::one_execution("mem_one", concrete);
-    contract::command_queue("mem_cmd", concrete, concrete);
-    contract::workspace_store("mem_ws", concrete);
-    contract::terminal("mem_tty", concrete);
-    contract::terminal_files("mem_files", concrete, "/scratch");
-    contract::transcript_archive("mem_archive", concrete);
-}
-
-#[test]
-fn bridge_lifecycle_survives_a_refold_per_tick() {
+fn bridge_lifecycle_start_stop_and_refold_contracts() {
     let store = store();
     ready_panes(&store, 3);
     submit_start(&store, "first");
@@ -542,18 +543,55 @@ fn bridge_lifecycle_survives_a_refold_per_tick() {
     let report = tick_fresh(&store);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     assert_eq!(ended(&store), vec![EndCause::Stopped]);
-
     submit(&store, "key_again", start_cmd("second"));
     tick_fresh(&store);
     assert!(command_failures(&store).is_empty(), "{:?}", names(&store));
     assert_eq!(count_name(&store, "command.finished"), 3);
-
     store
         .terminate(&term(3), &any_workspace())
         .expect("kill succeeds");
     tick_fresh(&store);
     tick_fresh(&store);
     assert_eq!(ended(&store), vec![EndCause::Stopped, EndCause::Lost]);
+
+    let s2 = self::store();
+    let mut b2 = bridge(&s2);
+    ready_panes(&s2, 1);
+    submit_start(&s2, "list the files");
+    let report = tick(&mut b2, &s2);
+    assert!(report.commands >= 1 && report.warnings.is_empty());
+    assert_eq!(
+        names(&s2),
+        [
+            "command.accepted",
+            "command.step",
+            "execution.started",
+            "session.native_started",
+            "screen.observed",
+            "message.typed",
+            "command.step",
+            "command.step",
+            "command.finished",
+        ]
+    );
+    let pane = pane_tail(&s2, 1);
+    assert!(
+        pane.contains("list the files [spawn message #1]") && pane.contains("spawn ack 1 done"),
+        "{pane}"
+    );
+    assert_eq!(b2.session_count(), 1);
+    let launch = s2.launches().pop().expect("a launch");
+    let workspace = launch
+        .environment
+        .iter()
+        .find(|(name, _)| name == "SPAWN_WORKSPACE")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(workspace, Some(launch.workspace.path()));
+    s2.mark_dirty(&any_workspace());
+    stop(&s2);
+    tick(&mut b2, &s2);
+    assert!(names(&s2).contains(&"artifact.committed"));
+    assert!(!s2.is_alive(&term(1), &any_workspace()).expect("alive"));
 }
 
 struct Unread(Arc<MemoryStore>);
@@ -599,42 +637,6 @@ fn a_second_bridge_that_missed_the_start_is_refused_by_the_log() {
     assert!(store.is_alive(&first, &any_workspace()).expect("alive"));
     assert!(tick_fresh(&store).warnings.is_empty());
     assert!(ended(&store).is_empty());
-}
-
-#[test]
-fn bridge_starts_an_execution_and_types_the_prompt() {
-    let store = store();
-    let mut bridge = bridge(&store);
-    ready_panes(&store, 1);
-
-    submit_start(&store, "list the files");
-    let report = tick(&mut bridge, &store);
-    assert!(report.commands >= 1 && report.warnings.is_empty());
-    assert_eq!(
-        names(&store),
-        [
-            "command.accepted",
-            "command.step",
-            "execution.started",
-            "session.native_started",
-            "screen.observed",
-            "message.typed",
-            "command.step",
-            "command.step",
-            "command.finished",
-        ]
-    );
-    let pane = pane_tail(&store, 1);
-    assert!(pane.contains("list the files [spawn message #1]"), "{pane}");
-    assert!(pane.contains("spawn ack 1 done"), "{pane}");
-    assert_eq!(bridge.session_count(), 1);
-    let launch = store.launches().pop().expect("a launch");
-    let workspace = launch
-        .environment
-        .iter()
-        .find(|(name, _)| name == "SPAWN_WORKSPACE")
-        .map(|(_, value)| value.as_str());
-    assert_eq!(workspace, Some(launch.workspace.path()));
 }
 
 #[test]
@@ -817,57 +819,44 @@ fn assert_reread(
 }
 
 #[test]
-fn a_transcript_that_shrank_is_read_again_from_the_start() {
-    let (store, mut bridge, path) = following();
-    store.append_file(
-        &path,
+fn transcript_shrink_replace_and_batch_checkpoint_contracts() {
+    let (shrank, mut b1, p1) = following();
+    shrank.append_file(
+        &p1,
         &(tool_line("a1", "toolu_1") + &tool_line("a2", "toolu_2")),
     );
-    assert_reread(&mut bridge, &store, 0, 2);
+    assert_reread(&mut b1, &shrank, 0, 2);
+    shrank.replace_file(&p1, tool_line("b1", "toolu_3").as_bytes());
+    assert_reread(&mut b1, &shrank, 1, 3);
+    shrank.append_file(&p1, &tool_line("b2", "toolu_4"));
+    assert_reread(&mut b1, &shrank, 0, 4);
+    tick(&mut b1, &shrank);
+    assert_eq!(tools_started(&shrank).len(), 4);
 
-    store.replace_file(&path, tool_line("b1", "toolu_3").as_bytes());
-    assert_reread(&mut bridge, &store, 1, 3);
-
-    store.append_file(&path, &tool_line("b2", "toolu_4"));
-    assert_reread(&mut bridge, &store, 0, 4);
-    tick(&mut bridge, &store);
-    assert_eq!(tools_started(&store).len(), 4);
-}
-
-#[test]
-fn a_transcript_replaced_by_a_longer_file_is_read_again_without_repeats() {
-    let (store, mut bridge, path) = following();
+    let (longer, mut b2, p2) = following();
     let first = tool_line("a1", "toolu_1") + &tool_line("a2", "toolu_2");
-    store.append_file(&path, &first);
-    assert_reread(&mut bridge, &store, 0, 2);
-
+    longer.append_file(&p2, &first);
+    assert_reread(&mut b2, &longer, 0, 2);
     let restored = tool_line("z1", "toolu_0") + &first + &tool_line("a3", "toolu_3");
-    store.replace_file(&path, restored.as_bytes());
-    assert_reread(&mut bridge, &store, 1, 4);
-    tick(&mut bridge, &store);
-    let started = tools_started(&store);
+    longer.replace_file(&p2, restored.as_bytes());
+    assert_reread(&mut b2, &longer, 1, 4);
+    tick(&mut b2, &longer);
+    let started = tools_started(&longer);
     let mut unique = started.clone();
     unique.sort();
     unique.dedup();
     assert_eq!(unique.len(), started.len(), "no line twice: {started:?}");
-}
 
-#[test]
-fn a_transcript_replaced_by_a_file_of_the_same_length_is_read_again() {
-    let (store, mut bridge, path) = following();
-    store.append_file(&path, &tool_line("a1", "toolu_1"));
-    tick(&mut bridge, &store);
+    let (same, mut b3, p3) = following();
+    same.append_file(&p3, &tool_line("a1", "toolu_1"));
+    tick(&mut b3, &same);
     let other = tool_line("c9", "toolu_9");
     assert_eq!(other.len(), tool_line("a1", "toolu_1").len());
-    store.replace_file(&path, other.as_bytes());
-    assert_reread(&mut bridge, &store, 1, 2);
+    same.replace_file(&p3, other.as_bytes());
+    assert_reread(&mut b3, &same, 1, 2);
+    same.append_file(&p3, &tool_line("c8", "toolu_8"));
+    assert_reread(&mut b3, &same, 0, 3);
 
-    store.append_file(&path, &tool_line("c8", "toolu_8"));
-    assert_reread(&mut bridge, &store, 0, 3);
-}
-
-#[test]
-fn one_read_checkpoints_once_however_many_turns_it_ends() {
     let turns = |count: usize| -> String {
         (1..=count)
             .map(|n| {
@@ -949,122 +938,38 @@ fn a_resume_and_a_restart_follow_on_without_reading_again() {
 }
 
 #[test]
-fn a_resume_whose_transcript_is_gone_without_a_copy_fails_and_starts_nothing() {
-    let (store, mut bridge, first) = following();
-    store.append_file(&first, &user_line("u1", "go"));
-    tick(&mut bridge, &store);
-    stop_and_resume(&store, &mut bridge, None);
-
-    let failure = last_command_failure_error(&store).expect("the resume failed");
+fn resume_missing_empty_and_stored_native_session_contracts() {
+    let (gone, mut b1, first) = following();
+    gone.append_file(&first, &user_line("u1", "go"));
+    tick(&mut b1, &gone);
+    stop_and_resume(&gone, &mut b1, None);
+    let failure = last_command_failure_error(&gone).expect("the resume failed");
     assert!(failure.contains("start the agent blank"), "{failure}");
-    assert_eq!(store.launches().len(), 1, "no engine was started blank");
+    assert_eq!(gone.launches().len(), 1, "no engine was started blank");
     assert_eq!(
-        store.workspace_calls().last().map(String::as_str),
+        gone.workspace_calls().last().map(String::as_str),
         Some("unmount")
     );
-}
 
-#[test]
-fn a_resume_of_a_session_that_wrote_no_transcript_starts_its_engine_afresh() {
-    let store = store();
-    ready_panes(&store, 3);
-    let mut bridge = bridge(&store);
-    submit_start(&store, "first");
-    tick(&mut bridge, &store);
-    let (native, _) = transcript_of_latest(&store);
+    let empty = store();
+    ready_panes(&empty, 3);
+    let mut b2 = bridge(&empty);
+    submit_start(&empty, "first");
+    tick(&mut b2, &empty);
+    let (native, _) = transcript_of_latest(&empty);
     assert_warns(
-        &stop_and_resume(&store, &mut bridge, Some("go on")),
+        &stop_and_resume(&empty, &mut b2, Some("go on")),
         "wrote no transcript",
     );
-
-    assert_eq!(launch_flag_value(&store, "--resume"), None);
-    let fresh = launch_flag_value(&store, "--session-id").expect("a native session of its own");
+    assert_eq!(launch_flag_value(&empty, "--resume"), None);
+    let fresh = launch_flag_value(&empty, "--session-id").expect("a native session of its own");
     assert_ne!(fresh, native);
-    let pane = pane_tail(&store, 3);
-    assert!(pane.contains("go on"), "the prompt was typed: {pane}");
-}
+    assert!(pane_tail(&empty, 3).contains("go on"));
 
-#[test]
-fn an_engine_that_exits_between_the_two_reads_is_exited_not_lost() {
-    let (store, mut bridge, _) = following();
-    let execution = ExecutionId::for_command(CommandId(1));
-    store.exit_on_next_check(
-        &term(1),
-        &format!("{}/.spawn/exit-{execution}", any_workspace().path()),
-        "0",
-    );
-    tick(&mut bridge, &store);
-    assert_eq!(ended_with_code(&store), Some((EndCause::Exited, Some(0))));
-}
-
-#[test]
-fn a_prompt_that_cannot_be_typed_ends_the_execution_as_lost() {
-    let (store, _) = assert_start_fails(None);
-    let names = names(&store);
-    assert!(
-        names.ends_with(&["execution.ended", "command.finished"]),
-        "{names:?}"
-    );
-}
-
-#[test]
-fn a_ready_wait_that_fails_quotes_the_pane_s_redacted_tail() {
-    let (_, error) = assert_start_fails(Some(
-        "Detected a custom API key in your environment\n\n\
-         ANTHROPIC_API_KEY: sk-ant-...Zq9xW3vT0aBcDeFgHiJk\n\n\
-         Do you want to use this API key?\n\
-         \u{276f} 1. Yes\n  2. No (recommended)\n",
-    ));
-    assert!(
-        error.starts_with("pane never became ready, last state "),
-        "{error}"
-    );
-    assert!(
-        error.contains("; last pane: Detected a custom API key")
-            && error.contains("Do you want to use this API key?"),
-        "{error}"
-    );
-    assert!(!error.contains("Zq9x"), "the key's tail leaked: {error}");
-}
-
-#[test]
-fn a_ready_wait_over_a_blank_pane_quotes_no_pane() {
-    let (_, error) = assert_start_fails(Some("\n   \n"));
-    assert!(
-        error.starts_with("pane never became ready") && !error.contains("; last pane:"),
-        "{error}"
-    );
-}
-
-#[test]
-fn bridge_refuses_input_while_a_turn_runs() {
-    let (store, _) = assert_start_fails(Some(BUSY));
-    let last = events(&store).pop().expect("an event");
-    assert!(matches!(
-        last.kind,
-        EventKind::CommandFinished {
-            succeeded: false,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn bridge_checkpoints_and_unmounts_on_stop() {
-    let (store, mut bridge, _) = following();
-    store.mark_dirty(&any_workspace());
-    stop(&store);
-    tick(&mut bridge, &store);
-    assert!(names(&store).contains(&"artifact.committed"));
-    assert!(!store.is_alive(&term(1), &any_workspace()).expect("alive"));
-}
-
-#[test]
-fn bridge_resumes_the_stored_native_session() {
-    let store = store();
-    let mut bridge = bridge(&store);
+    let stored = store();
+    let mut b3 = bridge(&stored);
     append_ev(
-        &store,
+        &stored,
         None,
         Source::Claude,
         None,
@@ -1075,7 +980,7 @@ fn bridge_resumes_the_stored_native_session() {
             engine_version: None,
         },
     );
-    store.append_file(
+    stored.append_file(
         &transcript_path(
             &BridgeConfig::new("tester").claude_projects,
             &any_workspace(),
@@ -1083,30 +988,81 @@ fn bridge_resumes_the_stored_native_session() {
         ),
         &user_line("u1", "go"),
     );
-
-    let execution = ExecutionId::for_command(CommandId(1));
-    ready_panes(&store, 1);
-    submit(&store, "key_resume", resume_action(Some("继续")));
-    tick(&mut bridge, &store);
-
-    let accepted = events(&store)
+    ready_panes(&stored, 1);
+    submit(&stored, "key_resume", resume_action(Some("继续")));
+    tick(&mut b3, &stored);
+    let accepted = events(&stored)
         .into_iter()
         .find_map(|e| match e.kind {
             EventKind::CommandAccepted { command_id } => Some(command_id),
             _ => None,
         })
         .expect("the command was accepted");
-    let started = events(&store)
+    let started = events(&stored)
         .into_iter()
         .find(|e| e.kind.name() == "execution.started")
         .expect("resume started an execution");
     assert_eq!(accepted, CommandId(1));
-    assert_eq!(started.execution_id, Some(execution));
-    assert!(pane_tail(&store, 1).contains("继续"));
     assert_eq!(
-        launch_flag_value(&store, "--resume").as_deref(),
+        started.execution_id,
+        Some(ExecutionId::for_command(CommandId(1)))
+    );
+    assert!(pane_tail(&stored, 1).contains("继续"));
+    assert_eq!(
+        launch_flag_value(&stored, "--resume").as_deref(),
         Some("native-7")
     );
+}
+
+#[test]
+fn exit_race_and_ready_wait_failure_contracts() {
+    let (ex, mut eb, _) = following();
+    let execution = ExecutionId::for_command(CommandId(1));
+    ex.exit_on_next_check(
+        &term(1),
+        &format!("{}/.spawn/exit-{execution}", any_workspace().path()),
+        "0",
+    );
+    tick(&mut eb, &ex);
+    assert_eq!(ended_with_code(&ex), Some((EndCause::Exited, Some(0))));
+
+    let (untyped, _) = assert_start_fails(None);
+    assert!(names(&untyped).ends_with(&["execution.ended", "command.finished"]));
+
+    let (_, redacted) = assert_start_fails(Some(
+        "Detected a custom API key in your environment\n\n\
+         ANTHROPIC_API_KEY: sk-ant-...Zq9xW3vT0aBcDeFgHiJk\n\n\
+         Do you want to use this API key?\n\
+         \u{276f} 1. Yes\n  2. No (recommended)\n",
+    ));
+    assert!(
+        redacted.starts_with("pane never became ready, last state "),
+        "{redacted}"
+    );
+    assert!(
+        redacted.contains("; last pane: Detected a custom API key")
+            && redacted.contains("Do you want to use this API key?"),
+        "{redacted}"
+    );
+    assert!(
+        !redacted.contains("Zq9x"),
+        "the key's tail leaked: {redacted}"
+    );
+
+    let (_, blank) = assert_start_fails(Some("\n   \n"));
+    assert!(
+        blank.starts_with("pane never became ready") && !blank.contains("; last pane:"),
+        "{blank}"
+    );
+
+    let (busy, _) = assert_start_fails(Some(BUSY));
+    assert!(matches!(
+        events(&busy).pop().expect("an event").kind,
+        EventKind::CommandFinished {
+            succeeded: false,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -1316,7 +1272,7 @@ fn archived(store: &MemoryStore, native: &str) -> String {
 }
 
 #[test]
-fn a_mask_that_fails_across_a_stop_and_a_resume_copies_nothing() {
+fn masked_archive_failure_and_rotation_contracts() {
     let (store, mut bridge, source, native, path) = masked_following();
     store.append_file(&path, &said_line("u1", ROTATED_ONE));
     tick(&mut bridge, &store);
@@ -1335,52 +1291,40 @@ fn a_mask_that_fails_across_a_stop_and_a_resume_copies_nothing() {
         "the credential mask",
     );
     assert_eq!(ended(&store), vec![EndCause::Stopped]);
-
     let (_, resumed) = transcript_of_latest(&store);
     store.append_file(&resumed, &said_line("u3", ROTATED_ONE));
     tick(&mut bridge, &store);
     assert_eq!(archived(&store, &native), first);
-
     source.had(true);
     for _ in 0..3 {
         tick(&mut bridge, &store);
     }
     assert_masked(&store, &native, "u3", &[ROTATED_ONE]);
-}
 
-#[test]
-fn a_rotation_between_a_pass_and_a_resume_is_masked_with_the_new_value() {
-    let (store, mut bridge, source, native, path) = masked_following();
-    store.append_file(&path, &said_line("u1", ROTATED_ONE));
-    tick(&mut bridge, &store);
-    submit(&store, "key_stop", CommandAction::Stop {});
-    tick(&mut bridge, &store);
-    source.rotate(ROTATED_TWO);
-    resume(&store, "key_resume");
-    tick(&mut bridge, &store);
-    let (_, resumed) = transcript_of_latest(&store);
-    store.append_file(&resumed, &said_line("u2", ROTATED_TWO));
-    tick(&mut bridge, &store);
-    tick(&mut bridge, &store);
-    assert_masked(&store, &native, "u2", &[ROTATED_TWO, ROTATED_ONE]);
-}
+    let (s2, mut b2, src2, nat2, p2) = masked_following();
+    s2.append_file(&p2, &said_line("u1", ROTATED_ONE));
+    tick(&mut b2, &s2);
+    stop(&s2);
+    tick(&mut b2, &s2);
+    src2.rotate(ROTATED_TWO);
+    resume(&s2, "key_resume");
+    tick(&mut b2, &s2);
+    let (_, res2) = transcript_of_latest(&s2);
+    s2.append_file(&res2, &said_line("u2", ROTATED_TWO));
+    tick(&mut b2, &s2);
+    tick(&mut b2, &s2);
+    assert_masked(&s2, &nat2, "u2", &[ROTATED_TWO, ROTATED_ONE]);
 
-#[test]
-fn a_rotation_between_the_mask_and_the_read_copies_nothing_that_pass() {
-    let (store, mut bridge, source, native, path) = masked_following();
-    store.append_file(&path, &said_line("u1", ROTATED_ONE));
-    tick(&mut bridge, &store);
-    let before = archived(&store, &native);
-    source.rotate_after_next(ROTATED_TWO);
-    store.append_file(&path, &said_line("u2", ROTATED_TWO));
-    assert_warns(&tick(&mut bridge, &store), MASK_CHANGED);
-    assert_eq!(
-        archived(&store, &native),
-        before,
-        "nothing copied that pass"
-    );
-    tick(&mut bridge, &store);
-    assert_masked(&store, &native, "u2", &[ROTATED_TWO]);
+    let (s3, mut b3, src3, nat3, p3) = masked_following();
+    s3.append_file(&p3, &said_line("u1", ROTATED_ONE));
+    tick(&mut b3, &s3);
+    let before = archived(&s3, &nat3);
+    src3.rotate_after_next(ROTATED_TWO);
+    s3.append_file(&p3, &said_line("u2", ROTATED_TWO));
+    assert_warns(&tick(&mut b3, &s3), MASK_CHANGED);
+    assert_eq!(archived(&s3, &nat3), before, "nothing copied that pass");
+    tick(&mut b3, &s3);
+    assert_masked(&s3, &nat3, "u2", &[ROTATED_TWO]);
 }
 
 fn claim_2m(store: &MemoryStore) -> Option<spawn_core::command::Claimed> {
@@ -1390,20 +1334,20 @@ fn claim_2m(store: &MemoryStore) -> Option<spawn_core::command::Claimed> {
 }
 
 #[test]
-fn sigkill_during_a_claim_recovers_without_waiting_for_the_lease_ttl() {
+fn lease_recovery_worker_ownership_and_no_recovery_bridge_contracts() {
     let (store, clock) = store_with_clock();
     submit(&store, "crash_recovery", start_cmd("run once"));
     let abandoned = claim_2m(&store).expect("first claim");
     assert_eq!(abandoned.attempt, 1);
-
     let mut restarted = bridge_named(&store, "spawn-worker");
     restarted.recover().expect("restart recovery succeeds");
-
     let mut recovery_ms = None;
     for elapsed in 0..=120_000 {
         if let Some(reclaimed) = claim_2m(&store) {
-            assert_eq!(reclaimed.command_id, abandoned.command_id);
-            assert_eq!(reclaimed.attempt, 2);
+            assert_eq!(
+                (reclaimed.command_id, reclaimed.attempt),
+                (abandoned.command_id, 2)
+            );
             assert!(store.finish(&abandoned, &Outcome::Succeeded).is_err());
             store
                 .finish(&reclaimed, &Outcome::Succeeded)
@@ -1414,49 +1358,39 @@ fn sigkill_during_a_claim_recovers_without_waiting_for_the_lease_ttl() {
         clock.advance(Duration::from_millis(1));
     }
     assert_eq!(recovery_ms, Some(0));
-}
 
-#[test]
-fn a_live_old_worker_blocks_recovery_instead_of_leaking_a_duplicate_claim() {
-    let store = store();
-    submit(&store, "crash_recovery", start_cmd("run once"));
-    let mut old = bridge_named(&store, "spawn-worker");
+    let s2 = self::store();
+    submit(&s2, "crash_recovery", start_cmd("run once"));
+    let mut old = bridge_named(&s2, "spawn-worker");
     old.recover().expect("old worker owns its name");
-    let abandoned = claim_2m(&store).expect("first claim");
-    let mut replacement = bridge_named(&store, "spawn-worker");
+    let abandoned = claim_2m(&s2).expect("first claim");
+    let mut replacement = bridge_named(&s2, "spawn-worker");
     let error = replacement.recover().expect_err("must refuse replacement");
     assert!(error.to_string().contains("still owned"), "{error}");
-    assert!(claim_2m(&store).is_none());
-
+    assert!(claim_2m(&s2).is_none());
     drop(old);
     replacement
         .recover()
         .expect("ownership dies with the old worker");
-    let reclaimed = claim_2m(&store).expect("recovery releases the abandoned lease");
+    let reclaimed = claim_2m(&s2).expect("recovery releases the abandoned lease");
     assert_eq!(reclaimed.attempt, abandoned.attempt + 1);
-    assert!(store.finish(&abandoned, &Outcome::Succeeded).is_err());
-    store
-        .finish(&reclaimed, &Outcome::Succeeded)
+    assert!(s2.finish(&abandoned, &Outcome::Succeeded).is_err());
+    s2.finish(&reclaimed, &Outcome::Succeeded)
         .expect("one current attempt finishes");
-}
 
-#[test]
-fn a_bridge_without_worker_recovery_neither_owns_the_worker_nor_expires_live_leases() {
-    let store = store();
-    submit(&store, "crash_recovery", start_cmd("run once"));
-    let held = claim_2m(&store).expect("first claim");
+    let s3 = self::store();
+    submit(&s3, "crash_recovery", start_cmd("run once"));
+    let held = claim_2m(&s3).expect("first claim");
     let mut config = BridgeConfig::new("spawn-worker");
     config.recover_worker_leases = false;
-    let mut tick_bridge = bridge_cfg(&store, config);
+    let mut tick_bridge = bridge_cfg(&s3, config);
     tick_bridge
         .recover()
         .expect("a one-shot tick recovers its view");
-    assert!(claim_2m(&store).is_none());
-    store
-        .finish(&held, &Outcome::Succeeded)
+    assert!(claim_2m(&s3).is_none());
+    s3.finish(&held, &Outcome::Succeeded)
         .expect("live holder's attempt is current");
-
-    let mut resident = bridge_named(&store, "spawn-worker");
+    let mut resident = bridge_named(&s3, "spawn-worker");
     resident
         .recover()
         .expect("the loop owns the worker beside a live tick");

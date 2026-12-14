@@ -656,29 +656,10 @@ mod tests {
             .collect()
     }
 
-    struct Scratch(PathBuf);
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let dir = std::env::temp_dir().join(format!(
-                "spawn-rms-{tag}-{}-{nanos}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&dir).expect("scratch dir");
-            Self(dir)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    use crate::test_scratch::TestScratch as Scratch;
+
+    fn scratch(tag: &str) -> Scratch {
+        Scratch::new("rms", tag)
     }
 
     fn tgit(dir: &Path, args: &[&str]) -> String {
@@ -957,7 +938,7 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(2));
 
-        let scratch = Scratch::new("pgroup-kill");
+        let scratch = scratch("pgroup-kill");
         let marker = scratch.path().join("descendant-ran");
         let mut cmd = Command::new("sh");
         cmd.args([
@@ -986,7 +967,7 @@ mod tests {
 
     #[test]
     fn prepare_revision_base_cases_a_b_c_clean_and_clone_timeout() {
-        let scratch = Scratch::new("cases-abc");
+        let scratch = scratch("cases-abc");
         let (seed, mirror, main) = seed_and_mirror(&scratch);
         let source = seed.to_string_lossy().to_string();
 
@@ -1062,7 +1043,7 @@ mod tests {
 
     #[test]
     fn case_c_conflicted_delete_modify_rename_and_runner_errors() {
-        let scratch = Scratch::new("case-c-conflict");
+        let scratch = scratch("case-c-conflict");
         let (seed, mirror, _) = seed_and_mirror(&scratch);
         let agent = "agent-x";
         let (tip, new_main) = setup_same_file_conflict(&seed, &mirror, agent, "same.txt", None);
@@ -1133,7 +1114,7 @@ mod tests {
 
     #[test]
     fn case_c_delete_modify_and_clean_uu_rename_contract() {
-        let dm = Scratch::new("case-c-dm");
+        let dm = scratch("case-c-dm");
         let (seed, mirror, _) = seed_and_mirror(&dm);
         commit_file(&seed, "deleted-by-main.txt", "common base\n", "common file");
         tgit(&seed, &["checkout", "-b", "spawn/agent-dm"]);
@@ -1163,7 +1144,7 @@ mod tests {
         assert_eq!(conflict_unmerged_paths(&msg), vec!["deleted-by-main.txt"]);
         assert!(unresolved_conflict_return(&mirror.to_string_lossy(), &base, &base).unwrap());
 
-        let uu = Scratch::new("clean-rename-uu");
+        let uu = scratch("clean-rename-uu");
         let (seed, mirror, _) = seed_and_mirror(&uu);
         commit_file(&seed, "UU phantom.txt", "rename source\n", "add uu");
         commit_file(&seed, "same.txt", "base line\n", "add same");
@@ -1198,7 +1179,7 @@ mod tests {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt as _;
 
-        let scratch = Scratch::new("non-utf8-conflict");
+        let scratch = scratch("non-utf8-conflict");
         let (seed, mirror, _) = seed_and_mirror(&scratch);
         let (agent, path_a, path_b) = ("agent-raw", b"bad-\x80.txt", b"bad-\x81.txt");
         let (os_a, os_b) = (OsStr::from_bytes(path_a), OsStr::from_bytes(path_b));
@@ -1240,7 +1221,7 @@ mod tests {
 
     #[test]
     fn short_marker_size_from_gitattributes_is_caught_by_the_resolution_guard() {
-        let scratch = Scratch::new("short-marker-size");
+        let scratch = scratch("short-marker-size");
         let (seed, mirror, _) = seed_and_mirror(&scratch);
         let (agent, path) = ("agent-short", "same.txt");
         let (tip, new_main) = setup_same_file_conflict(

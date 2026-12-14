@@ -4989,7 +4989,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn every_row_of_the_outcomes_matrix() {
+    fn outcomes_and_exit_2_to_5_matrix() {
         let inputs = job_inputs();
         let judge = |s: &Stored| judge_stored(s, &inputs);
         let accepted = judge(&stored(
@@ -5003,6 +5003,7 @@ pub(super) mod tests {
         assert!(
             said.accepted && said.output.contains("! warn") && said.output.contains("| gate ok")
         );
+
         let rejected = judge(&stored(Some(0), Some(&verdict("rejected")), "", ""));
         assert_eq!(row(&rejected), ("rejected", false, None));
         assert!(!rejected.verdict.unwrap().accepted);
@@ -5018,6 +5019,7 @@ pub(super) mod tests {
             ("unequal_inputs", true, Some(FaultNext::Queued))
         );
         assert!(other.verdict.is_none() && other.stated.as_deref() == Some("accepted"));
+
         let mut theirs = inputs.clone();
         theirs["scenarios_sha256"] = json!("5".repeat(64));
         let (m, log) = meta(
@@ -5045,28 +5047,58 @@ pub(super) mod tests {
             None,
         );
         assert_eq!(row(&judge(&Stored { meta: m, log })).0, "unequal_inputs");
+    }
+
+    #[test]
+    fn outcomes_aborted_exit_2_to_5_and_no_room_matrix() {
+        let inputs = job_inputs();
+        let judge = |s: &Stored| judge_stored(s, &inputs);
         let none = judge(&stored(Some(0), None, "", ""));
         assert_eq!(row(&none), ("aborted", true, Some(FaultNext::Queued)));
         assert!(matches!(none.failure, Some(GateFailure::Aborted { .. })));
         let two = format!("{}\n{}", verdict("accepted"), verdict("rejected"));
-        assert_eq!(
-            row(&judge(&stored(Some(0), Some(&two), "", ""))).0,
-            "aborted"
-        );
-    }
+        let slot =
+            r#"{"v":1,"no_room":true,"check":"host scenario slot","waited_ms":5000,"budget":32}"#;
+        for (exit, v, out, err, expected) in [
+            (
+                Some(0),
+                Some(two.as_str()),
+                "",
+                "",
+                ("aborted", true, Some(FaultNext::Queued)),
+            ),
+            (
+                Some(2),
+                None,
+                "",
+                "boom\n",
+                ("aborted", true, Some(FaultNext::Queued)),
+            ),
+            (
+                Some(3),
+                None,
+                "",
+                "no bwrap\n",
+                ("aborted", true, Some(FaultNext::FallbackLocal)),
+            ),
+            (
+                Some(4),
+                None,
+                "| nothing\n",
+                "",
+                ("aborted", true, Some(FaultNext::Queued)),
+            ),
+            (
+                Some(5),
+                Some(slot),
+                "",
+                "",
+                ("no_room_slot", false, Some(FaultNext::Queued)),
+            ),
+        ] {
+            assert_eq!(row(&judge(&stored(exit, v, out, err))), expected);
+        }
 
-    #[test]
-    fn exits_2_to_5_are_the_nodes_aborts_its_base_or_its_room() {
-        let inputs = job_inputs();
-        let judge = |s: &Stored| judge_stored(s, &inputs);
-        assert_eq!(
-            row(&judge(&stored(Some(2), None, "", "boom\n"))),
-            ("aborted", true, Some(FaultNext::Queued))
-        );
-        assert_eq!(
-            row(&judge(&stored(Some(3), None, "", "no bwrap\n"))),
-            ("aborted", true, Some(FaultNext::FallbackLocal))
-        );
         let pair = "| check-x.sh exited 1, then 0 on the base: a harness error, not a verdict; \
                     the gate aborts\n| stage gate aborted 12ms base: check-x.sh again \
                     (unsolved needs two runs that agree)\n";
@@ -5079,10 +5111,6 @@ pub(super) mod tests {
             disagrees.failure,
             Some(GateFailure::BaseDisagrees { .. })
         ));
-        assert_eq!(
-            row(&judge(&stored(Some(4), None, "| nothing\n", ""))),
-            ("aborted", true, Some(FaultNext::Queued))
-        );
 
         let disk = judge(&stored(
             Some(5),
@@ -5098,12 +5126,6 @@ pub(super) mod tests {
             Some(GateFailure::NoRoom { short: Shortfall::Disk { tmpdir, free_kb, .. }, .. })
                 if tmpdir == "/data01/spawn-node/w/0/t" && *free_kb == 10
         ));
-        let slot =
-            r#"{"v":1,"no_room":true,"check":"host scenario slot","waited_ms":5000,"budget":32}"#;
-        assert_eq!(
-            row(&judge(&stored(Some(5), Some(slot), "", ""))),
-            ("no_room_slot", false, Some(FaultNext::Queued))
-        );
     }
 
     pub(in crate::integrate) fn store_result(results: &Path, meta: &ResultMeta, log: &[u8]) {
@@ -5294,12 +5316,7 @@ pub(super) mod tests {
     impl Ledger {
         pub(in crate::integrate) fn new(case: &str) -> Self {
             let schema = spawn_postgres::testing::TestSchema::new(case);
-            let store = PostgresStore::connect_in_schema_with_options(
-                schema.url(),
-                &schema,
-                &spawn_postgres::testing::test_connect_options(),
-            )
-            .expect("connect");
+            let store = schema.store();
             Self {
                 store: std::sync::Arc::new(store),
                 seqs: RefCell::new(HashMap::new()),
@@ -5648,36 +5665,6 @@ pub(super) mod tests {
         h
     }
 
-    #[test]
-    fn parses_elf_gate_targets_for_x86_64_and_aarch64() {
-        let x86 =
-            parse_packed_gate_target(&elf_header(EM_X86_64, ELFCLASS64, ELFDATA2LSB)).unwrap();
-        assert_eq!(
-            x86,
-            PackedGateTarget {
-                os: GateTargetOs::Linux,
-                arch: GateTargetArch::X86_64
-            }
-        );
-        assert_eq!(
-            (
-                gate_target_requires(x86)["os"].as_str(),
-                gate_target_requires(x86)["arch"].as_str()
-            ),
-            ("linux", "x86_64")
-        );
-        let arm =
-            parse_packed_gate_target(&elf_header(EM_AARCH64, ELFCLASS64, ELFDATA2LSB)).unwrap();
-        assert_eq!(
-            arm,
-            PackedGateTarget {
-                os: GateTargetOs::Linux,
-                arch: GateTargetArch::Aarch64
-            }
-        );
-        assert_eq!(gate_target_requires(arm)["arch"], "aarch64");
-    }
-
     fn plant_v4_gate_set(ctl: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
         std::fs::create_dir_all(ctl.join("bin")).unwrap();
         std::fs::create_dir_all(ctl.join("deploy/gate")).unwrap();
@@ -5863,7 +5850,27 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn parse_gate_pin_manifest_accepts_exact_pins_and_fails_closed_on_malformed() {
+    fn gate_targets_pin_manifest_and_rc8_env_compat() {
+        for (machine, arch, arch_str) in [
+            (EM_X86_64, GateTargetArch::X86_64, "x86_64"),
+            (EM_AARCH64, GateTargetArch::Aarch64, "aarch64"),
+        ] {
+            let t =
+                parse_packed_gate_target(&elf_header(machine, ELFCLASS64, ELFDATA2LSB)).unwrap();
+            assert_eq!(
+                t,
+                PackedGateTarget {
+                    os: GateTargetOs::Linux,
+                    arch
+                }
+            );
+            let req = gate_target_requires(t);
+            assert_eq!(
+                (req["os"].as_str(), req["arch"].as_str()),
+                ("linux", arch_str)
+            );
+        }
+
         let good = cr2_pin_manifest(
             "03cc6d33a3602585f486cd4e63d1b45368600564b29b4ce921841ee67b25643f",
             4_350_224,
@@ -5909,42 +5916,26 @@ pub(super) mod tests {
             );
         }
     }
-}
 
-#[cfg(test)]
-mod rc8_gate_env_compat_tests {
-    use super::{NEW_NODE_GATE_ENV_SWITCH, grant_env_compat, new_node_gate_env_enabled};
-
-    fn gate_env() -> Vec<(String, String)> {
-        vec![
+    #[test]
+    fn gate_rc8_env_compat_and_missing_bin_diagnostic() {
+        let sample = vec![
             (
                 "SPAWN_GATE_IMPACTED_CRATES".into(),
                 "spawn-cli,spawn-postgres".into(),
             ),
             ("LANG".into(), "C.UTF-8".into()),
-        ]
-    }
-
-    #[test]
-    fn the_new_node_only_env_is_stripped_by_default_for_old_nodes() {
-        let env = grant_env_compat(&gate_env(), false);
-        assert!(!env.contains_key("SPAWN_GATE_IMPACTED_CRATES"));
-        assert_eq!(env.get("LANG").map(String::as_str), Some("C.UTF-8"));
-        assert!(env.contains_key("SPAWN_GATE_MIN_FREE_GB"));
-    }
-
-    #[test]
-    fn the_rollout_switch_forwards_the_new_env() {
+        ];
+        let old = grant_env_compat(&sample, false);
+        assert!(!old.contains_key("SPAWN_GATE_IMPACTED_CRATES"));
+        assert_eq!(old.get("LANG").map(String::as_str), Some("C.UTF-8"));
+        assert!(old.contains_key("SPAWN_GATE_MIN_FREE_GB"));
         assert_eq!(
-            grant_env_compat(&gate_env(), true)
+            grant_env_compat(&sample, true)
                 .get("SPAWN_GATE_IMPACTED_CRATES")
                 .map(String::as_str),
             Some("spawn-cli,spawn-postgres")
         );
-    }
-
-    #[test]
-    fn the_rollout_switch_parses_only_a_trimmed_one() {
         let enabled = |v: Option<&str>| {
             new_node_gate_env_enabled(move |n| {
                 (n == NEW_NODE_GATE_ENV_SWITCH)
@@ -5956,11 +5947,7 @@ mod rc8_gate_env_compat_tests {
         for off in [Some("0"), Some("yes"), Some(""), None] {
             assert!(!enabled(off));
         }
-    }
-
-    #[test]
-    fn rc9_missing_gate_bin_diagnostic_names_slots_symptom_and_fix() {
-        let msg = super::controller_gate_bin_missing_diagnostic(std::path::Path::new(
+        let msg = controller_gate_bin_missing_diagnostic(Path::new(
             "/data01/spawn-rsi/controllers/spawn-deadbeef",
         ));
         for needle in [

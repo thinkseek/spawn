@@ -153,15 +153,16 @@ mod tests {
             updated_at_ms: 1,
         }
     }
-    fn node(sha: Option<&str>, up: Option<NodeUpgrade>) -> NodeV1 {
-        let mut raw = json!({"name":"n1","node_id":null,"cell_id":"c0","status":"pending","drained":false,"degraded":false,"lost_recorded":false,"host_fault_strikes":0,"boot_id":null,"beat_seq":1,"last_beat_ms":1_796_233_000_000_i64,"spec_sha256":null,"spec":null,"warm_bases":[]});
-        if let Some(s) = sha {
-            raw["build_sha"] = json!(s);
+    fn node(sha: Option<&str>, upgrade: Option<NodeUpgrade>) -> NodeV1 {
+        NodeV1 {
+            name: "n1".into(),
+            cell_id: "c0".into(),
+            beat_seq: 1,
+            last_beat_ms: Some(1_796_233_000_000),
+            build_sha: sha.map(str::to_string),
+            upgrade,
+            ..NodeV1::default()
         }
-        if let Some(u) = up {
-            raw["upgrade"] = serde_json::to_value(u).unwrap();
-        }
-        serde_json::from_value(raw).unwrap()
     }
     fn upg(seq: u64, state: NodeUpgradeState, reason: Option<NodeUpgradeReason>) -> NodeUpgrade {
         NodeUpgrade {

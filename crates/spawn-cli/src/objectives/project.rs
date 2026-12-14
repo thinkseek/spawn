@@ -451,17 +451,16 @@ fn up(store: &PostgresStore, at: &Up<'_>, plans: &[DomainPlan]) -> Result<Value,
 #[cfg(test)]
 mod tests {
     use super::{PlacementFlag, Up, backlog_dir, plan, project_name, resident_name, up};
+    use crate::test_scratch::TestScratch;
     use serde_json::{Value, json};
     use spawn_core::feature_coverage::FeatureRegistry;
 
-    /// Whether `name` is a resident name `mission_residents.name` takes:
-    /// `^[a-z][a-z0-9_]{0,30}$`.
     fn valid(name: &str) -> bool {
         (1..=31).contains(&name.len())
             && name.starts_with(|first: char| first.is_ascii_lowercase())
             && name
                 .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     }
 
     fn registry_json(project: &str) -> Value {
@@ -489,128 +488,28 @@ mod tests {
                 {"id": "cap-page", "title": "Page", "kind": "capability",
                  "parent": "domain-web", "summary": "draws", "files": ["web/page.ts"],
                  "verification": verified},
-                {"id": "domain-empty", "title": "Empty", "kind": "domain", "summary": "nothing yet",
-                 "verification": verified}
+                {"id": "domain-empty", "title": "Empty", "kind": "domain",
+                 "summary": "nothing yet", "verification": verified}
             ]
         })
     }
 
-    fn registry(project: &str) -> FeatureRegistry {
-        serde_json::from_value(registry_json(project)).expect("a registry")
+    fn parse_reg(v: Value) -> FeatureRegistry {
+        serde_json::from_value(v).expect("a registry")
     }
 
-    /// A resident's name always matches `^[a-z][a-z0-9_]{0,30}$`, is the
-    /// same for the same project and domain, and a long one is cut with a
-    /// hash of the whole, so two long names sharing their start differ.
-    #[test]
-    fn a_resident_name_is_always_valid_deterministic_and_short() {
-        assert_eq!(
-            resident_name("Acme", "domain-core-runtime"),
-            "acme_core_runtime"
-        );
-        assert_eq!(resident_name("acme", "web"), "acme_web");
-        assert_eq!(resident_name("9lives", "domain-x"), "p9lives_x");
-        assert_eq!(resident_name("", "domain-"), "p_");
-        let long = resident_name(
-            "a-very-long-project-name",
-            "domain-observability-and-operations",
-        );
-        let other = resident_name(
-            "a-very-long-project-name",
-            "domain-observability-and-operators",
-        );
-        assert_eq!(long.len(), 31, "{long}");
-        assert_ne!(long, other);
-        assert_eq!(
-            long,
-            resident_name(
-                "a-very-long-project-name",
-                "domain-observability-and-operations"
-            )
-        );
-        for (project, domain) in [
-            ("Acme", "domain-core-runtime"),
-            ("Ünïcode Proj", "domain-日本"),
-            ("x", "domain-Mixed.Case/Path With Spaces"),
-            ("_", "-"),
-            ("", ""),
-            (
-                "acme",
-                "domain-observability-and-operations-with-a-very-long-tail",
-            ),
-        ] {
-            let name = resident_name(project, domain);
-            assert!(valid(&name), "{project:?} {domain:?} -> {name:?}");
-        }
-        assert_eq!(
-            backlog_dir("domain-core-runtime"),
-            Ok("docs/feature-map/backlog/core-runtime".to_string())
-        );
-        assert!(backlog_dir("domain-../x").is_err());
-    }
-
-    /// Each domain is planned in the registry's order, with its resident
-    /// and its backlog directory.
-    #[test]
-    fn each_domain_is_planned_with_its_resident_and_backlog() {
-        let plans = plan(&registry("Acme"), "acme").expect("planned");
-        let shape: Vec<(&str, &str, &str)> = plans
-            .iter()
-            .map(|plan| {
-                (
-                    plan.id.as_str(),
-                    plan.resident.as_str(),
-                    plan.backlog.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            shape,
-            [
-                (
-                    "domain-core-runtime",
-                    "acme_core_runtime",
-                    "docs/feature-map/backlog/core-runtime"
-                ),
-                ("domain-web", "acme_web", "docs/feature-map/backlog/web"),
-                (
-                    "domain-empty",
-                    "acme_empty",
-                    "docs/feature-map/backlog/empty"
-                ),
-            ]
-        );
-        // Two domains whose residents would share a name are refused.
-        let mut clash = registry_json("Acme");
-        clash["features"].as_array_mut().expect("features").push(
-            json!({"id": "domain-core_runtime", "title": "Again", "kind": "domain",
-                         "summary": "the same name"}),
-        );
-        let clash: FeatureRegistry = serde_json::from_value(clash).expect("a registry");
-        let error = plan(&clash, "acme").expect_err("one resident name for two domains");
-        assert!(error.contains("acme_core_runtime"), "{error}");
-        let mut none = registry_json("Acme");
-        none["features"] = json!([]);
-        let none: FeatureRegistry = serde_json::from_value(none).expect("a registry");
-        assert!(plan(&none, "acme").is_err(), "no domain");
-    }
-
-    /// The same registry with one `depends_on` edge added, from `from` to
-    /// `to`.
     fn with_edge(from: &str, to: &str) -> FeatureRegistry {
         let mut json = registry_json("Acme");
         for node in json["features"].as_array_mut().expect("features") {
             if node["id"] == from {
-                let mut relations = node["relations"].as_array().cloned().unwrap_or_default();
-                relations.push(json!({"kind": "depends_on", "target": to}));
-                node["relations"] = Value::Array(relations);
+                let mut rels = node["relations"].as_array().cloned().unwrap_or_default();
+                rels.push(json!({"kind": "depends_on", "target": to}));
+                node["relations"] = Value::Array(rels);
             }
         }
-        serde_json::from_value(json).expect("a registry")
+        parse_reg(json)
     }
 
-    /// `registry_json` with one root intent clause every non-root feature
-    /// derives from.
     fn intent_registry_json() -> Value {
         let mut json = registry_json("Acme");
         json["intent"] = json!([{
@@ -630,179 +529,216 @@ mod tests {
         json
     }
 
-    /// Rule ① is a preflight: a registry whose root intent and
-    /// `derives_from` links are discontinuous in either direction is
-    /// refused before `project up` plans or writes anything.
-    #[test]
-    fn broken_root_intent_continuity_is_refused() {
-        let valid: FeatureRegistry =
-            serde_json::from_value(intent_registry_json()).expect("a registry");
-        assert_eq!(plan(&valid, "acme").expect("planned").len(), 3);
+    fn is_protected(rules: &str, path: &str) -> bool {
+        let lines = || {
+            rules
+                .lines()
+                .map(|l| l.trim_end_matches('\r'))
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        };
+        if lines()
+            .filter_map(|l| l.strip_prefix('!'))
+            .any(|e| path.starts_with(e))
+        {
+            return false;
+        }
+        lines()
+            .filter(|l| !l.starts_with('!'))
+            .any(|p| path.starts_with(p))
+    }
 
+    #[test]
+    fn resident_name_plan_validation_intent_and_protected_paths_contract() {
+        for (p, d, want) in [
+            ("Acme", "domain-core-runtime", "acme_core_runtime"),
+            ("acme", "web", "acme_web"),
+            ("9lives", "domain-x", "p9lives_x"),
+            ("", "domain-", "p_"),
+        ] {
+            assert_eq!(resident_name(p, d), want);
+        }
+        let long = resident_name(
+            "a-very-long-project-name",
+            "domain-observability-and-operations",
+        );
+        let other = resident_name(
+            "a-very-long-project-name",
+            "domain-observability-and-operators",
+        );
+        assert_eq!(long.len(), 31);
+        assert_ne!(long, other);
+        assert_eq!(
+            long,
+            resident_name(
+                "a-very-long-project-name",
+                "domain-observability-and-operations"
+            )
+        );
+        for (project, domain) in [
+            ("Acme", "domain-core-runtime"),
+            ("Ünïcode Proj", "domain-日本"),
+            ("x", "domain-Mixed.Case/Path With Spaces"),
+            ("_", "-"),
+            ("", ""),
+            (
+                "acme",
+                "domain-observability-and-operations-with-a-very-long-tail",
+            ),
+        ] {
+            assert!(valid(&resident_name(project, domain)));
+        }
+        assert_eq!(
+            backlog_dir("domain-core-runtime"),
+            Ok("docs/feature-map/backlog/core-runtime".to_string())
+        );
+        assert!(backlog_dir("domain-../x").is_err());
+
+        let plans = plan(&parse_reg(registry_json("Acme")), "acme").expect("planned");
+        let shape: Vec<_> = plans
+            .iter()
+            .map(|p| (p.id.as_str(), p.resident.as_str(), p.backlog.as_str()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (
+                    "domain-core-runtime",
+                    "acme_core_runtime",
+                    "docs/feature-map/backlog/core-runtime"
+                ),
+                ("domain-web", "acme_web", "docs/feature-map/backlog/web"),
+                (
+                    "domain-empty",
+                    "acme_empty",
+                    "docs/feature-map/backlog/empty"
+                ),
+            ]
+        );
+
+        let mut clash = registry_json("Acme");
+        clash["features"].as_array_mut().unwrap().push(json!({
+            "id": "domain-core_runtime",
+            "title": "Again",
+            "kind": "domain",
+            "summary": "same"
+        }));
+        assert!(
+            plan(&parse_reg(clash), "acme")
+                .unwrap_err()
+                .contains("acme_core_runtime")
+        );
+        let mut none = registry_json("Acme");
+        none["features"] = json!([]);
+        assert!(plan(&parse_reg(none), "acme").is_err());
+    }
+
+    #[test]
+    fn intent_graph_repo_registry_and_protected_paths_contract() {
+        assert_eq!(
+            plan(&parse_reg(intent_registry_json()), "acme")
+                .unwrap()
+                .len(),
+            3
+        );
         let mut orphan = intent_registry_json();
         orphan["features"]
             .as_array_mut()
-            .expect("features")
+            .unwrap()
             .iter_mut()
-            .find(|node| node["id"] == "cap-engine")
-            .expect("cap-engine")
+            .find(|n| n["id"] == "cap-engine")
+            .unwrap()
             .as_object_mut()
-            .expect("a node")
+            .unwrap()
             .remove("derives_from");
-        let orphan: FeatureRegistry = serde_json::from_value(orphan).expect("a registry");
-        let error = plan(&orphan, "acme").expect_err("an orphaned capability");
+        let err = plan(&parse_reg(orphan), "acme").unwrap_err();
         assert!(
-            error.contains("root intent is discontinuous")
-                && error.contains("orphaned")
-                && error.contains("cap-engine"),
-            "{error}"
+            err.contains("root intent is discontinuous")
+                && err.contains("orphaned")
+                && err.contains("cap-engine")
         );
 
-        let mut undeclared = intent_registry_json();
-        let engine = undeclared["features"]
+        let mut undecl = intent_registry_json();
+        undecl["features"]
             .as_array_mut()
-            .expect("features")
+            .unwrap()
             .iter_mut()
-            .find(|node| node["id"] == "cap-engine")
-            .expect("cap-engine");
-        engine["derives_from"] = json!(["intent-ghost"]);
-        let undeclared: FeatureRegistry = serde_json::from_value(undeclared).expect("a registry");
-        let error = plan(&undeclared, "acme").expect_err("an undeclared intent");
+            .find(|n| n["id"] == "cap-engine")
+            .unwrap()["derives_from"] = json!(["intent-ghost"]);
         assert!(
-            error.contains("undeclared intent `intent-ghost`"),
-            "{error}"
+            plan(&parse_reg(undecl), "acme")
+                .unwrap_err()
+                .contains("undeclared intent `intent-ghost`")
         );
 
         let mut unused = intent_registry_json();
         unused["intent"]
             .as_array_mut()
-            .expect("intent")
+            .unwrap()
             .push(json!({"id": "intent-unused", "statement": "never derived"}));
-        let unused: FeatureRegistry = serde_json::from_value(unused).expect("a registry");
-        let error = plan(&unused, "acme").expect_err("an unused intent clause");
-        assert!(
-            error.contains("intent-unused") && error.contains("not derived"),
-            "{error}"
-        );
-    }
+        let err = plan(&parse_reg(unused), "acme").unwrap_err();
+        assert!(err.contains("intent-unused") && err.contains("not derived"));
 
-    /// A `depends_on` edge no backlog can order is refused before anything
-    /// is planned: a target the registry does not hold, a node that
-    /// depends on itself, and a cycle (named in the error).
-    #[test]
-    fn depends_on_edges_no_backlog_can_order_are_refused() {
-        let error = plan(&with_edge("cap-store", "cap-ghost"), "acme")
-            .expect_err("a target the registry does not hold");
-        assert!(error.contains("cap-ghost"), "{error}");
-        let error =
-            plan(&with_edge("cap-store", "cap-store"), "acme").expect_err("a self dependency");
-        assert!(error.contains("depends on itself"), "{error}");
-        // `cap-engine` already depends on `cap-store`.
-        let error = plan(&with_edge("cap-store", "cap-engine"), "acme").expect_err("a cycle");
         assert!(
-            error.contains("cycle") && error.contains("cap-engine") && error.contains("cap-store"),
-            "{error}"
+            plan(&with_edge("cap-store", "cap-ghost"), "acme")
+                .unwrap_err()
+                .contains("cap-ghost")
         );
-    }
+        assert!(
+            plan(&with_edge("cap-store", "cap-store"), "acme")
+                .unwrap_err()
+                .contains("depends on itself")
+        );
+        let cyc = plan(&with_edge("cap-store", "cap-engine"), "acme").unwrap_err();
+        assert!(cyc.contains("cycle") && cyc.contains("cap-engine") && cyc.contains("cap-store"));
 
-    /// A capability with no `verification` spec yet is no refusal: it is
-    /// the frontier the planner defines.
-    #[test]
-    fn unverified_capabilities_are_the_frontier_not_a_refusal() {
-        let mut json = registry_json("Acme");
-        for node in json["features"].as_array_mut().expect("features") {
-            node.as_object_mut().expect("a node").remove("verification");
+        let mut unverified = registry_json("Acme");
+        for node in unverified["features"].as_array_mut().unwrap() {
+            node.as_object_mut().unwrap().remove("verification");
         }
-        let registry: FeatureRegistry = serde_json::from_value(json).expect("a registry");
-        assert_eq!(plan(&registry, "acme").expect("planned").len(), 3);
-    }
+        assert_eq!(plan(&parse_reg(unverified), "acme").unwrap().len(), 3);
 
-    /// This project's own feature registry: every domain plans, with a
-    /// valid resident name and a backlog under `docs/feature-map/backlog/`.
-    #[test]
-    fn this_projects_registry_plans_every_domain() {
-        let text = include_str!("../../../../docs/feature-map/registry.json");
-        let registry: FeatureRegistry =
-            serde_json::from_str(text).expect("this project's feature registry");
-        assert_eq!(
-            spawn_core::feature_coverage::intent_problems(&registry),
-            Vec::<String>::new(),
-            "this project's root intent is continuous in both directions"
-        );
-        let project = project_name(&registry, "/srv/spawn");
+        let repo_reg: FeatureRegistry =
+            serde_json::from_str(include_str!("../../../../docs/feature-map/registry.json"))
+                .expect("repo registry");
+        assert!(spawn_core::feature_coverage::intent_problems(&repo_reg).is_empty());
+        let project = project_name(&repo_reg, "/srv/spawn");
         assert_eq!(project, "Spawn");
-        let plans = plan(&registry, &project).expect("this project planned");
-        assert!(plans.len() > 1, "{} domains", plans.len());
-        for plan in &plans {
-            assert!(valid(&plan.resident), "{}: {}", plan.id, plan.resident);
-            assert!(
-                plan.backlog.starts_with("docs/feature-map/backlog/"),
-                "{}: {}",
-                plan.id,
-                plan.backlog
-            );
+        let repo_plans = plan(&repo_reg, &project).expect("repo planned");
+        assert!(repo_plans.len() > 1);
+        for p in &repo_plans {
+            assert!(valid(&p.resident) && p.backlog.starts_with("docs/feature-map/backlog/"));
         }
-    }
 
-    /// Whether `path` is protected from a candidate by the text of
-    /// `rsi/scenarios/protected`, as `scripts/rsi/gate.sh` reads it: `#`
-    /// comments and blank lines dropped, a `!` line an exception (which
-    /// wins), every other line a prefix.
-    fn is_protected(rules: &str, path: &str) -> bool {
-        let lines = || {
-            rules
-                .lines()
-                .map(|line| line.trim_end_matches('\r'))
-                .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        };
-        if lines()
-            .filter_map(|line| line.strip_prefix('!'))
-            .any(|exception| path.starts_with(exception))
-        {
-            return false;
-        }
-        lines()
-            .filter(|line| !line.starts_with('!'))
-            .any(|prefix| path.starts_with(prefix))
-    }
-
-    /// A planner is a candidate like any other, so the backlog it writes
-    /// has to be a path the gate leaves to one: `docs/feature-map/backlog/`
-    /// is, and `rsi/backlog/` (under the gate's own `rsi/`) is not.
-    #[test]
-    fn a_planned_backlog_is_a_path_a_candidate_may_write() {
         let rules = include_str!("../../../../rsi/scenarios/protected");
-        // The rules are read as the gate reads them.
-        assert!(is_protected(rules, "rsi/scenarios/protected"));
-        assert!(is_protected(rules, "scripts/rsi/gate.sh"));
-        assert!(is_protected(rules, "web/vite.config.js"));
-        assert!(!is_protected(rules, "web/src/app.tsx"));
-        assert!(!is_protected(rules, "crates/spawn-cli/src/objectives.rs"));
-        let dir = backlog_dir("domain-core-runtime").expect("a backlog directory");
-        assert!(!is_protected(rules, &format!("{dir}/001.json")), "{dir}");
-        assert!(!is_protected(rules, "docs/feature-map/registry.json"));
-        assert!(is_protected(rules, "rsi/backlog/core-runtime/001.json"));
+        let dir = backlog_dir("domain-core-runtime").unwrap();
+        for (path, want) in [
+            ("rsi/scenarios/protected", true),
+            ("scripts/rsi/gate.sh", true),
+            ("web/vite.config.js", true),
+            ("rsi/backlog/core-runtime/001.json", true),
+            ("web/src/app.tsx", false),
+            ("crates/spawn-cli/src/objectives.rs", false),
+            ("docs/feature-map/registry.json", false),
+        ] {
+            assert_eq!(is_protected(rules, path), want, "{path}");
+        }
+        assert!(!is_protected(rules, &format!("{dir}/001.json")));
     }
 
-    /// A source repository at `dir/acme` whose main holds the registry and
-    /// a backlog for the web domain only: its path, and its git directory
-    /// (what a mirror is to the reads).
     fn source_with_registry(dir: &std::path::Path) -> (String, std::path::PathBuf) {
         use crate::sources::test_git;
         let work = dir.join("acme");
-        std::fs::create_dir_all(work.join("docs/feature-map")).expect("the registry's place");
-        std::fs::create_dir_all(work.join("docs/feature-map/backlog/web"))
-            .expect("the web backlog");
+        std::fs::create_dir_all(work.join("docs/feature-map/backlog/web")).expect("dirs");
         std::fs::write(
             work.join("docs/feature-map/registry.json"),
             serde_json::to_string_pretty(&registry_json("Acme")).expect("json"),
         )
-        .expect("the registry");
+        .expect("registry");
         std::fs::write(
             work.join("docs/feature-map/backlog/web/001.json"),
             r#"{"id": 1, "title": "Page", "prompt": "Draw it.", "feature": "cap-page"}"#,
         )
-        .expect("a planned objective");
+        .expect("objective");
         let path = work.display().to_string();
         test_git(&["init", "-q", "-b", "main", &path]).expect("init");
         test_git(&["-C", &path, "add", "-A"]).expect("add");
@@ -810,63 +746,64 @@ mod tests {
         (path, work.join(".git"))
     }
 
-    /// Each domain's `key` in a report, as text.
     fn steps(report: &Value, key: &str) -> Vec<String> {
         report["domains"]
             .as_array()
             .expect("domains")
             .iter()
-            .map(|domain| {
-                domain[key]
+            .map(|d| {
+                d[key]
                     .as_str()
-                    .map_or_else(|| domain[key].to_string(), str::to_string)
+                    .map_or_else(|| d[key].to_string(), str::to_string)
             })
             .collect()
     }
 
-    /// The core domain's mission after a run: configured as planned, with
-    /// no task (no planner objective is queued into the resident).
+    fn counts(store: &spawn_postgres::PostgresStore) -> (usize, usize) {
+        (
+            store
+                .resident_roster()
+                .unwrap()
+                .as_array()
+                .map_or(0, Vec::len),
+            store
+                .objective_missions()
+                .unwrap()
+                .as_array()
+                .map_or(0, Vec::len),
+        )
+    }
+
     fn assert_core_mission(missions: &[Value], path: &str, gate: &str) {
         let core = missions
             .iter()
-            .find(|mission| mission["objectives"]["resident"] == "acme_core_runtime")
-            .expect("the core mission");
+            .find(|m| m["objectives"]["resident"] == "acme_core_runtime")
+            .expect("core mission");
         assert_eq!(
             core["objectives"],
             json!({"backlog": "docs/feature-map/backlog/core-runtime",
                    "resident": "acme_core_runtime", "workers": 1, "placement": "remote"})
         );
-        assert_eq!(core["accept"], "gate");
-        assert_eq!(core["gate"], gate);
-        assert_eq!(core["sources"], json!([path]));
-        let tasks = core["tasks"].as_array().expect("tasks");
-        assert!(tasks.is_empty(), "{tasks:#?}");
+        assert_eq!(
+            (&core["accept"], &core["gate"], &core["sources"]),
+            (&json!("gate"), &json!(gate), &json!([path]))
+        );
+        assert!(core["tasks"].as_array().unwrap().is_empty());
     }
 
-    /// `project up` against a real store and a real repository: one
-    /// approved resident and one gated objective mission per domain, placed
-    /// as asked, its backlog the source's `docs/feature-map/backlog/<domain>`
-    /// counted at main, and no task queued, though the web domain's
-    /// capability has no verification. Run again, it adds nothing.
     #[test]
-    fn project_up_is_idempotent_and_queues_no_planner_objective() {
+    fn project_up_idempotency_dry_run_source_pinning_and_configure_contract() {
         let schema = spawn_postgres::testing::TestSchema::new("project_up");
         let store = schema.store();
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-project-up-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestScratch::new("project", "up");
         let (path, mirror) = source_with_registry(&dir);
         let gate = dir.join("gate").display().to_string();
         let mut unverified = registry_json("Acme");
         unverified["features"][5]
             .as_object_mut()
-            .expect("cap-page")
+            .unwrap()
             .remove("verification");
-        let unverified: FeatureRegistry = serde_json::from_value(unverified).expect("registry");
-        let plans = plan(&unverified, "acme").expect("planned");
+        let plans = plan(&parse_reg(unverified), "acme").expect("planned");
         let at = Up {
             source: &path,
             gate: Some(&gate),
@@ -874,23 +811,19 @@ mod tests {
             mirror: &mirror,
             project: "acme",
         };
-        let first = up(&store, &at, &plans).expect("the first run");
-        assert_eq!(
-            steps(&first, "resident_step"),
-            ["proposed_and_approved"; 3],
-            "{first:#}"
-        );
-        assert_eq!(steps(&first, "mission_step"), ["added"; 3], "{first:#}");
+        let first = up(&store, &at, &plans).expect("first");
+        assert_eq!(steps(&first, "resident_step"), ["proposed_and_approved"; 3]);
+        assert_eq!(steps(&first, "mission_step"), ["added"; 3]);
         assert_eq!(steps(&first, "backlog_objectives"), ["0", "1", "0"]);
-        let roster = store.resident_roster().expect("the roster");
-        let approved: Vec<(&str, &str)> = roster
+        let roster = store.resident_roster().unwrap();
+        let approved: Vec<_> = roster
             .as_array()
-            .expect("residents")
+            .unwrap()
             .iter()
-            .map(|row| {
+            .map(|r| {
                 (
-                    row["name"].as_str().unwrap_or(""),
-                    row["state"].as_str().unwrap_or(""),
+                    r["name"].as_str().unwrap_or(""),
+                    r["state"].as_str().unwrap_or(""),
                 )
             })
             .collect();
@@ -902,206 +835,138 @@ mod tests {
                 ("acme_web", "approved"),
             ]
         );
-        let missions = store.objective_missions().expect("the missions");
-        let missions = missions.as_array().expect("missions");
-        assert_eq!(missions.len(), 3, "{missions:#?}");
-        assert_core_mission(missions, &path, &gate);
+        let missions = store.objective_missions().unwrap();
+        assert_eq!(missions.as_array().unwrap().len(), 3);
+        assert_core_mission(missions.as_array().unwrap(), &path, &gate);
 
-        // Again: nothing new.
-        let second = up(&store, &at, &plans).expect("the second run");
-        assert_eq!(steps(&second, "resident_step"), ["kept"; 3], "{second:#}");
-        assert_eq!(steps(&second, "mission_step"), ["kept"; 3], "{second:#}");
+        let second = up(&store, &at, &plans).expect("second");
+        assert_eq!(steps(&second, "resident_step"), ["kept"; 3]);
+        assert_eq!(steps(&second, "mission_step"), ["kept"; 3]);
         assert_eq!(steps(&second, "backlog_objectives"), ["0", "1", "0"]);
         assert_eq!(steps(&second, "mission"), steps(&first, "mission"));
-        let again = store.objective_missions().expect("the missions");
-        assert_eq!(again.as_array().map(Vec::len), Some(3), "{again:#}");
-        assert_core_mission(again.as_array().expect("missions"), &path, &gate);
-        let roster = store.resident_roster().expect("the roster");
-        assert_eq!(roster.as_array().map(Vec::len), Some(3), "{roster:#}");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(counts(&store), (3, 3));
+        assert_core_mission(
+            store.objective_missions().unwrap().as_array().unwrap(),
+            &path,
+            &gate,
+        );
+
+        let (other, other_mirror) = source_with_registry(&dir.join("other"));
+        let err = up(
+            &store,
+            &Up {
+                source: &other,
+                mirror: &other_mirror,
+                placement: PlacementFlag::Local,
+                ..at
+            },
+            &plans,
+        )
+        .unwrap_err();
+        assert!(err.contains(&path) && err.contains("acme_core_runtime"));
+        assert_eq!(counts(&store), (3, 3));
     }
 
-    /// `project plan --mission N --dry-run` on a mission `project up` made:
-    /// the planner's snapshot and contract, and no task assigned.
     #[test]
-    fn project_plan_dry_run_shows_the_snapshot_and_assigns_nothing() {
-        let schema = spawn_postgres::testing::TestSchema::new("project_plan_dry");
-        let store = schema.store();
-        let dir = scratch("project-plan-dry");
-        let (work, _) = source_with_registry(&dir);
-        let bare = dir.join("acme.git").display().to_string();
+    fn project_up_dry_run_bare_source_contract() {
+        // Dry run on a bare source.
+        let dry_schema = spawn_postgres::testing::TestSchema::new("project_plan_dry");
+        let dry_store = dry_schema.store();
+        let d_dry = TestScratch::new("project", "dry");
+        let (work, _) = source_with_registry(&d_dry);
+        let bare = d_dry.join("acme.git").display().to_string();
         crate::sources::test_git(&["clone", "-q", "--bare", &work, &bare]).expect("bare");
-        let gate = dir.join("gate");
-        std::fs::create_dir_all(&gate).expect("the gate");
-        std::fs::write(gate.join("check-features.sh"), "#!/bin/sh\n").expect("the check");
-        let gate = gate.display().to_string();
-        let plans = plan(&registry("Acme"), "acme").expect("planned");
-        let at = Up {
-            source: &bare,
-            gate: Some(&gate),
-            placement: PlacementFlag::Local,
-            mirror: std::path::Path::new(&bare),
-            project: "acme",
-        };
-        let report = up(&store, &at, &plans).expect("project up");
-        let mission = report["domains"][0]["mission"]
-            .as_i64()
-            .expect("the core mission");
+        let g_dry = d_dry.join("gate");
+        std::fs::create_dir_all(&g_dry).unwrap();
+        std::fs::write(g_dry.join("check-features.sh"), "#!/bin/sh\n").unwrap();
+        let g_dry_s = g_dry.display().to_string();
+        let reg_plans = plan(&parse_reg(registry_json("Acme")), "acme").unwrap();
+        let report = up(
+            &dry_store,
+            &Up {
+                source: &bare,
+                gate: Some(&g_dry_s),
+                placement: PlacementFlag::Local,
+                mirror: std::path::Path::new(&bare),
+                project: "acme",
+            },
+            &reg_plans,
+        )
+        .unwrap();
+        let mission = report["domains"][0]["mission"].as_i64().unwrap();
         let dry = super::super::frontier::plan_mission(
-            &store,
+            &dry_store,
             mission,
             true,
             crate::serve::feature_map::read_map,
         )
-        .expect("dry run");
-        assert_eq!(dry["mission"], mission, "{dry:#}");
-        assert_eq!(dry["head"].as_str().map(str::len), Some(40), "{dry:#}");
-        let brief = dry["snapshot"].as_str().expect("a snapshot");
-        assert!(brief.len() <= 3500, "{brief}");
-        assert!(brief.contains("from 1 on"), "{brief}");
-        assert!(
-            brief.contains("docs/feature-map/backlog/core-runtime"),
-            "{brief}"
-        );
+        .unwrap();
+        let brief = dry["snapshot"].as_str().unwrap();
         let contract = dry["contract"].to_string();
-        assert!(
-            contract.contains("features") && contract.contains("registry.json"),
-            "{contract}"
+        assert_eq!(
+            (dry["mission"].as_i64(), dry["head"].as_str().map(str::len)),
+            (Some(mission), Some(40))
         );
-        let missions = store.objective_missions().expect("the missions");
-        for mission in missions.as_array().expect("missions") {
-            assert_eq!(mission["tasks"], json!([]), "{mission:#}");
+        assert!(
+            brief.len() <= 3500
+                && brief.contains("from 1 on")
+                && brief.contains("docs/feature-map/backlog/core-runtime")
+                && contract.contains("features")
+                && contract.contains("registry.json")
+        );
+        for m in dry_store.objective_missions().unwrap().as_array().unwrap() {
+            assert_eq!(m["tasks"], json!([]));
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A scratch directory of this test's own.
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-{name}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
-    /// How many residents and objective missions the store holds.
-    fn counts(store: &spawn_postgres::PostgresStore) -> (usize, usize) {
-        let roster = store.resident_roster().expect("the roster");
-        let missions = store.objective_missions().expect("the missions");
-        (
-            roster.as_array().map_or(0, Vec::len),
-            missions.as_array().map_or(0, Vec::len),
+    #[test]
+    fn project_up_unreadable_and_configure_contract() {
+        let reg_plans = plan(&parse_reg(registry_json("Acme")), "acme").unwrap();
+        // Unreadable source / mirror writes nothing.
+        let read_schema = spawn_postgres::testing::TestSchema::new("project_reads");
+        let read_store = read_schema.store();
+        let d_rd = TestScratch::new("project", "reads");
+        let (p_rd, m_rd) = source_with_registry(&d_rd);
+        let g_rd = d_rd.join("gate").display().to_string();
+        let base_up = Up {
+            source: &p_rd,
+            gate: Some(&g_rd),
+            placement: PlacementFlag::Local,
+            mirror: &m_rd,
+            project: "acme",
+        };
+        let err = up(
+            &read_store,
+            &Up {
+                source: "https://example.invalid/acme.git",
+                ..base_up
+            },
+            &reg_plans,
         )
-    }
-
-    /// A resident works one source: a second checkout of the same project
-    /// is refused (its open missions name the first), and the run writes
-    /// nothing.
-    #[test]
-    fn a_resident_never_moves_from_the_source_it_works() {
-        let schema = spawn_postgres::testing::TestSchema::new("project_source");
-        let store = schema.store();
-        let dir = scratch("project-source");
-        let (path, mirror) = source_with_registry(&dir);
-        let (other, other_mirror) = source_with_registry(&dir.join("other"));
-        let gate = dir.join("gate").display().to_string();
-        let plans = plan(&registry("Acme"), "acme").expect("planned");
-        let here = Up {
-            source: &path,
-            gate: Some(&gate),
-            placement: PlacementFlag::Local,
-            mirror: &mirror,
-            project: "acme",
-        };
-        up(&store, &here, &plans).expect("the first run");
-        let before = counts(&store);
-        assert_eq!(before, (3, 3), "{before:?}");
-        let elsewhere = Up {
-            source: &other,
-            gate: Some(&gate),
-            placement: PlacementFlag::Local,
-            mirror: &other_mirror,
-            project: "acme",
-        };
-        let error = up(&store, &elsewhere, &plans).expect_err("the same project elsewhere");
+        .unwrap_err();
+        assert!(err.contains("absolute directory") && counts(&read_store) == (0, 0));
+        std::fs::remove_dir_all(d_rd.join("acme/.git/objects")).unwrap();
         assert!(
-            error.contains(&path) && error.contains("acme_core_runtime"),
-            "{error}"
+            !up(&read_store, &base_up, &reg_plans)
+                .unwrap_err()
+                .is_empty()
         );
-        assert_eq!(counts(&store), before, "{error}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+        assert_eq!(counts(&read_store), (0, 0));
 
-    /// Everything a run reads is read before its first write: a source
-    /// that is no absolute directory, and a mirror that is no sound
-    /// mirror, each refuse the run with no resident and no mission added.
-    #[test]
-    fn a_run_that_cannot_read_its_source_writes_nothing() {
-        let schema = spawn_postgres::testing::TestSchema::new("project_reads");
-        let store = schema.store();
-        let dir = scratch("project-reads");
-        let (path, mirror) = source_with_registry(&dir);
-        let gate = dir.join("gate").display().to_string();
-        let plans = plan(&registry("Acme"), "acme").expect("planned");
-        let url = Up {
-            source: "https://example.invalid/acme.git",
-            gate: Some(&gate),
-            placement: PlacementFlag::Local,
-            mirror: &mirror,
-            project: "acme",
-        };
-        let error = up(&store, &url, &plans).expect_err("a url source");
-        assert!(error.contains("absolute directory"), "{error}");
-        assert_eq!(counts(&store), (0, 0), "{error}");
-        let missing = dir.join("acme/.git/objects");
-        std::fs::remove_dir_all(&missing).expect("a mirror with no objects");
-        let broken = Up {
-            source: &path,
-            gate: Some(&gate),
-            placement: PlacementFlag::Local,
-            mirror: &mirror,
-            project: "acme",
-        };
-        let error = up(&store, &broken, &plans).expect_err("a mirror that is not one");
-        assert!(!error.is_empty(), "{error}");
-        assert_eq!(counts(&store), (0, 0), "{error}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Phase 3's schema rules: a mission with a source takes a backlog
-    /// that is a directory of it (relative, no `..`, no `-` first); one
-    /// without a source still needs an absolute backlog; `placement` is
-    /// `local` or `remote`, nothing else.
-    #[test]
-    fn a_mission_takes_a_source_relative_backlog_and_a_checked_placement() {
-        let schema = spawn_postgres::testing::TestSchema::new("project_configure");
-        let store = schema.store();
-        let sourced = store
+        // Mission configure backlog & placement schema rules.
+        let sourced = read_store
             .mission_add("acme: Core", &json!(["/srv/acme"]), "human")
-            .expect("a mission with a source");
-        let bare = store
+            .unwrap();
+        let bare_m = read_store
             .mission_add("scratch", &json!([]), "human")
-            .expect("a mission without one");
-        let configure = |mission: i64, backlog: &str, placement: Option<&str>| {
-            let resident = if mission == bare {
-                "scratch"
-            } else {
-                "acme_core"
-            };
-            let mut objectives = json!({"backlog": backlog, "resident": resident});
-            if let Some(placement) = placement {
-                objectives["placement"] = json!(placement);
+            .unwrap();
+        let configure = |m: i64, backlog: &str, placement: Option<&str>| {
+            let res = if m == bare_m { "scratch" } else { "acme_core" };
+            let mut obj = json!({"backlog": backlog, "resident": res});
+            if let Some(p) = placement {
+                obj["placement"] = json!(p);
             }
-            store.mission_configure(
-                mission,
-                Some("/srv/gate"),
-                "gate",
-                None,
-                Some(&objectives),
-                &[],
-            )
+            read_store.mission_configure(m, Some("/srv/gate"), "gate", None, Some(&obj), &[])
         };
         for backlog in ["rsi/backlog/core", "rsi/backlog/core/", "backlog"] {
             assert!(
@@ -1122,10 +987,7 @@ mod tests {
             assert!(configure(sourced, refused, None).is_err(), "{refused:?}");
         }
         assert!(configure(sourced, "rsi/backlog/core", Some("elsewhere")).is_err());
-        assert!(
-            configure(bare, "rsi/backlog/core", None).is_err(),
-            "no source"
-        );
-        assert!(configure(bare, "/srv/acme/rsi/backlog", None).is_ok());
+        assert!(configure(bare_m, "rsi/backlog/core", None).is_err());
+        assert!(configure(bare_m, "/srv/acme/rsi/backlog", None).is_ok());
     }
 }

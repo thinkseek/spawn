@@ -18,15 +18,8 @@ fn fixture_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/test/fixtures/feature-contract.json")
 }
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "spawn-{tag}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+fn temp_dir(tag: &str) -> crate::test_scratch::TestScratch {
+    crate::test_scratch::TestScratch::new("fm", tag)
 }
 
 fn empty_prov(objs: &[&str]) -> Value {
@@ -218,7 +211,6 @@ fn features_payload_carries_server_build_head_and_closed_truth_supported() {
     assert!(code["truth_supported"].is_boolean());
     assert!(media["truth_supported"].is_boolean());
     assert!(answer["server_build_head"].is_string());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -311,7 +303,6 @@ fn export_contract_fixture() {
     )
     .expect("write contract fixture");
     println!("wrote {}", path.display());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -362,7 +353,7 @@ fn release_build_head_reads_head_rejects_symlinks_and_falls_back_to_live_anchor(
 
     assert_eq!(
         release_build_head(&FeatureCoverageSource::LiveRepo {
-            root: dir.clone(),
+            root: dir.0.clone(),
             registry: dir.join("registry.json"),
         }),
         None
@@ -377,5 +368,4 @@ fn release_build_head_reads_head_rejects_symlinks_and_falls_back_to_live_anchor(
         build_contract(&[], &live_anchor, None)["server_build_head"],
         json!(legacy_head)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

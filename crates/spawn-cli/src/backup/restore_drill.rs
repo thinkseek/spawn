@@ -900,8 +900,13 @@ fn restore_repos(
             mismatches.push(format!("{source}: not restored: {e}"));
             continue;
         }
-        let prepared = match super::recoverable::prepare_source_for_bundle(store, root, source) {
-            Ok(p) => p,
+        let live_read = super::recoverable::prepare_source_for_bundle(store, root, source)
+            .and_then(|prepared| {
+                let live_heads = heads_of(prepared.git_dir())?;
+                Ok((prepared, live_heads))
+            });
+        let (prepared, live_heads) = match live_read {
+            Ok(pair) => pair,
             Err(e) => {
                 lines.push(format!(
                     "restore-drill: missions {source}: {} refs restored; live cannot be read: {e}",
@@ -912,17 +917,6 @@ fn restore_repos(
             }
         };
         let live_git_dir = prepared.git_dir();
-        let live_heads = match heads_of(live_git_dir) {
-            Ok(h) => h,
-            Err(e) => {
-                lines.push(format!(
-                    "restore-drill: missions {source}: {} refs restored; live cannot be read: {e}",
-                    heads.len()
-                ));
-                mismatches.push(format!("{source}: live cannot be read: {e}"));
-                continue;
-            }
-        };
         let refs = match compare_refs(
             &heads,
             &live_heads,

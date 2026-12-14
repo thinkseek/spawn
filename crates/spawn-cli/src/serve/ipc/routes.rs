@@ -68,96 +68,66 @@ pub(super) struct IpcRoute {
     pub(super) idempotency_required: bool,
 }
 
+macro_rules! ipc_route {
+    (method: $method:literal, pattern: $pattern:literal, $pool:ident, $role:ident, $idem:literal $(,)?) => {
+        IpcRoute {
+            method: $method,
+            pattern: $pattern,
+            #[cfg(test)]
+            pool: PoolKind::$pool,
+            #[cfg(test)]
+            role: PgRole::$role,
+            #[cfg(test)]
+            idempotency_required: $idem,
+        }
+    };
+}
+
 pub(super) const STATIC_IPC_ROUTES: &[IpcRoute] = &[
-    IpcRoute {
+    ipc_route! {
         method: "GET",
         pattern: "/ipc/v1/hello",
-        #[cfg(test)]
-        pool: PoolKind::Reads,
-        #[cfg(test)]
-        role: PgRole::Reader,
-        #[cfg(test)]
-        idempotency_required: false,
+        Reads, Reader, false
     },
-    IpcRoute {
+    ipc_route! {
         method: "GET",
         pattern: "/ipc/v1/events",
-        #[cfg(test)]
-        pool: PoolKind::Events,
-        #[cfg(test)]
-        role: PgRole::Reader,
-        #[cfg(test)]
-        idempotency_required: false,
+        Events, Reader, false
     },
-    IpcRoute {
+    ipc_route! {
         method: "POST",
         pattern: "/ipc/v1/node/key",
-        #[cfg(test)]
-        pool: PoolKind::Node,
-        #[cfg(test)]
-        role: PgRole::NodeGateway,
-        #[cfg(test)]
-        idempotency_required: true,
+        Node, NodeGateway, true
     },
-    IpcRoute {
+    ipc_route! {
         method: "POST",
         pattern: "/ipc/v1/node/enroll",
-        #[cfg(test)]
-        pool: PoolKind::Node,
-        #[cfg(test)]
-        role: PgRole::NodeGateway,
-        #[cfg(test)]
-        idempotency_required: true,
+        Node, NodeGateway, true
     },
-    IpcRoute {
+    ipc_route! {
         method: "POST",
         pattern: "/ipc/v1/node/beat",
-        #[cfg(test)]
-        pool: PoolKind::Node,
-        #[cfg(test)]
-        role: PgRole::NodeGateway,
-        #[cfg(test)]
-        idempotency_required: true,
+        Node, NodeGateway, true
     },
-    IpcRoute {
+    ipc_route! {
         method: "POST",
         pattern: "/ipc/v1/node/spec",
-        #[cfg(test)]
-        pool: PoolKind::Node,
-        #[cfg(test)]
-        role: PgRole::NodeGateway,
-        #[cfg(test)]
-        idempotency_required: true,
+        Node, NodeGateway, true
     },
-    IpcRoute {
+    ipc_route! {
         method: "POST",
         pattern: "/ipc/v1/node/result",
-        #[cfg(test)]
-        pool: PoolKind::Node,
-        #[cfg(test)]
-        role: PgRole::NodeGateway,
-        #[cfg(test)]
-        idempotency_required: true,
+        Node, NodeGateway, true
     },
-    IpcRoute {
+    ipc_route! {
         method: "POST",
         pattern: "/ipc/v1/node/agent-events",
-        #[cfg(test)]
-        pool: PoolKind::Node,
-        #[cfg(test)]
-        role: PgRole::NodeGateway,
-        #[cfg(test)]
-        idempotency_required: true,
+        Node, NodeGateway, true
     },
-    IpcRoute {
+    ipc_route! {
         method: "POST",
         pattern: "/ipc/v1/node/cas",
-        #[cfg(test)]
-        pool: PoolKind::Node,
-        #[cfg(test)]
-        role: PgRole::None,
-        #[cfg(test)]
-        idempotency_required: true,
+        Node, None, true
     },
 ];
 

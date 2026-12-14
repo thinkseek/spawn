@@ -44,11 +44,17 @@ pub(super) fn commit_in(directory: &str, message: &str) {
 }
 
 #[test]
-fn the_drain_bound_is_a_whole_number_of_seconds_up_to_a_day() {
-    assert_eq!(super::drain_secs(None), Ok(7200));
-    assert_eq!(super::drain_secs(Some("3")), Ok(3));
-    assert_eq!(super::drain_secs(Some(" 600 ")), Ok(600));
-    assert_eq!(super::drain_secs(Some("86400")), Ok(86_400));
+fn drain_gate_slots_merge_tree_and_backoff_contracts() {
+    use super::{DEFAULT_GATES, MAX_GATES, gate_slots};
+
+    for (raw, expected) in [
+        (None, 7200),
+        (Some("3"), 3),
+        (Some(" 600 "), 600),
+        (Some("86400"), 86_400),
+    ] {
+        assert_eq!(super::drain_secs(raw), Ok(expected));
+    }
     for bad in [
         "0",
         "86401",
@@ -63,15 +69,11 @@ fn the_drain_bound_is_a_whole_number_of_seconds_up_to_a_day() {
     ] {
         assert!(
             super::drain_secs(Some(bad))
-                .expect_err(bad)
+                .unwrap_err()
                 .contains("SPAWN_INTEGRATE_DRAIN_SECS")
         );
     }
-}
 
-#[test]
-fn the_gate_cap_is_one_and_more_needs_a_server_per_gate() {
-    use super::{DEFAULT_GATES, MAX_GATES, gate_slots};
     assert_eq!((DEFAULT_GATES, MAX_GATES), (1, 64));
     assert_eq!(gate_slots(None, None, None), Ok(1));
     assert_eq!(gate_slots(Some("1".into()), None, None), Ok(1));
@@ -96,25 +98,7 @@ fn the_gate_cap_is_one_and_more_needs_a_server_per_gate() {
         super::gate_slots_with(Some("16".into()), None, None, Some("1"), false),
         Ok(16)
     );
-    let tmp = scratch("gate-override");
-    let default_gate = tmp.join("default-gate.sh");
-    assert_eq!(
-        super::resolve_gate_script(&default_gate, &tmp),
-        default_gate
-    );
-    let override_gate = tmp.join("gate.sh");
-    std::fs::write(&override_gate, "#!/bin/sh\n").unwrap();
-    assert_eq!(
-        super::resolve_gate_script(&default_gate, &tmp),
-        override_gate
-    );
-    assert!(!super::needs_test_database_with(&tmp, true));
-    assert!(super::needs_test_database_with(&tmp, false));
-    let _ = std::fs::remove_dir_all(&tmp);
-}
 
-#[test]
-fn a_merge_git_cannot_run_is_an_error_not_a_conflict() {
     assert_eq!(
         merged_tree(Some(0), "abc123\n", ""),
         Ok(Some("abc123".to_string()))
@@ -141,69 +125,171 @@ fn a_merge_git_cannot_run_is_an_error_not_a_conflict() {
     ] {
         assert!(merged_tree(Some(code), "", stderr).is_err());
     }
+
+    let minutes: Vec<u64> = (0..=6).map(|w| room_backoff(w).as_secs() / 60).collect();
+    assert_eq!(minutes, [0, 5, 10, 20, 40, 40, 40]);
+    assert_eq!(room_backoff(u32::MAX).as_secs(), 40 * 60);
+    assert_eq!(budget_gap(None), BUDGET_GAP);
+    assert_eq!(budget_gap(Some(" 90 ")), std::time::Duration::from_secs(90));
+    for bad in ["", "0", "-5", "1.5", "2m", "ten"] {
+        assert_eq!(budget_gap(Some(bad)), BUDGET_GAP, "{bad:?}");
+    }
+    for (raw, expected) in [
+        (None, vec![15, 60, 180]),
+        (Some(""), vec![15, 60, 180]),
+        (Some(" 1, 2, 3 "), vec![1, 2, 3]),
+        (Some("0"), vec![0]),
+        (Some("1, x, 3"), vec![15, 60, 180]),
+        (Some("1,,3"), vec![15, 60, 180]),
+    ] {
+        assert_eq!(super::abort_backoff_sequence(raw), expected);
+    }
 }
 
 #[test]
-fn pinned_resolves_the_controller_symlink_once() {
-    let base = scratch("pinned");
-    std::fs::create_dir_all(base.join("spawn-one/rsi/scenarios")).unwrap();
-    std::fs::create_dir_all(base.join("spawn-two/rsi/scenarios")).unwrap();
-    std::os::unix::fs::symlink("spawn-one", base.join("spawn")).unwrap();
-    let through = base.join("spawn/rsi/scenarios");
+fn pinned_gate_override_refusal_and_start_record_contracts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = scratch("gate-pinned");
+    let default_gate = tmp.join("default-gate.sh");
+    assert_eq!(
+        super::resolve_gate_script(&default_gate, &tmp),
+        default_gate
+    );
+    let override_gate = tmp.join("gate.sh");
+    std::fs::write(&override_gate, "#!/bin/sh\n").unwrap();
+    assert_eq!(
+        super::resolve_gate_script(&default_gate, &tmp),
+        override_gate
+    );
+    assert!(!super::needs_test_database_with(&tmp, true));
+    assert!(super::needs_test_database_with(&tmp, false));
+
+    std::fs::create_dir_all(tmp.join("spawn-one/rsi/scenarios")).unwrap();
+    std::fs::create_dir_all(tmp.join("spawn-two/rsi/scenarios")).unwrap();
+    std::os::unix::fs::symlink("spawn-one", tmp.join("spawn")).unwrap();
+    let through = tmp.join("spawn/rsi/scenarios");
     let held = pinned(&through);
     assert!(held.ends_with("spawn-one/rsi/scenarios"));
-    std::fs::remove_file(base.join("spawn")).unwrap();
-    std::os::unix::fs::symlink("spawn-two", base.join("spawn")).unwrap();
+    std::fs::remove_file(tmp.join("spawn")).unwrap();
+    std::os::unix::fs::symlink("spawn-two", tmp.join("spawn")).unwrap();
     assert!(held.ends_with("spawn-one/rsi/scenarios"));
     assert!(pinned(&through).ends_with("spawn-two/rsi/scenarios"));
-    let missing = base.join("missing/scenarios");
+    let missing = tmp.join("missing/scenarios");
     assert_eq!(pinned(&missing), missing);
-    std::fs::remove_dir_all(&base).unwrap();
+
+    let cwd = Path::new("/somewhere");
+    let missing_gate = tmp.join("scripts/rsi/gate.sh");
+    assert_eq!(
+        super::gate_refusal(&missing_gate, false, cwd).as_deref(),
+        Some(
+            format!(
+                "integrate: the gate script {} does not exist (SPAWN_GATE is unset: its default \
+                 scripts/rsi/gate.sh is read from the working directory /somewhere); this \
+                 integrator does not start",
+                missing_gate.display()
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        super::gate_refusal(&missing_gate, true, cwd).as_deref(),
+        Some(
+            format!(
+                "integrate: the gate script {} does not exist (from SPAWN_GATE); this integrator does not start",
+                missing_gate.display()
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        super::gate_refusal(&tmp, true, cwd).as_deref(),
+        Some(
+            format!(
+                "integrate: the gate script {} is not a readable file (from SPAWN_GATE); this integrator does not start",
+                tmp.display()
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(super::gate_refusal(&override_gate, true, cwd), None);
+    std::fs::set_permissions(&override_gate, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&override_gate).is_err() {
+        assert!(
+            super::gate_refusal(&override_gate, true, cwd)
+                .is_some_and(|r| r.contains("is not a readable file (from SPAWN_GATE)"))
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn started_record_proc_ancestors_contract() {
+    let tmp = scratch("gate-started");
+    let proc_dir = tmp.join("fake-proc");
+    for (pid, comm, parent) in [
+        (1u32, "systemd", 0u32),
+        (40, "sshd", 1),
+        (50, "st) 1 (234", 40),
+        (60, "spawn", 50),
+    ] {
+        let p = proc_dir.join(pid.to_string());
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("comm"), format!("{comm}\n")).unwrap();
+        std::fs::write(
+            p.join("stat"),
+            format!("{pid} ({comm}) S {parent} {pid} {pid} 0 -1 4194560 100 0 0 0\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        proc_dir.join("60/cgroup"),
+        "12:pids:/user.slice\n0::/user.slice/spawn-integrate.service\n",
+    )
+    .unwrap();
+    let record = super::started_record(
+        &proc_dir,
+        60,
+        999,
+        Some(Path::new("/w")),
+        &super::Start {
+            gate: Path::new("/w/scripts/rsi/gate.sh"),
+            gate_from_env: true,
+            root: Path::new("/w/ws"),
+            once: true,
+        },
+    );
+    assert_eq!(
+        record,
+        json!({
+            "type": "integrator.started",
+            "pid": 60,
+            "ppid": 50,
+            "parent_comm": "st) 1 (234",
+            "ancestors": [
+                {"pid": 50, "comm": "st) 1 (234"},
+                {"pid": 40, "comm": "sshd"},
+                {"pid": 1, "comm": "systemd"}
+            ],
+            "cwd": "/w",
+            "cgroup": "/user.slice/spawn-integrate.service",
+            "gate": "/w/scripts/rsi/gate.sh",
+            "gate_from_env": true,
+            "root": "/w/ws",
+            "once": true,
+        })
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[derive(Default)]
 struct TestBorderLedger(spawn_host::InMemoryRefLedger);
 
 impl spawn_host::RefLedger for TestBorderLedger {
-    fn record_snapshot(
-        &self,
-        id: &spawn_cas::Digest,
-        git_oid: &spawn_cas::GitOid,
-        tree: &spawn_cas::Digest,
-        parents: &[spawn_cas::Digest],
-        project: &str,
-        created_at_ms: i64,
-    ) -> Result<spawn_cas::Digest, spawn_host::D6StoreError> {
-        self.0
-            .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
-    }
-
-    fn get_snapshot(
-        &self,
-        id: &spawn_cas::Digest,
-    ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
-        self.0.get_snapshot(id)
-    }
-
-    fn get_snapshot_by_oid(
-        &self,
-        git_oid: &spawn_cas::GitOid,
-    ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
-        self.0.get_snapshot_by_oid(git_oid)
-    }
-
-    fn cas_ref(
-        &self,
-        project: &str,
-        name: &str,
-        kind: spawn_host::D6RefKind,
-        expected: Option<&spawn_cas::Digest>,
-        new_snapshot: &spawn_cas::Digest,
-        reason: &str,
-    ) -> Result<u64, spawn_host::D6StoreError> {
-        self.0
-            .cas_ref(project, name, kind, expected, new_snapshot, reason)
-    }
+    spawn_host::delegate_ref_ledger!(
+        0;
+        record_snapshot, get_snapshot, get_snapshot_by_oid, cas_ref, list_refs, list_projects
+    );
 
     fn land_main_ref(
         &self,
@@ -217,17 +303,6 @@ impl spawn_host::RefLedger for TestBorderLedger {
         let tid = expected_base.map(|_| task_id.unwrap_or(1));
         self.0
             .land_main_ref(project, name, expected_base, new_snapshot, tid, reason)
-    }
-
-    fn list_refs(
-        &self,
-        project: Option<&str>,
-    ) -> Result<Vec<spawn_host::LedgerRef>, spawn_host::D6StoreError> {
-        self.0.list_refs(project)
-    }
-
-    fn list_projects(&self) -> Result<Vec<String>, spawn_host::D6StoreError> {
-        self.0.list_projects()
     }
 }
 
@@ -397,7 +472,7 @@ fn mission(rejections: u32, aborts: u32, floor: u32) -> Mission {
 }
 
 #[test]
-fn aborts_halt_and_rejections_never_do_and_the_scenario_floor_holds() {
+fn mission_halt_ready_parked_and_acceptance_evidence_contracts() {
     assert_eq!(halt_reason(&mission(2, 2, 7), 7), None);
     assert!(halt_reason(&mission(0, 3, 0), 7).is_some_and(|r| r.contains("aborts")));
     assert!(halt_reason(&mission(0, 0, 7), 6).is_some_and(|r| r.contains("fell")));
@@ -408,13 +483,113 @@ fn aborts_halt_and_rejections_never_do_and_the_scenario_floor_holds() {
     assert_eq!(halt_reason(&one, 7), None);
     one.objectives = Some(json!({"backlog": "/b", "resident": "r"}));
     assert_eq!(halt_reason(&one, 7), None);
+
+    let mut gated = mission(0, 0, 0);
+    gated.tasks = serde_json::from_value(json!([
+        {"id": 1, "agent_id": "agent_a", "session_id": "session_a", "state": "reported"},
+        {"id": 2, "agent_id": "agent_b", "session_id": "session_b", "state": "accepted"},
+    ]))
+    .unwrap();
+    assert_eq!(gated.ready().map(|t| t.id), Some(2));
+    gated.accept = "gate".to_string();
+    assert_eq!(gated.ready().map(|t| t.id), Some(1));
+    gated.tasks.remove(0);
+    assert_eq!(gated.ready().map(|t| t.id), Some(2));
+
+    let mut parked = mission(0, 0, 0);
+    parked.accept = "gate".to_string();
+    parked.tasks = serde_json::from_value(json!([
+        {
+            "id": 1,
+            "agent_id": "agent_a",
+            "session_id": "session_a",
+            "state": "reported",
+            "gate_parked_pushed": "a1",
+            "gate_load_sensitive_pushed": "a1",
+            "gate_load_sensitive_scenarios": ["099.sh", "046.sh"]
+        },
+        {
+            "id": 2,
+            "agent_id": "agent_b",
+            "session_id": "session_b",
+            "state": "reported",
+            "gate_load_sensitive_scenarios": null
+        },
+    ]))
+    .unwrap();
+    assert_eq!(parked.ready().map(|t| t.id), Some(2));
+    assert_eq!(parked.parked().map(|t| t.id).collect::<Vec<_>>(), [1]);
+    parked.tasks.remove(1);
+    assert_eq!(parked.ready().map(|t| t.id), None);
 }
 
 #[test]
-fn no_room_backs_off_doubling_to_a_cap() {
-    let minutes: Vec<u64> = (0..=6).map(|w| room_backoff(w).as_secs() / 60).collect();
-    assert_eq!(minutes, [0, 5, 10, 20, 40, 40, 40]);
-    assert_eq!(room_backoff(u32::MAX).as_secs(), 40 * 60);
+fn gate_acceptance_evidence_and_verifier_digest_contracts() {
+    use spawn_core::coord::{Acceptance, NonEmpty, Text};
+
+    let acceptance = NonEmpty::new(vec![
+        Acceptance::Check {
+            name: Text::new("tests").unwrap(),
+        },
+        Acceptance::Scenario {
+            name: Text::new("040").unwrap(),
+        },
+        Acceptance::Test {
+            name: Text::new("coord::tests::chain").unwrap(),
+        },
+    ])
+    .unwrap();
+    let good = json!({
+        "verdict": "accepted",
+        "passed": ["check-tests.sh", "040.sh"],
+        "verified_tests": ["coord::tests::chain::valid_leaf"],
+        "inputs": { "scenarios_sha256": "a".repeat(64) },
+        "env": { "gate_script_sha256": "b".repeat(64) },
+    });
+    super::verify_gate_acceptance_evidence(&acceptance, &good).unwrap();
+    let d1 = super::resolve_gate_verifier_digest(&good["inputs"], &good["env"]).unwrap();
+    let d2 = super::resolve_gate_verifier_digest(
+        &good["inputs"],
+        &json!({ "gate_script_sha256": "c".repeat(64) }),
+    )
+    .unwrap();
+    assert_ne!(d1, d2);
+    for bad in [
+        json!({
+            "verdict": "accepted",
+            "passed": ["check-tests.sh"],
+            "reused": ["040.sh"],
+            "verified_tests": ["coord::tests::chain::valid_leaf"]
+        }),
+        json!({
+            "verdict": "accepted",
+            "passed": ["check-tests.sh", "040.sh"],
+            "quarantined": ["040.sh"],
+            "verified_tests": ["coord::tests::chain::valid_leaf"]
+        }),
+        json!({"verdict": "accepted", "passed": ["check-tests.sh", "040.sh"]}),
+        json!({
+            "verdict": "accepted",
+            "probe": true,
+            "passed": ["check-tests.sh", "040.sh"],
+            "verified_tests": ["coord::tests::chain::valid_leaf"]
+        }),
+    ] {
+        assert!(super::verify_gate_acceptance_evidence(&acceptance, &bad).is_err());
+    }
+    let rev = NonEmpty::new(vec![Acceptance::Review {}]).unwrap();
+    assert!(super::verify_gate_acceptance_evidence(&rev, &good).is_err());
+    super::verify_gate_acceptance_evidence_with_review(&rev, &good, true).unwrap();
+    assert!(
+        super::resolve_gate_verifier_digest(
+            &json!({
+                "base": "abc"
+            }),
+            &good["env"],
+        )
+        .is_err()
+    );
+    assert!(super::resolve_gate_verifier_digest(&good["inputs"], &json!({})).is_err());
 }
 
 const MIN: i64 = 60_000;
@@ -507,48 +682,6 @@ fn a_model_api_outage_counts_nothing_but_one_cap() {
     let after = active_ms(0, last_ms(&events), &events, GAP, never_asked).unwrap();
     assert_eq!(after, before + 2 * MIN);
     assert!(over_budget(&json!({"minutes": 20}), after, 0).is_none());
-}
-
-#[test]
-fn the_budget_gap_is_a_whole_number_of_seconds() {
-    assert_eq!(budget_gap(None), BUDGET_GAP);
-    assert_eq!(budget_gap(Some(" 90 ")), std::time::Duration::from_secs(90));
-    for bad in ["", "0", "-5", "1.5", "2m", "ten"] {
-        assert_eq!(budget_gap(Some(bad)), BUDGET_GAP, "{bad:?}");
-    }
-}
-
-#[test]
-fn the_ready_task_follows_the_acceptance_rule() {
-    let mut gated = mission(0, 0, 0);
-    gated.tasks = serde_json::from_value(json!([
-        {"id": 1, "agent_id": "agent_a", "session_id": "session_a", "state": "reported"},
-        {"id": 2, "agent_id": "agent_b", "session_id": "session_b", "state": "accepted"},
-    ]))
-    .unwrap();
-    assert_eq!(gated.ready().map(|t| t.id), Some(2));
-    gated.accept = "gate".to_string();
-    assert_eq!(gated.ready().map(|t| t.id), Some(1));
-    gated.tasks.remove(0);
-    assert_eq!(gated.ready().map(|t| t.id), Some(2));
-}
-
-#[test]
-fn a_parked_task_is_not_ready_and_the_next_one_is() {
-    let mut gated = mission(0, 0, 0);
-    gated.accept = "gate".to_string();
-    gated.tasks = serde_json::from_value(json!([
-        {"id": 1, "agent_id": "agent_a", "session_id": "session_a", "state": "reported",
-         "gate_parked_pushed": "a1", "gate_load_sensitive_pushed": "a1",
-         "gate_load_sensitive_scenarios": ["099.sh", "046.sh"]},
-        {"id": 2, "agent_id": "agent_b", "session_id": "session_b", "state": "reported",
-         "gate_load_sensitive_scenarios": null},
-    ]))
-    .unwrap();
-    assert_eq!(gated.ready().map(|t| t.id), Some(2));
-    assert_eq!(gated.parked().map(|t| t.id).collect::<Vec<_>>(), [1]);
-    gated.tasks.remove(1);
-    assert_eq!(gated.ready().map(|t| t.id), None);
 }
 
 fn task_of(id: i64, objective: Option<u32>, brief: &str, report: Option<&str>) -> super::Task {
@@ -676,108 +809,11 @@ fn a_landing_is_one_two_parent_commit_on_main_with_its_message() {
 }
 
 #[test]
-fn a_gate_script_that_is_not_a_readable_file_refuses_the_start() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = scratch("gate-refusal");
-    let cwd = Path::new("/somewhere");
-    let missing = dir.join("scripts/rsi/gate.sh");
-    assert_eq!(
-        super::gate_refusal(&missing, false, cwd).as_deref(),
-        Some(
-            format!(
-                "integrate: the gate script {} does not exist (SPAWN_GATE is unset: its default \
-                 scripts/rsi/gate.sh is read from the working directory /somewhere); this \
-                 integrator does not start",
-                missing.display()
-            )
-            .as_str()
-        )
-    );
-    assert_eq!(
-        super::gate_refusal(&missing, true, cwd).as_deref(),
-        Some(
-            format!(
-                "integrate: the gate script {} does not exist (from SPAWN_GATE); this integrator does not start",
-                missing.display()
-            )
-            .as_str()
-        )
-    );
-    assert_eq!(
-        super::gate_refusal(&dir, true, cwd).as_deref(),
-        Some(
-            format!(
-                "integrate: the gate script {} is not a readable file (from SPAWN_GATE); this integrator does not start",
-                dir.display()
-            )
-            .as_str()
-        )
-    );
-    let gate = dir.join("gate.sh");
-    std::fs::write(&gate, "exit 0\n").unwrap();
-    assert_eq!(super::gate_refusal(&gate, true, cwd), None);
-    std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o000)).unwrap();
-    if std::fs::read(&gate).is_err() {
-        assert!(
-            super::gate_refusal(&gate, true, cwd)
-                .is_some_and(|r| r.contains("is not a readable file (from SPAWN_GATE)"))
-        );
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn the_start_record_names_the_process_its_ancestors_and_cgroup() {
-    let dir = scratch("fake-proc");
-    for (pid, comm, parent) in [
-        (1u32, "systemd", 0u32),
-        (40, "sshd", 1),
-        (50, "st) 1 (234", 40),
-        (60, "spawn", 50),
-    ] {
-        let p = dir.join(pid.to_string());
-        std::fs::create_dir_all(&p).unwrap();
-        std::fs::write(p.join("comm"), format!("{comm}\n")).unwrap();
-        std::fs::write(
-            p.join("stat"),
-            format!("{pid} ({comm}) S {parent} {pid} {pid} 0 -1 4194560 100 0 0 0\n"),
-        )
-        .unwrap();
-    }
-    std::fs::write(
-        dir.join("60/cgroup"),
-        "12:pids:/user.slice\n0::/user.slice/spawn-integrate.service\n",
-    )
-    .unwrap();
-    let record = super::started_record(
-        &dir,
-        60,
-        999,
-        Some(Path::new("/w")),
-        &super::Start {
-            gate: Path::new("/w/scripts/rsi/gate.sh"),
-            gate_from_env: true,
-            root: Path::new("/w/ws"),
-            once: true,
-        },
-    );
-    assert_eq!(
-        record,
-        json!({
-            "type": "integrator.started", "pid": 60, "ppid": 50, "parent_comm": "st) 1 (234",
-            "ancestors": [{"pid": 50, "comm": "st) 1 (234"}, {"pid": 40, "comm": "sshd"}, {"pid": 1, "comm": "systemd"}],
-            "cwd": "/w", "cgroup": "/user.slice/spawn-integrate.service",
-            "gate": "/w/scripts/rsi/gate.sh", "gate_from_env": true, "root": "/w/ws", "once": true,
-        })
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn integrate_d6_ledger_outage_fails_closed_instead_of_falling_back_to_git() {
+    use spawn_cas::{Digest, GitOid};
     use spawn_host::{
-        CasMerkleStore, D6StoreError, DynRefLedger, LedgerRef, LedgerSnapshot, LocalWorkspaceStore,
-        RefLedger, workspace::D6StoreOptions,
+        CasMerkleStore, D6RefKind, D6StoreError, DynRefLedger, LedgerRef, LedgerSnapshot,
+        LocalWorkspaceStore, RefLedger, workspace::D6StoreOptions,
     };
 
     struct FaultyRefLedger;
@@ -787,34 +823,28 @@ fn integrate_d6_ledger_outage_fails_closed_instead_of_falling_back_to_git() {
     impl RefLedger for FaultyRefLedger {
         fn record_snapshot(
             &self,
-            _: &spawn_cas::Digest,
-            _: &spawn_cas::GitOid,
-            _: &spawn_cas::Digest,
-            _: &[spawn_cas::Digest],
+            _: &Digest,
+            _: &GitOid,
+            _: &Digest,
+            _: &[Digest],
             _: &str,
             _: i64,
-        ) -> Result<spawn_cas::Digest, D6StoreError> {
+        ) -> Result<Digest, D6StoreError> {
             outage()
         }
-        fn get_snapshot(
-            &self,
-            _: &spawn_cas::Digest,
-        ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        fn get_snapshot(&self, _: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
             outage()
         }
-        fn get_snapshot_by_oid(
-            &self,
-            _: &spawn_cas::GitOid,
-        ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        fn get_snapshot_by_oid(&self, _: &GitOid) -> Result<Option<LedgerSnapshot>, D6StoreError> {
             outage()
         }
         fn cas_ref(
             &self,
             _: &str,
             _: &str,
-            _: spawn_host::D6RefKind,
-            _: Option<&spawn_cas::Digest>,
-            _: &spawn_cas::Digest,
+            _: D6RefKind,
+            _: Option<&Digest>,
+            _: &Digest,
             _: &str,
         ) -> Result<u64, D6StoreError> {
             outage()
@@ -823,8 +853,8 @@ fn integrate_d6_ledger_outage_fails_closed_instead_of_falling_back_to_git() {
             &self,
             _: &str,
             _: &str,
-            _: Option<&spawn_cas::Digest>,
-            _: &spawn_cas::Digest,
+            _: Option<&Digest>,
+            _: &Digest,
             _: Option<i64>,
             _: &str,
         ) -> Result<u64, D6StoreError> {
@@ -869,67 +899,4 @@ fn integrate_d6_ledger_outage_fails_closed_instead_of_falling_back_to_git() {
         assert!(res.unwrap_err().contains("injected ledger outage"));
     }
     let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[test]
-fn verify_gate_acceptance_evidence_enforces_checks_scenarios_tests_and_quarantine() {
-    use spawn_core::coord::{Acceptance, NonEmpty, Text};
-    let acceptance = NonEmpty::new(vec![
-        Acceptance::Check {
-            name: Text::new("tests").unwrap(),
-        },
-        Acceptance::Scenario {
-            name: Text::new("040").unwrap(),
-        },
-        Acceptance::Test {
-            name: Text::new("coord::tests::chain").unwrap(),
-        },
-    ])
-    .unwrap();
-    let good = json!({
-        "verdict": "accepted", "passed": ["check-tests.sh", "040.sh"],
-        "verified_tests": ["coord::tests::chain::valid_leaf"],
-        "inputs": { "scenarios_sha256": "a".repeat(64) },
-        "env": { "gate_script_sha256": "b".repeat(64) },
-    });
-    super::verify_gate_acceptance_evidence(&acceptance, &good).unwrap();
-    let d1 = super::resolve_gate_verifier_digest(&good["inputs"], &good["env"]).unwrap();
-    let d2 = super::resolve_gate_verifier_digest(
-        &good["inputs"],
-        &json!({ "gate_script_sha256": "c".repeat(64) }),
-    )
-    .unwrap();
-    assert_ne!(d1, d2);
-    for bad in [
-        json!({"verdict": "accepted", "passed": ["check-tests.sh"], "reused": ["040.sh"], "verified_tests": ["coord::tests::chain::valid_leaf"]}),
-        json!({"verdict": "accepted", "passed": ["check-tests.sh", "040.sh"], "quarantined": ["040.sh"], "verified_tests": ["coord::tests::chain::valid_leaf"]}),
-        json!({"verdict": "accepted", "passed": ["check-tests.sh", "040.sh"]}),
-        json!({"verdict": "accepted", "probe": true, "passed": ["check-tests.sh", "040.sh"], "verified_tests": ["coord::tests::chain::valid_leaf"]}),
-    ] {
-        assert!(super::verify_gate_acceptance_evidence(&acceptance, &bad).is_err());
-    }
-    let rev = NonEmpty::new(vec![Acceptance::Review {}]).unwrap();
-    assert!(super::verify_gate_acceptance_evidence(&rev, &good).is_err());
-    super::verify_gate_acceptance_evidence_with_review(&rev, &good, true).unwrap();
-    assert!(super::resolve_gate_verifier_digest(&json!({"base": "abc"}), &good["env"]).is_err());
-    assert!(super::resolve_gate_verifier_digest(&good["inputs"], &json!({})).is_err());
-}
-
-#[test]
-fn rc3_abort_backoff_sequence_defaults_and_parses_overrides() {
-    assert_eq!(super::abort_backoff_sequence(None), vec![15, 60, 180]);
-    assert_eq!(super::abort_backoff_sequence(Some("")), vec![15, 60, 180]);
-    assert_eq!(
-        super::abort_backoff_sequence(Some(" 1, 2, 3 ")),
-        vec![1, 2, 3]
-    );
-    assert_eq!(super::abort_backoff_sequence(Some("0")), vec![0]);
-    assert_eq!(
-        super::abort_backoff_sequence(Some("1, x, 3")),
-        vec![15, 60, 180]
-    );
-    assert_eq!(
-        super::abort_backoff_sequence(Some("1,,3")),
-        vec![15, 60, 180]
-    );
 }

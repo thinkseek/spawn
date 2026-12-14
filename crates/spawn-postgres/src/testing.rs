@@ -80,6 +80,15 @@ pub mod common {
         Client::connect(&url, NoTls).expect("log in as the restricted login")
     }
 
+    /// Store logged in as restricted login `base` inside `schema`.
+    #[must_use]
+    pub fn login_store(schema: &str, base: &str) -> PostgresStore {
+        let url = crate::role_url_with_passfile(&schema_url(schema), base, None)
+            .expect("the login's URL");
+        PostgresStore::connect_with_options(&url, &crate::ConnectOptions::default())
+            .expect("connect store as restricted login")
+    }
+
     /// Unique hex password suitable for test role creation.
     #[must_use]
     pub fn password() -> String {
@@ -717,19 +726,12 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_tests_schema_goes_unless_kept() {
+    fn test_schema_lifecycle_comment_uniqueness_and_timeout_contract() {
         assert!(!exists(&failed_case(false, None)));
-    }
-
-    #[test]
-    fn a_failed_tests_drop_gives_up_on_a_silent_server_within_seconds() {
         let started = std::time::Instant::now();
         failed_case(false, Some("postgres://spawn@192.0.2.1:5432/spawn_test"));
         assert!(started.elapsed() < std::time::Duration::from_secs(15));
-    }
 
-    #[test]
-    fn a_schema_goes_with_a_passed_test_and_stays_after_a_failed_one() {
         let passed = TestSchema::new("guard_passed");
         let name = passed.name().to_string();
         drop(passed.store());
@@ -737,25 +739,16 @@ mod tests {
         drop(passed);
         assert!(!exists(&name));
 
-        let name = failed_case(true, None);
-        assert!(exists(&name));
+        let kept_name = failed_case(true, None);
+        assert!(exists(&kept_name));
         super::client(&super::url())
             .expect("connect")
             .batch_execute(&format!(
                 "drop schema \"{}\" cascade",
-                name.replace('"', "\"\"")
+                kept_name.replace('"', "\"\"")
             ))
             .expect("drop kept schema");
-    }
 
-    #[test]
-    #[should_panic(expected = "a test schema's case is lowercase letters, digits and _")]
-    fn a_case_that_is_no_bare_identifier_is_refused() {
-        let _ = TestSchema::new("x; drop schema public");
-    }
-
-    #[test]
-    fn a_schema_made_by_the_guard_carries_its_comment_and_its_session_name() {
         let schema = TestSchema::new("guard_comment");
         let mut client = super::client(&super::url()).expect("connect");
         let before: i64 = client
@@ -776,9 +769,14 @@ mod tests {
             .expect("schema");
         let comment: String = row.get(0);
         let made: serde_json::Value = serde_json::from_str(&comment).expect("JSON");
-        assert!(made["made_at_ms"].as_i64().expect("made_at_ms") >= before);
-        assert_eq!(made.as_object().map(serde_json::Map::len), Some(1));
-        assert_eq!(row.get::<_, i64>(1), 1);
+        assert!(made["made_at_ms"].as_i64().unwrap() >= before);
+        assert_eq!(
+            (
+                made.as_object().map(serde_json::Map::len),
+                row.get::<_, i64>(1)
+            ),
+            (Some(1), 1)
+        );
         let again = schema.store();
         let kept: String = client
             .query_one("select obj_description(n.oid, 'pg_namespace') from pg_namespace n where n.nspname = $1", &[&schema.name()])
@@ -786,10 +784,7 @@ mod tests {
             .get(0);
         assert_eq!(kept, comment);
         drop((again, store, client));
-    }
 
-    #[test]
-    fn two_schemas_named_at_once_differ() {
         assert_ne!(
             TestSchema::new("same").name(),
             TestSchema::new("same").name()
@@ -797,57 +792,60 @@ mod tests {
     }
 
     #[test]
-    fn a_database_goes_with_a_passed_test_and_its_logins() {
+    #[should_panic(expected = "a test schema's case is lowercase letters, digits and _")]
+    fn a_case_that_is_no_bare_identifier_is_refused() {
+        let _ = TestSchema::new("x; drop schema public");
+    }
+
+    #[test]
+    fn test_database_lifecycle_failure_keep_and_uniqueness_contract() {
+        let control = super::url();
+        let mut admin = super::client(&control).expect("admin");
         let database = TestDatabase::new("guard_db");
         let (name, db_url) = (database.name().to_string(), database.url().to_string());
         drop(database.store());
-        let mut admin = super::client(&super::url()).expect("admin");
         assert_db_and_logins(&mut admin, &name, 1);
-        let mut own = postgres::Client::connect(&db_url, postgres::NoTls).expect("own connect");
+        let mut own = postgres::Client::connect(&db_url, postgres::NoTls).expect("own");
         assert_eq!(
             own.query_one("select current_database()", &[])
-                .expect("db")
+                .unwrap()
                 .get::<_, String>(0),
             name
         );
         drop((own, database));
         assert_db_and_logins(&mut admin, &name, 0);
-    }
 
-    #[test]
-    fn a_failed_tests_database_is_dropped_as_it_unwinds() {
-        let control = super::url();
-        let name = failed_db_case("guard_db_fail", false, control.clone());
-        let mut admin = super::client(&control).expect("admin");
-        assert_db_and_logins(&mut admin, &name, 0);
-    }
+        let fail_name = failed_db_case("guard_db_fail", false, control.clone());
+        assert_db_and_logins(&mut admin, &fail_name, 0);
 
-    #[test]
-    fn an_explicit_keep_failed_true_keeps_a_failed_database() {
-        let control = super::url();
-        let name = failed_db_case("guard_db_keep", true, control.clone());
-        let mut admin = super::client(&control).expect("admin");
-        assert_eq!(database_exists(&mut admin, &name), 1);
+        let keep_name = failed_db_case("guard_db_keep", true, control);
+        assert_eq!(database_exists(&mut admin, &keep_name), 1);
         assert!(
-            super::teardown_database(&mut admin, &name, "30s")
-                .expect("teardown")
+            super::teardown_database(&mut admin, &keep_name, "30s")
+                .unwrap()
                 .is_empty()
         );
-        assert_eq!(database_exists(&mut admin, &name), 0);
+        assert_eq!(database_exists(&mut admin, &keep_name), 0);
+
+        assert_ne!(
+            TestDatabase::new("same").name(),
+            TestDatabase::new("same").name()
+        );
+        let msg = std::panic::catch_unwind(|| {
+            let _ = TestDatabase::create("guard_bad_url", false, "", None);
+        })
+        .expect_err("panics")
+        .downcast::<String>()
+        .map_or_else(|_| String::new(), |v| *v);
+        assert!(
+            msg.contains("the new database's URL keeps the server and carries the credentials")
+        );
     }
 
     #[test]
     #[should_panic(expected = "a test database's case is lowercase letters, digits and _")]
     fn a_database_case_that_is_no_bare_identifier_is_refused() {
         let _ = TestDatabase::new("x; drop database postgres");
-    }
-
-    #[test]
-    fn two_databases_named_at_once_differ() {
-        assert_ne!(
-            TestDatabase::new("same").name(),
-            TestDatabase::new("same").name()
-        );
     }
 
     #[must_use]
@@ -904,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn strip_userinfo_password_removes_userinfo_and_query_passwords() {
+    fn database_urls_strip_passfile_and_query_dbname_contract() {
         for (raw, expected, user, db) in [
             (
                 "postgres://u:secret@host:5432/spawn_test?sslmode=disable",
@@ -938,6 +936,69 @@ mod tests {
                 (cfg.get_password(), cfg.get_user(), cfg.get_dbname()),
                 (None, Some(user), Some(db))
             );
+        }
+
+        let dir = TempPassDir::new("db-url-pf");
+        let pf = dir.write_pgpass("/tmp/sodsock:55471:spawn_sod_test:tiger:p@ss\\:word/1\n");
+        let control = "postgres://tiger@%2Ftmp%2Fsodsock:55471/spawn_sod_test?sslmode=disable";
+        let urls = super::database_urls(control, "spawn_db_pf_pure_case", Some(&pf)).expect("urls");
+        assert!(urls.database.contains(
+            "tiger:p%40ss%3Aword%2F1@%2Ftmp%2Fsodsock:55471/spawn_db_pf_pure_case?sslmode=disable"
+        ));
+        let cfg: postgres::Config = urls.database.parse().expect("parse");
+        assert_eq!(
+            (
+                cfg.get_user(),
+                cfg.get_dbname(),
+                cfg.get_ports(),
+                cfg.get_password()
+            ),
+            (
+                Some("tiger"),
+                Some("spawn_db_pf_pure_case"),
+                &[55471][..],
+                Some(&b"p@ss:word/1"[..])
+            )
+        );
+        assert_eq!(
+            cfg.get_hosts(),
+            &[postgres::config::Host::Unix(std::path::PathBuf::from(
+                "/tmp/sodsock"
+            ))]
+        );
+        let ctrl_cfg: postgres::Config = urls.control.parse().expect("parse");
+        assert_eq!(
+            (ctrl_cfg.get_dbname(), ctrl_cfg.get_password()),
+            (Some("spawn_sod_test"), Some(&b"p@ss:word/1"[..]))
+        );
+        assert_eq!(
+            crate::passfile::config(&urls.database, Some(&pf))
+                .unwrap()
+                .get_password(),
+            Some(&b"p@ss:word/1"[..])
+        );
+
+        for raw in [
+            "postgres://u:p@host?dbname=spawn_test",
+            "postgres://u:p@host/other?dbname=spawn_test",
+        ] {
+            let urls = super::database_urls(raw, "spawn_db_qdb_case", None).expect("urls");
+            for (u, expected_db) in [
+                (&urls.control, "spawn_test"),
+                (&urls.database, "spawn_db_qdb_case"),
+            ] {
+                let c: postgres::Config = u.parse().expect("parse");
+                assert_eq!(
+                    (
+                        c.get_dbname(),
+                        c.get_user(),
+                        c.get_ports(),
+                        c.get_password()
+                    ),
+                    (Some(expected_db), Some("u"), &[5432][..], Some(&b"p"[..]))
+                );
+                assert_eq!(c.get_hosts(), &[postgres::config::Host::Tcp("host".into())]);
+            }
         }
     }
 
@@ -999,89 +1060,6 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(database_exists(&mut admin, &name), 0);
-    }
-
-    #[test]
-    fn an_invalid_control_url_fails_before_the_database_is_created() {
-        let msg = std::panic::catch_unwind(|| {
-            let _ = TestDatabase::create("guard_bad_url", false, "", None);
-        })
-        .expect_err("panics")
-        .downcast::<String>()
-        .map_or_else(|_| String::new(), |v| *v);
-        assert!(
-            msg.contains("the new database's URL keeps the server and carries the credentials"),
-            "{msg}"
-        );
-    }
-
-    #[test]
-    fn database_urls_carry_the_resolved_passfile_credentials() {
-        let dir = TempPassDir::new("db-url-pf");
-        let pf = dir.write_pgpass("/tmp/sodsock:55471:spawn_sod_test:tiger:p@ss\\:word/1\n");
-        let control = "postgres://tiger@%2Ftmp%2Fsodsock:55471/spawn_sod_test?sslmode=disable";
-        let urls = super::database_urls(control, "spawn_db_pf_pure_case", Some(&pf)).expect("urls");
-        assert!(urls.database.contains(
-            "tiger:p%40ss%3Aword%2F1@%2Ftmp%2Fsodsock:55471/spawn_db_pf_pure_case?sslmode=disable"
-        ));
-        let cfg: postgres::Config = urls.database.parse().expect("parse");
-        assert_eq!(
-            (
-                cfg.get_user(),
-                cfg.get_dbname(),
-                cfg.get_ports(),
-                cfg.get_password()
-            ),
-            (
-                Some("tiger"),
-                Some("spawn_db_pf_pure_case"),
-                &[55471][..],
-                Some(&b"p@ss:word/1"[..])
-            )
-        );
-        assert_eq!(
-            cfg.get_hosts(),
-            &[postgres::config::Host::Unix(std::path::PathBuf::from(
-                "/tmp/sodsock"
-            ))]
-        );
-        let control_cfg: postgres::Config = urls.control.parse().expect("parse");
-        assert_eq!(
-            (control_cfg.get_dbname(), control_cfg.get_password()),
-            (Some("spawn_sod_test"), Some(&b"p@ss:word/1"[..]))
-        );
-        assert_eq!(
-            crate::passfile::config(&urls.database, Some(&pf))
-                .expect("re-resolve")
-                .get_password(),
-            Some(&b"p@ss:word/1"[..])
-        );
-    }
-
-    #[test]
-    fn control_url_dbname_query_is_materialized_into_the_control_path() {
-        for raw in [
-            "postgres://u:p@host?dbname=spawn_test",
-            "postgres://u:p@host/other?dbname=spawn_test",
-        ] {
-            let urls = super::database_urls(raw, "spawn_db_qdb_case", None).expect("urls");
-            for (u, expected_db) in [
-                (&urls.control, "spawn_test"),
-                (&urls.database, "spawn_db_qdb_case"),
-            ] {
-                let c: postgres::Config = u.parse().expect("parse");
-                assert_eq!(
-                    (
-                        c.get_dbname(),
-                        c.get_user(),
-                        c.get_ports(),
-                        c.get_password()
-                    ),
-                    (Some(expected_db), Some("u"), &[5432][..], Some(&b"p"[..]))
-                );
-                assert_eq!(c.get_hosts(), &[postgres::config::Host::Tcp("host".into())]);
-            }
-        }
     }
 
     #[test]

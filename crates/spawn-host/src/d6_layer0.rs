@@ -242,3 +242,79 @@ fn publish_staged_dir(
         .sync_all()?;
     Ok(())
 }
+
+/// Forward selected [`crate::RefLedger`] methods to a struct field.
+#[macro_export]
+macro_rules! delegate_ref_ledger {
+    ($field:tt; $($method:ident),+ $(,)?) => {
+        $($crate::delegate_ref_ledger!(@one $field, $method);)+
+    };
+    (@one $f:tt, record_snapshot) => {
+        fn record_snapshot(
+            &self,
+            id: &spawn_cas::Digest,
+            git_oid: &spawn_cas::GitOid,
+            tree: &spawn_cas::Digest,
+            parents: &[spawn_cas::Digest],
+            project: &str,
+            created_at_ms: i64,
+        ) -> Result<spawn_cas::Digest, $crate::D6StoreError> {
+            self.$f.record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+        }
+    };
+    (@one $f:tt, get_snapshot) => {
+        fn get_snapshot(
+            &self,
+            id: &spawn_cas::Digest,
+        ) -> Result<Option<$crate::LedgerSnapshot>, $crate::D6StoreError> {
+            self.$f.get_snapshot(id)
+        }
+    };
+    (@one $f:tt, get_snapshot_by_oid) => {
+        fn get_snapshot_by_oid(
+            &self,
+            git_oid: &spawn_cas::GitOid,
+        ) -> Result<Option<$crate::LedgerSnapshot>, $crate::D6StoreError> {
+            self.$f.get_snapshot_by_oid(git_oid)
+        }
+    };
+    (@one $f:tt, cas_ref) => {
+        fn cas_ref(
+            &self,
+            project: &str,
+            name: &str,
+            kind: $crate::D6RefKind,
+            expected: Option<&spawn_cas::Digest>,
+            new_snapshot: &spawn_cas::Digest,
+            reason: &str,
+        ) -> Result<u64, $crate::D6StoreError> {
+            self.$f.cas_ref(project, name, kind, expected, new_snapshot, reason)
+        }
+    };
+    (@one $f:tt, land_main_ref) => {
+        fn land_main_ref(
+            &self,
+            project: &str,
+            name: &str,
+            expected_base: Option<&spawn_cas::Digest>,
+            new_snapshot: &spawn_cas::Digest,
+            task_id: Option<i64>,
+            reason: &str,
+        ) -> Result<u64, $crate::D6StoreError> {
+            self.$f.land_main_ref(project, name, expected_base, new_snapshot, task_id, reason)
+        }
+    };
+    (@one $f:tt, list_refs) => {
+        fn list_refs(
+            &self,
+            project: Option<&str>,
+        ) -> Result<Vec<$crate::LedgerRef>, $crate::D6StoreError> {
+            self.$f.list_refs(project)
+        }
+    };
+    (@one $f:tt, list_projects) => {
+        fn list_projects(&self) -> Result<Vec<String>, $crate::D6StoreError> {
+            self.$f.list_projects()
+        }
+    };
+}

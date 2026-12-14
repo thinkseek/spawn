@@ -575,54 +575,47 @@ mod tests {
     }
 
     #[test]
-    fn a_watched_agent_at_its_prompt_is_idle_whatever_the_judge_thinks_of_it() {
-        let row = idle_row(98 * MIN);
+    fn watched_idle_working_and_needs_owner_matrix() {
+        type Case = (i64, fn(&mut Value), Value);
+        let idle = idle_row(98 * MIN);
         assert_eq!(
-            status_of(&row),
+            status_of(&idle),
             json!({"kind": "idle", "since_ms": NOW - 98 * MIN})
         );
-        assert_eq!(fields_of(&row)["watched"], true);
-    }
+        assert_eq!(fields_of(&idle)["watched"], true);
 
-    #[test]
-    fn a_running_turn_an_open_tool_or_a_job_of_its_own_is_working() {
-        assert_eq!(
-            status_with(3 * MIN, |r| r["activity"]["turn_open"] = json!(true)),
-            json!({"kind": "working", "since_ms": NOW - 3 * MIN})
-        );
-        assert_eq!(
-            status_with(3 * MIN, |r| {
-                r["activity"]["current_tool"] = json!("Bash");
-                r["activity"]["current_tool_at_ms"] = json!(NOW - MIN);
-            }),
-            json!({"kind": "working", "since_ms": NOW - MIN})
-        );
-        assert_eq!(
-            status_with(40 * MIN, |r| {
-                r["activity"]["jobs"] = json!([
-                    {"id": "b2", "kind": "bash", "started_at_ms": NOW - 30 * MIN},
-                    {"id": "b1", "kind": "bash", "started_at_ms": NOW - 35 * MIN}
-                ]);
-            }),
-            json!({"kind": "working", "since_ms": NOW - 35 * MIN})
-        );
-    }
-
-    #[test]
-    fn a_silent_running_turn_is_still_working() {
-        let fields = fields_of(&row_with(16 * MIN, |r| {
+        let silent = fields_of(&row_with(16 * MIN, |r| {
             r["activity"]["turn_open"] = json!(true);
         }));
-        assert_eq!(fields["status"]["kind"], "working");
-        assert!(fields.get("liveness_state").is_none());
-        assert!(fields.get("silence_ms").is_none());
-    }
+        assert_eq!(silent["status"]["kind"], "working");
+        assert!(silent.get("liveness_state").is_none() && silent.get("silence_ms").is_none());
 
-    #[test]
-    fn only_a_fact_of_this_turn_makes_an_agent_need_its_owner() {
-        type Case = (fn(&mut Value), Value);
-        let cases: [Case; 4] = [
+        let cases: [Case; 7] = [
             (
+                3 * MIN,
+                |r| r["activity"]["turn_open"] = json!(true),
+                json!({"kind": "working", "since_ms": NOW - 3 * MIN}),
+            ),
+            (
+                3 * MIN,
+                |r| {
+                    r["activity"]["current_tool"] = json!("Bash");
+                    r["activity"]["current_tool_at_ms"] = json!(NOW - MIN);
+                },
+                json!({"kind": "working", "since_ms": NOW - MIN}),
+            ),
+            (
+                40 * MIN,
+                |r| {
+                    r["activity"]["jobs"] = json!([
+                        {"id": "b2", "kind": "bash", "started_at_ms": NOW - 30 * MIN},
+                        {"id": "b1", "kind": "bash", "started_at_ms": NOW - 35 * MIN}
+                    ]);
+                },
+                json!({"kind": "working", "since_ms": NOW - 35 * MIN}),
+            ),
+            (
+                5 * MIN,
                 |r| {
                     r["activity"]["turn_open"] = json!(true);
                     r["judgement"]["state"] = json!("BLOCKED");
@@ -632,11 +625,13 @@ mod tests {
                 json!({"kind": "needs_owner", "since_ms": NOW - 4 * MIN, "ask": {"what": "permission"}}),
             ),
             (
+                5 * MIN,
                 |r| r["judgement"]["human_question"] = json!("Deploy ffc9fe7 now?"),
                 json!({"kind": "needs_owner", "since_ms": NOW - 4 * MIN,
                        "ask": {"what": "question", "text": "Deploy ffc9fe7 now?"}}),
             ),
             (
+                5 * MIN,
                 |r| {
                     r["activity"]["turn_open"] = json!(true);
                     r["activity"]["current_tool"] = json!("AskUserQuestion");
@@ -646,12 +641,13 @@ mod tests {
                        "ask": {"what": "question", "text": null}}),
             ),
             (
+                5 * MIN,
                 |r| r["end_stalled_at_ms"] = json!(NOW - 3 * MIN),
                 json!({"kind": "needs_owner", "since_ms": NOW - 3 * MIN, "ask": {"what": "end_stalled"}}),
             ),
         ];
-        for (mutate, expected) in cases {
-            assert_eq!(status_with(5 * MIN, mutate), expected);
+        for (ago, mutate, expected) in cases {
+            assert_eq!(status_with(ago, mutate), expected);
         }
         assert_eq!(
             status_with(5 * MIN, |r| {
@@ -663,20 +659,96 @@ mod tests {
     }
 
     #[test]
-    fn a_running_record_no_bridge_watches_is_unreachable_never_waiting() {
-        let mut row = idle_row(26 * 60 * MIN);
-        let fields = fields_in(&row, NOBODY);
+    fn permission_screen_seq_override_matrix() {
+        let permission = |judged_seq: i64, screen: Option<(&str, i64)>| {
+            status_with(5 * MIN, |r| {
+                r["activity"]["turn_open"] = json!(true);
+                r["judgement"]["reason"] = json!(PERMISSION_REASON);
+                r["judgement"]["evidence"]["permission_pending"] = json!(true);
+                r["judgement"]["based_on_seq"] = json!(judged_seq);
+                if let Some((state, seq)) = screen {
+                    r["activity"]["screen_state"] = json!(state);
+                    r["activity"]["screen_seq"] = json!(seq);
+                    r["activity"]["screen_at_ms"] = json!(NOW - MIN);
+                }
+            })["kind"]
+                .as_str()
+                .expect("kind")
+                .to_string()
+        };
+        for (seq, screen, want) in [
+            (41, None, "needs_owner"),
+            (41, Some(("ready", 45)), "working"),
+            (41, Some(("busy", 45)), "working"),
+            (41, Some(("ready", 39)), "needs_owner"),
+            (46, Some(("ready", 45)), "needs_owner"),
+        ] {
+            assert_eq!(permission(seq, screen), want);
+        }
+        let mut seen = row_with(5 * MIN, |r| {
+            r["activity"]["turn_open"] = json!(true);
+            r["activity"]["screen_state"] = json!("permission");
+            r["activity"]["screen_seq"] = json!(44);
+            r["activity"]["screen_at_ms"] = json!(NOW - 2 * MIN);
+        });
+        assert_eq!(
+            status_of(&seen),
+            json!({
+                "kind": "needs_owner",
+                "since_ms": NOW - 2 * MIN,
+                "ask": {"what": "permission"}
+            })
+        );
+        seen["activity"]["screen_seq"] = json!(30);
+        assert_eq!(status_of(&seen)["kind"], "working");
+    }
+
+    #[test]
+    fn unreachable_ended_stalled_end_and_ghost_filtering_matrix() {
+        let mut unwatched = idle_row(26 * 60 * MIN);
+        let fields = fields_in(&unwatched, NOBODY);
         assert_eq!(fields["watched"], false);
         assert_eq!(
             fields["status"],
             json!({"kind": "unreachable", "since_ms": NOW - 26 * 60 * MIN})
         );
-        row["judgement"]["human_question"] = json!("Deploy?");
-        assert_eq!(fields_in(&row, NOBODY)["status"]["kind"], "unreachable");
-    }
+        unwatched["judgement"]["human_question"] = json!("Deploy?");
+        assert_eq!(
+            fields_in(&unwatched, NOBODY)["status"]["kind"],
+            "unreachable"
+        );
 
-    #[test]
-    fn an_ended_execution_says_how_and_when() {
+        let mut bare = row_with(5 * MIN, |r| {
+            r["activity"]["last_event_at_ms"] = json!(null);
+            r["activity"]["turn_at_ms"] = json!(null);
+            r["state_since_ms"] = json!(NOW - MIN);
+        });
+        assert_eq!(
+            fields_in(&bare, NOBODY)["status"],
+            json!({"kind": "unreachable", "since_ms": NOW - 10 * MIN})
+        );
+        bare["activity"]["last_event_at_ms"] = json!(NOW - 2 * MIN);
+        assert_eq!(
+            fields_in(&bare, NOBODY)["status"]["since_ms"],
+            NOW - 2 * MIN
+        );
+
+        let stalled = fields_in(
+            &row_with(5 * MIN, |r| r["end_stalled_at_ms"] = json!(NOW - 3 * MIN)),
+            NOBODY,
+        );
+        assert_eq!(
+            (&stalled["watched"], &stalled["status"]),
+            (
+                &json!(false),
+                &json!({
+                    "kind": "needs_owner",
+                    "since_ms": NOW - 3 * MIN,
+                    "ask": {"what": "end_stalled"}
+                }),
+            )
+        );
+
         for (ended, want) in [
             (
                 json!({"cause": "exited", "exit_code": 0, "signal": null, "evidence": null}),
@@ -711,131 +783,46 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_engine_never_reads_as_waiting_in_any_state() {
-        let mut cases = vec![(idle_row(60 * MIN), NOBODY)];
+    fn dead_rows_minimal_and_ghost_filtering_matrix() {
+        let mut dead = vec![(idle_row(60 * MIN), NOBODY)];
         for cause in ["exited", "stopped", "lost"] {
             let row = ended_row(
                 60 * MIN,
                 NOW - 30 * MIN,
                 json!({"cause": cause, "exit_code": null, "signal": null, "evidence": null}),
             );
-            cases.push((row.clone(), WATCHING));
-            cases.push((row, NOBODY));
+            dead.push((row.clone(), WATCHING));
+            dead.push((row, NOBODY));
         }
-        for (row, watch) in cases {
+        for (row, watch) in dead {
             let kind = fields_in(&row, watch)["status"]["kind"]
                 .as_str()
-                .expect("a kind")
+                .unwrap()
                 .to_string();
-            assert!(
-                kind == "ended" || kind == "unreachable",
-                "a dead engine reads {kind}: {row}"
-            );
+            assert!(kind == "ended" || kind == "unreachable", "{kind}");
         }
-    }
 
-    #[test]
-    fn a_session_without_the_board_facts_still_gets_a_closed_status() {
-        let mut agents = json!([
+        let mut minimal = json!([
             {"session_id": "session_s1", "execution_id": "exec_1", "live": true, "watched": true},
             {"session_id": "session_s2"}
         ]);
-        with_status(&mut agents);
+        with_status(&mut minimal);
         assert_eq!(
-            agents[0]["status"],
+            minimal[0]["status"],
             json!({"kind": "idle", "since_ms": null})
         );
         assert_eq!(
-            agents[1]["status"],
+            minimal[1]["status"],
             json!({"kind": "ended", "at_ms": null, "end": {"how": "never_started"}})
         );
-    }
 
-    #[test]
-    fn an_unreachable_agent_is_so_since_its_last_record_never_a_judgement() {
-        let mut bare = row_with(5 * MIN, |r| {
-            r["activity"]["last_event_at_ms"] = json!(null);
-            r["activity"]["turn_at_ms"] = json!(null);
-            r["state_since_ms"] = json!(NOW - MIN);
-        });
-        assert_eq!(
-            fields_in(&bare, NOBODY)["status"],
-            json!({"kind": "unreachable", "since_ms": NOW - 10 * MIN})
-        );
-        bare["activity"]["last_event_at_ms"] = json!(NOW - 2 * MIN);
-        assert_eq!(
-            fields_in(&bare, NOBODY)["status"]["since_ms"],
-            NOW - 2 * MIN
-        );
-    }
-
-    #[test]
-    fn a_stalled_end_needs_its_owner_and_is_never_watched() {
-        let fields = fields_in(
-            &row_with(5 * MIN, |r| r["end_stalled_at_ms"] = json!(NOW - 3 * MIN)),
-            NOBODY,
-        );
-        assert_eq!(
-            fields["status"],
-            json!({"kind": "needs_owner", "since_ms": NOW - 3 * MIN, "ask": {"what": "end_stalled"}})
-        );
-        assert_eq!(
-            fields["watched"], false,
-            "input and the live tally read this"
-        );
-    }
-
-    #[test]
-    fn the_latest_of_screen_and_judgement_decides_a_permission_dialog() {
-        let permission = |judged_seq: i64, screen: Option<(&str, i64)>| {
-            status_with(5 * MIN, |r| {
-                r["activity"]["turn_open"] = json!(true);
-                r["judgement"]["reason"] = json!(PERMISSION_REASON);
-                r["judgement"]["evidence"]["permission_pending"] = json!(true);
-                r["judgement"]["based_on_seq"] = json!(judged_seq);
-                if let Some((state, seq)) = screen {
-                    r["activity"]["screen_state"] = json!(state);
-                    r["activity"]["screen_seq"] = json!(seq);
-                    r["activity"]["screen_at_ms"] = json!(NOW - MIN);
-                }
-            })["kind"]
-                .as_str()
-                .expect("a kind")
-                .to_string()
-        };
-        for (seq, screen, want, why) in [
-            (41, None, "needs_owner", "no screen reading"),
-            (41, Some(("ready", 45)), "working", "answered since"),
-            (41, Some(("busy", 45)), "working", "busy since"),
-            (41, Some(("ready", 39)), "needs_owner", "an older reading"),
-            (46, Some(("ready", 45)), "needs_owner", "a newer judgement"),
-        ] {
-            assert_eq!(permission(seq, screen), want, "{why}");
-        }
-
-        let mut seen = row_with(5 * MIN, |r| {
-            r["activity"]["turn_open"] = json!(true);
-            r["activity"]["screen_state"] = json!("permission");
-            r["activity"]["screen_seq"] = json!(44);
-            r["activity"]["screen_at_ms"] = json!(NOW - 2 * MIN);
-        });
-        assert_eq!(
-            status_of(&seen),
-            json!({"kind": "needs_owner", "since_ms": NOW - 2 * MIN, "ask": {"what": "permission"}})
-        );
-        seen["activity"]["screen_seq"] = json!(30);
-        assert_eq!(status_of(&seen)["kind"], "working");
-    }
-
-    #[test]
-    fn synthetic_never_started_term_projection_ghosts_are_filtered() {
         let never = json!({"kind": "ended", "at_ms": null, "end": {"how": "never_started"}});
         let ghost = json!({
             "session_id": "session_term_n252_agent-e645f_2e5c874c4dfd8834",
             "agent_id": "agent_term_n252_agent-e645f_2e5c874c4dfd8834",
             "live": false, "execution_id": null, "status": never,
         });
-        let session_prefix_only = json!({
+        let prefix_only = json!({
             "session_id": "session_term_t1_0123456789abcdef",
             "agent_id": "agent_real", "status": never,
         });
@@ -848,14 +835,13 @@ mod tests {
             "session_id": "session_term_x", "agent_id": "agent_term_x",
             "status": {"kind": "idle", "since_ms": NOW},
         });
-        assert!(is_synthetic_ghost(&ghost) && is_synthetic_ghost(&session_prefix_only));
+        assert!(is_synthetic_ghost(&ghost) && is_synthetic_ghost(&prefix_only));
         assert!(
             !is_synthetic_ghost(&real_ended)
                 && !is_synthetic_ghost(&live_prefixed)
                 && !is_synthetic_ghost(&idle_row(5 * MIN))
         );
-
-        let mut agents = json!([idle_row(5 * MIN), ghost, real_ended, session_prefix_only]);
+        let mut agents = json!([idle_row(5 * MIN), ghost, real_ended, prefix_only]);
         filter_synthetic_ghosts(&mut agents);
         let ids: Vec<&str> = agents
             .as_array()

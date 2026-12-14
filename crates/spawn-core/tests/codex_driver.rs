@@ -49,31 +49,6 @@ fn launch<'a>(
     }
 }
 
-#[test]
-fn registry_registers_codex_as_third_driver_and_keeps_claude_default() {
-    assert_eq!(
-        drivers().iter().map(|d| d.id()).collect::<Vec<_>>(),
-        ["claude", "agy", CODEX_ID, "gemini"]
-    );
-    let reg = driver("codex").expect("codex registered");
-    assert_eq!(reg.id(), "codex");
-    assert_eq!(reg.title(), CODEX_TITLE);
-    assert_eq!(
-        reg.traits(),
-        DriverTraits {
-            session: SessionBinding::Reported,
-            turns: TurnSource::Transcript,
-            guard: Guard::Sandbox,
-        }
-    );
-    assert_eq!(CODEX_HOME, ".codex");
-    assert!(driver("CODEX").is_none());
-    assert_eq!(
-        reg.new_session_id(&ExecutionId::for_command(CommandId(11))),
-        None
-    );
-}
-
 const UNATTENDED: &[&str] = &[
     "--dangerously-bypass-approvals-and-sandbox",
     "--no-alt-screen",
@@ -85,7 +60,30 @@ fn codex_args_with<'a>(prefix: &[&'a str], suffix: &[&'a str]) -> Vec<&'a str> {
 }
 
 #[test]
-fn launch_builds_fresh_and_resume_args_and_strict_env_allowlist() {
+fn registry_launch_args_env_and_paths_contracts() {
+    assert_eq!(
+        drivers().iter().map(|d| d.id()).collect::<Vec<_>>(),
+        ["claude", "agy", CODEX_ID, "gemini"]
+    );
+    let reg = driver("codex").expect("codex registered");
+    assert_eq!(
+        (reg.id(), reg.title(), CODEX_HOME),
+        ("codex", CODEX_TITLE, ".codex")
+    );
+    assert_eq!(
+        reg.traits(),
+        DriverTraits {
+            session: SessionBinding::Reported,
+            turns: TurnSource::Transcript,
+            guard: Guard::Sandbox,
+        }
+    );
+    assert!(driver("CODEX").is_none());
+    assert_eq!(
+        reg.new_session_id(&ExecutionId::for_command(CommandId(11))),
+        None
+    );
+
     let home = codex_home();
     let fresh = CodexDriver.launch(
         &home,
@@ -132,7 +130,12 @@ fn launch_builds_fresh_and_resume_args_and_strict_env_allowlist() {
             &[SID]
         )
     );
+}
 
+#[test]
+fn codex_args_env_and_session_paths_contracts() {
+    let reg = driver("codex").expect("codex registered");
+    let home = codex_home();
     assert_eq!(
         codex_arguments(Some("--evil-flag"), Some("/tmp/ws"), Some("--danger-id")),
         codex_args_with(&["--cd", "/tmp/ws"], &[])
@@ -146,7 +149,6 @@ fn launch_builds_fresh_and_resume_args_and_strict_env_allowlist() {
     }
     assert!(!is_safe_codex_model("-o") && !is_safe_codex_model("bad model"));
     assert!(is_safe_codex_model("gpt-5.4") && is_safe_codex_model("o3"));
-
     assert!(!CODEX_ENV_ALLOWLIST.contains(&"OPENAI_API_KEY"));
     assert_eq!(
         filter_codex_env(&[
@@ -162,56 +164,49 @@ fn launch_builds_fresh_and_resume_args_and_strict_env_allowlist() {
             ("TERM".to_string(), "xterm-256color".to_string()),
         ]
     );
-}
 
-#[test]
-fn transcript_path_session_scan_and_reported_session_validation() {
-    let home = codex_home();
-    let codex = driver(CODEX_ID).expect("codex registered");
     assert_eq!(
-        codex.session_scan_dir(&home).as_deref(),
+        reg.session_scan_dir(&home).as_deref(),
         Some("/home/u/.codex/sessions")
     );
     assert_eq!(
-        codex.transcript_path(&home, &ws(), SID),
+        reg.transcript_path(&home, &ws(), SID),
         format!("/home/u/.codex/sessions/{SID}.jsonl")
     );
     assert!(
-        !codex
-            .transcript_path(&home, &ws(), "../etc/passwd")
+        !reg.transcript_path(&home, &ws(), "../etc/passwd")
             .contains("..")
     );
-
     for bad in ["", "../x", "a/b", "-flag", ".hidden", "word"] {
         assert!(!is_safe_codex_session_id(bad) || bad == "word", "{bad:?}");
     }
     for (input, expected) in [
-        (
-            format!(r#"{{"type":"thread.started","thread_id":"{SID}"}}"#),
-            Some(SID),
-        ),
-        (
-            r#"{"type":"session_meta","payload":{"id":"thr_0194b1e2"}}"#.to_string(),
-            Some("thr_0194b1e2"),
-        ),
+        (format!(r#"{{"type":"thread.started","thread_id":"{SID}"}}"#), Some(SID)),
+        (r#"{"type":"session_meta","payload":{"id":"thr_0194b1e2"}}"#.to_string(), Some("thr_0194b1e2")),
+        (r#"{"type":"session_meta","payload":{"session_id":"0194b1e2-9999-7000-8000-000000000002","id":"fallback"}}"#.to_string(), Some("0194b1e2-9999-7000-8000-000000000002")),
         (format!("\u{1b}[2mSession id: {SID}\u{1b}[0m"), Some(SID)),
-        (
-            "Resume this session with codex resume thr_0194b1e2,".to_string(),
-            Some("thr_0194b1e2"),
-        ),
+        ("Resume this session with codex resume thr_0194b1e2,".to_string(), Some("thr_0194b1e2")),
         ("Session id: none".to_string(), None),
         ("Session id: ../escape-attempt".to_string(), None),
     ] {
-        assert_eq!(
-            codex.reported_session(&input).as_deref(),
-            expected,
-            "{input}"
-        );
+        assert_eq!(reg.reported_session(&input).as_deref(), expected, "{input}");
+    }
+    for (name, id, ok) in [
+        (format!("{SID}.jsonl"), SID, true),
+        (
+            format!("rollout-2026-11-28T10-00-00-{SID}.jsonl"),
+            SID,
+            true,
+        ),
+        (format!("session-{SID}.jsonl"), SID, false),
+        ("rollout-bad.jsonl".to_string(), "../escape", false),
+    ] {
+        assert_eq!(is_codex_rollout_filename(&name, id), ok, "{name}");
     }
 }
 
 #[test]
-fn codex_line_parses_exec_json_with_redaction() {
+fn codex_line_exec_rollout_and_redaction_contracts() {
     let mut cursor = LineCursor::default();
     let meta = CodexDriver.read_line(
         r#"{"timestamp":"2026-11-27T01:00:00.000Z","type":"session_meta","payload":{"id":"thr_1234abcd","cli_version":"0.171.0"}}"#,
@@ -265,11 +260,7 @@ fn codex_line_parses_exec_json_with_redaction() {
             output_tokens: Some(85)
         }
     ));
-}
 
-#[test]
-fn codex_line_parses_rollout_jsonl_and_ignores_non_json() {
-    let mut cursor = LineCursor::default();
     let user = codex_line(
         r#"{"timestamp":"2026-11-27T01:02:00.000Z","type":"event_msg","payload":{"type":"user_message","message":"[spawn message #42] finish task"}}"#,
         &mut cursor,
@@ -289,7 +280,6 @@ fn codex_line_parses_rollout_jsonl_and_ignores_non_json() {
     assert!(
         matches!(&fn_call.events[0].kind, EventKind::ToolStarted { tool_name, tool_use_id, .. } if tool_name == "Bash" && tool_use_id == "call_99")
     );
-
     let fn_out = codex_line(
         &json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call_99","output":"{\"output\":\"ok\",\"metadata\":{\"exit_code\":0}}"}}).to_string(),
         &mut cursor,
@@ -297,20 +287,18 @@ fn codex_line_parses_rollout_jsonl_and_ignores_non_json() {
     assert!(
         matches!(&fn_out.events[0].kind, EventKind::ToolCompleted { tool_use_id, .. } if tool_use_id == "call_99")
     );
-
     let non_json = codex_line("plain terminal prose line", &mut cursor);
     assert!(non_json.events.is_empty() && non_json.version.is_none());
 }
 
 #[test]
-fn screen_classification_and_pii_masking_cover_all_codex_states() {
+fn screen_pii_dialog_hard_block_and_version_contracts() {
     let codex = driver(CODEX_ID).expect("codex registered");
     let ready = "• Fixed the parser.\n\n› \n  gpt-5.4 high · 92% context left · ? for shortcuts\n";
     let trust = "Do you trust the contents of this directory?\n/workspaces/agent_codex\n1. Yes, continue\n2. No, quit\n";
     assert_eq!(codex.read_screen(ready).state, ScreenState::Ready);
     assert!(is_codex_trust_dialog(trust));
     assert_eq!(codex.startup_answer(trust), None);
-
     for (pane, expected) in [
         (
             "› Ask Codex to do anything\n  ? for shortcuts · workspace-write\n",
@@ -351,11 +339,7 @@ fn screen_classification_and_pii_masking_cover_all_codex_states() {
         assert!(!masked.contains(secret), "{masked}");
     }
     assert!(masked.contains("disk-usage"), "{masked}");
-}
 
-#[test]
-fn dialog_hard_block_start_refusal_and_version_checks() {
-    let codex = driver(CODEX_ID).expect("codex registered");
     let dialog = Dialog {
         rule: Some("trust_directory"),
         kind: "trust",
@@ -372,7 +356,6 @@ fn dialog_hard_block_start_refusal_and_version_checks() {
         Answer::Escalate(_)
     ));
     assert!(!CODEX_DIALOG_RULES.is_empty() && !CODEX_HARD_BLOCK_RULES.is_empty());
-
     assert_eq!(
         eval_hard_block_rules(
             CODEX_HARD_BLOCK_RULES,
@@ -392,13 +375,11 @@ fn dialog_hard_block_start_refusal_and_version_checks() {
             .is_some()
     );
     assert_eq!(codex.start_refusal("Ready."), None);
-
     assert_eq!(
         CodexDriver::version("codex-cli 0.171.0\n").as_deref(),
         Some("0.171.0")
     );
-    assert!(CodexDriver::version_tested("0.171.0"));
-    assert!(!CodexDriver::version_tested("0.99.0"));
+    assert!(CodexDriver::version_tested("0.171.0") && !CodexDriver::version_tested("0.99.0"));
     assert_eq!(CODEX_TESTED, ["0.171"]);
 }
 
@@ -591,26 +572,7 @@ fn native_session_launch_arguments_match_the_pre_refactor_launch() {
 }
 
 #[test]
-fn rollout_filename_session_meta_and_event_msg_item_completed_work_end_to_end() {
-    for (name, id, ok) in [
-        (format!("{SID}.jsonl"), SID, true),
-        (
-            format!("rollout-2026-11-28T10-00-00-{SID}.jsonl"),
-            SID,
-            true,
-        ),
-        (format!("session-{SID}.jsonl"), SID, false),
-        ("rollout-bad.jsonl".to_string(), "../escape", false),
-    ] {
-        assert_eq!(is_codex_rollout_filename(&name, id), ok, "{name}");
-    }
-
-    let codex = driver(CODEX_ID).expect("codex registered");
-    assert_eq!(
-        codex.reported_session(r#"{"type":"session_meta","payload":{"session_id":"0194b1e2-9999-7000-8000-000000000002","id":"fallback"}}"#).as_deref(),
-        Some("0194b1e2-9999-7000-8000-000000000002")
-    );
-
+fn codex_item_completed_file_tools_and_output_previews_redact_secrets() {
     let mut cursor = LineCursor::default();
     let ok = codex_line(
         r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"it_ok","type":"command_execution","status":"completed","exit_code":0,"duration_ms":25}}}"#,
@@ -620,7 +582,6 @@ fn rollout_filename_session_meta_and_event_msg_item_completed_work_end_to_end() 
     assert!(
         matches!(&ok.events[0].kind, EventKind::ToolCompleted { tool_use_id, duration_ms: Some(25), .. } if tool_use_id == "it_ok")
     );
-
     let err = codex_line(
         r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"it_err","type":"command_execution","status":"failed","exit_code":2,"error":"Authorization: Bearer secret-xyz failed"}}}"#,
         &mut cursor,
@@ -628,11 +589,7 @@ fn rollout_filename_session_meta_and_event_msg_item_completed_work_end_to_end() 
     assert!(
         matches!(&err.events[0].kind, EventKind::ToolFailed { tool_use_id, error } if tool_use_id == "it_err" && !error.contains("secret-xyz"))
     );
-}
 
-#[test]
-fn codex_file_tools_and_output_previews_redact_secrets() {
-    let mut cursor = LineCursor::default();
     let patch_call = codex_line(
         &json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_patch","name":"apply_patch","input":"*** Begin Patch\n*** Update File: crates/spawn-cli/src/serve/hardware.rs\n@@\n-a\n+b\n*** End Patch"}}).to_string(),
         &mut cursor,

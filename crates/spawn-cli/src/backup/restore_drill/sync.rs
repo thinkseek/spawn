@@ -385,18 +385,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
-    struct Scratch(PathBuf);
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            let r = crate::storage::tests::scratch(tag);
-            fs::create_dir_all(&r).unwrap();
-            Self(r)
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    use crate::test_scratch::TestScratch as Scratch;
+
+    fn scratch(tag: &str) -> Scratch {
+        Scratch::new("sync-drill", tag)
     }
 
     fn sha(b: &[u8]) -> String {
@@ -470,7 +462,7 @@ mod tests {
 
     #[test]
     fn sync_drill_chain_restore_live_compare_and_floor_contract() {
-        let s = Scratch::new("sync_drill");
+        let s = scratch("sync_drill");
 
         // 1. Multi-link chain restore: newest link wins, only newest apart recorded
         let full = link(
@@ -550,7 +542,7 @@ mod tests {
 
     #[test]
     fn sync_drill_live_compare_moved_and_members_contract() {
-        let s = Scratch::new("sync_drill_cmp");
+        let s = scratch("sync_drill_cmp");
 
         // 3. Live comparison by bytes & bundle start + unreadable dir/file/symlink
         let start = 1_800_000_000_000_i64;
@@ -610,7 +602,7 @@ mod tests {
 
     #[test]
     fn sync_drill_moved_unreadable_and_members_contract() {
-        let s = Scratch::new("sync_drill_mov");
+        let s = scratch("sync_drill_mov");
         let start = 1_800_000_000_000_i64;
         // 4. Moved/copied since not a mismatch; unreadable file/copy is mismatch
         let live_m = s.0.join("live_moved");

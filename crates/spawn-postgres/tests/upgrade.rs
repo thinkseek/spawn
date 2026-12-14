@@ -10,16 +10,11 @@ use spawn_core::event::{ACTIVE_EVENT_NAMES, EventKind, GlobalPosition};
 use spawn_core::port::{EventLog, StoreError};
 use spawn_postgres::{
     ConnectOptions, CreateDeviceTokenParams, DeviceTokenRole, PostgresStore, RETIRED_EVENTS,
-    RemoteJobKind, RemoteJobSpec, parallel_query_probe_with_passfile, role_url_with_passfile,
+    RemoteJobKind, RemoteJobSpec, parallel_query_probe_with_passfile,
 };
 
 mod common;
-use common::{admin, as_login, first_shapes, schema_url, store, url};
-
-fn login_store(schema: &str, base: &str) -> PostgresStore {
-    let u = role_url_with_passfile(&schema_url(schema), base, None).unwrap();
-    PostgresStore::connect_with_options(&u, &ConnectOptions::default()).unwrap()
-}
+use common::{admin, as_login, first_shapes, login_store, schema_url, store, url};
 
 fn schema_fingerprint(
     client: &mut Client,

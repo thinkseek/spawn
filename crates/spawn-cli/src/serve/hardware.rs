@@ -1445,10 +1445,6 @@ mod tests {
             node_id: Some("a".repeat(64)),
             cell_id: "c0".into(),
             status: spawn_postgres::NodeStatus::Active,
-            drained: false,
-            degraded: false,
-            lost_recorded: false,
-            host_fault_strikes: 0,
             boot_id: Some("0".repeat(32)),
             beat_seq: 12,
             last_beat_ms: Some(1_000_000),
@@ -1459,26 +1455,16 @@ mod tests {
                 "resources_total": {"cores": 192, "mem_mb": 2_063_000, "disk_mb": 3_460_000},
                 "tmpfs_budget_mb": 262_144
             })),
-            warm_bases: vec![],
-            power: None,
             build_sha: Some("0123456789abcdef".into()),
             node_version: Some("0.1.0".into()),
             load1_milli: Some(19_200),
             mem_available_mb: Some(1_031_500),
-            mem_total_bytes: None,
-            mem_avail_bytes: None,
             tmpfs_free_mb: Some(250_000),
             tmpfs_total_mb: Some(262_144),
             capacities: Some(json!({"gate_sandbox": {"free": 3, "total": 4}})),
             spec_matched: true,
             beat_state: Some("idle".into()),
-            unready_reasons: vec![],
-            root_disk_misuse: false,
-            scratch_free_mb: None,
-            scratch_total_mb: None,
-            ephemeral_ram_budget_bytes: None,
-            disks: vec![],
-            upgrade: None,
+            ..NodeV1::default()
         }
     }
 

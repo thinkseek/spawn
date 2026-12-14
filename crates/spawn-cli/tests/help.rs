@@ -3,32 +3,19 @@
 
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+#[path = "common/pg_schema.rs"]
+mod pg_schema;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use common::Scratch as ScratchDir;
+use pg_schema::schema_url;
 use serde_json::{Value, json};
 
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-help-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        Self(dir)
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn scratch(tag: &str) -> ScratchDir {
+    ScratchDir::new("help", tag)
 }
 
 fn spawn(args: &[&str], extra: &[(&str, &str)]) -> Output {
@@ -49,15 +36,6 @@ fn spawn_json(args: &[&str], extra: &[(&str, &str)]) -> Value {
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).expect("json")
-}
-
-fn schema_url(schema: &spawn_postgres::testing::TestSchema) -> String {
-    let base = schema.url();
-    format!(
-        "{base}{}options=-csearch_path%3D{}",
-        if base.contains('?') { '&' } else { '?' },
-        schema.name()
-    )
 }
 
 fn run_git(cwd: Option<&Path>, args: &[&str]) -> String {
@@ -118,7 +96,7 @@ fn cli_usage_missing_db_ack_help_word_and_offline_json_schemas() {
     }
 
     // `--help` inside `spawn ack` why is recorded as the ack why, not treated as help.
-    let s = ScratchDir::new("ack");
+    let s = scratch("ack");
     let ws = s.0.join("agent_worker_help_1");
     std::fs::create_dir_all(&ws).unwrap();
     let pane = [
@@ -205,7 +183,7 @@ fn verify_empty_db_read_schemas(env: &[(&str, &str)]) {
         spawn_json(&["verify", "list"], env)["unverified"],
         json!([])
     );
-    let sc_dir = ScratchDir::new("scorecard");
+    let sc_dir = scratch("scorecard");
     let sc = spawn_json(
         &["scorecard", "--json", "--root", sc_dir.0.to_str().unwrap()],
         env,
@@ -598,7 +576,7 @@ fn task_commits_diff_and_land_postgres_and_bare_git_contracts() {
         ("PATH", path_env.as_str()),
         ("TMPDIR", "/tmp"),
     ];
-    let s = ScratchDir::new("task-land");
+    let s = scratch("task-land");
     let (bare, work, base_sha) = init_bare_mission_repo(&s);
 
     let m = store

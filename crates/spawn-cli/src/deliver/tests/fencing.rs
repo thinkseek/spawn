@@ -76,32 +76,33 @@ fn delivery_row(fields: &serde_json::Value) -> TaskRow {
     serde_json::from_value(row).unwrap()
 }
 
-#[test]
-fn cancel_stop_notice_retry_and_wording_contract() {
-    let after_cancel = |told: bool| Work {
+fn cancel_work(told: bool) -> Work {
+    Work {
         tasks: vec![task(8, TaskState::Assigned, "resident")],
         cancelled: vec![cancelled(told)],
         ..Work::default()
-    };
-    let working = || Facts {
-        last_delivery: Some("deliver-7-0".into()),
-        ..worker(true, false)
-    };
-    let stopped = || Facts {
-        last_delivery: Some("deliver-7-0".into()),
-        ..worker(false, false)
-    };
+    }
+}
 
+fn delivered_worker(live: bool, idle: bool) -> Facts {
+    Facts {
+        last_delivery: Some("deliver-7-0".into()),
+        ..worker(live, idle)
+    }
+}
+
+#[test]
+fn cancel_stop_notice_retry_and_wording_contract() {
     // 1. Live resident (busy or idle) stopped once; waiting task held
-    for f in [working(), worker(true, true)] {
-        let p = orders(&after_cancel(false), &[f]);
+    for f in [delivered_worker(true, false), worker(true, true)] {
+        let p = orders(&cancel_work(false), &[f]);
         assert_eq!(
             (p.len(), p[0].key.as_str(), &p[0].action, p[0].task),
             (1, "cancel-stop-7-exec_3", &CommandAction::Stop {}, None)
         );
     }
     // 2. Stopped resident resumed with notice; retry increments after latest key; told unblocks waiting task
-    let p = orders(&after_cancel(false), &[stopped()]);
+    let p = orders(&cancel_work(false), &[delivered_worker(false, false)]);
     assert_eq!(
         (p[0].key.as_str(), notice_task(&p[0].key)),
         ("cancel-notice-7-0", Some(7))
@@ -110,15 +111,15 @@ fn cancel_stop_notice_retry_and_wording_contract() {
         matches!(&p[0].action, CommandAction::Resume { prompt: Some(t), model: None } if t.contains("Task #7 of mission #1 was cancelled") && !t.contains("brief 7"))
     );
 
-    let mut open = stopped();
+    let mut open = delivered_worker(false, false);
     open.command_state = crate::dispatch::DispatchCommandState::Open;
-    assert!(orders(&after_cancel(false), &[open]).is_empty());
-    let mut later = stopped();
+    assert!(orders(&cancel_work(false), &[open]).is_empty());
+    let mut later = delivered_worker(false, false);
     later
         .dispatched
         .push(sent(33, "cancel-notice-7-3", 1_000, Some("pane not ready")));
     assert_eq!(
-        crate::deliver::orders(&after_cancel(false), &[later], 1_000 + RETRY_MAX_MS)[0].key,
+        crate::deliver::orders(&cancel_work(false), &[later], 1_000 + RETRY_MAX_MS)[0].key,
         "cancel-notice-7-4"
     );
 
@@ -149,7 +150,7 @@ fn cancel_stop_notice_retry_and_wording_contract() {
         sent(20, "cancel-stop-7-exec_3", 1_000, Some("refused")),
         sent(22, "stop-exec_3-retry-2", 200_000, None),
     ];
-    let pn = orders(&after_cancel(false), &[resumed.clone()]);
+    let pn = orders(&cancel_work(false), &[resumed.clone()]);
     assert!(
         pn[0].key == "cancel-notice-7-0" && matches!(pn[0].action, CommandAction::Input { .. })
     );
@@ -162,10 +163,10 @@ fn cancel_stop_notice_retry_and_wording_contract() {
     ));
     let w1 = retry_wait_ms(1);
     assert!(
-        crate::deliver::orders(&after_cancel(false), &[resumed.clone()], 1_000 + w1 - 1).is_empty()
+        crate::deliver::orders(&cancel_work(false), &[resumed.clone()], 1_000 + w1 - 1).is_empty()
     );
     assert_eq!(
-        crate::deliver::orders(&after_cancel(false), &[resumed], 1_000 + w1)[0].key,
+        crate::deliver::orders(&cancel_work(false), &[resumed], 1_000 + w1)[0].key,
         "cancel-notice-7-1"
     );
 
@@ -179,26 +180,13 @@ fn cancel_stop_notice_retry_and_wording_contract() {
         sent(21, "stop-exec_4-retry-1", 70_000, None),
     ];
     assert_eq!(
-        orders(&after_cancel(false), &[bad_retry])[0].key,
+        orders(&cancel_work(false), &[bad_retry])[0].key,
         "cancel-stop-7-exec_5"
     );
 }
 
 #[test]
 fn cancel_reassign_ephemeral_and_wording_contract() {
-    let after_cancel = |told: bool| Work {
-        tasks: vec![task(8, TaskState::Assigned, "resident")],
-        cancelled: vec![cancelled(told)],
-        ..Work::default()
-    };
-    let working = || Facts {
-        last_delivery: Some("deliver-7-0".into()),
-        ..worker(true, false)
-    };
-    let stopped = || Facts {
-        last_delivery: Some("deliver-7-0".into()),
-        ..worker(false, false)
-    };
     // Reassigned resident uses reassign_stop_key, then typed notice
     let mut mov = cancelled(false);
     mov.reassigned_as = Some(9);
@@ -218,15 +206,15 @@ fn cancel_reassign_ephemeral_and_wording_contract() {
     assert!(orders(&rw, &[after_r])[0].key == "cancel-notice-7-0");
 
     // Pursued stop / ephemeral / retired / non-latest cancellation
-    let mut pursued = working();
+    let mut pursued = delivered_worker(true, false);
     pursued
         .stops
         .push(failed_switch("cancel-stop-7-exec_3", 1_000));
-    assert!(orders(&after_cancel(false), &[pursued]).is_empty());
+    assert!(orders(&cancel_work(false), &[pursued]).is_empty());
     assert_eq!(
         orders(
             &work(vec![task(4, TaskState::Cancelled, "ephemeral")]),
-            &[working()]
+            &[delivered_worker(true, false)]
         )[0]
         .key,
         "retire-task-4"
@@ -234,7 +222,7 @@ fn cancel_reassign_ephemeral_and_wording_contract() {
     assert!(
         orders(
             &work(vec![task(4, TaskState::Cancelled, "ephemeral")]),
-            &[stopped()]
+            &[delivered_worker(false, false)]
         )
         .is_empty()
     );
@@ -568,24 +556,25 @@ impl Sources for FailSrc {
     }
 }
 
+fn repo_paths(ps: &[&str]) -> BTreeSet<RepoPath> {
+    ps.iter().map(|p| RepoPath::new(*p).unwrap()).collect()
+}
+
+fn contract_with_invariants(invs: &[Invariant]) -> TaskContract {
+    let mut c = held(571, None).contract;
+    c.invariants = invs.iter().copied().collect();
+    c.leases = [FileLockLease {
+        path: LeasePath::Dir(RepoPath::new("crates").unwrap()),
+        mode: LeaseMode::Exclusive,
+    }]
+    .into();
+    c
+}
+
 #[test]
 fn path_invariants_delivery_rows_and_digest_news_contract() {
     // 1. Path invariants: protected list, feature registry coverage, lease boundaries, host error vs violation
-    let rps = |ps: &[&str]| {
-        ps.iter()
-            .map(|p| RepoPath::new(*p).unwrap())
-            .collect::<BTreeSet<_>>()
-    };
-    let mk_c = |invs: &[Invariant]| -> TaskContract {
-        let mut c = held(571, None).contract;
-        c.invariants = invs.iter().copied().collect();
-        c.leases = [FileLockLease {
-            path: LeasePath::Dir(RepoPath::new("crates").unwrap()),
-            mode: LeaseMode::Exclusive,
-        }]
-        .into();
-        c
-    };
+    let (rps, mk_c) = (repo_paths, contract_with_invariants);
     let list_d = Sha256::of(PROTECTED);
     let src_p = FakeSrc {
         objs: BTreeMap::from([(list_d, PROTECTED.to_vec())]),
@@ -629,21 +618,7 @@ fn path_invariants_delivery_rows_and_digest_news_contract() {
 
 #[test]
 fn path_invariants_registry_coverage_and_leases_contract() {
-    let rps = |ps: &[&str]| {
-        ps.iter()
-            .map(|p| RepoPath::new(*p).unwrap())
-            .collect::<BTreeSet<_>>()
-    };
-    let mk_c = |invs: &[Invariant]| -> TaskContract {
-        let mut c = held(571, None).contract;
-        c.invariants = invs.iter().copied().collect();
-        c.leases = [FileLockLease {
-            path: LeasePath::Dir(RepoPath::new("crates").unwrap()),
-            mode: LeaseMode::Exclusive,
-        }]
-        .into();
-        c
-    };
+    let (rps, mk_c) = (repo_paths, contract_with_invariants);
     let reg_json = |files: &[&str]| {
         serde_json::to_vec(&json!({"schema_version": 1, "initiative_id": "spawn", "boundary": spawn_core::feature_coverage::BoundaryPolicy::default_spawn_boundary(), "features": [{"id": "c", "title": "X", "kind": "capability", "summary": "x", "files": files}]})).unwrap()
     };

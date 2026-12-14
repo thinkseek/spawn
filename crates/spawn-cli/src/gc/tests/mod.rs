@@ -6,9 +6,8 @@ mod host_guards;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use spawn_postgres::{ActiveRemoteJobRefs, NodeRelease};
@@ -28,7 +27,6 @@ use super::releases::sweep_releases;
 use super::report::ArtifactGcOutcome;
 use super::trash::{GC_TRASH_PREFIX, detach_verified_dir, sweep_stale_trash_roots};
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
 const NO_SUCH_PID: u32 = 4_194_305;
 const RAM_OLD_SECS: u64 = 7_200;
 const TMP_OLD_SECS: u64 = 172_800;
@@ -39,24 +37,14 @@ const TEST_TTLS: Ttls = Ttls {
     target: Duration::from_hours(168),
 };
 
-struct TempDir(PathBuf);
+struct TempDir(crate::test_scratch::TestScratch);
 impl TempDir {
     fn new(_label: &str) -> Self {
-        let root = fs::canonicalize("/tmp").unwrap_or_else(|_| std::env::temp_dir());
-        for _ in 0..32 {
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = root.join(format!("sp-gc-{}-{n}", std::process::id()));
-            if fs::DirBuilder::new().mode(0o700).create(&dir).is_ok() {
-                return Self(dir);
-            }
-        }
-        panic!("no gc temp dir")
+        Self(crate::test_scratch::TestScratch::short("sp-gc"))
     }
 }
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> TempDir {
+    TempDir::new(label)
 }
 
 fn age(p: &Path, secs: u64) {
@@ -116,7 +104,7 @@ struct HostSandbox {
 }
 impl HostSandbox {
     fn new(label: &str) -> Self {
-        let d = TempDir::new(label);
+        let d = temp_dir(label);
         let mk = |n| {
             let p = d.0.join(n);
             fs::create_dir_all(&p).unwrap();
@@ -195,7 +183,7 @@ fn gc_options_and_release_fail_closed_contract() {
         assert!(parse_args(&words(bad)).is_err(), "{bad}");
     }
 
-    let (mut warns, now, tmp) = (Vec::new(), SystemTime::now(), TempDir::new("opts"));
+    let (mut warns, now, tmp) = (Vec::new(), SystemTime::now(), temp_dir("opts"));
     for tag in ["v1", "v2", "v3"] {
         mk_rel(&tmp.0, tag, true, 40);
     }
@@ -235,8 +223,8 @@ fn gc_releases_retention_symlink_and_trash_grace_contract() {
     let (mut w, now, t, out) = (
         Vec::new(),
         SystemTime::now(),
-        TempDir::new("rel"),
-        TempDir::new("out"),
+        temp_dir("rel"),
+        temp_dir("out"),
     );
     write_file(&out.0.join("keep.txt"), b"keep", None);
     for (tag, web, d) in [
@@ -279,7 +267,7 @@ fn gc_releases_retention_symlink_and_trash_grace_contract() {
     assert!(t.0.join("releases/.gc-trash-999-2-live").exists());
     assert!(t.0.join("web.pre-symlink").exists() && out.0.join("keep.txt").exists());
 
-    let tr = TempDir::new("trash");
+    let tr = temp_dir("trash");
     mk_rel(&tr.0, "old-rel", false, 40);
     let child = tr.0.join("releases/old-rel");
     let meta = fs::symlink_metadata(&child).unwrap();
@@ -295,7 +283,7 @@ fn gc_releases_retention_symlink_and_trash_grace_contract() {
 
 #[test]
 fn gc_artifacts_release_protection_and_lock_contract() {
-    let (tmp, now, mut w) = (TempDir::new("art"), SystemTime::now(), Vec::new());
+    let (tmp, now, mut w) = (temp_dir("art"), SystemTime::now(), Vec::new());
     let (art, res) = (tmp.0.join("node-artifacts"), tmp.0.join("node-results"));
     let (act, man, orp, rel_h, race_h) = (
         "01".repeat(32),
@@ -339,7 +327,7 @@ fn gc_artifacts_release_protection_and_lock_contract() {
         assets: BTreeMap::from([("linux/amd64".into(), format!("sha256:{h}"))]),
         updated_at_ms: 1,
     };
-    let race_tmp = TempDir::new("race");
+    let race_tmp = temp_dir("race");
     let race_art = race_tmp.0.join("node-artifacts");
     write_file(&race_art.join("sha256/d5").join(&race_h), b"blob", old);
     let mut direct = ArtifactGcOutcome::default();
@@ -538,7 +526,7 @@ fn gc_host_proc_parsers_walk_lock_and_toctou_contract() {
     let sks = "Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 1 1 1 1 /run/a b.sock\n0: 2 0 1 1 1 2 @abs\n";
     assert_eq!(parse_sockets(sks), [PathBuf::from("/run/a b.sock")]);
 
-    let (sb, pd) = (HostSandbox::new("walk"), TempDir::new("proc"));
+    let (sb, pd) = (HostSandbox::new("walk"), temp_dir("proc"));
     let mixed = sb.tmp.join("spawn-mixed");
     aged_tree(&mixed, &["a/f"], 10, TMP_OLD_SECS);
     let m = fs::symlink_metadata(&mixed).unwrap();

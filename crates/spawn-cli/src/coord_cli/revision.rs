@@ -157,7 +157,7 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-fn acceptance_from_feature_check(check: &FeatureCheck) -> Result<Acceptance, String> {
+pub(crate) fn acceptance_from_feature_check(check: &FeatureCheck) -> Result<Acceptance, String> {
     match check {
         FeatureCheck::Scenario { name } => Ok(Acceptance::Scenario {
             name: Text::new(name).map_err(|e| format!("verification check scenario: {e}"))?,
@@ -205,6 +205,93 @@ fn resolve_feature_registry_path(registry_override: Option<&str>) -> Result<Path
     let root = crate::config::feature_root_override()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     Ok(root.join(crate::feature_inventory::DEFAULT_REGISTRY_REL))
+}
+
+pub(crate) struct DerivedFeatureSpec {
+    pub(crate) goal: Text<4096>,
+    pub(crate) leases: BTreeSet<FileLockLease>,
+    pub(crate) invariants: BTreeSet<Invariant>,
+    pub(crate) acceptance: NonEmpty<Vec<Acceptance>>,
+}
+
+pub(crate) fn derive_feature_contract_spec(
+    feature_id: &str,
+    registry: &FeatureRegistry,
+    source_label: &str,
+    empty_err: &str,
+) -> Result<DerivedFeatureSpec, String> {
+    let feature_id = feature_id.trim();
+    if feature_id.is_empty() {
+        return Err(empty_err.to_string());
+    }
+    let node = registry
+        .features
+        .iter()
+        .find(|feat| feat.id == feature_id)
+        .ok_or_else(|| format!("unknown feature `{feature_id}` in {source_label}"))?;
+    let verification = node.verification().ok_or_else(|| {
+        format!("undefined feature `{feature_id}`: no verification spec in {source_label}")
+    })?;
+    let mut owner_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for feat in &registry.features {
+        for path in feat
+            .files
+            .iter()
+            .map(|r| r.trim().trim_start_matches("./"))
+            .collect::<BTreeSet<_>>()
+        {
+            *owner_counts.entry(path).or_default() += 1;
+        }
+    }
+    let mut leases = BTreeSet::new();
+    for raw_path in &node.files {
+        let norm = raw_path.trim().trim_start_matches("./");
+        if classify_path(norm).is_excluded_from_prod_dep_graph() {
+            continue;
+        }
+        if norm.contains(['*', '?']) {
+            return Err(format!(
+                "feature `{feature_id}` lists glob path {raw_path:?}, which cannot be leased as a concrete production file"
+            ));
+        }
+        if norm.ends_with('/') {
+            return Err(format!(
+                "feature `{feature_id}` lists directory path {raw_path:?}, which cannot be leased as a file"
+            ));
+        }
+        let repo_path = RepoPath::new(norm).map_err(|error| {
+            format!("feature `{feature_id}` invalid file path {raw_path:?}: {error}")
+        })?;
+        let mode = if owner_counts.get(norm).copied().unwrap_or(1) <= 1 {
+            LeaseMode::Exclusive
+        } else {
+            LeaseMode::Shared
+        };
+        leases.insert(FileLockLease {
+            path: LeasePath::File(repo_path),
+            mode,
+        });
+    }
+    if leases.is_empty() {
+        return Err(format!(
+            "feature `{feature_id}` has no production files to lease"
+        ));
+    }
+    let mut invariants = invariants_from_verification(verification)?;
+    invariants.insert(Invariant::LeasesRespected {});
+    let raw_goal = format!(
+        "Deliver verified feature `{feature_id}`: {}",
+        node.title.trim()
+    );
+    let goal = Text::new(truncate_utf8_bytes(&raw_goal, 4096))
+        .map_err(|error| format!("feature `{feature_id}` goal: {error}"))?;
+    Ok(DerivedFeatureSpec {
+        goal,
+        leases,
+        invariants,
+        acceptance: NonEmpty::new(vec![acceptance_from_feature_check(&verification.check)?])
+            .map_err(|e| e.to_string())?,
+    })
 }
 
 fn parent_or_dot(path: &Path) -> PathBuf {
@@ -345,87 +432,32 @@ impl ContractFile {
         source_label: &str,
         dir: PathBuf,
     ) -> Result<Self, String> {
-        let feature_id = feature_id.trim();
-        if feature_id.is_empty() {
+        let trimmed = feature_id.trim();
+        if trimmed.is_empty() {
             return Err("--feature requires a non-empty feature id".to_string());
         }
         let registry: FeatureRegistry = serde_json::from_slice(bytes)
             .map_err(|error| format!("parse feature registry {source_label}: {error}"))?;
-        let node = registry
-            .features
-            .iter()
-            .find(|feat| feat.id == feature_id)
-            .ok_or_else(|| format!("unknown feature `{feature_id}` in {source_label}"))?;
-        let verification = node.verification().ok_or_else(|| {
-            format!("undefined feature `{feature_id}`: no verification spec in {source_label}")
-        })?;
-        let mut owner_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for feat in &registry.features {
-            for path in feat
-                .files
-                .iter()
-                .map(|r| r.trim().trim_start_matches("./"))
-                .collect::<BTreeSet<_>>()
-            {
-                *owner_counts.entry(path).or_default() += 1;
-            }
-        }
-        let mut leases = BTreeSet::new();
-        for raw_path in &node.files {
-            let norm = raw_path.trim().trim_start_matches("./");
-            if classify_path(norm).is_excluded_from_prod_dep_graph() {
-                continue;
-            }
-            if norm.contains('*') || norm.contains('?') {
-                return Err(format!(
-                    "feature `{feature_id}` lists glob path {raw_path:?}, which cannot be leased as a concrete production file"
-                ));
-            }
-            if norm.ends_with('/') {
-                return Err(format!(
-                    "feature `{feature_id}` lists directory path {raw_path:?}, which cannot be leased as a file"
-                ));
-            }
-            let repo_path = RepoPath::new(norm).map_err(|error| {
-                format!("feature `{feature_id}` invalid file path {raw_path:?}: {error}")
-            })?;
-            let mode = if owner_counts.get(norm).copied().unwrap_or(1) <= 1 {
-                LeaseMode::Exclusive
-            } else {
-                LeaseMode::Shared
-            };
-            leases.insert(FileLockLease {
-                path: LeasePath::File(repo_path),
-                mode,
-            });
-        }
-        if leases.is_empty() {
-            return Err(format!(
-                "feature `{feature_id}` has no production files to lease"
-            ));
-        }
-        let mut invariants = invariants_from_verification(verification)?;
-        invariants.insert(Invariant::LeasesRespected {});
-        let raw_goal = format!(
-            "Deliver verified feature `{feature_id}`: {}",
-            node.title.trim()
-        );
-        let goal = Text::new(truncate_utf8_bytes(&raw_goal, 4096))
-            .map_err(|error| format!("feature `{feature_id}` goal: {error}"))?;
+        let spec = derive_feature_contract_spec(
+            trimmed,
+            &registry,
+            source_label,
+            "--feature requires a non-empty feature id",
+        )?;
         Ok(Self {
             input: ContractInput {
-                goal,
+                goal: spec.goal,
                 source: None,
                 base: None,
                 non_goals: Vec::new(),
-                leases,
-                invariants,
+                leases: spec.leases,
+                invariants: spec.invariants,
                 protected: None,
-                acceptance: vec![acceptance_from_feature_check(&verification.check)?],
+                acceptance: spec.acceptance.into_inner(),
                 split_from: None,
             },
             dir,
-            feature: Some(feature_id.to_string()),
+            feature: Some(trimmed.to_string()),
         })
     }
 }

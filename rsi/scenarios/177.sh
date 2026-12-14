@@ -29,10 +29,7 @@ finish() { bb_scenario_finish_hook diag_177; }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-bb_scenario_database_create
-# shellcheck source=scripts/blackbox/assertions.sh
-. "$controller/scripts/blackbox/assertions.sh"
-: >"$WORK/failures"
+bb_init_db_world
 
 bb_clear_spawn_env
 for name in SPAWN_GATE_MIN_FREE_GB SPAWN_GATE_JOBS SPAWN_GATE_WORKER_CORES \
@@ -44,15 +41,7 @@ SPAWN_DATABASE_URL="$server_url/$SPAWN_DB_NAME"
 SPAWN_WORKSPACE_ROOT=$WORK/ws
 export SPAWN_DATABASE_URL SPAWN_WORKSPACE_ROOT
 mkdir -p "$SPAWN_WORKSPACE_ROOT" "$WORK/integrator"
-
-tries=0
-while :; do
-    capture env -u SPAWN_TEST_DATABASE_URL "$SPAWN_BIN" init-db
-    [ "$status" -eq 0 ] && break
-    tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || harness "init-db failed $tries times: $(err)"
-    sleep 1
-done
+bb_scenario_init_db
 
 bb_scenario_git_config
 seed=$WORK/seed

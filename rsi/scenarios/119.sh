@@ -50,19 +50,18 @@ missing=$(comm -23 "$WORK/expected" "$WORK/present" | tr '\n' ' ')
 note "(1) checked: the 21 files, unchanged and alone"
 
 # (2), (4), (5) --aui-* tokens, radii, and WCAG contrast
-cat >"$WORK/tokens.mjs" <<'JS'
+{
+    cat <<'JS'
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+JS
+    bb_web_css_resolver_js
+    cat <<'JS'
 const [web] = process.argv.slice(2);
 const ui = join(web, "src/components/ui");
 const used = new Set();
 for (const n of readdirSync(ui).filter((n) => n.endsWith(".tsx")))
   for (const m of readFileSync(join(ui, n), "utf8").matchAll(/var\((--aui-[a-z0-9-]+)/g)) used.add(m[1]);
-const rules = (css) => [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => {
-  const decls = new Map();
-  for (const d of m[2].split(";")) { const i = d.indexOf(":"); if (i > 0) decls.set(d.slice(0, i).trim(), d.slice(i + 1).trim()); }
-  return { selector: m[1].trim(), decls };
-});
 console.log(`USED ${[...used].sort().join(" ")}`);
 let aui;
 try { aui = readFileSync(join(web, "src/styles/aui.css"), "utf8"); }
@@ -77,7 +76,8 @@ for (const name of [...used].sort()) {
   const defs = auiRules.filter((r) => r.decls.has(name));
   const hasTheme = (t) => defs.some((r) => new RegExp(`\\[data-theme="?${t}"?\\]`).test(r.selector));
   if (!hasTheme("light") || !hasTheme("dark")) {
-    console.log(`FAIL (2) ${name} not declared under both light and dark themes`); continue;
+    console.log(`FAIL (2) ${name} not declared under both light and dark themes`);
+    continue;
   }
   for (const r of defs) {
     const val = r.decls.get(name);
@@ -86,21 +86,7 @@ for (const name of [...used].sort()) {
       if (!spawnDeclared.has(m[1])) console.log(`FAIL (2) ${name} uses undeclared ${m[1]}`);
   }
 }
-const ordered = spawnFiles.flatMap((f) => rules(readFileSync(f, "utf8"))).concat(auiRules);
-const resolverFor = (theme) => {
-  const tokens = new Map();
-  for (const r of ordered) {
-    if (!r.selector.includes(`[data-theme="${theme}"]`) && !/(^|\s)@theme\b/.test(r.selector)) continue;
-    for (const [k, v] of r.decls) if (k.startsWith("--")) tokens.set(k, v);
-  }
-  const resolve = (name, depth = 0) => {
-    const v = tokens.get(name);
-    if (v === undefined) return null;
-    const ref = /^var\((--[\w-]+)\s*(?:,[^)]*)?\)$/.exec(v);
-    return ref && depth < 8 ? resolve(ref[1], depth + 1) : v;
-  };
-  return resolve;
-};
+const resolverFor = makeResolver(spawnFiles.flatMap((f) => rules(readFileSync(f, "utf8"))).concat(auiRules));
 for (const [a, s] of [["--aui-radius-sm", "--radius-chip"], ["--aui-radius", "--radius-control"], ["--aui-radius-lg", "--radius-card"]]) {
   for (const theme of ["light", "dark"]) {
     const res = resolverFor(theme), got = res(a), want = res(s);
@@ -130,7 +116,10 @@ function linear(val) {
   return null;
 }
 const lum = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
-const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+const ratio = (a, b) => {
+  const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+  return (x + 0.05) / (y + 0.05);
+};
 const TEXT = ["ink", "muted", "info", "success", "warning", "danger", "blue", "orange", "teal", "red", "green", "purple"];
 for (const theme of ["light", "dark"]) {
   const res = resolverFor(theme);
@@ -149,6 +138,7 @@ for (const theme of ["light", "dark"]) {
   }
 }
 JS
+} >"$WORK/tokens.mjs"
 node "$WORK/tokens.mjs" "$tree/web" >"$WORK/tokens.out" 2>&1 || harness "token check failed: $(head -c 300 "$WORK/tokens.out")"
 ! grep -q '^HARNESS ' "$WORK/tokens.out" || harness "$(sed -n 's/^HARNESS //p' "$WORK/tokens.out" | head -n 3)"
 grep '^FAIL ' "$WORK/tokens.out" | sed 's/^FAIL //' | while IFS= read -r line; do check_failed "$line"; done
@@ -160,14 +150,12 @@ note "(2) checked: $(echo "$used" | wc -w | tr -d ' ') --aui- names; (4)-(5) che
 
 # (3) build and emitted CSS
 bb_stage_web
-if (cd "$WORK/web" && npm run build -- --configLoader runner --outDir "$WORK/dist") >"$WORK/build.out" 2>&1; then
+if bb_web_build "(3)"; then
     cat "$WORK/dist"/assets/*.css >"$WORK/built.css" 2>/dev/null || harness "build wrote no CSS"
     for name in $used; do
         grep -q -- "$name:" "$WORK/built.css" || check_failed "(3) built CSS lacks $name"
     done
     note "(3) checked: UI builds and CSS declares tokens"
-else
-    check_failed "(3) UI does not build: $(grep -E 'error|Error' "$WORK/build.out" | head -n 5 | tr '\n' ' ' | head -c 500)"
 fi
 
 bb_expect_failures_empty

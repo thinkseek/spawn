@@ -80,9 +80,8 @@ pub(crate) fn items(rows: &[Facts], bound_ms: i64) -> Vec<Escalation> {
 
 #[cfg(test)]
 mod tests {
-    use spawn_core::event::{ModelProfile, SessionSeq};
+    use spawn_core::event::SessionSeq;
     use spawn_core::observation::{Confidence, Observation, SemanticState, WaitReason};
-    use std::collections::BTreeSet;
 
     use super::items;
     use crate::dispatch::{Facts, Job, Why};
@@ -97,29 +96,14 @@ mod tests {
             live: true,
             execution_id: Some("exec_1".into()),
             watch: crate::dispatch::BridgeWatch::Watched,
-            end_cause: None,
             observation: Some(obs),
             observation_event_id: Some(10),
             observation_at_ms: Some(NOW - 1_000),
             evidence_seq: Some(20),
             episode: Some(1),
-            stops: Vec::new(),
-            command_state: crate::dispatch::DispatchCommandState::Idle,
-            dispatched: Vec::new(),
-            told: BTreeSet::new(),
-            last_delivery: None,
-            model: ModelProfile::Default,
-            resumed_young: 0,
-            failed_resume: None,
             turn_ended: true,
-            turn_seq: None,
-            checkpoint: None,
-            charter: None,
             jobs,
-            recovered: None,
-            engine: None,
-            model_label: None,
-            last_liveness_recovery_ms: None,
+            ..Facts::default()
         }
     }
 

@@ -716,29 +716,10 @@ mod tests {
     use spawn_postgres::ActiveRemoteJobRefs;
     use spawn_postgres::testing::TestSchema;
 
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let p = std::env::temp_dir().join(format!(
-                "pr350-node-rel-{label}-{}-{nanos}-{}",
-                std::process::id(),
-                TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&p).expect("mkdir");
-            Self(p)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    use crate::test_scratch::TestScratch as TempDir;
+
+    fn temp_dir(label: &str) -> TempDir {
+        TempDir::new("node-rel", label)
     }
 
     fn words(s: &str) -> Vec<String> {
@@ -756,12 +737,7 @@ mod tests {
     }
 
     fn pg_store(schema: &TestSchema) -> PostgresStore {
-        PostgresStore::connect_in_schema_with_options(
-            schema.url(),
-            schema,
-            &spawn_postgres::testing::test_connect_options(),
-        )
-        .expect("pg")
+        schema.store()
     }
 
     fn assert_blob_intact(blob: &Path, hex: &str) {
@@ -910,7 +886,7 @@ mod tests {
         }
 
         // 3. `read_manifest_no_follow`: regular, missing, symlink refusal, and non-blocking FIFO refusal.
-        let d = TempDir::new("manifest");
+        let d = temp_dir("manifest");
         let reg = d.path().join("SHA256SUMS");
         fs::write(&reg, format!("{}  {can}\n", "0".repeat(64))).unwrap();
         assert!(
@@ -924,7 +900,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let tgt = TempDir::new("mtgt");
+        let tgt = temp_dir("mtgt");
         fs::write(tgt.path().join("R"), b"{}").unwrap();
         std::os::unix::fs::symlink(tgt.path().join("R"), d.path().join("RELEASE.json")).unwrap();
         let sym_err = read_manifest_no_follow(&d.path().join("RELEASE.json")).unwrap_err();
@@ -955,7 +931,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         // 1. Multi-arch CAS staging (linux/amd64 0o744, linux/arm64, darwin/arm64 0o644), unlisted skipped, reuse touches mtime.
-        let (rel, art) = (TempDir::new("multi"), TempDir::new("art-multi"));
+        let (rel, art) = (temp_dir("multi"), temp_dir("art-multi"));
         let (b_amd, b_arm, b_dar) = (b"amd64\n", b"arm64\n", b"darwin\n");
         let (h_amd, h_arm, h_dar) = (sha256_hex(b_amd), sha256_hex(b_arm), sha256_hex(b_dar));
         write_bin(&rel.path().join("spawn-node-linux-amd64"), b_amd, 0o644);
@@ -1005,7 +981,7 @@ mod tests {
         assert!(fs::metadata(&amd_blob).unwrap().modified().unwrap() > before);
 
         // Unlisted darwin skipped; listed missing arm64 fails closed.
-        let skip_art = TempDir::new("art-skip");
+        let skip_art = temp_dir("art-skip");
         let only_amd = parse_sha256sums(&format!("{h_amd}  spawn-node-linux-amd64\n")).unwrap();
         let skipped = prepare_release(rel.path(), &only_amd, skip_art.path()).unwrap();
         assert!(
@@ -1017,7 +993,7 @@ mod tests {
                     .join(&h_dar)
                     .exists()
         );
-        let miss_rel = TempDir::new("rel-miss");
+        let miss_rel = temp_dir("rel-miss");
         write_bin(
             &miss_rel.path().join("spawn-node-linux-amd64"),
             b_amd,
@@ -1039,15 +1015,11 @@ mod tests {
     fn release_symlink_guards_and_temp_blob_contract() {
         use std::os::unix::fs::OpenOptionsExt as _;
 
-        let (rel, b_amd) = (TempDir::new("sym-base"), b"amd64\n");
+        let (rel, b_amd) = (temp_dir("sym-base"), b"amd64\n");
         let h_amd = sha256_hex(b_amd);
         write_bin(&rel.path().join("spawn-node-linux-amd64"), b_amd, 0o644);
         let only_amd = parse_sha256sums(&format!("{h_amd}  spawn-node-linux-amd64\n")).unwrap();
-        let (sym_rel, sym_tgt, sym_art) = (
-            TempDir::new("sym-r"),
-            TempDir::new("sym-t"),
-            TempDir::new("sym-a"),
-        );
+        let (sym_rel, sym_tgt, sym_art) = (temp_dir("sym-r"), temp_dir("sym-t"), temp_dir("sym-a"));
         fs::write(sym_tgt.path().join("real"), b_amd).unwrap();
         std::os::unix::fs::symlink(
             sym_tgt.path().join("real"),
@@ -1073,7 +1045,7 @@ mod tests {
                 .contains("symlink")
         );
 
-        let shard = TempDir::new("tmp-shard");
+        let shard = temp_dir("tmp-shard");
         let (p1, f1) = create_temp_blob(shard.path(), &"c".repeat(64)).unwrap();
         let (p2, f2) = create_temp_blob(shard.path(), &"c".repeat(64)).unwrap();
         assert_ne!(p1, p2);
@@ -1085,7 +1057,7 @@ mod tests {
 
     #[test]
     fn release_exec_safety_and_build_sha_contract() {
-        let (exec_rel, exec_art) = (TempDir::new("exec-r"), TempDir::new("exec-a"));
+        let (exec_rel, exec_art) = (temp_dir("exec-r"), temp_dir("exec-a"));
         let marker = exec_rel.path().join("MARKER");
         let commit = "5a578ace6ae29d9cde45d9826d029e0f713efd34";
         let script = format!(
@@ -1171,9 +1143,9 @@ mod tests {
     }
     fn race_fx(lbl: &str, r: u32) -> RaceFx {
         let (art_dir, res_dir, pkg_dir) = (
-            TempDir::new(&format!("{lbl}-a-{r}")),
-            TempDir::new(&format!("{lbl}-res-{r}")),
-            TempDir::new(&format!("{lbl}-rel-{r}")),
+            temp_dir(&format!("{lbl}-a-{r}")),
+            temp_dir(&format!("{lbl}-res-{r}")),
+            temp_dir(&format!("{lbl}-rel-{r}")),
         );
         let bytes = format!("r3 {lbl} round {r} unique payload\n").into_bytes();
         let hex = sha256_hex(&bytes);
@@ -1237,7 +1209,7 @@ mod tests {
             (Some(2), None, true)
         );
 
-        let bad_rel = TempDir::new("bad-pub");
+        let bad_rel = temp_dir("bad-pub");
         let marker = bad_rel.path().join("RAN");
         write_bin(
             &bad_rel.path().join("spawn-node-linux-amd64"),

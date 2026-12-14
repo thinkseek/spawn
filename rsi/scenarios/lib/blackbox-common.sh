@@ -419,22 +419,152 @@ select spawn_control_refold();
 SQL
 }
 
-bb_sql_seed_preamble() { # <now_ms>
+bb_wait_port_file() { # <file> <label> [max_tenths] [pid]
+    bb_wpf_i=0 bb_wpf_max=${3:-100}
+    while [ ! -s "$1" ]; do
+        bb_wpf_i=$((bb_wpf_i + 1))
+        [ "$bb_wpf_i" -lt "$bb_wpf_max" ] || harness "$2 did not start"
+        [ -z "${4-}" ] || kill -0 "$4" 2>/dev/null || harness "$2 exited early"
+        sleep 0.1
+    done
+    cat "$1"
+}
+
+bb_serve_fetch() { # <path> [out-file]
+    start_serve
+    bb_api_get "$1" "${2:-$WORK/api.json}"
+    stop_serve
+}
+
+bb_serve_get() { # <path=file> ...
+    start_serve
+    for bb_sg_pair in "$@"; do
+        bb_api_get "${bb_sg_pair%%=*}" "${bb_sg_pair#*=}"
+    done
+    stop_serve
+}
+
+bb_spawn_ok() { # <label> <spawn-args...>
+    bb_so_lbl=$1
+    shift
+    capture "$SPAWN_BIN" "$@"
+    [ "$status" -eq 0 ] || fail "$bb_so_lbl failed: $(err)"
+}
+
+bb_spawn_refuse() { # <label> <spawn-args...>
+    bb_sr_lbl=$1
+    shift
+    capture "$SPAWN_BIN" "$@"
+    [ "$status" -ne 0 ] || check_failed "$bb_sr_lbl"
+}
+
+bb_alert_record() { # <json>
+    psql -d "$SPAWN_DB_NAME" -q -v ON_ERROR_STOP=1 -c "select spawn_alert_record('$1'::jsonb)" >/dev/null
+}
+
+bb_alert_fired() { # <key> <kind> <subject> <evidence_json> <text> [notice=false]
+    bb_alert_record "$(printf '{"type":"alert.fired","key":"%s","kind":"%s","subject":"%s","evidence":%s,"text":"%s","notice":%s}' \
+        "$1" "$2" "$3" "$4" "$5" "${6:-false}")"
+}
+
+bb_ctrl_type_count() { # <type> [extra_sql]
+    q "select count(*) from spawn_events where session_id = 'session_control'
+         and kind -> 'detail' -> 'record' ->> 'type' = '$1' ${2-}"
+}
+
+bb_check_http() { # <label> <want_code> <url> <out-file> [curl-args...]
+    bb_ch_label=$1 bb_ch_want=$2 bb_ch_url=$3 bb_ch_out=$4
+    shift 4
+    code=$(curl -s -o "$bb_ch_out" -w '%{http_code}' "$@" "$bb_ch_url")
+    assert_eq "$code" "$bb_ch_want" "$bb_ch_label"
+}
+
+bb_expect_fail() { # <label> <err_substr> <cmd...>
+    bb_ef_label=$1 bb_ef_err=$2
+    shift 2
+    capture "$@"
+    assert_eq "$status" 1 "$bb_ef_label exit"
+    assert_contains "$(err)" "$bb_ef_err" "$bb_ef_label message"
+}
+
+bb_sql_seed_preamble() { # [now_ms]
+    bb_ssp_base=${1:-(floor(extract(epoch from clock_timestamp()) * 1000))::bigint}
+    case "$bb_ssp_base" in
+    *[!0-9]*) ;;
+    *) bb_ssp_base="$bb_ssp_base::bigint" ;;
+    esac
     cat <<SQL
 \\set ON_ERROR_STOP 1
 begin;
 create function pg_temp.ms(h numeric) returns bigint language sql as \$\$
-    select $1::bigint + round(h * 3600000)::bigint \$\$;
+    select $bb_ssp_base + round(h * 3600000)::bigint \$\$;
 create temp sequence seed_seq start 100000;
-create function pg_temp.rec(at bigint, r jsonb) returns void language sql as \$\$
+create function pg_temp.ev(at bigint, a text, s text, ex text, src text, name text, det jsonb)
+returns void language sql as \$\$
     insert into spawn_events (agent_id, session_id, execution_id, source, source_event_id,
                               kind, session_seq, recorded_at_ms)
-    values ('agent_control', 'session_control', null, 'control', null,
-            jsonb_build_object('name', 'control.recorded', 'detail', jsonb_build_object('record', r)),
+    values (a, s, ex, src, null, jsonb_build_object('name', name, 'detail', det),
             nextval('seed_seq'), at) \$\$;
+create function pg_temp.rec(at bigint, r jsonb) returns void language sql as \$\$
+    select pg_temp.ev(at, 'agent_control', 'session_control', null, 'control', 'control.recorded',
+                      jsonb_build_object('record', r)) \$\$;
 create function pg_temp.rec_h(h numeric, r jsonb) returns void language sql as \$\$
     select pg_temp.rec(pg_temp.ms(h), r) \$\$;
+create function pg_temp.bridge(h numeric, name text, det jsonb) returns void language sql as \$\$
+    select pg_temp.ev(pg_temp.ms(h), 'agent_worker_w_1', 'session_worker_w_1', 'exec_bb_w',
+                      'bridge', name, det) \$\$;
 SQL
+}
+
+bb_seed_stdin() { # [now_ms] (reads SQL body from stdin; appends commit if absent)
+    {
+        bb_sql_seed_preamble "${1-}"
+        cat
+    } >"$WORK/seed.sql"
+    bb_seed_sql "$WORK/seed.sql"
+}
+
+bb_seed_reset_sql() { # (resets DB, sets seed_now, runs preamble + stdin SQL)
+    bb_db_reset
+    seed_now=$(bb_db_now_ms)
+    bb_seed_stdin "$seed_now"
+}
+
+bb_web_css_resolver_js() {
+    cat <<'JS'
+const rules = (css) => [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => {
+  const decls = new Map();
+  for (const d of m[2].split(";")) {
+    const i = d.indexOf(":");
+    if (i > 0) decls.set(d.slice(0, i).trim(), d.slice(i + 1).trim());
+  }
+  return { selector: m[1].trim(), decls };
+});
+const makeResolver = (ordered) => (theme) => {
+  const tokens = new Map();
+  for (const r of ordered) {
+    if (!r.selector.includes(`[data-theme="${theme}"]`) && !/(^|\s)@theme\b/.test(r.selector)) continue;
+    for (const [k, v] of r.decls) if (k.startsWith("--")) tokens.set(k, v);
+  }
+  return (name) => {
+    let v = tokens.get(name);
+    for (let depth = 0; v !== undefined && depth < 8; depth++) {
+      const ref = /^var\((--[\w-]+)\s*(?:,[^)]*)?\)$/.exec(v);
+      if (!ref) return v;
+      v = tokens.get(ref[1]);
+    }
+    return v ?? null;
+  };
+};
+JS
+}
+
+bb_web_build() { # <label>
+    if (cd "$WORK/web" && npm run build -- --configLoader runner --outDir "$WORK/dist") >"$WORK/build.out" 2>&1; then
+        return 0
+    fi
+    check_failed "$1 UI does not build: $(grep -E 'error|Error' "$WORK/build.out" | head -n 5 | tr '\n' ' ' | head -c 500)"
+    return 1
 }
 
 bb_seed_sql() { # <sql-file>

@@ -344,7 +344,7 @@ fn checked(landings: Landings) -> Result<Landings, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use spawn_core::feature_coverage::{
         BoundaryPolicy, FeatureKind, FeatureNode, FeatureProvenance, FeatureRegistry,
@@ -382,25 +382,10 @@ mod tests {
         }
     }
 
-    struct TempDir(PathBuf);
+    use crate::test_scratch::TestScratch as TempDir;
 
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "spawn-feature-landings-{name}-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("temp dir");
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir(name: &str) -> TempDir {
+        TempDir::new("feature-landings", name)
     }
 
     /// The test's own `git <args>` in `dir` (no host configuration) with a
@@ -428,6 +413,28 @@ mod tests {
         let file = dir.join(path);
         std::fs::create_dir_all(file.parent().expect("a parent")).expect("dirs");
         std::fs::write(file, text).expect("write");
+    }
+
+    fn commit_files(repo: &Path, at: i64, files: &[(&str, &str)], msg: &str) -> String {
+        for (path, body) in files {
+            write(repo, path, body);
+        }
+        git(repo, at, &["add", "-A"]);
+        git(repo, at, &["commit", "-q", "-m", msg]);
+        git(repo, at, &["rev-parse", "HEAD"])
+    }
+
+    fn assert_bad_landings(
+        path: &Path,
+        base: &Landings,
+        mutate: impl FnOnce(&mut Landings),
+        needle: &str,
+    ) {
+        let mut bad = base.clone();
+        mutate(&mut bad);
+        std::fs::write(path, serde_json::to_string(&bad).expect("json")).expect("write");
+        let err = read(path).expect_err(needle);
+        assert!(err.contains(needle), "expected {needle:?} in {err:?}");
     }
 
     /// A squash merge names its pull request at the end of its subject; a
@@ -660,31 +667,22 @@ mod tests {
         assert!(parse_log("crates/x.rs\0").is_err());
     }
 
-    /// Through real git: a commit counts for a card when it touched one of
-    /// its deliverable files; a merge counts with what it brought onto main
-    /// (its diff against the first parent), its branch's own commits do not
-    /// (they are not first-parent); a doc beside code does not count, a
-    /// documentation card's docs do; newest on main first.
-    #[test]
-    #[allow(clippy::too_many_lines)] // one real-git history per card, commit by commit with path sets
-    fn the_first_parent_history_lands_each_card_by_its_deliverable_files() {
-        let dir = TempDir::new("history");
-        let repo = &dir.0;
+    fn seed_first_parent_fixture(repo: &Path) -> (String, String, String, String, FeatureRegistry) {
         git(repo, 1_000, &["init", "-q", "-b", "main"]);
-        write(repo, "crates/a/src/lib.rs", "a\n");
-        write(repo, "README.md", "readme\n");
-        git(repo, 1_000, &["add", "-A"]);
-        git(repo, 1_000, &["commit", "-q", "-m", "init"]);
-        let init = git(repo, 1_000, &["rev-parse", "HEAD"]);
-        write(repo, "docs/a.md", "doc of a\n");
-        git(repo, 2_000, &["add", "-A"]);
-        git(repo, 2_000, &["commit", "-q", "-m", "docs: explain a (#3)"]);
-        let docs = git(repo, 2_000, &["rev-parse", "HEAD"]);
+        let init = commit_files(
+            repo,
+            1_000,
+            &[("crates/a/src/lib.rs", "a\n"), ("README.md", "readme\n")],
+            "init",
+        );
+        let docs = commit_files(
+            repo,
+            2_000,
+            &[("docs/a.md", "doc of a\n")],
+            "docs: explain a (#3)",
+        );
         git(repo, 3_000, &["checkout", "-q", "-b", "topic"]);
-        write(repo, "web/b.ts", "b\n");
-        git(repo, 3_000, &["add", "-A"]);
-        git(repo, 3_000, &["commit", "-q", "-m", "topic: b"]);
-        let topic = git(repo, 3_000, &["rev-parse", "HEAD"]);
+        let topic = commit_files(repo, 3_000, &[("web/b.ts", "b\n")], "topic: b");
         git(repo, 4_000, &["checkout", "-q", "main"]);
         git(
             repo,
@@ -723,48 +721,47 @@ mod tests {
                 &["crates/never/src/lib.rs"],
             ),
         ]);
+        (init, docs, topic, merge, reg)
+    }
+
+    /// Through real git: a commit counts for a card when it touched one of
+    /// its deliverable files; a merge counts with what it brought onto main
+    /// (its diff against the first parent), its branch's own commits do not
+    /// (they are not first-parent); a doc beside code does not count, a
+    /// documentation card's docs do; newest on main first.
+    #[test]
+    fn the_first_parent_history_lands_each_card_by_its_deliverable_files() {
+        let dir = temp_dir("history");
+        let repo = &dir.0;
+        let (init, docs, topic, merge, reg) = seed_first_parent_fixture(repo);
         // The release registry file whose exact bytes the landings bind to.
         let reg_path = repo.join("docs/feature-map/registry.json");
         write(
             repo,
             "docs/feature-map/registry.json",
-            &serde_json::to_string(&reg).expect("registry json"),
+            &serde_json::to_string(&reg).expect("json"),
         );
-        let reg_bytes = std::fs::read(&reg_path).expect("registry bytes");
-        let reg_sha = sha256_hex(&reg_bytes);
+        let reg_sha = sha256_hex(&std::fs::read(&reg_path).expect("registry bytes"));
         let landings = build(repo, &reg_path, &reg).expect("builds");
-        let head = git(repo, 5_000, &["rev-parse", "HEAD"]);
-        assert_eq!(landings.head, head);
+        assert_eq!(landings.head, git(repo, 5_000, &["rev-parse", "HEAD"]));
         assert_eq!(landings.schema_version, LANDINGS_SCHEMA_VERSION);
         assert_eq!(
             landings.registry_sha256, reg_sha,
             "binds exact registry bytes"
         );
-        assert_eq!(
-            landings.deliverables.get("cap-a"),
-            Some(&vec!["crates/a/src/lib.rs".to_string()]),
-            "code wins over the beside doc"
-        );
-        assert_eq!(
-            landings.deliverables.get("cap-b"),
-            Some(&vec!["web/b.ts".to_string()])
-        );
-        assert_eq!(
-            landings.deliverables.get("cap-docs"),
-            Some(&vec!["README.md".to_string(), "docs/a.md".to_string()]),
-            "a docs-only card keeps its documents, sorted"
-        );
-        assert_eq!(landings.deliverables.get("domain-x"), Some(&Vec::new()));
-        assert_eq!(
-            landings.deliverables.get("cap-gone"),
-            Some(&vec!["crates/never/src/lib.rs".to_string()])
-        );
-        assert_eq!(landings.deliverables.len(), landings.cards.len());
+        for (id, expected) in [
+            ("cap-a", vec!["crates/a/src/lib.rs"]),
+            ("cap-b", vec!["web/b.ts"]),
+            ("cap-docs", vec!["README.md", "docs/a.md"]),
+            ("domain-x", vec![]),
+            ("cap-gone", vec!["crates/never/src/lib.rs"]),
+        ] {
+            let want: Vec<String> = expected.into_iter().map(String::from).collect();
+            assert_eq!(landings.deliverables.get(id), Some(&want), "{id}");
+        }
+        assert_eq!((landings.deliverables.len(), landings.cards.len()), (5, 5));
         let shas = |id: &str| -> Vec<String> {
-            landings.cards[id]
-                .iter()
-                .map(|commit| commit.sha.clone())
-                .collect()
+            landings.cards[id].iter().map(|c| c.sha.clone()).collect()
         };
         assert_eq!(
             shas("cap-a"),
@@ -772,13 +769,16 @@ mod tests {
             "a doc beside code is no landing"
         );
         assert_eq!(shas("cap-b"), vec![merge.clone()], "the merge, not {topic}");
-        assert_eq!(landings.cards["cap-b"][0].pr, Some(9));
-        assert_eq!(landings.cards["cap-b"][0].at_ms, 4_000_000);
+        assert_eq!(
+            (
+                landings.cards["cap-b"][0].pr,
+                landings.cards["cap-b"][0].at_ms
+            ),
+            (Some(9), 4_000_000)
+        );
         assert_eq!(shas("cap-docs"), vec![docs.clone(), init]);
         assert_eq!(landings.cards["cap-docs"][0].pr, Some(3));
-        assert!(shas("domain-x").is_empty());
-        assert!(shas("cap-gone").is_empty());
-        assert_eq!(landings.cards.len(), 5, "every card is listed");
+        assert!(shas("domain-x").is_empty() && shas("cap-gone").is_empty());
         // The same history and registry build the same file.
         assert_eq!(
             build(repo, &reg_path, &reg).expect("builds again"),
@@ -786,7 +786,7 @@ mod tests {
         );
 
         // A shallow clone's history is cut short: refused.
-        let shallow = TempDir::new("shallow");
+        let shallow = temp_dir("shallow");
         let source = format!("file://{}", repo.display());
         git(
             &shallow.0,
@@ -807,7 +807,7 @@ mod tests {
     /// refused with the same rule the reader and jq enforce.
     #[test]
     fn a_dot_slash_declaration_is_rejected_before_the_history_scan() {
-        let dir = TempDir::new("dot-slash-history");
+        let dir = temp_dir("dot-slash-history");
         let repo = &dir.0;
         git(repo, 1_000, &["init", "-q", "-b", "main"]);
         write(repo, "src/lib.rs", "a\n");
@@ -858,9 +858,8 @@ mod tests {
     /// deliverable list, an unknown field or a file that is not there is
     /// refused.
     #[test]
-    #[allow(clippy::too_many_lines)] // the refused-path table carries the R3 segment-parity cases
     fn the_file_is_read_back_and_checked() {
-        let dir = TempDir::new("read");
+        let dir = temp_dir("read");
         let head = "e".repeat(40);
         let reg_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let log = vec![super::LoggedCommit {
@@ -881,68 +880,55 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&landings).expect("json")).expect("write");
         assert_eq!(read(&path).expect("reads"), landings);
 
-        let mut other: serde_json::Value = serde_json::to_value(&landings).expect("value");
-        other["schema_version"] = serde_json::json!(2);
-        std::fs::write(&path, other.to_string()).expect("write");
+        let write_val = |key: &str, val: serde_json::Value| {
+            let mut v = serde_json::to_value(&landings).expect("value");
+            v[key] = val;
+            std::fs::write(&path, v.to_string()).expect("write");
+        };
+        write_val("schema_version", serde_json::json!(2));
         assert!(
             read(&path)
                 .expect_err("schema 2")
                 .contains("schema_version 2")
         );
 
-        let mut bad: Landings = landings.clone();
-        bad.cards.get_mut("cap-a").expect("card")[0].sha = "HEAD".to_string();
-        std::fs::write(&path, serde_json::to_string(&bad).expect("json")).expect("write");
-        assert!(
-            read(&path)
-                .expect_err("bad sha")
-                .contains("not a commit id")
-        );
-
-        let mut bad_sha: Landings = landings.clone();
-        bad_sha.registry_sha256 = "ABC".to_string();
-        std::fs::write(&path, serde_json::to_string(&bad_sha).expect("json")).expect("write");
-        assert!(
-            read(&path)
-                .expect_err("bad registry sha")
-                .contains("registry_sha256")
-        );
-
-        let mut missing_deliverable: Landings = landings.clone();
-        missing_deliverable.deliverables.remove("cap-a");
-        std::fs::write(
+        assert_bad_landings(
             &path,
-            serde_json::to_string(&missing_deliverable).expect("json"),
-        )
-        .expect("write");
-        assert!(
-            read(&path)
-                .expect_err("missing deliverables key")
-                .contains("deliverables keys do not match cards keys")
+            &landings,
+            |b| b.cards.get_mut("cap-a").expect("card")[0].sha = "HEAD".into(),
+            "not a commit id",
         );
-
-        let mut unsorted: Landings = landings.clone();
-        unsorted.deliverables.insert(
-            "cap-a".to_string(),
-            vec!["z.rs".to_string(), "a.rs".to_string()],
+        assert_bad_landings(
+            &path,
+            &landings,
+            |b| b.registry_sha256 = "ABC".into(),
+            "registry_sha256",
         );
-        std::fs::write(&path, serde_json::to_string(&unsorted).expect("json")).expect("write");
-        assert!(
-            read(&path)
-                .expect_err("unsorted deliverables")
-                .contains("strictly sorted and deduplicated")
+        assert_bad_landings(
+            &path,
+            &landings,
+            |b| {
+                b.deliverables.remove("cap-a");
+            },
+            "deliverables keys do not match cards keys",
         );
-
-        let mut duplicated: Landings = landings.clone();
-        duplicated.deliverables.insert(
-            "cap-a".to_string(),
-            vec!["a.rs".to_string(), "a.rs".to_string()],
+        assert_bad_landings(
+            &path,
+            &landings,
+            |b| {
+                b.deliverables
+                    .insert("cap-a".into(), vec!["z.rs".into(), "a.rs".into()]);
+            },
+            "strictly sorted and deduplicated",
         );
-        std::fs::write(&path, serde_json::to_string(&duplicated).expect("json")).expect("write");
-        assert!(
-            read(&path)
-                .expect_err("duplicated deliverables")
-                .contains("strictly sorted")
+        assert_bad_landings(
+            &path,
+            &landings,
+            |b| {
+                b.deliverables
+                    .insert("cap-a".into(), vec!["a.rs".into(), "a.rs".into()]);
+            },
+            "strictly sorted",
         );
 
         for bad_path in [
@@ -965,21 +951,19 @@ mod tests {
             "src/a\nb.rs",
             "\u{7f}x",
         ] {
-            let mut bad_path_list: Landings = landings.clone();
-            bad_path_list
-                .deliverables
-                .insert("cap-a".to_string(), vec![bad_path.to_string()]);
-            std::fs::write(&path, serde_json::to_string(&bad_path_list).expect("json"))
-                .expect("write");
-            let error = read(&path).expect_err(&format!("bad deliverable path {bad_path:?}"));
-            assert!(error.contains("clean relative repository path"), "{error}");
+            assert_bad_landings(
+                &path,
+                &landings,
+                |b| {
+                    b.deliverables
+                        .insert("cap-a".into(), vec![bad_path.to_string()]);
+                },
+                "clean relative repository path",
+            );
         }
 
-        let mut unknown: serde_json::Value = serde_json::to_value(&landings).expect("value");
-        unknown["generated_by"] = serde_json::json!("someone");
-        std::fs::write(&path, unknown.to_string()).expect("write");
+        write_val("generated_by", serde_json::json!("someone"));
         assert!(read(&path).is_err());
-
         assert!(read(&dir.0.join("missing.json")).is_err());
     }
 }

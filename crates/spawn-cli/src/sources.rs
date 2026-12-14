@@ -2541,35 +2541,69 @@ mod tests {
         MissionSource, ensure_mirror, mirror_name, mirror_path, port_is_digits, restore_published,
         test_git as git,
     };
-
     use crate::push::{Pushed, push_branch};
-
     use spawn_core::id::BranchName;
-
     use spawn_core::port::{Commit, WorkspaceError, WorkspaceStore};
+    use std::path::{Path, PathBuf};
 
-    use std::path::Path;
-
-    /// A test's step between the routed commit's start and the store's
-    /// lock, given the agent.
     type Step = Box<dyn FnOnce(&str)>;
-
     thread_local! {
-        /// What [`before_store_commit`] runs on this thread, once.
-        static BEFORE_STORE: std::cell::RefCell<Option<Step>> =
-            const { std::cell::RefCell::new(None) };
+        static BEFORE_STORE: std::cell::RefCell<Option<Step>> = const { std::cell::RefCell::new(None) };
     }
 
-    /// The pause [`super::commit_routed`] makes right before the store
-    /// (R6): a test deletes the branch there, as another writer could
-    /// between a pass's first look and the store's lock.
     pub(super) fn before_store_commit(agent: &str) {
         if let Some(step) = BEFORE_STORE.with(|step| step.borrow_mut().take()) {
             step(agent);
         }
     }
 
-    /// One bare-Git mirror checkpoint of `agent`: commits a new file and updates `refs/heads/<agent>`.
+    fn tmp_base(label: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "spawn-sources-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).expect("base");
+        p
+    }
+
+    fn git_commit_in(dir: &Path, msg: &str) {
+        let s = dir.to_string_lossy();
+        git(&["-C", &s, "add", "-A"]).expect("add");
+        git(&[
+            "-C",
+            &s,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            msg,
+        ])
+        .expect("commit");
+    }
+
+    fn init_bare_source(base: &Path, name: &str, branch: &str, files: &[(&str, &str)]) -> PathBuf {
+        let seed = base.join(format!("seed-{name}"));
+        std::fs::create_dir_all(&seed).expect("seed");
+        let seed_s = seed.to_string_lossy().to_string();
+        git(&["init", "-q", &format!("--initial-branch={branch}"), &seed_s]).expect("init");
+        for (rel, body) in files {
+            let p = seed.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).expect("parent");
+            }
+            std::fs::write(&p, body).expect("write");
+        }
+        git_commit_in(&seed, "base");
+        let repo = base.join(name);
+        git(&["clone", "-q", "--bare", &seed_s, &repo.to_string_lossy()]).expect("bare");
+        repo
+    }
+
     fn checkpoint(mirror: &Path, agent: &str, file: &str) -> String {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2581,16 +2615,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&work);
         let work_s = work.to_string_lossy().to_string();
         let branch_ref = format!("refs/heads/{agent}");
-        let exists = git(&[
-            "--git-dir",
-            &mirror_s,
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &branch_ref,
-        ])
-        .is_ok();
-        let checkout_ref = if exists {
+        let checkout_ref = if rev(mirror, &branch_ref).is_some() {
             format!("refs/remotes/origin/{agent}")
         } else {
             "refs/remotes/origin/main".to_string()
@@ -2598,19 +2623,7 @@ mod tests {
         git(&["clone", "-q", &mirror_s, &work_s]).expect("clone mirror");
         git(&["-C", &work_s, "checkout", "-q", "-B", agent, &checkout_ref]).expect("checkout");
         std::fs::write(work.join(file), file).expect("write");
-        git(&["-C", &work_s, "add", "-A"]).expect("add");
-        git(&[
-            "-C",
-            &work_s,
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "-qm",
-            "work",
-        ])
-        .expect("commit");
+        git_commit_in(&work, "work");
         let oid = git(&["-C", &work_s, "rev-parse", "HEAD"]).expect("oid");
         git(&[
             "-C",
@@ -2620,38 +2633,16 @@ mod tests {
             &mirror_s,
             &format!("HEAD:{branch_ref}"),
         ])
-        .expect("push to mirror");
+        .expect("push");
         let _ = std::fs::remove_dir_all(&work);
         oid
     }
 
-    /// A source with one commit on `main` under a new `base`, and this
-    /// host's mirror of it (under `<base>/host`), with `agent_x` checkpointed
-    /// once and published: `(source, mirror)`.
-    fn published_source(base: &Path) -> (String, std::path::PathBuf) {
-        let _ = std::fs::remove_dir_all(base);
-        let seed = base.join("seed");
-        std::fs::create_dir_all(&seed).expect("seed directory");
-        let seed_path = seed.to_string_lossy().to_string();
-        git(&["init", "-q", "--initial-branch=main", &seed_path]).expect("init");
-        std::fs::write(seed.join("README.md"), "base\n").expect("write");
-        git(&["-C", &seed_path, "add", "-A"]).expect("add");
-        git(&[
-            "-C",
-            &seed_path,
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "-qm",
-            "base",
-        ])
-        .expect("commit");
-        let source = base.join("source.git").to_string_lossy().to_string();
-        git(&["clone", "-q", "--bare", &seed_path, &source]).expect("bare source");
-        let root = base.join("host");
-        let mirror = ensure_mirror(&root, Some(&source)).expect("mirror");
+    fn published_source(base: &Path) -> (String, PathBuf) {
+        let source = init_bare_source(base, "source.git", "main", &[("README.md", "base\n")])
+            .to_string_lossy()
+            .to_string();
+        let mirror = ensure_mirror(&base.join("host"), Some(&source)).expect("mirror");
         checkpoint(&mirror, "agent_x", "one.txt");
         assert_eq!(push_branch(&mirror, &source, "agent_x"), Pushed::Done);
         (source, mirror)
@@ -2659,21 +2650,15 @@ mod tests {
 
     #[test]
     fn a_source_that_names_a_transport_command_is_refused_by_spawn() {
-        let base = std::env::temp_dir().join(format!("spawn-h5-repro-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("base");
+        let base = tmp_base("h5-repro");
         let marker = base.join("ran");
         let source = format!("ext::sh -c touch% {}", marker.display());
-        let refused = ensure_mirror(&base, Some(&source)).expect_err("not a source");
-        let text = refused.to_string();
+        let text = ensure_mirror(&base, Some(&source))
+            .expect_err("not a source")
+            .to_string();
         assert!(!marker.exists());
         let _ = std::fs::remove_dir_all(&base);
-        // `git clone: …` is git's refusal (its text is localized); Spawn's
-        // own refusal names the source before any git runs.
-        assert!(
-            !text.contains("git clone:"),
-            "only git's own default stood between the source and a command: {text}"
-        );
+        assert!(!text.contains("git clone:"), "{text}");
     }
 
     #[test]
@@ -2687,7 +2672,7 @@ mod tests {
             "deploy_bot@git.example.org:team/x.git",
         ] {
             assert_eq!(
-                MissionSource::parse(good).map(|source| source.as_str().to_string()),
+                MissionSource::parse(good).map(|s| s.as_str().to_string()),
                 Ok(good.to_string()),
                 "{good}"
             );
@@ -2720,9 +2705,6 @@ mod tests {
         assert!(MissionSource::parse(&format!("/{}", "a".repeat(5000))).is_err());
     }
 
-    /// Objective 171: a URL carrying credentials is refused by name,
-    /// without repeating them; an ssh user alone, an @ in a path and an
-    /// scp-style source are no credential.
     #[test]
     fn a_source_url_carrying_credentials_is_refused_by_name() {
         let token = "ghp_171madeup0123456789abcdefghijklmnopq";
@@ -2733,18 +2715,21 @@ mod tests {
             ),
             (format!("https://{token}@git.example.org/acme/r.git"), token),
             (
-                "https://deploy:hunter171@github.com:443/acme/r.git".to_string(),
+                "https://deploy:hunter171@github.com:443/acme/r.git".into(),
                 "hunter171",
             ),
             (
-                "ssh://git:hunter171@git.example.org/acme/r.git".to_string(),
+                "ssh://git:hunter171@git.example.org/acme/r.git".into(),
                 "hunter171",
             ),
         ] {
-            let error = MissionSource::parse(&bad).expect_err(&bad);
-            assert!(error.contains("carries credentials"), "{error}");
-            assert!(error.contains("credential helper"), "{error}");
-            assert!(!error.contains(secret), "{error}");
+            let err = MissionSource::parse(&bad).expect_err(&bad);
+            assert!(
+                err.contains("carries credentials")
+                    && err.contains("credential helper")
+                    && !err.contains(secret),
+                "{err}"
+            );
         }
         for good in [
             "ssh://git@github.com/acme/widget.git",
@@ -2756,22 +2741,20 @@ mod tests {
             "git@github.com:acme/widget.git",
         ] {
             assert_eq!(
-                MissionSource::parse(good).map(|source| source.as_str().to_string()),
+                MissionSource::parse(good).map(|s| s.as_str().to_string()),
                 Ok(good.to_string()),
                 "{good}"
             );
         }
     }
 
-    /// cc-astra A76, A83 and rev-g's F1 to F3: no refusal repeats a
-    /// credential, whatever its form and whichever rule refuses it; a port
-    /// that is not digits from 1 to 65535 is refused; only a plain absolute
-    /// path is shown.
     #[test]
     fn no_refusal_repeats_a_credential_in_any_form() {
-        let opaque = "Zq81mPW04xLrT7vKjHc2NdYb";
-        let digits = "8675309123456";
-        let long = "a".repeat(4200);
+        let (opaque, digits, long) = (
+            "Zq81mPW04xLrT7vKjHc2NdYb",
+            "8675309123456",
+            "a".repeat(4200),
+        );
         let cases = [
             format!("https://{opaque}@git.example.org/acme/r.git"),
             format!("https://deploy:{digits}@git.example.org/acme/r.git"),
@@ -2801,53 +2784,63 @@ mod tests {
             format!("https://[2001:db8::1]:{opaque}/acme/r.git"),
         ];
         for bad in &cases {
-            let error = MissionSource::parse(bad).expect_err(bad);
+            let err = MissionSource::parse(bad).expect_err(bad);
             assert!(
-                !error.contains(opaque) && !error.contains(digits),
-                "{bad:?}: {error}"
+                !err.contains(opaque) && !err.contains(digits),
+                "{bad:?}: {err}"
             );
         }
-        let overlength = MissionSource::parse(&cases[2]).expect_err("overlength");
         assert_eq!(
-            overlength,
+            MissionSource::parse(&cases[2]).unwrap_err(),
             format!("a source is at most 4096 bytes, not {}", cases[2].len())
         );
-        let port = MissionSource::parse(&cases[9]).expect_err("port");
-        assert!(port.contains("port"), "{port}");
-        assert!(port.contains("scheme https://"), "{port}");
+        let port = MissionSource::parse(&cases[9]).unwrap_err();
+        assert!(
+            port.contains("port") && port.contains("scheme https://"),
+            "{port}"
+        );
         assert!(
             MissionSource::parse(&cases[13])
-                .expect_err("pasted")
+                .unwrap_err()
                 .contains("no scheme")
         );
-        // A plain absolute path is shown; ports 1 to 65535 in digits are
-        // taken, any other refused.
-        let plain = MissionSource::parse("/srv/a\u{7}b").expect_err("control");
-        assert!(plain.contains(r#""/srv/a\u{7}b""#), "{plain}");
-        for port in ["1", "22", "65535"] {
-            let good = format!("https://git.example.org:{port}/r.git");
-            assert!(MissionSource::parse(&good).is_ok(), "{good}");
-        }
-        for port in ["0", "65536", "abc", "", "00000022", "+22"] {
-            let bad = format!("https://git.example.org:{port}/r.git");
-            assert!(MissionSource::parse(&bad).is_err(), "{bad}");
+        assert!(
+            MissionSource::parse("/srv/a\u{7}b")
+                .unwrap_err()
+                .contains(r#""/srv/a\u{7}b""#)
+        );
+        for p in ["1", "22", "65535"] {
             assert!(
-                !port_is_digits(&format!("git.example.org:{port}")),
-                "{port}"
+                MissionSource::parse(&format!("https://git.example.org:{p}/r.git")).is_ok(),
+                "{p}"
             );
         }
-        assert!(!port_is_digits("[2001:db8::1]:x"));
-        assert!(!port_is_digits("[2001:db8::1"));
-        assert!(port_is_digits("git@[2001:db8::1]:22"));
+        for p in ["0", "65536", "abc", "", "00000022", "+22"] {
+            assert!(
+                MissionSource::parse(&format!("https://git.example.org:{p}/r.git")).is_err()
+                    && !port_is_digits(&format!("git.example.org:{p}")),
+                "{p}"
+            );
+        }
+        assert!(
+            !port_is_digits("[2001:db8::1]:x")
+                && !port_is_digits("[2001:db8::1")
+                && port_is_digits("git@[2001:db8::1]:22")
+        );
     }
 
     #[test]
     fn mirrors_are_named_by_source_and_unique() {
-        let a = mirror_name("https://github.com/acme/widget.git");
-        let b = mirror_name("/home/me/widget");
-        assert!(a.starts_with("widget-") && a.to_lowercase().ends_with(".git"));
-        assert!(b.starts_with("widget-"));
-        assert_ne!(a, b);
+        let (a, b) = (
+            mirror_name("https://github.com/acme/widget.git"),
+            mirror_name("/home/me/widget"),
+        );
+        assert!(
+            a.starts_with("widget-")
+                && a.to_lowercase().ends_with(".git")
+                && b.starts_with("widget-")
+                && a != b
+        );
         assert!(mirror_name("git@host:team/x y.git").starts_with("xy-"));
     }
 
@@ -2871,36 +2864,28 @@ mod tests {
             "-d",
             reference,
         ])
-        .expect("delete the ref");
+        .expect("delete ref");
     }
 
-    /// Objective 205: a branch gone from a mission's mirror is taken back
-    /// from what this host published. Nothing published: `None`. Published:
-    /// the pushed head, made the branch, and no private ref left. A branch
-    /// that is there is never moved. A source that cannot be read (R5: gone)
-    /// is an error, and leaves no branch.
     #[test]
     fn a_branch_gone_from_the_mirror_is_taken_back_from_what_was_published() {
-        let base =
-            std::env::temp_dir().join(format!("spawn-sources-take-back-{}", std::process::id()));
+        let base = tmp_base("take-back");
         let (source, mirror) = published_source(&base);
-        let pushed = rev(&mirror, "refs/heads/agent_x").expect("the published head");
+        let pushed = rev(&mirror, "refs/heads/agent_x").expect("published head");
         let private = "refs/spawn-restore/agent_x";
-
         assert_eq!(
             restore_published(&mirror, &source, "agent_y").expect("read"),
-            None,
-            "nothing published"
+            None
         );
         delete_ref(&mirror, "refs/heads/agent_x");
         assert_eq!(
             restore_published(&mirror, &source, "agent_x").expect("taken back"),
             Some(pushed.clone())
         );
-        assert_eq!(rev(&mirror, "refs/heads/agent_x"), Some(pushed.clone()));
-        assert_eq!(rev(&mirror, private), None, "no private ref left");
-
-        // There: never moved.
+        assert_eq!(
+            (rev(&mirror, "refs/heads/agent_x"), rev(&mirror, private)),
+            (Some(pushed), None)
+        );
         let main = rev(&mirror, "refs/heads/main").expect("main");
         git(&[
             "--git-dir",
@@ -2914,235 +2899,183 @@ mod tests {
             restore_published(&mirror, &source, "agent_x").expect("read"),
             None
         );
-        assert_eq!(rev(&mirror, "refs/heads/agent_x"), Some(main));
-        assert_eq!(rev(&mirror, private), None);
-
-        // The source gone: an error, and no branch.
+        assert_eq!(
+            (rev(&mirror, "refs/heads/agent_x"), rev(&mirror, private)),
+            (Some(main), None)
+        );
         delete_ref(&mirror, "refs/heads/agent_x");
         let away = format!("{source}.away");
-        std::fs::rename(&source, &away).expect("move the source away");
-        assert!(restore_published(&mirror, &source, "agent_x").is_err());
-        assert_eq!(rev(&mirror, "refs/heads/agent_x"), None);
-        std::fs::rename(&away, &source).expect("move it back");
+        std::fs::rename(&source, &away).expect("move away");
+        assert!(
+            restore_published(&mirror, &source, "agent_x").is_err()
+                && rev(&mirror, "refs/heads/agent_x").is_none()
+        );
+        std::fs::rename(&away, &source).expect("move back");
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A bare repository whose `main` holds a README and a source file.
-    fn backend_repo(base: &Path) -> std::path::PathBuf {
-        let seed = base.join("seed");
-        std::fs::create_dir_all(seed.join("src")).expect("seed directory");
-        let seed_path = seed.to_string_lossy().to_string();
-        git(&["init", "-q", "--initial-branch=main", &seed_path]).expect("init");
-        std::fs::write(seed.join("README.md"), "base\n").expect("write");
-        std::fs::write(seed.join("src/lib.rs"), "fn lib() {}\n").expect("write");
-        git(&["-C", &seed_path, "add", "-A"]).expect("add");
-        git(&["-C", &seed_path, "commit", "-qm", "base"]).expect("commit");
-        let repo = base.join("default.git");
-        git(&["clone", "-q", "--bare", &seed_path, &repo.to_string_lossy()]).expect("bare");
-        repo
+    fn backend_repo(base: &Path) -> PathBuf {
+        init_bare_source(
+            base,
+            "default.git",
+            "main",
+            &[("README.md", "base\n"), ("src/lib.rs", "fn lib() {}\n")],
+        )
     }
 
-    /// D6: a source that has no `refs/heads/main` is refused at the clone
-    /// and at the refresh, by name; nothing follows its `HEAD`.
     #[test]
     fn a_source_without_main_is_refused_never_followed_at_head() {
-        let base = std::env::temp_dir().join(format!(
-            "spawn-sources-no-main-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = tmp_base("no-main");
         let seed = base.join("trunk-only");
-        std::fs::create_dir_all(&seed).expect("seed directory");
-        let seed_path = seed.to_string_lossy().to_string();
-        git(&["init", "-q", "--initial-branch=trunk", &seed_path]).expect("init");
+        std::fs::create_dir_all(&seed).expect("seed");
+        let seed_s = seed.to_string_lossy().to_string();
+        git(&["init", "-q", "--initial-branch=trunk", &seed_s]).expect("init");
         std::fs::write(seed.join("TRUNK_ONLY_MARKER.txt"), "z\n").expect("write");
-        git(&["-C", &seed_path, "add", "-A"]).expect("add");
-        git(&[
-            "-C",
-            &seed_path,
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "-qm",
-            "trunk only",
-        ])
-        .expect("commit");
-
+        git_commit_in(&seed, "trunk only");
         let root = base.join("root");
-        let error =
-            ensure_mirror(&root, Some(&seed_path)).expect_err("a source with no main is refused");
-        let message = error.to_string();
-        assert!(message.contains(&seed_path), "{message}");
-        assert!(message.contains("refs/heads/main"), "{message}");
-        let mirror = mirror_path(&root, Some(&seed_path)).expect("mirror path");
+        let msg = ensure_mirror(&root, Some(&seed_s))
+            .expect_err("no main")
+            .to_string();
         assert!(
-            !mirror.exists(),
-            "the refused clone leaves no mirror behind: {}",
-            mirror.display()
+            msg.contains(&seed_s) && msg.contains("refs/heads/main"),
+            "{msg}"
         );
-
-        // A source read again by a refresh is refused the same way.
-        let error = super::refresh(&mirror, &seed_path).expect_err("refresh refuses too");
+        let mirror = mirror_path(&root, Some(&seed_s)).expect("mirror path");
+        assert!(!mirror.exists(), "{}", mirror.display());
+        let err = super::refresh(&mirror, &seed_s).expect_err("refresh refuses");
         assert!(
-            matches!(&error, super::MainUnread::NoMain(source) if *source == seed_path),
-            "{error}"
+            matches!(&err, super::MainUnread::NoMain(s) if *s == seed_s),
+            "{err}"
         );
-        let message = error.to_string();
-        assert!(message.contains(&seed_path), "{message}");
-        assert!(message.contains("refs/heads/main"), "{message}");
+        assert!(err.to_string().contains(&seed_s) && err.to_string().contains("refs/heads/main"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// The Git backend through [`MissionWorkspaces`], for an agent no mission
-    /// owns (routed to the default store): mount, cancelled mount, hold,
-    /// checkpoint, set-aside (waiting, then made, then the same answer again)
-    /// and unmount. (Native D6 lifecycle is covered by
-    /// `mission_workspaces_d6_native_lifecycle_with_l1_tmpfs_and_zero_git`.)
+    fn connect_test_store(
+        name: &str,
+    ) -> (
+        spawn_postgres::testing::TestSchema,
+        std::sync::Arc<spawn_postgres::PostgresStore>,
+    ) {
+        let schema = spawn_postgres::testing::TestSchema::new(name);
+        let store = std::sync::Arc::new(schema.store());
+        (schema, store)
+    }
+
+    fn check_refused<T: std::fmt::Debug>(name: &str, res: &Result<T, WorkspaceError>, want: &str) {
+        assert!(
+            matches!(res, Err(WorkspaceError::Refused { code, .. }) if code == want),
+            "{name}: {res:?}"
+        );
+    }
+
     #[test]
-    #[allow(clippy::too_many_lines)] // one backend's whole run, step by step
     fn every_engine_runs_alike_through_the_mission_store() {
         use crate::config::{Probes, WorkspaceBackend, WorkspaceSettings};
         use spawn_core::port::{MOUNT_CANCELLED, SetAside, UNMOUNT_IN_USE};
-        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
-            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
-        );
-        let schema = spawn_postgres::testing::TestSchema::new("backends");
-        let store = std::sync::Arc::new(
-            spawn_postgres::PostgresStore::connect_in_schema_with_options(
-                &url,
-                &schema,
-                &spawn_postgres::testing::test_connect_options(),
-            )
-            .expect("connect and migrate"),
-        );
-        let base =
-            std::env::temp_dir().join(format!("spawn-sources-backends-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let repo = backend_repo(&base);
-        let configured = WorkspaceBackend::D6;
-        let root = base.join("d6");
+        let (_schema, store) = connect_test_store("backends");
+        let base = tmp_base("backends");
+        let (repo, root) = (backend_repo(&base), base.join("d6"));
         let settings = WorkspaceSettings::resolve(
-            configured,
+            WorkspaceBackend::D6,
             &root,
             &Probes::host(),
             spawn_host::DEFAULT_MAX_FILE_BYTES,
         )
-        .expect("resolve d6");
+        .expect("resolve");
         let name = settings.active.name();
-        let cas_dir = settings.d6.effective_cas_dir(&root);
-        let cas = std::sync::Arc::new(spawn_host::CasMerkleStore::open(&cas_dir).expect("cas"));
-        let seed_ledger = super::PostgresRefLedger::new(std::sync::Arc::clone(&store));
+        let cas = std::sync::Arc::new(
+            spawn_host::CasMerkleStore::open(settings.d6.effective_cas_dir(&root)).expect("cas"),
+        );
         spawn_host::GitBorderAdapter::new()
             .import_bare_repo(
                 &cas,
-                &seed_ledger,
+                &super::PostgresRefLedger::new(store.clone()),
                 &repo.to_string_lossy(),
                 &repo,
                 "seed backend test",
             )
-            .expect("import bare repo into d6");
-        let workspaces = settings.one_shot(&repo, &root, store.clone());
+            .expect("import bare repo");
+        let ws_store = settings.one_shot(&repo, &root, store);
         let agent = format!("agent_backend_{name}");
         let branch = BranchName::new(agent.as_str()).expect("branch");
-        workspaces.ensure_branch(&branch, None).expect("branch");
-        let cancelled = workspaces.mount_when(&branch, &|| Err("not now".to_string()));
-        assert!(
-            matches!(&cancelled, Err(WorkspaceError::Refused { code, .. }) if code == MOUNT_CANCELLED),
-            "{name}: {cancelled:?}"
+        ws_store.ensure_branch(&branch, None).expect("branch");
+        check_refused(
+            name,
+            &ws_store.mount_when(&branch, &|| Err("not now".into())),
+            MOUNT_CANCELLED,
         );
-        let workspace = workspaces.mount_when(&branch, &|| Ok(())).expect("mount");
-        assert!(workspaces.is_mounted(&workspace), "{name}");
-        assert!(workspaces.hold(&workspace).is_some(), "{name}");
-        let routed = workspaces.route(&agent).expect("routed");
-        assert_eq!(routed.store.backend_name(), name);
-        assert!(routed.mirror.is_none(), "no mission: the default store");
-        let view = std::path::PathBuf::from(workspace.path());
+        let ws = ws_store.mount_when(&branch, &|| Ok(())).expect("mount");
+        assert!(ws_store.is_mounted(&ws) && ws_store.hold(&ws).is_some());
+        let routed = ws_store.route(&agent).expect("routed");
+        assert!(routed.store.backend_name() == name && routed.mirror.is_none());
+        let view = PathBuf::from(ws.path());
         std::fs::write(view.join("README.md"), "changed\n").expect("write");
         std::fs::create_dir_all(view.join("target/.transcripts")).expect("target");
         std::fs::write(view.join("target/.transcripts/t.jsonl"), "{}\n").expect("write");
         assert!(matches!(
-            workspaces.commit(&workspace, "work").expect("commit"),
+            ws_store.commit(&ws, "work").expect("commit"),
             Commit::Created(_)
         ));
         std::fs::write(view.join("loose.txt"), "loose\n").expect("write");
-
-        let waits = workspaces.set_aside_when(&branch, None, "spawn: set aside #1", &|| {
-            Err("a turn runs".to_string())
-        });
-        assert!(
-            matches!(&waits, Err(WorkspaceError::Refused { code, .. }) if code == spawn_host::SET_ASIDE_WAITS),
-            "{name}: {waits:?}"
+        let msg = "spawn: set aside #1";
+        check_refused(
+            name,
+            &ws_store.set_aside_when(&branch, None, msg, &|| Err("a turn runs".into())),
+            spawn_host::SET_ASIDE_WAITS,
         );
-        assert!(view.join("loose.txt").is_file(), "{name}: nothing changed");
-        let made = workspaces
-            .set_aside_when(&branch, None, "spawn: set aside #1", &|| Ok(()))
+        assert!(view.join("loose.txt").is_file());
+        let made = ws_store
+            .set_aside_when(&branch, None, msg, &|| Ok(()))
             .expect("set aside");
         let SetAside::Created { commit, files, .. } = &made else {
             panic!("{name}: {made:?}");
         };
-        assert_eq!(files, &["README.md", "loose.txt"], "{name}");
+        assert_eq!(files, &["README.md", "loose.txt"]);
         let d6 = routed.store.d6_workspace();
-        let main_snap = d6.main_snapshot().expect("main").expect("main exists");
-        let aside_snap = d6.resolve_snapshot(commit.as_str()).expect("aside snap");
-        assert_eq!(aside_snap.tree, main_snap.tree, "{name}");
         assert_eq!(
-            std::fs::read_to_string(view.join("README.md")).expect("read"),
-            "base\n",
-            "{name}"
-        );
-        assert!(!view.join("loose.txt").exists(), "{name}");
-        // The transcript under the build output is never touched.
-        assert!(view.join("target/.transcripts/t.jsonl").is_file(), "{name}");
-        assert_eq!(
-            workspaces
-                .set_aside_when(&branch, None, "spawn: set aside #1", &|| Ok(()))
-                .expect("again"),
-            made,
-            "{name}"
+            d6.resolve_snapshot(commit.as_str()).expect("aside").tree,
+            d6.main_snapshot().expect("main").expect("main").tree
         );
         assert_eq!(
-            workspaces.commit(&workspace, "idle").expect("commit"),
-            Commit::Unchanged,
-            "{name}"
+            std::fs::read_to_string(view.join("README.md")).unwrap(),
+            "base\n"
         );
-        let busy = workspaces.unmount_when(&workspace, &|| {
+        assert!(
+            !view.join("loose.txt").exists() && view.join("target/.transcripts/t.jsonl").is_file()
+        );
+        assert_eq!(
+            ws_store
+                .set_aside_when(&branch, None, msg, &|| Ok(()))
+                .unwrap(),
+            made
+        );
+        assert_eq!(ws_store.commit(&ws, "idle").unwrap(), Commit::Unchanged);
+        let busy = ws_store.unmount_when(&ws, &|| {
             Err(WorkspaceError::Refused {
-                code: UNMOUNT_IN_USE.to_string(),
-                message: "in use".to_string(),
+                code: UNMOUNT_IN_USE.into(),
+                message: "in use".into(),
             })
         });
-        assert!(busy.is_err() && workspaces.is_mounted(&workspace), "{name}");
+        assert!(busy.is_err() && ws_store.is_mounted(&ws));
         std::fs::remove_dir_all(view.join("target")).expect("clean");
-        workspaces
-            .unmount_when(&workspace, &|| Ok(()))
-            .expect("unmount");
-        assert!(!workspaces.is_mounted(&workspace), "{name}");
+        ws_store.unmount_when(&ws, &|| Ok(())).expect("unmount");
+        assert!(!ws_store.is_mounted(&ws));
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn mission_workspaces_d6_native_lifecycle_with_l1_tmpfs_and_zero_git() {
         use crate::config::{D6RuntimeConfig, Probes, WorkspaceBackend, WorkspaceSettings};
-
         let schema = spawn_postgres::testing::TestSchema::new("mw_d6_native");
         let store = std::sync::Arc::new(schema.store());
-        let base = std::env::temp_dir().join(format!(
-            "spawn-sources-d6-native-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let tmpfs_dir = std::path::PathBuf::from(format!(
+        let base = tmp_base("d6-native");
+        let tmpfs_dir = PathBuf::from(format!(
             "/dev/shm/spawn-d6-step7-mw-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
-        let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&tmpfs_dir);
-        std::fs::create_dir_all(&base).expect("base");
-
         let root = base.join("d6-root");
         let settings = WorkspaceSettings::resolve(
             WorkspaceBackend::D6,
@@ -3157,7 +3090,6 @@ mod tests {
             tmpfs_budget_mb: Some(128),
         });
         settings.claim(&root).expect("claim d6");
-
         let mission = store
             .mission_add(
                 "d6 native mission",
@@ -3168,25 +3100,23 @@ mod tests {
         let _ = store
             .task_assign(mission, "ephemeral", "agent_mw_d6", "d6 work", "default")
             .expect("task_assign");
-
-        let default_proj = base.join("nonexistent-default.git");
         let factory = settings.factory(&root);
-        let workspaces =
-            super::MissionWorkspaces::new(&factory(&default_proj), &root, store.clone(), factory);
+        let workspaces = super::MissionWorkspaces::new(
+            &factory(&base.join("nonexistent-default.git")),
+            &root,
+            store.clone(),
+            factory,
+        );
         let branch = BranchName::new("agent_mw_d6").expect("branch");
         workspaces
             .ensure_branch(&branch, None)
             .expect("ensure_branch");
         let ws = workspaces.mount_when(&branch, &|| Ok(())).expect("mount");
-        assert!(workspaces.is_mounted(&ws));
         assert!(
-            Path::new(ws.path()).starts_with(spawn_host::canonical_root(&tmpfs_dir)),
-            "expected L1 tmpfs mount under {}, got {}",
-            tmpfs_dir.display(),
-            ws.path()
+            workspaces.is_mounted(&ws)
+                && Path::new(ws.path()).starts_with(spawn_host::canonical_root(&tmpfs_dir))
+                && workspaces.hold(&ws).is_some()
         );
-        assert!(workspaces.hold(&ws).is_some());
-
         std::fs::write(
             Path::new(ws.path()).join("lib.rs"),
             "pub fn ok() -> bool { true }\n",
@@ -3201,96 +3131,58 @@ mod tests {
             Commit::Unchanged
         );
         let routed = workspaces.route(branch.as_str()).expect("routed");
-        assert_eq!(routed.store.backend_name(), "d6");
-        assert!(routed.store.d6_workspace().l1_policy().is_some());
-        assert!(routed.store.d6_l1_reserved_bytes() > 0);
         assert!(
-            !root.join(".sources").exists(),
-            "native D6 route must never clone git mirrors under .sources"
+            routed.store.backend_name() == "d6"
+                && routed.store.d6_workspace().l1_policy().is_some()
+                && routed.store.d6_l1_reserved_bytes() > 0
+                && !root.join(".sources").exists()
         );
         workspaces.unmount_when(&ws, &|| Ok(())).expect("unmount");
-        assert!(!workspaces.is_mounted(&ws));
-        assert!(!store.list_refs(None).expect("list_refs").is_empty());
-
+        assert!(
+            !workspaces.is_mounted(&ws) && !store.list_refs(None).expect("list_refs").is_empty()
+        );
         let _ = std::fs::remove_dir_all(&tmpfs_dir);
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A bare source repository under `base` whose `refs/heads/main` holds
-    /// one commit: the source and that commit.
     fn seeded_source(base: &Path) -> (String, String) {
-        let git = |arguments: &[&str]| super::test_git(arguments).expect("git");
-        let seed = base.join("seed").to_string_lossy().to_string();
-        git(&["init", "-q", "--initial-branch=main", &seed]);
-        std::fs::write(base.join("seed/README.md"), "base\n").expect("write");
-        git(&["-C", &seed, "add", "-A"]);
-        git(&[
-            "-C",
-            &seed,
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "--no-gpg-sign",
-            "-qm",
-            "base",
-        ]);
-        let source = base.join("source.git").to_string_lossy().to_string();
-        git(&["clone", "-q", "--bare", &seed, &source]);
-        let head = git(&["--git-dir", &source, "rev-parse", "refs/heads/main"]);
+        let source = init_bare_source(base, "source.git", "main", &[("README.md", "base\n")])
+            .to_string_lossy()
+            .to_string();
+        let head = git(&["--git-dir", &source, "rev-parse", "refs/heads/main"]).expect("head");
         (source, head)
     }
 
-    /// The names in `root`'s `.sources`.
     fn sources_names(root: &Path) -> Vec<String> {
         std::fs::read_dir(root.join(".sources"))
             .expect(".sources")
-            .map(|entry| {
-                entry
-                    .expect("an entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect()
     }
 
-    /// A link where the mirror goes, even to a whole repository holding
-    /// `refs/heads/main`, is no mirror of this root's: a clone replaces the
-    /// link, and the repository it pointed at is left as it was. A link
-    /// where the publishing lock goes is never opened through: the mirror
-    /// is refused, and the file it points at keeps its bytes.
     #[test]
     fn links_where_the_mirror_or_its_lock_goes_are_never_followed() {
-        let base = std::env::temp_dir().join(format!(
-            "spawn-sources-linked-mirror-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("base");
+        let base = tmp_base("linked-mirror");
         let (source, head) = seeded_source(&base);
         let elsewhere = base.join("elsewhere.git").to_string_lossy().to_string();
-        super::test_git(&["clone", "-q", "--bare", &source, &elsewhere]).expect("clone");
+        git(&["clone", "-q", "--bare", &source, &elsewhere]).expect("clone");
         std::fs::write(Path::new(&elsewhere).join("marker"), "elsewhere\n").expect("marker");
         let root = base.join("root");
-        let mirror = super::mirror_path(&root, Some(&source)).expect("the mirror's path");
+        let mirror = mirror_path(&root, Some(&source)).expect("mirror path");
         let timeout = std::time::Duration::from_secs(30);
-
         std::fs::create_dir_all(root.join(".sources")).expect(".sources");
-        std::os::unix::fs::symlink(&elsewhere, &mirror).expect("a linked mirror");
+        std::os::unix::fs::symlink(&elsewhere, &mirror).expect("linked mirror");
         assert!(!super::mirror_ready(&mirror));
-        let replaced =
-            super::ensure_mirror_within(&root, Some(&source), timeout).expect("replaced");
-        assert_eq!(replaced, mirror);
-        let meta = std::fs::symlink_metadata(&mirror).expect("the mirror");
-        assert!(meta.is_dir() && !meta.file_type().is_symlink(), "{meta:?}");
+        assert_eq!(
+            super::ensure_mirror_within(&root, Some(&source), timeout).expect("replaced"),
+            mirror
+        );
+        let meta = std::fs::symlink_metadata(&mirror).expect("mirror");
+        assert!(meta.is_dir() && !meta.file_type().is_symlink() && !mirror.join("marker").exists());
         assert_eq!(
             super::ref_commit(&mirror, "refs/heads/main"),
             Some(head.clone())
         );
-        assert!(!mirror.join("marker").exists());
         assert_eq!(
             std::fs::read_to_string(Path::new(&elsewhere).join("marker")).expect("kept"),
             "elsewhere\n"
@@ -3299,46 +3191,30 @@ mod tests {
             super::ref_commit(Path::new(&elsewhere), "refs/heads/main"),
             Some(head)
         );
-        assert_eq!(sources_names(&root).len(), 1, "{:?}", sources_names(&root));
-
-        std::fs::remove_dir_all(root.join(".sources")).expect("remove .sources");
+        assert_eq!(sources_names(&root).len(), 1);
+        std::fs::remove_dir_all(root.join(".sources")).expect("rm .sources");
         let kept = base.join("kept.txt");
         std::fs::write(&kept, "keep\n").expect("kept");
         let lock = super::mirror_lock_path(&root, &mirror);
-        std::fs::remove_file(&lock).expect("the lock file");
-        std::os::unix::fs::symlink(&kept, &lock).expect("a linked lock");
-        let refused = super::ensure_mirror_within(&root, Some(&source), timeout);
-        assert!(refused.is_err(), "{refused:?}");
+        std::fs::remove_file(&lock).expect("lock");
+        std::os::unix::fs::symlink(&kept, &lock).expect("linked lock");
+        assert!(super::ensure_mirror_within(&root, Some(&source), timeout).is_err());
         assert_eq!(std::fs::read_to_string(&kept).expect("kept"), "keep\n");
-        assert!(std::fs::symlink_metadata(&mirror).is_err(), "no mirror");
+        assert!(std::fs::symlink_metadata(&mirror).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A mirror that is a link to another repository holding the agent's
-    /// branch, worker ref and main at a commit of its own is never taken at
-    /// its word: a fork does not
-    /// read the branch there as existing (the mirror is cloned over, and
-    /// the branch starts from the source's main), and an unmount pushes
-    /// nothing from it to the source.
     #[test]
     fn a_linked_mirror_is_never_read_at_a_fork_or_pushed_from_at_an_unmount() {
-        let base =
-            crate::sources::test_scratch::ScratchBase::wrap(std::env::temp_dir().join(format!(
-                "spawn-sources-linked-mirror-reads-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            )));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("base");
+        let base = crate::sources::test_scratch::ScratchBase::wrap(tmp_base("linked-mirror-reads"));
         let mission = mission_on_source(&base, "mw_linked_mirror_reads");
         let agent = mission.agent.as_str();
-        let main = super::ref_commit(Path::new(&mission.source), "refs/heads/main")
-            .expect("the source's main");
+        let main = super::ref_commit(Path::new(&mission.source), "refs/heads/main").expect("main");
         let worker_ref = spawn_host::workspace_rules::worker_head_ref(agent);
         let elsewhere = base.join("elsewhere.git");
         let path = elsewhere.to_string_lossy().to_string();
-        super::test_git(&["clone", "-q", "--bare", &mission.source, &path]).expect("clone");
-        let theirs = super::test_git(&[
+        git(&["clone", "-q", "--bare", &mission.source, &path]).expect("clone");
+        let theirs = git(&[
             "--git-dir",
             &path,
             "-c",
@@ -3352,67 +3228,60 @@ mod tests {
             "-m",
             "elsewhere",
         ])
-        .expect("a commit elsewhere");
-        for reference in [
-            "refs/heads/main".to_string(),
+        .expect("commit");
+        for r in [
+            "refs/heads/main".into(),
             format!("refs/heads/{agent}"),
             worker_ref.clone(),
         ] {
-            super::test_git(&["--git-dir", &path, "update-ref", &reference, &theirs])
-                .expect("a ref elsewhere");
+            git(&["--git-dir", &path, "update-ref", &r, &theirs]).expect("ref");
         }
-        let mirror = super::mirror_path(&mission.root, Some(&mission.source)).expect("mirror");
+        let mirror = mirror_path(&mission.root, Some(&mission.source)).expect("mirror");
         let link = || {
-            std::fs::create_dir_all(mirror.parent().expect("the mirror's parent"))
-                .expect(".sources");
-            std::os::unix::fs::symlink(&elsewhere, &mirror).expect("a linked mirror");
+            std::fs::create_dir_all(mirror.parent().expect("parent")).expect(".sources");
+            std::os::unix::fs::symlink(&elsewhere, &mirror).expect("linked mirror");
         };
-
         link();
         let branch = BranchName::new(agent).expect("branch");
         mission
             .workspaces
             .ensure_branch(&branch, None)
             .expect("forked");
-        assert!(super::mirror_ready(&mirror), "cloned over the link");
-        let head = mission
-            .workspaces
-            .branch_head(&branch)
-            .expect("read")
-            .expect("a head");
-        assert_eq!(head.as_str(), main, "from the source's main");
-
+        assert!(super::mirror_ready(&mirror));
+        assert_eq!(
+            mission
+                .workspaces
+                .branch_head(&branch)
+                .expect("read")
+                .expect("head")
+                .as_str(),
+            main
+        );
         let ws = mission
             .workspaces
             .mount_when(&branch, &|| Ok(()))
             .expect("mount");
-        std::fs::remove_dir_all(&mirror).expect("the mirror goes");
+        std::fs::remove_dir_all(&mirror).expect("rm mirror");
         link();
         mission.workspaces.unmount(&ws).expect("unmounted");
         assert_eq!(
             super::ref_commit(Path::new(&mission.source), &worker_ref),
-            None,
-            "nothing pushed from the linked repository"
+            None
         );
         assert_eq!(super::ref_commit(&elsewhere, &worker_ref), Some(theirs));
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A mission on a [`seeded_source`] under `base`, and the agent whose
-    /// first task binds its workspace to it, under a D6 root claimed there.
     struct OnSource {
         workspaces: super::MissionWorkspaces,
-        root: std::path::PathBuf,
+        root: PathBuf,
         source: String,
         agent: String,
-        /// Dropped last, after the store the workspaces hold.
         _schema: spawn_postgres::testing::TestSchema,
     }
 
-    /// [`OnSource`] for the test `label` names.
     fn mission_on_source(base: &Path, label: &str) -> OnSource {
         use crate::config::{Probes, WorkspaceBackend, WorkspaceSettings};
-
         let schema = spawn_postgres::testing::TestSchema::new(label);
         let store = std::sync::Arc::new(schema.store());
         let (source, _) = seeded_source(base);
@@ -3431,11 +3300,10 @@ mod tests {
         let task = store
             .task_assign(mission, "ephemeral", "agent_on_source", "work", "default")
             .expect("task_assign");
-        let facts = store
-            .task_remote_facts(task)
-            .expect("read")
-            .expect("the task");
-        let agent = facts["agent_id"].as_str().expect("an agent").to_string();
+        let agent = store.task_remote_facts(task).expect("read").expect("task")["agent_id"]
+            .as_str()
+            .expect("agent")
+            .to_string();
         let factory = settings.factory(&root);
         let workspaces = super::MissionWorkspaces::new(
             &factory(&base.join("default.git")),
@@ -3452,8 +3320,7 @@ mod tests {
         }
     }
 
-    struct TempDirGuard(std::path::PathBuf);
-
+    struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -3473,43 +3340,39 @@ mod tests {
             .expect("ensure_branch");
         let routed = workspaces.route(branch.as_str()).expect("routed");
         assert_eq!(routed.store.max_file_bytes(), 1 << 20, "{backend}");
-
         let ws = workspaces.mount(&branch).expect("mount");
-        let ws_dir = std::path::PathBuf::from(ws.path());
+        let ws_dir = PathBuf::from(ws.path());
         std::fs::write(ws_dir.join(small_file), "ok\n").expect("write small");
         std::fs::write(ws_dir.join(big_file), vec![b'B'; 2 << 20]).expect("write big");
-        let Commit::Created(_) = workspaces.commit(&ws, "cap check").expect("commit") else {
-            panic!("{backend}: expected Commit::Created");
-        };
-
-        let notices = workspaces.notices(&ws);
-        assert_eq!(notices.len(), 1, "{backend}: {notices:?}");
         assert!(
-            notices[0].starts_with(&format!("{big_file} (2 MiB) is over the 1 MiB cap")),
+            matches!(
+                workspaces.commit(&ws, "cap check").expect("commit"),
+                Commit::Created(_)
+            ),
+            "{backend}"
+        );
+        let notices = workspaces.notices(&ws);
+        assert!(
+            notices.len() == 1
+                && notices[0].starts_with(&format!("{big_file} (2 MiB) is over the 1 MiB cap")),
             "{backend}: {notices:?}"
         );
-
-        let primary_records =
+        let recs =
             spawn_host::workspace_rules::oversized_record(routed.store.root(), branch.as_str());
-        assert_eq!(primary_records.len(), 1, "{backend}: {primary_records:?}");
-        assert_eq!(primary_records[0].path.as_str(), Some(big_file));
-        assert_eq!(primary_records[0].size, 2 << 20);
-
+        assert!(
+            recs.len() == 1 && recs[0].path.as_str() == Some(big_file) && recs[0].size == 2 << 20,
+            "{backend}: {recs:?}"
+        );
         let d6 = routed.store.d6_workspace();
         let snap = d6
             .branch_snapshot(branch.as_str())
-            .expect("branch_snapshot")
-            .expect("snapshot present");
-        let flat = d6.store().flatten_tree(&snap.tree).expect("flatten_tree");
+            .expect("snap")
+            .expect("present");
+        let flat = d6.store().flatten_tree(&snap.tree).expect("flatten");
         assert!(
-            flat.contains_key(small_file.as_bytes()),
-            "{backend}: missing {small_file}"
+            flat.contains_key(small_file.as_bytes()) && !flat.contains_key(big_file.as_bytes()),
+            "{backend}"
         );
-        assert!(
-            !flat.contains_key(big_file.as_bytes()),
-            "{backend}: committed oversized {big_file}"
-        );
-
         workspaces.unmount(&ws).expect("unmount");
     }
 
@@ -3517,54 +3380,34 @@ mod tests {
     fn workspace_max_file_mb_enforced_through_from_env_and_mission_workspaces_across_backends() {
         const CHILD_ENV: &str = "SPAWN_TEST_MAX_FILE_CAP_BACKEND";
         const CAP_TEST: &str = "sources::tests::workspace_max_file_mb_enforced_through_from_env_and_mission_workspaces_across_backends";
-
-        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
-            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
-        );
-
+        let _ = std::env::var("SPAWN_TEST_DATABASE_URL").expect("SPAWN_TEST_DATABASE_URL");
         let Ok(backend) = std::env::var(CHILD_ENV) else {
-            let exe = std::env::current_exe().expect("current_exe");
-            let backend = "d6";
-            let mut cmd = std::process::Command::new(&exe);
-            cmd.args(["--exact", CAP_TEST, "--nocapture"])
-                .env(CHILD_ENV, backend)
-                .env("SPAWN_WORKSPACE_BACKEND", backend)
+            let out = std::process::Command::new(std::env::current_exe().expect("exe"))
+                .args(["--exact", CAP_TEST, "--nocapture"])
+                .env(CHILD_ENV, "d6")
+                .env("SPAWN_WORKSPACE_BACKEND", "d6")
                 .env("SPAWN_MAX_FILE_MB", "1")
                 .env_remove("SPAWN_D6_CAS_DIR")
                 .env_remove("SPAWN_D6_TMPFS_ROOT")
-                .env_remove("SPAWN_D6_TMPFS_BUDGET_MB");
-            let out = cmd.output().expect("spawn child cap check");
+                .env_remove("SPAWN_D6_TMPFS_BUDGET_MB")
+                .output()
+                .expect("spawn child");
             assert!(
                 out.status.success(),
-                "backend={backend} failed:\nstdout:\n{}\nstderr:\n{}",
+                "stdout:\n{}\nstderr:\n{}",
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
             return;
         };
-
-        let schema = spawn_postgres::testing::TestSchema::new("mw_max_file_cap");
-        let store = std::sync::Arc::new(
-            spawn_postgres::PostgresStore::connect_in_schema_with_options(
-                &url,
-                &schema,
-                &spawn_postgres::testing::test_connect_options(),
-            )
-            .expect("connect"),
-        );
-        let base = TempDirGuard(std::env::temp_dir().join(format!(
-            "spawn-sources-cap-{backend}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        )));
-        std::fs::create_dir_all(&base.0).expect("mkdir base");
-        let repo = backend_repo(&base.0);
-        let root = base.0.join("ws-root");
-
+        let (_schema, store) = connect_test_store("mw_max_file_cap");
+        let base = TempDirGuard(tmp_base(&format!("cap-{backend}")));
+        let (repo, root) = (backend_repo(&base.0), base.0.join("ws-root"));
         let settings = crate::config::WorkspaceSettings::from_env(&root).expect("from_env");
-        assert_eq!(settings.max_file_bytes, 1 << 20, "{backend}");
-        assert_eq!(settings.active.name(), backend);
-
+        assert_eq!(
+            (settings.max_file_bytes, settings.active.name()),
+            (1 << 20, backend.as_str())
+        );
         let factory = settings.factory(&root);
         let workspaces =
             super::MissionWorkspaces::new(&factory(&repo), &root, store.clone(), factory);
@@ -3575,7 +3418,6 @@ mod tests {
             "small.txt",
             "big.bin",
         );
-
         let one_shot = settings.one_shot(&repo, &root, store);
         verify_max_file_cap_on_branch(
             &one_shot,
@@ -3587,110 +3429,62 @@ mod tests {
     }
 }
 
-/// Test-only registry and RAII guards for detached `spawn-export-retry`
-/// actors.
-///
-/// `MissionWorkspaces::retry_export_in_background` spawns detached retry
-/// threads whose first action after their backoff re-enters mirror setup and
-/// can recreate a scratch root *after* the owning test removed its base
-/// directory; the thread's `JoinHandle` is otherwise dropped and the actor is
-/// never drained. Tests wrap their base in [`ScratchBase`] (or, for the
-/// shared `world()`/`world_git_push()` fixtures, receive the wrapped base as
-/// the first tuple element); when the owning scope ends the guard joins every
-/// registered actor whose root is a component-wise descendant of the base and
-/// then removes the tree through `spawn_host::scratch::remove_tree`, so a
-/// real removal errno surfaces instead of being discarded.
 #[cfg(test)]
 pub(crate) mod test_scratch {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
     use std::thread::JoinHandle;
 
-    /// One registered detached retry actor: its scratch root and join handle.
-    type RetryActor = (PathBuf, JoinHandle<()>);
+    type RetryActors = Mutex<Vec<(PathBuf, JoinHandle<()>)>>;
+    static RETRY_ACTORS: OnceLock<RetryActors> = OnceLock::new();
 
-    static RETRY_ACTORS: OnceLock<Mutex<Vec<RetryActor>>> = OnceLock::new();
-
-    /// Register a detached export-retry actor rooted at `root`.
     pub(crate) fn register_retry(root: &Path, handle: JoinHandle<()>) {
-        let actors = RETRY_ACTORS.get_or_init(|| Mutex::new(Vec::new()));
-        let mut actors = actors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        actors.push((root.to_path_buf(), handle));
+        super::lock_unpoison(RETRY_ACTORS.get_or_init(|| Mutex::new(Vec::new())))
+            .push((root.to_path_buf(), handle));
     }
 
-    /// Join and drop every registered retry actor whose root lies under
-    /// `base`. Matching is component-wise (`Path::starts_with`), so
-    /// `spawn-merge-prior-fork-<pid>` never drains actors of the sibling
-    /// `spawn-merge-prior-fork-conflict-<pid>` base.
-    fn join_retry_under(base: &Path) {
-        let Some(actors) = RETRY_ACTORS.get() else {
-            return;
-        };
-        let mine = {
-            let mut actors = actors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut mine = Vec::new();
-            let mut kept = Vec::with_capacity(actors.len());
-            for (root, handle) in std::mem::take(&mut *actors) {
-                if root.starts_with(base) {
-                    mine.push(handle);
-                } else {
-                    kept.push((root, handle));
-                }
-            }
-            *actors = kept;
-            mine
-        };
-        for handle in mine {
-            // Each actor performs bounded git/FS work and at most five
-            // bounded backoff sleeps; joining makes teardown deterministic.
-            let _ = handle.join();
-        }
-    }
-
-    /// Quiesce retry actors rooted under `base`, then remove the tree. A
-    /// path already gone is `Ok`; any other removal error is returned so the
-    /// caller can surface the actual errno.
     pub(crate) fn remove(base: &Path) -> std::io::Result<()> {
-        join_retry_under(base);
+        if let Some(actors) = RETRY_ACTORS.get() {
+            let mine: Vec<_> = {
+                let mut guard = super::lock_unpoison(actors);
+                let (mut mine, mut kept) = (Vec::new(), Vec::with_capacity(guard.len()));
+                for (root, handle) in std::mem::take(&mut *guard) {
+                    if root.starts_with(base) {
+                        mine.push(handle);
+                    } else {
+                        kept.push((root, handle));
+                    }
+                }
+                *guard = kept;
+                mine
+            };
+            for handle in mine {
+                let _ = handle.join();
+            }
+        }
         spawn_host::scratch::remove_tree(base)
     }
 
-    /// A test scratch base whose scope-end cleanup drains detached retry
-    /// actors and removes the tree. It derefs to [`Path`]/[`PathBuf`] usage,
-    /// so existing `base.join(..)`, `&base` and `remove_dir_all(&base)` call
-    /// sites keep compiling unchanged; the guard itself is the cleanup.
     pub(crate) struct ScratchBase(PathBuf);
-
     impl ScratchBase {
         pub(crate) fn wrap(base: PathBuf) -> Self {
-            ScratchBase(base)
+            Self(base)
         }
     }
-
     impl std::ops::Deref for ScratchBase {
         type Target = Path;
-
         fn deref(&self) -> &Path {
             &self.0
         }
     }
-
     impl AsRef<Path> for ScratchBase {
         fn as_ref(&self) -> &Path {
             &self.0
         }
     }
-
     impl Drop for ScratchBase {
         fn drop(&mut self) {
             if let Err(error) = remove(&self.0) {
-                // Never panic out of a Drop while another panic is unwinding
-                // (that would abort the test binary); report the errno and let
-                // the gate's maxdepth-1 TMPDIR scan fail the run with names.
                 if std::thread::panicking() {
                     eprintln!(
                         "test_scratch: removal of {} failed during unwinding: {error}",

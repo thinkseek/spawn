@@ -66,7 +66,7 @@ fn tests_of(failures: &[Failure]) -> Vec<&str> {
 }
 
 #[test]
-fn the_failed_lines_win_over_a_cut_excerpt() {
+fn check_tests_failure_parsing_and_connection_classification_contracts() {
     let mut lines = vec![
         format!("FAILED api::tests::claims_in_order: {REFUSED}"),
         format!("FAILED control::tests::the_fold_replays: {CRASHED}"),
@@ -98,12 +98,9 @@ fn the_failed_lines_win_over_a_cut_excerpt() {
             failure("sources::tests::empty", ""),
         ]
     );
-}
 
-#[test]
-fn the_excerpt_names_the_failures_of_several_binaries() {
-    let mut lines = panic_lines("sources::tests::lists_every_source", &[REFUSED]);
-    lines.extend([
+    let mut multi = panic_lines("sources::tests::lists_every_source", &[REFUSED]);
+    multi.extend([
         "test result: FAILED. 41 passed; 1 failed; 0 ignored; 0 measured; finished in 3.02s".into(),
         "error: test failed, to rerun pass `-p spawn-cli --bin spawn`".into(),
         "--".into(),
@@ -112,15 +109,15 @@ fn the_excerpt_names_the_failures_of_several_binaries() {
         CRASHED.into(),
         NOTE.into(),
     ]);
-    lines.extend(panic_lines(
+    multi.extend(panic_lines(
         "objective_tasks_keep_their_history",
         &[RECOVERING],
     ));
-    lines.extend([
+    multi.extend([
         "test result: FAILED. 20 passed; 2 failed; 0 ignored".into(),
         "error: 2 targets failed:".into(),
     ]);
-    let failures = host::check_tests_failures(&output_of(&lines));
+    let failures = host::check_tests_failures(&output_of(&multi));
     assert_eq!(
         tests_of(&failures),
         [
@@ -135,6 +132,32 @@ fn the_excerpt_names_the_failures_of_several_binaries() {
             .iter()
             .all(|f| host::classify(&f.message) == Class::Connection)
     );
+
+    assert_eq!(host::CONNECTION_ERRORS.len(), 12);
+    for pattern in host::CONNECTION_ERRORS {
+        for message in [
+            format!("connect to the test database: {pattern} (os error 111)"),
+            format!(
+                "called `Result::unwrap()`: {}",
+                pattern.to_ascii_uppercase()
+            ),
+        ] {
+            assert_eq!(host::classify(&message), Class::Connection, "{message}");
+            let line = format!("FAILED api::tests::one: {message}");
+            let fault =
+                host::host_fault(host::CHECK_TESTS_REGRESSION, &gate_output(&[&line]), || {
+                    panic!("connection errors need no log")
+                })
+                .unwrap();
+            assert_eq!(fault.evidence(), "failures");
+            assert!(fault.crash.is_empty());
+            assert_eq!(fault.failures_value()[0]["class"], "connection");
+        }
+    }
+    assert_eq!(host::classify(LOST_OID), Class::Database);
+    assert_eq!(host::classify(LOST_CACHE), Class::Database);
+    assert_eq!(host::classify(ASSERTION), Class::Work);
+    assert_eq!(host::classify("test timed out after 60s"), Class::Work);
 }
 
 #[test]
@@ -189,35 +212,6 @@ fn real_cargo_output_reads_in_both_forms() {
         "assertion `left == right` failed: the landing moved main\n  left: 1\n right: 2"
     );
     assert_eq!(host::classify(&failures[1].message), Class::Connection);
-}
-
-#[test]
-fn every_connection_pattern_is_the_hosts() {
-    assert_eq!(host::CONNECTION_ERRORS.len(), 12);
-    for pattern in host::CONNECTION_ERRORS {
-        for message in [
-            format!("connect to the test database: {pattern} (os error 111)"),
-            format!(
-                "called `Result::unwrap()`: {}",
-                pattern.to_ascii_uppercase()
-            ),
-        ] {
-            assert_eq!(host::classify(&message), Class::Connection, "{message}");
-            let line = format!("FAILED api::tests::one: {message}");
-            let fault =
-                host::host_fault(host::CHECK_TESTS_REGRESSION, &gate_output(&[&line]), || {
-                    panic!("connection errors need no log")
-                })
-                .unwrap();
-            assert_eq!(fault.evidence(), "failures");
-            assert!(fault.crash.is_empty());
-            assert_eq!(fault.failures_value()[0]["class"], "connection");
-        }
-    }
-    assert_eq!(host::classify(LOST_OID), Class::Database);
-    assert_eq!(host::classify(LOST_CACHE), Class::Database);
-    assert_eq!(host::classify(ASSERTION), Class::Work);
-    assert_eq!(host::classify("test timed out after 60s"), Class::Work);
 }
 
 #[test]
@@ -286,7 +280,7 @@ fn with_host_faults(faults: u32, task: Option<i64>, due: Option<i64>) -> Mission
 }
 
 #[test]
-fn host_faults_back_off_doubling_to_an_hour() {
+fn host_fault_backoff_wait_escalation_and_mission_halt_contracts() {
     let base = host_fault_base(None);
     assert_eq!(base, Duration::from_mins(5));
     let minutes: Vec<u64> = (0..=7)
@@ -302,28 +296,32 @@ fn host_faults_back_off_doubling_to_an_hour() {
     let short = Duration::from_secs(5);
     assert_eq!(host_fault_backoff(short, 1), Duration::from_secs(5));
     assert_eq!(host_fault_backoff(short, 2), Duration::from_secs(10));
-}
 
-#[test]
-fn a_host_fault_holds_its_task_until_its_due_time() {
     let due = 10_000_000;
     let waiting = with_host_faults(1, Some(4), Some(due));
     assert_eq!(
         host_wait(&waiting, 4, due - 4_500),
         Some(Duration::from_millis(4_500))
     );
-    assert_eq!(host_wait(&waiting, 4, due), None);
-    assert_eq!(host_wait(&waiting, 4, due + 1), None);
-    assert_eq!(host_wait(&waiting, 5, 0), None);
-    assert_eq!(
-        host_wait(&with_host_faults(0, Some(4), Some(due)), 4, 0),
-        None
-    );
-    assert_eq!(host_wait(&with_host_faults(2, Some(4), None), 4, 0), None);
+    for (mission, task, now) in [
+        (waiting.clone(), 4, due),
+        (waiting.clone(), 4, due + 1),
+        (waiting, 5, 0),
+        (with_host_faults(0, Some(4), Some(due)), 4, 0),
+        (with_host_faults(2, Some(4), None), 4, 0),
+    ] {
+        assert_eq!(host_wait(&mission, task, now), None);
+    }
+    for faults in [1, 2, 3, 10, 1000, u32::MAX] {
+        assert_eq!(
+            halt_reason(&with_host_faults(faults, Some(4), Some(0)), 7),
+            None
+        );
+    }
 }
 
 #[test]
-fn a_host_fault_escalates_only_at_the_second_in_a_row() {
+fn host_fault_escalation_and_server_log_evidence_contracts() {
     let fault = host::host_fault(
         host::CHECK_TESTS_REGRESSION,
         &gate_output(&[
@@ -370,13 +368,13 @@ fn a_host_fault_escalates_only_at_the_second_in_a_row() {
     let crash = vec![
         "2026-11-06 01:46:58.017 UTC [1] LOG:  server process (PID 4242) was terminated by signal 11: Segmentation fault".to_string(),
     ];
-    let fault = host::host_fault(
+    let db_fault = host::host_fault(
         host::CHECK_TESTS_REGRESSION,
         &gate_output(&[&format!("FAILED merges::tests::a: {LOST_OID}\nwith more")]),
         || crash.clone(),
     )
     .unwrap();
-    let fields = host_fault_fields(&fault, 2, Duration::from_secs(10), "");
+    let fields = host_fault_fields(&db_fault, 2, Duration::from_secs(10), "");
     assert_eq!(
         (
             &fields["evidence"],
@@ -401,16 +399,6 @@ fn a_host_fault_escalates_only_at_the_second_in_a_row() {
     );
 }
 
-#[test]
-fn no_number_of_host_faults_halts_a_mission() {
-    for faults in [1, 2, 3, 10, 1000, u32::MAX] {
-        assert_eq!(
-            halt_reason(&with_host_faults(faults, Some(4), Some(0)), 7),
-            None
-        );
-    }
-}
-
 fn rejected(reason: &str, log: &str) -> (String, String) {
     let rec = super::rejected_fields(reason, log);
     let note = rec["note"].as_str().unwrap_or_default();
@@ -421,7 +409,7 @@ fn rejected(reason: &str, log: &str) -> (String, String) {
 }
 
 #[test]
-fn a_check_tests_rejection_names_each_failed_test() {
+fn check_tests_rejection_summary_truncation_and_redaction_contracts() {
     let log = gate_output(&[
         "FAILED bb::alpha::adds_up: assertion failed",
         "FAILED bb::beta::keeps_order: left != right",
@@ -429,35 +417,34 @@ fn a_check_tests_rejection_names_each_failed_test() {
     let (reason, note) = rejected(host::CHECK_TESTS_REGRESSION, &log);
     let expected = "check-tests.sh failed: bb::alpha::adds_up; check-tests.sh failed: \
                     bb::beta::keeps_order (regression: check-tests.sh fails on the candidate)";
-    assert_eq!(reason, expected);
-    assert_eq!(note, format!("The gate rejected this work: {expected}."));
+    assert_eq!(
+        (reason.as_str(), note.as_str()),
+        (
+            expected,
+            format!("The gate rejected this work: {expected}.").as_str()
+        )
+    );
     let rec = super::rejected_fields(host::CHECK_TESTS_REGRESSION, &log);
     assert_eq!(rec["log"], json!(log));
     assert!(rec["note"].as_str().unwrap().contains(
         r#"{"verdict":"rejected","reason":"regression: check-tests.sh fails on the candidate"}"#
     ));
-}
 
-#[test]
-fn a_check_tests_rejection_names_five_tests_and_counts_the_rest() {
     let lines: Vec<String> = (1..=7)
         .map(|n| format!("FAILED bb::t::case_{n}: boom"))
         .collect();
-    let (reason, _) = rejected(host::CHECK_TESTS_REGRESSION, &output_of(&lines));
+    let (capped, _) = rejected(host::CHECK_TESTS_REGRESSION, &output_of(&lines));
     let named: Vec<String> = (1..=5)
         .map(|n| format!("check-tests.sh failed: bb::t::case_{n}"))
         .collect();
     assert_eq!(
-        reason,
+        capped,
         format!(
             "{}; and 2 more (regression: check-tests.sh fails on the candidate)",
             named.join("; ")
         )
     );
-}
 
-#[test]
-fn a_quoted_check_is_masked_and_cut() {
     let scenario_out = |scenario: &str, line: &str| {
         format!(
             "== candidate: build\n| build: ok\n| stage gate ok 900ms candidate: build\n\

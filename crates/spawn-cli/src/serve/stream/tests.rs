@@ -102,17 +102,9 @@ static STREAM_TEST_HUB: std::sync::LazyLock<Hub> = std::sync::LazyLock::new(|| H
 
 #[test]
 fn sse_catch_up_listener_and_http_stream_over_pg() {
-    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
-        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database");
     let schema = spawn_postgres::testing::TestSchema::new("stream_matrix");
-    let store = PostgresStore::connect_in_schema_with_options(
-        &url,
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .unwrap();
-    let sep = if url.contains('?') { '&' } else { '?' };
-    let owner = format!("{url}{sep}options=-csearch_path%3D{}", &*schema);
+    let store = schema.store();
+    let owner = spawn_postgres::testing::common::schema_url(&schema);
     let reader_url = spawn_postgres::role_url_with_passfile(&owner, "spawn_reader", None).unwrap();
     let open = Arc::new(move || {
         PostgresStore::connect_with_options(

@@ -58,6 +58,7 @@ use crate::workspace_rules::{
 type ScannedWithMeta = (ScannedEntry, Option<fs::Metadata>);
 type BranchAndMain = (Option<LedgerSnapshot>, Option<LedgerSnapshot>);
 type FlatTreeMap = Arc<BTreeMap<Vec<u8>, TreeEntry>>;
+type ScannedCoreWithBytes = (Digest, Vec<(TreePath, u64)>, u64);
 type ScannedTreeWithBytes = (Digest, Vec<(TreePath, u64)>, Option<Digest>, u64);
 type FilteredScanWithBytes = (Vec<ScannedWithMeta>, Vec<(TreePath, u64)>, u64);
 type StatCacheKey = (String, PathBuf);
@@ -127,13 +128,8 @@ impl FastForward {
     fn targets(&self) -> impl Iterator<Item = &Digest> {
         std::iter::once(&self.target_tree).chain(&self.prior_trees)
     }
-
     fn trees(&self) -> impl Iterator<Item = &Digest> {
         std::iter::once(&self.from_tree).chain(self.targets())
-    }
-
-    fn runs(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.run_id.as_str()).chain(self.prior_run_ids.iter().map(String::as_str))
     }
 }
 
@@ -333,16 +329,28 @@ impl<L: RefLedger> std::fmt::Debug for D6Workspace<L> {
     }
 }
 
+macro_rules! ensure_ws {
+    ($cond:expr, $err:expr) => {
+        if !($cond) {
+            return Err($err);
+        }
+    };
+}
+
+macro_rules! bail_ws {
+    ($err:expr) => {
+        return Err($err)
+    };
+}
+
 trait WsRes<T> {
     fn ws(self) -> Result<T, WorkspaceError>;
 }
-
 impl<T> WsRes<T> for Result<T, D6StoreError> {
     fn ws(self) -> Result<T, WorkspaceError> {
         self.map_err(map_store_err)
     }
 }
-
 impl<T> WsRes<T> for Result<T, spawn_cas::CasError> {
     fn ws(self) -> Result<T, WorkspaceError> {
         self.map_err(|err| WorkspaceError::Unavailable(err.to_string()))
@@ -352,7 +360,6 @@ impl<T> WsRes<T> for Result<T, spawn_cas::CasError> {
 trait IoWs<T> {
     fn io(self, verb: &str, path: &Path) -> Result<T, WorkspaceError>;
 }
-
 impl<T> IoWs<T> for io::Result<T> {
     fn io(self, verb: &str, path: &Path) -> Result<T, WorkspaceError> {
         self.map_err(|err| io_err(verb, path, &err))
@@ -362,14 +369,19 @@ impl<T> IoWs<T> for io::Result<T> {
 fn unavail(msg: impl Into<String>) -> WorkspaceError {
     WorkspaceError::Unavailable(msg.into())
 }
-
 fn refused(code: &str, msg: impl Into<String>) -> WorkspaceError {
     WorkspaceError::Refused {
         code: code.to_string(),
         message: msg.into(),
     }
 }
-
+fn stat_opt(verb: &str, path: &Path) -> Result<Option<fs::Metadata>, WorkspaceError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err(verb, path, &e)),
+    }
+}
 fn work_intent(change: WorkChange, boundary: WorkBoundary, message: String) -> CommitIntent {
     CommitIntent {
         origin: CommitOrigin::Work { change, boundary },
@@ -377,16 +389,6 @@ fn work_intent(change: WorkChange, boundary: WorkBoundary, message: String) -> C
         transcript_ref: None,
         message,
     }
-}
-
-struct BranchRefUpdate<'a> {
-    ref_name: &'a str,
-    expected: Option<&'a Digest>,
-    journal_old: Option<&'a Digest>,
-    new_snapshot: &'a Digest,
-    git_oid: GitOid,
-    at_ms: i64,
-    reason: &'a str,
 }
 
 enum PublishEnvelope<'a> {
@@ -406,17 +408,25 @@ struct CommitMeta<'a> {
     reason: &'a str,
 }
 
-struct PublishRef<'a> {
-    name: &'a str,
-    kind: D6RefKind,
-    expected: Option<&'a Digest>,
-    tree: &'a Digest,
-    parents: &'a [Digest],
-    at_ms: i64,
-    reason: &'a str,
-}
-
 type CasSnapTarget<'a> = (&'a Digest, &'a Digest, &'a [Digest], GitOid);
+type BranchCasSpec<'a> = (
+    &'a str,
+    Option<&'a Digest>,
+    Option<&'a Digest>,
+    &'a Digest,
+    GitOid,
+    i64,
+    &'a str,
+);
+type PublishSpec<'a> = (
+    &'a str,
+    D6RefKind,
+    Option<&'a Digest>,
+    &'a Digest,
+    &'a [Digest],
+    i64,
+    &'a str,
+);
 
 struct FileTarget<'a> {
     rel: &'a [u8],
@@ -446,11 +456,9 @@ impl<L: RefLedger> D6Workspace<L> {
     fn meta_path(&self, dir: &str, branch: &str) -> PathBuf {
         self.root.join(dir).join(branch)
     }
-
     fn clear_meta(&self, dir: &str, branch: &str) {
         let _ = fs::remove_file(self.meta_path(dir, branch));
     }
-
     fn ensure_cas_synced(&self, synced: &mut bool) -> Result<(), WorkspaceError> {
         if !*synced {
             self.store.cas().sync_store().ws()?;
@@ -458,7 +466,6 @@ impl<L: RefLedger> D6Workspace<L> {
         }
         Ok(())
     }
-
     fn append_journal(
         &self,
         seq: u64,
@@ -481,10 +488,9 @@ impl<L: RefLedger> D6Workspace<L> {
             })
             .ws()
     }
-
     fn cas_branch_ref_locked(
         &self,
-        u: &BranchRefUpdate<'_>,
+        (ref_name, expected, journal_old, new_snapshot, git_oid, at_ms, reason): BranchCasSpec<'_>,
         synced: &mut bool,
         _journal_lock: &RefsJournalLock,
     ) -> Result<u64, WorkspaceError> {
@@ -493,19 +499,19 @@ impl<L: RefLedger> D6Workspace<L> {
             .ledger
             .cas_ref(
                 &self.project,
-                u.ref_name,
+                ref_name,
                 D6RefKind::Branch,
-                u.expected,
-                u.new_snapshot,
-                u.reason,
+                expected,
+                new_snapshot,
+                reason,
             )
             .ws()?;
         self.append_journal(
             seq,
-            (u.ref_name, D6RefKind::Branch),
-            u.journal_old,
-            (u.new_snapshot, u.git_oid),
-            u.at_ms,
+            (ref_name, D6RefKind::Branch),
+            journal_old,
+            (new_snapshot, git_oid),
+            at_ms,
         )?;
         Ok(seq)
     }
@@ -742,24 +748,6 @@ impl<L: RefLedger> D6Workspace<L> {
         )
     }
 
-    fn unmountable(
-        &self,
-        head: &LedgerSnapshot,
-        reference: &str,
-        error: WorkspaceError,
-    ) -> WorkspaceError {
-        if let Err(missing) = self.require_snapshot_content(head, reference) {
-            return missing;
-        }
-        match error {
-            WorkspaceError::Unavailable(text) => unavail(format!(
-                "mount {reference} of project {} (snapshot {}, Git commit {}): {text}",
-                self.project, head.id, head.git_oid
-            )),
-            refused @ WorkspaceError::Refused { .. } => refused,
-        }
-    }
-
     /// Fast-forward `branch` to `target_rev` under the branch's lock, crash-safely updating
     /// any mounted `workspace` before advancing the ref via CAS.
     pub fn fast_forward_branch(
@@ -791,9 +779,10 @@ impl<L: RefLedger> D6Workspace<L> {
             }
             return Ok(false);
         }
-        if !self.is_ancestor(&head.id, &target.id)? {
-            return Err(unavail(format!("{branch} has diverged from {target_rev}")));
-        }
+        ensure_ws!(
+            self.is_ancestor(&head.id, &target.id)?,
+            unavail(format!("{branch} has diverged from {target_rev}"))
+        );
         self.require_snapshot_content(&target, target_rev)?;
         ready().map_err(|why| refused(MERGE_WAITS, why))?;
         if let Some(dir) = &directory {
@@ -835,20 +824,22 @@ impl<L: RefLedger> D6Workspace<L> {
         target: &LedgerSnapshot,
         marker: Option<&FastForward>,
     ) -> Result<(), WorkspaceError> {
-        if self.pending_merge(branch).is_some() {
-            return Err(unavail(format!(
+        ensure_ws!(
+            self.pending_merge(branch).is_none(),
+            unavail(format!(
                 "{branch}'s workspace holds a merge of main to resolve: not fast-forwarded to {}",
                 target.git_oid
-            )));
-        }
-        if !is_real_directory(directory) {
-            return Err(unavail(format!(
+            ))
+        );
+        ensure_ws!(
+            is_real_directory(directory),
+            unavail(format!(
                 "{branch}'s workspace {} is not a directory of its own (a link, or gone): not \
                  fast-forwarded to {}",
                 directory.display(),
                 target.git_oid
-            )));
-        }
+            ))
+        );
         let resumed = marker.filter(|m| m.from_head == head.id && m.from_tree == head.tree);
         if let Some(m) = resumed {
             self.sweep_fast_forward_temps(directory, m)?;
@@ -858,13 +849,21 @@ impl<L: RefLedger> D6Workspace<L> {
         let tracked: Vec<&Digest> = std::iter::once(&head.tree)
             .chain(resumed.into_iter().flat_map(FastForward::targets))
             .collect();
-        let (work_tree, _) = self.mounted_work_tree_tracking(directory, &head.tree, &tracked)?;
-        if work_tree != head.tree && !self.interrupted_fast_forward(resumed, &work_tree)? {
-            return Err(unavail(format!(
+        let main_tree = self.main_snapshot()?.map(|m| m.tree);
+        let (work_tree, _, _) = self.scan_tree_core(
+            None,
+            directory,
+            (Some(&head.tree), main_tree.as_ref(), &head.tree),
+            &tracked,
+            (!tracked.is_empty(), Some(true)),
+        )?;
+        ensure_ws!(
+            work_tree == head.tree || self.interrupted_fast_forward(resumed, &work_tree)?,
+            unavail(format!(
                 "{branch}'s workspace holds changes no checkpoint took: not fast-forwarded to {}",
                 target.git_oid
-            )));
-        }
+            ))
+        );
         let next = FastForward::over(head, target, write_run_id(), resumed);
         apply_two_tree_update_as(
             &self.store,
@@ -926,7 +925,12 @@ impl<L: RefLedger> D6Workspace<L> {
         Ok(keys.into_iter().all(|key| {
             let now = work.get(key);
             let allowed: Vec<Option<&TreeEntry>> = trees.iter().map(|t| t.get(key)).collect();
-            allowed.contains(&now) || (now.is_none() && replaces_a_directory(&allowed))
+            let backed =
+                |e: &&TreeEntry| matches!(e.kind, TreeEntryKind::Gitlink | TreeEntryKind::Dir);
+            allowed.contains(&now)
+                || (now.is_none()
+                    && allowed.iter().flatten().any(backed)
+                    && allowed.iter().flatten().any(|e| !backed(e)))
         }))
     }
 
@@ -1047,7 +1051,17 @@ impl<L: RefLedger> D6Workspace<L> {
         fs::create_dir_all(&layers_root).io("create", &layers_root)?;
         let _layer_lock = lock_file(&self.locks_dir().join(format!("layer-{}.lock", tree.hex())))?;
         let dest_dir = self.layer_path(tree);
-        let nearest = self.pick_nearest_layer(tree, preferred_nearest);
+        let check_layer = |d: &Digest| {
+            if d == tree {
+                return None;
+            }
+            let dir = self.layer_path(d);
+            is_real_directory(&dir).then(|| (d.clone(), dir))
+        };
+        let nearest = preferred_nearest.and_then(check_layer).or_else(|| {
+            let raw = fs::read_to_string(layers_root.join(NEAREST_POINTER_FILE)).ok()?;
+            check_layer(&Digest::parse(raw.trim()).ok()?)
+        });
         let options = Layer0Options {
             nearest: nearest.as_ref().map(|(d, p)| (d, p.as_path())),
             if_exists: ExistingDestPolicy::ReuseIfPresent,
@@ -1219,33 +1233,36 @@ impl<L: RefLedger> D6Workspace<L> {
         directory: Option<&Path>,
         target_refs: &[&str],
     ) -> Result<Option<CommitId>, WorkspaceError> {
-        validate_pin_worker_head_args(branch, target_refs)?;
-        let _lock = self.lock_branch(branch)?;
         let worker_ref = worker_head_ref(branch);
+        ensure_ws!(
+            !branch.is_empty()
+                && is_plain_name(branch)
+                && is_valid_git_ref_component(branch)
+                && validate_spawn_ref(&worker_ref).is_ok(),
+            unavail(format!("invalid branch name {branch:?}"))
+        );
+        for &target in target_refs {
+            validate_spawn_ref(target)?;
+        }
+        let _lock = self.lock_branch(branch)?;
         let (branch_snap, main_snap) = self.branch_and_main_snapshots(branch)?;
         let existing_worker_snap = self.branch_snapshot(&worker_ref)?;
 
-        let dir_target = match directory {
-            Some(dir) => match fs::symlink_metadata(dir) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    return Err(unavail(format!(
-                        "refusing symlink workspace directory: {}",
-                        dir.display()
-                    )));
-                }
-                Ok(m) if !m.is_dir() => {
-                    return Err(unavail(format!(
-                        "workspace path is not a directory: {}",
-                        dir.display()
-                    )));
-                }
-                Ok(_) => Some(dir),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(io_err("stat workspace directory", dir, &e)),
-            },
-            None => None,
+        let dir_target = match directory
+            .map(|d| stat_opt("stat workspace directory", d).map(|m| (d, m)))
+            .transpose()?
+        {
+            Some((dir, Some(m))) if m.file_type().is_symlink() => bail_ws!(unavail(format!(
+                "refusing symlink workspace directory: {}",
+                dir.display()
+            ))),
+            Some((dir, Some(m))) if !m.is_dir() => bail_ws!(unavail(format!(
+                "workspace path is not a directory: {}",
+                dir.display()
+            ))),
+            Some((dir, Some(_))) => Some(dir),
+            _ => None,
         };
-
         let Some((snapshot_digest, commit_oid, worker_updated)) = (if let Some(dir) = dir_target {
             self.resolve_dir_worker_pin(
                 branch,
@@ -1263,15 +1280,26 @@ impl<L: RefLedger> D6Workspace<L> {
         }) else {
             return Ok(None);
         };
-
         let mut synced = false;
         let mut seen_refs = BTreeSet::from([worker_ref.as_str()]);
         if !worker_updated {
-            self.pin_ref_to_snapshot(&worker_ref, &snapshot_digest, commit_oid, &mut synced)?;
+            self.pin_ref_to_snapshot(
+                &worker_ref,
+                &snapshot_digest,
+                commit_oid,
+                &mut synced,
+                "d6:pin_worker_head",
+            )?;
         }
         for &target in target_refs {
             if seen_refs.insert(target) {
-                self.pin_ref_to_snapshot(target, &snapshot_digest, commit_oid, &mut synced)?;
+                self.pin_ref_to_snapshot(
+                    target,
+                    &snapshot_digest,
+                    commit_oid,
+                    &mut synced,
+                    "d6:pin_worker_head",
+                )?;
             }
         }
         commit_id_of(commit_oid).map(Some)
@@ -1339,15 +1367,15 @@ impl<L: RefLedger> D6Workspace<L> {
             ),
         );
         let published = self.publish_v2_ref(
-            &PublishRef {
-                name: worker_ref,
-                kind: D6RefKind::Branch,
-                expected: existing_worker_snap.map(|s| &s.id),
-                tree: &next_tree,
-                parents: &parents,
-                at_ms: commit_now_ms(),
-                reason: "d6:pin_worker_head",
-            },
+            (
+                worker_ref,
+                D6RefKind::Branch,
+                existing_worker_snap.map(|s| &s.id),
+                &next_tree,
+                &parents,
+                commit_now_ms(),
+                "d6:pin_worker_head",
+            ),
             &actor,
             &intent,
         )?;
@@ -1375,15 +1403,15 @@ impl<L: RefLedger> D6Workspace<L> {
             return Ok(());
         }
         self.cas_branch_ref_locked(
-            &BranchRefUpdate {
+            (
                 ref_name,
-                expected: Some(snapshot),
-                journal_old: journal_snap.as_ref(),
-                new_snapshot: snapshot,
+                Some(snapshot),
+                journal_snap.as_ref(),
+                snapshot,
                 git_oid,
-                at_ms: now_ms(),
-                reason: "d6:pin_worker_head:heal_journal",
-            },
+                now_ms(),
+                "d6:pin_worker_head:heal_journal",
+            ),
             synced,
             journal_lock,
         )?;
@@ -1396,6 +1424,7 @@ impl<L: RefLedger> D6Workspace<L> {
         snapshot: &Digest,
         git_oid: GitOid,
         synced: &mut bool,
+        reason: &str,
     ) -> Result<(), WorkspaceError> {
         self.ensure_cas_synced(synced)?;
         let journal_lock = self.store.lock_refs_journal().ws()?;
@@ -1420,15 +1449,15 @@ impl<L: RefLedger> D6Workspace<L> {
         }
         let old = existing.map(|s| s.id);
         self.cas_branch_ref_locked(
-            &BranchRefUpdate {
+            (
                 ref_name,
-                expected: old.as_ref(),
-                journal_old: old.as_ref(),
-                new_snapshot: snapshot,
+                old.as_ref(),
+                old.as_ref(),
+                snapshot,
                 git_oid,
-                at_ms: now_ms(),
-                reason: "d6:pin_worker_head",
-            },
+                now_ms(),
+                reason,
+            ),
             synced,
             &journal_lock,
         )?;
@@ -1545,27 +1574,12 @@ impl<L: RefLedger> D6Workspace<L> {
         ) && worker_snap.id != branch_snap.id
         {
             let mut synced = false;
-            self.ensure_cas_synced(&mut synced)?;
-            let journal_lock = self.store.lock_refs_journal().ws()?;
-            self.ensure_ref_journal_healed_locked(
+            self.pin_ref_to_snapshot(
                 &worker_ref,
-                &worker_snap.id,
-                worker_snap.git_oid,
+                &branch_snap.id,
+                branch_snap.git_oid,
                 &mut synced,
-                &journal_lock,
-            )?;
-            self.cas_branch_ref_locked(
-                &BranchRefUpdate {
-                    ref_name: &worker_ref,
-                    expected: Some(&worker_snap.id),
-                    journal_old: Some(&worker_snap.id),
-                    new_snapshot: &branch_snap.id,
-                    git_oid: branch_snap.git_oid,
-                    at_ms: now_ms(),
-                    reason: "d6:discard_reset_worker_head",
-                },
-                &mut synced,
-                &journal_lock,
+                "d6:discard_reset_worker_head",
             )?;
         }
         Ok(())
@@ -1609,54 +1623,23 @@ impl<L: RefLedger> D6Workspace<L> {
             .map(|p| self.snapshot_tree(&p.main))
             .transpose()?;
         let base_tree = head.map(|s| s.tree.clone());
-        let policy = TrackedSetPolicy {
-            base_tree: base_tree.as_ref(),
-            main_tree: main_tree.as_ref(),
-            extra_exclude_files: self.extra_exclude_files.clone(),
-        };
-        let scan_fence = self.probe_fs_fence_for(directory);
-        let scanned = self
-            .store
-            .scan_workspace_tree_tracking_with_meta(
-                directory,
-                &policy,
-                pending_main_tree.as_ref().as_slice(),
-                false,
-            )
-            .ws()?;
-        let (filtered, oversized, measured_bytes) = self.filter_oversized_collecting_meta(
-            directory,
-            scanned,
-            main_tree.as_ref(),
-            pending_main_tree.as_ref().as_slice(),
-        )?;
         let base_digest = base_tree.clone().unwrap_or_else(empty_tree_digest);
-        let mutations =
-            self.build_mutations(Some(branch), directory, &base_digest, &filtered, scan_fence)?;
-        let next_tree = if mutations.is_empty() {
-            base_digest
-        } else {
-            self.store
-                .apply_mutations_deferred(&base_digest, &mutations)
-                .ws()?
-        };
-        let skip_leak_check = mutations.is_empty()
-            && resolved_merge_main.is_none()
-            && pending_main_tree.is_none()
-            && self.is_verified_clean(&next_tree, main_tree.as_ref());
-        if !skip_leak_check {
-            self.store
-                .verify_no_ignored_untracked_leaks_tracking(
-                    directory,
-                    &next_tree,
-                    &policy,
-                    pending_main_tree.as_ref().as_slice(),
-                    false,
-                )
-                .ws()?;
-            if pending_main_tree.is_none() {
-                self.mark_verified_clean(&next_tree, main_tree.as_ref());
-            }
+        let (next_tree, oversized, measured_bytes) = self.scan_tree_core(
+            Some(branch),
+            directory,
+            (base_tree.as_ref(), main_tree.as_ref(), &base_digest),
+            pending_main_tree.as_ref().as_slice(),
+            (
+                false,
+                Some(
+                    resolved_merge_main.is_some()
+                        || pending_main_tree.is_some()
+                        || !self.is_verified_clean(&base_digest, main_tree.as_ref()),
+                ),
+            ),
+        )?;
+        if pending_main_tree.is_none() {
+            self.mark_verified_clean(&next_tree, main_tree.as_ref());
         }
         Ok((next_tree, oversized, resolved_merge_main, measured_bytes))
     }
@@ -1672,15 +1655,17 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
         branch: &BranchName,
         from: Option<&str>,
     ) -> Result<Branch, WorkspaceError> {
-        if branch.as_str().starts_with('-') || !is_plain_name(branch.as_str()) {
-            return Err(unavail(format!("invalid branch name {branch}")));
-        }
-        if branch.as_str() == BASE_BRANCH {
-            return Err(refused(
+        ensure_ws!(
+            !branch.as_str().starts_with('-') && is_plain_name(branch.as_str()),
+            unavail(format!("invalid branch name {branch}"))
+        );
+        ensure_ws!(
+            branch.as_str() != BASE_BRANCH,
+            refused(
                 "ReservedBranch",
-                "main cannot be created as an agent branch",
-            ));
-        }
+                "main cannot be created as an agent branch"
+            )
+        );
         let _lock = self.lock_branch(branch.as_str())?;
         let main_snap = self.ensure_base_seeded()?;
         if let Some(head) = self.branch_snapshot(branch.as_str())? {
@@ -1703,15 +1688,15 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
         self.ensure_cas_synced(&mut synced)?;
         let journal_lock = self.store.lock_refs_journal().ws()?;
         self.cas_branch_ref_locked(
-            &BranchRefUpdate {
-                ref_name: branch.as_str(),
-                expected: None,
-                journal_old: None,
-                new_snapshot: &target.id,
-                git_oid: target.git_oid,
-                at_ms: now_ms(),
-                reason: "d6:ensure_branch",
-            },
+            (
+                branch.as_str(),
+                None,
+                None,
+                &target.id,
+                target.git_oid,
+                now_ms(),
+                "d6:ensure_branch",
+            ),
             &mut synced,
             &journal_lock,
         )?;
@@ -1743,7 +1728,18 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
             .and_then(|pid| self.snapshot_tree(pid).ok());
         let (layer_dir, _) = self
             .ensure_warm_layer(&head.tree, parent_tree.as_ref())
-            .map_err(|error| self.unmountable(&head, &reference, error))?;
+            .map_err(|error| {
+                if let Err(missing) = self.require_snapshot_content(&head, &reference) {
+                    return missing;
+                }
+                match error {
+                    WorkspaceError::Unavailable(text) => unavail(format!(
+                        "mount {reference} of project {} (snapshot {}, Git commit {}): {text}",
+                        self.project, head.id, head.git_oid
+                    )),
+                    refused @ WorkspaceError::Refused { .. } => refused,
+                }
+            })?;
         self.mount_layer_with_l1_fallback(branch.as_str(), &head, &layer_dir, ready)
     }
 
@@ -1792,8 +1788,15 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
                 &directory,
                 &head.tree,
                 || {
-                    self.mounted_work_tree_tracking(&directory, &head.tree, &[])
-                        .is_ok_and(|(work_tree, _)| work_tree == head.tree)
+                    let main_tree = self.main_snapshot().ok().flatten().map(|m| m.tree);
+                    self.scan_tree_core(
+                        None,
+                        &directory,
+                        (Some(&head.tree), main_tree.as_ref(), &head.tree),
+                        &[],
+                        (false, Some(true)),
+                    )
+                    .is_ok_and(|(work_tree, _, _)| work_tree == head.tree)
                 },
             );
         }
@@ -1871,11 +1874,35 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
     }
 
     fn notices(&self, workspace: &WorkspaceId) -> Vec<String> {
-        self.untold_oversized(workspace.sandbox())
+        self.read_oversized(workspace.sandbox())
+            .iter()
+            .filter(|(_, e)| !e.told)
+            .map(|(path, e)| oversized_notice_message(path, e.size, self.max_file_bytes))
+            .collect()
     }
 
     fn notices_told(&self, workspace: &WorkspaceId, notices: &[String]) {
-        self.oversized_told(workspace.sandbox(), notices);
+        let branch = workspace.sandbox();
+        let Ok(_lock) = self.lock_branch(branch) else {
+            return;
+        };
+        let mut record = self.read_oversized(branch);
+        let mut changed = false;
+        for (path, entry) in &mut record {
+            if !entry.told
+                && notices.contains(&oversized_notice_message(
+                    path,
+                    entry.size,
+                    self.max_file_bytes,
+                ))
+            {
+                entry.told = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.write_oversized(branch, &record);
+        }
     }
 
     fn branch_head(&self, branch: &BranchName) -> Result<Option<CommitId>, WorkspaceError> {
@@ -1888,7 +1915,7 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
 impl<L: RefLedger> D6Workspace<L> {
     fn publish_v2_ref(
         &self,
-        r: &PublishRef<'_>,
+        (ref_name, kind, expected_ref, tree, parents, created_at_ms, reason): PublishSpec<'_>,
         actor: &CommitActor,
         intent: &CommitIntent,
     ) -> Result<PublishedSnapshot, WorkspaceError> {
@@ -1897,16 +1924,16 @@ impl<L: RefLedger> D6Workspace<L> {
                 self.ledger.as_ref(),
                 &PublishCommitV2Request {
                     project: &self.project,
-                    ref_name: r.name,
-                    kind: r.kind,
-                    expected_ref: r.expected,
-                    tree: r.tree,
-                    parents: r.parents,
-                    created_at_ms: r.at_ms,
+                    ref_name,
+                    kind,
+                    expected_ref,
+                    tree,
+                    parents,
+                    created_at_ms,
                     actor,
                     intent,
                     git_compat_body: None,
-                    reason: r.reason,
+                    reason,
                     landing_task_id: None,
                 },
             )
@@ -1915,7 +1942,7 @@ impl<L: RefLedger> D6Workspace<L> {
 
     fn publish_branch_envelope(
         &self,
-        r: &PublishRef<'_>,
+        spec: PublishSpec<'_>,
         envelope: &PublishEnvelope<'_>,
         is_merge: bool,
     ) -> Result<PublishedSnapshot, WorkspaceError> {
@@ -1927,9 +1954,11 @@ impl<L: RefLedger> D6Workspace<L> {
                     WorkChange::Edit
                 };
                 let intent = work_intent(change, WorkBoundary::Checkpoint, message.clone());
-                self.publish_v2_ref(r, actor, &intent)
+                self.publish_v2_ref(spec, actor, &intent)
             }
-            PublishEnvelope::ExplicitV2 { actor, intent } => self.publish_v2_ref(r, actor, intent),
+            PublishEnvelope::ExplicitV2 { actor, intent } => {
+                self.publish_v2_ref(spec, actor, intent)
+            }
         }
     }
 
@@ -2052,15 +2081,15 @@ impl<L: RefLedger> D6Workspace<L> {
             message: "spawn: base".to_string(),
         };
         let published = self.publish_v2_ref(
-            &PublishRef {
-                name: BASE_BRANCH,
-                kind: D6RefKind::Main,
-                expected: None,
-                tree: &empty_tree,
-                parents: &[],
-                at_ms: commit_now_ms(),
-                reason: "d6:seed_base",
-            },
+            (
+                BASE_BRANCH,
+                D6RefKind::Main,
+                None,
+                &empty_tree,
+                &[],
+                commit_now_ms(),
+                "d6:seed_base",
+            ),
             &actor,
             &intent,
         )?;
@@ -2121,31 +2150,14 @@ impl<L: RefLedger> D6Workspace<L> {
 
     fn refuse_files_outside_d6(&self, snap_id: &Digest) -> Result<(), WorkspaceError> {
         let commit = self.store.cas().get_commit_object(snap_id).ws()?;
-        if names_files_outside_git(&commit_object_message_lossy(&commit)) {
-            return Err(refused(
+        ensure_ws!(
+            !names_files_outside_git(&commit_object_message_lossy(&commit)),
+            refused(
                 "FilesOutsideGit",
                 format!("snapshot {snap_id} names large files outside git ({LARGE_FILE_TRAILER})"),
-            ));
-        }
+            )
+        );
         Ok(())
-    }
-
-    fn pick_nearest_layer(
-        &self,
-        target_tree: &Digest,
-        preferred: Option<&Digest>,
-    ) -> Option<(Digest, PathBuf)> {
-        let check = |d: &Digest| {
-            if d == target_tree {
-                return None;
-            }
-            let dir = self.layer_path(d);
-            is_real_directory(&dir).then(|| (d.clone(), dir))
-        };
-        preferred.and_then(check).or_else(|| {
-            let raw = fs::read_to_string(self.layers_dir().join(NEAREST_POINTER_FILE)).ok()?;
-            check(&Digest::parse(raw.trim()).ok()?)
-        })
     }
 
     fn staging_path_in(
@@ -2211,14 +2223,12 @@ impl<L: RefLedger> D6Workspace<L> {
         staged: &Path,
         directory: &Path,
     ) -> Result<(), WorkspaceError> {
-        let replaced = match fs::symlink_metadata(directory) {
-            Ok(_) => {
-                let aside = Self::staging_path_in(base_root, branch, "replaced")?;
-                fs::rename(directory, &aside).io("move aside", directory)?;
-                Some(aside)
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => return Err(io_err("stat", directory, &err)),
+        let replaced = if stat_opt("stat", directory)?.is_some() {
+            let aside = Self::staging_path_in(base_root, branch, "replaced")?;
+            fs::rename(directory, &aside).io("move aside", directory)?;
+            Some(aside)
+        } else {
+            None
         };
         if let Err(err) = fs::rename(staged, directory) {
             if let Some(aside) = &replaced {
@@ -2253,7 +2263,12 @@ impl<L: RefLedger> D6Workspace<L> {
         };
         let (next_tree, oversized, resolved_merge_main, measured_bytes) =
             self.scan_directory_tree_with_heads(branch, directory, Some(&head), main_opt.as_ref())?;
-        self.update_l1_usage_from_scan(branch, directory, measured_bytes);
+        if self.is_l1_dir(directory)
+            && let Some(entry) = lock_unpoison(&self.l1_state).active.get_mut(branch)
+        {
+            entry.used_bytes = measured_bytes;
+            entry.dirty_bytes = measured_bytes.saturating_sub(entry.baseline_bytes);
+        }
         self.record_oversized(branch, directory, &oversized);
 
         let merged_second = resolved_merge_main.clone().filter(|m| m != &head.id);
@@ -2269,15 +2284,15 @@ impl<L: RefLedger> D6Workspace<L> {
             parents.push(m);
         }
         let published = self.publish_branch_envelope(
-            &PublishRef {
-                name: branch,
-                kind: D6RefKind::Branch,
-                expected: Some(&head.id),
-                tree: &next_tree,
-                parents: &parents,
-                at_ms: meta.at_ms,
-                reason: meta.reason,
-            },
+            (
+                branch,
+                D6RefKind::Branch,
+                Some(&head.id),
+                &next_tree,
+                &parents,
+                meta.at_ms,
+                meta.reason,
+            ),
             meta.envelope,
             is_merge,
         )?;
@@ -2296,20 +2311,25 @@ impl<L: RefLedger> D6Workspace<L> {
         let main_snap = self.main_snapshot()?;
         let main_tree = main_snap.as_ref().map(|m| &m.tree);
         let base_tree = main_tree.cloned().unwrap_or_else(empty_tree_digest);
-        let (next_tree, oversized) =
-            self.scan_tree_simple(directory, main_tree, main_tree, &base_tree, &[], true)?;
+        let (next_tree, oversized, _) = self.scan_tree_core(
+            None,
+            directory,
+            (main_tree, main_tree, &base_tree),
+            &[],
+            (false, Some(true)),
+        )?;
         self.record_oversized(branch, directory, &oversized);
         let parents: Vec<Digest> = main_snap.iter().map(|m| m.id.clone()).collect();
         let published = self.publish_branch_envelope(
-            &PublishRef {
-                name: branch,
-                kind: D6RefKind::Branch,
-                expected: None,
-                tree: &next_tree,
-                parents: &parents,
-                at_ms: meta.at_ms,
-                reason: meta.reason,
-            },
+            (
+                branch,
+                D6RefKind::Branch,
+                None,
+                &next_tree,
+                &parents,
+                meta.at_ms,
+                meta.reason,
+            ),
             meta.envelope,
             false,
         )?;
@@ -2320,50 +2340,52 @@ impl<L: RefLedger> D6Workspace<L> {
         })
     }
 
-    fn scan_tree_simple(
+    fn scan_tree_core(
         &self,
+        cache_branch: Option<&str>,
         directory: &Path,
-        policy_base: Option<&Digest>,
-        main_tree: Option<&Digest>,
-        base_digest: &Digest,
+        (policy_base, main_tree, base_digest): (Option<&Digest>, Option<&Digest>, &Digest),
         tracked: &[&Digest],
-        verify_leaks: bool,
-    ) -> Result<(Digest, Vec<(TreePath, u64)>), WorkspaceError> {
+        (include_tracked_empty, verify_leaks): (bool, Option<bool>),
+    ) -> Result<ScannedCoreWithBytes, WorkspaceError> {
         let policy = TrackedSetPolicy {
             base_tree: policy_base,
             main_tree,
             extra_exclude_files: self.extra_exclude_files.clone(),
         };
+        let scan_fence = self.probe_fs_fence_for(directory);
         let with_meta = self
             .store
             .scan_workspace_tree_tracking_with_meta(
                 directory,
                 &policy,
                 tracked,
-                !tracked.is_empty(),
+                include_tracked_empty,
             )
             .ws()?;
-        let (filtered, oversized, _) =
+        let (filtered, oversized, measured_bytes) =
             self.filter_oversized_collecting_meta(directory, with_meta, main_tree, tracked)?;
-        let scan_fence = self.probe_fs_fence_for(directory);
         let mutations =
-            self.build_mutations(None, directory, base_digest, &filtered, scan_fence)?;
-        let tree = self
-            .store
-            .apply_mutations_deferred(base_digest, &mutations)
-            .ws()?;
-        if verify_leaks {
+            self.build_mutations(cache_branch, directory, base_digest, &filtered, scan_fence)?;
+        let tree = if mutations.is_empty() {
+            base_digest.clone()
+        } else {
+            self.store
+                .apply_mutations_deferred(base_digest, &mutations)
+                .ws()?
+        };
+        if verify_leaks.is_some_and(|always| always || !mutations.is_empty()) {
             self.store
                 .verify_no_ignored_untracked_leaks_tracking(
                     directory,
                     &tree,
                     &policy,
                     tracked,
-                    !tracked.is_empty(),
+                    include_tracked_empty,
                 )
                 .ws()?;
         }
-        Ok((tree, oversized))
+        Ok((tree, oversized, measured_bytes))
     }
 
     fn filter_oversized_collecting_meta(
@@ -2392,9 +2414,19 @@ impl<L: RefLedger> D6Workspace<L> {
             if meta.file_type().is_file() {
                 measured_bytes = measured_bytes.saturating_add(meta.len());
                 if meta.len() > self.max_file_bytes {
-                    let maps = match &source_maps {
-                        Some(cached) => cached,
-                        None => source_maps.insert(self.load_source_maps(main_tree, exempt_trees)?),
+                    let maps = if let Some(cached) = &source_maps {
+                        cached
+                    } else {
+                        let mut loaded = Vec::new();
+                        for tree in main_tree.into_iter().chain(
+                            exempt_trees
+                                .iter()
+                                .copied()
+                                .filter(|&t| main_tree != Some(t)),
+                        ) {
+                            loaded.push(self.flatten_tree_cached(tree)?);
+                        }
+                        source_maps.insert(loaded)
                     };
                     let key = entry.path.as_bytes();
                     let in_source = maps.iter().any(|m| {
@@ -2413,23 +2445,6 @@ impl<L: RefLedger> D6Workspace<L> {
         oversized.sort();
         oversized.dedup_by(|a, b| a.0 == b.0);
         Ok((filtered, oversized, measured_bytes))
-    }
-
-    fn load_source_maps(
-        &self,
-        main_tree: Option<&Digest>,
-        exempt_trees: &[&Digest],
-    ) -> Result<Vec<FlatTreeMap>, WorkspaceError> {
-        let mut maps = Vec::new();
-        for tree in main_tree.into_iter().chain(
-            exempt_trees
-                .iter()
-                .copied()
-                .filter(|&t| main_tree != Some(t)),
-        ) {
-            maps.push(self.flatten_tree_cached(tree)?);
-        }
-        Ok(maps)
     }
 
     fn build_mutations(
@@ -2531,9 +2546,11 @@ impl<L: RefLedger> D6Workspace<L> {
             if marked {
                 self.invalidate_stat_cache(&branch, Some(&directory));
                 apply_two_tree_update(&self.store, &directory, &head.tree, &report.tree)?;
-                if let Err(err) =
-                    self.write_pending(&branch, &main_snap.id, &head.id, &conflict_paths)
-                {
+                if let Err(err) = write_nul_paths(
+                    &self.meta_path(".merge", &branch),
+                    format!("{PENDING_TAG}\0{}\0{}\0", main_snap.id, head.id),
+                    conflict_paths.iter(),
+                ) {
                     let _ =
                         apply_two_tree_update(&self.store, &directory, &report.tree, &head.tree);
                     return Err(err);
@@ -2659,23 +2676,6 @@ impl<L: RefLedger> D6Workspace<L> {
         })
     }
 
-    fn mounted_work_tree_tracking(
-        &self,
-        directory: &Path,
-        head_tree: &Digest,
-        tracked: &[&Digest],
-    ) -> Result<(Digest, Vec<(TreePath, u64)>), WorkspaceError> {
-        let main_tree = self.main_snapshot()?.map(|m| m.tree);
-        self.scan_tree_simple(
-            directory,
-            Some(head_tree),
-            main_tree.as_ref(),
-            head_tree,
-            tracked,
-            true,
-        )
-    }
-
     fn scan_and_keep_mounted_for_set_aside(
         &self,
         branch: &str,
@@ -2683,7 +2683,14 @@ impl<L: RefLedger> D6Workspace<L> {
         mut head: LedgerSnapshot,
         start_tree: &Digest,
     ) -> Result<LedgerSnapshot, WorkspaceError> {
-        let (work_tree, oversized) = self.mounted_work_tree_tracking(directory, &head.tree, &[])?;
+        let main_tree = self.main_snapshot()?.map(|m| m.tree);
+        let (work_tree, oversized, _) = self.scan_tree_core(
+            None,
+            directory,
+            (Some(&head.tree), main_tree.as_ref(), &head.tree),
+            &[],
+            (false, Some(true)),
+        )?;
         if work_tree != head.tree {
             let envelope = PublishEnvelope::DefaultV2 {
                 actor: agent_actor(),
@@ -2693,15 +2700,15 @@ impl<L: RefLedger> D6Workspace<L> {
                 ),
             };
             let published = self.publish_branch_envelope(
-                &PublishRef {
-                    name: branch,
-                    kind: D6RefKind::Branch,
-                    expected: Some(&head.id),
-                    tree: &work_tree,
-                    parents: std::slice::from_ref(&head.id),
-                    at_ms: commit_now_ms(),
-                    reason: "d6:set_aside_kept",
-                },
+                (
+                    branch,
+                    D6RefKind::Branch,
+                    Some(&head.id),
+                    &work_tree,
+                    std::slice::from_ref(&head.id),
+                    commit_now_ms(),
+                    "d6:set_aside_kept",
+                ),
                 &envelope,
                 false,
             )?;
@@ -2851,15 +2858,15 @@ impl<L: RefLedger> D6Workspace<L> {
         let mut synced = true;
         let journal_lock = self.store.lock_refs_journal().ws()?;
         self.cas_branch_ref_locked(
-            &BranchRefUpdate {
-                ref_name: branch,
-                expected: Some(expected_old),
-                journal_old: Some(expected_old),
-                new_snapshot: &canonical,
+            (
+                branch,
+                Some(expected_old),
+                Some(expected_old),
+                &canonical,
                 git_oid,
                 at_ms,
                 reason,
-            },
+            ),
             &mut synced,
             &journal_lock,
         )
@@ -2883,7 +2890,11 @@ impl<L: RefLedger> D6Workspace<L> {
                 "{lost} (branch moved under the merge; workspace follows head {now_oid})"
             )),
             Err(err) => {
-                let marked = self.mark_stale(branch);
+                let stale_path = self.meta_path(".stale", branch);
+                let marked = stale_path
+                    .parent()
+                    .map_or(Ok(()), |p| fs::create_dir_all(p).io("create", p))
+                    .and_then(|()| fs::write(&stale_path, b"").io("write", &stale_path));
                 unavail(format!(
                     "{lost} (branch moved and workspace cannot follow head: {err}; marked stale{})",
                     marked.err().map_or(String::new(), |e| format!(", {e}"))
@@ -2992,16 +3003,6 @@ impl<L: RefLedger> D6Workspace<L> {
             .collect())
     }
 
-    // ---- Stale tracking ----
-
-    fn mark_stale(&self, branch: &str) -> Result<(), WorkspaceError> {
-        let path = self.meta_path(".stale", branch);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).io("create", parent)?;
-        }
-        fs::write(&path, b"").io("write", &path)
-    }
-
     fn is_stale(&self, branch: &str) -> bool {
         self.meta_path(".stale", branch).exists()
     }
@@ -3024,13 +3025,12 @@ impl<L: RefLedger> D6Workspace<L> {
     fn keep_stale(&self, branch: &str, directory: &Path) -> Result<String, WorkspaceError> {
         let head = self.require_branch_snapshot(branch)?;
         let main_tree = self.main_snapshot()?.map(|m| m.tree);
-        let (stale_tree, oversized) = self.scan_tree_simple(
+        let (stale_tree, oversized, _) = self.scan_tree_core(
+            None,
             directory,
-            Some(&head.tree),
-            main_tree.as_ref(),
-            &head.tree,
+            (Some(&head.tree), main_tree.as_ref(), &head.tree),
             &[],
-            false,
+            (false, None),
         )?;
         self.record_oversized(branch, directory, &oversized);
         let stale_ref_name = format!("wip/stale/{branch}");
@@ -3056,15 +3056,15 @@ impl<L: RefLedger> D6Workspace<L> {
             ),
         );
         let published = self.publish_v2_ref(
-            &PublishRef {
-                name: &stale_ref_name,
-                kind: D6RefKind::Wip,
-                expected: prev.as_ref().map(|p| &p.id),
-                tree: &stale_tree,
-                parents: &parents,
-                at_ms: commit_now_ms(),
-                reason: "d6:keep_stale",
-            },
+            (
+                &stale_ref_name,
+                D6RefKind::Wip,
+                prev.as_ref().map(|p| &p.id),
+                &stale_tree,
+                &parents,
+                commit_now_ms(),
+                "d6:keep_stale",
+            ),
             &actor,
             &intent,
         )?;
@@ -3086,20 +3086,6 @@ impl<L: RefLedger> D6Workspace<L> {
             written_over,
             files: fields.map(TreePath::from_bytes).collect(),
         })
-    }
-
-    fn write_pending(
-        &self,
-        branch: &str,
-        main: &Digest,
-        head: &Digest,
-        files: &[TreePath],
-    ) -> Result<(), WorkspaceError> {
-        write_nul_paths(
-            &self.meta_path(".merge", branch),
-            format!("{PENDING_TAG}\0{main}\0{head}\0"),
-            files.iter(),
-        )
     }
 
     fn settle_pending(&self, branch: &str) {
@@ -3138,7 +3124,9 @@ impl<L: RefLedger> D6Workspace<L> {
         let digest = |f: Option<&[u8]>| f.and_then(parse_nul_digest).ok_or_else(corrupt);
         let run = |f: Option<&[u8]>| {
             f.and_then(|b| std::str::from_utf8(b).ok())
-                .filter(|r| is_run_id(r))
+                .filter(|r| {
+                    !r.is_empty() && r.len() <= 64 && r.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
                 .map(str::to_string)
                 .ok_or_else(corrupt)
         };
@@ -3214,8 +3202,8 @@ impl<L: RefLedger> D6Workspace<L> {
                 parents.insert(parent.to_path_buf());
             }
         }
-        let prefixes: Vec<String> = marker
-            .runs()
+        let prefixes: Vec<String> = std::iter::once(marker.run_id.as_str())
+            .chain(marker.prior_run_ids.iter().map(String::as_str))
             .map(|r| format!("{WRITE_TEMP_PREFIX}{r}-"))
             .collect();
         for parent in parents {
@@ -3453,39 +3441,6 @@ impl<L: RefLedger> D6Workspace<L> {
         }
     }
 
-    fn untold_oversized(&self, branch: &str) -> Vec<String> {
-        self.read_oversized(branch)
-            .iter()
-            .filter(|(_, e)| !e.told)
-            .map(|(path, e)| oversized_notice_message(path, e.size, self.max_file_bytes))
-            .collect()
-    }
-
-    fn oversized_told(&self, branch: &str, notices: &[String]) {
-        let Ok(_lock) = self.lock_branch(branch) else {
-            return;
-        };
-        let mut record = self.read_oversized(branch);
-        let mut changed = false;
-        for (path, entry) in &mut record {
-            if !entry.told
-                && notices.contains(&oversized_notice_message(
-                    path,
-                    entry.size,
-                    self.max_file_bytes,
-                ))
-            {
-                entry.told = true;
-                changed = true;
-            }
-        }
-        if changed {
-            self.write_oversized(branch, &record);
-        }
-    }
-
-    // ---- L1 tmpfs & caches ----
-
     fn is_l1_dir(&self, directory: &Path) -> bool {
         self.l1_policy
             .as_ref()
@@ -3669,15 +3624,6 @@ impl<L: RefLedger> D6Workspace<L> {
 
     fn release_l1_branch(&self, branch: &str) {
         lock_unpoison(&self.l1_state).active.remove(branch);
-    }
-
-    fn update_l1_usage_from_scan(&self, branch: &str, directory: &Path, measured_bytes: u64) {
-        if self.is_l1_dir(directory)
-            && let Some(entry) = lock_unpoison(&self.l1_state).active.get_mut(branch)
-        {
-            entry.used_bytes = measured_bytes;
-            entry.dirty_bytes = measured_bytes.saturating_sub(entry.baseline_bytes);
-        }
     }
 
     fn demote_l1_dir_to_disk(
@@ -4412,64 +4358,49 @@ fn verify_disk_matches_entry(
     for seg in &comps[..comps.len().saturating_sub(1)] {
         prefix.push(OsStr::from_bytes(seg));
         let p = directory.join(&prefix);
-        match fs::symlink_metadata(&p) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Err(workspace_differs(format!(
-                    "parent component {} differs from tracked tree",
-                    p.display()
-                )));
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(workspace_differs(format!("tracked path {rel} was deleted")));
-            }
-            Err(err) => return Err(io_err("stat", &p, &err)),
-        }
+        let meta = stat_opt("stat", &p)?
+            .ok_or_else(|| workspace_differs(format!("tracked path {rel} was deleted")))?;
+        ensure_ws!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            workspace_differs(format!(
+                "parent component {} differs from tracked tree",
+                p.display()
+            ))
+        );
     }
-    let meta = match fs::symlink_metadata(full) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(workspace_differs(format!("tracked path {rel} was deleted")));
-        }
-        Err(err) => return Err(io_err("stat", full, &err)),
-    };
+    let meta = stat_opt("stat", full)?
+        .ok_or_else(|| workspace_differs(format!("tracked path {rel} was deleted")))?;
     match expected.kind {
         TreeEntryKind::Gitlink if meta.file_type().is_symlink() || !meta.is_dir() => Err(
             workspace_differs(format!("gitlink directory {rel} is no longer a directory")),
         ),
         TreeEntryKind::Symlink => {
-            if !meta.file_type().is_symlink() {
-                return Err(workspace_differs(format!(
-                    "symlink {rel} was replaced on disk"
-                )));
-            }
+            ensure_ws!(
+                meta.file_type().is_symlink(),
+                workspace_differs(format!("symlink {rel} was replaced on disk"))
+            );
             let target = fs::read_link(full).io("readlink", full)?;
-            if sha256_of(target.as_os_str().as_bytes()).as_bytes() != expected.id {
-                return Err(workspace_differs(format!(
-                    "symlink {rel} has uncommitted edits"
-                )));
-            }
+            ensure_ws!(
+                sha256_of(target.as_os_str().as_bytes()).as_bytes() == expected.id,
+                workspace_differs(format!("symlink {rel} has uncommitted edits"))
+            );
             Ok(())
         }
         TreeEntryKind::File | TreeEntryKind::Executable => {
-            if !meta.file_type().is_file() || meta.len() != expected.size {
-                return Err(workspace_differs(format!(
-                    "file {rel} has uncommitted edits"
-                )));
-            }
-            if (meta.permissions().mode() & 0o111 != 0)
-                != (expected.kind == TreeEntryKind::Executable)
-            {
-                return Err(workspace_differs(format!(
-                    "file {rel} mode changed in workspace"
-                )));
-            }
+            ensure_ws!(
+                meta.file_type().is_file() && meta.len() == expected.size,
+                workspace_differs(format!("file {rel} has uncommitted edits"))
+            );
+            ensure_ws!(
+                (meta.permissions().mode() & 0o111 != 0)
+                    == (expected.kind == TreeEntryKind::Executable),
+                workspace_differs(format!("file {rel} mode changed in workspace"))
+            );
             let mut f = open_regular_nofollow(full).ws()?;
-            if sha256_reader(&mut f).io("hash", full)?.as_bytes() != expected.id {
-                return Err(workspace_differs(format!(
-                    "file {rel} has uncommitted edits"
-                )));
-            }
+            ensure_ws!(
+                sha256_reader(&mut f).io("hash", full)?.as_bytes() == expected.id,
+                workspace_differs(format!("file {rel} has uncommitted edits"))
+            );
             Ok(())
         }
         TreeEntryKind::Gitlink | TreeEntryKind::Dir => Ok(()),
@@ -4489,17 +4420,16 @@ fn verify_parent_chain_clear_for_write(
         }
         cur.extend_from_slice(seg);
         let p = directory.join(OsStr::from_bytes(&cur));
-        match fs::symlink_metadata(&p) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
-            Ok(_) if removed_set.contains(&cur) => return Ok(true),
-            Ok(_) => {
-                return Err(workspace_differs(format!(
-                    "non-directory path at ancestor {} blocks writing {rel}",
-                    String::from_utf8_lossy(&cur)
-                )));
+        if let Some(meta) = stat_opt("stat", &p)?
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            if removed_set.contains(&cur) {
+                return Ok(true);
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(io_err("stat", &p, &err)),
+            bail_ws!(workspace_differs(format!(
+                "non-directory path at ancestor {} blocks writing {rel}",
+                String::from_utf8_lossy(&cur)
+            )));
         }
     }
     Ok(false)
@@ -4579,10 +4509,6 @@ fn write_run_id() -> String {
     )
 }
 
-fn is_run_id(run: &str) -> bool {
-    !run.is_empty() && run.len() <= 64 && run.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
 fn real_directory_within(directory: &Path, parent: &Path) -> Option<PathBuf> {
     if !is_real_directory(directory) {
         return None;
@@ -4602,11 +4528,6 @@ fn real_directory_within(directory: &Path, parent: &Path) -> Option<PathBuf> {
 
 fn is_real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-}
-
-fn replaces_a_directory(entries: &[Option<&TreeEntry>]) -> bool {
-    let backed = |e: &&TreeEntry| matches!(e.kind, TreeEntryKind::Gitlink | TreeEntryKind::Dir);
-    entries.iter().flatten().any(backed) && entries.iter().flatten().any(|e| !backed(e))
 }
 
 fn write_blob_file(
@@ -4787,16 +4708,4 @@ fn is_valid_git_ref_component(seg: &str) -> bool {
     seg.bytes().all(|b| {
         (0x21..=0x7e).contains(&b) && !matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
     })
-}
-
-fn validate_pin_worker_head_args(branch: &str, target_refs: &[&str]) -> Result<(), WorkspaceError> {
-    let worker_ref = worker_head_ref(branch);
-    if branch.is_empty()
-        || !is_plain_name(branch)
-        || !is_valid_git_ref_component(branch)
-        || validate_spawn_ref(&worker_ref).is_err()
-    {
-        return Err(unavail(format!("invalid branch name {branch:?}")));
-    }
-    target_refs.iter().try_for_each(|t| validate_spawn_ref(t))
 }

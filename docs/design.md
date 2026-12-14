@@ -204,16 +204,7 @@ Claude 以 `--ax-screen-reader` 运行，屏幕是唯一可靠的完成信号来
 
 `ScreenState`：`Ready`、`Drafted`、`Busy`、`Permission`、`Error`、`Unknown`。只有 `Ready` 允许输入。
 
-解析顺序：
-
-1. 去掉 ANSI 转义。
-2. 丢弃尾部空白行，再取最后 40 行。空屏底部留白不得挤掉真实文本。
-3. 取窗口内最低的 `❯` 行作为提示符行。
-4. 提示符行带选项编号判 `Permission`；提示符后为空判 `Ready`，有文本判 `Drafted`。
-5. 正文窗口内自下而上匹配权限行、运行中行、`esc to interrupt`、报错行。
-6. 都不匹配判 `Unknown`。
-
-严格尾匹配的含义：窗口外的旧 spinner、旧报错、旧提示符不参与判定。判定结果与决定它的原始行一起写入 `screen.observed`。
+解析顺序：去 ANSI 转义 → 丢弃尾部空白并取最后 40 行 → 取最低 `❯` 行（带选项判 `Permission`，空判 `Ready`，有文本判 `Drafted`）→ 正文窗口自下而上匹配权限/运行中/`esc to interrupt`/报错 → 否则 `Unknown`。严格尾匹配，决定它的原始行写入 `screen.observed`。
 
 ## 7. Observer 与判定
 
@@ -221,23 +212,7 @@ Claude 以 `--ax-screen-reader` 运行，屏幕是唯一可靠的完成信号来
 
 `JudgeInput` 字段：`agent_id`、`session_id`、`engine`、`execution_active`、`stalled_end`、`last_end`、`open_tools`、`open_jobs`、`oldest_job_ms`、`last_tool`、`permission_pending`、`screen`、`turn`、`last_error`、`evidence_seq`。`stalled_end` 来自当前执行的 `execution.end_stalled`（到 `execution.ended` 为止）：规则直接判 BLOCKED，attention 原因 `end_stalled`，不问判定器。`open_jobs` 是当前执行里最近一次 `job.started` 之后没有 `job.ended` 的后台任务数（执行结束或新执行开始时清零；没有时不写进证据）：回合停在提示符（`turn.stopped` 或 Ready 屏）而 `open_jobs > 0` 时规则直接判 WORKING，原因 `WAITING_FOR_BACKGROUND_JOB`，不问判定器（[fleet-architecture.md](fleet-architecture.md) §2.2）；任务开了多久不改变这个结论，上限由调度器管（`SPAWN_STALL_JOB_SECS`）。
 
-Observer 每次 tick：
-
-1. 从游标读取增量，折叠成会话快照；控制流不进快照。
-2. 规则（`rules`）先判：事实能定的状态直接成为结论，`judge = rules`。
-3. 事实定不了的情形（`Ambiguity`）交给 `StateJudge`，附上歧义种类与规则的猜测；同一份证据（按指纹）不问第二次。
-4. 规则的结论在状态或原因变化时才追加 `observation.recorded`；判定器的每次回答都追加，带证据与指纹。`based_on_seq` 记录依据。
-5. `source = Observer` 的事件不进入快照；`observation.recorded` 只恢复上一次结论、`based_on_seq` 与指纹，新进程不重复写同一结论。
-
-快照规则：引擎事件（工具、消息、回合）比屏尾读数新，到达时清空 `screen` 与 `permission_pending`。
-
-判定实现：
-
-| 实现 | 用途 |
-| --- | --- |
-| `JevJudge` | HTTP，见第 8 节。`name()` 返回 `jev` |
-
-判定错误时写规则的猜测，原因 `JudgeUnavailable`、置信度 0、要求关注；不标记 Agent 死亡，按退避重试。没有 Jev 地址（`SPAWN_JUDGE_URL`、`--judge-url`）时 Observer 只用规则（`Observer::new` 不带 `with_judge`）：规则定不了的情形照判定器不可用处理，记下歧义与规则的猜测，`judge` 为 `none`（`NO_JUDGE`），要求关注，由 dispatcher 上报而不是催促。日志里 `judge` 为 `heuristic`（已删除的判定器）的判定照常读取和显示。
+Observer 每次 tick 折叠增量快照（排除 `Observer` 来源与控制流；引擎事件清空 `screen`/`permission_pending`），规则先判（变化才写 `observation.recorded`），歧义按指纹去重交 `StateJudge`（`JevJudge` HTTP，§8）；无 Jev 或出错时记规则猜测并标需关注。
 
 ## 8. Jev HTTP 契约
 
@@ -448,15 +423,7 @@ Times are a record's `recorded_at_ms`; an event belongs to a window or day when 
 
 **系统摩擦账**（objective 680，`system_friction`）：与九个维度并列、绝不混入其中。范围里在窗口内关闭的任务各有一本正交双账（`spawn_core::grading::TaskDualLedger`）：Agent 能力账（`AgentTaskVerdict`，只数真正的质量拒收）与系统摩擦账（0..N 条 `FrictionIncident`）。归因只读记录本身：`task.gated` 的 `host_fault`/`no_room`/`aborted` 记 `controller_host_fault`，`conflict`/`incompatible` 记 `lease_or_patch_cap`，`task.reviewed` 带 `quality: false`（仅因交接草稿被拒）记 `handoff_schema_reject`，`rejected` 与判定性的退回只进 Agent 账，`accepted`/`stale` 两边都不进。对象是 `{incidents, affected_tasks, judged_affected_tasks, wasted_secs, judged_tasks, tax, top: [{bucket, incidents, affected_tasks, wasted_secs}]}`：`tax` 是「遇到摩擦的已判定任务 / 已判定任务」，整数千分比（无已判定任务时为 null）；`top` 至多 `FRICTION_TOP_N` 个桶，按次数降序、同数按桶序。一个任务同一窗口里既撞了系统摩擦又首次通过门禁，仍是 `FirstPass {}` 且保留它的摩擦；纯因基础设施取消、从未被判定过的任务是 `Unjudged {}`，不进任何分母。
 
-**定义没说死的地方，这样读：**
-
-- 一个任务只落地一次（第一条落地记录）；关闭之后的记录不再落地、不再关闭它。`task.aborted`（超预算中止，折叠成 `cancelled`）也是一次取消：它关闭任务，也算重试链里“取消过的一次尝试”，但它是集成器的，不是人的干预。
-- 重新指派的前导时间：一个目标在本 mission 里上一次落地之前的尝试属于那次落地，不属于这一次（循环的目标每轮从自己的第一次尝试量起）。
-- 一个会话上同时开着几个任务时（常驻工人的队列），命令归最早指派的那个（投递按最早的先送）。
-- 取消再指派：每个人的取消，配它之后（按流的顺序）在同一 mission 里第一个同目标（或无目标时同 brief）的指派，各算一次。
-- token：一个消息算在它最早一行的 `timestamp`，用它各行里最大的用量（实际上各行相同）；不是 assistant 的行、没有用量、没有消息 id 或时间读不出的行不算。最后写入早于前一个窗口起点一天以上的 transcript 文件不读：一行在它的消息写出时写入，这样的文件里没有窗口内的行（一天的余量吸收主机与数据库时钟的偏差）。一个消息同时落在几个 mission 的任务里时，每个 mission 各算一次，全队只算一次。
-- 门禁日志的 stage 行在数据库里读出（只取整行 `| stage gate <result> <ms>ms total`，允许前后空白），日志本身不离开数据库；brief 只以 md5 比较。
-
-**记录。** `task.cancelled` 写明 `by`（调用者）：所有者登录（CLI、人的关闭或退休）是 `human`，supervisor 是 `spawn_supervisor`，循环写自己的名字（集成器 `spawn-integrate`，调度器 `spawn-dispatch`，迁移补的记录 `spawn-migrate`）。更早的记录没有它，算人的取消；不回填。
-
-**因果（§14）。** 每个数都读自一条写明自己覆盖了什么的记录：一条记录自己的时间和它点名的任务或 mission，一个命令的键、会话和时间，一行 transcript 的消息 id 和时间戳。没有任何东西凭缺席推断（任务直到一条记录关闭它之前都开着；投递只有它的尝试这么说时才算用尽，判断和 `deliver.rs` 的 `attempts()` 是同一段代码），也不凭循环运行的先后。
+**定义细则：**
+- 单任务只落地一次；`task.aborted` 折叠为集成器取消（非人工干预）。重派前导时间仅从本轮上一次落地之后算起；常驻队列命令归最早指派任务；人工取消与后续同目标指派一一配对。
+- token 归最早 `timestamp` 与最大用量，跳过早于前窗口起点一天以上的 transcript；跨 mission 重叠消息各 mission 计一次、全队计一次；门禁 stage 行在库内提取，brief 按 md5 比较。
+- **记录与因果（§14）：** `task.cancelled` 写明 `by`（`human`、`spawn_supervisor`、`spawn-integrate`、`spawn-dispatch`、`spawn-migrate`；无 `by` 的历史记录算 `human`）。全部指标只读具名记录，不凭缺席或循环先后推断。

@@ -11,70 +11,41 @@ fn idle_after(transcript: &str) -> String {
 }
 
 #[test]
-fn installer_output_is_not_a_permission_dialog() {
-    let pane = idle_after(
+fn non_ui_pane_text_and_activity_region() {
+    for transcript in [
         "you: install the tools\ntool: Bash (apt-get install jq)\n\
          Do you want to continue? [Y/n] Abort.\n\
          claude: apt wants a confirmation; I stopped there.\nCrunched for 4s · done 9:20 PM",
-    );
-    assert_eq!(read_claude_screen(&pane).state, ScreenState::Ready);
-}
-
-#[test]
-fn a_numbered_yes_in_output_is_not_a_permission_dialog() {
-    let pane = idle_after(
         "tool: Read (docs/cleanup.md)\n1. Yes, delete it and continue\n\
          2. No, keep the branch\nclaude: Done.\nCrunched for 2s · done 9:20 PM",
-    );
-    assert_eq!(read_claude_screen(&pane).state, ScreenState::Ready);
-}
-
-#[test]
-fn an_error_line_in_output_is_not_an_engine_error() {
-    let pane = idle_after(
         "tool: Bash (./client --once)\nError: connection refused, retrying in 5s\n\
          claude: The server is not up yet.\nCrunched for 7s · done 9:20 PM",
-    );
-    assert_eq!(read_claude_screen(&pane).state, ScreenState::Ready);
-}
-
-#[test]
-fn busy_markers_in_a_catted_file_are_not_a_running_turn() {
-    let pane = idle_after(
         "tool: Bash (sed -n 35,45p crates/spawn-core/src/screen.rs)\n\
          const SCREEN_READER_BUSY: [&str; 4] = [\n    \"Running…\",\n    \"Nucleating…\",\n\
          claude: Those are the busy markers.\nCrunched for 3s · done 9:20 PM",
-    );
-    assert_eq!(read_claude_screen(&pane).state, ScreenState::Ready);
-}
+        "claude: I saw API Error: 529 earlier, and Pondering… in the docs.\n\
+         Crunched for 2s · done 9:20 PM",
+    ] {
+        assert_eq!(
+            read_claude_screen(&idle_after(transcript)).state,
+            ScreenState::Ready
+        );
+    }
 
-#[test]
-fn the_trust_answer_in_redrawn_history_is_not_the_dialog() {
     let redraw = "you: what does the Bridge answer at start?\n\
                   tool: Bash (grep -n TRUST_ANSWER crates/spawn-core/src/screen.rs)\n\
                   220:const TRUST_ANSWER: &str = \"Yes, I trust this folder\";\n\
                   claude: It answers the trust dialog with y and Enter.\n\
                   Crunched for 2s · done 9:20 PM\n";
     assert!(!is_trust_dialog(redraw));
-}
 
-#[test]
-fn the_activity_region_decides() {
     let busy = "you: build it\ntool: Bash (cargo build)\nPondering…\n\
                 deepseek-ai/DeepSeek-V4.1-Flash · 余量未知\n\
                 bypass permissions on (shift+tab to cycle)\nultracode\n$";
     assert_eq!(read_claude_screen(busy).state, ScreenState::Busy);
     let failed = idle_after("you: build it\nAPI Error: 529 overloaded_error");
     assert_eq!(read_claude_screen(&failed).state, ScreenState::Error);
-    let quoted = idle_after(
-        "claude: I saw API Error: 529 earlier, and Pondering… in the docs.\n\
-         Crunched for 2s · done 9:20 PM",
-    );
-    assert_eq!(read_claude_screen(&quoted).state, ScreenState::Ready);
-}
 
-#[test]
-fn only_the_dialogs_own_footer_is_the_dialog() {
     let footer = "y. Yes, I trust this folder\nn. No, exit\nEnter y/n:\n\
                   Enter to confirm · Esc to cancel";
     assert!(is_trust_dialog(&format!(
@@ -85,11 +56,10 @@ fn only_the_dialogs_own_footer_is_the_dialog() {
     )));
 }
 
-mod claude_2_1_330 {
+#[test]
+fn claude_2_1_330_screen_contracts() {
     use spawn_core::driver::driver;
-    use spawn_core::screen::{
-        ScreenState, TRUST_KEYS, is_choice_footer, is_trust_dialog, read_claude_screen,
-    };
+    use spawn_core::screen::{TRUST_KEYS, is_choice_footer};
 
     const TRUST: &str = "[Screen Reader Mode: on via flag]\n\
                          Permission Required: Accessing workspace:\n\
@@ -97,62 +67,47 @@ mod claude_2_1_330 {
                          Quick safety check: Is this a project you created or one you trust?\n\
                          y. Yes, I trust this folder\nn. No, exit\nEnter y/n:\n\
                          Enter to confirm · Esc to cancel\n";
+    let claude = driver("claude").expect("claude driver");
 
-    #[test]
-    fn herdrs_launch_echo_cleared_leaves_the_trust_dialog_answered() {
-        let echoed = format!("$ exec /bin/sh '/tmp/run/spawn-exec_1.launch.sh'\n{TRUST}");
-        assert_eq!(read_claude_screen(&echoed).state, ScreenState::Drafted);
-        let cleared = format!("{TRUST}\n\n\n");
-        assert!(is_trust_dialog(&cleared));
-        assert_eq!(read_claude_screen(&cleared).state, ScreenState::Unknown);
-        assert_eq!(
-            driver("claude").expect("claude").startup_answer(&cleared),
-            Some(&TRUST_KEYS[..])
-        );
-    }
+    let echoed = format!("$ exec /bin/sh '/tmp/run/spawn-exec_1.launch.sh'\n{TRUST}");
+    assert_eq!(read_claude_screen(&echoed).state, ScreenState::Drafted);
+    let cleared = format!("{TRUST}\n\n\n");
+    assert!(is_trust_dialog(&cleared));
+    assert_eq!(read_claude_screen(&cleared).state, ScreenState::Unknown);
+    assert_eq!(claude.startup_answer(&cleared), Some(&TRUST_KEYS[..]));
 
-    #[test]
-    fn a_draft_with_a_no_break_space_reads_drafted() {
-        let pane = "deepseek-ai/DeepSeek-V4.1-Flash · 余量未知\n\
-                    bypass permissions on (shift+tab to cycle)\n$\u{a0} summarize the log";
-        let reading = read_claude_screen(pane);
-        assert_eq!(reading.state, ScreenState::Drafted);
-        assert!(!reading.state.accepts_input());
-    }
+    let nbsp_draft = "deepseek-ai/DeepSeek-V4.1-Flash · 余量未知\n\
+                      bypass permissions on (shift+tab to cycle)\n$\u{a0} summarize the log";
+    let reading = read_claude_screen(nbsp_draft);
+    assert_eq!(reading.state, ScreenState::Drafted);
+    assert!(!reading.state.accepts_input());
 
-    #[test]
-    fn question_and_tool_footers_are_permissions() {
-        let question = "Which branch should I merge into?\n1. main\n2. release\n\
-                        3. Type something.\n\
-                        Select with numbers [1-3]. Then Enter to submit or Escape to cancel:\n";
-        let tool = "Edit file\nsrc/lib.rs\nDo you want to make this edit to lib.rs?\n1. Yes\n\
-                    2. Yes, allow all edits during this session\n3. No\n\
-                    Select with numbers [1-3]. Then Enter to submit or Escape to cancel:\nEsc to cancel\n";
-        let claude = driver("claude").expect("claude driver");
-        for pane in [question, tool] {
-            assert!(is_choice_footer(pane), "{pane}");
-            assert_eq!(read_claude_screen(pane).state, ScreenState::Permission);
-            assert_eq!(claude.startup_answer(pane), None);
-        }
-        let quoted = super::idle_after(
-            "claude: The dialog said: Select with numbers [1-3]. Then Enter to submit or \
-             Escape to cancel:\nCrunched for 2s · done 9:20 PM",
-        );
-        assert_eq!(read_claude_screen(&quoted).state, ScreenState::Ready);
+    let question = "Which branch should I merge into?\n1. main\n2. release\n\
+                    3. Type something.\n\
+                    Select with numbers [1-3]. Then Enter to submit or Escape to cancel:\n";
+    let tool = "Edit file\nsrc/lib.rs\nDo you want to make this edit to lib.rs?\n1. Yes\n\
+                2. Yes, allow all edits during this session\n3. No\n\
+                Select with numbers [1-3]. Then Enter to submit or Escape to cancel:\nEsc to cancel\n";
+    for pane in [question, tool] {
+        assert!(is_choice_footer(pane), "{pane}");
+        assert_eq!(read_claude_screen(pane).state, ScreenState::Permission);
+        assert_eq!(claude.startup_answer(pane), None);
     }
+    let quoted = idle_after(
+        "claude: The dialog said: Select with numbers [1-3]. Then Enter to submit or \
+         Escape to cancel:\nCrunched for 2s · done 9:20 PM",
+    );
+    assert_eq!(read_claude_screen(&quoted).state, ScreenState::Ready);
 
-    #[test]
-    fn a_running_turn_under_herdr_is_busy() {
-        let pane = "you: run the suite\nBeboppin'… (41s)\n\
-                    deepseek-ai/DeepSeek-V4.1-Flash · 余量未知\n\
-                    bypass permissions on · esc to interrupt\n$ ";
-        let reading = read_claude_screen(pane);
-        assert_eq!(reading.state, ScreenState::Busy, "{reading:?}");
-        assert!(!reading.state.accepts_input());
-        let spinner_only = "you: run the suite\nBeboppin'…\n\
-                            bypass permissions on (shift+tab to cycle)\n$ ";
-        assert_eq!(read_claude_screen(spinner_only).state, ScreenState::Busy);
-    }
+    let running = "you: run the suite\nBeboppin'… (41s)\n\
+                   deepseek-ai/DeepSeek-V4.1-Flash · 余量未知\n\
+                   bypass permissions on · esc to interrupt\n$ ";
+    let reading = read_claude_screen(running);
+    assert_eq!(reading.state, ScreenState::Busy, "{reading:?}");
+    assert!(!reading.state.accepts_input());
+    let spinner_only = "you: run the suite\nBeboppin'…\n\
+                        bypass permissions on (shift+tab to cycle)\n$ ";
+    assert_eq!(read_claude_screen(spinner_only).state, ScreenState::Busy);
 }
 
 mod bridge {
@@ -165,7 +120,7 @@ mod bridge {
     use spawn_core::event::EventKind;
     use spawn_core::id::{CommandId, TerminalName, WorkspaceId};
     use spawn_core::memory::MemoryStore;
-    use spawn_core::port::{Launch, TerminalError, TerminalHost};
+    use spawn_core::port::{TerminalError, TerminalHost};
     use spawn_core::screen::TRUST_KEYS;
 
     const DIALOG: &str = "[Screen Reader Mode: on via flag]\n\
@@ -182,20 +137,11 @@ Enter to confirm · Esc to cancel\n";
     }
 
     impl TerminalHost for Keys {
-        fn start(&self, launch: &Launch) -> Result<(), TerminalError> {
-            self.inner.start(launch)
-        }
-        fn stage_text(
-            &self,
-            t: &TerminalName,
-            w: &WorkspaceId,
-            text: &str,
-        ) -> Result<(), TerminalError> {
-            self.inner.stage_text(t, w, text)
-        }
-        fn submit_staged(&self, t: &TerminalName, w: &WorkspaceId) -> Result<(), TerminalError> {
-            self.inner.submit_staged(t, w)
-        }
+        spawn_core::delegate_terminal_host!(
+            inner;
+            start, stage_text, submit_staged, is_alive, capture_tail, read_from, write_new,
+            terminate
+        );
         fn send_keys(
             &self,
             t: &TerminalName,
@@ -208,36 +154,6 @@ Enter to confirm · Esc to cancel\n";
                 .extend(keys.iter().map(|k| (*k).to_string()));
             self.inner.set_pane(t, READY);
             Ok(())
-        }
-        fn is_alive(&self, t: &TerminalName, w: &WorkspaceId) -> Result<bool, TerminalError> {
-            self.inner.is_alive(t, w)
-        }
-        fn capture_tail(
-            &self,
-            t: &TerminalName,
-            w: &WorkspaceId,
-            lines: usize,
-        ) -> Result<String, TerminalError> {
-            self.inner.capture_tail(t, w, lines)
-        }
-        fn read_from(
-            &self,
-            w: &WorkspaceId,
-            path: &str,
-            offset: u64,
-        ) -> Result<Option<Vec<u8>>, TerminalError> {
-            self.inner.read_from(w, path, offset)
-        }
-        fn write_new(
-            &self,
-            w: &WorkspaceId,
-            path: &str,
-            bytes: &[u8],
-        ) -> Result<bool, TerminalError> {
-            self.inner.write_new(w, path, bytes)
-        }
-        fn terminate(&self, t: &TerminalName, w: &WorkspaceId) -> Result<(), TerminalError> {
-            self.inner.terminate(t, w)
         }
     }
 
@@ -340,34 +256,22 @@ Enter to confirm · Esc to cancel\n";
     }
 
     #[test]
-    fn the_dialog_is_answered_once_after_two_equal_reads() {
+    fn bridge_trust_dialog_start_and_resume() {
         let (pressed, started) = start_on(DIALOG);
         assert_eq!(pressed, ["y", "Enter"]);
         assert!(started);
-    }
 
-    #[test]
-    fn history_quoting_the_dialog_gets_no_keys() {
         let quoted = "tool: Bash (grep -n TRUST screen.rs)\n\
                       220:    \"y. Yes, I trust this folder\",\n\
                       claude: It answers with y and Enter.\n";
         assert!(start_on(quoted).0.is_empty());
         assert!(start_on(&format!("{READY}\n{DIALOG}")).0.is_empty());
-    }
 
-    #[test]
-    fn a_resume_answers_the_trust_dialog_once_and_becomes_ready() {
-        let (pressed, resumed, arguments) = resume_on(DIALOG);
-        assert!(arguments.iter().any(|a| a == "--resume"), "{arguments:?}");
-        assert_eq!(pressed, TRUST_KEYS);
-        assert!(resumed);
-    }
-
-    #[test]
-    fn a_resume_without_the_trust_dialog_gets_no_keys() {
-        let (pressed, resumed, arguments) = resume_on(READY);
-        assert!(arguments.iter().any(|a| a == "--resume"), "{arguments:?}");
-        assert!(pressed.is_empty(), "{pressed:?}");
-        assert!(resumed);
+        for (pane, expected) in [(DIALOG, &TRUST_KEYS[..]), (READY, &[][..])] {
+            let (pressed, resumed, arguments) = resume_on(pane);
+            assert!(arguments.iter().any(|a| a == "--resume"), "{arguments:?}");
+            assert_eq!(pressed, expected);
+            assert!(resumed);
+        }
     }
 }

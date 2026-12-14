@@ -61,31 +61,12 @@ Spawn 不实现：Agent 框架、提示工程、文件系统、状态机引擎�
 ```mermaid
 flowchart LR
   core[spawn-core<br/>types · ports · bridge · observer]
-  kdf[spawn-kdf]
-  pg[spawn-postgres]
-  jev[spawn-jev]
-  host[spawn-host]
-  cas[spawn-cas]
-  graph[spawn-codegraph]
-  proto[spawn-node-proto]
-  gw[spawn-node-gateway]
-  vt[ghostty-vt]
-  hc[spawn-hc]
-  cli[spawn-cli]
-  pg --> core
-  pg --> kdf
-  jev --> core
-  host --> core
-  host --> cas
-  graph --> core
-  cli --> pg
-  cli --> jev
-  cli --> host
-  cli --> graph
-  cli --> proto
-  hc --> vt
-  gw --> proto
-  gw --> pg
+  kdf[spawn-kdf]; pg[spawn-postgres]; jev[spawn-jev]; host[spawn-host]; cas[spawn-cas]
+  graph[spawn-codegraph]; proto[spawn-node-proto]; gw[spawn-node-gateway]
+  vt[ghostty-vt]; hc[spawn-hc]; cli[spawn-cli]
+  pg --> core; pg --> kdf; jev --> core; host --> core; host --> cas; graph --> core
+  cli --> pg; cli --> jev; cli --> host; cli --> graph; cli --> proto
+  hc --> vt; gw --> proto; gw --> pg
 ```
 
 依赖单向：只有 `spawn-cli` 同时装配 `spawn` 各同步实现层；`spawn-hc` 仅封装 `herdr-core`（经 Cargo `[patch]` 使用纯 Rust `ghostty-vt`），与 `spawn` 二进制完全隔离。实现层之间仅保留：`spawn-postgres` 使用 `spawn-kdf`，`spawn-host` 的 D6 工作区基于 `spawn-cas`，`spawn-node-gateway` 依赖 `spawn-node-proto` 与 `spawn-postgres`。`spawn-host` 不再存在直接或间接的 `spawn-sandbox` 依赖边。门禁与静态分析功能由上述独立 `spawn-gate` 发布提供，本仓 shell 只通过校验后的可执行文件调用它们。
@@ -255,13 +236,8 @@ scripts/rsi/test-gate.sh                                          # 门禁自身
 
 ## 9. 多主机
 
-主机之间遵循三条原则：轻通信多保活 · 事件同步 · 数据库隔离。
-
-- 轻通信多保活：主机之间只传小消息（节点心跳每 15 s 一次的小探针、只读 inventory），不共享文件系统、不长连接搬数据；保活靠多处独立检查（`spawn loop` 的心跳线程、`node.lost` / `node.back`、告警），任何一处失败不阻塞主循环。
-- 事件同步：主机状态只经事件日志同步（`node.joined`、`node.heartbeat`、`node.lost`、`node.back`、`node.drained` 等），读方看 `GET /api/nodes` 或 `spawn node list`，不另设状态通道。
-- 数据库隔离：控制面和唯一的事件库在 primary；节点和远端门禁 runner 不持有主库登录（远端门禁用 runner 自己的私有 PostgreSQL），URL 从不出现在命令行上。
-
-节点的加入、探测和低电量软排空见 [fleet-architecture.md](./fleet-architecture.md) §1.2。
+三条原则：轻通信多保活（15 s 小心跳与独立探活不阻塞主循环）、事件同步（`node.*` 记入事件日志，读方查 `/api/nodes` 或 `spawn node list`）、数据库隔离（主库仅在 primary，节点无主库凭据）。
+节点加入与低电量软排空见 [fleet-architecture.md](./fleet-architecture.md) §1.2。
 
 ## 10. 依赖约束
 

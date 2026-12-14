@@ -641,15 +641,9 @@ macro_rules! mission_tasks_ctes {
     };
 }
 
-pub(crate) const MISSION_BOARD: &str = concat!(
-    mission_tasks_ctes!("select * from mission_missions order by id desc limit $1"),
-    r"
-select jsonb_build_object(
-  'holds', ",
-    active_holds!(),
-    r",
-  'missions', coalesce((select jsonb_agg(row_to_json(x) order by x.id desc) from (
-      select m.id, m.text, m.origin, m.sources, m.state, m.summary,
+macro_rules! mission_board_select {
+    () => {
+        r"select m.id, m.text, m.origin, m.sources, m.state, m.summary,
              m.gate, m.accept, m.budget, m.baseline, m.halted, m.objectives, m.node_labels,
              case when m.halted is not null then jsonb_build_object(
                  'event', m.halt_event, 'reason', m.halted, 'at_ms', m.halt_at_ms,
@@ -666,7 +660,21 @@ select jsonb_build_object(
              m.created_at_ms, m.updated_at_ms,
              coalesce(tm.tasks, '[]'::jsonb) as tasks
         from board_missions m
-        left join tasks_by_mission tm on tm.mission_id = m.id
+        left join tasks_by_mission tm on tm.mission_id = m.id"
+    };
+}
+
+pub(crate) const MISSION_BOARD: &str = concat!(
+    mission_tasks_ctes!("select * from mission_missions order by id desc limit $1"),
+    r"
+select jsonb_build_object(
+  'holds', ",
+    active_holds!(),
+    r",
+  'missions', coalesce((select jsonb_agg(row_to_json(x) order by x.id desc) from (
+      ",
+    mission_board_select!(),
+    r"
        order by m.id desc) x), '[]'::jsonb),
   'residents', coalesce((select jsonb_agg(row_to_json(r) order by r.name) from (
       select name, agent_id, session_id, charter, state, proposed_by, approved_by,
@@ -676,27 +684,9 @@ select jsonb_build_object(
 
 pub(crate) const MISSION_BY_ID: &str = concat!(
     mission_tasks_ctes!("select * from mission_missions where id = $1"),
-    r"
-select row_to_json(x) from (
-      select m.id, m.text, m.origin, m.sources, m.state, m.summary,
-             m.gate, m.accept, m.budget, m.baseline, m.halted, m.objectives, m.node_labels,
-             case when m.halted is not null then jsonb_build_object(
-                 'event', m.halt_event, 'reason', m.halted, 'at_ms', m.halt_at_ms,
-                 'gone', m.halt_gone) end as halt,
-             case when m.pause_event is not null then jsonb_build_object(
-                 'at_ms', m.pause_at_ms, 'event_id', m.pause_event,
-                 'reason', m.pause_reason) end as paused,
-             (select h.hold from mission_source_holds h where h.source = m.sources ->> 0) as hold,
-             coalesce((select jsonb_agg(jsonb_build_object(
-                 'objective', o.objective, 'by', o.by, 'reason', o.reason,
-                 'caller', o.caller, 'at_ms', o.at_ms) order by o.at_ms, o.event)
-               from mission_retired_objectives o where o.mission_id = m.id), '[]'::jsonb)
-               as retired,
-             m.created_at_ms, m.updated_at_ms,
-             coalesce(tm.tasks, '[]'::jsonb) as tasks
-        from board_missions m
-        left join tasks_by_mission tm on tm.mission_id = m.id
-) x"
+    "\nselect row_to_json(x) from (\n      ",
+    mission_board_select!(),
+    "\n) x"
 );
 
 pub(crate) const TASK_LABEL_FACTS: &str = r"
@@ -1122,16 +1112,67 @@ from (
    where source = $1
 ) x";
 
-macro_rules! gate_room_escalations_body {
-    () => {
-        r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms,
-                                                  'mission', k.mission_id)
-                          order by e.session_seq), '[]'::jsonb)
-  from spawn_events e
- cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
-  left join mission_tasks k on k.id = (r ->> 'id')::bigint
- where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
+macro_rules! control_news_sql {
+    ($item:expr, $join:expr, $where_extra:expr) => {
+        concat!(
+            "select coalesce(jsonb_agg(",
+            $item,
+            " order by e.session_seq), '[]'::jsonb)\n  from spawn_events e\n \
+             cross join lateral (select e.kind -> 'detail' -> 'record' as r) x",
+            $join,
+            "\n where e.session_id = 'session_control' and e.event_name = 'control.recorded'\n   and ",
+            $where_extra
+        )
+    };
+}
+
+macro_rules! task_news_sql {
+    ($rec:literal, $where_extra:literal) => {
+        control_news_sql!(
+            concat!(
+                $rec,
+                " || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms, 'mission', k.mission_id)"
+            ),
+            "\n  left join mission_tasks k on k.id = (r ->> 'id')::bigint",
+            $where_extra
+        )
+    };
+}
+
+macro_rules! plain_news_sql {
+    ($where_extra:literal) => {
+        control_news_sql!(
+            "r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)",
+            "",
+            $where_extra
+        )
+    };
+}
+
+macro_rules! def_told_query {
+    ($body:ident, $name:ident, task $rec:literal, $where:literal) => {
+        macro_rules! $body {
+            () => {
+                task_news_sql!($rec, $where)
+            };
+        }
+        pub(crate) const $name: &str = concat!(supervisor_told_cte!(), $body!());
+    };
+    ($body:ident, $name:ident, plain, $where:literal) => {
+        macro_rules! $body {
+            () => {
+                plain_news_sql!($where)
+            };
+        }
+        pub(crate) const $name: &str = concat!(supervisor_told_cte!(), $body!());
+    };
+}
+
+def_told_query!(
+    gate_room_escalations_body,
+    GATE_ROOM_ESCALATIONS,
+    task "r",
+    "e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
    and e.kind -> 'detail' -> 'record' ->> 'verdict' = 'no_room'
    and e.kind -> 'detail' -> 'record' ->> 'escalate' = 'true'
    and (not exists (select 1 from told where tag = 'host gate-room-' || e.id)
@@ -1139,119 +1180,68 @@ macro_rules! gate_room_escalations_body {
                     where m.id = k.mission_id and m.gate_room_escalated
                       and m.gate_room_task = (r ->> 'id')::bigint
                       and m.gate_room_since_ms <= e.recorded_at_ms))"
-    };
-}
+);
 
-pub(crate) const GATE_ROOM_ESCALATIONS: &str =
-    concat!(supervisor_told_cte!(), gate_room_escalations_body!());
-
-macro_rules! gate_host_fault_escalations_body {
-    () => {
-        r"select coalesce(jsonb_agg((r - 'log') || jsonb_build_object('event_id', e.id,
-                                                           'at_ms', e.recorded_at_ms,
-                                                           'mission', k.mission_id)
-                          order by e.session_seq), '[]'::jsonb)
-  from spawn_events e
- cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
-  left join mission_tasks k on k.id = (r ->> 'id')::bigint
- where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
+def_told_query!(
+    gate_host_fault_escalations_body,
+    GATE_HOST_FAULT_ESCALATIONS,
+    task "(r - 'log')",
+    "e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
    and e.kind -> 'detail' -> 'record' ->> 'verdict' = 'host_fault'
    and e.kind -> 'detail' -> 'record' ->> 'escalate' = 'true'
    and not exists (select 1 from told where tag = 'host gate-host-fault-' || e.id)"
-    };
-}
+);
 
-pub(crate) const GATE_HOST_FAULT_ESCALATIONS: &str =
-    concat!(supervisor_told_cte!(), gate_host_fault_escalations_body!());
-
-macro_rules! main_red_news_body {
-    () => {
-        r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)
-                          order by e.session_seq), '[]'::jsonb)
-  from spawn_events e
- cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
- where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and e.kind -> 'detail' -> 'record' ->> 'type' in ('source.main_red', 'source.main_green')
+def_told_query!(
+    main_red_news_body,
+    MAIN_RED_NEWS,
+    plain,
+    "e.kind -> 'detail' -> 'record' ->> 'type' in ('source.main_red', 'source.main_green')
    and ((r ->> 'type' = 'source.main_red' and r ->> 'alert' = 'true'
          and not exists (select 1 from told where tag = 'host main-red-' || e.id))
         or (r ->> 'type' = 'source.main_green'
             and not exists (select 1 from told where tag = 'host main-green-' || e.id)))"
-    };
-}
+);
 
-pub(crate) const MAIN_RED_NEWS: &str = concat!(supervisor_told_cte!(), main_red_news_body!());
-
-macro_rules! source_away_news_body {
-    () => {
-        r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)
-                          order by e.session_seq), '[]'::jsonb)
-  from spawn_events e
- cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
- where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and e.kind -> 'detail' -> 'record' ->> 'type' in ('alert.fired', 'alert.cleared')
+def_told_query!(
+    source_away_news_body,
+    SOURCE_AWAY_NEWS,
+    plain,
+    "e.kind -> 'detail' -> 'record' ->> 'type' in ('alert.fired', 'alert.cleared')
    and r ->> 'kind' = 'source_away'
    and ((r ->> 'type' = 'alert.fired'
          and not exists (select 1 from told where tag = 'host source-away-' || e.id))
         or (r ->> 'type' = 'alert.cleared'
             and not exists (select 1 from told where tag = 'host source-back-' || e.id)))"
-    };
-}
+);
 
-pub(crate) const SOURCE_AWAY_NEWS: &str = concat!(supervisor_told_cte!(), source_away_news_body!());
-
-macro_rules! gate_base_disagrees_alerts_body {
-    () => {
-        r"select coalesce(jsonb_agg((r - 'log') || jsonb_build_object('event_id', e.id,
-                                                           'at_ms', e.recorded_at_ms,
-                                                           'mission', k.mission_id)
-                          order by e.session_seq), '[]'::jsonb)
-  from spawn_events e
- cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
-  left join mission_tasks k on k.id = (r ->> 'id')::bigint
- where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
+def_told_query!(
+    gate_base_disagrees_alerts_body,
+    GATE_BASE_DISAGREES_ALERTS,
+    task "(r - 'log')",
+    "e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
    and e.kind -> 'detail' -> 'record' ->> 'verdict' = 'host_fault'
    and e.kind -> 'detail' -> 'record' ->> 'evidence' = 'base_disagrees'
    and e.kind -> 'detail' -> 'record' ->> 'alert' = 'true'
    and not exists (select 1 from told where tag = 'host gate-base-disagrees-' || e.id)"
-    };
-}
+);
 
-pub(crate) const GATE_BASE_DISAGREES_ALERTS: &str =
-    concat!(supervisor_told_cte!(), gate_base_disagrees_alerts_body!());
-
-macro_rules! over_budget_escalations_body {
-    () => {
-        r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms,
-                                                  'mission', k.mission_id)
-                          order by e.session_seq), '[]'::jsonb)
-  from spawn_events e
- cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
-  left join mission_tasks k on k.id = (r ->> 'id')::bigint
- where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.over_budget'
+def_told_query!(
+    over_budget_escalations_body,
+    OVER_BUDGET_ESCALATIONS,
+    task "r",
+    "e.kind -> 'detail' -> 'record' ->> 'type' = 'task.over_budget'
    and e.kind -> 'detail' -> 'record' ->> 'chain' = 'true'
    and not exists (select 1 from told where tag = 'host over-budget-' || e.id)"
-    };
-}
+);
 
-pub(crate) const OVER_BUDGET_ESCALATIONS: &str =
-    concat!(supervisor_told_cte!(), over_budget_escalations_body!());
-
-macro_rules! drain_expiries_body {
-    () => {
-        r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)
-                          order by e.session_seq), '[]'::jsonb)
-  from spawn_events e
- cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
- where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and e.kind -> 'detail' -> 'record' ->> 'type' = 'integrator.drain_expired'
+def_told_query!(
+    drain_expiries_body,
+    DRAIN_EXPIRIES,
+    plain,
+    "e.kind -> 'detail' -> 'record' ->> 'type' = 'integrator.drain_expired'
    and not exists (select 1 from told where tag = 'host integrator-drain-expired-' || e.id)"
-    };
-}
-
-pub(crate) const DRAIN_EXPIRIES: &str = concat!(supervisor_told_cte!(), drain_expiries_body!());
+);
 
 pub(crate) const LAST_GATES: &str = r"
 select coalesce(jsonb_object_agg(z.task, z.gate), '{}'::jsonb)
@@ -2569,47 +2559,31 @@ pub(crate) fn episodes_summary(
 }
 
 fn summarize_episodes(episodes: &[TaskEpisode], stream_meta: &Value) -> Value {
-    let mut landed: u64 = 0;
-    let mut accepted: u64 = 0;
-    let mut rejected: u64 = 0;
-    let mut cancelled: u64 = 0;
-    let mut aborted: u64 = 0;
-    let mut over_budget: u64 = 0;
-    let mut in_flight: u64 = 0;
-    let mut total_rework: u64 = 0;
-    let mut total_reroutes: u64 = 0;
-    let mut review_sync_points: u64 = 0;
-    let mut gate_verdicts: u64 = 0;
-
+    let mut counts = [0_u64; 7];
+    let (mut total_rework, mut total_reroutes, mut review_sync_points, mut gate_verdicts) =
+        (0_u64, 0_u64, 0_u64, 0_u64);
     for ep in episodes {
-        match ep.outcome {
-            EpisodeOutcome::Landed => landed += 1,
-            EpisodeOutcome::Accepted => accepted += 1,
-            EpisodeOutcome::Rejected => rejected += 1,
-            EpisodeOutcome::Cancelled => cancelled += 1,
-            EpisodeOutcome::Aborted => aborted += 1,
-            EpisodeOutcome::OverBudget => over_budget += 1,
-            EpisodeOutcome::InFlight => in_flight += 1,
-        }
+        let idx = match ep.outcome {
+            EpisodeOutcome::Landed => 0,
+            EpisodeOutcome::Accepted => 1,
+            EpisodeOutcome::Rejected => 2,
+            EpisodeOutcome::Cancelled => 3,
+            EpisodeOutcome::Aborted => 4,
+            EpisodeOutcome::OverBudget => 5,
+            EpisodeOutcome::InFlight => 6,
+        };
+        counts[idx] += 1;
         total_rework += u64::from(ep.rework);
         total_reroutes += u64::from(ep.reroutes);
         review_sync_points += u64::try_from(ep.review_sync_points.len()).unwrap_or(u64::MAX);
         gate_verdicts += u64::try_from(ep.gate_verdicts.len()).unwrap_or(u64::MAX);
     }
-
     json!({
-        "total": episodes.len(),
-        "landed": landed,
-        "accepted": accepted,
-        "rejected": rejected,
-        "cancelled": cancelled,
-        "aborted": aborted,
-        "over_budget": over_budget,
-        "in_flight": in_flight,
-        "total_rework": total_rework,
-        "total_reroutes": total_reroutes,
-        "review_sync_points": review_sync_points,
-        "gate_verdicts": gate_verdicts,
+        "total": episodes.len(), "landed": counts[0], "accepted": counts[1],
+        "rejected": counts[2], "cancelled": counts[3], "aborted": counts[4],
+        "over_budget": counts[5], "in_flight": counts[6],
+        "total_rework": total_rework, "total_reroutes": total_reroutes,
+        "review_sync_points": review_sync_points, "gate_verdicts": gate_verdicts,
         "warnings": stream_meta["warnings"].as_u64().unwrap_or(0),
         "warning_details": stream_meta,
     })
@@ -2772,53 +2746,54 @@ mod tests {
             .expect("vacuum");
     }
 
-    fn gated_scalar_form() -> String {
-        let mut text = super::GATED.to_string();
-        for (lateral, scalar) in [
-            ("mb.now", "spawn_commit_now(m.baseline)"),
-            ("'base', kb.now", "'base', spawn_commit_now(k.base)"),
-            (
-                "'candidate', kc.now",
-                "'candidate', spawn_commit_now(k.candidate)",
-            ),
-            (
-                "coalesce(rm.now, pick.main)",
-                "coalesce(spawn_commit_now(pick.main), pick.main)",
-            ),
-            ("rmap.now", "spawn_commit_now(r.main)"),
-            ("amap.now", "spawn_commit_now(r2.main)"),
-            (
-                "coalesce(kl.now, k.gate_load_sensitive_pushed)",
-                "coalesce(spawn_commit_now(k.gate_load_sensitive_pushed), k.gate_load_sensitive_pushed)",
-            ),
-            (
-                "coalesce(kp.now, k.gate_parked_pushed)",
-                "coalesce(spawn_commit_now(k.gate_parked_pushed), k.gate_parked_pushed)",
-            ),
-            (
-                "cross join lateral spawn_commit_now_rows(m.baseline) mb",
-                "",
-            ),
-            ("cross join lateral spawn_commit_now_rows(r.main) rmap", ""),
-            ("cross join lateral spawn_commit_now_rows(pick.main) rm", ""),
-            ("cross join lateral spawn_commit_now_rows(r2.main) amap", ""),
-            ("cross join lateral spawn_commit_now_rows(k.base) kb", ""),
-            (
-                "cross join lateral spawn_commit_now_rows(k.candidate) kc",
-                "",
-            ),
-            (
-                "cross join lateral spawn_commit_now_rows(k.gate_load_sensitive_pushed) kl",
-                "",
-            ),
-            (
-                "cross join lateral spawn_commit_now_rows(k.gate_parked_pushed) kp",
-                "",
-            ),
+    fn strip_commit_laterals(mut sql: String, pairs: &[(&str, &str)]) -> String {
+        for (col, alias) in [
+            ("m.baseline", "mb"),
+            ("r.main", "rmap"),
+            ("pick.main", "rm"),
+            ("r2.main", "amap"),
+            ("k.base", "kb"),
+            ("k.candidate", "kc"),
+            ("k.gate_load_sensitive_pushed", "kl"),
+            ("k.gate_parked_pushed", "kp"),
         ] {
-            text = text.replace(lateral, scalar);
+            sql = sql.replace(
+                &format!("cross join lateral spawn_commit_now_rows({col}) {alias}"),
+                "",
+            );
         }
-        text
+        for &(from, to) in pairs {
+            sql = sql.replace(from, to);
+        }
+        sql
+    }
+
+    fn gated_scalar_form() -> String {
+        strip_commit_laterals(
+            super::GATED.to_string(),
+            &[
+                ("mb.now", "spawn_commit_now(m.baseline)"),
+                ("'base', kb.now", "'base', spawn_commit_now(k.base)"),
+                (
+                    "'candidate', kc.now",
+                    "'candidate', spawn_commit_now(k.candidate)",
+                ),
+                (
+                    "coalesce(rm.now, pick.main)",
+                    "coalesce(spawn_commit_now(pick.main), pick.main)",
+                ),
+                ("rmap.now", "spawn_commit_now(r.main)"),
+                ("amap.now", "spawn_commit_now(r2.main)"),
+                (
+                    "coalesce(kl.now, k.gate_load_sensitive_pushed)",
+                    "coalesce(spawn_commit_now(k.gate_load_sensitive_pushed), k.gate_load_sensitive_pushed)",
+                ),
+                (
+                    "coalesce(kp.now, k.gate_parked_pushed)",
+                    "coalesce(spawn_commit_now(k.gate_parked_pushed), k.gate_parked_pushed)",
+                ),
+            ],
+        )
     }
 
     fn gated_answer(store: &crate::PostgresStore, sql: &str) -> (String, String) {
@@ -2895,59 +2870,25 @@ mod tests {
             .sum();
         assert_eq!(read_open, 61);
         println!("gated answer md5 {}", gated_answer(&store, super::GATED).1);
-        let mut plain = super::GATED.to_string();
-        for (form, recorded) in [
-            ("mb.now as baseline", "m.baseline"),
-            ("'base', kb.now", "'base', k.base"),
-            ("'candidate', kc.now", "'candidate', k.candidate"),
-            ("coalesce(rm.now, r.main)", "r.main"),
-            (
-                "coalesce(kl.now, k.gate_load_sensitive_pushed)",
-                "k.gate_load_sensitive_pushed",
-            ),
-            (
-                "coalesce(kp.now, k.gate_parked_pushed)",
-                "k.gate_parked_pushed",
-            ),
-            (
-                "    cross join lateral spawn_commit_now_rows(m.baseline) mb\n",
-                "",
-            ),
-            (
-                "           cross join lateral spawn_commit_now_rows(r.main) rm\n",
-                "",
-            ),
-            (
-                "        cross join lateral spawn_commit_now_rows(k.base) kb\n",
-                "",
-            ),
-            (
-                "        cross join lateral spawn_commit_now_rows(k.candidate) kc\n",
-                "",
-            ),
-            (
-                "        cross join lateral spawn_commit_now_rows(k.gate_load_sensitive_pushed) kl\n",
-                "",
-            ),
-            (
-                "        cross join lateral spawn_commit_now_rows(k.gate_parked_pushed) kp\n",
-                "",
-            ),
-            ("spawn_commit_now(m.baseline) as baseline", "m.baseline"),
-            ("coalesce(spawn_commit_now(r.main), r.main)", "r.main"),
-            ("spawn_commit_now(k.base)", "k.base"),
-            ("spawn_commit_now(k.candidate)", "k.candidate"),
-            (
-                "coalesce(spawn_commit_now(k.gate_load_sensitive_pushed), k.gate_load_sensitive_pushed)",
-                "k.gate_load_sensitive_pushed",
-            ),
-            (
-                "coalesce(spawn_commit_now(k.gate_parked_pushed), k.gate_parked_pushed)",
-                "k.gate_parked_pushed",
-            ),
-        ] {
-            plain = plain.replace(form, recorded);
-        }
+        let plain = strip_commit_laterals(
+            super::GATED.to_string(),
+            &[
+                ("mb.now as baseline", "m.baseline"),
+                ("'base', kb.now", "'base', k.base"),
+                ("'candidate', kc.now", "'candidate', k.candidate"),
+                ("coalesce(rm.now, pick.main)", "pick.main"),
+                ("coalesce(rmap.now, r.main)", "r.main"),
+                ("coalesce(amap.now, r2.main)", "r2.main"),
+                (
+                    "coalesce(kl.now, k.gate_load_sensitive_pushed)",
+                    "k.gate_load_sensitive_pushed",
+                ),
+                (
+                    "coalesce(kp.now, k.gate_parked_pushed)",
+                    "k.gate_parked_pushed",
+                ),
+            ],
+        );
         assert!(!plain.contains("spawn_commit_now"), "{plain}");
         let open = "from mission_tasks k where k.state not in ('cancelled', 'landed')";
         let reads = [

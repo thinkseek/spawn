@@ -792,35 +792,36 @@ fn validate_grant(
     input: &AdmissionInput,
 ) -> Result<(), (AdmissionReasonCode, String)> {
     let id = &grant.grant_id;
+    let fail = |c, msg| Err((c, msg));
     if !is_authorized_grant_issuer(&grant.issued_by) {
-        return Err((
+        return fail(
             AdmissionReasonCode::GrantUnauthorizedIssuer {},
             format!(
                 "grant {id} issuer '{}' is not authorized to relax dispatch policy",
                 sanitize_text(&grant.issued_by)
             ),
-        ));
+        );
     }
     if grant.revoked_at_ms.is_some() {
-        return Err((
+        return fail(
             AdmissionReasonCode::GrantRevoked {},
             format!("grant {id} has been revoked"),
-        ));
+        );
     }
     if input.now_ms >= grant.expires_at_ms {
-        return Err((
+        return fail(
             AdmissionReasonCode::GrantExpired {},
             format!("grant {id} expired at {}", grant.expires_at_ms),
-        ));
+        );
     }
     if grant.uses_consumed >= grant.max_uses {
-        return Err((
+        return fail(
             AdmissionReasonCode::GrantExhausted {},
             format!(
                 "grant {id} exhausted ({}/{})",
                 grant.uses_consumed, grant.max_uses
             ),
-        ));
+        );
     }
     check_scope(id, "mission #", grant.scope.mission_id, input.mission_id)?;
     check_scope(id, "task #", grant.scope.task_id, input.task_id)?;
@@ -842,13 +843,13 @@ fn validate_grant(
         .as_ref()
         .is_some_and(|e| !e.contains(input.entry.as_str()))
     {
-        return Err((
+        return fail(
             AdmissionReasonCode::GrantScopeMismatch {},
             format!(
                 "grant {id} does not authorize entry point {}",
                 input.entry.as_str()
             ),
-        ));
+        );
     }
     Ok(())
 }
@@ -993,11 +994,8 @@ fn check_locks_and_availability(
     }
 }
 
-fn check_boundaries(
-    input: &AdmissionInput,
-    effective: &EffectivePolicy,
-) -> Option<AdmissionDecision> {
-    if effective
+fn check_boundaries(input: &AdmissionInput, eff: &EffectivePolicy) -> Option<AdmissionDecision> {
+    if eff
         .allowed_engines
         .as_ref()
         .is_some_and(|e| !e.contains(&input.engine))
@@ -1005,30 +1003,30 @@ fn check_boundaries(
         return Some(deny(
             AdmissionReasonCode::EngineNotAllowed {},
             &format!("engine '{}' is not in allowed engines", input.engine),
-            effective.clone(),
+            eff.clone(),
         ));
     }
     for (set, val, code, msg) in [
         (
-            &effective.allowed_models,
+            &eff.allowed_models,
             &input.model,
             AdmissionReasonCode::ModelNotAllowed {},
             "model {:?} is not in allowed models",
         ),
         (
-            &effective.allowed_accounts,
+            &eff.allowed_accounts,
             &input.account_id,
             AdmissionReasonCode::AccountNotAllowed {},
             "account {:?} is not in allowed accounts",
         ),
         (
-            &effective.allowed_sources,
+            &eff.allowed_sources,
             &input.source,
             AdmissionReasonCode::SourceBoundaryDenied {},
             "source {:?} is outside allowed source boundary",
         ),
         (
-            &effective.allowed_data_zones,
+            &eff.allowed_data_zones,
             &input.data_zone,
             AdmissionReasonCode::DataZoneDenied {},
             "data zone {:?} is outside allowed data boundary",
@@ -1041,29 +1039,29 @@ fn check_boundaries(
             return Some(deny(
                 code,
                 &msg.replace("{:?}", &format!("{val:?}")),
-                effective.clone(),
+                eff.clone(),
             ));
         }
     }
-    if let Some(allowed_perms) = &effective.allowed_permissions
-        && let Some(perm) = input
+    if let Some(perms) = &eff.allowed_permissions
+        && let Some(p) = input
             .required_permissions
             .iter()
-            .find(|p| !allowed_perms.contains(*p))
+            .find(|p| !perms.contains(*p))
     {
         return Some(deny(
             AdmissionReasonCode::PermissionDenied {},
-            &format!("permission '{perm}' is excluded by intersected policy"),
-            effective.clone(),
+            &format!("permission '{p}' is excluded by intersected policy"),
+            eff.clone(),
         ));
     }
     if matches!(input.external_relay_used, ExternalRelayPolicy::Allowed {})
-        && matches!(effective.external_relay, ExternalRelayPolicy::Forbidden {})
+        && matches!(eff.external_relay, ExternalRelayPolicy::Forbidden {})
     {
         return Some(deny(
             AdmissionReasonCode::ExternalRelayDenied {},
             "external relay usage is forbidden by policy intersection",
-            effective.clone(),
+            eff.clone(),
         ));
     }
     None

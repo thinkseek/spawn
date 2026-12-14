@@ -9,15 +9,8 @@ use spawn_core::task_recovery::{
     AttemptOutcome, RecoveryAttemptRecord, RemoteFaultKind, TaskRecoveryEvent,
 };
 use spawn_core::time::Timestamp;
-use spawn_postgres::{ConnectOptions, PostgresStore, role_url_with_passfile};
-
 mod common;
-use common::{admin, as_login, schema_url, store};
-
-fn login_store(schema: &str, base: &str) -> PostgresStore {
-    let u = role_url_with_passfile(&schema_url(schema), base, None).unwrap();
-    PostgresStore::connect_with_options(&u, &ConnectOptions::default()).unwrap()
-}
+use common::{admin, as_login, login_store, store};
 
 #[test]
 fn host_recovery_records_validation_owner_rbac_and_facts() {

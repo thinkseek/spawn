@@ -271,12 +271,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
 
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_scratch::TestScratch as Scratch;
 
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
@@ -415,26 +410,10 @@ mod tests {
 
     #[test]
     fn the_loop_records_an_ack_from_the_workspace_that_holds_it() {
-        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect("SPAWN_TEST_DATABASE_URL");
         let schema = spawn_postgres::testing::TestSchema::new("acks");
-        let store = PostgresStore::connect_in_schema_with_options(
-            &url,
-            &schema,
-            &spawn_postgres::testing::test_connect_options(),
-        )
-        .unwrap();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let root = Scratch(
-            std::env::temp_dir().join(format!("spawn-acks-{}-{nanos:x}", std::process::id())),
-        );
-        let sep = if url.contains('?') { '&' } else { '?' };
-        let mut client = postgres::Client::connect(
-            &format!("{url}{sep}options=-csearch_path%3D{schema}"),
-            postgres::NoTls,
-        )
-        .unwrap();
+        let store = schema.store();
+        let root = Scratch::new("acks", "loop");
+        let mut client = spawn_postgres::testing::common::admin(&schema);
         let mut submit = |agent: &str, key: &str| -> i64 {
             client
                 .query_one(

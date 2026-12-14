@@ -4,7 +4,7 @@ mod dag_cmd;
 mod decide;
 mod export_chain;
 mod preflight;
-mod revision;
+pub(crate) mod revision;
 mod split;
 
 #[cfg(test)]

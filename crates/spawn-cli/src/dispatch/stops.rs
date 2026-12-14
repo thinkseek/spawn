@@ -115,7 +115,6 @@ mod tests {
     use super::next_due;
     use crate::deliver::{DELIVERY_RETRIES, retry_wait_ms};
     use crate::dispatch::{Facts, StopSent};
-    use spawn_core::event::ModelProfile;
 
     fn stopping(stops: Vec<StopSent>) -> Facts {
         Facts {
@@ -124,29 +123,8 @@ mod tests {
             live: true,
             execution_id: Some("exec_1".into()),
             watch: crate::dispatch::BridgeWatch::Watched,
-            end_cause: None,
-            observation: None,
-            observation_event_id: None,
-            observation_at_ms: None,
-            evidence_seq: None,
-            turn_ended: false,
-            turn_seq: None,
-            checkpoint: None,
-            episode: None,
-            command_state: crate::dispatch::DispatchCommandState::Idle,
-            dispatched: Vec::new(),
-            told: std::collections::BTreeSet::new(),
-            last_delivery: None,
-            model: ModelProfile::Default,
-            resumed_young: 0,
-            failed_resume: None,
-            charter: None,
-            jobs: Vec::new(),
-            recovered: None,
-            engine: None,
-            model_label: None,
-            last_liveness_recovery_ms: None,
             stops,
+            ..Facts::default()
         }
     }
 

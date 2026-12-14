@@ -807,69 +807,55 @@ fn local_residents(kept: Vec<ResidentToKeep>) -> Vec<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CAPACITY_MAX_BYTES, Charter, Revive, SUPERVISOR_SESSION, capacity_text, charter,
-        cluster_capacity, decide, next_due, resume_with_capacity, revival_engine,
+        CAPACITY_MAX_BYTES, Charter, Placement, Revive, SUPERVISOR_SESSION, capacity_text, charter,
+        cluster_capacity, decide, local_residents, next_due, resume_with_capacity, revival_engine,
     };
     use serde_json::json;
     use spawn_postgres::{
-        LivenessFacts, NativeSessionBinding, NodeStatus, NodeV1, SessionCommandState,
+        LivenessFacts, NativeSessionBinding, NodeStatus, NodeV1, ResidentToKeep,
+        SessionCommandState,
     };
 
-    /// The hash a start records names the text it gave: the same text, the
-    /// same hash, on any host and build; any change to it (the program it
-    /// names included), another.
+    fn wildcard_matches(pattern: &str, text: &str) -> bool {
+        let parts: Vec<&str> = pattern.split('*').collect();
+        if parts.len() == 1 {
+            return text == pattern;
+        }
+        let (Some(mut rest), Some(tail)) = (text.strip_prefix(parts[0]), parts.last()) else {
+            return false;
+        };
+        for mid in &parts[1..parts.len() - 1] {
+            let Some(pos) = rest.find(mid) else {
+                return false;
+            };
+            rest = &rest[pos + mid.len()..];
+        }
+        rest.ends_with(tail)
+    }
+
     #[test]
-    fn the_charter_hash_names_its_text() {
+    fn charter_hash_required_clauses_and_credential_safety_contract() {
         let one = Charter::of(charter("spawn", "mission.md"));
-        assert_eq!(one.text, charter("spawn", "mission.md"));
+        let text = &one.text;
+        assert_eq!(*text, charter("spawn", "mission.md"));
         assert_eq!(one, Charter::of(charter("spawn", "mission.md")));
         assert_eq!(one.hash.len(), 16);
-        assert!(one.hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        assert_eq!(
-            Charter::of(String::new()).hash,
-            "cbf29ce484222325",
-            "FNV-1a, stable across builds"
-        );
+        assert!(one.hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(Charter::of(String::new()).hash, "cbf29ce484222325");
         assert_ne!(
             one.hash,
             Charter::of(charter("/opt/spawn", "mission.md")).hash
         );
-        assert_ne!(one.hash, Charter::of(format!("{}.", one.text)).hash);
-    }
+        assert_ne!(one.hash, Charter::of(format!("{text}.")).hash);
+        assert!(!text.contains("CLUSTER CAPACITY"));
 
-    /// Objective 210: an objective that can never land is retired with who
-    /// and why, through a command, never by editing the backlog.
-    #[test]
-    fn the_charter_names_the_objective_retire_command() {
-        let text = charter("spawn", "mission.md");
-        assert!(
-            text.contains(
-                "spawn objective retire --mission N --objective <n> --kind on-main|renumbered|obsolete --by <name> --reason <why>"
-            ),
-            "{text}"
-        );
-        // Objective 223: on-main needs the gate's own record.
-        assert!(
-            text.contains(
-                "on-main needs the gate's record: an accepted gate of a landed task of the mission that ran its scenario and saw it pass, with no gate since finding it red on main; a landing's title is not one."
-            ),
-            "{text}"
-        );
-        assert!(text.contains("never by editing the backlog"), "{text}");
-        assert!(
-            text.contains("its work already on main, renumbered, obsolete"),
-            "{text}"
-        );
-    }
-
-    /// Issue #544 (context conventions §12 "有始有终"): the charter instructs
-    /// the supervisor to reclaim or durably record every opened sub-resource
-    /// before settling at an idle prompt, names the resource kinds and the
-    /// config knob, and passes the rule to workers.
-    #[test]
-    fn the_charter_orders_finish_or_durable_record_of_opened_resources() {
-        let text = charter("spawn", "mission.md");
-        for phrase in [
+        for required in [
+            // Objective retire (210, 223)
+            "spawn objective retire --mission N --objective <n> --kind on-main|renumbered|obsolete --by <name> --reason <why>",
+            "on-main needs the gate's record: an accepted gate of a landed task of the mission that ran its scenario and saw it pass, with no gate since finding it red on main; a landing's title is not one.",
+            "never by editing the backlog",
+            "its work already on main, renumbered, obsolete",
+            // Opened sub-resources (#544)
             "Finish or durably record everything you opened before you settle at an idle prompt",
             "git worktrees and local branches",
             "temporary PostgreSQL clusters and databases",
@@ -878,21 +864,8 @@ mod tests {
             "Never `rm -rf` a path you did not create",
             "`spawn follow-up set --session <session> --key <unique-key> --in <ms> --note",
             "`SPAWN_IDLE_REMINDER_SECS` (default 300 s, bounded exponential backoff; `0` disables)",
-            "reclaim or durably record its own worktrees, branches, temp database clusters and \
-             subagents",
-        ] {
-            assert!(text.contains(phrase), "charter missing {phrase:?}:\n{text}");
-        }
-    }
-
-    /// The owner's full-automation grant: the supervisor drives the whole
-    /// chain (L0 intent, minimal verifiable objectives with an `adt_contract`,
-    /// verification, merge and the granted deploy) without routine human
-    /// confirmation, and escalates only for the three named cases.
-    #[test]
-    fn the_charter_grants_full_automation_and_bounds_escalation() {
-        let text = charter("spawn", "mission.md");
-        for phrase in [
+            "reclaim or durably record its own worktrees, branches, temp database clusters and subagents",
+            // Full automation & escalation bounds
             "Full automation (the owner's standing grant)",
             "L0 intent",
             "minimal verifiable objectives",
@@ -903,126 +876,39 @@ mod tests {
             "self-healing has failed repeatedly on the same root cause",
             "genuinely ambiguous",
             "irreversible external publish or a breaking action",
-        ] {
-            assert!(text.contains(phrase), "charter missing {phrase:?}:\n{text}");
-        }
-    }
-
-    /// The monitor retires: the fleet's alerts are Spawn's own records now,
-    /// read through the supervisor's restricted login.
-    #[test]
-    fn the_charter_names_the_alerts_command_in_place_of_a_monitor() {
-        let text = charter("spawn", "mission.md");
-        assert!(text.contains("spawn alerts --once"), "{text}");
-        assert!(text.contains("spawn alerts --follow"), "{text}");
-        assert!(text.contains("no monitor of your own"), "{text}");
-    }
-
-    #[test]
-    fn the_charter_says_when_a_task_runs_cheap() {
-        let text = charter("spawn", "mission.md");
-        assert!(text.contains("--model cheap"));
-        assert!(text.contains("simple and fully specified"));
-        assert!(text.contains("security"));
-    }
-
-    #[test]
-    fn the_charter_prefers_brief_file_and_avoids_credential_deny_boilerplate() {
-        fn wildcard_matches(pattern: &str, text: &str) -> bool {
-            let parts: Vec<&str> = pattern.split('*').collect();
-            if parts.len() == 1 {
-                return text == pattern;
-            }
-            let Some(mut rest) = text.strip_prefix(parts[0]) else {
-                return false;
-            };
-            let Some(tail) = parts.last() else {
-                return false;
-            };
-            for mid in &parts[1..parts.len() - 1] {
-                let Some(pos) = rest.find(mid) else {
-                    return false;
-                };
-                rest = &rest[pos + mid.len()..];
-            }
-            rest.ends_with(tail)
-        }
-
-        let text = charter("spawn", "mission.md");
-        assert!(text.contains("--brief-file <path>"), "{text}");
-        assert!(text.contains("--brief -"), "{text}");
-        assert!(text.contains("--settings"), "{text}");
-        assert!(!text.contains("permissions.deny"), "{text}");
-
-        for line in text.lines() {
-            if !line.contains("task assign") {
-                continue;
-            }
-            for rule in spawn_core::bridge::CREDENTIAL_DENY {
-                if let Some(body) = rule.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) {
-                    assert!(
-                        !wildcard_matches(body, line),
-                        "charter line `{line}` triggered credential deny `{rule}`"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The owner, 2026-11-06: "no human but can input". The supervisor
-    /// decides what its grants allow and says so; what they do not allow is
-    /// a line for the owner it does not wait on; the owner's words are
-    /// instructions, never answers.
-    #[test]
-    fn the_charter_never_waits_on_a_person() {
-        let text = charter("spawn", "mission.md");
-        for sentence in [
+            // Alerts, cheap model, brief-file
+            "spawn alerts --once",
+            "spawn alerts --follow",
+            "no monitor of your own",
+            "--model cheap",
+            "simple and fully specified",
+            "security",
+            "--brief-file <path>",
+            "--brief -",
+            "--settings",
+            // Never waits on a person
             "you never wait on a person.",
             "Decide everything within your grants yourself, and act on it in the same turn",
             "a `continue` to a worker whose turn ended on a transient model API error",
             "\"Decided (the owner may reverse): <what you did, and why>\"",
-            "\"For the owner: <what, and why>\", do not wait for an answer, and move on to other \
-work.",
+            "\"For the owner: <what, and why>\", do not wait for an answer, and move on to other work.",
             "deploys, owner-protected files",
             "money, deleting data, changing grants",
             "Never end a turn on a question, or on a list of decisions for the owner to make",
             "Read an owner's message as an instruction",
             "never as the answer to a pending question",
             "'{\"type\":\"input\",\"text\":\"continue\"}'",
+            "no \"HUMAN:\" line, no \"Your decisions:\"",
         ] {
-            assert!(text.contains(sentence), "the charter says: {sentence}");
+            assert!(text.contains(required), "charter missing {required:?}");
         }
-        // Nothing left of the old rule: no question to end a turn on, no
-        // waiting, no HUMAN: line but the one it forbids.
-        for gone in [
-            "Then wait",
-            "tell them with HUMAN:",
-            "starts with \"HUMAN:\"",
-        ] {
-            assert!(!text.contains(gone), "the charter no longer says: {gone}");
-        }
-        assert_eq!(
-            text.matches("HUMAN:").count(),
-            1,
-            "only in `no \"HUMAN:\" line`"
-        );
-        assert!(text.contains("no \"HUMAN:\" line, no \"Your decisions:\""));
     }
 
-    /// Issue #373 plus the Autonomous Error Recording & Self-Repair Charter
-    /// (coordinator scope 2026-12-02): the charter closes the loop for both
-    /// `source.main_red` check failures and `server_error` production alerts —
-    /// clean record fields, dedupe against open repair tasks, the transient
-    /// vs reproducible triage, an immediate high-priority "Make main green"
-    /// repair with a regression test through Codex High CR + Seed QA + the
-    /// gate and automatic integrator landing, the per-fingerprint 3-cycle
-    /// cap with a `For the owner:` escalation, and the unchanged
-    /// owner-protected red lines.
     #[test]
-    fn the_charter_closes_the_self_healing_loop_for_main_red_and_server_errors() {
+    fn charter_self_healing_and_credential_safety_contract() {
         let text = charter("spawn", "mission.md");
         for required in [
-            // Main-red loop and its clean failure record.
+            // Self-healing loop (#373 + server_error)
             "source.main_red",
             "check-tests.sh",
             "the failing check and test names",
@@ -1035,10 +921,8 @@ work.",
             "Codex High CR",
             "Seed QA",
             "automatically, without waiting on a human",
-            // The Issue #373 gate semantics the repair loop relies on.
             "red-unsolved diff semantics",
             "candidate SHA not yet probed on that red is judged immediately",
-            // server_error taxonomy and the recorded fields.
             "`server_error`",
             "`spawn-serve`",
             "`spawn-node-gateway`",
@@ -1051,7 +935,6 @@ work.",
             "redacted error sample",
             "occurrence count",
             "build SHA",
-            // Transient infrastructure faults: recover, do not code-edit.
             "database unreachable or restarting",
             "/tmp` full",
             "memory pressure or OOM",
@@ -1059,36 +942,18 @@ work.",
             "service process down",
             "do NOT dispatch a",
             "code-edit task",
-            // Reproducible runtime defects while the host and DB are healthy.
             "while the database and host are healthy",
             "repeated HTTP",
-            // Bounded retry cap and clean owner escalation.
             "at most 3 repair cycles per root cause or fingerprint",
             "After three failed repair cycles on the exact same root error",
             "For the owner:",
-            // Owner-protected red lines restated for the self-heal loop.
             "`deploy/`",
             "`rsi/`",
             "`scripts/`",
             "credentials and grants",
             "deleting data",
             "money",
-        ] {
-            assert!(
-                text.contains(required),
-                "the self-healing charter says: {required}"
-            );
-        }
-        // The new section adds no HUMAN: line and no new `task assign`
-        // example (the credential-deny scan in the test above covers the
-        // Tools command lines); the single HUMAN: mention stays the prohibition.
-        assert_eq!(text.matches("HUMAN:").count(), 1);
-    }
-
-    #[test]
-    fn the_charter_routes_operational_alerts_supervisor_first_with_live_state_check() {
-        let text = charter("spawn", "mission.md");
-        for required in [
+            // Operational alerts supervisor-first
             "Operational alerts: factory operational alerts",
             "routed to you first rather than the owner",
             "Inspect live task, gate, and remote-job state",
@@ -1097,7 +962,25 @@ work.",
         ] {
             assert!(text.contains(required), "charter missing {required:?}");
         }
+        for gone in [
+            "permissions.deny",
+            "Then wait",
+            "tell them with HUMAN:",
+            "starts with \"HUMAN:\"",
+        ] {
+            assert!(!text.contains(gone), "charter must not say {gone:?}");
+        }
         assert_eq!(text.matches("HUMAN:").count(), 1);
+        for line in text.lines().filter(|l| l.contains("task assign")) {
+            for rule in spawn_core::bridge::CREDENTIAL_DENY {
+                if let Some(body) = rule.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) {
+                    assert!(
+                        !wildcard_matches(body, line),
+                        "charter line `{line}` triggered credential deny `{rule}`"
+                    );
+                }
+            }
+        }
     }
 
     fn facts() -> LivenessFacts {
@@ -1117,237 +1000,184 @@ work.",
     }
 
     #[test]
-    fn revival_engine_preserves_non_claude_model_label_and_defaults_to_claude() {
-        assert_eq!(revival_engine(None, None), ("claude".to_string(), None));
-        assert_eq!(
-            revival_engine(Some("  "), Some("ignored")),
-            ("claude".to_string(), None)
-        );
-        assert_eq!(
-            revival_engine(Some("claude"), Some("claude-sonnet")),
-            ("claude".to_string(), None)
-        );
-        assert_eq!(
-            revival_engine(Some(" agy "), Some(" gemini-pro-orchestrator-neon ")),
+    fn liveness_decide_revival_engine_backoff_and_residents_contract() {
+        for (engine, label, want_engine, want_label) in [
+            (None, None, "claude", None),
+            (Some("  "), Some("ignored"), "claude", None),
+            (Some("claude"), Some("claude-sonnet"), "claude", None),
             (
-                "agy".to_string(),
-                Some("gemini-pro-orchestrator-neon".to_string())
-            )
-        );
-        assert_eq!(
-            revival_engine(Some("agy"), Some("   ")),
-            ("agy".to_string(), None)
-        );
-        assert_eq!(revival_engine(Some("agy"), None), ("agy".to_string(), None));
-    }
-
-    #[test]
-    fn a_recovered_execution_short_circuits_liveness_decide_and_next_due() {
-        let recovered = LivenessFacts {
-            recovered: true,
-            failures: 2,
-            last_failure_ms: Some(100_000),
-            ..facts()
-        };
-        assert_eq!(decide(&recovered, 500_000), Revive::Nothing);
-        assert_eq!(next_due(&recovered, 500_000), None);
-    }
-
-    #[test]
-    fn a_live_or_busy_supervisor_is_left_alone() {
-        let live = LivenessFacts {
-            live: true,
-            ..facts()
-        };
-        assert_eq!(decide(&live, 0), Revive::Nothing);
-        let busy = LivenessFacts {
-            command_state: SessionCommandState::Open,
-            ..facts()
-        };
-        assert_eq!(decide(&busy, 0), Revive::Nothing);
-    }
-
-    #[test]
-    fn the_first_start_has_no_handoff() {
-        let fresh = LivenessFacts {
-            execution_id: None,
-            native_session: NativeSessionBinding::Unbound,
-            ..facts()
-        };
-        assert_eq!(decide(&fresh, 0), Revive::Start { handoff: false });
-    }
-
-    #[test]
-    fn a_lost_engine_is_resumed() {
-        assert_eq!(decide(&facts(), 0), Revive::Resume);
-    }
-
-    #[test]
-    fn a_stopped_session_stays_down() {
-        let stopped = LivenessFacts {
-            last_kind: Some("stop".to_string()),
-            cause: Some("stopped".to_string()),
-            ..facts()
-        };
-        assert_eq!(decide(&stopped, 0), Revive::Nothing);
-        let discarded = LivenessFacts {
-            last_kind: Some("discard".to_string()),
-            ..stopped
-        };
-        assert_eq!(decide(&discarded, 0), Revive::Nothing);
-    }
-
-    #[test]
-    fn failed_resumes_back_off_then_hand_off() {
-        let failed = LivenessFacts {
-            failures: 1,
-            last_failure_ms: Some(1_000),
-            ..facts()
-        };
-        assert_eq!(decide(&failed, 1_500), Revive::Nothing);
-        assert_eq!(decide(&failed, 1_000 + 20_000), Revive::Resume);
-        let exhausted = LivenessFacts {
-            failures: 3,
-            last_failure_ms: Some(0),
-            ..facts()
-        };
-        assert_eq!(
-            decide(&exhausted, 10_000_000),
-            Revive::Start { handoff: true }
-        );
-    }
-
-    /// Revivals whose engines died at once count as failures
-    /// (`LIVENESS_FACTS`), though each resume command succeeded: they back
-    /// off, longer each time, and the third hands off to a new session.
-    #[test]
-    fn revivals_that_die_at_once_back_off_then_hand_off() {
-        let died = |failures: u32| LivenessFacts {
-            failures,
-            last_failure_ms: Some(100_000),
-            cause: Some("lost".to_string()),
-            last_kind: Some("resume".to_string()),
-            ..facts()
-        };
-        assert_eq!(decide(&died(1), 100_000 + 19_000), Revive::Nothing);
-        assert_eq!(decide(&died(1), 100_000 + 20_000), Revive::Resume);
-        assert_eq!(decide(&died(2), 100_000 + 20_000), Revive::Nothing);
-        assert_eq!(decide(&died(2), 100_000 + 40_000), Revive::Resume);
-        assert_eq!(decide(&died(3), 100_000 + 79_000), Revive::Nothing);
-        assert_eq!(
-            decide(&died(3), 100_000 + 80_000),
-            Revive::Start { handoff: true }
-        );
-    }
-
-    #[test]
-    fn nothing_to_resume_means_a_handoff() {
-        let unbound = LivenessFacts {
-            native_session: NativeSessionBinding::Unbound,
-            ..facts()
-        };
-        assert_eq!(decide(&unbound, 0), Revive::Start { handoff: true });
-    }
-
-    /// The revive backoff is the rule's own timer: a failed revival is
-    /// waited for until its pause ends (one at 20 s, two at 40 s, three at
-    /// 80 s, as `decide` waits), and a session the rule leaves alone for no
-    /// clock waits for nothing.
-    #[test]
-    fn a_backing_off_revival_is_due_when_its_pause_ends() {
-        let failed = |failures: u32| LivenessFacts {
-            failures,
-            last_failure_ms: Some(100_000),
-            cause: Some("lost".to_string()),
-            last_kind: Some("resume".to_string()),
-            ..facts()
-        };
-        for (failures, pause) in [(1, 20_000), (2, 40_000)] {
-            let facts = failed(failures);
+                Some(" agy "),
+                Some(" gemini-pro-orchestrator-neon "),
+                "agy",
+                Some("gemini-pro-orchestrator-neon"),
+            ),
+            (Some("agy"), Some("   "), "agy", None),
+            (Some("agy"), None, "agy", None),
+        ] {
             assert_eq!(
-                next_due(&facts, 100_000 + pause - 1),
-                Some(100_000 + pause),
-                "the pause of {failures} failure(s) is not over"
-            );
-            assert_eq!(
-                decide(&facts, 100_000 + pause - 1),
-                Revive::Nothing,
-                "the rule waits too"
-            );
-            assert_eq!(
-                decide(&facts, 100_000 + pause),
-                Revive::Resume,
-                "and acts when it is"
-            );
-            assert!(
-                next_due(&facts, 100_000 + pause).is_some_and(|due| due <= 100_000 + pause),
-                "a time already reached is due now"
+                revival_engine(engine, label),
+                (want_engine.to_string(), want_label.map(str::to_string))
             );
         }
-        // The third failure's pause ends in a new native session, not a
-        // resume (the rule hands off after `RESUME_ATTEMPTS`).
-        let exhausted = failed(3);
+
+        let failed = |failures: u32, at: i64| LivenessFacts {
+            failures,
+            last_failure_ms: Some(at),
+            ..facts()
+        };
+        let recovered = LivenessFacts {
+            recovered: true,
+            ..failed(2, 100_000)
+        };
         assert_eq!(
-            next_due(&exhausted, 100_000 + 79_999),
-            Some(100_000 + 80_000)
+            (decide(&recovered, 500_000), next_due(&recovered, 500_000)),
+            (Revive::Nothing, None)
         );
+        for (f, at, want) in [
+            (
+                LivenessFacts {
+                    live: true,
+                    ..facts()
+                },
+                0,
+                Revive::Nothing,
+            ),
+            (
+                LivenessFacts {
+                    command_state: SessionCommandState::Open,
+                    ..facts()
+                },
+                0,
+                Revive::Nothing,
+            ),
+            (
+                LivenessFacts {
+                    execution_id: None,
+                    native_session: NativeSessionBinding::Unbound,
+                    ..facts()
+                },
+                0,
+                Revive::Start { handoff: false },
+            ),
+            (facts(), 0, Revive::Resume),
+            (
+                LivenessFacts {
+                    native_session: NativeSessionBinding::Unbound,
+                    ..facts()
+                },
+                0,
+                Revive::Start { handoff: true },
+            ),
+            (failed(1, 1_000), 1_500, Revive::Nothing),
+            (failed(1, 1_000), 21_000, Revive::Resume),
+            (failed(3, 0), 10_000_000, Revive::Start { handoff: true }),
+        ] {
+            assert_eq!(decide(&f, at), want);
+        }
+        for kind in ["stop", "discard"] {
+            let down = LivenessFacts {
+                last_kind: Some(kind.to_string()),
+                cause: Some("stopped".to_string()),
+                ..facts()
+            };
+            assert_eq!(decide(&down, 0), Revive::Nothing);
+        }
+    }
+
+    #[test]
+    fn liveness_backoff_next_due_and_residents_contract() {
+        let failed = |failures: u32, at: i64| LivenessFacts {
+            failures,
+            last_failure_ms: Some(at),
+            ..facts()
+        };
+        for (n, wait_ms, pause, action) in [
+            (1, 19_000, 20_000, Revive::Resume),
+            (2, 20_000, 40_000, Revive::Resume),
+            (3, 79_000, 80_000, Revive::Start { handoff: true }),
+        ] {
+            let f = failed(n, 100_000);
+            assert_eq!(decide(&f, 100_000 + wait_ms), Revive::Nothing);
+            assert_eq!(decide(&f, 100_000 + pause - 1), Revive::Nothing);
+            assert_eq!(next_due(&f, 100_000 + pause - 1), Some(100_000 + pause));
+            assert_eq!(decide(&f, 100_000 + pause), action);
+            if n < 3 {
+                assert!(next_due(&f, 100_000 + pause).is_some_and(|d| d <= 100_000 + pause));
+            }
+        }
+        for idle_case in [
+            LivenessFacts {
+                live: true,
+                ..failed(2, 100_000)
+            },
+            LivenessFacts {
+                command_state: SessionCommandState::Open,
+                ..failed(2, 100_000)
+            },
+            LivenessFacts {
+                last_kind: Some("stop".to_string()),
+                ..failed(2, 100_000)
+            },
+            LivenessFacts {
+                execution_id: None,
+                last_failure_ms: None,
+                ..facts()
+            },
+        ] {
+            assert_eq!(next_due(&idle_case, 0), None);
+        }
+
+        let kept = |name: &str, remote: bool| ResidentToKeep {
+            agent_id: format!("agent_resident_{name}"),
+            session_id: format!("session_resident_{name}"),
+            charter: format!("{name}'s charter"),
+            remote,
+        };
         assert_eq!(
-            decide(&exhausted, 100_000 + 80_000),
-            Revive::Start { handoff: true }
+            Placement::of(&kept("docs", false)),
+            Placement::Local {
+                session: "session_resident_docs".to_string()
+            }
         );
-        let live = LivenessFacts {
-            live: true,
-            failures: 2,
-            ..failed(2)
-        };
-        assert_eq!(next_due(&live, 0), None, "a live session waits for nothing");
-        let busy = LivenessFacts {
-            command_state: SessionCommandState::Open,
-            ..failed(2)
-        };
-        assert_eq!(next_due(&busy, 0), None);
-        let stopped = LivenessFacts {
-            last_kind: Some("stop".to_string()),
-            ..failed(2)
-        };
-        assert_eq!(next_due(&stopped, 0), None, "a stopped session stays down");
-        let fresh = LivenessFacts {
-            execution_id: None,
-            failures: 0,
-            last_failure_ms: None,
-            ..failed(0)
-        };
-        assert_eq!(next_due(&fresh, 0), None, "it starts at the next pass");
+        assert_eq!(Placement::of(&kept("acme_core", true)), Placement::Remote);
+        assert_eq!(
+            local_residents(vec![
+                kept("acme_core", true),
+                kept("docs", false),
+                kept("acme_web", true),
+                kept("pa", false),
+            ]),
+            vec![
+                (
+                    "agent_resident_docs".into(),
+                    "session_resident_docs".into(),
+                    "docs's charter".into()
+                ),
+                (
+                    "agent_resident_pa".into(),
+                    "session_resident_pa".into(),
+                    "pa's charter".into()
+                ),
+            ]
+        );
+        assert!(local_residents(vec![kept("acme_core", true)]).is_empty());
     }
 
     const NOW: i64 = 10_000_000;
     const LOST: i64 = 30_000;
 
-    /// An active, idle node that beat a second ago with `free` of 4 gate
-    /// sandboxes, one `agent_claude` slot of 2, and 1024 of 2048 tmpfs MiB.
     fn node(name: &str, free: u64) -> NodeV1 {
         NodeV1 {
             name: name.to_string(),
             node_id: Some("a".repeat(64)),
             cell_id: "c0".to_string(),
             status: NodeStatus::Active,
-            drained: false,
-            degraded: false,
-            lost_recorded: false,
-            host_fault_strikes: 0,
             boot_id: Some("0".repeat(32)),
             beat_seq: 1,
             last_beat_ms: Some(NOW - 1_000),
             spec_sha256: Some("b".repeat(64)),
-            spec: None,
-            warm_bases: Vec::new(),
-            power: None,
             build_sha: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
             node_version: Some("0.1.0".to_string()),
-            load1_milli: None,
-            mem_available_mb: None,
-            mem_total_bytes: None,
-            mem_avail_bytes: None,
             tmpfs_free_mb: Some(1024),
             tmpfs_total_mb: Some(2048),
             capacities: Some(json!({
@@ -1356,13 +1186,7 @@ work.",
             })),
             spec_matched: true,
             beat_state: Some("idle".to_string()),
-            unready_reasons: Vec::new(),
-            root_disk_misuse: false,
-            scratch_free_mb: None,
-            scratch_total_mb: None,
-            ephemeral_ram_budget_bytes: None,
-            disks: Vec::new(),
-            upgrade: None,
+            ..NodeV1::default()
         }
     }
 
@@ -1370,33 +1194,20 @@ work.",
         capacity_text(Some(nodes), NOW, LOST)
     }
 
-    /// No node, or a ledger that cannot be read: one line, never an error.
     #[test]
-    fn an_empty_or_unreadable_cluster_is_one_line() {
+    fn cluster_capacity_summing_draining_alerts_and_spec_skew_contract() {
         let empty = text(&[]);
         assert_eq!(empty, "\n\nCLUSTER CAPACITY: no remote nodes registered.\n");
-        // Only the absence: where gates run is the gate mode's to say
-        // (`node-required` refuses to judge on the primary).
-        assert!(!empty.contains("primary"), "{empty}");
+        assert!(!empty.contains("primary"));
         let unavailable = capacity_text(None, NOW, LOST);
-        assert!(
-            unavailable.contains("CLUSTER CAPACITY: unavailable"),
-            "{unavailable}"
-        );
-        assert_eq!(unavailable.trim().lines().count(), 1, "{unavailable}");
-    }
+        assert!(unavailable.contains("CLUSTER CAPACITY: unavailable"));
+        assert_eq!(unavailable.trim().lines().count(), 1);
 
-    /// Healthy and busy nodes: counts, and free/total summed over the nodes
-    /// that take grants; no alert line when nothing is wrong.
-    #[test]
-    fn healthy_and_busy_nodes_sum_their_free_capacity() {
-        let nodes = || {
-            let mut busy = node("n199", 0);
-            busy.scratch_free_mb = Some(10);
-            busy.scratch_total_mb = Some(40);
-            vec![node("n252", 3), busy]
-        };
-        let shown = text(&nodes());
+        let mut busy = node("n199", 0);
+        busy.scratch_free_mb = Some(10);
+        busy.scratch_total_mb = Some(40);
+        let pair = [node("n252", 3), busy];
+        let shown = text(&pair);
         assert_eq!(
             shown,
             "\n\nCLUSTER CAPACITY (from the nodes' last beats):\n\
@@ -1405,63 +1216,36 @@ free/total on active nodes: gate_sandbox 3/8, agent_claude 2/4, tmpfs_mb 2048/40
 scratch_mb 10/40\n\
 (read only; `spawn node list` for detail)\n"
         );
-        assert_eq!(shown, text(&nodes()), "the same rows, the same bytes");
-    }
+        assert_eq!(shown, text(&pair));
 
-    /// A node whose own beat says `draining` (no reason given) and a node
-    /// with no beat to read (a recent timestamp, but no beat object) take
-    /// no grant: neither adds its slots to the active capacity.
-    #[test]
-    fn a_self_draining_or_unreported_node_adds_no_capacity() {
         let mut self_draining = node("n-self", 4);
         self_draining.beat_state = Some("draining".to_string());
         let mut unreported = node("n-null", 4);
         unreported.beat_state = None;
-        let shown = text(&[node("n252", 1), self_draining, unreported]);
+        let shown = text(&[node("n252", 1), self_draining.clone(), unreported.clone()]);
         let lines: Vec<&str> = shown.trim().lines().collect();
         assert_eq!(
-            lines[1], "nodes 3: active 1, draining 1, stale 1, offline 0",
-            "{shown}"
+            (lines[1], lines[2], lines[3]),
+            (
+                "nodes 3: active 1, draining 1, stale 1, offline 0",
+                "free/total on active nodes: gate_sandbox 1/4, agent_claude 1/2, tmpfs_mb 1024/2048",
+                "not_taking_grants=2 (draining: self_draining 1)",
+            )
         );
-        assert_eq!(
-            lines[2],
-            "free/total on active nodes: gate_sandbox 1/4, agent_claude 1/2, tmpfs_mb 1024/2048",
-            "{shown}"
-        );
-        assert_eq!(
-            lines[3], "not_taking_grants=2 (draining: self_draining 1)",
-            "{shown}"
-        );
+        assert!(!shown.contains("alerts:"));
+        assert!(text(&[self_draining]).contains("free/total: none (no node takes grants)"));
+        let null_only = text(&[unreported]);
         assert!(
-            !shown.contains("alerts:"),
-            "no reason, no unready alert: {shown}"
-        );
-        // Alone, they leave the cluster with nothing to grant.
-        let mut alone = node("n-self", 4);
-        alone.beat_state = Some("draining".to_string());
-        let shown = text(&[alone]);
-        assert!(
-            shown.contains("free/total: none (no node takes grants)"),
-            "{shown}"
-        );
-        let mut alone = node("n-null", 4);
-        alone.beat_state = None;
-        let shown = text(&[alone]);
-        assert!(shown.contains("active 0, draining 0, stale 1"), "{shown}");
-        assert!(
-            shown.contains("free/total: none (no node takes grants)"),
-            "{shown}"
+            null_only.contains("active 0, draining 0, stale 1")
+                && null_only.contains("free/total: none (no node takes grants)")
         );
     }
 
-    /// Stale, offline, drained, degraded and unready nodes are counted
-    /// apart, give no capacity, and raise bounded alerts; a fleet on two
-    /// builds is a skew.
     #[test]
-    fn unready_degraded_and_skewed_nodes_raise_alerts() {
+    fn cluster_capacity_stale_unready_alerts_and_spec_skew_contract() {
         let mut stale = node("n-stale", 4);
         stale.last_beat_ms = Some(NOW - LOST - 1);
-        stale.unready_reasons = vec!["mem_low".to_string()];
+        stale.unready_reasons = vec!["mem_low".into()];
         let mut never = node("n-never", 4);
         never.last_beat_ms = None;
         let mut pending = node("n-pending", 4);
@@ -1469,16 +1253,16 @@ scratch_mb 10/40\n\
         pending.node_id = None;
         let mut unready = node("n-unready", 4);
         unready.unready_reasons = vec![
-            "disk_low_root".to_string(),
-            "mem_low".to_string(),
-            "bad_reason_rm_rf".to_string(),
+            "disk_low_root".into(),
+            "mem_low".into(),
+            "bad_reason_rm_rf".into(),
         ];
         unready.root_disk_misuse = true;
         let mut degraded = node("n-degraded", 4);
         degraded.degraded = true;
         degraded.drained = true;
         let mut other_build = node("n-new", 1);
-        other_build.build_sha = Some("fedcba9876543210".to_string());
+        other_build.build_sha = Some("fedcba9876543210".into());
         other_build.root_disk_misuse = true;
         let shown = text(&[
             node("n-ok", 2),
@@ -1491,186 +1275,133 @@ scratch_mb 10/40\n\
         ]);
         let lines: Vec<&str> = shown.trim().lines().collect();
         assert_eq!(
-            lines[1], "nodes 7: active 2, draining 2, stale 2, offline 1",
-            "{shown}"
+            (lines[1], lines[2], lines[3], lines[4]),
+            (
+                "nodes 7: active 2, draining 2, stale 2, offline 1",
+                "free/total on active nodes: gate_sandbox 3/8, agent_claude 2/4, tmpfs_mb 2048/4096",
+                "alerts: degraded 1; unready 1 (disk_low_root, mem_low, other); root_disk_misuse 2; build_skew 2 distinct builds (counts: 3, 1)",
+                "not_taking_grants=5 (draining: drained 1, degraded 1, unready 1)",
+            )
         );
-        assert_eq!(
-            lines[2],
-            "free/total on active nodes: gate_sandbox 3/8, agent_claude 2/4, tmpfs_mb 2048/4096",
-            "{shown}"
-        );
-        assert_eq!(
-            lines[3],
-            "alerts: degraded 1; unready 1 (disk_low_root, mem_low, other); root_disk_misuse 2; \
-build_skew 2 distinct builds (counts: 3, 1)",
-            "{shown}"
-        );
-        assert_eq!(
-            lines[4], "not_taking_grants=5 (draining: drained 1, degraded 1, unready 1)",
-            "{shown}"
-        );
-        assert!(!shown.contains("bad_reason"), "{shown}");
-        // A drained-only fleet takes no grant.
+        assert!(!shown.contains("bad_reason"));
         let mut drained = node("n252", 4);
         drained.drained = true;
-        let shown = text(&[drained]);
+        let drained_txt = text(&[drained]);
         assert!(
-            shown.contains("free/total: none (no node takes grants)"),
-            "{shown}"
+            drained_txt.contains("free/total: none (no node takes grants)")
+                && !drained_txt.contains("alerts:")
         );
-        assert!(!shown.contains("alerts:"), "{shown}");
+
+        let mut owing = node("n-spec", 4);
+        owing.spec_matched = false;
+        let spec_shown = text(&[node("n252", 1), owing]);
+        let sl: Vec<&str> = spec_shown.trim().lines().collect();
+        assert_eq!(
+            (sl[1], sl[2], sl[3]),
+            (
+                "nodes 2: active 1, draining 1, stale 0, offline 0",
+                "free/total on active nodes: gate_sandbox 1/4, agent_claude 1/2, tmpfs_mb 1024/2048",
+                "not_taking_grants=1 (draining: spec_pending 1)",
+            )
+        );
+        assert!(!spec_shown.contains("n-spec"));
     }
 
-    /// Two builds whose shas share their first 7 digits are still two
-    /// builds; the section counts them and never repeats a sha's text.
     #[test]
-    fn a_build_skew_is_found_on_full_shas_and_shown_as_counts() {
-        let build = |name: &str, sha: String| {
+    fn cluster_capacity_build_skew_budget_redaction_and_resume_contract() {
+        let build = |name: &str, sha: &str| {
             let mut one = node(name, 4);
-            one.build_sha = Some(sha);
+            one.build_sha = Some(sha.to_string());
             one
         };
         let a = format!("0123456a{}", "0".repeat(32));
         let b = format!("0123456b{}", "0".repeat(32));
-        let shown = text(&[
-            build("n1", a.clone()),
-            build("n2", b.clone()),
-            build("n3", b.clone()),
+        let skew3 = text(&[
+            build("n1", &a),
+            build("n2", &b),
+            build("n3", &b),
             node("n4", 4),
         ]);
-        assert!(
-            shown.contains("alerts: build_skew 3 distinct builds (counts: 2, 1, 1)"),
-            "{shown}"
-        );
-        let shown = text(&[build("n1", a.clone()), build("n2", b.clone())]);
-        assert!(
-            shown.contains("alerts: build_skew 2 distinct builds (counts: 1, 1)"),
-            "{shown}"
-        );
+        assert!(skew3.contains("alerts: build_skew 3 distinct builds (counts: 2, 1, 1)"));
+        let skew2 = text(&[build("n1", &a), build("n2", &b)]);
+        assert!(skew2.contains("alerts: build_skew 2 distinct builds (counts: 1, 1)"));
         for sha in [a.as_str(), b.as_str(), "0123456789abcdef"] {
             for len in [7, 8, 12] {
-                assert!(
-                    !shown.contains(&sha[..len]),
-                    "{} leaked: {shown}",
-                    &sha[..len]
-                );
+                assert!(!skew2.contains(&sha[..len]), "{} leaked", &sha[..len]);
             }
         }
-        // A section's only digits are counts: no run of 7 hex digits at all.
-        let longest_hex_run = shown
+        let max_hex = skew2
             .split(|c: char| !c.is_ascii_hexdigit())
             .map(str::len)
             .max()
             .unwrap_or(0);
-        assert!(longest_hex_run < 7, "{shown}");
-        // One build on every node is no skew.
-        let shown = text(&[build("n1", a.clone()), build("n2", a)]);
-        assert!(!shown.contains("build_skew"), "{shown}");
-    }
+        assert!(max_hex < 7);
+        assert!(!text(&[build("n1", &a), build("n2", &a)]).contains("build_skew"));
 
-    /// A node that beats a spec other than the ledger's is granted
-    /// nothing until it sends the new one: no capacity, counted apart.
-    #[test]
-    fn a_node_owing_a_new_spec_adds_no_capacity() {
-        let mut owing = node("n-spec", 4);
-        owing.spec_matched = false;
-        let shown = text(&[node("n252", 1), owing]);
-        let lines: Vec<&str> = shown.trim().lines().collect();
-        assert_eq!(
-            lines[1], "nodes 2: active 1, draining 1, stale 0, offline 0",
-            "{shown}"
+        let nodes: Vec<NodeV1> = (0..500_u32)
+            .map(|i| {
+                let mut one = node(&format!("node-with-a-rather-long-name-{i:04}"), 1);
+                let mut pools = serde_json::Map::new();
+                pools.insert(
+                    format!("agent_engine_{:010}", i % 40),
+                    json!({"free": 1, "total": 2}),
+                );
+                pools.insert("agent_codex".into(), json!({"free": 0, "total": 1}));
+                pools.insert("gate_sandbox".into(), json!({"free": 1, "total": 4}));
+                one.capacities = Some(serde_json::Value::Object(pools));
+                if i % 7 == 0 {
+                    one.unready_reasons = (0..8)
+                        .map(|r| format!("reason_{:024}", (i + r) % 50))
+                        .collect();
+                }
+                one.build_sha = Some(format!("{i:07x}{}", "0".repeat(33)));
+                one.degraded = i % 11 == 0;
+                one.root_disk_misuse = i % 13 == 0;
+                one.beat_state = Some(if i % 17 == 0 { "draining" } else { "idle" }.into());
+                one.last_beat_ms = Some(NOW - if i % 5 == 0 { LOST * 2 } else { 0 });
+                one
+            })
+            .collect();
+        let big = text(&nodes);
+        assert!(
+            big.len() <= CAPACITY_MAX_BYTES
+                && big.starts_with("\n\nCLUSTER CAPACITY")
+                && big.ends_with('\n')
+                && big.is_ascii()
+                && big.contains("nodes 500:")
         );
-        assert_eq!(
-            lines[2],
-            "free/total on active nodes: gate_sandbox 1/4, agent_claude 1/2, tmpfs_mb 1024/2048",
-            "{shown}"
+        assert_eq!(big, text(&nodes));
+        let pools_line = big.lines().find(|l| l.starts_with("free/total")).unwrap();
+        assert!(
+            pools_line.contains("gate_sandbox ")
+                && pools_line.contains("agent_codex 0/")
+                && pools_line.contains("agent_other ")
         );
-        assert_eq!(
-            lines[3], "not_taking_grants=1 (draining: spec_pending 1)",
-            "{shown}"
-        );
-        assert!(!shown.contains("n-spec"), "{shown}");
-    }
-
-    /// Many nodes, many pools, long reasons: the section stays within its
-    /// budget, every list bounded, the same bytes every time.
-    #[test]
-    fn the_section_never_passes_its_byte_budget() {
-        let mut nodes = Vec::new();
-        for index in 0..500_u32 {
-            let mut one = node(&format!("node-with-a-rather-long-name-{index:04}"), 1);
-            let mut pools = serde_json::Map::new();
-            pools.insert(
-                format!("agent_engine_{:010}", index % 40),
-                json!({"free": 1, "total": 2}),
-            );
-            pools.insert("agent_codex".to_string(), json!({"free": 0, "total": 1}));
-            pools.insert("gate_sandbox".to_string(), json!({"free": 1, "total": 4}));
-            one.capacities = Some(serde_json::Value::Object(pools));
-            if index % 7 == 0 {
-                one.unready_reasons = (0..8)
-                    .map(|r| format!("reason_{:024}", (index + r) % 50))
-                    .collect();
-            }
-            one.build_sha = Some(format!("{index:07x}{}", "0".repeat(33)));
-            one.degraded = index % 11 == 0;
-            one.root_disk_misuse = index % 13 == 0;
-            one.beat_state = Some(if index % 17 == 0 { "draining" } else { "idle" }.to_string());
-            one.last_beat_ms = Some(NOW - (if index % 5 == 0 { LOST * 2 } else { 0 }));
-            nodes.push(one);
+        for leak in ["agent_engine_", "reason_", "node-with"] {
+            assert!(!big.contains(leak));
         }
-        let shown = text(&nodes);
-        assert!(shown.len() <= CAPACITY_MAX_BYTES, "{} bytes", shown.len());
-        assert!(shown.starts_with("\n\nCLUSTER CAPACITY"), "{shown}");
-        assert!(shown.ends_with('\n'), "{shown}");
-        assert!(shown.is_ascii(), "{shown}");
-        assert!(shown.contains("nodes 500:"), "{shown}");
-        assert_eq!(shown, text(&nodes), "deterministic");
-        // Unknown agent pools fold into one bucket, never named.
-        let pools_line = shown
-            .lines()
-            .find(|line| line.starts_with("free/total"))
-            .expect("pools");
-        assert!(pools_line.contains("gate_sandbox "), "{pools_line}");
-        assert!(pools_line.contains("agent_codex 0/"), "{pools_line}");
-        assert!(pools_line.contains("agent_other "), "{pools_line}");
-        assert!(!shown.contains("agent_engine_"), "{shown}");
-        assert!(!shown.contains("reason_"), "{shown}");
-        assert!(!shown.contains("node-with"), "{shown}");
     }
 
-    /// Lines past the budget are cut whole, with a marker, never mid-line.
     #[test]
-    fn a_section_over_budget_is_cut_at_a_whole_line() {
+    fn cluster_capacity_truncation_redaction_and_resume_contract() {
         let lines: Vec<String> = (0..40)
             .map(|i| format!("{i:02} {}", "x".repeat(60)))
             .collect();
-        let shown = super::bounded_section(&lines);
-        assert!(shown.len() <= CAPACITY_MAX_BYTES, "{} bytes", shown.len());
-        assert!(shown.ends_with("[cluster capacity truncated]\n"), "{shown}");
-        for line in shown.lines().skip(3) {
-            assert!(
-                line == "[cluster capacity truncated]" || line.len() == 63,
-                "a whole line: {line:?}"
-            );
-        }
-        let few: Vec<String> = lines.into_iter().take(3).collect();
-        let shown = super::bounded_section(&few);
-        assert!(!shown.contains("truncated"), "{shown}");
-        assert_eq!(shown.lines().count(), 6, "{shown}");
-    }
+        let cut = super::bounded_section(&lines);
+        assert!(cut.len() <= CAPACITY_MAX_BYTES && cut.ends_with("[cluster capacity truncated]\n"));
+        assert!(
+            cut.lines()
+                .skip(3)
+                .all(|l| l == "[cluster capacity truncated]" || l.len() == 63)
+        );
+        let few = super::bounded_section(&lines[..3]);
+        assert!(!few.contains("truncated") && few.lines().count() == 6);
 
-    /// Nothing a node chose reaches the text: no name (an address, a
-    /// digest-like or key-like one included), no pool key a registered
-    /// driver does not name, no reason outside the closed vocabulary, no
-    /// key, token or digest.
-    #[test]
-    fn the_section_holds_no_node_supplied_text() {
         let key_like = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo";
         let mut by_ip = node("edge-192.0.2.4", 4);
         by_ip.drained = true;
         let mut keyed = node(key_like, 4);
-        keyed.beat_state = Some("draining".to_string());
+        keyed.beat_state = Some("draining".into());
         let mut odd = node("n252", 4);
         odd.capacities = Some(json!({
             "gate_sandbox": {"free": 1, "total": 1},
@@ -1681,8 +1412,8 @@ build_skew 2 distinct builds (counts: 3, 1)",
             "ssh_tunnel_10_0_0_5": {"free": 9, "total": 9}
         }));
         let mut why = node("n-why", 4);
-        why.unready_reasons = vec!["leaked_password_hunter2".to_string()];
-        let shown = text(&[by_ip, keyed, odd, why, node("n199", 4)]);
+        why.unready_reasons = vec!["leaked_password_hunter2".into()];
+        let clean = text(&[by_ip, keyed, odd, why, node("n199", 4)]);
         for leak in [
             "edge-192.0.2.4",
             "192.0.2.4",
@@ -1698,79 +1429,49 @@ build_skew 2 distinct builds (counts: 3, 1)",
             &"b".repeat(64),
             "0123456789abcdef0123",
         ] {
-            assert!(!shown.contains(leak), "{leak} leaked: {shown}");
+            assert!(!clean.contains(leak), "{leak} leaked");
         }
-        assert!(shown.contains("agent_agy 1/1"), "{shown}");
-        assert!(shown.contains("agent_ccr 1/1"), "{shown}");
-        assert!(shown.contains("agent_other 2/3"), "{shown}");
-        assert!(shown.contains("unready 1 (other)"), "{shown}");
-        assert!(
-            shown.contains("not_taking_grants=3 (draining: drained 1, unready 1, self_draining 1)"),
-            "{shown}"
+        for want in [
+            "agent_agy 1/1",
+            "agent_ccr 1/1",
+            "agent_other 2/3",
+            "unready 1 (other)",
+            "not_taking_grants=3 (draining: drained 1, unready 1, self_draining 1)",
+        ] {
+            assert!(clean.contains(want), "missing {want}: {clean}");
+        }
+
+        let section = capacity_text(Some(&[node("n252", 1)]), NOW, LOST);
+        assert_eq!(
+            resume_with_capacity(SUPERVISOR_SESSION, "Continue.".into(), || section.clone()),
+            format!("Continue.{section}")
+        );
+        assert_eq!(
+            resume_with_capacity("session_worker_7", "Continue.".into(), || panic!("never")),
+            "Continue."
         );
     }
 
-    /// The supervisor's resume carries the section, read only when it is
-    /// the supervisor's; any other session's prompt is left as it is.
-    #[test]
-    fn only_the_supervisors_resume_carries_the_section() {
-        let section = capacity_text(Some(&[node("n252", 1)]), NOW, LOST);
-        let prompt = resume_with_capacity(SUPERVISOR_SESSION, "Continue.".to_string(), || {
-            section.clone()
-        });
-        assert_eq!(prompt, format!("Continue.{section}"));
-        let worker = resume_with_capacity("session_worker_7", "Continue.".to_string(), || {
-            panic!("a worker's resume never reads the ledger")
-        });
-        assert_eq!(worker, "Continue.");
-    }
-
-    /// The section is never part of the charter: the charter's hash names
-    /// the build's text, whatever the fleet's state.
-    #[test]
-    fn the_charter_carries_no_cluster_capacity() {
-        assert!(!charter("spawn", "mission.md").contains("CLUSTER CAPACITY"));
-    }
-
-    /// A node row the PG16 test writes: name, key seed, beat age (ms),
-    /// drained, degraded, and its beat (none: SQL null).
     type LedgerRow = (&'static str, u8, i64, bool, bool, Option<serde_json::Value>);
 
-    /// PG16: the section reads the ledger as it is, beats included, and
-    /// changes nothing in it.
-    #[test]
-    #[allow(clippy::too_many_lines)] // one ledger, every kind of node, one exact section
-    fn the_section_reads_the_node_ledger_and_changes_nothing() {
-        let schema = spawn_postgres::testing::TestSchema::new("supervise_capacity");
-        let store = schema.store();
-        assert_eq!(
-            cluster_capacity(&store),
-            "\n\nCLUSTER CAPACITY: no remote nodes registered.\n",
-            "an empty ledger"
-        );
-        let mut admin =
-            postgres::Client::connect(schema.url(), postgres::NoTls).expect("an admin connection");
-        admin
-            .batch_execute(&format!("set search_path to {}", schema.name()))
-            .expect("search path");
+    fn seed_ledger_nodes(admin: &mut postgres::Client) {
         let insert = "insert into spawn_node_state
                 (node_id, name, cell_id, pubkey, boot_id, enrolled_at_ms, last_beat_ms,
                  status, drained, degraded, spec, spec_sha256, beat)
              values ($1, $2, 'c0', $3, $4, spawn_now_ms(), spawn_now_ms() - $5,
                      'active', $6, $7, '{}'::jsonb, $8, $9)";
         let beat = |free: i64, extra: serde_json::Value| {
-            let mut beat = json!({
+            let mut b = json!({
                 "v": 1, "cell_id": "c0", "state": "idle",
                 "capacities": {"gate_sandbox": {"free": free, "total": 4},
                                "agent_claude": {"free": 1, "total": 2}},
                 "tmpfs_budget_mb": {"free": 512, "total": 1024},
-                "build_sha": "abcdef0123456789",
-                "spec_sha256": "b".repeat(64)
+                "build_sha": "abcdef0123456789", "spec_sha256": "b".repeat(64)
             });
-            for (key, value) in extra.as_object().expect("an object") {
-                beat[key] = value.clone();
+            for (k, v) in extra.as_object().expect("obj") {
+                b[k] = v.clone();
             }
-            Some(beat)
+            Some(b)
         };
         let rows: [LedgerRow; 7] = [
             ("n252", 1, 1_000, false, false, beat(3, json!({}))),
@@ -1782,8 +1483,10 @@ build_skew 2 distinct builds (counts: 3, 1)",
                 false,
                 beat(
                     1,
-                    json!({"build_sha": "1234567abcdef",
-                           "scratch_budget_mb": {"free": 7, "total": 9}}),
+                    json!({
+                        "build_sha": "1234567abcdef",
+                        "scratch_budget_mb": {"free": 7, "total": 9}
+                    }),
                 ),
             ),
             (
@@ -1794,10 +1497,11 @@ build_skew 2 distinct builds (counts: 3, 1)",
                 false,
                 beat(
                     4,
-                    json!({"state": "draining",
-                           "unready_reasons": ["mem_low", "disk_low_root", "mem_low", 5,
-                                               true, false, null, "X Y", "edge_10_0_0_5"],
-                           "root_disk_misuse": {"mount": "/"}}),
+                    json!({
+                        "state": "draining",
+                        "unready_reasons": ["mem_low", "disk_low_root", "mem_low", 5, true, false, null, "X Y", "edge_10_0_0_5"],
+                        "root_disk_misuse": {"mount": "/"}
+                    }),
                 ),
             ),
             (
@@ -1835,13 +1539,27 @@ build_skew 2 distinct builds (counts: 3, 1)",
                         beat,
                     ],
                 )
-                .expect("insert a node");
+                .expect("insert node");
         }
+    }
+
+    #[test]
+    fn the_section_reads_the_node_ledger_and_changes_nothing() {
+        let schema = spawn_postgres::testing::TestSchema::new("supervise_capacity");
+        let store = schema.store();
+        assert_eq!(
+            cluster_capacity(&store),
+            "\n\nCLUSTER CAPACITY: no remote nodes registered.\n"
+        );
+        let mut admin = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
+        admin
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("search path");
+        seed_ledger_nodes(&mut admin);
         let snapshot = |admin: &mut postgres::Client| -> String {
             admin
                 .query_one(
-                    "select coalesce(string_agg(to_jsonb(n)::text, '|' order by name), '')
-                       from spawn_node_state n",
+                    "select coalesce(string_agg(to_jsonb(n)::text, '|' order by name), '') from spawn_node_state n",
                     &[],
                 )
                 .expect("snapshot")
@@ -1849,28 +1567,20 @@ build_skew 2 distinct builds (counts: 3, 1)",
         };
         let before = snapshot(&mut admin);
         let shown = cluster_capacity(&store);
-        assert_eq!(snapshot(&mut admin), before, "read only");
+        assert_eq!(snapshot(&mut admin), before);
         let nodes = store.nodes_v1().expect("nodes_v1");
-        let unready = nodes.iter().find(|n| n.name == "n-unready").expect("row");
+        let row = |name: &str| nodes.iter().find(|n| n.name == name).expect("row");
+        let unready = row("n-unready");
         assert_eq!(
             unready.unready_reasons,
-            ["disk_low_root", "edge_10_0_0_5", "mem_low"],
-            "strings only, never a boolean read as text"
+            ["disk_low_root", "edge_10_0_0_5", "mem_low"]
         );
         assert!(unready.root_disk_misuse);
-        let null = nodes.iter().find(|n| n.name == "n-null").expect("row");
-        assert_eq!(null.beat_state, None);
-        assert!(null.last_beat_ms.is_some(), "a recent timestamp");
-        let spec = |name: &str| {
-            nodes
-                .iter()
-                .find(|n| n.name == name)
-                .expect("row")
-                .spec_matched
-        };
-        assert!(spec("n252"), "the beat names the ledger's spec");
-        assert!(!spec("n-spec"), "the beat names another spec");
-        assert!(!spec("n-null"), "no beat names no spec");
+        assert_eq!(row("n-null").beat_state, None);
+        assert!(row("n-null").last_beat_ms.is_some());
+        assert!(
+            row("n252").spec_matched && !row("n-spec").spec_matched && !row("n-null").spec_matched
+        );
         assert_eq!(
             shown,
             "\n\nCLUSTER CAPACITY (from the nodes' last beats):\n\
@@ -1899,49 +1609,5 @@ not_taking_grants=5 (draining: unready 1, self_draining 2, spec_pending 1)\n\
         ] {
             assert!(!shown.contains(name), "{name}: {shown}");
         }
-    }
-
-    /// Phase 3: the liveness rule keeps a terminal only for a resident
-    /// placed on this host; one an open mission runs remotely is skipped,
-    /// in the store's order otherwise.
-    #[test]
-    fn keep_residents_skips_a_remote_resident() {
-        use super::{Placement, local_residents};
-        use spawn_postgres::ResidentToKeep;
-        let kept = |name: &str, remote: bool| ResidentToKeep {
-            agent_id: format!("agent_resident_{name}"),
-            session_id: format!("session_resident_{name}"),
-            charter: format!("{name}'s charter"),
-            remote,
-        };
-        assert_eq!(
-            Placement::of(&kept("docs", false)),
-            Placement::Local {
-                session: "session_resident_docs".to_string()
-            }
-        );
-        assert_eq!(Placement::of(&kept("acme_core", true)), Placement::Remote);
-        let local = local_residents(vec![
-            kept("acme_core", true),
-            kept("docs", false),
-            kept("acme_web", true),
-            kept("pa", false),
-        ]);
-        assert_eq!(
-            local,
-            vec![
-                (
-                    "agent_resident_docs".to_string(),
-                    "session_resident_docs".to_string(),
-                    "docs's charter".to_string()
-                ),
-                (
-                    "agent_resident_pa".to_string(),
-                    "session_resident_pa".to_string(),
-                    "pa's charter".to_string()
-                ),
-            ]
-        );
-        assert!(local_residents(vec![kept("acme_core", true)]).is_empty());
     }
 }

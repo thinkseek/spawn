@@ -538,13 +538,7 @@ mod tests {
         c
     }
 
-    #[test]
-    fn split_spec_parsing_and_validation_contract_matrix() {
-        assert!(
-            SplitSpecFile::parse(br#"{"parent_budget": 100, "extra": 1, "children": []}"#).is_err()
-        );
-        assert!(SplitSpecFile::parse(br#"{"children":[{"goal":"a","leases":[{"path":{"file":"src/a.rs"},"mode":"exclusive"}],"acceptance":[{"type":"review"}],"budget":10,"unknown":true}]}"#).is_err());
-
+    fn std_parent() -> (BTreeSet<Invariant>, TaskContract) {
         let pinv = BTreeSet::from([Invariant::LeasesRespected {}, Invariant::NoBuildTimeCode {}]);
         let parent = parent_contract(
             BTreeSet::from([
@@ -554,14 +548,57 @@ mod tests {
             pinv.clone(),
             None,
         );
-        let single =
-            |p: &str, m: LeaseMode, inv: BTreeSet<Invariant>, acc: Vec<Acceptance>, b: u64| {
-                SplitSpecFile {
-                    parent_budget: Some(10),
-                    children: vec![child("g0", BTreeSet::from([lease(p, m)]), inv, acc, b)],
-                }
-            };
+        (pinv, parent)
+    }
 
+    fn single_spec(
+        p: &str,
+        m: LeaseMode,
+        inv: BTreeSet<Invariant>,
+        acc: Vec<Acceptance>,
+        b: u64,
+    ) -> SplitSpecFile {
+        SplitSpecFile {
+            parent_budget: Some(10),
+            children: vec![child("g0", BTreeSet::from([lease(p, m)]), inv, acc, b)],
+        }
+    }
+
+    fn pair_spec(
+        parent_budget: u64,
+        inv: &BTreeSet<Invariant>,
+        (p0, m0, b0): (&str, LeaseMode, u64),
+        (p1, m1, b1): (&str, LeaseMode, u64),
+    ) -> SplitSpecFile {
+        SplitSpecFile {
+            parent_budget: Some(parent_budget),
+            children: vec![
+                child(
+                    "g0",
+                    BTreeSet::from([lease(p0, m0)]),
+                    inv.clone(),
+                    acc_check(),
+                    b0,
+                ),
+                child(
+                    "g1",
+                    BTreeSet::from([lease(p1, m1)]),
+                    inv.clone(),
+                    acc_check(),
+                    b1,
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn split_spec_parsing_and_validation_contract_matrix() {
+        assert!(
+            SplitSpecFile::parse(br#"{"parent_budget": 100, "extra": 1, "children": []}"#).is_err()
+        );
+        assert!(SplitSpecFile::parse(br#"{"children":[{"goal":"a","leases":[{"path":{"file":"src/a.rs"},"mode":"exclusive"}],"acceptance":[{"type":"review"}],"budget":10,"unknown":true}]}"#).is_err());
+
+        let (pinv, parent) = std_parent();
         // Count (0, 5), depth (>0), budget (0, over), lease scope/mode, weak invariants, empty acceptance/leases, sibling conflict.
         assert!(
             validate_split_spec(
@@ -589,8 +626,7 @@ mod tests {
                 })
                 .collect(),
         };
-        let five_packs = vec![None; 5];
-        assert!(validate_split_spec(&parent, &five, &five_packs, None).is_err());
+        assert!(validate_split_spec(&parent, &five, &vec![None; 5], None).is_err());
         let deep = parent_contract(
             BTreeSet::from([lease("src/", LeaseMode::Exclusive)]),
             pinv.clone(),
@@ -601,71 +637,43 @@ mod tests {
                 allocated_budget: 50,
             }),
         );
-        assert!(
-            validate_split_spec(
-                &deep,
-                &single(
-                    "src/a.rs",
-                    LeaseMode::Exclusive,
-                    pinv.clone(),
-                    acc_check(),
-                    10
-                ),
-                &[None],
-                None
-            )
-            .is_err()
-        );
+        let spec = single_spec("src/a.rs", LeaseMode::Exclusive, pinv, acc_check(), 10);
+        assert!(validate_split_spec(&deep, &spec, &[None], None).is_err());
     }
 
     #[test]
     fn split_spec_single_child_invalid_cases_contract() {
-        let pinv = BTreeSet::from([Invariant::LeasesRespected {}, Invariant::NoBuildTimeCode {}]);
-        let parent = parent_contract(
-            BTreeSet::from([
-                lease("src/", LeaseMode::Exclusive),
-                lease("docs/", LeaseMode::Shared),
-            ]),
-            pinv.clone(),
-            None,
-        );
-        let single =
-            |p: &str, m: LeaseMode, inv: BTreeSet<Invariant>, acc: Vec<Acceptance>, b: u64| {
-                SplitSpecFile {
-                    parent_budget: Some(10),
-                    children: vec![child("g0", BTreeSet::from([lease(p, m)]), inv, acc, b)],
-                }
-            };
+        let (pinv, parent) = std_parent();
         for bad in [
-            single(
+            single_spec(
                 "src/a.rs",
                 LeaseMode::Exclusive,
                 pinv.clone(),
                 acc_check(),
                 0,
             ),
-            single(
+            single_spec(
                 "other/a.rs",
                 LeaseMode::Exclusive,
                 pinv.clone(),
                 acc_check(),
                 5,
             ),
-            single(
+            single_spec(
                 "docs/a.md",
                 LeaseMode::Exclusive,
                 pinv.clone(),
                 acc_check(),
                 5,
             ),
-            single(
+            single_spec(
                 "src/a.rs",
                 LeaseMode::Exclusive,
                 BTreeSet::from([Invariant::LeasesRespected {}]),
                 acc_check(),
                 5,
             ),
-            single("src/a.rs", LeaseMode::Exclusive, pinv.clone(), vec![], 5),
+            single_spec("src/a.rs", LeaseMode::Exclusive, pinv.clone(), vec![], 5),
             SplitSpecFile {
                 parent_budget: Some(10),
                 children: vec![child("g0", BTreeSet::new(), pinv, acc_check(), 5)],
@@ -677,77 +685,29 @@ mod tests {
 
     #[test]
     fn split_spec_budget_conflict_and_valid_contract() {
-        let pinv = BTreeSet::from([Invariant::LeasesRespected {}, Invariant::NoBuildTimeCode {}]);
-        let parent = parent_contract(
-            BTreeSet::from([
-                lease("src/", LeaseMode::Exclusive),
-                lease("docs/", LeaseMode::Shared),
-            ]),
-            pinv.clone(),
-            None,
+        let (pinv, parent) = std_parent();
+        let over = pair_spec(
+            10,
+            &pinv,
+            ("src/a.rs", LeaseMode::Exclusive, 6),
+            ("src/b.rs", LeaseMode::Exclusive, 5),
         );
-        let over = SplitSpecFile {
-            parent_budget: Some(10),
-            children: vec![
-                child(
-                    "g0",
-                    BTreeSet::from([lease("src/a.rs", LeaseMode::Exclusive)]),
-                    pinv.clone(),
-                    acc_check(),
-                    6,
-                ),
-                child(
-                    "g1",
-                    BTreeSet::from([lease("src/b.rs", LeaseMode::Exclusive)]),
-                    pinv.clone(),
-                    acc_check(),
-                    5,
-                ),
-            ],
-        };
         assert!(validate_split_spec(&parent, &over, &[None, None], None).is_err());
         for right_mode in [LeaseMode::Exclusive, LeaseMode::Shared] {
-            let conflict = SplitSpecFile {
-                parent_budget: Some(20),
-                children: vec![
-                    child(
-                        "g0",
-                        BTreeSet::from([lease("docs/g.md", LeaseMode::Shared)]),
-                        pinv.clone(),
-                        acc_check(),
-                        10,
-                    ),
-                    child(
-                        "g1",
-                        BTreeSet::from([lease("docs/g.md", right_mode)]),
-                        pinv.clone(),
-                        acc_check(),
-                        10,
-                    ),
-                ],
-            };
+            let conflict = pair_spec(
+                20,
+                &pinv,
+                ("docs/g.md", LeaseMode::Shared, 10),
+                ("docs/g.md", right_mode, 10),
+            );
             assert!(validate_split_spec(&parent, &conflict, &[None, None], None).is_err());
         }
-
-        let valid = SplitSpecFile {
-            parent_budget: Some(100),
-            children: vec![
-                child(
-                    "g0",
-                    BTreeSet::from([lease("src/a.rs", LeaseMode::Exclusive)]),
-                    pinv.clone(),
-                    acc_check(),
-                    60,
-                ),
-                child(
-                    "g1",
-                    BTreeSet::from([lease("docs/a.md", LeaseMode::Shared)]),
-                    pinv,
-                    acc_check(),
-                    40,
-                ),
-            ],
-        };
+        let valid = pair_spec(
+            100,
+            &pinv,
+            ("src/a.rs", LeaseMode::Exclusive, 60),
+            ("docs/a.md", LeaseMode::Shared, 40),
+        );
         let ok = validate_split_spec(&parent, &valid, &[None, None], None).expect("valid");
         assert_eq!(
             (ok.parent_depth, ok.parent_budget, ok.children.len()),

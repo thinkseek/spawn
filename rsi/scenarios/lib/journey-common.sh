@@ -183,6 +183,13 @@ wait_pushed() { # <git_dir> <agent> <file> [secs]
     sleep 0.2
   done
 }
+report_written() { # <file> <git_dir> <agent> [secs] [summary]
+  turn_ends "wrote $1"
+  wait_pushed "$2" "$3" "$1" "${4:-30}"
+  line '"type":"user","message":{"role":"user","content":"report"}'
+  sleep 2
+  write_report "${5:-$1}"
+}
 HEADER
         cat
     } | bb_engine >"$1"
@@ -725,4 +732,84 @@ jn_cmd_ok() { # <key> <label> [wait_secs]
     *"pane never became ready"* | *"does not accept input"* | *"terminal disappeared"*) harness "$2: $jn_co_s" ;;
     *) fail "$2: $jn_co_s" ;;
     esac
+}
+
+jn_append_record() { # <json>
+    q "select out_id from spawn_append_trusted('agent_control', 'session_control', null,
+         'control', null, jsonb_build_object('name', 'control.recorded',
+         'detail', jsonb_build_object('record', \$j\$$1\$j\$::jsonb)))"
+}
+
+jn_start_fake_judge() { # <work_dir> -> sets judge_pid, judge_port
+    mkdir -p "$1/judge"
+    cat >"$1/judge/judge.py" <<'PY'
+import json, os, sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+work = sys.argv[1]
+class Judge(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_args): pass
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        try: session = json.loads(body).get("state", {}).get("session_id", "")
+        except ValueError: session = ""
+        try: stuck_s = open(os.path.join(work, "stuck-sessions")).read().split()
+        except OSError: stuck_s = []
+        stuck = 0.9 if session in stuck_s else 0.05
+        ans = json.dumps({"answers": {"semantic_state": {"choice": "WAITING", "confidence": 0.9},
+            "needs_human": {"noul": 0.3}, "stuck": {"noul": stuck}}}).encode()
+        with open(os.path.join(work, "judge.log"), "a") as log:
+            log.write("%d %s %s\n" % (int(time.time() * 1000), session, stuck))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(ans)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(ans)
+srv = HTTPServer(("127.0.0.1", 0), Judge)
+with open(os.path.join(work, "judge.port.partial"), "w") as f: f.write(str(srv.server_address[1]))
+os.rename(os.path.join(work, "judge.port.partial"), os.path.join(work, "judge.port"))
+srv.serve_forever()
+PY
+    : >"$1/stuck-sessions"
+    : >"$1/judge.log"
+    python3 -I "$1/judge/judge.py" "$1" >"$1/judge.out" 2>&1 &
+    judge_pid=$!
+    judge_port=$(bb_wait_port_file "$1/judge.port" "the fake judge" 100 "$judge_pid")
+}
+
+jn_git_rev() { git --git-dir="$1" rev-parse --verify --quiet "$2" || echo none; }
+
+jn_ctrl_event_id() { # <min|max> <type> <id> [extra_sql]
+    q "select coalesce($1(id), 0) from spawn_events where session_id = 'session_control'
+          and kind -> 'detail' -> 'record' ->> 'type' = '$2'
+          and kind -> 'detail' -> 'record' ->> 'id' = '$3' ${4-}"
+}
+
+jn_wait_int() { # <secs> <cmd...>
+    jn_wi_end=$(($(now) + $1))
+    shift
+    while :; do
+        integrate_once
+        "$@" && return 0
+        [ "$(now)" -lt "$jn_wi_end" ] || return 1
+        sleep 0.5
+    done
+}
+
+jn_wait_state() { # <task> <state> <secs> <fail_fn> <msg>
+    jn_ws_t=$1 jn_ws_st=$2 jn_ws_s=$3 jn_ws_fn=$4 jn_ws_msg=$5
+    jn_ws_end=$(($(now) + jn_ws_s))
+    until [ "$(jn_task_state "$jn_ws_t")" = "$jn_ws_st" ]; do
+        [ "$(now)" -lt "$jn_ws_end" ] || "$jn_ws_fn" "$jn_ws_msg (state: $(jn_task_state "$jn_ws_t"))"
+        sleep 0.5
+    done
+}
+
+jn_expect_contains_all() { # <haystack> <label> <needle...>
+    jn_ec_h=$1 jn_ec_l=$2
+    shift 2
+    for jn_ec_n in "$@"; do
+        assert_contains "$jn_ec_h" "$jn_ec_n" "$jn_ec_l"
+    done
 }

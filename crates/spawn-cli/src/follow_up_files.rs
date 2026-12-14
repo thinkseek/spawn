@@ -395,7 +395,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
     use postgres::{Client, NoTls};
     use serde_json::{Value, json};
@@ -406,7 +406,7 @@ mod tests {
     use spawn_core::observation::{Ambiguity, Confidence, Observation, SemanticState};
     use spawn_core::port::{CommandQueue, EventLog, StoreError};
     use spawn_postgres::PostgresStore;
-    use spawn_postgres::testing::{TestSchema, test_connect_options};
+    use spawn_postgres::testing::TestSchema;
 
     use crate::deliver::{Mounts, Waits};
     use crate::dispatch::Facts;
@@ -435,18 +435,11 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {name}: {lines:?}"))
     }
 
-    struct TempRoot(PathBuf);
+    struct TempRoot(crate::test_scratch::TestScratch);
 
     impl TempRoot {
         fn new(case: &str) -> Self {
-            let n = QA_ORDINAL.fetch_add(1, Ordering::Relaxed);
-            let ns = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let p = std::env::temp_dir()
-                .join(format!("qa441-fu-{}-{ns:x}-{n}-{case}", std::process::id()));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
+            Self(crate::test_scratch::TestScratch::new("qa441-fu", case))
         }
 
         fn pane(&self, agent: &str) -> PathBuf {
@@ -457,12 +450,6 @@ mod tests {
             let pane = self.pane(agent);
             std::fs::create_dir_all(&pane).unwrap();
             std::fs::write(pane.join(name), bytes).unwrap();
-        }
-    }
-
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -801,12 +788,7 @@ mod tests {
             fail_lines[0].contains("ledger read failed")
                 && qt.root.pane("agent_t").join("keep.json").exists()
         );
-        let store2 = PostgresStore::connect_in_schema_with_options(
-            qt.schema.url(),
-            qt.schema.name(),
-            &test_connect_options(),
-        )
-        .unwrap();
+        let store2 = qt.schema.store();
         let ok_lines = collect(&store2, &tr_rows, &Mounts::of_host(&qt.root.0));
         assert!(line_named(&ok_lines, "keep.json").contains("accepted as follow-up #"));
         assert_eq!(qt.count(&qt.session), 1);

@@ -6,19 +6,10 @@ use spawn_postgres::PostgresStore;
 
 const HOUR: i64 = 3_600_000;
 
-fn in_schema(name: &str, case: impl FnOnce(&PostgresStore, &mut postgres::Client)) {
-    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
-        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database");
+pub(super) fn in_schema(name: &str, case: impl FnOnce(&PostgresStore, &mut postgres::Client)) {
     let schema = spawn_postgres::testing::TestSchema::new(name);
-    let store = PostgresStore::connect_in_schema_with_options(
-        &url,
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("migrated schema");
-    let sep = if url.contains('?') { '&' } else { '?' };
-    let owner = format!("{url}{sep}options=-csearch_path%3D{schema}");
-    let mut client = postgres::Client::connect(&owner, postgres::NoTls).expect("owner connects");
+    let store = schema.store();
+    let mut client = spawn_postgres::testing::common::admin(&schema);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         case(&store, &mut client);
     }));
@@ -29,7 +20,12 @@ fn in_schema(name: &str, case: impl FnOnce(&PostgresStore, &mut postgres::Client
     }
 }
 
-fn record(client: &mut postgres::Client, hours: i64, rec: &Value, same_xid: bool) -> (i64, i64) {
+pub(super) fn record(
+    client: &mut postgres::Client,
+    hours: i64,
+    rec: &Value,
+    same_xid: bool,
+) -> (i64, i64) {
     let row = client
         .query_one(
             "with ins as (

@@ -150,3 +150,102 @@ pub mod task_recovery;
 pub mod time;
 pub mod transcripts;
 pub mod tui;
+
+/// Forward selected [`port::TerminalHost`] methods to a struct field.
+#[macro_export]
+macro_rules! delegate_terminal_host {
+    ($f:ident; $($m:ident),+ $(,)?) => {
+        $($crate::delegate_terminal_host!(@one $f, $m);)+
+    };
+    (@one $f:ident, start) => {
+        fn start(&self, l: &$crate::port::Launch) -> Result<(), $crate::port::TerminalError> {
+            self.$f.start(l)
+        }
+    };
+    (@one $f:ident, stage_text) => {
+        fn stage_text(
+            &self,
+            t: &$crate::id::TerminalName,
+            w: &$crate::id::WorkspaceId,
+            s: &str,
+        ) -> Result<(), $crate::port::TerminalError> {
+            self.$f.stage_text(t, w, s)
+        }
+    };
+    (@one $f:ident, submit_staged) => {
+        fn submit_staged(
+            &self,
+            t: &$crate::id::TerminalName,
+            w: &$crate::id::WorkspaceId,
+        ) -> Result<(), $crate::port::TerminalError> {
+            self.$f.submit_staged(t, w)
+        }
+    };
+    (@one $f:ident, send_keys) => {
+        fn send_keys(
+            &self,
+            t: &$crate::id::TerminalName,
+            w: &$crate::id::WorkspaceId,
+            k: &[&str],
+        ) -> Result<(), $crate::port::TerminalError> {
+            self.$f.send_keys(t, w, k)
+        }
+    };
+    (@one $f:ident, is_alive) => {
+        fn is_alive(
+            &self,
+            t: &$crate::id::TerminalName,
+            w: &$crate::id::WorkspaceId,
+        ) -> Result<bool, $crate::port::TerminalError> {
+            self.$f.is_alive(t, w)
+        }
+    };
+    (@one $f:ident, capture_tail) => {
+        fn capture_tail(
+            &self,
+            t: &$crate::id::TerminalName,
+            w: &$crate::id::WorkspaceId,
+            n: usize,
+        ) -> Result<String, $crate::port::TerminalError> {
+            self.$f.capture_tail(t, w, n)
+        }
+    };
+    (@one $f:ident, capture_snapshot) => {
+        fn capture_snapshot(
+            &self,
+            t: &$crate::id::TerminalName,
+            w: &$crate::id::WorkspaceId,
+        ) -> Result<Option<$crate::tui::TuiSnapshot>, $crate::port::TerminalError> {
+            self.$f.capture_snapshot(t, w)
+        }
+    };
+    (@one $f:ident, read_from) => {
+        fn read_from(
+            &self,
+            w: &$crate::id::WorkspaceId,
+            p: &str,
+            o: u64,
+        ) -> Result<Option<Vec<u8>>, $crate::port::TerminalError> {
+            self.$f.read_from(w, p, o)
+        }
+    };
+    (@one $f:ident, write_new) => {
+        fn write_new(
+            &self,
+            w: &$crate::id::WorkspaceId,
+            p: &str,
+            b: &[u8],
+        ) -> Result<bool, $crate::port::TerminalError> {
+            self.$f.write_new(w, p, b)
+        }
+    };
+    (@one $f:ident, terminate) => {
+        fn terminate(
+            &self,
+            t: &$crate::id::TerminalName,
+            w: &$crate::id::WorkspaceId,
+        ) -> Result<(), $crate::port::TerminalError> {
+            self.$f.terminate(t, w)
+        }
+    };
+}

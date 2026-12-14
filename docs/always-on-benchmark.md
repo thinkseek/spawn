@@ -4,22 +4,15 @@
 
 ## Architecture, Dimensions & Anti-Fake-Green Enforcement
 
-- **Dimension A — D6 Storage Engine (`crates/spawn-host/examples/storage_benchmark.rs`)**
-  - Measures logical written bytes directly via `AtomicU64` accumulators at every actual file write (never formula estimates), injects unique variable-length front shift-edits into per-branch `branches/w{idx:03}/oversized_shift.bin` (`offset = (4096 + idx * 137).min(base.len())`, `insert_len = 383 + idx * 97`), and evaluates FastCDC v1 dedup (`cdc_dedup_ratio >= 2.00x`) head-to-head against a fixed-size `CHUNK_AVG` (`1 MiB`) blocker (`cdc_fixed_block_dedup_ratio < 1.20x`), rejecting both incompressible corpora and identical static-copy corpora.
-  - Exercises `d6` (`CAS + Merkle + PG ref ledger`) with L1 tmpfs upperdirs (`--tmpfs-root`, `--tmpfs-budget-mb`), per-worker PG pool reuse (`--pg-pool-size 12`), and FastCDC oversized chunk indexing (`> 4 MiB`).
-  - Measures genuine multi-thread concurrent `land_main_snapshot` CAS contention behind a `Barrier::new(concurrency)` (`--land-branches`), computing real per-landing closures (new Merkle tree nodes + snapshot envelope + file blobs + FastCDC chunks + `refs.journal` line) via `measure_landing_closure_bytes` and verifying every merged deliverable in `main_snapshot()`.
-  - Executes a real **multi-process SIGKILL + torn-journal + post-torn commit heal + PG16 restart drill** (`--crash-restart-drill`): spawns `--internal-crash-writer`, waits for `>= 6` flushed commits, sends `SIGKILL` (`signal 9`), appends an incomplete trailing JSON fragment (`inject_torn_journal_tail`) to `refs.journal`, and spawns `--internal-crash-verify` directly against production `Store::read_ref_journal`, `spawn_host::reconcile_refs_journal`, and a real post-torn `D6Workspace::commit` proving PR #276 `RefJournal::append` truncates the torn tail on disk (`torn_tail_healed_on_disk=true`), cleanly reads `pre + 1` journal entries, and passes a second `reconcile_refs_journal` against `pg_seq_pre` (`post_torn_commit_reconciled=true`) plus converged check — repeated after PG16 restarts under `--internal-crash-verify --inject-torn-tail`!
-- **Dimension B — PostgreSQL 16 Control Plane (`crates/spawn-host/examples/always_on_control_plane_bench.rs`)**
-  - **B1 (`xid8` EventLog concurrency)**: concurrent writer pool (`8` writers, `16` sessions, `1,024` events) appends while a polling `EventLog::read_global` cursor checks `1,024/1,024` delivery, strict per-session `(position, session_seq)` ordering, zero missing/unexpected/duplicate events, and zero PG deadlocks (`concurrent_commit_id_inversions` observed live), followed by `4` deterministic multi-transaction `(commit_xid, id)` inversion proofs (`deterministic_commit_id_inversions >= 4`) and `2` explicit `xid8` `xmin` watermark holdback probes (`xmin_holdbacks_attempted >= 2`, `xmin_holdbacks_verified == xmin_holdbacks_attempted`, `xmin_premature_leaks == 0`) reporting genuine runtime outcome counts where `T1` acquires an earlier XID on `_bench_xid_anchor` in-schema without blocking `spawn_events`, `read_global` holds back committed `T2`, and committing `T1` releases `[T1, T2]` cleanly in order.
-  - **B2 (`BridgeShard` claim contention)**: `4` `BridgeShard::Partition` workers contend on `256` queued commands, verifying `owns_session` routing, zero double-claims, 100% completion across `claim_for_shard` + `finish`, and zero deadlocks.
-- **Dimension C — Bridge-Driven Context & Work-Hours Attribution (`always_on_control_plane_bench.rs`)**
-  - Drives `16` ephemeral tasks end-to-end through real `Bridge::work()` / `Bridge::poll()` (`MemoryStore` + `LocalTranscriptArchive` + PG `cost_record` / `cost_window` + `scorecard_facts`) without `record_change` self-copy or synthetic duration delays (`duration_ms > 0` from real Bridge execution timestamps).
-  - Collects `RawTaskObservation` across all 6 independent raw sources (`mission_tasks`/`prov_task_facts`, `executions`, `prov_execution_agents` + `spawn_events` `ExecutionStarted` & `NativeSessionStarted`, raw `LocalTranscriptArchive` bytes parsed via `ingest::claude_usage`, `cost_window`, `scorecard_facts`), cross-verifies `agent_id`, `session_id`, `execution_id`, `task_id`, `model_label`, disk token parity, `duration_ms > 0`, `cost_usd > 0` / `unpriced_tokens == 0`, and `task.landed`, plus an automated **12-case raw-observation falsification suite** (`negative_cases_total == 12`, `negative_cases_caught == 12`) that mutates raw IDs, JSON rows, and JSONL transcript bytes directly before re-running `evaluate_raw_task_observation`.
-- **Dimension D — Fail-Closed Resource-Envelope Orchestration & Scorer Self-Test (`scripts/bench-always-on.sh`)**
-  - Spawns PG 16 under **1 CPU / 1 GiB RAM** (`docker` `--cpus=1 --memory=1g --memory-swap=1g` or `systemd-run --user --scope` `CPUQuota=100% MemoryMax=1G MemorySwapMax=0`) with `max_connections=30`, `shared_buffers=128MB`, `work_mem=4MB`, `maintenance_work_mem=32MB`, `effective_cache_size=512MB`, `fsync=on`, `synchronous_commit=on`, `log_lock_waits=on`.
-  - Reads `/proc/<postmaster_pid>/cgroup` + `systemctl --user show` (or `docker inspect` via `validate_docker_cgroup_limits` requiring `MemorySwap == Memory` and rejecting empty/`<no value>` fields) to verify actual kernel cgroup limits (`cgroup_enforced=true`); `--pg-mode local` or missing cgroups are marked `UNCONSTRAINED` and strictly fail `NO-GO`.
-  - Polls `/proc` RSS (`VmRSS` sum) and `pg_stat_activity` / `pg_stat_database` every 500 ms plus synchronous start/stop samples, logging any `psql` failure as `{"ok":false}` and failing `NO-GO` if `samples < 3`, `probe_errors > 0`, `peak_pg_rss_mib == 0`, `pg_version_num < 160000`, or `max_connections != 30`.
-  - Ships `--self-test` running **7 docker-swap cgroup checks + 27 scorecard negative-falsification cases** directly through `validate_docker_cgroup_limits` and `evaluate_scorecard(...)`.
+- **Dimension A — D6 (`crates/spawn-host/examples/storage_benchmark.rs`)**: measures `AtomicU64` logical bytes on actual writes, injects variable front shift-edits into `oversized_shift.bin` to
+  prove `cdc_dedup_ratio >= 2.00x` vs `cdc_fixed_block_dedup_ratio < 1.20x`, runs L1 tmpfs + `--pg-pool-size 12` + barrier-synchronized `--land-branches` (`measure_landing_closure_bytes`), and runs
+  multi-process SIGKILL + torn-tail + post-torn `D6Workspace::commit` heal + PG16 restart verification (`--internal-crash-verify --inject-torn-tail`).
+- **Dimension B — PG16 Control Plane (`crates/spawn-host/examples/always_on_control_plane_bench.rs`)**: **B1** stresses `8` writers / `16` sessions / `1,024` events with `xid8` cursor checks, `>= 4`
+  deterministic `(commit_xid, id)` inversions, and `>= 2` `xmin` holdbacks (`0` leaks); **B2** stresses `4` `BridgeShard::Partition` workers on `256` cmds (`0` dup/unclaimed/wrong/deadlock).
+- **Dimension C — Attribution (`always_on_control_plane_bench.rs`)**: runs `16` ephemeral tasks through real `Bridge::work()`/`poll()` (`LocalTranscriptArchive`, `cost_record`/`cost_window`,
+  `scorecard_facts`), cross-verifies 6 independent raw sources (`RawTaskObservation`), and passes a 12-case raw-observation falsification suite.
+- **Dimension D — 1C/1G Envelope & Scorer (`scripts/bench-always-on.sh`)**: enforces 1 CPU / 1 GiB RAM PG16 (`max_connections=30`, `fsync=on`) via Docker/systemd cgroups (`UNCONSTRAINED` fails
+  `NO-GO`), polls `/proc` RSS + `pg_stat_activity` every 500 ms (`samples >= 3`, `probe_errors == 0`), and ships `--self-test` (7 docker-swap + 27 scorer negative cases).
 
 ## Go/No-Go Gates (12/12 Required)
 
@@ -43,25 +36,13 @@
 Both benchmark binaries read `SPAWN_BENCH_DATABASE_URL` pointing to a disposable PostgreSQL 16 database (never `SPAWN_DATABASE_URL`) and automatically drop their disposable schemas on exit via `BenchSchemaGuard`.
 
 ```bash
-# Verify docker swap cgroup (7/7) + scorer negative-falsification suite (27/27 fail-closed checks)
 bash scripts/bench-always-on.sh --self-test
-
-# Full orchestrated suite under kernel-enforced 1C/1G cgroup (--pg-mode systemd or docker)
 bash scripts/bench-always-on.sh --out-dir /tmp/always-on-bench --pg-mode auto
-
-# Direct D6 benchmark with shared PG pool, L1 tmpfs, FastCDC, concurrent land, and SIGKILL drill
-SPAWN_BENCH_DATABASE_URL="$BENCH_URL" \
-cargo run --release -p spawn-host --example storage_benchmark -- \
-  --backend d6 --concurrency 16 --pg-pool-size 12 \
-  --tmpfs-root /dev/shm/spawn-bench-l1 --tmpfs-budget-mb 2048 \
-  --iterations 12 --warmup 2 --files 128 --file-bytes 4096 --edits 4 \
-  --oversized-file-bytes 5242880 --land-branches --crash-restart-drill
-
-# Direct control-plane + Bridge attribution benchmark
-SPAWN_BENCH_DATABASE_URL="$BENCH_URL" \
-cargo run --release -p spawn-host --example always_on_control_plane_bench -- \
-  --sessions 16 --events-per-session 64 --shards 4 \
-  --commands-per-session 16 --writer-pool 8 --attribution-tasks 16
+SPAWN_BENCH_DATABASE_URL="$BENCH_URL" cargo run --release -p spawn-host --example storage_benchmark -- \
+  --backend d6 --concurrency 16 --pg-pool-size 12 --tmpfs-root /dev/shm/spawn-bench-l1 --tmpfs-budget-mb 2048 \
+  --iterations 12 --warmup 2 --files 128 --file-bytes 4096 --edits 4 --oversized-file-bytes 5242880 --land-branches --crash-restart-drill
+SPAWN_BENCH_DATABASE_URL="$BENCH_URL" cargo run --release -p spawn-host --example always_on_control_plane_bench -- \
+  --sessions 16 --events-per-session 64 --shards 4 --commands-per-session 16 --writer-pool 8 --attribution-tasks 16
 ```
 
 ## N252 Baseline Scorecard (1 CPU / 1 GiB RAM PG16 Envelope)

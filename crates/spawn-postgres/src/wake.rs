@@ -334,15 +334,9 @@ mod tests {
     use crate::PostgresStore;
 
     fn test_env(case: &str) -> (String, crate::testing::TestSchema, PostgresStore) {
-        let url = std::env::var(crate::testing::TEST_DATABASE_URL)
-            .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database");
         let schema = crate::testing::TestSchema::new(case);
-        let store = PostgresStore::connect_in_schema_with_options(
-            &url,
-            &schema,
-            &crate::testing::test_connect_options(),
-        )
-        .expect("migrate");
+        let url = schema.url().to_string();
+        let store = schema.store();
         (url, schema, store)
     }
 

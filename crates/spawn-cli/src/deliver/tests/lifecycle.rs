@@ -314,29 +314,33 @@ fn prompt_contract_and_destructive_literal_hygiene_contract() {
     }
 }
 
-#[test]
-fn engines_restart_pause_and_not_ready_duplicate_brief_contract() {
-    // 1. Engine selection, unavailable escalation, ephemeral engine/label switch, resident sticky, model switch lifecycle
-    let agy_task = |id: i64, kind: &str, label: &str| TaskRow {
+fn agy_task(id: i64, kind: &str, label: &str) -> TaskRow {
+    TaskRow {
         preset_id: Some("agy-flash".into()),
         preset_engine: Some("agy".into()),
         preset_model_label: Some(label.into()),
         ..task(id, TaskState::Assigned, kind)
+    }
+}
+
+fn agy_ready(known: &[&str]) -> Engines {
+    let mut e = Engines {
+        probed: true,
+        ..Engines::default()
     };
-    let agy_ready = |known: &[&str]| {
-        let mut e = Engines {
-            probed: true,
-            ..Engines::default()
-        };
-        e.ready.insert(
-            "agy".into(),
-            EngineReady {
-                known: Some(known.iter().map(|s| (*s).into()).collect()),
-                default_label: None,
-            },
-        );
-        e
-    };
+    e.ready.insert(
+        "agy".into(),
+        EngineReady {
+            known: Some(known.iter().map(|s| (*s).into()).collect()),
+            default_label: None,
+        },
+    );
+    e
+}
+
+#[test]
+fn engines_restart_pause_and_not_ready_duplicate_brief_contract() {
+    // 1. Engine selection, unavailable escalation, ephemeral engine/label switch, resident sticky, model switch lifecycle
     let w_agy = Work {
         engines: agy_ready(&["gemini-3.8-flash-low"]),
         ..work(vec![agy_task(4, "ephemeral", "gemini-3.8-flash-low")])
@@ -416,26 +420,6 @@ fn engines_restart_pause_and_not_ready_duplicate_brief_contract() {
 
 #[test]
 fn engine_revision_delivery_and_cheap_profile_resumed_contract() {
-    let agy_task = |id: i64, kind: &str, label: &str| TaskRow {
-        preset_id: Some("agy-flash".into()),
-        preset_engine: Some("agy".into()),
-        preset_model_label: Some(label.into()),
-        ..task(id, TaskState::Assigned, kind)
-    };
-    let agy_ready = |known: &[&str]| {
-        let mut e = Engines {
-            probed: true,
-            ..Engines::default()
-        };
-        e.ready.insert(
-            "agy".into(),
-            EngineReady {
-                known: Some(known.iter().map(|s| (*s).into()).collect()),
-                default_label: None,
-            },
-        );
-        e
-    };
     let mut rev_e = agy_ready(&["gemini-3.8-pro"]);
     rev_e.ready.get_mut("agy").unwrap().default_label = Some("gemini-3.8-flash-low".into());
     let rev_t = TaskRow {

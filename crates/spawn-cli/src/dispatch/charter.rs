@@ -160,7 +160,7 @@ mod tests {
     use crate::supervise::Charter;
     use spawn_core::bridge::{MAY_HAVE_TYPED, PANE_NOT_READY};
     use spawn_core::command::CommandAction;
-    use spawn_core::event::{ModelProfile, SessionSeq};
+    use spawn_core::event::SessionSeq;
     use spawn_core::observation::{Ambiguity, Confidence, Observation, SemanticState};
 
     const NOW: i64 = 1_793_957_840_000;
@@ -180,29 +180,13 @@ mod tests {
             live: true,
             execution_id: Some("exec_1".into()),
             watch: crate::dispatch::BridgeWatch::Watched,
-            end_cause: None,
             observation: Some(obs),
             observation_event_id: Some(10),
             observation_at_ms: Some(NOW - 1_000),
             evidence_seq: Some(1),
-            episode: None,
-            stops: Vec::new(),
-            command_state: crate::dispatch::DispatchCommandState::Idle,
-            dispatched: Vec::new(),
-            told: std::collections::BTreeSet::new(),
-            last_delivery: None,
-            model: ModelProfile::Default,
-            resumed_young: 0,
-            failed_resume: None,
             turn_ended: true,
-            turn_seq: None,
-            checkpoint: None,
             charter,
-            jobs: Vec::new(),
-            recovered: None,
-            engine: None,
-            model_label: None,
-            last_liveness_recovery_ms: None,
+            ..Facts::default()
         }
     }
 

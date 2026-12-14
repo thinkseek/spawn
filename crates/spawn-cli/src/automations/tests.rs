@@ -9,7 +9,7 @@ use spawn_core::automation::{
     tz::{MS_PER_SEC, utc_ms},
 };
 use spawn_postgres::testing::TestSchema;
-use spawn_postgres::{CompleteRunRequest, ConnectOptions, PostgresStore};
+use spawn_postgres::{CompleteRunRequest, PostgresStore};
 
 use super::{
     EventIngestRequest, OutboundChannelAdapter, OutboundSendAttempt, ingest_event,
@@ -53,15 +53,9 @@ impl OutboundChannelAdapter for ControlledSandboxSink {
 }
 
 fn open_test_store(prefix: &str) -> Option<(PostgresStore, TestSchema)> {
-    let url = crate::env_value("SPAWN_TEST_DATABASE_URL")?;
+    crate::env_value("SPAWN_TEST_DATABASE_URL")?;
     let schema = TestSchema::new(prefix);
-    let store = PostgresStore::connect_in_schema_with_options(
-        &url,
-        schema.name(),
-        &ConnectOptions::default(),
-    )
-    .unwrap();
-    store.migrate().unwrap();
+    let store = schema.store();
     Some((store, schema))
 }
 

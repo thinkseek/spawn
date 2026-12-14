@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::id::{TerminalName, WorkspaceId};
 use crate::memory::MemoryStore;
-use crate::port::{Launch, TerminalError, TerminalHost};
+use crate::port::{TerminalError, TerminalHost};
 
 pub(super) const READY: &str = "❯ \n  deepseek-ai/DeepSeek-V4.1-Flash · 余量未知 · 249 tok/s";
 
@@ -40,24 +40,7 @@ impl Counted {
 }
 
 impl TerminalHost for Counted {
-    fn start(&self, launch: &Launch) -> Result<(), TerminalError> {
-        self.inner.start(launch)
-    }
-    fn stage_text(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        text: &str,
-    ) -> Result<(), TerminalError> {
-        self.inner.stage_text(terminal, workspace, text)
-    }
-    fn submit_staged(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<(), TerminalError> {
-        self.inner.submit_staged(terminal, workspace)
-    }
+    crate::delegate_terminal_host!(inner; start, stage_text, submit_staged, is_alive, write_new);
     fn send_keys(
         &self,
         terminal: &TerminalName,
@@ -69,13 +52,6 @@ impl TerminalHost for Counted {
             .expect("keys")
             .extend(keys.iter().map(|key| (*key).to_string()));
         self.inner.send_keys(terminal, workspace, keys)
-    }
-    fn is_alive(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<bool, TerminalError> {
-        self.inner.is_alive(terminal, workspace)
     }
     fn runner(
         &self,
@@ -148,14 +124,6 @@ impl TerminalHost for Counted {
             .expect("read paths lock")
             .push(path.to_string());
         self.inner.read_from(workspace, path, offset)
-    }
-    fn write_new(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-        bytes: &[u8],
-    ) -> Result<bool, TerminalError> {
-        self.inner.write_new(workspace, path, bytes)
     }
     fn terminate(
         &self,

@@ -9,21 +9,13 @@ use serde_json::{Value, json};
 use spawn_core::event::{EventKind, GlobalPosition, ModelProfile};
 use spawn_core::grading::{PresetState, SkillGrade, TaskDifficulty, route_preset_at};
 use spawn_core::port::EventLog;
-use spawn_postgres::{
-    ConnectOptions, DeliveryFence, PostgresStore, RemoteJobKind, RemoteJobSpec,
-    role_url_with_passfile,
-};
+use spawn_postgres::{DeliveryFence, PostgresStore, RemoteJobKind, RemoteJobSpec};
 
 mod common;
-use common::{admin, schema_url, store};
+use common::{admin, login_store, store};
 
 fn count(client: &mut Client, sql: &str) -> i64 {
     client.query_one(sql, &[]).unwrap().get(0)
-}
-
-fn login_store(schema: &str, login: &str) -> PostgresStore {
-    let url = role_url_with_passfile(&schema_url(schema), login, None).unwrap();
-    PostgresStore::connect_with_options(&url, &ConnectOptions::default()).unwrap()
 }
 
 fn register(store: &PostgresStore, id: &str, engine: &str, model: &str, profile: &str, rank: u32) {

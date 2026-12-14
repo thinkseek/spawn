@@ -17,8 +17,7 @@ use spawn_core::id::{
 };
 use spawn_core::memory::MemoryStore;
 use spawn_core::port::{
-    BaseMerge, CommandOwnership, CommandQueue, EventLog, Launch, StoreError, TerminalError,
-    TerminalHost,
+    BaseMerge, CommandOwnership, CommandQueue, EventLog, StoreError, TerminalError, TerminalHost,
 };
 use spawn_core::time::ManualClock;
 
@@ -245,9 +244,10 @@ impl CommandQueue for Rig {
 }
 
 impl TerminalHost for Rig {
-    fn start(&self, launch: &Launch) -> Result<(), TerminalError> {
-        self.store.start(launch)
-    }
+    spawn_core::delegate_terminal_host!(
+        store;
+        start, send_keys, is_alive, capture_tail, read_from, write_new, terminate
+    );
     fn stage_text(
         &self,
         t: &TerminalName,
@@ -263,43 +263,11 @@ impl TerminalHost for Rig {
         }
         self.store.submit_staged(t, w)
     }
-    fn send_keys(
-        &self,
-        t: &TerminalName,
-        w: &WorkspaceId,
-        keys: &[&str],
-    ) -> Result<(), TerminalError> {
-        self.store.send_keys(t, w, keys)
-    }
-    fn is_alive(&self, t: &TerminalName, w: &WorkspaceId) -> Result<bool, TerminalError> {
-        self.store.is_alive(t, w)
-    }
-    fn capture_tail(
-        &self,
-        t: &TerminalName,
-        w: &WorkspaceId,
-        lines: usize,
-    ) -> Result<String, TerminalError> {
-        self.store.capture_tail(t, w, lines)
-    }
-    fn read_from(
-        &self,
-        w: &WorkspaceId,
-        path: &str,
-        offset: u64,
-    ) -> Result<Option<Vec<u8>>, TerminalError> {
-        self.store.read_from(w, path, offset)
-    }
-    fn write_new(&self, w: &WorkspaceId, path: &str, bytes: &[u8]) -> Result<bool, TerminalError> {
-        self.store.write_new(w, path, bytes)
-    }
-    fn terminate(&self, t: &TerminalName, w: &WorkspaceId) -> Result<(), TerminalError> {
-        self.store.terminate(t, w)
-    }
 }
 
 #[test]
-fn m5_a_store_error_before_the_start_prompt_leaves_a_promptless_engine() {
+fn crash_windows_and_utc_overflow_matrix() {
+    // M5: store error before start prompt leaves execution prompted or ended
     let rig = Rig::new();
     let mut bridge = rig.bridge();
     rig.start("do the task");
@@ -308,19 +276,14 @@ fn m5_a_store_error_before_the_start_prompt_leaves_a_promptless_engine() {
             .as_deref()
             .is_some_and(|k| k.ends_with(":screen:ready"))
     });
-    assert!(
-        drive_ticks(&mut bridge, &rig.store, |_, _| false).is_err(),
-        "the database is down"
-    );
+    assert!(drive_ticks(&mut bridge, &rig.store, |_, _| false).is_err());
     rig.lease_expires();
     for _ in 0..3 {
         let _ = bridge.tick();
     }
     assert!(rig.typed("do the task") == 1 || rig.count("execution.ended") > 0);
-}
 
-#[test]
-fn m6_an_input_whose_lease_expires_is_typed_twice() {
+    // M6: input whose lease expires is typed at most once
     let (rig, mut bridge) = Rig::started("");
     rig.input("key_input", "delete the old table");
     rig.fail_finish_once();
@@ -330,10 +293,8 @@ fn m6_an_input_whose_lease_expires_is_typed_twice() {
     rig.lease_expires();
     bridge.tick().expect("the claim comes back");
     assert_eq!(rig.typed("delete the old table"), 1);
-}
 
-#[test]
-fn m7_a_crash_between_unmount_and_ended_wedges_the_execution() {
+    // M7: crash between unmount and ended finishes cleanly on restart
     let (rig, mut bridge) = Rig::started("");
     rig.submit("key_stop", CommandAction::Stop {});
     rig.fail_append_once(|e| matches!(e.kind, EventKind::ExecutionEnded { .. }));
@@ -345,12 +306,15 @@ fn m7_a_crash_between_unmount_and_ended_wedges_the_execution() {
         let _ = bridge.tick();
         rig.clock.advance(Duration::from_secs(31));
     }
-    assert_eq!(rig.count("execution.end_stalled"), 0);
-    assert_eq!(rig.count("execution.ended"), 1);
-}
+    assert_eq!(
+        (
+            rig.count("execution.end_stalled"),
+            rig.count("execution.ended")
+        ),
+        (0, 1)
+    );
 
-#[test]
-fn m8_utc_ms_overflows_on_an_out_of_range_year() {
+    // M8: out-of-range utc_ms never panics
     for text in [
         "99999999999999999-11-04T05:46:12.000Z",
         "2026-11-04T99999999999999999:46:12.000Z",
@@ -361,7 +325,8 @@ fn m8_utc_ms_overflows_on_an_out_of_range_year() {
 }
 
 #[test]
-fn m4_main_merges_under_a_turn_typed_before_a_restart() {
+fn merge_conflict_and_orphan_mount_restart_invariants() {
+    // M4a: main does not merge under a turn typed before a restart
     let (rig, mut bridge) = Rig::started("");
     rig.transcript(&[prompt("1"), turn_end("1")]);
     bridge.tick().expect("read the turn");
@@ -374,24 +339,20 @@ fn m4_main_merges_under_a_turn_typed_before_a_restart() {
     let mut bridge = rig.restarted();
     bridge.tick().expect("first tick after the restart");
     assert_eq!(rig.merges(), merged);
-}
 
-#[test]
-fn m4_main_merges_on_the_first_busy_frame_of_a_turn() {
+    // M4b: main does not merge on the first busy frame of a turn
     let (rig, mut bridge) = Rig::started("");
     rig.transcript(&[prompt("1"), turn_end("1")]);
-    bridge.tick().expect("read the turn");
-    bridge.tick().expect("checkpoint and merge");
-    bridge.tick().expect("ready, confirmed");
+    for _ in 0..3 {
+        bridge.tick().expect("settle");
+    }
     let merged = rig.merges();
     rig.store.set_pane(&term(1), BUSY);
     rig.clock.advance(Duration::from_secs(31));
     bridge.tick().expect("the first busy frame");
     assert_eq!(rig.merges(), merged);
-}
 
-#[test]
-fn l1_the_same_conflict_is_recorded_again_after_a_restart() {
+    // L1: same conflict is not re-recorded after restart
     let rig = Rig::new();
     let mut bridge = rig.bridge();
     rig.store.set_base_merge(BaseMerge::Conflicted {
@@ -401,124 +362,17 @@ fn l1_the_same_conflict_is_recorded_again_after_a_restart() {
     rig.start("");
     rig.settle_start(&mut bridge);
     rig.transcript(&[prompt("1"), turn_end("1")]);
-    bridge.tick().expect("read the turn");
-    bridge.tick().expect("checkpoint and conflict");
+    bridge.tick().expect("read");
+    bridge.tick().expect("conflict");
     assert_eq!(rig.count("merge.conflicted"), 1);
     drop(bridge);
     let mut bridge = rig.restarted();
-    bridge.tick().expect("after the restart");
+    bridge.tick().expect("after restart");
     rig.clock.advance(Duration::from_secs(31));
     bridge.tick().expect("idle");
     assert_eq!(rig.count("merge.conflicted"), 1);
-}
 
-fn fail_once(
-    rig: &Arc<Rig>,
-    mut bridge: Bridge,
-    failure: Option<usize>,
-    restart: bool,
-    retries: usize,
-) -> Option<()> {
-    let seen = failure.map(|n| (n, rig.fail_nth_append(n)));
-    if failure.is_none() {
-        rig.fail_finish_once();
-    }
-    for attempt in 0..1_024 {
-        let result = bridge.tick();
-        let targeted = seen
-            .as_ref()
-            .is_some_and(|(n, s)| s.load(Ordering::SeqCst) > *n);
-        if targeted || (failure.is_none() && result.is_err()) || rig.outcome(1).is_some() {
-            break;
-        }
-        rig.store.expire_leases();
-        if attempt < 4 {
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-    if let Some((n, seen)) = seen
-        && seen.load(Ordering::SeqCst) <= n
-    {
-        rig.clear_failures();
-        return None;
-    }
-    rig.lease_expires();
-    if restart {
-        drop(bridge);
-        bridge = rig.restarted();
-    }
-    for _ in 0..retries {
-        rig.store.set_pane(&term(1), READY);
-        let _ = bridge.tick();
-        rig.clock.advance(Duration::from_secs(31));
-    }
-    Some(())
-}
-
-#[test]
-fn every_start_ends_prompted_or_ended() {
-    for restart in [false, true] {
-        for failure in std::iter::once(None).chain((0..).map(Some)) {
-            let rig = Rig::new();
-            rig.start("do the task");
-            if fail_once(&rig, rig.bridge(), failure, restart, 3).is_none() {
-                break;
-            }
-            let at = format!("failure {failure:?}, restart {restart}");
-            let typed = rig.typed("do the task");
-            let running = rig.count("execution.started") - rig.count("execution.ended");
-            assert!(typed <= 1, "{at}: typed {typed} times");
-            if running > 0 {
-                assert_eq!(typed, 1, "{at}");
-                assert_eq!(rig.outcome(1), Some(Outcome::Succeeded), "{at}");
-            }
-            assert_eq!(rig.mounted(), running, "{at}");
-        }
-    }
-}
-
-#[test]
-fn every_input_is_typed_at_most_once() {
-    for restart in [false, true] {
-        for failure in std::iter::once(None).chain((0..).map(Some)) {
-            let (rig, bridge) = Rig::started("");
-            rig.input("key_input", "delete the old table");
-            if fail_once(&rig, bridge, failure, restart, 3).is_none() {
-                break;
-            }
-            let at = format!("failure {failure:?}, restart {restart}");
-            let typed = rig.typed("delete the old table");
-            assert!(typed <= 1, "{at}: typed {typed} times");
-            let outcome = rig.outcome(2);
-            assert!(outcome.is_some(), "{at}");
-            if outcome == Some(Outcome::Succeeded) {
-                assert_eq!(typed, 1, "{at}");
-            }
-        }
-    }
-}
-
-#[test]
-fn every_end_completes() {
-    for restart in [false, true] {
-        for failure in std::iter::once(None).chain((0..).map(Some)) {
-            let (rig, bridge) = Rig::started("");
-            rig.submit("key_stop", CommandAction::Stop {});
-            if fail_once(&rig, bridge, failure, restart, 25).is_none() {
-                break;
-            }
-            let at = format!("failure {failure:?}, restart {restart}");
-            assert_eq!(rig.count("execution.end_stalled"), 0, "{at}");
-            assert_eq!(rig.count("execution.ended"), 1, "{at}");
-            assert_eq!(rig.mounted(), 0, "{at}");
-        }
-    }
-}
-
-#[test]
-fn a_restart_unmounts_a_mount_whose_start_died() {
+    // Restart unmounts an orphaned mount whose start died
     let rig = Rig::new();
     rig.store
         .append(NewEvent {
@@ -545,4 +399,108 @@ fn a_restart_unmounts_a_mount_whose_start_died() {
     assert_eq!(unmounts(), 1);
     drop(rig.restarted());
     assert_eq!(unmounts(), 1);
+}
+
+fn for_each_failure(
+    retries: usize,
+    setup: impl Fn() -> (Arc<Rig>, Bridge),
+    verify: impl Fn(&Rig, &str),
+) {
+    for restart in [false, true] {
+        for failure in std::iter::once(None).chain((0..).map(Some)) {
+            let (rig, mut bridge) = setup();
+            let seen = failure.map(|n| (n, rig.fail_nth_append(n)));
+            if failure.is_none() {
+                rig.fail_finish_once();
+            }
+            for attempt in 0..1_024 {
+                let result = bridge.tick();
+                let targeted = seen
+                    .as_ref()
+                    .is_some_and(|(n, s)| s.load(Ordering::SeqCst) > *n);
+                if targeted || (failure.is_none() && result.is_err()) || rig.outcome(1).is_some() {
+                    break;
+                }
+                rig.store.expire_leases();
+                if attempt < 4 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            if let Some((n, seen)) = seen
+                && seen.load(Ordering::SeqCst) <= n
+            {
+                rig.clear_failures();
+                break;
+            }
+            rig.lease_expires();
+            if restart {
+                drop(bridge);
+                bridge = rig.restarted();
+            }
+            for _ in 0..retries {
+                rig.store.set_pane(&term(1), READY);
+                let _ = bridge.tick();
+                rig.clock.advance(Duration::from_secs(31));
+            }
+            drop(bridge);
+            verify(&rig, &format!("failure {failure:?}, restart {restart}"));
+        }
+    }
+}
+
+#[test]
+fn exhaustive_single_failure_start_input_and_end_matrix() {
+    for_each_failure(
+        3,
+        || {
+            let rig = Rig::new();
+            rig.start("do the task");
+            let bridge = rig.bridge();
+            (rig, bridge)
+        },
+        |rig, at| {
+            let typed = rig.typed("do the task");
+            let running = rig.count("execution.started") - rig.count("execution.ended");
+            assert!(typed <= 1, "{at}: typed {typed} times");
+            if running > 0 {
+                assert_eq!(typed, 1, "{at}");
+                assert_eq!(rig.outcome(1), Some(Outcome::Succeeded), "{at}");
+            }
+            assert_eq!(rig.mounted(), running, "{at}");
+        },
+    );
+
+    for_each_failure(
+        3,
+        || {
+            let (rig, bridge) = Rig::started("");
+            rig.input("key_input", "delete the old table");
+            (rig, bridge)
+        },
+        |rig, at| {
+            let typed = rig.typed("delete the old table");
+            assert!(typed <= 1, "{at}: typed {typed} times");
+            let outcome = rig.outcome(2);
+            assert!(outcome.is_some(), "{at}");
+            if outcome == Some(Outcome::Succeeded) {
+                assert_eq!(typed, 1, "{at}");
+            }
+        },
+    );
+
+    for_each_failure(
+        25,
+        || {
+            let (rig, bridge) = Rig::started("");
+            rig.submit("key_stop", CommandAction::Stop {});
+            (rig, bridge)
+        },
+        |rig, at| {
+            assert_eq!(rig.count("execution.end_stalled"), 0, "{at}");
+            assert_eq!(rig.count("execution.ended"), 1, "{at}");
+            assert_eq!(rig.mounted(), 0, "{at}");
+        },
+    );
 }

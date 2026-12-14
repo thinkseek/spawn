@@ -448,35 +448,10 @@ mod tests {
             ),
             cell_id: "c0".into(),
             status: NodeStatus::Active,
-            drained: false,
-            degraded: false,
-            lost_recorded: false,
-            host_fault_strikes: 0,
-            boot_id: None,
-            beat_seq: 0,
             last_beat_ms: Some(1_000_000),
-            spec_sha256: None,
-            spec: None,
-            warm_bases: Vec::new(),
-            power: None,
-            build_sha: None,
-            node_version: None,
-            load1_milli: None,
-            mem_available_mb: None,
-            mem_total_bytes: None,
-            mem_avail_bytes: None,
-            tmpfs_free_mb: None,
-            tmpfs_total_mb: None,
-            capacities: None,
             spec_matched: true,
             beat_state: Some("idle".into()),
-            unready_reasons: Vec::new(),
-            root_disk_misuse: false,
-            scratch_free_mb: None,
-            scratch_total_mb: None,
-            ephemeral_ram_budget_bytes: None,
-            disks: Vec::new(),
-            upgrade: None,
+            ..NodeV1::default()
         }
     }
 
@@ -689,12 +664,7 @@ mod tests {
     #[test]
     fn v1_ledger_enroll_drain_revoke_and_failover_policy_e2e() {
         let schema = spawn_postgres::testing::TestSchema::new("nodes_v1_cli");
-        let store = PostgresStore::connect_in_schema_with_options(
-            schema.url(),
-            &schema,
-            &spawn_postgres::testing::test_connect_options(),
-        )
-        .expect("pg");
+        let store = schema.store();
         let pk = primary_key(PRIMARY).unwrap();
 
         let (tok, exp) = enroll_token(&store, "n252", Some("c0"), &pk).unwrap();
@@ -756,12 +726,7 @@ mod tests {
     #[test]
     fn v1_failover_policy_reader_e2e() {
         let schema = spawn_postgres::testing::TestSchema::new("nodes_v1_failover");
-        let store = PostgresStore::connect_in_schema_with_options(
-            schema.url(),
-            &schema,
-            &spawn_postgres::testing::test_connect_options(),
-        )
-        .expect("pg");
+        let store = schema.store();
         let sep = if schema.url().contains('?') { '&' } else { '?' };
         let rurl = spawn_postgres::role_url_with_passfile(
             &format!("{}{sep}options=-csearch_path%3D{schema}", schema.url()),

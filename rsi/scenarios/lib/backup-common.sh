@@ -253,14 +253,7 @@ PY
     : >"$R2/requests.log"
     python3 -I "$WORK/r2.py" "$R2" "$bucket" "$access_key" "$WORK/r2.secret" 2>"$R2/err" &
     r2_pid=$!
-    tries=0
-    while [ ! -s "$R2/port" ]; do
-        tries=$((tries + 1))
-        [ "$tries" -lt 100 ] || harness "the R2 stand-in did not start within 10 s: $(cat "$R2/err")"
-        kill -0 "$r2_pid" 2>/dev/null || harness "the R2 stand-in exited: $(cat "$R2/err")"
-        sleep 0.1
-    done
-    r2_endpoint="http://127.0.0.1:$(cat "$R2/port")"
+    r2_endpoint="http://127.0.0.1:$(bb_wait_port_file "$R2/port" "the R2 stand-in" 100 "$r2_pid")"
     umask 077
     cat >"$WORK/r2.env" <<EOF
 SPAWN_R2_ENDPOINT=$r2_endpoint
@@ -427,6 +420,90 @@ cleanup() {
     fi
     bb_rm_tree "$WORK"
 }
+
+bb_backup_stage_units() {
+    tree=$(pwd)
+    units=$tree/deploy/systemd
+    [ -f "$units/spawn-backup-bundle.service" ] ||
+        harness "no deploy/systemd/spawn-backup-bundle.service under $tree"
+    mkdir -p "$live_dir/bin"
+    ln -s "$SPAWN_BIN" "$live_dir/bin/spawn"
+    umask 077
+    printf 'SPAWN_DATABASE_URL=%s\nSPAWN_R2_ENV_FILE=%s\nSPAWN_BACKUP_KEY_FILE=%s\n' \
+        "$SPAWN_DATABASE_URL" "$SPAWN_R2_ENV_FILE" "$SPAWN_BACKUP_KEY_FILE" >"$live_dir/spawn.env"
+    umask 022
+}
+
+bb_backup_unit_run() { # <unit_file> [args...]
+    ur_file=$1
+    shift
+    ur_exec=$(sed -n 's/^ExecStart=//p' "$ur_file" | head -n 1 | sed "s#%h#$HOME#g")
+    ur_envfile=$(sed -n 's/^EnvironmentFile=//p' "$ur_file" | head -n 1 | sed "s#%h#$HOME#g")
+    [ -n "$ur_exec" ] && [ -n "$ur_envfile" ] || return 3
+    sed -n 's/^Environment=//p' "$ur_file" | sed "s#%h#$HOME#g" |
+        sed '/^SPAWN_BACKUP_SYNC_DIR=/d' >"$WORK/unit.environment"
+    (
+        ur_caller_path=$PATH
+        for ur_name in $(env | sed -n 's/^\(SPAWN_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(PG[A-Z]*\)=.*/\1/p'); do
+            unset "$ur_name"
+        done
+        unset GIT_CONFIG_GLOBAL
+        set -a
+        # shellcheck disable=SC1090
+        . "$ur_envfile"
+        set +a
+        while read -r ur_line; do
+            for ur_setting in $ur_line; do export "$ur_setting"; done
+        done <"$WORK/unit.environment"
+        PATH="$live_dir/bin:${ur_caller_path:+$ur_caller_path:}$PATH"
+        export PATH
+        # shellcheck disable=SC2086
+        exec $ur_exec "$@"
+    )
+}
+
+bb_backup_snapshot() { # <root1> [root2...]
+    for bb_bs_root in "$@"; do
+        find "$bb_bs_root" -type f | LC_ALL=C sort | while read -r bb_bs_file; do
+            printf '%s %s %s\n' "$bb_bs_file" "$(size "$bb_bs_file")" "$(sha "$bb_bs_file")"
+        done
+    done
+}
+
+bb_backup_drill_only() { # <log> [args...]
+    bb_do_log=$1
+    shift
+    mkdir -p "$WORK/drills"
+    capture "$SPAWN_BIN" backup restore-drill --into "$WORK/drills" "$@"
+    cat "$WORK/out.txt" "$WORK/err.txt" >"$bb_do_log"
+    cat "$bb_do_log" >>"$WORK/backup.log"
+}
+
+bb_backup_drilled_count() {
+    q "select count(*) from spawn_events where session_id = 'session_control'
+        and kind -> 'detail' -> 'record' ->> 'type' like 'backup.drilled.%'"
+}
+
+bb_backup_unpack_bundle() { # <key> <dest_dir> [label]
+    bb_ub_stored=$(object "$1")
+    rm -f "$WORK/bundle.raw" "$WORK/bundle.tar"
+    decrypt "$bb_ub_stored" "$WORK/bundle.raw" || return 1
+    bb_ub_magic=$(head -c 4 "$WORK/bundle.raw" | od -An -tx1 | tr -d ' \n')
+    case "$bb_ub_magic" in
+    1f8b*) gzip -dc <"$WORK/bundle.raw" >"$WORK/bundle.tar" ;;
+    28b52ffd)
+        command -v zstd >/dev/null 2>&1 || harness "the bundle is zstd-compressed and zstd is not installed"
+        zstd -q -dc <"$WORK/bundle.raw" >"$WORK/bundle.tar"
+        ;;
+    *) cp "$WORK/bundle.raw" "$WORK/bundle.tar" ;;
+    esac
+    mkdir -p "$2"
+    tar -xf "$WORK/bundle.tar" -C "$2" 2>"$WORK/tar.err" ||
+        fail "${3:-(3)} the bundle $1 decrypts to no tar archive (magic $bb_ub_magic): $(head -c 200 "$WORK/tar.err")"
+}
+
+bb_backup_heads_of() { git --git-dir="$1" for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags | sort; }
+bb_backup_bundle_heads() { git bundle list-heads "$1" 2>/dev/null | awk '$2 != "HEAD"' | sort; }
 
 bb_backup_finish() {
     bb_finish_rc=$1

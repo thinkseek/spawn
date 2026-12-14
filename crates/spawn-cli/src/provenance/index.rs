@@ -1638,40 +1638,22 @@ fn index_with_d6_config(
 
 #[cfg(test)]
 mod commit_v2_tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    use spawn_cas::{CommitIntent, CommitOrigin, GitOid, Store};
+    use spawn_cas::{CommitIntent, CommitOrigin, Store};
     use spawn_core::id::BranchName;
     use spawn_core::port::{Commit, WorkspaceStore};
     use spawn_host::{
-        CasMerkleStore, D6RefKind, D6StoreError, D6Workspace, InMemoryRefLedger, LedgerRef,
-        LedgerSnapshot, PublishedSnapshot,
+        CasMerkleStore, D6RefKind, D6Workspace, InMemoryRefLedger, PublishedSnapshot,
     };
-    use spawn_postgres::{RefKind, SnapshotRow};
 
     use super::*;
 
-    struct TempRoot(PathBuf);
-    impl TempRoot {
-        fn new(tag: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "spawn-cli-v2-prov-{tag}-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("mkdir");
-            Self(dir)
-        }
-    }
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    use crate::test_scratch::TestScratch;
+    fn temp_root(tag: &str) -> TestScratch {
+        TestScratch::new("cli-v2-prov", tag)
     }
 
     fn sample_v2(origin: CommitOrigin, actor: CommitActor, message: &str) -> CommitV2 {
@@ -1803,7 +1785,7 @@ mod commit_v2_tests {
             ("real-agent", Some("real-exec"), Some(321))
         );
 
-        let tmp = TempRoot::new("d6-e2e");
+        let tmp = temp_root("d6-e2e");
         let cas = Arc::new(CasMerkleStore::open(tmp.0.join("cas")).expect("cas"));
         let ws_store = D6Workspace::new(
             "proj-prov-v2",
@@ -1904,181 +1886,10 @@ mod commit_v2_tests {
         assert_eq!(main_landing_task(&v2_map, &o4, Some(42)), Some(42));
     }
 
-    struct PgLedger<'a>(&'a PostgresStore);
-    fn pg_snap(r: SnapshotRow) -> Result<LedgerSnapshot, D6StoreError> {
-        Ok(LedgerSnapshot {
-            id: CasDigest::parse(&r.id)?,
-            git_oid: GitOid::parse_hex(&r.git_oid)?,
-            tree: CasDigest::parse(&r.tree)?,
-            parents: r
-                .parents
-                .iter()
-                .map(|p| CasDigest::parse(p))
-                .collect::<Result<_, _>>()?,
-            project: r.project,
-            created_at_ms: r.created_at_ms,
-        })
-    }
-    fn le(e: impl std::fmt::Display) -> D6StoreError {
-        D6StoreError::Ledger(e.to_string())
-    }
-    impl spawn_host::RefLedger for PgLedger<'_> {
-        fn record_snapshot(
-            &self,
-            id: &CasDigest,
-            oid: &GitOid,
-            tree: &CasDigest,
-            parents: &[CasDigest],
-            project: &str,
-            ms: i64,
-        ) -> Result<CasDigest, D6StoreError> {
-            let ps: Vec<_> = parents.iter().map(CasDigest::to_string).collect();
-            Ok(CasDigest::parse(
-                &self
-                    .0
-                    .record_snapshot(
-                        &id.to_string(),
-                        &oid.to_hex(),
-                        &tree.to_string(),
-                        &ps,
-                        project,
-                        ms,
-                    )
-                    .map_err(le)?,
-            )?)
-        }
-        fn get_snapshot(&self, id: &CasDigest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
-            self.0
-                .get_snapshot(&id.to_string())
-                .map_err(le)?
-                .map(pg_snap)
-                .transpose()
-        }
-        fn get_snapshot_by_oid(
-            &self,
-            oid: &GitOid,
-        ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
-            self.0
-                .get_snapshot_by_oid(&oid.to_hex())
-                .map_err(le)?
-                .map(pg_snap)
-                .transpose()
-        }
-        fn snapshots_by_ids(
-            &self,
-            ids: &[CasDigest],
-        ) -> Result<HashMap<CasDigest, LedgerSnapshot>, D6StoreError> {
-            let s: Vec<_> = ids.iter().map(CasDigest::to_string).collect();
-            self.0
-                .snapshots_by_ids(&s)
-                .map_err(le)?
-                .into_iter()
-                .map(|r| Ok((CasDigest::parse(&r.id)?, pg_snap(r)?)))
-                .collect()
-        }
-        fn snapshot_reaches(
-            &self,
-            roots: &[CasDigest],
-            target: &CasDigest,
-        ) -> Result<bool, D6StoreError> {
-            let s: Vec<_> = roots.iter().map(CasDigest::to_string).collect();
-            self.0.snapshot_reaches(&s, &target.to_string()).map_err(le)
-        }
-        fn reachable_snapshots(
-            &self,
-            roots: &[CasDigest],
-        ) -> Result<HashSet<CasDigest>, D6StoreError> {
-            let s: Vec<_> = roots.iter().map(CasDigest::to_string).collect();
-            self.0
-                .reachable_snapshots(&s)
-                .map_err(le)?
-                .into_iter()
-                .map(|id| CasDigest::parse(&id).map_err(le))
-                .collect()
-        }
-        fn reachable_snapshot_rows(
-            &self,
-            roots: &[CasDigest],
-        ) -> Result<HashMap<CasDigest, LedgerSnapshot>, D6StoreError> {
-            let s: Vec<_> = roots.iter().map(CasDigest::to_string).collect();
-            self.0
-                .reachable_snapshot_rows(&s)
-                .map_err(le)?
-                .into_iter()
-                .map(|r| Ok((CasDigest::parse(&r.id)?, pg_snap(r)?)))
-                .collect()
-        }
-        fn cas_ref(
-            &self,
-            proj: &str,
-            name: &str,
-            kind: D6RefKind,
-            exp: Option<&CasDigest>,
-            new: &CasDigest,
-            reason: &str,
-        ) -> Result<u64, D6StoreError> {
-            let rk = match kind {
-                D6RefKind::Main => RefKind::Main,
-                D6RefKind::Branch => RefKind::Branch,
-                D6RefKind::Wip => RefKind::Wip,
-                D6RefKind::Tag => RefKind::Tag,
-            };
-            let prev = exp.map(CasDigest::to_string);
-            u64::try_from(
-                self.0
-                    .cas_ref(proj, name, rk, prev.as_deref(), &new.to_string(), reason)
-                    .map_err(le)?,
-            )
-            .map_err(|_| le("neg"))
-        }
-        fn land_main_ref(
-            &self,
-            p: &str,
-            n: &str,
-            exp: Option<&CasDigest>,
-            new: &CasDigest,
-            tid: Option<i64>,
-            r: &str,
-        ) -> Result<u64, D6StoreError> {
-            let e = exp.map(CasDigest::to_string);
-            u64::try_from(
-                self.0
-                    .land_main_ref(p, n, e.as_deref(), &new.to_string(), tid, r)
-                    .map_err(le)?,
-            )
-            .map_err(|_| le("neg"))
-        }
-        fn list_refs(&self, p: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
-            self.0
-                .list_refs(p)
-                .map_err(le)?
-                .into_iter()
-                .map(|r| {
-                    Ok(LedgerRef {
-                        project: r.project,
-                        name: r.name,
-                        kind: match r.kind {
-                            RefKind::Main => D6RefKind::Main,
-                            RefKind::Branch => D6RefKind::Branch,
-                            RefKind::Wip => D6RefKind::Wip,
-                            RefKind::Tag => D6RefKind::Tag,
-                        },
-                        snapshot: CasDigest::parse(&r.snapshot)?,
-                        updated_at_ms: r.updated_at_ms,
-                    })
-                })
-                .collect()
-        }
-        fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
-            self.0.list_d6_projects().map_err(le)
-        }
-        fn retire_project_refs(&self, p: &str, r: &str) -> Result<usize, D6StoreError> {
-            usize::try_from(self.0.retire_project_refs(p, r).map_err(le)?).map_err(|_| le("neg"))
-        }
-    }
+    use crate::sources::BorrowedPgRefLedger as PgLedger;
 
     struct V2Fx {
-        _tmp: TempRoot,
+        _tmp: TestScratch,
         schema: spawn_postgres::testing::TestSchema,
         store: PostgresStore,
         root: PathBuf,
@@ -2215,7 +2026,7 @@ mod commit_v2_tests {
     }
 
     fn seed_v2_fx(tag: &str, cas_rel: &[&str]) -> V2Fx {
-        let tmp = TempRoot::new(tag);
+        let tmp = temp_root(tag);
         let root = tmp.0.clone();
         let cas_dir = cas_rel.iter().fold(root.clone(), |a, p| a.join(p));
         let cas = CasMerkleStore::open(&cas_dir).expect("cas");
@@ -2223,7 +2034,7 @@ mod commit_v2_tests {
         let source = "/srv/proj-v2.git";
         let schema = spawn_postgres::testing::TestSchema::new("prov_v2_r2");
         let store = schema.store();
-        let ledger = PgLedger(&store);
+        let ledger = PgLedger::new(&store);
         let mission = store
             .mission_add("D6 V2 E2E", &json!([source]), "human")
             .expect("m");
@@ -2417,7 +2228,7 @@ mod commit_v2_tests {
         // 3. V2 land merging V1 branch checkpoint preserves `includes` edge + `exec_zzprobe` and rejects forged task 99999.
         let fx_m = seed_v2_fx("v2-merge-v1", &[".d6", "cas"]);
         let cas = CasMerkleStore::open(&fx_m.cas_dir).expect("cas");
-        let ledger = PgLedger(&fx_m.store);
+        let ledger = PgLedger::new(&fx_m.store);
         let t3 = fx_m
             .store
             .task_assign(fx_m.mission, "ephemeral", "worker_c", "third", "default")
@@ -2531,7 +2342,7 @@ mod commit_v2_tests {
     #[test]
     fn index_with_legacy_non_d6_trailers_contract() {
         // Legacy non-D6 repo without `.d6/cas` still indexes via git trailers.
-        let tmp = TempRoot::new("legacy-non-d6");
+        let tmp = temp_root("legacy-non-d6");
         let (mirror, work) = (tmp.0.join(".sources/legacy.git"), tmp.0.join("work"));
         std::fs::create_dir_all(mirror.parent().expect("p")).expect("mk");
         std::fs::create_dir_all(&work).expect("mk");

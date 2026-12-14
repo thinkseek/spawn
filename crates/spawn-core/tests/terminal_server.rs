@@ -83,37 +83,34 @@ impl EventLog for Refusing {
 }
 
 #[test]
-fn a_started_terminal_records_the_server_it_runs_on_after_the_execution() {
-    let store = store();
-    store.set_terminal_server(ServerSeen::Answers(Some(SERVER)));
-    start(&store);
-    let report = tick(store.clone(), &store);
+fn terminal_server_recording_and_warning_matrix() {
+    // 1. Records server immediately after execution.started
+    let st = store();
+    st.set_terminal_server(ServerSeen::Answers(Some(SERVER)));
+    start(&st);
+    let report = tick(st.clone(), &st);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
-    assert_eq!(servers(&store), vec![("exec_1".to_string(), SERVER)]);
-    let names: Vec<&str> = events(&store)
+    assert_eq!(servers(&st), vec![("exec_1".to_string(), SERVER)]);
+    let names: Vec<&str> = events(&st)
         .iter()
         .map(|e| e.kind.name())
         .filter(|n| n.starts_with("execution."))
         .collect();
     assert_eq!(names, ["execution.started", "execution.terminal_started"]);
-}
 
-#[test]
-fn a_host_that_cannot_tell_its_server_records_nothing_and_warns_nothing() {
-    let store = store();
-    start(&store);
-    let report = tick(store.clone(), &store);
-    assert!(started(&store) && servers(&store).is_empty() && report.warnings.is_empty());
-}
+    // 2. Host that cannot tell its server records nothing and warns nothing
+    let st = store();
+    start(&st);
+    let report = tick(st.clone(), &st);
+    assert!(started(&st) && servers(&st).is_empty() && report.warnings.is_empty());
 
-#[test]
-fn a_record_that_fails_is_warned_once_naming_the_execution() {
-    let store = store();
-    store.set_terminal_server(ServerSeen::Answers(Some(SERVER)));
-    start(&store);
-    let log = Arc::new(Refusing(store.clone(), AtomicBool::new(true)));
-    let report = tick(log.clone(), &store);
-    assert!(started(&store) && servers(&store).is_empty());
+    // 3. Failed append warns once naming the execution and clears on retry
+    let st = store();
+    st.set_terminal_server(ServerSeen::Answers(Some(SERVER)));
+    start(&st);
+    let log = Arc::new(Refusing(st.clone(), AtomicBool::new(true)));
+    let report = tick(log.clone(), &st);
+    assert!(started(&st) && servers(&st).is_empty());
     let warned: Vec<_> = report
         .warnings
         .iter()
@@ -126,20 +123,18 @@ fn a_record_that_fails_is_warned_once_naming_the_execution() {
     );
     log.1.store(false, Ordering::SeqCst);
     assert!(
-        !tick(log, &store)
+        !tick(log, &st)
             .warnings
             .iter()
             .any(|w| w.contains("terminal server"))
     );
-}
 
-#[test]
-fn a_server_gone_right_after_the_start_is_warned_naming_the_execution() {
-    let store = store();
-    store.set_terminal_server(ServerSeen::Gone);
-    start(&store);
-    let report = tick(store.clone(), &store);
-    assert!(servers(&store).is_empty());
+    // 4. Server gone right after start is warned naming the execution
+    let st = store();
+    st.set_terminal_server(ServerSeen::Gone);
+    start(&st);
+    let report = tick(st.clone(), &st);
+    assert!(servers(&st).is_empty());
     assert!(
         report
             .warnings

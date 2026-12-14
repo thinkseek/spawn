@@ -77,15 +77,6 @@ fn closed() -> String {
     url
 }
 
-#[test]
-fn without_a_relay_the_settings_name_no_models() {
-    for profile in [ModelProfile::Default, ModelProfile::Cheap] {
-        let settings = claude_settings(None, profile);
-        assert!(env(&settings).is_none(), "{settings}");
-        assert!(settings.contains("skipDangerousModePermissionPrompt"));
-    }
-}
-
 fn assert_profile_slots(settings: &str, top: &str, slots: [&str; 4]) {
     assert_eq!(
         top_level_model(settings).as_deref(),
@@ -110,17 +101,32 @@ fn assert_profile_slots(settings: &str, top: &str, slots: [&str; 4]) {
 }
 
 #[test]
-fn the_default_profile_moves_only_the_small_model() {
-    let settings = claude_settings(Some(&relay("http://127.0.0.1:8791")), ModelProfile::Default);
-    assert_profile_slots(&settings, "", ["", "", "", ""]);
-}
+fn claude_settings_slots_pinning_profiles_and_launch_summary_wire_contract() {
+    for profile in [ModelProfile::Default, ModelProfile::Cheap] {
+        let s = claude_settings(None, profile);
+        assert!(env(&s).is_none() && s.contains("skipDangerousModePermissionPrompt"));
+    }
 
-#[test]
-fn the_default_profile_pins_the_slots_the_relay_names() {
-    let relay = configured_relay("http://127.0.0.1:8791");
-    let settings = claude_settings(Some(&relay), ModelProfile::Default);
+    let url = "http://127.0.0.1:8791";
+    let basic = relay(url);
+    let conf = configured_relay(url);
+    let opus_only = ModelRelay {
+        default_model: None,
+        opus_model: Some("claude-opus-5-5".to_string()),
+        ..configured_relay(url)
+    };
     assert_profile_slots(
-        &settings,
+        &claude_settings(Some(&basic), ModelProfile::Default),
+        "",
+        [""; 4],
+    );
+    assert_profile_slots(
+        &claude_settings(Some(&basic), ModelProfile::Cheap),
+        "deepseek-v4-pro",
+        ["deepseek-v4-pro"; 4],
+    );
+    assert_profile_slots(
+        &claude_settings(Some(&conf), ModelProfile::Default),
         "claude-opus-5-5",
         [
             "claude-opus-5-5",
@@ -129,15 +135,8 @@ fn the_default_profile_pins_the_slots_the_relay_names() {
             "claude-haiku-5-5",
         ],
     );
-
-    let slots = ModelRelay {
-        default_model: None,
-        opus_model: Some("claude-opus-5-5".to_string()),
-        ..configured_relay("http://127.0.0.1:8791")
-    };
-    let settings = claude_settings(Some(&slots), ModelProfile::Default);
     assert_profile_slots(
-        &settings,
+        &claude_settings(Some(&opus_only), ModelProfile::Default),
         "",
         [
             "",
@@ -146,29 +145,10 @@ fn the_default_profile_pins_the_slots_the_relay_names() {
             "claude-haiku-5-5",
         ],
     );
-
-    let cheap = claude_settings(Some(&relay), ModelProfile::Cheap);
+    let cheap = claude_settings(Some(&conf), ModelProfile::Cheap);
     assert_eq!(top_level_model(&cheap).as_deref(), Some("deepseek-v4-pro"));
-    assert!(!cheap.contains("claude-opus-5-5"), "{cheap}");
-}
+    assert!(!cheap.contains("claude-opus-5-5"));
 
-#[test]
-fn the_cheap_profile_moves_every_slot() {
-    let settings = claude_settings(Some(&relay("http://127.0.0.1:8791")), ModelProfile::Cheap);
-    assert_profile_slots(
-        &settings,
-        "deepseek-v4-pro",
-        [
-            "deepseek-v4-pro",
-            "deepseek-v4-pro",
-            "deepseek-v4-pro",
-            "deepseek-v4-pro",
-        ],
-    );
-}
-
-#[test]
-fn every_model_slot_is_pinned_so_the_host_settings_cannot_drift_them() {
     let mut ambient: Map<String, Value> = MODEL_SLOTS
         .iter()
         .map(|s| ((*s).to_string(), json!("kimi-k3-1-pro-261024")))
@@ -177,31 +157,18 @@ fn every_model_slot_is_pinned_so_the_host_settings_cannot_drift_them() {
         "ANTHROPIC_BASE_URL".into(),
         json!("https://ark.cn-beijing.volces.com/api/compatible"),
     );
-    let relays = [
-        relay("http://127.0.0.1:8791"),
-        configured_relay("http://127.0.0.1:8791"),
-        ModelRelay {
-            default_model: None,
-            opus_model: Some("claude-opus-5-5".to_string()),
-            ..configured_relay("http://127.0.0.1:8791")
-        },
-    ];
-    for relay in &relays {
+    for r in [&basic, &conf, &opus_only] {
         for profile in [ModelProfile::Default, ModelProfile::Cheap] {
-            let settings = claude_settings(Some(relay), profile);
-            let pinned = env(&settings).expect("an env");
-            for slot in MODEL_SLOTS {
-                assert!(pinned.contains_key(slot), "{slot} unpinned: {settings}");
-            }
+            let settings = claude_settings(Some(r), profile);
+            let pinned = env(&settings).expect("env");
+            assert!(MODEL_SLOTS.iter().all(|s| pinned.contains_key(*s)));
             assert_eq!(
                 top_level_model(&settings).as_deref(),
-                Some(relay.main_model(profile).unwrap_or(""))
+                Some(r.main_model(profile).unwrap_or(""))
             );
             let mut merged_top = json!({ "model": "kimi-k3-1-pro-261024" });
-            if let Some(obj) = parse_json(&settings).as_object() {
-                for (k, v) in obj {
-                    merged_top[k] = v.clone();
-                }
+            for (k, v) in parse_json(&settings).as_object().into_iter().flatten() {
+                merged_top[k] = v.clone();
             }
             assert_ne!(
                 merged_top.get("model").and_then(Value::as_str),
@@ -209,38 +176,122 @@ fn every_model_slot_is_pinned_so_the_host_settings_cannot_drift_them() {
             );
             let mut merged = ambient.clone();
             merged.extend(pinned.clone());
-            assert_eq!(merged["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8791");
-            for slot in MODEL_SLOTS {
-                assert_ne!(merged[slot], "kimi-k3-1-pro-261024", "{slot}: {settings}");
-            }
+            assert_eq!(merged["ANTHROPIC_BASE_URL"], url);
+            assert!(
+                MODEL_SLOTS
+                    .iter()
+                    .all(|s| merged[*s] != "kimi-k3-1-pro-261024")
+            );
             assert_no_secrets(&pinned);
         }
     }
 }
 
 #[test]
-fn profiles_round_trip_and_the_default_is_left_out_of_records() {
-    assert_eq!(ModelProfile::parse("cheap"), Some(ModelProfile::Cheap));
-    assert_eq!(ModelProfile::parse("default"), Some(ModelProfile::Default));
-    assert_eq!(ModelProfile::parse("opus"), None);
-    let start = |model| start_action("p", None, model);
-    let plain = serde_json::to_value(start(None)).expect("serialize");
-    assert!(plain.get("model").is_none(), "{plain}");
-    let cheap = serde_json::to_value(start(Some(ModelProfile::Cheap))).expect("serialize");
-    assert_eq!(cheap["model"], "cheap");
+fn model_profile_and_relay_origin_contracts() {
     assert_eq!(
-        serde_json::from_value::<CommandAction>(cheap).expect("deserialize"),
-        start(Some(ModelProfile::Cheap))
+        (
+            ModelProfile::parse("cheap"),
+            ModelProfile::parse("default"),
+            ModelProfile::parse("opus")
+        ),
+        (Some(ModelProfile::Cheap), Some(ModelProfile::Default), None)
     );
-    let resume: CommandAction =
-        serde_json::from_str(r#"{"type":"resume","prompt":"go on"}"#).expect("an old resume");
+    let plain = serde_json::to_value(start_action("p", None, None)).unwrap();
+    assert!(plain.get("model").is_none());
+    let cheap_cmd =
+        serde_json::to_value(start_action("p", None, Some(ModelProfile::Cheap))).unwrap();
+    assert_eq!(cheap_cmd["model"], "cheap");
     assert_eq!(
-        resume,
+        serde_json::from_value::<CommandAction>(cheap_cmd).unwrap(),
+        start_action("p", None, Some(ModelProfile::Cheap))
+    );
+    assert_eq!(
+        serde_json::from_str::<CommandAction>(r#"{"type":"resume","prompt":"go on"}"#).unwrap(),
         CommandAction::Resume {
-            prompt: Some("go on".to_string()),
+            prompt: Some("go on".into()),
             model: None
         }
     );
+
+    for (u, origin) in [
+        ("http://127.0.0.1:8791", "http://127.0.0.1:8791"),
+        ("http://127.0.0.1:8791/", "http://127.0.0.1:8791"),
+        ("http://localhost", "http://localhost"),
+        (
+            "https://relay.example:8443/v1?q=1#x",
+            "https://relay.example:8443",
+        ),
+        ("http://[::1]:8791/p", "http://[::1]:8791"),
+        ("http://[fe80::1]", "http://[fe80::1]"),
+    ] {
+        assert_eq!(LaunchSummary::relay_origin(u).as_deref(), Some(origin));
+    }
+    for bad in [
+        "http://user:[redacted]@host:1",
+        "http://user:s3cret@host:1",
+        "http://u:se?cret@h",
+        "http://u:se#cret@h",
+        "http://u:se/cret@h",
+        "http://tok@[::1]:8791/p",
+        "http://a@b@host:1",
+        "http://host:",
+        "http://host:80:81",
+        "http://host:8o",
+        "http://[::1",
+        "http://[::1]x",
+        "http://ho_st:1",
+        "127.0.0.1:8791",
+        "http://",
+    ] {
+        assert_eq!(LaunchSummary::relay_origin(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn execution_started_launch_summary_wire_contract() {
+    let url = "http://127.0.0.1:8791";
+    let old = r#"{"name":"execution.started","detail":{"engine":"claude","workspace":"1:/workspaces/1","command_id":7}}"#;
+    let kind: EventKind = serde_json::from_str(old).unwrap();
+    let EventKind::ExecutionStarted {
+        engine,
+        workspace,
+        command_id,
+        fork,
+        model,
+        transcript_from,
+        launch,
+    } = kind.clone()
+    else {
+        panic!("{kind:?}");
+    };
+    assert_eq!((launch, model), (None, ModelProfile::Default));
+    assert!(
+        serde_json::to_value(&kind).unwrap()["detail"]
+            .get("launch")
+            .is_none()
+    );
+    let summary = LaunchSummary {
+        relay_url: Some(url.to_string()),
+        small_model: Some("deepseek-flash".to_string()),
+        ..LaunchSummary::default()
+    };
+    let new = EventKind::ExecutionStarted {
+        engine,
+        workspace,
+        command_id,
+        fork,
+        model,
+        transcript_from,
+        launch: Some(summary.clone()),
+    };
+    let written = serde_json::to_value(&new).unwrap();
+    assert_eq!(
+        written["detail"]["launch"],
+        json!({"relay_url": url, "small_model": "deepseek-flash"})
+    );
+    assert_eq!(serde_json::from_value::<EventKind>(written).unwrap(), new);
+    assert!(LaunchSummary::default().is_empty() && !summary.is_empty());
 }
 
 struct Fleet {
@@ -366,39 +417,28 @@ fn collect_four_launches(up: &str) -> (Vec<Launch>, Vec<Launch>) {
 }
 
 #[test]
-fn a_cheap_worker_without_its_relay_fails_visibly_and_starts_nothing() {
-    for relay in [None, Some(relay(&closed()))] {
-        let mut fleet = Fleet::new(relay);
+fn bridge_relay_fallback_profile_stickiness_and_recorded_launches_contract() {
+    for r in [None, Some(relay(&closed()))] {
+        let mut fleet = Fleet::new(r);
         fleet.start(Some(ModelProfile::Cheap));
-        let failure = fleet.failure().expect("the start failed");
-        assert!(failure.contains("model relay"), "{failure}");
-        assert!(fleet.started().is_empty());
-        assert!(fleet.store.launches().is_empty());
+        assert!(fleet.failure().unwrap().contains("model relay"));
+        assert!(fleet.started().is_empty() && fleet.store.launches().is_empty());
     }
-}
 
-#[test]
-fn the_default_profile_falls_back_on_claudes_own_settings_when_the_relay_is_down() {
-    let url = closed();
-    let mut fleet = Fleet::new(Some(relay(&url)));
-    let report = fleet.start(None);
-    assert!(fleet.failure().is_none());
-    assert_eq!(fleet.started(), [ModelProfile::Default]);
-    assert!(env(&Fleet::settings(&fleet.store.launches()[0])).is_none());
+    let down = closed();
+    let mut fb = Fleet::new(Some(relay(&down)));
+    let report = fb.start(None);
+    assert!(fb.failure().is_none() && fb.started() == [ModelProfile::Default]);
+    assert!(env(&Fleet::settings(&fb.store.launches()[0])).is_none());
     assert!(
         report
             .warnings
             .iter()
-            .any(|w| w.contains(&url) && w.contains("unreachable")),
-        "{:?}",
-        report.warnings
+            .any(|w| w.contains(&down) && w.contains("unreachable"))
     );
-}
 
-#[test]
-fn a_resumed_cheap_worker_stays_cheap_until_a_command_names_another_profile() {
-    let (_listener, url) = listening();
-    let mut fleet = Fleet::new(Some(relay(&url)));
+    let (_listener, up) = listening();
+    let mut fleet = Fleet::new(Some(relay(&up)));
     fleet.start(Some(ModelProfile::Cheap));
     assert!(fleet.failure().is_none());
     fleet.send(CommandAction::Stop {});
@@ -417,17 +457,47 @@ fn a_resumed_cheap_worker_stays_cheap_until_a_command_names_another_profile() {
     );
     let cheap = Some("deepseek-v4-pro".to_string());
     assert_eq!(fleet.main_models(), [cheap.clone(), cheap, None]);
-    let last = env(&Fleet::settings(&fleet.store.launches()[2])).expect("an env");
-    assert_eq!(last["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "deepseek-flash");
-}
+    assert_eq!(
+        env(&Fleet::settings(&fleet.store.launches()[2])).unwrap()["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
+        "deepseek-flash"
+    );
 
-#[test]
-fn a_session_that_never_ran_starts_on_the_default_profile() {
-    let (_listener, url) = listening();
-    let mut fleet = Fleet::new(Some(relay(&url)));
-    fleet.start(None);
-    assert_eq!(fleet.started(), [ModelProfile::Default]);
-    assert_eq!(fleet.main_models(), [None]);
+    let mut fresh = Fleet::new(Some(relay(&up)));
+    fresh.start(None);
+    assert_eq!(
+        (fresh.started(), fresh.main_models()),
+        (vec![ModelProfile::Default], vec![None])
+    );
+
+    let mut conf_fleet = Fleet::new(Some(configured_relay(&up)));
+    conf_fleet.start(Some(ModelProfile::Cheap));
+    conf_fleet.send(CommandAction::Stop {});
+    conf_fleet.resume(Some(ModelProfile::Default));
+    assert!(conf_fleet.failure().is_none());
+    let summary = |model: Option<&str>| {
+        Some(LaunchSummary {
+            relay_url: Some(up.clone()),
+            model: model.map(str::to_string),
+            small_model: Some("deepseek-flash".to_string()),
+            config_dir: None,
+        })
+    };
+    assert_eq!(
+        recorded_launches(&conf_fleet),
+        [
+            summary(Some("deepseek-v4-pro")),
+            summary(Some("claude-opus-5-5"))
+        ]
+    );
+    assert_eq!(recorded_launches(&fresh), [summary(None)]);
+
+    for r in [None, Some(configured_relay(&closed()))] {
+        let mut own = Fleet::new(r);
+        own.start(None);
+        let settings = Fleet::settings(&own.store.launches()[0]);
+        assert!(own.failure().is_none() && recorded_launches(&own) == [None]);
+        assert!(env(&settings).is_none() && top_level_model(&settings).is_none());
+    }
 }
 
 fn denied(launch: &Launch) -> Vec<String> {
@@ -442,16 +512,37 @@ fn denied(launch: &Launch) -> Vec<String> {
 }
 
 #[test]
-fn every_engine_the_bridge_starts_is_denied_the_credential_files() {
+fn every_launch_refuses_cross_session_and_denies_credentials() {
+    assert_eq!(CROSS_SESSION_INBOUND, "refuse");
     let (_listener, up) = listening();
-    let (_, launches) = collect_four_launches(&up);
+    let (through_relay, launches) = collect_four_launches(&up);
     for launch in &launches {
+        let settings = Fleet::settings(launch);
+        let value = parse_json(&settings);
         assert_eq!(
-            denied(launch),
-            CREDENTIAL_DENY,
-            "{}",
-            Fleet::settings(launch)
+            (
+                value["crossSessionInbound"].as_str(),
+                value["skipDangerousModePermissionPrompt"].as_bool(),
+            ),
+            (Some("refuse"), Some(true))
         );
+        assert_eq!(denied(launch), CREDENTIAL_DENY);
+    }
+    let cheap = env(&Fleet::settings(&through_relay[0])).unwrap();
+    assert_eq!(
+        (&cheap["ANTHROPIC_BASE_URL"], &cheap["ANTHROPIC_MODEL"]),
+        (&json!(up.as_str()), &json!("deepseek-v4-pro"))
+    );
+    let default = env(&Fleet::settings(&through_relay[1])).unwrap();
+    assert_eq!(
+        (
+            &default["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
+            &default["ANTHROPIC_MODEL"]
+        ),
+        (&json!("deepseek-flash"), &json!(""))
+    );
+    for launch in &launches[2..] {
+        assert!(env(&Fleet::settings(launch)).is_none());
     }
     let rules = denied(&launches[0]);
     for expected in [
@@ -531,32 +622,6 @@ fn every_engine_the_bridge_starts_is_denied_the_credential_files() {
             .iter()
             .any(|r| r.contains("spawn-rsi*") || r.contains("/ws"))
     );
-}
-
-#[test]
-fn every_launch_refuses_cross_session_peer_messages() {
-    assert_eq!(CROSS_SESSION_INBOUND, "refuse");
-    let (_listener, up) = listening();
-    let (through_relay, launches) = collect_four_launches(&up);
-    for launch in &launches {
-        let settings = Fleet::settings(launch);
-        let value = parse_json(&settings);
-        assert_eq!(value["crossSessionInbound"], "refuse", "{settings}");
-        assert_eq!(
-            value["skipDangerousModePermissionPrompt"], true,
-            "{settings}"
-        );
-        assert_eq!(denied(launch), CREDENTIAL_DENY, "{settings}");
-    }
-    let cheap = env(&Fleet::settings(&through_relay[0])).expect("an env");
-    assert_eq!(cheap["ANTHROPIC_BASE_URL"], up.as_str());
-    assert_eq!(cheap["ANTHROPIC_MODEL"], "deepseek-v4-pro");
-    let default = env(&Fleet::settings(&through_relay[1])).expect("an env");
-    assert_eq!(default["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "deepseek-flash");
-    assert_eq!(default["ANTHROPIC_MODEL"], "");
-    for launch in &launches[2..] {
-        assert!(env(&Fleet::settings(launch)).is_none());
-    }
 }
 
 #[derive(Debug, Default)]
@@ -676,54 +741,11 @@ fn recorded_launches(fleet: &Fleet) -> Vec<Option<LaunchSummary>> {
 }
 
 #[test]
-fn every_start_records_what_its_engine_was_launched_with() {
-    let (_listener, up) = listening();
-    let mut fleet = Fleet::new(Some(configured_relay(&up)));
-    fleet.start(Some(ModelProfile::Cheap));
-    fleet.send(CommandAction::Stop {});
-    fleet.resume(Some(ModelProfile::Default));
-    assert!(fleet.failure().is_none());
-    let summary = |model: Option<&str>| {
-        Some(LaunchSummary {
-            relay_url: Some(up.clone()),
-            model: model.map(str::to_string),
-            small_model: Some("deepseek-flash".to_string()),
-            config_dir: None,
-        })
-    };
-    assert_eq!(
-        recorded_launches(&fleet),
-        [
-            summary(Some("deepseek-v4-pro")),
-            summary(Some("claude-opus-5-5"))
-        ]
-    );
-
-    let mut fleet = Fleet::new(Some(relay(&up)));
-    fleet.start(None);
-    assert_eq!(recorded_launches(&fleet), [summary(None)]);
-}
-
-#[test]
-fn a_start_on_claude_s_own_settings_records_no_relay() {
-    for relay in [None, Some(configured_relay(&closed()))] {
-        let mut fleet = Fleet::new(relay);
-        fleet.start(None);
-        assert!(fleet.failure().is_none());
-        assert_eq!(recorded_launches(&fleet), [None]);
-        let settings = Fleet::settings(&fleet.store.launches()[0]);
-        assert!(env(&settings).is_none(), "{settings}");
-        assert_eq!(top_level_model(&settings), None, "{settings}");
-    }
-}
-
-#[test]
-fn an_engine_on_its_own_claude_directory_is_denied_its_secrets() {
+fn claude_config_dir_rules_and_deny_lists_match_contract() {
     let mut fleet = Fleet::configured(|config| {
-        config.environment.push((
-            "CLAUDE_CONFIG_DIR".to_string(),
-            "/data/fleet-claude".to_string(),
-        ));
+        config
+            .environment
+            .push(("CLAUDE_CONFIG_DIR".into(), "/data/fleet-claude".into()));
     });
     fleet.start(None);
     assert!(fleet.failure().is_none());
@@ -751,19 +773,16 @@ fn an_engine_on_its_own_claude_directory_is_denied_its_secrets() {
         "Bash(*cd fleet-claude*)",
         "Bash(*CLAUDE_CONFIG_DIR*)",
     ] {
-        assert!(extra.iter().any(|k| k == rule), "{rule}: {extra:?}");
+        assert!(extra.iter().any(|k| k == rule), "{rule}");
     }
     assert_eq!(
         recorded_launches(&fleet),
         [Some(LaunchSummary {
-            config_dir: Some("/data/fleet-claude".to_string()),
+            config_dir: Some("/data/fleet-claude".into()),
             ..LaunchSummary::default()
         })]
     );
-}
 
-#[test]
-fn the_claude_directory_rules_are_the_credential_rules_for_claude_s_own() {
     let listed: BTreeSet<&str> = CREDENTIAL_DENY
         .iter()
         .copied()
@@ -771,110 +790,16 @@ fn the_claude_directory_rules_are_the_credential_rules_for_claude_s_own() {
         .collect();
     let from_list: BTreeSet<String> = ["Read", "Edit"]
         .iter()
-        .flat_map(|tool| {
+        .flat_map(|t| {
             CLAUDE_DIR_SENSITIVE
                 .iter()
-                .map(move |b| format!("{tool}(~/.claude/{b})"))
+                .map(move |b| format!("{t}(~/.claude/{b})"))
         })
         .collect();
     let generated: BTreeSet<String> = claude_dir_rules("~/.claude").into_iter().collect();
     assert_eq!(from_list, generated);
-    assert_eq!(
-        listed,
-        generated
-            .iter()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>()
-    );
+    assert_eq!(listed, generated.iter().map(String::as_str).collect());
     for rule in ["Bash(*.claude/*)", "Bash(*/.claude*)", "Bash(*cd .claude*)"] {
-        assert!(CREDENTIAL_DENY.contains(&rule), "{rule}");
+        assert!(CREDENTIAL_DENY.contains(&rule));
     }
-}
-
-#[test]
-fn a_relay_address_is_recorded_without_credentials() {
-    for (url, origin) in [
-        ("http://127.0.0.1:8791", "http://127.0.0.1:8791"),
-        ("http://127.0.0.1:8791/", "http://127.0.0.1:8791"),
-        ("http://localhost", "http://localhost"),
-        (
-            "https://relay.example:8443/v1?q=1#x",
-            "https://relay.example:8443",
-        ),
-        ("http://[::1]:8791/p", "http://[::1]:8791"),
-        ("http://[fe80::1]", "http://[fe80::1]"),
-    ] {
-        assert_eq!(
-            LaunchSummary::relay_origin(url).as_deref(),
-            Some(origin),
-            "{url}"
-        );
-    }
-    for bad in [
-        "http://user:[redacted]@host:1",
-        "http://user:s3cret@host:1",
-        "http://u:se?cret@h",
-        "http://u:se#cret@h",
-        "http://u:se/cret@h",
-        "http://tok@[::1]:8791/p",
-        "http://a@b@host:1",
-        "http://host:",
-        "http://host:80:81",
-        "http://host:8o",
-        "http://[::1",
-        "http://[::1]x",
-        "http://ho_st:1",
-        "127.0.0.1:8791",
-        "http://",
-    ] {
-        assert_eq!(LaunchSummary::relay_origin(bad), None, "{bad}");
-    }
-}
-
-#[test]
-fn an_execution_start_without_a_launch_summary_reads_as_before() {
-    let old = r#"{"name":"execution.started","detail":{"engine":"claude","workspace":"1:/workspaces/1","command_id":7}}"#;
-    let kind: EventKind = serde_json::from_str(old).expect("an old record reads");
-    let EventKind::ExecutionStarted {
-        engine,
-        workspace,
-        command_id,
-        fork,
-        model,
-        transcript_from,
-        launch,
-    } = kind.clone()
-    else {
-        panic!("{kind:?}");
-    };
-    assert_eq!(launch, None);
-    assert_eq!(model, ModelProfile::Default);
-    let written = serde_json::to_value(&kind).expect("serialize");
-    assert!(written["detail"].get("launch").is_none(), "{written}");
-
-    let summary = LaunchSummary {
-        relay_url: Some("http://127.0.0.1:8791".to_string()),
-        small_model: Some("deepseek-flash".to_string()),
-        ..LaunchSummary::default()
-    };
-    let new = EventKind::ExecutionStarted {
-        engine,
-        workspace,
-        command_id,
-        fork,
-        model,
-        transcript_from,
-        launch: Some(summary.clone()),
-    };
-    let written = serde_json::to_value(&new).expect("serialize");
-    assert_eq!(
-        written["detail"]["launch"],
-        json!({"relay_url": "http://127.0.0.1:8791", "small_model": "deepseek-flash"})
-    );
-    assert_eq!(
-        serde_json::from_value::<EventKind>(written).expect("deserialize"),
-        new
-    );
-    assert!(LaunchSummary::default().is_empty());
-    assert!(!summary.is_empty());
 }

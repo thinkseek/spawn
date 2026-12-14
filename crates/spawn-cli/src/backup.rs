@@ -1299,16 +1299,13 @@ fn our_record(prefix: &str, record: &Value) -> bool {
     })
 }
 
-struct DumpRecord {
-    event_id: i64,
-    record: Value,
-}
-
-struct BundleRecord {
+struct BackupRecord {
     event_id: i64,
     at_ms: i64,
     record: Value,
 }
+type DumpRecord = BackupRecord;
+type BundleRecord = BackupRecord;
 
 fn fetch_records(store: &PostgresStore, kind: &str, now_ms: i64) -> Result<Value, String> {
     store
@@ -1316,28 +1313,29 @@ fn fetch_records(store: &PostgresStore, kind: &str, now_ms: i64) -> Result<Value
         .map_err(|e| e.to_string())
 }
 
-fn dump_records(
-    store: &PostgresStore,
-    prefix: &str,
-    now_ms: i64,
-) -> Result<Vec<DumpRecord>, String> {
-    Ok(read_dump_records(
-        prefix,
-        &fetch_records(store, "backup.dumped", now_ms)?,
-    ))
-}
-
-fn read_dump_records(prefix: &str, records: &Value) -> Vec<DumpRecord> {
+fn read_records(prefix: &str, records: &Value) -> Vec<BackupRecord> {
     records
         .as_array()
         .into_iter()
         .flatten()
         .filter(|e| our_record(prefix, &e["record"]))
-        .map(|e| DumpRecord {
+        .map(|e| BackupRecord {
             event_id: e["event_id"].as_i64().unwrap_or_default(),
+            at_ms: e["at_ms"].as_i64().unwrap_or_default(),
             record: e["record"].clone(),
         })
         .collect()
+}
+
+fn dump_records(
+    store: &PostgresStore,
+    prefix: &str,
+    now_ms: i64,
+) -> Result<Vec<DumpRecord>, String> {
+    Ok(read_records(
+        prefix,
+        &fetch_records(store, "backup.dumped", now_ms)?,
+    ))
 }
 
 fn bundle_records(
@@ -1345,24 +1343,20 @@ fn bundle_records(
     prefix: &str,
     now_ms: i64,
 ) -> Result<Vec<BundleRecord>, String> {
-    Ok(read_bundle_records(
+    Ok(read_records(
         prefix,
         &fetch_records(store, "backup.bundled", now_ms)?,
     ))
 }
 
+#[cfg(test)]
+fn read_dump_records(prefix: &str, records: &Value) -> Vec<DumpRecord> {
+    read_records(prefix, records)
+}
+
+#[cfg(test)]
 fn read_bundle_records(prefix: &str, records: &Value) -> Vec<BundleRecord> {
-    records
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|e| our_record(prefix, &e["record"]))
-        .map(|e| BundleRecord {
-            event_id: e["event_id"].as_i64().unwrap_or_default(),
-            at_ms: e["at_ms"].as_i64().unwrap_or_default(),
-            record: e["record"].clone(),
-        })
-        .collect()
+    read_records(prefix, records)
 }
 
 fn pg_dump(settings: &Settings, url: &PgUrl, out: &Path) -> Result<(), String> {
@@ -3180,8 +3174,7 @@ mod tests {
         transcript_offset, window_files, within_limit, without_transaction_timeout,
     };
     use serde_json::json;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
     const MADE_UP_SECRET: &str = "bb-made-up-passphrase-0123456789";
 
@@ -3189,27 +3182,46 @@ mod tests {
         Stamp::parse(text).expect("a stamp")
     }
 
+    fn write_mode(path: &Path, body: &str, mode: u32) {
+        if path.exists() {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn config_headers(cfg: &str) -> Vec<(String, String)> {
+        cfg.lines()
+            .filter_map(|l| {
+                l.strip_prefix("header = \"")?
+                    .strip_suffix('"')?
+                    .split_once(':')
+            })
+            .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect()
+    }
+
     fn made_up_r2_settings(seal: Option<&str>) -> Settings {
         Settings {
             root: "/made-up".into(),
             key_file: "/made-up/backup.key.k1".into(),
             seal: seal.map_or_else(
-                || Err("no sealing key in this test".to_string()),
+                || Err("no sealing key in this test".into()),
                 |name| {
                     Ok(super::Key {
-                        name: name.to_string(),
+                        name: name.into(),
                         file: format!("/made-up/backup.key.{name}").into(),
                     })
                 },
             ),
             r2: R2 {
-                endpoint: "https://made-up.r2.example".to_string(),
-                bucket: "made-up-store".to_string(),
-                access_key: "made-up-access-id-136".to_string(),
-                secret_key: MADE_UP_SECRET.to_string(),
+                endpoint: "https://made-up.r2.example".into(),
+                bucket: "made-up-store".into(),
+                access_key: "made-up-access-id-136".into(),
+                secret_key: MADE_UP_SECRET.into(),
             },
             pg_bin: None,
-            compress: "zstd:9".to_string(),
+            compress: "zstd:9".into(),
             transcript_days: 14,
             limit_bytes: 1,
             alert_bytes: 1,
@@ -3220,7 +3232,6 @@ mod tests {
 
     #[test]
     fn prefix_url_md5_env_tiers_and_scheduling_contract() {
-        // Prefix validation
         for (inp, exp) in [
             (None, ""),
             (Some(""), ""),
@@ -3240,8 +3251,6 @@ mod tests {
         ] {
             assert!(super::prefix_value(Some(bad.into())).is_err(), "{bad:?}");
         }
-
-        // URL rewrite & secret redaction
         assert_eq!(
             super::url_for_database(
                 "postgres://spawn:secret@127.0.0.1:65432/postgres?sslmode=disable&dbname=old",
@@ -3259,8 +3268,6 @@ mod tests {
                 .unwrap_err()
                 .contains("secret_pass")
         );
-
-        // libpq URL parsing, MD5, env parsing, compression magic, PG version timeout
         let url =
             parse_pg_url("postgres://u:p%40ss@db.example:6543/spawn?sslmode=disable").unwrap();
         assert_eq!(
@@ -3281,12 +3288,18 @@ mod tests {
             ),
             ("/run/postgresql", "5432", "/run/postgresql")
         );
-        let v6 = parse_pg_url("postgres://u@[::1]:5433/x").unwrap();
-        assert_eq!((v6.host.as_str(), v6.port.as_str()), ("::1", "5433"));
-        let ov = parse_pg_url("postgres://u@a/b?host=/tmp&port=5555").unwrap();
-        assert_eq!((ov.host.as_str(), ov.port.as_str()), ("/tmp", "5555"));
+        for (raw, h, p) in [
+            ("postgres://u@[::1]:5433/x", "::1", "5433"),
+            ("postgres://u@a/b?host=/tmp&port=5555", "/tmp", "5555"),
+        ] {
+            let parsed = parse_pg_url(raw).unwrap();
+            assert_eq!((parsed.host.as_str(), parsed.port.as_str()), (h, p));
+        }
         assert!(parse_pg_url("mysql://x").is_err() && parse_pg_url("postgres://a,b/x").is_err());
+    }
 
+    #[test]
+    fn md5_env_compression_and_pg_version_contract() {
         for (b, hex) in [
             (&b""[..], "d41d8cd98f00b204e9800998ecf8427e"),
             (b"abc", "900150983cd24fb0d6963f7d28e17f72"),
@@ -3329,7 +3342,6 @@ mod tests {
 
     #[test]
     fn tiers_limits_full_bundle_and_suspect_contract() {
-        // Tiers, limits, full/incremental cadence, transcript offsets, COPY watermark, suspect size
         let now = stamp("20261108-071500");
         assert_eq!(
             tiers_for(now, &[]),
@@ -3348,17 +3360,14 @@ mod tests {
             Tier::Daily.key("20261108-071500"),
             "postgres/daily/spawn-20261108-071500.dump.gpg"
         );
-
         assert!(within_limit(9_998_300_000, 0, 1_700_000, 10_000_000_000));
-        assert!(!within_limit(9_998_300_001, 0, 1_700_000, 10_000_000_000));
-        assert!(!within_limit(
-            8_000_000_000,
-            1_999_999_999,
-            2,
-            10_000_000_000
-        ));
-        assert!(!within_limit(1_000_000, 0, 2, 1_000_000));
-
+        for (h, w, c, lim) in [
+            (9_998_300_001, 0, 1_700_000, 10_000_000_000),
+            (8_000_000_000, 1_999_999_999, 2, 10_000_000_000),
+            (1_000_000, 0, 2, 1_000_000),
+        ] {
+            assert!(!within_limit(h, w, c, lim));
+        }
         let now_ms = 1_760_000_000_000i64;
         assert!(full_bundle(now, &[], now_ms));
         assert!(!full_bundle(
@@ -3370,9 +3379,9 @@ mod tests {
             now,
             &[
                 (stamp("20261031-031500"), true, now_ms - 8 * 86_400_000),
-                (stamp("20261107-031500"), false, now_ms - 86_400_000)
+                (stamp("20261107-031500"), false, now_ms - 86_400_000),
             ],
-            now_ms
+            now_ms,
         ));
         assert_eq!(
             (
@@ -3390,15 +3399,17 @@ mod tests {
             (3, 1002)
         );
         assert_eq!(copy_events("no copy block\n"), (0, 0));
-        assert_eq!(suspect(100, 2000, None), None);
-        assert_eq!(suspect(100, 2000, Some((100, 4000))), None);
-        assert!(suspect(99, 4000, Some((100, 4000))).is_some());
-        assert!(suspect(100, 1999, Some((100, 4000))).is_some());
+        assert!(
+            suspect(100, 2000, None).is_none() && suspect(100, 2000, Some((100, 4000))).is_none()
+        );
+        assert!(
+            suspect(99, 4000, Some((100, 4000))).is_some()
+                && suspect(100, 1999, Some((100, 4000))).is_some()
+        );
     }
 
     #[test]
     fn bundle_naming_window_and_scratch_sweep_contract() {
-        // Bundle naming sort order, PUT timeout, transcript window, scratch sweep
         let at = 1_763_089_509_042_i64;
         let first = super::bundle_name("incr", at, "tar.zst", "ffffffff");
         assert_eq!(
@@ -3436,7 +3447,6 @@ mod tests {
             ),
             (600, 600, 2890)
         );
-
         let root = crate::storage::tests::scratch("backup-window-sweep");
         fs::create_dir_all(root.join("agent_a")).unwrap();
         fs::write(root.join("agent_a/new.jsonl"), b"x").unwrap();
@@ -3462,7 +3472,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["agent_a/new.jsonl"]
         );
-
         fs::create_dir_all(root.join(".spawn-backup-bundle-41-0a1b2c3d0/stage/sync")).unwrap();
         fs::create_dir_all(root.join(".transcripts")).unwrap();
         fs::write(root.join(".backup.lock"), "").unwrap();
@@ -3488,16 +3497,16 @@ mod tests {
 
     #[test]
     fn verify_restored_events_and_scratch_prefix_isolation_contract() {
-        // Scratch prefix isolation for bundles & dumps
         let now_ms = 1_794_110_400_000i64;
-        let scratch_ms = now_ms - 86_400_000;
-        let fleet_ms = now_ms - 21 * 86_400_000;
+        let (scratch_ms, fleet_ms) = (now_ms - 86_400_000, now_ms - 21 * 86_400_000);
         let store_answer = json!([
             {"event_id": 1, "at_ms": fleet_ms, "record": {"type": "backup.bundled", "kind": "full", "keys": ["bundles/full/spawn-bundle-20261018-040000.tar.zst.gpg"], "transcripts": {"sizes": {"a.jsonl": 5_000_000}}}},
             {"event_id": 2, "at_ms": scratch_ms, "record": {"type": "backup.bundled", "kind": "full", "keys": ["locktest/bundles/full/spawn-bundle-20261107-040000.tar.zst.gpg"], "transcripts": {"sizes": {"a.jsonl": 9_000_000}}}},
         ]);
-        let fleet = read_bundle_records("", &store_answer);
-        let scratch = read_bundle_records("locktest/", &store_answer);
+        let (fleet, scratch) = (
+            read_bundle_records("", &store_answer),
+            read_bundle_records("locktest/", &store_answer),
+        );
         assert_eq!(
             (
                 fleet.len(),
@@ -3539,7 +3548,6 @@ mod tests {
 
     #[test]
     fn verify_restored_events_live_pg_contract() {
-        // Live PG restored event verification (retired + future unknown allowed, corrupt fail-closed)
         let Ok(base_url) = std::env::var("SPAWN_TEST_DATABASE_URL") else {
             return;
         };
@@ -3563,8 +3571,10 @@ mod tests {
         .expect("scoped");
         let setup = (|| -> Result<(), String> {
             scoped.migrate().map_err(|e| format!("migrate: {e}"))?;
-            let agent = spawn_core::id::AgentId::new("agent_b").unwrap();
-            let session = spawn_core::id::SessionId::new("session_b").unwrap();
+            let (agent, session) = (
+                spawn_core::id::AgentId::new("agent_b").unwrap(),
+                spawn_core::id::SessionId::new("session_b").unwrap(),
+            );
             spawn_core::port::EventLog::append(
                 &scoped,
                 spawn_core::event::NewEvent {
@@ -3579,11 +3589,13 @@ mod tests {
             .map_err(|e| format!("append: {e}"))?;
             let mut db = postgres::Client::connect(&scratch_url, postgres::NoTls)
                 .map_err(|e| e.to_string())?;
+            let ins = "insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms) values ($1, $2, 'claude', $3::text::jsonb, $4, 2000)";
             for (seq, kind_sql) in [
                 (2_i64, "{\"name\":\"notice.received\"}"),
                 (3_i64, "{\"name\":\"future.v99_event\",\"detail\":{}}"),
             ] {
-                db.execute("insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms) values ($1, $2, 'claude', $3::text::jsonb, $4, 2000)", &[&agent.as_str(), &session.as_str(), &kind_sql, &seq]).map_err(|e| e.to_string())?;
+                db.execute(ins, &[&agent.as_str(), &session.as_str(), &kind_sql, &seq])
+                    .map_err(|e| e.to_string())?;
             }
             if super::verify_restored_events(&base_url, &scratch_db)? != 1 {
                 return Err("expected 1 active decoded row".into());
@@ -3596,7 +3608,8 @@ mod tests {
                 (5_i64, "{\"name\":\"BAD NAME!\",\"detail\":{}}"),
                 (6_i64, "42"),
             ] {
-                db.execute("insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms) values ($1, $2, 'claude', $3::text::jsonb, $4, 2000)", &[&agent.as_str(), &session.as_str(), &kind_sql, &seq]).map_err(|e| e.to_string())?;
+                db.execute(ins, &[&agent.as_str(), &session.as_str(), &kind_sql, &seq])
+                    .map_err(|e| e.to_string())?;
                 let check = super::verify_restored_events(&base_url, &scratch_db);
                 db.execute(
                     "delete from spawn_events where session_id = $1 and session_seq = $2",
@@ -3621,19 +3634,19 @@ mod tests {
     #[test]
     fn keep_bucket_guard_and_encryption_key_rotation_contract() {
         use super::{KEY_NAME_RULE, find_key, key_name};
-
-        // Keep bucket write refusal + R2 bucket name validation
         let dir = crate::storage::tests::scratch("backup-keep-keys");
         let file = dir.join("object");
         fs::write(&file, b"bytes").unwrap();
-        let make_cfg = |bucket: &str| {
-            let mut s = made_up_r2_settings(None);
-            s.root = dir.clone();
-            s.key_file = dir.join("key");
-            s.r2.endpoint = "http://127.0.0.1:1".into();
-            s.r2.bucket = bucket.into();
-            s.prefix = "locktest/x/".into();
-            s
+        let make_cfg = |bucket: &str| Settings {
+            root: dir.clone(),
+            key_file: dir.join("key"),
+            r2: R2 {
+                endpoint: "http://127.0.0.1:1".into(),
+                bucket: bucket.into(),
+                ..made_up_r2_settings(None).r2
+            },
+            prefix: "locktest/x/".into(),
+            ..made_up_r2_settings(None)
         };
         let err = put_object(&make_cfg("made-up-keep"), "k", &file, "s", 0, "k1").unwrap_err();
         assert!(err.contains("never writes there") && !err.contains("made-up-keep"));
@@ -3659,8 +3672,6 @@ mod tests {
             not_locked_forever("made-up-keep").is_err()
                 && not_locked_forever("made-up-store").is_ok()
         );
-
-        // Key naming, lookup priority, record/object key matching, key rotation isolation, store key policy
         assert_eq!(
             (
                 key_name(None).as_deref(),
@@ -3719,7 +3730,6 @@ mod tests {
         use super::{
             KEY_NAME_RULE, Key, object_key, record_key, same_key, sealed_alike, store_key_file,
         };
-
         assert_eq!(
             record_key("backup.dumped", 7, &json!({"sealed_with": "k2"})).as_deref(),
             Ok("k2")
@@ -3752,11 +3762,10 @@ mod tests {
                 .unwrap_err()
                 .contains(MADE_UP_SECRET)
         );
-
-        let rec = |id: i64, r: serde_json::Value| super::BundleRecord {
+        let rec = |id: i64, record: serde_json::Value| super::BundleRecord {
             event_id: id,
             at_ms: id,
-            record: r,
+            record,
         };
         let k1_a = || rec(1, json!({"kind": "full", "keys": ["a"]}));
         let k1_b = || {
@@ -3788,7 +3797,6 @@ mod tests {
             )
             .is_empty()
         );
-
         let k1 = std::path::PathBuf::from("/made-up/backup.key.k1");
         let k2 = Key {
             name: "k2".into(),
@@ -3822,20 +3830,24 @@ mod tests {
         for d in [&spawn_cfg, &cred_dir, &key_dir] {
             fs::create_dir_all(d).unwrap();
         }
-
         let r2_env = spawn_cfg.join("r2.env");
-        fs::write(&r2_env, "SPAWN_R2_ENDPOINT=https://legacy.r2.example\nSPAWN_R2_BUCKET=spawn-store\nSPAWN_R2_ACCESS_KEY_ID=legacy_id\nSPAWN_R2_SECRET_ACCESS_KEY=legacy_sec\n").unwrap();
-        fs::set_permissions(&r2_env, fs::Permissions::from_mode(0o600)).unwrap();
+        write_mode(
+            &r2_env,
+            "SPAWN_R2_ENDPOINT=https://legacy.r2.example\nSPAWN_R2_BUCKET=spawn-store\nSPAWN_R2_ACCESS_KEY_ID=legacy_id\nSPAWN_R2_SECRET_ACCESS_KEY=legacy_sec\n",
+            0o600,
+        );
         assert_eq!(
             resolve_backup_r2(Some(&cred_dir), None, &home, |_| None)
                 .unwrap()
                 .access_key,
             "legacy_id"
         );
-
         let cred_r2 = cred_dir.join("r2.credentials");
-        fs::write(&cred_r2, "SPAWN_R2_ENDPOINT=https://keep.r2.example\nSPAWN_R2_BUCKET=keep-bkt\nSPAWN_R2_ACCESS_KEY_ID=keep_id\nSPAWN_R2_SECRET_ACCESS_KEY=keep_sec\n").unwrap();
-        fs::set_permissions(&cred_r2, fs::Permissions::from_mode(0o400)).unwrap();
+        write_mode(
+            &cred_r2,
+            "SPAWN_R2_ENDPOINT=https://keep.r2.example\nSPAWN_R2_BUCKET=keep-bkt\nSPAWN_R2_ACCESS_KEY_ID=keep_id\nSPAWN_R2_SECRET_ACCESS_KEY=keep_sec\n",
+            0o400,
+        );
         let keep = resolve_backup_r2(Some(&cred_dir), Some(r2_env.clone()), &home, |_| {
             Some("ignored".into())
         })
@@ -3848,10 +3860,11 @@ mod tests {
             ),
             ("keep_id", "keep_sec", "keep-bkt")
         );
-
-        fs::set_permissions(&cred_r2, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::write(&cred_r2, "SPAWN_R2_ENDPOINT=https://keep.r2.example\nSPAWN_R2_BUCKET=keep-bkt\nSPAWN_R2_ACCESS_KEY_ID=keep_id\n").unwrap();
-        fs::set_permissions(&cred_r2, fs::Permissions::from_mode(0o400)).unwrap();
+        write_mode(
+            &cred_r2,
+            "SPAWN_R2_ENDPOINT=https://keep.r2.example\nSPAWN_R2_BUCKET=keep-bkt\nSPAWN_R2_ACCESS_KEY_ID=keep_id\n",
+            0o400,
+        );
         let err_missing = resolve_backup_r2(Some(&cred_dir), Some(r2_env), &home, |_| {
             Some("env-must-not-rescue".into())
         })
@@ -3860,34 +3873,31 @@ mod tests {
             err_missing.starts_with("credential r2.credentials")
                 && !err_missing.contains("keep_id")
         );
-
         fs::set_permissions(&cred_r2, fs::Permissions::from_mode(0o644)).unwrap();
         let err_mode = resolve_backup_r2(Some(&cred_dir), None, &home, |_| None).unwrap_err();
         assert!(
             err_mode.starts_with("credential r2.credentials") && !err_mode.contains("keep_sec")
         );
-
-        let disk_k1 = key_dir.join("backup.key.k1");
-        fs::write(&disk_k1, MADE_UP_SECRET).unwrap();
-        fs::set_permissions(&disk_k1, fs::Permissions::from_mode(0o600)).unwrap();
+        let (disk_k1, cred_alias, primary_cred) = (
+            key_dir.join("backup.key.k1"),
+            cred_dir.join("backup.encryption-key"),
+            cred_dir.join("backup.key.k1"),
+        );
+        write_mode(&disk_k1, MADE_UP_SECRET, 0o600);
         assert_eq!(
             find_key_with_credentials("k1", Some(&cred_dir), None, &key_dir)
                 .unwrap()
                 .file,
             disk_k1
         );
-        let cred_alias = cred_dir.join("backup.encryption-key");
-        fs::write(&cred_alias, MADE_UP_SECRET).unwrap();
-        fs::set_permissions(&cred_alias, fs::Permissions::from_mode(0o400)).unwrap();
+        write_mode(&cred_alias, MADE_UP_SECRET, 0o400);
         assert_eq!(
             find_key_with_credentials("k1", Some(&cred_dir), None, &key_dir)
                 .unwrap()
                 .file,
             cred_alias
         );
-        let primary_cred = cred_dir.join("backup.key.k1");
-        fs::write(&primary_cred, MADE_UP_SECRET).unwrap();
-        fs::set_permissions(&primary_cred, fs::Permissions::from_mode(0o400)).unwrap();
+        write_mode(&primary_cred, MADE_UP_SECRET, 0o400);
         assert_eq!(
             find_key_with_credentials("k1", Some(&cred_dir), Some(disk_k1), &key_dir)
                 .unwrap()
@@ -3911,8 +3921,10 @@ mod tests {
         etag: String,
         behaviour: fn(usize, Option<u64>) -> Answer,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        use std::fmt::Write as _;
-        use std::io::{BufRead, BufReader, Write};
+        use std::{
+            fmt::Write as _,
+            io::{BufRead, BufReader, Write},
+        };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3930,8 +3942,7 @@ mod tests {
                     if let Some((n, v)) = line.split_once(':') {
                         if n.eq_ignore_ascii_case("if-match") {
                             if_match = Some(v.trim().trim_matches('"').into());
-                        }
-                        if n.eq_ignore_ascii_case("range") {
+                        } else if n.eq_ignore_ascii_case("range") {
                             range = v
                                 .trim()
                                 .trim_start_matches("bytes=")
@@ -3950,8 +3961,7 @@ mod tests {
                     "{}{mark}",
                     range.map_or("-".into(), |a| a.to_string())
                 ));
-                let total = body.len();
-                let from_r = usize::try_from(range.unwrap_or(0)).unwrap();
+                let (total, from_r) = (body.len(), usize::try_from(range.unwrap_or(0)).unwrap());
                 let (status, from, send) = match behaviour(idx, range) {
                     Answer::Whole => (200, 0, total),
                     Answer::WholeCutAt(c) => (200, 0, c),
@@ -3989,16 +3999,13 @@ mod tests {
 
     #[test]
     fn r2_range_resume_etag_and_listing_contract() {
-        let no_pause = |_: u32| 0u64;
         let body: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
         let etag = md5_hex(&body);
         let run_get = |ep: String| {
             let mut s = made_up_r2_settings(None);
             s.r2.endpoint = ep;
-            super::get_object_with(&s, "bundles/made-up.tar.zst.gpg", no_pause)
+            super::get_object_with(&s, "bundles/made-up.tar.zst.gpg", |_| 0)
         };
-
-        // Cut + range resume with If-Match
         let (ep, log) = serve_object(body.clone(), etag.clone(), |i, _| {
             if i == 0 {
                 Answer::WholeCutAt(100_000)
@@ -4010,8 +4017,6 @@ mod tests {
         assert_eq!(got, body);
         assert!(hdrs.to_ascii_lowercase().contains("x-amz-meta-sha256"));
         assert_eq!(log.lock().unwrap().as_slice(), ["-", "100000+if-match"]);
-
-        // Joined body ETag mismatch fails
         let (ep, log) = serve_object(body.clone(), "0".repeat(32), |i, _| {
             if i == 0 {
                 Answer::WholeCutAt(100_000)
@@ -4022,13 +4027,11 @@ mod tests {
         assert!(
             run_get(ep).unwrap_err().contains("not the ETag") && log.lock().unwrap().len() == 2
         );
-
-        // Single whole answer leaves ETag check to caller sha256
         let (ep, log) = serve_object(body.clone(), "0".repeat(32), |_, _| Answer::Whole);
-        assert_eq!(run_get(ep).unwrap().unwrap().0, body);
-        assert_eq!(log.lock().unwrap().len(), 1);
-
-        // Server ignores Range -> retakes whole
+        assert_eq!(
+            (run_get(ep).unwrap().unwrap().0, log.lock().unwrap().len()),
+            (body.clone(), 1)
+        );
         let (ep, log) = serve_object(body.clone(), etag, |i, _| {
             if i == 0 {
                 Answer::WholeCutAt(50_000)
@@ -4045,8 +4048,6 @@ mod tests {
             ),
             (Some("-"), Some("-"))
         );
-
-        // Never completes -> 6 attempts, error names bytes
         let (ep, log) = serve_object(
             body.clone(),
             "0123456789abcdef0123456789abcdef-2".into(),
@@ -4064,15 +4065,12 @@ mod tests {
                 .contains("60000 of 300000 bytes after 6 attempts")
                 && log.lock().unwrap().len() == 6
         );
-
-        // 404 -> None in 1 request
         let (ep, log) = serve_object(body, "x".into(), |_, _| Answer::NotFound);
         assert!(run_get(ep).unwrap().is_none() && log.lock().unwrap().len() == 1);
     }
 
     #[test]
     fn r2_listing_and_response_helpers_contract() {
-        // Listing pagination, ETag unquoting, get_options, response length & status helpers
         let (e1, t1) = parse_listing(
             "<ListBucketResult><Contents><Key>a</Key><Size>10</Size></Contents><Contents><Key>b</Key><Size>25</Size></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>dG9rZW4=</NextContinuationToken></ListBucketResult>",
         );
@@ -4099,7 +4097,6 @@ mod tests {
                 ("b", 4, "92eb5ffee6ae2fec3ad71c777531578f")
             ]
         );
-
         let first = get_options(0, None);
         assert!(
             first.contains("max-time = \"4696\"")
@@ -4148,16 +4145,6 @@ mod tests {
     #[test]
     fn r2_sigv4_canonical_query_and_payload_hash_contract() {
         use super::{PAYLOAD_HASH_HEADER, curl_config, listing_query};
-        let config_headers = |cfg: &str| -> Vec<(String, String)> {
-            cfg.lines()
-                .filter_map(|l| {
-                    l.strip_prefix("header = \"")?
-                        .strip_suffix('"')?
-                        .split_once(':')
-                })
-                .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string()))
-                .collect()
-        };
         let settings = made_up_r2_settings(Some("k2"));
         let tok = "1/made up+token=";
         for (prefix, token, exp) in [
@@ -4198,8 +4185,8 @@ mod tests {
                 &settings,
                 &settings.r2.url(&q),
                 "",
-                std::path::Path::new("/m/b"),
-                std::path::Path::new("/m/h"),
+                Path::new("/m/b"),
+                Path::new("/m/h"),
             );
             assert!(
                 config_headers(&cfg)
@@ -4207,7 +4194,6 @@ mod tests {
                     .any(|(n, v)| n == "x-amz-content-sha256" && v == "UNSIGNED-PAYLOAD")
             );
         }
-
         assert_eq!(
             PAYLOAD_HASH_HEADER,
             "x-amz-content-sha256: UNSIGNED-PAYLOAD"
@@ -4217,26 +4203,16 @@ mod tests {
     #[test]
     fn r2_sigv4_put_new_payload_hash_contract() {
         use super::{curl_config, put_new_options};
-        let config_headers = |cfg: &str| -> Vec<(String, String)> {
-            cfg.lines()
-                .filter_map(|l| {
-                    l.strip_prefix("header = \"")?
-                        .strip_suffix('"')?
-                        .split_once(':')
-                })
-                .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string()))
-                .collect()
-        };
         let settings = made_up_r2_settings(Some("k2"));
-        let put = put_new_options(&settings, std::path::Path::new("/m/sealed.gpg"), "ab12");
+        let put = put_new_options(&settings, Path::new("/m/sealed.gpg"), "ab12");
         assert!(put.contains("header = \"If-None-Match: *\"\n"));
         for options in ["", "head\n", put.as_str()] {
             let cfg = curl_config(
                 &settings,
                 &settings.r2.url("store/manifests/x.json.gpg"),
                 options,
-                std::path::Path::new("/m/b"),
-                std::path::Path::new("/m/h"),
+                Path::new("/m/b"),
+                Path::new("/m/h"),
             );
             let hdrs = config_headers(&cfg);
             let hashes: Vec<&str> = hdrs

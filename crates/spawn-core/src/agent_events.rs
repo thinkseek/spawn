@@ -691,6 +691,28 @@ fn non_empty_str(val: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+fn str_at<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get(key).and_then(Value::as_str)
+}
+
+fn first_str(val: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        non_empty_str(if k.starts_with('/') {
+            val.pointer(k)
+        } else {
+            val.get(*k)
+        })
+    })
+}
+
+fn clean_field(val: &Value, key: &str) -> String {
+    clean_summary(str_at(val, key).unwrap_or_default())
+}
+
+fn clean_val(val: Option<&Value>) -> String {
+    val.map_or_else(String::new, |v| clean_summary(&v.to_string()))
+}
+
 fn timestamp_ms_from_value(val: &Value) -> Option<i64> {
     for key in ["timestamp", "created_at", "started_at", "completed_at"] {
         if let Some(raw) = val.get(key) {
@@ -717,52 +739,51 @@ fn fnv1a_hex(text: &str) -> String {
 }
 
 fn classify_json_line(obj: &Value) -> Option<SniffedSessionMeta> {
-    let typ = obj.get("type").and_then(Value::as_str);
+    const CLAUDE_TYPES: &[&str] = &[
+        "custom-title",
+        "atis-latch",
+        "tools-used",
+        "user",
+        "assistant",
+        "cost-state",
+        "queue-operation",
+        "api-request",
+        "api-request-shape",
+        "api-request-blob",
+        "last-prompt",
+        "attachment",
+        "system",
+    ];
+    let typ = str_at(obj, "type");
+    let ts = timestamp_ms_from_value(obj);
+    let mk = |format, native_session_id, cwd| {
+        Some(SniffedSessionMeta {
+            format,
+            native_session_id,
+            cwd,
+            timestamp_ms: ts,
+        })
+    };
     if matches!(
         typ,
         Some("session_meta" | "turn_context" | "event_msg" | "response_item" | "world_state")
-    ) && obj.get("payload").is_some_and(Value::is_object)
+    ) && let Some(p) = obj.get("payload").filter(|v| v.is_object())
     {
-        let payload = obj.get("payload");
-        let sid = non_empty_str(payload.and_then(|p| p.get("session_id").or_else(|| p.get("id"))))
-            .or_else(|| non_empty_str(obj.get("session_id")));
-        let cwd = non_empty_str(payload.and_then(|p| {
-            p.get("cwd")
-                .or_else(|| p.pointer("/runtime_workspace_roots/0"))
-        }));
-        return Some(SniffedSessionMeta {
-            format: SessionFileFormat::CodexRolloutJsonl,
-            native_session_id: sid,
-            cwd,
-            timestamp_ms: timestamp_ms_from_value(obj),
-        });
+        return mk(
+            SessionFileFormat::CodexRolloutJsonl,
+            first_str(p, &["session_id", "id"]).or_else(|| non_empty_str(obj.get("session_id"))),
+            first_str(p, &["cwd", "/runtime_workspace_roots/0"]),
+        );
     }
-    if matches!(
-        typ,
-        Some(
-            "custom-title"
-                | "atis-latch"
-                | "tools-used"
-                | "user"
-                | "assistant"
-                | "cost-state"
-                | "queue-operation"
-                | "api-request"
-                | "api-request-shape"
-                | "api-request-blob"
-                | "last-prompt"
-                | "attachment"
-                | "system"
-        )
-    ) && (obj.get("sessionId").is_some()
-        || (typ == Some("system") && obj.get("retryAttempt").is_some()))
+    if typ.is_some_and(|t| CLAUDE_TYPES.contains(&t))
+        && (obj.get("sessionId").is_some()
+            || (typ == Some("system") && obj.get("retryAttempt").is_some()))
     {
-        return Some(SniffedSessionMeta {
-            format: SessionFileFormat::ClaudeJsonl,
-            native_session_id: non_empty_str(obj.get("sessionId")),
-            cwd: non_empty_str(obj.get("cwd")),
-            timestamp_ms: timestamp_ms_from_value(obj),
-        });
+        return mk(
+            SessionFileFormat::ClaudeJsonl,
+            first_str(obj, &["sessionId"]),
+            first_str(obj, &["cwd"]),
+        );
     }
     if matches!(
         typ,
@@ -770,45 +791,33 @@ fn classify_json_line(obj: &Value) -> Option<SniffedSessionMeta> {
     ) && obj.get("step_index").is_some()
         && obj.get("created_at").is_some()
     {
-        return Some(SniffedSessionMeta {
-            format: SessionFileFormat::AgyFullJsonl,
-            native_session_id: non_empty_str(obj.get("session_id")),
-            cwd: None,
-            timestamp_ms: timestamp_ms_from_value(obj),
-        });
+        return mk(
+            SessionFileFormat::AgyFullJsonl,
+            first_str(obj, &["session_id"]),
+            None,
+        );
     }
     if obj.get("sessionID").is_some()
         || (obj.get("part").is_some_and(Value::is_object) && obj.get("type").is_some())
     {
-        return Some(SniffedSessionMeta {
-            format: SessionFileFormat::OpenCodeJsonl,
-            native_session_id: non_empty_str(
-                obj.get("sessionID")
-                    .or_else(|| obj.pointer("/part/sessionID")),
-            ),
-            cwd: non_empty_str(obj.get("cwd").or_else(|| obj.pointer("/part/cwd"))),
-            timestamp_ms: timestamp_ms_from_value(obj),
-        });
+        return mk(
+            SessionFileFormat::OpenCodeJsonl,
+            first_str(obj, &["sessionID", "/part/sessionID"]),
+            first_str(obj, &["cwd", "/part/cwd"]),
+        );
     }
-    let has_discriminant = obj
-        .get("type")
-        .or_else(|| obj.get("event"))
-        .or_else(|| obj.get("kind"))
-        .is_some_and(Value::is_string);
-    let has_agent_field = ["role", "message", "tool", "tool_name", "usage", "turn_id"]
+    let has_disc = ["type", "event", "kind"]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(Value::is_string));
+    let has_agent = ["role", "message", "tool", "tool_name", "usage", "turn_id"]
         .iter()
         .any(|k| obj.get(*k).is_some());
-    if has_discriminant && has_agent_field {
-        return Some(SniffedSessionMeta {
-            format: SessionFileFormat::GenericJsonl,
-            native_session_id: non_empty_str(
-                obj.get("session_id")
-                    .or_else(|| obj.get("sessionId"))
-                    .or_else(|| obj.get("thread_id")),
-            ),
-            cwd: non_empty_str(obj.get("cwd")),
-            timestamp_ms: timestamp_ms_from_value(obj),
-        });
+    if has_disc && has_agent {
+        return mk(
+            SessionFileFormat::GenericJsonl,
+            first_str(obj, &["session_id", "sessionId", "thread_id"]),
+            first_str(obj, &["cwd"]),
+        );
     }
     None
 }
@@ -866,22 +875,17 @@ fn stable_line_fallback(prefix: &str, ts: Option<i64>, raw_line: &str) -> String
     }
 }
 
-struct LineEventCtx<'a> {
+struct LineCtx<'a> {
     ts: Option<i64>,
-    line_key: &'a str,
+    key: &'a str,
     sid: Option<String>,
     addr: Option<&'a str>,
+    out: &'a mut Vec<FusedAgentEvent>,
 }
 
-impl LineEventCtx<'_> {
-    fn push_key(
-        &self,
-        out: &mut Vec<FusedAgentEvent>,
-        key: &CanonicalEventKey,
-        ts: Option<i64>,
-        kind: FusedEventKind,
-    ) {
-        out.push(FusedAgentEvent {
+impl LineCtx<'_> {
+    fn push(&mut self, key: &CanonicalEventKey, ts: Option<i64>, kind: FusedEventKind) {
+        self.out.push(FusedAgentEvent {
             canonical_key: key.canonical_string(),
             timestamp_ms: ts,
             fidelity: EventFidelity::SessionEnriched,
@@ -892,33 +896,49 @@ impl LineEventCtx<'_> {
         });
     }
 
-    fn push_rec(&self, out: &mut Vec<FusedAgentEvent>, source_id: String, kind: FusedEventKind) {
-        self.push_rec_at(out, self.ts, source_id, kind);
+    fn sub(&self, suffix: &str) -> String {
+        format!("{}:{suffix}", self.key)
     }
 
-    fn push_rec_at(
-        &self,
-        out: &mut Vec<FusedAgentEvent>,
-        ts: Option<i64>,
-        source_id: String,
-        kind: FusedEventKind,
-    ) {
-        self.push_key(
-            out,
-            &CanonicalEventKey::NativeRecord { source_id },
-            ts,
-            kind,
-        );
+    fn rec(&mut self, id: String, kind: FusedEventKind) {
+        self.rec_at(self.ts, id, kind);
     }
 
-    fn push_tool(
-        &self,
-        out: &mut Vec<FusedAgentEvent>,
-        ts: Option<i64>,
-        phase: ToolPhase,
-        fallback: String,
-        kind: FusedEventKind,
-    ) {
+    fn rec_at(&mut self, ts: Option<i64>, source_id: String, kind: FusedEventKind) {
+        self.push(&CanonicalEventKey::NativeRecord { source_id }, ts, kind);
+    }
+
+    fn user(&mut self, id: String, summary: String) {
+        if !summary.is_empty() {
+            self.rec(id, FusedEventKind::UserInput { summary });
+        }
+    }
+
+    fn assistant(&mut self, ts: Option<i64>, id: String, summary: String) {
+        if !summary.is_empty() {
+            self.rec_at(ts, id, FusedEventKind::AssistantMessage { summary });
+        }
+    }
+
+    fn think(&mut self, id: String, summary: String, duration_ms: Option<u64>) {
+        if !summary.is_empty() {
+            self.rec(
+                id,
+                FusedEventKind::Thinking {
+                    summary,
+                    duration_ms,
+                },
+            );
+        }
+    }
+
+    fn err(&mut self, ts: Option<i64>, id: String, message: String) {
+        if !message.is_empty() {
+            self.rec_at(ts, id, FusedEventKind::ErrorObserved { message });
+        }
+    }
+
+    fn tool(&mut self, ts: Option<i64>, phase: ToolPhase, fallback: String, kind: FusedEventKind) {
         let tool_id = match &kind {
             FusedEventKind::ToolStarted { tool_call_id, .. }
             | FusedEventKind::ToolCompleted { tool_call_id, .. } => tool_call_id.as_deref(),
@@ -933,29 +953,39 @@ impl LineEventCtx<'_> {
                 phase,
             },
         );
-        self.push_key(out, &key, ts, kind);
+        self.push(&key, ts, kind);
     }
 
-    fn push_usage(
-        &self,
-        out: &mut Vec<FusedAgentEvent>,
-        source_id: String,
-        model: Option<String>,
-        tokens: (u64, u64, u64, u64),
-        cumulative: bool,
-    ) {
-        let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) = tokens;
-        if tokens != (0, 0, 0, 0) {
-            self.push_rec(
-                out,
-                source_id,
+    fn tool_start(&mut self, fallback: String, id: Option<String>, name: String, summary: String) {
+        let kind = FusedEventKind::ToolStarted {
+            tool_call_id: id,
+            tool_name: name,
+            summary,
+        };
+        self.tool(self.ts, ToolPhase::Started, fallback, kind);
+    }
+
+    fn usage(&mut self, id: String, model: Option<String>, u: &Value, keys: [&str; 4]) {
+        let t = (
+            u64_field(u, keys[0]),
+            u64_field(u, keys[1]),
+            u64_field(u, keys[2]),
+            if keys[3].is_empty() {
+                0
+            } else {
+                u64_field(u, keys[3])
+            },
+        );
+        if t != (0, 0, 0, 0) {
+            self.rec(
+                id,
                 FusedEventKind::UsageRecorded {
                     model,
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens,
-                    cache_write_tokens,
-                    cumulative,
+                    input_tokens: t.0,
+                    output_tokens: t.1,
+                    cache_read_tokens: t.2,
+                    cache_write_tokens: t.3,
+                    cumulative: false,
                 },
             );
         }
@@ -968,237 +998,168 @@ fn u64_field(val: &Value, key: &str) -> u64 {
 
 fn parse_claude_line(
     obj: &Value,
-    raw_line: &str,
+    raw: &str,
     addr: Option<&str>,
-    fallback_sid: Option<&str>,
-) -> Vec<FusedAgentEvent> {
-    let mut out = Vec::new();
+    fb_sid: Option<&str>,
+    out: &mut Vec<FusedAgentEvent>,
+) {
     let ts = timestamp_ms_from_value(obj);
-    let sid = non_empty_str(obj.get("sessionId")).or_else(|| fallback_sid.map(str::to_string));
-    let base_key = non_empty_str(obj.get("uuid"))
-        .unwrap_or_else(|| stable_line_fallback("claude", ts, raw_line));
-    let ctx = LineEventCtx {
+    let sid = first_str(obj, &["sessionId"]).or_else(|| fb_sid.map(str::to_string));
+    let key = first_str(obj, &["uuid"]).unwrap_or_else(|| stable_line_fallback("claude", ts, raw));
+    let mut c = LineCtx {
         ts,
-        line_key: &base_key,
+        key: &key,
         sid,
         addr,
+        out,
     };
-
-    match obj.get("type").and_then(Value::as_str) {
-        Some("user") => parse_claude_user(obj, &ctx, &mut out),
-        Some("assistant") => parse_claude_assistant(obj, &ctx, &mut out),
-        Some("system") => parse_claude_system(obj, &ctx, &mut out),
+    match str_at(obj, "type") {
+        Some("user") => parse_claude_user(obj, &mut c),
+        Some("assistant") => parse_claude_assistant(obj, &mut c),
+        Some("system") => parse_claude_system(obj, &mut c),
         Some("cost-state") => {
             if let Some(usage) = parse_claude_cost_usage(obj) {
-                ctx.push_rec(&mut out, "claude:cost-state".to_string(), usage);
+                c.rec("claude:cost-state".into(), usage);
             }
         }
         _ => {}
     }
-    out
 }
 
-fn parse_claude_system(obj: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
+fn parse_claude_system(obj: &Value, c: &mut LineCtx<'_>) {
     let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) else {
         return;
     };
-    let raw_msg = non_empty_str(
-        err_val
-            .get("formatted")
-            .or_else(|| err_val.get("message"))
-            .or(Some(err_val)),
-    )
-    .unwrap_or_else(|| clean_summary(&err_val.to_string()));
+    let raw_msg = first_str(err_val, &["formatted", "message"])
+        .or_else(|| non_empty_str(Some(err_val)))
+        .unwrap_or_else(|| clean_summary(&err_val.to_string()));
     if raw_msg.is_empty() {
         return;
     }
-    let status_part = err_val
+    let status = err_val
         .get("status")
         .and_then(Value::as_i64)
-        .map(|s| format!("status={s} "))
-        .unwrap_or_default();
-    let retry_part = match (
+        .map_or_else(String::new, |s| format!("status={s} "));
+    let retry = match (
         obj.get("retryAttempt").and_then(Value::as_u64),
         obj.get("maxRetries").and_then(Value::as_u64),
     ) {
         (Some(a), Some(m)) => format!("(retry {a}/{m}) "),
         _ => String::new(),
     };
-    let message = clean_summary(&format!("{status_part}{retry_part}{raw_msg}"));
-    if !message.is_empty() {
-        ctx.push_rec(
-            out,
-            format!("{}:sys_err", ctx.line_key),
-            FusedEventKind::ErrorObserved { message },
-        );
-    }
+    let msg = clean_summary(&format!("{status}{retry}{raw_msg}"));
+    c.err(c.ts, c.sub("sys_err"), msg);
 }
 
 fn extract_text_content(val: Option<&Value>) -> String {
     match val {
         Some(Value::String(s)) => clean_summary(s),
         Some(Value::Array(items)) => {
-            let joined: Vec<&str> = items
+            let parts: Vec<&str> = items
                 .iter()
-                .filter_map(|item| item.get("text").or_else(|| item.get("input_text")))
-                .filter_map(Value::as_str)
+                .filter_map(|i| {
+                    i.get("text")
+                        .or_else(|| i.get("input_text"))
+                        .and_then(Value::as_str)
+                })
                 .collect();
-            clean_summary(&joined.join(" "))
+            clean_summary(&parts.join(" "))
         }
         _ => String::new(),
     }
 }
 
-fn parse_claude_user(obj: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
+fn parse_claude_user(obj: &Value, c: &mut LineCtx<'_>) {
     let Some(content) = obj.pointer("/message/content") else {
         return;
     };
     if let Value::String(text) = content {
-        let summary = clean_summary(text);
-        if !summary.is_empty() {
-            ctx.push_rec(
-                out,
-                ctx.line_key.to_string(),
-                FusedEventKind::UserInput { summary },
-            );
-        }
+        c.user(c.key.to_string(), clean_summary(text));
         return;
     }
     let Some(blocks) = content.as_array() else {
         return;
     };
-    let mut text_parts = Vec::new();
-    for block in blocks {
-        match block.get("type").and_then(Value::as_str) {
+    let mut texts = Vec::new();
+    for b in blocks {
+        match str_at(b, "type") {
             Some("tool_result") => {
-                if let Some(id) = non_empty_str(block.get("tool_use_id")) {
-                    let is_err = block.get("is_error").and_then(Value::as_bool) == Some(true);
-                    let summary = extract_text_content(block.get("content"));
-                    ctx.push_tool(
-                        out,
-                        ctx.ts,
-                        ToolPhase::Completed,
-                        String::new(),
-                        FusedEventKind::ToolCompleted {
-                            tool_call_id: Some(id),
-                            tool_name: String::new(),
-                            ok: !is_err,
-                            duration_ms: None,
-                            summary,
-                        },
-                    );
+                if let Some(id) = first_str(b, &["tool_use_id"]) {
+                    let ok = b.get("is_error").and_then(Value::as_bool) != Some(true);
+                    let kind = FusedEventKind::ToolCompleted {
+                        tool_call_id: Some(id),
+                        tool_name: String::new(),
+                        ok,
+                        duration_ms: None,
+                        summary: extract_text_content(b.get("content")),
+                    };
+                    c.tool(c.ts, ToolPhase::Completed, String::new(), kind);
                 }
             }
             Some("text") | None => {
-                if let Some(text) = block.get("text").and_then(Value::as_str) {
-                    text_parts.push(text);
+                if let Some(t) = str_at(b, "text") {
+                    texts.push(t);
                 }
             }
             _ => {}
         }
     }
-    let combined = clean_summary(&text_parts.join(" "));
-    if !combined.is_empty() {
-        ctx.push_rec(
-            out,
-            format!("{}:user", ctx.line_key),
-            FusedEventKind::UserInput { summary: combined },
-        );
-    }
+    c.user(c.sub("user"), clean_summary(&texts.join(" ")));
 }
 
-fn parse_claude_assistant(obj: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
-    let model = non_empty_str(
-        obj.pointer("/message/model")
-            .or_else(|| obj.get("requestedModel")),
-    );
-    let message_id = non_empty_str(obj.pointer("/message/id"));
-    let thinking_ms = obj.get("thinkingDurationMs").and_then(Value::as_u64);
+fn parse_claude_assistant(obj: &Value, c: &mut LineCtx<'_>) {
+    let model = first_str(obj, &["/message/model", "requestedModel"]);
+    let mid = first_str(obj, &["/message/id"]);
+    let think_ms = obj.get("thinkingDurationMs").and_then(Value::as_u64);
+    let mkey = |c: &LineCtx<'_>, tag: &str| {
+        mid.as_deref()
+            .map_or_else(|| c.sub(tag), |m| format!("claude:msg:{m}:{tag}"))
+    };
     if let Some(blocks) = obj.pointer("/message/content").and_then(Value::as_array) {
-        let block_summary = |b: &Value, key: &str| {
-            clean_summary(b.get(key).and_then(Value::as_str).unwrap_or_default())
-        };
-        for (idx, block) in blocks.iter().enumerate() {
-            match block.get("type").and_then(Value::as_str) {
-                Some("thinking") => {
-                    let summary = block_summary(block, "thinking");
-                    if !summary.is_empty() {
-                        ctx.push_rec(
-                            out,
-                            format!("{}:think:{idx}", ctx.line_key),
-                            FusedEventKind::Thinking {
-                                summary,
-                                duration_ms: thinking_ms,
-                            },
-                        );
-                    }
-                }
+        for (i, b) in blocks.iter().enumerate() {
+            match str_at(b, "type") {
+                Some("thinking") => c.think(
+                    format!("{}:think:{i}", c.key),
+                    clean_field(b, "thinking"),
+                    think_ms,
+                ),
                 Some("text") => {
-                    let summary = block_summary(block, "text");
-                    if !summary.is_empty() {
-                        ctx.push_rec(
-                            out,
-                            format!("{}:text:{idx}", ctx.line_key),
-                            FusedEventKind::AssistantMessage { summary },
-                        );
-                    }
+                    c.assistant(c.ts, format!("{}:text:{i}", c.key), clean_field(b, "text"));
                 }
-                Some("tool_use") => {
-                    let tool_name =
-                        non_empty_str(block.get("name")).unwrap_or_else(|| "tool".into());
-                    let tool_call_id = non_empty_str(block.get("id"));
-                    let summary = block
-                        .get("input")
-                        .map(|v| clean_summary(&v.to_string()))
-                        .unwrap_or_default();
-                    ctx.push_tool(
-                        out,
-                        ctx.ts,
-                        ToolPhase::Started,
-                        format!("{}:tool:{idx}", ctx.line_key),
-                        FusedEventKind::ToolStarted {
-                            tool_call_id,
-                            tool_name,
-                            summary,
-                        },
-                    );
-                }
+                Some("tool_use") => c.tool_start(
+                    format!("{}:tool:{i}", c.key),
+                    first_str(b, &["id"]),
+                    first_str(b, &["name"]).unwrap_or_else(|| "tool".into()),
+                    clean_val(b.get("input")),
+                ),
                 _ => {}
             }
         }
     }
-    if let Some(usage) = obj.pointer("/message/usage") {
-        let source_id = message_id.as_deref().map_or_else(
-            || format!("{}:usage", ctx.line_key),
-            |mid| format!("claude:msg:{mid}:usage"),
-        );
-        ctx.push_usage(
-            out,
-            source_id,
+    if let Some(u) = obj.pointer("/message/usage") {
+        let k = mkey(c, "usage");
+        c.usage(
+            k,
             model,
-            (
-                u64_field(usage, "input_tokens"),
-                u64_field(usage, "output_tokens"),
-                u64_field(usage, "cache_read_input_tokens"),
-                u64_field(usage, "cache_creation_input_tokens"),
-            ),
-            false,
+            u,
+            [
+                "input_tokens",
+                "output_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            ],
         );
     }
-    if let Some(reason @ ("end_turn" | "max_tokens")) =
+    if let Some(r @ ("end_turn" | "max_tokens")) =
         obj.pointer("/message/stop_reason").and_then(Value::as_str)
     {
-        let stop_source = message_id.as_deref().map_or_else(
-            || format!("{}:stop", ctx.line_key),
-            |mid| format!("claude:msg:{mid}:stop"),
-        );
-        ctx.push_rec(
-            out,
-            stop_source,
+        let k = mkey(c, "stop");
+        c.rec(
+            k,
             FusedEventKind::TurnCompleted {
-                turn_id: message_id,
-                duration_ms: thinking_ms,
-                error: (reason == "max_tokens").then(|| "max_tokens".to_string()),
+                turn_id: mid,
+                duration_ms: think_ms,
+                error: (r == "max_tokens").then(|| "max_tokens".into()),
             },
         );
     }
@@ -1206,115 +1167,96 @@ fn parse_claude_assistant(obj: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<Fus
 
 fn parse_claude_cost_usage(obj: &Value) -> Option<FusedEventKind> {
     let models = obj.get("modelUsage")?.as_object()?;
-    let (mut input, mut output, mut cache_read, mut cache_write) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let (mut input, mut output, mut cr, mut cw) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut first_model = None;
     for (name, stats) in models {
         first_model.get_or_insert_with(|| name.clone());
         input = input.saturating_add(u64_field(stats, "inputTokens"));
         output = output.saturating_add(u64_field(stats, "outputTokens"));
-        cache_read = cache_read.saturating_add(u64_field(stats, "cacheReadInputTokens"));
-        cache_write = cache_write.saturating_add(u64_field(stats, "cacheCreationInputTokens"));
+        cr = cr.saturating_add(u64_field(stats, "cacheReadInputTokens"));
+        cw = cw.saturating_add(u64_field(stats, "cacheCreationInputTokens"));
     }
-    ((input, output, cache_read, cache_write) != (0, 0, 0, 0)).then_some(
-        FusedEventKind::UsageRecorded {
-            model: first_model,
-            input_tokens: input,
-            output_tokens: output,
-            cache_read_tokens: cache_read,
-            cache_write_tokens: cache_write,
-            cumulative: true,
-        },
-    )
+    ((input, output, cr, cw) != (0, 0, 0, 0)).then_some(FusedEventKind::UsageRecorded {
+        model: first_model,
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cr,
+        cache_write_tokens: cw,
+        cumulative: true,
+    })
 }
 
 fn parse_codex_rollout_line(
     obj: &Value,
-    raw_line: &str,
+    raw: &str,
     addr: Option<&str>,
-    fallback_sid: Option<&str>,
-) -> Vec<FusedAgentEvent> {
-    let mut out = Vec::new();
+    fb_sid: Option<&str>,
+    out: &mut Vec<FusedAgentEvent>,
+) {
+    let Some(p) = obj.get("payload") else { return };
     let ts = timestamp_ms_from_value(obj);
-    let Some(p) = obj.get("payload") else {
-        return out;
-    };
-    let sid = non_empty_str(p.get("session_id").or_else(|| p.get("id")))
-        .or_else(|| fallback_sid.map(str::to_string));
-    let line_id = obj.get("ordinal").and_then(Value::as_u64).map_or_else(
-        || stable_line_fallback("codex", ts, raw_line),
-        |n| format!("codex:o{n}:{}", fnv1a_hex(raw_line)),
+    let sid = first_str(p, &["session_id", "id"]).or_else(|| fb_sid.map(str::to_string));
+    let key = obj.get("ordinal").and_then(Value::as_u64).map_or_else(
+        || stable_line_fallback("codex", ts, raw),
+        |n| format!("codex:o{n}:{}", fnv1a_hex(raw)),
     );
-    let ctx = LineEventCtx {
+    let mut c = LineCtx {
         ts,
-        line_key: &line_id,
+        key: &key,
         sid,
         addr,
+        out,
     };
-
-    match obj.get("type").and_then(Value::as_str) {
+    match str_at(obj, "type") {
         Some(tag @ ("session_meta" | "turn_context")) => {
-            let (suffix, cli_version, model) = if tag == "session_meta" {
+            let (suf, ver, model) = if tag == "session_meta" {
                 (
                     "meta",
-                    non_empty_str(p.get("cli_version")),
-                    non_empty_str(p.get("model_provider")),
+                    first_str(p, &["cli_version"]),
+                    first_str(p, &["model_provider"]),
                 )
             } else {
-                ("ctx", None, non_empty_str(p.get("model")))
+                ("ctx", None, first_str(p, &["model"]))
             };
-            ctx.push_rec(
-                &mut out,
-                format!("{line_id}:{suffix}"),
+            let k = c.sub(suf);
+            c.rec(
+                k,
                 FusedEventKind::SessionMeta {
-                    engine: Some("codex".to_string()),
-                    cli_version,
-                    cwd: non_empty_str(
-                        p.get("cwd")
-                            .or_else(|| p.pointer("/runtime_workspace_roots/0")),
-                    ),
+                    engine: Some("codex".into()),
+                    cli_version: ver,
+                    cwd: first_str(p, &["cwd", "/runtime_workspace_roots/0"]),
                     model,
                 },
             );
         }
-        Some("event_msg") => parse_codex_event_msg(p, &ctx, &mut out),
-        Some("response_item") => parse_codex_response_item(p, &ctx, &mut out),
+        Some("event_msg") => parse_codex_event_msg(p, &mut c),
+        Some("response_item") => parse_codex_response_item(p, &mut c),
         _ => {}
     }
-    out
 }
 
 fn extract_codex_error_text(val: Option<&Value>) -> Option<String> {
     let err = val.filter(|v| !v.is_null())?;
-    let raw = non_empty_str(
-        err.get("message")
-            .or_else(|| err.get("codex_error_info"))
-            .or(Some(err)),
-    )
-    .unwrap_or_else(|| err.to_string());
+    let raw = first_str(err, &["message", "codex_error_info"])
+        .or_else(|| non_empty_str(Some(err)))
+        .unwrap_or_else(|| err.to_string());
     let cleaned = clean_summary(&raw);
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-fn parse_codex_event_msg(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
-    let turn_id = non_empty_str(p.get("turn_id").or_else(|| p.get("root_turn_id")));
-    let ts = ctx.ts.or_else(|| timestamp_ms_from_value(p));
-    match p.get("type").and_then(Value::as_str) {
-        Some("task_started") => ctx.push_rec_at(
-            out,
+fn parse_codex_event_msg(p: &Value, c: &mut LineCtx<'_>) {
+    let turn_id = first_str(p, &["turn_id", "root_turn_id"]);
+    let ts = c.ts.or_else(|| timestamp_ms_from_value(p));
+    let tkey = |tag: &str| format!("codex:{tag}:{}", turn_id.as_deref().unwrap_or(c.key));
+    match str_at(p, "type") {
+        Some("task_started") => c.rec_at(
             ts,
-            format!(
-                "codex:turn_start:{}",
-                turn_id.as_deref().unwrap_or(ctx.line_key)
-            ),
+            tkey("turn_start"),
             FusedEventKind::TurnStarted { turn_id },
         ),
-        Some("task_complete" | "turn_complete") => ctx.push_rec_at(
-            out,
+        Some("task_complete" | "turn_complete") => c.rec_at(
             ts,
-            format!(
-                "codex:turn_end:{}",
-                turn_id.as_deref().unwrap_or(ctx.line_key)
-            ),
+            tkey("turn_end"),
             FusedEventKind::TurnCompleted {
                 turn_id,
                 duration_ms: p.get("duration_ms").and_then(Value::as_u64),
@@ -1322,227 +1264,144 @@ fn parse_codex_event_msg(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedA
             },
         ),
         Some("user_message") => {
-            let summary = clean_summary(
-                p.get("message")
-                    .or_else(|| p.get("text"))
-                    .and_then(Value::as_str)
+            let txt = clean_summary(
+                str_at(p, "message")
+                    .or_else(|| str_at(p, "text"))
                     .unwrap_or_default(),
             );
-            if !summary.is_empty() {
-                ctx.push_rec(
-                    out,
-                    format!("{}:user", ctx.line_key),
-                    FusedEventKind::UserInput { summary },
-                );
-            }
+            c.user(c.sub("user"), txt);
         }
         Some("token_count") => {
             if let Some(u) = p
                 .pointer("/info/last_token_usage")
                 .or_else(|| p.get("last_token_usage"))
             {
-                ctx.push_usage(
-                    out,
-                    format!("{}:tokens", ctx.line_key),
-                    non_empty_str(p.get("model")),
-                    (
-                        u64_field(u, "input_tokens"),
-                        u64_field(u, "output_tokens"),
-                        u64_field(u, "cached_input_tokens"),
-                        0,
-                    ),
-                    false,
+                c.usage(
+                    c.sub("tokens"),
+                    first_str(p, &["model"]),
+                    u,
+                    ["input_tokens", "output_tokens", "cached_input_tokens", ""],
                 );
             }
         }
         Some("error" | "stream_error") => {
-            let message = extract_codex_error_text(p.get("message").or_else(|| p.get("error")))
-                .unwrap_or_else(|| "codex error".to_string());
-            ctx.push_rec(
-                out,
-                format!("{}:err", ctx.line_key),
-                FusedEventKind::ErrorObserved { message },
-            );
+            let msg = extract_codex_error_text(p.get("message").or_else(|| p.get("error")))
+                .unwrap_or_else(|| "codex error".into());
+            c.err(c.ts, c.sub("err"), msg);
         }
-        Some("item_completed") => parse_codex_item_completed(p, ctx, out),
+        Some("item_completed") => parse_codex_item_completed(p, c),
         _ => {}
     }
 }
 
-fn parse_codex_item_completed(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
-    let Some(item) = p.get("item") else {
+fn parse_codex_item_completed(p: &Value, c: &mut LineCtx<'_>) {
+    let (Some(item), Some(kind)) = (
+        p.get("item"),
+        p.pointer("/item/type").and_then(Value::as_str),
+    ) else {
         return;
     };
-    let Some(kind) = item.get("type").and_then(Value::as_str) else {
-        return;
-    };
-    let item_ts = p.get("completed_at_ms").and_then(Value::as_i64).or(ctx.ts);
-    let duration_ms = item.get("duration_ms").and_then(Value::as_u64).or_else(|| {
+    let ts = p.get("completed_at_ms").and_then(Value::as_i64).or(c.ts);
+    let dur = item.get("duration_ms").and_then(Value::as_u64).or_else(|| {
         p.get("started_at_ms")
             .and_then(Value::as_i64)
-            .zip(item_ts)
+            .zip(ts)
             .and_then(|(s, e)| u64::try_from(e.saturating_sub(s)).ok())
     });
-    let item_id = non_empty_str(item.get("id"));
+    let item_id = first_str(item, &["id"]);
     match kind {
         "agent_message" | "assistant_message" => {
-            let from_content = extract_text_content(item.get("content"));
-            let summary = if from_content.is_empty() {
+            let s = extract_text_content(item.get("content"));
+            let summary = if s.is_empty() {
                 clean_summary(
-                    item.get("text")
-                        .or_else(|| item.get("message"))
-                        .and_then(Value::as_str)
+                    str_at(item, "text")
+                        .or_else(|| str_at(item, "message"))
                         .unwrap_or_default(),
                 )
             } else {
-                from_content
+                s
             };
-            if !summary.is_empty() {
-                ctx.push_rec_at(
-                    out,
-                    item_ts,
-                    item_id.unwrap_or_else(|| format!("{}:item", ctx.line_key)),
-                    FusedEventKind::AssistantMessage { summary },
-                );
-            }
+            c.assistant(ts, item_id.unwrap_or_else(|| c.sub("item")), summary);
         }
         "error" => {
-            let message =
-                extract_codex_error_text(item.get("message").or_else(|| item.get("text")))
-                    .unwrap_or_else(|| "codex item error".to_string());
-            ctx.push_rec_at(
-                out,
-                item_ts,
-                item_id.unwrap_or_else(|| format!("{}:item_err", ctx.line_key)),
-                FusedEventKind::ErrorObserved { message },
-            );
+            let msg = extract_codex_error_text(item.get("message").or_else(|| item.get("text")))
+                .unwrap_or_else(|| "codex item error".into());
+            c.err(ts, item_id.unwrap_or_else(|| c.sub("item_err")), msg);
         }
         "command_execution" | "file_change" | "apply_patch" | "mcp_tool_call" | "web_search" => {
             let tool_name = match kind {
-                "command_execution" => "Bash".to_string(),
-                "file_change" | "apply_patch" => "Edit".to_string(),
-                "web_search" => "WebSearch".to_string(),
-                _ => non_empty_str(item.get("tool").or_else(|| item.get("name")))
-                    .unwrap_or_else(|| "mcp".to_string()),
+                "command_execution" => "Bash".into(),
+                "file_change" | "apply_patch" => "Edit".into(),
+                "web_search" => "WebSearch".into(),
+                _ => first_str(item, &["tool", "name"]).unwrap_or_else(|| "mcp".into()),
             };
             let err = item.get("error").filter(|v| !v.is_null());
-            let ok = item.get("status").and_then(Value::as_str) != Some("failed")
+            let ok = str_at(item, "status") != Some("failed")
                 && item
                     .get("exit_code")
                     .and_then(Value::as_i64)
-                    .is_none_or(|c| c == 0)
+                    .is_none_or(|x| x == 0)
                 && err.is_none();
-            let raw_summary = non_empty_str(
-                err.and_then(|e| e.get("message").or(Some(e)))
-                    .or_else(|| item.get("aggregated_output"))
-                    .or_else(|| item.get("command"))
-                    .or_else(|| item.get("path"))
-                    .or_else(|| item.get("query")),
-            )
-            .unwrap_or_else(|| kind.to_string());
-            ctx.push_tool(
-                out,
-                item_ts,
-                ToolPhase::Completed,
-                format!("{}:item_tool", ctx.line_key),
-                FusedEventKind::ToolCompleted {
-                    tool_call_id: item_id,
-                    tool_name,
-                    ok,
-                    duration_ms,
-                    summary: clean_summary(&raw_summary),
-                },
-            );
+            let raw = err
+                .and_then(|e| non_empty_str(e.get("message").or(Some(e))))
+                .or_else(|| first_str(item, &["aggregated_output", "command", "path", "query"]))
+                .unwrap_or_else(|| kind.to_string());
+            let ev = FusedEventKind::ToolCompleted {
+                tool_call_id: item_id,
+                tool_name,
+                ok,
+                duration_ms: dur,
+                summary: clean_summary(&raw),
+            };
+            c.tool(ts, ToolPhase::Completed, c.sub("item_tool"), ev);
         }
         _ => {}
     }
 }
 
-fn parse_codex_response_item(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
-    match p.get("type").and_then(Value::as_str) {
+fn parse_codex_response_item(p: &Value, c: &mut LineCtx<'_>) {
+    match str_at(p, "type") {
         Some("message") => {
-            let role = p.get("role").and_then(Value::as_str).unwrap_or_default();
-            let summary = extract_text_content(p.get("content"));
-            if summary.is_empty() {
-                return;
+            let role = str_at(p, "role").unwrap_or_default();
+            let s = extract_text_content(p.get("content"));
+            let id = first_str(p, &["id"]).unwrap_or_else(|| format!("{}:msg:{role}", c.key));
+            match role {
+                "user" => c.user(id, s),
+                "assistant" => c.assistant(c.ts, id, s),
+                _ => {}
             }
-            let kind = match role {
-                "user" => FusedEventKind::UserInput { summary },
-                "assistant" => FusedEventKind::AssistantMessage { summary },
-                _ => return,
-            };
-            ctx.push_rec(
-                out,
-                non_empty_str(p.get("id"))
-                    .unwrap_or_else(|| format!("{}:msg:{role}", ctx.line_key)),
-                kind,
-            );
         }
         Some("reasoning") => {
-            let summary = clean_summary(
-                p.get("summary")
-                    .or_else(|| p.get("text"))
-                    .map(ToString::to_string)
-                    .unwrap_or_default()
-                    .as_str(),
+            let id = first_str(p, &["id"]).unwrap_or_else(|| c.sub("reason"));
+            c.think(
+                id,
+                clean_val(p.get("summary").or_else(|| p.get("text"))),
+                None,
             );
-            if !summary.is_empty() {
-                ctx.push_rec(
-                    out,
-                    non_empty_str(p.get("id"))
-                        .unwrap_or_else(|| format!("{}:reason", ctx.line_key)),
-                    FusedEventKind::Thinking {
-                        summary,
-                        duration_ms: None,
-                    },
-                );
-            }
         }
-        Some(tag @ ("function_call" | "custom_tool_call" | "local_shell_call")) => {
-            let call_id = non_empty_str(p.get("call_id").or_else(|| p.get("id")));
-            let tool_name = if tag == "local_shell_call" {
-                "Bash".to_string()
+        Some(tag @ ("function_call" | "custom_tool_call" | "local_shell_call")) => c.tool_start(
+            c.sub("call"),
+            first_str(p, &["call_id", "id"]),
+            if tag == "local_shell_call" {
+                "Bash".into()
             } else {
-                non_empty_str(p.get("name")).unwrap_or_else(|| "tool".to_string())
-            };
-            let summary = p
-                .get("arguments")
-                .or_else(|| p.get("input"))
-                .or_else(|| p.get("action"))
-                .map(|v| clean_summary(&v.to_string()))
-                .unwrap_or_default();
-            ctx.push_tool(
-                out,
-                ctx.ts,
-                ToolPhase::Started,
-                format!("{}:call", ctx.line_key),
-                FusedEventKind::ToolStarted {
-                    tool_call_id: call_id,
-                    tool_name,
-                    summary,
-                },
-            );
-        }
+                first_str(p, &["name"]).unwrap_or_else(|| "tool".into())
+            },
+            clean_val(
+                p.get("arguments")
+                    .or_else(|| p.get("input"))
+                    .or_else(|| p.get("action")),
+            ),
+        ),
         Some("function_call_output" | "custom_tool_call_output") => {
-            let call_id = non_empty_str(p.get("call_id").or_else(|| p.get("id")));
-            let summary = p
-                .get("output")
-                .map(|v| clean_summary(&v.to_string()))
-                .unwrap_or_default();
-            let ok = p.get("is_error").and_then(Value::as_bool) != Some(true);
-            ctx.push_tool(
-                out,
-                ctx.ts,
-                ToolPhase::Completed,
-                format!("{}:out", ctx.line_key),
-                FusedEventKind::ToolCompleted {
-                    tool_call_id: call_id,
-                    tool_name: String::new(),
-                    ok,
-                    duration_ms: p.get("duration_ms").and_then(Value::as_u64),
-                    summary,
-                },
-            );
+            let ev = FusedEventKind::ToolCompleted {
+                tool_call_id: first_str(p, &["call_id", "id"]),
+                tool_name: String::new(),
+                ok: p.get("is_error").and_then(Value::as_bool) != Some(true),
+                duration_ms: p.get("duration_ms").and_then(Value::as_u64),
+                summary: clean_val(p.get("output")),
+            };
+            c.tool(c.ts, ToolPhase::Completed, c.sub("out"), ev);
         }
         _ => {}
     }
@@ -1550,221 +1409,137 @@ fn parse_codex_response_item(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<Fu
 
 fn parse_agy_line(
     obj: &Value,
-    raw_line: &str,
+    raw: &str,
     addr: Option<&str>,
-    fallback_sid: Option<&str>,
-) -> Vec<FusedAgentEvent> {
-    let mut out = Vec::new();
+    fb_sid: Option<&str>,
+    out: &mut Vec<FusedAgentEvent>,
+) {
     let ts = timestamp_ms_from_value(obj);
-    let sid = non_empty_str(obj.get("session_id")).or_else(|| fallback_sid.map(str::to_string));
-    let base_key = obj.get("step_index").and_then(Value::as_u64).map_or_else(
-        || stable_line_fallback("agy", ts, raw_line),
+    let sid = first_str(obj, &["session_id"]).or_else(|| fb_sid.map(str::to_string));
+    let key = obj.get("step_index").and_then(Value::as_u64).map_or_else(
+        || stable_line_fallback("agy", ts, raw),
         |s| format!("agy:{s}"),
     );
-    let ctx = LineEventCtx {
+    let mut c = LineCtx {
         ts,
-        line_key: &base_key,
+        key: &key,
         sid,
         addr,
+        out,
     };
-
-    match obj.get("type").and_then(Value::as_str) {
-        Some("USER_INPUT") => {
-            let summary = clean_summary(
-                obj.get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            );
-            if !summary.is_empty() {
-                ctx.push_rec(
-                    &mut out,
-                    base_key.clone(),
-                    FusedEventKind::UserInput { summary },
-                );
-            }
-        }
-        Some("PLANNER_RESPONSE") => parse_agy_planner_response(obj, &ctx, &mut out),
+    let st = || {
+        str_at(obj, "status")
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+    };
+    match str_at(obj, "type") {
+        Some("USER_INPUT") => c.user(key.clone(), clean_field(obj, "content")),
+        Some("PLANNER_RESPONSE") => parse_agy_planner_response(obj, &mut c),
         Some("GENERIC") => {
-            let summary = clean_summary(
-                obj.get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            );
-            if !summary.is_empty() {
-                let status = obj
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_ascii_uppercase();
-                let source = non_empty_str(obj.get("source")).unwrap_or_else(|| "step".to_string());
-                let kind = if status.contains("ERR") || status.contains("FAIL") {
-                    FusedEventKind::ErrorObserved { message: summary }
-                } else if source == "MODEL" {
-                    FusedEventKind::AssistantMessage { summary }
+            let s = clean_field(obj, "content");
+            if !s.is_empty() {
+                let up = st();
+                let src = first_str(obj, &["source"]).unwrap_or_else(|| "step".into());
+                let kind = if up.contains("ERR") || up.contains("FAIL") {
+                    FusedEventKind::ErrorObserved { message: s }
+                } else if src == "MODEL" {
+                    FusedEventKind::AssistantMessage { summary: s }
                 } else {
                     FusedEventKind::ToolCompleted {
                         tool_call_id: None,
-                        tool_name: source,
+                        tool_name: src,
                         ok: true,
                         duration_ms: None,
-                        summary,
+                        summary: s,
                     }
                 };
-                ctx.push_rec(&mut out, format!("{base_key}:generic"), kind);
+                c.rec(c.sub("generic"), kind);
             }
         }
-        Some("CHECKPOINT") => ctx.push_usage(
-            &mut out,
-            format!("{base_key}:checkpoint"),
-            non_empty_str(obj.get("model")),
-            (
-                u64_field(obj, "input_tokens"),
-                u64_field(obj, "output_tokens"),
-                u64_field(obj, "cache_read_tokens"),
-                0,
-            ),
-            false,
+        Some("CHECKPOINT") => c.usage(
+            c.sub("checkpoint"),
+            first_str(obj, &["model"]),
+            obj,
+            ["input_tokens", "output_tokens", "cache_read_tokens", ""],
         ),
         Some("SYSTEM_MESSAGE") => {
-            let status = obj
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_ascii_uppercase();
-            if status.contains("ERR") || status.contains("FAIL") || status.contains("WARN") {
-                let message = clean_summary(
-                    obj.get("content")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                );
-                if !message.is_empty() {
-                    ctx.push_rec(
-                        &mut out,
-                        format!("{base_key}:sys"),
-                        FusedEventKind::ErrorObserved { message },
-                    );
-                }
+            let up = st();
+            if up.contains("ERR") || up.contains("FAIL") || up.contains("WARN") {
+                c.err(ts, c.sub("sys"), clean_field(obj, "content"));
             }
         }
         _ => {}
     }
-    out
 }
 
-fn parse_agy_planner_response(obj: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
-    if let Some(thinking) = obj.get("thinking").and_then(Value::as_str) {
-        let summary = clean_summary(thinking);
-        if !summary.is_empty() {
-            ctx.push_rec(
-                out,
-                format!("{}:think", ctx.line_key),
-                FusedEventKind::Thinking {
-                    summary,
-                    duration_ms: None,
-                },
-            );
-        }
-    }
+fn parse_agy_planner_response(obj: &Value, c: &mut LineCtx<'_>) {
+    c.think(c.sub("think"), clean_field(obj, "thinking"), None);
     if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
-        for (idx, call) in calls.iter().enumerate() {
-            let tool_name = non_empty_str(call.get("name")).unwrap_or_else(|| "tool".to_string());
-            let tool_id = non_empty_str(call.get("id"));
-            let summary = call
-                .get("args")
-                .map(|v| clean_summary(&v.to_string()))
-                .unwrap_or_default();
-            ctx.push_tool(
-                out,
-                ctx.ts,
-                ToolPhase::Started,
-                format!("{}:tool:{idx}", ctx.line_key),
-                FusedEventKind::ToolStarted {
-                    tool_call_id: tool_id,
-                    tool_name,
-                    summary,
-                },
+        for (i, call) in calls.iter().enumerate() {
+            c.tool_start(
+                format!("{}:tool:{i}", c.key),
+                first_str(call, &["id"]),
+                first_str(call, &["name"]).unwrap_or_else(|| "tool".into()),
+                clean_val(call.get("args")),
             );
         }
     }
-    ctx.push_usage(
-        out,
-        format!("{}:usage", ctx.line_key),
-        non_empty_str(obj.get("model")),
-        (
-            u64_field(obj, "input_tokens"),
-            u64_field(obj, "output_tokens"),
-            u64_field(obj, "cache_read_tokens"),
-            0,
-        ),
-        false,
+    c.usage(
+        c.sub("usage"),
+        first_str(obj, &["model"]),
+        obj,
+        ["input_tokens", "output_tokens", "cache_read_tokens", ""],
     );
 }
 
 fn parse_generic_line(
     obj: &Value,
-    raw_line: &str,
+    raw: &str,
     addr: Option<&str>,
-    fallback_sid: Option<&str>,
-) -> Vec<FusedAgentEvent> {
+    fb_sid: Option<&str>,
+    out: &mut Vec<FusedAgentEvent>,
+) {
     let ts = timestamp_ms_from_value(obj);
-    let sid = non_empty_str(
-        obj.get("session_id")
-            .or_else(|| obj.get("sessionId"))
-            .or_else(|| obj.get("sessionID"))
-            .or_else(|| obj.pointer("/part/sessionID")),
+    let sid = first_str(
+        obj,
+        &["session_id", "sessionId", "sessionID", "/part/sessionID"],
     )
-    .or_else(|| fallback_sid.map(str::to_string));
-    let key = non_empty_str(obj.get("id").or_else(|| obj.get("uuid")))
-        .unwrap_or_else(|| stable_line_fallback("gen", ts, raw_line));
-    let ctx = LineEventCtx {
+    .or_else(|| fb_sid.map(str::to_string));
+    let key =
+        first_str(obj, &["id", "uuid"]).unwrap_or_else(|| stable_line_fallback("gen", ts, raw));
+    let mut c = LineCtx {
         ts,
-        line_key: &key,
+        key: &key,
         sid,
         addr,
+        out,
     };
-    let mut out = Vec::new();
-
-    if let Some(tool) = non_empty_str(
-        obj.get("tool")
-            .or_else(|| obj.get("tool_name"))
-            .or_else(|| obj.pointer("/part/tool")),
-    ) {
-        let summary = clean_summary(
-            &obj.get("input")
-                .or_else(|| obj.get("args"))
-                .or_else(|| obj.pointer("/part/state/input"))
-                .map_or_else(String::new, Value::to_string),
-        );
-        ctx.push_rec(
-            &mut out,
+    if let Some(tool) = first_str(obj, &["tool", "tool_name", "/part/tool"]) {
+        c.rec(
             key.clone(),
             FusedEventKind::ToolStarted {
-                tool_call_id: non_empty_str(
-                    obj.get("call_id").or_else(|| obj.pointer("/part/callID")),
-                ),
+                tool_call_id: first_str(obj, &["call_id", "/part/callID"]),
                 tool_name: tool,
-                summary,
+                summary: clean_val(
+                    obj.get("input")
+                        .or_else(|| obj.get("args"))
+                        .or_else(|| obj.pointer("/part/state/input")),
+                ),
             },
         );
-        return out;
+        return;
     }
-
-    let role = non_empty_str(obj.get("role")).unwrap_or_default();
     let msg = extract_text_content(
         obj.get("content")
             .or_else(|| obj.get("message"))
             .or_else(|| obj.get("text"))
             .or_else(|| obj.pointer("/part/text")),
     );
-    if !msg.is_empty() {
-        let kind = if role == "user" {
-            FusedEventKind::UserInput { summary: msg }
-        } else {
-            FusedEventKind::AssistantMessage { summary: msg }
-        };
-        ctx.push_rec(&mut out, key.clone(), kind);
+    if first_str(obj, &["role"]).as_deref() == Some("user") {
+        c.user(key.clone(), msg);
+    } else {
+        c.assistant(ts, key.clone(), msg);
     }
-    out
 }
 
 /// Parse bounded JSONL lines of a known [`SessionFileFormat`] into normalized,
@@ -1776,29 +1551,28 @@ pub fn parse_session_lines(
     fallback_session_id: Option<&str>,
 ) -> Vec<FusedAgentEvent> {
     let mut out = Vec::new();
+    let parser: fn(&Value, &str, Option<&str>, Option<&str>, &mut Vec<FusedAgentEvent>) =
+        match format {
+            SessionFileFormat::ClaudeJsonl => parse_claude_line,
+            SessionFileFormat::CodexRolloutJsonl => parse_codex_rollout_line,
+            SessionFileFormat::AgyFullJsonl => parse_agy_line,
+            SessionFileFormat::OpenCodeJsonl | SessionFileFormat::GenericJsonl => {
+                parse_generic_line
+            }
+        };
     for line in lines {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        if !trimmed.is_empty()
+            && let Ok(obj) = serde_json::from_str::<Value>(trimmed)
+        {
+            parser(
+                &obj,
+                trimmed,
+                terminal_address,
+                fallback_session_id,
+                &mut out,
+            );
         }
-        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let parsed = match format {
-            SessionFileFormat::ClaudeJsonl => {
-                parse_claude_line(&obj, trimmed, terminal_address, fallback_session_id)
-            }
-            SessionFileFormat::CodexRolloutJsonl => {
-                parse_codex_rollout_line(&obj, trimmed, terminal_address, fallback_session_id)
-            }
-            SessionFileFormat::AgyFullJsonl => {
-                parse_agy_line(&obj, trimmed, terminal_address, fallback_session_id)
-            }
-            SessionFileFormat::OpenCodeJsonl | SessionFileFormat::GenericJsonl => {
-                parse_generic_line(&obj, trimmed, terminal_address, fallback_session_id)
-            }
-        };
-        out.extend(parsed);
     }
     let mut out = dedup_usage_records(out);
     correlate_tool_names(&mut out);
@@ -2043,23 +1817,15 @@ fn accumulate_event(acc: &mut SummaryAccum, ev: &FusedAgentEvent) {
 
 fn accumulate_origins_and_time(acc: &mut SummaryAccum, ev: &FusedAgentEvent) {
     for origin in &ev.origins {
-        match origin {
-            EventOrigin::HerdrPty => {
-                acc.sources_observed.insert(ObservabilitySource::HerdrPty);
-            }
-            EventOrigin::NativeSession => {
-                acc.sources_observed
-                    .insert(ObservabilitySource::NativeSession);
-            }
-            EventOrigin::SpawnControl => {
-                acc.sources_observed
-                    .insert(ObservabilitySource::SpawnControl);
-            }
-        }
+        acc.sources_observed.insert(match origin {
+            EventOrigin::HerdrPty => ObservabilitySource::HerdrPty,
+            EventOrigin::NativeSession => ObservabilitySource::NativeSession,
+            EventOrigin::SpawnControl => ObservabilitySource::SpawnControl,
+        });
     }
     if let Some(ts) = ev.timestamp_ms {
-        acc.first_event_at_ms = Some(acc.first_event_at_ms.map_or(ts, |prev| prev.min(ts)));
-        acc.last_event_at_ms = Some(acc.last_event_at_ms.map_or(ts, |prev| prev.max(ts)));
+        acc.first_event_at_ms = Some(acc.first_event_at_ms.map_or(ts, |p| p.min(ts)));
+        acc.last_event_at_ms = Some(acc.last_event_at_ms.map_or(ts, |p| p.max(ts)));
     }
 }
 
@@ -2127,8 +1893,7 @@ fn accumulate_usage_event(acc: &mut SummaryAccum, key: &str, kind: &FusedEventKi
 }
 
 fn fold_usage_totals(usage_by_key: &BTreeMap<String, FusedEventKind>) -> UsageTotals {
-    let mut per_msg = UsageTotals::default();
-    let mut max_cum = UsageTotals::default();
+    let (mut per_msg, mut max_cum) = (UsageTotals::default(), UsageTotals::default());
     for kind in usage_by_key.values() {
         if let FusedEventKind::UsageRecorded {
             model,
@@ -2139,26 +1904,18 @@ fn fold_usage_totals(usage_by_key: &BTreeMap<String, FusedEventKind>) -> UsageTo
             cumulative,
         } = kind
         {
-            if *cumulative {
-                if let Some(m) = model {
-                    max_cum.last_model = Some(m.clone());
-                }
-                max_cum.input_tokens = max_cum.input_tokens.max(*input_tokens);
-                max_cum.output_tokens = max_cum.output_tokens.max(*output_tokens);
-                max_cum.cache_read_tokens = max_cum.cache_read_tokens.max(*cache_read_tokens);
-                max_cum.cache_write_tokens = max_cum.cache_write_tokens.max(*cache_write_tokens);
+            let (dst, op): (&mut UsageTotals, fn(u64, u64) -> u64) = if *cumulative {
+                (&mut max_cum, u64::max)
             } else {
-                if let Some(m) = model {
-                    per_msg.last_model = Some(m.clone());
-                }
-                per_msg.input_tokens = per_msg.input_tokens.saturating_add(*input_tokens);
-                per_msg.output_tokens = per_msg.output_tokens.saturating_add(*output_tokens);
-                per_msg.cache_read_tokens =
-                    per_msg.cache_read_tokens.saturating_add(*cache_read_tokens);
-                per_msg.cache_write_tokens = per_msg
-                    .cache_write_tokens
-                    .saturating_add(*cache_write_tokens);
+                (&mut per_msg, u64::saturating_add)
+            };
+            if let Some(m) = model {
+                dst.last_model = Some(m.clone());
             }
+            dst.input_tokens = op(dst.input_tokens, *input_tokens);
+            dst.output_tokens = op(dst.output_tokens, *output_tokens);
+            dst.cache_read_tokens = op(dst.cache_read_tokens, *cache_read_tokens);
+            dst.cache_write_tokens = op(dst.cache_write_tokens, *cache_write_tokens);
         }
     }
     UsageTotals {

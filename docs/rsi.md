@@ -52,22 +52,13 @@ output=$("$SPAWN_BIN" version) || exit 1
 
 ## 4. 隔离
 
-**门禁沙箱。** 候选控制的一切（构建钩子、场景、检查、对候选清单的 `cargo metadata`）都在 bubblewrap 里运行：
+**门禁沙箱。** 候选构建、场景与 `cargo metadata` 在 bubblewrap 中执行：根目录只读、私有 `/tmp` 与新 PID/网络命名空间（仅回环），仅被测树可写、基线只读；`/run`/`/var/tmp`/`$HOME`
+为空 tmpfs（仅只读绑回工具链与 `node_modules`，遮蔽除测试库 socket 外的宿主 Unix socket）；白名单环境 + 离线私有 `CARGO_HOME`；裁决写到沙箱外目录且仅 exit 0 可信（测试库先核对非
+owner 库）。
 
-- 根目录只读，`/tmp` 私有，新的 PID 命名空间（`/proc` 里看不到门禁和积分器）；
-- 被测树是唯一可写路径，基线树只读；`/run`（含用户运行时目录、docker socket、系统总线）、`/var/tmp`、宿主的 `TMPDIR` 是空 tmpfs；启动时在沙箱里扫一遍仍可 connect 的 Unix socket 并逐个遮住：除测试库那一个 socket 文件外，宿主的 socket 一个都连不到（只读挂载挡不住 connect）；
-- `$HOME` 是空 tmpfs，只读绑回 Rust 工具链、node/npm 的安装目录、控制器的 `scripts` 与 `web/node_modules`；
-- 新的网络命名空间，只有回环：线上数据库、`spawn serve`、Jev 中继都连不到；测试数据库只经一个 Unix socket 进入：socket 地址只绑那一个 `.s.PGSQL.<port>` 文件，TCP 地址（127.0.0.1、localhost、[::1]、主机名）由门禁在沙箱外转发到一个 socket；
-- 环境变量清空到白名单；cargo 用私有 `CARGO_HOME`，注册表缓存只读、离线构建；
-- 裁决写到积分器自己的目录（沙箱看不到），积分器只信那个文件，且只在门禁退出 0 时信。
-
-积分器在传测试库地址之前按服务器身份核对：测试库与 owner 的库是同一个服务器，或核对失败时，不传。
-
-**剩余风险。** 沙箱与积分器同一个 uid，没有用户命名空间。门禁还拒绝改 `rsi/`、`scripts/rsi/`、`scripts/blackbox/`、`scripts/e2e.sh`、任何 `build.rs`、`.cargo/` 和 Cargo.toml 里的 `build` 键。落地只移动任务源的 `main`；线上二进制只在 owner 运行 `deploy/deploy.sh` 时更换。黑盒场景只证明被覆盖的行为正确，不证明无恶意，缓解只能是人审抽样。
-
-**agent 一侧。** RSI 的常驻 worker 是普通 worker，受同一 uid 的限制（[fleet-architecture.md](fleet-architecture.md) §8）；无内置 deny 规则的引擎（以及启用 `SPAWN_CLAUDE_SANDBOX=1` 的 Claude Code）默认运行于 `BwrapView`（容器环境下可通过 `SPAWN_ENGINE_VIEW=container` 使用 `ContainerView`，裸宿主机 fail-closed 拒绝），并以 `inherit_host=auto` 安全只读白名单继承宿主工具链（见 [upgrading.md](upgrading.md) 第 12 节）。
-
-**不给 `SYS_ADMIN`，不用 FUSE，不用 overlay（门禁沙箱）。** 门禁工作区由 `git archive` 导出，已经够用（运行时工作区默认并唯一使用纯 Rust `d6`（`D6Workspace`），见 [storage.md](./storage.md)、[d6-cas-v1.md](./d6-cas-v1.md)）。实测 `--device /dev/fuse --cap-add SYS_ADMIN` 在 `overlay2` 存储驱动上挂 overlay 返回 `Invalid argument`；而且 `SYS_ADMIN` 接近宿主 root，抵消隔离。
+**剩余风险与隔离边界。** 同 UID 无 userns，靠受保护路径（`rsi/`、`scripts/rsi/`、`scripts/blackbox/`、`scripts/e2e.sh`、`build.rs`、`.cargo/`）与人工抽审缓解；落地仅移任务源
+`main`，线上换二进制需 `deploy/deploy.sh`。agent 侧默认 `BwrapView`（容器可用 `ContainerView`，`inherit_host=auto`，见 [upgrading.md](upgrading.md) 第 12 节、[fleet-architecture.md](fleet-architecture.md) §8）。
+门禁用 `git archive` 导出、不用 FUSE/overlay/`SYS_ADMIN`（运行时工作区统一纯 Rust `d6`，见 [storage.md](./storage.md)、[d6-cas-v1.md](./d6-cas-v1.md)）。
 
 ## 5. 落地与停机
 
@@ -100,10 +91,6 @@ output=$("$SPAWN_BIN" version) || exit 1
 
 ## 7. 不做什么
 
-- **不加新的事件种类。** `EventKind` 是封闭枚举；任务与落地都是 `control.recorded` 事件，类型在 detail 里。
-- **不从事件里取 commit id。** 积分器在宿主侧提交工作区。
-- **不做不可重启的 daemon。** `spawn loop`（Bridge、Observer、派发、存活规则）与 `spawn integrate`（门禁与落地）各是一个进程，状态全在事件日志里，杀掉即重启，不丢工作。拉起交给 systemd（`deploy/systemd/`：`spawn-loop`、`spawn-integrate`、`spawn-serve`、`spawn-jev-relay`、`spawn-model-relay`、`spawn-backup.timer`，以及 Phase 2 opt-in 拆分的 `spawn-core` 与 `spawn-node-{edge,gw,out}`，另有脱离 `spawn-loop` 独立运行的同级 `spawn-hc`）；运行 Spawn 的单元直接执行 `spawn`，不经包装脚本：`KillMode=process` 只杀主进程，主进程若是脚本，被替换的 `spawn loop` 会留下来跟新的并跑。哪些部分能边跑边换、哪些必须停机，见 [upgrading.md](upgrading.md)。
-- **不做并行种群。** 门禁是 pass/fail，选不出更好的那个；一个目标任务一次只有一个任务在做。
-- **不让 agent 改 backlog、场景或门禁脚本。**
-- **不在 agent 的工作区里判定。** 门禁把基线与候选导出到自己的临时目录里构建和运行。
-- **不假设 Claude 权限标志存在。** `claude_arguments`（`crates/spawn-core/src/bridge/claude.rs:227`，`--allow-dangerously-skip-permissions` 在同文件 `:232`；该函数经 `crates/spawn-core/src/bridge/mod.rs` 再导出）带 `--allow-dangerously-skip-permissions`，该标志的语义由 `claude --help` 确认过："Recommended only for sandboxes with no internet access"。
+- **不加新事件种类 / 不信事件 commit id**：任务与落地均走 `control.recorded`，积分器在宿主侧提交。
+- **不做不可重启 daemon / 不做并行种群**：`spawn loop`、`spawn integrate` 状态全在事件日志，由 systemd（`deploy/systemd/` + 独立 `spawn-hc`）拉起，详见 [upgrading.md](upgrading.md)。
+- **隔离判据与执行环境**：agent 不能改 backlog/场景/门禁；门禁在独立临时目录判定；`claude_arguments` 带 `--allow-dangerously-skip-permissions`（仅无网沙箱）。

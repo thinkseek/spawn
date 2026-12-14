@@ -187,19 +187,7 @@ impl Bridge {
             ))));
         }
         let pending = active.follow.killing.is_some();
-        if let Some(held) = self
-            .sessions
-            .get_mut(&claimed.session_id)
-            .and_then(|view| view.active.as_mut())
-        {
-            held.reported_end = active.reported_end;
-            held.follow.end_failures = active.follow.end_failures;
-            held.follow.end_tried_at = active.follow.end_tried_at;
-            held.follow.kill_failed_at = active.follow.kill_failed_at;
-            held.follow.end_error.clone_from(&active.follow.end_error);
-            held.follow.killing.clone_from(&active.follow.killing);
-            held.follow.evidence = active.follow.evidence;
-        }
+        self.sync_held_end(&claimed.session_id, &mut active);
         if pending {
             tick.warnings.append(&mut report.warnings);
             return Ok(Some(Settled::Pending));
@@ -212,6 +200,26 @@ impl Bridge {
             ),
         );
         Ok(Some(Settled::Ending(report.warnings.join("; "))))
+    }
+
+    pub(super) fn sync_held_end(
+        &mut self,
+        session_id: &SessionId,
+        active: &mut super::active::Active,
+    ) {
+        if let Some(held) = self
+            .sessions
+            .get_mut(session_id)
+            .and_then(|view| view.active.as_mut())
+        {
+            held.reported_end = active.reported_end;
+            held.follow.end_failures = active.follow.end_failures;
+            held.follow.end_tried_at = active.follow.end_tried_at;
+            held.follow.kill_failed_at = active.follow.kill_failed_at;
+            held.follow.end_error.clone_from(&active.follow.end_error);
+            held.follow.killing.clone_from(&active.follow.killing);
+            held.follow.evidence = active.follow.evidence.take();
+        }
     }
 
     pub(super) fn link_parent_session(

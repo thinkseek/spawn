@@ -24,21 +24,13 @@ const CONTRACT: &[u8] = include_bytes!("../../../spawn-core/testdata/context-v1/
 const DECISION: &[u8] = include_bytes!("../../../spawn-core/testdata/context-v1/decision.ctx");
 const PROTECTED: &[u8] = include_bytes!("../../../../rsi/scenarios/protected");
 
-struct Scratch(PathBuf);
+struct Scratch(crate::test_scratch::TestScratch);
 impl Scratch {
     fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("spawn-coord-cli-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).expect("scratch");
-        Self(p)
+        Self(crate::test_scratch::TestScratch::new("coord-cli", name))
     }
     fn store(&self) -> ContextCas {
         ContextCas::new(spawn_cas::Store::open(self.0.join("cas")).expect("cas"))
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

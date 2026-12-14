@@ -32,24 +32,10 @@ pub(super) const GOLDEN_CONTRACT: &[u8] =
 pub(super) const GOLDEN_DRAFT: &[u8] =
     include_bytes!("../../../../spawn-core/testdata/context-v1/handoff-draft.ctx");
 
-pub(super) struct Scratch(pub(super) PathBuf);
+pub(super) struct Scratch(pub(super) crate::test_scratch::TestScratch);
 impl Scratch {
     pub(super) fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spawn-deliver-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |t| t.subsec_nanos())
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        Self(crate::test_scratch::TestScratch::new("deliver", name))
     }
 }
 
@@ -175,29 +161,13 @@ pub(super) fn worker(live: bool, idle: bool) -> Facts {
         live,
         execution_id: Some("exec_3".into()),
         watch: crate::dispatch::BridgeWatch::Watched,
-        end_cause: None,
         observation: Some(obs),
         observation_event_id: Some(9),
         observation_at_ms: Some(0),
         evidence_seq: Some(5),
         episode: Some(1),
-        stops: Vec::new(),
-        command_state: crate::dispatch::DispatchCommandState::Idle,
-        dispatched: Vec::new(),
-        told: BTreeSet::new(),
-        last_delivery: None,
-        model: ModelProfile::Default,
-        resumed_young: 0,
-        failed_resume: None,
         turn_ended: idle,
-        turn_seq: None,
-        checkpoint: None,
-        charter: None,
-        jobs: Vec::new(),
-        recovered: None,
-        engine: None,
-        model_label: None,
-        last_liveness_recovery_ms: None,
+        ..Facts::default()
     }
 }
 
@@ -291,14 +261,7 @@ impl Db {
     pub(super) fn new(case: &str) -> Self {
         let schema = spawn_postgres::testing::TestSchema::new(case);
         let url = schema.url().to_string();
-        let store = std::sync::Arc::new(
-            spawn_postgres::PostgresStore::connect_in_schema_with_options(
-                &url,
-                &schema,
-                &spawn_postgres::testing::test_connect_options(),
-            )
-            .unwrap(),
-        );
+        let store = std::sync::Arc::new(schema.store());
         Self { store, url, schema }
     }
     pub(super) fn client(&self) -> postgres::Client {
