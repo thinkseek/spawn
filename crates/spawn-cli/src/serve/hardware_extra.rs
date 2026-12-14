@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use spawn_postgres::{NodeDisk, NodeDiskRole};
 
 use super::hardware::{NodeHardwareCard, compute_cpu_pct, compute_mem_usage};
 use crate::nodes::availability::NodeAvailability;
@@ -24,6 +25,9 @@ pub(super) const RELAY_STALE_MS: i64 = 15 * 60_000;
 const EXISTING_TRAFFIC_MAX_AGE_MS: i64 = 24 * 3_600_000;
 const MAX_EXTRA_FILES: usize = 32;
 const MAX_EXTRA_FILE_BYTES: u64 = 16 * 1024;
+const MAX_EXTRA_DISKS: usize = 16;
+const MAX_MOUNT_POINT_CHARS: usize = 256;
+const MAX_FS_TYPE_CHARS: usize = 32;
 
 /// How a monthly cap bounds a host's traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +59,21 @@ pub(super) struct NodeTraffic {
 }
 
 #[derive(Debug, Deserialize)]
+struct ExtraHostDisk {
+    mount_point: String,
+    #[serde(default)]
+    fs_type: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    read_only: bool,
+    total_bytes: u64,
+    avail_bytes: u64,
+    #[serde(default)]
+    used_pct: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ExtraHostSnapshot {
     name: String,
     at_ms: i64,
@@ -69,7 +88,84 @@ struct ExtraHostSnapshot {
     mem_available_bytes: Option<u64>,
     disk_total_bytes: Option<u64>,
     disk_free_bytes: Option<u64>,
+    #[serde(default)]
+    disks: Vec<ExtraHostDisk>,
     traffic: Option<NodeTraffic>,
+}
+
+fn ceil_used_pct(total: u64, avail: u64) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    let used = u128::from(total.saturating_sub(avail));
+    let pct = (used * 100).div_ceil(u128::from(total)).min(100);
+    u8::try_from(pct).unwrap_or(100)
+}
+
+fn parse_disk_role(raw: Option<&str>) -> NodeDiskRole {
+    match raw.map(str::trim) {
+        Some("root") => NodeDiskRole::Root,
+        Some("data") => NodeDiskRole::Data,
+        Some("memory") => NodeDiskRole::Memory,
+        _ => NodeDiskRole::Other,
+    }
+}
+
+fn sanitize_disks(
+    raw: Vec<ExtraHostDisk>,
+    disk_total_bytes: Option<u64>,
+    disk_free_bytes: Option<u64>,
+) -> Vec<NodeDisk> {
+    let mut disks: Vec<NodeDisk> = raw
+        .into_iter()
+        .filter_map(|d| {
+            let mount_point = d.mount_point.trim().to_string();
+            if mount_point.is_empty()
+                || mount_point.chars().count() > MAX_MOUNT_POINT_CHARS
+                || mount_point.chars().any(char::is_control)
+                || d.total_bytes == 0
+            {
+                return None;
+            }
+            let avail_bytes = d.avail_bytes.min(d.total_bytes);
+            let used_pct = d.used_pct.map_or_else(
+                || ceil_used_pct(d.total_bytes, avail_bytes),
+                |pct| u8::try_from(pct.min(100)).unwrap_or(100),
+            );
+            let fs_type: String = d.fs_type.trim().chars().take(MAX_FS_TYPE_CHARS).collect();
+            Some(NodeDisk {
+                mount_point,
+                fs_type: if fs_type.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    fs_type
+                },
+                role: parse_disk_role(d.role.as_deref()),
+                read_only: d.read_only,
+                total_bytes: d.total_bytes,
+                avail_bytes,
+                used_pct,
+            })
+        })
+        .take(MAX_EXTRA_DISKS)
+        .collect();
+
+    if disks.is_empty()
+        && let (Some(total_bytes), Some(free_bytes)) =
+            (disk_total_bytes.filter(|t| *t > 0), disk_free_bytes)
+    {
+        let avail_bytes = free_bytes.min(total_bytes);
+        disks.push(NodeDisk {
+            mount_point: "/".to_string(),
+            fs_type: "unknown".to_string(),
+            role: NodeDiskRole::Root,
+            read_only: false,
+            total_bytes,
+            avail_bytes,
+            used_pct: ceil_used_pct(total_bytes, avail_bytes),
+        });
+    }
+    disks
 }
 
 /// Traffic fit to show, or `None` without a month.
@@ -173,6 +269,7 @@ fn apply_snapshot(cards: &mut Vec<NodeHardwareCard>, snap: ExtraHostSnapshot, no
         .or_else(|| compute_cpu_pct(snap.load1, snap.cores));
     let (mem_used_bytes, mem_used_pct) =
         compute_mem_usage(snap.mem_total_bytes, snap.mem_available_bytes);
+    let disks = sanitize_disks(snap.disks, snap.disk_total_bytes, snap.disk_free_bytes);
     cards.push(NodeHardwareCard {
         name,
         kind: RELAY_KIND,
@@ -191,7 +288,7 @@ fn apply_snapshot(cards: &mut Vec<NodeHardwareCard>, snap: ExtraHostSnapshot, no
         mem_used_pct,
         disk_total_bytes: snap.disk_total_bytes,
         disk_free_bytes: snap.disk_free_bytes,
-        disks: Vec::new(),
+        disks,
         tmpfs_free_mb: None,
         tmpfs_total_mb: None,
         ephemeral_ram_budget_bytes: None,
@@ -210,15 +307,173 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn hardware_extra_applies_host_snapshots_cleanly() {
-        let dir = std::env::temp_dir().join(format!("spawn-hwx-{}", std::process::id()));
+    const NOW: i64 = 2_000_000_000_000;
+
+    fn with_extra_dir(tag: &str, filename: &str, snap: &Value) -> Vec<NodeHardwareCard> {
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-hwx-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("empty.json"), json!({}).to_string()).unwrap();
+        fs::write(dir.join(filename), snap.to_string()).unwrap();
         let mut cards = Vec::new();
-        apply_extra_hosts_dir(&mut cards, &dir, 2_000_000_000_000);
-        assert!(cards.is_empty());
+        apply_extra_hosts_dir(&mut cards, &dir, NOW);
         let _ = fs::remove_dir_all(&dir);
+        cards
+    }
+
+    fn relay_snap(name: &str, at_ms: i64) -> Value {
+        json!({
+            "name": name,
+            "at_ms": at_ms,
+            "arch": "x86_64",
+            "os": "linux",
+            "cores": 1,
+            "cpu_pct": 12.0,
+            "mem_total_bytes": 1000,
+            "mem_available_bytes": 500,
+        })
+    }
+
+    #[test]
+    fn hardware_extra_applies_host_snapshots_cleanly() {
+        assert!(with_extra_dir("empty", "empty.json", &json!({})).is_empty());
+    }
+
+    #[test]
+    fn explicit_disks_are_parsed_sanitized_and_capped() {
+        let mut snap = relay_snap("vultr", NOW - 30_000);
+        let mut disk_entries = vec![
+            json!({
+                "mount_point": " / ",
+                "fs_type": "ext4",
+                "role": "root",
+                "read_only": false,
+                "total_bytes": 1000,
+                "avail_bytes": 1500, // clamped to 1000
+                "used_pct": 140      // clamped to 100
+            }),
+            json!({
+                "mount_point": "/data",
+                "fs_type": "xfs",
+                "role": "data",
+                "read_only": false,
+                "total_bytes": 2000,
+                "avail_bytes": 500,
+                "used_pct": 75
+            }),
+            json!({
+                "mount_point": "/dev/shm",
+                "fs_type": "tmpfs",
+                "role": "memory",
+                "read_only": false,
+                "total_bytes": 1000,
+                "avail_bytes": 1000,
+                "used_pct": 0
+            }),
+            json!({
+                "mount_point": "/mnt/ro",
+                "fs_type": "",
+                "role": "bogus",
+                "read_only": true,
+                "total_bytes": 500,
+                "avail_bytes": 250,
+                "used_pct": 50
+            }),
+        ];
+        // Add extra valid entries so total exceeds MAX_EXTRA_DISKS (16).
+        for i in 0..20 {
+            disk_entries.push(json!({
+                "mount_point": format!("/extra/{i}"),
+                "fs_type": "ext4",
+                "total_bytes": 100,
+                "avail_bytes": 50,
+                "used_pct": 50
+            }));
+        }
+        snap["disks"] = Value::Array(disk_entries);
+
+        let cards = with_extra_dir("disks-explicit", "vultr.json", &snap);
+        assert_eq!(cards.len(), 1);
+        let disks = &cards[0].disks;
+        assert_eq!(disks.len(), MAX_EXTRA_DISKS);
+        assert_eq!(
+            disks[0],
+            NodeDisk {
+                mount_point: "/".into(),
+                fs_type: "ext4".into(),
+                role: NodeDiskRole::Root,
+                read_only: false,
+                total_bytes: 1000,
+                avail_bytes: 1000,
+                used_pct: 100,
+            }
+        );
+        assert_eq!(disks[1].role, NodeDiskRole::Data);
+        assert_eq!(disks[2].role, NodeDiskRole::Memory);
+        assert_eq!(disks[3].role, NodeDiskRole::Other);
+        assert_eq!(disks[3].fs_type, "unknown");
+        assert!(disks[3].read_only);
+    }
+
+    #[test]
+    fn fallback_root_disk_synthesized_from_disk_totals_with_ceil_pct() {
+        let mut snap = relay_snap("tx", NOW - 30_000);
+        snap["disk_total_bytes"] = json!(1000);
+        snap["disk_free_bytes"] = json!(59); // used = 941 -> ceil(94.1) = 95%
+
+        let cards = with_extra_dir("disks-fallback", "tx.json", &snap);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(
+            cards[0].disks,
+            vec![NodeDisk {
+                mount_point: "/".into(),
+                fs_type: "unknown".into(),
+                role: NodeDiskRole::Root,
+                read_only: false,
+                total_bytes: 1000,
+                avail_bytes: 59,
+                used_pct: 95,
+            }]
+        );
+    }
+
+    #[test]
+    fn invalid_disks_are_rejected_and_zero_total_prevents_fallback() {
+        let mut snap = relay_snap("gcp-hk", NOW - 30_000);
+        snap["disk_total_bytes"] = json!(0);
+        snap["disk_free_bytes"] = json!(0);
+        snap["disks"] = json!([
+            {
+                "mount_point": "   ",
+                "fs_type": "ext4",
+                "role": "root",
+                "total_bytes": 1000,
+                "avail_bytes": 500,
+                "used_pct": 50
+            },
+            {
+                "mount_point": format!("/{}", "a".repeat(MAX_MOUNT_POINT_CHARS)),
+                "fs_type": "ext4",
+                "role": "data",
+                "total_bytes": 1000,
+                "avail_bytes": 500,
+                "used_pct": 50
+            },
+            {
+                "mount_point": "/zero",
+                "fs_type": "ext4",
+                "role": "data",
+                "total_bytes": 0,
+                "avail_bytes": 0,
+                "used_pct": 0
+            }
+        ]);
+
+        let cards = with_extra_dir("disks-invalid", "gcp-hk.json", &snap);
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].disks.is_empty());
     }
 }

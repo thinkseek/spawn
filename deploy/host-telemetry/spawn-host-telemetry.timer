@@ -1,0 +1,11 @@
+[Unit]
+Description=Spawn: publish external host telemetry every minute at :15
+
+[Timer]
+OnCalendar=*-*-* *:*:15
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+
+[Install]
+WantedBy=timers.target
