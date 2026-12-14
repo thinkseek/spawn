@@ -1,5 +1,4 @@
-//! Cross-feature structure ([`validate_graph`]): no self-links, no dangling
-//! targets, no cycles.
+//! Cross-feature graph summary and cycle/reference validation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,8 +6,6 @@ use serde_json::{Map, Value, json};
 
 use super::model::Spec;
 
-/// Mission-level graph summary over the capabilities' hierarchy, typed links,
-/// and indexed repo files (highlighting files shared by more than one feature).
 pub(super) fn graph_summary(specs: &[Spec]) -> Value {
     let mut relations_total: usize = 0;
     let mut file_owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -33,7 +30,7 @@ pub(super) fn graph_summary(specs: &[Spec]) -> Value {
                 Value::Array(
                     owners
                         .into_iter()
-                        .map(|owner| Value::String(owner.to_string()))
+                        .map(|o| Value::String(o.to_string()))
                         .collect(),
                 ),
             );
@@ -47,15 +44,13 @@ pub(super) fn graph_summary(specs: &[Spec]) -> Value {
     })
 }
 
-/// Cross-feature structural validation:
-/// - Refuse self-links (`parent == id` or `relation.target == id`).
-/// - Refuse dangling `parent` and `relation.target` references.
-/// - Refuse cycles in `parent`, `depends_on`, and `contains` edges.
 pub(super) fn validate_graph(specs: &[Spec], ids: &BTreeSet<String>) -> Result<(), String> {
-    let mut parent_edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut depends_edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut contains_edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-
+    type EdgeMap<'a> = BTreeMap<&'a str, Vec<&'a str>>;
+    let (mut parent_edges, mut depends_edges, mut contains_edges): (
+        EdgeMap<'_>,
+        EdgeMap<'_>,
+        EdgeMap<'_>,
+    ) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for spec in specs {
         if let Some(parent) = &spec.parent {
             if parent == &spec.id {
@@ -72,47 +67,42 @@ pub(super) fn validate_graph(specs: &[Spec], ids: &BTreeSet<String>) -> Result<(
                 .or_default()
                 .push(parent.as_str());
         }
-        for relation in &spec.relations {
-            if relation.target == spec.id {
+        for rel in &spec.relations {
+            if rel.target == spec.id {
                 return Err(format!(
                     "feature `{}` cannot link `{}` to itself",
-                    spec.id, relation.kind
+                    spec.id, rel.kind
                 ));
             }
-            if !ids.contains(&relation.target) {
+            if !ids.contains(&rel.target) {
                 return Err(format!(
                     "feature `{}` relation `{}` names unknown target `{}`",
-                    spec.id, relation.kind, relation.target
+                    spec.id, rel.kind, rel.target
                 ));
             }
-            match relation.kind.as_str() {
-                "depends_on" => depends_edges
-                    .entry(spec.id.as_str())
+            let edges = match rel.kind.as_str() {
+                "depends_on" => Some(&mut depends_edges),
+                "contains" => Some(&mut contains_edges),
+                _ => None,
+            };
+            if let Some(map) = edges {
+                map.entry(spec.id.as_str())
                     .or_default()
-                    .push(relation.target.as_str()),
-                "contains" => contains_edges
-                    .entry(spec.id.as_str())
-                    .or_default()
-                    .push(relation.target.as_str()),
-                _ => {}
+                    .push(rel.target.as_str());
             }
         }
     }
-
     detect_cycle(&parent_edges, "parent")?;
     detect_cycle(&depends_edges, "depends_on")?;
-    detect_cycle(&contains_edges, "contains")?;
-    Ok(())
+    detect_cycle(&contains_edges, "contains")
 }
 
-/// Three-color DFS cycle detector over directed feature edges.
 fn detect_cycle(edges: &BTreeMap<&str, Vec<&str>>, edge_kind: &str) -> Result<(), String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mark {
         Visiting,
         Visited,
     }
-
     fn visit<'a>(
         node: &'a str,
         edges: &BTreeMap<&'a str, Vec<&'a str>>,
@@ -120,24 +110,21 @@ fn detect_cycle(edges: &BTreeMap<&str, Vec<&str>>, edge_kind: &str) -> Result<()
         edge_kind: &str,
     ) -> Result<(), String> {
         marks.insert(node, Mark::Visiting);
-        if let Some(neighbors) = edges.get(node) {
-            for &next in neighbors {
-                match marks.get(next) {
-                    Some(Mark::Visiting) => {
-                        return Err(format!(
-                            "`{edge_kind}` cycle detected between `{node}` and `{next}`"
-                        ));
-                    }
-                    Some(Mark::Visited) => {}
-                    None => visit(next, edges, marks, edge_kind)?,
+        for &next in edges.get(node).into_iter().flatten() {
+            match marks.get(next) {
+                Some(Mark::Visiting) => {
+                    return Err(format!(
+                        "`{edge_kind}` cycle detected between `{node}` and `{next}`"
+                    ));
                 }
+                Some(Mark::Visited) => {}
+                None => visit(next, edges, marks, edge_kind)?,
             }
         }
         marks.insert(node, Mark::Visited);
         Ok(())
     }
-
-    let mut marks: BTreeMap<&str, Mark> = BTreeMap::new();
+    let mut marks = BTreeMap::new();
     for &node in edges.keys() {
         if !marks.contains_key(node) {
             visit(node, edges, &mut marks, edge_kind)?;

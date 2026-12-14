@@ -6,15 +6,15 @@ use serde_json::{Map, Value, json};
 
 use super::{Figure, Line};
 
-/// The storage line, from health.storage, days left from the disk's own
-/// fall as [`super::disk::with_disk`] sets them (objective 141).
+const HOUR_MS: i64 = 3_600_000;
+const REBUILDABLE: [&str; 3] = ["scratch", "build_cache", "test_databases"];
+
 pub(super) fn storage_line(storage: &Value) -> Line {
     let database = &storage["database"];
     let ratio = match (database["bytes"].as_f64(), database["log_bytes"].as_f64()) {
         (Some(bytes), Some(log)) if log > 0.0 => json!(bytes / log),
         _ => Value::Null,
     };
-    // The largest readable test database, and the most schemas.
     let largest = |field: &str| {
         storage["test_databases"]
             .as_array()
@@ -66,8 +66,6 @@ pub(super) fn storage_line(storage: &Value) -> Line {
                 "count",
                 largest("schemas"),
             ),
-            // Objective 094, after the frame's five: read in the background
-            // and kept ([`unowned`]), set on `storage` by [`lines_at`].
             Figure::new(
                 "storage.unowned_scratch_bytes",
                 "Scratch nobody owns",
@@ -80,9 +78,6 @@ pub(super) fn storage_line(storage: &Value) -> Line {
                 "count",
                 storage["leaked_test_schemas"].clone(),
             ),
-            // Objective 141, after the seven: the disk's own fall and the
-            // store that grew most, said with its store. The fall says its
-            // basis, the week's fit or the last day (objective 222).
             Figure {
                 basis: storage["disk_fall_basis"].as_str().map(str::to_string),
                 ..Figure::new(
@@ -101,8 +96,6 @@ pub(super) fn storage_line(storage: &Value) -> Line {
                     storage["grew_most"]["bytes_per_day"].clone(),
                 )
             },
-            // Objective 185, after the nine: the storage north star and S1,
-            // from the storage readings (objective 180) `lines_at` sets.
             bytes_per_landing(&storage["readings"]),
             rebuildable_bytes(&storage["readings"]),
             landed_scratch(storage),
@@ -110,17 +103,11 @@ pub(super) fn storage_line(storage: &Value) -> Line {
     }
 }
 
-/// Objective 232, a diagnostic: the scratch of landed objectives by agent
-/// and objective, which `lines_at` sets from the scratch walk
-/// ([`super::unowned::landed_scratch`]), with its note while it has none.
 fn landed_scratch(storage: &Value) -> Figure {
     let landed = &storage["landed_scratch"];
     Figure {
         note: landed["note"].as_str().map(str::to_string),
-        by_owner: landed
-            .get("by_owner")
-            .filter(|rows| rows.is_array())
-            .cloned(),
+        by_owner: landed.get("by_owner").filter(|r| r.is_array()).cloned(),
         ..Figure::new(
             "storage.landed_scratch_bytes",
             "Scratch of landed objectives",
@@ -130,31 +117,23 @@ fn landed_scratch(storage: &Value) -> Figure {
     }
 }
 
-/// One hour, in milliseconds.
-const HOUR_MS: i64 = 3_600_000;
-
-/// The sources S1 adds up: what can be rebuilt.
-const REBUILDABLE: [&str; 3] = ["scratch", "build_cache", "test_databases"];
-
-/// A storage figure not measured, and why.
-fn not_measured(key: &'static str, name: &'static str, note: String) -> Figure {
+fn not_measured(
+    key: &'static str,
+    name: &'static str,
+    as_of_ms: Option<i64>,
+    note: String,
+) -> Figure {
     Figure {
+        as_of_ms,
         note: Some(note),
         ..Figure::not_measured_yet(key, name, "bytes")
     }
 }
 
-/// A source's bytes in a reading's `sources`, when it was measured.
 fn bytes_of(sources: &Value, name: &str) -> Option<i64> {
     sources[name]["bytes"].as_i64()
 }
 
-/// The storage north star, "Bytes a landing leaves behind" (objective 185):
-/// over the sources measured in both readings (`readings`: the newest and the
-/// newest a day older, `HOST_STORAGE_BYTES`), the newest's bytes less the
-/// older's, each source's gain in `by_source`, divided by the landings
-/// between them. Not measured without two readings, without a source
-/// measured in both, or without a landing between them.
 pub(super) fn bytes_per_landing(readings: &Value) -> Figure {
     const KEY: &str = "storage.bytes_per_landing";
     const NAME: &str = "Bytes a landing leaves behind";
@@ -163,19 +142,18 @@ pub(super) fn bytes_per_landing(readings: &Value) -> Figure {
         return not_measured(
             KEY,
             NAME,
+            None,
             "not measured yet: no storage reading yet".to_string(),
         );
     };
     let older = &readings["older"];
     let Some(older_at) = older["at_ms"].as_i64() else {
-        return Figure {
-            as_of_ms: Some(newest_at),
-            ..not_measured(
-                KEY,
-                NAME,
-                "not measured yet: the figure needs two storage readings a day apart".to_string(),
-            )
-        };
+        return not_measured(
+            KEY,
+            NAME,
+            Some(newest_at),
+            "not measured yet: the figure needs two storage readings a day apart".to_string(),
+        );
     };
     let names: BTreeSet<&String> = [&newest["sources"], &older["sources"]]
         .into_iter()
@@ -206,23 +184,21 @@ pub(super) fn bytes_per_landing(readings: &Value) -> Figure {
         format!("; not measured in both readings: {}", one_only.join(", "))
     };
     if gains.is_empty() {
-        return Figure {
-            as_of_ms: Some(newest_at),
-            ..not_measured(
-                KEY,
-                NAME,
-                format!("not measured: no source is measured in both readings{left_out}"),
-            )
-        };
+        return not_measured(
+            KEY,
+            NAME,
+            Some(newest_at),
+            format!("not measured: no source is measured in both readings{left_out}"),
+        );
     }
     let by_source = Some(Value::Object(gains));
     if landings <= 0 {
         return Figure {
-            as_of_ms: Some(newest_at),
             by_source,
             ..not_measured(
                 KEY,
                 NAME,
+                Some(newest_at),
                 format!(
                     "not measured: no landing in the {hours} h between the two readings{left_out}"
                 ),
@@ -240,9 +216,6 @@ pub(super) fn bytes_per_landing(readings: &Value) -> Figure {
     }
 }
 
-/// S1, "Rebuildable bytes on disk" (objective 185): the newest reading's
-/// scratch, build cache and test databases, each in `by_source`; not
-/// measured when one of them is not, its note giving each one's why.
 pub(super) fn rebuildable_bytes(readings: &Value) -> Figure {
     const KEY: &str = "storage.rebuildable_bytes";
     const NAME: &str = "Rebuildable bytes";
@@ -251,6 +224,7 @@ pub(super) fn rebuildable_bytes(readings: &Value) -> Figure {
         return not_measured(
             KEY,
             NAME,
+            None,
             "not measured yet: no storage reading yet".to_string(),
         );
     };
@@ -273,10 +247,12 @@ pub(super) fn rebuildable_bytes(readings: &Value) -> Figure {
         }
     }
     if !whys.is_empty() {
-        return Figure {
-            as_of_ms: Some(newest_at),
-            ..not_measured(KEY, NAME, format!("not measured: {}", whys.join("; ")))
-        };
+        return not_measured(
+            KEY,
+            NAME,
+            Some(newest_at),
+            format!("not measured: {}", whys.join("; ")),
+        );
     }
     Figure {
         as_of_ms: Some(newest_at),

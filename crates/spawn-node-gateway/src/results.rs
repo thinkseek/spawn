@@ -1,15 +1,5 @@
-//! A result's files (section 3.5): the log streams from the socket to
-//! `SPAWN_NODE_RESULTS/<job>.<epoch>/log.part`, hashed and counted as it
-//! goes (never held in memory), and is checked against `log_bytes` and
-//! `log_sha256`; then it is synced and renamed to `log`. An agent's bundle
-//! follows the log the same way (`bundle.part`, at most 64 MiB, checked
-//! against `agent_return`'s length and SHA-256, renamed to `bundle`). Last
-//! the metadata line is written to `meta.json` (synced, renamed), so
-//! `meta.json` is the commit point — all before the ledger is told. When
-//! the ledger says the lease moved, the files this request wrote are
-//! removed again. The spool holds at most [`SPOOL_CAP_BYTES`]: an upload
-//! reserves its bytes first ([`Spool::reserve`]), so uploads running at
-//! once never pass it together.
+//! Job result file storage (`log`, `bundle`, `meta.json`) under a bounded,
+//! exclusively-locked spool directory.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -18,61 +8,48 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rustix::fs::{Mode, OFlags};
-
 use sha2::{Digest as _, Sha256};
 use spawn_node_proto::Limit;
 use spawn_node_proto::codec::hex;
 
-/// The log's file once whole.
+/// Finalized log filename.
 pub const LOG: &str = "log";
-/// The log while it streams.
+/// In-flight streaming log filename.
 pub const LOG_PART: &str = "log.part";
-/// An agent's git bundle once whole.
+/// Finalized git bundle filename.
 pub const BUNDLE: &str = "bundle";
-/// The bundle while it streams.
+/// In-flight streaming bundle filename.
 pub const BUNDLE_PART: &str = "bundle.part";
-/// The metadata line, as received.
+/// Finalized result metadata commit point.
 pub const META: &str = "meta.json";
 const META_PART: &str = "meta.json.part";
-/// The files an upload writes before it renames them: its own while it
-/// runs, and no other `.part` ever is.
 const UPLOAD_PARTS: [&str; 3] = [LOG_PART, BUNDLE_PART, META_PART];
-/// Every file of a stored result, as [`store`] writes it: an upload that
-/// writes the result counts all of them as its reservation.
 const RESULT_FILES: [&str; 6] = [LOG_PART, LOG, BUNDLE_PART, BUNDLE, META_PART, META];
-/// What an upload writing anew removes first: a result an earlier upload
-/// left without its `meta.json` (the commit point) is no result.
 const UNCOMMITTED: [&str; 5] = [LOG_PART, LOG, BUNDLE_PART, BUNDLE, META_PART];
-
-/// The spool's lock in its root: held by the one gateway serving it, for
-/// its whole life ([`Spool::open`]). Not a `<job>.<epoch>` directory: no
-/// scan counts it, and no result is ever named so.
+/// Exclusive gateway spool lock filename.
 pub const SPOOL_LOCK: &str = ".spool.lock";
-
-/// The most the results spool holds (§1.5): past it a result is answered
-/// `503 busy` and the node sends it again later.
+/// Default maximum results spool capacity (4 GiB).
 pub const SPOOL_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// What storing did.
+/// Outcome of storing a job result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stored {
-    /// This request wrote `log` and `meta.json`.
+    /// Newly written to disk.
     Written,
-    /// The very same result was stored before; nothing was rewritten.
+    /// Identical `meta.json` already stored; nothing rewritten.
     Same,
 }
 
-/// Why a result was not stored.
+/// Refusal reason when storing or checking a result body.
 #[derive(Debug)]
 pub enum Refused {
-    /// The log is not `log_bytes` long or does not hash to `log_sha256`,
-    /// or the bundle is not as `agent_return` says.
+    /// Length or SHA-256 did not match the metadata line.
     Mismatch,
-    /// More than 32 MiB of log, or more than 64 MiB of bundle.
+    /// Exceeded log or bundle size limit.
     TooLarge,
-    /// Another result for this job and epoch is stored already.
+    /// A different result for `(job_id, lease_epoch)` is already stored.
     Conflict,
-    /// Underlying filesystem I/O failure while persisting the result.
+    /// Filesystem I/O error.
     Io(io::Error),
 }
 
@@ -82,22 +59,12 @@ impl From<io::Error> for Refused {
     }
 }
 
-/// The directory of a job's result at an epoch. `job_id` is a checked path
-/// segment (`is_job_id`: no `/`, not `.` or `..`).
+/// Directory path `<root>/<job_id>.<lease_epoch>`.
 pub fn result_dir(root: &Path, job_id: &str, lease_epoch: u64) -> PathBuf {
     root.join(format!("{job_id}.{lease_epoch}"))
 }
 
-/// Streams `log_bytes` bytes of `body` into `dir`, then, for an agent's
-/// result, the `bundle` (its length and SHA-256), and stores the result
-/// (see the module). `meta_line` is the metadata line without its newline.
-/// A result stored before is answered first, before any byte is written:
-/// the very same line is [`Stored::Same`] without a byte read (its line
-/// binds the log's and the bundle's digests, checked when they were
-/// stored); another is [`Refused::Conflict`] once its body checks against
-/// its own line (read, never written: a body that does not is
-/// [`Refused::Mismatch`], the sender's error first). So a retry never
-/// writes a second copy.
+/// Streams and verifies `log`, optional `bundle`, and atomic `meta.json` commit point.
 pub fn store(
     dir: &Path,
     meta_line: &[u8],
@@ -112,21 +79,20 @@ pub fn store(
             check(log_bytes, log_sha256, bundle, body)?;
             return Err(Refused::Conflict);
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
     }
     std::fs::create_dir_all(dir)?;
-    let part = dir.join(LOG_PART);
-    let bundle_part = dir.join(BUNDLE_PART);
+    let (part, bundle_part) = (dir.join(LOG_PART), dir.join(BUNDLE_PART));
     let streamed = stream(&part, Limit::ResultLog, log_bytes, log_sha256, body).and_then(|()| {
-        bundle.map_or(Ok(()), |(bytes, sha256)| {
-            stream(&bundle_part, Limit::ResultBundle, bytes, sha256, body)
+        bundle.map_or(Ok(()), |(b, sha)| {
+            stream(&bundle_part, Limit::ResultBundle, b, sha, body)
         })
     });
-    if let Err(error) = streamed {
+    if let Err(err) = streamed {
         let _ = std::fs::remove_file(&part);
         let _ = std::fs::remove_file(&bundle_part);
-        return Err(error);
+        return Err(err);
     }
     std::fs::rename(&part, dir.join(LOG))?;
     if bundle.is_some() {
@@ -142,10 +108,7 @@ pub fn store(
     Ok(Stored::Written)
 }
 
-/// `body` read whole and checked against its line (`log_bytes` and
-/// `log_sha256`, then `bundle`'s length and SHA-256), never written: a
-/// result refused whatever it holds is still the sender's error first when
-/// it does not match its own line ([`Refused::Mismatch`]).
+/// Reads and verifies `body` against log/bundle lengths and SHA-256 without writing to disk.
 pub fn check(
     log_bytes: u64,
     log_sha256: &str,
@@ -160,7 +123,6 @@ pub fn check(
     Ok(())
 }
 
-/// `bytes` bytes of `body` into `part` ([`copy_checked`]), synced.
 fn stream(
     part: &Path,
     limit: Limit,
@@ -181,8 +143,6 @@ fn stream(
     Ok(())
 }
 
-/// `bytes` bytes of `body` into `out`: at most `limit` + 1 bytes read,
-/// hashed as written, checked against `bytes` and `sha256`.
 fn copy_checked(
     limit: Limit,
     bytes: u64,
@@ -201,9 +161,9 @@ fn copy_checked(
     loop {
         let read = match limited.read(&mut buffer) {
             Ok(0) => break,
-            Ok(read) => read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
         };
         total += read as u64;
         if total > cap {
@@ -218,23 +178,14 @@ fn copy_checked(
     Ok(())
 }
 
-/// Removes what [`store`] wrote (the ledger refused the result).
+/// Removes all files written by [`store`] and the result directory.
 pub fn remove(dir: &Path) {
-    for name in [LOG_PART, LOG, BUNDLE_PART, BUNDLE, META_PART, META] {
+    for name in RESULT_FILES {
         let _ = std::fs::remove_file(dir.join(name));
     }
     let _ = std::fs::remove_dir(dir);
 }
 
-/// The bytes under `root` now (none when it does not exist yet): every
-/// file of every `<job>.<epoch>/`, but those of a result in `uploading`
-/// that its [`Reservation`] counts instead: while it writes the result
-/// (`true`), all its [`RESULT_FILES`], parts and renamed alike, so a
-/// rename never counts a byte twice; while it only reads a stored one
-/// (`false`), its [`UPLOAD_PARTS`]. Any other file, a `.part` of any other
-/// name included, counts as what it is: disk. An entry gone since the
-/// directory was listed (an upload renamed its part, the integrator
-/// reclaimed a result) holds nothing.
 fn disk_bytes(root: &Path, uploading: &HashMap<PathBuf, bool>) -> io::Result<u64> {
     let mut total = 0_u64;
     for dir in result_dirs(root)? {
@@ -244,100 +195,69 @@ fn disk_bytes(root: &Path, uploading: &HashMap<PathBuf, bool>) -> io::Result<u64
             None => &[],
         };
         for file in files(&dir)? {
-            let bytes = entry_bytes(&file.file_name(), owned, || {
-                file.metadata()
-                    .map(|metadata| metadata.is_file().then_some(metadata.len()))
-            })?;
+            if owned.iter().any(|p| file.file_name() == *p) {
+                continue;
+            }
+            let bytes = match file.metadata() {
+                Ok(m) if m.is_file() => m.len(),
+                Ok(_) => 0,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(e),
+            };
             total = total.saturating_add(bytes);
         }
     }
     Ok(total)
 }
 
-/// The bytes the entry `name` counts: none for one of the `owned` names
-/// a running upload counts (its length `len` never asked: the upload
-/// renames it at any moment), none for what is not a file (`len` answers
-/// `None`) or is gone, else its length.
-fn entry_bytes(
-    name: &std::ffi::OsStr,
-    owned: &[&str],
-    len: impl FnOnce() -> io::Result<Option<u64>>,
-) -> io::Result<u64> {
-    if owned.iter().any(|part| name == *part) {
-        return Ok(0);
-    }
-    match len() {
-        Ok(len) => Ok(len.unwrap_or(0)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(error) => Err(error),
-    }
-}
-
-/// The `<job>.<epoch>/` directories under `root` (none when it does not
-/// exist yet; one gone since it was listed is left out).
 fn result_dirs(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     for entry in files(root)? {
         match entry.file_type() {
-            Ok(kind) if kind.is_dir() => dirs.push(entry.path()),
+            Ok(k) if k.is_dir() => dirs.push(entry.path()),
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(dirs)
 }
 
-/// The entries of `dir` (none when it does not exist).
 fn files(dir: &Path) -> io::Result<Vec<std::fs::DirEntry>> {
     match std::fs::read_dir(dir) {
         Ok(entries) => entries.collect(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
     }
 }
 
-/// Removes the [`UPLOAD_PARTS`] of the result in `dir`; one already gone
-/// is fine, any other failure is the caller's.
-fn remove_parts(dir: &Path) -> io::Result<()> {
-    remove_files(dir, &UPLOAD_PARTS)
-}
-
-/// Removes the files `names` of `dir`, as [`remove_parts`].
 fn remove_files(dir: &Path, names: &[&str]) -> io::Result<()> {
     for name in names {
-        if let Err(error) = std::fs::remove_file(dir.join(name))
-            && error.kind() != io::ErrorKind::NotFound
+        if let Err(err) = std::fs::remove_file(dir.join(name))
+            && err.kind() != io::ErrorKind::NotFound
         {
-            return Err(error);
+            return Err(err);
         }
     }
     Ok(())
 }
 
-/// The results spool under its cap: the bytes the uploads running now
-/// have reserved, and which results they are writing.
+/// Exclusively locked, capacity-bounded results spool.
 #[derive(Debug)]
 pub struct Spool {
     root: PathBuf,
     cap: u64,
     held: Mutex<Held>,
-    /// [`SPOOL_LOCK`], locked: no other gateway sweeps or writes here.
     lock: File,
 }
 
-/// What the running uploads hold: their bytes, and each one's directory,
-/// `true` when it writes the result there (its bytes are the whole
-/// result), `false` when a result is stored there already (none).
 #[derive(Debug, Default)]
 struct Held {
     reserved: u64,
     uploading: HashMap<PathBuf, bool>,
 }
 
-/// A result's upload under the [`Spool`]'s cap, until dropped (stored or
-/// not): its bytes reserved, its `.part` files its own, and removed when
-/// it ends (an upload that failed or panicked leaves none).
+/// Active upload reservation against a [`Spool`]; releases and cleans `.part` files on drop.
 #[derive(Debug)]
 pub struct Reservation<'a> {
     spool: &'a Spool,
@@ -345,52 +265,52 @@ pub struct Reservation<'a> {
     bytes: u64,
 }
 
+pub(crate) fn lock_regular_file(file: File, label: &str, held_msg: &str) -> io::Result<File> {
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} is not a regular file"),
+        ));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, held_msg))
+        }
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
 impl Spool {
-    /// The spool of the results under `root` (made when absent), at most
-    /// `cap` bytes, once this process holds `root`'s [`SPOOL_LOCK`]: an
-    /// error, nothing touched, while another gateway (or spool) holds it.
-    /// Then no upload runs, so every [`UPLOAD_PARTS`] file under `root` is
-    /// a leftover of an earlier process (a crash, a failed rename):
-    /// removed. One that cannot be is logged and stays counted as disk, as
-    /// does any other file.
+    /// Opens `root`, acquires exclusive `.spool.lock`, and sweeps leftover `.part` files.
     pub fn open(root: &Path, cap: u64) -> io::Result<Self> {
         std::fs::create_dir_all(root)?;
-        let lock = File::from(rustix::fs::open(
-            root.join(SPOOL_LOCK),
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?);
-        if !lock.metadata()?.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{}/{SPOOL_LOCK} is not a regular file", root.display()),
-            ));
-        }
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!(
-                        "{}/{SPOOL_LOCK} is held by another gateway: its uploads are live",
-                        root.display()
-                    ),
-                ));
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
+        let label = format!("{}/{SPOOL_LOCK}", root.display());
+        let lock = lock_regular_file(
+            File::from(rustix::fs::open(
+                root.join(SPOOL_LOCK),
+                OFlags::RDWR
+                    | OFlags::CREATE
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?),
+            &label,
+            &format!("{label} is held by another gateway: its uploads are live"),
+        )?;
         match result_dirs(root) {
             Ok(dirs) => {
                 for dir in &dirs {
-                    if let Err(error) = remove_parts(dir) {
+                    if let Err(err) = remove_files(dir, &UPLOAD_PARTS) {
                         eprintln!(
-                            "spawn-node-gateway: results spool sweep {}: {error}",
+                            "spawn-node-gateway: results spool sweep {}: {err}",
                             dir.display()
                         );
                     }
                 }
             }
-            Err(error) => eprintln!("spawn-node-gateway: results spool sweep: {error}"),
+            Err(err) => eprintln!("spawn-node-gateway: results spool sweep: {err}"),
         }
         Ok(Self {
             root: root.to_path_buf(),
@@ -400,36 +320,26 @@ impl Spool {
         })
     }
 
-    /// The bytes the spool counts against its cap now: the disk under its
-    /// root and the running uploads' reservations.
+    /// Bytes currently counted against the spool cap (disk + reservations).
     pub fn used(&self) -> io::Result<u64> {
-        let held = self.lock();
+        let held = crate::lock(&self.held);
         Ok(disk_bytes(&self.root, &held.uploading)?.saturating_add(held.reserved))
     }
 
-    /// Reserves `bytes` (a whole result: its metadata line, log and
-    /// bundle) for an upload into `dir`; `None` when the disk, the other
-    /// uploads' reservations and these bytes would pass the cap, or while
-    /// another upload writes `dir`. A result stored before (its
-    /// `meta.json` written) needs no new room: [`store`] answers its retry
-    /// without writing. Anything else in `dir` (a log an upload left
-    /// without its `meta.json`) is no credit: removed first
-    /// ([`UNCOMMITTED`]), and [`store`] writes the whole result anew,
-    /// every file of it counted once, as these `bytes`, until the upload
-    /// ends. A stored result's retry removes only the [`UPLOAD_PARTS`] an
-    /// earlier upload left. Since the reservation counts what it removes
-    /// from now on, a file that cannot be removed fails it (an error),
-    /// never hides its bytes.
+    /// Reserves `bytes` for uploading into `dir`, returning `None` if busy or full.
     pub fn reserve(&self, dir: &Path, bytes: u64) -> io::Result<Option<Reservation<'_>>> {
-        let mut held = self.lock();
+        let mut held = crate::lock(&self.held);
         if held.uploading.contains_key(dir) {
             return Ok(None);
         }
         let writing = !dir.join(META).is_file();
         remove_files(dir, if writing { &UNCOMMITTED } else { &UPLOAD_PARTS })?;
-        let disk = disk_bytes(&self.root, &held.uploading)?;
         let need = if writing { bytes } else { 0 };
-        if disk.saturating_add(held.reserved).saturating_add(need) > self.cap {
+        if disk_bytes(&self.root, &held.uploading)?
+            .saturating_add(held.reserved)
+            .saturating_add(need)
+            > self.cap
+        {
             return Ok(None);
         }
         held.reserved += need;
@@ -440,31 +350,20 @@ impl Spool {
             bytes: need,
         }))
     }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
-        self.held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 }
 
 impl Drop for Spool {
     fn drop(&mut self) {
-        // Explicit `LOCK_UN` releases the open-file-description `flock`
-        // immediately so a concurrent subprocess `fork` -> `execve` holding a
-        // duplicated CLOEXEC fd cannot keep `.spool.lock` locked after drop.
         let _ = self.lock.unlock();
     }
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        let mut held = self.spool.lock();
-        // A part left behind is no longer this upload's: counted as disk,
-        // as are the result's files from now on.
-        if let Err(error) = remove_parts(&self.dir) {
+        let mut held = crate::lock(&self.spool.held);
+        if let Err(err) = remove_files(&self.dir, &UPLOAD_PARTS) {
             eprintln!(
-                "spawn-node-gateway: results upload {}: {error}",
+                "spawn-node-gateway: results upload {}: {err}",
                 self.dir.display()
             );
         }
@@ -473,14 +372,13 @@ impl Drop for Reservation<'_> {
     }
 }
 
-/// The `<job>.<epoch>` results being stored right now: one upload at a
-/// time per result.
+/// Tracks `<job>.<epoch>` results currently being uploaded or deleted.
 #[derive(Debug, Default)]
 pub struct InFlight {
     names: Mutex<HashSet<String>>,
 }
 
-/// Holds a result's name until dropped.
+/// RAII claim over one result name.
 #[derive(Debug)]
 pub struct Claim<'a> {
     owner: &'a InFlight,
@@ -488,25 +386,19 @@ pub struct Claim<'a> {
 }
 
 impl InFlight {
-    /// The claim on `name`; `None` while another request holds it.
+    /// Claims `name` exclusively, or returns `None` while already held.
     pub fn claim(&self, name: &str) -> Option<Claim<'_>> {
-        let mut names = self
-            .names
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        names.insert(name.to_string()).then(|| Claim {
-            owner: self,
-            name: name.to_string(),
-        })
+        crate::lock(&self.names)
+            .insert(name.to_string())
+            .then(|| Claim {
+                owner: self,
+                name: name.to_string(),
+            })
     }
 }
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        self.owner
-            .names
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.name);
+        crate::lock(&self.owner.names).remove(&self.name);
     }
 }

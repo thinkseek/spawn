@@ -1,27 +1,16 @@
-//! Extra hardware cards from snapshot files: hosts that do not run
-//! `spawn-node` (relays) and monthly network traffic for any host.
-//!
-//! An operator-side job writes one small JSON file per host (about every
-//! five minutes) into the directory named by `SPAWN_HARDWARE_EXTRA_DIR`.
-//! A file naming a card `/api/hardware` already shows only attaches its
-//! traffic; any other file becomes a `relay` card that is never
-//! schedulable. Unset, the directory changes nothing.
+//! Extra hardware cards (relays) and monthly network traffic from `SPAWN_HARDWARE_EXTRA_DIR`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use spawn_postgres::{NodeDisk, NodeDiskRole};
 
 use super::hardware::{NodeHardwareCard, compute_cpu_pct, compute_mem_usage};
-use crate::nodes::availability::NodeAvailability;
 
 pub(super) const EXTRA_DIR_ENV: &str = "SPAWN_HARDWARE_EXTRA_DIR";
 pub(super) const RELAY_KIND: &str = "relay";
-/// A relay snapshot older than this shows the card as lost.
 pub(super) const RELAY_STALE_MS: i64 = 15 * 60_000;
-/// Traffic older than this is not attached to an existing card.
 const EXISTING_TRAFFIC_MAX_AGE_MS: i64 = 24 * 3_600_000;
 const MAX_EXTRA_FILES: usize = 32;
 const MAX_EXTRA_FILE_BYTES: u64 = 16 * 1024;
@@ -29,17 +18,13 @@ const MAX_EXTRA_DISKS: usize = 16;
 const MAX_MOUNT_POINT_CHARS: usize = 256;
 const MAX_FS_TYPE_CHARS: usize = 32;
 
-/// How a monthly cap bounds a host's traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum TrafficCapKind {
-    /// Traffic stops (or costs) past the cap.
     Hard,
-    /// The cap is a free allowance; past it is billed.
     Free,
 }
 
-/// A host's network traffic in one calendar month.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct NodeTraffic {
     pub(super) month: String,
@@ -168,7 +153,6 @@ fn sanitize_disks(
     disks
 }
 
-/// Traffic fit to show, or `None` without a month.
 fn sanitize_traffic(mut t: NodeTraffic) -> Option<NodeTraffic> {
     t.month = t.month.trim().to_string();
     if t.month.is_empty() || t.month.chars().count() > 16 {
@@ -194,15 +178,12 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// Applies the snapshots in `SPAWN_HARDWARE_EXTRA_DIR`; unset, nothing.
 pub(super) fn apply_extra_hosts_from_env(cards: &mut Vec<NodeHardwareCard>, now_ms: i64) {
-    let Some(dir) = crate::config::process_var_os(EXTRA_DIR_ENV).filter(|d| !d.is_empty()) else {
-        return;
-    };
-    apply_extra_hosts_dir(cards, Path::new(&dir), now_ms);
+    if let Some(dir) = crate::config::process_var_os(EXTRA_DIR_ENV).filter(|d| !d.is_empty()) {
+        apply_extra_hosts_dir(cards, Path::new(&dir), now_ms);
+    }
 }
 
-/// Applies each readable snapshot file in `dir`; a bad file is skipped.
 pub(super) fn apply_extra_hosts_dir(cards: &mut Vec<NodeHardwareCard>, dir: &Path, now_ms: i64) {
     for path in snapshot_paths(dir) {
         if let Some(snap) = read_snapshot(&path) {
@@ -211,7 +192,6 @@ pub(super) fn apply_extra_hosts_dir(cards: &mut Vec<NodeHardwareCard>, dir: &Pat
     }
 }
 
-/// The candidate `.json` files, sorted, at most [`MAX_EXTRA_FILES`].
 fn snapshot_paths(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -230,7 +210,6 @@ fn snapshot_paths(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// A regular file (never a symlink) within the size cap, parsed.
 fn read_snapshot(path: &Path) -> Option<ExtraHostSnapshot> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() > MAX_EXTRA_FILE_BYTES {
@@ -255,8 +234,7 @@ fn apply_snapshot(cards: &mut Vec<NodeHardwareCard>, snap: ExtraHostSnapshot, no
         return;
     }
     let traffic = snap.traffic.and_then(sanitize_traffic);
-    let lost = snap.at_ms <= 0 || age_ms > RELAY_STALE_MS;
-    let state = if lost {
+    let state = if snap.at_ms <= 0 || age_ms > RELAY_STALE_MS {
         "lost"
     } else if traffic.as_ref().and_then(|t| t.tripped) == Some(true) {
         "degraded"
@@ -275,7 +253,6 @@ fn apply_snapshot(cards: &mut Vec<NodeHardwareCard>, snap: ExtraHostSnapshot, no
         kind: RELAY_KIND,
         state: state.to_string(),
         schedulable: Some(false),
-        availability: NodeAvailability::AlwaysOn,
         arch: snap.arch,
         os: snap.os,
         labels: snap.labels,
@@ -289,23 +266,16 @@ fn apply_snapshot(cards: &mut Vec<NodeHardwareCard>, snap: ExtraHostSnapshot, no
         disk_total_bytes: snap.disk_total_bytes,
         disk_free_bytes: snap.disk_free_bytes,
         disks,
-        tmpfs_free_mb: None,
-        tmpfs_total_mb: None,
-        ephemeral_ram_budget_bytes: None,
-        gpu: Value::Null,
-        power: Value::Null,
-        build_sha: None,
-        node_version: None,
         last_seen_ms: (snap.at_ms > 0).then_some(snap.at_ms),
-        rollout: Value::Null,
         traffic,
+        ..NodeHardwareCard::default()
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     const NOW: i64 = 2_000_000_000_000;
 

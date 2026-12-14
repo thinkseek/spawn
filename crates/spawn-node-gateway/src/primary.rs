@@ -1,7 +1,4 @@
-//! The primary's Ed25519 key: a PKCS#8 file only its owner may read
-//! (mode 0600), made on first start when absent. Every response, refusal
-//! and grant the gateway sends is signed with it; enroll tokens pin the
-//! first 16 bytes of the SHA-256 of its public key.
+//! Primary Ed25519 signing key loader/generator (mode `0600` PKCS#8).
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -13,26 +10,16 @@ use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use spawn_node_proto::SigningKey;
 use zeroize::Zeroizing;
 
-/// The DER before the 32-byte seed of an RFC 8410 (v1) PKCS#8 Ed25519
-/// key: `SEQUENCE { INTEGER 0, AlgorithmIdentifier { 1.3.101.112 },
-/// OCTET STRING { OCTET STRING (32) } }`.
 const PKCS8_V1_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
-/// The same for a v2 document (version 1), the public key after the seed:
-/// ring writes it as `[1] IMPLICIT BIT STRING` (`81 21 00`, 83 bytes in
-/// all), RFC 8410's example as `[1] EXPLICIT` (`a1 23 03 21 00`, 85).
 const PKCS8_V2_RING: ([u8; 2], &[u8], usize) = ([0x30, 0x51], &[0x81, 0x21, 0x00], 83);
 const PKCS8_V2_RFC: ([u8; 2], &[u8], usize) = ([0x30, 0x53], &[0xa1, 0x23, 0x03, 0x21, 0x00], 85);
-/// What follows the outer `SEQUENCE` header in every v2 document, up to
-/// the seed.
 const PKCS8_V2_BODY: [u8; 14] = [
     0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
 
-/// The key in `path`, made (mode 0600, written whole and synced) when the
-/// file does not exist. A file that others may read or write, or that is
-/// not an Ed25519 PKCS#8 document, is refused.
+/// Loads the mode-`0600` PKCS#8 Ed25519 key at `path`, creating it when absent.
 pub fn load_or_create(path: &Path) -> Result<SigningKey, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => load(path),
@@ -89,9 +76,8 @@ fn load(path: &Path) -> Result<SigningKey, String> {
     from_pkcs8(&document).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// The signing key of a PKCS#8 Ed25519 document (v1 or v2).
+/// Extracts the Ed25519 signing key from a v1 or v2 PKCS#8 document.
 pub fn from_pkcs8(document: &[u8]) -> Result<SigningKey, String> {
-    // ring parses (and for v2 checks the public key against the seed).
     let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(document)
         .map_err(|_| "not an Ed25519 PKCS#8 key".to_string())?;
     let v1 = document.len() == 48 && document[..16] == PKCS8_V1_PREFIX;

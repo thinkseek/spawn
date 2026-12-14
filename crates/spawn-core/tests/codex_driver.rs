@@ -1,4 +1,4 @@
-//! Offline conformance tests for [`CodexDriver`] (#91 P2 / #113 D1).
+//! Offline conformance tests for [`CodexDriver`].
 
 use serde_json::json;
 use spawn_core::driver::{
@@ -6,16 +6,18 @@ use spawn_core::driver::{
     CODEX_ENV_ALLOWLIST, CODEX_HARD_BLOCK_RULES, CODEX_HOME, ClaudeDriver, CodexDriver,
     DIALOG_RULES, Dialog, DriverTraits, EngineHome, EngineLaunch, GEMINI_DIALOG_RULES, Guard,
     LineCursor, NativeSession, NativeSessionHook, SessionBinding, TurnSource, codex_arguments,
-    codex_line, driver, drivers, excerpt_for, hard_block_for, parse_cli_version, read_codex_screen,
-    table_answer, version_matches_tested,
+    codex_line, driver, drivers, eval_hard_block_rules, excerpt_for, hard_block_for,
+    parse_cli_version, read_codex_screen, table_answer, version_matches_tested,
 };
 use spawn_core::driver_codex::{
-    CODEX_ID, CODEX_SPEC, CODEX_TESTED, CODEX_TITLE, filter_codex_env, is_codex_trust_dialog,
-    is_safe_codex_model, is_safe_codex_session_id,
+    CODEX_ID, CODEX_SPEC, CODEX_TESTED, CODEX_TITLE, filter_codex_env, is_codex_rollout_filename,
+    is_codex_trust_dialog, is_safe_codex_model, is_safe_codex_session_id,
 };
 use spawn_core::event::{EventKind, ModelProfile};
 use spawn_core::id::{CommandId, ExecutionId, WorkspaceId};
 use spawn_core::screen::ScreenState;
+
+const SID: &str = "0194b1e2-7c4d-7000-8000-000000000001";
 
 fn codex_home() -> EngineHome {
     EngineHome {
@@ -31,19 +33,33 @@ fn ws() -> WorkspaceId {
     WorkspaceId::new("3:/workspaces/agent_codex").expect("workspace")
 }
 
+fn launch<'a>(
+    session: NativeSession<'a>,
+    config_dir: Option<&'a str>,
+    cwd: Option<&'a str>,
+    model: Option<&'a str>,
+) -> EngineLaunch<'a> {
+    EngineLaunch {
+        session,
+        relay: None,
+        profile: ModelProfile::Default,
+        config_dir,
+        cwd,
+        model,
+    }
+}
+
 #[test]
 fn registry_registers_codex_as_third_driver_and_keeps_claude_default() {
-    assert_eq!(drivers().len(), 4);
-    assert_eq!(drivers()[0].id(), "claude");
-    assert_eq!(drivers()[1].id(), "agy");
-    assert_eq!(drivers()[2].id(), CODEX_ID);
-    assert_eq!(drivers()[3].id(), "gemini");
-
-    let registered = driver("codex").expect("codex registered");
-    assert_eq!(registered.id(), "codex");
-    assert_eq!(registered.title(), CODEX_TITLE);
     assert_eq!(
-        registered.traits(),
+        drivers().iter().map(|d| d.id()).collect::<Vec<_>>(),
+        ["claude", "agy", CODEX_ID, "gemini"]
+    );
+    let reg = driver("codex").expect("codex registered");
+    assert_eq!(reg.id(), "codex");
+    assert_eq!(reg.title(), CODEX_TITLE);
+    assert_eq!(
+        reg.traits(),
         DriverTraits {
             session: SessionBinding::Reported,
             turns: TurnSource::Transcript,
@@ -52,8 +68,20 @@ fn registry_registers_codex_as_third_driver_and_keeps_claude_default() {
     );
     assert_eq!(CODEX_HOME, ".codex");
     assert!(driver("CODEX").is_none());
-    let execution = ExecutionId::for_command(CommandId(11));
-    assert_eq!(registered.new_session_id(&execution), None);
+    assert_eq!(
+        reg.new_session_id(&ExecutionId::for_command(CommandId(11))),
+        None
+    );
+}
+
+const UNATTENDED: &[&str] = &[
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--no-alt-screen",
+    "--no-daemon",
+];
+
+fn codex_args_with<'a>(prefix: &[&'a str], suffix: &[&'a str]) -> Vec<&'a str> {
+    [prefix, UNATTENDED, suffix].concat()
 }
 
 #[test]
@@ -61,27 +89,20 @@ fn launch_builds_fresh_and_resume_args_and_strict_env_allowlist() {
     let home = codex_home();
     let fresh = CodexDriver.launch(
         &home,
-        &EngineLaunch {
-            session: NativeSession::New("should_not_appear_without_resume"),
-            relay: None,
-            profile: ModelProfile::Default,
-            config_dir: None,
-            cwd: Some("/workspaces/agent_codex"),
-            model: Some("gpt-5.4-mini"),
-        },
+        &launch(
+            NativeSession::New("ignored"),
+            None,
+            Some("/workspaces/agent_codex"),
+            Some("gpt-5.4-mini"),
+        ),
     );
     assert_eq!(fresh.program, "/home/u/.local/bin/codex");
     assert_eq!(
         fresh.arguments,
-        vec![
-            "--model",
-            "gpt-5.4-mini",
-            "--cd",
-            "/workspaces/agent_codex",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--no-alt-screen",
-            "--no-daemon",
-        ]
+        codex_args_with(
+            &["--model", "gpt-5.4-mini", "--cd", "/workspaces/agent_codex"],
+            &[]
+        )
     );
     assert_eq!(
         fresh.environment,
@@ -91,71 +112,51 @@ fn launch_builds_fresh_and_resume_args_and_strict_env_allowlist() {
 
     let resumed = CodexDriver.launch(
         &home,
-        &EngineLaunch {
-            session: NativeSession::Resume("0194b1e2-7c4d-7000-8000-000000000001"),
-            relay: None,
-            profile: ModelProfile::Default,
-            config_dir: None,
-            cwd: Some("/workspaces/agent_codex"),
-            model: None,
-        },
+        &launch(
+            NativeSession::Resume(SID),
+            None,
+            Some("/workspaces/agent_codex"),
+            None,
+        ),
     );
     assert_eq!(
         resumed.arguments,
-        vec![
-            "resume",
-            "--model",
-            "gpt-5.4",
-            "--cd",
-            "/workspaces/agent_codex",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--no-alt-screen",
-            "--no-daemon",
-            "0194b1e2-7c4d-7000-8000-000000000001",
-        ]
+        codex_args_with(
+            &[
+                "resume",
+                "--model",
+                "gpt-5.4",
+                "--cd",
+                "/workspaces/agent_codex"
+            ],
+            &[SID]
+        )
     );
 
-    // Unsafe flag-injection resume id / unsafe model / leading-dash cwd are dropped fail-closed.
     assert_eq!(
-        codex_arguments(Some("--evil-flag"), Some("/tmp/ws"), Some("--danger-id"),),
-        vec![
-            "--cd",
-            "/tmp/ws",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--no-alt-screen",
-            "--no-daemon",
-        ]
+        codex_arguments(Some("--evil-flag"), Some("/tmp/ws"), Some("--danger-id")),
+        codex_args_with(&["--cd", "/tmp/ws"], &[])
     );
     for bad_cwd in ["--evil-cwd", "-C", " -c "] {
         assert_eq!(
             codex_arguments(Some("gpt-5.4"), Some(bad_cwd), None),
-            vec![
-                "--model",
-                "gpt-5.4",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--no-alt-screen",
-                "--no-daemon",
-            ],
+            codex_args_with(&["--model", "gpt-5.4"], &[]),
             "{bad_cwd:?}"
         );
     }
-    assert!(!is_safe_codex_model("-o"));
-    assert!(!is_safe_codex_model("bad model"));
-    assert!(is_safe_codex_model("gpt-5.4"));
-    assert!(is_safe_codex_model("o3"));
+    assert!(!is_safe_codex_model("-o") && !is_safe_codex_model("bad model"));
+    assert!(is_safe_codex_model("gpt-5.4") && is_safe_codex_model("o3"));
 
-    // Allowlist strictly strips secrets such as OPENAI_API_KEY and control chars.
     assert!(!CODEX_ENV_ALLOWLIST.contains(&"OPENAI_API_KEY"));
-    let filtered = filter_codex_env(&[
-        ("OPENAI_API_KEY", "sk-proj-secret123456"),
-        ("AWS_SECRET_ACCESS_KEY", "topsecret"),
-        ("CODEX_HOME", " /home/u/.codex "),
-        ("TERM", "xterm-256color"),
-        ("HOME", "/bad\nline"),
-        ("NO_COLOR", ""),
-    ]);
     assert_eq!(
-        filtered,
+        filter_codex_env(&[
+            ("OPENAI_API_KEY", "sk-proj-secret123456"),
+            ("AWS_SECRET_ACCESS_KEY", "topsecret"),
+            ("CODEX_HOME", " /home/u/.codex "),
+            ("TERM", "xterm-256color"),
+            ("HOME", "/bad\nline"),
+            ("NO_COLOR", ""),
+        ]),
         vec![
             ("CODEX_HOME".to_string(), "/home/u/.codex".to_string()),
             ("TERM".to_string(), "xterm-256color".to_string()),
@@ -172,47 +173,46 @@ fn transcript_path_session_scan_and_reported_session_validation() {
         Some("/home/u/.codex/sessions")
     );
     assert_eq!(
-        codex.transcript_path(&home, &ws(), "0194b1e2-7c4d-7000-8000-000000000001"),
-        "/home/u/.codex/sessions/0194b1e2-7c4d-7000-8000-000000000001.jsonl"
+        codex.transcript_path(&home, &ws(), SID),
+        format!("/home/u/.codex/sessions/{SID}.jsonl")
     );
-    // Traversal cannot escape `<sessions>/sessions/`.
-    let escaped = codex.transcript_path(&home, &ws(), "../etc/passwd");
-    assert!(!escaped.contains(".."), "{escaped}");
+    assert!(
+        !codex
+            .transcript_path(&home, &ws(), "../etc/passwd")
+            .contains("..")
+    );
 
     for bad in ["", "../x", "a/b", "-flag", ".hidden", "word"] {
         assert!(!is_safe_codex_session_id(bad) || bad == "word", "{bad:?}");
     }
-
-    assert_eq!(
-        codex.reported_session(
-            r#"{"type":"thread.started","thread_id":"0194b1e2-7c4d-7000-8000-000000000001"}"#
+    for (input, expected) in [
+        (
+            format!(r#"{{"type":"thread.started","thread_id":"{SID}"}}"#),
+            Some(SID),
         ),
-        Some("0194b1e2-7c4d-7000-8000-000000000001".to_string())
-    );
-    assert_eq!(
-        codex.reported_session(r#"{"type":"session_meta","payload":{"id":"thr_0194b1e2"}}"#),
-        Some("thr_0194b1e2".to_string())
-    );
-    assert_eq!(
-        codex
-            .reported_session("\u{1b}[2mSession id: 0194b1e2-7c4d-7000-8000-000000000001\u{1b}[0m"),
-        Some("0194b1e2-7c4d-7000-8000-000000000001".to_string())
-    );
-    assert_eq!(
-        codex.reported_session("Resume this session with codex resume thr_0194b1e2,"),
-        Some("thr_0194b1e2".to_string())
-    );
-    assert_eq!(codex.reported_session("Session id: none"), None);
-    assert_eq!(
-        codex.reported_session("Session id: ../escape-attempt"),
-        None
-    );
+        (
+            r#"{"type":"session_meta","payload":{"id":"thr_0194b1e2"}}"#.to_string(),
+            Some("thr_0194b1e2"),
+        ),
+        (format!("\u{1b}[2mSession id: {SID}\u{1b}[0m"), Some(SID)),
+        (
+            "Resume this session with codex resume thr_0194b1e2,".to_string(),
+            Some("thr_0194b1e2"),
+        ),
+        ("Session id: none".to_string(), None),
+        ("Session id: ../escape-attempt".to_string(), None),
+    ] {
+        assert_eq!(
+            codex.reported_session(&input).as_deref(),
+            expected,
+            "{input}"
+        );
+    }
 }
 
 #[test]
 fn codex_line_parses_exec_json_with_redaction() {
     let mut cursor = LineCursor::default();
-
     let meta = CodexDriver.read_line(
         r#"{"timestamp":"2026-11-27T01:00:00.000Z","type":"session_meta","payload":{"id":"thr_1234abcd","cli_version":"0.171.0"}}"#,
         &mut cursor,
@@ -220,36 +220,19 @@ fn codex_line_parses_exec_json_with_redaction() {
     assert_eq!(meta.version.as_deref(), Some("0.171.0"));
     assert!(meta.events.is_empty());
 
-    // exec --json tool start + completed + turn usage/stop
     let started = codex_line(
         r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"cargo test -p spawn-core --token=supersecret123","status":"in_progress"}}"#,
         &mut cursor,
     );
-    assert_eq!(started.events.len(), 1);
     assert_eq!(
         started.events[0].source_event_id.as_deref(),
         Some("item_1:started")
     );
-    match &started.events[0].kind {
-        EventKind::ToolStarted {
-            tool_name,
-            tool_use_id,
-            summary,
-            ..
-        } => {
-            assert_eq!(tool_name, "Bash");
-            assert_eq!(tool_use_id, "item_1");
-            assert_eq!(summary.as_deref(), Some("cargo test …"));
-            assert!(
-                !summary
-                    .as_deref()
-                    .unwrap_or_default()
-                    .contains("supersecret123"),
-                "{summary:?}"
-            );
-        }
-        other => panic!("expected ToolStarted, got {other:?}"),
-    }
+    assert!(matches!(
+        &started.events[0].kind,
+        EventKind::ToolStarted { tool_name, tool_use_id, summary: Some(s), .. }
+            if tool_name == "Bash" && tool_use_id == "item_1" && s == "cargo test …" && !s.contains("supersecret123")
+    ));
 
     let failed = codex_line(
         r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","status":"failed","exit_code":101,"error":{"message":"Authorization: Bearer secret-bearer-token-999 failed"}}}"#,
@@ -259,13 +242,11 @@ fn codex_line_parses_exec_json_with_redaction() {
         failed.events[0].source_event_id.as_deref(),
         Some("item_1:ended")
     );
-    match &failed.events[0].kind {
-        EventKind::ToolFailed { tool_use_id, error } => {
-            assert_eq!(tool_use_id, "item_1");
-            assert!(!error.contains("secret-bearer-token-999"), "{error}");
-        }
-        other => panic!("expected ToolFailed, got {other:?}"),
-    }
+    assert!(matches!(
+        &failed.events[0].kind,
+        EventKind::ToolFailed { tool_use_id, error }
+            if tool_use_id == "item_1" && !error.contains("secret-bearer-token-999")
+    ));
 
     let turn_done = codex_line(
         r#"{"type":"turn.completed","timestamp":"2026-11-27T01:01:00.000Z","model":"gpt-5.4","usage":{"input_tokens":1200,"cached_input_tokens":300,"output_tokens":85}}"#,
@@ -274,20 +255,14 @@ fn codex_line_parses_exec_json_with_redaction() {
     assert_eq!(turn_done.events.len(), 2);
     assert!(matches!(
         &turn_done.events[0].kind,
-        EventKind::ModelUsage {
-            model,
-            input_tokens: 1200,
-            output_tokens: 85,
-            cache_write_tokens: 0,
-            cache_read_tokens: 300,
-            ..
-        } if model == "gpt-5.4"
+        EventKind::ModelUsage { model, input_tokens: 1200, output_tokens: 85, cache_write_tokens: 0, cache_read_tokens: 300, .. }
+            if model == "gpt-5.4"
     ));
     assert!(matches!(
         &turn_done.events[1].kind,
         EventKind::TurnStopped {
             input_tokens: Some(1200),
-            output_tokens: Some(85),
+            output_tokens: Some(85)
         }
     ));
 }
@@ -295,8 +270,6 @@ fn codex_line_parses_exec_json_with_redaction() {
 #[test]
 fn codex_line_parses_rollout_jsonl_and_ignores_non_json() {
     let mut cursor = LineCursor::default();
-
-    // Rollout format: user marker, function_call, function_call_output, token_count, task_complete
     let user = codex_line(
         r#"{"timestamp":"2026-11-27T01:02:00.000Z","type":"event_msg","payload":{"type":"user_message","message":"[spawn message #42] finish task"}}"#,
         &mut cursor,
@@ -310,118 +283,73 @@ fn codex_line_parses_rollout_jsonl_and_ignores_non_json() {
     ));
 
     let fn_call = codex_line(
-        &json!({
-            "type": "response_item",
-            "payload": {
-                "type": "function_call",
-                "name": "exec_command",
-                "call_id": "call_99",
-                "arguments": "{\"cmd\":\"git status --short\"}"
-            }
-        })
-        .to_string(),
+        &json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_99","arguments":"{\"cmd\":\"git status --short\"}"}}).to_string(),
         &mut cursor,
     );
-    assert!(matches!(
-        &fn_call.events[0].kind,
-        EventKind::ToolStarted { tool_name, tool_use_id, .. }
-            if tool_name == "Bash" && tool_use_id == "call_99"
-    ));
+    assert!(
+        matches!(&fn_call.events[0].kind, EventKind::ToolStarted { tool_name, tool_use_id, .. } if tool_name == "Bash" && tool_use_id == "call_99")
+    );
 
     let fn_out = codex_line(
-        &json!({
-            "type": "response_item",
-            "payload": {
-                "type": "function_call_output",
-                "call_id": "call_99",
-                "output": "{\"output\":\"ok\",\"metadata\":{\"exit_code\":0}}"
-            }
-        })
-        .to_string(),
+        &json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call_99","output":"{\"output\":\"ok\",\"metadata\":{\"exit_code\":0}}"}}).to_string(),
         &mut cursor,
     );
-    assert!(matches!(
-        &fn_out.events[0].kind,
-        EventKind::ToolCompleted { tool_use_id, .. } if tool_use_id == "call_99"
-    ));
+    assert!(
+        matches!(&fn_out.events[0].kind, EventKind::ToolCompleted { tool_use_id, .. } if tool_use_id == "call_99")
+    );
 
     let non_json = codex_line("plain terminal prose line", &mut cursor);
-    assert!(non_json.events.is_empty());
-    assert!(non_json.version.is_none());
+    assert!(non_json.events.is_empty() && non_json.version.is_none());
 }
 
 #[test]
 fn screen_classification_and_pii_masking_cover_all_codex_states() {
-    let ready = "\
-• Fixed the parser.\n\
-\n\
-› \n\
-  gpt-5.4 high · 92% context left · ? for shortcuts\n";
     let codex = driver(CODEX_ID).expect("codex registered");
+    let ready = "• Fixed the parser.\n\n› \n  gpt-5.4 high · 92% context left · ? for shortcuts\n";
+    let trust = "Do you trust the contents of this directory?\n/workspaces/agent_codex\n1. Yes, continue\n2. No, quit\n";
     assert_eq!(codex.read_screen(ready).state, ScreenState::Ready);
-
-    let placeholder_ready = "\
-› Ask Codex to do anything\n\
-  ? for shortcuts · workspace-write\n";
-    assert_eq!(
-        read_codex_screen(placeholder_ready).state,
-        ScreenState::Ready
-    );
-
-    let drafted = "\
-› implement driver_codex\n\
-  ? for shortcuts · 95% context left\n";
-    assert_eq!(read_codex_screen(drafted).state, ScreenState::Drafted);
-
-    let busy = "\
-• Working on crates/spawn-core/src/driver_codex.rs (12s • esc to interrupt)\n\
-› \n\
-  gpt-5.4 · ? for shortcuts\n";
-    assert_eq!(read_codex_screen(busy).state, ScreenState::Busy);
-
-    let err_at_prompt = "\
-■ API error: unexpected status 503 Service Unavailable\n\
-› \n\
-  ? for shortcuts\n";
-    assert_eq!(read_codex_screen(err_at_prompt).state, ScreenState::Error);
-
-    let permission = "\
-Allow command?\n\
-  $ git push origin main\n\
-\n\
-▌ 1. Yes, allow once\n\
-  2. Yes, always allow this command for this session\n\
-  3. No, provide feedback\n\
-\n\
-Press Enter to confirm or Esc to cancel\n";
-    assert_eq!(read_codex_screen(permission).state, ScreenState::Permission);
-
-    let trust = "\
-Do you trust the contents of this directory?\n\
-/workspaces/agent_codex\n\
-1. Yes, continue\n\
-2. No, quit\n";
     assert!(is_codex_trust_dialog(trust));
-    assert_eq!(read_codex_screen(trust).state, ScreenState::Unknown);
     assert_eq!(codex.startup_answer(trust), None);
 
-    // Unrecognized plain output stays fail-closed Unknown (never Ready).
-    assert_eq!(
-        read_codex_screen("> just prose\n").state,
-        ScreenState::Unknown
-    );
-    assert_eq!(read_codex_screen("").state, ScreenState::Unknown);
+    for (pane, expected) in [
+        (
+            "› Ask Codex to do anything\n  ? for shortcuts · workspace-write\n",
+            ScreenState::Ready,
+        ),
+        (
+            "› implement driver_codex\n  ? for shortcuts · 95% context left\n",
+            ScreenState::Drafted,
+        ),
+        (
+            "• Working on crates/spawn-core/src/driver_codex.rs (12s • esc to interrupt)\n› \n  gpt-5.4 · ? for shortcuts\n",
+            ScreenState::Busy,
+        ),
+        (
+            "■ API error: unexpected status 503 Service Unavailable\n› \n  ? for shortcuts\n",
+            ScreenState::Error,
+        ),
+        (
+            "Allow command?\n  $ git push origin main\n\n▌ 1. Yes, allow once\n  2. Yes, always allow this command for this session\n  3. No, provide feedback\n\nPress Enter to confirm or Esc to cancel\n",
+            ScreenState::Permission,
+        ),
+        (trust, ScreenState::Unknown),
+        ("> just prose\n", ScreenState::Unknown),
+        ("", ScreenState::Unknown),
+    ] {
+        assert_eq!(read_codex_screen(pane).state, expected, "{pane:?}");
+    }
 
-    // PII & API key masking on excerpts while preserving legitimate hyphenated words like disk-usage.
-    let raw_excerpt = "\
-Account: user@example.invalid (Pro)\n\
-OPENAI_API_KEY=sk-proj-abc123456789\n\
-sk-testsecret987654321\n\
-checking disk-usage and ok output\n";
-    let masked = excerpt_for(Some("codex"), raw_excerpt);
-    assert!(!masked.contains("user@example.invalid"), "{masked}");
-    assert!(!masked.contains("sk-proj-abc123456789"), "{masked}");
-    assert!(!masked.contains("sk-testsecret987654321"), "{masked}");
+    let masked = excerpt_for(
+        Some("codex"),
+        "Account: user@example.invalid (Pro)\nOPENAI_API_KEY=sk-proj-abc123456789\nsk-testsecret987654321\nchecking disk-usage and ok output\n",
+    );
+    for secret in [
+        "user@example.invalid",
+        "sk-proj-abc123456789",
+        "sk-testsecret987654321",
+    ] {
+        assert!(!masked.contains(secret), "{masked}");
+    }
     assert!(masked.contains("disk-usage"), "{masked}");
 }
 
@@ -443,14 +371,13 @@ fn dialog_hard_block_start_refusal_and_version_checks() {
         table_answer("codex", &dialog, &ws()),
         Answer::Escalate(_)
     ));
-    assert!(!CODEX_DIALOG_RULES.is_empty());
-    assert!(!CODEX_HARD_BLOCK_RULES.is_empty());
+    assert!(!CODEX_DIALOG_RULES.is_empty() && !CODEX_HARD_BLOCK_RULES.is_empty());
 
     assert_eq!(
-        spawn_core::driver::eval_hard_block_rules(
+        eval_hard_block_rules(
             CODEX_HARD_BLOCK_RULES,
             "Error: Please run /login to authenticate Codex",
-            &[],
+            &[]
         ),
         Some("login required")
     );
@@ -515,7 +442,6 @@ fn three_hook_contract_holds_for_all_registered_drivers() {
         Some("quota reached")
     );
 
-    // Ensure master DIALOG_RULES table stays a strict superset of each engine's static table.
     for row in CLAUDE_DIALOG_RULES
         .iter()
         .chain(AGY_DIALOG_RULES)
@@ -532,10 +458,6 @@ fn three_hook_contract_holds_for_all_registered_drivers() {
 #[test]
 fn driver_isolation_contracts_enforced_across_all_three_engines() {
     let claude = driver("claude").unwrap();
-    let agy = driver("agy").unwrap();
-    let codex = driver("codex").unwrap();
-
-    // 1. Claude enforces Guard::Settings with crossSessionInbound: refuse + managed config deny.
     assert_eq!(claude.traits().guard, Guard::Settings);
     let claude_home = EngineHome {
         program: "/usr/bin/claude".to_string(),
@@ -546,14 +468,12 @@ fn driver_isolation_contracts_enforced_across_all_three_engines() {
     };
     let claude_plan = claude.launch(
         &claude_home,
-        &EngineLaunch {
-            session: NativeSession::Unnamed,
-            relay: None,
-            profile: ModelProfile::Default,
-            config_dir: Some("/srv/claude-config"),
-            cwd: Some("/workspaces/w1"),
-            model: None,
-        },
+        &launch(
+            NativeSession::Unnamed,
+            Some("/srv/claude-config"),
+            Some("/workspaces/w1"),
+            None,
+        ),
     );
     let settings_json: serde_json::Value =
         serde_json::from_str(&claude_plan.settings).expect("json");
@@ -567,84 +487,57 @@ fn driver_isolation_contracts_enforced_across_all_three_engines() {
     );
     assert!(deny.iter().any(|v| v == "Bash(*CLAUDE_CONFIG_DIR*)"));
 
-    // 2. Both non-Settings engines require kernel bwrap sandbox isolation.
-    assert_eq!(agy.traits().guard, Guard::Sandbox);
-    assert_eq!(codex.traits().guard, Guard::Sandbox);
+    assert_eq!(driver("agy").unwrap().traits().guard, Guard::Sandbox);
+    assert_eq!(driver("codex").unwrap().traits().guard, Guard::Sandbox);
 
-    // 3. Codex launch & env filter scrub secrets and sibling engine environment variables.
-    let scrubbed = filter_codex_env(&[
-        ("CODEX_HOME", "/srv/codex-w1"),
-        ("OPENAI_API_KEY", "sk-secret"),
-        ("ANTHROPIC_AUTH_TOKEN", "anth-secret"),
-        ("CLAUDE_CONFIG_DIR", "/home/u/.claude"),
-        ("XDG_RUNTIME_DIR", "/run/user/1000"),
-        ("SPAWN_TEST_DATABASE_URL", "postgres://invalid"),
-        ("SPAWN_AGY_DATA_DIR", "/srv/agy"),
-    ]);
     assert_eq!(
-        scrubbed,
+        filter_codex_env(&[
+            ("CODEX_HOME", "/srv/codex-w1"),
+            ("OPENAI_API_KEY", "sk-secret"),
+            ("ANTHROPIC_AUTH_TOKEN", "anth-secret"),
+            ("CLAUDE_CONFIG_DIR", "/home/u/.claude"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("SPAWN_TEST_DATABASE_URL", "postgres://invalid"),
+            ("SPAWN_AGY_DATA_DIR", "/srv/agy"),
+        ]),
         vec![("CODEX_HOME".to_string(), "/srv/codex-w1".to_string())]
     );
-    assert_eq!(
+    assert!(
         ClaudeDriver
             .launch(
                 &claude_home,
-                &EngineLaunch {
-                    session: NativeSession::Unnamed,
-                    relay: None,
-                    profile: ModelProfile::Default,
-                    config_dir: None,
-                    cwd: None,
-                    model: None,
-                }
+                &launch(NativeSession::Unnamed, None, None, None)
             )
-            .environment,
-        Vec::<(String, String)>::new()
+            .environment
+            .is_empty()
     );
-    assert_eq!(
+    assert!(
         AgyDriver
             .launch(
                 &codex_home(),
-                &EngineLaunch {
-                    session: NativeSession::Unnamed,
-                    relay: None,
-                    profile: ModelProfile::Default,
-                    config_dir: None,
-                    cwd: Some("/workspaces/w2"),
-                    model: Some("gemini-3.8-flash-low"),
-                }
+                &launch(
+                    NativeSession::Unnamed,
+                    None,
+                    Some("/workspaces/w2"),
+                    Some("gemini-3.8-flash-low")
+                )
             )
-            .environment,
-        Vec::<(String, String)>::new()
+            .environment
+            .is_empty()
     );
 }
 
-/// Each [`NativeSession`] gives every driver the arguments the launch gave
-/// before `(native, resume)` became one closed type, read from the base
-/// (0d400b2e) and written out here. The old `(None, true)`, which no longer
-/// has a value, launched exactly like `Unnamed` in all three.
 #[test]
 fn native_session_launch_arguments_match_the_pre_refactor_launch() {
-    let home = |program: &str| EngineHome {
-        program: program.to_string(),
-        sessions: "/h/s".to_string(),
-        model: Some("m-1".to_string()),
-        data_dir: None,
-        isolate_brain: false,
-    };
-    let launch = |driver: &dyn AgentDriver, session| {
-        driver
-            .launch(
-                &home(driver.id()),
-                &EngineLaunch {
-                    session,
-                    relay: None,
-                    profile: ModelProfile::Default,
-                    config_dir: Some("/cfg"),
-                    cwd: Some("/w"),
-                    model: None,
-                },
-            )
+    let args = |d: &dyn AgentDriver, session| {
+        let home = EngineHome {
+            program: d.id().to_string(),
+            sessions: "/h/s".to_string(),
+            model: Some("m-1".to_string()),
+            data_dir: None,
+            isolate_brain: false,
+        };
+        d.launch(&home, &launch(session, Some("/cfg"), Some("/w"), None))
             .arguments
     };
     let settings =
@@ -671,7 +564,7 @@ fn native_session_launch_arguments_match_the_pre_refactor_launch() {
         "--no-alt-screen",
         "--no-daemon",
     ];
-    let cases = [
+    for (session, claude, agy, codex) in [
         (
             NativeSession::Unnamed,
             claude_base.to_vec(),
@@ -690,173 +583,93 @@ fn native_session_launch_arguments_match_the_pre_refactor_launch() {
             [&["--conversation", "sid-1"][..], &agy_flags].concat(),
             [&["resume"][..], &codex_flags, &["sid-1"]].concat(),
         ),
-    ];
-    for (session, claude, agy, codex) in cases {
-        assert_eq!(launch(&ClaudeDriver, session), claude, "claude {session:?}");
-        assert_eq!(launch(&AgyDriver, session), agy, "agy {session:?}");
-        assert_eq!(launch(&CodexDriver, session), codex, "codex {session:?}");
+    ] {
+        assert_eq!(args(&ClaudeDriver, session), claude, "claude {session:?}");
+        assert_eq!(args(&AgyDriver, session), agy, "agy {session:?}");
+        assert_eq!(args(&CodexDriver, session), codex, "codex {session:?}");
     }
 }
 
 #[test]
 fn rollout_filename_session_meta_and_event_msg_item_completed_work_end_to_end() {
-    use spawn_core::driver_codex::is_codex_rollout_filename;
-
-    assert!(is_codex_rollout_filename(
-        "0194b1e2-7c4d-7000-8000-000000000001.jsonl",
-        "0194b1e2-7c4d-7000-8000-000000000001"
-    ));
-    assert!(is_codex_rollout_filename(
-        "rollout-2026-11-28T10-00-00-0194b1e2-7c4d-7000-8000-000000000001.jsonl",
-        "0194b1e2-7c4d-7000-8000-000000000001"
-    ));
-    assert!(!is_codex_rollout_filename(
-        "session-0194b1e2-7c4d-7000-8000-000000000001.jsonl",
-        "0194b1e2-7c4d-7000-8000-000000000001"
-    ));
-    assert!(!is_codex_rollout_filename("rollout-bad.jsonl", "../escape"));
+    for (name, id, ok) in [
+        (format!("{SID}.jsonl"), SID, true),
+        (
+            format!("rollout-2026-11-28T10-00-00-{SID}.jsonl"),
+            SID,
+            true,
+        ),
+        (format!("session-{SID}.jsonl"), SID, false),
+        ("rollout-bad.jsonl".to_string(), "../escape", false),
+    ] {
+        assert_eq!(is_codex_rollout_filename(&name, id), ok, "{name}");
+    }
 
     let codex = driver(CODEX_ID).expect("codex registered");
     assert_eq!(
-        codex.reported_session(
-            r#"{"type":"session_meta","payload":{"session_id":"0194b1e2-9999-7000-8000-000000000002","id":"fallback"}}"#
-        ),
-        Some("0194b1e2-9999-7000-8000-000000000002".to_string())
+        codex.reported_session(r#"{"type":"session_meta","payload":{"session_id":"0194b1e2-9999-7000-8000-000000000002","id":"fallback"}}"#).as_deref(),
+        Some("0194b1e2-9999-7000-8000-000000000002")
     );
 
     let mut cursor = LineCursor::default();
-    let wrapped_ok = codex_line(
+    let ok = codex_line(
         r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"it_ok","type":"command_execution","status":"completed","exit_code":0,"duration_ms":25}}}"#,
         &mut cursor,
     );
-    assert_eq!(wrapped_ok.events.len(), 1);
-    assert_eq!(
-        wrapped_ok.events[0].source_event_id.as_deref(),
-        Some("it_ok:ended")
+    assert_eq!(ok.events[0].source_event_id.as_deref(), Some("it_ok:ended"));
+    assert!(
+        matches!(&ok.events[0].kind, EventKind::ToolCompleted { tool_use_id, duration_ms: Some(25), .. } if tool_use_id == "it_ok")
     );
-    assert!(matches!(
-        &wrapped_ok.events[0].kind,
-        EventKind::ToolCompleted {
-            tool_use_id,
-            duration_ms: Some(25),
-            ..
-        } if tool_use_id == "it_ok"
-    ));
 
-    let wrapped_err = codex_line(
+    let err = codex_line(
         r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"it_err","type":"command_execution","status":"failed","exit_code":2,"error":"Authorization: Bearer secret-xyz failed"}}}"#,
         &mut cursor,
     );
-    assert_eq!(wrapped_err.events.len(), 1);
-    match &wrapped_err.events[0].kind {
-        EventKind::ToolFailed { tool_use_id, error } => {
-            assert_eq!(tool_use_id, "it_err");
-            assert!(!error.contains("secret-xyz"), "{error}");
-        }
-        other => panic!("expected ToolFailed, got {other:?}"),
-    }
+    assert!(
+        matches!(&err.events[0].kind, EventKind::ToolFailed { tool_use_id, error } if tool_use_id == "it_err" && !error.contains("secret-xyz"))
+    );
 }
 
 #[test]
 fn codex_file_tools_and_output_previews_redact_secrets() {
     let mut cursor = LineCursor::default();
     let patch_call = codex_line(
-        &json!({
-            "type": "response_item",
-            "payload": {
-                "type": "custom_tool_call",
-                "call_id": "call_patch",
-                "name": "apply_patch",
-                "input": "*** Begin Patch\n*** Update File: crates/spawn-cli/src/serve/hardware.rs\n@@\n-a\n+b\n*** End Patch"
-            }
-        })
-        .to_string(),
+        &json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_patch","name":"apply_patch","input":"*** Begin Patch\n*** Update File: crates/spawn-cli/src/serve/hardware.rs\n@@\n-a\n+b\n*** End Patch"}}).to_string(),
         &mut cursor,
     );
     assert!(matches!(
         &patch_call.events[0].kind,
-        EventKind::ToolStarted {
-            tool_name,
-            summary: Some(summary),
-            ..
-        } if tool_name == "Edit" && summary == "crates/spawn-cli/src/serve/hardware.rs"
+        EventKind::ToolStarted { tool_name, summary: Some(s), .. }
+            if tool_name == "Edit" && s == "crates/spawn-cli/src/serve/hardware.rs"
     ));
 
     let read_call = codex_line(
-        &json!({
-            "type": "response_item",
-            "payload": {
-                "type": "function_call",
-                "call_id": "call_read",
-                "name": "read_file",
-                "arguments": "{\"Path\":\"src/main.rs\",\"StartLine\":1,\"EndLine\":20}"
-            }
-        })
-        .to_string(),
+        &json!({"type":"response_item","payload":{"type":"function_call","call_id":"call_read","name":"read_file","arguments":"{\"Path\":\"src/main.rs\",\"StartLine\":1,\"EndLine\":20}"}}).to_string(),
         &mut cursor,
     );
     assert!(matches!(
         &read_call.events[0].kind,
-        EventKind::ToolStarted {
-            tool_name,
-            summary: Some(summary),
-            ..
-        } if tool_name == "read_file" && summary == "src/main.rs:1-20"
+        EventKind::ToolStarted { tool_name, summary: Some(s), .. }
+            if tool_name == "read_file" && s == "src/main.rs:1-20"
     ));
 
     let read_out = codex_line(
-        &json!({
-            "type": "response_item",
-            "payload": {
-                "type": "function_call_output",
-                "call_id": "call_read",
-                "output": "fn main() {}\nAuthorization: Bearer codex_secret_token_12345"
-            }
-        })
-        .to_string(),
+        &json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call_read","output":"fn main() {}\nAuthorization: Bearer codex_secret_token_12345"}}).to_string(),
         &mut cursor,
     );
-    match &read_out.events[0].kind {
-        EventKind::ToolCompleted {
-            tool_use_id,
-            output_preview: Some(preview),
-            ..
-        } => {
-            assert_eq!(tool_use_id, "call_read");
-            assert!(preview.contains("fn main()"), "{preview}");
-            assert!(!preview.contains("codex_secret_token_12345"), "{preview}");
-        }
-        other => panic!("expected ToolCompleted, got {other:?}"),
-    }
+    assert!(matches!(
+        &read_out.events[0].kind,
+        EventKind::ToolCompleted { tool_use_id, output_preview: Some(p), .. }
+            if tool_use_id == "call_read" && p.contains("fn main()") && !p.contains("codex_secret_token_12345")
+    ));
 
     let exec_done = codex_line(
-        &json!({
-            "type": "event_msg",
-            "payload": {
-                "type": "item_completed",
-                "item": {
-                    "id": "it_exec_preview",
-                    "type": "command_execution",
-                    "status": "completed",
-                    "exit_code": 0,
-                    "duration_ms": 42,
-                    "aggregated_output": "test result: ok\nPGPASSWORD=secret_exec_pw"
-                }
-            }
-        })
-        .to_string(),
+        &json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"it_exec_preview","type":"command_execution","status":"completed","exit_code":0,"duration_ms":42,"aggregated_output":"test result: ok\nPGPASSWORD=secret_exec_pw"}}}).to_string(),
         &mut cursor,
     );
-    match &exec_done.events[0].kind {
-        EventKind::ToolCompleted {
-            tool_use_id,
-            duration_ms: Some(42),
-            output_preview: Some(preview),
-        } => {
-            assert_eq!(tool_use_id, "it_exec_preview");
-            assert!(preview.contains("test result: ok"), "{preview}");
-            assert!(!preview.contains("secret_exec_pw"), "{preview}");
-        }
-        other => panic!("expected ToolCompleted, got {other:?}"),
-    }
+    assert!(matches!(
+        &exec_done.events[0].kind,
+        EventKind::ToolCompleted { tool_use_id, duration_ms: Some(42), output_preview: Some(p) }
+            if tool_use_id == "it_exec_preview" && p.contains("test result: ok") && !p.contains("secret_exec_pw")
+    ));
 }

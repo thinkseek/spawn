@@ -6,8 +6,6 @@ use serde_json::json;
 
 use super::tests::in_test_schema;
 
-/// GitHub #733 through `/api/cost` on `spawn_reader`: `task`, `allocation`
-/// (`estimated_usd` vs `none`), bill reconciliation, and model identity.
 #[test]
 fn the_cost_answer_carries_reconciliation_and_task_filter() {
     in_test_schema(|owner, store| {
@@ -76,8 +74,6 @@ fn the_cost_answer_carries_reconciliation_and_task_filter() {
     });
 }
 
-/// Optional `?mission=<positive_i64>` filters `/api/cost` ledger, rows,
-/// summary, budgets, coverage, and reconciliation strictly to that mission.
 #[test]
 fn the_cost_answer_filters_by_mission_and_rejects_non_positive_ids() {
     for bad in ["mission=0", "mission=-5", "mission=nope"] {
@@ -86,38 +82,25 @@ fn the_cost_answer_filters_by_mission_and_rejects_non_positive_ids() {
     }
     in_test_schema(|owner, store| {
         let now = store.database_now_ms().expect("now");
-        let m1 = store
-            .mission_add("Alpha Mission", &json!(["/x/alpha.git"]), "human")
-            .expect("m1");
-        let m2 = store
-            .mission_add("Beta Mission", &json!(["/x/beta.git"]), "human")
-            .expect("m2");
-        store
-            .mission_configure(
-                m1,
-                None,
-                "review",
-                Some(&json!({"daily_usd": 10.0})),
-                None,
-                &[],
-            )
-            .expect("b1");
-        store
-            .mission_configure(
-                m2,
-                None,
-                "review",
-                Some(&json!({"daily_usd": 20.0})),
-                None,
-                &[],
-            )
-            .expect("b2");
-        let t1 = store
-            .task_assign(m1, "ephemeral", "w1", "alpha task", "default")
-            .expect("t1");
-        let t2 = store
-            .task_assign(m2, "ephemeral", "w2", "beta task", "default")
-            .expect("t2");
+        let add_configured = |title: &str, repo: &str, daily: f64, worker: &str, brief: &str| {
+            let m = store.mission_add(title, &json!([repo]), "human").unwrap();
+            store
+                .mission_configure(
+                    m,
+                    None,
+                    "review",
+                    Some(&json!({"daily_usd": daily})),
+                    None,
+                    &[],
+                )
+                .unwrap();
+            let t = store
+                .task_assign(m, "ephemeral", worker, brief, "default")
+                .unwrap();
+            (m, t)
+        };
+        let (m1, t1) = add_configured("Alpha Mission", "/x/alpha.git", 10.0, "w1", "alpha task");
+        let (m2, t2) = add_configured("Beta Mission", "/x/beta.git", 20.0, "w2", "beta task");
         let mut db = postgres::Client::connect(owner, postgres::NoTls).expect("owner");
         db.execute(
             "insert into spawn_cost_messages (usage_source, message_id, execution_id, agent_id,

@@ -1,8 +1,4 @@
-//! Typed `/ipc/v1/node/*` bridges backing Go `spawn-node-gw` over UDS
-//! (`docs/spawn-ipc-v1.md` §3.3).
-//!
-//! SQL writes run through `spawn_node_gateway` (`node_gw_*`); CAS metadata/pin
-//! operations run inside a single `spawn_cas::Store::lock_gc()` flock.
+//! Typed `/ipc/v1/node/*` bridges backing Go `spawn-node-gw` over UDS.
 
 use std::fs;
 use std::io::Write;
@@ -12,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use spawn_cas::{Digest, Store, is_valid_name};
 use spawn_core::node_proto::Limit;
@@ -103,17 +100,28 @@ fn err_json(status: u16, code: &str, msg: impl Into<String>) -> IpcResponse {
     IpcResponse::json(status, &json!({ "error": msg.into(), "code": code }))
 }
 
+fn status_err_json((status, msg): (u16, String)) -> IpcResponse {
+    err_json(status, if status == 503 { "busy" } else { "internal" }, msg)
+}
+
+fn bad_req(msg: impl Into<String>) -> IpcResponse {
+    err_json(400, "bad_request", msg)
+}
+
+fn internal_err(msg: impl Into<String>) -> IpcResponse {
+    err_json(500, "internal", msg)
+}
+
+fn parse_body<T: DeserializeOwned>(body: &[u8], route: &str) -> Result<T, IpcResponse> {
+    serde_json::from_slice(body).map_err(|e| bad_req(format!("bad {route} body: {e}")))
+}
+
 fn decode_hex32(text: &str, field: &str) -> Result<[u8; 32], IpcResponse> {
-    let bytes = unhex(text, 64).ok_or_else(|| {
-        err_json(
-            400,
-            "bad_request",
-            format!("{field} must be 64 lowercase hex"),
-        )
-    })?;
+    let bytes =
+        unhex(text, 64).ok_or_else(|| bad_req(format!("{field} must be 64 lowercase hex")))?;
     bytes
         .try_into()
-        .map_err(|_| err_json(400, "bad_request", format!("{field} length mismatch")))
+        .map_err(|_| bad_req(format!("{field} length mismatch")))
 }
 
 fn decode_pubkey32(text: &str) -> Result<[u8; 32], IpcResponse> {
@@ -121,16 +129,10 @@ fn decode_pubkey32(text: &str) -> Result<[u8; 32], IpcResponse> {
     let decoded = STANDARD
         .decode(trimmed)
         .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
-        .map_err(|_| err_json(400, "bad_request", "pubkey_b64 is invalid base64"))?;
+        .map_err(|_| bad_req("pubkey_b64 is invalid base64"))?;
     decoded
         .try_into()
-        .map_err(|_| err_json(400, "bad_request", "pubkey_b64 must decode to 32 bytes"))
-}
-
-fn pool_err_json(err: PoolError) -> IpcResponse {
-    let (status, msg) = err.status_and_message();
-    let code = if status == 503 { "busy" } else { "internal" };
-    err_json(status, code, msg)
+        .map_err(|_| bad_req("pubkey_b64 must decode to 32 bytes"))
 }
 
 pub(super) fn handle_node_route(pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResponse {
@@ -141,34 +143,27 @@ pub(super) fn handle_node_route(pattern: &str, req: &IpcRequest, state: &IpcStat
         "/ipc/v1/node/spec" => handle_node_spec(&req.body, state),
         "/ipc/v1/node/result" => handle_node_result(&req.body, state),
         "/ipc/v1/node/agent-events" => handle_node_agent_events(&req.body, state),
-        "/ipc/v1/node/cas" => {
-            let _slot = match state.pools.node_pool().acquire() {
-                Ok(slot) => slot,
-                Err(err) => return pool_err_json(err),
-            };
-            handle_node_cas(&req.body, &state.cas_root)
-        }
-        _ => err_json(404, "not_found", "unknown node IPC route"),
+        "/ipc/v1/node/cas" => state
+            .pools
+            .node_pool()
+            .acquire()
+            .map_err(|e| status_err_json(PoolError::status_and_message(e)))
+            .and_then(|_slot| handle_node_cas(&req.body, &state.cas_root)),
+        _ => Err(err_json(404, "not_found", "unknown node IPC route")),
     }
+    .unwrap_or_else(|r| r)
 }
 
-fn handle_node_key(body: &[u8], state: &IpcState) -> IpcResponse {
-    let parsed: NodeKeyReq = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(e) => return err_json(400, "bad_request", format!("bad node/key body: {e}")),
-    };
+fn handle_node_key(body: &[u8], state: &IpcState) -> Result<IpcResponse, IpcResponse> {
+    let parsed: NodeKeyReq = parse_body(body, "node/key")?;
     if !is_lower_hex(&parsed.node_id, 64) {
-        return err_json(400, "bad_request", "node_id must be 64 lowercase hex");
+        return Err(bad_req("node_id must be 64 lowercase hex"));
     }
-    // Probe spawn_node_gw_spec inside a transaction that ALWAYS rolls back
-    // (`|_| false`): extracts pubkey (base64) and revoked status using only the
-    // restricted `spawn_node_gateway` login without mutating `spawn_node_state`.
-    let dummy_boot = "00000000000000000000000000000000";
-    let probed = match with_read(state.pools.node_pool(), |gw_conn| {
+    let probed = with_read(state.pools.node_pool(), |gw_conn| {
         let mut out: Option<Value> = None;
         gw_conn.node_gw_spec(
             &parsed.node_id,
-            dummy_boot,
+            "00000000000000000000000000000000",
             "probe-only",
             &json!({}),
             |ans| {
@@ -177,23 +172,15 @@ fn handle_node_key(body: &[u8], state: &IpcState) -> IpcResponse {
             },
         )?;
         Ok(out)
-    }) {
-        Ok(v) => v,
-        Err((status, msg)) => {
-            let code = if status == 503 { "busy" } else { "internal" };
-            return err_json(status, code, msg);
-        }
-    };
-    let Some(ans) = probed else {
-        return err_json(404, "unknown_node", "unknown node");
-    };
-    if ans["error"] == "unknown_node" {
-        return err_json(404, "unknown_node", "unknown node");
-    }
-    let Some(pubkey_b64) = ans["pubkey"].as_str().map(|s| s.trim().to_string()) else {
-        return err_json(404, "unknown_node", "node has no enrolled public key");
-    };
-    let revoked = ans["error"] == "revoked";
+    })
+    .map_err(status_err_json)?;
+    let ans = probed
+        .filter(|a| a["error"] != "unknown_node")
+        .ok_or_else(|| err_json(404, "unknown_node", "unknown node"))?;
+    let pubkey_b64 = ans["pubkey"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| err_json(404, "unknown_node", "node has no enrolled public key"))?;
     let boot_id = with_read(&state.pools.reader, spawn_postgres::PostgresStore::nodes_v1)
         .ok()
         .and_then(|nodes| {
@@ -202,32 +189,27 @@ fn handle_node_key(body: &[u8], state: &IpcState) -> IpcResponse {
                 .find(|n| n.node_id.as_deref() == Some(&parsed.node_id))
                 .and_then(|n| n.boot_id)
         });
-    IpcResponse::json(
+    Ok(IpcResponse::json(
         200,
         &json!({
             "node_id": parsed.node_id,
             "pubkey_b64": pubkey_b64,
             "boot_id": boot_id,
-            "revoked": revoked,
+            "revoked": ans["error"] == "revoked",
         }),
-    )
+    ))
 }
 
-fn handle_node_enroll(body: &[u8], state: &IpcState) -> IpcResponse {
-    let parsed: NodeEnrollReq = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(e) => return err_json(400, "bad_request", format!("bad node/enroll body: {e}")),
-    };
-    let token_sha256 = match decode_hex32(&parsed.token_sha256_hex, "token_sha256_hex") {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let pubkey = match decode_pubkey32(&parsed.pubkey_b64) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+fn valid_node_boot(node_id: &str, boot_id: &str) -> bool {
+    is_lower_hex(node_id, 64) && is_lower_hex(boot_id, 32)
+}
+
+fn handle_node_enroll(body: &[u8], state: &IpcState) -> Result<IpcResponse, IpcResponse> {
+    let parsed: NodeEnrollReq = parse_body(body, "node/enroll")?;
+    let token_sha256 = decode_hex32(&parsed.token_sha256_hex, "token_sha256_hex")?;
+    let pubkey = decode_pubkey32(&parsed.pubkey_b64)?;
     if !is_lower_hex(&parsed.boot_id, 32) || !is_lower_hex(&parsed.spec_sha256, 64) {
-        return err_json(400, "bad_request", "invalid boot_id or spec_sha256");
+        return Err(bad_req("invalid boot_id or spec_sha256"));
     }
     let call = NodeEnroll {
         token_sha256: &token_sha256,
@@ -236,177 +218,108 @@ fn handle_node_enroll(body: &[u8], state: &IpcState) -> IpcResponse {
         spec_sha256: &parsed.spec_sha256,
         spec: &parsed.spec,
     };
-    match with_write(state.pools.node_pool(), |gw_conn| {
-        gw_conn.node_gw_enroll(&call, |ans| ans["ok"] == true)
-    }) {
-        Ok(committed) => IpcResponse::json(200, &committed.answer),
-        Err((status, msg)) => {
-            let code = if status == 503 { "busy" } else { "internal" };
-            err_json(status, code, msg)
-        }
-    }
+    let committed = with_write(state.pools.node_pool(), |gw| {
+        gw.node_gw_enroll(&call, |ans| ans["ok"] == true)
+    })
+    .map_err(status_err_json)?;
+    Ok(IpcResponse::json(200, &committed.answer))
 }
 
-fn handle_node_beat(body: &[u8], state: &IpcState) -> IpcResponse {
-    let parsed: NodeBeatReq = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(e) => return err_json(400, "bad_request", format!("bad node/beat body: {e}")),
-    };
-    if !is_lower_hex(&parsed.node_id, 64) || !is_lower_hex(&parsed.boot_id, 32) || parsed.seq < 1 {
-        return err_json(400, "bad_request", "invalid node_id, boot_id, or seq");
+fn handle_node_beat(body: &[u8], state: &IpcState) -> Result<IpcResponse, IpcResponse> {
+    let parsed: NodeBeatReq = parse_body(body, "node/beat")?;
+    if !valid_node_boot(&parsed.node_id, &parsed.boot_id) || parsed.seq < 1 {
+        return Err(bad_req("invalid node_id, boot_id, or seq"));
     }
-    match with_write(state.pools.node_pool(), |gw_conn| {
-        gw_conn.node_gw_beat(
+    let committed = with_write(state.pools.node_pool(), |gw| {
+        gw.node_gw_beat(
             &parsed.node_id,
             &parsed.boot_id,
             parsed.seq,
             &parsed.beat,
             |ans| ans["ok"] == true,
         )
-    }) {
-        Ok(committed) => {
-            if committed.committed
-                && committed.answer["ok"] == true
-                && let Some(name) = committed.answer["name"].as_str()
-            {
-                let at_ms = committed.answer["server_time_ms"]
-                    .as_i64()
-                    .unwrap_or_else(crate::verify::now_ms);
-                crate::serve::hardware::record_v1_beat(name, &parsed.beat, at_ms);
-            }
-            IpcResponse::json(200, &committed.answer)
-        }
-        Err((status, msg)) => {
-            let code = if status == 503 { "busy" } else { "internal" };
-            err_json(status, code, msg)
-        }
+    })
+    .map_err(status_err_json)?;
+    if committed.committed
+        && committed.answer["ok"] == true
+        && let Some(name) = committed.answer["name"].as_str()
+    {
+        let at_ms = committed.answer["server_time_ms"]
+            .as_i64()
+            .unwrap_or_else(crate::verify::now_ms);
+        crate::serve::hardware::record_v1_beat(name, &parsed.beat, at_ms);
     }
+    Ok(IpcResponse::json(200, &committed.answer))
 }
 
-fn handle_node_spec(body: &[u8], state: &IpcState) -> IpcResponse {
-    let parsed: NodeSpecReq = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(e) => return err_json(400, "bad_request", format!("bad node/spec body: {e}")),
-    };
-    if !is_lower_hex(&parsed.node_id, 64)
-        || !is_lower_hex(&parsed.boot_id, 32)
-        || !is_lower_hex(&parsed.spec_sha256, 64)
+fn handle_node_spec(body: &[u8], state: &IpcState) -> Result<IpcResponse, IpcResponse> {
+    let parsed: NodeSpecReq = parse_body(body, "node/spec")?;
+    if !valid_node_boot(&parsed.node_id, &parsed.boot_id) || !is_lower_hex(&parsed.spec_sha256, 64)
     {
-        return err_json(
-            400,
-            "bad_request",
-            "invalid node_id, boot_id, or spec_sha256",
-        );
+        return Err(bad_req("invalid node_id, boot_id, or spec_sha256"));
     }
-    match with_write(state.pools.node_pool(), |gw_conn| {
-        gw_conn.node_gw_spec(
+    let committed = with_write(state.pools.node_pool(), |gw| {
+        gw.node_gw_spec(
             &parsed.node_id,
             &parsed.boot_id,
             &parsed.spec_sha256,
             &parsed.spec,
             |ans| ans["ok"] == true,
         )
-    }) {
-        Ok(committed) => IpcResponse::json(200, &committed.answer),
-        Err((status, msg)) => {
-            let code = if status == 503 { "busy" } else { "internal" };
-            err_json(status, code, msg)
-        }
-    }
+    })
+    .map_err(status_err_json)?;
+    Ok(IpcResponse::json(200, &committed.answer))
 }
 
-fn handle_node_result(body: &[u8], state: &IpcState) -> IpcResponse {
-    let parsed: NodeResultReq = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(e) => return err_json(400, "bad_request", format!("bad node/result body: {e}")),
-    };
+fn handle_node_result(body: &[u8], state: &IpcState) -> Result<IpcResponse, IpcResponse> {
+    let parsed: NodeResultReq = parse_body(body, "node/result")?;
     if !is_lower_hex(&parsed.node_id, 64) || parsed.job_id.is_empty() || parsed.lease_epoch < 1 {
-        return err_json(
-            400,
-            "bad_request",
-            "invalid node_id, job_id, or lease_epoch",
-        );
+        return Err(bad_req("invalid node_id, job_id, or lease_epoch"));
     }
-    match with_write(state.pools.node_pool(), |gw_conn| {
-        gw_conn.node_gw_result(
+    let c = with_write(state.pools.node_pool(), |gw| {
+        gw.node_gw_result(
             &parsed.node_id,
             &parsed.job_id,
             parsed.lease_epoch,
             &parsed.result,
             |done| *done,
         )
-    }) {
-        Ok(committed) => IpcResponse::json(
-            200,
-            &json!({
-                "ok": committed.answer,
-                "committed": committed.committed,
-                "lease_fenced": !committed.answer,
-            }),
-        ),
-        Err((status, msg)) => {
-            let code = if status == 503 { "busy" } else { "internal" };
-            err_json(status, code, msg)
-        }
-    }
+    })
+    .map_err(status_err_json)?;
+    Ok(IpcResponse::json(
+        200,
+        &json!({ "ok": c.answer, "committed": c.committed, "lease_fenced": !c.answer }),
+    ))
 }
 
-fn check_node_agent_events_size(body_len: usize) -> Option<IpcResponse> {
+fn handle_node_agent_events(body: &[u8], state: &IpcState) -> Result<IpcResponse, IpcResponse> {
     let limit = Limit::AgentEvents.bytes();
-    (body_len > limit).then(|| {
-        err_json(
+    if body.len() > limit {
+        return Err(err_json(
             413,
             "payload_too_large",
             format!("node/agent-events body exceeds {limit} bytes"),
-        )
-    })
-}
-
-fn handle_node_agent_events(body: &[u8], state: &IpcState) -> IpcResponse {
-    if let Some(resp) = check_node_agent_events_size(body.len()) {
-        return resp;
+        ));
     }
-    let parsed: NodeAgentEventsReq = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(e) => {
-            return err_json(
-                400,
-                "bad_request",
-                format!("bad node/agent-events body: {e}"),
-            );
-        }
-    };
-    if !is_lower_hex(&parsed.node_id, 64)
-        || !is_lower_hex(&parsed.boot_id, 32)
+    let parsed: NodeAgentEventsReq = parse_body(body, "node/agent-events")?;
+    if !valid_node_boot(&parsed.node_id, &parsed.boot_id)
         || validate_node_local_terminal(&parsed.terminal).is_err()
     {
-        return err_json(
-            400,
-            "bad_request",
-            "invalid node_id, boot_id, or local terminal",
-        );
+        return Err(bad_req("invalid node_id, boot_id, or local terminal"));
     }
-    // The gateway's own payload: the entries checked and redacted, and the
-    // usage they carry.
-    let payload = match ledger_payload(&parsed.events) {
-        Ok(payload) => payload,
-        Err(error) => return err_json(400, "bad_request", format!("node/agent-events: {error}")),
-    };
-    match with_write(state.pools.node_pool(), |gw_conn| {
-        gw_conn.node_gw_agent_events(
+    let payload =
+        ledger_payload(&parsed.events).map_err(|e| bad_req(format!("node/agent-events: {e}")))?;
+    let committed = with_write(state.pools.node_pool(), |gw| {
+        gw.node_gw_agent_events(
             &parsed.node_id,
             &parsed.boot_id,
             &parsed.terminal,
             &payload,
             |ans| ans["ok"] == true,
         )
-    }) {
-        Ok(committed) => IpcResponse::json(200, &committed.answer),
-        Err((status, msg)) => {
-            let code = if status == 503 { "busy" } else { "internal" };
-            err_json(status, code, msg)
-        }
-    }
+    })
+    .map_err(status_err_json)?;
+    Ok(IpcResponse::json(200, &committed.answer))
 }
 
 enum CasLock {
@@ -414,82 +327,54 @@ enum CasLock {
     Exclusive { _lock: spawn_cas::GcLock },
 }
 
-pub(super) fn handle_node_cas(body: &[u8], cas_root: &Path) -> IpcResponse {
-    let parsed: NodeCasReq = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(e) => return err_json(400, "bad_request", format!("bad node/cas body: {e}")),
-    };
+fn handle_node_cas(body: &[u8], cas_root: &Path) -> Result<IpcResponse, IpcResponse> {
+    let parsed: NodeCasReq = parse_body(body, "node/cas")?;
     let action = parsed.action.as_str();
     if !matches!(action, "stat" | "pin" | "register") {
-        return err_json(400, "bad_request", "action must be stat, pin, or register");
+        return Err(bad_req("action must be stat, pin, or register"));
     }
-    let digest = match Digest::parse(&parsed.digest) {
-        Ok(d) => d,
-        Err(e) => return err_json(400, "bad_request", e.to_string()),
-    };
+    let digest = Digest::parse(&parsed.digest).map_err(|e| bad_req(e.to_string()))?;
     if !is_valid_name(&parsed.namespace) || !is_valid_name(&parsed.owner) {
-        return err_json(400, "bad_request", "invalid CAS namespace or owner");
+        return Err(bad_req("invalid CAS namespace or owner"));
     }
-    if let Some(ref pin_name) = parsed.pin_ref
-        && !is_valid_name(pin_name)
-    {
-        return err_json(400, "bad_request", "invalid pin ref name");
+    if parsed.pin_ref.as_deref().is_some_and(|n| !is_valid_name(n)) {
+        return Err(bad_req("invalid pin ref name"));
     }
-    let store = match Store::open(cas_root) {
-        Ok(s) => s,
-        Err(e) => return err_json(500, "internal", format!("open CAS store: {e}")),
-    };
-    let lock_guard = if action == "stat" {
-        store
-            .lock_gc_shared()
-            .map(|lock| CasLock::Shared { _lock: lock })
+    let store = Store::open(cas_root).map_err(|e| internal_err(format!("open CAS store: {e}")))?;
+    let _guard = if action == "stat" {
+        store.lock_gc_shared().map(|l| CasLock::Shared { _lock: l })
     } else {
-        store
-            .lock_gc()
-            .map(|lock| CasLock::Exclusive { _lock: lock })
-    };
-    let Ok(_guard) = lock_guard else {
-        return err_json(500, "internal", "failed to acquire CAS lock");
-    };
+        store.lock_gc().map(|l| CasLock::Exclusive { _lock: l })
+    }
+    .map_err(|_| internal_err("failed to acquire CAS lock"))?;
     let size_bytes = match store.open_object(&digest) {
-        Ok(file) => match file.metadata() {
-            Ok(meta) => meta.len(),
-            Err(e) => return err_json(500, "internal", format!("stat CAS object: {e}")),
-        },
+        Ok(file) => file
+            .metadata()
+            .map_err(|e| internal_err(format!("stat CAS object: {e}")))?
+            .len(),
         Err(err) if err.is_not_found() => {
-            return IpcResponse::json(
+            return Ok(IpcResponse::json(
                 200,
-                &json!({
-                    "status": "missing",
-                    "digest": digest.to_string(),
-                }),
-            );
+                &json!({ "status": "missing", "digest": digest.to_string() }),
+            ));
         }
-        Err(e) => return err_json(400, "bad_request", format!("invalid CAS object: {e}")),
+        Err(e) => return Err(bad_req(format!("invalid CAS object: {e}"))),
     };
-
     if action != "stat" {
-        if let Err(e) = store.touch(&parsed.namespace, &digest) {
-            return err_json(500, "internal", format!("touch CAS object: {e}"));
-        }
-        if let Some(pin_name) = parsed.pin_ref.as_deref()
-            && let Err(e) = write_pin_locked(cas_root, &parsed.owner, pin_name, &digest)
-        {
-            return err_json(500, "internal", format!("pin CAS object: {e}"));
+        store
+            .touch(&parsed.namespace, &digest)
+            .map_err(|e| internal_err(format!("touch CAS object: {e}")))?;
+        if let Some(pin_name) = parsed.pin_ref.as_deref() {
+            write_pin_locked(cas_root, &parsed.owner, pin_name, &digest)
+                .map_err(|e| internal_err(format!("pin CAS object: {e}")))?;
         }
     }
-    IpcResponse::json(
+    Ok(IpcResponse::json(
         200,
-        &json!({
-            "status": "ok",
-            "digest": digest.to_string(),
-            "size_bytes": size_bytes,
-        }),
-    )
+        &json!({ "status": "ok", "digest": digest.to_string(), "size_bytes": size_bytes }),
+    ))
 }
 
-/// Write `<cas>/pins/<owner>/<name>` while already holding `Store::lock_gc()`
-/// (calling `Store::pin()` inside `lock_gc()` would re-acquire the same `flock`).
 fn write_pin_locked(
     cas_root: &Path,
     owner: &str,
@@ -504,9 +389,8 @@ fn write_pin_locked(
         .write(true)
         .create_new(true)
         .open(&tmp)?;
-    let content = format!("{digest}\n");
     let res = file
-        .write_all(content.as_bytes())
+        .write_all(format!("{digest}\n").as_bytes())
         .and_then(|()| file.sync_all());
     drop(file);
     if let Err(e) = res {

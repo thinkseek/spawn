@@ -1,22 +1,6 @@
-//! The request path (design §2; docs/node-protocol-v1.md), in order:
-//!
-//! 1. strip the public prefix; the target's grammar, the route and method,
-//!    the five `Spawn-Node-*` headers (each once), `seq` 0 for enroll
-//!    only, and the `Content-Length` (one, canonical, within the verb's
-//!    cap) — all before any body byte is read: `400 bad_request` (`413
-//!    too_large` for a result);
-//! 2. pacing per source address and per `node_id`: `429 busy`;
-//! 3. `|ts_ms − now| ≤ 120 000`: `409 clock_skew`;
-//! 4. the signed body read (the whole body, or a result's metadata line)
-//!    and checked as strict JSON;
-//! 5. a key-cache hit verifies at once: a bad signature is `401
-//!    bad_signature` with no database call;
-//! 6. the `spawn_node_gw_*` call, verify-then-commit: the transaction
-//!    commits only once the signature verifies against the key the ledger
-//!    returned (and the answer could be built);
-//! 7. every answer but an artifact's body is signed (seven lines,
-//!    `Spawn-Primary-Key`, `Spawn-Primary-Sig`) and carries
-//!    `server_time_ms`.
+//! Public `spawn-node` v1 HTTP gateway: validates framing, rate limits, clock
+//! skew, Ed25519 signatures, runs verify-then-commit `spawn_node_gw_*` calls,
+//! streams results/artifacts, and signs JSON responses with the primary key.
 
 use std::io::{self, BufRead as _, Read as _};
 use std::net::{IpAddr, TcpListener};
@@ -35,7 +19,7 @@ use spawn_node_proto::grant::{
     ArtifactRole, ArtifactUrl, Grant, GrantInputs, JobKind, SignedGrant,
 };
 use spawn_node_proto::heartbeat::{
-    Ack, Beat, FEATURE_USAGE_REPORT, FEATURE_USAGE_REPORT_VERSION, Fenced, LeaseRef, Release,
+    Ack, Beat, FEATURE_USAGE_REPORT, FEATURE_USAGE_REPORT_VERSION, Release,
 };
 use spawn_node_proto::json::{self, OrderedMap};
 use spawn_node_proto::response::{
@@ -46,7 +30,7 @@ use spawn_node_proto::spec::{Holds, NodeSpec, spec_sha256};
 use spawn_node_proto::{
     Checked, Envelope, Limit, Method, PublicKey, Refusal, SigningKey, VERSION, Verb, check_request,
 };
-use spawn_postgres::{NodeEnroll, PostgresStore, ResultPreflight};
+use spawn_postgres::{Committed, NodeEnroll, PostgresStore, ResultPreflight};
 
 use crate::artifacts::{self, Miss, REGISTRY_MANIFEST};
 use crate::cache::KeyCache;
@@ -59,53 +43,49 @@ use crate::s3_offload::S3Offload;
 use crate::span;
 use crate::terminal_bridge::{TerminalBridge, UpgradeAdmission, ws_accept_key};
 
-/// The gateway's clock: Unix milliseconds.
+/// Gateway clock returning Unix milliseconds.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
-/// A new connection to the ledger as the gateway's login.
+/// Factory opening a `spawn_node_gateway` PostgreSQL connection.
 pub type Connector = Arc<dyn Fn() -> Result<PostgresStore, String> + Send + Sync>;
 
-/// The system clock.
+/// System wall clock in Unix milliseconds.
 pub fn system_clock() -> Clock {
     Arc::new(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            })
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
     })
 }
 
-/// What a gateway is made of.
+/// Construction parameters for [`Gateway`].
 pub struct Settings {
-    /// Primary Ed25519 signing key used to sign gateway responses.
+    /// Primary Ed25519 signing key for gateway responses and grants.
     pub primary: SigningKey,
-    /// Cell identifiers accepted by this gateway.
+    /// Cell IDs accepted by this gateway.
     pub cells: Vec<String>,
     /// Optional reverse-proxy URL prefix stripped before routing.
     pub public_prefix: String,
-    /// Root directory containing artifact blobs and manifests.
+    /// Artifact blobs and manifest root directory.
     pub artifacts: PathBuf,
-    /// Directory where job logs and metadata are persisted.
+    /// Job result spool directory.
     pub results: PathBuf,
-    /// Optional D6 CAS root directory for cross-host sync (`SPAWN_NODE_GATEWAY_CAS_DIR`).
+    /// Optional D6 CAS root directory.
     pub cas_dir: Option<PathBuf>,
-    /// Per-job/global staging byte caps and idle TTL for CAS upload accounting.
+    /// Per-job/global staging byte caps and TTL for CAS uploads.
     pub staging_limits: crate::cas_sync::StagingLimits,
     /// Opt-in S3/R2/COS offload mirror and presigner.
     pub s3_offload: Option<Arc<S3Offload>>,
-    /// Monotonic/wall clock source used for timestamps and signatures.
+    /// Clock source for timestamps and signatures.
     pub clock: Clock,
-    /// Factory opening a synchronous PostgreSQL store connection for the
-    /// shared bounded pool.
+    /// PostgreSQL store connector for the shared pool.
     pub connector: Connector,
-    /// Maximum live PostgreSQL connections in the shared pool
-    /// (`SPAWN_NODE_GATEWAY_DB_POOL`; the workers borrow per ledger call).
+    /// Maximum live connections in the shared PostgreSQL pool.
     pub db_pool: usize,
 }
 
 const NODE_AUTH_LOCK_STRIPES: usize = 256;
 
-/// The gateway, shared by its workers.
+/// Shared node gateway state accessed by HTTP workers.
 pub struct Gateway {
     primary: SigningKey,
     cells: Vec<String>,
@@ -114,19 +94,14 @@ pub struct Gateway {
     results: PathBuf,
     pub(crate) cas: Option<Arc<spawn_cas::Store>>,
     pub(crate) cas_staging: Arc<StagingBudget>,
-    /// Process-local job-scoped CAS read/write grants (ledger roots + uploads).
     pub(crate) cas_grants: Arc<JobGrants>,
     s3_offload: Option<Arc<S3Offload>>,
     clock: Clock,
-    /// Bounded shared PostgreSQL pool; workers borrow a store only inside
-    /// [`Gateway::ledger`] and return it (or drop a broken one).
     db_pool: PgPool,
     pub(crate) keys: Arc<KeyCache>,
     auth_epoch_lock: RwLock<()>,
     node_auth_locks: Box<[Mutex<()>]>,
     limiter: Limiter,
-    /// Shared with the admin bridge: a result is never removed while a
-    /// node uploads it.
     in_flight: Arc<InFlight>,
     terminal_bridge: Arc<TerminalBridge>,
     spool: results::Spool,
@@ -138,20 +113,19 @@ pub(crate) struct NodeAuthGuard<'a> {
     _epoch_guard: std::sync::RwLockReadGuard<'a, ()>,
 }
 
-/// The `(node_id, boot_id, seq)` a response binds: the request's headers,
-/// each one only when it is well formed (empty or 0 otherwise).
+/// Response-binding `(node_id, boot_id, seq)` extracted from well-formed request headers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rid {
-    /// Lowercase 64-hex node identifier from the request header, or empty.
+    /// Lowercase 64-hex node identifier, or empty.
     pub node_id: String,
-    /// Lowercase 32-hex boot identifier from the request header, or empty.
+    /// Lowercase 32-hex boot identifier, or empty.
     pub boot_id: String,
-    /// Parsed decimal sequence number from the request header, or `0`.
+    /// Parsed decimal sequence number, or `0`.
     pub seq: u64,
 }
 
 impl Rid {
-    /// Borrows the response-binding request identity tuple for signing.
+    /// Borrows the response-binding identity tuple for signing.
     pub fn id(&self) -> RequestId<'_> {
         RequestId {
             node_id: &self.node_id,
@@ -164,7 +138,7 @@ impl Rid {
         let hex = |name: &str, len: usize| {
             request
                 .header(name)
-                .filter(|value| spawn_node_proto::codec::is_lower_hex(value, len))
+                .filter(|v| spawn_node_proto::codec::is_lower_hex(v, len))
                 .unwrap_or_default()
                 .to_string()
         };
@@ -173,17 +147,15 @@ impl Rid {
             boot_id: hex(spawn_node_proto::envelope::HEADER_BOOT, 32),
             seq: request
                 .header(spawn_node_proto::envelope::HEADER_SEQ)
-                .and_then(|value| parse_decimal(value).ok())
+                .and_then(|v| parse_decimal(v).ok())
                 .unwrap_or(0),
         }
     }
 }
 
-/// Why a request gets no success answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
     Refuse(Refusal),
-    /// No such artifact: a signed `404 not_found`.
     NotFound,
 }
 
@@ -195,7 +167,6 @@ impl From<Refusal> for Answer {
 
 pub(crate) type Flow = Result<Response, Answer>;
 
-/// A checked request, the time it is answered at and what the answer binds.
 #[derive(Clone, Copy)]
 struct Call<'c, 'a> {
     checked: &'c Checked<'a>,
@@ -205,31 +176,30 @@ struct Call<'c, 'a> {
 
 pub(crate) const BAD: Answer = Answer::Refuse(Refusal::BadRequest);
 
-/// `POST /node/v1/spec`'s answer.
+/// `POST /node/v1/spec` response body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecAnswer {
     /// Protocol version (`1`).
     pub v: u64,
     /// Server timestamp in Unix milliseconds.
     pub server_time_ms: u64,
-    /// False when the ledger held this spec already.
+    /// False when the ledger already held this spec.
     pub changed: bool,
 }
 
-/// `POST /node/v1/jobs/<job_id>/result`'s answer.
+/// `POST /node/v1/jobs/<job_id>/result` response body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultAnswer {
     /// Protocol version (`1`).
     pub v: u64,
     /// Server timestamp in Unix milliseconds.
     pub server_time_ms: u64,
-    /// Identifier of the job whose result was recorded.
+    /// Job identifier.
     pub job_id: String,
-    /// Lease epoch associated with the job result.
+    /// Lease epoch of the recorded result.
     pub lease_epoch: u64,
 }
 
-/// A grant as `spawn_node_gw_beat` returns it.
 #[derive(Debug, Deserialize)]
 struct LedgerGrant {
     job_id: String,
@@ -241,55 +211,35 @@ struct LedgerGrant {
     attempt: Option<u64>,
     #[serde(default)]
     spec: Value,
-    /// False when the node holds the job's base commit warm (it is among
-    /// the beat's `warm_bases`): the baseline bundle is then left out of
-    /// the grant (design §3.1). Absent: needed.
     #[serde(default)]
     needs_baseline: Option<bool>,
 }
 
-/// The grant fields a job's `spec` may carry.
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct JobSpec {
-    #[serde(default)]
     timeout_s: Option<u64>,
-    /// Read by the job's kind ([`GrantInputs::of_kind`]) once it is known.
-    #[serde(default)]
     inputs: Option<Value>,
-    #[serde(default)]
     env: Option<OrderedMap<String>>,
-    #[serde(default)]
     requires: Option<Holds>,
-    #[serde(default)]
     artifact_urls: Option<Vec<ArtifactUrl>>,
 }
 
-/// Extract and validate the optional `release` offer from the ledger's
-/// heartbeat answer (issue #350). The ledger builds the object with an extra
-/// `updated_at_ms`; the protocol [`Release`] ignores unknown fields. A missing
-/// or null key means no offer. Validation uses the same grammar the node
-/// applies, so a malformed ledger answer fails the beat instead of reaching a
-/// node as a release it would refuse.
+fn field_as<T: serde::de::DeserializeOwned>(answer: &Value, name: &str) -> Result<T, String> {
+    serde_json::from_value(answer[name].clone()).map_err(|e| format!("{name}: {e}"))
+}
+
 fn release_from_answer(answer: &Value) -> Result<Option<Release>, String> {
-    let release = serde_json::from_value::<Option<Release>>(
-        answer.get("release").cloned().unwrap_or(Value::Null),
-    )
-    .map_err(|error| format!("release: {error}"))?;
+    let release = field_as::<Option<Release>>(answer, "release")?;
     if let Some(release) = &release {
-        release
-            .validate()
-            .map_err(|error| format!("release: {error:?}"))?;
+        release.validate().map_err(|e| format!("release: {e:?}"))?;
     }
     Ok(release)
 }
 
 impl Gateway {
-    /// Constructs a new [`Gateway`] instance from validated [`Settings`],
-    /// once it holds its results spool ([`results::Spool::open`]): an
-    /// error, nothing swept, while another gateway serves that directory.
+    /// Constructs a [`Gateway`] after acquiring the exclusive results spool lock.
     pub fn new(settings: Settings) -> io::Result<Self> {
-        // No upload of this process runs yet: under the spool's lock, the
-        // spool sweeps what an earlier process left.
         let spool = results::Spool::open(&settings.results, results::SPOOL_CAP_BYTES)?;
         let cas = settings.cas_dir.and_then(|dir| {
             std::fs::create_dir_all(&dir).ok()?;
@@ -323,32 +273,21 @@ impl Gateway {
         })
     }
 
-    /// Serializes ledger auth decisions with `KeyCache` publication/eviction per
-    /// `node_id` so delayed older-boot or pre-revocation workers cannot overwrite
-    /// newer boots or clear revocations.
     pub(crate) fn lock_node_auth(&self, node_id: &str) -> NodeAuthGuard<'_> {
         let epoch_guard = self
             .auth_epoch_lock
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for &byte in node_id.as_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3_u64);
-        }
+        let hash = node_id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3_u64)
+        });
         let idx = usize::try_from(hash % (self.node_auth_locks.len() as u64)).unwrap_or(0);
-        let node_guard = self.node_auth_locks[idx]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         NodeAuthGuard {
-            _node_guard: node_guard,
+            _node_guard: crate::lock(&self.node_auth_locks[idx]),
             _epoch_guard: epoch_guard,
         }
     }
 
-    /// Acquires exclusive authorization epoch serialization across all nodes during
-    /// enrollment/re-enrollment so a concurrent superseded `node_id` heartbeat cannot
-    /// re-populate an evicted key or session for the same canonical node name.
     fn lock_enroll_auth(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
         self.auth_epoch_lock
             .write()
@@ -356,8 +295,7 @@ impl Gateway {
     }
 
     fn evict_enrolled_node(&self, node_id: &str, node_name: Option<&str>) {
-        let evicted_ids = self.keys.evict_by_id_or_name(node_id, node_name);
-        for old_id in evicted_ids {
+        for old_id in self.keys.evict_by_id_or_name(node_id, node_name) {
             self.terminal_bridge.evict_node(&old_id);
         }
         self.terminal_bridge.evict_node(node_id);
@@ -373,10 +311,10 @@ impl Gateway {
         boot_id: &str,
         node_name: Option<&str>,
     ) {
-        let evicted_ids =
+        for old_id in
             self.keys
-                .insert_with_name(node_id, key, boot_id, node_name.map(str::to_owned));
-        for old_id in evicted_ids {
+                .insert_with_name(node_id, key, boot_id, node_name.map(str::to_owned))
+        {
             self.terminal_bridge.evict_node(&old_id);
         }
         if let Some(name) = node_name {
@@ -384,55 +322,51 @@ impl Gateway {
         }
     }
 
-    /// Swap the pacing allowances in place (at start, and on a SIGHUP
-    /// reload: [`crate::reload`]).
+    /// Swaps rate-limit allowances in place.
     pub fn set_rates(&self, rates: Rates) {
         self.limiter.set_rates(rates);
     }
 
-    /// The pacing allowances in force.
+    /// Active rate-limit allowances.
     pub fn rates(&self) -> Rates {
         self.limiter.rates()
     }
 
-    /// The primary's public key.
+    /// Primary Ed25519 public key.
     pub fn primary_key(&self) -> PublicKey {
         self.primary.public_key()
     }
 
-    /// Database calls made so far (connections opened and gateway functions
-    /// called).
+    /// Total database calls made so far.
     pub fn db_calls(&self) -> u64 {
         self.db_calls.load(Ordering::SeqCst)
     }
 
-    /// The results being uploaded right now, for the admin bridge
-    /// ([`crate::admin::Admin`]) to respect.
+    /// Shared in-flight result tracker for the admin bridge.
     pub fn in_flight(&self) -> Arc<InFlight> {
         Arc::clone(&self.in_flight)
     }
 
-    /// Persistent node WebSocket terminal bridge shared with [`crate::admin::Admin`].
+    /// Shared persistent node WebSocket terminal bridge.
     pub fn terminal_bridge(&self) -> Arc<TerminalBridge> {
         Arc::clone(&self.terminal_bridge)
     }
 
-    /// The key cache.
+    /// Node public-key cache.
     pub fn keys(&self) -> &KeyCache {
         &self.keys
     }
 
-    /// A response signed over the seven lines; `now` must be the
-    /// `server_time_ms` the body carries.
+    /// Builds a response signed with the primary key over `status`, `rid`, `now`, and `body`.
     pub fn signed(&self, status: u16, rid: &Rid, now: u64, body: Vec<u8>) -> Response {
-        let signature = sign_response(&self.primary, status, rid.id(), now, &body);
+        let sig = sign_response(&self.primary, status, rid.id(), now, &body);
         Response::bytes(status, body)
             .header("Content-Type", "application/json")
-            .header(HEADER_PRIMARY_KEY, signature.primary_key)
-            .header(HEADER_PRIMARY_SIG, signature.sig)
+            .header(HEADER_PRIMARY_KEY, sig.primary_key)
+            .header(HEADER_PRIMARY_SIG, sig.sig)
     }
 
-    /// A refusal of section 2.4, signed.
+    /// Builds a signed protocol refusal response.
     pub fn refusal(&self, refusal: Refusal, rid: &Rid, now: u64) -> Response {
         self.signed(
             refusal.status(),
@@ -451,23 +385,19 @@ impl Gateway {
         self.signed(404, rid, now, body.to_bytes())
     }
 
-    /// The answer to one request.
+    /// Handles a standard HTTP request.
     pub fn handle(&self, request: &mut Request<'_>) -> Response {
         match self.handle_or_upgrade(request) {
             HandleOutcome::Response(response) => response,
             HandleOutcome::Upgrade(_) => {
-                let now = (self.clock)();
-                let rid = Rid::of(request);
-                self.refusal(Refusal::BadRequest, &rid, now)
+                self.refusal(Refusal::BadRequest, &Rid::of(request), (self.clock)())
             }
         }
     }
 
-    /// Handles one request, upgrading `GET /node/v1/terminal-bridge` when
-    /// authenticated and well-formed.
+    /// Handles one request, upgrading `GET /node/v1/terminal-bridge` when authorized.
     pub fn handle_or_upgrade(&self, request: &mut Request<'_>) -> HandleOutcome {
-        let now = (self.clock)();
-        let rid = Rid::of(request);
+        let (now, rid) = ((self.clock)(), Rid::of(request));
         match self.route_outcome(request, now, &rid) {
             Ok(outcome) => outcome,
             Err(Answer::Refuse(refusal)) => {
@@ -477,18 +407,11 @@ impl Gateway {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn route_outcome(
+    fn preflight_request(
         &self,
-        request: &mut Request<'_>,
+        request: &Request<'_>,
         now: u64,
-        rid: &Rid,
-    ) -> Result<HandleOutcome, Answer> {
-        // 1. Structure, before any body byte. The admin bridge's routes
-        // live on its own loopback listener only ([`crate::admin`]): here
-        // they do not exist, under the public prefix (stripped first, so a
-        // prefix of `/internal` serves the nodes' routes beneath it) or
-        // without it.
+    ) -> Result<(String, Verb, u64), Answer> {
         let Some(target) = strip_public_prefix(&request.target, &self.public_prefix) else {
             return Err(if crate::admin::is_internal(&request.target) {
                 Answer::NotFound
@@ -496,10 +419,10 @@ impl Gateway {
                 BAD
             });
         };
-        let target = target.to_string();
-        if crate::admin::is_internal(&target) {
+        if crate::admin::is_internal(target) {
             return Err(Answer::NotFound);
         }
+        let target = target.to_string();
         let method = Method::parse(&request.method).map_err(|_| BAD)?;
         let verb = Verb::route(method, &target).map_err(|_| BAD)?;
         if REQUEST_HEADERS
@@ -522,8 +445,6 @@ impl Gateway {
                 _ => BAD,
             });
         }
-
-        // 2. Pacing.
         let class = match verb {
             Verb::Artifact(_)
             | Verb::RegistryManifest
@@ -540,61 +461,57 @@ impl Gateway {
         {
             return Err(Refusal::RateLimited.into());
         }
-
-        // 3. The clock.
         if is_clock_skewed(envelope.ts_ms, now) {
             return Err(Refusal::ClockSkew.into());
         }
+        Ok((target, verb, len))
+    }
 
-        // 4. The signed body, then every structural check of the protocol.
+    fn route_outcome(
+        &self,
+        request: &mut Request<'_>,
+        now: u64,
+        rid: &Rid,
+    ) -> Result<HandleOutcome, Answer> {
+        let (target, verb, len) = self.preflight_request(request, now)?;
         let body = read_signed_body(request, &verb, len)?;
         let checked = check_request(&request.method, &target, |name| request.header(name), &body)
-            .map_err(|error| Answer::Refuse(error.refusal()))?;
-
-        match &verb {
-            Verb::Enroll => self.enroll(&checked, now, rid).map(HandleOutcome::Response),
-            Verb::Heartbeat => self.beat(&checked, now, rid).map(HandleOutcome::Response),
-            Verb::Spec => self.spec(&checked, now, rid).map(HandleOutcome::Response),
-            Verb::AgentEvents => self
-                .agent_events(&checked, now, rid)
-                .map(HandleOutcome::Response),
-            Verb::TerminalBridge => self
+            .map_err(|e| Answer::Refuse(e.refusal()))?;
+        if matches!(verb, Verb::TerminalBridge) {
+            return self
                 .terminal_bridge_upgrade(request, &checked, now, rid)
-                .map(HandleOutcome::Upgrade),
-            Verb::Result { job_id } => {
-                let call = Call {
+                .map(HandleOutcome::Upgrade);
+        }
+        let response = match &verb {
+            Verb::Enroll => self.enroll(&checked, now, rid),
+            Verb::Heartbeat => self.beat(&checked, now, rid),
+            Verb::Spec => self.spec(&checked, now, rid),
+            Verb::AgentEvents => self.agent_events(&checked, now, rid),
+            Verb::Result { job_id } => self.result(
+                request,
+                &Call {
                     checked: &checked,
                     now,
                     rid,
-                };
-                self.result(request, &call, len, job_id)
-                    .map(HandleOutcome::Response)
+                },
+                len,
+                job_id,
+            ),
+            Verb::Artifact(_) => self.artifact(request, &checked),
+            Verb::RegistryManifest => self.manifest(&checked, now, rid),
+            Verb::CasHave => self.handle_cas_have(&checked, now, rid),
+            Verb::CasObjectGet { digest, query } => {
+                self.handle_cas_object_get(&checked, digest, query, now)
             }
-            Verb::Artifact(_) => self
-                .artifact(request, &checked)
-                .map(HandleOutcome::Response),
-            Verb::RegistryManifest => self
-                .manifest(&checked, now, rid)
-                .map(HandleOutcome::Response),
-            Verb::CasHave => self
-                .handle_cas_have(&checked, now, rid)
-                .map(HandleOutcome::Response),
-            Verb::CasObjectGet { digest, query } => self
-                .handle_cas_object_get(&checked, digest, query, now)
-                .map(HandleOutcome::Response),
-            Verb::CasObjectPut { digest, query } => self
-                .handle_cas_object_put(&checked, digest, query, now, rid)
-                .map(HandleOutcome::Response),
-            Verb::CasBatchGet => self
-                .handle_cas_batch_get(&checked, now, rid)
-                .map(HandleOutcome::Response),
-            Verb::CasBatchPut { query } => self
-                .handle_cas_batch_put(&checked, query, now, rid)
-                .map(HandleOutcome::Response),
-            Verb::Checkpoint { job_id } => self
-                .handle_checkpoint(&checked, job_id, now, rid)
-                .map(HandleOutcome::Response),
-        }
+            Verb::CasObjectPut { digest, query } => {
+                self.handle_cas_object_put(&checked, digest, query, now, rid)
+            }
+            Verb::CasBatchGet => self.handle_cas_batch_get(&checked, now, rid),
+            Verb::CasBatchPut { query } => self.handle_cas_batch_put(&checked, query, now, rid),
+            Verb::Checkpoint { job_id } => self.handle_checkpoint(&checked, job_id, now, rid),
+            Verb::TerminalBridge => unreachable!(),
+        }?;
+        Ok(HandleOutcome::Response(response))
     }
 
     fn terminal_bridge_upgrade(
@@ -604,69 +521,52 @@ impl Gateway {
         now: u64,
         rid: &Rid,
     ) -> Result<UpgradeResponse, Answer> {
-        let Some(cached) = self.keys.get(&checked.envelope.node_id) else {
-            return Err(Refusal::BeatFirst.into());
-        };
-        if cached.boot_id != checked.envelope.boot_id {
-            return Err(Refusal::BeatFirst.into());
-        }
-        checked
-            .verify(&cached.key)
-            .map_err(|_| Refusal::BadSignature)?;
-        let Some(node_name) = cached.node_name else {
-            return Err(Refusal::BeatFirst.into());
-        };
-        let has_token = |name: &str, token: &str| {
-            request.header_values(name).any(|value| {
-                value
-                    .split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case(token))
-            })
-        };
-        if !has_token("Connection", "upgrade") || !has_token("Upgrade", "websocket") {
+        let node_name = self.require_cached(checked)?.ok_or(Refusal::BeatFirst)?;
+        if !request.has_header_token("Connection", "upgrade")
+            || !request.has_header_token("Upgrade", "websocket")
+            || request.header("Sec-WebSocket-Version").map(str::trim) != Some("13")
+            || !request.has_header_token(
+                "Sec-WebSocket-Protocol",
+                spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL,
+            )
+        {
             return Err(BAD);
         }
-        if request.header("Sec-WebSocket-Version").map(str::trim) != Some("13") {
-            return Err(BAD);
-        }
-        if !has_token(
-            "Sec-WebSocket-Protocol",
-            spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL,
-        ) {
-            return Err(BAD);
-        }
-        let Some(accept) = request.header("Sec-WebSocket-Key").and_then(ws_accept_key) else {
-            return Err(BAD);
-        };
+        let accept = request
+            .header("Sec-WebSocket-Key")
+            .and_then(ws_accept_key)
+            .ok_or(BAD)?;
         let bridge = self.terminal_bridge();
         let admission = match bridge.admit_upgrade_seq(
             &checked.envelope.node_id,
             &checked.envelope.boot_id,
             checked.envelope.seq,
         ) {
-            UpgradeAdmission::Admitted(admission) => admission,
+            UpgradeAdmission::Admitted(a) => a,
             UpgradeAdmission::BeatFirst => return Err(Refusal::BeatFirst.into()),
             UpgradeAdmission::Replay => return Err(Refusal::Replay.into()),
             UpgradeAdmission::Busy => return Err(Refusal::Unavailable.into()),
         };
         let sig = sign_response(&self.primary, 101, rid.id(), now, &[]);
-        let node_id = checked.envelope.node_id.clone();
-        let boot_id = checked.envelope.boot_id.clone();
+        let (node_id, boot_id) = (
+            checked.envelope.node_id.clone(),
+            checked.envelope.boot_id.clone(),
+        );
         Ok(UpgradeResponse {
             headers: vec![
-                ("Upgrade".to_string(), "websocket".to_string()),
-                ("Connection".to_string(), "Upgrade".to_string()),
-                ("Sec-WebSocket-Accept".to_string(), accept),
+                ("Upgrade".into(), "websocket".into()),
+                ("Connection".into(), "Upgrade".into()),
+                ("Sec-WebSocket-Accept".into(), accept),
                 (
-                    "Sec-WebSocket-Protocol".to_string(),
-                    spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL.to_string(),
+                    "Sec-WebSocket-Protocol".into(),
+                    spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL.into(),
                 ),
                 (
-                    spawn_node_proto::terminal_bridge::HEADER_SERVER_TIME_MS.to_string(),
+                    spawn_node_proto::terminal_bridge::HEADER_SERVER_TIME_MS.into(),
                     now.to_string(),
                 ),
-                (HEADER_PRIMARY_KEY.to_string(), sig.primary_key),
-                (HEADER_PRIMARY_SIG.to_string(), sig.sig),
+                (HEADER_PRIMARY_KEY.into(), sig.primary_key),
+                (HEADER_PRIMARY_SIG.into(), sig.sig),
             ],
             on_upgrade: Box::new(move |socket, leftover| {
                 bridge.attach_admitted_node(
@@ -676,8 +576,6 @@ impl Gateway {
         })
     }
 
-    /// Step 5: a cache hit verifies now; a miss is verified against the
-    /// ledger's key (verify-then-commit).
     pub(crate) fn verify_cached(&self, checked: &Checked<'_>) -> Result<(), Answer> {
         match self.keys.get(&checked.envelope.node_id) {
             Some(cached) => checked
@@ -687,52 +585,75 @@ impl Gateway {
         }
     }
 
-    /// The node's cached key for its current boot: what the verbs that
-    /// never reach the ledger require (`409 beat_first` without it).
-    fn require_cached(&self, checked: &Checked<'_>) -> Result<(), Answer> {
+    fn require_cached(&self, checked: &Checked<'_>) -> Result<Option<String>, Answer> {
         let cached = self
             .keys
             .get(&checked.envelope.node_id)
-            .filter(|cached| cached.boot_id == checked.envelope.boot_id)
+            .filter(|c| c.boot_id == checked.envelope.boot_id)
             .ok_or(Answer::Refuse(Refusal::BeatFirst))?;
         checked
             .verify(&cached.key)
-            .map_err(|_| Refusal::BadSignature.into())
+            .map_err(|_| Answer::from(Refusal::BadSignature))?;
+        Ok(cached.node_name)
     }
 
     fn serves(&self, cell_id: &str) -> bool {
         self.cells.iter().any(|cell| cell == cell_id)
     }
 
-    /// One ledger call on a connection borrowed from the shared pool for
-    /// the duration of the call only. The pool opens a connection when one
-    /// of its bounded slots is free and otherwise waits; on a connector
-    /// failure or a call error the borrowed store is discarded (its pool
-    /// slot is freed, so capacity never leaks) and the answer is `503 busy`.
     pub(crate) fn ledger<T, E: std::fmt::Display>(
         &self,
         call: impl FnOnce(&PostgresStore) -> Result<T, E>,
     ) -> Result<T, Answer> {
         self.db_calls.fetch_add(1, Ordering::SeqCst);
-        let mut pooled = match self.db_pool.acquire() {
-            Ok(pooled) => pooled,
-            Err(error) => {
-                eprintln!("spawn-node-gateway: database: {error}");
-                return Err(Refusal::Unavailable.into());
-            }
-        };
-        match call(pooled.get()) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                eprintln!("spawn-node-gateway: database: {error}");
-                pooled.discard();
-                Err(Answer::Refuse(Refusal::Unavailable))
-            }
-        }
+        let mut pooled = self.db_pool.acquire().map_err(|err| {
+            eprintln!("spawn-node-gateway: database: {err}");
+            Answer::Refuse(Refusal::Unavailable)
+        })?;
+        call(pooled.get()).map_err(|err| {
+            eprintln!("spawn-node-gateway: database: {err}");
+            pooled.discard();
+            Answer::Refuse(Refusal::Unavailable)
+        })
     }
 
-    /// The refusal a ledger answer means. `verified`: the request's
-    /// signature verified against the key the answer returned.
+    /// Runs a verify-then-commit node ledger call under the per-node auth stripe,
+    /// returning `Err((verified, answer))` so CAS callers can clean up verified refusals.
+    pub(crate) fn verified_ledger_call<E: std::fmt::Display>(
+        &self,
+        checked: &Checked<'_>,
+        insert_key: bool,
+        call: impl FnOnce(&PostgresStore, &mut dyn FnMut(&Value) -> bool) -> Result<Committed<Value>, E>,
+    ) -> Result<Committed<Value>, (bool, Answer)> {
+        let env = &checked.envelope;
+        let _auth = self.lock_node_auth(&env.node_id);
+        let mut verified = None;
+        let called = self
+            .ledger(|ledger| {
+                let mut commit = |answer: &Value| {
+                    let Some(key) = ledger_key(answer).filter(|k| checked.verify(k).is_ok()) else {
+                        return false;
+                    };
+                    verified = Some(key);
+                    answer["ok"] == true
+                };
+                call(ledger, &mut commit)
+            })
+            .map_err(|err| (verified.is_some(), err))?;
+        self.refused(&called.answer, verified.is_some(), &env.node_id)
+            .map_err(|err| (verified.is_some(), err))?;
+        let (Some(key), true) = (verified, called.committed) else {
+            return Err((verified.is_some(), Answer::Refuse(Refusal::Unavailable)));
+        };
+        if insert_key {
+            self.keys.insert(&env.node_id, key, &env.boot_id);
+        } else {
+            self.keys
+                .refresh_if_present(&env.node_id, key, &env.boot_id);
+        }
+        Ok(called)
+    }
+
     pub(crate) fn refused(
         &self,
         answer: &Value,
@@ -766,27 +687,21 @@ impl Gateway {
             "replay" => Refusal::Replay,
             "beat_first" => Refusal::BeatFirst,
             "lease_fenced" => Refusal::LeaseFenced,
-            // `bad_request` is the generic payload rejection (signed 400).
             "bad_request" => Refusal::BadRequest,
-            // P1#6/R3 F6: a checkpoint idempotency key reused with drifted
-            // metadata is a distinct signed 409 `idempotency_conflict`; the
-            // node logs and must not resend the same bytes.
             "idempotency_conflict" => Refusal::IdempotencyConflict,
             _ => Refusal::Unavailable,
         };
         Err(refusal.into())
     }
 
-    /// `POST /node/v1/enroll`: proof of possession (the new key signs its
-    /// own request, seq 0), then the token consumed and the key pinned.
     fn enroll(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let body = checked.signed_body;
         let enroll: EnrollRequest = json::parse(body).map_err(|_| BAD)?;
         enroll.validate().map_err(|_| BAD)?;
-        let pubkey = enroll.pubkey().map_err(|_| BAD)?;
-        let token = enroll.token().map_err(|_| BAD)?;
-        // A token for another primary can never be answered here: the
-        // node would refuse this primary's key.
+        let (pubkey, token) = (
+            enroll.pubkey().map_err(|_| BAD)?,
+            enroll.token().map_err(|_| BAD)?,
+        );
         if !token.pins(&self.primary.public_key()) || !self.serves(&enroll.spec.cell_id) {
             return Err(BAD);
         }
@@ -796,8 +711,7 @@ impl Gateway {
         let spec_bytes = &body[span::member(body, "spec").ok_or(BAD)?];
         NodeSpec::parse(spec_bytes).map_err(|_| BAD)?;
         let spec: Value = serde_json::from_slice(spec_bytes).map_err(|_| BAD)?;
-        let spec_sha = spec_sha256(spec_bytes);
-        let token_sha = sha256(token.as_str().as_bytes());
+        let (spec_sha, token_sha) = (spec_sha256(spec_bytes), sha256(token.as_str().as_bytes()));
         let envelope = &checked.envelope;
         let call = NodeEnroll {
             token_sha256: &token_sha,
@@ -808,20 +722,20 @@ impl Gateway {
         };
         {
             let _auth = self.lock_enroll_auth();
-            let enrolled =
-                self.ledger(|ledger| ledger.node_gw_enroll(&call, |answer| answer["ok"] == true))?;
+            let enrolled = self.ledger(|l| l.node_gw_enroll(&call, |a| a["ok"] == true))?;
             if !enrolled.committed {
                 return Err(
                     match enrolled.answer["error"].as_str().unwrap_or_default() {
                         "bad_request" => BAD,
-                        // Not (or no longer) a node this token may enroll.
                         "bad_token" | "key_in_use" => Refusal::UnknownNode.into(),
                         _ => Refusal::Unavailable.into(),
                     },
                 );
             }
-            let node_name = enrolled.answer.get("name").and_then(Value::as_str);
-            self.evict_enrolled_node(&envelope.node_id, node_name);
+            self.evict_enrolled_node(
+                &envelope.node_id,
+                enrolled.answer.get("name").and_then(Value::as_str),
+            );
         }
         let answer = EnrollAnswer {
             v: VERSION,
@@ -831,7 +745,6 @@ impl Gateway {
         Ok(self.signed(200, rid, now, json::to_vec(&answer)))
     }
 
-    /// `POST /node/v1/heartbeat`.
     fn beat(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let beat = Beat::parse(checked.signed_body).map_err(|_| BAD)?;
         if !self.serves(&beat.cell_id) {
@@ -843,8 +756,7 @@ impl Gateway {
         let seq = i64::try_from(envelope.seq).map_err(|_| BAD)?;
         let body = {
             let _auth = self.lock_node_auth(&envelope.node_id);
-            let mut verified = None;
-            let mut built = None;
+            let (mut verified, mut built) = (None, None);
             let called = self.ledger(|ledger| {
                 ledger.node_gw_beat(
                     &envelope.node_id,
@@ -852,8 +764,7 @@ impl Gateway {
                     seq,
                     &value,
                     |answer| {
-                        let Some(key) =
-                            ledger_key(answer).filter(|key| checked.verify(key).is_ok())
+                        let Some(key) = ledger_key(answer).filter(|k| checked.verify(k).is_ok())
                         else {
                             return false;
                         };
@@ -866,8 +777,8 @@ impl Gateway {
                                 built = Some(body);
                                 true
                             }
-                            Err(error) => {
-                                eprintln!("spawn-node-gateway: beat answer: {error}");
+                            Err(err) => {
+                                eprintln!("spawn-node-gateway: beat answer: {err}");
                                 false
                             }
                         }
@@ -878,16 +789,18 @@ impl Gateway {
             let (Some(key), Some(body), true) = (verified, built, called.committed) else {
                 return Err(Refusal::Unavailable.into());
             };
-            let node_name = called.answer.get("name").and_then(Value::as_str);
-            self.publish_verified_key(&envelope.node_id, key, &envelope.boot_id, node_name);
+            self.publish_verified_key(
+                &envelope.node_id,
+                key,
+                &envelope.boot_id,
+                called.answer.get("name").and_then(Value::as_str),
+            );
             body
         };
         Ok(self.signed(200, rid, now, body))
     }
 
-    /// The heartbeat's answer from the ledger's, its grants signed.
     fn ack(&self, answer: &Value, node_id: &str, now: u64) -> Result<Vec<u8>, String> {
-        let field = |name: &str| answer[name].clone();
         let number = |name: &str| {
             answer[name]
                 .as_u64()
@@ -900,40 +813,27 @@ impl Gateway {
             .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
-            .filter_map(|grant| match self.grant(grant, node_id, expires_ms, now) {
+            .filter_map(|g| match self.grant(g, node_id, expires_ms, now) {
                 Ok(signed) => Some(signed),
-                Err(error) => {
-                    // The node never holds it; its next beat gives the
-                    // lease back (grant_lost).
-                    eprintln!("spawn-node-gateway: grant dropped: {error}");
+                Err(err) => {
+                    eprintln!("spawn-node-gateway: grant dropped: {err}");
                     None
                 }
             })
             .collect();
-        // The ledger's offer (issue #350) is copied verbatim into the Ack;
-        // a missing key is `Null` and means no offer.
-        let release = release_from_answer(answer)?;
         let ack = Ack {
             v: VERSION,
             server_time_ms: now,
             next_beat_ms: number("next_beat_ms")?,
             lease_ttl_s,
             need_spec: answer["need_spec"] == true,
-            need_sync: serde_json::from_value::<Holds>(field("need_sync"))
-                .map_err(|error| format!("need_sync: {error}"))?,
-            renewed: serde_json::from_value::<Vec<LeaseRef>>(field("renewed"))
-                .map_err(|error| format!("renewed: {error}"))?,
-            fenced: serde_json::from_value::<Vec<Fenced>>(field("fenced"))
-                .map_err(|error| format!("fenced: {error}"))?,
-            acked_results: serde_json::from_value::<Vec<LeaseRef>>(field("acked_results"))
-                .map_err(|error| format!("acked_results: {error}"))?,
+            need_sync: field_as(answer, "need_sync")?,
+            renewed: field_as(answer, "renewed")?,
+            fenced: field_as(answer, "fenced")?,
+            acked_results: field_as(answer, "acked_results")?,
             grants,
             drain: answer["drain"] == true,
-            release,
-            // The capability map every answer carries: the extensions this
-            // gateway accepts. A node sends one only while it sees the key
-            // here, so the reader deploys before any sender and a rollback
-            // stops the extension at once.
+            release: release_from_answer(answer)?,
             features: Some(std::collections::BTreeMap::from([(
                 FEATURE_USAGE_REPORT.to_string(),
                 FEATURE_USAGE_REPORT_VERSION,
@@ -942,8 +842,6 @@ impl Gateway {
         Ok(ack.to_bytes())
     }
 
-    /// One grant's exact bytes, signed with the primary key over
-    /// `spawn-node-grant-v1\n` + hex(SHA-256(bytes)) + `\n`.
     fn grant(
         &self,
         grant: &Value,
@@ -961,7 +859,6 @@ impl Gateway {
         Ok(SignedGrant::sign(&self.primary, &bytes))
     }
 
-    /// `POST /node/v1/spec`.
     fn spec(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let body = checked.signed_body;
         let spec = NodeSpec::parse(body).map_err(|_| BAD)?;
@@ -971,35 +868,12 @@ impl Gateway {
         self.verify_cached(checked)?;
         let value: Value = serde_json::from_slice(body).map_err(|_| BAD)?;
         let sha = spec_sha256(body);
-        let envelope = &checked.envelope;
-        let called = {
-            let _auth = self.lock_node_auth(&envelope.node_id);
-            let mut verified = None;
-            let called = self.ledger(|ledger| {
-                ledger.node_gw_spec(
-                    &envelope.node_id,
-                    &envelope.boot_id,
-                    &sha,
-                    &value,
-                    |answer| {
-                        let Some(key) =
-                            ledger_key(answer).filter(|key| checked.verify(key).is_ok())
-                        else {
-                            return false;
-                        };
-                        verified = Some(key);
-                        answer["ok"] == true
-                    },
-                )
-            })?;
-            self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
-            let (Some(key), true) = (verified, called.committed) else {
-                return Err(Refusal::Unavailable.into());
-            };
-            self.keys
-                .refresh_if_present(&envelope.node_id, key, &envelope.boot_id);
-            called
-        };
+        let env = &checked.envelope;
+        let called = self
+            .verified_ledger_call(checked, false, |l, c| {
+                l.node_gw_spec(&env.node_id, &env.boot_id, &sha, &value, c)
+            })
+            .map_err(|(_, err)| err)?;
         let answer = SpecAnswer {
             v: VERSION,
             server_time_ms: now,
@@ -1008,81 +882,47 @@ impl Gateway {
         Ok(self.signed(200, rid, now, json::to_vec(&answer)))
     }
 
-    /// `POST /node/v1/agent-events`: verify-then-commit ingest of locally fused
-    /// `agent.observed` events under `<node_name>/<terminal>`.
     fn agent_events(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         let push = NodeAgentEventsPush::parse(checked.signed_body)
-            .map_err(|error| Answer::Refuse(error.refusal()))?;
+            .map_err(|e| Answer::Refuse(e.refusal()))?;
         if !self.serves(&push.cell_id) {
             return Err(BAD);
         }
         self.verify_cached(checked)?;
-        let payload =
-            ledger_payload(&push.events).map_err(|error| Answer::Refuse(error.refusal()))?;
-        let envelope = &checked.envelope;
-        let called = {
-            let _auth = self.lock_node_auth(&envelope.node_id);
-            let mut verified = None;
-            let called = self.ledger(|ledger| {
-                ledger.node_gw_agent_events(
-                    &envelope.node_id,
-                    &envelope.boot_id,
-                    &push.terminal,
-                    &payload,
-                    |answer| {
-                        let Some(key) =
-                            ledger_key(answer).filter(|key| checked.verify(key).is_ok())
-                        else {
-                            return false;
-                        };
-                        verified = Some(key);
-                        answer["ok"] == true
-                    },
-                )
-            })?;
-            self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
-            let (Some(key), true) = (verified, called.committed) else {
-                return Err(Refusal::Unavailable.into());
-            };
-            self.keys
-                .refresh_if_present(&envelope.node_id, key, &envelope.boot_id);
-            called
-        };
-        // The node's answer stays as it was; the usage only goes to the log.
-        if called.answer["usage_inserted"].as_u64().unwrap_or(0) > 0
-            || called.answer["usage_dropped"].as_u64().unwrap_or(0) > 0
-        {
+        let payload = ledger_payload(&push.events).map_err(|e| Answer::Refuse(e.refusal()))?;
+        let env = &checked.envelope;
+        let called = self
+            .verified_ledger_call(checked, false, |l, c| {
+                l.node_gw_agent_events(&env.node_id, &env.boot_id, &push.terminal, &payload, c)
+            })
+            .map_err(|(_, err)| err)?;
+        let a = &called.answer;
+        let (usage_inserted, usage_dropped) =
+            (a["usage_inserted"].as_u64(), a["usage_dropped"].as_u64());
+        if usage_inserted.unwrap_or(0) > 0 || usage_dropped.unwrap_or(0) > 0 {
             eprintln!(
                 "spawn-node-gateway: agent-events {}: execution {}, usage inserted {}, dropped {}",
-                called.answer["terminal_address"]
-                    .as_str()
-                    .unwrap_or_default(),
-                called.answer["execution_id"].as_str().unwrap_or("none"),
-                called.answer["usage_inserted"],
-                called.answer["usage_dropped"],
+                a["terminal_address"].as_str().unwrap_or_default(),
+                a["execution_id"].as_str().unwrap_or("none"),
+                a["usage_inserted"],
+                a["usage_dropped"],
             );
         }
         let answer = NodeAgentEventsAnswer {
             v: VERSION,
             server_time_ms: now,
-            terminal_address: called.answer["terminal_address"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
-            received: called.answer["received"].as_u64().unwrap_or(0),
-            inserted: called.answer["inserted"].as_u64().unwrap_or(0),
-            deduplicated: called.answer["deduplicated"].as_u64().unwrap_or(0),
-            latest_event_id: called.answer["latest_event_id"].as_i64(),
-            execution_id: called.answer["execution_id"].as_str().map(str::to_string),
-            usage_inserted: called.answer["usage_inserted"].as_u64(),
-            usage_dropped: called.answer["usage_dropped"].as_u64(),
+            terminal_address: a["terminal_address"].as_str().unwrap_or_default().into(),
+            received: a["received"].as_u64().unwrap_or(0),
+            inserted: a["inserted"].as_u64().unwrap_or(0),
+            deduplicated: a["deduplicated"].as_u64().unwrap_or(0),
+            latest_event_id: a["latest_event_id"].as_i64(),
+            execution_id: a["execution_id"].as_str().map(str::to_string),
+            usage_inserted,
+            usage_dropped,
         };
         Ok(self.signed(200, rid, now, json::to_vec(&answer)))
     }
 
-    /// `POST /node/v1/jobs/<job_id>/result`: the log (and an agent's
-    /// bundle) streamed to disk and checked, the files in place, then the
-    /// fenced completion.
     fn result(
         &self,
         request: &mut Request<'_>,
@@ -1093,16 +933,12 @@ impl Gateway {
         let Call { checked, now, rid } = *call;
         self.require_cached(checked)?;
         let meta_line = checked.signed_body;
-        let meta = ResultMeta::parse(meta_line).map_err(|error| Answer::Refuse(error.refusal()))?;
-        // The line as the ledger stores it (jsonb): a NUL anywhere in it
-        // is refused here, before a byte is stored, never by the ledger
-        // after `meta.json` and the bundle are on disk.
+        let meta = ResultMeta::parse(meta_line).map_err(|e| Answer::Refuse(e.refusal()))?;
         let mut value: Value = serde_json::from_slice(meta_line).map_err(|_| BAD)?;
         if meta.job_id != job_id || json_contains_nul(&value) {
             return Err(BAD);
         }
-        let rest = len - meta_line.len() as u64 - 1;
-        let bundle_bytes = meta.bundle_bytes();
+        let (rest, bundle_bytes) = (len - meta_line.len() as u64 - 1, meta.bundle_bytes());
         if meta.log_bytes > Limit::ResultLog.bytes() as u64
             || bundle_bytes > Limit::ResultBundle.bytes() as u64
         {
@@ -1114,18 +950,12 @@ impl Gateway {
         let bundle = meta
             .agent_return
             .as_ref()
-            .filter(|agent_return| agent_return.bundle_bytes > 0)
-            .map(|agent_return| {
-                (
-                    agent_return.bundle_bytes,
-                    agent_return.bundle_sha256.as_str(),
-                )
-            });
+            .filter(|r| r.bundle_bytes > 0)
+            .map(|r| (r.bundle_bytes, r.bundle_sha256.as_str()));
         let epoch = i64::try_from(meta.lease_epoch).map_err(|_| BAD)?;
         let dir = results::result_dir(&self.results, job_id, meta.lease_epoch);
         let node_id = &checked.envelope.node_id;
         let result_sha256 = sha256_hex(meta_line);
-        // The very value the ledger is sent, before the spool is touched.
         value["result_sha256"] = Value::String(result_sha256.clone());
         let answered = ResultAnswer {
             v: VERSION,
@@ -1133,43 +963,28 @@ impl Gateway {
             job_id: job_id.to_string(),
             lease_epoch: meta.lease_epoch,
         };
-        // The result's claim first: it serializes the ledger lookup below
-        // with an upload of the same result and with the admin bridge's
-        // reclaim of it, so a lookup never reads a state another upload or
-        // a reclaim changes before this request acts on it.
         let _claim = self
             .in_flight
             .claim(&format!("{job_id}.{}", meta.lease_epoch))
             .ok_or(Answer::Refuse(Refusal::RateLimited))?;
-        // What the result comes to, before any spool room is taken or a
-        // file written: a retry of the result the ledger holds (its answer
-        // lost) is answered as it was, a fenced one refused, so neither is
-        // ever written back after a reclaim nor refused by a full spool; a
-        // conflicting one is refused once its body checks.
-        let preflight = self.ledger(|ledger| {
-            ledger.node_gw_result_preflight(node_id, job_id, epoch, &result_sha256)
-        })?;
-        match preflight {
+        match self.ledger(|l| l.node_gw_result_preflight(node_id, job_id, epoch, &result_sha256))? {
             ResultPreflight::Acked => {
                 return Ok(self.signed(200, rid, now, json::to_vec(&answered)));
             }
             ResultPreflight::Fenced => return Err(Refusal::LeaseFenced.into()),
             ResultPreflight::Conflict => {
                 results::check(meta.log_bytes, &meta.log_sha256, bundle, request.body())
-                    .map_err(|error| refused_result(job_id, error))?;
+                    .map_err(|e| refused_result(job_id, e))?;
                 return Err(Refusal::LeaseFenced.into());
             }
             ResultPreflight::Accept => {}
         }
-        // The spool's cap (4 GiB), the whole result reserved under it
-        // until this request ends: past it, `503 busy`, and the node sends
-        // the result again later.
         let whole = rest.saturating_add(meta_line.len() as u64);
         let _reserved = self
             .spool
             .reserve(&dir, whole)
-            .map_err(|error| {
-                eprintln!("spawn-node-gateway: results spool: {error}");
+            .map_err(|err| {
+                eprintln!("spawn-node-gateway: results spool: {err}");
                 Answer::Refuse(Refusal::Unavailable)
             })?
             .ok_or_else(|| {
@@ -1184,9 +999,8 @@ impl Gateway {
             bundle,
             request.body(),
         )
-        .map_err(|error| refused_result(job_id, error))?;
-        let done = self
-            .ledger(|ledger| ledger.node_gw_result(node_id, job_id, epoch, &value, |done| *done))?;
+        .map_err(|e| refused_result(job_id, e))?;
+        let done = self.ledger(|l| l.node_gw_result(node_id, job_id, epoch, &value, |d| *d))?;
         if !done.answer {
             if stored == Stored::Written {
                 results::remove(&dir);
@@ -1196,23 +1010,15 @@ impl Gateway {
         Ok(self.signed(200, rid, now, json::to_vec(&answered)))
     }
 
-    /// `GET /node/v1/artifacts/<algo:hex>`: no ledger call; the cached key
-    /// required; the body unsigned (its address verifies it).
     fn artifact(&self, request: &Request<'_>, checked: &Checked<'_>) -> Flow {
-        let miss = |miss: Miss| match miss {
-            Miss::NotFound => Answer::NotFound,
-        };
         let Verb::Artifact(digest) = &checked.verb else {
             return Err(BAD);
         };
         let path = artifacts::artifact_path(&self.artifacts, digest);
         self.require_cached(checked)?;
-        artifacts::serve(&path, request.header("Range")).map_err(miss)
+        artifacts::serve(&path, request.header("Range")).map_err(|Miss::NotFound| Answer::NotFound)
     }
 
-    /// `GET /node/v1/registry-manifest`: no ledger call; the cached key
-    /// required; a signed JSON answer like every other (design §2.3), the
-    /// manifest file's members with `v` and `server_time_ms` set.
     fn manifest(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
         self.require_cached(checked)?;
         let path = self.artifacts.join(REGISTRY_MANIFEST);
@@ -1228,42 +1034,35 @@ impl Gateway {
     }
 }
 
-/// Whether any string or member name of `value` holds a NUL, which
-/// PostgreSQL's `jsonb` refuses.
 fn json_contains_nul(value: &Value) -> bool {
     match value {
-        Value::String(text) => text.contains('\0'),
+        Value::String(s) => s.contains('\0'),
         Value::Array(items) => items.iter().any(json_contains_nul),
-        Value::Object(members) => members
+        Value::Object(m) => m
             .iter()
-            .any(|(name, member)| name.contains('\0') || json_contains_nul(member)),
+            .any(|(k, v)| k.contains('\0') || json_contains_nul(v)),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
-/// The answer to a result of `job_id` that was not stored.
 fn refused_result(job_id: &str, error: results::Refused) -> Answer {
     match error {
         results::Refused::Mismatch => BAD,
         results::Refused::TooLarge => Refusal::TooLarge.into(),
         results::Refused::Conflict => Refusal::LeaseFenced.into(),
-        results::Refused::Io(error) => {
-            eprintln!("spawn-node-gateway: result {job_id}: {error}");
+        results::Refused::Io(err) => {
+            eprintln!("spawn-node-gateway: result {job_id}: {err}");
             Refusal::Unavailable.into()
         }
     }
 }
 
-/// A grant's exact bytes from a lease `spawn_node_gw_beat` returned: the
-/// job's kind, epoch, attempt and cost, and the grant fields of its spec
-/// (without the baseline bundle when the ledger says `needs_baseline:
-/// false`); validated, within 32 KiB.
+/// Builds and validates signed grant bytes from a ledger heartbeat lease.
 pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<u8>, String> {
     build_grant_with_offload(grant, node_id, expires_ms, 0, None)
 }
 
-/// [`build_grant`] with optional S3 offload URL rewriting for mirrored
-/// `/node/v1/artifacts/<digest>` entries.
+/// [`build_grant`] with optional S3 offload presigned URL rewriting.
 pub fn build_grant_with_offload(
     grant: &Value,
     node_id: &str,
@@ -1272,32 +1071,30 @@ pub fn build_grant_with_offload(
     s3_offload: Option<&S3Offload>,
 ) -> Result<Vec<u8>, String> {
     let ledger: LedgerGrant =
-        serde_json::from_value(grant.clone()).map_err(|error| format!("ledger grant: {error}"))?;
+        serde_json::from_value(grant.clone()).map_err(|e| format!("ledger grant: {e}"))?;
     let job: JobSpec = if ledger.spec.is_object() {
         serde_json::from_value(ledger.spec.clone())
-            .map_err(|error| format!("{}: job spec: {error}", ledger.job_id))?
+            .map_err(|e| format!("{}: job spec: {e}", ledger.job_id))?
     } else {
         JobSpec::default()
     };
     let kind = match ledger.kind.as_str() {
-        // A shadow gate runs as a gate; the ledger alone knows it decides nothing.
         "gate" | "gate_shadow" => JobKind::Gate,
         "build" => JobKind::Build,
         "de_batch" => JobKind::DeBatch,
-        // Its inputs and env are checked below (`Grant::validate`).
         "agent" => JobKind::Agent,
         other => return Err(format!("{}: kind {other}", ledger.job_id)),
     };
     let inputs = job
         .inputs
-        .map(|value| GrantInputs::of_kind(kind, value))
+        .map(|v| GrantInputs::of_kind(kind, v))
         .transpose()
-        .map_err(|error| format!("{}: job spec inputs: {error}", ledger.job_id))?;
+        .map_err(|e| format!("{}: job spec inputs: {e}", ledger.job_id))?;
     let mut artifact_urls = job.artifact_urls;
     if ledger.needs_baseline == Some(false)
         && let Some(urls) = artifact_urls.as_mut()
     {
-        urls.retain(|url| url.role != ArtifactRole::BaselineBundle);
+        urls.retain(|u| u.role != ArtifactRole::BaselineBundle);
     }
     if let Some(s3) = s3_offload
         && let Some(urls) = artifact_urls.as_mut()
@@ -1320,18 +1117,16 @@ pub fn build_grant_with_offload(
         kind,
         expires_ms,
         attempt: ledger.attempt,
-        cost: ledger.cost.filter(|cost| !cost.is_empty()),
+        cost: ledger.cost.filter(|c| !c.is_empty()),
         timeout_s: job.timeout_s,
         inputs,
         env: job.env,
-        requires: job.requires.filter(|requires| !requires.is_empty()),
+        requires: job.requires.filter(|r| !r.is_empty()),
         artifact_urls,
     };
     grant
         .validate()
-        .map_err(|error| format!("{}: {error}", grant.job_id))?;
-    // An agent's terminal is its job: the ledger ties the terminal's
-    // events and usage to the job's execution by it (AR-5C).
+        .map_err(|e| format!("{}: {e}", grant.job_id))?;
     if let Some(GrantInputs::Agent(inputs)) = &grant.inputs
         && inputs.terminal.as_deref() != Some(grant.job_id.as_str())
     {
@@ -1347,8 +1142,6 @@ pub fn build_grant_with_offload(
     Ok(bytes)
 }
 
-/// The node's key in a ledger answer (standard base64, PostgreSQL's
-/// `encode(…, 'base64')`).
 pub(crate) fn ledger_key(answer: &Value) -> Option<PublicKey> {
     let text: String = answer["pubkey"]
         .as_str()?
@@ -1361,8 +1154,6 @@ pub(crate) fn ledger_key(answer: &Value) -> Option<PublicKey> {
     Some(PublicKey(bytes.try_into().ok()?))
 }
 
-/// The body length from the one `Content-Length` (canonical decimal); a
-/// GET has none or 0, a POST exactly one; no `Transfer-Encoding`.
 fn content_length(request: &Request<'_>, method: Method) -> Result<u64, Answer> {
     if request.header_count("Transfer-Encoding") > 0 {
         return Err(BAD);
@@ -1371,7 +1162,7 @@ fn content_length(request: &Request<'_>, method: Method) -> Result<u64, Answer> 
         (0, Method::Get) => 0,
         (1, _) => request
             .header("Content-Length")
-            .and_then(|value| parse_decimal(value).ok())
+            .and_then(|v| parse_decimal(v).ok())
             .ok_or(BAD)?,
         _ => return Err(BAD),
     };
@@ -1381,15 +1172,12 @@ fn content_length(request: &Request<'_>, method: Method) -> Result<u64, Answer> 
     Ok(len)
 }
 
-/// The address a request is paced by: the TCP peer, or behind a reverse
-/// proxy on this host (a loopback peer) the last `X-Forwarded-For` entry,
-/// the one that proxy wrote.
 fn source_address(request: &Request<'_>) -> IpAddr {
     if request.peer.is_loopback()
         && let Some(forwarded) = request
             .header_values("X-Forwarded-For")
             .last()
-            .and_then(|value| value.rsplit(',').next())
+            .and_then(|v| v.rsplit(',').next())
             .and_then(|last| last.trim().parse().ok())
     {
         return forwarded;
@@ -1397,8 +1185,6 @@ fn source_address(request: &Request<'_>) -> IpAddr {
     request.peer
 }
 
-/// The bytes the signature covers: a result's metadata line (at most
-/// 256 KiB, `413` past it) followed by its `\n`, or the whole body.
 fn read_signed_body(request: &mut Request<'_>, verb: &Verb, len: u64) -> Result<Vec<u8>, Answer> {
     let mut body = Vec::new();
     if let Verb::Result { .. } = verb {
@@ -1428,9 +1214,7 @@ fn read_signed_body(request: &mut Request<'_>, verb: &Verb, len: u64) -> Result<
     Ok(body)
 }
 
-/// A worker: the shared gateway (and its bounded PostgreSQL pool). Each
-/// worker thread serves connections serially and borrows a pool connection
-/// only inside a ledger call.
+/// HTTP worker delegating requests to a shared [`Gateway`].
 pub struct Worker {
     gateway: Arc<Gateway>,
 }
@@ -1445,14 +1229,12 @@ impl http::Handler for Worker {
     }
 
     fn malformed(&mut self, _peer: IpAddr) -> Response {
-        let now = (self.gateway.clock)();
         self.gateway
-            .refusal(Refusal::BadRequest, &Rid::default(), now)
+            .refusal(Refusal::BadRequest, &Rid::default(), (self.gateway.clock)())
     }
 }
 
-/// Serve `listener` with `workers` threads; returns the running server (its
-/// address, and its drain).
+/// Serves `listener` with `workers` threads using default timeouts.
 pub fn spawn(
     listener: TcpListener,
     gateway: &Arc<Gateway>,
@@ -1461,7 +1243,7 @@ pub fn spawn(
     spawn_with(listener, gateway, workers, http::Timeouts::default())
 }
 
-/// [`spawn`] with other connection deadlines.
+/// [`spawn`] with custom connection timeouts.
 pub fn spawn_with(
     listener: TcpListener,
     gateway: &Arc<Gateway>,
@@ -1561,13 +1343,7 @@ mod tests {
     ) -> (u16, Vec<u8>) {
         use std::fmt::Write as _;
         use std::io::{Read as _, Write as _};
-        let now = u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis(),
-        )
-        .unwrap();
+        let now = system_clock()();
         let env = signer.sign(Method::Get, target, seq, now, b"").unwrap();
         let mut req = format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\n");
         for &(k, v) in extra {
@@ -1581,8 +1357,7 @@ mod tests {
         sock.set_read_timeout(Some(std::time::Duration::from_secs(3)))
             .unwrap();
         sock.write_all(req.as_bytes()).unwrap();
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 2048];
+        let (mut buf, mut chunk) = (Vec::new(), [0u8; 2048]);
         let sep = loop {
             if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break p;
@@ -1623,7 +1398,6 @@ mod tests {
     #[test]
     fn gateway_grant_context_pack_and_release_offer_contract() {
         let node = "3f6c1b2e9d8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e";
-        // Baseline included when needed or absent, omitted when warm.
         let all = [
             ArtifactRole::DeltaBundle,
             ArtifactRole::BaselineBundle,
@@ -1641,42 +1415,30 @@ mod tests {
             roles(&build_grant(&gate_lease(Some(false)), node, 9).unwrap()),
             [ArtifactRole::DeltaBundle, ArtifactRole::ControllerPack]
         );
-
-        // V2 agent grant wire shape + refusal matrix.
         assert_eq!(
             String::from_utf8(build_grant(&agent_lease(), node, 1_793_771_200_000).unwrap())
                 .unwrap(),
             AGENT_GRANT_V2
         );
-        for mut bad in [
-            {
-                let mut l = agent_lease();
-                l["spec"]["env"]["SPAWN_GATE_JOBS"] = "4".into();
-                l
-            },
-            {
-                let mut l = agent_lease();
-                l["spec"]["inputs"]["terminal"] = "t7".into();
-                l
-            },
-            {
-                let mut l = gate_lease(None);
-                l["spec"]["env"] = json!({"PATH": "/tmp"});
-                l
-            },
-            {
-                let mut l = gate_lease(None);
-                l["kind"] = "mystery".into();
-                l
-            },
-        ] {
-            assert!(build_grant(&bad, node, 9).is_err());
-            bad["kind"] = "agent".into();
-        }
+        let mut_case = |mut v: Value, f: fn(&mut Value)| {
+            f(&mut v);
+            assert!(build_grant(&v, node, 9).is_err());
+        };
+        mut_case(agent_lease(), |l| {
+            l["spec"]["env"]["SPAWN_GATE_JOBS"] = "4".into();
+        });
+        mut_case(agent_lease(), |l| {
+            l["spec"]["inputs"]["terminal"] = "t7".into();
+        });
+        mut_case(gate_lease(None), |l| {
+            l["spec"]["env"] = json!({"PATH": "/tmp"});
+        });
+        mut_case(gate_lease(None), |l| l["kind"] = "mystery".into());
 
-        // Context pack survives warm stripping and refuses digest mismatch/omission.
-        let pack = format!("sha256:{}", "c".repeat(64));
-        let base = format!("sha256:{}", "b".repeat(64));
+        let (pack, base) = (
+            format!("sha256:{}", "c".repeat(64)),
+            format!("sha256:{}", "b".repeat(64)),
+        );
         let mut l = agent_lease();
         l["needs_baseline"] = false.into();
         l["spec"]["inputs"]["context_digest"] = pack.clone().into();
@@ -1688,11 +1450,9 @@ mod tests {
             roles(&build_grant(&l, node, 9).unwrap()),
             [ArtifactRole::ContextPack]
         );
-        let mut bad_pack = l.clone();
-        bad_pack["spec"]["inputs"]["context_digest"] = format!("sha256:{}", "d".repeat(64)).into();
-        assert!(build_grant(&bad_pack, node, 9).is_err());
+        l["spec"]["inputs"]["context_digest"] = format!("sha256:{}", "d".repeat(64)).into();
+        assert!(build_grant(&l, node, 9).is_err());
 
-        // Release offer parsing, Ack wire round-trip, null/absent omission, and malformed rejection.
         let rel = json!({
             "seq": 1, "tag": "v0.7.0", "build_sha": "0123456789abcdef0123456789abcdef01234567",
             "assets": {"linux/amd64": format!("sha256:{}", "a".repeat(64))},

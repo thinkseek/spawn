@@ -10,13 +10,13 @@ use spawn_core::automation::{
 };
 use spawn_core::port::StoreError;
 use spawn_core::time::{Clock, SystemClock};
-use tiny_http::{Method, Request};
+use tiny_http::Request;
 
 use crate::automations::{initial_next_due_ms, timeline_json};
 
 use super::{
-    AuthPrincipal, BAD_REQUEST, Shared, checkout_human, ipc, json_response, not_allowed,
-    open_store, query_param, write_body,
+    AuthPrincipal, BAD_REQUEST, Shared, checkout_human, ipc, open_store, query_param, respond_post,
+    write_body,
 };
 
 #[derive(Debug, Deserialize)]
@@ -90,7 +90,6 @@ const fn default_outbound_auth() -> OutboundAuth {
     OutboundAuth::DraftOnly {}
 }
 
-/// Answer `GET /api/automations[?mission=N&id=N&limit=N]` as `spawn_reader`.
 pub(super) fn list(query: &str) -> Result<Value, String> {
     let mission_id = parse_query_i64(query, "mission")?;
     let automation_id = parse_query_i64(query, "id")?;
@@ -99,64 +98,38 @@ pub(super) fn list(query: &str) -> Result<Value, String> {
     timeline_json(&store, automation_id, mission_id, limit)
 }
 
-/// Validate and apply a `POST /api/automations/act` JSON body against the
-/// `spawn_human` pool (shared by TCP `serve.rs` and UDS `serve/ipc/routes.rs`).
+fn execute_act(body: &[u8], conn: &ipc::CheckedOutConn) -> Result<(u16, Value), (u16, String)> {
+    let parsed: AutomationActBody = serde_json::from_slice(body)
+        .map_err(|error| (400, format!("{BAD_REQUEST}automation action: {error}")))?;
+    let (op, payload) = validate_and_encode(parsed)?;
+    let result = conn.human_automation(op, &payload).map_err(|error| {
+        if matches!(error, StoreError::Backend(_) | StoreError::Unreachable(_)) {
+            conn.mark_broken();
+        }
+        map_store_error(&error)
+    })?;
+    Ok((200, result))
+}
+
 pub(super) fn apply_act_body(
     body: &[u8],
     human: &Arc<ipc::RoleConnPool>,
 ) -> Result<(u16, Value), (u16, String)> {
-    let parsed: AutomationActBody = serde_json::from_slice(body)
-        .map_err(|error| (400, format!("{BAD_REQUEST}automation action: {error}")))?;
-    let (op, payload) = validate_and_encode(parsed)?;
     let conn = human
         .checkout_verified()
         .map_err(ipc::PoolError::status_and_message)?;
-    let result = conn.human_automation(op, &payload).map_err(|error| {
-        if matches!(error, StoreError::Backend(_) | StoreError::Unreachable(_)) {
-            conn.mark_broken();
-        }
-        map_store_error(&error)
-    })?;
-    Ok((200, result))
+    execute_act(body, &conn)
 }
 
-/// Answer `POST /api/automations/act` over TCP HTTP.
 pub(super) fn respond(
-    mut request: Request,
+    request: Request,
     access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
-    if *request.method() != Method::Post {
-        return request
-            .respond(not_allowed("POST"))
-            .map_err(|error| error.to_string());
-    }
-    let (status, body) = match handle_post(&mut request, access, shared) {
-        Ok((status, answer)) => (status, answer),
-        Err((status, error)) => (status, json!({ "error": error })),
-    };
-    request
-        .respond(json_response(status, &body))
-        .map_err(|error| error.to_string())
-}
-
-fn handle_post(
-    request: &mut Request,
-    access: &AuthPrincipal,
-    shared: &Shared,
-) -> Result<(u16, Value), (u16, String)> {
-    let (body, _) = write_body(request, access, shared, "an automation action")?;
-    let parsed: AutomationActBody = serde_json::from_slice(&body)
-        .map_err(|error| (400, format!("{BAD_REQUEST}automation action: {error}")))?;
-    let (op, payload) = validate_and_encode(parsed)?;
-    let conn = checkout_human(shared)?;
-    let result = conn.human_automation(op, &payload).map_err(|error| {
-        if matches!(error, StoreError::Backend(_) | StoreError::Unreachable(_)) {
-            conn.mark_broken();
-        }
-        map_store_error(&error)
-    })?;
-    Ok((200, result))
+    respond_post(request, |req| {
+        let (body, _) = write_body(req, access, shared, "an automation action")?;
+        execute_act(&body, &checkout_human(shared)?)
+    })
 }
 
 fn validate_and_encode(action: AutomationActBody) -> Result<(&'static str, Value), (u16, String)> {

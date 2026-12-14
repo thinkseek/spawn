@@ -4,28 +4,16 @@ use serde_json::{Value, json};
 
 use super::{DAY_MS, Figure, Line};
 
-/// How long the performance figures are kept: a Home poll must not compute
-/// the 7-day scorecard and cost window again at every request.
 const PERFORMANCE_KEPT_MS: i64 = 60_000;
+const BY_MISSION: &str = "report_to_live_by_mission";
+const RTL_WINDOW: &str = "report_to_live_window";
+const COVERED_WINDOW: &str = "7d";
+const SINCE_THE_RECORD: &str = "since the deploy record began";
+const REPORT_TO_LIVE_WINDOW_MS: i64 = 7 * DAY_MS;
 
-/// The performance figures of the last read and the 7-day cost window's
-/// `total` (objective 088), and when.
+type Kept = Option<(i64, Value, Value)>;
 static PERFORMANCE: std::sync::Mutex<Kept> = std::sync::Mutex::new(None);
 
-/// The performance line's values (objective 086), from the Scorecard's
-/// answer over its default 7 days and `/api/cost?window=7d`'s: the fleet
-/// scope's `report_to_live` value, `gate_time` value (the median),
-/// `gate_time`'s `undecided_ms` over its `total_ms` (null when the total is
-/// 0), `first_pass` value, and the cost window's `usd_per_landing`. A value
-/// the page does not have is null. Report to live is the Scorecard's value
-/// over what the live record covers (objective 132; objective 095 leaves
-/// out the landings from before the record began). While the 7 days are
-/// not covered (`report_to_live`'s `covered` false), `measuring_since_ms` is
-/// its `measured_from_ms` (the record's start) and, with a value, its
-/// window ([`RTL_WINDOW`]) is [`SINCE_THE_RECORD`]; covered, it is
-/// [`COVERED_WINDOW`]. [`measured`] says the same from the record's start
-/// alone. With a mission's live landing, [`BY_MISSION`] says each mission's
-/// report to live ([`by_mission`]).
 pub(super) fn performance(scorecard: &Value, cost: &Value) -> Value {
     let fleet = scorecard["scopes"]
         .as_array()
@@ -61,15 +49,6 @@ pub(super) fn performance(scorecard: &Value, cost: &Value) -> Value {
     values
 }
 
-/// The performance values' key for each mission's report to live
-/// (objective 159).
-const BY_MISSION: &str = "report_to_live_by_mission";
-
-/// Each mission's report to live beside the fleet's (objective 159): every
-/// mission scope with a live landing (`report_to_live.n` above 0) as
-/// `{mission, value, n, live_at_landing}`, by mission; `value` is null below
-/// the Scorecard's minimum. The fleet's figure mixes the missions a deploy
-/// ships with those live when they land, so each is said on its own.
 fn by_mission(scorecard: &Value) -> Vec<Value> {
     let mut missions: Vec<(i64, Value)> = scorecard["scopes"]
         .as_array()
@@ -95,26 +74,6 @@ fn by_mission(scorecard: &Value) -> Vec<Value> {
     missions.into_iter().map(|(_, figure)| figure).collect()
 }
 
-/// The performance values' key for the window report to live is read over.
-const RTL_WINDOW: &str = "report_to_live_window";
-
-/// Report to live's window once the live record covers the 7 days.
-const COVERED_WINDOW: &str = "7d";
-
-/// Report to live's window while the live record does not cover the 7 days
-/// (objective 132): it is over what the record covers.
-const SINCE_THE_RECORD: &str = "since the deploy record began";
-
-/// The window report to live is measured over: the Scorecard's default.
-const REPORT_TO_LIVE_WINDOW_MS: i64 = 7 * DAY_MS;
-
-/// `values` with report to live said over what the live record covers
-/// (objective 132), from the record's start `first_deploy_ms` (the first
-/// `deploy.finished`; `None` without one or when it cannot be read). Later
-/// than `now_ms` less the window: `measuring_since_ms` is the record's start
-/// and, with a value, the window is [`SINCE_THE_RECORD`]. Without a record:
-/// no value, no start and no window. Covered: the value with the window
-/// [`COVERED_WINDOW`] and no start.
 pub(super) fn measured(mut values: Value, first_deploy_ms: Option<i64>, now_ms: i64) -> Value {
     let Some(first) = first_deploy_ms else {
         values["report_to_live"] = Value::Null;
@@ -123,8 +82,8 @@ pub(super) fn measured(mut values: Value, first_deploy_ms: Option<i64>, now_ms: 
         return values;
     };
     if first <= now_ms.saturating_sub(REPORT_TO_LIVE_WINDOW_MS) {
-        if let Some(values) = values.as_object_mut() {
-            values.remove("measuring_since_ms");
+        if let Some(obj) = values.as_object_mut() {
+            obj.remove("measuring_since_ms");
         }
         values[RTL_WINDOW] = json!(COVERED_WINDOW);
     } else {
@@ -138,19 +97,10 @@ pub(super) fn measured(mut values: Value, first_deploy_ms: Option<i64>, now_ms: 
     values
 }
 
-/// `samples` (`host.core_lines`, `[{at_ms, values}]`) without a report to
-/// live taken before the live record covered its window, for two reasons:
-/// the samples from before objective 095 hold the record's start, not the
-/// wait (106 h, sampled live at 19:24, rev-e F1 on 7b1dd20a), and all of
-/// them fall before then; the samples since (objective 132) are sound but
-/// over fewer than the trend's 7 days. So a sample before `first_deploy_ms`
-/// plus the window is never drawn. Without a record (`None`), none is kept.
-/// The other figures stay as they are.
 pub(super) fn measured_samples(mut samples: Value, first_deploy_ms: Option<i64>) -> Value {
     let covered_from = first_deploy_ms.map(|first| first.saturating_add(REPORT_TO_LIVE_WINDOW_MS));
     for sample in samples.as_array_mut().into_iter().flatten() {
-        let at = sample["at_ms"].as_i64();
-        let kept = matches!((at, covered_from), (Some(at), Some(from)) if at >= from);
+        let kept = matches!((sample["at_ms"].as_i64(), covered_from), (Some(at), Some(from)) if at >= from);
         if !kept && let Some(values) = sample["values"].as_object_mut() {
             values.remove("performance.report_to_live");
         }
@@ -158,12 +108,6 @@ pub(super) fn measured_samples(mut samples: Value, first_deploy_ms: Option<i64>)
     samples
 }
 
-/// The performance values and the 7-day cost window's `total`, kept for
-/// [`PERFORMANCE_KEPT_MS`]: computed from the 7-day scorecard and cost
-/// window as the pages compute them, report to live said over what the
-/// live record covers ([`measured`]). A part that cannot be read
-/// counts as not collected. The Scorecard's and the cost window's times go
-/// in `parts` when they are computed, not when they are kept.
 pub(super) fn performance_now(
     store: &spawn_postgres::PostgresStore,
     now_ms: i64,
@@ -204,13 +148,6 @@ pub(super) fn performance_now(
     (values, cost_total)
 }
 
-/// The kept performance figures: when, the values and the cost total.
-type Kept = Option<(i64, Value, Value)>;
-
-/// The kept performance figures' lock, the wait for it timed as
-/// `lock_wait` (behind another reader computing them, cc-astra A35), and
-/// the figures kept within [`PERFORMANCE_KEPT_MS`] of `now_ms`, if any
-/// (then marked `kept`).
 fn kept_now(
     now_ms: i64,
     parts: &mut super::Parts,
@@ -230,7 +167,6 @@ fn kept_now(
     (kept, held)
 }
 
-/// The performance line ([`performance`]'s values).
 pub(super) fn performance_line(performance: &Value) -> Line {
     let mut report_to_live = Figure::new(
         "performance.report_to_live",
@@ -269,8 +205,6 @@ pub(super) fn performance_line(performance: &Value) -> Line {
             ),
             Figure::new(
                 "performance.usd_per_landing",
-                // The Cost page's priced dollars only: usage on a model no
-                // price names is not in it (cc-astra A11).
                 "Dollars per landing (priced use only)",
                 "usd",
                 performance["usd_per_landing"].clone(),

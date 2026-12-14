@@ -1,99 +1,10 @@
-//! `GET /api/core-lines` (objective 084): the four core lines the owner
-//! steers by (performance, storage, observability and recoverability), each
-//! one north star and its guardrails, every figure with its value, the range
-//! the ranges file gives it and whether the value lies in it.
-//!
-//! The answer:
-//!
-//! ```text
-//! {
-//!   "lines": [{
-//!     "line": "storage",
-//!     "north_star": {key, name, unit, value, range, state, trend},
-//!     "guardrails": [{key, name, unit, value, range, state, trend}, ...]
-//!   }, ...],                     // performance, storage, observability, recoverability
-//!   "ranges_file": "/ws/core-lines.json",
-//!   "ranges_error": null | "why the file could not be read",
-//!   "ignored_ranges": [{"key", "reason"}]   // sorted by key
-//! }
-//! ```
-//!
-//! `unit` is one of bytes, bytes_per_day, days, count, ratio, ms, share, usd.
-//! `range` is the file's entry for the figure (`{min?, max?}`, numbers) or
-//! null; `state` is `in` when the value lies within it (bounds included),
-//! `out` when it does not, `no_range` without a range and `not_collected`
-//! without a value. A figure still measuring its window carries
-//! `measuring_since_ms`, when its measure starts
-//! (`performance.report_to_live`, below, and `storage.days_left`, [`disk`]).
-//! A figure that names a store (`storage.grew_most`) says it as `store`.
-//! `trend` (objective 090) is the
-//! figure's last 7 days:
-//! one `{day, value}` for each UTC day (today and the 6 before) that has a
-//! `host.core_lines` sample carrying the figure, that day's last such
-//! sample, oldest first; empty without one. The loop records those samples
-//! at its start and hourly ([`sample_values`], crate core_lines_sample.rs),
-//! and the answer reads only the window's, through their own index
-//! (`spawn_events_host_core_lines`).
-//!
-//! The performance figures (objective 086) are the pages': the Scorecard's
-//! fleet scope over its default 7 days (report to live, the gate time's
-//! median, the share of gate time that decided nothing, first pass) and
-//! `/api/cost?window=7d`'s dollars per landing ([`performance`]), kept for a
-//! minute so a Home poll does not compute them again at every request.
-//! Report to live (objective 095's (2), by hand for the owner, lead-mac
-//! 2026-11-12 18:15): the live record starts at the first `deploy.finished`
-//! of any outcome, and a landing before it reads as going live with that
-//! first deploy, so a 7-day window reaching back before it measures the
-//! record's start, not the wait (106 h on Home). Until the record covers the
-//! 7 days the figure has no value (`not_collected`, and no sample) and
-//! carries `measuring_since_ms`, the record's start (none without a
-//! record) ([`measured`]). The
-//! storage figures are health.storage's on `/api/fleet`, read the same way
-//! ([`super::storage::report`]), but for days left (objective 141): the
-//! free disk over its own fall, a 7-day fit of its daily readings, beside
-//! which the line gives that fall and the store that grew most ([`disk`]). The observability line's guardrails
-//! (objective 088) are the share of the 7-day cost window's tokens no price
-//! covers (`/api/cost?window=7d`'s total, kept with the performance figures:
-//! unpriced_tokens over its input, output, cache write and cache read
-//! tokens; null with none), the Home card's human interventions per
-//! agent-hour (`/api/interventions?window=24h`'s `per_agent_hour`, its last
-//! 24 h, objective 100; the figure says `"window": "24h"`) on
-//! `/api/fleet`, and how many figures of this same answer have no value,
-//! itself left out. Its north star, "Needs you is right" (objective 148),
-//! is the owner's judgements (`spawn alert judge`) of the needs (alerts,
-//! never notices) fired in the last 7 days: right ÷ judged, no value under
-//! 5 judged, said with `judged: {fired, judged, unjudged}` (none when not
-//! read); a clearing is never evidence. The recoverability guardrails (objective 087,
-//! [`recoverability`]) are the ages of the newest database copy and bundle
-//! (health.backups on `/api/fleet`), the age of the oldest nightly judging
-//! and how many sources the nightly holds red (its fact files,
-//! [`nightly_facts`]). The recoverability north star and its two ages
-//! (objective 093) are the recovery table's drills, the rows the same file
-//! names under `recoverability` ([`drills`]); the answer lists them as
-//! `drills`. The storage line's last two guardrails (objective 094) are the
-//! scratch nobody owns and the leaked test schemas, read in the background
-//! and kept ([`unowned`], [`scratch`], [`schemas`]); the answer lists
-//! `scratch` and `test_schemas`. Later objectives add their figures to this
-//! frame.
-//!
-//! No range lives in code: they come only from the ranges file,
-//! `SPAWN_CORE_LINES_FILE`, by default `<workspace root>/core-lines.json`,
-//! shaped `{"ranges": {<figure key>: {"min"?: number, "max"?: number,
-//! "target"?: number}}}`, read at every request, so an edit shows without a
-//! restart. A `target` (objective 181) is said as the figure's `target`,
-//! apart from its range, and never judged against: an entry with a target
-//! alone gives no range. An entry whose key names no figure, or with
-//! neither a number min or max nor a target, is left out and listed in
-//! `ignored_ranges`. A missing file is no ranges and no error; a file that
-//! is not such JSON is no ranges and a `ranges_error`. Nothing but `spawn
-//! serve` and the loop's alert step ([`reading`], `guardrail_out_of_range`,
-//! on a thread of its own) read the file, and no gate, integrator or deploy step reads the answer:
-//! monitoring only.
+//! `GET /api/core-lines`: north stars, guardrails, ranges, trends, and diagnostics.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 mod disk;
@@ -116,102 +27,64 @@ use recoverability::{nightly_facts, recoverability};
 use storage::storage_line;
 use trends::trends;
 
-/// The file's name under the workspace root, when `SPAWN_CORE_LINES_FILE`
-/// names none.
 const RANGES_FILE: &str = "core-lines.json";
+const DAY_MS: i64 = 86_400_000;
 
-/// One figure before its range: its key, name, unit and value.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub(super) struct Figure {
     pub(super) key: &'static str,
     pub(super) name: &'static str,
     pub(super) unit: &'static str,
     pub(super) value: Value,
-    /// When a figure still measuring its window started measuring (null
-    /// otherwise): said as `measuring_since_ms`.
+    #[serde(skip_serializing_if = "Value::is_null")]
     pub(super) measuring_since_ms: Value,
-    /// The window a figure is read over, when it says one (objective 100:
-    /// interventions per agent-hour, "24h"): said as `window`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) window: Option<&'static str>,
-    /// When a figure of a kept group ([`kept`]) was read: said as
-    /// `as_of_ms`; `None` for a figure read by the reading itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) as_of_ms: Option<i64>,
-    /// Whether its group is past its stale line: said as `stale`, shown as
-    /// stale, never as current, and left out of the hourly sample.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) stale: bool,
-    /// The store a figure names (objective 141: the store that grew most):
-    /// said as `store`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) store: Option<String>,
-    /// What a judged share is read from (objective 148: "Needs you is
-    /// right"), `{fired, judged, unjudged}`: said as `judged`; `None` when
-    /// not read.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) judged: Option<Value>,
-    /// Each mission's figure beside the fleet's (objective 159: the
-    /// performance north star's report to live by mission): said as
-    /// `by_mission`; `None` on every other figure.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) by_mission: Option<Value>,
-    /// A figure of the adopted set no code computes yet (objective 176: the
-    /// storage north star, S1 and S2): its value is null and its state
-    /// `not_measured_yet`, never a made-up value.
+    #[serde(skip)]
     pub(super) not_measured_yet: bool,
-    /// Why a figure is not measured, or what it was read from (objective
-    /// 185: the storage north star and S1): said as `note`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) note: Option<String>,
-    /// The figure split by source (objective 185): said as `by_source`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) by_source: Option<Value>,
-    /// The figure split by agent and objective (objective 232: the scratch
-    /// of landed objectives): said as `by_owner`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) by_owner: Option<Value>,
-    /// What a count is out of (objective 181: U1 out of the recovery
-    /// table's rows): said as `of`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) of: Option<usize>,
-    /// Why the ranges file's range is not applied yet (objective 181: U2
-    /// in its first week of judged data): said as `range_note`; while it is
-    /// set the figure has no range, so it is never out.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) range_note: Option<String>,
-    /// What a figure's value is read from, when it says (objective 222:
-    /// storage.disk_fall's `fit` or `day`): said as `basis`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) basis: Option<String>,
 }
 
 impl Figure {
     fn new(key: &'static str, name: &'static str, unit: &'static str, value: Value) -> Self {
-        Figure {
+        Self {
             key,
             name,
             unit,
             value,
-            measuring_since_ms: Value::Null,
-            window: None,
-            as_of_ms: None,
-            stale: false,
-            store: None,
-            judged: None,
-            by_mission: None,
-            not_measured_yet: false,
-            note: None,
-            by_source: None,
-            by_owner: None,
-            of: None,
-            range_note: None,
-            basis: None,
+            ..Self::default()
         }
     }
 
-    /// A figure of the adopted set no code computes yet (objective 176).
     fn not_measured_yet(key: &'static str, name: &'static str, unit: &'static str) -> Self {
-        Figure {
+        Self {
             not_measured_yet: true,
-            ..Figure::new(key, name, unit, Value::Null)
+            ..Self::new(key, name, unit, Value::Null)
         }
-    }
-
-    fn not_collected(key: &'static str, name: &'static str, unit: &'static str) -> Self {
-        Figure::new(key, name, unit, Value::Null)
     }
 }
 
-/// One core line: its name, north star and guardrails.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Line {
     pub(super) name: &'static str,
@@ -219,7 +92,16 @@ pub(super) struct Line {
     pub(super) guardrails: Vec<Figure>,
 }
 
-/// A range: either bound may be missing, never both.
+impl Line {
+    pub(super) fn figures(&self) -> impl Iterator<Item = &Figure> {
+        std::iter::once(&self.north_star).chain(&self.guardrails)
+    }
+
+    pub(super) fn figures_mut(&mut self) -> impl Iterator<Item = &mut Figure> {
+        std::iter::once(&mut self.north_star).chain(&mut self.guardrails)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Range {
     min: Option<f64>,
@@ -243,11 +125,8 @@ impl Range {
     }
 }
 
-/// A bound as JSON: whole when it is whole (as the file most likely wrote
-/// it), else as it is.
 fn number(value: f64) -> Value {
     if value.fract() == 0.0 && value.abs() < 9.0e15 {
-        // A whole number this small converts exactly.
         #[allow(clippy::cast_possible_truncation)]
         let whole = value as i64;
         json!(whole)
@@ -256,10 +135,6 @@ fn number(value: f64) -> Value {
     }
 }
 
-/// What the ranges file gave: the ranges by key, the targets by key
-/// (objective 181: said beside the figure, never judged against), the
-/// entries left out with why, and why the file could not be read, if it
-/// could not.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Ranges {
     pub(super) bounds: BTreeMap<String, Range>,
@@ -268,8 +143,6 @@ pub(super) struct Ranges {
     pub(super) error: Option<String>,
 }
 
-/// The ranges in `text` (the file's contents; `None` for no file), for the
-/// figures named `known`.
 pub(super) fn parse_ranges(text: Option<&str>, known: &[&str]) -> Ranges {
     let Some(text) = text else {
         return Ranges::default();
@@ -301,7 +174,6 @@ pub(super) fn parse_ranges(text: Option<&str>, known: &[&str]) -> Ranges {
             ranges.targets.insert(key.clone(), target);
         }
         if range.min.is_none() && range.max.is_none() {
-            // A target alone gives no range, and is not left out.
             if target.is_none() {
                 ranges
                     .ignored
@@ -315,11 +187,6 @@ pub(super) fn parse_ranges(text: Option<&str>, known: &[&str]) -> Ranges {
     ranges
 }
 
-/// One UTC day, in milliseconds.
-const DAY_MS: i64 = 86_400_000;
-
-/// A figure as the answer gives it: with its range and its state. A
-/// figure with a `range_note` takes no range (objective 181).
 pub(super) fn figure_json(figure: &Figure, range: Option<Range>) -> Value {
     let range = range.filter(|_| figure.range_note.is_none());
     let state = match (figure.value.as_f64(), range) {
@@ -329,61 +196,12 @@ pub(super) fn figure_json(figure: &Figure, range: Option<Range>) -> Value {
         (Some(value), Some(range)) if range.holds(value) => "in",
         (Some(_), Some(_)) => "out",
     };
-    let mut answer = json!({
-        "key": figure.key,
-        "name": figure.name,
-        "unit": figure.unit,
-        "value": figure.value,
-        "range": range.map_or(Value::Null, Range::json),
-        "state": state,
-    });
-    if !figure.measuring_since_ms.is_null() {
-        answer["measuring_since_ms"] = figure.measuring_since_ms.clone();
-    }
-    if let Some(window) = figure.window {
-        answer["window"] = json!(window);
-    }
-    if let Some(as_of) = figure.as_of_ms {
-        answer["as_of_ms"] = json!(as_of);
-    }
-    if figure.stale {
-        answer["stale"] = json!(true);
-    }
-    if let Some(store) = &figure.store {
-        answer["store"] = json!(store);
-    }
-    if let Some(judged) = &figure.judged {
-        answer["judged"] = judged.clone();
-    }
-    if let Some(by_mission) = &figure.by_mission {
-        answer["by_mission"] = by_mission.clone();
-    }
-    if let Some(note) = &figure.note {
-        answer["note"] = json!(note);
-    }
-    if let Some(by_source) = &figure.by_source {
-        answer["by_source"] = by_source.clone();
-    }
-    if let Some(by_owner) = &figure.by_owner {
-        answer["by_owner"] = by_owner.clone();
-    }
-    if let Some(of) = figure.of {
-        answer["of"] = json!(of);
-    }
-    if let Some(range_note) = &figure.range_note {
-        answer["range_note"] = json!(range_note);
-    }
-    if let Some(basis) = &figure.basis {
-        answer["basis"] = json!(basis);
-    }
+    let mut answer = serde_json::to_value(figure).expect("serialize figure");
+    answer["range"] = range.map_or(Value::Null, Range::json);
+    answer["state"] = json!(state);
     answer
 }
 
-/// The kept group a figure is read from (sync/design-core-lines-kept-figures.md):
-/// the performance figures and the cost window's unpriced share are the
-/// `performance` group's; the storage figures from the sizes (the free
-/// space aside, read at each reading; the scratch and test schemas aside,
-/// kept by [`unowned`] with their own age) are the `storage` group's.
 pub(super) fn group_of(key: &str) -> Option<&'static str> {
     match key {
         "observability.unpriced_share" => Some("performance"),
@@ -398,29 +216,17 @@ pub(super) fn group_of(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Each figure of a kept group in `statuses` said with when its group was
-/// read and whether it is stale at `now_ms`; a group not in use leaves its
-/// figures as the reading read them.
 pub(super) fn aged(lines: &mut [Line], statuses: &[kept::Status], now_ms: i64) {
-    for line in lines {
-        for figure in std::iter::once(&mut line.north_star).chain(&mut line.guardrails) {
-            let Some(status) = group_of(figure.key)
-                .and_then(|group| statuses.iter().find(|status| status.group == group))
-            else {
-                continue;
-            };
+    for figure in lines.iter_mut().flat_map(Line::figures_mut) {
+        if let Some(status) =
+            group_of(figure.key).and_then(|group| statuses.iter().find(|s| s.group == group))
+        {
             figure.as_of_ms = status.as_of_ms;
             figure.stale = status.stale(now_ms);
         }
     }
 }
 
-/// The four lines: the performance line's figures from `performance`
-/// ([`performance`]), the storage line's from `storage` (health.storage as
-/// [`super::storage::report`] gives it), the observability line's from
-/// `observed`, the recoverability north star `restores_passed` (objective
-/// 093, [`drills::figures`]) and its guardrails `recoverability`
-/// ([`recoverability`], then the drills' two ages).
 pub(super) fn lines(
     storage: &Value,
     performance: &Value,
@@ -447,9 +253,6 @@ pub(super) fn lines(
     lines
 }
 
-/// The figures the owner's core metric set dropped (objective 176): still
-/// read (other pages read them), in none of the answer's lists, and a range
-/// the file gives one is listed in `ignored_ranges` with [`RETIRED_REASON`].
 pub(super) const RETIRED: [&str; 5] = [
     "storage.days_left",
     "storage.database_ratio",
@@ -457,14 +260,8 @@ pub(super) const RETIRED: [&str; 5] = [
     "storage.test_database_schemas",
     "observability.not_measured",
 ];
-
-/// Why a dropped figure's range is ignored.
 pub(super) const RETIRED_REASON: &str = "retired by the owner's core metric set (2026-11-14)";
 
-/// The figures demoted to an alert only, each with its line, in order;
-/// one the reading did not make (the drills' ages without a recovery table)
-/// is left out. Leaked test schemas joins them, last, once it has read 0
-/// for a week ([`LEAKED_SCHEMAS`]).
 const ALERT_FIGURES: [(&str, &str); 5] = [
     ("sustainability", "recoverability.cloud_bundle_age"),
     ("sustainability", "recoverability.nightly_age"),
@@ -472,13 +269,6 @@ const ALERT_FIGURES: [(&str, &str); 5] = [
     ("sustainability", "recoverability.session_backup_age"),
     ("sustainability", "recoverability.oldest_drill_age"),
 ];
-
-/// The diagnostics on the storage page, in order; none raises an alert but
-/// those in [`ALERTING_DIAGNOSTICS`]. Free disk (objective 182) is first,
-/// with no range: its alert is disk_low's (objective 204), and its fall is
-/// how a sweep's effect is read. Leaked test schemas leaves them once it has
-/// read 0 for a week ([`LEAKED_SCHEMAS`]). The scratch of landed objectives
-/// (objective 232) is last, with no range.
 const DIAGNOSTICS: [&str; 7] = [
     "storage.free_bytes",
     "storage.unowned_scratch_bytes",
@@ -488,48 +278,12 @@ const DIAGNOSTICS: [&str; 7] = [
     "storage.leaked_test_schemas",
     "storage.landed_scratch_bytes",
 ];
-
-/// Leaked test schemas (objective 182): "stays visible until it has read 0
-/// for 7 days, then an alert only" ([`zero_for_a_week`]).
 const LEAKED_SCHEMAS: &str = "storage.leaked_test_schemas";
-
-/// Each line's plain readings (objective 182), with the line: never a
-/// north star, guardrail, alert figure or diagnostic, so raising nothing.
-/// Dollars per landing is "shown under sustainability as a plain reading",
-/// with "no range until use with no price is under 10%": it takes its
-/// configured range while the 7-day cost window is priced ([`priced`],
-/// objective 207), and has none otherwise.
 const READINGS: [(&str, &str); 1] = [("sustainability", USD_PER_LANDING)];
-
-/// Dollars per landing.
 const USD_PER_LANDING: &str = "performance.usd_per_landing";
-
-/// Use with no price: the share of the 7-day cost window's tokens no price
-/// covers, read from the same cost summary as dollars per landing.
 const UNPRICED_SHARE: &str = "observability.unpriced_share";
-
-/// Under this share of unpriced use, dollars per landing takes its range.
 const PRICED_UNDER: f64 = 0.10;
-
-/// What a reading says where its range would be.
 const READING_NOTE: &str = "no range until use with no price is under 10%";
-
-/// Whether the 7-day cost window is priced enough for dollars per landing
-/// to take its configured range (objective 207): use with no price is a
-/// fresh number under 10%. Missing (no tokens in the window), not a number,
-/// stale, or 10% or more, it is not.
-fn priced(share: Option<&Figure>) -> bool {
-    share.is_some_and(|share| {
-        !share.stale
-            && share
-                .value
-                .as_f64()
-                .is_some_and(|value| value < PRICED_UNDER)
-    })
-}
-
-/// The figures a ranges file entry is never applied to, with why: said in
-/// `ignored_ranges` (objective 182).
 const NO_RANGE: [(&str, &str); 3] = [
     (
         "storage.free_bytes",
@@ -544,14 +298,12 @@ const NO_RANGE: [(&str, &str); 3] = [
         "a diagnostic with no range: whose scratch it is, never out (objective 232)",
     ),
 ];
-
-/// The diagnostics that still raise their out-of-range alert, each with its
-/// line (rev-e's 176 R1 F1): leaked test schemas "stays visible until it has
-/// read 0 for 7 days, then an alert only" (objective 182); until 182 it
-/// raises while it is shown.
 const ALERTING_DIAGNOSTICS: [(&str, &str); 1] = [("storage.leaked_test_schemas", "storage")];
 
-/// The line a diagnostic raises its alert under, if it raises one.
+fn priced(share: Option<&Figure>) -> bool {
+    share.is_some_and(|s| !s.stale && s.value.as_f64().is_some_and(|v| v < PRICED_UNDER))
+}
+
 pub(super) fn alerting_line(key: &str) -> Option<&'static str> {
     ALERTING_DIAGNOSTICS
         .iter()
@@ -559,39 +311,29 @@ pub(super) fn alerting_line(key: &str) -> Option<&'static str> {
         .map(|(_, line)| *line)
 }
 
-/// The core metric set the owner adopted on 2026-11-14 (objective 176):
-/// three lines (storage, performance, sustainability), each line's plain
-/// readings (objective 182), the figures demoted to an alert with their
-/// lines, and the diagnostics.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Set {
     pub(super) lines: Vec<Line>,
-    /// The lines' plain readings, each with its line, in order.
     pub(super) readings: Vec<(&'static str, Figure)>,
     pub(super) alert_figures: Vec<(&'static str, Figure)>,
     pub(super) diagnostics: Vec<Figure>,
 }
 
 impl Set {
-    /// Every figure of the set: the lines', their readings, the alert
-    /// figures and the diagnostics.
     pub(super) fn figures(&self) -> impl Iterator<Item = &Figure> {
         self.lines
             .iter()
-            .flat_map(|line| std::iter::once(&line.north_star).chain(&line.guardrails))
+            .flat_map(Line::figures)
             .chain(self.readings.iter().map(|(_, figure)| figure))
             .chain(self.alert_figures.iter().map(|(_, figure)| figure))
             .chain(&self.diagnostics)
     }
 }
 
-/// The adopted set from `readings` ([`adopted`]), leaked test schemas an
-/// alert figure only when it has read 0 for a week by the `host.core_lines`
-/// `samples` at `now_ms` ([`zero_for_a_week`]).
 pub(super) fn adopted_at(readings: &[Line], samples: &Value, now_ms: i64) -> Set {
     let now = readings
         .iter()
-        .flat_map(|line| std::iter::once(&line.north_star).chain(&line.guardrails))
+        .flat_map(Line::figures)
         .find(|figure| figure.key == LEAKED_SCHEMAS)
         .map_or(Value::Null, |figure| figure.value.clone());
     adopted(
@@ -600,29 +342,14 @@ pub(super) fn adopted_at(readings: &[Line], samples: &Value, now_ms: i64) -> Set
     )
 }
 
-/// The adopted set from `readings`, the figures [`lines`] reads, picked by
-/// key: keys stay as they were (trends and ranges files keep working). A
-/// line's figure the readings lack is not collected; a reading, an alert
-/// figure or a diagnostic they lack is left out. Leaked test schemas is the
-/// last alert figure when `leaked_quiet` (it has read 0 for a week), else a
-/// diagnostic.
-pub(super) fn adopted(readings: &[Line], leaked_quiet: bool) -> Set {
-    let find = |key: &str| {
-        readings
-            .iter()
-            .flat_map(|line| std::iter::once(&line.north_star).chain(&line.guardrails))
-            .find(|figure| figure.key == key)
-            .cloned()
+fn adopted_lines(find: &dyn Fn(&str) -> Option<Figure>) -> Vec<Line> {
+    let card = |k: &'static str, n: &'static str, u: &'static str| {
+        find(k).unwrap_or_else(|| Figure::new(k, n, u, Value::Null))
     };
-    let card = |key: &'static str, name: &'static str, unit: &'static str| {
-        find(key).unwrap_or_else(|| Figure::not_collected(key, name, unit))
+    let measured = |k: &'static str, n: &'static str, u: &'static str| {
+        find(k).unwrap_or_else(|| Figure::not_measured_yet(k, n, u))
     };
-    // The storage north star and S1 are measured from the storage readings
-    // (objective 185); S2 is not measured yet (objective 184).
-    let measured = |key: &'static str, name: &'static str, unit: &'static str| {
-        find(key).unwrap_or_else(|| Figure::not_measured_yet(key, name, unit))
-    };
-    let lines = vec![
+    vec![
         Line {
             name: "storage",
             north_star: measured(
@@ -682,7 +409,18 @@ pub(super) fn adopted(readings: &[Line], leaked_quiet: bool) -> Set {
                 ),
             ],
         },
-    ];
+    ]
+}
+
+pub(super) fn adopted(readings: &[Line], leaked_quiet: bool) -> Set {
+    let find = |key: &str| {
+        readings
+            .iter()
+            .flat_map(Line::figures)
+            .find(|figure| figure.key == key)
+            .cloned()
+    };
+    let lines = adopted_lines(&find);
     let leaked = leaked_quiet.then_some(("storage", LEAKED_SCHEMAS));
     let priced = priced(find(UNPRICED_SHARE).as_ref());
     Set {
@@ -690,13 +428,25 @@ pub(super) fn adopted(readings: &[Line], leaked_quiet: bool) -> Set {
         readings: READINGS
             .iter()
             .filter_map(|(line, key)| {
-                find(key).map(|figure| (*line, plain_reading(figure, priced)))
+                find(key).map(|f| {
+                    (
+                        *line,
+                        if priced {
+                            f
+                        } else {
+                            Figure {
+                                range_note: Some(READING_NOTE.to_string()),
+                                ..f
+                            }
+                        },
+                    )
+                })
             })
             .collect(),
         alert_figures: ALERT_FIGURES
             .iter()
             .chain(&leaked)
-            .filter_map(|(line, key)| find(key).map(|figure| (*line, figure)))
+            .filter_map(|(line, key)| find(key).map(|f| (*line, f)))
             .collect(),
         diagnostics: DIAGNOSTICS
             .iter()
@@ -706,31 +456,15 @@ pub(super) fn adopted(readings: &[Line], leaked_quiet: bool) -> Set {
     }
 }
 
-/// `figure` as a line's plain reading: with its configured range while
-/// `priced` ([`priced`]), else no range and its note where the range would
-/// be.
-fn plain_reading(figure: Figure, priced: bool) -> Figure {
-    if priced {
-        return figure;
-    }
-    Figure {
-        range_note: Some(READING_NOTE.to_string()),
-        ..figure
-    }
-}
-
-/// The file's entry for a figure in [`NO_RANGE`], whatever it gives (a
-/// bound, a target, or neither), not applied: listed in `ignored` with why.
-/// Dollars per landing's is applied as configured while `priced`.
 fn no_range(ranges: &mut Ranges, priced: bool) {
     for (key, reason) in NO_RANGE {
         if priced && key == USD_PER_LANDING {
             continue;
         }
-        let bound = ranges.bounds.remove(key).is_some();
-        let target = ranges.targets.remove(key).is_some();
-        let listed = ranges.ignored.iter().any(|(ignored, _)| ignored == key);
-        if bound || target || listed {
+        let had = ranges.bounds.remove(key).is_some()
+            | ranges.targets.remove(key).is_some()
+            | ranges.ignored.iter().any(|(ignored, _)| ignored == key);
+        if had {
             ranges.ignored.retain(|(ignored, _)| ignored != key);
             ranges.ignored.push((key.to_string(), reason));
         }
@@ -738,23 +472,20 @@ fn no_range(ranges: &mut Ranges, priced: bool) {
     ranges.ignored.sort();
 }
 
-/// The answer from the lines, the ranges file's path (null when there is
-/// no workspace root to find it under) and its contents
-/// (`Err` when it could not be read for another reason than not being
-/// there; `Ok(None)` when it is not there), every figure with its trend
-/// from `trends` ([`trends`]; empty without one).
 pub(super) fn answer(
     set: &Set,
     ranges_file: &Value,
     contents: Result<Option<String>, String>,
     trends: &BTreeMap<String, Vec<Value>>,
 ) -> Value {
-    let known: Vec<&str> = set.figures().map(|figure| figure.key).collect();
+    let known: Vec<&str> = set.figures().map(|f| f.key).collect();
     let mut ranges = match contents {
         Ok(text) => {
             let mut ranges = parse_ranges(text.as_deref(), &known);
-            let share = set.figures().find(|figure| figure.key == UNPRICED_SHARE);
-            no_range(&mut ranges, priced(share));
+            no_range(
+                &mut ranges,
+                priced(set.figures().find(|f| f.key == UNPRICED_SHARE)),
+            );
             ranges
         }
         Err(error) => Ranges {
@@ -762,13 +493,11 @@ pub(super) fn answer(
             ..Ranges::default()
         },
     };
-    // A range of a figure the owner's set dropped is said so, not unknown.
     for (key, reason) in &mut ranges.ignored {
         if RETIRED.contains(&key.as_str()) && *reason == "unknown figure" {
             *reason = RETIRED_REASON;
         }
     }
-    let lines = &set.lines;
     let with_range = |figure: &Figure| {
         let mut view = figure_json(figure, ranges.bounds.get(figure.key).copied());
         if let Some(target) = ranges.targets.get(figure.key) {
@@ -778,52 +507,33 @@ pub(super) fn answer(
         view
     };
     json!({
-        "lines": lines
-            .iter()
-            .map(|line| json!({
-                "line": line.name,
-                "north_star": with_range(&line.north_star),
-                "guardrails": line.guardrails.iter().map(with_range).collect::<Vec<_>>(),
-                "readings": set
-                    .readings
-                    .iter()
-                    .filter(|(name, _)| *name == line.name)
-                    .map(|(_, figure)| with_range(figure))
-                    .collect::<Vec<_>>(),
-            }))
-            .collect::<Vec<_>>(),
-        "alert_figures": set
-            .alert_figures
-            .iter()
-            .map(|(line, figure)| {
-                let mut view = with_range(figure);
+        "lines": set.lines.iter().map(|line| json!({
+            "line": line.name,
+            "north_star": with_range(&line.north_star),
+            "guardrails": line.guardrails.iter().map(with_range).collect::<Vec<_>>(),
+            "readings": set.readings.iter().filter(|(n, _)| *n == line.name)
+                .map(|(_, f)| with_range(f)).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "alert_figures": set.alert_figures.iter().map(|(line, f)| {
+            let mut view = with_range(f);
+            view["line"] = json!(line);
+            view
+        }).collect::<Vec<_>>(),
+        "diagnostics": set.diagnostics.iter().map(|f| {
+            let mut view = with_range(f);
+            if let Some(line) = alerting_line(f.key) {
                 view["line"] = json!(line);
-                view
-            })
-            .collect::<Vec<_>>(),
-        "diagnostics": set
-            .diagnostics
-            .iter()
-            .map(|figure| {
-                let mut view = with_range(figure);
-                if let Some(line) = alerting_line(figure.key) {
-                    view["line"] = json!(line);
-                }
-                view
-            })
-            .collect::<Vec<_>>(),
+            }
+            view
+        }).collect::<Vec<_>>(),
         "ranges_file": ranges_file,
         "ranges_error": ranges.error,
-        "ignored_ranges": ranges
-            .ignored
-            .iter()
+        "ignored_ranges": ranges.ignored.iter()
             .map(|(key, reason)| json!({"key": key, "reason": reason}))
             .collect::<Vec<_>>(),
     })
 }
 
-/// Where the ranges file is: `SPAWN_CORE_LINES_FILE`, else
-/// `<SPAWN_WORKSPACE_ROOT>/core-lines.json`, else `None`.
 fn ranges_path() -> Option<PathBuf> {
     crate::env_value("SPAWN_CORE_LINES_FILE")
         .map(PathBuf::from)
@@ -833,8 +543,7 @@ fn ranges_path() -> Option<PathBuf> {
         })
 }
 
-/// The file's contents: `Ok(None)` when there is none.
-pub(super) fn read_ranges(path: Option<&std::path::Path>) -> Result<Option<String>, String> {
+pub(super) fn read_ranges(path: Option<&Path>) -> Result<Option<String>, String> {
     let Some(path) = path else {
         return Ok(None);
     };
@@ -845,33 +554,19 @@ pub(super) fn read_ranges(path: Option<&std::path::Path>) -> Result<Option<Strin
     }
 }
 
-/// The queue the ranges file names for the owner's interventions
-/// (objective 156): none without a ranges file, one that cannot be read,
-/// or no absolute `observability.queue_file`.
 pub(crate) fn queue_settings() -> Option<crate::scorecard::queue_posts::Settings> {
     let text = read_ranges(ranges_path().as_deref()).ok().flatten();
     crate::scorecard::queue_posts::settings(text.as_deref())
 }
 
-/// What the daily storage reading (objective 180, crate storage_bytes.rs)
-/// reads from the Core lines file, re-read at each reading.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StorageBytesSettings {
-    /// `storage.scratch_roots`, less what `storage.scratch_exclude` names.
     pub(crate) scratch_roots: Vec<PathBuf>,
     pub(crate) scratch_exclude: Vec<PathBuf>,
-    /// `storage.quiet_hold_file`, else `SPAWN_QUIET_HOLD_FILE`; `None`: no
-    /// such check.
     pub(crate) quiet_hold_file: Option<PathBuf>,
-    /// The configured test databases by role or name, with their URLs (the
-    /// env's, then the file's `storage.test_database_url_files` taken).
-    /// Never printed.
     pub(crate) test_databases: Vec<(String, String)>,
 }
 
-/// The Core lines file's settings for the daily storage reading: an error
-/// when the file is there but cannot be read (the quiet-hold file it may
-/// name is then unknown).
 pub(crate) fn storage_bytes_settings() -> Result<StorageBytesSettings, String> {
     let text = read_ranges(ranges_path().as_deref())?;
     Ok(storage_bytes_settings_of(
@@ -880,22 +575,16 @@ pub(crate) fn storage_bytes_settings() -> Result<StorageBytesSettings, String> {
     ))
 }
 
-/// [`storage_bytes_settings`] of the file's `text` (`None`: no file), with
-/// `SPAWN_QUIET_HOLD_FILE`'s value `quiet_env`.
 pub(crate) fn storage_bytes_settings_of(
     text: Option<&str>,
     quiet_env: Option<String>,
 ) -> StorageBytesSettings {
     let settings = unowned::settings(text);
     let quiet_hold_file = text
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .and_then(|value| {
-            value["storage"]["quiet_hold_file"]
-                .as_str()
-                .map(str::to_string)
-        })
-        .filter(|path| !path.trim().is_empty())
-        .or_else(|| quiet_env.filter(|path| !path.trim().is_empty()))
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .and_then(|v| v["storage"]["quiet_hold_file"].as_str().map(str::to_string))
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| quiet_env.filter(|p| !p.trim().is_empty()))
         .map(PathBuf::from);
     let (plan, _) = unowned::plan(&settings);
     StorageBytesSettings {
@@ -906,64 +595,28 @@ pub(crate) fn storage_bytes_settings_of(
     }
 }
 
-/// Where the nightly's fact files are: `<SPAWN_WORKSPACE_ROOT>/nightly`.
 fn nightly_dir() -> Option<PathBuf> {
     crate::env_value("SPAWN_WORKSPACE_ROOT").map(|root| PathBuf::from(root).join("nightly"))
 }
 
-/// How long each part of one reading took, said on the alert step's
-/// `core lines read:` line beside its whole compute time (the owner's
-/// per-part timing). `None` is a part that did not run: the archive and the
-/// cost are kept by [`performance_now`] for a minute after they are
-/// computed, and a reading that failed ends before its later parts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Parts {
-    /// The dashboard's connection opened and the ranges file read
-    /// (`reading` alone: the API's answer is given its store).
     pub(crate) open: Option<Duration>,
-    /// The 7-day samples the trends are drawn from (`host.core_lines`)
-    /// and the first deploy that holds report to live back.
     pub(crate) trends: Option<Duration>,
-    /// The recoverability line's facts: the newest backups, the nightly's
-    /// fact files and the drills.
     pub(crate) facts: Option<Duration>,
-    /// The 7-day Scorecard (`scorecard::measure`, which reads the
-    /// transcript archive) and the two reads that place report to live
-    /// (the first deploy and the database's clock).
     pub(crate) archive: Option<Duration>,
-    /// The 7-day cost window (`cost::summary`).
     pub(crate) cost: Option<Duration>,
-    /// The storage report (`serve/storage.rs`: its sizes, kept 10 min,
-    /// and the free space).
     pub(crate) storage: Option<Duration>,
-    /// The scratch nobody owns and each test server's schemas
-    /// ([`unowned`]: kept, refreshed beside the reading; only a process's
-    /// first reading waits). Apart from `storage` (cc-astra), so a slow
-    /// reading says which of the two it was.
     pub(crate) unowned: Option<Duration>,
-    /// Human interventions per agent-hour, the Home card's 24 h answer
-    /// (`/api/interventions`, objective 100).
     pub(crate) health: Option<Duration>,
-    /// The wait for the kept performance figures' lock, behind another
-    /// reader computing them (cc-astra A35).
     pub(crate) lock_wait: Option<Duration>,
-    /// Whether the performance figures were `measured` by this reading or
-    /// `kept` from another's within the minute (cc-astra A35): a kept one
-    /// times neither archive nor cost.
     pub(crate) performance: Option<&'static str>,
-    /// How old the kept `performance` group served was (none while no
-    /// group of that name is in use): with the refresh's own log line, what
-    /// the acceptance reads beside the reading's time.
     pub(crate) performance_age_ms: Option<i64>,
-    /// How old the kept `storage` group served was.
     pub(crate) storage_age_ms: Option<i64>,
-    /// Whether any kept group is in use: only then does the line say the
-    /// two ages (until objectives 2 and 3 register theirs, it is as it was).
     pub(crate) aged: bool,
 }
 
 impl Parts {
-    /// Every part's time added up: never more than the whole reading's.
     #[cfg(test)]
     pub(crate) fn sum(&self) -> Duration {
         [
@@ -982,28 +635,23 @@ impl Parts {
         .sum()
     }
 
-    /// Each kept group's age at `now_ms`, from `statuses`.
     pub(crate) fn ages(&mut self, statuses: &[kept::Status], now_ms: i64) {
         let age = |group: &str| {
             statuses
                 .iter()
-                .find(|status| status.group == group)
-                .and_then(|status| status.age_ms(now_ms))
+                .find(|s| s.group == group)
+                .and_then(|s| s.age_ms(now_ms))
         };
         self.performance_age_ms = age("performance");
         self.storage_age_ms = age("storage");
         self.aged = !statuses.is_empty();
     }
 
-    /// `open_ms=<n|none> trends_ms=… facts_ms=… archive_ms=… cost_ms=…
-    /// storage_ms=… unowned_ms=… health_ms=… lock_wait_ms=… performance=<measured|kept|none>`,
-    /// then, while a kept group is in use, ` performance_age_ms=<n|none>
-    /// storage_age_ms=<n|none>`.
     pub(crate) fn text(&self) -> String {
-        let ms = |part: Option<Duration>| {
-            part.map_or_else(|| "none".to_string(), |took| took.as_millis().to_string())
+        let ms = |p: Option<Duration>| {
+            p.map_or_else(|| "none".to_string(), |t| t.as_millis().to_string())
         };
-        let age = |age: Option<i64>| age.map_or_else(|| "none".to_string(), |age| age.to_string());
+        let age = |a: Option<i64>| a.map_or_else(|| "none".to_string(), |a| a.to_string());
         let ages = if self.aged {
             format!(
                 " performance_age_ms={} storage_age_ms={}",
@@ -1030,7 +678,6 @@ unowned_ms={} health_ms={} lock_wait_ms={} performance={}{ages}",
     }
 }
 
-/// `work`'s result, its time added to `part`.
 fn timed<T>(part: &mut Option<Duration>, work: impl FnOnce() -> T) -> T {
     let begun = Instant::now();
     let result = work();
@@ -1038,7 +685,6 @@ fn timed<T>(part: &mut Option<Duration>, work: impl FnOnce() -> T) -> T {
     result
 }
 
-/// `GET /api/core-lines`.
 pub(super) fn core_lines() -> Result<Value, String> {
     core_lines_at(
         &*super::open_store()?,
@@ -1047,34 +693,7 @@ pub(super) fn core_lines() -> Result<Value, String> {
     )
 }
 
-/// The same answer for the loop's alert step (`guardrail_out_of_range`,
-/// objective 089): the same figures, computed by the same code, the ranges
-/// file and the nightly's fact files read now, through the dashboard's own
-/// read-only connection and its statement timeout. It is the whole
-/// Scorecard and more (cc-astra A18: a minute's cache has always expired
-/// at the step's 300 s), so the step runs it on a thread of its own and
-/// never waits for it (crate alerts/guardrails.rs). It comes with how long
-/// each of its parts took.
-pub(crate) fn reading() -> Result<(Value, Parts), String> {
-    let mut parts = Parts::default();
-    let store = timed(&mut parts.open, super::open_store)?;
-    let view = core_lines_timed(
-        &store,
-        ranges_path().as_deref(),
-        nightly_dir().as_deref(),
-        &mut parts,
-    )?;
-    Ok((view, parts))
-}
-
-/// The loop's first guardrail reading (objective 192): [`reading`], plus
-/// the `host.core_lines` samples recorded at or after `since` on the same
-/// connection, as `recent_samples` (`[{at_ms, values}]`, oldest first), or
-/// why they could not be read, as `recent_samples_error`. A figure out at
-/// that reading takes its out-since from them (crate alerts/guardrails.rs),
-/// so a restart does not restart the raise hold. Never part of `GET
-/// /api/core-lines`; later readings are [`reading`]'s.
-pub(crate) fn reading_with_samples(since: i64) -> Result<(Value, Parts), String> {
+fn reading_inner(recent_since: Option<i64>) -> Result<(Value, Parts), String> {
     let mut parts = Parts::default();
     let store = timed(&mut parts.open, super::open_store)?;
     let mut view = core_lines_timed(
@@ -1083,20 +702,23 @@ pub(crate) fn reading_with_samples(since: i64) -> Result<(Value, Parts), String>
         nightly_dir().as_deref(),
         &mut parts,
     )?;
-    match timed(&mut parts.trends, || store.host_core_lines(since)) {
-        Ok(samples) => view["recent_samples"] = samples,
-        Err(error) => view["recent_samples_error"] = json!(super::err(error)),
+    if let Some(since) = recent_since {
+        match timed(&mut parts.trends, || store.host_core_lines(since)) {
+            Ok(samples) => view["recent_samples"] = samples,
+            Err(error) => view["recent_samples_error"] = json!(super::err(error)),
+        }
     }
     Ok((view, parts))
 }
 
-/// Warm the reading at serve's start (the lead, 2026-11-13: the first GET
-/// after each restart took about 3 s, later ones 0.05 s): one reading run
-/// now, as a request would run it, so the kept performance figures, the
-/// storage sizes and the archive's parsed files are there for the first
-/// person. Its line says each part's time, so the first deploy shows which
-/// part the cold start costs. No store read beyond the request's own, and
-/// not on the alert step's path.
+pub(crate) fn reading() -> Result<(Value, Parts), String> {
+    reading_inner(None)
+}
+
+pub(crate) fn reading_with_samples(since: i64) -> Result<(Value, Parts), String> {
+    reading_inner(Some(since))
+}
+
 pub(super) fn warm() -> String {
     let begun = Instant::now();
     let warmed = super::open_store()
@@ -1108,7 +730,6 @@ pub(super) fn warm() -> String {
     }
 }
 
-/// [`warm`]'s reading through `store`, its parts.
 pub(super) fn warm_at(
     store: &spawn_postgres::PostgresStore,
     path: Option<&Path>,
@@ -1119,8 +740,6 @@ pub(super) fn warm_at(
     Ok(parts)
 }
 
-/// The answer with the ranges file at `path` and the nightly's fact files
-/// in `nightly`, read now, with the trends of the last 7 days' samples.
 pub(super) fn core_lines_at(
     store: &spawn_postgres::PostgresStore,
     path: Option<&Path>,
@@ -1129,7 +748,6 @@ pub(super) fn core_lines_at(
     core_lines_timed(store, path, nightly, &mut Parts::default())
 }
 
-/// [`core_lines_at`], each part's time put in `parts`.
 pub(super) fn core_lines_timed(
     store: &spawn_postgres::PostgresStore,
     path: Option<&Path>,
@@ -1139,10 +757,6 @@ pub(super) fn core_lines_timed(
     let now_ms = super::now_ms();
     let contents = timed(&mut parts.open, || read_ranges(path));
     let text = contents.as_ref().ok().and_then(Option::as_deref);
-    // The week's samples, read once: the trends and the disk's readings
-    // (objective 141) both come from them, each filtering its own window,
-    // and whether leaked test schemas has read 0 for the week (objective
-    // 182).
     let samples = timed(&mut parts.trends, || {
         store
             .host_core_lines(samples_since(now_ms))
@@ -1152,13 +766,14 @@ pub(super) fn core_lines_timed(
     let (figures, extras) = lines_at(store, nightly, text, &samples.0, now_ms, parts)?;
     let set = adopted_at(&figures, &samples.0, now_ms);
     let samples = measured_samples(samples.0, samples.1);
-    let file = path.map_or(Value::Null, |path| json!(path.display().to_string()));
+    let file = path.map_or(Value::Null, |p| json!(p.display().to_string()));
     let mut view = answer(&set, &file, contents, &trends(&samples, now_ms));
     view["drills"] = extras.drills;
-    with_groups(&mut view, extras.groups);
+    if !extras.groups.is_empty() {
+        view["groups"] = Value::Array(extras.groups);
+    }
     view["scratch"] = extras.scratch;
     view["test_schemas"] = extras.test_schemas;
-    // A URL file refused (objective 094) is said where a range left out is.
     if let Some(ignored) = view["ignored_ranges"].as_array_mut() {
         for (name, why) in extras.refused {
             ignored.push(json!({
@@ -1170,33 +785,14 @@ pub(super) fn core_lines_timed(
     Ok(view)
 }
 
-/// `groups` added to the answer only when a kept group is in use: with none
-/// (until objectives 2 and 3 register theirs) the answer is as it was.
-pub(super) fn with_groups(view: &mut Value, groups: Vec<Value>) {
-    if !groups.is_empty() {
-        view["groups"] = Value::Array(groups);
-    }
-}
-
-/// What the answer gains beside the lines: the drills (objective 093), the
-/// scratch nobody owns, each test server's schemas and the URL files
-/// refused (objective 094).
 struct Extras {
     drills: Value,
-    /// Each kept group in use: its age, stale line and last error.
     groups: Vec<Value>,
     scratch: Value,
     test_schemas: Value,
     refused: Vec<(String, String)>,
 }
 
-/// The four lines' figures, read at `now_ms` with the nightly's fact files
-/// in `nightly` and the Core lines file's contents `file` (its
-/// `recoverability` drills, objective 093; its `storage` scratch roots and
-/// test servers, objective 094), and what the answer gains beside them;
-/// the storage line's days left from the disk's own fall over the window's
-/// `host.core_lines` `samples` ([`disk`], objective 141); each part's time
-/// put in `parts`.
 fn lines_at(
     store: &spawn_postgres::PostgresStore,
     nightly: Option<&Path>,
@@ -1206,10 +802,6 @@ fn lines_at(
     parts: &mut Parts,
 ) -> Result<(Vec<Line>, Extras), String> {
     let mut storage = timed(&mut parts.storage, || super::storage::report(store, now_ms))?;
-    // The storage readings (objective 180), the newest and the newest a day
-    // older with the landings between them, which the storage north star
-    // and S1 are measured from (objective 185). A failed read is no figure,
-    // not a failed answer.
     storage["readings"] = timed(&mut parts.storage, || {
         store
             .host_storage_bytes()
@@ -1218,9 +810,6 @@ fn lines_at(
     });
     let unowned = timed(&mut parts.unowned, || unowned::now(file, now_ms));
     let reading = unowned.reading.as_deref();
-    // Whether each claimed folder's objective landed (objective 140): read
-    // only when a folder is claimed, once for all of them; None when the
-    // store cannot say.
     let pairs = unowned::claimed_pairs(reading);
     let landed = if pairs.is_empty() {
         Some(Vec::new())
@@ -1232,26 +821,17 @@ fn lines_at(
     };
     storage["unowned_scratch_bytes"] = reading.map_or(Value::Null, unowned::Reading::unowned_bytes);
     storage["leaked_test_schemas"] = reading.map_or(Value::Null, unowned::Reading::leaked);
-    // The scratch landed objectives left behind (objective 232), from the
-    // same reading and landings: no read of its own.
     storage["landed_scratch"] = unowned::landed_scratch(reading, landed.as_deref());
     disk::with_disk(&mut storage, samples, now_ms);
     let (performance, cost_total) = performance_now(store, now_ms, parts);
-    // The Home card's figure (objective 100): `/api/interventions?window=24h`
-    // over the 24 h ending at this reading's now, through the same answer.
     let interventions = timed(&mut parts.health, || {
         let (name, window) =
             crate::scorecard::interventions::window_of(Some("24h"), None, || Ok(now_ms))?;
         crate::scorecard::interventions::measure(store, name, window)
     })
     .map_err(|failure| match failure {
-        crate::scorecard::Failure::Request(error) | crate::scorecard::Failure::Record(error) => {
-            error
-        }
+        crate::scorecard::Failure::Request(e) | crate::scorecard::Failure::Record(e) => e,
     })?;
-    // "Needs you is right" (objective 148): of the needs fired in the last
-    // 7 days, the owner's judgements; a clearing is never evidence (A23).
-    // A failed read is no figure, not a failed answer.
     let counts = timed(&mut parts.health, || {
         store
             .needs_judged(now_ms - observability::WEEK_MS)
@@ -1259,8 +839,6 @@ fn lines_at(
             .ok()
     });
     let (needs_you_right, needs_judged) = observability::judged_share(counts.as_ref());
-    // Its week of judged data starts at the first hourly sample carrying it
-    // (objective 181); a failed read is read as no sample yet.
     let first = timed(&mut parts.health, || {
         store
             .first_core_lines_value(observability::NEEDS_YOU_RIGHT)
@@ -1268,13 +846,12 @@ fn lines_at(
             .ok()
             .flatten()
     });
-    let needs_range_note = observability::range_note(first, &needs_you_right, now_ms);
     let observed = Observed {
         cost_total,
         human_per_agent_hour: interventions["per_agent_hour"].clone(),
+        needs_range_note: observability::range_note(first, &needs_you_right, now_ms),
         needs_you_right,
         needs_judged,
-        needs_range_note,
     };
     let (backups, facts, drills) = timed(&mut parts.facts, || {
         store.newest_backups().map(|backups| {
@@ -1295,7 +872,6 @@ fn lines_at(
         drills.north_star.value,
         guardrails,
     );
-    // U1 out of the recovery table's rows (objective 181).
     for star in figures.iter_mut().map(|line| &mut line.north_star) {
         if star.key == "recoverability.restores_passed" {
             star.of = drills.north_star.of;
@@ -1308,7 +884,7 @@ fn lines_at(
     Ok((
         figures,
         Extras {
-            groups: statuses.iter().map(|status| status.json(now_ms)).collect(),
+            groups: statuses.iter().map(|s| s.json(now_ms)).collect(),
             drills: drills.list,
             scratch: unowned::scratch_json(&unowned.plan, reading, landed.as_deref()),
             test_schemas: unowned::test_schemas_json(reading),
@@ -1317,27 +893,16 @@ fn lines_at(
     ))
 }
 
-/// How far a sweep's walk of one root may go (objective 145): it reads the
-/// whole of the scratch once, not every ten minutes.
 const SWEEP_BOUND: scratch::Bound = scratch::Bound {
     entries: 50_000_000,
     time: Duration::from_mins(10),
 };
 
-/// What `spawn scratch sweep` decides from (objective 145): the claimed
-/// folders the page's walk finds (the Core lines file's scratch roots, its
-/// exclusions and refused roots), each rechecked against every name and
-/// place the walk never counts, $HOME too ([`scratch::sweepable`]), and
-/// which of their objectives landed, read once through the dashboard's
-/// read-only login, only when a folder is claimed.
 pub(crate) struct ClaimedScratch {
     pub(crate) folders: Vec<(PathBuf, crate::scratch_owner::Claim)>,
     pub(crate) landed: Vec<(i64, i64)>,
 }
 
-/// [`ClaimedScratch`] at `now_ms`; why not (never with a URL) when the file
-/// names no root, a walk goes past its bound, or the store cannot be opened
-/// or its landings read.
 pub(crate) fn claimed_scratch(now_ms: i64) -> Result<ClaimedScratch, String> {
     let text = read_ranges(ranges_path().as_deref())?;
     let settings = unowned::settings(text.as_deref());
@@ -1358,15 +923,10 @@ pub(crate) fn claimed_scratch(now_ms: i64) -> Result<ClaimedScratch, String> {
     let folders: Vec<_> = walk
         .claimed
         .into_iter()
-        .filter(|claimed| {
-            scratch::sweepable(&claimed.path, &settings.roots, &settings.excludes, &places)
-        })
-        .map(|claimed| (claimed.path, claimed.claim))
+        .filter(|c| scratch::sweepable(&c.path, &settings.roots, &settings.excludes, &places))
+        .map(|c| (c.path, c.claim))
         .collect();
-    let pairs: Vec<(i64, i64)> = folders
-        .iter()
-        .filter_map(|(_, claim)| claim.pair())
-        .collect();
+    let pairs: Vec<(i64, i64)> = folders.iter().filter_map(|(_, c)| c.pair()).collect();
     if pairs.is_empty() {
         return Ok(ClaimedScratch {
             folders,
@@ -1392,26 +952,18 @@ pub(crate) fn claimed_scratch(now_ms: i64) -> Result<ClaimedScratch, String> {
     Ok(ClaimedScratch { folders, landed })
 }
 
-/// The figures that have a value, by key: what a `host.core_lines` sample
-/// holds.
 pub(super) fn values_of(set: &Set) -> Map<String, Value> {
     set.figures()
-        .filter(|figure| !figure.value.is_null() && !figure.stale)
-        .map(|figure| (figure.key.to_string(), figure.value.clone()))
+        .filter(|f| !f.value.is_null() && !f.stale)
+        .map(|f| (f.key.to_string(), f.value.clone()))
         .collect()
 }
 
-/// Every figure of `GET /api/core-lines` that has a value, as it would
-/// give it now, by key (objective 090): read the same way, through the
-/// dashboard's own read-only connection and its statement timeout.
 pub(crate) fn sample_values() -> Result<Map<String, Value>, String> {
     let store = super::open_store()?;
     let contents = read_ranges(ranges_path().as_deref());
     let text = contents.as_ref().ok().and_then(Option::as_deref);
     let now_ms = super::now_ms();
-    // The week's samples, for the disk's fall (objective 141) and whether
-    // leaked test schemas has read 0 for the week (objective 182; it is
-    // sampled either way): one read an hour.
     let samples = store
         .host_core_lines(samples_since(now_ms))
         .map_err(super::err)?;

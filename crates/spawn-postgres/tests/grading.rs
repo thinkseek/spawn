@@ -21,20 +21,21 @@ fn count(client: &mut Client, sql: &str) -> i64 {
     client.query_one(sql, &[]).unwrap().get(0)
 }
 
+fn login_store(schema: &str, login: &str) -> PostgresStore {
+    let url = role_url_with_passfile(&schema_url(schema), login, None).unwrap();
+    PostgresStore::connect_with_options(&url, &ConnectOptions::default()).unwrap()
+}
+
 fn register(store: &PostgresStore, id: &str, engine: &str, model: &str, profile: &str, rank: u32) {
-    store
-        .grading_record(
-            &json!({"type": "preset.registered", "preset_id": id, "engine_label": engine,
-            "model_label": model, "model_profile": profile, "cost_rank": rank}),
-        )
-        .unwrap();
+    let rec = json!({"type": "preset.registered", "preset_id": id, "engine_label": engine,
+        "model_label": model, "model_profile": profile, "cost_rank": rank});
+    store.grading_record(&rec).unwrap();
 }
 
 fn onboard(store: &PostgresStore, id: &str, from: &str, grade: &str) {
-    store
-        .grading_record(&json!({"type": "preset.onboarded", "preset_id": id, "from_state": from,
-            "to_state": "active", "to_grade": grade, "passed": 3, "total": 3, "failed_cases": [], "suite": "evals/onb"}))
-        .unwrap();
+    let rec = json!({"type": "preset.onboarded", "preset_id": id, "from_state": from,
+        "to_state": "active", "to_grade": grade, "passed": 3, "total": 3, "failed_cases": [], "suite": "evals/onb"});
+    store.grading_record(&rec).unwrap();
 }
 
 fn reported(
@@ -64,6 +65,16 @@ fn reported(
     t
 }
 
+fn preset_cooling(store: &PostgresStore, id: &str) -> Option<i64> {
+    store
+        .grading_catalog()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.preset_id == id)
+        .unwrap()
+        .cooling_until_ms
+}
+
 #[test]
 fn catalog_fold_refold_validation_unlock_and_rbac() {
     let (store, schema) = store("grading_catalog");
@@ -72,15 +83,15 @@ fn catalog_fold_refold_validation_unlock_and_rbac() {
     register(&store, "l3-strong", "claude", "m-l3", "default", 5);
     onboard(&store, "l1-cheap", "unexamined", "l1");
     onboard(&store, "l3-strong", "unexamined", "l3");
-    store.grading_record(&json!({"type": "preset.regraded", "preset_id": "l3-strong", "decision": "demote",
-        "from_grade": "l3", "to_grade": "l2", "from_state": "active", "to_state": "demoted", "first_pass": 1, "total": 5})).unwrap();
-    store
-        .grading_record(
-            &json!({"type": "preset.grade_locked", "preset_id": "l1-cheap", "from_grade": null,
-        "to_grade": "l2", "from_state": "active", "to_state": "active"}),
-        )
-        .unwrap();
-    store.grading_record(&json!({"type": "preset.state_changed", "preset_id": "l1-cheap", "from_state": "active", "to_state": "disabled"})).unwrap();
+    for rec in [
+        json!({"type": "preset.regraded", "preset_id": "l3-strong", "decision": "demote",
+            "from_grade": "l3", "to_grade": "l2", "from_state": "active", "to_state": "demoted", "first_pass": 1, "total": 5}),
+        json!({"type": "preset.grade_locked", "preset_id": "l1-cheap", "from_grade": null,
+            "to_grade": "l2", "from_state": "active", "to_state": "active"}),
+        json!({"type": "preset.state_changed", "preset_id": "l1-cheap", "from_state": "active", "to_state": "disabled"}),
+    ] {
+        store.grading_record(&rec).unwrap();
+    }
 
     let cat = store.grading_catalog().unwrap();
     assert_eq!(
@@ -101,20 +112,20 @@ fn catalog_fold_refold_validation_unlock_and_rbac() {
         |r| matches!(r.event.kind, EventKind::GradingRecorded { .. }) && r.event.kind.is_control()
     ));
 
-    // Refold & control-refold parity after wiping grading_presets.
-    let snap: Value = client.query_one("select coalesce(jsonb_agg(to_jsonb(g) order by g.preset_id),'[]') from grading_presets g", &[]).unwrap().get(0);
+    let snap_sql =
+        "select coalesce(jsonb_agg(to_jsonb(g) order by g.preset_id),'[]') from grading_presets g";
+    let snap: Value = client.query_one(snap_sql, &[]).unwrap().get(0);
     client
         .batch_execute("delete from grading_presets; select spawn_control_refold()")
         .unwrap();
     store.grading_refold().unwrap();
-    let after: Value = client.query_one("select coalesce(jsonb_agg(to_jsonb(g) order by g.preset_id),'[]') from grading_presets g", &[]).unwrap().get(0);
-    assert_eq!(after, snap);
-
-    // Invalid grading mutations record nothing.
-    let ev_before = count(
-        &mut client,
-        "select count(*) from spawn_events where event_name = 'grading.recorded'",
+    assert_eq!(
+        client.query_one(snap_sql, &[]).unwrap().get::<_, Value>(0),
+        snap
     );
+
+    let ev_sql = "select count(*) from spawn_events where event_name = 'grading.recorded'";
+    let ev_before = count(&mut client, ev_sql);
     for bad in [
         json!({"type": "preset.registered", "preset_id": "l1-cheap", "engine_label": "e", "model_label": "m", "model_profile": "default", "cost_rank": 1}),
         json!({"type": "preset.registered", "preset_id": "Bad", "engine_label": "e", "model_label": "m", "model_profile": "default", "cost_rank": 1}),
@@ -124,35 +135,29 @@ fn catalog_fold_refold_validation_unlock_and_rbac() {
     ] {
         assert!(store.grading_record(&bad).is_err(), "{bad}");
     }
-    assert_eq!(
-        count(
-            &mut client,
-            "select count(*) from spawn_events where event_name = 'grading.recorded'"
-        ),
-        ev_before
-    );
+    assert_eq!(count(&mut client, ev_sql), ev_before);
 
-    // Unlocking the only grade of an enabled preset returns it to unexamined; restricted logins read only.
     register(&store, "locked-only", "claude", "m", "default", 1);
-    store.grading_record(&json!({"type": "preset.grade_locked", "preset_id": "locked-only", "from_grade": null, "to_grade": "l2", "from_state": "unexamined", "to_state": "unexamined"})).unwrap();
-    store.grading_record(&json!({"type": "preset.state_changed", "preset_id": "locked-only", "from_state": "unexamined", "to_state": "active"})).unwrap();
-    store.grading_record(&json!({"type": "preset.grade_locked", "preset_id": "locked-only", "from_grade": "l2", "to_grade": null, "from_state": "active", "to_state": "unexamined"})).unwrap();
-    assert_eq!(
-        store
-            .grading_catalog()
-            .unwrap()
-            .iter()
-            .find(|p| p.preset_id == "locked-only")
-            .unwrap()
-            .state,
-        PresetState::Unexamined
-    );
+    for rec in [
+        json!({"type": "preset.grade_locked", "preset_id": "locked-only", "from_grade": null, "to_grade": "l2", "from_state": "unexamined", "to_state": "unexamined"}),
+        json!({"type": "preset.state_changed", "preset_id": "locked-only", "from_state": "unexamined", "to_state": "active"}),
+        json!({"type": "preset.grade_locked", "preset_id": "locked-only", "from_grade": "l2", "to_grade": null, "from_state": "active", "to_state": "unexamined"}),
+    ] {
+        store.grading_record(&rec).unwrap();
+    }
+    let locked = store
+        .grading_catalog()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.preset_id == "locked-only")
+        .unwrap();
+    assert_eq!(locked.state, PresetState::Unexamined);
 
+    let bad_reg = json!({"type": "preset.registered", "preset_id": "x", "engine_label": "e", "model_label": "m", "model_profile": "default", "cost_rank": 1});
     for login in ["spawn_reader", "spawn_supervisor"] {
-        let url = role_url_with_passfile(&schema_url(&schema), login, None).unwrap();
-        let rs = PostgresStore::connect_with_options(&url, &ConnectOptions::default()).unwrap();
+        let rs = login_store(&schema, login);
         assert_eq!(rs.grading_catalog().unwrap().len(), 3);
-        assert!(rs.grading_record(&json!({"type": "preset.registered", "preset_id": "x", "engine_label": "e", "model_label": "m", "model_profile": "default", "cost_rank": 1})).is_err());
+        assert!(rs.grading_record(&bad_reg).is_err());
     }
 }
 
@@ -170,18 +175,11 @@ fn routed_classified_objective_assignments_and_atomic_rerouting() {
     let m = store
         .mission_add("Routing", &json!(["/tmp/g.git"]), "human")
         .unwrap();
+    let obj_cfg = json!({"backlog": "/b", "resident": "r"});
     store
-        .mission_configure(
-            m,
-            Some("/scenarios"),
-            "gate",
-            None,
-            Some(&json!({"backlog": "/b", "resident": "r"})),
-            &[],
-        )
+        .mission_configure(m, Some("/scenarios"), "gate", None, Some(&obj_cfg), &[])
         .unwrap();
 
-    // Classified objective emits tier_role; objectives.model validates & clears.
     let cls = json!({"difficulty": "l1", "score": -2, "signals": ["typo"], "rationale": "typo"});
     let obj_t = store
         .objective_assign_classified(
@@ -196,21 +194,22 @@ fn routed_classified_objective_assignments_and_atomic_rerouting() {
             Some(&cls),
         )
         .unwrap();
-    let rec: Value = client.query_one("select kind -> 'detail' -> 'record' from spawn_events where session_id='session_control' and kind -> 'detail' -> 'record' ->> 'type' = 'task.assigned' and (kind -> 'detail' -> 'record' ->> 'id')::bigint = $1", &[&obj_t]).unwrap().get(0);
+    let rec: Value = client
+        .query_one("select kind -> 'detail' -> 'record' from spawn_events where session_id='session_control' and kind -> 'detail' -> 'record' ->> 'type' = 'task.assigned' and (kind -> 'detail' -> 'record' ->> 'id')::bigint = $1", &[&obj_t])
+        .unwrap()
+        .get(0);
     assert_eq!(
         (&rec["tier_role"], &rec["classification"]),
         (&json!("mechanical-offload"), &cls)
     );
-    assert_eq!(
-        client
-            .query_one(
-                "select spawn_mission_reconfigure($1,$2)",
-                &[&m, &json!({"objectives": {"model": "cheap"}})]
-            )
-            .unwrap()
-            .get::<_, Value>(0)["after"]["objectives"]["model"],
-        json!("cheap")
-    );
+    let reconf: Value = client
+        .query_one(
+            "select spawn_mission_reconfigure($1,$2)",
+            &[&m, &json!({"objectives": {"model": "cheap"}})],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(reconf["after"]["objectives"]["model"], json!("cheap"));
     assert!(
         client
             .query_one(
@@ -220,7 +219,6 @@ fn routed_classified_objective_assignments_and_atomic_rerouting() {
             .is_err()
     );
 
-    // Review rejection reroutes atomically (on a review-accepted mission).
     let m_rev = store.mission_add("Review", &json!([]), "human").unwrap();
     let t1 = reported(
         &store,
@@ -231,23 +229,23 @@ fn routed_classified_objective_assignments_and_atomic_rerouting() {
         "small",
         1,
     );
-    let rerouted = store
+    let rr = store
         .task_reject_rerouted(t1, "again", None, "mid", 1, TaskDifficulty::L2)
         .unwrap();
     assert_eq!(
         (
-            &rerouted["preset_id"],
-            &rerouted["from_preset_id"],
-            &rerouted["routed_difficulty"]
+            &rr["preset_id"],
+            &rr["from_preset_id"],
+            &rr["routed_difficulty"]
         ),
         (&json!("mid"), &json!("small"), &json!("l2"))
     );
     assert_eq!(store.routed_task(t1).unwrap().unwrap().state, "revise");
-    assert_gate_reroute_and_restricted_reads(&store, &schema, m);
+
+    assert_gate_reroute_and_reads(&store, &schema, m);
 }
 
-fn assert_gate_reroute_and_restricted_reads(store: &PostgresStore, schema: &str, m: i64) {
-    // Gate rejection + reroute is atomic (invalid reroute leaves task reported & writes 0 gate records).
+fn assert_gate_reroute_and_reads(store: &PostgresStore, schema: &str, m: i64) {
     let t2 = reported(
         store,
         m,
@@ -267,13 +265,16 @@ fn assert_gate_reroute_and_restricted_reads(store: &PostgresStore, schema: &str,
     let (_, gate_reroute) = store
         .integrator_record_rerouted(&verdict, "mid", 1, TaskDifficulty::L2)
         .unwrap();
-    assert_eq!(gate_reroute["preset_id"], json!("mid"));
-    assert_eq!(store.routed_task(t2).unwrap().unwrap().state, "revise");
+    assert_eq!(
+        (
+            &gate_reroute["preset_id"],
+            store.routed_task(t2).unwrap().unwrap().state.as_str()
+        ),
+        (&json!("mid"), "revise")
+    );
 
-    // Restricted logins read mission_board & mission_by_id with grading projections.
     for login in ["spawn_reader", "spawn_supervisor"] {
-        let url = role_url_with_passfile(&schema_url(schema), login, None).unwrap();
-        let rs = PostgresStore::connect_with_options(&url, &ConnectOptions::default()).unwrap();
+        let rs = login_store(schema, login);
         assert!(
             rs.mission_board(50).unwrap()["missions"]
                 .as_array()
@@ -287,26 +288,30 @@ fn assert_gate_reroute_and_restricted_reads(store: &PostgresStore, schema: &str,
 fn calibration_windows_frictions_pv5_cooling_and_degrade() {
     let (store, schema) = store("grading_cal_cool");
     let mut client = admin(&schema);
-    register(&store, "small-l1", "claude", "m1", "cheap", 1);
-    onboard(&store, "small-l1", "unexamined", "l1");
-    register(
-        &store,
-        "agy-l3",
-        "agy",
-        "gemini-pro-orchestrator-neon",
-        "default",
-        2,
-    );
-    onboard(&store, "agy-l3", "unexamined", "l3");
-    register(&store, "opus-l3", "claude", "claude-opus-5-5", "default", 5);
-    onboard(&store, "opus-l3", "unexamined", "l3");
+    for (id, eng, mdl, prof, rank, gr) in [
+        ("small-l1", "claude", "m1", "cheap", 1, "l1"),
+        (
+            "agy-l3",
+            "agy",
+            "gemini-pro-orchestrator-neon",
+            "default",
+            2,
+            "l3",
+        ),
+        ("opus-l3", "claude", "claude-opus-5-5", "default", 5, "l3"),
+    ] {
+        register(&store, id, eng, mdl, prof, rank);
+        onboard(&store, id, "unexamined", gr);
+    }
 
     let m = store.mission_add("Cal", &json!([]), "human").unwrap();
-    // 1 first-pass, 1 quality-rejected+cancelled, 1 clean cancel (ignored), 1 pre-window (excluded).
     let ok = reported(&store, m, "ok", "cheap", TaskDifficulty::L1, "small-l1", 1);
     store.task_review(ok, true, "", None).unwrap();
     let bad = reported(&store, m, "bad", "cheap", TaskDifficulty::L1, "small-l1", 2);
-    client.query_one("select spawn_control_record($1)", &[&json!({"type": "task.gated", "id": bad, "revision": 0, "verdict": "rejected", "base": "b".repeat(40), "candidate": "c".repeat(40)})]).unwrap();
+    let rej = json!({"type": "task.gated", "id": bad, "revision": 0, "verdict": "rejected", "base": "b".repeat(40), "candidate": "c".repeat(40)});
+    client
+        .query_one("select spawn_control_record($1)", &[&rej])
+        .unwrap();
     store.task_cancel(bad).unwrap();
     let clean = reported(
         &store,
@@ -343,7 +348,6 @@ fn calibration_windows_frictions_pv5_cooling_and_degrade() {
         (TaskDifficulty::L1, 2, 1)
     );
 
-    // Cooling skips preset until until_ms, survives refold, clears on null/state change.
     store
         .grading_cool("agy-l3", Some(50_000), "quota_exhausted")
         .unwrap();
@@ -361,32 +365,14 @@ fn calibration_windows_frictions_pv5_cooling_and_degrade() {
         "agy-l3"
     );
     store.grading_refold().unwrap();
-    assert_eq!(
-        store
-            .grading_catalog()
-            .unwrap()
-            .iter()
-            .find(|p| p.preset_id == "agy-l3")
-            .unwrap()
-            .cooling_until_ms,
-        Some(50_000)
-    );
+    assert_eq!(preset_cooling(&store, "agy-l3"), Some(50_000));
     store.grading_cool("agy-l3", None, "recovered").unwrap();
-    assert_eq!(
-        store
-            .grading_catalog()
-            .unwrap()
-            .iter()
-            .find(|p| p.preset_id == "agy-l3")
-            .unwrap()
-            .cooling_until_ms,
-        None
-    );
-    assert_task_degrade_fallback(&store, &mut client, m);
+    assert_eq!(preset_cooling(&store, "agy-l3"), None);
+
+    assert_task_degrade(&store, &mut client, m);
 }
 
-fn assert_task_degrade_fallback(store: &PostgresStore, client: &mut Client, m: i64) {
-    // task_degrade atomically cools failing preset and moves delivered task onto fallback preset.
+fn assert_task_degrade(store: &PostgresStore, client: &mut Client, m: i64) {
     let task = store
         .task_assign_routed(
             m,
@@ -402,6 +388,7 @@ fn assert_task_degrade_fallback(store: &PostgresStore, client: &mut Client, m: i
         .unwrap();
     let facts = store.task_remote_facts(task).unwrap().unwrap();
     let job = format!("agent-deg-{task:04}");
+    let base = "c".repeat(40);
     let spec = RemoteJobSpec {
         job_id: job.clone(),
         kind: RemoteJobKind::Agent,
@@ -410,10 +397,10 @@ fn assert_task_degrade_fallback(store: &PostgresStore, client: &mut Client, m: i
         judging_id: None,
         mission_id: Some(m),
         task_id: Some(task),
-        spec: json!({"timeout_s": 60, "inputs": {"engine": "claude", "terminal": job, "workspace": {"repo": "spawn", "base": "c".repeat(40)}, "prompt_mode": "oneshot"}}),
+        spec: json!({"timeout_s": 60, "inputs": {"engine": "claude", "terminal": job, "workspace": {"repo": "spawn", "base": base}, "prompt_mode": "oneshot"}}),
         requires: BTreeMap::new(),
         cost: BTreeMap::from([("agent_claude".into(), 1), ("tmpfs_mb".into(), 32_768)]),
-        base_commit: Some("c".repeat(40)),
+        base_commit: Some(base),
         max_attempts: None,
         queue_wait_ms: None,
         attended_on: None,

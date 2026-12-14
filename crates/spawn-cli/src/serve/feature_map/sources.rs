@@ -1,5 +1,4 @@
-//! A capability's `sources` ([`sources_of`]): identities and links, native or
-//! external.
+//! A capability's `sources` ([`sources_of`]) and release snapshot head reader.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -17,10 +16,6 @@ use crate::feature_landings::is_commit_id;
 use super::fields::{optional_positive, optional_text, required_positive, required_text};
 use super::model::{Native, Source};
 
-/// A capability's `sources`: identities and links, native or external.
-/// Two sources with one canonical reference are one source (the first
-/// title and URL win, the missing one is filled); an objective may belong
-/// to one capability in a mission.
 pub(super) fn sources_of(
     object: &Map<String, Value>,
     at: &str,
@@ -36,11 +31,7 @@ pub(super) fn sources_of(
         .ok_or_else(|| format!("{at}.sources is an array"))?;
     let mut sources: Vec<Source> = Vec::with_capacity(list.len());
     for (index, entry) in list.iter().enumerate() {
-        let place = format!("{at}.sources[{index}]");
-        let source = parse_source(entry, &place, mission_id)?;
-        // The same objective twice in one capability is one source (it is
-        // deduplicated below); two capabilities claiming it would count its
-        // records twice, and that is refused.
+        let source = parse_source(entry, &format!("{at}.sources[{index}]"), mission_id)?;
         if let Some(Native::Objective { objective, .. }) = &source.native {
             if let Some(other) = claims.get(objective)
                 && other != feature
@@ -51,16 +42,9 @@ pub(super) fn sources_of(
             }
             claims.insert(*objective, feature.to_string());
         }
-        if let Some(seen) = sources
-            .iter_mut()
-            .find(|seen| seen.reference == source.reference)
-        {
-            if seen.url.is_none() {
-                seen.url = source.url;
-            }
-            if seen.title.is_none() {
-                seen.title = source.title;
-            }
+        if let Some(seen) = sources.iter_mut().find(|s| s.reference == source.reference) {
+            seen.url = seen.url.take().or(source.url);
+            seen.title = seen.title.take().or(source.title);
             continue;
         }
         sources.push(source);
@@ -68,123 +52,111 @@ pub(super) fn sources_of(
     Ok(sources)
 }
 
-/// One source: `kind` and the fields its kind takes. Native kinds name the
-/// record they link (`objective`, `mission`, `task`, `verification`,
-/// `deploy`); any other kind is an external reference with a stable `ref`
-/// and an optional http(s) `url`. External or source content is data, never
-/// authorization.
-#[allow(clippy::too_many_lines)] // one field table per source kind
+fn check_allowed_fields(
+    object: &Map<String, Value>,
+    place: &str,
+    kind: &str,
+    allowed: &[&str],
+) -> Result<(), String> {
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("{place} has an unknown field `{key}` for `{kind}`"));
+    }
+    Ok(())
+}
+
+fn parse_external_source(
+    object: &Map<String, Value>,
+    place: &str,
+    kind: String,
+    title: Option<String>,
+) -> Result<Source, String> {
+    check_allowed_fields(object, place, &kind, &["kind", "ref", "url", "title"])?;
+    let reference = required_text(object, "ref", place)?;
+    if reference.chars().count() > 300 || reference.chars().any(char::is_control) {
+        return Err(format!(
+            "{place}.ref is at most 300 characters, without control characters"
+        ));
+    }
+    let url = optional_text(object, "url", place)?.filter(|u| !u.trim().is_empty());
+    if let Some(u) = &url
+        && (u.len() > 2000
+            || u.chars().any(char::is_whitespace)
+            || !(u.starts_with("https://") || u.starts_with("http://")))
+    {
+        return Err(format!("{place}.url is an http(s) URL, not `{u}`"));
+    }
+    Ok(Source {
+        reference: format!("{kind}:{reference}"),
+        kind,
+        url,
+        title,
+        native: None,
+    })
+}
+
 fn parse_source(entry: &Value, place: &str, mission_id: i64) -> Result<Source, String> {
     let object = entry
         .as_object()
         .ok_or_else(|| format!("{place} is an object with a `kind`"))?;
     let kind = required_text(object, "kind", place)?;
     if kind.len() > 40
+        || !kind.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
         || !kind
             .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_lowercase())
-        || !kind.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-        })
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
     {
         return Err(format!(
             "{place}.kind is a lowercase word (letters, digits, - and _), not `{kind}`"
         ));
     }
-    let title = optional_text(object, "title", place)?.filter(|title| !title.trim().is_empty());
-    let refuse = |allowed: &[&str]| -> Result<(), String> {
-        if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-            return Err(format!("{place} has an unknown field `{key}` for `{kind}`"));
-        }
-        Ok(())
-    };
-    match kind.as_str() {
+    let title = optional_text(object, "title", place)?.filter(|t| !t.trim().is_empty());
+    let (reference, native) = match kind.as_str() {
         "objective" | "verification" => {
-            refuse(&["kind", "mission", "objective", "title"])?;
+            check_allowed_fields(
+                object,
+                place,
+                &kind,
+                &["kind", "mission", "objective", "title"],
+            )?;
             let mission = optional_positive(object, "mission", place)?.unwrap_or(mission_id);
-            // 0 means the caller does not know the mission yet (`mission
-            // add` validates before the mission has an id): any mission the
-            // source names is then the one it will belong to.
             if mission_id > 0 && mission != mission_id {
                 return Err(format!(
                     "{place} names mission {mission}, not this map's mission {mission_id}"
                 ));
             }
-            let objective = required_positive(object, "objective", place)?;
-            let objective = u32::try_from(objective)
+            let objective = u32::try_from(required_positive(object, "objective", place)?)
                 .map_err(|_| format!("{place}.objective is a whole number from 1"))?;
             let native = if kind == "objective" {
                 Native::Objective { mission, objective }
             } else {
                 Native::Verification { mission, objective }
             };
-            Ok(Source {
-                reference: format!("{kind}:{mission}/{objective:03}"),
-                kind,
-                url: None,
-                title,
-                native: Some(native),
-            })
+            (format!("{kind}:{mission}/{objective:03}"), native)
         }
-        "mission" => {
-            refuse(&["kind", "mission", "title"])?;
-            let mission = required_positive(object, "mission", place)?;
-            Ok(Source {
-                reference: format!("mission:{mission}"),
-                kind,
-                url: None,
-                title,
-                native: Some(Native::Mission(mission)),
-            })
+        "mission" | "task" | "deploy" => {
+            let field = if kind == "deploy" {
+                "event"
+            } else {
+                kind.as_str()
+            };
+            check_allowed_fields(object, place, &kind, &["kind", field, "title"])?;
+            let id = required_positive(object, field, place)?;
+            let native = match kind.as_str() {
+                "mission" => Native::Mission(id),
+                "task" => Native::Task(id),
+                _ => Native::Deploy(id),
+            };
+            (format!("{kind}:{id}"), native)
         }
-        "task" => {
-            refuse(&["kind", "task", "title"])?;
-            let task = required_positive(object, "task", place)?;
-            Ok(Source {
-                reference: format!("task:{task}"),
-                kind,
-                url: None,
-                title,
-                native: Some(Native::Task(task)),
-            })
-        }
-        "deploy" => {
-            refuse(&["kind", "event", "title"])?;
-            let event = required_positive(object, "event", place)?;
-            Ok(Source {
-                reference: format!("deploy:{event}"),
-                kind,
-                url: None,
-                title,
-                native: Some(Native::Deploy(event)),
-            })
-        }
-        _ => {
-            refuse(&["kind", "ref", "url", "title"])?;
-            let reference = required_text(object, "ref", place)?;
-            if reference.chars().count() > 300 || reference.chars().any(char::is_control) {
-                return Err(format!(
-                    "{place}.ref is at most 300 characters, without control characters"
-                ));
-            }
-            let url = optional_text(object, "url", place)?.filter(|url| !url.trim().is_empty());
-            if let Some(url) = &url
-                && (url.len() > 2000
-                    || url.chars().any(char::is_whitespace)
-                    || !(url.starts_with("https://") || url.starts_with("http://")))
-            {
-                return Err(format!("{place}.url is an http(s) URL, not `{url}`"));
-            }
-            Ok(Source {
-                reference: format!("{kind}:{reference}"),
-                kind,
-                url,
-                title,
-                native: None,
-            })
-        }
-    }
+        _ => return parse_external_source(object, place, kind, title),
+    };
+    Ok(Source {
+        reference,
+        kind,
+        url: None,
+        title,
+        native: Some(native),
+    })
 }
 
 const MAX_COVERAGE_HEAD_BYTES: u64 = 16 * 1024 * 1024;
@@ -197,9 +169,29 @@ struct ReleaseCoverageHead {
     head: Option<String>,
 }
 
-/// Open one named entry inside a pinned release directory as a file, never
-/// following a symlink at the final component (`O_NOFOLLOW`). `O_NONBLOCK`
-/// avoids blocking on a FIFO/special entry before `metadata()` rejects it.
+pub(super) fn open_release_dir(
+    snapshot_path: &Path,
+) -> Result<(OwnedFd, &std::ffi::OsStr), String> {
+    let release_dir = snapshot_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let coverage_name = snapshot_path.file_name().ok_or_else(|| {
+        format!(
+            "coverage snapshot path {} has no file name",
+            snapshot_path.display()
+        )
+    })?;
+    let dir_fd = rustix::fs::openat(
+        CWD,
+        release_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open release directory {}: {e}", release_dir.display()))?;
+    Ok((dir_fd, coverage_name))
+}
+
 pub(super) fn open_release_file(
     dir_fd: &OwnedFd,
     name: impl rustix::path::Arg,
@@ -213,37 +205,43 @@ pub(super) fn open_release_file(
     Ok(std::fs::File::from(fd))
 }
 
-/// Read the release commit head from a precomputed `feature-coverage.json`
-/// through a pinned release directory descriptor and `O_NOFOLLOW`.
+pub(super) fn read_regular_file_bounded(
+    file: std::fs::File,
+    name: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let meta = file.metadata().map_err(|e| format!("stat {name}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{name} is not a regular file (symlinks, directories and other non-regular entries are refused by O_NOFOLLOW)"
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{name} is {} bytes; maximum allowed is {max_bytes}",
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {name}: {e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("{name} exceeds {max_bytes} bytes"));
+    }
+    Ok(bytes)
+}
+
 pub(super) fn release_build_head(source: &FeatureCoverageSource) -> Option<String> {
     let FeatureCoverageSource::PrecomputedSnapshot { snapshot_path } = source else {
         return None;
     };
-    let coverage_name = snapshot_path.file_name()?;
-    let release_dir = snapshot_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let dir_fd = rustix::fs::openat(
-        CWD,
-        release_dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()?;
+    let (dir_fd, coverage_name) = open_release_dir(snapshot_path).ok()?;
     let file = open_release_file(&dir_fd, coverage_name).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_COVERAGE_HEAD_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_COVERAGE_HEAD_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_COVERAGE_HEAD_BYTES {
-        return None;
-    }
-    let parsed: ReleaseCoverageHead = serde_json::from_slice(&bytes).ok()?;
+    let bytes = read_regular_file_bounded(file, "coverage", MAX_COVERAGE_HEAD_BYTES).ok()?;
+    let parsed: ReleaseCoverageHead = (!bytes.is_empty())
+        .then(|| serde_json::from_slice(&bytes).ok())
+        .flatten()?;
     parsed
         .snapshot_head
         .as_deref()

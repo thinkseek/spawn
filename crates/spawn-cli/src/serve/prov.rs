@@ -1,30 +1,10 @@
-//! The read-only routes of file provenance (PV2, docs/provenance.md),
-//! read through the reader login like every other read, from the database
-//! alone (`crate::provenance` has the answers; a line's blame needs the
-//! repository and is `spawn prov who`'s only):
-//!
-//! - `/api/prov/who?path=<path>[&source=<source>]`: who made the path as
-//!   the last recorded first-parent commit that touched it left it: that
-//!   `land` or `import` Change, its entry, the revision the content came
-//!   from (`origin`) and the path's whole history, oldest first. `source`
-//!   narrows it to the domain `git:<source>`. 400 without a path, or with
-//!   a `line` (a line needs the repository).
-//! - `/api/prov/change/<id>`: what `spawn prov show <id>` prints: every
-//!   revision of a Change (`c` and 26 base32 characters), every Change of a
-//!   task (digits) or the Change recorded for a commit (40 hex characters,
-//!   read through the commit map both ways), each with its entries and
-//!   edges; `{changes: []}` when none is recorded. 400 for anything else.
-//! - `/api/prov/blast?target=<id>` (PV3a): what `spawn prov blast <id>`
-//!   prints for the same three kinds of id: the later Changes on the same
-//!   paths, the landings that include them, the radius and its `used`
-//!   closure. 400 without a valid `target`.
+//! Read-only file provenance routes (`/api/prov/who`, `/change/<id>`, `/blast`).
 
 use serde_json::Value;
 
 use super::{BAD_REQUEST, open_store, parameter, percent_decoded};
 use crate::provenance;
 
-/// `/api/prov/who`.
 pub(super) fn who(query: &str) -> Result<Value, String> {
     let decoded = |name: &str| {
         parameter(query, name)
@@ -46,22 +26,18 @@ pub(super) fn who(query: &str) -> Result<Value, String> {
     provenance::who_recorded(&store, domain.as_deref(), &path)
 }
 
-/// The domain `?source=` names: `None` (every domain) when it is absent
-/// or empty.
 fn domain(source: Option<String>) -> Option<String> {
     source
         .filter(|source| !source.is_empty())
         .map(|source| provenance::index::domain_of(&source))
 }
 
-/// `/api/prov/change/<id>`.
 pub(super) fn change(id: &str) -> Result<Value, String> {
     let target = provenance::target(id).map_err(|error| format!("{BAD_REQUEST}{error}"))?;
     let store = open_store()?;
     provenance::show(&store, &target)
 }
 
-/// `/api/prov/blast`.
 pub(super) fn blast(query: &str) -> Result<Value, String> {
     let text = parameter(query, "target")
         .filter(|text| !text.is_empty())

@@ -1,22 +1,4 @@
-//! `host_fault_streak`: one mission's trailing run of consecutive
-//! `task.gated` `host_fault` verdicts past the fixed backstop threshold.
-//! The integrator's red-main path records each believed `MainRed` as a
-//! `host_fault` verdict with evidence `main_red` and increments no mission
-//! counter: plain `gate_host_faults` "counts toward no halt"
-//! (`sql/schema.sql`), and `HALT_AFTER = 3` in `integrate.rs` applies only
-//! to consecutive `gate_aborts` (the `mission_halted` path; rejections
-//! halt nothing). Ordinary host faults instead drive doubling backoff and one
-//! supervisor escalation at `HOST_FAULT_ESCALATE_AT = 2`; a base that
-//! disagrees with itself alerts once at `BASE_DISAGREES_ALERT_AT = 3`.
-//! The `main_red` path advances neither counter and escalates not at all,
-//! so the 2026-12-01 incident accumulated 19 in a row with no alert in the
-//! 24 h stream. This reading reconstructs the trailing run per mission from
-//! the control stream and raises exactly one alert per run, keyed by mission
-//! and the run's first event id; count growth updates it in place, and a
-//! breaking verdict or a closed mission clears it. Mission level (not task
-//! level) is the chosen granularity: the red source is one shared root cause
-//! already named by `source_main_red`, and a red main can spin many tasks
-//! across missions, so task-level alerts would storm.
+//! `host_fault_streak` alerts for consecutive `task.gated` `host_fault` runs per mission.
 
 use std::collections::BTreeSet;
 
@@ -27,10 +9,6 @@ use super::state::{Event, Monitor};
 use super::time::{idle_words, time_text};
 
 impl Monitor {
-    /// The host-fault streak reading (`host_fault_streak`): every mission's
-    /// current trailing consecutive `host_fault` gate run with its exact
-    /// count and main-red/other split. A read that fails is a line; the
-    /// alerts stay as they were.
     pub(super) fn read_host_fault_streaks(
         &mut self,
         store: &PostgresStore,
@@ -44,123 +22,70 @@ impl Monitor {
         }
     }
 
-    /// One reading of the streak aggregate (`{streaks: [...]}`). Runs at or
-    /// above `Settings.host_fault_streak` decide; below threshold nothing is
-    /// raised (the SQL returns every trailing run so the threshold stays a
-    /// unit-testable Rust decision). Reconciliation mirrors
-    /// `controller_events`: open alerts whose run is no longer the mission's
-    /// trailing host-fault run clear; a stable run key fires once and
-    /// updates in place as the count grows.
     pub(super) fn host_fault_streaks(&mut self, now: i64, reading: &Value, out: &mut Vec<Event>) {
         const KIND: &str = "host_fault_streak";
         let threshold = self.settings.host_fault_streak.max(1);
-        let streaks = reading["streaks"].as_array().map_or(&[][..], Vec::as_slice);
-
         let mut qualified = BTreeSet::new();
-        for streak in streaks {
+        for streak in reading["streaks"].as_array().into_iter().flatten() {
             let Some(mission) = streak["mission"].as_i64() else {
                 continue;
             };
-            let count = streak["count"].as_i64().unwrap_or_default();
-            if count < i64::from(threshold) {
+            if streak["count"].as_i64().unwrap_or_default() < i64::from(threshold) {
                 continue;
             }
             let first_event = streak["first_event"].as_i64().unwrap_or_default();
             let key = format!("{KIND}:{mission}:{first_event}");
             qualified.insert(key.clone());
-
-            let evidence = streak_evidence(now, threshold, streak);
-            let text = streak_text(now, streak);
-
-            if let Some(row) = self.known.get(&key) {
-                if !row.open() {
-                    // Owner-judged under this run key: the verdict stands;
-                    // the next run after a breaking gate gets a new key.
-                    continue;
-                }
-                if streak_signature(&row.evidence) == streak_signature(&evidence) {
-                    continue;
-                }
-                out.push(Event::Update {
+            self.push_fire_or_update(
+                Event::fire(
                     key,
-                    evidence,
-                    text,
-                });
-                continue;
-            }
-            out.push(Event::Fire {
-                key,
-                kind: KIND,
-                subject: format!("mission #{mission}"),
-                evidence,
-                text,
-                notice: false,
-            });
+                    KIND,
+                    format!("mission #{mission}"),
+                    streak_evidence(now, threshold, streak),
+                    streak_text(now, streak),
+                ),
+                |a, b| streak_signature(a) == streak_signature(b),
+                out,
+            );
         }
-
-        // Clear open streak alerts for runs that no longer qualify: the
-        // newest gate is no longer a host_fault in the same run (a
-        // breaking verdict started a new segment), the mission closed, or
-        // the row vanished from the reading.
         for (key, row) in &self.known {
-            if !row.open() || row.kind != KIND || qualified.contains(key) {
-                continue;
+            if row.open() && row.kind == KIND && !qualified.contains(key) {
+                out.push(Event::clear(
+                    key.clone(),
+                    json!({"streak": false, "reading_ms": now}),
+                ));
             }
-            out.push(Event::Clear {
-                key: key.clone(),
-                evidence: json!({"streak": false, "reading_ms": now}),
-            });
         }
     }
 }
 
-/// The count-growth fingerprint: anything that changes the alert's text.
-fn streak_signature(evidence: &Value) -> Value {
+fn streak_signature(ev: &Value) -> Value {
     json!({
-        "mission": evidence["mission"],
-        "count": evidence["count"],
-        "first_event": evidence["first_event"],
-        "last_event": evidence["last_event"],
-        "main_reds": evidence["main_reds"],
-        "other_host_faults": evidence["other_host_faults"],
-        "task_ids": evidence["task_ids"],
+        "mission": ev["mission"], "count": ev["count"], "first_event": ev["first_event"],
+        "last_event": ev["last_event"], "main_reds": ev["main_reds"],
+        "other_host_faults": ev["other_host_faults"], "task_ids": ev["task_ids"],
     })
 }
 
-fn streak_evidence(now: i64, threshold: u32, streak: &Value) -> Value {
-    let first_ms = streak["first_ms"].as_i64().unwrap_or(now);
+fn streak_evidence(now: i64, threshold: u32, s: &Value) -> Value {
+    let first_ms = s["first_ms"].as_i64().unwrap_or(now);
     json!({
-        "mission": streak["mission"],
-        "count": streak["count"],
-        "threshold": threshold,
-        "first_event": streak["first_event"],
-        "last_event": streak["last_event"],
-        "first_ms": first_ms,
-        "last_ms": streak["last_ms"],
-        "streak_ms": now.saturating_sub(first_ms),
-        "first_text_utc": time_text(first_ms),
-        "main_reds": streak["main_reds"],
-        "other_host_faults": streak["other_host_faults"],
-        "task_ids": streak["task_ids"],
-        "reading_ms": now,
+        "mission": s["mission"], "count": s["count"], "threshold": threshold,
+        "first_event": s["first_event"], "last_event": s["last_event"],
+        "first_ms": first_ms, "last_ms": s["last_ms"],
+        "streak_ms": now.saturating_sub(first_ms), "first_text_utc": time_text(first_ms),
+        "main_reds": s["main_reds"], "other_host_faults": s["other_host_faults"],
+        "task_ids": s["task_ids"], "reading_ms": now,
     })
 }
 
-/// The one-line backstop text: mission, exact consecutive count, the
-/// main-red vs other split (which cross-references `source_main_red` only
-/// when the run actually contains main-red verdicts), the run's start and
-/// how long it has lasted at `now`, and the number of tasks it spun. When
-/// `main_reds == 0` there is no `source_main_red` alert to point at (the
-/// run is plain host/database/sandbox faults), so the tail instead directs
-/// the operator to the gate logs and the host-fault records.
-fn streak_text(now: i64, streak: &Value) -> String {
-    let mission = streak["mission"].as_i64().unwrap_or_default();
-    let count = streak["count"].as_i64().unwrap_or_default();
-    let main_reds = streak["main_reds"].as_i64().unwrap_or_default();
-    let other = streak["other_host_faults"].as_i64().unwrap_or_default();
-    let first_ms = streak["first_ms"].as_i64().unwrap_or_default();
-    let task_count = streak["task_ids"].as_array().map_or(0, Vec::len);
-
+fn streak_text(now: i64, s: &Value) -> String {
+    let mission = s["mission"].as_i64().unwrap_or_default();
+    let count = s["count"].as_i64().unwrap_or_default();
+    let main_reds = s["main_reds"].as_i64().unwrap_or_default();
+    let other = s["other_host_faults"].as_i64().unwrap_or_default();
+    let first_ms = s["first_ms"].as_i64().unwrap_or_default();
+    let task_count = s["task_ids"].as_array().map_or(0, Vec::len);
     let breakdown = if main_reds > 0 && other > 0 {
         format!("{main_reds} on a red source main and {other} other host faults")
     } else if main_reds > 0 {
@@ -176,16 +101,11 @@ fn streak_text(now: i64, streak: &Value) -> String {
     } else {
         String::new()
     };
-    // The cross-reference is truthful only when the source_main_red kind
-    // can actually exist for this run: main_reds > 0 means the ledger has
-    // (or had) a red gate scenario. A pure other-fault run (cannot_judge,
-    // database crash, sandbox fault) has no such alert.
     let pointer = if main_reds > 0 {
-        "; the source_main_red alert names the red scenario and its failing tests".to_string()
+        "; the source_main_red alert names the red scenario and its failing tests"
     } else {
         "; no source main is red on a gate scenario — inspect the gate logs and the \
          host-fault verdict records for the underlying host or database fault"
-            .to_string()
     };
     format!(
         "mission #{mission} has {count} consecutive host-fault gate verdicts ({breakdown}{tasks}) \
@@ -231,11 +151,6 @@ mod tests {
 
     #[test]
     fn the_text_without_main_reds_points_at_gate_logs_not_a_red_main_alert() {
-        // R1 review B2: a pure other-host-fault run (five cannot_judge /
-        // database-crash / sandbox faults) has main_reds == 0 and therefore
-        // no source_main_red alert; the old text still named one, which was
-        // misleading. The tail must point at the gate logs instead and must
-        // not mention the red-main kind.
         let zero = json!({
             "mission": 5, "count": 5, "first_event": 9500, "last_event": 9504,
             "first_ms": 1_733_000_000_000_i64, "last_ms": 1_733_018_000_000_i64,

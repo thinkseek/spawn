@@ -1,20 +1,10 @@
-//! spawn-node v1's gateway (design §2, docs/node-protocol-v1.md): the only
-//! door between a node and the ledger. It checks every request's shape,
-//! pace, clock and Ed25519 signature, calls one of the four
-//! `spawn_node_gw_*` functions as the restricted `spawn_node_gateway`
-//! login (verify-then-commit), streams results to disk, serves artifacts,
-//! and signs everything it answers with the primary's key.
-//!
-//! Synchronous throughout: a std-only HTTP/1.1 server ([`http`]) with a
-//! fixed pool of worker threads sharing a bounded PostgreSQL connection
-//! pool ([`dbpool::PgPool`]); a worker borrows a connection only for one
-//! ledger call. No async runtime, no unsafe code.
+//! Synchronous `spawn-node` v1 gateway: request verification, Ed25519 signing,
+//! PostgreSQL ledger calls, result spooling, artifact streaming, and terminal bridge.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// The loopback admin bridge: artifacts written and results read back by
-/// an integrator on another host.
+/// Loopback admin bridge for artifacts, results, and terminal relays.
 pub mod admin;
 /// Content-addressed artifact verification and disk streaming.
 pub mod artifacts;
@@ -53,3 +43,7 @@ pub use gateway::{
     system_clock,
 };
 pub use spawn_node_proto::agent_events::NodeAgentEventsAnswer;
+
+pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}

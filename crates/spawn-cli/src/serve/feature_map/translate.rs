@@ -1,16 +1,4 @@
-//! Non-blocking Chinese translation cache for `#/features` (`GET /api/features`).
-//!
-//! Keeps capability translation strictly in the backend so browser clients remain
-//! thin:
-//! 1. Built-in seed translations (`docs/feature-map/translations.zh.json`) load at
-//!    zero runtime cost so stateless control planes have instant coverage.
-//! 2. Persistent disk cache (`feature-map-zh-cache.json`) stores any dynamically
-//!    translated entries keyed by content hash (`content_hash(title, summary)`),
-//!    automatically invalidating when English text changes.
-//! 3. When an uncached capability appears and a small-model endpoint is
-//!    configured, a single deduplicated background worker translates up to
-//!    [`MAX_BATCH_ITEMS`] entries per pass with fail-open 60s error backoff,
-//!    never blocking `/api/features` responses.
+//! Non-blocking Chinese translation cache + background small-model worker for `/api/features`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -19,11 +7,10 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 #[cfg(test)]
 use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,12 +20,12 @@ use crate::config::{
     FeatureTranslateLlmConfig, FeatureTranslateProtocol, feature_translate_cache_path,
     feature_translate_llm_config,
 };
+use crate::serve::small_model::{llm_text, post_via_curl, redact_credentials};
+use crate::serve::{lock, now_ms, trimmed};
 
 use super::answer::first_line;
-use crate::serve::small_model::{llm_text, post_via_curl, redact_credentials};
 
 const SEED_JSON: &str = include_str!("../../../../../docs/feature-map/translations.zh.json");
-
 const MAX_BATCH_ITEMS: usize = 20;
 const RETRY_COOLDOWN_MS: i64 = 60_000;
 
@@ -92,7 +79,6 @@ struct TranslateInner {
     last_error_ms: Mutex<Option<i64>>,
 }
 
-/// Thread-safe translation cache + deduplicated background small-model worker.
 #[derive(Clone)]
 pub(super) struct TranslateService {
     inner: Arc<TranslateInner>,
@@ -100,8 +86,15 @@ pub(super) struct TranslateService {
 
 static GLOBAL_SERVICE: OnceLock<TranslateService> = OnceLock::new();
 
+fn trim_opt(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn opt_trimmed(val: Option<&Value>) -> Option<String> {
+    val.and_then(trimmed).map(str::to_string)
+}
+
 impl TranslateService {
-    /// Shared process-wide service initialized cleanly from config and disk cache.
     pub(super) fn global() -> &'static Self {
         GLOBAL_SERVICE.get_or_init(Self::from_env)
     }
@@ -110,18 +103,15 @@ impl TranslateService {
         if cfg!(test) {
             return Self::seed_only();
         }
-        let cache_path = feature_translate_cache_path();
         let backend = feature_translate_llm_config()
             .map(|config| Arc::new(HttpTranslateBackend { config }) as Arc<dyn TranslateBackend>);
-        Self::new(cache_path, backend)
+        Self::new(feature_translate_cache_path(), backend)
     }
 
-    /// Pure in-memory seed-only service (zero disk or network I/O).
     pub(super) fn seed_only() -> Self {
         Self::new(None, None)
     }
 
-    /// Construct a service with an explicit cache path and backend (used by tests).
     pub(super) fn new(
         cache_path: Option<PathBuf>,
         backend: Option<Arc<dyn TranslateBackend>>,
@@ -147,67 +137,52 @@ impl TranslateService {
         }
     }
 
-    /// Look up one cached entry by content hash.
     #[cfg(test)]
     pub(super) fn get(&self, key: &str) -> Option<TranslationEntry> {
         self.inner
             .entries
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .get(key)
             .cloned()
     }
 
-    /// Enrich `/api/features` JSON non-blockingly with `title_zh`, `summary_zh`,
-    /// `text_zh`, and `i18n` coverage metadata. Any uncached entries are queued on
-    /// a background thread without blocking this response.
     pub(super) fn enrich_map_response(&self, answer: &mut Value) {
-        let mut pending: Vec<PendingItem> = Vec::new();
-        let mut seen_pending: HashSet<String> = HashSet::new();
-        let mut stats = EnrichStats::default();
-
         let Some(missions) = answer.get_mut("missions").and_then(Value::as_array_mut) else {
             return;
         };
-
-        {
+        let (pending, zh_cached, zh_total, pending_total) = {
             let entries = self
                 .inner
                 .entries
                 .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut ctx = EnrichCtx {
+                snapshot: &entries,
+                pending: Vec::new(),
+                seen_pending: HashSet::new(),
+                zh_cached: 0,
+                zh_total: 0,
+                pending_total: 0,
+            };
             for mission in missions {
                 if let Some(mission_obj) = mission.as_object_mut() {
-                    enrich_mission(
-                        mission_obj,
-                        &entries,
-                        &mut pending,
-                        &mut seen_pending,
-                        &mut stats,
-                    );
+                    ctx.enrich_mission(mission_obj);
                 }
             }
-        }
-
+            (ctx.pending, ctx.zh_cached, ctx.zh_total, ctx.pending_total)
+        };
         if !pending.is_empty() {
             self.maybe_spawn_batch(pending);
         }
-
         if let Some(root) = answer.as_object_mut() {
             root.insert(
                 "i18n".to_string(),
-                json!({
-                    "zh_cached": stats.zh_cached,
-                    "zh_total": stats.zh_total,
-                    "zh_pending": stats.pending_total,
-                    "translator_configured": self.inner.backend.is_some(),
-                }),
+                json!({"zh_cached": zh_cached, "zh_total": zh_total, "zh_pending": pending_total, "translator_configured": self.inner.backend.is_some()}),
             );
         }
     }
 
-    /// Enrich and wait up to `timeout` if a background translation job is running
-    /// (intended for deterministic unit testing).
     #[cfg(test)]
     pub(super) fn wait_until_idle(&self, timeout: Duration) -> bool {
         let start = std::time::Instant::now();
@@ -224,18 +199,10 @@ impl TranslateService {
         let Some(backend) = self.inner.backend.clone() else {
             return;
         };
-        let now = now_ms();
+        if let Some(prev) = *lock(&self.inner.last_error_ms)
+            && now_ms().saturating_sub(prev) < RETRY_COOLDOWN_MS
         {
-            let last_err = self
-                .inner
-                .last_error_ms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(prev) = *last_err
-                && now.saturating_sub(prev) < RETRY_COOLDOWN_MS
-            {
-                return;
-            }
+            return;
         }
         if self
             .inner
@@ -256,107 +223,87 @@ impl TranslateService {
     }
 }
 
-#[derive(Default)]
-struct EnrichStats {
+struct EnrichCtx<'a> {
+    snapshot: &'a HashMap<String, TranslationEntry>,
+    pending: Vec<PendingItem>,
+    seen_pending: HashSet<String>,
     zh_cached: usize,
     zh_total: usize,
     pending_total: usize,
 }
 
-fn queue_pending(
-    pending: &mut Vec<PendingItem>,
-    seen: &mut HashSet<String>,
-    key: String,
-    id: Option<String>,
-    title: String,
-    summary: Option<String>,
-) {
-    if seen.insert(key.clone()) && pending.len() < MAX_BATCH_ITEMS {
-        pending.push(PendingItem {
-            key,
-            id,
-            title,
-            summary,
-        });
-    }
-}
-
-fn enrich_mission(
-    mission_obj: &mut serde_json::Map<String, Value>,
-    snapshot: &HashMap<String, TranslationEntry>,
-    pending: &mut Vec<PendingItem>,
-    seen_pending: &mut HashSet<String>,
-    stats: &mut EnrichStats,
-) {
-    let mission_line = mission_obj
-        .get("text")
-        .and_then(Value::as_str)
-        .map(first_line)
-        .filter(|text| !text.is_empty());
-    let text_zh = mission_line.as_deref().and_then(|title| {
-        let key = content_hash(title, None);
-        if let Some(entry) = snapshot.get(&key) {
-            Some(json!(entry.title_zh))
-        } else {
-            queue_pending(pending, seen_pending, key, None, title.to_string(), None);
-            None
+impl EnrichCtx<'_> {
+    fn queue_pending(&mut self, item: PendingItem) {
+        if self.seen_pending.insert(item.key.clone()) && self.pending.len() < MAX_BATCH_ITEMS {
+            self.pending.push(item);
         }
-    });
-    mission_obj.insert("text_zh".to_string(), text_zh.unwrap_or(Value::Null));
+    }
 
-    if let Some(features) = mission_obj
-        .get_mut("features")
-        .and_then(Value::as_array_mut)
-    {
-        for feature in features {
+    fn enrich_mission(&mut self, mission_obj: &mut serde_json::Map<String, Value>) {
+        let text_zh = mission_obj
+            .get("text")
+            .and_then(Value::as_str)
+            .map(first_line)
+            .filter(|text| !text.is_empty())
+            .and_then(|title| {
+                let key = content_hash(&title, None);
+                if let Some(entry) = self.snapshot.get(&key) {
+                    Some(json!(entry.title_zh))
+                } else {
+                    self.queue_pending(PendingItem {
+                        key,
+                        id: None,
+                        title,
+                        summary: None,
+                    });
+                    None
+                }
+            });
+        mission_obj.insert("text_zh".to_string(), text_zh.unwrap_or(Value::Null));
+        for feature in mission_obj
+            .get_mut("features")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
             if let Some(obj) = feature.as_object_mut() {
-                enrich_feature(obj, snapshot, pending, seen_pending, stats);
+                self.enrich_feature(obj);
             }
         }
     }
-}
 
-fn enrich_feature(
-    obj: &mut serde_json::Map<String, Value>,
-    snapshot: &HashMap<String, TranslationEntry>,
-    pending: &mut Vec<PendingItem>,
-    seen_pending: &mut HashSet<String>,
-    stats: &mut EnrichStats,
-) {
-    let id = obj.get("id").and_then(Value::as_str).map(str::to_string);
-    let title = obj
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let summary = obj
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if title.trim().is_empty() {
-        obj.insert("title_zh".to_string(), Value::Null);
-        obj.insert("summary_zh".to_string(), Value::Null);
-        return;
-    }
-    stats.zh_total += 1;
-    let key = content_hash(&title, summary.as_deref());
-    if let Some(entry) = snapshot.get(&key) {
-        stats.zh_cached += 1;
-        obj.insert("title_zh".to_string(), json!(entry.title_zh));
-        let summary_val = entry
-            .summary_zh
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or(Value::Null, |s| json!(s));
-        obj.insert("summary_zh".to_string(), summary_val);
-    } else {
-        stats.pending_total += 1;
-        obj.insert("title_zh".to_string(), Value::Null);
-        obj.insert("summary_zh".to_string(), Value::Null);
-        queue_pending(pending, seen_pending, key, id, title, summary);
+    fn enrich_feature(&mut self, obj: &mut serde_json::Map<String, Value>) {
+        let id = obj.get("id").and_then(Value::as_str).map(str::to_string);
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let summary = opt_trimmed(obj.get("summary"));
+        if title.trim().is_empty() {
+            obj.insert("title_zh".to_string(), Value::Null);
+            obj.insert("summary_zh".to_string(), Value::Null);
+            return;
+        }
+        self.zh_total += 1;
+        let key = content_hash(&title, summary.as_deref());
+        if let Some(entry) = self.snapshot.get(&key) {
+            self.zh_cached += 1;
+            obj.insert("title_zh".to_string(), json!(entry.title_zh));
+            let summary_val =
+                trim_opt(entry.summary_zh.as_deref()).map_or(Value::Null, |s| json!(s));
+            obj.insert("summary_zh".to_string(), summary_val);
+        } else {
+            self.pending_total += 1;
+            obj.insert("title_zh".to_string(), Value::Null);
+            obj.insert("summary_zh".to_string(), Value::Null);
+            self.queue_pending(PendingItem {
+                key,
+                id,
+                title,
+                summary,
+            });
+        }
     }
 }
 
@@ -372,12 +319,8 @@ fn run_translation_job(
         }
     }
     let _reset = ResetInFlight(&inner.in_flight);
-
-    let meta_by_key: HashMap<String, Option<String>> = items
-        .iter()
-        .map(|item| (item.key.clone(), item.id.clone()))
-        .collect();
-
+    let meta_by_key: HashMap<&str, &Option<String>> =
+        items.iter().map(|i| (i.key.as_str(), &i.id)).collect();
     match backend.translate_batch(items) {
         Ok(translated) => {
             let mut updated = false;
@@ -385,21 +328,16 @@ fn run_translation_job(
                 let mut guard = inner
                     .entries
                     .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .unwrap_or_else(PoisonError::into_inner);
                 for item in translated {
-                    let Some(id_opt) = meta_by_key.get(&item.key) else {
+                    let Some(&id_opt) = meta_by_key.get(item.key.as_str()) else {
                         continue;
                     };
                     let title_zh = item.title_zh.trim().to_string();
                     if title_zh.is_empty() {
                         continue;
                     }
-                    let summary_zh = item
-                        .summary_zh
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                    let summary_zh = trim_opt(item.summary_zh.as_deref()).map(str::to_string);
                     guard.insert(
                         item.key,
                         TranslationEntry {
@@ -426,18 +364,10 @@ fn run_translation_job(
                     path.display()
                 );
             }
-            let mut err_guard = inner
-                .last_error_ms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *err_guard = None;
+            *lock(&inner.last_error_ms) = None;
         }
         Err(error) => {
-            let mut err_guard = inner
-                .last_error_ms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *err_guard = Some(now_ms());
+            *lock(&inner.last_error_ms) = Some(now_ms());
             eprintln!(
                 "feature map translate: small-model call failed (fail-open): {}",
                 scrub_credentials(&error)
@@ -446,7 +376,6 @@ fn run_translation_job(
     }
 }
 
-/// Deterministic 16-hex SHA-256 cache key for `(title, summary)`.
 pub(super) fn content_hash(title: &str, summary: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(title.as_bytes());
@@ -500,6 +429,7 @@ fn write_disk_cache(
     path: &Path,
     entries: &BTreeMap<String, TranslationEntry>,
 ) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -510,20 +440,21 @@ fn write_disk_cache(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("feature-map-zh-cache.json");
-    let tmp_name = format!(".{file_name}.tmp.{}.{}", std::process::id(), now_nanos());
-    let tmp_path = path.with_file_name(tmp_name);
+    let tmp_path = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}.{}",
+        std::process::id(),
+        now_ms(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed),
+    ));
     let payload = serde_json::to_string_pretty(&CacheFile {
         schema_version: 1,
         entries: entries.clone(),
     })
     .map_err(|error| format!("serialize cache: {error}"))?;
-
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        opts.mode(0o600);
-    }
+    opts.mode(0o600);
     let mut handle = opts
         .open(&tmp_path)
         .map_err(|error| format!("create {}: {error}", tmp_path.display()))?;
@@ -550,8 +481,7 @@ pub(super) struct HttpTranslateBackend {
 impl TranslateBackend for HttpTranslateBackend {
     fn translate_batch(&self, items: &[PendingItem]) -> Result<Vec<TranslatedItem>, String> {
         let body = build_llm_request_body(&self.config, items)?;
-        let raw_response = post_via_curl(&self.config, &body)?;
-        parse_llm_response(self.config.protocol, &raw_response)
+        parse_llm_response(self.config.protocol, &post_via_curl(&self.config, &body)?)
     }
 }
 
@@ -561,14 +491,7 @@ pub(super) fn build_llm_request_body(
 ) -> Result<String, String> {
     let input_items: Vec<Value> = items
         .iter()
-        .map(|item| {
-            json!({
-                "key": item.key,
-                "id": item.id,
-                "title": item.title,
-                "summary": item.summary,
-            })
-        })
+        .map(|i| json!({"key": i.key, "id": i.id, "title": i.title, "summary": i.summary}))
         .collect();
     let system_prompt = "You are a precise software architecture translator. Translate each capability's `title` and `summary` into clear, natural Simplified Chinese suitable for an engineering dashboard. Preserve exact technical identifiers (Git, PostgreSQL, ETag, SSE, systemd, D6, RSI, CLI, MCP, API). Reply with valid JSON ONLY matching {\"translations\":[{\"key\":\"...\",\"title_zh\":\"...\",\"summary_zh\":\"...\"}]}. Do not add markdown fences or prose.";
     let user_prompt = format!(
@@ -610,32 +533,21 @@ pub(super) fn parse_llm_response(
                 .and_then(serde_json::from_str)
         })
         .map_err(|e| format!("parse translation JSON content: {e}"))?;
-
     let rows = parsed["translations"]
         .as_array()
         .ok_or_else(|| "translation JSON missing `translations` array".to_string())?;
-
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let Some(key) = row["key"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        let (Some(key), Some(title_zh)) = (
+            opt_trimmed(row.get("key")),
+            opt_trimmed(row.get("title_zh")),
+        ) else {
             continue;
         };
-        let Some(title_zh) = row["title_zh"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let summary_zh = row["summary_zh"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
         out.push(TranslatedItem {
-            key: key.to_string(),
-            title_zh: title_zh.to_string(),
-            summary_zh,
+            key,
+            title_zh,
+            summary_zh: opt_trimmed(row.get("summary_zh")),
         });
     }
     Ok(out)
@@ -662,16 +574,4 @@ fn extract_json_object(raw: &str) -> Option<&str> {
 
 fn scrub_credentials(text: &str) -> String {
     redact_credentials(text).chars().take(300).collect()
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
-fn now_nanos() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos())
 }

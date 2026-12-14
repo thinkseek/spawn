@@ -18,7 +18,6 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// Default [`Shared`] bound to `server` with no token, no store, and temp web root.
 fn test_shared(server: &BoundServer) -> Shared {
     let port = server.address().port();
     Shared {
@@ -38,8 +37,6 @@ fn test_shared(server: &BoundServer) -> Shared {
     }
 }
 
-/// Live queued HTTP server (`serve_requests_with_queue`) that cleanly unblocks
-/// and joins on drop.
 struct LiveQueuedServer {
     server: Arc<BoundServer>,
     port: u16,
@@ -81,7 +78,6 @@ impl Drop for LiveQueuedServer {
     }
 }
 
-/// Poll `pred` every `step` until it returns `true` or `timeout` elapses.
 fn wait_until(timeout: Duration, step: Duration, mut pred: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -186,17 +182,7 @@ fn seed_and_run(
     }
 }
 
-/// Private 0700 scratch directory under a short canonical root (`/tmp`
-/// when it exists, else `std::env::temp_dir()`) holding a mock-agent
-/// Unix domain socket, so `hc.sock` stays under `SUN_LEN` (108) even
-/// with a ~92-byte `TMPDIR`.
-///
-/// The directory is created atomically and exclusively with
-/// `DirBuilder::create` (never `create_dir_all` over a predictable name
-/// in the shared `/tmp`: an existing entry, symlink included, makes us
-/// retry with a fresh sequence). The guard exists before any listener
-/// binds and removes the directory on drop, panic paths included.
-pub(super) struct UdsScratch(PathBuf);
+pub(in crate::serve) struct UdsScratch(PathBuf);
 
 impl std::ops::Deref for UdsScratch {
     type Target = std::path::Path;
@@ -212,10 +198,7 @@ impl Drop for UdsScratch {
     }
 }
 
-/// Allocate a short, exclusive 0700 socket scratch named
-/// `sp-sv-<pid>-<seq>`. `_tag` documents the caller but stays out of the
-/// path so the final `hc.sock` path is always well under 100 bytes.
-pub(super) fn short_uds_sock_dir(_tag: &str) -> UdsScratch {
+pub(in crate::serve) fn short_uds_sock_dir(_tag: &str) -> UdsScratch {
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -229,8 +212,6 @@ pub(super) fn short_uds_sock_dir(_tag: &str) -> UdsScratch {
         let dir = root.join(format!("sp-sv-{}-{seq}", std::process::id()));
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {
-                // Construct RAII owner immediately before fallible checks so
-                // even a path-budget panic removes the created directory.
                 let scratch = UdsScratch(dir);
                 let socket = scratch.0.join("hc.sock");
                 assert!(
@@ -254,10 +235,6 @@ fn address(text: &str) -> SocketAddr {
     text.parse().expect("a socket address")
 }
 
-/// `/proc/net/tcp` on a little-endian host: a listener on
-/// 127.0.0.1:8787, another user's client (uid 1001) at port 54321 and
-/// the server's end of that connection (uid 1000), and the owner's own
-/// client at port 54322.
 const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:2253 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1313053 1 0000000000000000 100 0 0 10 0
    1: 0100007F:D431 0100007F:2253 01 00000000:00000000 00:00000000 00000000  1001        0 1313100 1 0000000000000000 20 4 30 10 -1
@@ -266,18 +243,11 @@ const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm-
    4: garbage
 ";
 
-/// `/proc/net/tcp6`: a client at [::1]:54323 of uid 1001 and one at
-/// [::ffff:127.0.0.1]:54324 of uid 1000, both to port 8787.
 const TCP6: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 00000000000000000000000001000000:D433 00000000000000000000000001000000:2253 01 00000000:00000000 00:00000000 00000000  1001        0 77 1 0000000000000000 20 4 30 10 -1
    1: 0000000000000000FFFF00000100007F:D434 0000000000000000FFFF00000100007F:2253 01 00000000:00000000 00:00000000 00000000  1000        0 78 1 0000000000000000 20 4 30 10 -1
 ";
 
-/// Run `case` on a schema of its own in the test database
-/// (`SPAWN_TEST_DATABASE_URL`, never the live one), migrated, its session
-/// `session_supervisor` used by `agent_supervisor`, with its owner's URL
-/// (the schema on its search path, as an install's URL names it) and
-/// store. The schema is dropped afterwards.
 pub(super) fn in_test_schema(case: impl FnOnce(&str, &spawn_postgres::PostgresStore)) {
     let url = std::env::var("SPAWN_TEST_DATABASE_URL")
         .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip");
@@ -293,7 +263,6 @@ pub(super) fn in_test_schema(case: impl FnOnce(&str, &spawn_postgres::PostgresSt
     seed_and_run(&owner, &store, case);
 }
 
-/// The supervisor's session starts an execution, as the Bridge records it.
 pub(super) fn execution_starts(store: &spawn_postgres::PostgresStore) {
     spawn_core::port::EventLog::append(
         store,

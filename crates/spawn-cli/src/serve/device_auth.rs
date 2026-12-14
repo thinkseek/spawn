@@ -1,10 +1,9 @@
 //! Persistent per-device authentication (`sd1.<device_id>.<secret>`),
-//! long-lived `HttpOnly` browser cookies, CSRF origin enforcement for
-//! cookie-backed mutations, and `/api/auth/*` lifecycle endpoints.
+//! `HttpOnly` browser cookies, CSRF origin enforcement, and `/api/auth/*` routes.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -20,16 +19,13 @@ use super::auth_token::{
     AuthPrincipal, hash_device_token, is_device_token_format, mint_device_token,
 };
 use super::{
-    BAD_REQUEST, Shared, authorize_mutation_request, checkout_human, header, is_json,
-    json_response, not_allowed, presented_token, read_body, refuse_readonly_mutation,
+    BAD_REQUEST, Shared, authorize_mutation_request, checkout_human, err, header, is_json,
+    json_response, lock, not_allowed, presented_token, read_body, refuse_readonly_mutation,
+    set_field,
 };
 
-/// Browser `HttpOnly` cookie holding the active persistent `sd1.` credential.
 pub(super) const DEVICE_COOKIE_NAME: &str = "spawn_device_token";
-
-/// Cookie persistence lifetime (10 years in seconds) so iOS/iPadOS/desktop browsers survive reloads.
 pub(super) const DEVICE_COOKIE_MAX_AGE_SECS: u64 = 315_360_000;
-
 pub(super) const VERIFY_CACHE_TTL: Duration = Duration::from_secs(5);
 const VERIFY_CACHE_MAX_ENTRIES: usize = 256;
 
@@ -39,32 +35,15 @@ struct CachedDeviceLookup {
     cached_at: Instant,
 }
 
-/// The cache's entries and its generation, under one lock.
+#[derive(Default)]
 struct CacheState {
     entries: HashMap<String, CachedDeviceLookup>,
     generation: u64,
 }
 
-/// The cache's generation as a verification read it before it asked the
-/// store ([`DeviceAuthCache::generation`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Generation(u64);
 
-/// Short-lived positive verification cache keyed by SHA-256 token hash.
-/// Never caches failed/revoked lookups; emptied on any device mutation this
-/// process makes. A device revoked by another process (the CLI, a second
-/// server) is not, so what must not outlive a revocation asks the store
-/// itself ([`DeviceLookup::Authoritative`]).
-///
-/// A verification that began before the store spoke against a device does
-/// not put it back. The cache counts, as its generation, every time
-/// something is taken out of it on the store's word: a token the store
-/// refused ([`DeviceAuthCache::refuse`]) and every device change
-/// ([`DeviceAuthCache::invalidate_all`]). A verification reads the
-/// generation before it asks the store and caches its answer only if the
-/// generation is still that one ([`DeviceAuthCache::put_if_current`]): an
-/// answer read before a revocation and returned after it is used for its
-/// own request and kept for no other.
 pub(super) struct DeviceAuthCache {
     state: Mutex<CacheState>,
 }
@@ -72,15 +51,12 @@ pub(super) struct DeviceAuthCache {
 impl DeviceAuthCache {
     pub(super) fn new() -> Self {
         Self {
-            state: Mutex::new(CacheState {
-                entries: HashMap::new(),
-                generation: 0,
-            }),
+            state: Mutex::default(),
         }
     }
 
     pub(super) fn get(&self, token_hash: &str) -> Option<DeviceTokenRecord> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock(&self.state);
         let entry = guard.entries.get(token_hash)?;
         if entry.cached_at.elapsed() >= VERIFY_CACHE_TTL {
             guard.entries.remove(token_hash);
@@ -89,26 +65,17 @@ impl DeviceAuthCache {
         Some(entry.record.clone())
     }
 
-    /// The generation now: read before the store is asked.
     pub(super) fn generation(&self) -> Generation {
-        Generation(
-            self.state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .generation,
-        )
+        Generation(lock(&self.state).generation)
     }
 
-    /// Cache the store's answer for `token_hash`, read by a verification
-    /// that began at `started`, unless something was taken out on the
-    /// store's word since (struct doc).
     pub(super) fn put_if_current(
         &self,
         token_hash: String,
         record: DeviceTokenRecord,
         started: Generation,
     ) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock(&self.state);
         if Generation(guard.generation) != started {
             return;
         }
@@ -116,12 +83,12 @@ impl DeviceAuthCache {
         if entries.len() >= VERIFY_CACHE_MAX_ENTRIES {
             entries.retain(|_, v| v.cached_at.elapsed() < VERIFY_CACHE_TTL);
             if entries.len() >= VERIFY_CACHE_MAX_ENTRIES
-                && let Some(oldest_key) = entries
+                && let Some(oldest) = entries
                     .iter()
                     .min_by_key(|(_, v)| v.cached_at)
                     .map(|(k, _)| k.clone())
             {
-                entries.remove(&oldest_key);
+                entries.remove(&oldest);
             }
         }
         entries.insert(
@@ -133,56 +100,39 @@ impl DeviceAuthCache {
         );
     }
 
-    /// The store refused `token_hash`: its entry goes, and no verification
-    /// already under way caches an answer.
     pub(super) fn refuse(&self, token_hash: &str) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock(&self.state);
         guard.entries.remove(token_hash);
         guard.generation += 1;
     }
 
-    /// A device changed (made, renamed, revoked, seen with a new browser):
-    /// every entry goes, and no verification already under way caches an
-    /// answer.
     pub(super) fn invalidate_all(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock(&self.state);
         guard.entries.clear();
         guard.generation += 1;
     }
 }
 
-/// Where a device credential's verification comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeviceLookup {
-    /// The process's own cache when it holds the token, else the store: an
-    /// ordinary request, over once it is answered.
     Cached,
-    /// The store itself, whatever the cache holds: a stream, which goes on
-    /// receiving events long after the request that opened it.
     Authoritative,
 }
 
-/// What a device credential's verification found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DeviceVerdict {
-    /// An active device holds the token.
     Active(AuthPrincipal),
-    /// No active device holds it: never bound, or revoked.
     Rejected,
-    /// The store did not answer, so nothing is known about the token.
     Unavailable,
 }
 
-/// In-memory test double for persistent device token storage (allows full HTTP
-/// integration coverage in `serve.rs` without requiring a live PostgreSQL instance).
 #[cfg(test)]
+#[derive(Default)]
 pub(super) struct TestDeviceStore {
     rows: Mutex<Vec<(String, DeviceTokenRecord)>>,
-    /// A test's hold on the next verification ([`TestDeviceStore::hold_next_verify`]).
     held: Mutex<Option<Hold>>,
 }
 
-/// One verification held between reading its answer and returning it.
 #[cfg(test)]
 struct Hold {
     read: std::sync::mpsc::SyncSender<()>,
@@ -192,16 +142,9 @@ struct Hold {
 #[cfg(test)]
 impl TestDeviceStore {
     pub(super) fn new() -> Self {
-        Self {
-            rows: Mutex::new(Vec::new()),
-            held: Mutex::new(None),
-        }
+        Self::default()
     }
 
-    /// Hold the next verification after it has read its answer: the first
-    /// end receives once it has, and it returns that answer only when the
-    /// second is sent to (or dropped). As a store's answer on its way back
-    /// while something else happens to the device.
     pub(super) fn hold_next_verify(
         &self,
     ) -> (
@@ -210,7 +153,7 @@ impl TestDeviceStore {
     ) {
         let (read, was_read) = std::sync::mpsc::sync_channel(1);
         let (let_go, release) = std::sync::mpsc::sync_channel(1);
-        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(Hold { read, release });
+        *lock(&self.held) = Some(Hold { read, release });
         (was_read, let_go)
     }
 
@@ -219,21 +162,14 @@ impl TestDeviceStore {
     }
 
     fn verify(&self, hash_hex: &str) -> Option<DeviceTokenRecord> {
-        let answer = {
-            let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
-            rows.iter_mut()
-                .find(|(h, rec)| h == hash_hex && rec.revoked_at_ms.is_none())
-                .map(|(_, rec)| {
-                    rec.last_seen_at_ms = Self::now_ms();
-                    rec.clone()
-                })
-        };
-        let held = self
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(hold) = held {
+        let answer = lock(&self.rows)
+            .iter_mut()
+            .find(|(h, rec)| h == hash_hex && rec.revoked_at_ms.is_none())
+            .map(|(_, rec)| {
+                rec.last_seen_at_ms = Self::now_ms();
+                rec.clone()
+            });
+        if let Some(hold) = lock(&self.held).take() {
             let _ = hold.read.send(());
             let _ = hold.release.recv();
         }
@@ -259,14 +195,12 @@ impl TestDeviceStore {
             last_seen_at_ms: now,
             revoked_at_ms: None,
         };
-        let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
-        rows.push((params.token_hash.to_string(), rec.clone()));
+        lock(&self.rows).push((params.token_hash.to_string(), rec.clone()));
         Ok(rec)
     }
 
     fn list(&self, include_revoked: bool) -> Vec<DeviceTokenRecord> {
-        let rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut out: Vec<DeviceTokenRecord> = rows
+        let mut out: Vec<DeviceTokenRecord> = lock(&self.rows)
             .iter()
             .filter(|(_, r)| include_revoked || r.revoked_at_ms.is_none())
             .map(|(_, r)| r.clone())
@@ -279,62 +213,50 @@ impl TestDeviceStore {
         out
     }
 
+    fn update_active(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut DeviceTokenRecord),
+    ) -> Result<DeviceTokenRecord, DeviceTokenError> {
+        let mut rows = lock(&self.rows);
+        let (_, rec) = rows
+            .iter_mut()
+            .find(|(_, r)| r.id == id && r.revoked_at_ms.is_none())
+            .ok_or_else(|| DeviceTokenError::NotFound(format!("active device {id:?} not found")))?;
+        f(rec);
+        Ok(rec.clone())
+    }
+
     fn touch_ua(&self, id: &str, ua: Option<&str>) -> Result<DeviceTokenRecord, DeviceTokenError> {
-        let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
-        for (_, rec) in rows.iter_mut() {
-            if rec.id == id && rec.revoked_at_ms.is_none() {
-                if let Some(clean) = sanitize_user_agent(ua) {
-                    rec.user_agent = Some(clean);
-                }
-                rec.last_seen_at_ms = Self::now_ms();
-                return Ok(rec.clone());
+        self.update_active(id, |rec| {
+            if let Some(clean) = sanitize_user_agent(ua) {
+                rec.user_agent = Some(clean);
             }
-        }
-        Err(DeviceTokenError::NotFound(format!(
-            "active device {id:?} not found"
-        )))
+            rec.last_seen_at_ms = Self::now_ms();
+        })
     }
 
     fn rename(&self, id: &str, label: &str) -> Result<DeviceTokenRecord, DeviceTokenError> {
         let clean =
             spawn_postgres::validate_device_label(label).map_err(DeviceTokenError::Invalid)?;
-        let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
-        for (_, rec) in rows.iter_mut() {
-            if rec.id == id && rec.revoked_at_ms.is_none() {
-                rec.label = clean;
-                return Ok(rec.clone());
-            }
-        }
-        Err(DeviceTokenError::NotFound(format!(
-            "active device {id:?} not found"
-        )))
+        self.update_active(id, |rec| rec.label = clean)
     }
 
-    /// Revoke in the store alone, as another process would: the server's
-    /// own revoke ([`store_revoke_device`]) also clears its cache.
     pub(super) fn revoke(&self, id: &str) -> Result<DeviceTokenRecord, DeviceTokenError> {
-        let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
-        for (_, rec) in rows.iter_mut() {
-            if rec.id == id {
-                rec.revoked_at_ms.get_or_insert_with(Self::now_ms);
-                return Ok(rec.clone());
-            }
-        }
-        Err(DeviceTokenError::NotFound(format!(
-            "device {id:?} not found"
-        )))
+        let mut rows = lock(&self.rows);
+        let (_, rec) = rows
+            .iter_mut()
+            .find(|(_, r)| r.id == id)
+            .ok_or_else(|| DeviceTokenError::NotFound(format!("device {id:?} not found")))?;
+        rec.revoked_at_ms.get_or_insert_with(Self::now_ms);
+        Ok(rec.clone())
     }
 }
 
-/// Extracts `spawn_device_token` from all `Cookie` request headers.
 pub(super) fn extract_device_cookie(request: &Request) -> Option<&str> {
-    for hdr in request.headers() {
-        if !hdr.field.equiv("Cookie") {
-            continue;
-        }
+    for hdr in request.headers().iter().filter(|h| h.field.equiv("Cookie")) {
         for pair in hdr.value.as_str().split(';') {
-            let trimmed = pair.trim();
-            let Some((name, raw_val)) = trimmed.split_once('=') else {
+            let Some((name, raw_val)) = pair.trim().split_once('=') else {
                 continue;
             };
             if name.trim() == DEVICE_COOKIE_NAME {
@@ -352,69 +274,22 @@ pub(super) fn extract_device_cookie(request: &Request) -> Option<&str> {
     None
 }
 
-/// Whether a request is handled as one that came over HTTPS: its device
-/// cookie is `Secure`, and only an `https://` origin is its own page's.
-///
-/// `spawn serve` speaks plain HTTP, so only a TLS proxy in front of it knows
-/// the scheme, and says it in `X-Forwarded-Proto` or `Forwarded` (RFC 7239).
-/// A client can send those headers too. The proxy must therefore replace
-/// them, or strip the client's before it adds its own (docs/api.md,
-/// "Behind a TLS proxy"); and because one that only appends would leave the
-/// client's text in front of its own, the headers are read to fail closed:
-/// a request is plain HTTP only when nothing in them says otherwise.
-///
-/// - Neither header: plain HTTP (no proxy says anything).
-/// - `X-Forwarded-Proto`, every line and every comma-separated value: each
-///   must be exactly `http` (in any case). One that is empty or anything
-///   else (`https`, `wss`, a typo) makes the request HTTPS.
-/// - `Forwarded`, every line ([`forwarded_is_plain_http`]): each must be
-///   well formed in every element and every parameter, whatever its name
-///   ([`forwarded_pair`]), no element may name a parameter twice (in any
-///   case), every `for`, `by` and `host` must hold a value RFC 7239 allows
-///   ([`forwarded_value_is_valid`]), and each `proto` it carries must be
-///   exactly `http`. A parameter that is no `name=value` (no `=`, an empty
-///   or impossible name or value, an empty element or `;` segment, a
-///   quoted-string left open or followed by more), a parameter named twice
-///   in one element, a `for`/`by` that is no node or a `host` that is no
-///   host, or a `proto` of any other scheme, makes the request HTTPS. A
-///   quoted-string left open would otherwise swallow what a proxy appended
-///   after it (`for="x` and then `, proto=https`), and a line that is not
-///   what RFC 7239 writes is not one to take a scheme from.
 pub(super) fn is_https_request(request: &Request) -> bool {
     request.headers().iter().any(|hdr| {
         let value = hdr.value.as_str();
-        if hdr.field.equiv("X-Forwarded-Proto") {
-            !value
+        (hdr.field.equiv("X-Forwarded-Proto")
+            && !value
                 .split(',')
-                .all(|scheme| scheme.trim().eq_ignore_ascii_case("http"))
-        } else if hdr.field.equiv("Forwarded") {
-            !forwarded_is_plain_http(value)
-        } else {
-            false
-        }
+                .all(|scheme| scheme.trim().eq_ignore_ascii_case("http")))
+            || (hdr.field.equiv("Forwarded") && !forwarded_is_plain_http(value))
     })
 }
 
-/// Whether one `Forwarded` header line (RFC 7239: comma-separated elements,
-/// one per proxy, each a semicolon-separated list of `name=value` pairs)
-/// says nothing but plain HTTP: every element of it does
-/// ([`forwarded_element_is_plain_http`]). A separator inside a
-/// quoted-string (`for="[2001:db8::1]:4711"`, or text made to look like a
-/// parameter) separates nothing. A well-formed line that names no `proto`
-/// at all says nothing about the scheme; an empty line, element or pair is
-/// not well formed.
 fn forwarded_is_plain_http(value: &str) -> bool {
     split_outside_quotes(value, ',')
         .is_some_and(|elements| elements.into_iter().all(forwarded_element_is_plain_http))
 }
 
-/// Whether one `Forwarded` element says nothing but plain HTTP: every pair
-/// of it is well formed ([`forwarded_pair`]), whatever its name; no name
-/// comes twice, in any case (RFC 7239 §4: which of the two a proxy meant
-/// cannot be told); each standardized value is one RFC 7239 allows
-/// ([`forwarded_value_is_valid`]); and its `proto`, if any, is `http`. The
-/// parameter's name and the scheme are case-insensitive, and the scheme
-/// may be a quoted-string.
 fn forwarded_element_is_plain_http(element: &str) -> bool {
     let Some(pairs) = split_outside_quotes(element, ';') else {
         return false;
@@ -432,11 +307,6 @@ fn forwarded_element_is_plain_http(element: &str) -> bool {
     })
 }
 
-/// Whether `value` is one RFC 7239 allows for the parameter `name` (in
-/// lower case): a node for `for` and `by` (§§5.1, 5.2,
-/// [`is_forwarded_node`]), a host for `host` (§5.3,
-/// [`is_forwarded_host`]). `proto` is read for its scheme alone, and a
-/// parameter RFC 7239 does not standardize takes any value.
 fn forwarded_value_is_valid(name: &str, value: &str) -> bool {
     match name {
         "for" | "by" => is_forwarded_node(value),
@@ -445,9 +315,6 @@ fn forwarded_value_is_valid(name: &str, value: &str) -> bool {
     }
 }
 
-/// `text` cut where its port would begin: after the closing `]` of one
-/// that opens with `[`, else at its first `:`. The second part is empty
-/// or begins with what follows.
 fn split_port(text: &str) -> (&str, &str) {
     let at = match text.find(']') {
         Some(end) if text.starts_with('[') => end + 1,
@@ -456,18 +323,12 @@ fn split_port(text: &str) -> (&str, &str) {
     text.split_at(at)
 }
 
-/// For `text` in `[` and `]`, whether what is inside is an IPv6 address;
-/// None for any other `text`.
 fn bracketed_ipv6(text: &str) -> Option<bool> {
     text.strip_prefix('[')
         .and_then(|inner| inner.strip_suffix(']'))
         .map(|inner| inner.parse::<Ipv6Addr>().is_ok())
 }
 
-/// RFC 7239 §6 `node = nodename [ ":" node-port ]`: the nodename an IPv4
-/// address, an IPv6 address in `[` and `]`, `unknown` or an obfuscated
-/// identifier (`_` and then letters, digits, `.`, `_`, `-`); the port a
-/// number of at most five digits that fits 16 bits, or an obfuscated one.
 fn is_forwarded_node(node: &str) -> bool {
     let (nodename, port) = split_port(node);
     let nodename_ok = bracketed_ipv6(nodename).unwrap_or_else(|| {
@@ -479,38 +340,30 @@ fn is_forwarded_node(node: &str) -> bool {
         && (port.is_empty()
             || port
                 .strip_prefix(':')
-                .is_some_and(|port| is_port(port) || is_obfuscated(port)))
+                .is_some_and(|p| is_port(p) || is_obfuscated(p)))
 }
 
-/// RFC 7239 §5.3, the `Host` syntax (RFC 7230 §5.4): `uri-host [ ":" port ]`,
-/// the host an IPv6 address in `[` and `]` or a registered name (RFC 3986:
-/// letters, digits, ``-._~!$&'()*+,;=`` and `%` with two hex digits), not
-/// empty; the port as [`is_port`] reads it.
 fn is_forwarded_host(host: &str) -> bool {
     let (uri_host, port) = split_port(host);
     bracketed_ipv6(uri_host).unwrap_or_else(|| is_reg_name(uri_host))
         && (port.is_empty() || port.strip_prefix(':').is_some_and(is_port))
 }
 
-/// `_` and then at least one letter, digit, `.`, `_` or `-` (RFC 7239 §6.3).
 fn is_obfuscated(text: &str) -> bool {
     text.strip_prefix('_').is_some_and(|rest| {
         !rest.is_empty()
             && rest
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     })
 }
 
-/// One to five digits whose number fits a port (at most 65535).
 fn is_port(text: &str) -> bool {
     (1..=5).contains(&text.len())
-        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && text.bytes().all(|b| b.is_ascii_digit())
         && text.parse::<u16>().is_ok()
 }
 
-/// A registered name (RFC 3986 `reg-name`), not empty: unreserved
-/// characters, sub-delims and percent-encoded octets.
 fn is_reg_name(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut at = 0;
@@ -522,19 +375,13 @@ fn is_reg_name(text: &str) -> bool {
             {
                 at += 3;
             }
-            byte if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&byte) => {
-                at += 1;
-            }
+            b if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&b) => at += 1,
             _ => return false,
         }
     }
     !bytes.is_empty()
 }
 
-/// `text` cut at each `separator` that is outside a quoted-string (`"` to
-/// `"`, a backslash inside taking the next character as it is). None when
-/// a quoted-string is left open at the end, or a backslash inside one takes
-/// nothing: what would have followed cannot be told from its contents.
 fn split_outside_quotes(text: &str, separator: char) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let (mut start, mut quoted, mut escaped) = (0, false, false);
@@ -557,40 +404,24 @@ fn split_outside_quotes(text: &str, separator: char) -> Option<Vec<&str>> {
     Some(parts)
 }
 
-/// One parameter of a `Forwarded` element as RFC 7239 writes it, its name
-/// and its value: `token "=" ( token / quoted-string )`, with nothing
-/// before, between or after them but the blanks around the whole pair. The
-/// value of a quoted-string is its contents, each quoted-pair the character
-/// it takes. None for anything else: no `=`, a name or a value that is
-/// empty or holds a character a token cannot (a blank, `:`, `"`), a
-/// quoted-string left open or followed by more.
 fn forwarded_pair(pair: &str) -> Option<(&str, String)> {
     let (name, value) = pair.trim_matches([' ', '\t']).split_once('=')?;
     let value = match value.strip_prefix('"') {
         Some(opened) => quoted_string_contents(opened)?,
-        None => Some(value)
-            .filter(|token| is_http_token(token))?
-            .to_string(),
+        None => Some(value).filter(|t| is_http_token(t))?.to_string(),
     };
     (is_http_token(name) && !value.is_empty()).then_some((name, value))
 }
 
-/// Whether `text` is an HTTP token (RFC 7230 `1*tchar`): a letter, a digit
-/// or one of ``!#$%&'*+-.^_`|~``, at least one.
 fn is_http_token(text: &str) -> bool {
     !text.is_empty()
         && text
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-/// The contents of a quoted-string (RFC 7230) whose opening quote was
-/// taken off `opened`: up to its closing quote, which nothing may follow,
-/// each quoted-pair the character it takes. None when it is left open, a
-/// backslash takes nothing, something follows the closing quote, or it
-/// holds a control character other than a tab.
 fn quoted_string_contents(opened: &str) -> Option<String> {
-    let text_char = |taken: &char| *taken == '\t' || !taken.is_control();
+    let text_char = |c: &char| *c == '\t' || !c.is_control();
     let mut contents = String::with_capacity(opened.len());
     let mut chars = opened.chars();
     loop {
@@ -602,32 +433,28 @@ fn quoted_string_contents(opened: &str) -> Option<String> {
     }
 }
 
-/// Builds an `HttpOnly; SameSite=Lax; Path=/` cookie header persisting the device token for 10 years.
-pub(super) fn build_device_cookie_header(token: &str, secure: bool) -> Option<Header> {
-    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic() && b != b';') {
-        return None;
-    }
-    let secure_attr = if secure { "; Secure" } else { "" };
+fn cookie_header(value: &str, max_age: u64, secure: bool) -> Option<Header> {
+    let sec = if secure { "; Secure" } else { "" };
     Header::from_bytes(
         "Set-Cookie",
         format!(
-            "{DEVICE_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={DEVICE_COOKIE_MAX_AGE_SECS}{secure_attr}"
+            "{DEVICE_COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{sec}"
         ),
     )
     .ok()
 }
 
-/// Builds a clearing `Set-Cookie` header (`Max-Age=0`) for logout, revocation, or rejected cookie cleanup.
-pub(super) fn build_clear_device_cookie_header(secure: bool) -> Header {
-    let secure_attr = if secure { "; Secure" } else { "" };
-    Header::from_bytes(
-        "Set-Cookie",
-        format!("{DEVICE_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}"),
-    )
-    .expect("static clear-cookie header is valid")
+pub(super) fn build_device_cookie_header(token: &str, secure: bool) -> Option<Header> {
+    (!token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic() && b != b';'))
+        .then(|| cookie_header(token, DEVICE_COOKIE_MAX_AGE_SECS, secure))
+        .flatten()
 }
 
-fn split_host_and_port(authority: &str) -> Option<(&str, Option<u16>)> {
+pub(super) fn build_clear_device_cookie_header(secure: bool) -> Header {
+    cookie_header("", 0, secure).expect("static clear-cookie header is valid")
+}
+
+pub(super) fn split_host_and_port(authority: &str) -> Option<(&str, Option<u16>)> {
     let trimmed = authority.trim();
     if trimmed.is_empty()
         || trimmed
@@ -638,27 +465,26 @@ fn split_host_and_port(authority: &str) -> Option<(&str, Option<u16>)> {
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
         let close = rest.find(']')?;
+        if close == 0 {
+            return None;
+        }
         let host = &trimmed[..=close + 1];
         let after = &rest[close + 1..];
-        if after.is_empty() {
-            return Some((host, None));
-        }
-        let port = after.strip_prefix(':')?.parse::<u16>().ok()?;
-        return Some((host, Some(port)));
+        return if after.is_empty() {
+            Some((host, None))
+        } else {
+            Some((host, Some(after.strip_prefix(':')?.parse::<u16>().ok()?)))
+        };
     }
     if let Some((host, port_raw)) = trimmed.rsplit_once(':') {
         if host.is_empty() || host.contains(':') {
             return None;
         }
-        let port = port_raw.parse::<u16>().ok()?;
-        return Some((host, Some(port)));
+        return Some((host, Some(port_raw.parse::<u16>().ok()?)));
     }
     Some((trimmed, None))
 }
 
-/// Whether a cookie-backed request comes from this server's own page: the
-/// CSRF check of every write a device cookie authorizes (a cookie is sent by
-/// the browser on its own, whichever page asks).
 pub(super) fn cookie_request_is_same_origin(request: &Request) -> bool {
     origin_names_host(
         header(request, "Host"),
@@ -667,12 +493,6 @@ pub(super) fn cookie_request_is_same_origin(request: &Request) -> bool {
     )
 }
 
-/// Whether `Origin` is present and names `Host`. A request handled as HTTPS
-/// (`https_request`, [`is_https_request`]) is its own page's only from an
-/// `https://` origin: an `http://` origin of the same host is a page anyone
-/// on the network path can have written. A request with no scheme forwarded
-/// at all takes either scheme, so a TLS proxy that forwards none (and a
-/// `Host` without `:443`) still serves its own page.
 pub(super) fn origin_names_host(
     host: Option<&str>,
     origin: Option<&str>,
@@ -684,78 +504,67 @@ pub(super) fn origin_names_host(
     let Some((host_name, host_port)) = split_host_and_port(host_raw) else {
         return false;
     };
-    let origin_trimmed = origin_raw.trim();
-    let (default_port, origin_auth) =
-        if origin_trimmed.len() >= 8 && origin_trimmed[..8].eq_ignore_ascii_case("https://") {
-            (443_u16, &origin_trimmed[8..])
-        } else if !https_request
-            && origin_trimmed.len() >= 7
-            && origin_trimmed[..7].eq_ignore_ascii_case("http://")
-        {
-            (80_u16, &origin_trimmed[7..])
-        } else {
-            return false;
-        };
+    let Some((scheme, origin_auth)) = origin_raw.trim().split_once("://") else {
+        return false;
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443_u16
+    } else if !https_request && scheme.eq_ignore_ascii_case("http") {
+        80_u16
+    } else {
+        return false;
+    };
     let Some((origin_name, origin_explicit_port)) = split_host_and_port(origin_auth) else {
         return false;
     };
-    if !host_name.eq_ignore_ascii_case(origin_name) {
-        return false;
-    }
-    let effective_origin_port = origin_explicit_port.unwrap_or(default_port);
-    match host_port {
-        Some(port) => port == effective_origin_port,
-        None => effective_origin_port == default_port,
-    }
+    let effective = origin_explicit_port.unwrap_or(default_port);
+    host_name.eq_ignore_ascii_case(origin_name)
+        && host_port.map_or(effective == default_port, |port| port == effective)
 }
 
-/// Infers a readable default device label from an HTTP `User-Agent` header.
 pub(super) fn infer_device_label(user_agent: Option<&str>) -> String {
     let Some(ua) = user_agent else {
         return "Web Browser".to_string();
     };
     let lower = ua.to_ascii_lowercase();
-    let os = if lower.contains("ipad") {
-        "iPad"
-    } else if lower.contains("iphone") {
-        "iPhone"
-    } else if lower.contains("android") {
-        "Android"
-    } else if lower.contains("macintosh") || lower.contains("mac os x") {
-        "macOS"
-    } else if lower.contains("windows") {
-        "Windows"
-    } else if lower.contains("linux") {
-        "Linux"
-    } else {
-        "Web"
-    };
-    let client = if lower.contains("edg/") || lower.contains("edgios/") || lower.contains("edga/") {
-        "Edge"
-    } else if lower.contains("opr/") || lower.contains("opera") {
-        "Opera"
-    } else if lower.contains("firefox/") || lower.contains("fxios/") {
-        "Firefox"
-    } else if lower.contains("chrome/") || lower.contains("crios/") {
-        "Chrome"
-    } else if lower.contains("safari/") {
-        "Safari"
-    } else if lower.contains("curl/") {
-        "curl"
-    } else if lower.contains("okhttp") || lower.contains("dart/") {
-        "App"
-    } else {
-        return if os == "Web" {
-            "Web Browser".to_string()
-        } else {
-            os.to_string()
-        };
-    };
-    format!("{os} · {client}")
+    let os = [
+        (&["ipad"][..], "iPad"),
+        (&["iphone"], "iPhone"),
+        (&["android"], "Android"),
+        (&["macintosh", "mac os x"], "macOS"),
+        (&["windows"], "Windows"),
+        (&["linux"], "Linux"),
+    ]
+    .iter()
+    .find_map(|(pats, label)| pats.iter().any(|p| lower.contains(p)).then_some(*label))
+    .unwrap_or("Web");
+    let client = [
+        (&["edg/", "edgios/", "edga/"][..], "Edge"),
+        (&["opr/", "opera"], "Opera"),
+        (&["firefox/", "fxios/"], "Firefox"),
+        (&["chrome/", "crios/"], "Chrome"),
+        (&["safari/"], "Safari"),
+        (&["curl/"], "curl"),
+        (&["okhttp", "dart/"], "App"),
+    ]
+    .iter()
+    .find_map(|(pats, label)| pats.iter().any(|p| lower.contains(p)).then_some(*label));
+    match client {
+        Some(client) => format!("{os} · {client}"),
+        None if os == "Web" => "Web Browser".to_string(),
+        None => os.to_string(),
+    }
 }
 
-/// The store's own answer for a token hash: the active device holding it,
-/// `Ok(None)` when none does, `Err` when the store did not answer.
+struct StoreUnavailable;
+
+fn is_broken_store(err: &spawn_core::port::StoreError) -> bool {
+    matches!(
+        err,
+        spawn_core::port::StoreError::Backend(_) | spawn_core::port::StoreError::Unreachable(_)
+    )
+}
+
 fn store_verify_device(
     shared: &Shared,
     token_hash: &str,
@@ -764,7 +573,6 @@ fn store_verify_device(
     if let Some(test_store) = &shared.test_devices {
         return Ok(test_store.verify(token_hash));
     }
-
     let Ok(Some(pools)) = &shared.pools else {
         return Err(StoreUnavailable);
     };
@@ -772,26 +580,14 @@ fn store_verify_device(
         .reader
         .checkout_verified()
         .map_err(|_| StoreUnavailable)?;
-    slot.verify_device_token(token_hash).map_err(|err| {
-        if matches!(
-            err,
-            spawn_core::port::StoreError::Backend(_) | spawn_core::port::StoreError::Unreachable(_)
-        ) {
+    slot.verify_device_token(token_hash).map_err(|e| {
+        if is_broken_store(&e) {
             slot.mark_broken();
         }
         StoreUnavailable
     })
 }
 
-/// The store gave no answer about a device token.
-struct StoreUnavailable;
-
-/// Verifies a `sd1.` device credential, from where `lookup` says. The store's
-/// answer replaces whatever the cache held for the token: a device it finds
-/// is cached, one it does not find is dropped from the cache, so a token the
-/// store has refused once is not served from the cache afterwards, nor put
-/// back by a verification that asked the store before the refusal
-/// ([`DeviceAuthCache`]).
 pub(super) fn verify_device_credential(
     raw_token: &str,
     shared: &Shared,
@@ -809,9 +605,6 @@ pub(super) fn verify_device_credential(
     let record = if let Some(record) = cached {
         record
     } else {
-        // Read before the store is asked: an answer the store gave before
-        // it refused this token to another request, or before a device
-        // changed, is not cached.
         let started = shared.device_cache.generation();
         match store_verify_device(shared, &token_hash) {
             Ok(Some(record)) => {
@@ -830,24 +623,35 @@ pub(super) fn verify_device_credential(
     DeviceVerdict::Active(AuthPrincipal::from_device_record(&record, via_cookie))
 }
 
-/// Re-checks a device token's hash at WebSocket ticket redemption (issue #452 2A).
-///
-/// A ticket minted for a `sd1.` principal stores the credential's sha256 hash;
-/// the ticket itself carries no credential, so redemption asks the store whether
-/// that device is still active (not revoked). Returns `Ok(true)` when an active
-/// device holds the hash, `Ok(false)` when none does, and `Err(())` when the
-/// store did not answer: the attach path fails closed on `Err`.
 pub(super) fn device_hash_still_active(shared: &Shared, token_hash: &str) -> Result<bool, ()> {
-    match store_verify_device(shared, token_hash) {
-        Ok(Some(_)) => Ok(true),
-        Ok(None) => Ok(false),
-        Err(StoreUnavailable) => Err(()),
-    }
+    store_verify_device(shared, token_hash)
+        .map(|r| r.is_some())
+        .map_err(|_| ())
 }
 
 fn no_store_json(status: u16, body: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
-    let cache = Header::from_bytes("Cache-Control", "no-store").expect("static header is valid");
-    json_response(status, body).with_header(cache)
+    json_response(status, body).with_header(super::static_header("Cache-Control", "no-store"))
+}
+
+fn respond_no_store(
+    request: Request,
+    result: Result<Response<std::io::Cursor<Vec<u8>>>, (u16, String)>,
+) -> Result<(), String> {
+    let resp = result.unwrap_or_else(|(s, msg)| no_store_json(s, &json!({ "error": msg })));
+    request.respond(resp).map_err(err)
+}
+
+fn handle_method_no_store(
+    mut request: Request,
+    expected: &Method,
+    allow: &'static str,
+    f: impl FnOnce(&mut Request) -> Result<Response<std::io::Cursor<Vec<u8>>>, (u16, String)>,
+) -> Result<(), String> {
+    if request.method() != expected {
+        return respond_no_store(request, Ok(not_allowed(allow)));
+    }
+    let res = f(&mut request);
+    respond_no_store(request, res)
 }
 
 fn map_device_error(err: DeviceTokenError) -> (u16, String) {
@@ -864,96 +668,35 @@ fn with_device_human<T>(
     op: impl FnOnce(&spawn_postgres::PostgresStore) -> Result<T, DeviceTokenError>,
 ) -> Result<T, (u16, String)> {
     let conn = checkout_human(shared)?;
-    match op(&conn) {
-        Ok(val) => Ok(val),
-        Err(err) => {
-            if matches!(
-                &err,
-                DeviceTokenError::Store(
-                    spawn_core::port::StoreError::Backend(_)
-                        | spawn_core::port::StoreError::Unreachable(_)
-                )
-            ) {
-                conn.mark_broken();
-            }
-            Err(map_device_error(err))
+    op(&conn).map_err(|e| {
+        if let DeviceTokenError::Store(ref store_err) = e
+            && is_broken_store(store_err)
+        {
+            conn.mark_broken();
         }
-    }
-}
-
-fn store_create_device(
-    shared: &Shared,
-    params: &CreateDeviceTokenParams<'_>,
-) -> Result<DeviceTokenRecord, (u16, String)> {
-    #[cfg(test)]
-    if let Some(test_store) = &shared.test_devices {
-        let rec = test_store.create(params).map_err(map_device_error)?;
-        shared.device_cache.invalidate_all();
-        return Ok(rec);
-    }
-    let rec = with_device_human(shared, |store| store.human_create_device_token(params))?;
-    shared.device_cache.invalidate_all();
-    Ok(rec)
-}
-
-fn store_list_devices(
-    shared: &Shared,
-    include_revoked: bool,
-) -> Result<Vec<DeviceTokenRecord>, (u16, String)> {
-    #[cfg(test)]
-    if let Some(test_store) = &shared.test_devices {
-        return Ok(test_store.list(include_revoked));
-    }
-    with_device_human(shared, |store| {
-        store.human_list_device_tokens(include_revoked)
+        map_device_error(e)
     })
 }
 
-fn store_touch_ua(
-    shared: &Shared,
-    id: &str,
-    ua: Option<&str>,
-) -> Result<DeviceTokenRecord, (u16, String)> {
-    #[cfg(test)]
-    if let Some(test_store) = &shared.test_devices {
-        let rec = test_store.touch_ua(id, ua).map_err(map_device_error)?;
-        shared.device_cache.invalidate_all();
-        return Ok(rec);
-    }
-    let rec = with_device_human(shared, |store| store.human_touch_device_token_ua(id, ua))?;
-    shared.device_cache.invalidate_all();
-    Ok(rec)
-}
-
-fn store_rename_device(
-    shared: &Shared,
-    id: &str,
-    label: &str,
-) -> Result<DeviceTokenRecord, (u16, String)> {
-    #[cfg(test)]
-    if let Some(test_store) = &shared.test_devices {
-        let rec = test_store.rename(id, label).map_err(map_device_error)?;
-        shared.device_cache.invalidate_all();
-        return Ok(rec);
-    }
-    let rec = with_device_human(shared, |store| store.human_rename_device_token(id, label))?;
-    shared.device_cache.invalidate_all();
-    Ok(rec)
+macro_rules! mutate_device {
+    ($shared:expr, |$t:ident| $test_expr:expr, |$s:ident| $pg_expr:expr) => {{
+        #[cfg(test)]
+        let rec = match &$shared.test_devices {
+            Some($t) => $test_expr.map_err(map_device_error),
+            None => with_device_human($shared, |$s| $pg_expr),
+        }?;
+        #[cfg(not(test))]
+        let rec = with_device_human($shared, |$s| $pg_expr)?;
+        $shared.device_cache.invalidate_all();
+        Ok::<_, (u16, String)>(rec)
+    }};
 }
 
 fn store_revoke_device(shared: &Shared, id: &str) -> Result<DeviceTokenRecord, (u16, String)> {
-    #[cfg(test)]
-    if let Some(test_store) = &shared.test_devices {
-        let rec = test_store.revoke(id).map_err(map_device_error)?;
-        shared.device_cache.invalidate_all();
-        return Ok(rec);
-    }
-    let rec = with_device_human(shared, |store| store.human_revoke_device_token(id))?;
-    shared.device_cache.invalidate_all();
-    Ok(rec)
+    mutate_device!(shared, |t| t.revoke(id), |s| s
+        .human_revoke_device_token(id))
 }
 
-/// Closed out-of-table `/api/auth/*` routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AuthRoute<'a> {
     Session,
@@ -973,36 +716,26 @@ pub(super) fn parse_auth_route(path: &str) -> Option<AuthRoute<'_>> {
         _ => {
             let rest = path.strip_prefix("/api/auth/devices/")?;
             if let Some(id) = rest.strip_suffix("/revoke") {
-                if !id.is_empty() && !id.contains('/') {
-                    return Some(AuthRoute::DeviceRevoke { id });
-                }
-                return None;
+                return (!id.is_empty() && !id.contains('/'))
+                    .then_some(AuthRoute::DeviceRevoke { id });
             }
-            if !rest.is_empty() && !rest.contains('/') {
-                return Some(AuthRoute::DeviceItem { id: rest });
-            }
-            None
+            (!rest.is_empty() && !rest.contains('/')).then_some(AuthRoute::DeviceItem { id: rest })
         }
     }
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct BindDeviceBody {
-    #[serde(default)]
     label: Option<String>,
-    #[serde(default)]
     role: Option<String>,
-    #[serde(default)]
     set_cookie: Option<bool>,
-    #[serde(default)]
     mint_new: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct LogoutBody {
-    #[serde(default)]
     revoke_current: Option<bool>,
 }
 
@@ -1016,74 +749,42 @@ fn parse_optional_json<T: for<'de> Deserialize<'de> + Default>(
     request: &mut Request,
     what: &str,
 ) -> Result<T, (u16, String)> {
-    let ct = header(request, "Content-Type").map(str::to_string);
-    if ct.is_some() && !is_json(ct.as_deref()) {
-        return Err((
-            415,
-            format!("{what} expects Content-Type: application/json"),
-        ));
-    }
-    let body = read_body(request)?;
+    let body = super::read_optional_json_bytes(
+        request,
+        what,
+        &format!("{what} expects Content-Type: application/json"),
+    )?;
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(T::default());
-    }
-    if !is_json(ct.as_deref()) {
-        return Err((
-            415,
-            format!("{what} expects Content-Type: application/json when sending a body"),
-        ));
     }
     serde_json::from_slice(&body)
         .map_err(|err| (400, format!("{BAD_REQUEST}invalid {what} JSON: {err}")))
 }
 
-/// Handles `POST /api/auth/logout` cleanly even when unauthenticated/revoked so stale cookies always clear.
-pub(super) fn handle_logout(
-    mut request: Request,
-    query: &str,
-    shared: &Shared,
-) -> Result<(), String> {
-    if *request.method() != Method::Post {
-        return request
-            .respond(not_allowed("POST"))
-            .map_err(|e| e.to_string());
-    }
-    let body: LogoutBody = match parse_optional_json(&mut request, "logout request") {
-        Ok(b) => b,
-        Err((status, msg)) => {
-            return request
-                .respond(no_store_json(status, &json!({ "error": msg })))
-                .map_err(|e| e.to_string());
-        }
-    };
-    let secure = is_https_request(&request);
-    let clear_cookie = build_clear_device_cookie_header(secure);
-
-    let revoke_requested = body.revoke_current.unwrap_or(false);
-    let mut revoked = false;
-    if revoke_requested
-        && let Ok(principal) = super::access(&request, query, shared, DeviceLookup::Cached)
-        && let Some(device_id) = principal.device_id()
-    {
-        if principal.is_cookie_auth() && !cookie_request_is_same_origin(&request) {
-            return request
-                .respond(no_store_json(
+pub(super) fn handle_logout(request: Request, query: &str, shared: &Shared) -> Result<(), String> {
+    handle_method_no_store(request, &Method::Post, "POST", |request| {
+        let body: LogoutBody = parse_optional_json(request, "logout request")?;
+        let clear_cookie = build_clear_device_cookie_header(is_https_request(request));
+        let mut revoked = false;
+        if body.revoke_current.unwrap_or(false)
+            && let Ok(principal) = super::access(request, query, shared, DeviceLookup::Cached)
+            && let Some(device_id) = principal.device_id()
+        {
+            if principal.is_cookie_auth() && !cookie_request_is_same_origin(request) {
+                return Err((
                     403,
-                    &json!({ "error": "forbidden: cookie logout revoke requires same-origin" }),
-                ))
-                .map_err(|e| e.to_string());
+                    "forbidden: cookie logout revoke requires same-origin".to_string(),
+                ));
+            }
+            revoked = store_revoke_device(shared, device_id).is_ok();
         }
-        if store_revoke_device(shared, device_id).is_ok() {
-            revoked = true;
-        }
-    }
-    let response = no_store_json(200, &json!({ "signed_out": true, "revoked": revoked }))
-        .with_header(clear_cookie);
-    request.respond(response).map_err(|e| e.to_string())
+        Ok(
+            no_store_json(200, &json!({ "signed_out": true, "revoked": revoked }))
+                .with_header(clear_cookie),
+        )
+    })
 }
 
-/// Handles `/api/auth/session`, `/api/auth/device/bind`, `/api/auth/devices`,
-/// `PATCH /api/auth/devices/<id>`, and `POST /api/auth/devices/<id>/revoke`.
 pub(super) fn respond_auth_route(
     request: Request,
     route: AuthRoute<'_>,
@@ -1095,9 +796,7 @@ pub(super) fn respond_auth_route(
         AuthRoute::Logout => handle_logout(request, query, shared),
         AuthRoute::Session => {
             if !matches!(request.method(), Method::Get | Method::Head) {
-                return request
-                    .respond(not_allowed("GET"))
-                    .map_err(|e| e.to_string());
+                return respond_no_store(request, Ok(not_allowed("GET")));
             }
             let device = match access {
                 AuthPrincipal::DeviceOperator {
@@ -1105,67 +804,52 @@ pub(super) fn respond_auth_route(
                 }
                 | AuthPrincipal::DeviceViewer {
                     device_id, label, ..
-                } => Some(json!({
-                    "id": device_id,
-                    "label": label,
-                    "role": access.role_name(),
-                })),
+                } => Some(json!({ "id": device_id, "label": label, "role": access.role_name() })),
                 _ => None,
             };
             let body = json!({
-                "authenticated": true,
-                "principal": access.principal_name(),
-                "role": access.role_name(),
-                "can_mutate": access.can_mutate(),
+                "authenticated": true, "principal": access.principal_name(),
+                "role": access.role_name(), "can_mutate": access.can_mutate(),
                 "persistent": access.credential_expires_at_ms().is_none(),
                 "expires_at_ms": access.credential_expires_at_ms(),
-                "cookie_bound": access.is_cookie_auth(),
-                "device": device,
+                "cookie_bound": access.is_cookie_auth(), "device": device,
             });
-            request
-                .respond(no_store_json(200, &body))
-                .map_err(|e| e.to_string())
+            respond_no_store(request, Ok(no_store_json(200, &body)))
         }
         AuthRoute::Bind => handle_bind_device(request, query, access, shared),
         AuthRoute::Devices => {
             if !matches!(request.method(), Method::Get | Method::Head) {
-                return request
-                    .respond(not_allowed("GET"))
-                    .map_err(|e| e.to_string());
+                return respond_no_store(request, Ok(not_allowed("GET")));
             }
             if !access.can_mutate() {
                 return refuse_readonly_mutation(request);
             }
-            let include_revoked = match super::parse_agents_all_query(query) {
-                Ok(v) => v,
-                Err(msg) => {
-                    return request
-                        .respond(no_store_json(400, &json!({ "error": msg })))
-                        .map_err(|e| e.to_string());
-                }
-            };
-            match store_list_devices(shared, include_revoked) {
-                Ok(devices) => {
-                    let current_id = access.device_id();
-                    let list: Vec<Value> = devices
-                        .into_iter()
-                        .map(|d| {
-                            let is_current = current_id == Some(d.id.as_str());
-                            let mut val = json!(d);
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert("is_current".to_string(), json!(is_current));
-                            }
-                            val
-                        })
-                        .collect();
-                    request
-                        .respond(no_store_json(200, &json!({ "devices": list })))
-                        .map_err(|e| e.to_string())
-                }
-                Err((status, msg)) => request
-                    .respond(no_store_json(status, &json!({ "error": msg })))
-                    .map_err(|e| e.to_string()),
-            }
+            let result = (|| -> Result<_, (u16, String)> {
+                let include_revoked =
+                    super::parse_agents_all_query(query).map_err(|msg| (400, msg))?;
+                #[cfg(test)]
+                let devices = match &shared.test_devices {
+                    Some(t) => t.list(include_revoked),
+                    None => {
+                        with_device_human(shared, |s| s.human_list_device_tokens(include_revoked))?
+                    }
+                };
+                #[cfg(not(test))]
+                let devices =
+                    with_device_human(shared, |s| s.human_list_device_tokens(include_revoked))?;
+                let current_id = access.device_id();
+                let list: Vec<Value> = devices
+                    .into_iter()
+                    .map(|d| {
+                        let is_current = current_id == Some(d.id.as_str());
+                        let mut val = json!(d);
+                        set_field(&mut val, "is_current", json!(is_current));
+                        val
+                    })
+                    .collect();
+                Ok(no_store_json(200, &json!({ "devices": list })))
+            })();
+            respond_no_store(request, result)
         }
         AuthRoute::DeviceItem { id } => handle_rename_device(request, id, access, shared),
         AuthRoute::DeviceRevoke { id } => handle_revoke_device(request, id, access, shared),
@@ -1179,56 +863,40 @@ fn handle_bind_device(
     shared: &Shared,
 ) -> Result<(), String> {
     if *request.method() != Method::Post {
-        return request
-            .respond(not_allowed("POST"))
-            .map_err(|e| e.to_string());
+        return respond_no_store(request, Ok(not_allowed("POST")));
     }
     if matches!(access, AuthPrincipal::ReadOnlyViewer { .. }) {
         return refuse_readonly_mutation(request);
     }
-    if access.is_cookie_auth() && !cookie_request_is_same_origin(&request) {
-        return request
-            .respond(no_store_json(
+    let pre = (|| -> Result<BindDeviceBody, (u16, String)> {
+        if access.is_cookie_auth() && !cookie_request_is_same_origin(&request) {
+            return Err((
                 403,
-                &json!({ "error": "forbidden: cookie-backed device bind requires same-origin" }),
-            ))
-            .map_err(|e| e.to_string());
-    }
-    if matches!(access, AuthPrincipal::LocalOwner)
-        && let Err((status, msg)) =
-            authorize_mutation_request(&request, access, shared, "device bind")
-    {
-        return request
-            .respond(no_store_json(status, &json!({ "error": msg })))
-            .map_err(|e| e.to_string());
-    }
-
-    let body: BindDeviceBody = match parse_optional_json(&mut request, "device bind") {
-        Ok(b) => b,
-        Err((status, msg)) => {
-            return request
-                .respond(no_store_json(status, &json!({ "error": msg })))
-                .map_err(|e| e.to_string());
+                "forbidden: cookie-backed device bind requires same-origin".to_string(),
+            ));
         }
+        if matches!(access, AuthPrincipal::LocalOwner) {
+            authorize_mutation_request(&request, access, shared, "device bind")?;
+        }
+        parse_optional_json(&mut request, "device bind")
+    })();
+    let body = match pre {
+        Ok(b) => b,
+        Err(err) => return respond_no_store(request, Err(err)),
     };
-
-    // If caller already authenticated with a persistent `sd1.` device token and did NOT request minting a separate one,
-    // bind that existing credential into the browser's HttpOnly cookie cleanly (works for both operator and viewer `sd1.` links!).
     if !body.mint_new.unwrap_or(false)
         && let Some(device_id) = access.device_id()
     {
-        return bind_existing_device_cookie(request, query, &body, device_id, access, shared);
+        let res = bind_existing_device_cookie(&request, query, &body, device_id, access, shared);
+        return respond_no_store(request, res);
     }
-
     if !access.can_mutate() {
         return refuse_readonly_mutation(request);
     }
-
-    mint_new_device_cookie(request, &body, shared)
+    let res = mint_new_device_cookie(&request, &body, shared);
+    respond_no_store(request, res)
 }
 
-/// The `Set-Cookie` header carrying `raw_token`, when the bind asked for the
-/// cookie (`set_cookie` omitted or `true`) and the token fits one.
 fn requested_device_cookie(
     request: &Request,
     body: &BindDeviceBody,
@@ -1241,73 +909,52 @@ fn requested_device_cookie(
 }
 
 fn bind_existing_device_cookie(
-    request: Request,
+    request: &Request,
     query: &str,
     body: &BindDeviceBody,
     device_id: &str,
     access: &AuthPrincipal,
     shared: &Shared,
-) -> Result<(), String> {
+) -> Result<Response<std::io::Cursor<Vec<u8>>>, (u16, String)> {
     if let Some(requested_role) = body.role.as_deref()
         && DeviceTokenRole::parse(requested_role)
             .map(DeviceTokenRole::as_str)
             .ok()
             != Some(access.role_name())
     {
-        return request
-            .respond(no_store_json(
-                403,
-                &json!({ "error": "cannot change role when binding an existing device token" }),
-            ))
-            .map_err(|e| e.to_string());
+        return Err((
+            403,
+            "cannot change role when binding an existing device token".to_string(),
+        ));
     }
-    let cookie = presented_token(&request, query)
-        .or_else(|| extract_device_cookie(&request))
-        .and_then(|raw| requested_device_cookie(&request, body, raw));
-    let device = match store_touch_ua(shared, device_id, header(&request, "User-Agent")) {
-        Ok(d) => d,
-        Err((status, msg)) => {
-            return request
-                .respond(no_store_json(status, &json!({ "error": msg })))
-                .map_err(|e| e.to_string());
-        }
-    };
+    let cookie = presented_token(request, query)
+        .or_else(|| extract_device_cookie(request))
+        .and_then(|raw| requested_device_cookie(request, body, raw));
+    let ua = header(request, "User-Agent");
+    let device = mutate_device!(shared, |t| t.touch_ua(device_id, ua), |s| s
+        .human_touch_device_token_ua(device_id, ua))?;
     let resp = no_store_json(
         200,
-        &json!({
-            "device": device,
-            "reused": true,
-            "cookie_bound": cookie.is_some(),
-        }),
+        &json!({ "device": device, "reused": true, "cookie_bound": cookie.is_some() }),
     );
-    request
-        .respond(match cookie {
-            Some(header) => resp.with_header(header),
-            None => resp,
-        })
-        .map_err(|e| e.to_string())
+    Ok(match cookie {
+        Some(hdr) => resp.with_header(hdr),
+        None => resp,
+    })
 }
 
 fn mint_new_device_cookie(
-    request: Request,
+    request: &Request,
     body: &BindDeviceBody,
     shared: &Shared,
-) -> Result<(), String> {
+) -> Result<Response<std::io::Cursor<Vec<u8>>>, (u16, String)> {
     let role = match body.role.as_deref() {
-        Some(raw) => match DeviceTokenRole::parse(raw) {
-            Ok(r) => r,
-            Err(msg) => {
-                return request
-                    .respond(no_store_json(
-                        400,
-                        &json!({ "error": format!("{BAD_REQUEST}{msg}") }),
-                    ))
-                    .map_err(|e| e.to_string());
-            }
-        },
+        Some(raw) => {
+            DeviceTokenRole::parse(raw).map_err(|msg| (400, format!("{BAD_REQUEST}{msg}")))?
+        }
         None => DeviceTokenRole::Operator,
     };
-    let ua_header = header(&request, "User-Agent").map(str::to_string);
+    let ua_header = header(request, "User-Agent").map(str::to_string);
     let label = body
         .label
         .as_deref()
@@ -1317,153 +964,76 @@ fn mint_new_device_cookie(
             || infer_device_label(ua_header.as_deref()),
             ToString::to_string,
         );
-
-    let (device_id, raw_token, token_hash) = match mint_device_token() {
-        Ok(parts) => parts,
-        Err(msg) => {
-            return request
-                .respond(no_store_json(500, &json!({ "error": msg })))
-                .map_err(|e| e.to_string());
-        }
+    let (device_id, raw_token, token_hash) = mint_device_token().map_err(|msg| (500, msg))?;
+    let params = CreateDeviceTokenParams {
+        id: &device_id,
+        label: &label,
+        role,
+        token_hash: &token_hash,
+        user_agent: ua_header.as_deref(),
     };
-    let record = match store_create_device(
-        shared,
-        &CreateDeviceTokenParams {
-            id: &device_id,
-            label: &label,
-            role,
-            token_hash: &token_hash,
-            user_agent: ua_header.as_deref(),
-        },
-    ) {
-        Ok(rec) => rec,
-        Err((status, msg)) => {
-            return request
-                .respond(no_store_json(status, &json!({ "error": msg })))
-                .map_err(|e| e.to_string());
-        }
-    };
-    // The new secret leaves the server in one place only: the `HttpOnly`
-    // cookie when one is bound (no script, log or proxy that reads the body
-    // sees it), else, once, this body (a portable pairing credential).
-    let cookie = requested_device_cookie(&request, body, &raw_token);
+    let record = mutate_device!(shared, |t| t.create(&params), |s| s
+        .human_create_device_token(&params))?;
+    let cookie = requested_device_cookie(request, body, &raw_token);
     let mut answer = json!({
-        "device": record,
-        "reused": false,
-        "cookie_bound": cookie.is_some(),
+        "device": record, "reused": false, "cookie_bound": cookie.is_some(),
     });
-    let resp = if let Some(header) = cookie {
-        no_store_json(201, &answer).with_header(header)
+    Ok(if let Some(hdr) = cookie {
+        no_store_json(201, &answer).with_header(hdr)
     } else {
         answer["token"] = json!(&*raw_token);
         no_store_json(201, &answer)
-    };
-    request.respond(resp).map_err(|e| e.to_string())
+    })
 }
 
 fn handle_rename_device(
-    mut request: Request,
+    request: Request,
     id: &str,
     access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
-    if *request.method() != Method::Patch {
-        return request
-            .respond(not_allowed("PATCH"))
-            .map_err(|e| e.to_string());
-    }
-    if let Err((status, msg)) =
-        authorize_mutation_request(&request, access, shared, "device rename")
-    {
-        return request
-            .respond(no_store_json(status, &json!({ "error": msg })))
-            .map_err(|e| e.to_string());
-    }
-    if !is_json(header(&request, "Content-Type")) {
-        return request
-            .respond(no_store_json(
+    handle_method_no_store(request, &Method::Patch, "PATCH", |request| {
+        authorize_mutation_request(request, access, shared, "device rename")?;
+        if !is_json(header(request, "Content-Type")) {
+            return Err((
                 415,
-                &json!({ "error": "device rename expects Content-Type: application/json" }),
-            ))
-            .map_err(|e| e.to_string());
-    }
-    let body = match read_body(&mut request) {
-        Ok(b) => b,
-        Err((status, msg)) => {
-            return request
-                .respond(no_store_json(status, &json!({ "error": msg })))
-                .map_err(|e| e.to_string());
+                "device rename expects Content-Type: application/json".to_string(),
+            ));
         }
-    };
-    let parsed: RenameDeviceBody = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(err) => {
-            return request
-                .respond(no_store_json(
-                    400,
-                    &json!({ "error": format!("{BAD_REQUEST}invalid rename payload: {err}") }),
-                ))
-                .map_err(|e| e.to_string());
-        }
-    };
-    match store_rename_device(shared, id, &parsed.label) {
-        Ok(device) => request
-            .respond(no_store_json(200, &json!({ "device": device })))
-            .map_err(|e| e.to_string()),
-        Err((status, msg)) => request
-            .respond(no_store_json(status, &json!({ "error": msg })))
-            .map_err(|e| e.to_string()),
-    }
+        let body = read_body(request)?;
+        let parsed: RenameDeviceBody = serde_json::from_slice(&body)
+            .map_err(|err| (400, format!("{BAD_REQUEST}invalid rename payload: {err}")))?;
+        let device = mutate_device!(shared, |t| t.rename(id, &parsed.label), |s| s
+            .human_rename_device_token(id, &parsed.label))?;
+        Ok(no_store_json(200, &json!({ "device": device })))
+    })
 }
 
 fn handle_revoke_device(
-    mut request: Request,
+    request: Request,
     id: &str,
     access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
-    if *request.method() != Method::Post {
-        return request
-            .respond(not_allowed("POST"))
-            .map_err(|e| e.to_string());
-    }
-    if let Err((status, msg)) =
-        authorize_mutation_request(&request, access, shared, "device revoke")
-    {
-        return request
-            .respond(no_store_json(status, &json!({ "error": msg })))
-            .map_err(|e| e.to_string());
-    }
-    let ct = header(&request, "Content-Type").map(str::to_string);
-    if ct.is_some() && !is_json(ct.as_deref()) {
-        return request
-            .respond(no_store_json(
+    handle_method_no_store(request, &Method::Post, "POST", |request| {
+        authorize_mutation_request(request, access, shared, "device revoke")?;
+        let ct = header(request, "Content-Type").map(str::to_string);
+        if ct.is_some() && !is_json(ct.as_deref()) {
+            return Err((
                 415,
-                &json!({ "error": "device revoke expects no body or Content-Type: application/json" }),
-            ))
-            .map_err(|e| e.to_string());
-    }
-    if let Err((status, msg)) = read_body(&mut request) {
-        return request
-            .respond(no_store_json(status, &json!({ "error": msg })))
-            .map_err(|e| e.to_string());
-    }
-    match store_revoke_device(shared, id) {
-        Ok(device) => {
-            let mut resp = no_store_json(200, &json!({ "device": device }));
-            if access.device_id() == Some(id) && access.is_cookie_auth() {
-                resp =
-                    resp.with_header(build_clear_device_cookie_header(is_https_request(&request)));
-            }
-            request.respond(resp).map_err(|e| e.to_string())
+                "device revoke expects no body or Content-Type: application/json".to_string(),
+            ));
         }
-        Err((status, msg)) => request
-            .respond(no_store_json(status, &json!({ "error": msg })))
-            .map_err(|e| e.to_string()),
-    }
+        read_body(request)?;
+        let device = store_revoke_device(shared, id)?;
+        let mut resp = no_store_json(200, &json!({ "device": device }));
+        if access.device_id() == Some(id) && access.is_cookie_auth() {
+            resp = resp.with_header(build_clear_device_cookie_header(is_https_request(request)));
+        }
+        Ok(resp)
+    })
 }
 
-/// CLI entrypoint for `spawn serve device-token [--label <name>] [--role operator|viewer] [--json]`.
 pub(super) fn device_token_cli(flags: &crate::Flags) -> Result<i32, String> {
     if let Some(unknown) = flags
         .names()
@@ -1502,11 +1072,7 @@ pub(super) fn device_token_cli(flags: &crate::Flags) -> Result<i32, String> {
         })
         .map_err(|err| format!("create device token: {err}"))?;
     if flags.switch("json") {
-        let payload = json!({
-            "device": record,
-            "token": &*raw_token,
-        });
-        println!("{payload}");
+        println!("{}", json!({ "device": record, "token": &*raw_token }));
     } else {
         println!("{}", &*raw_token);
     }

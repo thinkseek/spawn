@@ -1,15 +1,4 @@
-//! Pacing (section 2.6): token buckets per source address and per
-//! `node_id`, 200 requests per 10 s for the API verbs and 2000 per 10 s for
-//! artifacts, CAS batch endpoints and the registry manifest (a job fetches
-//! several). Over it: `429 busy`, signed.
-//!
-//! The two allowances are [`crate::limits::Rates`]: set at start
-//! (`SPAWN_NODE_GATEWAY_API_PER_WINDOW`,
-//! `SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW`) and swapped in place by a SIGHUP
-//! reload ([`crate::limits::Limiter::set_rates`], [`crate::reload`]), both
-//! in one store. Each request reads both at once as it is paced (never one
-//! reload's API allowance with another's artifact one), and a bucket never
-//! holds more than the allowance in force.
+//! Token-bucket rate limiter per source IP and per `node_id` with atomic SIGHUP rate reloads.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -17,32 +6,30 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// The bucket's window.
+/// Rate-limit refill window (10 s).
 pub const WINDOW: Duration = Duration::from_secs(10);
-/// Requests per window of the API verbs.
+/// Default API requests per window.
 pub const API_PER_WINDOW: u32 = 200;
-/// Requests per window of artifact, CAS batch and manifest GETs/PUTs.
+/// Default artifact/CAS requests per window.
 pub const ARTIFACT_PER_WINDOW: u32 = 2_000;
-/// Buckets held before the full (idle) ones are dropped.
 const PRUNE_AT: usize = 16 * 1024;
-/// Buckets held at most; a new subject past it is refused.
 const MAX_BUCKETS: usize = 64 * 1024;
 
-/// Which allowance a request draws on.
+/// Rate-limit traffic class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Class {
     /// Control-plane and ledger-backed JSON API requests.
     Api,
-    /// Artifact blob and registry manifest download requests.
+    /// Artifact, CAS batch, and manifest requests.
     Artifact,
 }
 
-/// Requests per [`WINDOW`] of each class.
+/// Per-[`WINDOW`] allowances for each traffic class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rates {
-    /// Of the API verbs.
+    /// API verb allowance per window.
     pub api: u32,
-    /// Of artifact and manifest GETs.
+    /// Artifact/CAS allowance per window.
     pub artifact: u32,
 }
 
@@ -56,12 +43,10 @@ impl Default for Rates {
 }
 
 impl Rates {
-    /// Both allowances as one word: `api` in the high 32 bits.
     fn pack(self) -> u64 {
         (u64::from(self.api) << 32) | u64::from(self.artifact)
     }
 
-    /// The allowances [`Rates::pack`] packed.
     fn unpack(packed: u64) -> Self {
         let word = |bits: u64| u32::try_from(bits & u64::from(u32::MAX)).unwrap_or(u32::MAX);
         Self {
@@ -70,7 +55,7 @@ impl Rates {
         }
     }
 
-    /// The allowance `class` draws on.
+    /// Allowance for `class`.
     pub fn of(self, class: Class) -> u32 {
         match class {
             Class::Api => self.api,
@@ -79,12 +64,12 @@ impl Rates {
     }
 }
 
-/// Who a bucket paces.
+/// Paced subject key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Subject {
-    /// Rate limit bucket keyed by client IP address.
+    /// Client source IP address.
     Source(IpAddr),
-    /// Rate limit bucket keyed by node identifier.
+    /// Node identifier.
     Node(String),
 }
 
@@ -94,11 +79,10 @@ struct Bucket {
     at: Instant,
 }
 
-/// Every bucket, and the allowances in force; shared by the workers.
+/// Shared thread-safe rate limiter.
 #[derive(Debug)]
 pub struct Limiter {
     buckets: Mutex<HashMap<(Class, Subject), Bucket>>,
-    /// The allowances in force, one snapshot ([`Rates::pack`]).
     rates: AtomicU64,
 }
 
@@ -109,7 +93,7 @@ impl Default for Limiter {
 }
 
 impl Limiter {
-    /// Buckets paced at `rates`.
+    /// Builds a limiter configured at `rates`.
     pub fn new(rates: Rates) -> Self {
         Self {
             buckets: Mutex::new(HashMap::new()),
@@ -117,33 +101,27 @@ impl Limiter {
         }
     }
 
-    /// Swap the allowances in place (a reload), both in one store: the next
-    /// request is paced at them, and a fuller bucket is cut to the new
-    /// allowance as it is next read.
+    /// Atomically updates active rate allowances.
     pub fn set_rates(&self, rates: Rates) {
         self.rates.store(rates.pack(), Ordering::Release);
     }
 
-    /// The allowances in force, both of one store.
+    /// Current active rate allowances.
     pub fn rates(&self) -> Rates {
         Rates::unpack(self.rates.load(Ordering::Acquire))
     }
 
-    /// Takes one token from the source's bucket and one from the node's;
-    /// false (and nothing taken from the second) when either is empty. The
-    /// allowances are read once: the prune and both buckets use one
-    /// snapshot.
+    /// Consumes one token from both `source` and `node_id` buckets, or returns false.
     pub fn allow(&self, class: Class, source: IpAddr, node_id: &str) -> bool {
-        let rates = self.rates();
-        let now = Instant::now();
+        let (rates, now) = (self.rates(), Instant::now());
         let mut buckets = self
             .buckets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if buckets.len() >= PRUNE_AT {
-            buckets.retain(|(class, _), bucket| {
-                let cap = rates.of(*class);
-                refill(cap, *bucket, now) < f64::from(cap)
+            buckets.retain(|(c, _), b| {
+                let cap = rates.of(*c);
+                refill(cap, *b, now) < f64::from(cap)
             });
         }
         let cap = rates.of(class);
@@ -157,11 +135,10 @@ impl Limiter {
     }
 }
 
-/// `bucket`'s tokens now, filled at `cap` per [`WINDOW`] and never past it.
 fn refill(cap: u32, bucket: Bucket, now: Instant) -> f64 {
     let cap = f64::from(cap);
-    let rate = cap / WINDOW.as_secs_f64();
-    (bucket.tokens + now.duration_since(bucket.at).as_secs_f64() * rate).min(cap)
+    (bucket.tokens + now.duration_since(bucket.at).as_secs_f64() * (cap / WINDOW.as_secs_f64()))
+        .min(cap)
 }
 
 fn take(

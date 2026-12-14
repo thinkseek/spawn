@@ -1,11 +1,4 @@
-//! Recent server stalls, attributed on the live stream's reconnect.
-//!
-//! A stalled `serve` process drops every open stream and the page sees a
-//! disconnect it cannot explain. One watchdog thread sleeps [`TICK`] at a
-//! time and measures how long the sleep took: a wake of [`STALL`] or more
-//! means the process was not scheduled for ~3 s. The latest one is offered
-//! for [`RECENT_MS`] on the next stream's `event: ready` (stream.rs); when
-//! healthy nothing is recorded and that payload is unchanged.
+//! Server stall watchdog reported on SSE reconnect (`event: ready`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,29 +8,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 const TICK: Duration = Duration::from_millis(500);
-/// The tick plus 3 s: a sleep this long is a stall.
 const STALL: Duration = Duration::from_millis(3_500);
-/// How long a recorded stall is still offered on `event: ready`.
 const RECENT_MS: i64 = 300_000;
 
-/// One stall, as `event: ready` reports it after a reconnect.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(super) struct RecentStall {
     pub duration_ms: u64,
-    /// Wall-clock milliseconds since the epoch when the stall ended.
     pub detected_at_ms: i64,
-    /// The 1-minute load average then (`/proc/loadavg`, Linux only).
     pub load_1m: Option<f64>,
     pub cpu_count: Option<u32>,
 }
 
-/// The 1-minute load average from `/proc/loadavg` text, when it parses.
 fn parse_load_1m(text: &str) -> Option<f64> {
     let load: f64 = text.split_whitespace().next()?.parse().ok()?;
     (load.is_finite() && load >= 0.0).then_some(load)
 }
 
-/// The latest stall: the watchdog's one write, a stream's one read.
 #[derive(Debug, Default)]
 struct StallTracker(Mutex<Option<RecentStall>>);
 
@@ -58,10 +44,10 @@ impl StallTracker {
         }
     }
 
-    /// The stall recorded at most `max_age_ms` before `now_ms`, if any.
     fn recent(&self, now_ms: i64, max_age_ms: i64) -> Option<RecentStall> {
-        let latest = self.0.lock().ok()?;
-        latest
+        self.0
+            .lock()
+            .ok()?
             .as_ref()
             .filter(|stall| (0..=max_age_ms).contains(&(now_ms - stall.detected_at_ms)))
             .cloned()
@@ -70,7 +56,6 @@ impl StallTracker {
 
 static TRACKER: StallTracker = StallTracker(Mutex::new(None));
 
-/// The stall recorded within [`RECENT_MS`] of now, if any.
 pub(super) fn recent() -> Option<RecentStall> {
     TRACKER.recent(now_ms(), RECENT_MS)
 }
@@ -83,7 +68,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// The watchdog thread; it stops when this is dropped (serve returns).
 pub(super) struct StallWatchdog {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,

@@ -1,126 +1,25 @@
-//! `GET /api/approvals` and `POST /api/approvals/<session_id>/act` (issue
-//! #91 P1a): the prompts a person must answer, found deterministically on
-//! the live panes, and the one click that answers one.
-//!
-//! No agent protocol is spoken (no ACP): the engines (Claude Code, Codex
-//! CLI, AGY CLI, OpenCode) run in Spawn's terminal host as ever (Herdr,
-//! `config::terminal_host`), and what each shows is read from the
-//! tail of its pane, as `/api/sessions/<id>/pane` reads it, by [`detect`]: a fixed
-//! set of text rules, the same for every engine, no model involved. An
-//! answer is the named keys (spawn-core `NamedKey`, the digits `digit1` to
-//! `digit9` of a numbered choice included) or the text a person could
-//! press or type from the agent page, submitted through `spawn_human_key`
-//! and `spawn_human_input` as the `spawn_human` login, so every click is a
-//! command on the record, `principal` `human`, which the Bridge sends into
-//! the pane.
-//!
-//! The read:
-//!
-//! ```text
-//! { "generated_at_ms": ..., "items": [{
-//!     "id": "session_worker_a:3f2c...",   // see below
-//!     "kind": "choice" | "permission" | "yes_no" | "confirm" | "attention" | "mission_halted",
-//!     "session_id", "agent_id",           // null for a mission's item
-//!     "backend": "herdr" | null,          // legacy records may carry "tmux"
-//!     "label": "...",                     // what it asks, in a few words
-//!     "summary": "...",                   // its question line, when one is read
-//!     "excerpt": "...",                   // the pane's last lines (masked, bounded)
-//!     "options": [{"id", "label", "keys": ["digit1"], "text": null, "danger": false,
-//!                  "action": "allow" | "allow_always" | "deny" | "keys" | "resume"}],
-//!     "judgement": {state, needs_human, attention, reason} | null,
-//!     "ask": {"what": "question", "text": "..." | null} | {"what": "permission"}
-//!          | {"what": "end_stalled"} | null,  // attention only: what it waits on
-//!     "resume": {"endpoint": "/api/missions/<id>/resume", "halt": <event>},  // mission_halted only
-//!     "detected_at_ms": ...
-//! }], "warnings": [...] }
-//! ```
-//!
-//! An item's `id` is `<session_id>:<16 hex>`, FNV-1a ([`fnv1a`]) over the
-//! prompt's kind, its question, its body and its answers' labels,
-//! normalized (whitespace collapsed, case kept: `git branch -D main` and
-//! `git branch -d main` are two prompts). The body is what the
-//! dialog asks to approve ([`dialog_body`]): in a drawn frame every line
-//! from the frame's top to the first answer; without one the lines between
-//! the question and the answers and the lines above the question up to a
-//! rule, a frame, a spinner, two blank lines or [`BODY_ABOVE`] lines. So
-//! the same question with the same answers over `rm -rf target` and over
-//! `rm -rf /home/...` are two ids, and a click made for one presses nothing
-//! on the other; the same prompt has the same id however its pane's other
-//! lines (a spinner, a timer, output above the dialog) or its cursor move,
-//! in every build.
-//!
-//! The prompts [`detect`] finds in the pane's last [`TAIL_LINES`] lines,
-//! first found first: numbered choices (`1. Yes` / `❯ 2. Yes, and don't
-//! ask again` / `3. No`, at least two, numbered from 1, each its digit key),
-//! only as a dialog: the last thing on the pane (at most [`FOOTER_LINES`]
-//! lines under it) with a cursor mark on one of them (`❯ › → ▶ ▌`; `●` and
-//! `>` begin replies and quotes, so they count only with the next two),
-//! inside a drawn frame, or above a key footer (a working spinner's `esc to
-//! interrupt` is none); a numbered list an agent wrote is none; permission
-//! buttons at the pane's bottom (`Allow once`, `Always
-//! allow`/`Allow always`, `Deny`/`Reject`; Enter allows, Esc denies); a
-//! yes/no question (`(y/N)`, `[Y/n]`, `(yes/no)`; `y` or `n`, then Enter);
-//! a confirm (`Enter to confirm`, `Press Enter`, `Esc to cancel`). An
-//! answer's action is read from its label by whole words. A live session
-//! whose status waits on its owner (`needs_owner`, agent_status.rs: an open
-//! question, a permission dialog, an end that keeps failing) with no prompt
-//! found is an `attention` item without options (a person types); its `ask`
-//! says what it waits on and its label the question, when one was read. The
-//! judge's opinion alone (`needs_human`, `attention`) makes no item: an
-//! agent idle at its prompt after naming things for its owner waits on
-//! nobody, and the status never says it does. A halted mission is a
-//! `mission_halted` item whose one option, `resume`, is done through its
-//! `resume.endpoint` with its `resume.halt`.
-//!
-//! The engines' key maps (Claude Code's and Codex CLI's digits, OpenCode's
-//! Enter / Right Enter / Esc) are checked against hand-written screens of
-//! their dialogs (the tests), not yet against live panes of every engine
-//! and version: a dialog drawn otherwise may be found as no prompt (then an
-//! `attention` item) until a fixture of it is added.
-//!
-//! The act, `POST /api/approvals/<session_id>/act`: `{"action": "allow" |
-//! "allow_always" | "deny" | "keys" | "text", "approval_id"?: "<item id>",
-//! "choice_id"?: "<option id>", "keys"?: [...], "text"?: "...", "key":
-//! "<idempotency key>"}` (the key
-//! may come in an `Idempotency-Key` header), or `{"probe": true}`, with
-//! every guard of `POST /api/sessions/<id>/input` in its order. `allow`,
-//! `allow_always` and `deny` need `approval_id`, the `id` of the item the
-//! page showed (400 without): the pane is read again now, and the keys of
-//! the answer are pressed only when the prompt showing has that id; 409,
-//! nothing pressed, when no prompt shows, another one does (a page not
-//! refreshed), or it offers no such answer. `choice_id`, the option's `id`,
-//! names the answer meant: that option is pressed, and it must be of the
-//! action asked (409 otherwise); without it an action several options share
-//! is ambiguous (409, nothing pressed). `keys` presses the named keys given
-//! (1 to [`MAX_KEYS`]); with an `approval_id` (needed with a `choice_id`)
-//! only while that prompt shows (409 otherwise), and with a `choice_id`
-//! they are that option's keys (any `keys` given must be the same). `text`
-//! types a text. Bare `keys` and `text` read no pane. Each key is its own command (idempotency key
-//! `<key>:<n>`), a text one (`<key>`); a retried POST makes none again.
-//! 202 `{session_id, action, command_ids, keys, text, principal}`; 404 for
-//! a session no agent has used; 409 for one that runs no execution, or a
-//! key another request used.
+//! `GET /api/approvals` and `POST /api/approvals/<session_id>/act`.
 
 use serde_json::{Value, json};
 use spawn_core::command::NamedKey;
 use spawn_core::id::{IdempotencyKey, SessionId, TerminalName, WorkspaceId};
 use spawn_core::port::TerminalHost;
-use tiny_http::{Method, Request};
+use tiny_http::Request;
 
 use super::{
-    BAD_REQUEST, Shared, auth_token::AuthPrincipal, checkout_human, idempotency, json_response,
-    not_allowed, now_ms, session_id, typed_text, write_body,
+    BAD_REQUEST, Shared, auth_token::AuthPrincipal, err, idempotency, lock, now_ms, respond_post,
+    session_id, typed_text, write_body,
 };
 
-/// The pane lines a prompt is looked for in (the bottom of the screen).
 pub(super) const TAIL_LINES: usize = 30;
-/// The pane lines an item's excerpt keeps, and its bytes at most.
 const EXCERPT_LINES: usize = 12;
 const EXCERPT_BYTES: usize = 1500;
-/// The most keys one act presses.
 pub(super) const MAX_KEYS: usize = 8;
+const CURSOR_MARKS: [char; 7] = ['❯', '›', '>', '→', '▶', '●', '▌'];
+const STRONG_MARKS: [char; 5] = ['❯', '›', '→', '▶', '▌'];
+const BODY_ABOVE: usize = 8;
+const FOOTER_LINES: usize = 3;
 
-/// Closed action kind of a detected prompt [`Choice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ChoiceAction {
@@ -131,7 +30,6 @@ pub(crate) enum ChoiceAction {
 }
 
 impl ChoiceAction {
-    /// Canonical wire name of this action.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Allow => "allow",
@@ -142,7 +40,6 @@ impl ChoiceAction {
     }
 }
 
-/// One answer a prompt offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Choice {
     pub(crate) id: String,
@@ -152,22 +49,33 @@ pub(crate) struct Choice {
     pub(crate) action: ChoiceAction,
 }
 
-/// A prompt found on a pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Prompt {
     pub(crate) kind: &'static str,
     pub(crate) label: String,
     pub(crate) summary: Option<String>,
     pub(crate) choices: Vec<Choice>,
-    /// The choice the prompt's cursor stands on (its id), when one is drawn.
     pub(crate) cursor: Option<String>,
-    /// The dialog's body, normalized, one entry a line ([`dialog_body`]):
-    /// what it asks to approve (the command, the file, the tool's input),
-    /// which its id holds.
     pub(crate) body: Vec<String>,
 }
 
 impl Choice {
+    fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        keys: Vec<NamedKey>,
+        danger: bool,
+        action: ChoiceAction,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            keys,
+            danger,
+            action,
+        }
+    }
+
     fn json(&self) -> Value {
         json!({
             "id": self.id, "label": self.label,
@@ -177,33 +85,23 @@ impl Choice {
     }
 }
 
-/// FNV-1a, 64 bits: a hash that is the same in every build and process
-/// (`DefaultHasher` promises neither), for ids a page sends back.
 pub(crate) fn fnv1a(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
-/// Whitespace collapsed, case kept: what an id is computed over. Case is
-/// kept because it can be the whole difference between two commands
-/// (`git branch -D main` and `git branch -d main`), and a pane does not
-/// change a line's case while the same prompt shows.
 pub(crate) fn normalized(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Prompt {
-    /// The prompt's id on `session`: its kind, its question, its body (the
-    /// command or input it asks to approve) and its answers' labels,
-    /// normalized and hashed ([`fnv1a`]). The rest of the pane (a spinner, a
-    /// timer, output above the dialog, where its cursor stands) does not
-    /// move it; another prompt, or the same question over another command,
-    /// has another.
     pub(crate) fn id(&self, session: &str) -> String {
-        let mut basis = vec![self.kind.to_string()];
-        basis.push(normalized(self.summary.as_deref().unwrap_or(&self.label)));
-        basis.push(format!("body {}", self.body.len()));
+        let mut basis = vec![
+            self.kind.to_string(),
+            normalized(self.summary.as_deref().unwrap_or(&self.label)),
+            format!("body {}", self.body.len()),
+        ];
         basis.extend(self.body.iter().cloned());
         basis.push(format!("answers {}", self.choices.len()));
         basis.extend(self.choices.iter().map(|choice| normalized(&choice.label)));
@@ -211,58 +109,22 @@ impl Prompt {
     }
 }
 
-/// The selection marks an engine draws on its dialog's current choice.
-const CURSOR_MARKS: [char; 7] = ['❯', '›', '>', '→', '▶', '●', '▌'];
-
-/// The marks that are a dialog's cursor and nothing else. `>` (a quote, an
-/// echoed message) and `●` (a reply's bullet) also begin lines an agent
-/// wrote, so they are no evidence of a dialog on their own.
-const STRONG_MARKS: [char; 5] = ['❯', '›', '→', '▶', '▌'];
-
-/// The most non-blank lines of a dialog's body read above its question
-/// when it has no frame.
-const BODY_ABOVE: usize = 8;
-
-/// Whether a line is a working engine's status (a spinner, a timer, `esc
-/// to interrupt`): never part of a dialog, its body or its key footer.
 fn status_line(line: &str) -> bool {
     let lower = line.to_lowercase();
     has_word(&lower, "to interrupt")
         || bare(line).chars().next().is_some_and(|first| {
-            matches!(
-                first,
-                '✻' | '✶'
-                    | '✳'
-                    | '✢'
-                    | '✽'
-                    | '✺'
-                    | '✹'
-                    | '✷'
-                    | '✸'
-                    | '◐'
-                    | '◓'
-                    | '◑'
-                    | '◒'
-            ) || ('\u{2800}'..='\u{28ff}').contains(&first)
+            "✻✶✳✢✽✺✹✷✸◐◓◑◒".contains(first) || ('\u{2800}'..='\u{28ff}').contains(&first)
         })
 }
 
-/// Whether a line is a drawn rule (`────`, `━━━`): a dialog's top edge when
-/// it has no box.
 fn rule(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed.chars().count() >= 3
         && trimmed
             .chars()
-            .all(|character| matches!(character, '─' | '━' | '═' | '-' | '▔' | '▁' | '╌' | '┄'))
+            .all(|c| matches!(c, '─' | '━' | '═' | '-' | '▔' | '▁' | '╌' | '┄'))
 }
 
-/// The lines a dialog shows before its first answer at `first`, normalized,
-/// blank and status lines left out: in a frame, every line from the
-/// frame's top; without one, the lines between its question (`question`)
-/// and its answers and the lines above the question up to a rule, a frame,
-/// a status line, two blank lines or [`BODY_ABOVE`] lines, whichever comes
-/// first. What is above that (output, a spinner) is not the dialog's.
 fn dialog_body(lines: &[&str], question: Option<usize>, first: usize) -> Vec<String> {
     let first = first.min(lines.len());
     let top = if lines.get(first).is_some_and(|line| framed(line)) {
@@ -299,26 +161,21 @@ fn dialog_body(lines: &[&str], question: Option<usize>, first: usize) -> Vec<Str
         .collect()
 }
 
-/// A line without the box-drawing frame engines draw around a dialog
-/// (`│ ❯ 1. Yes │`), trimmed; selection marks stay.
 fn bare(line: &str) -> &str {
-    line.trim_matches(|character: char| {
-        character.is_whitespace()
+    line.trim_matches(|c: char| {
+        c.is_whitespace()
             || matches!(
-                character,
+                c,
                 '│' | '┃' | '║' | '|' | '╭' | '╮' | '╰' | '╯' | '─' | '▐' | '█'
             )
     })
 }
 
-/// Whether a line is part of a drawn dialog: a box-drawing frame.
 fn framed(line: &str) -> bool {
     line.chars()
-        .any(|character| matches!(character, '│' | '┃' | '║' | '╭' | '╮' | '╰' | '╯'))
+        .any(|c| matches!(c, '│' | '┃' | '║' | '╭' | '╮' | '╰' | '╯'))
 }
 
-/// Whether a line is a dialog's key footer (`Enter to confirm · Esc to
-/// cancel`, `↑/↓ to select`).
 fn key_footer(line: &str) -> bool {
     if status_line(line) {
         return false;
@@ -338,8 +195,6 @@ fn key_footer(line: &str) -> bool {
         .any(|word| has_word(&lower, word))
 }
 
-/// A numbered choice's line: `1. Yes`, `❯ 2) No`, `> 3. Always` → its
-/// digit, its label, and the mark before it, if any.
 fn numbered(line: &str) -> Option<(u8, String, Option<char>)> {
     let line = bare(line);
     let unmarked = line.trim_start_matches(CURSOR_MARKS).trim_start();
@@ -360,35 +215,23 @@ fn clip(text: &str, chars: usize) -> String {
     text.chars().take(chars).collect()
 }
 
-/// The words of a text, lowercase: letters, digits and apostrophes.
 fn words(text: &str) -> Vec<String> {
     text.to_lowercase()
-        .split(|character: char| !(character.is_alphanumeric() || matches!(character, '\'' | '’')))
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '\'' | '’')))
         .filter(|word| !word.is_empty())
         .map(|word| word.replace('’', "'"))
         .collect()
 }
 
-/// Whether `text` (lowercase) holds `phrase` as whole words.
 fn has_word(text: &str, phrase: &str) -> bool {
-    let text = words(text);
-    let phrase = words(phrase);
-    !phrase.is_empty()
-        && text
-            .windows(phrase.len())
-            .any(|window| window == phrase.as_slice())
+    let (text, phrase) = (words(text), words(phrase));
+    !phrase.is_empty() && text.windows(phrase.len()).any(|w| w == phrase.as_slice())
 }
 
-/// What an answer's label does, by whole words: `allow_always` (always,
-/// don't ask again, allow all, for this session), `deny` (it begins with
-/// no, deny, reject, cancel, decline or abort), `allow` (it begins with
-/// yes, allow, approve, proceed, accept, ok or okay), else `keys`. "Node
-/// 18", "Normal mode", "Okta login", "Runtime only" and "Continue without
-/// saving" are none of them.
 fn action_of(label: &str) -> ChoiceAction {
     let lower = label.to_lowercase();
     let first = words(&lower).into_iter().next().unwrap_or_default();
-    let always = [
+    if [
         "always",
         "don't ask again",
         "dont ask again",
@@ -397,8 +240,8 @@ fn action_of(label: &str) -> ChoiceAction {
         "for this session",
     ]
     .iter()
-    .any(|phrase| has_word(&lower, phrase));
-    if always {
+    .any(|phrase| has_word(&lower, phrase))
+    {
         ChoiceAction::AllowAlways
     } else if ["no", "deny", "reject", "cancel", "decline", "abort"].contains(&first.as_str()) {
         ChoiceAction::Deny
@@ -411,53 +254,63 @@ fn action_of(label: &str) -> ChoiceAction {
     }
 }
 
-/// Whether an answer grants more than this one step (always, every
-/// command, bypassing permissions): the page asks again before it.
 fn dangerous(label: &str) -> bool {
     let lower = label.to_lowercase();
     action_of(label) == ChoiceAction::AllowAlways
-        || has_word(&lower, "bypass")
-        || has_word(&lower, "skip permissions")
-        || has_word(&lower, "dangerously")
+        || ["bypass", "skip permissions", "dangerously"]
+            .iter()
+            .any(|p| has_word(&lower, p))
 }
 
-/// The line that asks, above the prompt's first answer line: the nearest
-/// one ending in `?`, else the nearest one naming a permission.
-fn question(lines: &[&str], before: usize) -> Option<String> {
-    question_at(lines, before).map(|at| clip(bare(lines[at]), 200))
+fn prompt_from_lines(
+    lines: &[&str],
+    at: usize,
+    kind: &'static str,
+    choices: Vec<Choice>,
+    cursor: Option<String>,
+    fallback: impl FnOnce() -> String,
+) -> Prompt {
+    let asked = question_at(lines, at);
+    let summary = asked.map(|i| clip(bare(lines[i]), 200));
+    Prompt {
+        kind,
+        label: summary.clone().unwrap_or_else(fallback),
+        summary,
+        choices,
+        cursor,
+        body: dialog_body(lines, asked, at),
+    }
 }
 
-/// Where [`question`]'s line is.
 fn question_at(lines: &[&str], before: usize) -> Option<usize> {
     let above = &lines[..before.min(lines.len())];
-    let asks = |line: &&&str| bare(line).ends_with('?');
-    let names = |line: &&&str| {
-        let lower = line.to_lowercase();
-        [
-            "permission",
-            "allow",
-            "approve",
-            "proceed",
-            "confirm",
-            "want to",
-        ]
-        .iter()
-        .any(|word| has_word(&lower, word))
-    };
-    let back = |test: &dyn Fn(&&&str) -> bool| {
+    let back = |test: &dyn Fn(&str) -> bool| {
         above
             .iter()
             .rev()
             .take(8)
-            .position(|line| test(&line))
+            .position(|line| test(line))
             .map(|from_end| above.len() - 1 - from_end)
     };
-    back(&asks)
-        .or_else(|| back(&names))
+    back(&|line| bare(line).ends_with('?'))
+        .or_else(|| {
+            back(&|line| {
+                let lower = line.to_lowercase();
+                [
+                    "permission",
+                    "allow",
+                    "approve",
+                    "proceed",
+                    "confirm",
+                    "want to",
+                ]
+                .iter()
+                .any(|word| has_word(&lower, word))
+            })
+        })
         .filter(|at| !bare(lines[*at]).is_empty())
 }
 
-/// The prompt a pane's text shows at its bottom, if any (module doc).
 pub(crate) fn detect(text: &str) -> Option<Prompt> {
     let all: Vec<&str> = text.lines().collect();
     let mut end = all.len();
@@ -471,8 +324,6 @@ pub(crate) fn detect(text: &str) -> Option<Prompt> {
         .or_else(|| confirm_prompt(lines))
 }
 
-/// The lines after `at` that show anything (a frame's edge, a rule and a
-/// spinner included).
 fn below<'a>(lines: &[&'a str], at: usize) -> Vec<&'a str> {
     lines[at + 1..]
         .iter()
@@ -481,23 +332,11 @@ fn below<'a>(lines: &[&'a str], at: usize) -> Vec<&'a str> {
         .collect()
 }
 
-/// The last run of numbered choices from 1 (at least two, each the next
-/// number, other lines between allowed: a choice's second line) that is a
-/// dialog, not prose. A dialog is the last thing on its pane: at most
-/// [`FOOTER_LINES`] lines below its last choice (a frame's edge, a key
-/// footer), and then a cursor mark ([`STRONG_MARKS`]) stands on one of its
-/// choices, or the run is inside a drawn frame, or a key footer is below it
-/// (a working spinner's `esc to interrupt` is none). A list an agent wrote
-/// in its reply (`1. Build 2. Test`, `● 1. ...`, a quoted `> 1. ...`) and
-/// left on screen, an idle input box or a spinner under it, is none. Each
-/// choice is its digit (`digit1` to `digit9`), wherever the cursor stands.
 fn numbered_prompt(lines: &[&str]) -> Option<Prompt> {
     let found: Vec<(usize, u8, String, Option<char>)> = lines
         .iter()
         .enumerate()
-        .filter_map(|(at, line)| {
-            numbered(line).map(|(digit, label, cursor)| (at, digit, label, cursor))
-        })
+        .filter_map(|(at, line)| numbered(line).map(|(d, l, c)| (at, d, l, c)))
         .collect();
     let start = found.iter().rposition(|(_, digit, _, _)| *digit == 1)?;
     let mut run = vec![found[start].clone()];
@@ -513,10 +352,9 @@ fn numbered_prompt(lines: &[&str]) -> Option<Prompt> {
     }
     let (first, last) = (run[0].0, run[run.len() - 1].0);
     let after = below(lines, last);
-    let marked = run
+    let evidence = run
         .iter()
-        .any(|(_, _, _, mark)| mark.is_some_and(|mark| STRONG_MARKS.contains(&mark)));
-    let evidence = marked
+        .any(|(_, _, _, mark)| mark.is_some_and(|m| STRONG_MARKS.contains(&m)))
         || lines[first..=last].iter().any(|line| framed(line))
         || after.iter().any(|line| key_footer(line));
     if after.len() > FOOTER_LINES || !evidence {
@@ -525,43 +363,35 @@ fn numbered_prompt(lines: &[&str]) -> Option<Prompt> {
     let choices: Vec<Choice> = run
         .iter()
         .filter_map(|(_, digit, label, _)| {
-            Some(Choice {
-                id: format!("choice{digit}"),
-                label: label.clone(),
-                keys: vec![NamedKey::digit(*digit)?],
-                danger: dangerous(label),
-                action: action_of(label),
-            })
+            Some(Choice::new(
+                format!("choice{digit}"),
+                label.clone(),
+                vec![NamedKey::digit(*digit)?],
+                dangerous(label),
+                action_of(label),
+            ))
         })
         .collect();
     let cursor = run
         .iter()
         .find(|(_, _, _, mark)| mark.is_some())
         .map(|(_, digit, _, _)| format!("choice{digit}"));
-    let asked = question_at(lines, first);
-    let summary = question(lines, first);
-    let permission = choices
-        .iter()
-        .any(|choice| choice.action != ChoiceAction::Keys);
-    Some(Prompt {
-        kind: if permission { "permission" } else { "choice" },
-        label: summary
-            .clone()
-            .unwrap_or_else(|| format!("{} numbered choices", choices.len())),
-        summary,
+    let kind = if choices.iter().any(|c| c.action != ChoiceAction::Keys) {
+        "permission"
+    } else {
+        "choice"
+    };
+    let count = choices.len();
+    Some(prompt_from_lines(
+        lines,
+        first,
+        kind,
         choices,
         cursor,
-        body: dialog_body(lines, asked, first),
-    })
+        || format!("{count} numbered choices"),
+    ))
 }
 
-/// The most non-blank lines under a numbered dialog's last choice (its
-/// frame's bottom, a key footer) for it to count as at the pane's bottom.
-const FOOTER_LINES: usize = 3;
-
-/// `Allow once` / `Always allow` / `Deny` buttons on one line or a few, at
-/// the pane's bottom (at most [`FOOTER_LINES`] lines under them); a
-/// numbered or quoted list line naming them is none.
 fn button_prompt(lines: &[&str]) -> Option<Prompt> {
     let at = lines.iter().rposition(|line| {
         let lower = line.to_ascii_lowercase();
@@ -575,49 +405,44 @@ fn button_prompt(lines: &[&str]) -> Option<Prompt> {
     let window = lines[at.saturating_sub(2)..(at + 3).min(lines.len())]
         .join(" ")
         .to_ascii_lowercase();
-    let mut choices = vec![Choice {
-        id: "allow".to_string(),
-        label: "Allow once".to_string(),
-        keys: vec![NamedKey::Enter],
-        danger: false,
-        action: ChoiceAction::Allow,
-    }];
+    let mut choices = vec![Choice::new(
+        "allow",
+        "Allow once",
+        vec![NamedKey::Enter],
+        false,
+        ChoiceAction::Allow,
+    )];
     if window.contains("always allow") || window.contains("allow always") {
-        choices.push(Choice {
-            id: "allow_always".to_string(),
-            label: "Always allow".to_string(),
-            keys: vec![NamedKey::Right, NamedKey::Enter],
-            danger: true,
-            action: ChoiceAction::AllowAlways,
-        });
+        choices.push(Choice::new(
+            "allow_always",
+            "Always allow",
+            vec![NamedKey::Right, NamedKey::Enter],
+            true,
+            ChoiceAction::AllowAlways,
+        ));
     }
-    choices.push(Choice {
-        id: "deny".to_string(),
-        label: if window.contains("reject") {
-            "Reject"
-        } else {
-            "Deny"
-        }
-        .to_string(),
-        keys: vec![NamedKey::Escape],
-        danger: false,
-        action: ChoiceAction::Deny,
-    });
-    let summary = question(lines, at);
-    Some(Prompt {
-        kind: "permission",
-        label: summary
-            .clone()
-            .unwrap_or_else(|| "a permission request".to_string()),
-        summary,
+    let deny = if window.contains("reject") {
+        "Reject"
+    } else {
+        "Deny"
+    };
+    choices.push(Choice::new(
+        "deny",
+        deny,
+        vec![NamedKey::Escape],
+        false,
+        ChoiceAction::Deny,
+    ));
+    Some(prompt_from_lines(
+        lines,
+        at,
+        "permission",
         choices,
-        cursor: None,
-        body: dialog_body(lines, question_at(lines, at), at),
-    })
+        None,
+        || "a permission request".to_string(),
+    ))
 }
 
-/// A yes/no question: `(y/N)`, `[Y/n]`, `(y/n)`, `(yes/no)` on one of the
-/// last lines.
 fn yes_no_prompt(lines: &[&str]) -> Option<Prompt> {
     let at = lines.iter().rposition(|line| {
         let lower = line.to_ascii_lowercase().replace(' ', "");
@@ -632,72 +457,67 @@ fn yes_no_prompt(lines: &[&str]) -> Option<Prompt> {
         label: line.clone(),
         summary: Some(line),
         choices: vec![
-            Choice {
-                id: "yes".to_string(),
-                label: "Yes".to_string(),
-                keys: vec![NamedKey::Y, NamedKey::Enter],
-                danger: false,
-                action: ChoiceAction::Allow,
-            },
-            Choice {
-                id: "no".to_string(),
-                label: "No".to_string(),
-                keys: vec![NamedKey::N, NamedKey::Enter],
-                danger: false,
-                action: ChoiceAction::Deny,
-            },
+            Choice::new(
+                "yes",
+                "Yes",
+                vec![NamedKey::Y, NamedKey::Enter],
+                false,
+                ChoiceAction::Allow,
+            ),
+            Choice::new(
+                "no",
+                "No",
+                vec![NamedKey::N, NamedKey::Enter],
+                false,
+                ChoiceAction::Deny,
+            ),
         ],
         cursor: None,
         body: dialog_body(lines, Some(at), at),
     })
 }
 
-/// A confirm: `Enter to confirm`, `Press Enter`, `[Enter]`, with `Esc to
-/// cancel` or `[Esc]` for its cancel.
 fn confirm_prompt(lines: &[&str]) -> Option<Prompt> {
     let at = lines.iter().rposition(|line| {
         let lower = line.to_ascii_lowercase();
-        lower.contains("enter to confirm")
-            || lower.contains("press enter")
-            || lower.contains("[enter]")
-            || lower.contains("enter to continue")
-            || lower.contains("enter to select")
+        [
+            "enter to confirm",
+            "press enter",
+            "[enter]",
+            "enter to continue",
+            "enter to select",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
     })?;
     (lines.len() - at <= 4).then_some(())?;
-    let lower = lines[at.saturating_sub(1)..lines.len()]
-        .join(" ")
-        .to_ascii_lowercase();
-    let mut choices = vec![Choice {
-        id: "confirm".to_string(),
-        label: "Confirm (Enter)".to_string(),
-        keys: vec![NamedKey::Enter],
-        danger: false,
-        action: ChoiceAction::Allow,
-    }];
+    let lower = lines[at.saturating_sub(1)..].join(" ").to_ascii_lowercase();
+    let mut choices = vec![Choice::new(
+        "confirm",
+        "Confirm (Enter)",
+        vec![NamedKey::Enter],
+        false,
+        ChoiceAction::Allow,
+    )];
     if has_word(&lower, "esc") {
-        choices.push(Choice {
-            id: "cancel".to_string(),
-            label: "Cancel (Esc)".to_string(),
-            keys: vec![NamedKey::Escape],
-            danger: false,
-            action: ChoiceAction::Deny,
-        });
+        choices.push(Choice::new(
+            "cancel",
+            "Cancel (Esc)",
+            vec![NamedKey::Escape],
+            false,
+            ChoiceAction::Deny,
+        ));
     }
-    let summary = question(lines, at);
-    Some(Prompt {
-        kind: "confirm",
-        label: summary
-            .clone()
-            .unwrap_or_else(|| clip(bare(lines[at]), 200)),
-        summary,
+    Some(prompt_from_lines(
+        lines,
+        at,
+        "confirm",
         choices,
-        cursor: None,
-        body: dialog_body(lines, question_at(lines, at), at),
-    })
+        None,
+        || clip(bare(lines[at]), 200),
+    ))
 }
 
-/// The last lines of a pane, masked, at most [`EXCERPT_LINES`] and
-/// [`EXCERPT_BYTES`].
 pub(super) fn excerpt(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let mut end = lines.len();
@@ -723,20 +543,16 @@ pub(super) fn excerpt(text: &str) -> String {
     out
 }
 
-/// What one live session shows, as [`items`] reads it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Pane {
     pub(crate) session_id: String,
     pub(crate) agent_id: String,
     pub(crate) backend: Option<&'static str>,
     pub(crate) text: String,
-    /// `{state, needs_human, attention, reason}` of its judgement, or null.
     pub(crate) judgement: Value,
-    /// Its status on the fleet board (agent_status.rs), or null.
     pub(crate) status: Value,
 }
 
-/// An attention item's id: the session and a hash of the judge's reason.
 fn attention_id(session: &str, reason: &str) -> String {
     format!(
         "{session}:{:016x}",
@@ -744,17 +560,12 @@ fn attention_id(session: &str, reason: &str) -> String {
     )
 }
 
-/// What a session's status says it waits on its owner for (its `ask`,
-/// agent_status.rs `needs_owner`), or none: only a fact of its records makes
-/// an `attention` item, never the judge's opinion (module doc).
 fn owner_ask(status: &Value) -> Option<&Value> {
     (status["kind"] == "needs_owner")
         .then(|| &status["ask"])
         .filter(|ask| ask["what"].is_string())
 }
 
-/// An `attention` item's label: the question it asked when one was read,
-/// else what it waits on, in a few words.
 fn ask_label(ask: &Value) -> String {
     match ask["what"].as_str() {
         Some("question") => ask["text"]
@@ -768,8 +579,6 @@ fn ask_label(ask: &Value) -> String {
     }
 }
 
-/// The items of the live `panes` and the `board`'s halted missions (the
-/// store's mission board), each detected at `now`.
 pub(super) fn items(panes: &[Pane], board: &Value, now: i64) -> Vec<Value> {
     let mut out = Vec::new();
     for pane in panes {
@@ -780,11 +589,10 @@ pub(super) fn items(panes: &[Pane], board: &Value, now: i64) -> Vec<Value> {
                     summary: Option<String>,
                     options: Vec<Value>| {
             json!({
-                "id": id,
-                "kind": kind, "session_id": pane.session_id, "agent_id": pane.agent_id,
-                "backend": pane.backend, "label": label, "summary": summary,
-                "excerpt": excerpt, "options": options, "judgement": pane.judgement,
-                "detected_at_ms": now,
+                "id": id, "kind": kind, "session_id": pane.session_id,
+                "agent_id": pane.agent_id, "backend": pane.backend, "label": label,
+                "summary": summary, "excerpt": excerpt, "options": options,
+                "judgement": pane.judgement, "detected_at_ms": now,
             })
         };
         if let Some(prompt) = detect(&pane.text) {
@@ -816,9 +624,9 @@ pub(super) fn items(panes: &[Pane], board: &Value, now: i64) -> Vec<Value> {
         let reason = halt
             .get("reason")
             .and_then(Value::as_str)
-            .map(|reason| clip(reason, 300));
+            .map(|r| clip(r, 300));
         out.push(json!({
-            "id": format!("mission:{id}:{}", event),
+            "id": format!("mission:{id}:{event}"),
             "kind": "mission_halted", "session_id": null, "agent_id": null, "backend": null,
             "label": format!("mission {id} is halted"),
             "summary": reason, "excerpt": reason.clone().unwrap_or_default(),
@@ -834,19 +642,6 @@ pub(super) fn items(panes: &[Pane], board: &Value, now: i64) -> Vec<Value> {
     out
 }
 
-/// The backend of this process's terminal host.
-fn backend(host: &spawn_host::LocalTerminalHost) -> &'static str {
-    match host {
-        spawn_host::LocalTerminalHost::HerdrCore(_)
-        | spawn_host::LocalTerminalHost::HerdrPool(_) => "herdr",
-    }
-}
-
-/// The pane tail of execution `execution` of `agent` in `session`, as
-/// `/api/sessions/<id>/pane` reads it (nothing when it cannot be captured),
-/// masked as that page masks it: as it is only when the session's newest
-/// start is positively Claude Code's (decision C2, N4: a failed lookup
-/// masks; `spawn_core::driver::excerpt_for`).
 pub(crate) fn capture(
     host: &spawn_host::LocalTerminalHost,
     store: &spawn_postgres::PostgresStore,
@@ -856,8 +651,7 @@ pub(crate) fn capture(
 ) -> Result<String, String> {
     let terminal = TerminalName::for_execution(execution);
     let root = crate::env_or("SPAWN_WORKSPACE_ROOT", "/tmp");
-    let workspace =
-        WorkspaceId::new(format!("{agent}:{root}/{agent}")).map_err(|error| error.to_string())?;
+    let workspace = WorkspaceId::new(format!("{agent}:{root}/{agent}")).map_err(err)?;
     let raw = host
         .capture_tail(&terminal, &workspace, TAIL_LINES + 10)
         .unwrap_or_default();
@@ -865,19 +659,14 @@ pub(crate) fn capture(
     Ok(spawn_core::driver::excerpt_for(engine.as_deref(), &raw))
 }
 
-/// The tail of `session`'s live pane; `None` when it runs no execution.
 fn live_tail(
     store: &spawn_postgres::PostgresStore,
     host: &spawn_host::LocalTerminalHost,
     session: &SessionId,
     agent: &str,
 ) -> Result<Option<String>, String> {
-    let latest = store
-        .executions(session)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .next();
-    let Some(execution) = latest.filter(|execution| execution.ended_at.is_none()) else {
+    let latest = store.executions(session).map_err(err)?.into_iter().next();
+    let Some(execution) = latest.filter(|e| e.ended_at.is_none()) else {
         return Ok(None);
     };
     capture(host, store, session, &execution.execution_id, agent).map(Some)
@@ -897,8 +686,7 @@ fn collect_live_targets(
     warnings: &mut Vec<String>,
 ) -> (Vec<LivePaneTarget>, Vec<SessionId>) {
     let root = crate::env_or("SPAWN_WORKSPACE_ROOT", "/tmp");
-    let mut targets = Vec::new();
-    let mut session_ids = Vec::new();
+    let (mut targets, mut session_ids) = (Vec::new(), Vec::new());
     for row in board.as_array().into_iter().flatten() {
         let (Some(session), Some(agent), Some(execution)) = (
             row["session_id"].as_str(),
@@ -910,15 +698,11 @@ fn collect_live_targets(
         if row["live"] != true {
             continue;
         }
-        let parsed = SessionId::new(session)
-            .map_err(|error| error.to_string())
-            .and_then(|session_id| {
-                let execution_id = spawn_core::id::ExecutionId::new(execution)
-                    .map_err(|error| error.to_string())?;
-                let workspace = WorkspaceId::new(format!("{agent}:{root}/{agent}"))
-                    .map_err(|error| error.to_string())?;
-                Ok((session_id, execution_id, workspace))
-            });
+        let parsed = SessionId::new(session).map_err(err).and_then(|sid| {
+            let eid = spawn_core::id::ExecutionId::new(execution).map_err(err)?;
+            let ws = WorkspaceId::new(format!("{agent}:{root}/{agent}")).map_err(err)?;
+            Ok((sid, eid, ws))
+        });
         let (session_id, execution_id, workspace) = match parsed {
             Ok(parts) => parts,
             Err(error) => {
@@ -928,20 +712,19 @@ fn collect_live_targets(
         };
         session_ids.push(session_id);
         let obs = &row["judgement"];
-        let judgement = if obs.is_object() {
-            json!({
-                "state": obs["state"], "needs_human": obs["needs_human"],
-                "attention": obs["attention"], "reason": obs["reason"],
-            })
-        } else {
-            Value::Null
-        };
         targets.push(LivePaneTarget {
             session: session.to_string(),
             agent: agent.to_string(),
             terminal: TerminalName::for_execution(&execution_id),
             workspace,
-            judgement,
+            judgement: if obs.is_object() {
+                json!({
+                    "state": obs["state"], "needs_human": obs["needs_human"],
+                    "attention": obs["attention"], "reason": obs["reason"],
+                })
+            } else {
+                Value::Null
+            },
             status: row["status"].clone(),
         });
     }
@@ -953,17 +736,16 @@ fn capture_panes_with_engines(
     targets: Vec<LivePaneTarget>,
     engines: &std::collections::HashMap<String, String>,
 ) -> Vec<Pane> {
-    let backend_name = Some(backend(host));
     let capture_one = |target: LivePaneTarget| -> Pane {
         let raw = host
             .capture_tail(&target.terminal, &target.workspace, TAIL_LINES + 10)
             .unwrap_or_default();
-        let engine = engines.get(&target.session).map(String::as_str);
-        let text = spawn_core::driver::excerpt_for(engine, &raw);
+        let text =
+            spawn_core::driver::excerpt_for(engines.get(&target.session).map(String::as_str), &raw);
         Pane {
             session_id: target.session,
             agent_id: target.agent,
-            backend: backend_name,
+            backend: Some("herdr"),
             text,
             judgement: target.judgement,
             status: target.status,
@@ -977,40 +759,30 @@ fn capture_panes_with_engines(
         .into_iter()
         .map(|t| std::sync::Mutex::new(Some(t)))
         .collect();
-    let total = slots.len();
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let mut out: Vec<Option<Pane>> = (0..total).map(|_| None).collect();
+    let mut out: Vec<Option<Pane>> = (0..slots.len()).map(|_| None).collect();
     let results = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            let slots = &slots;
-            let next_idx = &next_idx;
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(slot) = slots.get(idx) else {
-                        break;
-                    };
-                    let Some(target) = slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
-                    else {
-                        continue;
-                    };
-                    local.push((idx, capture_one(target)));
-                }
-                local
-            }));
-        }
-        let mut merged = Vec::with_capacity(total);
-        for handle in handles {
-            if let Ok(local) = handle.join() {
-                merged.extend(local);
-            }
-        }
-        merged
+        let handles: Vec<_> = (0..worker_count)
+            .map(|_| {
+                let (slots, next_idx) = (&slots, &next_idx);
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(slot) = slots.get(idx) else { break };
+                        if let Some(target) = lock(slot).take() {
+                            local.push((idx, capture_one(target)));
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .flatten()
+            .collect::<Vec<_>>()
     });
     for (idx, pane) in results {
         out[idx] = Some(pane);
@@ -1018,14 +790,10 @@ fn capture_panes_with_engines(
     out.into_iter().flatten().collect()
 }
 
-/// `GET /api/approvals` (module doc).
 pub(super) fn approvals() -> Result<Value, String> {
     approvals_with(None, None)
 }
 
-/// [`approvals`], optionally reusing prefetched `fleet_board` and
-/// `mission_board` JSON from callers like `/api/home`, and dropping the DB pool
-/// slot before capturing live panes over Herdr UDS.
 pub(super) fn approvals_with(
     prefetched_board: Option<&Value>,
     prefetched_missions: Option<&Value>,
@@ -1037,7 +805,7 @@ pub(super) fn approvals_with(
         let fleet = if let Some(board) = prefetched_board {
             board
         } else {
-            let mut loaded = store.fleet_board().map_err(|error| error.to_string())?;
+            let mut loaded = store.fleet_board().map_err(err)?;
             super::agent_status::with_status(&mut loaded);
             board_owned = loaded;
             &board_owned
@@ -1067,34 +835,26 @@ pub(super) fn approvals_with(
     let host = crate::config::terminal_host()?;
     let panes = capture_panes_with_engines(&host, targets, &engines);
     let mut listed = items(&panes, &board, now);
-    // What the resolver did and may do on each session's item (additive):
-    // `{state, answered, breaker}` (`crate::resolve::auto_for`).
     let (mode, _) = crate::resolve::Mode::from_env();
     for item in &mut listed {
         if let Some(session) = item["session_id"].as_str().map(str::to_string) {
             item["auto"] = crate::resolve::auto_for(mode, &ledger, &session, clock);
         }
     }
-    Ok(json!({
-        "items": listed,
-        "generated_at_ms": now,
-        "warnings": warnings,
-    }))
+    Ok(json!({ "items": listed, "generated_at_ms": now, "warnings": warnings }))
 }
 
-/// The prompt `session` shows now, read again for an act.
 fn prompt_now(session: &SessionId) -> Result<Option<Prompt>, String> {
     let store = super::open_store()?;
     let agent = store
         .state(session)
-        .map_err(|error| error.to_string())?
-        .map(|state| state.agent_id.to_string())
+        .map_err(err)?
+        .map(|s| s.agent_id.to_string())
         .ok_or_else(|| format!("no agent has used {}", session.as_str()))?;
     let host = crate::config::terminal_host()?;
     Ok(live_tail(&store, &host, session, &agent)?.and_then(|tail| detect(&tail)))
 }
 
-/// Target prompt & optional button selection for `allow`, `allow_always`, or `deny`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Answer {
@@ -1103,19 +863,14 @@ pub(super) struct Answer {
     pub(super) choice_id: Option<String>,
 }
 
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct RawKeysAct {
-    #[serde(default)]
     approval_id: Option<String>,
-    #[serde(default)]
     choice_id: Option<String>,
-    #[serde(default)]
     keys: Option<Vec<String>>,
 }
 
-/// Closed 3-variant sub-state for `"action": "keys"` (`choice_id` without
-/// `approval_id` and empty/missing bare `keys` are unrepresentable).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(try_from = "RawKeysAct")]
 pub(super) enum KeysAct {
@@ -1162,17 +917,13 @@ fn validate_named_keys(names: &[String]) -> Result<Vec<NamedKey>, String> {
     names.iter().map(|name| NamedKey::from_name(name)).collect()
 }
 
-/// Parse a prompt option's wire `keys` array into typed [`NamedKey`] values.
 pub(super) fn parse_option_keys(names: &[String]) -> Result<Vec<NamedKey>, (u16, String)> {
     names
         .iter()
-        .map(|name| {
-            NamedKey::from_name(name).map_err(|error| (400, format!("{BAD_REQUEST}{error}")))
-        })
+        .map(|name| NamedKey::from_name(name).map_err(|e| (400, format!("{BAD_REQUEST}{e}"))))
         .collect()
 }
 
-/// Closed 5-variant ADT for a non-probe approval act (`POST /api/approvals/<id>/act`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Act {
@@ -1184,7 +935,6 @@ pub(super) enum Act {
 }
 
 impl Act {
-    /// Canonical wire name for the `202` response `"action"` field.
     pub(super) const fn action_name(&self) -> &'static str {
         match self {
             Self::Allow(_) => ChoiceAction::Allow.as_str(),
@@ -1196,41 +946,32 @@ impl Act {
     }
 }
 
-/// Probe extra-field rejection message shared with IPC handlers.
 pub(super) const PROBE_EXTRA_FIELDS: &str =
     "a probe carries no action, approval, choice, keys, text or key";
 
-/// JSON response payload returned for a valid writable probe.
 pub(super) fn probe_response(session: &SessionId, max_text_bytes: usize) -> Value {
     json!({
-        "writable": true,
-        "session_id": session.as_str(),
+        "writable": true, "session_id": session.as_str(),
         "actions": ["allow", "allow_always", "deny", "keys", "text"],
         "keys": NamedKey::ALL.iter().map(|key| key.name()).collect::<Vec<_>>(),
-        "max_keys": MAX_KEYS,
-        "max_text_bytes": max_text_bytes,
+        "max_keys": MAX_KEYS, "max_text_bytes": max_text_bytes,
     })
 }
 
 struct UniqueObject(serde_json::Map<String, Value>);
 
 impl<'de> serde::Deserialize<'de> for UniqueObject {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct MapVisitor;
         impl<'de> serde::de::Visitor<'de> for MapVisitor {
             type Value = UniqueObject;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object")
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
             }
-
-            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
                 let mut map = serde_json::Map::new();
                 while let Some((key, value)) = access.next_entry::<String, Value>()? {
                     if map.contains_key(&key) {
@@ -1247,8 +988,6 @@ impl<'de> serde::Deserialize<'de> for UniqueObject {
     }
 }
 
-/// Closed top-level envelope ADT for `POST /api/approvals/<session_id>/act`:
-/// either a permission probe or a typed [`Act`] with optional body idempotency `key`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ActRequest {
     Probe,
@@ -1256,20 +995,16 @@ pub(super) enum ActRequest {
 }
 
 impl ActRequest {
-    /// Parse raw JSON into a closed [`ActRequest`], stripping envelope control
-    /// fields (`probe`, `key`) first so `Act` can deserialize directly with
-    /// `#[serde(tag = "action", deny_unknown_fields)]`.
     pub(super) fn parse(raw_body: &[u8]) -> Result<Self, (u16, String)> {
-        let bad = |why: String| (400, format!("{BAD_REQUEST}{why}"));
+        let bad = |why: &dyn std::fmt::Display| (400, format!("{BAD_REQUEST}{why}"));
         let UniqueObject(mut map) = serde_json::from_slice(raw_body)
-            .map_err(|error| bad(format!("the body is not an act: {error}")))?;
+            .map_err(|e| bad(&format_args!("the body is not an act: {e}")))?;
         let probe = match map.remove("probe") {
             None => false,
             Some(Value::Bool(flag)) => flag,
             Some(_) => {
                 return Err(bad(
-                    "the body is not an act: invalid type for `probe`, expected boolean"
-                        .to_string(),
+                    &"the body is not an act: invalid type for `probe`, expected boolean",
                 ));
             }
         };
@@ -1278,7 +1013,7 @@ impl ActRequest {
             Some(Value::String(value)) => Some(value),
             Some(_) => {
                 return Err(bad(
-                    "the body is not an act: invalid type for `key`, expected string".to_string(),
+                    &"the body is not an act: invalid type for `key`, expected string",
                 ));
             }
         };
@@ -1289,71 +1024,54 @@ impl ActRequest {
                 .keys()
                 .find(|name| !ALLOWED_PROBE_NULLS.contains(&name.as_str()))
             {
-                return Err(bad(format!(
+                return Err(bad(&format_args!(
                     "the body is not an act: unknown field `{unknown}`"
                 )));
             }
             if key.is_some() || map.values().any(|value| !value.is_null()) {
-                return Err(bad(PROBE_EXTRA_FIELDS.to_string()));
+                return Err(bad(&PROBE_EXTRA_FIELDS));
             }
             return Ok(Self::Probe);
         }
         if map.get("action").is_none_or(Value::is_null) {
-            return Err(bad("an act names its action".to_string()));
+            return Err(bad(&"an act names its action"));
         }
         let act: Act = serde_json::from_value(Value::Object(map))
-            .map_err(|error| bad(format!("the body is not an act: {error}")))?;
+            .map_err(|e| bad(&format_args!("the body is not an act: {e}")))?;
         Ok(Self::Perform { key, act })
     }
 }
 
-/// What an act sends: keys, or a text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Send {
     Keys(Vec<NamedKey>),
     Text(String),
 }
 
-/// `POST /api/approvals/<session_id>/act`, past the read guard.
 pub(super) fn act(
-    mut request: Request,
+    request: Request,
     id: &str,
     access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
-    if *request.method() != Method::Post {
-        return request
-            .respond(not_allowed("POST"))
-            .map_err(|error| error.to_string());
-    }
-    let (status, body) = match acted(&mut request, id, access, shared, &prompt_now) {
-        Ok(answer) => answer,
-        Err((status, error)) => (status, json!({ "error": error })),
-    };
-    request
-        .respond(json_response(status, &body))
-        .map_err(|error| error.to_string())
+    respond_post(request, |req| acted(req, id, access, shared, &prompt_now))
 }
 
-/// The prompt `session` shows now when it is approval `wanted`: 409,
-/// nothing pressed, when none shows or another does (a page not refreshed).
 fn showing(
     session: &SessionId,
     prompt: &dyn Fn(&SessionId) -> Result<Option<Prompt>, String>,
     wanted: &str,
     doing: &str,
 ) -> Result<Prompt, (u16, String)> {
-    let shown = prompt(session)
-        .map_err(|error| (500, error))?
-        .ok_or_else(|| {
-            (
-                409,
-                format!(
-                    "no approval prompt shows on {} now: nothing to {doing}",
-                    session.as_str()
-                ),
-            )
-        })?;
+    let shown = prompt(session).map_err(|e| (500, e))?.ok_or_else(|| {
+        (
+            409,
+            format!(
+                "no approval prompt shows on {} now: nothing to {doing}",
+                session.as_str()
+            ),
+        )
+    })?;
     let now = shown.id(session.as_str());
     if now != wanted {
         return Err((
@@ -1368,8 +1086,6 @@ fn showing(
     Ok(shown)
 }
 
-/// 409 for an option `choice` the prompt on `session` does not offer (as
-/// `doing`, an action or `keys`).
 fn no_choice(session: &SessionId, choice: &str, doing: &str) -> (u16, String) {
     (
         409,
@@ -1381,9 +1097,6 @@ fn no_choice(session: &SessionId, choice: &str, doing: &str) -> (u16, String) {
     )
 }
 
-/// Keys of `action` (`allow`, `allow_always`, `deny`) on `choices`: the option
-/// `choice_id` names (which must match `action`), else the unique option of
-/// that action (`409` when absent or ambiguous).
 pub(super) fn answer_keys(
     choices: &[Choice],
     session: &SessionId,
@@ -1394,11 +1107,11 @@ pub(super) fn answer_keys(
     if let Some(choice_id) = choice_id {
         return choices
             .iter()
-            .find(|choice| choice.id == choice_id && choice.action == action)
-            .map(|choice| choice.keys.clone())
+            .find(|c| c.id == choice_id && c.action == action)
+            .map(|c| c.keys.clone())
             .ok_or_else(|| no_choice(session, choice_id, doing));
     }
-    let mut matching = choices.iter().filter(|choice| choice.action == action);
+    let mut matching = choices.iter().filter(|c| c.action == action);
     let choice = matching.next().ok_or_else(|| {
         (
             409,
@@ -1421,8 +1134,6 @@ pub(super) fn answer_keys(
     Ok(choice.keys.clone())
 }
 
-/// Resolve keys for an explicit `choice_id` under `"keys"`, enforcing option
-/// existence and any caller-supplied `expected_keys`.
 pub(super) fn choice_keys_checked(
     choices: &[Choice],
     session: &SessionId,
@@ -1431,7 +1142,7 @@ pub(super) fn choice_keys_checked(
 ) -> Result<Vec<NamedKey>, (u16, String)> {
     let choice = choices
         .iter()
-        .find(|choice| choice.id == choice_id)
+        .find(|c| c.id == choice_id)
         .ok_or_else(|| no_choice(session, choice_id, ChoiceAction::Keys.as_str()))?;
     if expected_keys.is_some_and(|given| given != choice.keys) {
         return Err((
@@ -1446,15 +1157,17 @@ pub(super) fn choice_keys_checked(
     Ok(choice.keys.clone())
 }
 
+type ChoiceLoader<'a> = &'a dyn Fn(&SessionId, &str, &str) -> Result<Vec<Choice>, (u16, String)>;
+
 fn keys_to_send(
     keys: KeysAct,
     session: &SessionId,
-    prompt: &dyn Fn(&SessionId) -> Result<Option<Prompt>, String>,
+    load_choices: ChoiceLoader<'_>,
 ) -> Result<Send, (u16, String)> {
     match keys {
         KeysAct::Bare { keys } => Ok(Send::Keys(keys)),
         KeysAct::ForApproval { approval_id, keys } => {
-            let _ = showing(session, prompt, &approval_id, "press")?;
+            let _ = load_choices(session, &approval_id, "press")?;
             Ok(Send::Keys(keys))
         }
         KeysAct::ForChoice {
@@ -1462,43 +1175,46 @@ fn keys_to_send(
             choice_id,
             expected_keys,
         } => {
-            let shown = showing(session, prompt, &approval_id, "press")?;
-            choice_keys_checked(
-                &shown.choices,
-                session,
-                &choice_id,
-                expected_keys.as_deref(),
-            )
-            .map(Send::Keys)
+            let choices = load_choices(session, &approval_id, "press")?;
+            choice_keys_checked(&choices, session, &choice_id, expected_keys.as_deref())
+                .map(Send::Keys)
         }
     }
 }
 
-/// What `act` sends, `prompt` reading the pane when the action names an
-/// answer of its prompt: pressed only when the prompt showing now has that
-/// `approval_id` (409 otherwise). Bare `keys` and `text` read no pane.
-pub(super) fn what_to_send(
+pub(super) fn resolve_act(
     act: Act,
     session: &SessionId,
-    prompt: &dyn Fn(&SessionId) -> Result<Option<Prompt>, String>,
+    load_choices: ChoiceLoader<'_>,
 ) -> Result<Send, (u16, String)> {
     let answer_prompt = |action: ChoiceAction, answer: Answer| {
-        let shown = showing(session, prompt, &answer.approval_id, action.as_str())?;
-        answer_keys(&shown.choices, session, action, answer.choice_id.as_deref()).map(Send::Keys)
+        let choices = load_choices(session, &answer.approval_id, action.as_str())?;
+        answer_keys(&choices, session, action, answer.choice_id.as_deref()).map(Send::Keys)
     };
     match act {
         Act::Allow(answer) => answer_prompt(ChoiceAction::Allow, answer),
         Act::AllowAlways(answer) => answer_prompt(ChoiceAction::AllowAlways, answer),
         Act::Deny(answer) => answer_prompt(ChoiceAction::Deny, answer),
-        Act::Keys(keys) => keys_to_send(keys, session, prompt),
+        Act::Keys(keys) => keys_to_send(keys, session, load_choices),
         Act::Text { text } => typed_text(Some(text))
             .map(Send::Text)
             .map_err(|why| (400, format!("{BAD_REQUEST}{why}"))),
     }
 }
 
-fn submit_sending(
-    shared: &Shared,
+#[cfg(test)]
+pub(super) fn what_to_send(
+    act: Act,
+    session: &SessionId,
+    prompt: &dyn Fn(&SessionId) -> Result<Option<Prompt>, String>,
+) -> Result<Send, (u16, String)> {
+    resolve_act(act, session, &|s, wanted, doing| {
+        showing(s, prompt, wanted, doing).map(|shown| shown.choices)
+    })
+}
+
+fn submit_sending_with_pool(
+    human: &std::sync::Arc<super::ipc::RoleConnPool>,
     session: &SessionId,
     key: &IdempotencyKey,
     sending: &Send,
@@ -1512,61 +1228,53 @@ fn submit_sending(
             ),
         )
     };
-    let mut ids = Vec::new();
     match sending {
-        Send::Keys(keys) => {
-            let store = checkout_human(shared)?;
+        Send::Keys(keys) => super::ipc::with_write(human, |store| {
+            let mut ids = Vec::with_capacity(keys.len());
             for (at, name) in keys.iter().enumerate() {
-                let derived = IdempotencyKey::new(format!("{}:{}", key.as_str(), at + 1))
-                    .map_err(|error| (400, format!("{BAD_REQUEST}the key: {error}")))?;
-                match store.submit_human_key(session, &derived, *name) {
-                    Ok(spawn_postgres::HumanKey::Submitted(command)) => ids.push(command.0),
-                    Ok(spawn_postgres::HumanKey::NoAgent) => return Err(no_agent()),
-                    Ok(
-                        spawn_postgres::HumanKey::NotRunning(why)
-                        | spawn_postgres::HumanKey::KeyUsed(why),
-                    ) => return Err((409, why)),
-                    Err(error) => {
-                        store.mark_broken();
-                        return Err((500, error.to_string()));
-                    }
+                let derived = match IdempotencyKey::new(format!("{}:{}", key.as_str(), at + 1)) {
+                    Ok(k) => k,
+                    Err(e) => return Ok(Err((400, format!("{BAD_REQUEST}the key: {e}")))),
+                };
+                match store.submit_human_key(session, &derived, *name)? {
+                    spawn_postgres::HumanKey::Submitted(cmd) => ids.push(cmd.0),
+                    spawn_postgres::HumanKey::NoAgent => return Ok(Err(no_agent())),
+                    spawn_postgres::HumanKey::NotRunning(why)
+                    | spawn_postgres::HumanKey::KeyUsed(why) => return Ok(Err((409, why))),
                 }
             }
-        }
+            Ok(Ok(ids))
+        })?,
         Send::Text(text) => {
-            let human = super::human_pool(shared)?;
-            let outcome = super::ipc::with_write(&human, |store| {
+            match super::ipc::with_write(human, |store| {
                 store.submit_human_input(session, key, text)
-            })?;
-            match outcome {
-                spawn_postgres::HumanInput::Submitted(command) => ids.push(command.0),
-                spawn_postgres::HumanInput::NoAgent => return Err(no_agent()),
+            })? {
+                spawn_postgres::HumanInput::Submitted(cmd) => Ok(vec![cmd.0]),
+                spawn_postgres::HumanInput::NoAgent => Err(no_agent()),
                 spawn_postgres::HumanInput::NotRunning(why)
-                | spawn_postgres::HumanInput::KeyUsed(why) => return Err((409, why)),
+                | spawn_postgres::HumanInput::KeyUsed(why) => Err((409, why)),
             }
         }
     }
-    Ok(ids)
 }
 
-/// The checks of an act after its method, then the commands.
-pub(super) fn acted(
-    request: &mut Request,
+pub(super) fn apply_act_with_pool(
+    raw_body: &[u8],
     id: &str,
-    access: &AuthPrincipal,
-    shared: &Shared,
-    prompt: &dyn Fn(&SessionId) -> Result<Option<Prompt>, String>,
+    header_key: Option<String>,
+    human: Result<&std::sync::Arc<super::ipc::RoleConnPool>, &(u16, String)>,
+    load_choices: ChoiceLoader<'_>,
 ) -> Result<(u16, Value), (u16, String)> {
-    let (body, header_key) = write_body(request, access, shared, "an act")?;
-    let req = ActRequest::parse(&body)?;
-    let session = session_id(id).map_err(|error| (400, error))?;
+    let req = ActRequest::parse(raw_body)?;
+    let session = session_id(id).map_err(|e| (400, e))?;
     let (body_key, act) = match req {
         ActRequest::Probe => {
-            if header_key.is_some() {
-                return Err((400, format!("{BAD_REQUEST}{PROBE_EXTRA_FIELDS}")));
-            }
-            checkout_human(shared)?;
-            return Ok((200, probe_response(&session, super::MAX_INPUT_TEXT)));
+            return super::run_write_probe(
+                header_key.is_some(),
+                PROBE_EXTRA_FIELDS,
+                human,
+                probe_response(&session, super::MAX_INPUT_TEXT),
+            );
         }
         ActRequest::Perform { key, act } => (key, act),
     };
@@ -1581,8 +1289,8 @@ pub(super) fn acted(
         ));
     }
     let action = act.action_name();
-    let sending = what_to_send(act, &session, prompt)?;
-    let ids = submit_sending(shared, &session, &key, &sending)?;
+    let sending = resolve_act(act, &session, load_choices)?;
+    let ids = submit_sending_with_pool(human.map_err(Clone::clone)?, &session, &key, &sending)?;
     let (keys, text) = match sending {
         Send::Keys(keys) => (
             json!(keys.iter().map(|key| key.name()).collect::<Vec<_>>()),
@@ -1595,6 +1303,20 @@ pub(super) fn acted(
         json!({ "session_id": session.as_str(), "action": action, "command_ids": ids,
                 "keys": keys, "text": text, "principal": "human" }),
     ))
+}
+
+pub(super) fn acted(
+    request: &mut Request,
+    id: &str,
+    access: &AuthPrincipal,
+    shared: &Shared,
+    prompt: &dyn Fn(&SessionId) -> Result<Option<Prompt>, String>,
+) -> Result<(u16, Value), (u16, String)> {
+    let (body, header_key) = write_body(request, access, shared, "an act")?;
+    let pool = super::human_pool(shared);
+    apply_act_with_pool(&body, id, header_key, pool.as_ref(), &|s, wanted, doing| {
+        showing(s, prompt, wanted, doing).map(|shown| shown.choices)
+    })
 }
 
 #[cfg(test)]

@@ -1,26 +1,4 @@
-//! Local HTTP/1.1-over-UDS IPC server (`spawn-ipc-v1`, Option B2; `docs/spawn-ipc-v1.md`)
-//! and unified bounded PostgreSQL role connection pools shared with TCP `spawn serve`.
-//!
-//! Binds `$XDG_RUNTIME_DIR/spawn/core.sock` (or `--ipc-sock <path>`) atomically
-//! (`flock` on `<sock>.lock` -> bind temp socket -> `chmod 0600` -> hard-link),
-//! verifies Linux `SO_PEERCRED` (`peer_uid == geteuid()`), derives role-scoped
-//! PostgreSQL URLs for `spawn_reader` / `spawn_human` / `spawn_node_gateway`
-//! once at startup, drops the owner URL immediately, and isolates the four
-//! admission pools with 1C/1G safe defaults: `reads(6)`, `writes(2)`, `node(6)`, `events(2)`.
-//!
-//! Under `spawn-core.socket` it serves the socket systemd passes
-//! (`LISTEN_FDS`, at the same path, else it exits 78) instead of binding
-//! one, so a connection made while the core restarts waits in the socket's
-//! queue. Either way it holds `<sock>.lock` while it serves, so a second
-//! core (one started by hand without `LISTEN_FDS`) cannot link its own
-//! socket at the path; nor can one while `<sock>.systemd` says the socket
-//! unit owns the path ([`socket_unit_marker`]). SIGTERM drains
-//! ([`crate::serve::drain`]): the accept loop stops, each client taken is
-//! answered once ([`admit`]) and no later request is, a stream says
-//! `event: restart`, the requests under way get at most
-//! [`crate::serve::drain::GRACE`], the service manager is told
-//! `STOPPING=1`, and it exits 0 (a socket it bound itself is removed).
-//! SIGHUP reloads ([`crate::serve::reload`]).
+//! Local HTTP/1.1-over-UDS IPC server (`spawn-ipc-v1`) and bounded PostgreSQL role pools.
 
 mod admit;
 mod events;
@@ -41,11 +19,12 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{FlockOperation, flock};
 use spawn_core::port::StoreError;
+use spawn_host::systemd::{Notice, Notify};
 use spawn_postgres::PostgresStore;
 use zeroize::Zeroizing;
 
@@ -56,13 +35,11 @@ use crate::serve::STATEMENT_TIMEOUT;
 use crate::serve::drain;
 use crate::serve::reload::{Reloader, StreamLimits};
 use crate::{Flags, env_value};
-use spawn_host::systemd::{Notice, Notify};
 
 pub(crate) const ENV_READS_POOL: &str = "SPAWN_SERVE_READS_POOL";
 pub(crate) const ENV_WRITES_POOL: &str = "SPAWN_SERVE_WRITES_POOL";
 pub(crate) const ENV_NODE_POOL: &str = "SPAWN_SERVE_NODE_POOL";
 pub(crate) const ENV_EVENTS_POOL: &str = "SPAWN_SERVE_EVENTS_POOL";
-/// Issue #553: bounded wait for a free pooled connection, in milliseconds.
 pub(crate) const ENV_POOL_WAIT_MS: &str = "SPAWN_SERVE_POOL_WAIT_MS";
 pub(crate) const POOL_BUSY_PREFIX: &str = "busy: ";
 
@@ -71,18 +48,14 @@ pub(crate) const WRITES_POOL_SIZE: usize = 2;
 pub(crate) const NODE_POOL_SIZE: usize = 6;
 pub(crate) const EVENTS_POOL_SIZE: usize = 2;
 pub(crate) const DEFAULT_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Largest accepted acquire wait: 10 minutes. Beyond that an operator almost
-/// certainly mis-set the value; fail closed at startup rather than park
-/// requests for many minutes.
 pub(crate) const MAX_POOL_WAIT_MS: u64 = 600_000;
 
 const IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_LOOK: Duration = Duration::from_millis(250);
 
 static BIND_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Pool concurrency limits and queue wait timeout shared by TCP `spawn serve`
-/// and UDS `spawn serve --ipc`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PoolConfig {
     pub(crate) reads: usize,
@@ -105,10 +78,6 @@ impl Default for PoolConfig {
 }
 
 impl PoolConfig {
-    /// Parse `SPAWN_SERVE_{READS,WRITES,NODE,EVENTS}_POOL` fail-closed:
-    /// any set value must parse cleanly as an integer `>= 1`. The acquire
-    /// wait is `SPAWN_SERVE_POOL_WAIT_MS` (whole milliseconds in
-    /// `1..=MAX_POOL_WAIT_MS`), defaulting to [`DEFAULT_POOL_WAIT_TIMEOUT`].
     pub(crate) fn from_env(env: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         Ok(Self {
             reads: parse_pool_size(&env, ENV_READS_POOL, READS_POOL_SIZE)?,
@@ -135,13 +104,10 @@ fn parse_pool_size(
     raw.trim()
         .parse::<usize>()
         .ok()
-        .filter(|value| *value >= 1)
+        .filter(|v| *v >= 1)
         .ok_or_else(|| format!("{name}={raw:?} must be an integer >= 1"))
 }
 
-/// Parse `SPAWN_SERVE_POOL_WAIT_MS`: unset/empty keeps the 10 s default; a
-/// set value must be a whole number of milliseconds in `1..=MAX_POOL_WAIT_MS`
-/// (so `0`, negatives, non-integers and absurd values fail closed at start).
 fn parse_pool_wait_ms(env: &impl Fn(&str) -> Option<String>) -> Result<Duration, String> {
     let Some(raw) = env(ENV_POOL_WAIT_MS) else {
         return Ok(DEFAULT_POOL_WAIT_TIMEOUT);
@@ -150,15 +116,15 @@ fn parse_pool_wait_ms(env: &impl Fn(&str) -> Option<String>) -> Result<Duration,
         .trim()
         .parse::<u64>()
         .ok()
-        .filter(|value| (1..=MAX_POOL_WAIT_MS).contains(value))
+        .filter(|v| (1..=MAX_POOL_WAIT_MS).contains(v))
         .ok_or_else(|| {
-            format!("{ENV_POOL_WAIT_MS}={raw:?} must be a whole number of milliseconds from 1 to {MAX_POOL_WAIT_MS}")
+            format!(
+                "{ENV_POOL_WAIT_MS}={raw:?} must be a whole number of milliseconds from 1 to {MAX_POOL_WAIT_MS}"
+            )
         })?;
     Ok(Duration::from_millis(ms))
 }
 
-/// Scoped role URLs derived once at startup; owner `SPAWN_DATABASE_URL` is
-/// never retained on [`IpcState`] or [`crate::serve::Shared`].
 pub(super) struct RoleUrls {
     pub(super) reader: Zeroizing<String>,
     pub(super) human: Zeroizing<String>,
@@ -192,7 +158,6 @@ impl RoleUrls {
     }
 }
 
-/// Closed failure mode for bounded [`RoleConnPool`] admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PoolError {
     Busy(String),
@@ -221,11 +186,6 @@ struct PoolState {
     in_use: usize,
 }
 
-/// Unified, bounded, warm-reusing PostgreSQL connection pool for one role URL.
-/// Enforces `idle.len() + in_use <= max`, finite queue waiting on saturation,
-/// automatic eviction when [`PoolSlot::mark_broken`] / [`CheckedOutConn::mark_broken`]
-/// or panic unwind / unhealthy backend check triggers, and closing evicted sockets
-/// before releasing admission slots.
 pub(crate) struct RoleConnPool {
     name: &'static str,
     url: Zeroizing<String>,
@@ -239,10 +199,6 @@ pub(crate) struct RoleConnPool {
     peak_open_conns: AtomicUsize,
 }
 
-/// Bounded concurrency reservation on a [`RoleConnPool`]; connects lazily on
-/// [`Self::ensure_connected`], reuses warm idle connections, and returns healthy
-/// connections to the pool on drop (or evicts and closes broken/panicking ones
-/// before waking waiting borrowers).
 pub(crate) struct PoolSlot {
     pool: Arc<RoleConnPool>,
     conn: Option<PostgresStore>,
@@ -253,14 +209,7 @@ pub(crate) struct PoolSlot {
 impl PoolSlot {
     pub(crate) fn ensure_connected(&mut self) -> Result<&PostgresStore, PoolError> {
         if self.conn.is_none() {
-            let popped = {
-                let mut guard = self
-                    .pool
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                guard.idle.pop()
-            };
+            let popped = self.pool.lock_state().idle.pop();
             if let Some(store) = popped {
                 self.reused = true;
                 self.conn = Some(store);
@@ -276,10 +225,7 @@ impl PoolSlot {
                 self.conn = Some(store);
             }
         }
-        Ok(self
-            .conn
-            .as_ref()
-            .expect("connection populated by ensure_connected"))
+        Ok(self.conn.as_ref().expect("connection populated"))
     }
 
     pub(crate) fn into_connected(mut self) -> Result<CheckedOutConn, PoolError> {
@@ -313,15 +259,9 @@ impl PoolSlot {
 impl Drop for PoolSlot {
     fn drop(&mut self) {
         let conn = self.conn.take();
-        let mut evict = self.broken.load(Ordering::Acquire) || std::thread::panicking();
-        if !evict
-            && let Some(ref store) = conn
-            && store.backend_pid().is_err()
-        {
-            evict = true;
-        }
-        // Close evicted or broken sockets *before* decrementing `in_use` and waking
-        // a waiting borrower so transient open sockets never exceed `self.pool.max`.
+        let evict = self.broken.load(Ordering::Acquire)
+            || std::thread::panicking()
+            || conn.as_ref().is_some_and(|s| s.backend_pid().is_err());
         let reusable = if evict {
             if let Some(store) = conn {
                 drop(store);
@@ -333,23 +273,17 @@ impl Drop for PoolSlot {
             conn
         };
         let overflow = {
-            let mut guard = self
-                .pool
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self.pool.lock_state();
             if let Some(store) = reusable {
                 if guard.idle.len() + guard.in_use <= self.pool.max {
                     guard.idle.push(store);
-                    guard.in_use = guard.in_use.saturating_sub(1);
-                    self.pool.cond.notify_one();
+                    self.pool.release_slot(&mut guard);
                     None
                 } else {
                     Some(store)
                 }
             } else {
-                guard.in_use = guard.in_use.saturating_sub(1);
-                self.pool.cond.notify_one();
+                self.pool.release_slot(&mut guard);
                 None
             }
         };
@@ -357,19 +291,12 @@ impl Drop for PoolSlot {
             drop(store);
             #[cfg(test)]
             self.pool.record_close_conn();
-            let mut guard = self
-                .pool
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.in_use = guard.in_use.saturating_sub(1);
-            self.pool.cond.notify_one();
+            let mut guard = self.pool.lock_state();
+            self.pool.release_slot(&mut guard);
         }
     }
 }
 
-/// Connected lease checked out from a [`RoleConnPool`], auto-returned (or
-/// evicted if marked broken, unhealthy, or unwound by panic) on drop.
 pub(crate) struct CheckedOutConn {
     slot: PoolSlot,
 }
@@ -400,8 +327,6 @@ impl std::ops::Deref for CheckedOutConn {
     }
 }
 
-/// A database URL as a key that names it (`RoleConnPool::target`): equal
-/// URLs give equal keys, and the key gives nothing of the URL back.
 pub(crate) fn target_of(url: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -410,9 +335,22 @@ pub(crate) fn target_of(url: &str) -> u64 {
 }
 
 impl RoleConnPool {
-    /// The database this pool connects to, as a key ([`target_of`] its URL):
-    /// what the server keeps of one database's reads is never another's
-    /// (serve/input_cache.rs).
+    fn lock_state(&self) -> MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn release_slot(&self, guard: &mut PoolState) {
+        guard.in_use = guard.in_use.saturating_sub(1);
+        self.cond.notify_one();
+    }
+
+    fn busy_err(&self) -> PoolError {
+        PoolError::Busy(format!(
+            "busy: {} pool saturated (limit {})",
+            self.name, self.max
+        ))
+    }
+
     pub(crate) fn target(&self) -> u64 {
         target_of(&self.url)
     }
@@ -452,22 +390,16 @@ impl RoleConnPool {
     }
 
     pub(crate) fn acquire_slot(self: &Arc<Self>, timeout: Duration) -> Result<PoolSlot, PoolError> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.lock_state();
         if guard.in_use >= self.max {
             if timeout.is_zero() {
-                return Err(PoolError::Busy(format!(
-                    "busy: {} pool saturated (limit {})",
-                    self.name, self.max
-                )));
+                return Err(self.busy_err());
             }
             let deadline = Instant::now() + timeout;
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(PoolError::Busy(format!(
-                        "busy: {} pool saturated (limit {})",
-                        self.name, self.max
-                    )));
+                    return Err(self.busy_err());
                 }
                 let (next, wait_res) = self
                     .cond
@@ -478,10 +410,7 @@ impl RoleConnPool {
                     break;
                 }
                 if wait_res.timed_out() {
-                    return Err(PoolError::Busy(format!(
-                        "busy: {} pool saturated (limit {})",
-                        self.name, self.max
-                    )));
+                    return Err(self.busy_err());
                 }
             }
         }
@@ -502,8 +431,6 @@ impl RoleConnPool {
         self.acquire_slot(self.wait_timeout)?.into_connected()
     }
 
-    /// Verify reused idle sockets with `pg_backend_pid()` *before* dispatching SQL
-    /// so stale/half-open backends are evicted without post-dispatch replay.
     pub(crate) fn checkout_verified(self: &Arc<Self>) -> Result<CheckedOutConn, PoolError> {
         for _ in 0..=self.max {
             let conn = self.checkout()?;
@@ -523,7 +450,7 @@ impl RoleConnPool {
 
     #[cfg(test)]
     pub(crate) fn stats(&self) -> (usize, usize) {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.lock_state();
         (guard.in_use, guard.idle.len())
     }
 
@@ -538,8 +465,6 @@ impl RoleConnPool {
     }
 }
 
-/// Run a strictly read-only `op` on a pooled connection, transparently retrying
-/// once on a verified fresh connection when a reused idle backend fails `Unreachable`.
 pub(crate) fn with_read<T>(
     pool: &Arc<RoleConnPool>,
     mut op: impl FnMut(&PostgresStore) -> Result<T, StoreError>,
@@ -565,9 +490,6 @@ pub(crate) fn with_read<T>(
     }
 }
 
-/// Run a non-idempotent or state-mutating `op` (`FnOnce`) at most ONCE after
-/// verifying the connection is alive *before* SQL dispatch. Never replays after
-/// SQL dispatch, and evicts broken connections immediately on error.
 pub(crate) fn with_write<T>(
     pool: &Arc<RoleConnPool>,
     op: impl FnOnce(&PostgresStore) -> Result<T, StoreError>,
@@ -586,8 +508,6 @@ fn with_schema_search_path(url: &str, schema: &str) -> String {
     format!("{url}{sep}options=-csearch_path%3D{schema}")
 }
 
-/// Unified control-plane pool container used by both TCP `spawn serve` and
-/// UDS `spawn serve --ipc`.
 pub(crate) struct ServePools {
     pub(crate) reader: Arc<RoleConnPool>,
     pub(crate) human: Option<Arc<RoleConnPool>>,
@@ -597,36 +517,31 @@ pub(crate) struct ServePools {
 }
 
 impl ServePools {
-    pub(super) fn from_urls(urls: &RoleUrls, config: PoolConfig) -> Arc<Self> {
+    fn build(
+        reader_url: Zeroizing<String>,
+        human_url: Option<Zeroizing<String>>,
+        node_url: Option<Zeroizing<String>>,
+        config: PoolConfig,
+    ) -> Arc<Self> {
+        let w = config.wait_timeout;
         Arc::new(Self {
-            reader: RoleConnPool::new(
-                "reads",
-                urls.reader.clone(),
-                config.reads,
-                config.wait_timeout,
-            ),
-            human: Some(RoleConnPool::new(
-                "writes",
-                urls.human.clone(),
-                config.writes,
-                config.wait_timeout,
-            )),
-            node: Some(RoleConnPool::new(
-                "node",
-                urls.node_gateway.clone(),
-                config.node,
-                config.wait_timeout,
-            )),
-            events: RoleConnPool::new(
-                "events",
-                urls.reader.clone(),
-                config.events,
-                config.wait_timeout,
-            ),
+            reader: RoleConnPool::new("reads", reader_url.clone(), config.reads, w),
+            human: human_url.map(|u| RoleConnPool::new("writes", u, config.writes, w)),
+            node: node_url.map(|u| RoleConnPool::new("node", u, config.node, w)),
+            events: RoleConnPool::new("events", reader_url, config.events, w),
             events_hub: Arc::new(crate::serve::stream::Hub::new(
                 crate::serve::stream::CLIENT_BUFFER,
             )),
         })
+    }
+
+    pub(super) fn from_urls(urls: &RoleUrls, config: PoolConfig) -> Arc<Self> {
+        Self::build(
+            urls.reader.clone(),
+            Some(urls.human.clone()),
+            Some(urls.node_gateway.clone()),
+            config,
+        )
     }
 
     pub(crate) fn from_serve_env(
@@ -634,28 +549,13 @@ impl ServePools {
         reader_override: Option<&str>,
         config: PoolConfig,
     ) -> Result<Option<Arc<Self>>, String> {
+        let reader_override = reader_override.filter(|s| !s.trim().is_empty());
         let Some(owner) = owner_url.filter(|s| !s.trim().is_empty()) else {
-            let Some(reader) = reader_override.filter(|s| !s.trim().is_empty()) else {
-                return Ok(None);
-            };
-            let reader_url = Zeroizing::new(reader.to_string());
-            return Ok(Some(Arc::new(Self {
-                reader: RoleConnPool::new(
-                    "reads",
-                    reader_url.clone(),
-                    config.reads,
-                    config.wait_timeout,
-                ),
-                human: None,
-                node: None,
-                events: RoleConnPool::new("events", reader_url, config.events, config.wait_timeout),
-                events_hub: Arc::new(crate::serve::stream::Hub::new(
-                    crate::serve::stream::CLIENT_BUFFER,
-                )),
-            })));
+            return Ok(reader_override
+                .map(|r| Self::build(Zeroizing::new(r.to_string()), None, None, config)));
         };
         let mut urls = RoleUrls::from_owner(owner)?;
-        if let Some(reader) = reader_override.filter(|s| !s.trim().is_empty()) {
+        if let Some(reader) = reader_override {
             urls.reader = Zeroizing::new(reader.to_string());
         }
         Ok(Some(Self::from_urls(&urls, config)))
@@ -695,7 +595,6 @@ pub(super) struct IpcState {
     pub(super) epoch: String,
     pub(super) agent_socket: Option<PathBuf>,
     pub(super) gateway_bridge: Option<crate::serve::attach::GatewayBridgeClient>,
-    /// Requests being answered now ([`admit`]): a drain waits for them.
     admissions: Arc<Admissions>,
 }
 
@@ -707,11 +606,15 @@ impl IpcState {
         schema: Option<&str>,
         wait_timeout: Duration,
     ) -> Self {
-        let config = PoolConfig {
-            wait_timeout,
-            ..PoolConfig::default()
-        };
-        Self::with_config(urls, cas_root, schema, config)
+        Self::with_config(
+            urls,
+            cas_root,
+            schema,
+            PoolConfig {
+                wait_timeout,
+                ..PoolConfig::default()
+            },
+        )
     }
 
     #[cfg(test)]
@@ -733,16 +636,14 @@ impl IpcState {
                 with_schema_search_path(&urls.node_gateway, schema),
             );
         }
-        let pools = ServePools::from_urls(&urls, config);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let epoch = format!("boot-{now_ms:x}-{}", std::process::id());
         Self {
-            pools,
+            pools: ServePools::from_urls(&urls, config),
             cas_root,
-            epoch,
+            epoch: format!("boot-{now_ms:x}-{}", std::process::id()),
             agent_socket: None,
             gateway_bridge: None,
             admissions: Arc::new(Admissions::default()),
@@ -789,13 +690,9 @@ pub(crate) fn default_socket_path() -> Result<PathBuf, String> {
 }
 
 pub(crate) fn default_cas_root() -> PathBuf {
-    if let Some(cas) = env_value("SPAWN_CAS_ROOT") {
-        return PathBuf::from(cas);
-    }
-    PathBuf::from("/var/lib/spawn/cas")
+    env_value("SPAWN_CAS_ROOT").map_or_else(|| PathBuf::from("/var/lib/spawn/cas"), PathBuf::from)
 }
 
-/// A file's device and inode: which file a path names now.
 type FileId = (u64, u64);
 
 fn file_id(path: &Path) -> Option<FileId> {
@@ -804,20 +701,6 @@ fn file_id(path: &Path) -> Option<FileId> {
         .map(|meta| (meta.dev(), meta.ino()))
 }
 
-/// Bind `sock_path` under its directory resolved ([`canonical_socket_path`])
-/// and publish it, removing nothing that is there: take the exclusive
-/// `flock` on sibling `.lock` ([`own_socket_path`]); refuse a path its
-/// socket unit owns ([`socket_unit_marker`]), one that is not a socket, one
-/// a socket listens on ([`listened_on`]), and a socket file left behind
-/// (removing it could race `spawn-core.socket` replacing it, or take the
-/// name of a listener this core cannot see); bind a temporary socket, set
-/// mode `0600`, run `before_publish` on the listener (every setup of the
-/// core's that can fail: one that fails publishes nothing), then publish
-/// the socket with a hard link, which fails rather than replace a socket
-/// bound at the path meanwhile. The temporary socket always goes. Gives
-/// the listener, the lock, the published file, which the core removes at
-/// its exit only while the path still names it ([`remove_published`]), and
-/// what `before_publish` made.
 pub(super) fn bind_uds<T>(
     sock_path: &Path,
     before_publish: impl FnOnce(&UnixListener) -> Result<T, String>,
@@ -852,9 +735,6 @@ pub(super) fn bind_uds<T>(
             sock_path.display()
         ));
     }
-    // spawn-core.socket listens on the path while spawn-core.service is
-    // stopped, and nobody holds the lock then: the path stays the socket
-    // unit's, which hands its listener to the next core it starts.
     if listened_on(&sock_path) {
         return Err(format!(
             "a socket listens on {} already (spawn-core.socket, with spawn-core.service \
@@ -907,11 +787,6 @@ pub(super) fn bind_uds<T>(
     published.map(|(published, made)| (listener, lock_file, published, made))
 }
 
-/// Remove the socket this core published at `sock_path` ([`bind_uds`]),
-/// called while its lock is still held, and only while the path still names
-/// that file and its socket unit does not own the path: one put there since
-/// stays, and so does whatever is there once `spawn-core.socket` has said
-/// it owns the path ([`socket_unit_marker`]).
 fn remove_published(sock_path: &Path, published: FileId) {
     let Ok(sock_path) = canonical_socket_path(sock_path) else {
         return;
@@ -924,16 +799,10 @@ fn remove_published(sock_path: &Path, published: FileId) {
     }
 }
 
-/// `<sock>.systemd` beside `sock_path` in its resolved directory: present
-/// while `spawn-core.socket` owns the path. The socket unit's
-/// `ExecStartPre=` makes it under the path's lock, before systemd binds the
-/// socket, and its `ExecStopPost=` removes it, so a core that holds the lock
-/// sees it before it binds, and before it removes its socket at exit.
 fn socket_unit_marker(sock_path: &Path) -> Result<PathBuf, String> {
     sibling(&canonical_socket_path(sock_path)?, "systemd")
 }
 
-/// `<sock>.<suffix>` beside `sock_path`.
 fn sibling(sock_path: &Path, suffix: &str) -> Result<PathBuf, String> {
     let sock_name = sock_path
         .file_name()
@@ -942,9 +811,6 @@ fn sibling(sock_path: &Path, suffix: &str) -> Result<PathBuf, String> {
     Ok(sock_path.with_file_name(format!("{sock_name}.{suffix}")))
 }
 
-/// `sock_path` with its directory resolved (`fs::canonicalize`: no `.`,
-/// `..` or symlink left), so its lock and a listener's name are one path
-/// whatever spelling the core was given. The directory must exist.
 fn canonical_socket_path(sock_path: &Path) -> Result<PathBuf, String> {
     let name = sock_path
         .file_name()
@@ -958,12 +824,6 @@ fn canonical_socket_path(sock_path: &Path) -> Result<PathBuf, String> {
     Ok(parent.join(name))
 }
 
-/// Hold `sock_path`'s owner lock, the exclusive `flock` on its sibling
-/// `<sock>.lock` in its resolved directory ([`canonical_socket_path`]), for
-/// as long as the file returned is open: one core per path, however
-/// spelled, whether it bound the socket ([`bind_uds`]) or serves the one
-/// systemd passed. It does not wait: a path another core holds is refused
-/// at once, and nothing is bound or published over it.
 pub(super) fn own_socket_path(sock_path: &Path) -> Result<File, String> {
     let sock_path = canonical_socket_path(sock_path)?;
     let lock_path = sibling(&sock_path, "lock")?;
@@ -985,13 +845,6 @@ pub(super) fn own_socket_path(sock_path: &Path) -> Result<File, String> {
     }
 }
 
-/// Whether a socket listens on `sock_path` (its directory resolved) now,
-/// looked at without connecting (a connect would start spawn-core.service
-/// through spawn-core.socket): a listening stream socket bound at a name
-/// for that path in `/proc/net/unix` ([`names`]), whatever the path's file
-/// is now. Where that table cannot be read (off Linux, no `/proc`), any
-/// socket file at the path counts as listening: nothing else tells a live
-/// one from one left behind.
 fn listened_on(sock_path: &Path) -> bool {
     match fs::read_to_string("/proc/net/unix") {
         Ok(table) => table
@@ -1003,11 +856,6 @@ fn listened_on(sock_path: &Path) -> bool {
     }
 }
 
-/// The name one `/proc/net/unix` line (`Num RefCount Protocol Flags Type St
-/// Inode Path`) gives a listening stream socket bound at a path, absolute or
-/// relative: `Flags` holds `__SO_ACCEPTCON` (`0x10000`) once it listens, and
-/// `Type` is `0001`. None for any other socket, one bound nowhere, or one at
-/// an abstract name (`@...`).
 fn listening_path(line: &str) -> Option<&str> {
     let mut rest = line;
     let mut fields = [""; 7];
@@ -1024,11 +872,6 @@ fn listening_path(line: &str) -> Option<&str> {
         .filter(|path| !path.is_empty() && !path.starts_with('@'))
 }
 
-/// Whether `bound`, the name a listener was bound at, names `sock_path` (its
-/// directory resolved): the same path, or the same file name in a directory
-/// that resolves to the same one. A relative name is resolved against its
-/// binder's directory, which is not known here: the same file name counts
-/// (fail-closed).
 fn names(bound: &Path, sock_path: &Path) -> bool {
     if bound.is_relative() {
         return bound.file_name() == sock_path.file_name();
@@ -1056,10 +899,6 @@ pub(super) fn verify_peer_uid(stream: &UnixStream) -> Result<(), String> {
     Ok(())
 }
 
-/// Off Linux there is no `SO_PEERCRED` in rustix, and this crate reads no
-/// peer credential through unsafe code: the peer is not checked, and the
-/// socket's mode (0600, set by [`bind_uds`] before it is linked into
-/// place) is what keeps other users out.
 #[cfg(not(target_os = "linux"))]
 #[expect(
     clippy::unnecessary_wraps,
@@ -1076,7 +915,7 @@ pub(crate) fn spawn_ipc_server(
     cas_root: PathBuf,
     schema: Option<&str>,
 ) -> Result<IpcServer, String> {
-    let (server, _pools) =
+    let (server, _) =
         spawn_ipc_server_with_config(sock_path, urls, cas_root, schema, PoolConfig::default())?;
     Ok(server)
 }
@@ -1113,10 +952,6 @@ pub(crate) fn spawn_ipc_server_with_config(
     ))
 }
 
-/// How long the accept loop waits for a client before it looks at its stop
-/// flag again: a drain (SIGTERM) is seen within this.
-const ACCEPT_LOOK: Duration = Duration::from_millis(250);
-
 fn accept_loop(listener: &UnixListener, state: &Arc<IpcState>, shutdown: &Arc<AtomicBool>) {
     while !shutdown.load(Ordering::Acquire) {
         match spawn_host::systemd::readable(listener.as_fd(), ACCEPT_LOOK) {
@@ -1127,9 +962,6 @@ fn accept_loop(listener: &UnixListener, state: &Arc<IpcState>, shutdown: &Arc<At
                 return;
             }
         }
-        // A drain begun during the wait leaves a queued client in the
-        // socket's queue (systemd's, under socket activation) for the next
-        // process, not taken here and dropped.
         if shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -1150,11 +982,7 @@ fn accept_loop(listener: &UnixListener, state: &Arc<IpcState>, shutdown: &Arc<At
                 return;
             }
         };
-        // Taken: owed its first answer whatever the stop flag now says,
-        // counted here, on the thread a drain's wait runs on next ([`admit`]).
         let owed = Admissions::owe(&state.admissions);
-        // The listener's non-blocking mode is not its connections' (some
-        // systems hand it on): each connection reads with timeouts.
         if stream.set_nonblocking(false).is_err() {
             continue;
         }
@@ -1166,8 +994,6 @@ fn accept_loop(listener: &UnixListener, state: &Arc<IpcState>, shutdown: &Arc<At
     }
 }
 
-/// Serve one client: its first request is answered (`owed`, counted when
-/// it was taken), a later one only while no stop is asked ([`admit`]).
 fn handle_client(
     stream: UnixStream,
     state: &Arc<IpcState>,
@@ -1186,8 +1012,6 @@ fn handle_client(
     let mut reader = BufReader::new(stream);
     let mut owed = Some(owed);
     loop {
-        // A kept-alive connection idle at a drain closes: only the first
-        // request is owed.
         if owed.is_none() && shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -1199,8 +1023,6 @@ fn handle_client(
                 message,
                 close,
             } => {
-                // Admitted as a request is, and the last answer once a
-                // stop is asked.
                 let Some(answering) = admitted(&mut owed, state, shutdown) else {
                     return;
                 };
@@ -1225,11 +1047,6 @@ fn handle_client(
     }
 }
 
-/// The admission of the request (or the unreadable one) just read, counted
-/// while it is answered so a drain waits for it: the first is owed its
-/// answer; a later one is admitted only while no stop is asked, else none
-/// and the connection closes unanswered (as the gateway ends an idle
-/// connection on a drain).
 fn admitted(
     owed: &mut Option<Answering>,
     state: &IpcState,
@@ -1239,18 +1056,14 @@ fn admitted(
         .or_else(|| Admissions::admit(&state.admissions, shutdown))
 }
 
-/// Entrypoint for `spawn serve --ipc [--ipc-sock <path>] [--cas <dir>]`:
-/// on the socket systemd passed (`sockets`, `spawn-core.socket`), else on
-/// one bound here; until SIGTERM drains it (module doc).
 pub(crate) fn run(flags: &Flags, sockets: &mut listenfd::ListenFd) -> Result<i32, String> {
     let sock_path = match flags.get("ipc-sock") {
         Some(path) => PathBuf::from(path),
         None => default_socket_path()?,
     };
-    let cas_root = match flags.get("cas") {
-        Some(path) => PathBuf::from(path),
-        None => default_cas_root(),
-    };
+    let cas_root = flags
+        .get("cas")
+        .map_or_else(default_cas_root, PathBuf::from);
     let inherited = match sockets.take_unix_listener(0) {
         Ok(inherited) => inherited,
         Err(error) => {
@@ -1265,28 +1078,20 @@ pub(crate) fn run(flags: &Flags, sockets: &mut listenfd::ListenFd) -> Result<i32
         eprintln!("serve ipc: {refused}");
         return Ok(crate::config::CREDENTIAL_EXIT_CODE);
     }
-    // The path's owner lock, held while this process serves the socket
-    // systemd passed, so no core started beside it binds over that path.
     let inherited = inherited
         .map(|listener| own_socket_path(&sock_path).map(|owner| (listener, owner)))
         .transpose()?;
     crate::cost::Prices::from_env()?;
     crate::config::message_taken_ms();
-    let pool_env = crate::config::serve_pool_env();
-    let pool_config = PoolConfig::from_serve_pool_env(&pool_env)?;
+    let pool_config = PoolConfig::from_serve_pool_env(&crate::config::serve_pool_env())?;
     let owner_url = env_value("SPAWN_DATABASE_URL")
         .ok_or_else(|| "SPAWN_DATABASE_URL is required at IPC server startup".to_string())?;
     let urls = RoleUrls::from_owner(&owner_url)?;
     drop(owner_url);
     let limits = StreamLimits::from_lookup(&env_value)?;
 
-    // Every setup that can fail, done before a socket bound here is
-    // published ([`bind_uds`]): a start that fails leaves no socket behind,
-    // and the service manager hears `READY=1` only once the core serves.
     let setup =
         |listener: &UnixListener| set_up(listener, urls, cas_root.clone(), pool_config, limits);
-    // The socket systemd holds (its file is the socket unit's), or one bound
-    // here; either way the path's lock is held while this process serves.
     let ((listener, _owner), published, (state, shutdown, notify)) =
         if let Some((listener, owner)) = inherited {
             let serving = setup(&listener)?;
@@ -1295,7 +1100,6 @@ pub(crate) fn run(flags: &Flags, sockets: &mut listenfd::ListenFd) -> Result<i32
             let (listener, owner, published, serving) = bind_uds(&sock_path, setup)?;
             ((listener, owner), Some(published), serving)
         };
-    let bound_here = published.is_some();
     println!(
         "serve ipc: unix://{} cas {} pools reads={} writes={} node={} events={}",
         sock_path.display(),
@@ -1305,7 +1109,7 @@ pub(crate) fn run(flags: &Flags, sockets: &mut listenfd::ListenFd) -> Result<i32
         pool_config.node,
         pool_config.events
     );
-    if !bound_here {
+    if published.is_none() {
         println!(
             "serve ipc: on the socket systemd passed (spawn-core.socket): a restart refuses no \
              connection"
@@ -1318,8 +1122,6 @@ pub(crate) fn run(flags: &Flags, sockets: &mut listenfd::ListenFd) -> Result<i32
     )));
     accept_loop(&listener, &state, &shutdown);
     if shutdown.load(Ordering::Acquire) {
-        // Told here as well as by the signal thread: this path exits as
-        // soon as nothing is under way, and must not race that thread.
         notify.tell(Notice::Stopping(&format!(
             "draining: answers under way given at most {}s",
             drain::GRACE.as_secs()
@@ -1332,21 +1134,13 @@ pub(crate) fn run(flags: &Flags, sockets: &mut listenfd::ListenFd) -> Result<i32
         eprintln!("serve ipc: {words}; exiting");
     }
     if let Some(published) = published {
-        // Bound here: its file goes with it, so nothing finds a socket that
-        // nobody serves (the unit no longer removes its runtime directory);
-        // removed under the lock, and only while it is still this core's.
         remove_published(&sock_path, published);
     }
     Ok(0)
 }
 
-/// What the core serves with: its state, the stop flag a drain sets, and
-/// what tells the service manager.
 type Serving = (Arc<IpcState>, Arc<AtomicBool>, Notify);
 
-/// Everything [`run`] sets up that can fail, on `listener` before it is
-/// published: the listener made non-blocking, the pools, the signal
-/// handlers and the threads that answer them ([`drain::watch`]).
 fn set_up(
     listener: &UnixListener,
     urls: RoleUrls,
@@ -1377,9 +1171,6 @@ fn set_up(
     Ok((state, shutdown, notify))
 }
 
-/// Why the socket systemd passed is not served: one at another path than
-/// `sock_path`, the one the core was told (it exits 78 then, as `spawn
-/// serve` does for its TCP socket).
 fn elsewhere(listener: &UnixListener, sock_path: &Path) -> Option<String> {
     match listener.local_addr() {
         Ok(local) if local.as_pathname() == Some(sock_path) => None,

@@ -1,23 +1,4 @@
-//! Kept groups (sync/design-core-lines-kept-figures.md): a group of Core
-//! lines figures whose reading is slow (a walk of the disk, the 7-day
-//! scorecard) is refreshed beside the readings, never inside one, and every
-//! reading says how old what it served is.
-//!
-//! A reading that finds its group older than the group's cadence starts one
-//! refresh on a thread of its own (one at a time) and serves the kept group
-//! at once. Only a process's first reading waits, at most the group's first
-//! wait from that refresh's start, one deadline for every reading (as
-//! [`super::unowned`]'s cache, cc-astra A28); past it the reading has
-//! nothing to serve until the refresh ends. A refresh that fails, or
-//! panics, keeps the group it had: its age grows, and the error is kept to
-//! be said. Each refresh says one line in its process's log: `core lines:
-//! <group> refreshed in <n> ms (<its parts>)` or `core lines: <group>
-//! refresh failed after <n> ms: <error>`.
-//!
-//! Every group in use in the process is listed ([`statuses`]): its
-//! [`Status`] goes into the answer (`groups`), the reading's parts line (each
-//! group's age) and the alert step (`core_lines_stale`). A group older than
-//! its stale line is stale: shown as stale, never as current.
+//! Kept groups: background-refreshed figure groups with age and staleness tracking.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -28,47 +9,32 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// A group's state as a reading sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Status {
-    /// The group's name (`performance`, `storage`).
     pub(crate) group: &'static str,
-    /// When the kept group was read (the reading's now that started its
-    /// refresh); `None` before a refresh has kept one.
     pub(crate) as_of_ms: Option<i64>,
-    /// When this process first tried to read the group.
     pub(crate) first_tried_ms: Option<i64>,
-    /// How old the group may be before a reading refreshes it.
     pub(crate) every_ms: i64,
-    /// How old the group may be before it is stale.
     pub(crate) stale_ms: i64,
-    /// The last refresh's error, while no refresh has succeeded since.
     pub(crate) last_error: Option<String>,
-    /// How long the last refresh that ended took.
     pub(crate) refresh_ms: Option<u64>,
 }
 
 impl Status {
-    /// How old the kept group is at `now_ms` (`None` without one).
     pub(crate) fn age_ms(&self, now_ms: i64) -> Option<i64> {
-        self.as_of_ms
-            .map(|as_of| now_ms.saturating_sub(as_of).max(0))
+        self.as_of_ms.map(|at| now_ms.saturating_sub(at).max(0))
     }
 
-    /// From when the group is stale: its stale line after the kept group's
-    /// read, or after the first try while none was kept; `None` before any.
     pub(crate) fn stale_since_ms(&self) -> Option<i64> {
         self.as_of_ms
             .or(self.first_tried_ms)
             .map(|from| from.saturating_add(self.stale_ms))
     }
 
-    /// Whether the group is stale at `now_ms`.
     pub(crate) fn stale(&self, now_ms: i64) -> bool {
         self.stale_since_ms().is_some_and(|since| now_ms >= since)
     }
 
-    /// The answer's entry for the group at `now_ms`.
     pub(crate) fn json(&self, now_ms: i64) -> Value {
         json!({
             "group": self.group,
@@ -84,7 +50,6 @@ impl Status {
     }
 }
 
-/// What a reading is served: the kept group, if any, and when it was read.
 #[cfg(test)]
 pub(crate) struct Served<T> {
     pub(crate) value: Option<Arc<T>>,
@@ -95,15 +60,12 @@ pub(crate) struct Served<T> {
 struct State<T> {
     kept: Option<(i64, Arc<T>)>,
     refreshing: bool,
-    /// While nothing is kept: when the wait for the refresh under way ends,
-    /// set once as that refresh starts, so every reading shares it.
     first_deadline: Option<Instant>,
     first_tried_ms: Option<i64>,
     last_error: Option<String>,
     refresh_ms: Option<u64>,
 }
 
-/// One kept group.
 #[cfg(test)]
 pub(crate) struct Group<T> {
     name: &'static str,
@@ -114,7 +76,6 @@ pub(crate) struct Group<T> {
     done: Condvar,
 }
 
-/// A group's status, whatever it keeps: what [`statuses`] lists.
 trait Report: Sync {
     fn status(&self) -> Status;
 }
@@ -126,10 +87,8 @@ impl<T: Send + Sync + 'static> Report for Group<T> {
     }
 }
 
-/// Every group a reading has used in this process, by name.
 static GROUPS: Mutex<BTreeMap<&'static str, &'static dyn Report>> = Mutex::new(BTreeMap::new());
 
-/// The status of every group in use in this process, by name.
 pub(crate) fn statuses() -> Vec<Status> {
     GROUPS
         .lock()
@@ -139,8 +98,6 @@ pub(crate) fn statuses() -> Vec<Status> {
         .collect()
 }
 
-/// Clears `refreshing` however the refresh ends (a panic too, said as the
-/// error), and wakes whoever waits.
 #[cfg(test)]
 struct Refreshing<T: Send + Sync + 'static> {
     group: &'static Group<T>,
@@ -175,15 +132,13 @@ fn millis(took: Duration) -> u64 {
 
 #[cfg(test)]
 impl<T: Send + Sync + 'static> Group<T> {
-    /// A group named `group`, refreshed when older than `every_ms`, stale
-    /// past `stale_ms`, its first refresh waited for at most `first_wait`.
     pub(crate) const fn new(
         group: &'static str,
         every_ms: i64,
         stale_ms: i64,
         first_wait: Duration,
     ) -> Self {
-        Group {
+        Self {
             name: group,
             every_ms,
             stale_ms,
@@ -206,7 +161,6 @@ impl<T: Send + Sync + 'static> Group<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The group's status now.
     pub(crate) fn status(&self) -> Status {
         let state = self.lock();
         Status {
@@ -220,12 +174,6 @@ impl<T: Send + Sync + 'static> Group<T> {
         }
     }
 
-    /// The group for a reading at `now_ms`: the kept one, and a refresh
-    /// started through `refresh` (on a thread of its own, one at a time)
-    /// when it is older than the cadence or there is none. `refresh` reads
-    /// the group at its moment and gives it with the line its log says
-    /// after "refreshed in <n> ms", or why it could not. With nothing kept,
-    /// the refresh is waited for at most the first wait from its start.
     pub(crate) fn get(
         &'static self,
         now_ms: i64,
@@ -284,19 +232,17 @@ impl<T: Send + Sync + 'static> Group<T> {
             });
         }
         if state.kept.is_none() && state.refreshing {
-            let left = state.first_deadline.map_or(Duration::ZERO, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
+            let left = state.first_deadline.map_or(Duration::ZERO, |d| {
+                d.saturating_duration_since(Instant::now())
             });
             state = self
                 .done
-                .wait_timeout_while(state, left, |state| {
-                    state.kept.is_none() && state.refreshing
-                })
+                .wait_timeout_while(state, left, |s| s.kept.is_none() && s.refreshing)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
         Served {
-            value: state.kept.as_ref().map(|(_, value)| Arc::clone(value)),
+            value: state.kept.as_ref().map(|(_, v)| Arc::clone(v)),
             as_of_ms: state.kept.as_ref().map(|(at, _)| *at),
         }
     }

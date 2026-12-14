@@ -1,74 +1,23 @@
-//! Slow inputs `/api/fleet` and `/api/attention` share between their reads
-//! (PR #313): the host's disk records, the newest backups and the agents'
-//! label facts. Each is kept for its own time to live ([`TtlCache`]); what
-//! a read may take from it is its request's ([`Freshness`]).
-//!
-//! - Staleness. A read the live stream asks for, a script's, a test's
-//!   (any request without `Cache-Control: max-age`) is [`Freshness::Now`]:
-//!   it reads the store and keeps what it read, so a page told of a new
-//!   `host.disk`, `backup.*` or mission record (web/src/stream.ts
-//!   `BOARD_READS`) sees it at once. Only a page's timed poll (`max-age=1`,
-//!   [`Freshness::Shared`]) takes a kept input, at most its time to live
-//!   old: the labels 3 s, the disk records 5 s, the backups 30 s.
-//! - Order. Every load takes a generation as it begins, and what it read
-//!   is kept only when no load that began later has given its value: a
-//!   load that began before another never replaces what that one read,
-//!   however late it ends ([`Slot::keep`]), and the reads that waited for
-//!   it answer the later value instead, or read now when that one is not
-//!   kept. So once a read that began after a write has given its value, no
-//!   shared read sees the store from before that write.
-//! - Concurrency. No lock is held while the store is read. A shared read
-//!   that finds nothing young enough starts the one load of its slot
-//!   ([`Flight`]) or waits for the one in flight: concurrent misses read the
-//!   store once. A waiter first gives back the reader connection its
-//!   request holds (`super::give_back_reader`), so the requests that wait
-//!   hold none of the pool's connections; the load that runs takes its own.
-//!   A read now never waits. A load that fails keeps nothing and fails the
-//!   reads that waited for it; one that panics fails them too, and the next
-//!   read loads again.
-//! - Size. A value is kept only up to [`KEPT_BYTES_MAX`] ([`json_bytes`]): a
-//!   larger one is still returned whole to the read that loaded it (and to
-//!   the reads that waited for it), never kept, and the older value it
-//!   would have replaced goes. An expired value goes as soon as a read sees
-//!   it, so a slot holds at most one value of at most that size.
-//! - Callers and targets. The three inputs are whole-store reads with no
-//!   parameter, through the server's one reader login, and the answers
-//!   that hold them are already shared among callers (`answers::ANSWERS`,
-//!   keyed by path and query alone): no principal, role or token changes
-//!   what they say. A kept value belongs to the database it was read from
-//!   (`super::reader_target`): two pools of other databases, two tests'
-//!   schemas, never see each other's.
-//! - Tests. The clock, the target and what a waiter does first are
-//!   parameters (`TtlCache::get_at`), so the tests drive the very code the
-//!   server runs; nothing is bypassed under `cfg(test)`.
+//! TTL cache for slow shared board inputs (`host_disk`, backups, label facts) with generation ordering and singleflight coalescing.
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-/// The most one kept input may weigh ([`json_bytes`]).
+use super::lock;
+
 pub(super) const KEPT_BYTES_MAX: usize = 1 << 20;
-
-/// Past this many targets, the slots with nothing kept and no load running
-/// are dropped (a server reads one database; its tests read many).
 const TARGETS_KEPT: usize = 8;
-
-/// What the reads that waited for a load that panicked are told.
 const PANICKED: &str = "the load of a shared input panicked";
 
-/// How old an input a read accepts, from its request
-/// (`answers::accepted_age`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Freshness {
-    /// Read the store now, and keep what it read for the shared reads.
     Now,
-    /// A kept input no older than its cache's time to live will do.
     Shared,
 }
 
 impl Freshness {
-    /// A request that accepts no shared answer reads now.
     pub(super) const fn of(accepted: Duration) -> Self {
         if accepted.is_zero() {
             Self::Now
@@ -78,10 +27,6 @@ impl Freshness {
     }
 }
 
-/// The estimated heap size of a JSON value: its strings' bytes, and a
-/// fixed cost for each value and key. The production weighing uses
-/// [`json_bytes_capped`] (Fix 4: the walk stops before the state lock);
-/// this exact walk stays for the parity tests.
 #[cfg(test)]
 pub(super) fn json_bytes(value: &Value) -> usize {
     const NODE: usize = 32;
@@ -92,17 +37,12 @@ pub(super) fn json_bytes(value: &Value) -> usize {
         Value::Object(fields) => {
             NODE + fields
                 .iter()
-                .map(|(key, value)| NODE + key.len() + json_bytes(value))
+                .map(|(k, v)| NODE + k.len() + json_bytes(v))
                 .sum::<usize>()
         }
     }
 }
 
-/// [`json_bytes`] with the walk stopped as soon as the estimate exceeds
-/// `cap`: the returned weight is `cap + 1` for an over-cap value (the exact
-/// size is irrelevant once the slot will not keep it), and the exact estimate
-/// otherwise. The short circuit keeps the pre-lock weighing of a huge board
-/// linear in `cap`, not in the whole JSON tree.
 pub(super) fn json_bytes_capped(value: &Value, cap: usize) -> usize {
     let mut total = 0usize;
     if add_json_bytes(value, &mut total, cap) {
@@ -112,67 +52,53 @@ pub(super) fn json_bytes_capped(value: &Value, cap: usize) -> usize {
     }
 }
 
-/// Add `value`'s estimated cost to `total`; returns `false` as soon as
-/// `total` exceeds `cap` (the walk may stop).
 fn add_json_bytes(value: &Value, total: &mut usize, cap: usize) -> bool {
     const NODE: usize = 32;
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => add_bytes(total, NODE, cap),
         Value::String(text) => add_bytes(total, NODE.saturating_add(text.len()), cap),
         Value::Array(items) => {
-            if !add_bytes(total, NODE, cap) {
-                return false;
-            }
-            items.iter().all(|item| add_json_bytes(item, total, cap))
+            add_bytes(total, NODE, cap) && items.iter().all(|i| add_json_bytes(i, total, cap))
         }
         Value::Object(fields) => {
-            if !add_bytes(total, NODE, cap) {
-                return false;
-            }
-            fields.iter().all(|(key, child)| {
-                add_bytes(total, NODE.saturating_add(key.len()), cap)
-                    && add_json_bytes(child, total, cap)
-            })
+            add_bytes(total, NODE, cap)
+                && fields.iter().all(|(k, child)| {
+                    add_bytes(total, NODE.saturating_add(k.len()), cap)
+                        && add_json_bytes(child, total, cap)
+                })
         }
     }
 }
 
-/// Add `cost` to `total` with saturation; whether the total is still at most
-/// `cap`.
 fn add_bytes(total: &mut usize, cost: usize, cap: usize) -> bool {
     *total = total.saturating_add(cost);
     *total <= cap
 }
 
-/// One kept value (the newest load's that gave one, [`Slot::newest`]) and
-/// when that load began.
 struct Kept<T> {
     at: Instant,
     value: Arc<T>,
 }
 
-/// A shared load in flight, and what it gave once it ended.
-struct Flight<T> {
-    generation: u64,
-    /// When the load's generation began (its kept value's TTL origin).
-    at: Instant,
+pub(super) struct Flight<T> {
+    pub(super) generation: u64,
+    pub(super) at: Instant,
     outcome: Mutex<Option<Result<Arc<T>, String>>>,
     ended: Condvar,
 }
 
 impl<T> Flight<T> {
-    fn new(generation: u64, at: Instant) -> Self {
-        Self {
+    pub(super) fn new(generation: u64, at: Instant) -> Arc<Self> {
+        Arc::new(Self {
             generation,
             at,
             outcome: Mutex::new(None),
             ended: Condvar::new(),
-        }
+        })
     }
 
-    /// What the load gave, once it ends.
-    fn wait(&self) -> Result<Arc<T>, String> {
-        let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(super) fn wait(&self) -> Result<Arc<T>, String> {
+        let mut outcome = lock(&self.outcome);
         loop {
             if let Some(given) = outcome.as_ref() {
                 return given.clone();
@@ -184,26 +110,18 @@ impl<T> Flight<T> {
         }
     }
 
-    fn end(&self, given: Result<Arc<T>, String>) {
-        *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(given);
+    pub(super) fn end(&self, given: Result<Arc<T>, String>) {
+        *lock(&self.outcome) = Some(given);
         self.ended.notify_all();
     }
 }
 
-/// One target's input: what is kept, the shared load in flight, and the
-/// newest load that gave a value.
 struct Slot<T> {
     target: u64,
     kept: Option<Kept<T>>,
     flight: Option<Arc<Flight<T>>>,
-    /// The generation of the newest load that gave a value (0: none).
     newest: u64,
-    /// Loads begun and not ended, shared or not.
     loading: usize,
-    /// Reads parked (or about to park) on [`Slot::flight`] or on a
-    /// coalesced fallback load. The count is taken in the same lock that
-    /// hands out the flight, so a sweep can never remove the slot between
-    /// the leader clearing its flight and the last waiter resuming.
     waiters: usize,
 }
 
@@ -219,11 +137,6 @@ impl<T> Slot<T> {
         }
     }
 
-    /// Keep what load `generation`, begun `at`, read, unless a load begun
-    /// after it has given its value already; a value whose precomputed
-    /// `weight` is over `max_bytes` is not kept, and the older one goes
-    /// with it. The weighing itself happens outside the state lock
-    /// ([`Landing::end`]).
     fn keep(
         &mut self,
         (generation, at): (u64, Instant),
@@ -247,13 +160,11 @@ impl<T> Slot<T> {
 }
 
 struct State<T> {
-    /// The next load's generation.
     next: u64,
     slots: Vec<Slot<T>>,
 }
 
 impl<T> State<T> {
-    /// `target`'s slot, made when it has none.
     fn slot(&mut self, target: u64) -> &mut Slot<T> {
         let index = self
             .slots
@@ -266,51 +177,31 @@ impl<T> State<T> {
         &mut self.slots[index]
     }
 
-    /// A load begins: its generation.
     fn begin(&mut self) -> u64 {
         self.next += 1;
         self.next
     }
 }
 
-/// One input per target, kept for `ttl` from when its load began, if it
-/// weighs at most `max_bytes`.
 pub(super) struct TtlCache<T> {
     state: Mutex<State<T>>,
     ttl: Duration,
     max_bytes: usize,
-    /// Estimate a value's weight against `max_bytes`; the walker may
-    /// short-circuit once the estimate passes the cap.
     weigh: fn(&T, usize) -> usize,
 }
 
-/// What a read does once it has looked at its slot: take the kept value,
-/// wait for the shared load in flight, or load (a shared read's load with
-/// the flight its waiters wait on).
 enum Role<T> {
     Take(Arc<T>),
     Wait(Arc<Flight<T>>),
     Load(u64, Instant, Option<Arc<Flight<T>>>),
 }
 
-/// A parked waiter's decision after its flight ended and the slot was
-/// rechecked at the current clock.
 enum WaitDecision<T> {
-    /// A newer kept value, still within its TTL.
     Take(Arc<T>),
-    /// The flight's own outcome is the answer (success fresh enough, or a
-    /// failure/panic the waiter must receive).
     Settle(Result<Arc<T>, String>),
-    /// The newer value is expired or too large to keep (or the waited
-    /// value itself aged past the TTL while the waiter resumed late):
-    /// re-enter the shared decision so delayed waiters coalesce onto one
-    /// fallback load.
     Fallback,
 }
 
-/// Holds one waiter's count on its slot until the handoff decision is
-/// made; the count itself is incremented in the same lock that publishes
-/// the flight the waiter joins.
 struct WaiterHold<'a, T> {
     cache: &'a TtlCache<T>,
     target: u64,
@@ -318,7 +209,7 @@ struct WaiterHold<'a, T> {
 
 impl<T> Drop for WaiterHold<'_, T> {
     fn drop(&mut self) {
-        let mut state = self.cache.lock();
+        let mut state = lock(&self.cache.state);
         let slot = state.slot(self.target);
         slot.waiters = slot.waiters.saturating_sub(1);
     }
@@ -341,8 +232,6 @@ impl<T> TtlCache<T> {
         }
     }
 
-    /// The input as `freshness` accepts it, of the database this thread
-    /// reads (`super::reader_target`), `load`ed when need be.
     pub(super) fn get(
         &self,
         freshness: Freshness,
@@ -357,8 +246,6 @@ impl<T> TtlCache<T> {
         )
     }
 
-    /// [`Self::get`] for `target` on the clock `now`; a shared read that
-    /// waits for another's load runs `before_wait` first.
     fn get_at(
         &self,
         target: u64,
@@ -368,11 +255,9 @@ impl<T> TtlCache<T> {
         load: impl FnOnce() -> Result<T, String>,
     ) -> Result<Arc<T>, String> {
         match freshness {
-            // A read now always loads its own generation: it never waits and
-            // never joins a flight.
             Freshness::Now => {
                 let (generation, at) = {
-                    let mut state = self.lock();
+                    let mut state = lock(&self.state);
                     let at = now();
                     self.sweep(&mut state, target, at);
                     self.drop_expired(state.slot(target), at);
@@ -386,12 +271,6 @@ impl<T> TtlCache<T> {
         }
     }
 
-    /// The shared (timed-poll) decision loop. Each iteration takes a young
-    /// kept value, joins the flight in flight (counting itself as a waiter
-    /// for the slot's lifetime), or leads the one load. After a wait the
-    /// clock is rechecked at handoff; a fallback re-enters this loop so
-    /// every delayed waiter coalesces onto one fallback load instead of
-    /// each reading the store.
     fn shared_read(
         &self,
         target: u64,
@@ -402,27 +281,22 @@ impl<T> TtlCache<T> {
         let mut before_wait = Some(before_wait);
         loop {
             let role = {
-                let mut state = self.lock();
+                let mut state = lock(&self.state);
                 let at = now();
                 self.sweep(&mut state, target, at);
                 self.drop_expired(state.slot(target), at);
-                // Copy the decision facts out under short-lived borrows so
-                // the leader can advance the state's generation counter
-                // without holding a `Slot` borrow across it.
                 let has_kept = state.slot(target).kept.is_some();
                 let flight = state.slot(target).flight.clone();
                 if has_kept {
-                    let kept = state.slot(target).kept.as_ref().expect("has_kept");
-                    Role::Take(Arc::clone(&kept.value))
+                    Role::Take(Arc::clone(
+                        &state.slot(target).kept.as_ref().expect("has_kept").value,
+                    ))
                 } else if let Some(flight) = flight {
-                    // The waiter count and the flight handout happen in one
-                    // lock step: a sweep can never see the slot as idle in
-                    // the window after the leader clears its flight.
                     state.slot(target).waiters += 1;
                     Role::Wait(flight)
                 } else {
                     let generation = state.begin();
-                    let flight = Arc::new(Flight::new(generation, at));
+                    let flight = Flight::new(generation, at);
                     let slot = state.slot(target);
                     slot.flight = Some(Arc::clone(&flight));
                     slot.loading += 1;
@@ -435,8 +309,6 @@ impl<T> TtlCache<T> {
                     return self.load(target, (generation, at), flight, load);
                 }
                 Role::Wait(flight) => {
-                    // The count was already incremented above; the hold only
-                    // releases it when this handoff is done.
                     let hold = WaiterHold {
                         cache: self,
                         target,
@@ -450,9 +322,6 @@ impl<T> TtlCache<T> {
                     match decision {
                         WaitDecision::Take(value) => return Ok(value),
                         WaitDecision::Settle(given) => return given,
-                        // The handoff says this waiter must join a fresh
-                        // coalesced load; the match is the loop tail, so an
-                        // empty arm falls through to the next `shared_read`.
                         WaitDecision::Fallback => {}
                     }
                 }
@@ -460,12 +329,6 @@ impl<T> TtlCache<T> {
         }
     }
 
-    /// A resumed waiter's decision against its slot at `at` (the current
-    /// clock): aged kept values go first; a newer kept value is answered;
-    /// the waited flight's own outcome settles when it is still valid (a
-    /// fresh oversized value is still the waiters' whole answer, and a
-    /// failure or panic is always propagated); otherwise the read falls
-    /// back through [`Self::shared_read`]'s coalescing loop.
     fn handoff(
         &self,
         target: u64,
@@ -473,14 +336,13 @@ impl<T> TtlCache<T> {
         flight: &Flight<T>,
         given: Result<Arc<T>, String>,
     ) -> WaitDecision<T> {
-        let mut state = self.lock();
+        let mut state = lock(&self.state);
         let slot = state.slot(target);
         self.drop_expired(slot, at);
         if slot.newest > flight.generation {
-            return match &slot.kept {
-                Some(kept) => WaitDecision::Take(Arc::clone(&kept.value)),
-                None => WaitDecision::Fallback,
-            };
+            return slot.kept.as_ref().map_or(WaitDecision::Fallback, |k| {
+                WaitDecision::Take(Arc::clone(&k.value))
+            });
         }
         if given.is_ok() && at.saturating_duration_since(flight.at) >= self.ttl {
             return WaitDecision::Fallback;
@@ -488,8 +350,6 @@ impl<T> TtlCache<T> {
         WaitDecision::Settle(given)
     }
 
-    /// Run `load`, begun as `begun` (its generation and time), no lock held,
-    /// then keep and hand on what it gave ([`Landing`]).
     fn load(
         &self,
         target: u64,
@@ -507,37 +367,27 @@ impl<T> TtlCache<T> {
         landing.land(load().map(Arc::new))
     }
 
-    /// Before a new target's slot is made, past [`TARGETS_KEPT`] slots: the
-    /// values expired at `at` go, and the slots left idle with them.
     fn sweep(&self, state: &mut State<T>, target: u64, at: Instant) {
-        if state.slots.len() < TARGETS_KEPT || state.slots.iter().any(|slot| slot.target == target)
-        {
+        if state.slots.len() < TARGETS_KEPT || state.slots.iter().any(|s| s.target == target) {
             return;
         }
         for slot in &mut state.slots {
             self.drop_expired(slot, at);
         }
-        state.slots.retain(|slot| !slot.idle());
+        state.slots.retain(|s| !s.idle());
     }
 
-    /// Drop `slot`'s value once it is `ttl` old at `at`.
     fn drop_expired(&self, slot: &mut Slot<T>, at: Instant) {
         if slot
             .kept
             .as_ref()
-            .is_some_and(|kept| at.saturating_duration_since(kept.at) >= self.ttl)
+            .is_some_and(|k| at.saturating_duration_since(k.at) >= self.ttl)
         {
             slot.kept = None;
         }
     }
-
-    fn lock(&self) -> MutexGuard<'_, State<T>> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 }
 
-/// A load's end: what it read is kept (newer, and small enough) and handed
-/// to the reads that waited for it, a panic's too.
 struct Landing<'a, T> {
     cache: &'a TtlCache<T>,
     target: u64,
@@ -554,15 +404,12 @@ impl<T> Landing<'_, T> {
     }
 
     fn end(&self, given: &Result<Arc<T>, String>) {
-        // Size the value BEFORE the state lock: the recursive JSON walk (and
-        // its cap short-circuit) must not run under the mutex that every
-        // read's decision takes.
         let weight = given
             .as_ref()
             .ok()
             .map(|value| (self.cache.weigh)(value.as_ref(), self.cache.max_bytes));
         {
-            let mut state = self.cache.lock();
+            let mut state = lock(&self.cache.state);
             let slot = state.slot(self.target);
             slot.loading = slot.loading.saturating_sub(1);
             if let (Ok(value), Some(weight)) = (given, weight) {

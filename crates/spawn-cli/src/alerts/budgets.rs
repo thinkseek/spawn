@@ -1,4 +1,4 @@
-//! `cost_budget`: a budgeted mission's spend over its daily budget.
+//! `cost_budget` alerts for budgeted missions exceeding their daily UTC spend.
 
 use std::collections::HashMap;
 
@@ -9,8 +9,6 @@ use super::state::{Event, Monitor};
 use super::time::{DAY_MS, utc_day};
 
 impl Monitor {
-    /// The daily budgets' reading (`cost_budget`): each budgeted mission's
-    /// spend of the UTC day so far, on the database's clock.
     pub(super) fn read_budgets(
         &mut self,
         store: &PostgresStore,
@@ -25,16 +23,11 @@ impl Monitor {
         }
     }
 
-    /// One reading of the daily budgets (`[{mission, budget_usd,
-    /// spent_usd}]`): fire for a mission whose day's spend reached its
-    /// budget, once a day; clear an open one of another day, of a mission
-    /// with no budget now, or of one back under it.
     pub(super) fn budgets(&mut self, now: i64, reading: &Value, out: &mut Vec<Event>) {
         let day = utc_day(now);
-        let rows = reading.as_array().map_or(&[][..], Vec::as_slice);
         let mut over: HashMap<String, (f64, f64)> = HashMap::new();
         let mut read: HashMap<String, (f64, f64)> = HashMap::new();
-        for row in rows {
+        for row in reading.as_array().into_iter().flatten() {
             let (Some(mission), Some(budget)) =
                 (row["mission"].as_i64(), row["budget_usd"].as_f64())
             else {
@@ -47,29 +40,27 @@ impl Monitor {
                 over.insert(subject.clone(), (spent, budget));
                 let key = format!("cost_budget:{mission}:{day}");
                 if !self.known.contains_key(&key) {
-                    out.push(Event::Fire {
+                    out.push(Event::fire(
                         key,
-                        kind: "cost_budget",
-                        subject: subject.clone(),
-                        evidence: json!({
-                            "day": day, "spent_usd": spent, "budget_usd": budget,
-                            "reading_ms": now,
+                        "cost_budget",
+                        subject.clone(),
+                        json!({
+                            "day": day, "spent_usd": spent, "budget_usd": budget, "reading_ms": now,
                         }),
-                        text: format!(
+                        format!(
                             "{subject} spent {} today (UTC), over its {} daily budget",
                             crate::cost::dollars(spent),
                             crate::cost::dollars(budget)
                         ),
-                        notice: false,
-                    });
+                    ));
                 }
             }
         }
         let open: Vec<(String, String)> = self
             .known
             .iter()
-            .filter(|(_, row)| row.open() && row.kind == "cost_budget")
-            .map(|(key, row)| (key.clone(), row.subject.clone()))
+            .filter(|(_, r)| r.open() && r.kind == "cost_budget")
+            .map(|(k, r)| (k.clone(), r.subject.clone()))
             .collect();
         for (key, subject) in open {
             let today = key.ends_with(&format!(":{day}"));
@@ -84,7 +75,7 @@ impl Monitor {
                 }),
                 None => json!({"day": day, "reading_ms": now, "why": "no daily budget"}),
             };
-            out.push(Event::Clear { key, evidence });
+            out.push(Event::clear(key, evidence));
         }
     }
 }

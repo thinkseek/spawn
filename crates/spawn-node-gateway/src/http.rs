@@ -1,26 +1,5 @@
-//! A small synchronous HTTP/1.1 server over `std::net`, just what the
-//! gateway's five routes need: the request target exactly as sent (never
-//! decoded), every header with its repeats, a body read only when the
-//! handler asks for it and never past its `Content-Length`, and responses
-//! that always carry a `Content-Length` (a file body is streamed, never
-//! buffered).
-//!
-//! Not `tiny_http`: when a request with a large declared `Content-Length` is
-//! answered unread, its reader's drop allocates the whole remainder at once
-//! (an attacker's 2^40 bytes abort the process), and a malformed
-//! `Content-Length` is silently taken for no body. Here a request the
-//! handler did not read to its end closes the connection, and the
-//! `Content-Length` is the handler's to judge.
-//!
-//! A drain ([`crate::http::Server::drain`], SIGTERM) stops the accept loop
-//! within `ACCEPT_LOOK` (250 ms), so its listener is closed: under socket
-//! activation that is this process's copy only, and systemd's keeps the
-//! queue, so a node that connects while the gateway restarts waits for the
-//! next one and is never refused. Each connection already taken (one still
-//! queued for a worker included) is owed one answer: its first request is
-//! read and answered until the drain's deadline, saying `Connection:
-//! close`. One idle between requests is closed within `IDLE_LOOK` (250 ms),
-//! and no request after the one under way is read.
+//! Synchronous HTTP/1.1 server over `std::net` with explicit body framing,
+//! streamed file responses, protocol upgrades (`101`), and graceful drain.
 
 use std::cell::Cell;
 use std::fs::File;
@@ -33,62 +12,37 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// The request line and headers together: at most this many bytes.
+/// Maximum request-line + header byte budget.
 pub const MAX_HEAD: u64 = 16 * 1024;
-/// At most this many header lines.
+/// Maximum header count per request.
 pub const MAX_HEADERS: usize = 64;
-/// One read that waits longer than this (a stalled body) fails.
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
-/// A peer that does not read its answer for this long is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_mins(1);
-/// What every answer carries unless it says otherwise: no cache and no
-/// proxy keeps or rewrites a gateway answer (signed bodies would no longer
-/// match their signature, and refusals and grants are for one request).
+/// Default `Cache-Control` applied when a response sets none.
 pub const DEFAULT_CACHE_CONTROL: &str = "no-store, no-transform";
-/// Requests served on one kept-alive connection before it is closed.
 const MAX_REQUESTS_PER_CONNECTION: usize = 1000;
-/// Connections waiting for a worker, per worker; past the channel bound
-/// (`max(MIN_BACKLOG, workers * BACKLOG_PER_WORKER)`), a new connection is
-/// closed at once.
 const BACKLOG_PER_WORKER: usize = 256;
-/// Minimum socket queue capacity so a 1C/1G gateway (`workers = 6`) absorbs
-/// simultaneous bursts (1,000+ connections) cleanly without dropping sockets.
 const MIN_BACKLOG: usize = 1024;
-/// How long the accept loop waits for a connection before it looks at its
-/// stop flag again: a drain is seen within this.
 const ACCEPT_LOOK: Duration = Duration::from_millis(250);
-/// How long one wait of a read lasts before its deadlines (and a drain's
-/// cut-off) are looked at again.
 const READ_LOOK: Duration = Duration::from_millis(250);
-/// At most this much of a drain's grace an admin listener keeps back from
-/// reading ([`spawn_cutting_early`]): a body still streaming is cut off
-/// this long before the deadline, so its handler cleans up (a scratch file
-/// removed) and answers before the process exits. A server from [`spawn`]
-/// keeps none: it reads for the whole grace.
+/// Early read cut-off headroom during admin-bridge drain.
 pub const DRAIN_HEADROOM: Duration = Duration::from_secs(1);
-/// How long one wait for a kept-alive connection's next request lasts
-/// before the stop flag is looked at again: a drain closes an idle
-/// connection within this.
 const IDLE_LOOK: Duration = Duration::from_millis(250);
 
-/// How long a connection may take, so that slow or idle peers cannot hold
-/// the workers: every wait is bounded by a deadline, not only per read.
+/// Connection deadlines bounding idle, head, body, and refusal drain waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
-    /// Between requests (and before the first): a kept-alive connection
-    /// idle this long is closed.
+    /// Maximum idle wait between requests (and before the first).
     pub idle: Duration,
-    /// From a request's first byte to the end of its head.
+    /// Deadline from first byte to end of request head.
     pub head: Duration,
-    /// A body's deadline: this, plus its length at `body_min_rate`.
+    /// Base body deadline added to `len / body_min_rate`.
     pub body_base: Duration,
-    /// The slowest upload taken, in bytes per second.
+    /// Minimum accepted upload rate in bytes per second.
     pub body_min_rate: u64,
-    /// After a refusal that left the body unread: at most this many body
-    /// bytes are read and discarded (after the answer is written), so the
-    /// client reads the answer instead of a reset...
+    /// Maximum unread body bytes discarded after a refusal.
     pub drain_bytes: u64,
-    /// ...for at most this long.
+    /// Maximum time spent discarding an unread refused body.
     pub drain_time: Duration,
 }
 
@@ -106,16 +60,13 @@ impl Default for Timeouts {
 }
 
 impl Timeouts {
-    /// The time a body of `len` bytes may take.
+    /// Deadline budget for a body of `len` bytes.
     pub fn body(&self, len: u64) -> Duration {
         self.body_base + Duration::from_secs(len / self.body_min_rate.max(1))
     }
 }
 
-/// The socket's read side under a deadline: each read waits at most until
-/// the deadline, at most [`READ_TIMEOUT`] without a byte, and never past a
-/// drain's cut-off ([`Stop::cut`]); past any of them, reads fail with
-/// `TimedOut`.
+/// Socket reader enforcing per-read stall timeout, request deadline, and drain cut-off.
 pub struct TimedStream {
     stream: TcpStream,
     deadline: Cell<Option<Instant>>,
@@ -143,12 +94,11 @@ impl Read for TimedStream {
             if left.is_zero() {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
             }
-            // Short looks, so a drain asked meanwhile is seen.
             self.stream.set_read_timeout(Some(left.min(READ_LOOK)))?;
             match self.stream.read(buf) {
-                Err(error)
+                Err(err)
                     if matches!(
-                        error.kind(),
+                        err.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) => {}
                 other => return other,
@@ -157,15 +107,15 @@ impl Read for TimedStream {
     }
 }
 
-/// One request: the head parsed, the body still on the socket.
+/// Parsed HTTP/1.x request head with lazy, `Content-Length`-bounded body reader.
 pub struct Request<'a> {
     /// HTTP request method (`GET`, `POST`, etc.).
     pub method: String,
-    /// The request target, byte for byte.
+    /// Exact raw request target.
     pub target: String,
-    /// Every header line, in order, repeats kept.
+    /// All header lines in wire order, preserving duplicates.
     pub headers: Vec<(String, String)>,
-    /// The TCP peer.
+    /// TCP peer IP address.
     pub peer: IpAddr,
     body: io::Take<&'a mut BufReader<TimedStream>>,
     writer: &'a mut TcpStream,
@@ -173,78 +123,79 @@ pub struct Request<'a> {
 }
 
 impl Request<'_> {
-    /// The values of header `name` (case-insensitive), in order.
-    pub fn header_values<'s>(&'s self, name: &'s str) -> impl Iterator<Item = &'s str> + 's {
+    /// Case-insensitive values for header `name` in wire order.
+    pub fn header_values<'s, 'n>(
+        &'s self,
+        name: &'n str,
+    ) -> impl Iterator<Item = &'s str> + use<'s, 'n> {
         self.headers
             .iter()
             .filter(move |(field, _)| field.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
 
-    /// How many times header `name` was sent.
+    /// Count of header lines matching `name`.
     pub fn header_count(&self, name: &str) -> usize {
         self.header_values(name).count()
     }
 
-    /// The single value of header `name`; `None` when absent or repeated.
+    /// Single value of header `name`, or `None` when absent or repeated.
     pub fn header(&self, name: &str) -> Option<&str> {
-        let mut found = None;
-        for (field, value) in &self.headers {
-            if field.eq_ignore_ascii_case(name) {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(value.as_str());
-            }
-        }
-        found
+        let mut iter = self.header_values(name);
+        let first = iter.next()?;
+        iter.next().is_none().then_some(first)
     }
 
-    /// The body, at most its framed `Content-Length` (nothing when the
-    /// request is not framed by exactly one canonical `Content-Length`).
-    /// The first call answers an `Expect: 100-continue`.
+    /// True if any comma-separated token of header `name` equals `token` (ASCII case-insensitive).
+    pub fn has_header_token(&self, name: &str, token: &str) -> bool {
+        self.header_values(name).any(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(token))
+        })
+    }
+
+    /// Framed body reader; sends `100 Continue` on first access if pending.
     pub fn body(&mut self) -> &mut impl BufRead {
         if self.continue_pending {
             self.continue_pending = false;
-            // A failure shows when the body is read.
             let _ = self.writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         }
         &mut self.body
     }
 
-    /// Body bytes framed but not read yet.
+    /// Framed body bytes still unread.
     pub fn body_remaining(&self) -> u64 {
         self.body.limit()
     }
 }
 
-/// A response body.
+/// Response payload representation.
 pub enum Body {
     /// In-memory byte buffer payload.
     Bytes(Vec<u8>),
-    /// `len` bytes of `file` from `offset`, streamed.
+    /// Streamed slice of an open file.
     File {
         /// Open file handle to stream from.
         file: File,
-        /// Byte offset inside `file` to start streaming from.
+        /// Start byte offset in `file`.
         offset: u64,
-        /// Exact byte length to stream.
+        /// Exact byte count to stream.
         len: u64,
     },
 }
 
-/// One response; `Content-Length` is always written from the body.
+/// Framed HTTP response (`Content-Length` is emitted from `body`).
 pub struct Response {
-    /// HTTP status code (e.g., `200`, `400`).
+    /// HTTP status code.
     pub status: u16,
-    /// Additional response headers `(name, value)` beyond `Content-Length`.
+    /// Additional response headers.
     pub headers: Vec<(String, String)>,
-    /// Response payload bytes or streamed file body.
+    /// Payload bytes or streamed file slice.
     pub body: Body,
 }
 
 impl Response {
-    /// Builds a response with an in-memory byte payload and empty header list.
+    /// Builds an in-memory response with empty headers.
     pub fn bytes(status: u16, body: Vec<u8>) -> Self {
         Self {
             status,
@@ -253,14 +204,14 @@ impl Response {
         }
     }
 
-    /// Appends a header `(name, value)` to the response builder.
+    /// Appends a response header.
     #[must_use]
     pub fn header(mut self, name: &str, value: impl Into<String>) -> Self {
         self.headers.push((name.to_string(), value.into()));
         self
     }
 
-    /// The first value of header `name`.
+    /// First value of header `name`.
     pub fn header_value(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -276,7 +227,6 @@ impl Response {
     }
 }
 
-/// The reason phrase of a status.
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -295,12 +245,6 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Record a gateway response at status `>= 500` into the shared redacted
-/// server-error spool (issue #444). JSON error bodies carry an `error` word
-/// (the admin and ledger handlers all use `{"error": ...}`); any other byte
-/// body is used lossily as the summary, and a streamed file body gets a
-/// bounded placeholder. The core helper always redacts and bounds the
-/// summary and computes the stable fingerprint; spool failures are swallowed.
 fn capture_gateway_response(target: &str, response: &Response) {
     if response.status < 500 {
         return;
@@ -310,9 +254,8 @@ fn capture_gateway_response(target: &str, response: &Response) {
             let text = String::from_utf8_lossy(bytes);
             serde_json::from_str::<serde_json::Value>(&text)
                 .ok()
-                .and_then(|value| {
-                    value
-                        .get("error")
+                .and_then(|v| {
+                    v.get("error")
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned)
                 })
@@ -328,101 +271,77 @@ fn capture_gateway_response(target: &str, response: &Response) {
     );
 }
 
-/// Bidirectional stream socket handed off after an HTTP `101 Switching Protocols`
-/// upgrade so higher-level bridges can remain agnostic of `TcpStream` vs test
-/// sockets without referencing `std::net` outside `http.rs`.
+/// Bidirectional stream socket handed off after HTTP `101 Switching Protocols`.
 pub trait BridgeSocket: Read + Write + AsFd + Send + 'static {
-    /// Toggles non-blocking I/O mode on the underlying socket.
+    /// Toggles non-blocking mode on the underlying socket.
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
-
-    /// Half-closes the write direction cleanly (`Shutdown::Write`).
+    /// Half-closes the write side (`Shutdown::Write`).
     fn shutdown_write(&self) -> io::Result<()>;
-
-    /// Shuts down both read and write directions to unblock peers immediately.
+    /// Shuts down both read and write directions.
     fn shutdown_both(&self) -> io::Result<()>;
 }
 
-impl BridgeSocket for TcpStream {
-    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        TcpStream::set_nonblocking(self, nonblocking)
-    }
-
-    fn shutdown_write(&self) -> io::Result<()> {
-        TcpStream::shutdown(self, std::net::Shutdown::Write)
-    }
-
-    fn shutdown_both(&self) -> io::Result<()> {
-        TcpStream::shutdown(self, std::net::Shutdown::Both)
-    }
+macro_rules! impl_bridge_socket {
+    ($ty:path) => {
+        impl BridgeSocket for $ty {
+            fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+                <$ty>::set_nonblocking(self, nonblocking)
+            }
+            fn shutdown_write(&self) -> io::Result<()> {
+                <$ty>::shutdown(self, std::net::Shutdown::Write)
+            }
+            fn shutdown_both(&self) -> io::Result<()> {
+                <$ty>::shutdown(self, std::net::Shutdown::Both)
+            }
+        }
+    };
 }
 
-impl BridgeSocket for std::os::unix::net::UnixStream {
-    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        std::os::unix::net::UnixStream::set_nonblocking(self, nonblocking)
-    }
+impl_bridge_socket!(TcpStream);
+impl_bridge_socket!(std::os::unix::net::UnixStream);
 
-    fn shutdown_write(&self) -> io::Result<()> {
-        std::os::unix::net::UnixStream::shutdown(self, std::net::Shutdown::Write)
-    }
-
-    fn shutdown_both(&self) -> io::Result<()> {
-        std::os::unix::net::UnixStream::shutdown(self, std::net::Shutdown::Both)
-    }
-}
-
-/// Callback run after HTTP `101 Switching Protocols` flushes with the raw
-/// upgraded socket (blocking mode, deadlines cleared) and any buffered tail.
+/// Callback invoked after HTTP `101` flushes with the raw upgraded socket and buffered tail.
 pub type UpgradeCallback = Box<dyn FnOnce(Box<dyn BridgeSocket>, Vec<u8>) + Send>;
 
-/// Callback and response headers for a validated HTTP `101 Switching Protocols`
-/// upgrade handed off outside the HTTP worker pool.
+/// Headers and handoff callback for a validated HTTP `101` upgrade.
 pub struct UpgradeResponse {
-    /// Headers appended to `HTTP/1.1 101 Switching Protocols\r\n`.
+    /// Headers emitted with `HTTP/1.1 101 Switching Protocols`.
     pub headers: Vec<(String, String)>,
-    /// Invoked once the `101` head has flushed, receiving the raw upgraded socket
-    /// (blocking mode, deadlines cleared) plus any already-buffered bytes.
+    /// Callback receiving the upgraded socket and any leftover buffered bytes.
     pub on_upgrade: UpgradeCallback,
 }
 
 /// Outcome returned by [`Handler::handle_or_upgrade`].
 pub enum HandleOutcome {
-    /// Standard framed HTTP response handled inline on the keep-alive worker.
+    /// Standard HTTP response handled inline on the worker.
     Response(Response),
-    /// Protocol upgrade (`101 Switching Protocols`) taking ownership of the socket.
+    /// Protocol upgrade (`101`) taking ownership of the socket.
     Upgrade(UpgradeResponse),
 }
 
-/// What a worker does with requests. Each worker thread owns one (its own
-/// database connection, say).
+/// Per-worker request handler.
 pub trait Handler: Send {
-    /// The answer to a parsed request.
+    /// Handles a standard HTTP request.
     fn handle(&mut self, request: &mut Request<'_>) -> Response;
 
-    /// Handles a parsed request that may legitimately upgrade the connection.
-    /// Defaults to [`Self::handle`].
+    /// Handles a request that may upgrade to another protocol.
     fn handle_or_upgrade(&mut self, request: &mut Request<'_>) -> HandleOutcome {
         HandleOutcome::Response(self.handle(request))
     }
 
-    /// The answer to bytes that are not an HTTP/1.x request head (the
-    /// connection is closed after it).
+    /// Builds the refusal sent when the request head is malformed.
     fn malformed(&mut self, peer: IpAddr) -> Response;
 }
 
-/// A drain as the accept loop and the workers see it: asked or not, and
-/// until when the connections taken before it are served.
 #[derive(Debug, Default)]
 struct Stop {
     asked: AtomicBool,
     until: OnceLock<Instant>,
     cut: OnceLock<Instant>,
-    /// How much of a drain's grace is kept back from reading (zero: reads
-    /// go on until its deadline).
     headroom: Duration,
 }
 
 impl Stop {
-    /// A stop whose drains keep `headroom` back from reading.
     fn cutting_early(headroom: Duration) -> Self {
         Self {
             headroom,
@@ -430,9 +349,6 @@ impl Stop {
         }
     }
 
-    /// Ask the drain, the connections taken served until `until`; reads
-    /// stop a little before it (the stop's headroom, at most a quarter of
-    /// the grace), or at it when the headroom is zero.
     fn ask(&self, until: Instant) {
         let headroom = self
             .headroom
@@ -442,34 +358,20 @@ impl Stop {
         self.asked.store(true, Ordering::Release);
     }
 
-    /// When reads stop during a drain (none before one).
     fn cut(&self) -> Option<Instant> {
-        if self.asked() {
-            self.cut.get().copied()
-        } else {
-            None
-        }
+        self.asked().then(|| self.cut.get().copied()).flatten()
     }
 
     fn asked(&self) -> bool {
         self.asked.load(Ordering::Acquire)
     }
 
-    /// Whether a connection's next request is still waited for: always
-    /// before a drain; during one only its `first` (a connection taken
-    /// before the drain is owed one answer, however long it waited for a
-    /// worker), and only until the drain's deadline.
     fn waits(&self, first: bool) -> bool {
-        !self.asked()
-            || (first
-                && self
-                    .until
-                    .get()
-                    .is_some_and(|until| Instant::now() < *until))
+        !self.asked() || (first && self.until.get().is_some_and(|u| Instant::now() < *u))
     }
 }
 
-/// A running server ([`spawn`]): its address, and its drain.
+/// Running HTTP server handle with address lookup and graceful drain.
 pub struct Server {
     addr: SocketAddr,
     stop: Arc<Stop>,
@@ -478,21 +380,15 @@ pub struct Server {
 }
 
 impl Server {
-    /// The address served.
+    /// Bound socket address.
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// Drain (module doc): take no more connections, answer one request of
-    /// each taken (queued ones included) until `within` has passed, each
-    /// answer saying `Connection: close`. Returns whether every worker
-    /// ended within `within`; one that did not is left to the process's
-    /// exit.
+    /// Stops accepting and drains active/queued connections up to `within`.
     pub fn drain(self, within: Duration) -> bool {
         let until = Instant::now() + within;
         self.stop.ask(until);
-        // Within ACCEPT_LOOK; its sender goes with it, so each worker ends
-        // once the connections queued are served.
         let _ = self.accepting.join();
         for worker in self.workers {
             while !worker.is_finished() {
@@ -507,70 +403,38 @@ impl Server {
     }
 }
 
-/// Serve `listener` with `workers` threads, each with the handler `make`
-/// gives it; returns the running server. The threads run until it is
-/// drained or the process exits.
-pub fn spawn<H, F>(
+/// Serves `listener` with `workers` threads using handlers produced by `make`.
+pub fn spawn<H: Handler + 'static, F: Fn() -> H>(
     listener: TcpListener,
     workers: usize,
     timeouts: Timeouts,
     make: F,
-) -> io::Result<Server>
-where
-    H: Handler + 'static,
-    F: Fn() -> H,
-{
+) -> io::Result<Server> {
     spawn_cutting_early(listener, workers, timeouts, Duration::ZERO, make)
 }
 
-/// [`spawn`], its drains keeping `headroom` (at most a quarter of the
-/// grace) back from reading: a body still streaming then is cut off, so
-/// its handler answers before the grace ends. Only the admin bridge's
-/// listener does ([`DRAIN_HEADROOM`]); the nodes' reads for the whole grace.
-pub fn spawn_cutting_early<H, F>(
+/// Like [`spawn`], reserving `headroom` before the drain deadline to cut off streaming reads.
+pub fn spawn_cutting_early<H: Handler + 'static, F: Fn() -> H>(
     listener: TcpListener,
     workers: usize,
     timeouts: Timeouts,
     headroom: Duration,
     make: F,
-) -> io::Result<Server>
-where
-    H: Handler + 'static,
-    F: Fn() -> H,
-{
+) -> io::Result<Server> {
     let workers = workers.max(1);
     let capacity = workers.saturating_mul(BACKLOG_PER_WORKER).max(MIN_BACKLOG);
-    spawn_with_backlog(listener, workers, capacity, timeouts, headroom, make)
-}
-
-fn spawn_with_backlog<H, F>(
-    listener: TcpListener,
-    workers: usize,
-    capacity: usize,
-    timeouts: Timeouts,
-    headroom: Duration,
-    make: F,
-) -> io::Result<Server>
-where
-    H: Handler + 'static,
-    F: Fn() -> H,
-{
     let addr = listener.local_addr()?;
-    // The accept loop waits at most ACCEPT_LOOK at a time, then looks at
-    // its stop flag; an accept never blocks it.
     listener.set_nonblocking(true)?;
     let stop = Arc::new(Stop::cutting_early(headroom));
     let (sender, receiver) = sync_channel::<TcpStream>(capacity);
     let receiver = Arc::new(Mutex::new(receiver));
     let mut threads = Vec::with_capacity(workers);
     for index in 0..workers {
-        let receiver = Arc::clone(&receiver);
-        let stop = Arc::clone(&stop);
-        let handler = make();
+        let (rx, st, handler) = (Arc::clone(&receiver), Arc::clone(&stop), make());
         threads.push(
             std::thread::Builder::new()
                 .name(format!("gateway-worker-{index}"))
-                .spawn(move || worker(&receiver, handler, timeouts, &stop))?,
+                .spawn(move || worker(&rx, handler, timeouts, &st))?,
         );
     }
     let accept_stop = Arc::clone(&stop);
@@ -587,12 +451,6 @@ where
 
 fn write_overload_503(mut stream: TcpStream) {
     const BODY: &[u8] = b"{\"error\":\"service unavailable\"}";
-    // Issue #444/R2 P1#8: the backlog is full before any request head is
-    // read, so there is no caller route to attribute. The static
-    // `/overload` route and a stable summary fold every queue-full
-    // rejection (in both serving binaries) into one bounded alert shape;
-    // `capture_http` only enqueues onto the bounded async sink and never
-    // blocks this write path (R2 P1#4).
     spawn_core::server_error::capture_http(
         spawn_core::server_error::Service::SpawnNodeGateway,
         "/overload",
@@ -622,33 +480,25 @@ fn accept(listener: &TcpListener, sender: &SyncSender<TcpStream>, stop: &Stop) {
                 continue;
             }
         }
-        // A drain begun during the wait leaves a queued connection in the
-        // socket's queue (systemd's, under socket activation) for the next
-        // process, not taken here and dropped.
         if stop.asked() {
             return;
         }
         match listener.accept() {
-            Ok((stream, _)) => {
-                // The listener does not block; a connection must (some
-                // systems hand the mode on): its reads wait with timeouts.
-                if stream.set_nonblocking(false).is_err() {
-                    continue;
-                }
+            Ok((stream, _)) if stream.set_nonblocking(false).is_ok() => {
                 match sender.try_send(stream) {
                     Ok(()) => {}
                     Err(TrySendError::Full(stream)) => write_overload_503(stream),
                     Err(TrySendError::Disconnected(_)) => return,
                 }
             }
-            Err(error)
+            Ok(_) => {}
+            Err(err)
                 if matches!(
-                    error.kind(),
+                    err.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) => {}
-            Err(error) => {
-                eprintln!("spawn-node-gateway: accept: {error}");
-                // EMFILE and its kin: do not spin.
+            Err(err) => {
+                eprintln!("spawn-node-gateway: accept: {err}");
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -662,16 +512,16 @@ fn worker<H: Handler>(
     stop: &Arc<Stop>,
 ) {
     loop {
-        let stream = {
-            let receiver = receiver
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            receiver.recv()
+        let Ok(stream) = receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recv()
+        else {
+            return;
         };
-        let Ok(stream) = stream else { return };
-        if let Err(error) = connection(stream, &mut handler, timeouts, stop)
+        if let Err(err) = connection(stream, &mut handler, timeouts, stop)
             && !matches!(
-                error.kind(),
+                err.kind(),
                 io::ErrorKind::BrokenPipe
                     | io::ErrorKind::ConnectionReset
                     | io::ErrorKind::ConnectionAborted
@@ -680,12 +530,11 @@ fn worker<H: Handler>(
                     | io::ErrorKind::TimedOut
             )
         {
-            eprintln!("spawn-node-gateway: connection: {error}");
+            eprintln!("spawn-node-gateway: connection: {err}");
         }
     }
 }
 
-/// The head of one request, or why there is none.
 enum Head {
     Request {
         method: String,
@@ -693,7 +542,6 @@ enum Head {
         headers: Vec<(String, String)>,
         http10: bool,
     },
-    /// The peer closed between requests.
     Closed,
     Malformed,
 }
@@ -714,17 +562,11 @@ fn connection<H: Handler>(
         stop: Arc::clone(stop),
     });
     for served in 0..MAX_REQUESTS_PER_CONNECTION {
-        // Idle until a request's first byte (a drain ends the wait, but
-        // for the first request of a connection taken before it), then the
-        // whole head within its deadline.
         if !next_request(&mut reader, timeouts.idle, stop, served == 0)? {
             return Ok(());
         }
         reader.get_ref().set_deadline(timeouts.head);
         let head = read_head(&mut reader)?;
-        // Admitted again now the request is here, before anything handles
-        // it: a drain asked while it was awaited or read lets in only a
-        // connection's first, and only before the deadline.
         if !stop.waits(served == 0) {
             return Ok(());
         }
@@ -737,36 +579,27 @@ fn connection<H: Handler>(
             } => (method, target, headers, http10),
             Head::Closed => return Ok(()),
             Head::Malformed => {
-                let response = handler.malformed(peer);
-                return write_response(&mut writer, response, true, false);
+                return write_response(&mut writer, handler.malformed(peer), true, false);
             }
         };
         let framed = framed_length(&headers);
-        let expect_continue = headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("Expect") && value.eq_ignore_ascii_case("100-continue")
+        let expect_continue = headers.iter().any(|(n, v)| {
+            n.eq_ignore_ascii_case("Expect") && v.eq_ignore_ascii_case("100-continue")
         });
-        let wants_close = http10
-            || headers.iter().any(|(name, value)| {
-                name.eq_ignore_ascii_case("Connection")
-                    && value
-                        .split(',')
-                        .any(|token| token.trim().eq_ignore_ascii_case("close"))
-            });
+        let head_only = method == "HEAD";
         reader
             .get_ref()
             .set_deadline(timeouts.body(framed.unwrap_or(0)));
-        // A `HEAD` answer says its length but carries no body.
-        let head_only = method == "HEAD";
         let mut request = Request {
             method,
-            target,
+            target: target.clone(),
             headers,
             peer,
             body: (&mut reader).take(framed.unwrap_or(0)),
             writer: &mut writer,
             continue_pending: expect_continue,
         };
-        let target = request.target.clone();
+        let wants_close = http10 || request.has_header_token("Connection", "close");
         let (outcome, panicked) = invoke_handler(handler, &mut request, &target);
         let unread = framed.is_none() || request.body_remaining() > 0;
         let response = match outcome {
@@ -789,7 +622,8 @@ fn connection<H: Handler>(
         write_response(&mut writer, response, close, head_only)?;
         if close {
             if body_coming {
-                drain(&mut reader, timeouts);
+                reader.get_ref().set_deadline(timeouts.drain_time);
+                let _ = io::copy(&mut reader.take(timeouts.drain_bytes), &mut io::sink());
             }
             return Ok(());
         }
@@ -802,12 +636,10 @@ fn invoke_handler<H: Handler>(
     request: &mut Request<'_>,
     target: &str,
 ) -> (HandleOutcome, bool) {
-    // Issue #444 & R2 P1#3/P2#6: isolate per-request route TLS and catch panics cleanly.
     let _scope = spawn_core::server_error::enter_request_scope(target);
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         handler.handle_or_upgrade(request)
-    }));
-    match caught {
+    })) {
         Ok(outcome) => (outcome, false),
         Err(payload) => {
             let redacted = spawn_core::server_error::capture_panic(
@@ -835,7 +667,11 @@ fn complete_upgrade(
     writer: &mut TcpStream,
     reader: BufReader<TimedStream>,
 ) -> io::Result<()> {
-    write_upgrade_response(writer, &upgrade.headers)?;
+    let mut head = String::from("HTTP/1.1 101 Switching Protocols\r\n");
+    append_headers(&mut head, &upgrade.headers, true)?;
+    head.push_str("\r\n");
+    writer.write_all(head.as_bytes())?;
+    writer.flush()?;
     let leftover = reader.buffer().to_vec();
     let raw = reader.into_inner().stream;
     let _ = raw.set_read_timeout(None);
@@ -844,13 +680,6 @@ fn complete_upgrade(
     Ok(())
 }
 
-/// Wait at most `idle` for a connection's next request, looking at `stop`
-/// every `IDLE_LOOK`: whether its first byte came. An idle connection, or
-/// a peer that closed or went away, ends the wait; so does a drain, but
-/// for a connection's `first` request, which is waited for until the
-/// drain's deadline ([`Stop::waits`]). A request that comes during a look
-/// the drain began in is admitted or not after its head is read
-/// ([`connection`]).
 fn next_request(
     reader: &mut BufReader<TimedStream>,
     idle: Duration,
@@ -859,8 +688,6 @@ fn next_request(
 ) -> io::Result<bool> {
     let until = Instant::now() + idle;
     loop {
-        // Past a drain's cut-off nothing more is read: an idle connection
-        // closes now, not when the grace ends.
         if !stop.waits(first) || stop.cut().is_some_and(|cut| Instant::now() >= cut) {
             return Ok(false);
         }
@@ -872,46 +699,30 @@ fn next_request(
         match reader.fill_buf() {
             Ok([]) => return Ok(false),
             Ok(_) => return Ok(true),
-            // This look is over, not the wait: look at the flag again.
-            Err(error)
+            Err(err)
                 if matches!(
-                    error.kind(),
+                    err.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) => {}
-            Err(error) if is_idle_end(&error) => return Ok(false),
-            Err(error) => return Err(error),
+            Err(err) if is_idle_end(&err) => return Ok(false),
+            Err(err) => return Err(err),
         }
     }
 }
 
-/// Reads and discards what the client still sends of a refused body, up to
-/// [`Timeouts::drain_bytes`] and [`Timeouts::drain_time`], after the answer
-/// is written and the write side shut: a client still writing its upload
-/// (Go's `net/http`) then reads the signed refusal instead of `broken
-/// pipe`, and a peer cannot keep the worker past the bound.
-fn drain(reader: &mut BufReader<TimedStream>, timeouts: Timeouts) {
-    reader.get_ref().set_deadline(timeouts.drain_time);
-    let _ = io::copy(&mut reader.take(timeouts.drain_bytes), &mut io::sink());
-}
-
-/// The body length of a request framed by exactly one `Content-Length` of
-/// ASCII digits (no sign, no space) and no `Transfer-Encoding`; a request
-/// with neither frames an empty body.
 fn framed_length(headers: &[(String, String)]) -> Option<u64> {
     let mut lengths = headers
         .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("Content-Length"));
+        .filter(|(n, _)| n.eq_ignore_ascii_case("Content-Length"));
     let chunked = headers
         .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("Transfer-Encoding"));
+        .any(|(n, _)| n.eq_ignore_ascii_case("Transfer-Encoding"));
     match (lengths.next(), lengths.next(), chunked) {
         (None, None, false) => Some(0),
-        (Some((_, value)), None, false)
-            if !value.is_empty()
-                && value.len() <= 19
-                && value.bytes().all(|b| b.is_ascii_digit()) =>
+        (Some((_, v)), None, false)
+            if !v.is_empty() && v.len() <= 19 && v.bytes().all(|b| b.is_ascii_digit()) =>
         {
-            value.parse().ok()
+            v.parse().ok()
         }
         _ => None,
     }
@@ -920,13 +731,12 @@ fn framed_length(headers: &[(String, String)]) -> Option<u64> {
 fn read_head(reader: &mut BufReader<TimedStream>) -> io::Result<Head> {
     let mut budget = reader.by_ref().take(MAX_HEAD);
     let mut line = Vec::new();
-    // Tolerate empty lines before a request line (RFC 9112 §2.2).
     loop {
         line.clear();
         let read = match budget.read_until(b'\n', &mut line) {
             Ok(read) => read,
-            Err(error) if is_idle_end(&error) => return Ok(Head::Closed),
-            Err(error) => return Err(error),
+            Err(err) if is_idle_end(&err) => return Ok(Head::Closed),
+            Err(err) => return Err(err),
         };
         if read == 0 {
             return Ok(if budget.limit() == 0 {
@@ -939,10 +749,7 @@ fn read_head(reader: &mut BufReader<TimedStream>) -> io::Result<Head> {
             break;
         }
     }
-    let Some(request_line) = strip_eol(&line) else {
-        return Ok(Head::Malformed);
-    };
-    let Some((method, target, http10)) = parse_request_line(request_line) else {
+    let Some((method, target, http10)) = strip_eol(&line).and_then(parse_request_line) else {
         return Ok(Head::Malformed);
     };
     let mut headers = Vec::new();
@@ -953,7 +760,12 @@ fn read_head(reader: &mut BufReader<TimedStream>) -> io::Result<Head> {
             return Ok(Head::Malformed);
         };
         if text.is_empty() {
-            break;
+            return Ok(Head::Request {
+                method,
+                target,
+                headers,
+                http10,
+            });
         }
         if headers.len() == MAX_HEADERS {
             return Ok(Head::Malformed);
@@ -963,18 +775,11 @@ fn read_head(reader: &mut BufReader<TimedStream>) -> io::Result<Head> {
         };
         headers.push(header);
     }
-    Ok(Head::Request {
-        method,
-        target,
-        headers,
-        http10,
-    })
 }
 
-/// The peer went quiet or away before sending a new request.
-fn is_idle_end(error: &io::Error) -> bool {
+fn is_idle_end(err: &io::Error) -> bool {
     matches!(
-        error.kind(),
+        err.kind(),
         io::ErrorKind::WouldBlock
             | io::ErrorKind::TimedOut
             | io::ErrorKind::ConnectionReset
@@ -982,20 +787,13 @@ fn is_idle_end(error: &io::Error) -> bool {
     )
 }
 
-/// A line without its `\r\n` (or bare `\n`); `None` when it has no end
-/// (the head's budget ran out) or holds a byte that is not visible ASCII,
-/// space or tab.
 fn strip_eol(line: &[u8]) -> Option<&str> {
     let line = line.strip_suffix(b"\n")?;
     let line = line.strip_suffix(b"\r").unwrap_or(line);
-    if line
-        .iter()
+    line.iter()
         .all(|&b| b == b'\t' || (b' '..=b'~').contains(&b))
-    {
-        std::str::from_utf8(line).ok()
-    } else {
-        None
-    }
+        .then(|| std::str::from_utf8(line).ok())
+        .flatten()
 }
 
 fn parse_request_line(line: &str) -> Option<(String, String, bool)> {
@@ -1018,25 +816,26 @@ fn parse_request_line(line: &str) -> Option<(String, String, bool)> {
 
 fn parse_header(line: &str) -> Option<(String, String)> {
     let (name, value) = line.split_once(':')?;
-    // No obs-fold, no space before the colon.
     if name.is_empty() || !name.bytes().all(is_token_byte) {
         return None;
     }
     Some((
         name.to_string(),
-        value.trim_matches(|c| c == ' ' || c == '\t').to_string(),
+        value.trim_matches([' ', '\t']).to_string(),
     ))
 }
 
-/// RFC 9110 `tchar`.
 fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-fn write_upgrade_response(stream: &mut TcpStream, headers: &[(String, String)]) -> io::Result<()> {
-    let mut head = String::from("HTTP/1.1 101 Switching Protocols\r\n");
+fn append_headers(
+    head: &mut String,
+    headers: &[(String, String)],
+    reject_crlf: bool,
+) -> io::Result<()> {
     for (name, value) in headers {
-        if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
+        if reject_crlf && (name.contains(['\r', '\n']) || value.contains(['\r', '\n'])) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "upgrade header contains newline",
@@ -1047,9 +846,7 @@ fn write_upgrade_response(stream: &mut TcpStream, headers: &[(String, String)]) 
         head.push_str(value);
         head.push_str("\r\n");
     }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.flush()
+    Ok(())
 }
 
 fn write_response(
@@ -1064,12 +861,7 @@ fn write_response(
         reason(response.status),
         response.content_length()
     );
-    for (name, value) in &response.headers {
-        head.push_str(name);
-        head.push_str(": ");
-        head.push_str(value);
-        head.push_str("\r\n");
-    }
+    append_headers(&mut head, &response.headers, false)?;
     if response.header_value("Cache-Control").is_none() {
         head.push_str("Cache-Control: ");
         head.push_str(DEFAULT_CACHE_CONTROL);
@@ -1090,10 +882,7 @@ fn write_response(
             len,
         } => {
             file.seek(SeekFrom::Start(offset))?;
-            let copied = io::copy(&mut file.take(len), &mut out)?;
-            if copied != len {
-                // The file shrank under us: the framing is broken, so is
-                // the connection.
+            if io::copy(&mut file.take(len), &mut out)? != len {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "artifact shorter than its length",

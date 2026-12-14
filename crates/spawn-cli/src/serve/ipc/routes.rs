@@ -1,19 +1,18 @@
-//! Static route table, PostgreSQL role enforcement, and `/ipc/v1/hello` +
-//! `/api/*` handlers for `spawn-ipc-v1` (`docs/spawn-ipc-v1.md` §4).
+//! Static route table and `/ipc/v1/hello` + `/api/*` handlers for `spawn-ipc-v1`.
 
-use serde::Deserialize;
-use serde_json::{Value, json};
-use spawn_core::id::{IdempotencyKey, SessionId};
-
-use super::IpcState;
-use super::PoolError;
-use super::events::{latest_cursor, serve_api_sse, serve_ndjson_events};
-use super::http::{IpcRequest, IpcResponse, write_response};
-use super::node::handle_node_route;
-use crate::serve::{self, BAD_REQUEST, MAX_INPUT_TEXT, answers, approvals, route};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use spawn_core::id::SessionId;
+
+use super::IpcState;
+use super::events::{latest_cursor, serve_api_sse, serve_ndjson_events};
+use super::http::{IpcRequest, IpcResponse, write_response};
+use super::node::handle_node_route;
+use crate::serve::{self, BAD_REQUEST, answers, approvals, route};
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,68 +195,56 @@ pub(super) fn handle_connection_request(
     state: &Arc<IpcState>,
     shutdown: &AtomicBool,
 ) -> std::io::Result<bool> {
-    if req.path == "/ipc/v1/events" {
+    if matches!(req.path.as_str(), "/ipc/v1/events" | "/api/stream") {
         if req.method != "GET" {
-            let resp = IpcResponse::json(405, &json!({ "error": "method not allowed" }))
-                .with_header("Allow", "GET")
-                .with_close(true);
-            write_response(stream, &resp)?;
+            write_response(stream, &ipc_405("GET").with_close(true))?;
             return Ok(false);
         }
         let Ok(cloned) = stream.try_clone() else {
             return Ok(false);
         };
-        serve_ndjson_events(cloned, &req.query, state, shutdown);
-        return Ok(false);
-    }
-
-    if req.path == "/api/stream" {
-        if req.method != "GET" {
-            let resp = IpcResponse::json(405, &json!({ "error": "method not allowed" }))
-                .with_header("Allow", "GET")
-                .with_close(true);
-            write_response(stream, &resp)?;
-            return Ok(false);
+        if req.path == "/ipc/v1/events" {
+            serve_ndjson_events(cloned, &req.query, state, shutdown);
+        } else {
+            serve_api_sse(
+                cloned,
+                &req.query,
+                req.header("last-event-id"),
+                state,
+                shutdown,
+            );
         }
-        let Ok(cloned) = stream.try_clone() else {
-            return Ok(false);
-        };
-        serve_api_sse(
-            cloned,
-            &req.query,
-            req.header("last-event-id"),
-            state,
-            shutdown,
-        );
         return Ok(false);
     }
 
     let resp = dispatch_buffered(req, state);
-    // Read once the answer is made: a stop asked while it was made closes
-    // the connection, and the answer says so.
     let close = req.close || shutdown.load(Ordering::Acquire);
     write_response(stream, &resp.with_close(close))?;
     Ok(!close)
 }
 
+fn ipc_405(allow: &str) -> IpcResponse {
+    IpcResponse::json(405, &json!({ "error": "method not allowed" })).with_header("Allow", allow)
+}
+
 fn dispatch_buffered(req: &IpcRequest, state: &IpcState) -> IpcResponse {
     if req.path == "/ipc/v1/hello" {
-        if req.method != "GET" {
-            return IpcResponse::json(405, &json!({ "error": "method not allowed" }))
-                .with_header("Allow", "GET");
-        }
-        return handle_hello(state);
+        return if req.method == "GET" {
+            handle_hello(state)
+        } else {
+            ipc_405("GET")
+        };
     }
 
     if let Some(static_route) = STATIC_IPC_ROUTES
         .iter()
         .find(|r| r.pattern == req.path && r.pattern.starts_with("/ipc/v1/node/"))
     {
-        if req.method != static_route.method {
-            return IpcResponse::json(405, &json!({ "error": "method not allowed" }))
-                .with_header("Allow", static_route.method);
-        }
-        return handle_node_route(static_route.pattern, req, state);
+        return if req.method == static_route.method {
+            handle_node_route(static_route.pattern, req, state)
+        } else {
+            ipc_405(static_route.method)
+        };
     }
 
     if req.path == "/api/features/truth" {
@@ -284,11 +271,7 @@ fn dispatch_buffered(req: &IpcRequest, state: &IpcState) -> IpcResponse {
 
     if req.path == "/api/hardware" {
         if !matches!(req.method.as_str(), "GET" | "HEAD") {
-            return IpcResponse::json(
-                405,
-                &json!({ "error": "method not allowed: this path takes GET only" }),
-            )
-            .with_header("Allow", "GET");
+            return ipc_not_allowed("GET");
         }
         return handle_api_get("/api/hardware", req, state);
     }
@@ -301,11 +284,7 @@ fn dispatch_buffered(req: &IpcRequest, state: &IpcState) -> IpcResponse {
         return IpcResponse::json(404, &json!({ "error": "not found", "code": "not_found" }));
     };
     if req.method != expected_method && !(expected_method == "GET" && req.method == "HEAD") {
-        return IpcResponse::json(
-            405,
-            &json!({ "error": format!("method not allowed: this path takes {expected_method} only") }),
-        )
-        .with_header("Allow", expected_method);
+        return ipc_not_allowed(expected_method);
     }
     let id = values.first().copied().unwrap_or_default();
     if expected_method == "POST" {
@@ -315,25 +294,43 @@ fn dispatch_buffered(req: &IpcRequest, state: &IpcState) -> IpcResponse {
 }
 
 fn ipc_agent_principal(req: &IpcRequest) -> serve::auth_token::AuthPrincipal {
-    if let Some(role) = req.header("x-spawn-role")
-        && !matches!(role.trim().to_ascii_lowercase().as_str(), "owner" | "admin")
-    {
-        return serve::auth_token::AuthPrincipal::ReadOnlyViewer {
-            expires_at_ms: i64::MAX,
-        };
-    }
-    if req
-        .header("x-spawn-viewer")
-        .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "false" | "0"))
+    let viewer = req
+        .header("x-spawn-role")
+        .is_some_and(|r| !matches!(r.trim().to_ascii_lowercase().as_str(), "owner" | "admin"))
+        || req
+            .header("x-spawn-viewer")
+            .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "false" | "0"))
         || req
             .header("authorization")
-            .is_some_and(|v| v.contains("sv1."))
-    {
-        return serve::auth_token::AuthPrincipal::ReadOnlyViewer {
+            .is_some_and(|v| v.contains("sv1."));
+    if viewer {
+        serve::auth_token::AuthPrincipal::ReadOnlyViewer {
             expires_at_ms: i64::MAX,
-        };
+        }
+    } else {
+        serve::auth_token::AuthPrincipal::LocalOwner
     }
-    serve::auth_token::AuthPrincipal::LocalOwner
+}
+
+fn answer_to_ipc_response(req: &IpcRequest, answer: answers::Answer) -> IpcResponse {
+    if let Some(etag) = answer.etag.as_deref()
+        && answers::not_modified(req.header("if-none-match"), etag)
+    {
+        return IpcResponse::empty(304)
+            .with_header("ETag", etag)
+            .with_header("Cache-Control", "no-cache");
+    }
+    let body = if req.method == "HEAD" {
+        Vec::new()
+    } else {
+        answer.body.into_bytes()
+    };
+    let mut resp = IpcResponse::text(answer.status, "application/json; charset=utf-8", body)
+        .with_header("Cache-Control", "no-cache");
+    if let Some(etag) = answer.etag {
+        resp = resp.with_header("ETag", etag);
+    }
+    resp
 }
 
 fn ipc_agent_answer_response(
@@ -341,27 +338,7 @@ fn ipc_agent_answer_response(
     res: Result<answers::Answer, (u16, String)>,
 ) -> IpcResponse {
     match res {
-        Ok(answer) => {
-            if let Some(etag) = answer.etag.as_deref()
-                && answers::not_modified(req.header("if-none-match"), etag)
-            {
-                return IpcResponse::empty(304)
-                    .with_header("ETag", etag)
-                    .with_header("Cache-Control", "no-cache");
-            }
-            let body = if req.method == "HEAD" {
-                Vec::new()
-            } else {
-                answer.body.into_bytes()
-            };
-            let mut resp =
-                IpcResponse::text(answer.status, "application/json; charset=utf-8", body)
-                    .with_header("Cache-Control", "no-cache");
-            if let Some(etag) = answer.etag {
-                resp = resp.with_header("ETag", etag);
-            }
-            resp
-        }
+        Ok(answer) => answer_to_ipc_response(req, answer),
         Err((status, message)) => {
             let mut resp = IpcResponse::json(status, &json!({ "error": message }));
             if req.method == "HEAD" {
@@ -387,19 +364,40 @@ fn ipc_result_json(res: Result<(u16, Value), (u16, String)>) -> IpcResponse {
     }
 }
 
+fn run_reader_json(
+    state: &IpcState,
+    retry: bool,
+    op: impl FnMut() -> (u16, Value),
+) -> (u16, Value) {
+    serve::run_with_reader_pool_status(
+        &state.pools.reader,
+        retry,
+        op,
+        |(st, _)| *st == 500,
+        |err| {
+            let (st, msg) = err.status_and_message();
+            (st, json!({ "error": msg }))
+        },
+    )
+}
+
 fn ipc_agent_queue_pools(
     state: &IpcState,
 ) -> Result<serve::agent_queue::QueuePools<'_>, (u16, String)> {
-    match state.pools.human.as_ref() {
-        Some(human) => Ok(serve::agent_queue::QueuePools {
+    state
+        .pools
+        .human
+        .as_ref()
+        .map(|human| serve::agent_queue::QueuePools {
             reader: &state.pools.reader,
             human,
-        }),
-        None => Err((
-            503,
-            "agent queue storage requires human write role pool".to_string(),
-        )),
-    }
+        })
+        .ok_or_else(|| {
+            (
+                503,
+                "agent queue storage requires human write role pool".to_string(),
+            )
+        })
 }
 
 fn ipc_queue_target<'a>(
@@ -508,6 +506,13 @@ fn handle_agent_ipc_route(
     }
 }
 
+fn ipc_queue_write(
+    state: &IpcState,
+    op: impl FnOnce(serve::agent_queue::QueuePools<'_>) -> Result<(u16, Value), (u16, String)>,
+) -> IpcResponse {
+    ipc_result_json(ipc_agent_queue_pools(state).and_then(op))
+}
+
 fn handle_agent_ipc_queue_route(
     route: serve::AgentQueueRoute,
     req: &IpcRequest,
@@ -518,103 +523,79 @@ fn handle_agent_ipc_queue_route(
     if !matches!(req.method.as_str(), "GET" | "HEAD") && req.body.len() > 16 * 1024 {
         return IpcResponse::json(413, &json!({ "error": "body exceeds 16384 bytes" }));
     }
+    let vis = serve::agent_visibility(access);
     match route {
-        serve::AgentQueueRoute::Collection { address } => match req.method.as_str() {
-            "GET" | "HEAD" => ipc_agent_answer_response(
-                req,
-                serve::agent_queue::list_queue_answer(
-                    &state.pools.reader,
-                    ipc_queue_target(&address, state, discovery_env),
-                    &req.query,
-                    serve::agent_visibility(access),
+        serve::AgentQueueRoute::Collection { address } => {
+            let target = ipc_queue_target(&address, state, discovery_env);
+            match req.method.as_str() {
+                "GET" | "HEAD" => ipc_agent_answer_response(
+                    req,
+                    serve::agent_queue::list_queue_answer(
+                        &state.pools.reader,
+                        target,
+                        &req.query,
+                        vis,
+                    ),
                 ),
-            ),
-            "POST" => ipc_result_json(ipc_agent_queue_pools(state).and_then(|pools| {
-                serve::agent_queue::post_queue_bytes(
-                    pools,
-                    ipc_queue_target(&address, state, discovery_env),
-                    &req.body,
-                    req.idempotency_key.clone(),
-                    None,
-                )
-            })),
-            _ => ipc_not_allowed("GET, HEAD, POST"),
-        },
-        serve::AgentQueueRoute::Drain { address } => {
-            if req.method != "POST" {
-                return ipc_not_allowed("POST");
+                "POST" => ipc_queue_write(state, |pools| {
+                    serve::agent_queue::post_queue_bytes(
+                        pools,
+                        target,
+                        &req.body,
+                        req.idempotency_key.clone(),
+                        None,
+                    )
+                }),
+                _ => ipc_not_allowed("GET, HEAD, POST"),
             }
-            ipc_result_json(ipc_agent_queue_pools(state).and_then(|pools| {
+        }
+        serve::AgentQueueRoute::Drain { address } if req.method == "POST" => {
+            ipc_queue_write(state, |pools| {
                 serve::agent_queue::drain_queue_bytes(
                     pools,
                     ipc_queue_target(&address, state, discovery_env),
                     &req.body,
                 )
-            }))
+            })
         }
         serve::AgentQueueRoute::Item { address, id } => {
-            handle_agent_ipc_queue_item(&address, id, req, state, access, discovery_env)
+            let target = ipc_queue_target(&address, state, discovery_env);
+            match req.method.as_str() {
+                "GET" | "HEAD" => ipc_agent_answer_response(
+                    req,
+                    serve::agent_queue::get_queue_item_answer(&state.pools.reader, target, id, vis),
+                ),
+                "PATCH" => ipc_queue_write(state, |p| {
+                    serve::agent_queue::edit_queue_item_bytes(p.human, target, id, &req.body)
+                }),
+                "DELETE" => ipc_queue_write(state, |p| {
+                    serve::agent_queue::cancel_queue_item_bytes(p.human, target, id)
+                }),
+                _ => ipc_not_allowed("GET, HEAD, PATCH, DELETE"),
+            }
         }
         serve::AgentQueueRoute::ItemPost {
             address,
             id,
             action,
-        } => handle_agent_ipc_queue_item_post(&address, id, action, req, state, discovery_env),
-    }
-}
-
-fn handle_agent_ipc_queue_item(
-    address: &spawn_core::tui::TerminalAddress,
-    id: i64,
-    req: &IpcRequest,
-    state: &IpcState,
-    access: &serve::auth_token::AuthPrincipal,
-    discovery_env: &spawn_host::HerdrDiscoveryEnv,
-) -> IpcResponse {
-    let target = ipc_queue_target(address, state, discovery_env);
-    match req.method.as_str() {
-        "GET" | "HEAD" => ipc_agent_answer_response(
-            req,
-            serve::agent_queue::get_queue_item_answer(
-                &state.pools.reader,
-                target,
-                id,
-                serve::agent_visibility(access),
-            ),
-        ),
-        "PATCH" => ipc_result_json(ipc_agent_queue_pools(state).and_then(|pools| {
-            serve::agent_queue::edit_queue_item_bytes(pools.human, target, id, &req.body)
-        })),
-        "DELETE" => ipc_result_json(ipc_agent_queue_pools(state).and_then(|pools| {
-            serve::agent_queue::cancel_queue_item_bytes(pools.human, target, id)
-        })),
-        _ => ipc_not_allowed("GET, HEAD, PATCH, DELETE"),
-    }
-}
-
-fn handle_agent_ipc_queue_item_post(
-    address: &spawn_core::tui::TerminalAddress,
-    id: i64,
-    action: serve::AgentQueueItemPostAction,
-    req: &IpcRequest,
-    state: &IpcState,
-    discovery_env: &spawn_host::HerdrDiscoveryEnv,
-) -> IpcResponse {
-    if req.method != "POST" {
-        return ipc_not_allowed("POST");
-    }
-    let target = ipc_queue_target(address, state, discovery_env);
-    ipc_result_json(ipc_agent_queue_pools(state).and_then(|pools| match action {
-        serve::AgentQueueItemPostAction::Reorder => {
-            serve::agent_queue::reorder_queue_item_bytes(pools.human, target, id, &req.body)
+        } if req.method == "POST" => {
+            let target = ipc_queue_target(&address, state, discovery_env);
+            ipc_queue_write(state, |p| match action {
+                serve::AgentQueueItemPostAction::Reorder => {
+                    serve::agent_queue::reorder_queue_item_bytes(p.human, target, id, &req.body)
+                }
+                serve::AgentQueueItemPostAction::Promote => {
+                    serve::agent_queue::promote_queue_item_bytes(p.human, target, id, &req.body)
+                }
+                serve::AgentQueueItemPostAction::Requeue => {
+                    serve::agent_queue::requeue_queue_item_bytes(p.human, target, id)
+                }
+            })
         }
-        serve::AgentQueueItemPostAction::Promote => {
-            serve::agent_queue::promote_queue_item_bytes(pools.human, target, id, &req.body)
+        serve::AgentQueueRoute::Drain { .. } | serve::AgentQueueRoute::ItemPost { .. } => {
+            ipc_not_allowed("POST")
         }
-        serve::AgentQueueItemPostAction::Requeue => {
-            serve::agent_queue::requeue_queue_item_bytes(pools.human, target, id)
-        }
-    }))
+    }
 }
 
 fn handle_hello(state: &IpcState) -> IpcResponse {
@@ -636,20 +617,10 @@ fn handle_hello(state: &IpcState) -> IpcResponse {
 }
 
 fn handle_api_get(_pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResponse {
-    let cache_control = req.header("cache-control").map(str::to_string);
-    let if_none_match = req.header("if-none-match").map(str::to_string);
-
     if req.path == "/api/features/coverage" && serve::mission_query(&req.query).is_some() {
-        let (status, value) = serve::run_with_reader_pool_status(
-            &state.pools.reader,
-            true,
-            || serve::feature_coverage_for_query(&req.query),
-            |(st, _)| *st == 500,
-            |err| {
-                let (st, msg) = err.status_and_message();
-                (st, json!({ "error": msg }))
-            },
-        );
+        let (status, value) = run_reader_json(state, true, || {
+            serve::feature_coverage_for_query(&req.query)
+        });
         let mut resp = IpcResponse::json(status, &value).with_header("Cache-Control", "no-cache");
         if req.method == "HEAD" {
             resp.body.clear();
@@ -657,150 +628,91 @@ fn handle_api_get(_pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResp
         return resp;
     }
 
-    let accepted = answers::accepted_age(cache_control.as_deref());
-
-    // Shared whole-response boards coalesce same-query loads in
-    // `ANSWERS` (generation-ordered publication, see answers.rs); the
-    // non-shared routes keep the upfront reader lease. Both paths are
-    // extracted so this handler stays a thin response/ETag adapter.
+    let accepted = answers::accepted_age(req.header("cache-control"));
     let answer = if answers::shared(&req.path) {
-        shared_api_answer(req, state, accepted)
+        serve::shared_answer(
+            &req.path,
+            &req.query,
+            accepted,
+            Some(&state.pools.reader),
+            None,
+        )
+        .as_ref()
+        .clone()
     } else {
-        direct_api_answer(req, state, accepted)
+        serve::run_with_reader_pool_status(
+            &state.pools.reader,
+            true,
+            || match req.path.as_str() {
+                "/api/features/truth" => serve::feature_map::feature_truth_answer(&req.query),
+                "/api/episodes" => serve::episodes_answer(&req.query),
+                "/api/hardware" => serve::hardware::hardware_answer(&req.query),
+                _ => {
+                    let Some(read) =
+                        serve::reader(&req.path, &req.query, serve::Freshness::of(accepted))
+                    else {
+                        return answers::Answer::new(
+                            404,
+                            json!({ "error": "not found" }).to_string(),
+                            None,
+                        );
+                    };
+                    answers::answer(&req.path, read(), BAD_REQUEST)
+                }
+            },
+            |ans| ans.status == 500,
+            |err| {
+                let (status, msg) = err.status_and_message();
+                answers::Answer::new(status, json!({ "error": msg }).to_string(), None)
+            },
+        )
     };
-
-    if let Some(etag) = answer.etag.as_deref()
-        && answers::not_modified(if_none_match.as_deref(), etag)
-    {
-        return IpcResponse::empty(304)
-            .with_header("ETag", etag)
-            .with_header("Cache-Control", "no-cache");
-    }
-
-    let body = if req.method == "HEAD" {
-        Vec::new()
-    } else {
-        answer.body.into_bytes()
-    };
-    let mut resp = IpcResponse::text(answer.status, "application/json; charset=utf-8", body)
-        .with_header("Cache-Control", "no-cache");
-    if let Some(etag) = answer.etag {
-        resp = resp.with_header("ETag", etag);
-    }
-    resp
-}
-
-/// A shared whole-response board over IPC ([`serve::shared_answer`]):
-/// same-query loads coalesce in `ANSWERS` with monotonic generation
-/// publication and watermark revalidation (see answers.rs), and the reader
-/// lease is acquired INSIDE the leader's computation, exactly as the TCP
-/// path does. Requests parked waiting for a coalesced answer hold no
-/// reader-pool slot, so a burst of same-key IPC reads cannot exhaust the
-/// reader pool while one load runs.
-fn shared_api_answer(
-    req: &IpcRequest,
-    state: &IpcState,
-    accepted: std::time::Duration,
-) -> answers::Answer {
-    serve::shared_answer(
-        &req.path,
-        &req.query,
-        accepted,
-        Some(&state.pools.reader),
-        None,
-    )
-    .as_ref()
-    .clone()
-}
-
-/// A non-shared IPC GET route: the reader lease is taken up front (the
-/// historical pooling behavior for per-request endpoints such as truth,
-/// episodes and hardware).
-fn direct_api_answer(
-    req: &IpcRequest,
-    state: &IpcState,
-    accepted: std::time::Duration,
-) -> answers::Answer {
-    serve::run_with_reader_pool_status(
-        &state.pools.reader,
-        true,
-        || {
-            if req.path == "/api/features/truth" {
-                serve::feature_map::feature_truth_answer(&req.query)
-            } else if req.path == "/api/episodes" {
-                serve::episodes_answer(&req.query)
-            } else if req.path == "/api/hardware" {
-                serve::hardware::hardware_answer(&req.query)
-            } else {
-                let freshness = serve::Freshness::of(accepted);
-                let Some(read) = serve::reader(&req.path, &req.query, freshness) else {
-                    return answers::Answer::new(
-                        404,
-                        json!({ "error": "not found" }).to_string(),
-                        None,
-                    );
-                };
-                let compute = || answers::answer(&req.path, read(), BAD_REQUEST);
-                std::sync::Arc::new(compute()).as_ref().clone()
-            }
-        },
-        |ans| ans.status == 500,
-        |err| {
-            let (status, msg) = err.status_and_message();
-            answers::Answer::new(status, json!({ "error": msg }).to_string(), None)
-        },
-    )
+    answer_to_ipc_response(req, answer)
 }
 
 fn handle_api_post(pattern: &str, id: &str, req: &IpcRequest, state: &IpcState) -> IpcResponse {
-    if pattern == "/api/features/scan" {
-        let (status, value) = serve::run_with_reader_pool_status(
-            &state.pools.reader,
-            false,
-            || serve::feature_scan_for_query(&req.query),
-            |(st, _)| *st == 500,
-            |err| {
-                let (st, msg) = err.status_and_message();
-                (st, json!({ "error": msg }))
-            },
-        );
-        return IpcResponse::json(status, &value);
-    }
-    if pattern == "/api/features/associate" {
-        let (status, value) = serve::run_with_reader_pool_status(
-            &state.pools.reader,
-            false,
-            || serve::feature_associate_for_query(&req.query, &req.body),
-            |(st, _)| *st == 500,
-            |err| {
-                let (st, msg) = err.status_and_message();
-                (st, json!({ "error": msg }))
-            },
-        );
-        return IpcResponse::json(status, &value);
+    match pattern {
+        "/api/features/scan" => {
+            let (status, value) =
+                run_reader_json(state, false, || serve::feature_scan_for_query(&req.query));
+            return IpcResponse::json(status, &value);
+        }
+        "/api/features/associate" => {
+            let (status, value) = run_reader_json(state, false, || {
+                serve::feature_associate_for_query(&req.query, &req.body)
+            });
+            return IpcResponse::json(status, &value);
+        }
+        _ => {}
     }
 
     let human = state.pools.human_pool();
     let header_key = req.idempotency_key.clone();
     let result = match pattern {
         "/api/sessions/<id>/input" => {
-            serve::apply_input_body(&req.body, id, header_key, true, human)
+            serve::apply_input_body(&req.body, id, header_key, true, Ok(human))
         }
-        "/api/sessions/<id>/key" => serve::apply_key_body(&req.body, id, header_key, human),
+        "/api/sessions/<id>/key" => serve::apply_key_body(&req.body, id, header_key, Ok(human)),
         "/api/sessions/<id>/restart" => {
-            serve::apply_move_body(&req.body, id, "restart", header_key, human)
+            serve::apply_move_body(&req.body, id, "restart", header_key, Ok(human))
         }
         "/api/sessions/<id>/reassign" => {
-            serve::apply_move_body(&req.body, id, "reassign", header_key, human)
+            serve::apply_move_body(&req.body, id, "reassign", header_key, Ok(human))
         }
         "/api/missions/<id>/resume" => {
-            serve::apply_resume_body(&req.body, id, header_key, true, human)
+            serve::apply_resume_body(&req.body, id, header_key, true, Ok(human))
         }
         "/api/missions/<id>/pause" => {
-            serve::apply_pause_body_checked(&req.body, id, header_key.as_deref(), Ok(human))
+            serve::apply_pause_body(&req.body, id, header_key.as_deref(), Ok(human))
         }
-        "/api/master/message" => serve::apply_master_body(&req.body, header_key, true, human),
-        "/api/approvals/<session_id>/act" => apply_approval_act(&req.body, id, header_key, state),
+        "/api/master/message" => serve::apply_master_body(&req.body, header_key, true, Ok(human)),
+        "/api/approvals/<session_id>/act" => approvals::apply_act_with_pool(
+            &req.body,
+            id,
+            header_key,
+            Ok(human),
+            &|session, wanted, doing| load_ipc_prompt_choices(session, wanted, doing, state),
+        ),
         "/api/automations/act" => serve::automations::apply_act_body(&req.body, human),
         "/api/tasks/<n>/checkpoints/action" => Ok(serve::checkpoints::apply_action_body(
             &req.body,
@@ -811,10 +723,7 @@ fn handle_api_post(pattern: &str, id: &str, req: &IpcRequest, state: &IpcState) 
         )),
         _ => Err((404, "not found".to_string())),
     };
-    match result {
-        Ok((status, body)) => IpcResponse::json(status, &body),
-        Err((status, msg)) => IpcResponse::json(status, &json!({ "error": msg })),
-    }
+    ipc_result_json(result)
 }
 
 #[derive(Debug, Deserialize)]
@@ -835,120 +744,6 @@ impl IpcPromptOption {
             action: self.action,
         })
     }
-}
-
-fn apply_approval_act(
-    raw_body: &[u8],
-    id: &str,
-    header_key: Option<String>,
-    state: &IpcState,
-) -> Result<(u16, Value), (u16, String)> {
-    let req = approvals::ActRequest::parse(raw_body)?;
-    let session = serve::session_id(id).map_err(|error| (400, error))?;
-    let (body_key, act) = match req {
-        approvals::ActRequest::Probe => {
-            if header_key.is_some() {
-                return Err((
-                    400,
-                    format!("{BAD_REQUEST}{}", approvals::PROBE_EXTRA_FIELDS),
-                ));
-            }
-            let _ = state
-                .pools
-                .human_pool()
-                .checkout_verified()
-                .map_err(PoolError::status_and_message)?;
-            return Ok((200, approvals::probe_response(&session, MAX_INPUT_TEXT)));
-        }
-        approvals::ActRequest::Perform { key, act } => (key, act),
-    };
-    let key = serve::idempotency(body_key, header_key, "an act")?;
-    if key.as_str().len() > spawn_postgres::MAX_MASTER_KEY_BYTES {
-        return Err((
-            400,
-            format!(
-                "{BAD_REQUEST}an act's idempotency key is at most {} bytes",
-                spawn_postgres::MAX_MASTER_KEY_BYTES
-            ),
-        ));
-    }
-    let action = act.action_name();
-    let sending = resolve_ipc_act(act, &session, state)?;
-    submit_approval_sending(&session, action, &key, sending, state)
-}
-
-fn submit_approval_sending(
-    session: &SessionId,
-    action: &'static str,
-    key: &IdempotencyKey,
-    sending: approvals::Send,
-    state: &IpcState,
-) -> Result<(u16, Value), (u16, String)> {
-    let no_agent = || {
-        (
-            404,
-            format!(
-                "no agent has used {}: there is nothing to answer",
-                session.as_str()
-            ),
-        )
-    };
-    let ids = match &sending {
-        approvals::Send::Keys(keys) => {
-            let human_conn = state
-                .pools
-                .human_pool()
-                .checkout_verified()
-                .map_err(PoolError::status_and_message)?;
-            let mut ids = Vec::new();
-            for (at, name) in keys.iter().enumerate() {
-                let derived = IdempotencyKey::new(format!("{}:{}", key.as_str(), at + 1))
-                    .map_err(|error| (400, format!("{BAD_REQUEST}the key: {error}")))?;
-                match human_conn.submit_human_key(session, &derived, *name) {
-                    Ok(spawn_postgres::HumanKey::Submitted(cmd)) => ids.push(cmd.0),
-                    Ok(spawn_postgres::HumanKey::NoAgent) => return Err(no_agent()),
-                    Ok(
-                        spawn_postgres::HumanKey::NotRunning(why)
-                        | spawn_postgres::HumanKey::KeyUsed(why),
-                    ) => return Err((409, why)),
-                    Err(error) => {
-                        human_conn.mark_broken();
-                        return Err((500, error.to_string()));
-                    }
-                }
-            }
-            ids
-        }
-        approvals::Send::Text(text) => {
-            let outcome = super::with_write(state.pools.human_pool(), |human_conn| {
-                human_conn.submit_human_input(session, key, text)
-            })?;
-            match outcome {
-                spawn_postgres::HumanInput::Submitted(cmd) => vec![cmd.0],
-                spawn_postgres::HumanInput::NoAgent => return Err(no_agent()),
-                spawn_postgres::HumanInput::NotRunning(why)
-                | spawn_postgres::HumanInput::KeyUsed(why) => return Err((409, why)),
-            }
-        }
-    };
-    let (keys_json, text_json) = match sending {
-        approvals::Send::Keys(keys) => (
-            json!(keys.iter().map(|k| k.name()).collect::<Vec<_>>()),
-            Value::Null,
-        ),
-        approvals::Send::Text(text) => (json!([]), json!(text)),
-    };
-    Ok((
-        202,
-        json!({
-            "session_id": session.as_str(),
-            "action": action,
-            "command_ids": ids,
-            "keys": keys_json,
-            "text": text_json,
-            "principal": "human",
-        }),
-    ))
 }
 
 fn load_ipc_prompt_choices(
@@ -998,50 +793,6 @@ fn load_ipc_prompt_choices(
         .collect()
 }
 
-fn resolve_ipc_act(
-    act: approvals::Act,
-    session: &SessionId,
-    state: &IpcState,
-) -> Result<approvals::Send, (u16, String)> {
-    let answer_prompt = |action: approvals::ChoiceAction, answer: approvals::Answer| {
-        let choices =
-            load_ipc_prompt_choices(session, &answer.approval_id, action.as_str(), state)?;
-        approvals::answer_keys(&choices, session, action, answer.choice_id.as_deref())
-            .map(approvals::Send::Keys)
-    };
-    match act {
-        approvals::Act::Allow(answer) => answer_prompt(approvals::ChoiceAction::Allow, answer),
-        approvals::Act::AllowAlways(answer) => {
-            answer_prompt(approvals::ChoiceAction::AllowAlways, answer)
-        }
-        approvals::Act::Deny(answer) => answer_prompt(approvals::ChoiceAction::Deny, answer),
-        approvals::Act::Keys(keys) => match keys {
-            approvals::KeysAct::Bare { keys } => Ok(approvals::Send::Keys(keys)),
-            approvals::KeysAct::ForApproval { approval_id, keys } => {
-                let _ = load_ipc_prompt_choices(session, &approval_id, "press", state)?;
-                Ok(approvals::Send::Keys(keys))
-            }
-            approvals::KeysAct::ForChoice {
-                approval_id,
-                choice_id,
-                expected_keys,
-            } => {
-                let choices = load_ipc_prompt_choices(session, &approval_id, "press", state)?;
-                approvals::choice_keys_checked(
-                    &choices,
-                    session,
-                    &choice_id,
-                    expected_keys.as_deref(),
-                )
-                .map(approvals::Send::Keys)
-            }
-        },
-        text_act @ approvals::Act::Text { .. } => {
-            approvals::what_to_send(text_act, session, &|_| Ok(None))
-        }
-    }
-}
-
 #[cfg(test)]
 pub(in crate::serve) fn dispatch_ipc_with_pools_for_test(
     pools: Arc<super::ServePools>,
@@ -1068,8 +819,10 @@ pub(in crate::serve) fn dispatch_ipc_with_pools_for_test(
         close: false,
     };
     let resp = dispatch_buffered(&req, &state);
-    let parsed = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-    (resp.status, parsed)
+    (
+        resp.status,
+        serde_json::from_slice(&resp.body).unwrap_or(Value::Null),
+    )
 }
 
 #[cfg(test)]
@@ -1078,23 +831,7 @@ mod truth_tests {
     use crate::serve::feature_map::with_test_default_project;
     use crate::serve::ipc::RoleUrls;
     use crate::serve::ipc::http::IpcRequest;
-    use std::path::PathBuf;
-
-    struct ScratchDir(PathBuf);
-    impl ScratchDir {
-        fn new(name: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("spawn-ipc-r-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for ScratchDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::serve::tests::short_uds_sock_dir;
 
     fn ipc_req(method: &str, path: &str, query: &str, headers: Vec<(&str, &str)>) -> IpcRequest {
         IpcRequest {
@@ -1113,21 +850,21 @@ mod truth_tests {
 
     #[test]
     fn ipc_routes_truth_episodes_snapshot_and_agent_rbac_matrix() {
-        let dir = ScratchDir::new("matrix");
-        std::fs::create_dir_all(dir.0.join("src")).unwrap();
-        std::fs::create_dir_all(dir.0.join("docs/feature-map")).unwrap();
+        let dir = short_uds_sock_dir("ipc-r-matrix");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("docs/feature-map")).unwrap();
         std::fs::write(
-            dir.0.join("Cargo.toml"),
+            dir.join("Cargo.toml"),
             "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         )
         .unwrap();
-        std::fs::write(dir.0.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
         let reg = json!({
             "schema_version": 1, "initiative_id": "fx",
             "boundary": {"project_name": "fx", "description": "t", "included_categories": ["tracked-source"], "exclusions": []},
             "features": [{"id": "cap-a", "title": "A", "kind": "capability", "summary": "A", "files": ["Cargo.toml", "src/lib.rs"], "relations": [], "provenance": {}}]
         });
-        let reg_file = dir.0.join("docs/feature-map/registry.json");
+        let reg_file = dir.join("docs/feature-map/registry.json");
         std::fs::write(&reg_file, serde_json::to_string_pretty(&reg).unwrap()).unwrap();
 
         let state = IpcState::with_test_wait_timeout(
@@ -1136,18 +873,18 @@ mod truth_tests {
                 "postgres://spawn_human@127.0.0.1:1/spawn".into(),
                 "postgres://spawn_node_gateway@127.0.0.1:1/spawn".into(),
             ),
-            dir.0.join("cas"),
+            dir.join("cas"),
             None,
             std::time::Duration::ZERO,
         );
 
         crate::serve::with_test_feature_coverage_source(
             crate::config::FeatureCoverageSource::LiveRepo {
-                root: dir.0.clone(),
+                root: dir.to_path_buf(),
                 registry: reg_file.clone(),
             },
             || {
-                with_test_default_project(&dir.0, &reg_file, || {
+                with_test_default_project(&dir, &reg_file, || {
                     let get_r = dispatch_buffered(
                         &ipc_req("GET", "/api/features/truth", "", vec![]),
                         &state,
@@ -1208,6 +945,6 @@ mod truth_tests {
         act.body = br#"{"kind":"interrupt"}"#.to_vec();
         assert_eq!(dispatch_buffered(&act, &state).status, 403);
 
-        let _state_with_sock = state.with_test_agent_socket(dir.0.join("hc.sock"));
+        let _state_with_sock = state.with_test_agent_socket(dir.join("hc.sock"));
     }
 }

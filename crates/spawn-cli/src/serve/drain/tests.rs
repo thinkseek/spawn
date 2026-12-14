@@ -22,8 +22,6 @@ fn a_stop_wins_over_a_reload_and_two_reloads_are_one() {
     signals.wait_stop();
 }
 
-/// A reload held reading its file (a FIFO nobody writes) does not hold
-/// the stop: the drain begins at once.
 #[test]
 fn a_stop_is_answered_while_a_reload_is_held_reading_its_file() {
     let dir = crate::storage::tests::scratch("serve-drain-held-reload");
@@ -36,11 +34,15 @@ fn a_stop_is_answered_while_a_reload_is_held_reading_its_file() {
         0,
     )
     .expect("a FIFO");
-    let limits = StreamLimits {
-        slots: 4,
-        per_peer: 4,
-    };
-    let reloader = Reloader::new(Some(fifo.clone()), &|_: &str| None, limits, None);
+    let reloader = Reloader::new(
+        Some(fifo.clone()),
+        &|_: &str| None,
+        StreamLimits {
+            slots: 4,
+            per_peer: 4,
+        },
+        None,
+    );
     let signals = Signals::unregistered();
     let (stopped, told) = mpsc::channel();
     super::watch(
@@ -54,7 +56,6 @@ fn a_stop_is_answered_while_a_reload_is_held_reading_its_file() {
     )
     .expect("the threads");
     signals.raise(Signal::Reload);
-    // The reload thread takes it within its look and waits on the FIFO.
     std::thread::sleep(Duration::from_millis(400));
     signals.raise(Signal::Stop);
     assert_eq!(
@@ -62,8 +63,6 @@ fn a_stop_is_answered_while_a_reload_is_held_reading_its_file() {
         Ok(()),
         "the drain begins while the reload still waits"
     );
-    // A writer that opens and closes ends the reload's read (opened
-    // without waiting: with no reader it fails instead).
     drop(rustix::fs::open(
         &fifo,
         rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
@@ -84,12 +83,9 @@ fn a_drain_asked_before_a_door_is_listened_on_drains_that_door_too() {
         hub.subscribe().restarting(),
         "a stream that comes later is ended at once"
     );
-    // A door listened on after the drain (a listener stopped and listened
-    // on again) is drained as it is watched: its `recv` ends.
-    let door = BoundServer::bind("127.0.0.1:0").expect("listen");
+    let door = Arc::new(BoundServer::bind("127.0.0.1:0").expect("listen"));
     drain.watch(door.drainer());
     let (ended, waited) = mpsc::channel();
-    let door = Arc::new(door);
     let receiving = Arc::clone(&door);
     std::thread::spawn(move || {
         ended.send(receiving.recv().is_err()).ok();
@@ -101,9 +97,6 @@ fn a_drain_asked_before_a_door_is_listened_on_drains_that_door_too() {
     );
 }
 
-/// A door is opened under the drain only while it is not asked: once it
-/// is, `open` runs nothing and says so, and a wait for the drain ends at
-/// once (one under way is woken as the drain is asked).
 #[test]
 fn no_door_is_opened_once_the_drain_is_asked_and_a_wait_for_it_wakes() {
     let drain = Arc::new(Drain::new());

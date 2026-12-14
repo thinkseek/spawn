@@ -1,10 +1,5 @@
-//! `GET /node/v1/artifacts/<algo:hex>` (section 3.6): files of
-//! `SPAWN_NODE_ARTIFACTS`, `<algo>/<2 hex>/<hex>`, streamed with
-//! `Content-Length`, `Accept-Ranges: bytes` and one-range `206` answers.
-//! Their bodies are not signed: a node believes an artifact only if it
-//! hashes to its address. `GET /node/v1/registry-manifest` is not an
-//! artifact: [`manifest_body`] builds its JSON, which the gateway signs as
-//! every other answer (design §2.3).
+//! Content-addressed artifact streaming (with single-range `206` support)
+//! and `registry-manifest.json` response assembly.
 
 use std::fs::File;
 use std::io::Read as _;
@@ -15,56 +10,47 @@ use spawn_cas::{Algo, Digest};
 use crate::http::{Body, Response};
 use crate::s3_offload::S3Offload;
 
-/// The manifest's file name under `SPAWN_NODE_ARTIFACTS`.
+/// Registry manifest filename under `SPAWN_NODE_ARTIFACTS`.
 pub const REGISTRY_MANIFEST: &str = "registry-manifest.json";
-/// The largest manifest file served.
+/// Maximum manifest size served (1 MiB).
 pub const MAX_MANIFEST: u64 = 1024 * 1024;
 
-/// Why no manifest is served.
+/// Why no registry manifest could be served.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestError {
-    /// No such regular file: `404`.
+    /// Missing or non-regular file (`404`).
     Missing,
-    /// The file is not a manifest: the operator's fault, `503 busy`.
+    /// Invalid manifest payload (`503`).
     Invalid(String),
 }
 
-/// The registry manifest's answer body: the file (at most 1 MiB, strict
-/// JSON) must be an object with `registry` (64 lowercase hex, the cargo
-/// registry's `tree_sha256_v1`) and `pack` (`{digest, size}`: the packed
-/// registry's content address and length); its members are kept, with
-/// `"v": 1` and `"server_time_ms": now` set. When `s3_offload` is configured
-/// and the pack digest is already mirrored to S3, `"url"` inside `"pack"` is
-/// populated with a short-lived presigned `https://` URL before signing.
+/// Reads and validates `path`, optionally injecting a presigned S3 URL for its pack.
 pub fn manifest_body(
     path: &Path,
     now: u64,
     s3_offload: Option<&S3Offload>,
 ) -> Result<Vec<u8>, ManifestError> {
-    let invalid = |why: &str| ManifestError::Invalid(why.to_string());
-    let metadata = std::fs::symlink_metadata(path).map_err(|_| ManifestError::Missing)?;
-    if !metadata.file_type().is_file() {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| ManifestError::Missing)?;
+    if !meta.file_type().is_file() {
         return Err(ManifestError::Missing);
     }
-    if metadata.len() > MAX_MANIFEST {
-        return Err(invalid("over 1 MiB"));
+    if meta.len() > MAX_MANIFEST {
+        return Err(ManifestError::Invalid("over 1 MiB".to_string()));
     }
     let mut bytes = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(MAX_MANIFEST + 1).read_to_end(&mut bytes))
-        .map_err(|error| ManifestError::Invalid(error.to_string()))?;
+        .and_then(|f| f.take(MAX_MANIFEST + 1).read_to_end(&mut bytes))
+        .map_err(|e| ManifestError::Invalid(e.to_string()))?;
     let presign_url = s3_offload.and_then(|s3| {
         let parsed: serde_json::Value = spawn_node_proto::json::parse(&bytes).ok()?;
-        let digest_str = parsed.pointer("/pack/digest")?.as_str()?;
-        let digest = Digest::parse(digest_str).ok()?;
+        let digest = Digest::parse(parsed.pointer("/pack/digest")?.as_str()?).ok()?;
         s3.has_mirrored(&digest)
             .then(|| s3.presign_get(&digest, now / 1000, s3.config().presign_ttl_secs))
     });
     manifest_of(&bytes, now, presign_url.as_deref())
 }
 
-/// [`manifest_body`] of a manifest's bytes already read (at most 1 MiB),
-/// optionally adding `"url"` inside `"pack"` when mirrored to S3.
+/// Validates manifest `bytes` and stamps `v`, `server_time_ms`, and optional `pack.url`.
 pub fn manifest_of(
     bytes: &[u8],
     now: u64,
@@ -75,26 +61,24 @@ pub fn manifest_of(
         return Err(invalid("over 1 MiB"));
     }
     let mut manifest: serde_json::Map<String, serde_json::Value> =
-        spawn_node_proto::json::parse(bytes)
-            .map_err(|error| ManifestError::Invalid(error.to_string()))?;
-    let registry_ok = manifest
+        spawn_node_proto::json::parse(bytes).map_err(|e| ManifestError::Invalid(e.to_string()))?;
+    if !manifest
         .get("registry")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|hex| spawn_node_proto::codec::is_lower_hex(hex, 64));
-    if !registry_ok {
+        .is_some_and(|hex| spawn_node_proto::codec::is_lower_hex(hex, 64))
+    {
         return Err(invalid("registry is not 64 lowercase hex"));
     }
     let pack = manifest.get("pack").ok_or_else(|| invalid("no pack"))?;
-    let digest_ok = pack
+    let ok = pack
         .get("digest")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|digest| Digest::parse(digest).is_ok());
-    if !digest_ok
-        || pack
+        .is_some_and(|d| Digest::parse(d).is_ok())
+        && pack
             .get("size")
             .and_then(serde_json::Value::as_u64)
-            .is_none()
-    {
+            .is_some();
+    if !ok {
         return Err(invalid("pack is not {digest, size}"));
     }
     if let Some(url) = presign_url
@@ -112,18 +96,16 @@ pub fn manifest_of(
     Ok(spawn_node_proto::json::to_vec(&manifest))
 }
 
-/// Why no file is served.
+/// Artifact lookup miss (`404`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Miss {
-    /// No such regular file: `404`.
+    /// No regular file at this address.
     NotFound,
 }
 
-/// The file of a content address (`sha256` only in D6 v1).
+/// Content-addressed artifact path `<root>/<algo>/<shard>/<hex>`.
 pub fn artifact_path(root: &Path, digest: &Digest) -> PathBuf {
     match digest.algo() {
-        // The hex is 64 lowercase hex digits (Digest::parse): no
-        // separator, no dot, nothing to escape.
         Algo::Sha256 => root
             .join(digest.algo().name())
             .join(digest.shard())
@@ -131,42 +113,39 @@ pub fn artifact_path(root: &Path, digest: &Digest) -> PathBuf {
     }
 }
 
-/// One range of a file of `len` bytes.
+/// Parsed single byte-range request over a file of length `len`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Range {
-    /// The whole file (no `Range`, or one this server ignores: several
-    /// ranges, another unit, a malformed one).
+    /// Serve the entire file (`200`).
     Whole,
-    /// `[start, end]`, inclusive.
+    /// Serve inclusive range `[start, end]` (`206`).
     Part {
         /// Inclusive start byte offset.
         start: u64,
         /// Inclusive end byte offset.
         end: u64,
     },
-    /// Starts past the end: `416`.
+    /// Range falls outside the file (`416`).
     Unsatisfiable,
 }
 
-/// The range a `Range` header asks of a file of `len` bytes (RFC 9110
-/// §14.1.2, one `bytes` range).
+/// Parses an RFC 9110 single `bytes=` `Range` header against file length `len`.
 pub fn parse_range(header: Option<&str>, len: u64) -> Range {
-    let Some(spec) = header.and_then(|value| value.trim().strip_prefix("bytes=")) else {
+    let Some(spec) = header
+        .and_then(|v| v.trim().strip_prefix("bytes="))
+        .filter(|s| !s.contains(','))
+    else {
         return Range::Whole;
     };
-    if spec.contains(',') {
-        return Range::Whole;
-    }
     let Some((first, last)) = spec.trim().split_once('-') else {
         return Range::Whole;
     };
-    let number = |text: &str| -> Option<u64> {
+    let number = |text: &str| {
         (!text.is_empty() && text.len() <= 19 && text.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| text.parse().ok())
+            .then(|| text.parse::<u64>().ok())
             .flatten()
     };
     match (first.is_empty(), number(first), number(last)) {
-        // bytes=-N: the last N bytes.
         (true, _, Some(suffix)) => {
             if suffix == 0 || len == 0 {
                 Range::Unsatisfiable
@@ -177,11 +156,11 @@ pub fn parse_range(header: Option<&str>, len: u64) -> Range {
                 }
             }
         }
-        (false, Some(start), last) if last.is_some() || last_is_empty(spec) => {
+        (false, Some(start), last) if last.is_some() || spec.trim().ends_with('-') => {
             if start >= len {
                 return Range::Unsatisfiable;
             }
-            let end = last.map_or(len - 1, |last| last.min(len - 1));
+            let end = last.map_or(len - 1, |l| l.min(len - 1));
             if end < start {
                 Range::Whole
             } else {
@@ -192,18 +171,16 @@ pub fn parse_range(header: Option<&str>, len: u64) -> Range {
     }
 }
 
-fn last_is_empty(spec: &str) -> bool {
-    spec.trim().ends_with('-')
-}
-
-/// The answer serving `path` with `range`: `200`, `206` or `416`.
+/// Streams `path` answering `200`, `206`, or `416`.
 pub fn serve(path: &Path, range: Option<&str>) -> Result<Response, Miss> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|_| Miss::NotFound)?;
-    if !metadata.file_type().is_file() {
+    if !std::fs::symlink_metadata(path)
+        .map_err(|_| Miss::NotFound)?
+        .file_type()
+        .is_file()
+    {
         return Err(Miss::NotFound);
     }
     let file = File::open(path).map_err(|_| Miss::NotFound)?;
-    // The open file's length, not the path's (a rename in between).
     let len = file.metadata().map_err(|_| Miss::NotFound)?.len();
     let response = match parse_range(range, len) {
         Range::Whole => Response {

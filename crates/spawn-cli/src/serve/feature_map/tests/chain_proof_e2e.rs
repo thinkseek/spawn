@@ -1,41 +1,35 @@
 #![cfg(test)]
 
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 use spawn_core::coord::{
-    Acceptance, BaseRef, Canonical, ContextRef, FileLockLease, HandoffPacket, Invariant, LeaseMode,
-    LeasePath, NonEmpty, Outcome, RepoPath, Sha256, TaskContract, Text,
+    Acceptance, AttestationKind, AttestationStatement, BaseRef, BaselineAttestationStatement,
+    BaselineCheckResult, Canonical, ContextRef, FileLockLease, HandoffPacket, Invariant, LeaseMode,
+    LeasePath, MerkleFileChange, NonEmpty, Outcome, RepoPath, ResultMerge, Sha256, TaskContract,
+    Text, TrustPolicy, attestation_statement_bytes, baseline_check_digest, merkle_changes_digest,
 };
+use spawn_core::feature_coverage::{FeatureCheck, FeatureVerificationSpec};
 use spawn_core::id::CommitId;
-use spawn_postgres::PostgresStore;
+use spawn_postgres::testing::TestSchema;
+use spawn_postgres::{
+    PostgresStore, SourceMovedEdge, SplitChildRecorded, SplitChildSpec, TaskSplitRecorded,
+};
 
+use super::super::chain_proof::{
+    CachedTaskOutcome, FeatureTruth, PROOF_CACHE_CAP, ProofCacheKey, RejectedTaskProof,
+    SingleTruthContext, UnverifiedLandedTask, VerifiedTaskProof, VerifyClock, VerifyEnv,
+    attach_single_truth, build_proof_cache_key, merge_single_truth_into_graph,
+    mission_release_evidence, trust_policy_digest, verify_mission_tasks_crypto,
+    verify_task_with_cache,
+};
+use super::super::model::{Relation, Spec};
 use super::read_map;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-chain-proof-e2e-{tag}-{}-{nanos:x}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::serve::tests::{UdsScratch, short_uds_sock_dir};
 
 fn feature_row<'a>(map: &'a Value, id: &str) -> &'a Value {
     map["missions"][0]["features"]
@@ -44,6 +38,102 @@ fn feature_row<'a>(map: &'a Value, id: &str) -> &'a Value {
         .iter()
         .find(|row| row["id"] == id)
         .unwrap_or_else(|| panic!("missing feature {id} in {map}"))
+}
+
+fn rows_for(ids: &[&str]) -> Vec<Value> {
+    ids.iter().map(|id| json!({"id": id})).collect()
+}
+
+fn proof(task_id: i64, file: &str, commit: &str, tag: &[u8]) -> VerifiedTaskProof {
+    VerifiedTaskProof {
+        task_id,
+        objective: None,
+        changed_files_set: BTreeSet::from([file.to_string()]),
+        commit: commit.to_string(),
+        proof_hash: Sha256::of(tag).to_string(),
+    }
+}
+
+fn connect_test_schema(tag: &str) -> (TestSchema, String, PostgresStore) {
+    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
+        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip");
+    let schema = TestSchema::new(tag);
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let db_url = format!("{url}{sep}options=-csearch_path%3D{}", schema.name());
+    let store = PostgresStore::connect_in_schema_with_options(
+        &url,
+        &schema,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("schema migrated");
+    (schema, db_url, store)
+}
+
+fn mk_contract(
+    task: i64,
+    mission: i64,
+    source: &str,
+    base: (&str, Sha256),
+    goal: &str,
+    lease: LeasePath,
+    bundle: Sha256,
+) -> TaskContract {
+    TaskContract {
+        task,
+        revision: 1,
+        mission,
+        source: Text::new(source).expect("source"),
+        base: BaseRef {
+            commit: CommitId::new(base.0).expect("base commit"),
+            snapshot: base.1,
+        },
+        goal: Text::new(goal).expect("goal"),
+        non_goals: Vec::new(),
+        leases: BTreeSet::from([FileLockLease {
+            path: lease,
+            mode: LeaseMode::Exclusive,
+        }]),
+        invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
+        acceptance: NonEmpty::new(vec![Acceptance::Check {
+            name: Text::new("tests").expect("check"),
+        }])
+        .expect("acceptance"),
+        context: ContextRef {
+            bundle,
+            through_event: 1,
+        },
+        split_from: None,
+    }
+}
+
+fn seal_handoff(
+    store: &PostgresStore,
+    task: i64,
+    contract: Sha256,
+    commit: &str,
+    summary: &str,
+    rel_file: &str,
+) -> Sha256 {
+    store.task_delivered(task, 1).expect("deliver task");
+    let handoff = HandoffPacket {
+        task,
+        contract,
+        commit: CommitId::new(commit).expect("commit"),
+        outcome: Outcome::Done {},
+        summary: Text::new(summary).expect("summary"),
+        facts: Vec::new(),
+        artifacts: Vec::new(),
+        touched: BTreeSet::from([RepoPath::new(rel_file).expect("repo path")]),
+        open: Vec::new(),
+    };
+    let digest = handoff.digest().expect("handoff digest");
+    assert!(
+        store
+            .task_reported_handoff(&handoff)
+            .expect("report handoff"),
+        "sealed handoff"
+    );
+    digest
 }
 
 fn record_signed_gate_for_file(
@@ -63,199 +153,84 @@ fn record_signed_gate_for_file(
             "default",
         )
         .expect("assign task");
-    let target = RepoPath::new(rel_file).expect("repo path");
-    let base_commit = CommitId::new(base_hex).expect("base commit");
-    let cand_commit = CommitId::new(cand_hex).expect("cand commit");
-    let contract = TaskContract {
-        task: task_id,
-        revision: 1,
-        mission: mission_id,
-        source: Text::new("/tmp/spawn-chain-e2e-repo").expect("source"),
-        base: BaseRef {
-            commit: base_commit.clone(),
-            snapshot: Sha256::of(format!("base-snap-{task_id}").as_bytes()),
-        },
-        goal: Text::new(format!("Deliver {rel_file}")).expect("goal"),
-        non_goals: Vec::new(),
-        leases: BTreeSet::from([FileLockLease {
-            path: LeasePath::File(target.clone()),
-            mode: LeaseMode::Exclusive,
-        }]),
-        invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
-        acceptance: NonEmpty::new(vec![Acceptance::Check {
-            name: Text::new("tests").expect("check"),
-        }])
-        .expect("acceptance"),
-        context: ContextRef {
-            bundle: Sha256::of(format!("bundle-{task_id}").as_bytes()),
-            through_event: 1,
-        },
-        split_from: None,
-    };
-    store.task_contract(&contract).expect("record contract");
-    store.task_delivered(task_id, 1).expect("deliver task");
-
-    let contract_digest = contract.digest().expect("contract digest");
-    let handoff = HandoffPacket {
-        task: task_id,
-        contract: contract_digest,
-        commit: cand_commit.clone(),
-        outcome: Outcome::Done {},
-        summary: Text::new("completed production change").expect("summary"),
-        facts: Vec::new(),
-        artifacts: Vec::new(),
-        touched: BTreeSet::from([target]),
-        open: Vec::new(),
-    };
-    let handoff_digest = handoff.digest().expect("handoff digest");
-    assert!(
-        store
-            .task_reported_handoff(&handoff)
-            .expect("report handoff"),
-        "task should accept sealed handoff"
+    let contract = mk_contract(
+        task_id,
+        mission_id,
+        "/tmp/spawn-chain-e2e-repo",
+        (
+            base_hex,
+            Sha256::of(format!("base-snap-{task_id}").as_bytes()),
+        ),
+        &format!("Deliver {rel_file}"),
+        LeasePath::File(RepoPath::new(rel_file).expect("repo path")),
+        Sha256::of(format!("bundle-{task_id}").as_bytes()),
     );
-
+    store.task_contract(&contract).expect("record contract");
+    let handoff_digest = seal_handoff(
+        store,
+        task_id,
+        contract.digest().expect("contract digest"),
+        cand_hex,
+        "completed production change",
+        rel_file,
+    );
     let gate_rec = json!({
-        "type": "task.gated",
-        "id": task_id,
-        "verdict": "accepted",
-        "revision": 0,
-        "base": base_commit.as_str(),
-        "candidate": cand_commit.as_str(),
-        "handoff_commit": cand_commit.as_str(),
-        "handoff_digest": handoff_digest.to_string(),
-        "verifier": "gate-node-e2e",
-        "verifier_digest": Sha256::of(b"gate-script").to_string(),
-        "log": "all checks green",
-        "attestation_signature": "S".repeat(86),
+        "type": "task.gated", "id": task_id, "verdict": "accepted", "revision": 0,
+        "base": base_hex, "candidate": cand_hex,
+        "handoff_commit": cand_hex, "handoff_digest": handoff_digest.to_string(),
+        "verifier": "gate-node-e2e", "verifier_digest": Sha256::of(b"gate-script").to_string(),
+        "log": "all checks green", "attestation_signature": "S".repeat(86),
     });
     store
         .integrator_record(&gate_rec)
         .expect("record signed gate");
 }
 
-fn write_chain_features_fixture(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+fn write_chain_features_fixture(dir: &Path) -> (PathBuf, PathBuf) {
     let backlog = dir.join("backlog");
     fs::create_dir_all(&backlog).expect("create backlog dir");
     let features_path = dir.join("features.json");
     fs::write(
         &features_path,
-        json!({
-            "features": [
-                {
-                    "id": "domain-root",
-                    "title": "Root Domain",
-                    "kind": "domain",
-                    "files": []
-                },
-                {
-                    "id": "leaf-a",
-                    "title": "Leaf A",
-                    "kind": "capability",
-                    "parent": "domain-root",
-                    "files": ["crates/core/src/a.rs"],
-                    "relations": []
-                },
-                {
-                    "id": "leaf-b",
-                    "title": "Leaf B",
-                    "kind": "capability",
-                    "parent": "domain-root",
-                    "files": ["crates/core/src/b.rs"],
-                    "relations": [
-                        {"kind": "depends_on", "target": "leaf-a"}
-                    ]
-                }
-            ]
-        })
+        json!({"features": [
+            {"id": "domain-root", "title": "Root Domain", "kind": "domain", "files": []},
+            {"id": "leaf-a", "title": "Leaf A", "kind": "capability", "parent": "domain-root",
+             "files": ["crates/core/src/a.rs"], "relations": []},
+            {"id": "leaf-b", "title": "Leaf B", "kind": "capability", "parent": "domain-root",
+             "files": ["crates/core/src/b.rs"],
+             "relations": [{"kind": "depends_on", "target": "leaf-a"}]}
+        ]})
         .to_string(),
     )
     .expect("write features.json");
     (backlog, features_path)
 }
 
-fn assert_stage1_pending(stage1: &Value) {
-    assert!(
-        stage1["missions"][0]["graph"]
-            .get("production_edges")
-            .is_none(),
-        "legacy unverified graph fields must be absent"
-    );
-    assert!(
-        stage1["missions"][0]["graph"]
-            .get("chain_verified_count")
-            .is_none()
-    );
-    assert!(
-        stage1["missions"][0]["graph"]
-            .get("root_proof_hash")
-            .is_none()
-    );
-    for id in ["leaf-a", "leaf-b", "domain-root"] {
-        let row = feature_row(stage1, id);
-        assert!(row.get("chain_verified").is_none(), "{row}");
-        assert!(row.get("chain_proof").is_none(), "{row}");
-        assert_eq!(row["single_truth"]["kind"], "undefined", "{row}");
-    }
-}
-
-fn assert_stage2_partial(stage2: &Value) {
-    assert!(
-        stage2["missions"][0]["graph"]
-            .get("chain_verified_count")
-            .is_none()
-    );
-    for id in ["leaf-a", "leaf-b", "domain-root"] {
-        let row = feature_row(stage2, id);
+fn assert_undefined_without_legacy_chain(map: &Value, check_prod_edges: bool, check_root: bool) {
+    let graph = &map["missions"][0]["graph"];
+    if check_prod_edges {
         assert!(
-            row.get("chain_verified").is_none(),
-            "dummy sig must never emit unverified chain_verified: {row}"
+            graph.get("production_edges").is_none(),
+            "legacy unverified graph fields absent"
         );
-        assert!(row.get("chain_proof").is_none(), "{row}");
-        assert_eq!(row["single_truth"]["kind"], "undefined", "{row}");
     }
-}
-
-fn assert_stage3_complete(stage3: &Value) {
-    assert!(
-        stage3["missions"][0]["graph"]
-            .get("chain_verified_count")
-            .is_none()
-    );
-    assert!(
-        stage3["missions"][0]["graph"]
-            .get("root_proof_hash")
-            .is_none()
-    );
-    // Undefined legacy features without `verification` stay `undefined` in `single_truth`,
-    // even when dummy `"S".repeat(86)` passes the legacy `gate_signed` SQL bool,
-    // and never emit unverified legacy `chain_verified` / `chain_proof`.
+    assert!(graph.get("chain_verified_count").is_none());
+    if check_root {
+        assert!(graph.get("root_proof_hash").is_none());
+    }
     for id in ["leaf-a", "leaf-b", "domain-root"] {
-        let row = feature_row(stage3, id);
+        let row = feature_row(map, id);
         assert!(row.get("chain_verified").is_none(), "{row}");
         assert!(row.get("chain_proof").is_none(), "{row}");
         assert_eq!(row["single_truth"]["kind"], "undefined", "{row}");
     }
-    assert!(
-        stage3["missions"][0]["graph"]["single_truth_root_proof_hash"].is_null(),
-        "undefined tree must not produce single_truth_root_proof_hash"
-    );
 }
 
 #[test]
 fn live_pg_chain_proofs_roll_up_bottom_up_in_three_stages() {
-    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
-        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip");
-    let schema = spawn_postgres::testing::TestSchema::new("feature_map_chain_e2e");
-    let store = PostgresStore::connect_in_schema_with_options(
-        &url,
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("schema migrated");
-
-    let dir = TempDir::new("pg-rollup");
-    let (backlog, features_path) = write_chain_features_fixture(&dir.0);
+    let (_schema, _, store) = connect_test_schema("feature_map_chain_e2e");
+    let dir = short_uds_sock_dir("cp-pg-rollup");
+    let (backlog, features_path) = write_chain_features_fixture(&dir);
 
     let mission_id = store
         .mission_add(
@@ -280,7 +255,7 @@ fn live_pg_chain_proofs_roll_up_bottom_up_in_three_stages() {
         .expect("configure mission");
 
     let stage1 = read_map(&store, Some(mission_id), 50).expect("stage 1 read_map");
-    assert_stage1_pending(&stage1);
+    assert_undefined_without_legacy_chain(&stage1, true, true);
 
     record_signed_gate_for_file(
         &store,
@@ -291,7 +266,7 @@ fn live_pg_chain_proofs_roll_up_bottom_up_in_three_stages() {
         &"b".repeat(40),
     );
     let stage2 = read_map(&store, Some(mission_id), 50).expect("stage 2 read_map");
-    assert_stage2_partial(&stage2);
+    assert_undefined_without_legacy_chain(&stage2, false, false);
 
     record_signed_gate_for_file(
         &store,
@@ -302,7 +277,11 @@ fn live_pg_chain_proofs_roll_up_bottom_up_in_three_stages() {
         &"d".repeat(40),
     );
     let stage3 = read_map(&store, Some(mission_id), 50).expect("stage 3 read_map");
-    assert_stage3_complete(&stage3);
+    assert_undefined_without_legacy_chain(&stage3, false, true);
+    assert!(
+        stage3["missions"][0]["graph"]["single_truth_root_proof_hash"].is_null(),
+        "undefined tree must not produce single_truth_root_proof_hash"
+    );
 }
 
 pub(super) fn test_spec(
@@ -312,10 +291,8 @@ pub(super) fn test_spec(
     file: Option<&str>,
     deps: &[&str],
     defined: bool,
-) -> super::super::model::Spec {
-    use spawn_core::feature_coverage::{FeatureCheck, FeatureVerificationSpec};
-
-    super::super::model::Spec {
+) -> Spec {
+    Spec {
         id: id.to_string(),
         title: id.to_string(),
         summary: None,
@@ -325,9 +302,9 @@ pub(super) fn test_spec(
         files: file.into_iter().map(str::to_string).collect(),
         relations: deps
             .iter()
-            .map(|target| super::super::model::Relation {
+            .map(|t| Relation {
                 kind: "depends_on".to_string(),
-                target: (*target).to_string(),
+                target: (*t).to_string(),
                 label: None,
             })
             .collect(),
@@ -343,62 +320,41 @@ pub(super) fn test_spec(
     }
 }
 
-fn sample_single_truth_specs() -> (Vec<super::super::model::Spec>, Vec<Value>) {
+fn cap(id: &str, parent: Option<&str>, file: &str, deps: &[&str], defined: bool) -> Spec {
+    test_spec(id, "capability", parent, Some(file), deps, defined)
+}
+
+fn sample_single_truth_specs() -> (Vec<Spec>, Vec<Value>) {
     let specs = vec![
         test_spec("domain-root", "domain", None, None, &[], false),
-        test_spec(
-            "leaf-a",
-            "capability",
-            Some("domain-root"),
-            Some("crates/a/lib.rs"),
-            &[],
-            true,
-        ),
-        test_spec(
+        cap("leaf-a", Some("domain-root"), "crates/a/lib.rs", &[], true),
+        cap(
             "leaf-b",
-            "capability",
             Some("domain-root"),
-            Some("crates/b/lib.rs"),
+            "crates/b/lib.rs",
             &["leaf-a"],
             true,
         ),
-        test_spec(
+        cap("leaf-undef", None, "crates/c/lib.rs", &[], false),
+        cap("leaf-drift", None, "crates/d/lib.rs", &[], false),
+    ];
+    (
+        specs,
+        rows_for(&[
+            "domain-root",
+            "leaf-a",
+            "leaf-b",
             "leaf-undef",
-            "capability",
-            None,
-            Some("crates/c/lib.rs"),
-            &[],
-            false,
-        ),
-        test_spec(
             "leaf-drift",
-            "capability",
-            None,
-            Some("crates/d/lib.rs"),
-            &[],
-            false,
-        ),
-    ];
-    let rows = vec![
-        json!({"id": "domain-root"}),
-        json!({"id": "leaf-a"}),
-        json!({"id": "leaf-b"}),
-        json!({"id": "leaf-undef"}),
-        json!({"id": "leaf-drift"}),
-    ];
-    (specs, rows)
+        ]),
+    )
 }
 
 #[test]
 fn single_truth_refuses_dummy_sigs_and_detects_live_drift() {
-    use super::super::chain_proof::{
-        RejectedTaskProof, SingleTruthContext, UnverifiedLandedTask, attach_single_truth,
-    };
-
     let (specs, mut rows) = sample_single_truth_specs();
     let anchor = json!({"event": 99, "ok": true, "head": "aaaa1111"});
     let ctx = SingleTruthContext {
-        verified_tasks: Vec::new(),
         rejected_tasks: vec![RejectedTaskProof {
             task_id: 10,
             objective: None,
@@ -412,9 +368,7 @@ fn single_truth_refuses_dummy_sigs_and_detects_live_drift() {
             touched_files_set: BTreeSet::from(["crates/d/lib.rs".to_string()]),
             commit: Some("aaaa1111".to_string()),
         }],
-        mission_baseline: None,
-        verification_error: None,
-        ..SingleTruthContext::default()
+        ..Default::default()
     };
     let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
     assert_eq!(rows[3]["single_truth"], json!({"kind": "undefined"}));
@@ -433,21 +387,19 @@ fn single_truth_refuses_dummy_sigs_and_detects_live_drift() {
             .as_str()
             .is_some_and(|r| r.contains("invalid_attestation_signature"))
     );
-    assert_eq!(summary.undefined, 1);
-    assert_eq!(summary.unproven, 3);
-    assert_eq!(summary.unverified_live_drift, 1);
+    assert_eq!(
+        (
+            summary.undefined,
+            summary.unproven,
+            summary.unverified_live_drift
+        ),
+        (1, 3, 1)
+    );
     assert!(summary.root_proof_hash.is_none());
 }
 
-/// A deploy record alone proves nothing: it is the deploy version in the
-/// separated release evidence, never a verification. Missing evidence names
-/// its cause and next step, and runtime stays unknown rather than failing.
 #[test]
 fn a_deploy_event_alone_is_not_proof_and_evidence_kinds_stay_apart() {
-    use super::super::chain_proof::{
-        SingleTruthContext, attach_single_truth, mission_release_evidence,
-    };
-
     let (specs, mut rows) = sample_single_truth_specs();
     let anchor = json!({"event": 7, "ok": true, "head": "aaaa1111", "at_ms": 500});
     let ctx = SingleTruthContext::default();
@@ -461,7 +413,7 @@ fn a_deploy_event_alone_is_not_proof_and_evidence_kinds_stay_apart() {
     assert!(
         leaf_a["single_truth"]["next_step"]
             .as_str()
-            .is_some_and(|step| step.contains("trusted gate verifier")),
+            .is_some_and(|s| s.contains("trusted gate verifier")),
         "{leaf_a}"
     );
     let evidence = &leaf_a["release_evidence"];
@@ -485,27 +437,15 @@ fn a_deploy_event_alone_is_not_proof_and_evidence_kinds_stay_apart() {
     assert_eq!(mission["runtime"]["state"], "unknown");
 }
 
-/// A rollback anchor is older than newer verified work, so it cannot promote
-/// that work to live; only evidence for the rolled-back head itself can.
 #[test]
 fn a_rollback_anchor_never_promotes_newer_evidence() {
-    use spawn_core::coord::Sha256;
-
-    use super::super::chain_proof::{SingleTruthContext, VerifiedTaskProof, attach_single_truth};
-
     let (specs, mut rows) = sample_single_truth_specs();
-    let newer = "cccc3333".to_string();
+    let newer = "cccc3333";
     let rolled_back = json!({"event": 12, "ok": true, "head": "bbbb2222", "at_ms": 900});
     let ctx = SingleTruthContext {
-        verified_tasks: vec![VerifiedTaskProof {
-            task_id: 31,
-            objective: None,
-            changed_files_set: BTreeSet::from(["crates/a/lib.rs".to_string()]),
-            commit: newer.clone(),
-            proof_hash: Sha256::of(b"newer").to_string(),
-        }],
-        verified_chain_head: Some(newer.clone()),
-        verified_chain_commits: BTreeSet::from([newer.clone()]),
+        verified_tasks: vec![proof(31, "crates/a/lib.rs", newer, b"newer")],
+        verified_chain_head: Some(newer.to_string()),
+        verified_chain_commits: BTreeSet::from([newer.to_string()]),
         ..Default::default()
     };
     let summary = attach_single_truth(&specs, Some(&rolled_back), &ctx, &mut rows);
@@ -514,13 +454,7 @@ fn a_rollback_anchor_never_promotes_newer_evidence() {
     assert_eq!(rows[1]["single_truth"]["commit"], newer);
     assert_eq!(rows[1]["release_evidence"]["deploy"]["head"], "bbbb2222");
 
-    let mut live_rows = vec![
-        json!({"id": "domain-root"}),
-        json!({"id": "leaf-a"}),
-        json!({"id": "leaf-b"}),
-        json!({"id": "leaf-undef"}),
-        json!({"id": "leaf-drift"}),
-    ];
+    let (_, mut live_rows) = sample_single_truth_specs();
     let at_newer = json!({"event": 13, "ok": true, "head": newer, "at_ms": 1_000});
     attach_single_truth(&specs, Some(&at_newer), &ctx, &mut live_rows);
     assert_eq!(live_rows[1]["single_truth"]["kind"], "live");
@@ -529,21 +463,9 @@ fn a_rollback_anchor_never_promotes_newer_evidence() {
 
 #[test]
 fn single_truth_rolls_up_dependencies_live_anchor_and_root_hash() {
-    use spawn_core::coord::Sha256;
-
-    use super::super::chain_proof::{
-        SingleTruthContext, VerifiedTaskProof, attach_single_truth, merge_single_truth_into_graph,
-    };
-
     let (specs, mut rows_partial) = sample_single_truth_specs();
     let anchor = json!({"event": 99, "ok": true, "head": "aaaa1111"});
-    let proof_b = VerifiedTaskProof {
-        task_id: 11,
-        objective: None,
-        changed_files_set: BTreeSet::from(["crates/b/lib.rs".to_string()]),
-        commit: "bbbb2222".to_string(),
-        proof_hash: Sha256::of(b"proof-b").to_string(),
-    };
+    let proof_b = proof(11, "crates/b/lib.rs", "bbbb2222", b"proof-b");
     let ctx_partial = SingleTruthContext {
         verified_tasks: vec![proof_b.clone()],
         ..Default::default()
@@ -557,15 +479,11 @@ fn single_truth_rolls_up_dependencies_live_anchor_and_root_hash() {
     assert!(s_partial.root_proof_hash.is_none());
 
     let (_, mut rows_mixed) = sample_single_truth_specs();
-    let proof_a = VerifiedTaskProof {
-        task_id: 12,
-        objective: None,
-        changed_files_set: BTreeSet::from(["crates/a/lib.rs".to_string()]),
-        commit: "aaaa1111".to_string(),
-        proof_hash: Sha256::of(b"proof-a").to_string(),
-    };
     let ctx_all = SingleTruthContext {
-        verified_tasks: vec![proof_b, proof_a],
+        verified_tasks: vec![
+            proof_b,
+            proof(12, "crates/a/lib.rs", "aaaa1111", b"proof-a"),
+        ],
         ..Default::default()
     };
     let s_mixed = attach_single_truth(&specs, Some(&anchor), &ctx_all, &mut rows_mixed);
@@ -573,16 +491,11 @@ fn single_truth_rolls_up_dependencies_live_anchor_and_root_hash() {
     assert_eq!(rows_mixed[1]["single_truth"]["deploy_event"], 99);
     assert_eq!(rows_mixed[2]["single_truth"]["kind"], "verified");
     assert_eq!(rows_mixed[0]["single_truth"]["kind"], "verified");
-    assert_eq!(s_mixed.live, 1);
-    assert_eq!(s_mixed.verified, 2);
+    assert_eq!((s_mixed.live, s_mixed.verified), (1, 2));
     assert!(s_mixed.root_proof_hash.is_none());
 
-    let clean_specs = vec![specs[0].clone(), specs[1].clone(), specs[2].clone()];
-    let mut clean_rows = vec![
-        json!({"id": "domain-root"}),
-        json!({"id": "leaf-a"}),
-        json!({"id": "leaf-b"}),
-    ];
+    let clean_specs = specs[..3].to_vec();
+    let mut clean_rows = rows_for(&["domain-root", "leaf-a", "leaf-b"]);
     let s_clean = attach_single_truth(&clean_specs, Some(&anchor), &ctx_all, &mut clean_rows);
     assert!(
         s_clean
@@ -601,74 +514,25 @@ fn single_truth_rolls_up_dependencies_live_anchor_and_root_hash() {
 
 #[test]
 fn single_truth_refuses_cycles_and_unknown_adt_fields() {
-    use spawn_core::coord::Sha256;
-
-    use super::super::chain_proof::{
-        FeatureTruth, SingleTruthContext, VerifiedTaskProof, attach_single_truth,
-    };
-
     let anchor = json!({"event": 99, "ok": true, "head": "aaaa1111"});
     let cycle_specs = vec![
-        test_spec(
-            "cyc-a",
-            "capability",
-            None,
-            Some("crates/ca/lib.rs"),
-            &["cyc-b"],
-            true,
-        ),
-        test_spec(
-            "cyc-b",
-            "capability",
-            None,
-            Some("crates/cb/lib.rs"),
-            &["cyc-a"],
-            true,
-        ),
-        test_spec(
-            "cyc-self",
-            "capability",
-            None,
-            Some("crates/cs/lib.rs"),
-            &["cyc-self"],
-            true,
-        ),
+        cap("cyc-a", None, "crates/ca/lib.rs", &["cyc-b"], true),
+        cap("cyc-b", None, "crates/cb/lib.rs", &["cyc-a"], true),
+        cap("cyc-self", None, "crates/cs/lib.rs", &["cyc-self"], true),
     ];
-    let mut cycle_rows = vec![
-        json!({"id": "cyc-a"}),
-        json!({"id": "cyc-b"}),
-        json!({"id": "cyc-self"}),
-    ];
+    let mut cycle_rows = rows_for(&["cyc-a", "cyc-b", "cyc-self"]);
     let cyc_ctx = SingleTruthContext {
         verified_tasks: vec![
-            VerifiedTaskProof {
-                task_id: 21,
-                objective: None,
-                changed_files_set: BTreeSet::from(["crates/ca/lib.rs".to_string()]),
-                commit: "cccc1111".to_string(),
-                proof_hash: Sha256::of(b"ca").to_string(),
-            },
-            VerifiedTaskProof {
-                task_id: 22,
-                objective: None,
-                changed_files_set: BTreeSet::from(["crates/cb/lib.rs".to_string()]),
-                commit: "cccc2222".to_string(),
-                proof_hash: Sha256::of(b"cb").to_string(),
-            },
-            VerifiedTaskProof {
-                task_id: 23,
-                objective: None,
-                changed_files_set: BTreeSet::from(["crates/cs/lib.rs".to_string()]),
-                commit: "cccc3333".to_string(),
-                proof_hash: Sha256::of(b"cs").to_string(),
-            },
+            proof(21, "crates/ca/lib.rs", "cccc1111", b"ca"),
+            proof(22, "crates/cb/lib.rs", "cccc2222", b"cb"),
+            proof(23, "crates/cs/lib.rs", "cccc3333", b"cs"),
         ],
         ..Default::default()
     };
     let s_cyc = attach_single_truth(&cycle_specs, Some(&anchor), &cyc_ctx, &mut cycle_rows);
-    assert_eq!(cycle_rows[0]["single_truth"]["kind"], "unproven");
-    assert_eq!(cycle_rows[1]["single_truth"]["kind"], "unproven");
-    assert_eq!(cycle_rows[2]["single_truth"]["kind"], "unproven");
+    for row in &cycle_rows {
+        assert_eq!(row["single_truth"]["kind"], "unproven");
+    }
     assert_eq!(s_cyc.unproven, 3);
     assert!(s_cyc.root_proof_hash.is_none());
 
@@ -681,38 +545,23 @@ fn single_truth_refuses_cycles_and_unknown_adt_fields() {
 
 #[test]
 fn proof_cache_hits_and_invalidates_on_digest_or_policy_change() {
-    use std::cell::Cell;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    use spawn_core::coord::TrustPolicy;
-
-    use super::super::chain_proof::{
-        CachedTaskOutcome, ProofCacheKey, build_proof_cache_key, trust_policy_digest,
-        verify_task_with_cache,
-    };
-
     let cache: Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> = Mutex::new(HashMap::new());
     let cas_dir = PathBuf::from("/tmp/w3b-cache-test-cas");
     let mut trust = TrustPolicy::default();
     trust.gate_keys.insert("gate-1".to_string(), [1u8; 32]);
     let policy_digest = trust_policy_digest(&trust);
 
-    let handoff_a = Sha256::of(b"handoff-a").to_string();
-    let contract_a = Sha256::of(b"contract-a").to_string();
-    let task = json!({
+    let mut task = json!({
         "id": 101,
         "chain": {
-            "contract_digest": contract_a,
-            "handoff_digest": handoff_a,
+            "contract_digest": Sha256::of(b"contract-a").to_string(),
+            "handoff_digest": Sha256::of(b"handoff-a").to_string(),
             "verifier_digest": Sha256::of(b"verifier-1").to_string(),
             "gate_verdict": "accepted"
         }
     });
-    let key1 =
-        build_proof_cache_key(&task, &policy_digest, Some(&cas_dir), None).expect("cache key");
-    let thin_key =
-        build_proof_cache_key(&task, &policy_digest, None, None).expect("thin cache key");
+    let key1 = build_proof_cache_key(&task, &policy_digest, Some(&cas_dir), None).expect("key");
+    let thin_key = build_proof_cache_key(&task, &policy_digest, None, None).expect("thin key");
     assert_eq!(thin_key.cas_dir, PathBuf::from("<pg-bundle>"));
     assert_ne!(key1, thin_key);
 
@@ -722,80 +571,45 @@ fn proof_cache_hits_and_invalidates_on_digest_or_policy_change() {
         commit: "a".repeat(40),
         proof_hash: Sha256::of(b"proof-101").to_string(),
     };
-
-    let first = verify_task_with_cache(&cache, Some(key1.clone()), || {
-        calls.set(calls.get() + 1);
-        Ok(verified.clone())
-    })
-    .expect("first verification");
-    let second = verify_task_with_cache(&cache, Some(key1), || {
-        calls.set(calls.get() + 1);
-        Ok(verified.clone())
-    })
-    .expect("cached hit");
+    let run = |k: ProofCacheKey| {
+        verify_task_with_cache(&cache, Some(k), || {
+            calls.set(calls.get() + 1);
+            Ok(verified.clone())
+        })
+        .expect("verified")
+    };
+    let first = run(key1.clone());
+    assert_eq!(first, run(key1));
     assert_eq!(calls.get(), 1, "identical key must hit cache");
-    assert_eq!(first, second);
 
-    // Changing handoff_digest invalidates cache.
-    let mut updated_task = task.clone();
-    updated_task["chain"]["handoff_digest"] = json!(Sha256::of(b"handoff-b").to_string());
-    let key_handoff_changed =
-        build_proof_cache_key(&updated_task, &policy_digest, Some(&cas_dir), None)
-            .expect("new key");
-    verify_task_with_cache(&cache, Some(key_handoff_changed), || {
-        calls.set(calls.get() + 1);
-        Ok(verified.clone())
-    })
-    .expect("re-verified after handoff change");
+    task["chain"]["handoff_digest"] = json!(Sha256::of(b"handoff-b").to_string());
+    run(build_proof_cache_key(&task, &policy_digest, Some(&cas_dir), None).expect("new key"));
     assert_eq!(calls.get(), 2, "handoff_digest change must miss cache");
 
-    // Changing TrustPolicy invalidates trust_policy_digest and misses cache.
     trust.gate_keys.insert("gate-1".to_string(), [2u8; 32]);
-    let rotated_policy_digest = trust_policy_digest(&trust);
-    assert_ne!(policy_digest, rotated_policy_digest);
-    let key_policy_changed =
-        build_proof_cache_key(&updated_task, &rotated_policy_digest, Some(&cas_dir), None)
-            .expect("rotated key");
-    verify_task_with_cache(&cache, Some(key_policy_changed), || {
-        calls.set(calls.get() + 1);
-        Ok(verified.clone())
-    })
-    .expect("re-verified after trust policy rotation");
+    let rotated = trust_policy_digest(&trust);
+    assert_ne!(policy_digest, rotated);
+    run(build_proof_cache_key(&task, &rotated, Some(&cas_dir), None).expect("rotated key"));
     assert_eq!(calls.get(), 3, "trust_policy_digest change must miss cache");
 }
 
 #[test]
 fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
-    use std::cell::Cell;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
     use crate::coord_cli::TaskChainVerifyError;
-
-    use super::super::chain_proof::{
-        CachedTaskOutcome, ProofCacheKey, build_proof_cache_key, verify_task_with_cache,
-    };
 
     let cache: Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> = Mutex::new(HashMap::new());
     let cas_dir = PathBuf::from("/tmp/w3b-cache-test-cas-2");
+    let key_for = |id: i64, c: String, h: String| {
+        build_proof_cache_key(
+            &json!({"id": id, "chain": {"contract_digest": c, "handoff_digest": h}}),
+            "tp",
+            Some(&cas_dir),
+            None,
+        )
+    };
+    assert!(key_for(201, Sha256::of(b"c").to_string(), String::new()).is_none());
+    assert!(key_for(202, "   ".to_string(), Sha256::of(b"h").to_string()).is_none());
 
-    // Empty contract_digest or empty handoff_digest produces None -> cache bypassed.
-    let missing_handoff = json!({
-        "id": 201,
-        "chain": {
-            "contract_digest": Sha256::of(b"c").to_string(),
-            "handoff_digest": ""
-        }
-    });
-    assert!(build_proof_cache_key(&missing_handoff, "tp", Some(&cas_dir), None).is_none());
-    let empty_contract = json!({
-        "id": 202,
-        "chain": {
-            "contract_digest": "   ",
-            "handoff_digest": Sha256::of(b"h").to_string()
-        }
-    });
-    assert!(build_proof_cache_key(&empty_contract, "tp", Some(&cas_dir), None).is_none());
     let calls = Cell::new(0usize);
     for _ in 0..2 {
         let out = verify_task_with_cache(&cache, None, || {
@@ -811,15 +625,12 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
     }
     assert_eq!(calls.get(), 2, "None key must never cache");
 
-    // Cryptographic rejection is cached deterministically.
-    let crypto_task = json!({
-        "id": 203,
-        "chain": {
-            "contract_digest": Sha256::of(b"c-203").to_string(),
-            "handoff_digest": Sha256::of(b"h-203").to_string()
-        }
-    });
-    let crypto_key = build_proof_cache_key(&crypto_task, "tp", Some(&cas_dir), None).expect("key");
+    let crypto_key = key_for(
+        203,
+        Sha256::of(b"c-203").to_string(),
+        Sha256::of(b"h-203").to_string(),
+    )
+    .expect("key");
     let crypto_calls = Cell::new(0usize);
     for _ in 0..2 {
         let out = verify_task_with_cache(&cache, Some(crypto_key.clone()), || {
@@ -842,16 +653,12 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
         "cryptographic rejection must be cached"
     );
 
-    // Transient IO/PG errors are never cached.
-    let transient_task = json!({
-        "id": 204,
-        "chain": {
-            "contract_digest": Sha256::of(b"c-204").to_string(),
-            "handoff_digest": Sha256::of(b"h-204").to_string()
-        }
-    });
-    let transient_key =
-        build_proof_cache_key(&transient_task, "tp", Some(&cas_dir), None).expect("key");
+    let transient_key = key_for(
+        204,
+        Sha256::of(b"c-204").to_string(),
+        Sha256::of(b"h-204").to_string(),
+    )
+    .expect("key");
     let transient_calls = Cell::new(0usize);
     for _ in 0..2 {
         let err = verify_task_with_cache(&cache, Some(transient_key.clone()), || {
@@ -870,13 +677,6 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
 
 #[test]
 fn proof_cache_bounds_capacity_at_proof_cache_cap() {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    use super::super::chain_proof::{
-        CachedTaskOutcome, PROOF_CACHE_CAP, ProofCacheKey, verify_task_with_cache,
-    };
-
     let cache: Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> = Mutex::new(HashMap::new());
     let cas_dir = PathBuf::from("/tmp/w3b-cache-test-cas-cap");
     for idx in 0..=(PROOF_CACHE_CAP + 5) {
@@ -957,8 +757,8 @@ fn record_warm_snap(
 }
 
 struct WarmSplitFixture {
-    _dir: TempDir,
-    _schema: spawn_postgres::testing::TestSchema,
+    _dir: UdsScratch,
+    _schema: TestSchema,
     db_url: String,
     store: PostgresStore,
     cas_dir: PathBuf,
@@ -967,45 +767,67 @@ struct WarmSplitFixture {
     parent_digest: Sha256,
     c1: i64,
     c2: i64,
-    specs: Vec<super::super::model::Spec>,
-    trust: spawn_core::coord::TrustPolicy,
+    specs: Vec<Spec>,
+    trust: TrustPolicy,
+}
+
+impl WarmSplitFixture {
+    fn mission(&self) -> Value {
+        self.store
+            .objective_missions()
+            .expect("objective_missions")
+            .as_array()
+            .expect("missions")
+            .iter()
+            .find(|m| m["id"].as_i64() == Some(self.mission_id))
+            .expect("mission present")
+            .clone()
+    }
+
+    fn verify_env<'a>(&'a self, cas_dir: Option<&'a Path>) -> VerifyEnv<'a> {
+        VerifyEnv {
+            cas_dir,
+            trust: Some(&self.trust),
+            config_error: None,
+            clock: VerifyClock::from_env(crate::serve::now_ms()),
+        }
+    }
+}
+
+fn mission_task(mission: &Value, id: i64) -> Value {
+    mission["tasks"]
+        .as_array()
+        .expect("tasks")
+        .iter()
+        .find(|t| t["id"].as_i64() == Some(id))
+        .expect("task")
+        .clone()
 }
 
 struct GateChildInput<'a> {
     commits: (&'a str, &'a str, &'a str),
     result_snap: Sha256,
     touched_path: &'a str,
-    merkle: &'a [spawn_core::coord::MerkleFileChange],
-    result_merge: spawn_core::coord::ResultMerge,
+    merkle: &'a [MerkleFileChange],
+    result_merge: ResultMerge,
 }
 
 fn seal_and_gate_split_child(
     store: &PostgresStore,
-    child: &spawn_postgres::SplitChildRecorded,
+    child: &SplitChildRecorded,
     input: GateChildInput<'_>,
     gate_seed: &[u8; 32],
     vd: Sha256,
 ) {
-    use spawn_core::coord::{
-        AttestationKind, AttestationStatement, attestation_statement_bytes, merkle_changes_digest,
-    };
-    use spawn_postgres::evidence_record_digest;
-
     let (hc, jb, rc) = input.commits;
-    store.task_delivered(child.task, 1).expect("deliver");
-    let handoff = HandoffPacket {
-        task: child.task,
-        contract: child.digest,
-        commit: CommitId::new(hc).expect("hc"),
-        outcome: Outcome::Done {},
-        summary: Text::new("done").expect("summary"),
-        facts: Vec::new(),
-        artifacts: Vec::new(),
-        touched: BTreeSet::from([RepoPath::new(input.touched_path).expect("path")]),
-        open: Vec::new(),
-    };
-    let hd = handoff.digest().expect("hd");
-    assert!(store.task_reported_handoff(&handoff).expect("report"));
+    let hd = seal_handoff(
+        store,
+        child.task,
+        child.digest,
+        hc,
+        "done",
+        input.touched_path,
+    );
     let tc = store
         .task_signing_context(child.task)
         .expect("ctx")
@@ -1016,7 +838,8 @@ fn seal_and_gate_split_child(
         "base": jb, "candidate": rc,
         "verifier": "gate-runner-wc", "verifier_digest": vd.to_string(), "log": "ok",
     });
-    let ev_digest = evidence_record_digest("task.gated", &gated).expect("ev digest");
+    let ev_digest =
+        spawn_postgres::evidence_record_digest("task.gated", &gated).expect("ev digest");
     let stmt = AttestationStatement {
         contract: child.digest,
         handoff: hd,
@@ -1034,11 +857,10 @@ fn seal_and_gate_split_child(
             evidence_digest: ev_digest,
         },
     };
-    let sig = crate::coord_cli::test_ed25519_sign_b64u(
+    gated["attestation_signature"] = json!(crate::coord_cli::test_ed25519_sign_b64u(
         gate_seed,
         &attestation_statement_bytes(&stmt).expect("stmt"),
-    );
-    gated["attestation_signature"] = json!(sig);
+    ));
     store.integrator_record(&gated).expect("record task.gated");
 }
 
@@ -1091,7 +913,7 @@ fn seed_warm_snaps(
 }
 
 struct WarmTrust<'a> {
-    policy: &'a spawn_core::coord::TrustPolicy,
+    policy: &'a TrustPolicy,
     gate_seed: &'a [u8; 32],
     vd: Sha256,
 }
@@ -1101,39 +923,19 @@ fn create_warm_split(
     source: &str,
     mission_id: i64,
     snaps: &WarmSnaps,
-) -> (i64, Sha256, spawn_postgres::TaskSplitRecorded) {
-    use spawn_postgres::SplitChildSpec;
-
-    let acc = NonEmpty::new(vec![Acceptance::Check {
-        name: Text::new("tests").expect("ok"),
-    }])
-    .expect("acc");
+) -> (i64, Sha256, TaskSplitRecorded) {
     let parent_task = store
         .task_assign(mission_id, "ephemeral", "parent", "parent", "default")
         .expect("assign parent");
-    let parent_contract = TaskContract {
-        task: parent_task,
-        revision: 1,
-        mission: mission_id,
-        source: Text::new(source).expect("src"),
-        base: BaseRef {
-            commit: CommitId::new(&snaps.m0).expect("m0"),
-            snapshot: snaps.s0,
-        },
-        goal: Text::new("split parent").expect("goal"),
-        non_goals: Vec::new(),
-        leases: BTreeSet::from([FileLockLease {
-            path: LeasePath::Dir(RepoPath::new("src").expect("dir")),
-            mode: LeaseMode::Exclusive,
-        }]),
-        invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
-        acceptance: acc.clone(),
-        context: ContextRef {
-            bundle: Sha256::of(b"wc-bundle"),
-            through_event: 1,
-        },
-        split_from: None,
-    };
+    let parent_contract = mk_contract(
+        parent_task,
+        mission_id,
+        source,
+        (&snaps.m0, snaps.s0),
+        "split parent",
+        LeasePath::Dir(RepoPath::new("src").expect("dir")),
+        Sha256::of(b"wc-bundle"),
+    );
     store
         .task_contract(&parent_contract)
         .expect("record parent");
@@ -1150,7 +952,7 @@ fn create_warm_split(
             mode: LeaseMode::Exclusive,
         }]),
         invariants: parent_contract.invariants.clone(),
-        acceptance: acc.clone(),
+        acceptance: parent_contract.acceptance.clone(),
         context: parent_contract.context.clone(),
         budget: 50,
     };
@@ -1166,13 +968,11 @@ fn create_warm_split(
 
 fn gate_land_and_persist_warm_children(
     store: &PostgresStore,
-    cas_dir: &std::path::Path,
+    cas_dir: &Path,
     snaps: &WarmSnaps,
-    split: &spawn_postgres::TaskSplitRecorded,
+    split: &TaskSplitRecorded,
     trust: &WarmTrust<'_>,
 ) -> (i64, i64) {
-    use spawn_core::coord::{MerkleFileChange, ResultMerge};
-
     let (c1, c2) = (&split.children[0], &split.children[1]);
     let chg = |p: &str, bytes: &[u8]| {
         vec![MerkleFileChange::Added {
@@ -1216,66 +1016,37 @@ fn gate_land_and_persist_warm_children(
         trust.gate_seed,
         trust.vd,
     );
-    store
-        .integrator_record(
-            &json!({"type": "task.landed", "id": c2.task, "from": snaps.m0, "to": snaps.m1}),
+    for (task, from, to) in [
+        (c2.task, &snaps.m0, &snaps.m1),
+        (c1.task, &snaps.m1, &snaps.m2),
+    ] {
+        store
+            .integrator_record(&json!({"type": "task.landed", "id": task, "from": from, "to": to}))
+            .expect("land");
+        let (bundle, res) = crate::coord_cli::verify_task_chain_classified(
+            store,
+            Some(cas_dir),
+            task,
+            Some(to),
+            trust.policy,
         )
-        .expect("land c2");
-    store
-        .integrator_record(
-            &json!({"type": "task.landed", "id": c1.task, "from": snaps.m1, "to": snaps.m2}),
-        )
-        .expect("land c1");
-
-    let (b_c2, r_c2) = crate::coord_cli::verify_task_chain_classified(
-        store,
-        Some(cas_dir),
-        c2.task,
-        Some(&snaps.m1),
-        trust.policy,
-    )
-    .expect("verify c2");
-    crate::coord_cli::persist_verified_chain_bundle(store, c2.task, &b_c2, &r_c2)
-        .expect("persist c2");
-    let (b_c1, r_c1) = crate::coord_cli::verify_task_chain_classified(
-        store,
-        Some(cas_dir),
-        c1.task,
-        Some(&snaps.m2),
-        trust.policy,
-    )
-    .expect("verify c1");
-    crate::coord_cli::persist_verified_chain_bundle(store, c1.task, &b_c1, &r_c1)
-        .expect("persist c1");
+        .expect("verify");
+        crate::coord_cli::persist_verified_chain_bundle(store, task, &bundle, &res)
+            .expect("persist");
+    }
     (c1.task, c2.task)
 }
 
-/// Each caller passes its own `tag` and `seed_byte`, so tests sharing the
-/// process-global proof caches never share a source, gate key or cache key.
 fn setup_warm_split_fixture(tag: &str, seed_byte: u8) -> WarmSplitFixture {
-    use spawn_core::coord::TrustPolicy;
-    use spawn_host::CasMerkleStore;
-    use spawn_postgres::testing::TestSchema;
-
-    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
-        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database");
-    let schema = TestSchema::new(&format!("feature_map_warm_{tag}"));
-    let sep = if url.contains('?') { '&' } else { '?' };
-    let db_url = format!("{url}{sep}options=-csearch_path%3D{}", schema.name());
-    let store = PostgresStore::connect_in_schema_with_options(
-        &url,
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("connect schema");
-    let dir = TempDir::new("warm-cache");
-    let cas_dir = dir.0.join("cas");
-    let cas = CasMerkleStore::open(&cas_dir).expect("open cas");
+    let (schema, db_url, store) = connect_test_schema(&format!("feature_map_warm_{tag}"));
+    let dir = short_uds_sock_dir("cp-warm-cache");
+    let cas_dir = dir.join("cas");
+    let cas = spawn_host::CasMerkleStore::open(&cas_dir).expect("open cas");
     let source = &format!("/tmp/spawn-warm-cache-repo-{tag}");
     let mission_id = store
         .mission_add("Warm Cache Split Mission", &json!([source]), "human")
         .expect("mission_add");
-    let backlog = dir.0.join("backlog");
+    let backlog = dir.join("backlog");
     fs::create_dir_all(&backlog).expect("backlog");
     store
         .mission_configure(
@@ -1299,13 +1070,17 @@ fn setup_warm_split_fixture(tag: &str, seed_byte: u8) -> WarmSplitFixture {
 
     let snaps = seed_warm_snaps(&store, &cas, source);
     let (parent_task, parent_digest, split) = create_warm_split(&store, source, mission_id, &snaps);
-    let warm_trust = WarmTrust {
-        policy: &trust,
-        gate_seed: &gate_seed,
-        vd,
-    };
-    let (c1, c2) =
-        gate_land_and_persist_warm_children(&store, &cas_dir, &snaps, &split, &warm_trust);
+    let (c1, c2) = gate_land_and_persist_warm_children(
+        &store,
+        &cas_dir,
+        &snaps,
+        &split,
+        &WarmTrust {
+            policy: &trust,
+            gate_seed: &gate_seed,
+            vd,
+        },
+    );
     WarmSplitFixture {
         _dir: dir,
         _schema: schema,
@@ -1318,8 +1093,8 @@ fn setup_warm_split_fixture(tag: &str, seed_byte: u8) -> WarmSplitFixture {
         c1,
         c2,
         specs: vec![
-            test_spec("leaf-a", "capability", None, Some("src/a.rs"), &[], true),
-            test_spec("leaf-b", "capability", None, Some("src/b.rs"), &[], true),
+            cap("leaf-a", None, "src/a.rs", &[], true),
+            cap("leaf-b", None, "src/b.rs", &[], true),
         ],
         trust,
     }
@@ -1328,19 +1103,11 @@ fn setup_warm_split_fixture(tag: &str, seed_byte: u8) -> WarmSplitFixture {
 fn eval_truth_kinds(
     fix: &WarmSplitFixture,
     mission: &Value,
-    cas_dir: Option<&std::path::Path>,
-) -> (super::super::chain_proof::SingleTruthContext, Vec<String>) {
-    use super::super::chain_proof::{
-        VerifyClock, VerifyEnv, attach_single_truth, verify_mission_tasks_crypto,
-    };
-    let env = VerifyEnv {
-        cas_dir,
-        trust: Some(&fix.trust),
-        config_error: None,
-        clock: VerifyClock::from_env(crate::serve::now_ms()),
-    };
-    let ctx = verify_mission_tasks_crypto(&fix.store, mission, None, None, &env);
-    let mut rows = vec![json!({"id": "leaf-a"}), json!({"id": "leaf-b"})];
+    cas_dir: Option<&Path>,
+) -> (SingleTruthContext, Vec<String>) {
+    let ctx =
+        verify_mission_tasks_crypto(&fix.store, mission, None, None, &fix.verify_env(cas_dir));
+    let mut rows = rows_for(&["leaf-a", "leaf-b"]);
     attach_single_truth(&fix.specs, None, &ctx, &mut rows);
     let kinds = rows
         .iter()
@@ -1357,34 +1124,34 @@ fn eval_truth_kinds(
 fn assert_split_row_invalidation(fix: &WarmSplitFixture, mission: &Value) {
     let mut adm = postgres::Client::connect(&fix.db_url, postgres::NoTls).expect("admin client");
     let pd = fix.parent_digest.to_string();
-    let saved_split = adm
+    let saved = adm
         .query_one(
             "select parent_task, mission, parent_depth, parent_budget, children, child_budgets, split_edge, at_ms from coord_splits where parent_contract = $1",
             &[&pd],
         )
         .expect("read coord_splits");
-    let (p_task, p_mission, p_depth, p_budget): (i64, i64, i32, i64) = (
-        saved_split.get(0),
-        saved_split.get(1),
-        saved_split.get(2),
-        saved_split.get(3),
-    );
-    let children_col: Vec<String> = saved_split.get(4);
-    let child_budgets_col: Vec<i64> = saved_split.get(5);
-    let split_edge_col: Value = saved_split.get(6);
-    let at_ms: i64 = saved_split.get(7);
+    let (p_task, p_mission, p_depth, p_budget): (i64, i64, i32, i64) =
+        (saved.get(0), saved.get(1), saved.get(2), saved.get(3));
+    let (children_col, child_budgets_col): (Vec<String>, Vec<i64>) = (saved.get(4), saved.get(5));
+    let (split_edge_col, at_ms): (Value, i64) = (saved.get(6), saved.get(7));
+
+    let check_both_cas = |want: [&str; 2], check: fn(&SingleTruthContext)| {
+        for cas in [Some(fix.cas_dir.as_path()), None] {
+            let (ctx, kinds) = eval_truth_kinds(fix, mission, cas);
+            assert_eq!(kinds, want);
+            check(&ctx);
+        }
+    };
 
     adm.execute(
         "delete from coord_splits where parent_contract = $1",
         &[&pd],
     )
     .expect("delete coord_splits");
-    for cas in [Some(fix.cas_dir.as_path()), None] {
-        let (ctx_del, kinds_del) = eval_truth_kinds(fix, mission, cas);
-        assert_eq!(kinds_del, vec!["unproven", "unproven"]);
-        assert!(ctx_del.verified_tasks.is_empty());
-        assert_eq!(ctx_del.unverified_landed_tasks.len(), 2);
-    }
+    check_both_cas(["unproven", "unproven"], |ctx| {
+        assert!(ctx.verified_tasks.is_empty());
+        assert_eq!(ctx.unverified_landed_tasks.len(), 2);
+    });
 
     let mut bad_edge = split_edge_col.clone();
     bad_edge["child_budgets"] = json!([49, 51]);
@@ -1394,55 +1161,37 @@ fn assert_split_row_invalidation(fix: &WarmSplitFixture, mission: &Value) {
         &[&pd, &p_task, &p_mission, &p_depth, &p_budget, &children_col, &bad_budgets, &bad_edge, &at_ms],
     )
     .expect("insert tampered coord_splits");
-    for cas in [Some(fix.cas_dir.as_path()), None] {
-        let (ctx_bad, kinds_bad) = eval_truth_kinds(fix, mission, cas);
-        assert_eq!(kinds_bad, vec!["unproven", "unproven"]);
-        assert!(ctx_bad.verified_tasks.is_empty());
-    }
+    check_both_cas(["unproven", "unproven"], |ctx| {
+        assert!(ctx.verified_tasks.is_empty());
+    });
 
     adm.execute(
         "update coord_splits set child_budgets = $2, split_edge = $3 where parent_contract = $1",
         &[&pd, &child_budgets_col, &split_edge_col],
     )
     .expect("restore coord_splits");
-    for cas in [Some(fix.cas_dir.as_path()), None] {
-        assert_eq!(
-            eval_truth_kinds(fix, mission, cas).1,
-            vec!["verified", "verified"]
-        );
-    }
+    check_both_cas(["verified", "verified"], |_| {});
 }
 
 #[test]
 fn warm_proof_cache_invalidates_on_pg_bundle_and_split_tampering() {
     let fix = setup_warm_split_fixture("cache", 33);
-    let missions = fix.store.objective_missions().expect("objective_missions");
-    let mission = missions
-        .as_array()
-        .expect("missions")
-        .iter()
-        .find(|m| m["id"].as_i64() == Some(fix.mission_id))
-        .expect("mission present")
-        .clone();
-    let seq_for = |id: i64| -> i64 {
-        mission["tasks"]
-            .as_array()
-            .expect("tasks")
-            .iter()
-            .find(|t| t["id"].as_i64() == Some(id))
-            .and_then(|t| t["landed_seq"].as_i64())
+    let mission = fix.mission();
+    let seq_for = |id: i64| {
+        mission_task(&mission, id)["landed_seq"]
+            .as_i64()
             .expect("landed_seq")
     };
     assert!(fix.c1 < fix.c2);
     assert!(
         seq_for(fix.c2) < seq_for(fix.c1),
-        "c2 landed first so landed_seq must order c2 before c1"
+        "c2 landed first so landed_seq orders c2 before c1"
     );
 
     let (ctx_thin1, kinds_thin1) = eval_truth_kinds(&fix, &mission, None);
     let (ctx_thin2, kinds_thin2) = eval_truth_kinds(&fix, &mission, None);
-    assert_eq!(kinds_thin1, vec!["verified", "verified"]);
-    assert_eq!(kinds_thin2, vec!["verified", "verified"]);
+    assert_eq!(kinds_thin1, ["verified", "verified"]);
+    assert_eq!(kinds_thin2, ["verified", "verified"]);
     assert_eq!(ctx_thin2.verified_tasks.len(), 2);
     assert!(
         !ctx_thin1
@@ -1455,15 +1204,15 @@ fn warm_proof_cache_invalidates_on_pg_bundle_and_split_tampering() {
     let (c1_dig, c1_orig) = fix
         .store
         .get_chain_bundle(fix.c1)
-        .expect("get c1 bundle")
-        .expect("c1 bundle present");
+        .expect("get c1")
+        .expect("c1 bundle");
     let mut c1_tampered = c1_orig.clone();
     c1_tampered["links"][0]["attestation"]["signature"] = json!("A".repeat(86));
     fix.store
         .save_chain_bundle(fix.c1, &c1_dig, &c1_tampered)
-        .expect("tamper c1 bundle");
+        .expect("tamper c1");
     let (ctx_tamp, kinds_tamp) = eval_truth_kinds(&fix, &mission, None);
-    assert_eq!(kinds_tamp, vec!["unproven", "verified"]);
+    assert_eq!(kinds_tamp, ["unproven", "verified"]);
     assert!(
         ctx_tamp
             .unverified_landed_tasks
@@ -1473,19 +1222,18 @@ fn warm_proof_cache_invalidates_on_pg_bundle_and_split_tampering() {
     );
     fix.store
         .save_chain_bundle(fix.c1, &c1_dig, &c1_orig)
-        .expect("restore c1 bundle");
+        .expect("restore c1");
     assert_eq!(
         eval_truth_kinds(&fix, &mission, None).1,
-        vec!["verified", "verified"]
-    );
-
-    assert_eq!(
-        eval_truth_kinds(&fix, &mission, Some(&fix.cas_dir)).1,
-        vec!["verified", "verified"]
+        ["verified", "verified"]
     );
     assert_eq!(
         eval_truth_kinds(&fix, &mission, Some(&fix.cas_dir)).1,
-        vec!["verified", "verified"]
+        ["verified", "verified"]
+    );
+    assert_eq!(
+        eval_truth_kinds(&fix, &mission, Some(&fix.cas_dir)).1,
+        ["verified", "verified"]
     );
     assert_split_row_invalidation(&fix, &mission);
 }
@@ -1494,72 +1242,47 @@ fn shared_source_ctx(
     fix: &WarmSplitFixture,
     own: &[Value],
     landed: &[&Value],
-    moves: &[spawn_postgres::SourceMovedEdge],
-) -> super::super::chain_proof::SingleTruthContext {
+    moves: &[SourceMovedEdge],
+) -> SingleTruthContext {
     let mission = json!({"id": fix.mission_id, "baseline": null, "tasks": own});
-    let env = super::super::chain_proof::VerifyEnv {
-        cas_dir: Some(&fix.cas_dir),
-        trust: Some(&fix.trust),
-        config_error: None,
-        clock: super::super::chain_proof::VerifyClock::from_env(crate::serve::now_ms()),
-    };
-    super::super::chain_proof::verify_mission_tasks_crypto(
+    verify_mission_tasks_crypto(
         &fix.store,
         &mission,
         Some((landed.to_vec(), moves, Vec::new())),
         None,
-        &env,
+        &fix.verify_env(Some(&fix.cas_dir)),
     )
 }
 
-/// Every landing on one source is one chain, whichever mission landed it:
-/// a sibling's link keeps it whole but proves no objective of this mission.
-/// Two landings whose result and next base differ are bridged only by a
-/// recorded `source.moved` run (`A -> B -> C`); an unrecorded jump keeps
-/// them in one chain, which `verify_chain` refuses (`broken_chain_link`).
 #[test]
 fn shared_source_landings_chain_across_siblings_and_recorded_moves() {
-    use spawn_postgres::SourceMovedEdge;
-
     let fix = setup_warm_split_fixture("shared", 34);
-    let missions = fix.store.objective_missions().expect("objective_missions");
-    let mission = missions
-        .as_array()
-        .expect("missions")
-        .iter()
-        .find(|m| m["id"].as_i64() == Some(fix.mission_id))
-        .expect("mission present");
+    let mission = fix.mission();
     let task = |id: i64, objective: u32| {
-        let mut task = mission["tasks"]
-            .as_array()
-            .expect("tasks")
-            .iter()
-            .find(|t| t["id"].as_i64() == Some(id))
-            .expect("task")
-            .clone();
-        task["objective"] = json!(objective);
-        task
+        let mut t = mission_task(&mission, id);
+        t["objective"] = json!(objective);
+        t
     };
     let (c1, c2) = (task(fix.c1, 7), task(fix.c2, 7));
 
-    // c2 is a sibling's landing, c1 this mission's: both links verify, and
-    // the sibling's objective 7 never proves this mission's objective 7.
     let ctx = shared_source_ctx(&fix, std::slice::from_ref(&c1), &[&c2, &c1], &[]);
     let objectives: Vec<(i64, Option<u32>)> = ctx
         .verified_tasks
         .iter()
-        .map(|proof| (proof.task_id, proof.objective))
+        .map(|p| (p.task_id, p.objective))
         .collect();
     assert_eq!(objectives, [(fix.c1, Some(7)), (fix.c2, None)], "{ctx:?}");
     assert!(ctx.rejected_tasks.is_empty(), "{ctx:?}");
     assert!(ctx.unverified_landed_tasks.is_empty(), "{ctx:?}");
 
-    // Landed the other way round, c1's result is not c2's base: a gap.
     let (mut late_c1, mut late_c2) = (c1.clone(), c2.clone());
     late_c1["landed_seq"] = json!(10);
     late_c2["landed_seq"] = json!(20);
     let (a, c) = (
-        task_commit_of(&late_c1),
+        late_c1["candidate"]
+            .as_str()
+            .expect("candidate")
+            .to_string(),
         late_c2["base"].as_str().expect("base"),
     );
     assert_ne!(a, c);
@@ -1571,8 +1294,7 @@ fn shared_source_landings_chain_across_siblings_and_recorded_moves() {
     };
     let own = [late_c1.clone(), late_c2.clone()];
     let landed = [&late_c1, &late_c2];
-    let recorded = [edge(11, &a, &b), edge(12, &b, c)];
-    let bridged = shared_source_ctx(&fix, &own, &landed, &recorded);
+    let bridged = shared_source_ctx(&fix, &own, &landed, &[edge(11, &a, &b), edge(12, &b, c)]);
     assert_eq!(bridged.verified_tasks.len(), 2, "{bridged:?}");
     assert!(bridged.rejected_tasks.is_empty(), "{bridged:?}");
 
@@ -1585,40 +1307,23 @@ fn shared_source_landings_chain_across_siblings_and_recorded_moves() {
         let gap = shared_source_ctx(&fix, &own, &landed, &moves);
         let verified: Vec<i64> = gap.verified_tasks.iter().map(|p| p.task_id).collect();
         assert_eq!(verified, [fix.c1], "{gap:?}");
-        let rejected = &gap.rejected_tasks;
-        assert_eq!(rejected.len(), 1, "{gap:?}");
-        assert_eq!(rejected[0].task_id, fix.c2);
-        assert!(rejected[0].reason.contains("broken_chain_link"), "{gap:?}");
+        assert_eq!(gap.rejected_tasks.len(), 1, "{gap:?}");
+        assert_eq!(gap.rejected_tasks[0].task_id, fix.c2);
+        assert!(
+            gap.rejected_tasks[0].reason.contains("broken_chain_link"),
+            "{gap:?}"
+        );
     }
 }
 
-/// A signed baseline `B` re-anchors the landed chain: what landed behind `B`
-/// (a contracted `t0`, then an uncontracted gap) no longer breaks it, the
-/// landings after `B` verify as one chain from `B` to the mission's main, and
-/// a feature none of them touched inherits `B`. A gap after `B` fails closed.
 #[test]
 fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
-    use super::super::chain_proof::{
-        VerifyClock, VerifyEnv, attach_single_truth, verify_mission_tasks_crypto,
-    };
-    use spawn_core::coord::{
-        BaselineAttestationStatement, BaselineCheckResult, baseline_check_digest,
-    };
-
     let fix = setup_warm_split_fixture("baseline", 35);
-    let missions = fix.store.objective_missions().expect("objective_missions");
-    let mut missions = missions.as_array().expect("missions").iter();
-    let mission = missions
-        .find(|m| m["id"].as_i64() == Some(fix.mission_id))
-        .expect("mission");
+    let mission = fix.mission();
     let landed = |id: i64, seq: i64| {
-        let mut tasks = mission["tasks"].as_array().expect("tasks").iter();
-        let mut task = tasks
-            .find(|t| t["id"].as_i64() == Some(id))
-            .expect("task")
-            .clone();
-        task["landed_seq"] = json!(seq);
-        task
+        let mut t = mission_task(&mission, id);
+        t["landed_seq"] = json!(seq);
+        t
     };
     let (m0, m1, m2) = ("1".repeat(40), "2".repeat(40), "4".repeat(40));
     let result = |id: &str| BaselineCheckResult {
@@ -1639,43 +1344,36 @@ fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
     };
     let text = String::from_utf8(statement.encode().expect("encode")).expect("utf8");
     let signature = crate::coord_cli::test_ed25519_sign_b64u(&[35; 32], text.as_bytes());
-    let stored = fix
-        .store
-        .feature_attestation_upsert(fix.mission_id, &m0, &text, &signature);
-    stored.expect("store baseline");
+    fix.store
+        .feature_attestation_upsert(fix.mission_id, &m0, &text, &signature)
+        .expect("store baseline");
 
     let t0 = json!({"id": 9_001, "state": "landed", "landed_seq": 1,
                     "candidate": "7".repeat(40), "chain": {"base_commit": "6".repeat(40)}});
     let gap = |id: i64, seq: i64| json!({"id": id, "state": "landed", "landed_seq": seq});
     let mut specs = fix.specs.clone();
-    specs.push(test_spec(
-        "leaf-c",
-        "capability",
-        None,
-        Some("src/c.rs"),
-        &[],
-        true,
-    ));
+    specs.push(cap("leaf-c", None, "src/c.rs", &[], true));
     let eval = |tasks: Vec<Value>| {
-        let mission = json!({"id": fix.mission_id, "baseline": m2, "tasks": tasks});
-        let env = VerifyEnv {
-            cas_dir: Some(fix.cas_dir.as_path()),
-            trust: Some(&fix.trust),
-            config_error: None,
-            clock: VerifyClock::from_env(crate::serve::now_ms()),
-        };
-        let ctx = verify_mission_tasks_crypto(&fix.store, &mission, None, None, &env);
-        let mut rows: Vec<Value> = ["leaf-a", "leaf-b", "leaf-c"]
-            .map(|id| json!({"id": id}))
-            .into();
+        let m = json!({"id": fix.mission_id, "baseline": m2, "tasks": tasks});
+        let ctx = verify_mission_tasks_crypto(
+            &fix.store,
+            &m,
+            None,
+            None,
+            &fix.verify_env(Some(&fix.cas_dir)),
+        );
+        let mut rows = rows_for(&["leaf-a", "leaf-b", "leaf-c"]);
         attach_single_truth(&specs, None, &ctx, &mut rows);
-        let truth = |row: &Value| {
-            format!(
-                "{} {}",
-                row["single_truth"]["kind"], row["single_truth"]["commit"]
-            )
-        };
-        (ctx, rows.iter().map(truth).collect::<Vec<_>>())
+        let truths = rows
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} {}",
+                    r["single_truth"]["kind"], r["single_truth"]["commit"]
+                )
+            })
+            .collect::<Vec<_>>();
+        (ctx, truths)
     };
 
     let (c2, c1) = (landed(fix.c2, 3), landed(fix.c1, 5));
@@ -1701,8 +1399,4 @@ fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
         truths,
         ["\"unproven\" null", &verified(&m1), "\"unproven\" null"]
     );
-}
-
-fn task_commit_of(task: &Value) -> String {
-    task["candidate"].as_str().expect("candidate").to_string()
 }

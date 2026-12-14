@@ -1,41 +1,11 @@
-//! The loopback admin bridge: how the integrator on another host (the
-//! control plane) writes the artifacts this gateway serves and reads back
-//! the results it stores, without sharing a filesystem with it.
-//!
-//! Served on its own listener (`SPAWN_NODE_GATEWAY_ADMIN_LISTEN`, loopback
-//! only: [`crate::config`] refuses any other address and [`spawn`] checks
-//! the bound one again), never on the nodes' listener, which answers every
-//! `/internal/` target `404`. Every request carries `Authorization: Bearer
-//! <token>`, the token of `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE`, compared in
-//! constant time; anything else is `401` before the target is even read.
-//!
-//! | route | answer |
-//! | --- | --- |
-//! | `HEAD /internal/v1/artifacts/<algo:hex>` | `200` (mtime refreshed, `Spawn-Artifact-Size`) or `404` |
-//! | `PUT /internal/v1/artifacts/<algo:hex>` | streamed to `<artifacts>/.tmp/`, hashed, renamed into place: `200`; `400` on a digest mismatch |
-//! | `PUT /internal/v1/registry-manifest` | checked as `GET /node/v1/registry-manifest` checks it, written atomically: `200` |
-//! | `GET /internal/v1/results[?after=<name>&limit=<n>]` | `{"results":[…],"next_after":…}`: the stored results' names (`<job>.<epoch>`, sorted), each a directory under the spool, none followed; those after `after` (a result's name, else `400`), at most `limit` (1 to 1000, 1000 by default, else `400`); `next_after` the page's last name while more follow, else `null` |
-//! | `GET /internal/v1/results/<job>.<epoch>/<file>` | `meta.json`, `log`, `verdict` or `bundle`: the bytes, or `404` |
-//! | `DELETE /internal/v1/results/<job>.<epoch>` | the result's directory removed: `200`; `404` when absent; `409` while a node uploads it |
-//!
-//! Framing is checked on every route before anything else is done: no
-//! `Transfer-Encoding`, at most one canonical `Content-Length`, a body only
-//! on a `PUT` (which must have one). A `PUT` with `Expect: 100-continue` is
-//! told `100 Continue` only once every check its head allows has passed
-//! (the token, the framing, the size, the route, a scratch file); a refusal
-//! comes instead, at once, and no body is waited for. A body still
-//! streaming when a drain's cut-off comes is abandoned and its scratch file
-//! removed ([`crate::http`]); one a crash left behind is swept at the next
-//! start ([`sweep_scratch`]). Files are opened without following a symlink.
-//! Answers are small JSON objects (`{"ok":true,…}` or `{"error":"…"}`), or a
-//! result file's bytes; a `HEAD` answer carries no body.
+//! Loopback admin bridge (`/internal/v1/*`) for artifact uploads, result
+//! reads/deletes, and node terminal relay handshakes.
 
 use std::ffi::{CStr, CString};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, TcpListener};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -53,62 +23,50 @@ use spawn_node_proto::terminal_bridge::{
 use spawn_node_proto::{is_job_id, json as proto_json};
 
 use crate::artifacts::{self, MAX_MANIFEST, REGISTRY_MANIFEST};
+use crate::config::read_strict_secret_file;
 use crate::http::{self, Body, HandleOutcome, Request, Response, UpgradeResponse};
 use crate::results::{self, InFlight};
 use crate::s3_offload::S3Offload;
-use crate::terminal_bridge::TerminalBridge;
+use crate::terminal_bridge::{AttachRequest, TerminalBridge};
 
-/// Every admin route starts with this.
+/// Admin route prefix (never served on the public node listener).
 pub const PREFIX: &str = "/internal/";
 const ARTIFACTS: &str = "/internal/v1/artifacts/";
 const MANIFEST: &str = "/internal/v1/registry-manifest";
 const RESULTS: &str = "/internal/v1/results/";
-/// The listing of the stored results: an integrator removes the ones it
-/// settled whatever its own ledger kept of them.
 const RESULTS_LIST: &str = "/internal/v1/results";
 const TERMINALS_LIST: &str = "/internal/v1/terminals";
 const TERMINALS_PREFIX: &str = "/internal/v1/terminals/";
-/// The most names one page of the results' listing holds, and how many it
-/// holds when the request names no `limit`.
+/// Maximum result entries returned per listing page.
 pub const RESULTS_PAGE: usize = 1000;
-/// The response header carrying an artifact's size on a `HEAD` hit.
+/// Response header carrying artifact size on `HEAD`.
 pub const HEADER_ARTIFACT_SIZE: &str = "Spawn-Artifact-Size";
-/// The largest artifact taken: a baseline bundle or a cargo registry pack.
+/// Maximum accepted artifact upload size (16 GiB).
 pub const MAX_ARTIFACT: u64 = 16 * 1024 * 1024 * 1024;
-/// The fewest bytes a token may have.
+/// Minimum bearer token byte length.
 pub const MIN_TOKEN: usize = 16;
-/// The most bytes a token file may hold.
+/// Maximum bearer token file length.
 pub const MAX_TOKEN_FILE: u64 = 4096;
-/// The result files the bridge reads back.
+/// Result filenames readable through the admin bridge.
 pub const RESULT_FILES: [&str; 4] = [results::META, results::LOG, "verdict", results::BUNDLE];
-/// Worker threads of the admin listener: artifact/result ops plus bounded concurrent terminal calls.
+/// Worker thread count for the admin listener.
 pub const WORKERS: usize = 16;
-/// Maximum concurrent blocking terminal RPC, snapshot, and attach handshakes on the admin listener.
+/// Maximum concurrent blocking terminal calls on the admin listener.
 pub const MAX_CONCURRENT_TERMINAL_CALLS: usize = 8;
-/// Maximum concurrent long-running terminal waits/sends exceeding [`LONG_TERMINAL_WAIT_THRESHOLD`].
+/// Maximum concurrent long terminal waits exceeding 15s.
 pub const MAX_CONCURRENT_LONG_TERMINAL_WAITS: usize = 4;
 const LONG_TERMINAL_WAIT_THRESHOLD: Duration = Duration::from_secs(15);
-/// The name every scratch file of the bridge starts with (under
-/// `<artifacts>/.tmp/`), so a start sweeps only its own (the lock,
-/// `<artifacts>/.admin.lock`, is never in `.tmp`).
 const SCRATCH_PREFIX: &str = ".admin-";
+const SCRATCH_DIR: &str = ".tmp";
+const LOCK_NAME: &str = ".admin.lock";
 
-/// `O_NOFOLLOW` (and `O_NONBLOCK`: a FIFO planted in place never blocks an
-/// open) as `OpenOptionsExt::custom_flags` takes them.
-fn no_follow() -> i32 {
-    (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed()
-}
-
-/// Whether an open failed because nothing usable is at the path: missing,
-/// a symlink (`O_NOFOLLOW`), a directory, or a parent that is not one.
 fn absent(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
-        || Errno::from_io_error(error).is_some_and(|errno| {
-            [Errno::NOENT, Errno::LOOP, Errno::ISDIR, Errno::NOTDIR].contains(&errno)
-        })
+        || Errno::from_io_error(error)
+            .is_some_and(|e| [Errno::NOENT, Errno::LOOP, Errno::ISDIR, Errno::NOTDIR].contains(&e))
 }
 
-/// The bridge's bearer token, kept only as its SHA-256 (never printed).
+/// Bearer token stored only as its SHA-256 digest (never printed).
 #[derive(Clone, PartialEq, Eq)]
 pub struct AdminToken([u8; 32]);
 
@@ -119,8 +77,7 @@ impl std::fmt::Debug for AdminToken {
 }
 
 impl AdminToken {
-    /// A token of at least [`MIN_TOKEN`] visible ASCII bytes. Errors never
-    /// hold the token.
+    /// Validates and hashes a token of at least [`MIN_TOKEN`] visible ASCII bytes.
     pub fn new(secret: &str) -> Result<Self, String> {
         if secret.len() < MIN_TOKEN {
             return Err(format!("the admin token is shorter than {MIN_TOKEN} bytes"));
@@ -131,54 +88,25 @@ impl AdminToken {
         Ok(Self(Sha256::digest(secret.as_bytes()).into()))
     }
 
-    /// The token of `path`, read from one descriptor: opened without
-    /// following a symlink, a regular file of mode exactly 0400 or 0600 (no
-    /// setuid, setgid or sticky bit), at
-    /// most [`MAX_TOKEN_FILE`] bytes, its trimmed content at least
-    /// [`MIN_TOKEN`] visible ASCII bytes.
+    /// Loads a token from a mode-`0400`/`0600`, non-symlink regular file.
     pub fn load(path: &Path) -> Result<Self, String> {
         let shown = path.display();
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(no_follow())
-            .open(path)
-            .map_err(|error| format!("admin token file {shown}: {error}"))?;
-        let meta = file
-            .metadata()
-            .map_err(|error| format!("admin token file {shown}: {error}"))?;
-        if !meta.file_type().is_file() {
-            return Err(format!("admin token file {shown} must be a regular file"));
-        }
-        // Setuid, setgid and sticky bits count too: exactly 0400 or 0600.
-        let mode = meta.permissions().mode() & 0o7777;
-        if mode != 0o400 && mode != 0o600 {
-            return Err(format!(
-                "admin token file {shown} has mode {mode:o}: must be 0400 or 0600"
-            ));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_TOKEN_FILE + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("admin token file {shown}: {error}"))?;
-        if bytes.len() as u64 > MAX_TOKEN_FILE {
-            return Err(format!(
-                "admin token file {shown} is over {MAX_TOKEN_FILE} bytes"
-            ));
-        }
-        let text = String::from_utf8(bytes)
-            .map_err(|_| format!("admin token file {shown} is not UTF-8"))?;
+        let text = read_strict_secret_file(
+            path,
+            &format!("admin token file {shown}"),
+            MAX_TOKEN_FILE,
+            false,
+        )?;
         Self::new(text.trim()).map_err(|why| format!("admin token file {shown}: {why}"))
     }
 
-    /// Whether `presented` is the token: both hashed, the digests compared
-    /// without an early exit (no timing tells how much of a guess matched,
-    /// nor its length).
+    /// Constant-time SHA-256 digest comparison.
     pub fn matches(&self, presented: &[u8]) -> bool {
-        let presented: [u8; 32] = Sha256::digest(presented).into();
+        let digest: [u8; 32] = Sha256::digest(presented).into();
         let differ = self
             .0
             .iter()
-            .zip(presented.iter())
+            .zip(digest.iter())
             .fold(0_u8, |acc, (a, b)| acc | (a ^ b));
         std::hint::black_box(differ) == 0
     }
@@ -203,28 +131,24 @@ impl Drop for SlotPermit<'_> {
     }
 }
 
-/// The bridge over the gateway's two directories.
+/// Loopback admin bridge over artifacts, results, and optional terminal bridge.
 #[derive(Debug)]
 pub struct Admin {
     artifacts: PathBuf,
     results: PathBuf,
     token: AdminToken,
-    /// The gateway's own: the results nodes are uploading right now.
     in_flight: Arc<InFlight>,
-    /// Persistent outbound node terminal bridge, if wired.
     bridge: Option<Arc<TerminalBridge>>,
-    /// Opt-in S3/R2/COS artifact offload mirror client.
     s3_offload: Option<Arc<S3Offload>>,
     terminal_inflight: AtomicUsize,
     terminal_long_waits: AtomicUsize,
 }
 
-/// A scratch name, never reused by this process.
 fn scratch_name(tag: &str) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
+        .map_or(0, |d| d.as_nanos());
     format!(
         "{SCRATCH_PREFIX}{tag}-{}-{}-{nanos}",
         std::process::id(),
@@ -232,31 +156,24 @@ fn scratch_name(tag: &str) -> String {
     )
 }
 
-/// A scratch file in `<artifacts>/.tmp` (reached by `openat` from the
-/// root, never through a symlink), removed when dropped unless
-/// [`Scratch::persist`]ed.
 struct Scratch {
-    /// The scratch directory, opened.
     dir: OwnedFd,
-    /// Its name there.
     name: String,
     kept: bool,
 }
 
+fn open_file_at(at: impl AsFd, name: impl rustix::path::Arg, access: OFlags) -> io::Result<File> {
+    Ok(File::from(rustix::fs::openat(
+        at,
+        name,
+        access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?))
+}
+
 impl Scratch {
-    /// Renamed to `name` in the directory `dir` (atomically, same
-    /// filesystem), then `dir` synced so the rename survives a crash.
-    /// The file read back whole (at most `most` bytes, and one more to
-    /// tell it was over), opened by `openat` on the scratch directory's
-    /// descriptor (never by its path), not following a symlink and a
-    /// regular file.
     fn read_back(&self, most: u64) -> io::Result<Vec<u8>> {
-        let file = File::from(rustix::fs::openat(
-            &self.dir,
-            self.name.as_str(),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
+        let file = open_file_at(&self.dir, self.name.as_str(), OFlags::RDONLY)?;
         if !file.metadata()?.file_type().is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -284,8 +201,6 @@ impl Drop for Scratch {
     }
 }
 
-/// The directory `name` under `at`, opened without following a symlink
-/// (`ELOOP`/`ENOTDIR` when it is one).
 fn open_dir(at: impl AsFd, name: impl rustix::path::Arg) -> io::Result<OwnedFd> {
     Ok(rustix::fs::openat(
         at,
@@ -295,10 +210,6 @@ fn open_dir(at: impl AsFd, name: impl rustix::path::Arg) -> io::Result<OwnedFd> 
     )?)
 }
 
-/// The directory `name` under `at`, made when missing, then `at` synced
-/// whether this call made it or found it (a concurrent maker's entry, or
-/// one an interrupted sync left, is durable before anything is placed in
-/// it), then opened without following a symlink.
 fn make_dir(at: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
     let mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
     match rustix::fs::mkdirat(at, name, mode) {
@@ -310,47 +221,30 @@ fn make_dir(at: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
     open_dir(at, name)
 }
 
-/// Whether `path` names its directory itself: not empty, no `.` or `..`
-/// component and no trailing `/` (each of which would make the last
-/// component opened something other than the directory named, and walk a
-/// symlink `O_NOFOLLOW` is meant to refuse: `artifacts-link/.`).
+/// True when `path` is non-empty, has no trailing `/`, and contains no `.` or `..` segment.
 pub fn plain_dir(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
     let bytes = path.as_os_str().as_bytes();
     !bytes.is_empty()
         && !bytes.ends_with(b"/")
-        && bytes
-            .split(|&b| b == b'/')
-            .all(|segment| segment != b"." && segment != b"..")
+        && bytes.split(|&b| b == b'/').all(|s| s != b"." && s != b"..")
 }
 
-/// The artifacts' root `artifacts`, opened as a directory that is not
-/// itself a symlink (its parents are the configuration's, followed); a
-/// path that does not name it itself ([`plain_dir`]) is refused.
+fn plain_root(artifacts: &Path) -> io::Result<()> {
+    plain_dir(artifacts).then_some(()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the artifacts' directory has a `.` or `..` component or a trailing /",
+        )
+    })
+}
+
 fn open_root(artifacts: &Path) -> io::Result<OwnedFd> {
     plain_root(artifacts)?;
     open_dir(CWD, artifacts)
 }
 
-/// [`plain_dir`] of the artifacts' root, as an error.
-fn plain_root(artifacts: &Path) -> io::Result<()> {
-    if plain_dir(artifacts) {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the artifacts' directory has a `.` or `..` component or a trailing /",
-        ))
-    }
-}
-
-/// The scratch directory's name under the artifacts' root.
-const SCRATCH_DIR: &str = ".tmp";
-
-/// Holds `<artifacts>/.admin.lock` (an exclusive `flock`) while it lives:
-/// one gateway's bridge owns the scratch directory, and only it sweeps it.
-/// The lock lives beside `.tmp`, never in it, so nothing that cleans the
-/// scratch directory (`spawn gc`) can remove it.
+/// Exclusive `flock` guard over `<artifacts>/.admin.lock`.
 #[derive(Debug)]
 pub struct ScratchLock {
     held: File,
@@ -358,76 +252,44 @@ pub struct ScratchLock {
 
 impl Drop for ScratchLock {
     fn drop(&mut self) {
-        // Explicit `LOCK_UN` releases the open-file-description `flock`
-        // immediately across any concurrent `fork` -> `execve` CLOEXEC window.
         let _ = self.held.unlock();
     }
 }
 
-/// The lock file's name under `<artifacts>`.
-const LOCK_NAME: &str = ".admin.lock";
-
-/// The scratch directory claimed: the artifacts' root and `.tmp` opened
-/// without following a symlink (either one a symlink is refused), the
-/// lock taken (refused at once, nothing touched, while another gateway's
-/// bridge holds it), then what a crash left of the bridge's scratch files
-/// swept. The lock, held for the bridge's life, and how many files went.
+/// Claims `<artifacts>/.admin.lock` exclusively and sweeps leftover `.admin-*` scratch files.
 pub fn claim_scratch(artifacts: &Path) -> io::Result<(ScratchLock, usize)> {
-    // Before anything is made: a path through `.` or `..` makes nothing.
     plain_root(artifacts)?;
     std::fs::create_dir_all(artifacts)?;
     let root = open_root(artifacts)?;
     let tmp = make_dir(&root, SCRATCH_DIR)?;
-    let file = File::from(rustix::fs::openat(
-        &root,
-        LOCK_NAME,
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{}/{LOCK_NAME} is not a regular file", artifacts.display()),
-        ));
-    }
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!(
-                    "{}/{LOCK_NAME} is held by another gateway's admin bridge",
-                    artifacts.display()
-                ),
-            ));
-        }
-        Err(std::fs::TryLockError::Error(error)) => return Err(error),
-    }
-    let swept = sweep_scratch(&tmp)?;
-    Ok((ScratchLock { held: file }, swept))
-}
-
-/// Remove what a crash left of the bridge's scratch files (its own regular
-/// files, by name) in the scratch directory `tmp`: how many went. Only
-/// under the lock ([`claim_scratch`]).
-fn sweep_scratch(tmp: &OwnedFd) -> io::Result<usize> {
+    let label = format!("{}/{LOCK_NAME}", artifacts.display());
+    let file = results::lock_regular_file(
+        File::from(rustix::fs::openat(
+            &root,
+            LOCK_NAME,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?),
+        &label,
+        &format!("{label} is held by another gateway's admin bridge"),
+    )?;
     let mut removed = 0;
-    for entry in rustix::fs::Dir::read_from(tmp)? {
+    for entry in rustix::fs::Dir::read_from(&tmp)? {
         let entry = entry?;
-        let ours = entry
+        if !entry
             .file_name()
             .to_str()
-            .is_ok_and(|name| name.starts_with(SCRATCH_PREFIX));
-        if !ours {
+            .is_ok_and(|n| n.starts_with(SCRATCH_PREFIX))
+        {
             continue;
         }
-        let stat = rustix::fs::statat(tmp, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)?;
+        let stat = rustix::fs::statat(&tmp, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)?;
         if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
-            rustix::fs::unlinkat(tmp, entry.file_name(), AtFlags::empty())?;
+            rustix::fs::unlinkat(&tmp, entry.file_name(), AtFlags::empty())?;
             removed += 1;
         }
     }
-    Ok(removed)
+    Ok((ScratchLock { held: file }, removed))
 }
 
 fn json(status: u16, value: &serde_json::Value) -> Response {
@@ -439,8 +301,6 @@ fn error(status: u16, word: &str) -> Response {
     json(status, &serde_json::json!({ "error": word }))
 }
 
-/// A request's framing: its one canonical `Content-Length` (None without
-/// one), or the `400` of an ambiguous one (`Transfer-Encoding`, repeats).
 fn framing(request: &Request<'_>) -> Result<Option<u64>, Response> {
     if request.header_count("Transfer-Encoding") > 0 {
         return Err(error(400, "transfer_encoding"));
@@ -449,25 +309,22 @@ fn framing(request: &Request<'_>) -> Result<Option<u64>, Response> {
         0 => Ok(None),
         1 => request
             .header("Content-Length")
-            .and_then(|value| parse_decimal(value).ok())
+            .and_then(|v| parse_decimal(v).ok())
             .map(Some)
             .ok_or_else(|| error(400, "content_length")),
         _ => Err(error(400, "content_length")),
     }
 }
 
-/// The query of a results' listing target: empty for the bare route,
-/// what follows `?` otherwise; `None` for any other target.
 fn results_query(target: &str) -> Option<&str> {
     let rest = target.strip_prefix(RESULTS_LIST)?;
     if rest.is_empty() {
-        return Some("");
+        Some("")
+    } else {
+        rest.strip_prefix('?')
     }
-    rest.strip_prefix('?')
 }
 
-/// One page of the results' listing: the names after `after` (from the
-/// first when `None`), at most `limit` of them.
 #[derive(Debug, PartialEq, Eq)]
 struct Page<'a> {
     after: Option<&'a str>,
@@ -475,44 +332,30 @@ struct Page<'a> {
 }
 
 impl<'a> Page<'a> {
-    /// `after=<name>` (a result's name, [`result_name`]) and
-    /// `limit=<n>` (1 to [`RESULTS_PAGE`], canonical decimal), each at
-    /// most once, in any order; anything else is refused with the word
-    /// the `400` carries.
     fn parse(query: &'a str) -> Result<Self, &'static str> {
-        let mut page = Self {
-            after: None,
-            limit: RESULTS_PAGE,
-        };
-        let mut limited = false;
-        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (mut after, mut limit, mut limited) = (None, RESULTS_PAGE, false);
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
             match pair.split_once('=') {
-                Some(("after", name)) if page.after.is_none() => {
+                Some(("after", name)) if after.is_none() => {
                     if result_name(name).is_none() {
                         return Err("bad_after");
                     }
-                    page.after = Some(name);
+                    after = Some(name);
                 }
                 Some(("limit", count)) if !limited => {
-                    page.limit = parse_decimal(count)
+                    limit = parse_decimal(count)
                         .ok()
-                        .and_then(|count| usize::try_from(count).ok())
-                        .filter(|count| (1..=RESULTS_PAGE).contains(count))
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| (1..=RESULTS_PAGE).contains(n))
                         .ok_or("bad_limit")?;
                     limited = true;
                 }
                 _ => return Err("bad_query"),
             }
         }
-        Ok(page)
+        Ok(Self { after, limit })
     }
 
-    /// The page of `names` (in any order), and the name the next page
-    /// starts after (`None` when none follow): sorted, those after
-    /// `after`, each one `keep` takes (a result's directory), at most
-    /// `limit`. `keep` is asked of the names in order, and of none past
-    /// the page's last: a page costs `limit` looks however many results
-    /// the spool holds, and none before `after`.
     fn cut<E>(
         &self,
         mut names: Vec<String>,
@@ -521,7 +364,7 @@ impl<'a> Page<'a> {
         names.sort_unstable();
         let mut candidates = names
             .into_iter()
-            .filter(|name| self.after.is_none_or(|after| name.as_str() > after));
+            .filter(|n| self.after.is_none_or(|a| n.as_str() > a));
         let mut page = Vec::new();
         while page.len() < self.limit {
             let Some(name) = candidates.next() else {
@@ -536,37 +379,41 @@ impl<'a> Page<'a> {
     }
 }
 
-/// `<job>.<epoch>` checked part by part: a job id as the nodes' routes take
-/// it (up to 128 bytes), a canonical decimal epoch.
 fn result_name(name: &str) -> Option<(&str, u64)> {
     let (job, epoch) = name.rsplit_once('.')?;
     let epoch = parse_decimal(epoch).ok()?;
     is_job_id(job).then_some((job, epoch))
 }
 
+fn bodiless(len: Option<u64>, f: impl FnOnce() -> Response) -> Response {
+    match len {
+        None | Some(0) => f(),
+        Some(_) => error(400, "unexpected_body"),
+    }
+}
+
+fn bridge_result_response<T: serde::Serialize>(res: Result<T, BridgeRpcError>) -> Response {
+    match res {
+        Ok(v) => json(
+            200,
+            &serde_json::to_value(v).unwrap_or(serde_json::Value::Null),
+        ),
+        Err(err) => bridge_error_response(&err),
+    }
+}
+
 impl Admin {
-    /// The bridge over `artifacts` and `results`, answering `token`; a
-    /// result `in_flight` (the gateway's) is never removed.
+    /// Builds an admin bridge without a live terminal bridge.
     pub fn new(
         artifacts: PathBuf,
         results: PathBuf,
         token: AdminToken,
         in_flight: Arc<InFlight>,
     ) -> Self {
-        Self {
-            artifacts,
-            results,
-            token,
-            in_flight,
-            bridge: None,
-            s3_offload: None,
-            terminal_inflight: AtomicUsize::new(0),
-            terminal_long_waits: AtomicUsize::new(0),
-        }
+        Self::build(artifacts, results, token, in_flight, None)
     }
 
-    /// Constructs the admin bridge with the live node [`TerminalBridge`] wired
-    /// into `/internal/v1/terminals*`.
+    /// Builds an admin bridge with `/internal/v1/terminals*` wired to `bridge`.
     pub fn with_bridge(
         artifacts: PathBuf,
         results: PathBuf,
@@ -574,34 +421,43 @@ impl Admin {
         in_flight: Arc<InFlight>,
         bridge: Arc<TerminalBridge>,
     ) -> Self {
+        Self::build(artifacts, results, token, in_flight, Some(bridge))
+    }
+
+    fn build(
+        artifacts: PathBuf,
+        results: PathBuf,
+        token: AdminToken,
+        in_flight: Arc<InFlight>,
+        bridge: Option<Arc<TerminalBridge>>,
+    ) -> Self {
         Self {
             artifacts,
             results,
             token,
             in_flight,
-            bridge: Some(bridge),
+            bridge,
             s3_offload: None,
             terminal_inflight: AtomicUsize::new(0),
             terminal_long_waits: AtomicUsize::new(0),
         }
     }
 
-    /// Attach an optional S3/R2/COS artifact offload mirror client.
+    /// Attaches an optional S3/R2/COS offload mirror client.
     #[must_use]
     pub fn with_s3_offload(mut self, s3_offload: Option<Arc<S3Offload>>) -> Self {
         self.s3_offload = s3_offload;
         self
     }
 
-    /// Whether the request carries the token, once.
     fn authorized(&self, request: &Request<'_>) -> bool {
         request
             .header("Authorization")
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .is_some_and(|presented| self.token.matches(presented.trim().as_bytes()))
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|p| self.token.matches(p.trim().as_bytes()))
     }
 
-    /// The answer to one request (module doc).
+    /// Handles a standard HTTP admin request.
     pub fn handle(&self, request: &mut Request<'_>) -> Response {
         match self.handle_or_upgrade(request) {
             HandleOutcome::Response(response) => response,
@@ -609,8 +465,7 @@ impl Admin {
         }
     }
 
-    /// Answers one admin request, supporting `Upgrade: spawn-herdr-relay.v1` on
-    /// `/internal/v1/terminals/<node>/<local>/attach`.
+    /// Handles one admin request, supporting `Upgrade: spawn-herdr-relay.v1` on attach.
     pub fn handle_or_upgrade(&self, request: &mut Request<'_>) -> HandleOutcome {
         if !self.authorized(request) {
             return HandleOutcome::Response(
@@ -621,12 +476,16 @@ impl Admin {
             Ok(len) => len,
             Err(refused) => return HandleOutcome::Response(refused),
         };
-        let target = request.target.clone();
-        let method = request.method.clone();
+        let (target, method) = (request.target.clone(), request.method.clone());
         if let Some(route) = parse_terminal_route(&target) {
             return self.handle_terminal_route(request, &method, len, &route);
         }
         HandleOutcome::Response(self.handle_artifact_or_result(&target, &method, len, request))
+    }
+
+    fn terminal_slot(&self) -> Result<SlotPermit<'_>, Response> {
+        SlotPermit::try_acquire(&self.terminal_inflight, MAX_CONCURRENT_TERMINAL_CALLS)
+            .ok_or_else(|| error(503, "terminal_busy"))
     }
 
     fn handle_terminal_route(
@@ -639,64 +498,39 @@ impl Admin {
         let Some(bridge) = self.bridge.as_ref() else {
             return HandleOutcome::Response(error(503, "terminal_bridge_unavailable"));
         };
-        let bodiless = |len: Option<u64>, f: &dyn Fn() -> Response| match len {
-            None | Some(0) => HandleOutcome::Response(f()),
-            Some(_) => HandleOutcome::Response(error(400, "unexpected_body")),
-        };
         match *route {
-            TerminalAdminRoute::List { scope } => {
-                if method != "GET" {
-                    return HandleOutcome::Response(error(405, "method_not_allowed"));
-                }
-                bodiless(len, &|| {
-                    let list = bridge.list_terminals(scope);
-                    json(200, &serde_json::json!({ "terminals": list }))
+            TerminalAdminRoute::List { scope } => HandleOutcome::Response(if method == "GET" {
+                bodiless(len, || {
+                    json(
+                        200,
+                        &serde_json::json!({ "terminals": bridge.list_terminals(scope) }),
+                    )
                 })
-            }
+            } else {
+                error(405, "method_not_allowed")
+            }),
             TerminalAdminRoute::Snapshot { node, local, scope } => {
-                if method != "GET" {
-                    return HandleOutcome::Response(error(405, "method_not_allowed"));
-                }
-                bodiless(len, &|| {
-                    let Some(_inflight) = SlotPermit::try_acquire(
-                        &self.terminal_inflight,
-                        MAX_CONCURRENT_TERMINAL_CALLS,
-                    ) else {
-                        return error(503, "terminal_busy");
-                    };
-                    match bridge.snapshot(node, local, scope, Duration::from_secs(10)) {
-                        Ok(snap) => json(
-                            200,
-                            &serde_json::to_value(&snap).unwrap_or(serde_json::Value::Null),
-                        ),
-                        Err(err) => bridge_error_response(&err),
-                    }
+                HandleOutcome::Response(if method == "GET" {
+                    bodiless(len, || match self.terminal_slot() {
+                        Ok(_inflight) => bridge_result_response(bridge.snapshot(
+                            node,
+                            local,
+                            scope,
+                            Duration::from_secs(10),
+                        )),
+                        Err(resp) => resp,
+                    })
+                } else {
+                    error(405, "method_not_allowed")
                 })
             }
-            TerminalAdminRoute::Rpc { node, local } => {
+            TerminalAdminRoute::Rpc { node, local } => HandleOutcome::Response(
                 self.handle_terminal_rpc(bridge, request, method, len, node, local)
-            }
-            TerminalAdminRoute::Attach {
-                node,
-                local,
-                scope,
-                cols,
-                rows,
-                mode,
-            } => self.handle_terminal_attach(
-                bridge,
-                request,
-                method,
-                len,
-                &TerminalAttachParams {
-                    node,
-                    local,
-                    scope,
-                    cols,
-                    rows,
-                    mode,
-                },
+                    .unwrap_or_else(|r| r),
             ),
+            TerminalAdminRoute::Attach(attach) => {
+                self.handle_terminal_attach(bridge, request, method, len, attach)
+            }
         }
     }
 
@@ -708,52 +542,41 @@ impl Admin {
         len: Option<u64>,
         node: &str,
         local: &str,
-    ) -> HandleOutcome {
+    ) -> Result<Response, Response> {
         if method != "POST" {
-            return HandleOutcome::Response(error(405, "method_not_allowed"));
+            return Err(error(405, "method_not_allowed"));
         }
-        let Some(n) = len else {
-            return HandleOutcome::Response(error(400, "content_length"));
-        };
+        let n = len.ok_or_else(|| error(400, "content_length"))?;
         if n > MAX_BRIDGE_WS_PAYLOAD as u64 {
-            return HandleOutcome::Response(error(413, "too_large"));
+            return Err(error(413, "too_large"));
         }
         let mut buf = vec![0u8; usize::try_from(n).unwrap_or(0)];
-        if request.body().read_exact(&mut buf).is_err() {
-            return HandleOutcome::Response(error(400, "truncated_body"));
-        }
-        let Ok(body) = proto_json::parse::<AdminRpcBody>(&buf) else {
-            return HandleOutcome::Response(error(400, "bad_rpc_body"));
-        };
-        if body.validate().is_err() {
-            return HandleOutcome::Response(error(400, "invalid_rpc_command"));
-        }
+        request
+            .body()
+            .read_exact(&mut buf)
+            .map_err(|_| error(400, "truncated_body"))?;
+        let body =
+            proto_json::parse::<AdminRpcBody>(&buf).map_err(|_| error(400, "bad_rpc_body"))?;
+        body.validate()
+            .map_err(|_| error(400, "invalid_rpc_command"))?;
         let timeout = rpc_timeout(&body.command);
-        let Some(_inflight) =
-            SlotPermit::try_acquire(&self.terminal_inflight, MAX_CONCURRENT_TERMINAL_CALLS)
-        else {
-            return HandleOutcome::Response(error(503, "terminal_busy"));
-        };
-        let _long_wait = if timeout > LONG_TERMINAL_WAIT_THRESHOLD {
-            let Some(permit) = SlotPermit::try_acquire(
-                &self.terminal_long_waits,
-                MAX_CONCURRENT_LONG_TERMINAL_WAITS,
-            ) else {
-                return HandleOutcome::Response(error(503, "terminal_busy"));
-            };
-            Some(permit)
-        } else {
-            None
-        };
-        HandleOutcome::Response(
-            match bridge.rpc(node, local, body.scope, body.command, timeout) {
-                Ok(res) => json(
-                    200,
-                    &serde_json::to_value(&res).unwrap_or(serde_json::Value::Null),
-                ),
-                Err(err) => bridge_error_response(&err),
-            },
-        )
+        let _inflight = self.terminal_slot()?;
+        let _long_wait = (timeout > LONG_TERMINAL_WAIT_THRESHOLD)
+            .then(|| {
+                SlotPermit::try_acquire(
+                    &self.terminal_long_waits,
+                    MAX_CONCURRENT_LONG_TERMINAL_WAITS,
+                )
+                .ok_or_else(|| error(503, "terminal_busy"))
+            })
+            .transpose()?;
+        Ok(bridge_result_response(bridge.rpc(
+            node,
+            local,
+            body.scope,
+            body.command,
+            timeout,
+        )))
     }
 
     fn handle_terminal_attach(
@@ -762,46 +585,24 @@ impl Admin {
         request: &Request<'_>,
         method: &str,
         len: Option<u64>,
-        attach: &TerminalAttachParams<'_>,
+        attach: AttachRequest<'_>,
     ) -> HandleOutcome {
-        let TerminalAttachParams {
-            node,
-            local,
-            scope,
-            cols,
-            rows,
-            mode,
-        } = *attach;
         if method != "GET" {
             return HandleOutcome::Response(error(405, "method_not_allowed"));
         }
         if !matches!(len, None | Some(0)) {
             return HandleOutcome::Response(error(400, "unexpected_body"));
         }
-        let has_token = |name: &str, token: &str| {
-            request.header_values(name).any(|value| {
-                value
-                    .split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case(token))
-            })
-        };
-        if !has_token("Connection", "upgrade") || !has_token("Upgrade", ADMIN_RELAY_SUBPROTOCOL) {
+        if !request.has_header_token("Connection", "upgrade")
+            || !request.has_header_token("Upgrade", ADMIN_RELAY_SUBPROTOCOL)
+        {
             return HandleOutcome::Response(error(400, "upgrade_required"));
         }
-        let Some(_inflight) =
-            SlotPermit::try_acquire(&self.terminal_inflight, MAX_CONCURRENT_TERMINAL_CALLS)
-        else {
-            return HandleOutcome::Response(error(503, "terminal_busy"));
+        let _inflight = match self.terminal_slot() {
+            Ok(p) => p,
+            Err(r) => return HandleOutcome::Response(r),
         };
-        match bridge.prepare_attach(
-            node,
-            local,
-            scope,
-            cols,
-            rows,
-            mode,
-            Duration::from_secs(10),
-        ) {
+        match bridge.prepare_attach(&attach) {
             Ok(pending) => {
                 let resize_flag = if pending.resize_notifications {
                     "1"
@@ -811,13 +612,10 @@ impl Admin {
                 let bridge_ref = Arc::clone(bridge);
                 HandleOutcome::Upgrade(UpgradeResponse {
                     headers: vec![
-                        ("Connection".to_string(), "Upgrade".to_string()),
-                        ("Upgrade".to_string(), ADMIN_RELAY_SUBPROTOCOL.to_string()),
-                        (
-                            "X-Herdr-Resize-Notifications".to_string(),
-                            resize_flag.to_string(),
-                        ),
-                        ("Cache-Control".to_string(), "no-store".to_string()),
+                        ("Connection".into(), "Upgrade".into()),
+                        ("Upgrade".into(), ADMIN_RELAY_SUBPROTOCOL.into()),
+                        ("X-Herdr-Resize-Notifications".into(), resize_flag.into()),
+                        ("Cache-Control".into(), "no-store".into()),
                     ],
                     on_upgrade: Box::new(move |socket, leftover| {
                         bridge_ref.activate_attach(pending, socket, leftover);
@@ -835,39 +633,41 @@ impl Admin {
         len: Option<u64>,
         request: &mut Request<'_>,
     ) -> Response {
-        let bodiless = |answer: &dyn Fn() -> Response| match len {
-            None | Some(0) => answer(),
-            Some(_) => error(400, "unexpected_body"),
-        };
         if let Some(address) = target.strip_prefix(ARTIFACTS) {
             let Ok(digest) = Digest::parse(address) else {
                 return error(400, "bad_digest");
             };
             return match (method, len) {
-                ("HEAD", _) => bodiless(&|| self.head_artifact(&digest)),
-                ("PUT", Some(len)) => self.put_artifact(request, &digest, len),
+                ("HEAD", _) => bodiless(len, || self.head_artifact(&digest).unwrap_or_else(|r| r)),
+                ("PUT", Some(n)) => self.put_artifact(request, &digest, n).unwrap_or_else(|r| r),
                 ("PUT", None) => error(400, "content_length"),
                 _ => error(405, "method_not_allowed"),
             };
         }
         if target == MANIFEST {
             return match (method, len) {
-                ("PUT", Some(len)) => self.put_manifest(request, len),
+                ("PUT", Some(n)) => self.put_manifest(request, n).unwrap_or_else(|r| r),
                 ("PUT", None) => error(400, "content_length"),
                 _ => error(405, "method_not_allowed"),
             };
         }
         if let Some(query) = results_query(target) {
             return match (method, Page::parse(query)) {
-                ("GET", Ok(page)) => bodiless(&|| self.list_results(&page)),
+                ("GET", Ok(page)) => {
+                    bodiless(len, || self.list_results(&page).unwrap_or_else(|r| r))
+                }
                 ("GET", Err(refused)) => error(400, refused),
                 _ => error(405, "method_not_allowed"),
             };
         }
         if let Some(rest) = target.strip_prefix(RESULTS) {
             return match (method, rest.split_once('/')) {
-                ("GET", Some((name, file))) => bodiless(&|| self.get_result(name, file)),
-                ("DELETE", None) => bodiless(&|| self.delete_result(rest)),
+                ("GET", Some((name, file))) => {
+                    bodiless(len, || self.get_result(name, file).unwrap_or_else(|r| r))
+                }
+                ("DELETE", None) => {
+                    bodiless(len, || self.delete_result(rest).unwrap_or_else(|r| r))
+                }
                 ("GET" | "DELETE", _) => error(400, "bad_result"),
                 _ => error(405, "method_not_allowed"),
             };
@@ -875,58 +675,32 @@ impl Admin {
         error(404, "not_found")
     }
 
-    /// The artifacts' root, opened: not itself a symlink ([`open_root`]).
     fn root(&self) -> io::Result<OwnedFd> {
         open_root(&self.artifacts)
     }
 
-    /// `HEAD`: the artifact reached by `openat` from the root, through its
-    /// algorithm and shard directories and to the file, none of them a
-    /// symlink (a symlink anywhere is `404`, and nothing it names is
-    /// touched); its mtime set to now on that descriptor (as a reused
-    /// artifact's is on the integrator's side, so a sweep of old artifacts
-    /// never takes one a job is about to name) and its size read from it.
-    /// `200` only when the mtime was set.
-    fn head_artifact(&self, digest: &Digest) -> Response {
+    fn head_artifact(&self, digest: &Digest) -> Result<Response, Response> {
         let opened = self.root().and_then(|root| {
             let algo = open_dir(&root, digest.algo().name())?;
             let shard = open_dir(&algo, digest.shard())?;
-            Ok(File::from(rustix::fs::openat(
-                &shard,
-                digest.hex(),
-                OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?))
+            open_file_at(&shard, digest.hex(), OFlags::WRONLY)
         });
-        let file = match opened {
-            Ok(file) => file,
-            Err(why) if absent(&why) => return error(404, "not_found"),
-            Err(why) => return self.fault("open", &why),
-        };
-        let meta = match file.metadata() {
-            Ok(meta) if meta.file_type().is_file() => meta,
-            Ok(_) => return error(404, "not_found"),
-            Err(why) => return self.fault("stat", &why),
-        };
-        if let Err(why) = file.set_modified(SystemTime::now()) {
-            return self.fault("mtime", &why);
+        let file = opened.map_err(|w| self.open_err("open", &w))?;
+        let meta = file.metadata().map_err(|w| self.fault("stat", &w))?;
+        if !meta.file_type().is_file() {
+            return Err(error(404, "not_found"));
         }
-        Response::bytes(200, Vec::new()).header(HEADER_ARTIFACT_SIZE, meta.len().to_string())
+        file.set_modified(SystemTime::now())
+            .map_err(|w| self.fault("mtime", &w))?;
+        Ok(Response::bytes(200, Vec::new()).header(HEADER_ARTIFACT_SIZE, meta.len().to_string()))
     }
 
-    /// The shard directory an artifact goes in: the algorithm and shard
-    /// directories made when missing, none of them a symlink, and each
-    /// parent synced (the root, the algorithm's) whether its entry is new
-    /// or not ([`make_dir`]).
     fn shard_dir(&self, digest: &Digest) -> io::Result<OwnedFd> {
         let root = self.root()?;
         let algo = make_dir(&root, digest.algo().name())?;
         make_dir(&algo, digest.shard())
     }
 
-    /// A new scratch file in `<artifacts>/.tmp`, the root and `.tmp` each
-    /// reached without following a symlink (created here, so a refusal
-    /// comes before any `100 Continue`).
     fn scratch(&self, tag: &str) -> io::Result<(Scratch, File)> {
         let dir = make_dir(&self.root()?, SCRATCH_DIR)?;
         let name = scratch_name(tag);
@@ -946,217 +720,163 @@ impl Admin {
         ))
     }
 
-    /// `PUT` of an artifact: `len` bytes streamed to a scratch file, hashed
-    /// as they come, then renamed to its address only when they hash to it.
-    fn put_artifact(&self, request: &mut Request<'_>, digest: &Digest, len: u64) -> Response {
+    fn put_artifact(
+        &self,
+        request: &mut Request<'_>,
+        digest: &Digest,
+        len: u64,
+    ) -> Result<Response, Response> {
         if len > MAX_ARTIFACT {
-            return error(413, "too_large");
+            return Err(error(413, "too_large"));
         }
-        // Where it goes, made and checked (no symlink on the way) before
-        // any body is taken: a refusal comes before `100 Continue`.
-        let shard = match self.shard_dir(digest) {
-            Ok(shard) => shard,
-            Err(why) => return self.fault("shard", &why),
-        };
-        let (scratch, file) = match self.scratch("artifact") {
-            Ok(scratch) => scratch,
-            Err(why) => return self.fault("scratch", &why),
-        };
-        // The first body read says `100 Continue`.
-        let got = match stream(file, request.body(), len) {
-            Ok(Some(got)) => got,
-            Ok(None) => return error(400, "short_body"),
-            Err(why) => return self.fault("upload", &why),
-        };
+        let shard = self
+            .shard_dir(digest)
+            .map_err(|w| self.fault("shard", &w))?;
+        let (scratch, file) = self
+            .scratch("artifact")
+            .map_err(|w| self.fault("scratch", &w))?;
+        let got = stream(file, request.body(), len)
+            .map_err(|w| self.fault("upload", &w))?
+            .ok_or_else(|| error(400, "short_body"))?;
         if got != digest.hex() {
-            return error(400, "digest_mismatch");
+            return Err(error(400, "digest_mismatch"));
         }
-        if let Err(why) = scratch.persist(&shard, digest.hex()) {
-            return self.fault("rename", &why);
-        }
+        scratch
+            .persist(&shard, digest.hex())
+            .map_err(|w| self.fault("rename", &w))?;
         if let Some(s3) = &self.s3_offload {
             let local_path = artifacts::artifact_path(&self.artifacts, digest);
             if let Err(why) = s3.mirror_put(digest, &local_path, len) {
                 eprintln!("spawn-node-gateway: s3 offload mirror failed for {digest}: {why}");
             }
         }
-        json(
+        Ok(json(
             200,
             &serde_json::json!({"ok": true, "digest": digest.to_string(), "size": len}),
-        )
+        ))
     }
 
-    /// `PUT` of the registry manifest: checked by the very
-    /// [`artifacts::manifest_body`] that serves it (read back through the
-    /// scratch directory's descriptor, never its path), then renamed into
-    /// place.
-    fn put_manifest(&self, request: &mut Request<'_>, len: u64) -> Response {
+    fn put_manifest(&self, request: &mut Request<'_>, len: u64) -> Result<Response, Response> {
         if len > MAX_MANIFEST {
-            return error(413, "too_large");
+            return Err(error(413, "too_large"));
         }
-        let (scratch, file) = match self.scratch("manifest") {
-            Ok(scratch) => scratch,
-            Err(why) => return self.fault("scratch", &why),
-        };
-        match stream(file, request.body(), len) {
-            Ok(Some(_)) => {}
-            Ok(None) => return error(400, "short_body"),
-            Err(why) => return self.fault("manifest", &why),
-        }
-        let bytes = match scratch.read_back(MAX_MANIFEST) {
-            Ok(bytes) => bytes,
-            Err(why) => return self.fault("manifest", &why),
-        };
+        let (scratch, file) = self
+            .scratch("manifest")
+            .map_err(|w| self.fault("scratch", &w))?;
+        stream(file, request.body(), len)
+            .map_err(|w| self.fault("manifest", &w))?
+            .ok_or_else(|| error(400, "short_body"))?;
+        let bytes = scratch
+            .read_back(MAX_MANIFEST)
+            .map_err(|w| self.fault("manifest", &w))?;
         if let Err(refused) = artifacts::manifest_of(&bytes, 0, None) {
             let why = match refused {
                 artifacts::ManifestError::Invalid(why) => why,
                 artifacts::ManifestError::Missing => "not a regular file".to_string(),
             };
-            return json(
+            return Err(json(
                 400,
                 &serde_json::json!({"error": "bad_manifest", "why": why}),
-            );
+            ));
         }
-        let placed = self
-            .root()
-            .and_then(|root| scratch.persist(&root, REGISTRY_MANIFEST));
-        if let Err(why) = placed {
-            return self.fault("manifest", &why);
-        }
-        json(200, &serde_json::json!({"ok": true, "size": len}))
+        self.root()
+            .and_then(|root| scratch.persist(&root, REGISTRY_MANIFEST))
+            .map_err(|w| self.fault("manifest", &w))?;
+        Ok(json(200, &serde_json::json!({"ok": true, "size": len})))
     }
 
-    /// `GET` of one file of a stored result: the result's directory and the
-    /// file each opened without following a symlink (`openat`), the file a
-    /// regular one.
-    fn get_result(&self, name: &str, file: &str) -> Response {
+    fn get_result(&self, name: &str, file: &str) -> Result<Response, Response> {
         if result_name(name).is_none() {
-            return error(400, "bad_result");
+            return Err(error(400, "bad_result"));
         }
         if !RESULT_FILES.contains(&file) {
-            return error(400, "bad_result_file");
+            return Err(error(400, "bad_result_file"));
         }
-        // The spool itself missing or unusable is the gateway's trouble
-        // (503), never a missing result (404).
-        let root = match self.results_root() {
-            Ok(root) => root,
-            Err(why) => return self.fault("results", &why),
-        };
-        let opened = rustix::fs::openat(
-            &root,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .and_then(|dir| {
-            rustix::fs::openat(
-                &dir,
+        let root = self.results_root().map_err(|w| self.fault("results", &w))?;
+        let file = open_dir(&root, name)
+            .and_then(|dir| open_file_at(&dir, file, OFlags::RDONLY))
+            .map_err(|w| self.open_err("result", &w))?;
+        let meta = file.metadata().map_err(|w| self.fault("result", &w))?;
+        if !meta.file_type().is_file() {
+            return Err(error(404, "not_found"));
+        }
+        Ok(Response {
+            status: 200,
+            headers: Vec::new(),
+            body: Body::File {
                 file,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-        })
-        .map(File::from)
-        .map_err(io::Error::from);
-        let file = match opened {
-            Ok(file) => file,
-            Err(why) if absent(&why) => return error(404, "not_found"),
-            Err(why) => return self.fault("result", &why),
-        };
-        match file.metadata() {
-            Ok(meta) if meta.file_type().is_file() => Response {
-                status: 200,
-                headers: Vec::new(),
-                body: Body::File {
-                    file,
-                    offset: 0,
-                    len: meta.len(),
-                },
-            }
-            .header("Content-Type", "application/octet-stream"),
-            Ok(_) => error(404, "not_found"),
-            Err(why) => self.fault("result", &why),
+                offset: 0,
+                len: meta.len(),
+            },
         }
+        .header("Content-Type", "application/octet-stream"))
     }
 
-    /// `GET` of the stored results' names: every entry of the spool, read
-    /// from its descriptor, that is a result's name ([`result_name`]) and a
-    /// directory itself (a symlink, a file or any other name is left out,
-    /// and nothing is followed), sorted; one `page` of them ([`Page::cut`]),
-    /// so an answer stays small however many results a backlog left, and
-    /// only the names the page needs are looked at (`statat`).
-    fn list_results(&self, page: &Page<'_>) -> Response {
-        let root = match self.results_root() {
-            Ok(root) => root,
-            Err(why) => return self.fault("results", &why),
-        };
-        let listed = rustix::fs::Dir::read_from(&root).and_then(|dir| {
-            let mut names = Vec::new();
-            for entry in dir {
-                let entry = entry?;
-                if let Ok(name) = entry.file_name().to_str()
-                    && result_name(name).is_some()
-                {
-                    names.push(name.to_string());
+    fn list_results(&self, page: &Page<'_>) -> Result<Response, Response> {
+        let root = self.results_root().map_err(|w| self.fault("results", &w))?;
+        let (names, next) = rustix::fs::Dir::read_from(&root)
+            .and_then(|dir| {
+                let mut names = Vec::new();
+                for entry in dir {
+                    let entry = entry?;
+                    if let Ok(name) = entry.file_name().to_str()
+                        && result_name(name).is_some()
+                    {
+                        names.push(name.to_string());
+                    }
                 }
-            }
-            page.cut(names, |name| {
-                match rustix::fs::statat(&root, name, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode) == FileType::Directory),
-                    // Gone meanwhile (reclaimed): not listed.
-                    Err(errno) if errno == Errno::NOENT => Ok(false),
-                    Err(errno) => Err(errno),
-                }
+                page.cut(names, |name| {
+                    match rustix::fs::statat(&root, name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(stat) => {
+                            Ok(FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+                        }
+                        Err(errno) if errno == Errno::NOENT => Ok(false),
+                        Err(errno) => Err(errno),
+                    }
+                })
             })
-        });
-        match listed {
-            Ok((names, next)) => json(
-                200,
-                &serde_json::json!({ "results": names, "next_after": next }),
-            ),
-            Err(errno) => self.fault("results", &errno.into()),
-        }
+            .map_err(|errno| self.fault("results", &errno.into()))?;
+        Ok(json(
+            200,
+            &serde_json::json!({ "results": names, "next_after": next }),
+        ))
     }
 
-    /// `DELETE` of a stored result's directory (the integrator judged it
-    /// and settled it), never while a node uploads it: the result's upload
-    /// claim is held while it goes, so none starts meanwhile.
-    fn delete_result(&self, name: &str) -> Response {
+    fn delete_result(&self, name: &str) -> Result<Response, Response> {
         if result_name(name).is_none() {
-            return error(400, "bad_result");
+            return Err(error(400, "bad_result"));
         }
-        let Some(_claim) = self.in_flight.claim(name) else {
-            return error(409, "upload_in_flight");
-        };
-        // Everything below is reached from the spool's descriptor, never
-        // by path: a spool replaced meanwhile is never touched.
-        let root = match self.results_root() {
-            Ok(root) => root,
-            Err(why) => return self.fault("results", &why),
-        };
-        let stat = match rustix::fs::statat(&root, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            // Only a result missing under the open spool is `404`.
-            Err(errno) if errno == Errno::NOENT => return error(404, "not_found"),
-            Err(errno) => return self.fault("delete", &errno.into()),
-        };
-        // Never followed: a link in the spool goes, not what it names.
+        let _claim = self
+            .in_flight
+            .claim(name)
+            .ok_or_else(|| error(409, "upload_in_flight"))?;
+        let root = self.results_root().map_err(|w| self.fault("results", &w))?;
+        let stat = rustix::fs::statat(&root, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+            if e == Errno::NOENT {
+                error(404, "not_found")
+            } else {
+                self.fault("delete", &e.into())
+            }
+        })?;
         let removed = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
             CString::new(name)
                 .map_err(io::Error::other)
-                .and_then(|name| remove_tree_at(&root, &name))
+                .and_then(|n| remove_tree_at(&root, &n))
         } else {
             gone_ok(rustix::fs::unlinkat(&root, name, AtFlags::empty()))
         };
-        match removed {
-            Ok(()) => json(200, &serde_json::json!({"ok": true})),
-            Err(why) => self.fault("delete", &why),
+        removed.map_err(|w| self.fault("delete", &w))?;
+        Ok(json(200, &serde_json::json!({"ok": true})))
+    }
+
+    fn open_err(&self, what: &str, why: &io::Error) -> Response {
+        if absent(why) {
+            error(404, "not_found")
+        } else {
+            self.fault(what, why)
         }
     }
 
-    /// The results' spool (a configured path: followed), opened as a
-    /// directory; missing or not one is an error, which the handlers answer
-    /// `503`: only a result missing under a live spool is `404`.
     fn results_root(&self) -> io::Result<OwnedFd> {
         Ok(rustix::fs::openat(
             CWD,
@@ -1175,8 +895,6 @@ impl Admin {
     }
 }
 
-/// An unlink's outcome, an entry already gone counted as removed (a race
-/// with another remover).
 fn gone_ok(unlinked: rustix::io::Result<()>) -> io::Result<()> {
     match unlinked {
         Err(errno) if errno == Errno::NOENT => Ok(()),
@@ -1184,9 +902,6 @@ fn gone_ok(unlinked: rustix::io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// The directory `name` under `at` and everything in it removed, every
-/// entry reached by `openat`/`unlinkat` from its parent's descriptor and
-/// none followed (a symlink inside is removed, not what it names).
 fn remove_tree_at(at: &OwnedFd, name: &CStr) -> io::Result<()> {
     let dir = match open_dir(at, name) {
         Ok(dir) => dir,
@@ -1220,9 +935,6 @@ fn remove_tree_at(at: &OwnedFd, name: &CStr) -> io::Result<()> {
     gone_ok(rustix::fs::unlinkat(at, name, AtFlags::REMOVEDIR))
 }
 
-/// `len` bytes of `body` into `file`, hashed as written and synced: their
-/// hex SHA-256, or `None` when the body ended short (or stalled past its
-/// deadline, or a drain cut it off).
 fn stream(mut file: File, body: &mut impl io::Read, len: u64) -> io::Result<Option<String>> {
     let mut hasher = Sha256::new();
     let mut limited = body.take(len);
@@ -1231,7 +943,7 @@ fn stream(mut file: File, body: &mut impl io::Read, len: u64) -> io::Result<Opti
     loop {
         let read = match limited.read(&mut buffer) {
             Ok(0) => break,
-            Ok(read) => read,
+            Ok(n) => n,
             Err(why) if why.kind() == io::ErrorKind::Interrupted => continue,
             Err(why)
                 if matches!(
@@ -1257,7 +969,6 @@ fn stream(mut file: File, body: &mut impl io::Read, len: u64) -> io::Result<Opti
     Ok(Some(hex(&hasher.finalize())))
 }
 
-/// A worker of the admin listener (no database).
 struct Worker(Arc<Admin>);
 
 impl http::Handler for Worker {
@@ -1288,81 +999,30 @@ enum TerminalAdminRoute<'a> {
         node: &'a str,
         local: &'a str,
     },
-    Attach {
-        node: &'a str,
-        local: &'a str,
-        scope: BridgeScope,
-        cols: u16,
-        rows: u16,
-        mode: BridgeAttachMode,
-    },
+    Attach(AttachRequest<'a>),
 }
 
-#[derive(Clone, Copy)]
-struct TerminalAttachParams<'a> {
-    node: &'a str,
-    local: &'a str,
-    scope: BridgeScope,
-    cols: u16,
-    rows: u16,
-    mode: BridgeAttachMode,
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .find_map(|p| p.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
 }
 
 fn parse_scope_query(query: &str) -> Result<BridgeScope, ()> {
-    for part in query.split('&').filter(|p| !p.is_empty()) {
-        if let Some((k, v)) = part.split_once('=')
-            && k == "scope"
-        {
-            return match v {
-                "spawn_managed_only" => Ok(BridgeScope::SpawnManagedOnly),
-                "all" => Ok(BridgeScope::All),
-                _ => Err(()),
-            };
-        }
+    match query_param(query, "scope") {
+        None | Some("spawn_managed_only") => Ok(BridgeScope::SpawnManagedOnly),
+        Some("all") => Ok(BridgeScope::All),
+        Some(_) => Err(()),
     }
-    Ok(BridgeScope::SpawnManagedOnly)
-}
-
-fn parse_attach_dims(query: &str) -> (u16, u16) {
-    let mut cols: u16 = 80;
-    let mut rows: u16 = 24;
-    for part in query.split('&').filter(|p| !p.is_empty()) {
-        if let Some((k, v)) = part.split_once('=')
-            && let Ok(n) = parse_decimal(v)
-        {
-            if k == "cols" {
-                cols = u16::try_from(n.clamp(1, 512)).unwrap_or(80);
-            } else if k == "rows" {
-                rows = u16::try_from(n.clamp(1, 256)).unwrap_or(24);
-            }
-        }
-    }
-    (cols, rows)
-}
-
-/// Parses the optional attach `mode` query parameter
-/// (`observe` | `interactive`). Absent/empty defaults to [`BridgeAttachMode::Observe`]
-/// for full backward compatibility; an explicit unknown value is an error so
-/// the route parser fails closed instead of silently downgrading.
-fn parse_attach_mode_query(query: &str) -> Result<BridgeAttachMode, ()> {
-    for part in query.split('&').filter(|p| !p.is_empty()) {
-        if let Some((k, v)) = part.split_once('=')
-            && k == "mode"
-        {
-            return BridgeAttachMode::parse(v).ok_or(());
-        }
-    }
-    Ok(BridgeAttachMode::Observe)
 }
 
 fn parse_terminal_route(target: &str) -> Option<TerminalAdminRoute<'_>> {
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (target, ""),
-    };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path == TERMINALS_LIST {
-        let scope = parse_scope_query(query).ok()?;
-        return Some(TerminalAdminRoute::List { scope });
+        return Some(TerminalAdminRoute::List {
+            scope: parse_scope_query(query).ok()?,
+        });
     }
     let rest = path.strip_prefix(TERMINALS_PREFIX)?;
     let (node, after_node) = rest.split_once('/')?;
@@ -1379,16 +1039,27 @@ fn parse_terminal_route(target: &str) -> Option<TerminalAdminRoute<'_>> {
         "rpc" if query.is_empty() => Some(TerminalAdminRoute::Rpc { node, local }),
         "attach" => {
             let scope = parse_scope_query(query).ok()?;
-            let (cols, rows) = parse_attach_dims(query);
-            let mode = parse_attach_mode_query(query).ok()?;
-            Some(TerminalAdminRoute::Attach {
-                node,
+            let cols = query_param(query, "cols")
+                .and_then(|v| parse_decimal(v).ok())
+                .and_then(|n| u16::try_from(n.clamp(1, 512)).ok())
+                .unwrap_or(80);
+            let rows = query_param(query, "rows")
+                .and_then(|v| parse_decimal(v).ok())
+                .and_then(|n| u16::try_from(n.clamp(1, 256)).ok())
+                .unwrap_or(24);
+            let mode = match query_param(query, "mode") {
+                None => BridgeAttachMode::Observe,
+                Some(v) => BridgeAttachMode::parse(v)?,
+            };
+            Some(TerminalAdminRoute::Attach(AttachRequest {
+                node_name: node,
                 local,
                 scope,
                 cols,
                 rows,
                 mode,
-            })
+                timeout: Duration::from_secs(10),
+            }))
         }
         _ => None,
     }
@@ -1402,10 +1073,7 @@ fn bridge_error_response(err: &BridgeRpcError) -> Response {
     };
     json(
         status,
-        &serde_json::json!({
-            "error": err.message,
-            "kind": err.kind,
-        }),
+        &serde_json::json!({ "error": err.message, "kind": err.kind }),
     )
 }
 
@@ -1422,12 +1090,7 @@ fn rpc_timeout(command: &BridgeRpcCommand) -> Duration {
     Duration::from_millis(wait_ms.min(120_000)).saturating_add(Duration::from_secs(5))
 }
 
-/// Connection deadlines for the loopback-only admin bridge.
-///
-/// Artifacts (baseline bundles and controller packs, up to tens of MiB) travel over
-/// slow international SSH tunnels (~80-120 KiB/s in evening congestion), where the
-/// public gateway's 256 KiB/s body rate floor causes false `400 short_body` aborts.
-/// Per-read stall detection (`http::READ_TIMEOUT = 15s`) still cuts stalled sockets.
+/// Connection deadlines for the loopback admin bridge (slower floor for SSH tunnels).
 pub const ADMIN_TIMEOUTS: http::Timeouts = http::Timeouts {
     idle: Duration::from_secs(65),
     head: Duration::from_secs(10),
@@ -1437,13 +1100,12 @@ pub const ADMIN_TIMEOUTS: http::Timeouts = http::Timeouts {
     drain_time: Duration::from_secs(2),
 };
 
-/// Serve the bridge on `listener`, which must be bound to a loopback
-/// address (refused otherwise, whatever the configuration said).
+/// Serves the admin bridge on a loopback `listener`.
 pub fn spawn(listener: TcpListener, admin: &Arc<Admin>) -> io::Result<http::Server> {
     spawn_with(listener, admin, ADMIN_TIMEOUTS)
 }
 
-/// [`spawn`] with other connection deadlines.
+/// [`spawn`] with custom connection timeouts.
 pub fn spawn_with(
     listener: TcpListener,
     admin: &Arc<Admin>,
@@ -1456,15 +1118,12 @@ pub fn spawn_with(
             format!("the admin bridge listens on loopback only, not {local}"),
         ));
     }
-    // Only the bridge's drains stop reading early: an upload still
-    // streaming is cut off in time for its scratch file to be removed.
     http::spawn_cutting_early(listener, WORKERS, timeouts, http::DRAIN_HEADROOM, || {
         Worker(Arc::clone(admin))
     })
 }
 
-/// Whether a request target of the nodes' listener names an admin route:
-/// those are never served there.
+/// True when `target` names an `/internal` admin route.
 pub fn is_internal(target: &str) -> bool {
     target.starts_with(PREFIX) || target == PREFIX.trim_end_matches('/')
 }

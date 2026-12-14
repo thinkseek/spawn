@@ -41,10 +41,8 @@ fn task_state(client: &mut Client, task: i64) -> String {
 fn cancelled_records(client: &mut Client, task: i64) -> i64 {
     client
         .query_one(
-            "select count(*) from spawn_events
-              where session_id = 'session_control' and event_name = 'control.recorded'
-                and kind -> 'detail' -> 'record' ->> 'type' = 'task.cancelled'
-                and kind -> 'detail' -> 'record' ->> 'id' = $1",
+            "select count(*) from spawn_events where session_id = 'session_control' and event_name = 'control.recorded' \
+             and kind -> 'detail' -> 'record' ->> 'type' = 'task.cancelled' and kind -> 'detail' -> 'record' ->> 'id' = $1",
             &[&task.to_string()],
         )
         .unwrap()
@@ -68,14 +66,100 @@ fn deliver_and_report(store: &PostgresStore, mission: i64, worker: &str) -> i64 
     t
 }
 
-fn assert_unfinished_report_close_host_disk_and_lock(
+fn accept_gated(store: &PostgresStore, task: i64, rev: i64, cand: &str, scens: i64) {
+    let rec = json!({"type": "task.gated", "id": task, "revision": rev, "verdict": "accepted", "base": "b1", "candidate": cand, "scenarios": scens});
+    store.integrator_record(&rec).unwrap();
+}
+
+#[test]
+fn control_fold_reconfigure_residents_cancel_and_lock_contract() {
+    let (store, schema) = store("ctrl_fold");
+    let mut client = admin(&schema);
+
+    let m = store
+        .mission_add("core", &json!(["/srv/a.git"]), "human")
+        .unwrap();
+    assert!(
+        store
+            .mission_configure(
+                m,
+                Some("/scenarios"),
+                "review",
+                None,
+                None,
+                &["  GPU:A100 ".into()]
+            )
+            .is_err()
+    );
+    let labels = ["os:linux".into(), "gpu:a100".into(), "os:linux".into()];
+    store
+        .mission_configure(
+            m,
+            Some("/scenarios"),
+            "review",
+            Some(&json!({"minutes": 90, "tool_calls": 400})),
+            None,
+            &labels,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .mission_reconfigure(m, &json!({"budget": {"tool_calls": 600}}))
+            .unwrap()["after"]["budget"],
+        json!({"minutes": 90, "tool_calls": 600})
+    );
+    assert!(
+        store
+            .mission_reconfigure(m, &json!({"budget": null}))
+            .unwrap()["after"]["budget"]
+            .is_null()
+    );
+
+    // Gate needs a local source (remote URLs refused without recording).
+    let remote = store
+        .mission_add("remote", &json!(["https://example.com/repo.git"]), "human")
+        .unwrap();
+    let ev_cnt = |c: &mut Client| -> i64 {
+        c.query_one("select count(*) from spawn_events", &[])
+            .unwrap()
+            .get(0)
+    };
+    let before = ev_cnt(&mut client);
+    assert!(
+        store
+            .mission_configure(remote, Some("/scenarios"), "gate", None, None, &[])
+            .is_err()
+    );
+    assert_eq!(before, ev_cnt(&mut client));
+
+    // Resident lifecycle & retirement cancels unlanded work once.
+    store.resident_propose("alpha", "owns alpha").unwrap();
+    store.resident_approve("alpha").unwrap();
+    let t_res = store
+        .task_assign(m, "resident", "alpha", "resident brief", "default")
+        .unwrap();
+    store.task_delivered(t_res, 1).unwrap();
+    store.resident_retire("alpha").unwrap();
+    assert_eq!(
+        (
+            task_state(&mut client, t_res).as_str(),
+            cancelled_records(&mut client, t_res)
+        ),
+        ("cancelled", 1)
+    );
+
+    assert_unfinished_close_disk_and_lock(&store, &schema, &mut client, m);
+    fold_stable(&mut client, "after fold/resident/close/host_disk");
+}
+
+fn assert_unfinished_close_disk_and_lock(
     store: &PostgresStore,
-    schema: &spawn_postgres::testing::TestSchema,
-    client: &mut postgres::Client,
-    mission: i64,
+    schema: &common::Schema,
+    client: &mut Client,
+    m: i64,
 ) {
     let t_open = store
-        .task_assign(mission, "ephemeral", "w_open", "brief", "default")
+        .task_assign(m, "ephemeral", "w_open", "brief", "default")
         .unwrap();
     store.task_delivered(t_open, 1).unwrap();
     let markers = json!(["TODO"]);
@@ -93,22 +177,28 @@ fn assert_unfinished_report_close_host_disk_and_lock(
     );
     assert_eq!(task_state(client, t_open), "delivered");
 
-    store.mission_close(mission, "dropped", "done").unwrap();
-    assert_eq!(task_state(client, t_open), "cancelled");
-    assert_eq!(cancelled_records(client, t_open), 1);
-    let stages = store.task_stages(t_open).unwrap();
+    store.mission_close(m, "dropped", "done").unwrap();
     assert_eq!(
-        stages.as_array().unwrap().last().unwrap()["stage"],
+        (
+            task_state(client, t_open).as_str(),
+            cancelled_records(client, t_open)
+        ),
+        ("cancelled", 1)
+    );
+    assert_eq!(
+        store
+            .task_stages(t_open)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["stage"],
         "cancelled"
     );
 
     assert_eq!(store.host_disk().unwrap(), json!([]));
-    store
-        .host_record(&json!({
-            "type": "host.disk", "label": "workspace", "path": "/ws",
-            "state": "low", "free_bytes": 10, "warn_bytes": 20, "floor_bytes": 2
-        }))
-        .unwrap();
+    let disk = json!({"type": "host.disk", "label": "workspace", "path": "/ws", "state": "low", "free_bytes": 10, "warn_bytes": 20, "floor_bytes": 2});
+    store.host_record(&disk).unwrap();
     assert_eq!(store.host_disk().unwrap().as_array().unwrap().len(), 1);
 
     let second = PostgresStore::connect_in_schema_with_options(
@@ -117,161 +207,7 @@ fn assert_unfinished_report_close_host_disk_and_lock(
         &spawn_postgres::testing::test_connect_options(),
     )
     .unwrap();
-    assert!(store.integrator_lock("int-a").unwrap());
-    assert!(!second.integrator_lock("int-b").unwrap());
-}
-
-#[test]
-fn control_fold_reconfigure_residents_cancel_and_lock_contract() {
-    let (store, schema) = store("ctrl_fold");
-    let mut client = admin(&schema);
-
-    // Mission add, canonical node labels, partial reconfigure & null clear, refused change writes nothing.
-    let m = store
-        .mission_add("core", &json!(["/srv/a.git"]), "human")
-        .unwrap();
-    // Reject non-canonical label, accept & deduplicate canonical labels.
-    assert!(
-        store
-            .mission_configure(
-                m,
-                Some("/scenarios"),
-                "review",
-                None,
-                None,
-                &["  GPU:A100 ".into()]
-            )
-            .is_err()
-    );
-    store
-        .mission_configure(
-            m,
-            Some("/scenarios"),
-            "review",
-            Some(&json!({"minutes": 90, "tool_calls": 400})),
-            None,
-            &["os:linux".into(), "gpu:a100".into(), "os:linux".into()],
-        )
-        .unwrap();
-    let reconf = store
-        .mission_reconfigure(m, &json!({"budget": {"tool_calls": 600}}))
-        .unwrap();
-    assert_eq!(
-        reconf["after"]["budget"],
-        json!({"minutes": 90, "tool_calls": 600})
-    );
-    let cleared = store
-        .mission_reconfigure(m, &json!({"budget": null}))
-        .unwrap();
-    assert!(cleared["after"]["budget"].is_null());
-
-    // Gate needs a local source that receives branches (remote URLs are refused without recording).
-    let remote = store
-        .mission_add("remote", &json!(["https://example.com/repo.git"]), "human")
-        .unwrap();
-    let count_before: i64 = client
-        .query_one("select count(*) from spawn_events", &[])
-        .unwrap()
-        .get(0);
-    assert!(
-        store
-            .mission_configure(remote, Some("/scenarios"), "gate", None, None, &[])
-            .is_err()
-    );
-    let count_after: i64 = client
-        .query_one("select count(*) from spawn_events", &[])
-        .unwrap()
-        .get(0);
-    assert_eq!(count_before, count_after, "refused change records nothing");
-
-    // Resident lifecycle & retirement cancels unlanded work and records task.cancelled once.
-    store.resident_propose("alpha", "owns alpha").unwrap();
-    store.resident_approve("alpha").unwrap();
-    let t_res = store
-        .task_assign(m, "resident", "alpha", "resident brief", "default")
-        .unwrap();
-    store.task_delivered(t_res, 1).unwrap();
-    store.resident_retire("alpha").unwrap();
-    assert_eq!(task_state(&mut client, t_res), "cancelled");
-    assert_eq!(cancelled_records(&mut client, t_res), 1);
-
-    assert_unfinished_report_close_host_disk_and_lock(&store, &schema, &mut client, m);
-    fold_stable(&mut client, "after fold/resident/close/host_disk");
-}
-
-fn assert_close_landing_and_push_requests(store: &PostgresStore, client: &mut postgres::Client) {
-    let m_done = gate_mission(store, "done_m", "/srv/done.git", "review");
-    let t_done = deliver_and_report(store, m_done, "wd");
-    store.task_review(t_done, true, "", None).unwrap();
-    store
-        .integrator_record(&json!({
-            "type": "task.gated", "id": t_done, "revision": 0, "verdict": "accepted",
-            "base": "b1", "candidate": "c1", "scenarios": 1
-        }))
-        .unwrap();
-    store.mission_close(m_done, "done", "complete").unwrap();
-    assert_eq!(task_state(client, t_done), "landing");
-    for _ in 0..3 {
-        store
-            .integrator_record(&json!({
-                "type": "task.gated", "id": t_done, "revision": 0, "verdict": "stale",
-                "base": "b1", "candidate": "c1", "reason": "moved"
-            }))
-            .unwrap();
-    }
-    assert_eq!(task_state(client, t_done), "cancelled");
-
-    let m_drop = gate_mission(store, "drop_m", "/srv/drop.git", "review");
-    let t_drop = deliver_and_report(store, m_drop, "wdr");
-    store.task_review(t_drop, true, "", None).unwrap();
-    store
-        .integrator_record(&json!({
-            "type": "task.gated", "id": t_drop, "revision": 0, "verdict": "accepted",
-            "base": "b1", "candidate": "c1", "scenarios": 1
-        }))
-        .unwrap();
-    store.mission_close(m_drop, "dropped", "drop").unwrap();
-    assert_eq!(task_state(client, t_drop), "cancelled");
-    assert!(store.landing_hold(t_drop).unwrap().is_none());
-    assert!(
-        store
-            .integrator_record(
-                &json!({"type": "task.landed", "id": t_drop, "from": "b1", "to": "c1"})
-            )
-            .is_err()
-    );
-
-    let req = store
-        .source_push_request(
-            "/srv/shared.git",
-            &"e".repeat(40),
-            &format!("refs/spawn-owner/{}", "e".repeat(40)),
-            &PushRequest::default(),
-        )
-        .unwrap();
-    assert_eq!(
-        store
-            .source_pushes_pending()
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    store
-        .integrator_record(&json!({
-            "type": "source.moved", "source": "/srv/shared.git",
-            "from": "c2", "to": "e".repeat(40), "request": req
-        }))
-        .unwrap();
-    assert!(
-        store
-            .source_pushes_pending()
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(store.integrator_lock("int-a").unwrap() && !second.integrator_lock("int-b").unwrap());
 }
 
 #[test]
@@ -288,14 +224,9 @@ fn control_gate_verdicts_landings_halts_and_faults_contract() {
         )
         .unwrap();
 
-    // Metric-only rejection and incompatible verdict do not increment gate_rejections toward halt.
+    // Metric-only rejection does not increment gate_rejections toward halt.
     let t1 = deliver_and_report(&store, m1, "w1");
-    store
-        .integrator_record(&json!({
-            "type": "task.gated", "id": t1, "revision": 0, "verdict": "rejected",
-            "base": "b1", "candidate": "c1", "reason": "slower", "metric_only": true
-        }))
-        .unwrap();
+    store.integrator_record(&json!({"type": "task.gated", "id": t1, "revision": 0, "verdict": "rejected", "base": "b1", "candidate": "c1", "reason": "slower", "metric_only": true})).unwrap();
     assert_eq!(task_state(&mut client, t1), "revise");
     let rejs: i32 = client
         .query_one(
@@ -309,38 +240,23 @@ fn control_gate_verdicts_landings_halts_and_faults_contract() {
     // Host fault & base_disagrees keep counts separate and never increment gate_rejections.
     store.task_delivered(t1, 2).unwrap();
     store.task_reported(t1, "rev1").unwrap();
-    store
-        .integrator_record(&json!({
-            "type": "task.gated", "id": t1, "revision": 1, "verdict": "host_fault",
-            "base": "b1", "candidate": "c2", "scenarios": 7, "reason": "conn refused",
-            "log": "err", "evidence": "failures",
-            "failures": [{"test": "a", "message": "refused", "class": "connection"}],
-            "host_faults": 1, "backoff_ms": 60_000, "escalate": false
-        }))
-        .unwrap();
-    store
-        .integrator_record(&json!({
-            "type": "task.gated", "id": t1, "revision": 1, "verdict": "host_fault",
-            "base": "b1", "candidate": "c2", "scenarios": 7, "reason": "base disagrees",
-            "log": "err", "evidence": "base_disagrees", "scenario": "011.sh",
-            "exits": [1, 0], "setup_s": 10, "host_faults": 1, "backoff_ms": 300_000,
-            "escalate": false, "base_disagrees": 1, "alert": true
-        }))
-        .unwrap();
+    for rec in [
+        json!({"type": "task.gated", "id": t1, "revision": 1, "verdict": "host_fault", "base": "b1", "candidate": "c2",
+            "scenarios": 7, "reason": "conn refused", "log": "err", "evidence": "failures",
+            "failures": [{"test": "a", "message": "refused", "class": "connection"}], "host_faults": 1, "backoff_ms": 60_000, "escalate": false}),
+        json!({"type": "task.gated", "id": t1, "revision": 1, "verdict": "host_fault", "base": "b1", "candidate": "c2",
+            "scenarios": 7, "reason": "base disagrees", "log": "err", "evidence": "base_disagrees", "scenario": "011.sh",
+            "exits": [1, 0], "setup_s": 10, "host_faults": 1, "backoff_ms": 300_000, "escalate": false, "base_disagrees": 1, "alert": true}),
+    ] {
+        store.integrator_record(&rec).unwrap();
+    }
     assert_eq!(task_state(&mut client, t1), "reported");
 
     // Gate acceptance -> landing -> moves baseline of every mission on matching `from`.
-    store
-        .integrator_record(&json!({
-            "type": "task.gated", "id": t1, "revision": 1, "verdict": "accepted",
-            "base": "b1", "candidate": "c2", "scenarios": 7
-        }))
-        .unwrap();
+    accept_gated(&store, t1, 1, "c2", 7);
     assert_eq!(task_state(&mut client, t1), "landing");
     store
-        .integrator_record(&json!({
-            "type": "task.landed", "id": t1, "from": "b1", "to": "c2"
-        }))
+        .integrator_record(&json!({"type": "task.landed", "id": t1, "from": "b1", "to": "c2"}))
         .unwrap();
     assert_eq!(task_state(&mut client, t1), "landed");
     for mid in [m1, m2] {
@@ -354,8 +270,64 @@ fn control_gate_verdicts_landings_halts_and_faults_contract() {
         assert_eq!(base.as_deref(), Some("c2"));
     }
 
-    assert_close_landing_and_push_requests(&store, &mut client);
+    assert_close_landing_and_push(&store, &mut client);
     fold_stable(&mut client, "after gate/landing/close/push");
+}
+
+fn assert_close_landing_and_push(store: &PostgresStore, client: &mut Client) {
+    let m_done = gate_mission(store, "done_m", "/srv/done.git", "review");
+    let t_done = deliver_and_report(store, m_done, "wd");
+    store.task_review(t_done, true, "", None).unwrap();
+    accept_gated(store, t_done, 0, "c1", 1);
+    store.mission_close(m_done, "done", "complete").unwrap();
+    assert_eq!(task_state(client, t_done), "landing");
+    for _ in 0..3 {
+        store.integrator_record(&json!({"type": "task.gated", "id": t_done, "revision": 0, "verdict": "stale", "base": "b1", "candidate": "c1", "reason": "moved"})).unwrap();
+    }
+    assert_eq!(task_state(client, t_done), "cancelled");
+
+    let m_drop = gate_mission(store, "drop_m", "/srv/drop.git", "review");
+    let t_drop = deliver_and_report(store, m_drop, "wdr");
+    store.task_review(t_drop, true, "", None).unwrap();
+    accept_gated(store, t_drop, 0, "c1", 1);
+    store.mission_close(m_drop, "dropped", "drop").unwrap();
+    assert_eq!(task_state(client, t_drop), "cancelled");
+    assert!(store.landing_hold(t_drop).unwrap().is_none());
+    assert!(
+        store
+            .integrator_record(
+                &json!({"type": "task.landed", "id": t_drop, "from": "b1", "to": "c1"})
+            )
+            .is_err()
+    );
+
+    let head = "e".repeat(40);
+    let req = store
+        .source_push_request(
+            "/srv/shared.git",
+            &head,
+            &format!("refs/spawn-owner/{head}"),
+            &PushRequest::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .source_pushes_pending()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    store.integrator_record(&json!({"type": "source.moved", "source": "/srv/shared.git", "from": "c2", "to": head, "request": req})).unwrap();
+    assert!(
+        store
+            .source_pushes_pending()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -368,30 +340,16 @@ fn control_objective_workers_and_history_contract() {
     let m = store
         .mission_add("rsi-obj", &json!(["/srv/obj.git"]), "human")
         .unwrap();
-    // Workers must be 1..=128.
+    let cfg = |w: i32| json!({"backlog": "/obj/backlog.md", "resident": "rsi", "workers": w});
     for bad in [0, 129] {
         assert!(
             store
-                .mission_configure(
-                    m,
-                    Some("/scenarios"),
-                    "gate",
-                    None,
-                    Some(&json!({"backlog": "/obj/backlog.md", "resident": "rsi", "workers": bad})),
-                    &[]
-                )
+                .mission_configure(m, Some("/scenarios"), "gate", None, Some(&cfg(bad)), &[])
                 .is_err()
         );
     }
     store
-        .mission_configure(
-            m,
-            Some("/scenarios"),
-            "gate",
-            None,
-            Some(&json!({"backlog": "/obj/backlog.md", "resident": "rsi", "workers": 2})),
-            &[],
-        )
+        .mission_configure(m, Some("/scenarios"), "gate", None, Some(&cfg(2)), &[])
         .unwrap();
 
     let t1 = store
@@ -401,7 +359,6 @@ fn control_objective_workers_and_history_contract() {
         .objective_assign(m, 11, Some("/s/011.sh"), "Obj 11")
         .unwrap();
     assert_ne!(t1, t2);
-    // Third in-flight task exceeds workers=2.
     assert!(
         store
             .objective_assign(m, 12, Some("/s/012.sh"), "Obj 12")
@@ -409,12 +366,7 @@ fn control_objective_workers_and_history_contract() {
     );
     store.task_delivered(t1, 1).unwrap();
     store.task_reported(t1, "done").unwrap();
-    store
-        .integrator_record(&json!({
-            "type": "task.gated", "id": t1, "revision": 0, "verdict": "rejected",
-            "base": "b1", "candidate": "c1", "reason": "scenario failed"
-        }))
-        .unwrap();
+    store.integrator_record(&json!({"type": "task.gated", "id": t1, "revision": 0, "verdict": "rejected", "base": "b1", "candidate": "c1", "reason": "scenario failed"})).unwrap();
     assert_eq!(
         store
             .objective_missions()
@@ -425,7 +377,9 @@ fn control_objective_workers_and_history_contract() {
         1
     );
     let hist = store.objective_history(m, 10, 20).unwrap();
-    assert_eq!(hist[0]["task"], t1);
-    assert_eq!(hist[0]["verdict"], "rejected");
+    assert_eq!(
+        (&hist[0]["task"], &hist[0]["verdict"]),
+        (&json!(t1), &json!("rejected"))
+    );
     fold_stable(&mut client, "after objective workers");
 }

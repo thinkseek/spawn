@@ -1,16 +1,5 @@
-//! SIGHUP for the gateway (Layer 1, the unit's `ExecReload=`): the file the
-//! unit's `EnvironmentFile=` names (`SPAWN_RELOAD_FILE`) is read again, its
-//! values over the process's environment, and parsed as at start
-//! ([`crate::config::Config`]). The pacing allowances
-//! ([`crate::limits::Rates`]) are swapped in place; any other setting that
-//! changed (the login's URL, the primary's key, the address, the workers:
-//! [`crate::config::Config::immutable_changes`]) refuses the whole
-//! reload, and what is in force stays, as it does when the file cannot be
-//! read or a value does not parse. Each outcome is one journal line naming
-//! settings only, never a value.
-//!
-//! Reloads run on a thread of their own (`watch`): reading the file can
-//! stall, and the thread that drains on SIGTERM never waits for it.
+//! SIGHUP reload watcher swapping [`crate::limits::Rates`] in place while
+//! refusing changes to restart-only settings.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,40 +13,47 @@ use spawn_host::systemd::{Notice, Notify};
 use crate::config::{Config, ConfigError, ENV_API_PER_WINDOW, ENV_ARTIFACT_PER_WINDOW};
 use crate::gateway::Gateway;
 
-/// How often the reload thread looks at its flags.
 const LOOK: Duration = Duration::from_millis(100);
 
-/// How one reload ended.
+/// Result of one SIGHUP reload attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Swapped in: the generation now in force, and the settings changed.
+    /// Allowances swapped in place.
     Reloaded {
-        /// Reloads swapped in since start: 1 for the first.
+        /// Reload generation count (starting at 1).
         generation: u64,
-        /// The variables whose values changed.
+        /// Env var names whose values changed.
         keys: Vec<&'static str>,
     },
-    /// Settings only a restart changes were changed: nothing is swapped.
+    /// Restart-only settings changed; reload refused.
     Refused {
-        /// The variables that changed.
+        /// Restart-only env var names that differed.
         keys: Vec<&'static str>,
     },
-    /// The file could not be read, or a value does not parse: nothing is
-    /// swapped.
+    /// File read or config parse error; previous settings kept.
     Failed {
-        /// What a start would say of it (never a secret).
+        /// Diagnostic reason (never contains secrets).
         reason: String,
     },
 }
 
 impl Outcome {
-    /// The journal's line: settings by name, never a value.
+    /// Formats the journal/sd_notify line naming only keys, never values.
     pub fn line(&self) -> String {
+        let names = |keys: &[&str]| {
+            if keys.is_empty() {
+                "none".to_string()
+            } else {
+                keys.join(",")
+            }
+        };
         match self {
-            Self::Reloaded { generation, keys } => format!(
-                "config.reloaded generation={generation} keys={}",
-                names(keys)
-            ),
+            Self::Reloaded { generation, keys } => {
+                format!(
+                    "config.reloaded generation={generation} keys={}",
+                    names(keys)
+                )
+            }
             Self::Refused { keys } => format!(
                 "config.reload_refused keys={} (a restart changes them; the settings in force stay)",
                 names(keys)
@@ -69,19 +65,7 @@ impl Outcome {
     }
 }
 
-/// Variable names for the journal; `none` for no variable.
-fn names(keys: &[&str]) -> String {
-    if keys.is_empty() {
-        "none".to_string()
-    } else {
-        keys.join(",")
-    }
-}
-
-/// The `NAME=value` lines of the reload file (`path`), in
-/// [`spawn_host::env_file`]'s narrow grammar, never sourced: a line systemd
-/// could read otherwise fails the reload. The error names
-/// `SPAWN_RELOAD_FILE` and the rule, never the file's path.
+/// Reads `SPAWN_RELOAD_FILE` in [`spawn_host::env_file`]'s strict `NAME=value` grammar.
 pub fn read_file(path: Option<&Path>) -> Result<BTreeMap<String, String>, String> {
     let path = path.ok_or_else(|| {
         "SPAWN_RELOAD_FILE is not set: there is no file to read again".to_string()
@@ -89,15 +73,15 @@ pub fn read_file(path: Option<&Path>) -> Result<BTreeMap<String, String>, String
     spawn_host::env_file::read(path).map_err(|rule| format!("SPAWN_RELOAD_FILE {rule}"))
 }
 
-/// The configuration in force and the reloads swapped in since start.
+/// Active configuration and reload generation counter.
 pub struct Live {
-    /// The configuration in force: a reload swaps its allowances.
+    /// Active gateway configuration.
     pub config: Config,
     generation: u64,
 }
 
 impl Live {
-    /// At start: `config` is in force, no reload swapped in yet.
+    /// Initializes live config state at generation 0.
     pub fn new(config: Config) -> Self {
         Self {
             config,
@@ -105,9 +89,7 @@ impl Live {
         }
     }
 
-    /// Apply `next` (the configuration a reload parsed) to `gateway`: the
-    /// allowances are swapped, in the gateway and in the configuration in
-    /// force, only when nothing else changed.
+    /// Applies parsed reload `next` to `gateway` iff only rate allowances changed.
     pub fn apply(&mut self, next: Result<Config, ConfigError>, gateway: &Gateway) -> Outcome {
         let next = match next {
             Ok(next) => next,
@@ -117,23 +99,22 @@ impl Live {
                 };
             }
         };
-        let current = &mut self.config;
-        let refused = current.immutable_changes(&next);
+        let refused = self.config.immutable_changes(&next);
         if !refused.is_empty() {
             return Outcome::Refused { keys: refused };
         }
         let keys = [
-            (ENV_API_PER_WINDOW, current.rates.api != next.rates.api),
+            (ENV_API_PER_WINDOW, self.config.rates.api != next.rates.api),
             (
                 ENV_ARTIFACT_PER_WINDOW,
-                current.rates.artifact != next.rates.artifact,
+                self.config.rates.artifact != next.rates.artifact,
             ),
         ]
         .into_iter()
-        .filter_map(|(key, changed)| changed.then_some(key))
+        .filter_map(|(k, changed)| changed.then_some(k))
         .collect();
         gateway.set_rates(next.rates);
-        current.rates = next.rates;
+        self.config.rates = next.rates;
         self.generation += 1;
         Outcome::Reloaded {
             generation: self.generation,
@@ -142,11 +123,7 @@ impl Live {
     }
 }
 
-/// Reload `live` on each SIGHUP (`hangup` set; two before one look are
-/// one) on a thread of its own, `gateway-reload`, until `stop` is set: the
-/// manager is told (`RELOADING=1`, then `READY=1` with the outcome's line)
-/// and the line goes to the journal. `parse` is the configuration of the
-/// process's environment with the file's values over it.
+/// Spawns the `gateway-reload` thread handling `hangup` until `stop` is raised.
 pub fn watch(
     mut live: Live,
     gateway: Arc<Gateway>,
