@@ -439,6 +439,7 @@ fn overlay_remote_row(row: &mut Value, remote: &Value, job: &Value) {
         row["engine"] = remote["engine"].clone();
         row["activity"]["last_event_at_ms"] = json!(since);
         if remote["state"] == "queued" {
+            row["live"] = json!(true);
             row["status"] = json!({"kind":"queued", "since_ms":since});
         } else {
             row["live"] = json!(true);
