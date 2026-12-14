@@ -408,7 +408,7 @@ mod tests {
             agent_id: "agent_supervisor".to_string(),
             live: true,
             execution_id: Some("exec_9".to_string()),
-            watched: true,
+            watch: crate::dispatch::BridgeWatch::Watched,
             end_cause: None,
             observation: Some(Observation {
                 ambiguity: Some(Ambiguity::TurnStoppedIdle),
@@ -424,7 +424,7 @@ mod tests {
             observation_at_ms: Some(NOW - 5_000),
             evidence_seq: Some(9),
             episode: Some(1),
-            open_command: false,
+            command_state: crate::dispatch::DispatchCommandState::Idle,
             dispatched: Vec::new(),
             told: std::collections::BTreeSet::new(),
             last_delivery: None,
@@ -509,7 +509,7 @@ mod tests {
         flying.succeeded = None;
         flying.finished_at_ms = None;
         let mut in_flight = supervisor(Some(&earlier()), vec![flying]);
-        in_flight.open_command = true;
+        in_flight.command_state = crate::dispatch::DispatchCommandState::Open;
         assert_eq!(super::order(&in_flight, &new), None);
     }
 
@@ -528,7 +528,7 @@ mod tests {
     fn a_busy_or_unjudged_supervisor_waits_for_its_idle_prompt() {
         let new = deployed();
         let mut busy = supervisor(Some(&earlier()), Vec::new());
-        busy.open_command = true;
+        busy.command_state = crate::dispatch::DispatchCommandState::Open;
         assert_eq!(order(&busy, &new), None);
         let mut stale = supervisor(Some(&earlier()), Vec::new());
         stale.evidence_seq = Some(12);

@@ -85,7 +85,7 @@ fn a_report_is_collected_after_the_turns_end_with_its_checkpoint() {
         "a model's answer is written for every new situation: a stale one waits for the next"
     );
     let mut open = rows[0].clone();
-    open.open_command = true;
+    open.command_state = crate::dispatch::DispatchCommandState::Open;
     assert_eq!(open.report_blocker(), Some("command in flight"));
     assert!(report_due(&task, &[open]).is_none(), "a command in flight");
     let mut gone = rows[0].clone();

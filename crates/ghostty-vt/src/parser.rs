@@ -125,6 +125,29 @@ impl Row {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum G0Charset {
+    #[default]
+    Ascii,
+    LineDrawing,
+}
+
+impl Serialize for G0Charset {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(*self == Self::LineDrawing)
+    }
+}
+
+impl<'de> Deserialize<'de> for G0Charset {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(if bool::deserialize(deserializer)? {
+            Self::LineDrawing
+        } else {
+            Self::Ascii
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(crate) struct CursorState {
     pub col: usize,
@@ -132,7 +155,8 @@ pub(crate) struct CursorState {
     pub style: Style,
     pub origin_mode: bool,
     pub wrap_next: bool,
-    pub g0_line_drawing: bool,
+    #[serde(rename = "g0_line_drawing")]
+    pub g0_charset: G0Charset,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,7 +326,7 @@ impl BufferState {
     }
 
     fn put_grapheme(&mut self, ch: char, auto_wrap: bool, record_scrollback: bool) {
-        let ch = if self.cursor.g0_line_drawing {
+        let ch = if self.cursor.g0_charset == G0Charset::LineDrawing {
             map_dec_special_graphics(ch)
         } else {
             ch
@@ -499,7 +523,7 @@ fn render_grid_vt(
                 format_args!("\x1b[{};{}r", scroll_top + 1, scroll_bottom + 1),
             );
         }
-        if cursor.g0_line_drawing {
+        if cursor.g0_charset == G0Charset::LineDrawing {
             out.extend_from_slice(b"\x1b(0");
         } else {
             out.extend_from_slice(b"\x1b(B");
@@ -700,11 +724,16 @@ pub(crate) struct EmulatorSnapshot {
 
 pub(crate) const SNAPSHOT_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveScreen {
+    Primary,
+    Alternate { mode: u16 },
+}
+
 pub(crate) struct Engine {
     pub cols: u16,
     pub rows: u16,
-    pub alt_active: bool,
-    pub alt_mode: u16,
+    pub active_screen: ActiveScreen,
     pub primary: BufferState,
     pub alternate: BufferState,
     pub dec_modes: BTreeSet<u16>,
@@ -725,6 +754,10 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
+    pub(crate) const fn is_alt_active(&self) -> bool {
+        matches!(self.active_screen, ActiveScreen::Alternate { .. })
+    }
+
     pub(crate) fn new(
         cols: u16,
         rows: u16,
@@ -743,8 +776,7 @@ impl Engine {
         Self {
             cols,
             rows,
-            alt_active: false,
-            alt_mode: 0,
+            active_screen: ActiveScreen::Primary,
             primary: BufferState::new(cols, rows, scrollback_bytes),
             alternate: BufferState::new(cols, rows, 0),
             dec_modes,
@@ -771,8 +803,13 @@ impl Engine {
         Self {
             cols: snap.cols,
             rows: snap.rows,
-            alt_active: snap.alt_active,
-            alt_mode: snap.alt_mode,
+            active_screen: if snap.alt_active {
+                ActiveScreen::Alternate {
+                    mode: snap.alt_mode,
+                }
+            } else {
+                ActiveScreen::Primary
+            },
             primary,
             alternate: snap.alternate,
             dec_modes: snap.dec_modes,
@@ -794,12 +831,16 @@ impl Engine {
     }
 
     pub(crate) fn to_snapshot(&self) -> EmulatorSnapshot {
+        let (alt_active, alt_mode) = match self.active_screen {
+            ActiveScreen::Primary => (false, 0),
+            ActiveScreen::Alternate { mode } => (true, mode),
+        };
         EmulatorSnapshot {
             version: SNAPSHOT_VERSION,
             cols: self.cols,
             rows: self.rows,
-            alt_active: self.alt_active,
-            alt_mode: self.alt_mode,
+            alt_active,
+            alt_mode,
             primary: self.primary.clone(),
             alternate: self.alternate.clone(),
             dec_modes: self.dec_modes.clone(),
@@ -818,7 +859,7 @@ impl Engine {
     }
 
     pub(crate) fn active(&self) -> &BufferState {
-        if self.alt_active {
+        if self.is_alt_active() {
             &self.alternate
         } else {
             &self.primary
@@ -826,7 +867,7 @@ impl Engine {
     }
 
     pub(crate) fn active_mut(&mut self) -> &mut BufferState {
-        if self.alt_active {
+        if self.is_alt_active() {
             &mut self.alternate
         } else {
             &mut self.primary
@@ -952,7 +993,7 @@ impl Engine {
 
     fn emit_ground_char(&mut self, ch: char) {
         let auto_wrap = self.dec_mode(7);
-        let alt = self.alt_active;
+        let alt = self.is_alt_active();
         match ch {
             '\x00' | '\x07' => {}
             '\x08' => {
@@ -1014,12 +1055,12 @@ impl Engine {
                 self.cancel_escape_to_ground();
             }
             b'D' => {
-                let alt = self.alt_active;
+                let alt = self.is_alt_active();
                 self.active_mut().newline(!alt);
                 self.cancel_escape_to_ground();
             }
             b'E' => {
-                let alt = self.alt_active;
+                let alt = self.is_alt_active();
                 let buf = self.active_mut();
                 buf.cursor.col = 0;
                 buf.newline(!alt);
@@ -1046,7 +1087,11 @@ impl Engine {
     fn push_escape_intermediate_byte(&mut self, inter: u8, b: u8) {
         self.record_pending(b);
         if inter == b'(' {
-            self.active_mut().cursor.g0_line_drawing = b == b'0';
+            self.active_mut().cursor.g0_charset = if b == b'0' {
+                G0Charset::LineDrawing
+            } else {
+                G0Charset::Ascii
+            };
         }
         self.cancel_escape_to_ground();
     }
@@ -1133,8 +1178,7 @@ impl Engine {
         let sb = self.primary.max_scrollback_bytes;
         self.primary = BufferState::new(self.cols, self.rows, sb);
         self.alternate = BufferState::new(self.cols, self.rows, 0);
-        self.alt_active = false;
-        self.alt_mode = 0;
+        self.active_screen = ActiveScreen::Primary;
         self.dec_modes.clear();
         self.dec_modes.insert(7);
         self.dec_modes.insert(25);
@@ -1146,12 +1190,12 @@ impl Engine {
     }
 
     fn soft_reset(&mut self) {
-        let alt = self.alt_active;
+        let alt = self.is_alt_active();
         let buf = self.active_mut();
         buf.cursor.style = Style::default();
         buf.cursor.origin_mode = false;
         buf.cursor.wrap_next = false;
-        buf.cursor.g0_line_drawing = false;
+        buf.cursor.g0_charset = G0Charset::Ascii;
         buf.saved_cursor = None;
         buf.reset_margins();
         self.dec_modes.insert(7);
@@ -1163,15 +1207,13 @@ impl Engine {
     }
 
     fn enter_alt_screen(&mut self, mode: u16) {
-        self.alt_mode = mode;
         if mode == 1049 {
             self.primary.saved_cursor = Some(self.primary.cursor);
         }
-        if !self.alt_active {
-            self.alt_active = true;
-            if matches!(mode, 1047 | 1049) {
-                self.alternate = BufferState::new(self.cols, self.rows, 0);
-            }
+        let was_primary = self.active_screen == ActiveScreen::Primary;
+        self.active_screen = ActiveScreen::Alternate { mode };
+        if was_primary && matches!(mode, 1047 | 1049) {
+            self.alternate = BufferState::new(self.cols, self.rows, 0);
         }
         self.dec_modes.insert(mode);
     }
@@ -1180,9 +1222,8 @@ impl Engine {
         self.dec_modes.remove(&47);
         self.dec_modes.remove(&1047);
         self.dec_modes.remove(&1049);
-        if self.alt_active {
-            self.alt_active = false;
-            self.alt_mode = 0;
+        if self.is_alt_active() {
+            self.active_screen = ActiveScreen::Primary;
             if mode == 1049
                 && let Some(saved) = self.primary.saved_cursor
             {
@@ -1347,7 +1388,7 @@ impl Engine {
     }
 
     fn dispatch_standard_csi(&mut self, params: &[u16], final_byte: u8) {
-        let alt = self.alt_active;
+        let alt = self.is_alt_active();
         let p0 = params.first().copied().unwrap_or(0);
         let p1 = params.get(1).copied().unwrap_or(0);
         if matches!(

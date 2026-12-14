@@ -76,7 +76,7 @@ fn stealable(work: &Work, task: &TaskRow) -> bool {
     task.kind == "resident"
         && task.state == TaskState::Assigned
         && task.revisions == 0
-        && !task.pinned
+        && task.pin == crate::deliver::TaskPin::Unpinned
         && matches!(task.mission_state.as_str(), "open" | "active")
         && !task.mission_halted
         && !work.paused(task.mission_id)
@@ -221,7 +221,7 @@ mod tests {
             reassigned_as: None,
             reassigned_to_session: None,
             restart: None,
-            pinned: false,
+            pin: crate::deliver::TaskPin::Unpinned,
             preset_id: None,
             preset_engine: None,
             preset_model_label: None,
@@ -293,7 +293,7 @@ mod tests {
             resident("sol", Some("other"), "approved"),
             resident("una", None, "approved"),
         ];
-        work.tasks[1].pinned = true;
+        work.tasks[1].pin = crate::deliver::TaskPin::Pinned;
         work.tasks[2].revisions = 1;
         work.tasks[3].kind = "ephemeral".to_string();
         // cid holds a task of its own, assigned: not idle.

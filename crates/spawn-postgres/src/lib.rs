@@ -364,8 +364,8 @@ pub use remote_jobs::{
 pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;
 pub use sessions::{
-    ExecutionRow, Freshness, LivenessFacts, LogEntry, OpenTool, SessionLatest, SessionState,
-    TimelineEntry,
+    ExecutionRow, Freshness, LivenessFacts, LogEntry, NativeSessionBinding, OpenTool,
+    SessionCommandState, SessionLatest, SessionState, TimelineEntry,
 };
 pub use task_recovery::{ScheduledRecoveryTask, UsageReportFault};
 pub use wake::{

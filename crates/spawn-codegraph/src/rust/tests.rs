@@ -16,9 +16,9 @@ fn use_trees_expand_with_aliases_globs_and_self() {
         .map(|u| {
             (
                 u.segments.join("::"),
-                u.name.clone(),
-                u.glob,
-                u.public,
+                u.named().map(str::to_owned),
+                u.is_glob(),
+                u.is_public(),
                 u.line,
             )
         })

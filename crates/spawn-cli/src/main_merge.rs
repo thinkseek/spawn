@@ -239,7 +239,7 @@ pub(crate) fn may_merge(facts: Option<&Facts>) -> Result<(), String> {
     let Some(facts) = facts else {
         return Err("its session has no facts yet".to_string());
     };
-    if facts.open_command {
+    if facts.has_open_command() {
         return Err("a command is in flight in its session".to_string());
     }
     if facts.stopping() {
@@ -1347,7 +1347,7 @@ mod tests {
         assert_eq!(may_merge(Some(&idle)), Ok(()));
 
         let mut typing = idle_worker();
-        typing.open_command = true;
+        typing.command_state = crate::dispatch::DispatchCommandState::Open;
         assert!(may_merge(Some(&typing)).is_err(), "an input in flight");
 
         let mut working = idle_worker();
@@ -1381,7 +1381,7 @@ mod tests {
         ended.live = false;
         ended.observation = None;
         assert_eq!(may_merge(Some(&ended)), Ok(()), "no execution runs");
-        ended.open_command = true;
+        ended.command_state = crate::dispatch::DispatchCommandState::Open;
         assert!(may_merge(Some(&ended)).is_err(), "a resume in flight");
 
         assert!(may_merge(None).is_err(), "no facts: not known idle");

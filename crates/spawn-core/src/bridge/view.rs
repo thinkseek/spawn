@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::active::Active;
-use super::steps_state::{Inputs, Press, Steps, Typing, after};
+use super::steps_state::{Inputs, Press, Steps, Typing, TypingStep, after};
 use crate::event::{
     CheckpointReason, CommandStep, EventKind, EventRecord, GlobalPosition, LaunchSummary,
     ModelProfile, NewEvent, Source,
@@ -158,9 +158,9 @@ impl SessionView {
                             steps.released = true;
                         }
                     }
-                    CommandStep::Typing => steps.typing_at = Some(record.position),
+                    CommandStep::Typing => steps.typing.record_typing(record.position),
                     CommandStep::Typed => {
-                        steps.typed = true;
+                        steps.typing.record_typed();
                         self.last_effect = Some(record.position);
                         if let Some(execution) = event.execution_id.clone() {
                             self.inputs.typed = Some((execution, record.position, *command_id));
@@ -241,10 +241,10 @@ impl SessionView {
         let Some(steps) = self.steps.get(&command) else {
             return Typing::Due;
         };
-        match steps.typing_at {
-            _ if steps.typed => Typing::Done,
-            None => Typing::Due,
-            Some(at) => {
+        match steps.typing {
+            TypingStep::Typed { .. } => Typing::Done,
+            TypingStep::Due => Typing::Due,
+            TypingStep::TypingAt(at) => {
                 let arrived = self
                     .last_message
                     .as_ref()

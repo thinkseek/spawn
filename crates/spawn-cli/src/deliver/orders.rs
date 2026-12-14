@@ -91,7 +91,7 @@ fn delivery(
         // A worker whose stop is under way (a model switch's included) gets
         // nothing typed: the stop is pursued, and escalated if it keeps
         // failing ([`crate::dispatch`]), whatever its judgement says.
-        Some(facts) if facts.open_command || facts.stopping() => None,
+        Some(facts) if facts.has_open_command() || facts.stopping() => None,
         // A revision answers the worker's own report, which may have asked
         // a question (judged BLOCKED): a stopped turn is enough. New work
         // waits for a worker that is not blocked, unless what it asked about
@@ -194,7 +194,7 @@ pub(crate) fn next_due(work: &Work, rows: &[Facts], now_ms: i64) -> Option<i64> 
         let Some(found) = facts.get(cancelled.session_id.as_str()).copied() else {
             continue;
         };
-        if found.open_command || found.stopping() || found.live {
+        if found.has_open_command() || found.stopping() || found.live {
             continue;
         }
         let prefix = cancelled.notice_prefix();
@@ -457,7 +457,7 @@ pub(super) fn reassign_held(task: &TaskRow, facts: &BTreeMap<&str, &Facts>) -> b
 /// whatever restart it records: no session here runs it.
 fn restart_order(task: &TaskRow, restart: &Restart, facts: &Facts) -> Option<Order> {
     let resume = restart_key(task.id, restart.n);
-    if task.is_a_nodes_work() || facts.sent(&resume).is_some() || facts.open_command {
+    if task.is_a_nodes_work() || facts.sent(&resume).is_some() || facts.has_open_command() {
         return None;
     }
     if facts.live {

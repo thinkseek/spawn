@@ -53,7 +53,8 @@ use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
 use spawn_core::mission::TaskState;
 use spawn_core::port::CommandQueue;
 use spawn_postgres::{
-    DEFAULT_NODE_LOST_MS, LivenessFacts, NodeStatus, NodeV1, PostgresStore, ResidentToKeep,
+    DEFAULT_NODE_LOST_MS, LivenessFacts, NativeSessionBinding, NodeStatus, NodeV1, PostgresStore,
+    ResidentToKeep, SessionCommandState,
 };
 
 use crate::config::spawn_program;
@@ -99,7 +100,8 @@ pub(crate) enum Revive {
 /// outage to repair.
 pub(crate) fn decide(facts: &LivenessFacts, now_ms: i64) -> Revive {
     let stopped = matches!(facts.last_kind.as_deref(), Some("stop" | "discard"));
-    if facts.recovered || facts.open_command || facts.live || stopped {
+    if facts.recovered || facts.command_state == SessionCommandState::Open || facts.live || stopped
+    {
         return Revive::Nothing;
     }
     if facts.failures > 0 {
@@ -114,7 +116,7 @@ pub(crate) fn decide(facts: &LivenessFacts, now_ms: i64) -> Revive {
     if facts.execution_id.is_none() && facts.failures == 0 {
         return Revive::Start { handoff: false };
     }
-    if facts.native_bound && facts.failures < RESUME_ATTEMPTS {
+    if facts.native_session == NativeSessionBinding::Bound && facts.failures < RESUME_ATTEMPTS {
         return Revive::Resume;
     }
     Revive::Start { handoff: true }
@@ -135,7 +137,7 @@ fn pause_ms(failures: u32) -> i64 {
 pub(crate) fn next_due(facts: &LivenessFacts, now_ms: i64) -> Option<i64> {
     if facts.recovered
         || matches!(facts.last_kind.as_deref(), Some("stop" | "discard"))
-        || facts.open_command
+        || facts.command_state == SessionCommandState::Open
         || facts.live
         || facts.failures == 0
     {
@@ -1013,7 +1015,9 @@ mod tests {
         cluster_capacity, decide, next_due, resume_with_capacity, revival_engine,
     };
     use serde_json::json;
-    use spawn_postgres::{LivenessFacts, NodeStatus, NodeV1};
+    use spawn_postgres::{
+        LivenessFacts, NativeSessionBinding, NodeStatus, NodeV1, SessionCommandState,
+    };
 
     /// The hash a start records names the text it gave: the same text, the
     /// same hash, on any host and build; any change to it (the program it
@@ -1302,12 +1306,12 @@ work.",
 
     fn facts() -> LivenessFacts {
         LivenessFacts {
-            open_command: false,
+            command_state: SessionCommandState::Idle,
             execution_id: Some("exec_3".to_string()),
             live: false,
             cause: Some("lost".to_string()),
             last_kind: Some("resume".to_string()),
-            native_bound: true,
+            native_session: NativeSessionBinding::Bound,
             failures: 0,
             last_failure_ms: None,
             engine: None,
@@ -1361,7 +1365,7 @@ work.",
         };
         assert_eq!(decide(&live, 0), Revive::Nothing);
         let busy = LivenessFacts {
-            open_command: true,
+            command_state: SessionCommandState::Open,
             ..facts()
         };
         assert_eq!(decide(&busy, 0), Revive::Nothing);
@@ -1371,7 +1375,7 @@ work.",
     fn the_first_start_has_no_handoff() {
         let fresh = LivenessFacts {
             execution_id: None,
-            native_bound: false,
+            native_session: NativeSessionBinding::Unbound,
             ..facts()
         };
         assert_eq!(decide(&fresh, 0), Revive::Start { handoff: false });
@@ -1443,7 +1447,7 @@ work.",
     #[test]
     fn nothing_to_resume_means_a_handoff() {
         let unbound = LivenessFacts {
-            native_bound: false,
+            native_session: NativeSessionBinding::Unbound,
             ..facts()
         };
         assert_eq!(decide(&unbound, 0), Revive::Start { handoff: true });
@@ -1502,7 +1506,7 @@ work.",
         };
         assert_eq!(next_due(&live, 0), None, "a live session waits for nothing");
         let busy = LivenessFacts {
-            open_command: true,
+            command_state: SessionCommandState::Open,
             ..failed(2)
         };
         assert_eq!(next_due(&busy, 0), None);

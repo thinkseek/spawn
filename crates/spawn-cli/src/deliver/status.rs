@@ -15,7 +15,7 @@ use crate::dispatch::Facts;
 /// waits for on the worker. `settled`: as there.
 fn held(task: &TaskRow, found: Option<&Facts>, settled: bool) -> Option<String> {
     let facts = found?;
-    if facts.open_command {
+    if facts.has_open_command() {
         return Some("a command is in flight in its session".to_string());
     }
     if facts.stopping() {

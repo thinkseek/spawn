@@ -3072,7 +3072,7 @@ mod tests {
         assert!(idle_drain_wake_with(&idle, &signals, 0, "spawn", overdue).is_none());
         // A command in flight means the supervisor is busy, not idle.
         let mut busy = idle_supervisor_facts(Vec::new());
-        busy.open_command = true;
+        busy.command_state = crate::dispatch::DispatchCommandState::Open;
         assert_eq!(
             idle_drain_with(&busy, &signals, DRAIN_BASE_MS, overdue, "spawn"),
             IdleDrainReminder::Suppressed {}

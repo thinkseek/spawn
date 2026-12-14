@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(give(&mut plan, &[facts], || Ok(view())), None);
         assert_eq!(plan.orders, vec![charter]);
         let mut busy = supervisor(Some(77), &[]);
-        busy.open_command = true;
+        busy.command_state = crate::dispatch::DispatchCommandState::Open;
         assert_eq!(due(&busy), None);
         let mut plan = Plan::default();
         let line = give(&mut plan, &[supervisor(Some(77), &[])], || {

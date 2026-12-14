@@ -67,16 +67,37 @@ fn sync_all(store: &PostgresStore) -> Fallible<()> {
     Ok(())
 }
 
-/// One mission on a source: its row, snapshot row, pending sync task and
-/// whether that is in flight.
+/// State of a member mission's pending feature-map sync task.
+enum PendingSync<'a> {
+    None,
+    /// Task exists and is no longer in flight (`landed`, `cancelled`, or
+    /// `accepted` on an ungated mission).
+    Settled(&'a Value),
+    /// Task is still running (or `accepted` awaiting a gate).
+    InFlight(&'a Value),
+}
+
+impl<'a> PendingSync<'a> {
+    const fn task(&self) -> Option<&'a Value> {
+        match *self {
+            Self::None => None,
+            Self::Settled(task) | Self::InFlight(task) => Some(task),
+        }
+    }
+
+    const fn is_in_flight(&self) -> bool {
+        matches!(self, Self::InFlight(_))
+    }
+}
+
+/// One mission on a source: its row, snapshot row, and pending sync task state.
 struct Member<'a> {
     id: i64,
     mission: &'a Value,
     row: &'a Value,
     blocked: bool,
     gated: bool,
-    pending: Option<&'a Value>,
-    in_flight: bool,
+    pending: PendingSync<'a>,
 }
 
 /// Sync the `members` (mission, snapshot row, blocked) whose source is
@@ -94,7 +115,7 @@ fn sync_source(
         .collect();
     let source_has_gated = members.iter().any(|m| m.gated);
     for m in members.iter().filter(|m| !m.blocked) {
-        let Some(task) = m.pending else {
+        let Some(task) = m.pending.task() else {
             continue;
         };
         let synced = m.row["sync_commit"].as_str();
@@ -106,7 +127,7 @@ fn sync_source(
             };
             println!("integrate: feature sync: task {}: {said}", task["id"]);
         }
-        if !m.in_flight {
+        if !m.pending.is_in_flight() {
             store.feature_map_sync_mark(m.id, synced, None, attempts(m.row)?)?;
         }
     }
@@ -143,7 +164,7 @@ fn sync_source(
             backlog.as_ref(),
         )?;
     }
-    let source_in_flight = members.iter().any(|m| m.in_flight);
+    let source_in_flight = members.iter().any(|m| m.pending.is_in_flight());
     let source_synced_head = members
         .iter()
         .any(|m| m.row["sync_commit"].as_str() == Some(&head));
@@ -166,11 +187,20 @@ fn sync_source(
 fn member<'a>(mission: &'a Value, row: &'a Value, blocked: bool) -> Member<'a> {
     let gated = !mission["gate"].is_null();
     let tasks = mission["tasks"].as_array().map_or(&[][..], Vec::as_slice);
-    let pending = tasks.iter().find(|t| t["id"] == row["sync_task"]);
-    // In flight until landed or cancelled; accepted work waits only for a gate.
-    let status = pending.map(|t| t["state"].as_str().unwrap_or("cancelled"));
-    let in_flight = !matches!(status, None | Some("landed" | "cancelled" | "accepted"))
-        || gated && status == Some("accepted");
+    let pending = match tasks.iter().find(|t| t["id"] == row["sync_task"]) {
+        None => PendingSync::None,
+        Some(task) => {
+            // In flight until landed or cancelled; accepted work waits only for a gate.
+            let status = task["state"].as_str().unwrap_or("cancelled");
+            let in_flight = !matches!(status, "landed" | "cancelled" | "accepted")
+                || (gated && status == "accepted");
+            if in_flight {
+                PendingSync::InFlight(task)
+            } else {
+                PendingSync::Settled(task)
+            }
+        }
+    };
     let id = mission["id"].as_i64().unwrap_or_default();
     Member {
         id,
@@ -179,7 +209,6 @@ fn member<'a>(mission: &'a Value, row: &'a Value, blocked: bool) -> Member<'a> {
         blocked,
         gated,
         pending,
-        in_flight,
     }
 }
 

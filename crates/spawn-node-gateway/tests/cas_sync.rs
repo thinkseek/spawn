@@ -39,7 +39,8 @@ use spawn_node_proto::cas_sync::{
 use spawn_node_proto::enroll::EnrollToken;
 use spawn_node_proto::heartbeat::Ack;
 use spawn_node_proto::recovery::{
-    HostHealth, NodeCandidate, RemoteCheckpointState, RemoteRecoveryPlan, plan_recovery,
+    HostHealth, NodeCandidate, NodeEligibility, RemoteCheckpointState, RemoteRecoveryPlan,
+    plan_recovery,
 };
 use spawn_node_proto::spec::NodeSpec;
 use spawn_node_proto::{
@@ -4971,9 +4972,11 @@ fn build_recovery_candidates(owner: &PostgresStore) -> Vec<NodeCandidate> {
             Some(NodeCandidate {
                 node_id: nid,
                 name: n.name,
-                status_active: matches!(n.status, NodeStatus::Active),
-                drained: n.drained,
-                degraded: n.degraded,
+                eligibility: NodeEligibility::from_flags(
+                    matches!(n.status, NodeStatus::Active),
+                    n.drained,
+                    n.degraded,
+                ),
                 spec,
                 warm_bases: n.warm_bases,
                 free_engine_slots: 2,

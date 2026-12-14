@@ -72,8 +72,16 @@ fn apply_mission(mission: &mut Mission, record: &Value) {
             // `gate` is a JSON string for a configured gate directory and
             // JSON null when the mission is review-only (or the gate was
             // taken away); an empty string counts as no gate.
-            mission.has_gate = record["gate"].as_str().is_some_and(|gate| !gate.is_empty());
-            mission.backlog = record["objectives"].is_object();
+            mission.gate = if record["gate"].as_str().is_some_and(|gate| !gate.is_empty()) {
+                super::state::MissionGate::Gated
+            } else {
+                super::state::MissionGate::ReviewOnly
+            };
+            mission.work_source = if record["objectives"].is_object() {
+                super::state::MissionWorkSource::Backlog
+            } else {
+                super::state::MissionWorkSource::Owner
+            };
         }
         "task.assigned" if mission.state == "open" => {
             mission.state = "active".to_string();
@@ -162,11 +170,11 @@ impl Monitor {
                 // `mission_add` leaves `gate` NULL; the table's accept
                 // default is `review`, and a `mission.configured` record is
                 // what establishes a gate.
-                has_gate: false,
+                gate: super::state::MissionGate::ReviewOnly,
                 closed_event: None,
-                backlog: false,
+                work_source: super::state::MissionWorkSource::Owner,
                 idle: None,
-                paused: false,
+                pause: super::state::MissionPause::Running,
             });
         }
         let Some(mission) = self.missions.get_mut(&id) else {
@@ -374,12 +382,12 @@ impl Monitor {
             return;
         };
         if record["type"] == "mission.paused" {
-            mission.paused = true;
+            mission.pause = super::state::MissionPause::Paused;
             self.clear_idle(id, event_id, "mission.paused", out);
             return;
         }
-        let was_paused = mission.paused;
-        mission.paused = false;
+        let was_paused = mission.is_paused();
+        mission.pause = super::state::MissionPause::Running;
         if mission.idle.is_some() {
             mission.idle = Some((at_ms, event_id));
         }
@@ -660,8 +668,8 @@ times in a row)",
             let subject = format!("mission #{id}");
             let key = format!("mission_idle:{id}:{event_id}");
             if mission.closed()
-                || !mission.backlog
-                || mission.paused
+                || !mission.is_backlog()
+                || mission.is_paused()
                 || now.saturating_sub(since_ms) < bound
                 || self.in_work(*id)
                 || self.known.contains_key(&key)

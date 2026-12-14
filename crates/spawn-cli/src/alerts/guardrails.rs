@@ -354,7 +354,7 @@ impl Monitor {
     /// carries the samples since the hold plus two sample periods ago
     /// ([`crate::serve::core_lines::reading_with_samples`], objective 192).
     pub(super) fn start_guardrails(&mut self, now: i64) {
-        if self.guardrail_seeded {
+        if self.guardrail_seed == super::state::GuardrailSeed::Seeded {
             self.start_guardrails_with(now, || Pending::spawn(crate::serve::core_lines::reading));
         } else {
             let (period, _) = crate::core_lines_sample::every_ms_from_env();
@@ -621,10 +621,10 @@ impl Monitor {
         figures: &[Reading],
         lines: &mut Vec<String>,
     ) -> Option<(Value, i64)> {
-        if self.guardrail_seeded {
+        if self.guardrail_seed == super::state::GuardrailSeed::Seeded {
             return None;
         }
-        self.guardrail_seeded = true;
+        self.guardrail_seed = super::state::GuardrailSeed::Seeded;
         if let Some(error) = answer["recent_samples_error"].as_str() {
             lines.push(format!(
                 "alerts: the guardrails' samples: {}; each hold starts at this reading",

@@ -36,6 +36,20 @@ impl Binding {
     }
 }
 
+/// Whether the next Bridge pass should recapture the pane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum CaptureRetry {
+    #[default]
+    Idle,
+    NextPass,
+}
+
+impl CaptureRetry {
+    pub(super) const fn from_retry(retry: bool) -> Self {
+        if retry { Self::NextPass } else { Self::Idle }
+    }
+}
+
 /// The Bridge's own view of a running engine, rebuilt after a restart: read
 /// positions start at zero (event keys make a second read a no-op), and the
 /// last recorded screen is folded from the log.
@@ -49,7 +63,7 @@ pub(super) struct Follow {
     pub(super) unread_since: Option<i64>,
     /// Its last capture could not be recorded (one reading is not a fact, or
     /// it read [`ScreenState::Unknown`]): capture again next pass.
-    pub(super) again: bool,
+    pub(super) capture_retry: CaptureRetry,
     /// When a turn of this execution last ended in its transcript, by the
     /// Bridge's clock, while the screen has not yet shown the turn over (a
     /// reading that accepts input). The engine paints the prompt a moment
@@ -242,26 +256,54 @@ impl std::fmt::Debug for Killing {
 pub(super) const KILL_IN_LINE: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The watch on an execution's files ([`FileWatch`](crate::port::FileWatch)).
-#[derive(Debug, Clone)]
-pub(super) struct Watching {
-    /// Its files changed since the last read. A session read on every pass
-    /// keeps it set, so a read that left a line half-written or a checkpoint
-    /// uncommitted tries again next pass.
-    pub(super) dirty: bool,
-    /// No watch could be set on its files: they are read on every pass, as
-    /// before watches, and [`Watching::said`] says so once.
-    pub(super) poll: bool,
-    /// The fallback to reading on every pass was said.
-    pub(super) said: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Watching {
+    /// Files are watched by `FileWatch`; `dirty` marks unread changes (starts
+    /// `true` so the first pass reads).
+    Watched { dirty: bool },
+    /// Watch registration failed: files are read on every pass, and `said`
+    /// latches the one-time fallback warning.
+    Polling { dirty: bool, said: bool },
+}
+
+impl Watching {
+    pub(super) const fn is_polling(self) -> bool {
+        matches!(self, Self::Polling { .. })
+    }
+
+    pub(super) const fn is_dirty(self) -> bool {
+        match self {
+            Self::Watched { dirty } | Self::Polling { dirty, .. } => dirty,
+        }
+    }
+
+    pub(super) fn mark_dirty(&mut self) {
+        match self {
+            Self::Watched { dirty } | Self::Polling { dirty, .. } => *dirty = true,
+        }
+    }
+
+    pub(super) fn clear_dirty(&mut self) {
+        match self {
+            Self::Watched { dirty } | Self::Polling { dirty, .. } => *dirty = false,
+        }
+    }
+
+    /// Switch to polling mode and return `true` the first time (so the
+    /// fallback warning is emitted once).
+    pub(super) fn fallback_to_poll(&mut self) -> bool {
+        let already_said = matches!(*self, Self::Polling { said: true, .. });
+        *self = Self::Polling {
+            dirty: true,
+            said: true,
+        };
+        !already_said
+    }
 }
 
 impl Default for Watching {
     fn default() -> Self {
-        Self {
-            // Nothing has been read yet: the first pass reads.
-            dirty: true,
-            poll: false,
-            said: false,
-        }
+        // Nothing has been read yet: the first pass reads.
+        Self::Watched { dirty: true }
     }
 }

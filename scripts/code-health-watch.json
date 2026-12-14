@@ -103,7 +103,7 @@
     "too_many_lines": 302,
     "too_many_arguments": 63,
     "tagged_unit_variant": 0,
-    "bool_cartesian_struct": 41
+    "bool_cartesian_struct": 10
   },
   "shell_libs": [
     "deploy/backup/lib.sh",

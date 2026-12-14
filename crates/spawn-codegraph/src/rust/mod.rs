@@ -79,22 +79,52 @@ pub(crate) struct ModDecl {
     pub inline: Option<ModuleFacts>,
 }
 
+/// Binding introduced by a `use` leaf or `extern crate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UseBinding {
+    /// Named import (`as` alias, else the last segment).
+    Named(String),
+    /// Glob import (`use foo::*`).
+    Glob,
+    /// Anonymous import (`use foo as _`).
+    Discard,
+}
+
+/// Visibility of a `use` / `extern crate` item for re-export tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UseVisibility {
+    Private,
+    /// Any visibility other than private: others may name it through this module.
+    Public,
+}
+
 /// One leaf of an expanded `use` tree, or an `extern crate`.
-// Four independent facts about one syntax leaf, not a state machine.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UseEntry {
     pub segments: Vec<String>,
-    /// The name it introduces (`as` alias, else the last segment); `None`
-    /// for a glob or `as _`.
-    pub name: Option<String>,
-    pub glob: bool,
-    /// Any visibility but private: others may name it through this module.
-    pub public: bool,
+    pub binding: UseBinding,
+    pub visibility: UseVisibility,
     /// `use ::name` or `extern crate`: the first segment is a crate.
     pub leading_colon: bool,
     pub line: u32,
     pub test: bool,
+}
+
+impl UseEntry {
+    pub(crate) fn named(&self) -> Option<&str> {
+        match &self.binding {
+            UseBinding::Named(name) => Some(name.as_str()),
+            UseBinding::Glob | UseBinding::Discard => None,
+        }
+    }
+
+    pub(crate) const fn is_glob(&self) -> bool {
+        matches!(self.binding, UseBinding::Glob)
+    }
+
+    pub(crate) const fn is_public(&self) -> bool {
+        matches!(self.visibility, UseVisibility::Public)
+    }
 }
 
 /// A path of two or more segments (or with a leading `::`).

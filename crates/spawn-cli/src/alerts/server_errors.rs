@@ -316,6 +316,13 @@ impl ServerEpisode {
     }
 }
 
+/// Whether the spool tail has completed its initial startup reconciliation pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpoolReadPhase {
+    Startup,
+    Steady,
+}
+
 /// The JSONL tail cursor for the server-error spool.
 #[derive(Debug, Clone)]
 pub(super) struct SpoolWatch {
@@ -333,7 +340,7 @@ pub(super) struct SpoolWatch {
     /// Whether the current read error has already been said in the loop log.
     pub(super) said: bool,
     /// Whether the first (startup reconciliation) read is still pending.
-    pub(super) first_read: bool,
+    pub(super) phase: SpoolReadPhase,
 }
 
 impl SpoolWatch {
@@ -346,7 +353,7 @@ impl SpoolWatch {
             seated: false,
             carry: Vec::new(),
             said: false,
-            first_read: true,
+            phase: SpoolReadPhase::Startup,
         }
     }
 }
@@ -643,8 +650,8 @@ impl Monitor {
             match read_spool_appended(&path, &mut self.server_error_watch) {
                 Ok(Some(read)) => {
                     self.server_error_watch.said = false;
-                    let reconcile = self.server_error_watch.first_read;
-                    self.server_error_watch.first_read = false;
+                    let reconcile = self.server_error_watch.phase == SpoolReadPhase::Startup;
+                    self.server_error_watch.phase = SpoolReadPhase::Steady;
                     self.fold_server_lines(&read.lines, reconcile);
                     // Best-effort sidecar warnings (e.g. an unreadable `.1`)
                     // are logged but never block active-spool ingestion.

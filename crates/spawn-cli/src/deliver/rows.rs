@@ -40,6 +40,24 @@ fn open_state() -> String {
     "open".to_string()
 }
 
+/// Whether a task is pinned to its assigned worker (`spawn task assign --pin`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TaskPin {
+    #[default]
+    Unpinned,
+    Pinned,
+}
+
+fn deserialize_task_pin<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<TaskPin, D::Error> {
+    Ok(if bool::deserialize(deserializer)? {
+        TaskPin::Pinned
+    } else {
+        TaskPin::Unpinned
+    })
+}
+
 /// One task row from `delivery_rows`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct TaskRow {
@@ -100,8 +118,8 @@ pub(crate) struct TaskRow {
     pub(crate) restart: Option<Restart>,
     /// Pinned to its worker (`spawn task assign --pin`, objective 239):
     /// never stolen.
-    #[serde(default)]
-    pub(crate) pinned: bool,
+    #[serde(default, rename = "pinned", deserialize_with = "deserialize_task_pin")]
+    pub(crate) pin: TaskPin,
     /// The graded preset it runs on, if any.
     #[serde(default)]
     pub(crate) preset_id: Option<String>,

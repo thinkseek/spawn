@@ -64,6 +64,59 @@ pub(super) fn after(
     at.is_some_and(|(seen, position)| seen == execution && *position > than)
 }
 
+/// Recorded typing progression for one command ([`CommandStep::Typing`] / [`CommandStep::Typed`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum TypingStep {
+    /// No typing recorded yet.
+    #[default]
+    Due,
+    /// `typing` was recorded at this global position, not yet `typed`.
+    TypingAt(GlobalPosition),
+    /// `typed` succeeded (retaining any prior `typing_at` position for binding / snapshots).
+    Typed { started_at: Option<GlobalPosition> },
+}
+
+impl TypingStep {
+    pub(super) const fn typing_at(self) -> Option<GlobalPosition> {
+        match self {
+            Self::Due => None,
+            Self::TypingAt(pos) => Some(pos),
+            Self::Typed { started_at } => started_at,
+        }
+    }
+
+    pub(super) const fn is_typed(self) -> bool {
+        matches!(self, Self::Typed { .. })
+    }
+
+    pub(super) fn record_typing(&mut self, pos: GlobalPosition) {
+        *self = match *self {
+            Self::Typed { .. } => Self::Typed {
+                started_at: Some(pos),
+            },
+            Self::Due | Self::TypingAt(_) => Self::TypingAt(pos),
+        };
+    }
+
+    pub(super) fn record_typed(&mut self) {
+        *self = Self::Typed {
+            started_at: self.typing_at(),
+        };
+    }
+
+    pub(super) const fn from_parts(typing_at: Option<GlobalPosition>, typed: bool) -> Self {
+        if typed {
+            Self::Typed {
+                started_at: typing_at,
+            }
+        } else if let Some(pos) = typing_at {
+            Self::TypingAt(pos)
+        } else {
+            Self::Due
+        }
+    }
+}
+
 /// The recorded steps of one command ([`CommandStep`](crate::event::CommandStep)).
 #[derive(Debug, Clone, Default)]
 pub(super) struct Steps {
@@ -75,10 +128,8 @@ pub(super) struct Steps {
     pub(super) released: bool,
     /// The command's execution started.
     pub(super) started: bool,
-    /// Where the Bridge recorded that it was about to type.
-    pub(super) typing_at: Option<GlobalPosition>,
-    /// The typing succeeded.
-    pub(super) typed: bool,
+    /// How far typing went for this command.
+    pub(super) typing: TypingStep,
     /// How far the command's key went (a key command's steps).
     pub(super) press: Press,
 }

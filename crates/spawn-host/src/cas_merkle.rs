@@ -2866,12 +2866,30 @@ struct IgnoreLayer {
     rules: Vec<IgnoreRule>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IgnoreAction {
+    Ignore,
+    Negate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IgnoreTarget {
+    Any,
+    DirOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IgnoreAnchor {
+    Unanchored,
+    Anchored,
+}
+
 #[derive(Debug, Clone)]
 struct IgnoreRule {
     raw: String,
-    negated: bool,
-    dir_only: bool,
-    anchored: bool,
+    action: IgnoreAction,
+    target: IgnoreTarget,
+    anchor: IgnoreAnchor,
     segments: Vec<Vec<u8>>,
 }
 
@@ -2962,7 +2980,10 @@ impl IgnoreMatcher {
             };
             for rule in &layer.rules {
                 if rule.matches(scoped, is_dir) {
-                    matched = Some((!rule.negated, format!("{}:{}", layer.source_name, rule.raw)));
+                    matched = Some((
+                        rule.action == IgnoreAction::Ignore,
+                        format!("{}:{}", layer.source_name, rule.raw),
+                    ));
                 }
             }
         }
@@ -3080,9 +3101,21 @@ fn parse_ignore_line(raw: &[u8], source: &Path) -> Result<Option<IgnoreRule>, D6
     }
     Ok(Some(IgnoreRule {
         raw: raw_str,
-        negated,
-        dir_only,
-        anchored,
+        action: if negated {
+            IgnoreAction::Negate
+        } else {
+            IgnoreAction::Ignore
+        },
+        target: if dir_only {
+            IgnoreTarget::DirOnly
+        } else {
+            IgnoreTarget::Any
+        },
+        anchor: if anchored {
+            IgnoreAnchor::Anchored
+        } else {
+            IgnoreAnchor::Unanchored
+        },
         segments,
     }))
 }
@@ -3153,10 +3186,10 @@ fn validate_glob_segment(seg: &[u8], source: &Path) -> Result<(), D6StoreError> 
 
 impl IgnoreRule {
     fn matches(&self, scoped_rel: &[u8], is_dir: bool) -> bool {
-        if self.dir_only && !is_dir {
+        if self.target == IgnoreTarget::DirOnly && !is_dir {
             return false;
         }
-        if !self.anchored && self.segments.len() == 1 {
+        if self.anchor == IgnoreAnchor::Unanchored && self.segments.len() == 1 {
             let basename = scoped_rel
                 .rsplit(|&b| b == b'/')
                 .next()

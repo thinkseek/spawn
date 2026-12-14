@@ -191,9 +191,9 @@ impl Bridge {
                     report,
                 );
                 registered.insert(item.session.clone());
-                let watched = self.config.watch.is_some() && !item.active.follow.watch.poll;
+                let watched = self.config.watch.is_some() && !item.active.follow.watch.is_polling();
                 let should_read = !(watched
-                    && !item.active.follow.watch.dirty
+                    && !item.active.follow.watch.is_dirty()
                     && !self.due_to_read(&item.active));
                 if should_read && let Some(native) = bound_native.as_deref() {
                     item.active.follow.reading(native);

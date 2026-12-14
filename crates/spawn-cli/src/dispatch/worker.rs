@@ -201,7 +201,7 @@ fn nudges_this_hour(facts: &Facts, now_ms: i64) -> usize {
 /// How long until this worker's nudge limit or recovery cooldown frees up
 /// with no new record. `None` when nothing keeps it from a nudge now.
 pub(super) fn due_in(facts: &Facts, now_ms: i64) -> Option<i64> {
-    if !facts.live || facts.open_command {
+    if !facts.live || facts.command_state == crate::dispatch::DispatchCommandState::Open {
         return None;
     }
     if !nudgeable(facts.current_observation()?) {
@@ -314,7 +314,7 @@ fn nudge(facts: &Facts, observation: &Observation, now_ms: i64) -> Decision {
 /// The policy for one worker: one order, one escalation, or nothing.
 pub(super) fn decide_worker(facts: &Facts, now_ms: i64) -> Decision {
     // Something is in flight; its outcome is the next fact.
-    if facts.open_command {
+    if facts.command_state == crate::dispatch::DispatchCommandState::Open {
         return Decision::Nothing;
     }
     // 1. Rules over facts. The recovery (crate::recover) revives every end

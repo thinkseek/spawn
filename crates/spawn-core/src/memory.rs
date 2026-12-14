@@ -79,10 +79,8 @@ struct State {
     base_merge: BaseMerge,
     /// Workspace calls in order, for tests of the call order.
     workspace_calls: Vec<String>,
-    /// Commits fail while set.
-    commit_fails: bool,
     /// What every commit fails saying, while set
-    /// ([`MemoryStore::fail_commits_saying`]).
+    /// ([`MemoryStore::fail_commits`] / [`MemoryStore::fail_commits_saying`]).
     commit_failure: Option<WorkspaceError>,
     /// How many of the next `submit_staged` calls fail (the keys broke
     /// midway), after their text may have reached the engine; the staged
@@ -418,7 +416,8 @@ impl MemoryStore {
 
     /// Make every commit fail (`true`) or work again. Test helper.
     pub fn fail_commits(&self, fail: bool) {
-        self.lock().commit_fails = fail;
+        self.lock().commit_failure =
+            fail.then(|| WorkspaceError::Unavailable("commit fails".to_string()));
     }
 
     /// Make every commit fail with `error` (`Some`), or work again. Test
@@ -958,9 +957,6 @@ impl WorkspaceStore for MemoryStore {
     fn commit(&self, workspace: &WorkspaceId, _message: &str) -> Result<Commit, WorkspaceError> {
         let mut state = self.lock();
         state.workspace_calls.push("commit".to_string());
-        if state.commit_fails {
-            return Err(WorkspaceError::Unavailable("commit fails".to_string()));
-        }
         if let Some(error) = state.commit_failure.clone() {
             return Err(error);
         }

@@ -85,7 +85,9 @@ pub(super) fn pursue(facts: &Facts, now_ms: i64) -> Decision {
         return Decision::Nothing;
     };
     // In flight, or done (the end is the next fact).
-    if last.succeeded != Some(false) || facts.open_command {
+    if last.succeeded != Some(false)
+        || facts.command_state == crate::dispatch::DispatchCommandState::Open
+    {
         return Decision::Nothing;
     }
     let execution = facts.execution_id.as_deref().unwrap_or("none");
@@ -133,7 +135,9 @@ pub(super) fn next_due(facts: &Facts) -> Option<i64> {
     let (Some(_first), Some(last)) = (facts.stops.first(), facts.stops.last()) else {
         return None;
     };
-    if last.succeeded != Some(false) || facts.open_command {
+    if last.succeeded != Some(false)
+        || facts.command_state == crate::dispatch::DispatchCommandState::Open
+    {
         return None;
     }
     let failures = facts
@@ -161,7 +165,7 @@ mod tests {
             agent_id: "agent_resident_core".to_string(),
             live: true,
             execution_id: Some("exec_1".to_string()),
-            watched: true,
+            watch: crate::dispatch::BridgeWatch::Watched,
             end_cause: None,
             observation: None,
             observation_event_id: None,
@@ -171,7 +175,7 @@ mod tests {
             turn_seq: None,
             checkpoint: None,
             episode: None,
-            open_command: false,
+            command_state: crate::dispatch::DispatchCommandState::Idle,
             dispatched: Vec::new(),
             told: std::collections::BTreeSet::new(),
             last_delivery: None,
@@ -243,7 +247,7 @@ mod tests {
             "done"
         );
         let mut busy = stopping(vec![stop(1, 100_000, Some(false))]);
-        busy.open_command = true;
+        busy.command_state = crate::dispatch::DispatchCommandState::Open;
         assert_eq!(next_due(&busy), None, "a command is in flight");
     }
 

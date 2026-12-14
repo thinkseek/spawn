@@ -1419,35 +1419,33 @@ struct PendingReject {
     raw: Vec<u8>,
 }
 
+/// Body framing selected by a validated request header block, ordered by
+/// tiny_http 0.12's `new_request` precedence (Upgrade > Transfer-Encoding >
+/// Content-Length).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum HeaderBodyMode {
+    /// No body (CL absent or 0): ready for a pipelined next request.
+    #[default]
+    None,
+    /// Fixed-length body (`Content-Length: n`, `n > 0`).
+    Fixed(u64),
+    /// Any `Transfer-Encoding` header was present (chunked decoder).
+    Chunked,
+    /// The first `Connection` header contains `upgrade` (tunnel/WebSocket).
+    Upgrade,
+}
+
 /// Routing facts parsed from one request header block, mirroring tiny_http
 /// 0.12's `new_request` decisions (request.rs:143-227) together with the
 /// relay's stricter smuggle/cap checks.
-// The four bools are independent header predicates, each pinned to a specific
-// tiny_http decision or R6 contract (TE selection, upgrade reader, HEAD 413
-// body suppression, close latch); collapsing them into enums would hide the
-// one-to-one parity mapping the R6 tests table-drive.
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct HeaderRouting {
-    /// Any `Transfer-Encoding` header was present; tiny_http then applies the
-    /// chunked decoder regardless of the TE value.
-    has_te: bool,
-    /// The FIRST `Connection` value, ASCII-case-insensitive, contains
-    /// `upgrade` (tiny_http request.rs:175-184).
-    first_connection_upgrade: bool,
-    /// The first all-digits `Content-Length` value within the relay cap.
-    first_cl: Option<u64>,
-    /// P2-4: the request line's first space-delimited method token (after
-    /// skipping leading ASCII spaces) is exactly `HEAD`. Suppresses the
-    /// body of a raw 413 while keeping the declared `Content-Length`.
-    is_head: bool,
+    body: HeaderBodyMode,
     /// P1-4: tiny_http 0.12 `ClientConnection::next` would set
     /// `no_more_requests` after this request (client.rs:246-262): the first
     /// `Connection` value contains `close` or `upgrade`, or the request is
-    /// HTTP/1.0 without `keep-alive` in that first value (a missing
-    /// Connection header on HTTP/1.0 also closes). The relay uses this to
-    /// decide whether a framing error after forwarded bytes parks a reject
-    /// or simply ends the client direction.
+    /// HTTP/1.0 without `keep-alive` in that first value, or tiny_http rejects
+    /// the request line / Expect header.
     connection_close: bool,
 }
 
@@ -1504,11 +1502,20 @@ fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// an unsupported version token. The request line is NOT control-scanned for
 /// embedded CR/LF (Fix A leniency for the hostile-legacy test), so a bare
 /// CR/LF inside the target does not disturb the three space tokens.
+/// Request-line version/validity classification for tiny_http 0.12 parity.
+/// `Http10` and `Rejected` are mutually exclusive: a valid `HTTP/1.0` token
+/// always has a path token and a supported version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestLineProtocol {
+    Http10,
+    OtherSupported,
+    Rejected,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RequestLineInfo {
     is_head: bool,
-    http10: bool,
-    tiny_http_rejects: bool,
+    protocol: RequestLineProtocol,
 }
 
 impl RequestLineInfo {
@@ -1519,8 +1526,7 @@ impl RequestLineInfo {
         if line.iter().any(|byte| *byte >= 0x80) {
             return Self {
                 is_head: false,
-                http10: false,
-                tiny_http_rejects: true,
+                protocol: RequestLineProtocol::Rejected,
             };
         }
         // Trim both ends with the exact byte set the R7 parity order pins:
@@ -1541,19 +1547,16 @@ impl RequestLineInfo {
         let path = tokens.next();
         let version = tokens.next();
         let is_head = method == Some(b"HEAD");
-        let http10 = version == Some(b"HTTP/1.0");
         // tiny_http 0.12's accepted version set (request.rs / client.rs
         // parse_request_line match arms).
-        let version_supported = matches!(
-            version,
-            Some(b"HTTP/0.9" | b"HTTP/1.0" | b"HTTP/1.1" | b"HTTP/2.0" | b"HTTP/3.0")
-        );
-        let tiny_http_rejects = path.is_none() || !version_supported;
-        Self {
-            is_head,
-            http10,
-            tiny_http_rejects,
-        }
+        let protocol = match (path, version) {
+            (Some(_), Some(b"HTTP/1.0")) => RequestLineProtocol::Http10,
+            (Some(_), Some(b"HTTP/0.9" | b"HTTP/1.1" | b"HTTP/2.0" | b"HTTP/3.0")) => {
+                RequestLineProtocol::OtherSupported
+            }
+            _ => RequestLineProtocol::Rejected,
+        };
+        Self { is_head, protocol }
     }
 }
 
@@ -1609,7 +1612,7 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
     if block.is_empty() {
         return Err(FrameError::BadRequest);
     }
-    let mut routing = HeaderRouting::default();
+    let mut has_te = false;
     let mut cl_values: Vec<&[u8]> = Vec::new();
     let mut first_connection: Option<&[u8]> = None;
     // R7 P1-1: only the FIRST Expect header counts, mirroring tiny_http's
@@ -1626,7 +1629,6 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
         };
         if line_index == 0 {
             request_line = RequestLineInfo::parse(line);
-            routing.is_head = request_line.is_head;
         } else {
             // R6 P1-1: strict header-line byte grammar. TAB (0x09) is the
             // only C0 control permitted (OWS / obs-fold-adjacent); every
@@ -1644,7 +1646,7 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
             }
             parse_header_field(
                 line,
-                &mut routing,
+                &mut has_te,
                 &mut cl_values,
                 &mut first_connection,
                 &mut first_expect,
@@ -1666,14 +1668,17 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
     // 417/400 owns the response and no relay-appended refusal is doubled.
     let expect_fails =
         first_expect.is_some_and(|value| !value.eq_ignore_ascii_case(b"100-continue"));
+    let http10 = request_line.protocol == RequestLineProtocol::Http10;
+    let mut first_connection_upgrade = false;
     let connection_closes = if let Some(connection) = first_connection {
         let lower = connection.to_ascii_lowercase();
-        routing.first_connection_upgrade = bytes_contains(&lower, b"upgrade");
-        tiny_http_connection_closes(request_line.http10, Some(&lower))
+        first_connection_upgrade = bytes_contains(&lower, b"upgrade");
+        tiny_http_connection_closes(http10, Some(&lower))
     } else {
-        tiny_http_connection_closes(request_line.http10, None)
+        tiny_http_connection_closes(http10, None)
     };
-    routing.connection_close = request_line.tiny_http_rejects || expect_fails || connection_closes;
+    let connection_close =
+        request_line.protocol == RequestLineProtocol::Rejected || expect_fails || connection_closes;
     // CL.CL smuggle guard: duplicate CL headers whose trimmed values differ
     // are ambiguous between tiny_http's first-CL-wins and an intermediary's
     // last-CL-wins; refuse before forwarding either request byte.
@@ -1686,30 +1691,44 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
     // RFC 9112 §6.3: a message carrying both Transfer-Encoding and
     // Content-Length is a request-smuggling ambiguity; reject it before
     // any validated byte reaches the bridge.
-    if routing.has_te && !cl_values.is_empty() {
+    if has_te && !cl_values.is_empty() {
         return Err(FrameError::BadRequest);
     }
     // Every CL must be a non-empty all-digits decimal. Non-numeric shapes
     // (including a leading `+`/`-`, whitespace already trimmed, or an
     // empty value) are 400 rather than ignored: tiny_http's own parse may
     // accept the `+` form as usize and then panic in EqualReader's drop.
+    let mut first_cl = None;
     for value in &cl_values {
         if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
             return Err(FrameError::BadRequest);
         }
         let parsed = parse_decimal_u128(value).ok_or(FrameError::ContentTooLarge {
-            is_head: routing.is_head,
+            is_head: request_line.is_head,
         })?;
         if parsed > u128::from(MAX_RELAY_CONTENT_LENGTH) {
             return Err(FrameError::ContentTooLarge {
-                is_head: routing.is_head,
+                is_head: request_line.is_head,
             });
         }
-        if routing.first_cl.is_none() {
-            routing.first_cl = Some(u64::try_from(parsed).unwrap_or(u64::MAX));
+        if first_cl.is_none() {
+            first_cl = Some(u64::try_from(parsed).unwrap_or(u64::MAX));
         }
     }
-    Ok(routing)
+    let body = if first_connection_upgrade {
+        HeaderBodyMode::Upgrade
+    } else if has_te {
+        HeaderBodyMode::Chunked
+    } else {
+        match first_cl {
+            Some(0) | None => HeaderBodyMode::None,
+            Some(n) => HeaderBodyMode::Fixed(n),
+        }
+    };
+    Ok(HeaderRouting {
+        body,
+        connection_close,
+    })
 }
 
 /// Classify one strict header line (`name: value`) into the routing facts
@@ -1717,7 +1736,7 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
 /// scan, so only SP/HT can remain as whitespace.
 fn parse_header_field<'a>(
     line: &'a [u8],
-    routing: &mut HeaderRouting,
+    has_te: &mut bool,
     cl_values: &mut Vec<&'a [u8]>,
     first_connection: &mut Option<&'a [u8]>,
     first_expect: &mut Option<&'a [u8]>,
@@ -1740,7 +1759,7 @@ fn parse_header_field<'a>(
     }
     let value = trim_ascii_ows(&line[colon + 1..]);
     if field.eq_ignore_ascii_case(b"transfer-encoding") {
-        routing.has_te = true;
+        *has_te = true;
     } else if field.eq_ignore_ascii_case(b"connection") && first_connection.is_none() {
         *first_connection = Some(value);
     } else if field.eq_ignore_ascii_case(b"expect") && first_expect.is_none() {
@@ -2090,15 +2109,11 @@ impl ClientFraming {
 /// → a fresh Headers state for a possible pipelined request; n →
 /// FixedBody).
 fn header_next_state(routing: &HeaderRouting) -> ClientFraming {
-    if routing.first_connection_upgrade {
-        ClientFraming::Passthrough
-    } else if routing.has_te {
-        ClientFraming::ChunkedSize { line: Vec::new() }
-    } else {
-        match routing.first_cl {
-            Some(0) | None => ClientFraming::Headers { buf: Vec::new() },
-            Some(n) => ClientFraming::FixedBody { remaining: n },
-        }
+    match routing.body {
+        HeaderBodyMode::Upgrade => ClientFraming::Passthrough,
+        HeaderBodyMode::Chunked => ClientFraming::ChunkedSize { line: Vec::new() },
+        HeaderBodyMode::None => ClientFraming::Headers { buf: Vec::new() },
+        HeaderBodyMode::Fixed(n) => ClientFraming::FixedBody { remaining: n },
     }
 }
 
@@ -2107,7 +2122,23 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-#[allow(clippy::struct_excessive_bools)]
+/// Non-blocking connect progress of the bridge socket to tiny_http.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeLink {
+    Connecting,
+    Connected,
+}
+
+/// Monotonic client→bridge half-close progression:
+/// `Open` → `Ended` (client FIN / read stopped) → `BridgeNotified` (tiny_http
+/// write shutdown confirmed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientDirection {
+    Open,
+    Ended,
+    BridgeNotified,
+}
+
 /// A client relayed both ways.
 struct Open {
     client: TcpStream,
@@ -2121,15 +2152,13 @@ struct Open {
     key: SocketAddr,
     gate: Arc<Gate>,
     /// Whether the bridge's connect has ended well.
-    connected: bool,
+    bridge_link: BridgeLink,
     /// From the client, not yet taken by tiny_http.
     up: Pending,
     /// From tiny_http, not yet taken by the client.
     down: Pending,
-    /// The client sent its end, or nothing more is taken from it.
-    client_ended: bool,
-    /// And tiny_http was told so.
-    bridge_told: bool,
+    /// Client→bridge half-close progression.
+    client_dir: ClientDirection,
     /// The deadline of the stream it carries ([`TransportAbort::bound`]);
     /// none for every other answer.
     deadline: StreamDeadline,
@@ -2181,7 +2210,7 @@ impl Open {
     }
 
     fn interest(&self) -> (PollFlags, PollFlags) {
-        if !self.connected {
+        if self.bridge_link == BridgeLink::Connecting {
             return (PollFlags::empty(), PollFlags::OUT);
         }
         let mut client = PollFlags::empty();
@@ -2193,7 +2222,7 @@ impl Open {
         }
         if !self.up.is_empty() {
             bridge |= PollFlags::OUT;
-        } else if !self.client_ended {
+        } else if self.client_dir == ClientDirection::Open {
             client |= PollFlags::IN;
         }
         (client, bridge)
@@ -2259,14 +2288,14 @@ impl Open {
         scratch: &mut [u8],
         clock: &mut dyn FnMut() -> Clocks,
     ) -> Step {
-        if !self.connected {
+        if self.bridge_link == BridgeLink::Connecting {
             if !bridge_ready {
                 return Step::Keep;
             }
             if !matches!(sockopt::socket_error(self.bridge.stream()), Ok(Ok(()))) {
                 return Step::BackendBroken;
             }
-            self.connected = true;
+            self.bridge_link = BridgeLink::Connected;
             return Step::Keep;
         }
         // R4 unconditional deadline: fires with empty `down` too, so a
@@ -2309,9 +2338,9 @@ impl Open {
         if !self.up.is_empty() && self.up.flush(self.bridge.stream()).is_err() {
             return Step::BackendBroken;
         }
-        if self.up.is_empty() && !self.client_ended && client_ready {
+        if self.up.is_empty() && self.client_dir == ClientDirection::Open && client_ready {
             match (&self.client).read(scratch) {
-                Ok(0) => self.client_ended = true,
+                Ok(0) => self.client_dir = ClientDirection::Ended,
                 Ok(read) => {
                     // R5 P1-2: run the byte framing guard over the read
                     // slice. Validated bytes come out verbatim and are
@@ -2351,7 +2380,7 @@ impl Open {
                                 // backend is already answering; end the
                                 // client read direction and let the bridge
                                 // drain/close naturally.
-                                self.client_ended = true;
+                                self.client_dir = ClientDirection::Ended;
                             } else if !self.bridge_used {
                                 // R6 P1-4 branch 2: nothing valid reached the
                                 // bridge at all: answer the client with the
@@ -2364,7 +2393,7 @@ impl Open {
                                 // direction and park the raw refusal for
                                 // ordered delivery at BackendEnded (behind
                                 // the earlier response).
-                                self.client_ended = true;
+                                self.client_dir = ClientDirection::Ended;
                                 self.pending_reject = Some(PendingReject { raw });
                             } else {
                                 // R6 P1-4 branch 4: the accepted traffic
@@ -2374,7 +2403,7 @@ impl Open {
                                 // has no ordered slot. End the direction
                                 // only; the backend's own close drives the
                                 // teardown.
-                                self.client_ended = true;
+                                self.client_dir = ClientDirection::Ended;
                             }
                         }
                     }
@@ -2383,15 +2412,15 @@ impl Open {
                 Err(_) => return Step::ClientGone,
             }
         }
-        if self.client_ended && self.up.is_empty() && !self.bridge_told {
-            // R13 F3 / R14 M3: publish EOF and set `bridge_told` ONLY when
-            // the write shutdown is confirmed (`Ok` / `NotConnected`). On an
-            // unexpected shutdown error the flag stays unpublished and
-            // `bridge_told` stays false so the terminal teardown sites route
-            // through dropping the final `Arc<BridgeHandle>` / `client_gone`
-            // instead of assuming the bridge write side is at EOF.
+        if self.client_dir == ClientDirection::Ended && self.up.is_empty() {
+            // R13 F3 / R14 M3: publish EOF and transition to BridgeNotified
+            // ONLY when the write shutdown is confirmed (`Ok` / `NotConnected`).
+            // On an unexpected shutdown error it stays `Ended` so the terminal
+            // teardown sites route through dropping the final
+            // `Arc<BridgeHandle>` / `client_gone` instead of assuming the
+            // bridge write side is at EOF.
             if shutdown_bridge_write(self.bridge.stream(), &self.gate) {
-                self.bridge_told = true;
+                self.client_dir = ClientDirection::BridgeNotified;
             }
         }
         Step::Keep
@@ -3035,7 +3064,9 @@ impl Relay {
             if let Some(Connection::Open(open)) = self.connections.get_mut(&id) {
                 // As if the client had sent its end: tiny_http is told so
                 // once what the client sent before has been passed on.
-                open.client_ended = true;
+                if open.client_dir == ClientDirection::Open {
+                    open.client_dir = ClientDirection::Ended;
+                }
             }
             self.turn(id, false, false, now);
         }
@@ -3062,7 +3093,7 @@ impl Relay {
         for (&id, connection) in &self.connections {
             match connection {
                 Connection::Open(open) => {
-                    connecting += usize::from(!open.connected);
+                    connecting += usize::from(open.bridge_link == BridgeLink::Connecting);
                     // Woken at a stream's deadline, or at once past it:
                     // one with bytes still waiting here is reset then
                     // (`expire`), not when its client next reads.
@@ -3285,11 +3316,14 @@ impl Relay {
                 bridge,
                 key,
                 gate,
-                connected,
+                bridge_link: if connected {
+                    BridgeLink::Connected
+                } else {
+                    BridgeLink::Connecting
+                },
                 up: Pending::default(),
                 down: Pending::default(),
-                client_ended: false,
-                bridge_told: false,
+                client_dir: ClientDirection::Open,
                 deadline: StreamDeadline::Unbounded,
                 abort_deadlines: Vec::new(),
                 framing: ClientFraming::new(),
@@ -3479,14 +3513,16 @@ impl Relay {
     /// `Drain`.
     fn client_gone(&mut self, open: Open) -> Option<Connection> {
         reset(open.client);
-        if !open.connected {
+        if open.bridge_link == BridgeLink::Connecting {
             // No byte went to tiny_http: it has no request of this client.
             self.peers.remove(&open.key);
             drop(open.bridge);
             open.gate.sever();
             return None;
         }
-        if open.bridge_told || shutdown_bridge_write(open.bridge.stream(), &open.gate) {
+        if open.client_dir == ClientDirection::BridgeNotified
+            || shutdown_bridge_write(open.bridge.stream(), &open.gate)
+        {
             open.gate.sever();
             Some(Connection::Drain(Drain {
                 bridge: open.bridge,
@@ -3783,19 +3819,23 @@ impl Relay {
         //    (a pipelined request body / second request) and tell tiny_http
         //    the client's write side ended, which unblocks a lazy body read
         //    (CL > 1024 EqualReader or chunked) with EOF.
-        open.client_ended = true;
+        if open.client_dir == ClientDirection::Open {
+            open.client_dir = ClientDirection::Ended;
+        }
         open.up = Pending::default();
         // R13 F3: the bridge write shutdown must be CONFIRMED before the
         // connection enters Closing and the handler is acked. A failed
         // shutdown routes through the full `client_gone` teardown (which
         // synchronously closes and marks the bridge) and answers the begin
         // with `Err(())`; the handler then takes its own error path.
-        if !open.bridge_told && !shutdown_bridge_write(open.bridge.stream(), &open.gate) {
+        if open.client_dir != ClientDirection::BridgeNotified
+            && !shutdown_bridge_write(open.bridge.stream(), &open.gate)
+        {
             let _ = self.client_gone(open);
             let _ = ack_tx.send(Err(()));
             return;
         }
-        open.bridge_told = true;
+        open.client_dir = ClientDirection::BridgeNotified;
         // The tokenized request deadlines are superseded by the terminal
         // exchange's own deadline.
         open.abort_deadlines.clear();
@@ -3871,7 +3911,7 @@ impl Relay {
         // drain the bridge (tiny_http's writer drop / EOF) under a fresh id
         // and close the real client in order (write shutdown + LINGER tail).
         if closing.filter.complete() && closing.open.down.is_empty() {
-            if !closing.open.bridge_told
+            if closing.open.client_dir != ClientDirection::BridgeNotified
                 && !shutdown_bridge_write(closing.open.bridge.stream(), &closing.open.gate)
             {
                 // R13 F3 / R14 M3: the write shutdown failed with an
@@ -3886,7 +3926,7 @@ impl Relay {
                     Clocks::now().monotonic,
                 );
             }
-            closing.open.bridge_told = true;
+            closing.open.client_dir = ClientDirection::BridgeNotified;
             let drained = self.id();
             self.connections.insert(
                 drained,
@@ -4117,14 +4157,16 @@ impl Relay {
     /// bridge) and it takes `last` whole at once; otherwise it is reset.
     /// Either way the bridge is only drained from here on.
     fn finish(&mut self, mut open: Open, last: &[u8], now: Instant) -> Option<Connection> {
-        let in_order = open.connected
+        let in_order = open.bridge_link == BridgeLink::Connected
             && open.down.is_empty()
             && !unread(open.bridge.stream(), &mut self.scratch)
             && matches!(send(&open.client, last), Ok(sent) if sent == last.len());
         if !in_order {
             return self.client_gone(open);
         }
-        if !open.bridge_told && !shutdown_bridge_write(open.bridge.stream(), &open.gate) {
+        if open.client_dir != ClientDirection::BridgeNotified
+            && !shutdown_bridge_write(open.bridge.stream(), &open.gate)
+        {
             // R13 F3 / R14 M3: unexpected shutdown failure — remove the peer
             // entry, drop the bridge handle (fd close + EOF publish in Drop
             // order), then close/sever the client in order. Never enter
@@ -4133,7 +4175,7 @@ impl Relay {
             drop(open.bridge);
             return self.ended(open.client, &open.gate, now);
         }
-        open.bridge_told = true;
+        open.client_dir = ClientDirection::BridgeNotified;
         let drained = self.id();
         self.connections.insert(
             drained,

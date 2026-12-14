@@ -8,7 +8,9 @@ use syn::visit::{self, Visit};
 use syn::{Attribute, Item, UseTree};
 
 use super::tokens::{SpanKey, span_key};
-use super::{IncludeRef, ModDecl, ModuleFacts, PathRef, UseEntry, line_of};
+use super::{
+    IncludeRef, ModDecl, ModuleFacts, PathRef, UseBinding, UseEntry, UseVisibility, line_of,
+};
 
 /// What a `mod name` item says besides its body.
 pub(super) struct ModHeader {
@@ -186,12 +188,23 @@ impl Collector {
         );
         let test = self.in_test();
         let leading_colon = item.leading_colon.is_some();
+        let visibility = if public {
+            UseVisibility::Public
+        } else {
+            UseVisibility::Private
+        };
         for (segments, name, glob, line) in leaves {
+            let binding = if glob {
+                UseBinding::Glob
+            } else if let Some(name) = name {
+                UseBinding::Named(name)
+            } else {
+                UseBinding::Discard
+            };
             self.current().uses.push(UseEntry {
                 segments,
-                name,
-                glob,
-                public,
+                binding,
+                visibility,
                 leading_colon,
                 line,
                 test,
@@ -210,9 +223,16 @@ impl Collector {
             .map_or_else(|| krate.clone(), |(_, rename)| ident_text(rename));
         let entry = UseEntry {
             segments: vec![krate],
-            name: (name != "_").then_some(name),
-            glob: false,
-            public: !matches!(item.vis, syn::Visibility::Inherited),
+            binding: if name == "_" {
+                UseBinding::Discard
+            } else {
+                UseBinding::Named(name)
+            },
+            visibility: if matches!(item.vis, syn::Visibility::Inherited) {
+                UseVisibility::Private
+            } else {
+                UseVisibility::Public
+            },
             leading_colon: true,
             line: line_of(item.ident.span()),
             test: self.in_test(),
