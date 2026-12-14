@@ -132,7 +132,7 @@ const TABLE: &[(&str, &str)] = &[
 ];
 
 #[test]
-fn every_table_row_redacts_to_its_pinned_rendering() {
+fn redaction_table_idempotence_shapes_and_events() {
     let mismatches: Vec<String> = TABLE
         .iter()
         .filter_map(|(input, expected)| {
@@ -142,19 +142,12 @@ fn every_table_row_redacts_to_its_pinned_rendering() {
         })
         .collect();
     assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
-}
 
-#[test]
-fn redaction_is_idempotent_fixed_point() {
     for (input, _) in TABLE {
         let once = redact(input);
         assert_eq!(once, redact(&once), "not a fixed point: {input:?}");
         assert!(!once.contains("sk-ant-api"), "leaked key prefix: {input:?}");
     }
-}
-
-#[test]
-fn no_secret_text_is_returned_byte_identical() {
     for plain in [
         "nothing sensitive here",
         "exit code 0",
@@ -163,10 +156,7 @@ fn no_secret_text_is_returned_byte_identical() {
     ] {
         assert_eq!(redact(plain), plain);
     }
-}
 
-#[test]
-fn long_key_like_rows_are_classified_by_shape_not_hex_length() {
     let sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
     for (row, goes) in [
         ("1f9e0c2b7a4d5e6f8091a2b3c4d5e6f708192a3b".to_string(), false),
@@ -185,17 +175,11 @@ fn long_key_like_rows_are_classified_by_shape_not_hex_length() {
             assert!(!out.contains(&row));
         }
     }
-}
 
-#[test]
-fn elided_key_in_a_bordered_line_keeps_border_and_hides_tail() {
-    let out = redact("│ ANTHROPIC_API_KEY: sk-ant-...Zq9xW3vT0aBcDeFgHiJk │");
-    assert_eq!(out, "│ ANTHROPIC_API_KEY: [redacted] │");
-    assert!(!out.contains("Zq9x"));
-}
+    let bordered = redact("│ ANTHROPIC_API_KEY: sk-ant-...Zq9xW3vT0aBcDeFgHiJk │");
+    assert_eq!(bordered, "│ ANTHROPIC_API_KEY: [redacted] │");
+    assert!(!bordered.contains("Zq9x"));
 
-#[test]
-fn redact_event_masks_credentials_in_free_text_fields() {
     let mut kind = EventKind::TurnFailed {
         error: "curl failed with Authorization: Bearer eyJsecret token".to_string(),
         status: None,

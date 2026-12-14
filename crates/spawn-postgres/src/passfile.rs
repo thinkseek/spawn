@@ -284,14 +284,11 @@ mod tests {
     }
 
     #[test]
-    fn the_first_matching_line_wins_past_comments_and_other_users() {
+    fn passfile_matching_escapes_permissions_targets_and_resolution_contract() {
         let text = "# a comment\nhost:5432:spawn:other:nope\nhost:5432:spawn:ckl:first\nhost:5432:spawn:ckl:second\n";
         assert_eq!(pw(text, &target("host", false)).as_deref(), Some("first"));
         assert_eq!(pw(text, &target("elsewhere", false)), None);
-    }
 
-    #[test]
-    fn a_star_matches_anything_and_an_escaped_star_only_a_star() {
         let tcp = target("db.example", false);
         assert_eq!(pw("*:*:*:*:pw", &tcp).as_deref(), Some("pw"));
         assert!(password_in("\\*:*:*:*:pw", &tcp).is_none());
@@ -299,10 +296,7 @@ mod tests {
             pw("*:5433:*:*:pw\n*:5432:spawn:*:here", &tcp).as_deref(),
             Some("here")
         );
-    }
 
-    #[test]
-    fn escapes_stand_for_a_colon_and_a_backslash() {
         assert_eq!(
             pw("*:*:*:*:a\\:b\\\\c", &target("h", false)).as_deref(),
             Some("a:b\\c")
@@ -312,148 +306,135 @@ mod tests {
             Some("pw")
         );
         let parsed = fields("a:b:c:d:e:secret_tail");
-        assert_eq!(parsed.len(), 5);
-        assert!(!format!("{parsed:?}").contains("secret_tail"));
+        assert!(parsed.len() == 5 && !format!("{parsed:?}").contains("secret_tail"));
         assert_eq!(
             pw("*:*:*:*:e:f", &target("h", false)).as_deref(),
             Some("e:f")
         );
-    }
 
-    #[test]
-    fn localhost_matches_a_default_socket_and_a_path_its_own_socket() {
-        let socket = target("/var/run/postgresql", true);
+        let sock = target("/var/run/postgresql", true);
         assert_eq!(
-            pw("localhost:5432:spawn:ckl:pw", &socket).as_deref(),
+            pw("localhost:5432:spawn:ckl:pw", &sock).as_deref(),
             Some("pw")
         );
         assert_eq!(
-            pw("/var/run/postgresql:5432:spawn:ckl:pw", &socket).as_deref(),
+            pw("/var/run/postgresql:5432:spawn:ckl:pw", &sock).as_deref(),
             Some("pw")
         );
         assert!(password_in("localhost:5432:spawn:ckl:pw", &target("/srv/sock", false)).is_none());
         assert!(password_in("localhost:5432:spawn:ckl:pw", &target("127.0.0.1", false)).is_none());
-    }
-
-    #[test]
-    fn a_short_line_is_no_match() {
         assert!(password_in("host:5432:spawn", &target("host", false)).is_none());
-    }
 
-    #[test]
-    fn a_file_others_can_read_is_not_used_and_a_private_one_is() {
-        let path = temp_file("perm", b"*:*:*:*:pw\n", 0o644);
-        let refused = lookup(&path, &target("h", false)).expect("0644 returns Ok(None)");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-        let used = lookup(&path, &target("h", false)).expect("valid passfile");
-        let missing = lookup(&path.with_extension("none"), &target("h", false)).expect("missing");
-        let _ = std::fs::remove_file(&path);
+        let perm = temp_file("perm", b"*:*:*:*:pw\n", 0o644);
+        let refused = lookup(&perm, &target("h", false)).expect("0644");
+        std::fs::set_permissions(&perm, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let used = lookup(&perm, &target("h", false)).expect("0600");
+        let missing = lookup(&perm.with_extension("none"), &target("h", false)).expect("missing");
+        let _ = std::fs::remove_file(&perm);
         assert!(refused.is_none() && missing.is_none());
         assert_eq!(
             used.as_ref().map(crate::SecretString::expose_secret),
             Some("pw")
         );
-    }
 
-    #[test]
-    fn undecodable_mode_0600_passfile_returns_typed_read_error() {
-        let path = temp_file("badutf8", &[0xff_u8, 0xfe, b'\n'], 0o600);
+        let bad = temp_file("badutf8", &[0xff_u8, 0xfe, b'\n'], 0o600);
         assert!(matches!(
-            lookup(&path, &target("h", false)),
+            lookup(&bad, &target("h", false)),
             Err(super::PassfileConfigError::PassfileRead { .. })
         ));
         assert!(matches!(
-            super::config("postgres://u@h/db", Some(&path)),
+            super::config("postgres://u@h/db", Some(&bad)),
             Err(super::PassfileConfigError::PassfileRead { .. })
         ));
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bad);
     }
 
     #[test]
-    fn a_target_is_the_urls_first_host_port_database_and_user() {
-        let got = Target::of(
-            &"postgres://ckl@db.example:6000/spawn"
-                .parse()
-                .expect("parse"),
+    fn passfile_targets_default_user_and_path_resolution_contract() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+        let g1 = Target::of(
+            &"postgres://ckl@db.example:6000/spawn".parse().unwrap(),
             None,
         );
-        assert_eq!(
-            (got.host.as_str(), got.default_socket, got.port.as_str()),
-            ("db.example", false, "6000")
-        );
-        assert_eq!(
-            (got.database.as_deref(), got.user.as_deref()),
-            (Some("spawn"), Some("ckl"))
-        );
-        let got = Target::of(
-            &"host=/var/run/postgresql user=ckl".parse().expect("parse"),
-            None,
-        );
-        assert!(got.default_socket && got.port == "5432" && got.database.as_deref() == Some("ckl"));
-    }
-
-    #[test]
-    fn url_without_user_resolves_explicit_default_or_os_user_in_config() {
-        let target_no_user =
-            Target::of(&"postgres://db.example/spawn".parse().expect("parse"), None);
         assert_eq!(
             (
-                target_no_user.user.as_deref(),
-                target_no_user.database.as_deref()
+                g1.host.as_str(),
+                g1.default_socket,
+                g1.port.as_str(),
+                g1.database.as_deref(),
+                g1.user.as_deref()
             ),
+            ("db.example", false, "6000", Some("spawn"), Some("ckl"))
+        );
+        let g2 = Target::of(&"host=/var/run/postgresql user=ckl".parse().unwrap(), None);
+        assert!(g2.default_socket && g2.port == "5432" && g2.database.as_deref() == Some("ckl"));
+
+        let no_user = Target::of(&"postgres://db.example/spawn".parse().unwrap(), None);
+        assert_eq!(
+            (no_user.user.as_deref(), no_user.database.as_deref()),
             (None, Some("spawn"))
         );
-        assert!(password_in("db.example:5432:spawn::empty_user_pw", &target_no_user).is_none());
+        assert!(password_in("db.example:5432:spawn::empty_user_pw", &no_user).is_none());
         assert_eq!(
-            pw("db.example:5432:spawn:*:wildcard_pw", &target_no_user).as_deref(),
+            pw("db.example:5432:spawn:*:wildcard_pw", &no_user).as_deref(),
             Some("wildcard_pw")
         );
 
-        let url_neither: postgres::Config = "host=db.example".parse().expect("parse");
-        let target_neither = Target::of(&url_neither, None);
+        let neither_cfg: postgres::Config = "host=db.example".parse().unwrap();
+        let neither = Target::of(&neither_cfg, None);
         assert_eq!(
-            (
-                target_neither.user.as_deref(),
-                target_neither.database.as_deref()
-            ),
+            (neither.user.as_deref(), neither.database.as_deref()),
             (None, None)
         );
-        assert!(password_in("db.example:5432:::empty_pw", &target_neither).is_none());
-        let with_explicit = Target::of(&url_neither, Some("alice"));
+        assert!(password_in("db.example:5432:::empty_pw", &neither).is_none());
+        let with_alice = Target::of(&neither_cfg, Some("alice"));
         assert_eq!(
-            (
-                with_explicit.user.as_deref(),
-                with_explicit.database.as_deref()
-            ),
+            (with_alice.user.as_deref(), with_alice.database.as_deref()),
             (Some("alice"), Some("alice"))
         );
 
-        let path = temp_file(
+        let ep = temp_file(
             "explicit",
             b"db.example:5432:alice:alice:explicit_user_pw\n",
             0o600,
         );
         assert_eq!(
-            super::config("postgres://db.example/alice", Some(&path))
-                .expect("parse")
+            super::config("postgres://db.example/alice", Some(&ep))
+                .unwrap()
                 .get_password(),
             None
         );
-        let explicit =
-            config_with_default_user("host=db.example", Some(&path), Some("alice")).expect("parse");
+        let exp = config_with_default_user("host=db.example", Some(&ep), Some("alice")).unwrap();
         assert_eq!(
-            (explicit.get_password(), explicit.get_user()),
+            (exp.get_password(), exp.get_user()),
             (Some(&b"explicit_user_pw"[..]), Some("alice"))
         );
-        let expected_os_user = whoami::username().ok().filter(|v| !v.is_empty());
         assert_eq!(
             super::config("postgres://db.example/alice", None)
-                .expect("parse")
+                .unwrap()
                 .get_user()
                 .map(str::to_string),
-            expected_os_user
+            whoami::username().ok().filter(|v| !v.is_empty())
         );
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&ep);
+
+        for (env_p, home, want) in [
+            (
+                Some("/run/secrets/pgpass"),
+                Some("/home/u"),
+                Some("/run/secrets/pgpass"),
+            ),
+            (Some(""), Some("/home/u"), Some("/home/u/.pgpass")),
+            (None, Some("/home/u"), Some("/home/u/.pgpass")),
+            (Some(""), Some(""), None),
+            (None, None, None),
+        ] {
+            assert_eq!(
+                super::resolve_passfile_path(env_p.map(OsStr::new), home.map(OsStr::new)),
+                want.map(PathBuf::from)
+            );
+        }
     }
 
     struct TempScramEnv {
@@ -635,31 +616,5 @@ mod tests {
         let connected = without.connect(postgres::NoTls).is_ok();
         let _ = std::fs::remove_file(&path);
         assert!(before && filled && connected);
-    }
-
-    #[test]
-    fn resolve_passfile_path_prefers_pgpassfile_then_home_pgpass() {
-        use std::ffi::OsStr;
-        use std::path::PathBuf;
-        assert_eq!(
-            super::resolve_passfile_path(
-                Some(OsStr::new("/run/secrets/pgpass")),
-                Some(OsStr::new("/home/u"))
-            ),
-            Some(PathBuf::from("/run/secrets/pgpass"))
-        );
-        assert_eq!(
-            super::resolve_passfile_path(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.pgpass"))
-        );
-        assert_eq!(
-            super::resolve_passfile_path(None, Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.pgpass"))
-        );
-        assert_eq!(
-            super::resolve_passfile_path(Some(OsStr::new("")), Some(OsStr::new(""))),
-            None
-        );
-        assert_eq!(super::resolve_passfile_path(None, None), None);
     }
 }

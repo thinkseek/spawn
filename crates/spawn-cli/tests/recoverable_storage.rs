@@ -1,38 +1,19 @@
 //! End-to-end isolated round-trip integration tests for `spawn backup cas` (`fm-cas/v1`).
 
+mod common;
+
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
+use common::Scratch as ScratchDir;
 use serde_json::{Value, json};
 
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new(name: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "spawn-cas-it-{name}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn scratch(name: &str) -> ScratchDir {
+    ScratchDir::new("cas-it", name)
 }
 
 fn cas(sub: &str, args: &[&str]) -> Output {
@@ -203,13 +184,13 @@ fn snap_with_fm(source: &Path, store: &Path, graph: &Path) -> Value {
 
 #[test]
 fn deterministic_roundtrip_readonly_store_and_resnapshot_contract() {
-    let sc = ScratchDir::new("roundtrip");
+    let sc = scratch("roundtrip");
     let (src, st_a, st_b, st_re, fm) = (
-        sc.path().join("src"),
-        sc.path().join("a"),
-        sc.path().join("b"),
-        sc.path().join("re"),
-        sc.path().join("fm.json"),
+        sc.as_path().join("src"),
+        sc.as_path().join("a"),
+        sc.as_path().join("b"),
+        sc.as_path().join("re"),
+        sc.as_path().join("fm.json"),
     );
     let ts = (1_750_000_000u64, 123_456_789u32);
     let (all_bytes, large) = seed_rich_tree(&src, ts.0, ts.1, 0o444);
@@ -266,8 +247,8 @@ fn verify_readonly_restore(
     ts: (u64, u32),
 ) {
     let (restored, restored_fm) = (
-        sc.path().join("restored"),
-        sc.path().join("restored_fm.json"),
+        sc.as_path().join("restored"),
+        sc.as_path().join("restored_fm.json"),
     );
     let sk = snap_a["snapshot_key"].as_str().unwrap();
     #[cfg(unix)]
@@ -314,7 +295,7 @@ fn verify_readonly_restore(
         (&snap_re["snapshot_key"], &snap_re["fm_graph_key"]),
         (&snap_a["snapshot_key"], &snap_a["fm_graph_key"])
     );
-    let empty_store = sc.path().join("empty_store");
+    let empty_store = sc.as_path().join("empty_store");
     fs::create_dir_all(&empty_store).unwrap();
     assert!(
         !cas("verify", &["--store", s(&empty_store), "--snapshot", sk])
@@ -325,7 +306,7 @@ fn verify_readonly_restore(
 }
 
 fn verify_corruption_and_tampering(sc: &ScratchDir, store: &Path, fm: &Path) {
-    let csrc = sc.path().join("csrc");
+    let csrc = sc.as_path().join("csrc");
     seed_rich_tree(&csrc, 1_750_000_020, 0, 0o644);
     write_sample_fm(fm);
     let snap = snap_with_fm(&csrc, store, fm);
@@ -367,7 +348,7 @@ fn verify_corruption_and_tampering(sc: &ScratchDir, store: &Path, fm: &Path) {
     bad_b[0] ^= 0x01;
     fs::write(&bp, &bad_b).unwrap();
     assert!(String::from_utf8_lossy(&verify(&[]).stderr).contains(&lib_bk));
-    let abort_dir = sc.path().join("aborted");
+    let abort_dir = sc.as_path().join("aborted");
     assert!(
         !cas(
             "restore",
@@ -421,11 +402,11 @@ fn verify_corruption_and_tampering(sc: &ScratchDir, store: &Path, fm: &Path) {
 
 #[test]
 fn duplicates_renames_corruption_tampering_and_security_matrix() {
-    let sc = ScratchDir::new("matrix");
+    let sc = scratch("matrix");
     let (src, store, fm) = (
-        sc.path().join("src"),
-        sc.path().join("store"),
-        sc.path().join("fm.json"),
+        sc.as_path().join("src"),
+        sc.as_path().join("store"),
+        sc.as_path().join("fm.json"),
     );
     for (f, b) in [
         ("copy_one.txt", b"shared".as_slice()),
@@ -474,13 +455,13 @@ fn duplicates_renames_corruption_tampering_and_security_matrix() {
 
     #[cfg(unix)]
     {
-        let esrc = sc.path().join("esrc");
+        let esrc = sc.as_path().join("esrc");
         fs::create_dir_all(esrc.join("a/b")).unwrap();
         write_file(&esrc.join("ok.txt"), b"ok\n", 0o644, 1_750_000_060, 0);
         std::os::unix::fs::symlink("../..", esrc.join("a/b/jump")).unwrap();
         std::os::unix::fs::symlink("jump/../../etc/passwd", esrc.join("a/b/escape")).unwrap();
         let esnap = cas_json("snapshot", &["--source", s(&esrc), "--store", s(&store)]);
-        let out_dir = sc.path().join("esc_out");
+        let out_dir = sc.as_path().join("esc_out");
         let out = cas(
             "restore",
             &[
@@ -498,7 +479,7 @@ fn duplicates_renames_corruption_tampering_and_security_matrix() {
                 && !out_dir.exists()
         );
     }
-    let no_fm = sc.path().join("no_fm_out");
+    let no_fm = sc.as_path().join("no_fm_out");
     assert!(
         !cas(
             "restore",
@@ -510,7 +491,7 @@ fn duplicates_renames_corruption_tampering_and_security_matrix() {
                 "--into",
                 s(&no_fm),
                 "--restore-fm",
-                s(&sc.path().join("fm_out.json"))
+                s(&sc.as_path().join("fm_out.json"))
             ]
         )
         .status
@@ -521,8 +502,8 @@ fn duplicates_renames_corruption_tampering_and_security_matrix() {
 
 #[test]
 fn rejects_inconsistent_fm_graphs_concurrent_snapshots_and_preserves_legacy_layout() {
-    let sc = ScratchDir::new("fm-legacy");
-    let (src, store) = (sc.path().join("src"), sc.path().join("store"));
+    let sc = scratch("fm-legacy");
+    let (src, store) = (sc.as_path().join("src"), sc.as_path().join("store"));
     write_file(
         &src.join("app.rs"),
         b"fn main() {}\n",
@@ -548,13 +529,13 @@ fn rejects_inconsistent_fm_graphs_concurrent_snapshots_and_preserves_legacy_layo
         json!({"schema_version": "fm-cas/v1", "features": [{"id": "a", "title": "A", "parent_id": "b"}, {"id": "b", "title": "B", "parent_id": "a"}]}),
         json!({"schema_version": "fm-cas/v1", "features": [{"id": "a", "title": "A", "files": [{"path": "missing.rs"}]}]}),
     ].iter().enumerate() {
-        let fp = sc.path().join(format!("bad_{idx}.json"));
+        let fp = sc.as_path().join(format!("bad_{idx}.json"));
         fs::write(&fp, serde_json::to_vec(bad).unwrap()).unwrap();
         assert!(!cas("snapshot", &["--source", s(&src), "--store", s(&store), "--fm-graph", s(&fp)]).status.success());
     }
 
     let handles: Vec<_> = (0..4u32).map(|w| {
-        let (st, wsrc) = (store.clone(), sc.path().join(format!("w_{w}")));
+        let (st, wsrc) = (store.clone(), sc.as_path().join(format!("w_{w}")));
         write_file(&wsrc.join("common.txt"), b"shared", 0o644, 1_750_000_040, 0);
         write_file(&wsrc.join(format!("only_{w}.txt")), format!("w{w}").as_bytes(), 0o644, 1_750_000_040, 0);
         thread::spawn(move || {

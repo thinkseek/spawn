@@ -6,11 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use spawn_cas::{Digest, GitOid};
+use spawn_cas::GitOid;
 use spawn_host::workspace::DynRefLedger;
 use spawn_host::{
-    BorderRefTarget, CasMerkleStore, D6RefKind, D6StoreError, InMemoryRefLedger, LedgerRef,
-    LedgerSnapshot, RefLedger,
+    BorderRefTarget, CasMerkleStore, D6StoreError, InMemoryRefLedger, LedgerSnapshot, RefLedger,
 };
 
 use super::tests::{Scratch, git};
@@ -24,22 +23,10 @@ struct HookLedger {
 }
 
 impl RefLedger for HookLedger {
-    fn record_snapshot(
-        &self,
-        id: &Digest,
-        git_oid: &GitOid,
-        tree: &Digest,
-        parents: &[Digest],
-        project: &str,
-        created_at_ms: i64,
-    ) -> Result<Digest, D6StoreError> {
-        self.inner
-            .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
-    }
-
-    fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
-        self.inner.get_snapshot(id)
-    }
+    spawn_host::delegate_ref_ledger!(
+        inner;
+        record_snapshot, get_snapshot, cas_ref, land_main_ref, list_refs
+    );
 
     fn get_snapshot_by_oid(
         &self,
@@ -52,36 +39,6 @@ impl RefLedger for HookLedger {
             ));
         }
         self.inner.get_snapshot_by_oid(git_oid)
-    }
-
-    fn cas_ref(
-        &self,
-        project: &str,
-        name: &str,
-        kind: D6RefKind,
-        expected: Option<&Digest>,
-        new_snapshot: &Digest,
-        reason: &str,
-    ) -> Result<u64, D6StoreError> {
-        self.inner
-            .cas_ref(project, name, kind, expected, new_snapshot, reason)
-    }
-
-    fn land_main_ref(
-        &self,
-        project: &str,
-        name: &str,
-        expected_base: Option<&Digest>,
-        new_snapshot: &Digest,
-        task_id: Option<i64>,
-        reason: &str,
-    ) -> Result<u64, D6StoreError> {
-        self.inner
-            .land_main_ref(project, name, expected_base, new_snapshot, task_id, reason)
-    }
-
-    fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
-        self.inner.list_refs(project)
     }
 }
 
@@ -330,139 +287,114 @@ fn install_logging_fake_git(dir: &Path) -> PathBuf {
     log
 }
 
-#[test]
-fn a_base_in_d6_candidate_only_in_bare_mirror() {
-    let f = Fixture::new("d6-fallback-a");
-    f.import_d6(&f.repo);
-    let cand = f.add_candidate();
-    let (delta, base) = f.publish(&f.repo, &f.base, &cand).unwrap();
-    assert_delta_on_base(&f.dir.0, &f.base, &cand, delta, &base);
-}
-
-#[test]
-fn b_neither_commit_in_d6_both_in_bare_mirror() {
-    let f = Fixture::new("d6-fallback-b");
-    let cand = f.add_candidate();
-    let (delta, base) = f.publish(&f.repo, &f.base, &cand).unwrap();
-    assert_delta_on_base(&f.dir.0, &f.base, &cand, delta, &base);
-}
-
-#[test]
-fn c_both_commits_in_d6_without_a_bare_mirror() {
-    let f = Fixture::new("d6-fallback-c");
-    let cand = f.add_candidate();
-    f.import_d6(&f.repo);
-    let missing_repo = f.dir.0.join("no-bare-mirror.git");
-    assert!(!missing_repo.exists());
-    let (delta, base) = f.publish(&missing_repo, &f.base, &cand).unwrap();
-    assert_delta_on_base(&f.dir.0, &f.base, &cand, delta, &base);
-}
-
-#[test]
-fn d_equal_base_and_candidate_missing_from_d6() {
-    let f = Fixture::new("d6-fallback-d");
-    let (delta, base) = f.publish(&f.repo, &f.base, &f.base).unwrap();
-    assert!(delta.is_none(), "equal commits have no delta");
-    assert_baseline(&f.dir.0, &f.base, &base);
-}
-
-#[test]
-fn e_candidate_missing_from_d6_and_bare_mirror_fails_closed() {
-    let f = Fixture::new("d6-fallback-e");
-    f.import_d6(&f.repo);
-    let missing = "9".repeat(40);
-    let err = f.publish(&f.repo, &f.base, &missing).unwrap_err();
-    assert!(
-        err.contains(&format!("commit {missing} missing from D6 RefLedger")),
-        "{err}"
-    );
-}
-
-#[test]
-fn f_ledger_error_fails_closed_without_bare_fallback() {
-    let ledger = Arc::new(HookLedger {
-        fail_oid: true,
-        ..Default::default()
-    });
-    let f = Fixture::with_ledger("d6-fallback-f", ledger);
-    let cand = f.add_candidate();
-    let err = f.publish(&f.repo, &f.base, &cand).unwrap_err();
-    assert!(err.contains("ledger lookup"), "{err}");
-    assert!(err.contains("synthetic snapshot lookup outage"), "{err}");
-}
-
-#[test]
-fn g_invalid_commit_hex_fails_closed() {
-    let f = Fixture::new("d6-fallback-g");
-    let err = f
-        .publish(&f.repo, "not-a-commit", &"2".repeat(40))
-        .unwrap_err();
-    assert!(err.contains("invalid commit \"not-a-commit\""), "{err}");
-}
-
-#[test]
-fn h_unsafe_mirror_symlink_and_alternates_refused_before_probe() {
-    let f = Fixture::new("d6-fallback-h");
-    f.import_d6(&f.repo);
-    let cand = f.add_candidate();
-    let (sym, alt) = f.make_unsafe_mirrors();
-    #[cfg(unix)]
-    let git_log = install_logging_fake_git(&f.dir.0);
-    for repo in [&sym, &alt] {
-        let err = f.publish(repo, &f.base, &cand).unwrap_err();
-        assert!(err.contains("missing from D6 RefLedger"), "{err}");
-        assert!(err.contains("unsafe bare mirror"), "{err}");
-    }
-    #[cfg(unix)]
-    {
-        crate::sources::set_test_git_bin(None);
-        let logged = std::fs::read_to_string(&git_log).unwrap_or_default();
-        assert!(
-            logged.trim().is_empty(),
-            "observed fake-git calls:\n{logged}"
+fn assert_delta_count(
+    root: &Path,
+    base: &str,
+    candidate: &str,
+    delta: Option<Published>,
+    baseline: &Published,
+    expected_count: Option<&str>,
+) {
+    let check = assert_delta_on_base(root, base, candidate, delta, baseline);
+    if let Some(count) = expected_count {
+        assert_eq!(
+            git(
+                &check,
+                &[
+                    "rev-list",
+                    "--count",
+                    &format!("{base}..refs/gate/candidate")
+                ]
+            ),
+            count
         );
     }
 }
 
 #[test]
-fn i_d6_preflight_looks_up_base_once_before_upload() {
+fn d6_fallback_and_fail_closed_matrix() {
+    for (tag, import_base, import_cand, use_missing_repo) in [
+        ("d6-fallback-a", true, false, false),
+        ("d6-fallback-b", false, false, false),
+        ("d6-fallback-c", false, true, true),
+    ] {
+        let f = Fixture::new(tag);
+        if import_base {
+            f.import_d6(&f.repo);
+        }
+        let cand = f.add_candidate();
+        if import_cand {
+            f.import_d6(&f.repo);
+        }
+        let missing_repo = f.dir.0.join("no-bare-mirror.git");
+        let repo = if use_missing_repo {
+            assert!(!missing_repo.exists());
+            &missing_repo
+        } else {
+            &f.repo
+        };
+        let (delta, base) = f.publish(repo, &f.base, &cand).unwrap();
+        assert_delta_count(&f.dir.0, &f.base, &cand, delta, &base, None);
+    }
+
+    let eq = Fixture::new("d6-fallback-d");
+    let (delta, base) = eq.publish(&eq.repo, &eq.base, &eq.base).unwrap();
+    assert!(delta.is_none(), "equal commits have no delta");
+    assert_baseline(&eq.dir.0, &eq.base, &base);
+
+    let miss = Fixture::new("d6-fallback-e");
+    miss.import_d6(&miss.repo);
+    let missing_oid = "9".repeat(40);
+    let err = miss
+        .publish(&miss.repo, &miss.base, &missing_oid)
+        .unwrap_err();
+    assert!(
+        err.contains(&format!("commit {missing_oid} missing from D6 RefLedger")),
+        "{err}"
+    );
+
+    let bad_hex = miss
+        .publish(&miss.repo, "not-a-commit", &"2".repeat(40))
+        .unwrap_err();
+    assert!(
+        bad_hex.contains("invalid commit \"not-a-commit\""),
+        "{bad_hex}"
+    );
+
+    let outage = Arc::new(HookLedger {
+        fail_oid: true,
+        ..Default::default()
+    });
+    let f_outage = Fixture::with_ledger("d6-fallback-f", outage);
+    let cand = f_outage.add_candidate();
+    let err = f_outage
+        .publish(&f_outage.repo, &f_outage.base, &cand)
+        .unwrap_err();
+    assert!(
+        err.contains("ledger lookup") && err.contains("synthetic snapshot lookup outage"),
+        "{err}"
+    );
+
     let counting = Arc::new(HookLedger::default());
-    let f = Fixture::with_ledger("d6-fallback-i", counting.clone());
-    f.import_d6(&f.repo);
+    let f_count = Fixture::with_ledger("d6-fallback-i", counting.clone());
+    f_count.import_d6(&f_count.repo);
     counting.oid_lookups.store(0, Ordering::SeqCst);
-    let cand = f.add_candidate();
-    let (delta, base) = f.publish(&f.repo, &f.base, &cand).unwrap();
-    assert_delta_on_base(&f.dir.0, &f.base, &cand, delta, &base);
+    let cand = f_count.add_candidate();
+    let (delta, base) = f_count
+        .publish(&f_count.repo, &f_count.base, &cand)
+        .unwrap();
+    assert_delta_count(&f_count.dir.0, &f_count.base, &cand, delta, &base, None);
     assert_eq!(counting.oid_lookups.load(Ordering::SeqCst), 2);
 }
 
 #[test]
-fn j_full_chain_both_in_d6_real_mirror_produces_verifiable_bundles() {
-    let f = Fixture::new("d6-fallback-j");
-    let oids = f.five_commit_chain("j");
+fn d6_chain_alternates_and_lagging_mirror_export() {
+    let f = Fixture::new("d6-fallback-jk");
+    let oids = f.five_commit_chain("jk");
     let (base, cand) = (&oids[1], &oids[4]);
     f.import_d6(&f.repo);
     let (delta, baseline) = f.publish(&f.repo, base, cand).unwrap();
-    let check = assert_delta_on_base(&f.dir.0, base, cand, delta, &baseline);
-    assert_eq!(
-        git(
-            &check,
-            &[
-                "rev-list",
-                "--count",
-                &format!("{base}..refs/gate/candidate")
-            ]
-        ),
-        "3"
-    );
-}
-
-#[test]
-fn k_alternates_export_of_fully_held_chain_streams_zero_commits() {
-    let f = Fixture::new("d6-fallback-k");
-    let oids = f.five_commit_chain("k");
-    let (base, cand) = (&oids[1], &oids[4]);
-    f.import_d6(&f.repo);
+    assert_delta_count(&f.dir.0, base, cand, delta, &baseline, Some("3"));
 
     let (base_oid, cand_oid) = (
         GitOid::parse_hex(base).unwrap(),
@@ -503,62 +435,31 @@ fn k_alternates_export_of_fully_held_chain_streams_zero_commits() {
     assert_eq!(report.refs["refs/gate/base"], base_oid);
     assert_eq!(report.refs["refs/gate/candidate"], cand_oid);
 
-    let (delta, baseline) = f.publish(&f.repo, base, cand).unwrap();
-    assert_delta_on_base(&f.dir.0, base, cand, delta, &baseline);
-}
-
-#[test]
-fn l_lagging_mirror_exports_only_the_missing_tail_from_d6() {
-    let f = Fixture::new("d6-fallback-l");
-    let c1 = f.add_commit("l-chain-1.txt", "l chain 1\n", "l chain 1", true);
-    let base = f.add_commit("l-chain-2.txt", "l chain 2\n", "l chain 2", true);
-    let _c3 = f.add_commit("l-chain-3.txt", "l chain 3\n", "l chain 3", false);
-    let cand = f.add_commit("l-chain-4.txt", "l chain 4\n", "l chain 4", false);
-    assert_eq!(git(&f.repo, &["rev-parse", "refs/heads/main"]), base);
+    let fl = Fixture::new("d6-fallback-l");
+    let c1 = fl.add_commit("l-chain-1.txt", "l chain 1\n", "l chain 1", true);
+    let base_l = fl.add_commit("l-chain-2.txt", "l chain 2\n", "l chain 2", true);
+    let _c3 = fl.add_commit("l-chain-3.txt", "l chain 3\n", "l chain 3", false);
+    let cand_l = fl.add_commit("l-chain-4.txt", "l chain 4\n", "l chain 4", false);
+    assert_eq!(git(&fl.repo, &["rev-parse", "refs/heads/main"]), base_l);
     assert_eq!(c1.len(), 40);
-
-    let d6source = f.dir.0.join("d6source.git");
+    let d6source = fl.dir.0.join("d6source.git");
     git(
-        &f.dir.0,
+        &fl.dir.0,
         &[
             "clone",
             "-q",
             "--bare",
-            f.seed.to_str().unwrap(),
+            fl.seed.to_str().unwrap(),
             d6source.to_str().unwrap(),
         ],
     );
-    f.import_d6(&d6source);
-    let (delta, baseline) = f.publish(&f.repo, &base, &cand).unwrap();
-    let check = assert_delta_on_base(&f.dir.0, &base, &cand, delta, &baseline);
-    assert_eq!(
-        git(
-            &check,
-            &[
-                "rev-list",
-                "--count",
-                &format!("{base}..refs/gate/candidate")
-            ]
-        ),
-        "2"
-    );
+    fl.import_d6(&d6source);
+    let (delta, baseline) = fl.publish(&fl.repo, &base_l, &cand_l).unwrap();
+    assert_delta_count(&fl.dir.0, &base_l, &cand_l, delta, &baseline, Some("2"));
 }
 
 #[test]
-fn m_unsafe_mirror_with_both_commits_in_d6_fails_closed_on_hold() {
-    let f = Fixture::new("d6-fallback-m");
-    let cand = f.add_candidate();
-    f.import_d6(&f.repo);
-    let (sym, alt) = f.make_unsafe_mirrors();
-    for repo in [&sym, &alt] {
-        let err = f.publish(repo, &f.base, &cand).unwrap_err();
-        assert!(err.contains("unsafe bare mirror"), "{err}");
-        assert!(!err.contains("missing from D6 RefLedger"), "{err}");
-    }
-}
-
-#[test]
-fn n_shallow_and_incomplete_mirrors_fall_back_to_cas_only() {
+fn d6_shallow_and_truncated_mirrors_fall_back_to_cas_only() {
     let f = Fixture::new("d6-fallback-n");
     let oids = f.five_commit_chain("n");
     let (base, cand) = (&oids[2], &oids[4]);
@@ -581,18 +482,7 @@ fn n_shallow_and_incomplete_mirrors_fall_back_to_cas_only() {
 
     f.import_d6(&f.repo);
     let (delta, baseline) = f.publish(&shallow, base, cand).unwrap();
-    let check = assert_delta_on_base(&f.dir.0, base, cand, delta, &baseline);
-    assert_eq!(
-        git(
-            &check,
-            &[
-                "rev-list",
-                "--count",
-                &format!("{base}..refs/gate/candidate")
-            ]
-        ),
-        "2"
-    );
+    assert_delta_count(&f.dir.0, base, cand, delta, &baseline, Some("2"));
 
     let root2 = f.dir.0.join("phase2");
     std::fs::create_dir_all(&root2).unwrap();
@@ -602,55 +492,72 @@ fn n_shallow_and_incomplete_mirrors_fall_back_to_cas_only() {
     assert!(!truncated.join("shallow").exists());
     assert!(!git_ok(&truncated, &["cat-file", "-e", &c1_spec]));
     let (delta2, base2) = f.publish_at(&root2, &truncated, base, cand).unwrap();
-    let check2 = assert_delta_on_base(&root2, base, cand, delta2, &base2);
-    assert_eq!(
-        git(
-            &check2,
-            &[
-                "rev-list",
-                "--count",
-                &format!("{base}..refs/gate/candidate")
-            ]
-        ),
-        "2"
-    );
+    assert_delta_count(&root2, base, cand, delta2, &base2, Some("2"));
 
     let sym = f.dir.0.join("unsafe-symlink.git");
     std::os::unix::fs::symlink(&f.repo, &sym).unwrap();
     let err = f.publish(&sym, base, cand).unwrap_err();
-    assert!(err.contains("unsafe bare mirror"), "{err}");
-    assert!(!err.contains("missing from D6 RefLedger"), "{err}");
+    assert!(
+        err.contains("unsafe bare mirror") && !err.contains("missing from D6 RefLedger"),
+        "{err}"
+    );
 }
 
 #[test]
-fn o_mirror_path_with_newline_fails_closed_without_alternates_file() {
-    let f = Fixture::new("d6-fallback-o");
-    let cand = f.add_candidate();
-    f.import_d6(&f.repo);
-    let weird = f.dir.0.join("mirror\nwith-newline.git");
+fn d6_unsafe_mirrors_newline_and_dangling_parent_symlink_fail_closed() {
+    let fh = Fixture::new("d6-fallback-h");
+    fh.import_d6(&fh.repo);
+    let cand_h = fh.add_candidate();
+    let (sym_h, alt_h) = fh.make_unsafe_mirrors();
+    #[cfg(unix)]
+    let git_log = install_logging_fake_git(&fh.dir.0);
+    for repo in [&sym_h, &alt_h] {
+        let err = fh.publish(repo, &fh.base, &cand_h).unwrap_err();
+        assert!(
+            err.contains("missing from D6 RefLedger") && err.contains("unsafe bare mirror"),
+            "{err}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        crate::sources::set_test_git_bin(None);
+        let logged = std::fs::read_to_string(&git_log).unwrap_or_default();
+        assert!(
+            logged.trim().is_empty(),
+            "observed fake-git calls:\n{logged}"
+        );
+    }
+
+    let fm = Fixture::new("d6-fallback-mop");
+    let cand = fm.add_candidate();
+    fm.import_d6(&fm.repo);
+    let weird = fm.dir.0.join("mirror\nwith-newline.git");
     std::fs::create_dir_all(&weird).unwrap();
     git(&weird, &["init", "-q", "--bare"]);
     assert!(weird.join("HEAD").is_file());
-    let err = f.publish(&weird, &f.base, &cand).unwrap_err();
-    assert!(err.contains("unsafe bare mirror"), "{err}");
+    let err = fm.publish(&weird, &fm.base, &cand).unwrap_err();
     assert!(
-        err.contains("cannot be represented safely in Git alternates"),
+        err.contains("unsafe bare mirror")
+            && err.contains("cannot be represented safely in Git alternates"),
         "{err}"
     );
     let mut alts = Vec::new();
-    collect_named_files(&f.dir.0, "alternates", &mut alts);
+    collect_named_files(&fm.dir.0, "alternates", &mut alts);
     assert!(alts.is_empty(), "{alts:?}");
-}
 
-#[test]
-fn p_dangling_sources_parent_symlink_fails_closed() {
-    let f = Fixture::new("d6-fallback-p");
-    let cand = f.add_candidate();
-    f.import_d6(&f.repo);
-    let project = f.dir.0.join("proj");
+    let (sym, alt) = fm.make_unsafe_mirrors();
+    for repo in [&sym, &alt] {
+        let err = fm.publish(repo, &fm.base, &cand).unwrap_err();
+        assert!(
+            err.contains("unsafe bare mirror") && !err.contains("missing from D6 RefLedger"),
+            "{err}"
+        );
+    }
+
+    let project = fm.dir.0.join("proj");
     std::fs::create_dir_all(&project).unwrap();
     std::os::unix::fs::symlink(
-        f.dir.0.join("missing-sources-target"),
+        fm.dir.0.join("missing-sources-target"),
         project.join(".sources"),
     )
     .unwrap();
@@ -665,6 +572,6 @@ fn p_dangling_sources_parent_symlink_fails_closed() {
             .file_type()
             .is_symlink()
     );
-    let err = f.publish(&mirror, &f.base, &cand).unwrap_err();
+    let err = fm.publish(&mirror, &fm.base, &cand).unwrap_err();
     assert!(err.contains("unsafe bare mirror"), "{err}");
 }

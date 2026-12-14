@@ -7,7 +7,7 @@ use super::rig::{resumable_agent, resumable_session};
 use crate::command::{CommandAction, NamedKey, Submission};
 use crate::id::{CommandId, IdempotencyKey, Principal, TerminalName, WorkspaceId};
 use crate::memory::MemoryStore;
-use crate::port::{CommandQueue, Launch, TerminalError, TerminalHost};
+use crate::port::{CommandQueue, TerminalHost};
 
 pub(super) fn submit_key(
     store: &Arc<MemoryStore>,
@@ -61,54 +61,11 @@ pub(super) struct ShiftingHost {
 }
 
 impl TerminalHost for ShiftingHost {
-    fn start(&self, launch: &Launch) -> Result<(), TerminalError> {
-        self.inner.start(launch)
-    }
-    fn stage_text(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        text: &str,
-    ) -> Result<(), TerminalError> {
-        self.inner.stage_text(terminal, workspace, text)
-    }
-    fn submit_staged(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<(), TerminalError> {
-        self.inner.submit_staged(terminal, workspace)
-    }
-    fn send_keys(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        keys: &[&str],
-    ) -> Result<(), TerminalError> {
-        self.inner.send_keys(terminal, workspace, keys)
-    }
-    fn is_alive(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<bool, TerminalError> {
-        self.inner.is_alive(terminal, workspace)
-    }
-    fn capture_tail(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        lines: usize,
-    ) -> Result<String, TerminalError> {
-        self.inner.capture_tail(terminal, workspace, lines)
-    }
-    fn capture_snapshot(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<Option<crate::tui::TuiSnapshot>, TerminalError> {
-        self.inner.capture_snapshot(terminal, workspace)
-    }
+    crate::delegate_terminal_host!(
+        inner;
+        start, stage_text, submit_staged, send_keys, is_alive,
+        capture_tail, capture_snapshot, read_from, write_new, terminate
+    );
     fn send_key_chords(
         &self,
         terminal: &TerminalName,
@@ -121,28 +78,5 @@ impl TerminalHost for ShiftingHost {
         }
         self.inner
             .send_key_chords(terminal, workspace, keys, expected_guard)
-    }
-    fn read_from(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-        offset: u64,
-    ) -> Result<Option<Vec<u8>>, TerminalError> {
-        self.inner.read_from(workspace, path, offset)
-    }
-    fn write_new(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-        bytes: &[u8],
-    ) -> Result<bool, TerminalError> {
-        self.inner.write_new(workspace, path, bytes)
-    }
-    fn terminate(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<(), TerminalError> {
-        self.inner.terminate(terminal, workspace)
     }
 }

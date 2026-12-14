@@ -265,25 +265,35 @@ fn handoff_draft_parser_and_preflight_contract() {
     }
 }
 
+fn d6_cas(tag: &str) -> (Scratch, CasMerkleStore) {
+    let s = Scratch::new(tag);
+    let cas = CasMerkleStore::open(s.0.join("cas")).unwrap();
+    (s, cas)
+}
+
+fn segs(p: &str) -> Vec<Vec<u8>> {
+    p.split('/').map(|x| x.as_bytes().to_vec()).collect()
+}
+
+fn put_blob(cas: &CasMerkleStore, p: &str, kind: TreeEntryKind, b: &[u8]) -> TreeMutation {
+    let (d, sz) = cas.put_bytes_blob(b).unwrap();
+    TreeMutation::Upsert {
+        path: segs(p),
+        kind,
+        id: d.as_bytes(),
+        size: sz,
+    }
+}
+
+fn mk_tree(cas: &CasMerkleStore, from: &Digest, ch: &[TreeMutation]) -> Digest {
+    cas.apply_mutations(from, ch).unwrap()
+}
+
 #[test]
 fn d6_merkle_tree_diff_registry_and_oversized_blob_contract() {
-    let s = Scratch::new("d6-tree");
-    let cas = CasMerkleStore::open(s.0.join("cas")).unwrap();
-    let segs = |p: &str| {
-        p.split('/')
-            .map(|x| x.as_bytes().to_vec())
-            .collect::<Vec<_>>()
-    };
-    let put = |p: &str, kind: TreeEntryKind, b: &[u8]| {
-        let (d, sz) = cas.put_bytes_blob(b).unwrap();
-        TreeMutation::Upsert {
-            path: segs(p),
-            kind,
-            id: d.as_bytes(),
-            size: sz,
-        }
-    };
-    let mk = |from: &Digest, ch: &[TreeMutation]| cas.apply_mutations(from, ch).unwrap();
+    let (_s, cas) = d6_cas("d6-tree");
+    let put = |p: &str, kind: TreeEntryKind, b: &[u8]| put_blob(&cas, p, kind, b);
+    let mk = |from: &Digest, ch: &[TreeMutation]| mk_tree(&cas, from, ch);
     let empty = empty_tree_digest();
 
     // 1. Added-file detection across directory/symlink replacement & main_parent / multi-turn merge diff
@@ -340,23 +350,9 @@ fn d6_merkle_tree_diff_registry_and_oversized_blob_contract() {
 
 #[test]
 fn d6_registry_and_oversized_blob_contract() {
-    let s = Scratch::new("d6-tree-2");
-    let cas = CasMerkleStore::open(s.0.join("cas")).unwrap();
-    let segs = |p: &str| {
-        p.split('/')
-            .map(|x| x.as_bytes().to_vec())
-            .collect::<Vec<_>>()
-    };
-    let put = |p: &str, kind: TreeEntryKind, b: &[u8]| {
-        let (d, sz) = cas.put_bytes_blob(b).unwrap();
-        TreeMutation::Upsert {
-            path: segs(p),
-            kind,
-            id: d.as_bytes(),
-            size: sz,
-        }
-    };
-    let mk = |from: &Digest, ch: &[TreeMutation]| cas.apply_mutations(from, ch).unwrap();
+    let (_s, cas) = d6_cas("d6-tree-2");
+    let put = |p: &str, kind: TreeEntryKind, b: &[u8]| put_blob(&cas, p, kind, b);
+    let mk = |from: &Digest, ch: &[TreeMutation]| mk_tree(&cas, from, ch);
     let empty = empty_tree_digest();
     let b0 = mk(
         &empty,
@@ -423,14 +419,8 @@ fn d6_registry_and_oversized_blob_contract() {
 
 #[test]
 fn d6_oversized_cited_blob_contract() {
-    let s = Scratch::new("d6-tree-3");
-    let cas = CasMerkleStore::open(s.0.join("cas")).unwrap();
-    let segs = |p: &str| {
-        p.split('/')
-            .map(|x| x.as_bytes().to_vec())
-            .collect::<Vec<_>>()
-    };
-    let mk = |from: &Digest, ch: &[TreeMutation]| cas.apply_mutations(from, ch).unwrap();
+    let (_s, cas) = d6_cas("d6-tree-3");
+    let mk = |from: &Digest, ch: &[TreeMutation]| mk_tree(&cas, from, ch);
     let empty = empty_tree_digest();
     // 3. Oversized cited blob -> TooLarge; understated or lost blob -> Store error
     let big = vec![b'b'; MAX_SEAL_BLOB_BYTES + 1];

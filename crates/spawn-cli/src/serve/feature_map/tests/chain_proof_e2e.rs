@@ -55,17 +55,9 @@ fn proof(task_id: i64, file: &str, commit: &str, tag: &[u8]) -> VerifiedTaskProo
 }
 
 fn connect_test_schema(tag: &str) -> (TestSchema, String, PostgresStore) {
-    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
-        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip");
     let schema = TestSchema::new(tag);
-    let sep = if url.contains('?') { '&' } else { '?' };
-    let db_url = format!("{url}{sep}options=-csearch_path%3D{}", schema.name());
-    let store = PostgresStore::connect_in_schema_with_options(
-        &url,
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("schema migrated");
+    let db_url = spawn_postgres::testing::common::schema_url(&schema);
+    let store = schema.store();
     (schema, db_url, store)
 }
 
@@ -351,7 +343,7 @@ fn sample_single_truth_specs() -> (Vec<Spec>, Vec<Value>) {
 }
 
 #[test]
-fn single_truth_refuses_dummy_sigs_and_detects_live_drift() {
+fn single_truth_drift_deploy_evidence_and_rollback_contract() {
     let (specs, mut rows) = sample_single_truth_specs();
     let anchor = json!({"event": 99, "ok": true, "head": "aaaa1111"});
     let ctx = SingleTruthContext {
@@ -372,14 +364,17 @@ fn single_truth_refuses_dummy_sigs_and_detects_live_drift() {
     };
     let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
     assert_eq!(rows[3]["single_truth"], json!({"kind": "undefined"}));
-    assert_eq!(rows[4]["single_truth"]["kind"], "unverified_live_drift");
-    assert_eq!(rows[4]["single_truth"]["deploy_event"], 99);
+    assert_eq!(
+        (
+            &rows[4]["single_truth"]["kind"],
+            &rows[4]["single_truth"]["deploy_event"]
+        ),
+        (&json!("unverified_live_drift"), &json!(99))
+    );
     assert!(
         rows[4]["single_truth"]["reason"]
             .as_str()
-            .is_some_and(|r| r.contains("task #20")),
-        "{}",
-        rows[4]["single_truth"]
+            .is_some_and(|r| r.contains("task #20"))
     );
     assert_eq!(rows[1]["single_truth"]["kind"], "unproven");
     assert!(
@@ -399,70 +394,102 @@ fn single_truth_refuses_dummy_sigs_and_detects_live_drift() {
 }
 
 #[test]
-fn a_deploy_event_alone_is_not_proof_and_evidence_kinds_stay_apart() {
-    let (specs, mut rows) = sample_single_truth_specs();
-    let anchor = json!({"event": 7, "ok": true, "head": "aaaa1111", "at_ms": 500});
-    let ctx = SingleTruthContext::default();
-    let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
-
-    assert_eq!(summary.live, 0, "a deploy event never promotes to live");
-    assert!(rows.iter().all(|row| row["single_truth"]["kind"] != "live"));
-    let leaf_a = &rows[1];
-    assert_eq!(leaf_a["single_truth"]["kind"], "unproven");
-    assert_eq!(leaf_a["single_truth"]["cause"], "missing_signature");
+fn single_truth_deploy_evidence_and_rollback_contract() {
+    // Deploy event alone never promotes to live; deploy / verification / runtime stay distinct.
+    let (specs, mut dep_rows) = sample_single_truth_specs();
+    let dep_anchor = json!({"event": 7, "ok": true, "head": "aaaa1111", "at_ms": 500});
+    let empty = SingleTruthContext::default();
+    let dep_sum = attach_single_truth(&specs, Some(&dep_anchor), &empty, &mut dep_rows);
+    assert_eq!(dep_sum.live, 0);
+    assert!(
+        dep_rows
+            .iter()
+            .all(|row| row["single_truth"]["kind"] != "live")
+    );
+    let leaf_a = &dep_rows[1];
+    assert_eq!(
+        (
+            &leaf_a["single_truth"]["kind"],
+            &leaf_a["single_truth"]["cause"]
+        ),
+        (&json!("unproven"), &json!("missing_signature"))
+    );
     assert!(
         leaf_a["single_truth"]["next_step"]
             .as_str()
-            .is_some_and(|s| s.contains("trusted gate verifier")),
-        "{leaf_a}"
+            .is_some_and(|s| s.contains("trusted gate verifier"))
     );
-    let evidence = &leaf_a["release_evidence"];
-    assert_eq!(evidence["deploy"]["event"], 7);
-    assert_eq!(evidence["deploy"]["head"], "aaaa1111");
-    assert!(evidence["baseline"].is_null());
-    assert_eq!(evidence["verification"]["state"], "unproven");
-    assert_eq!(evidence["verification"]["source"], "none");
-    assert_eq!(evidence["runtime"]["state"], "unknown");
-
-    let mission = mission_release_evidence(
+    let ev = &leaf_a["release_evidence"];
+    assert_eq!(
+        (
+            &ev["deploy"]["event"],
+            &ev["deploy"]["head"],
+            &ev["verification"]["state"],
+            &ev["verification"]["source"],
+            &ev["runtime"]["state"]
+        ),
+        (
+            &json!(7),
+            &json!("aaaa1111"),
+            &json!("unproven"),
+            &json!("none"),
+            &json!("unknown")
+        )
+    );
+    assert!(ev["baseline"].is_null());
+    let miss = mission_release_evidence(
         &json!({"baseline": null}),
-        Some(&anchor),
-        &ctx,
-        &summary,
+        Some(&dep_anchor),
+        &empty,
+        &dep_sum,
         None,
     );
-    assert_eq!(mission["deploy"]["event"], 7);
-    assert!(mission["baseline"].is_null());
-    assert_eq!(mission["verification"]["counts"]["unproven"], 3);
-    assert_eq!(mission["runtime"]["state"], "unknown");
-}
+    assert_eq!(
+        (
+            &miss["deploy"]["event"],
+            &miss["verification"]["counts"]["unproven"],
+            &miss["runtime"]["state"]
+        ),
+        (&json!(7), &json!(3), &json!("unknown"))
+    );
+    assert!(miss["baseline"].is_null());
 
-#[test]
-fn a_rollback_anchor_never_promotes_newer_evidence() {
-    let (specs, mut rows) = sample_single_truth_specs();
+    // Rollback anchor never promotes newer verified evidence; matching head promotes to live.
+    let (_, mut rb_rows) = sample_single_truth_specs();
     let newer = "cccc3333";
     let rolled_back = json!({"event": 12, "ok": true, "head": "bbbb2222", "at_ms": 900});
-    let ctx = SingleTruthContext {
+    let rb_ctx = SingleTruthContext {
         verified_tasks: vec![proof(31, "crates/a/lib.rs", newer, b"newer")],
         verified_chain_head: Some(newer.to_string()),
         verified_chain_commits: BTreeSet::from([newer.to_string()]),
         ..Default::default()
     };
-    let summary = attach_single_truth(&specs, Some(&rolled_back), &ctx, &mut rows);
-    assert_eq!(summary.live, 0);
-    assert_eq!(rows[1]["single_truth"]["kind"], "verified");
-    assert_eq!(rows[1]["single_truth"]["commit"], newer);
-    assert_eq!(rows[1]["release_evidence"]["deploy"]["head"], "bbbb2222");
-
+    assert_eq!(
+        attach_single_truth(&specs, Some(&rolled_back), &rb_ctx, &mut rb_rows).live,
+        0
+    );
+    assert_eq!(
+        (
+            &rb_rows[1]["single_truth"]["kind"],
+            &rb_rows[1]["single_truth"]["commit"],
+            &rb_rows[1]["release_evidence"]["deploy"]["head"]
+        ),
+        (&json!("verified"), &json!(newer), &json!("bbbb2222"))
+    );
     let (_, mut live_rows) = sample_single_truth_specs();
     let at_newer = json!({"event": 13, "ok": true, "head": newer, "at_ms": 1_000});
-    attach_single_truth(&specs, Some(&at_newer), &ctx, &mut live_rows);
-    assert_eq!(live_rows[1]["single_truth"]["kind"], "live");
-    assert_eq!(live_rows[1]["single_truth"]["deploy_event"], 13);
+    attach_single_truth(&specs, Some(&at_newer), &rb_ctx, &mut live_rows);
+    assert_eq!(
+        (
+            &live_rows[1]["single_truth"]["kind"],
+            &live_rows[1]["single_truth"]["deploy_event"]
+        ),
+        (&json!("live"), &json!(13))
+    );
 }
 
 #[test]
-fn single_truth_rolls_up_dependencies_live_anchor_and_root_hash() {
+fn single_truth_rollup_cycles_and_strict_adt_contract() {
     let (specs, mut rows_partial) = sample_single_truth_specs();
     let anchor = json!({"event": 99, "ok": true, "head": "aaaa1111"});
     let proof_b = proof(11, "crates/b/lib.rs", "bbbb2222", b"proof-b");
@@ -471,10 +498,12 @@ fn single_truth_rolls_up_dependencies_live_anchor_and_root_hash() {
         ..Default::default()
     };
     let s_partial = attach_single_truth(&specs, Some(&anchor), &ctx_partial, &mut rows_partial);
-    assert_eq!(rows_partial[2]["single_truth"]["kind"], "unproven");
     assert_eq!(
-        rows_partial[2]["single_truth"]["unverified_dependencies"],
-        json!(["leaf-a"])
+        (
+            &rows_partial[2]["single_truth"]["kind"],
+            &rows_partial[2]["single_truth"]["unverified_dependencies"]
+        ),
+        (&json!("unproven"), &json!(["leaf-a"]))
     );
     assert!(s_partial.root_proof_hash.is_none());
 
@@ -487,11 +516,24 @@ fn single_truth_rolls_up_dependencies_live_anchor_and_root_hash() {
         ..Default::default()
     };
     let s_mixed = attach_single_truth(&specs, Some(&anchor), &ctx_all, &mut rows_mixed);
-    assert_eq!(rows_mixed[1]["single_truth"]["kind"], "live");
-    assert_eq!(rows_mixed[1]["single_truth"]["deploy_event"], 99);
-    assert_eq!(rows_mixed[2]["single_truth"]["kind"], "verified");
-    assert_eq!(rows_mixed[0]["single_truth"]["kind"], "verified");
-    assert_eq!((s_mixed.live, s_mixed.verified), (1, 2));
+    assert_eq!(
+        (
+            &rows_mixed[1]["single_truth"]["kind"],
+            &rows_mixed[1]["single_truth"]["deploy_event"],
+            &rows_mixed[2]["single_truth"]["kind"],
+            &rows_mixed[0]["single_truth"]["kind"],
+            s_mixed.live,
+            s_mixed.verified,
+        ),
+        (
+            &json!("live"),
+            &json!(99),
+            &json!("verified"),
+            &json!("verified"),
+            1,
+            2
+        )
+    );
     assert!(s_mixed.root_proof_hash.is_none());
 
     let clean_specs = specs[..3].to_vec();
@@ -505,16 +547,14 @@ fn single_truth_rolls_up_dependencies_live_anchor_and_root_hash() {
     );
     let merged = merge_single_truth_into_graph(json!({}), &s_clean);
     assert_eq!(
-        merged["single_truth_root_proof_hash"],
-        json!(s_clean.root_proof_hash)
+        (
+            &merged["single_truth_root_proof_hash"],
+            &merged["single_truth_counts"]["live"],
+            &merged["single_truth_counts"]["verified"]
+        ),
+        (&json!(s_clean.root_proof_hash), &json!(1), &json!(2))
     );
-    assert_eq!(merged["single_truth_counts"]["live"], 1);
-    assert_eq!(merged["single_truth_counts"]["verified"], 2);
-}
 
-#[test]
-fn single_truth_refuses_cycles_and_unknown_adt_fields() {
-    let anchor = json!({"event": 99, "ok": true, "head": "aaaa1111"});
     let cycle_specs = vec![
         cap("cyc-a", None, "crates/ca/lib.rs", &["cyc-b"], true),
         cap("cyc-b", None, "crates/cb/lib.rs", &["cyc-a"], true),
@@ -530,21 +570,22 @@ fn single_truth_refuses_cycles_and_unknown_adt_fields() {
         ..Default::default()
     };
     let s_cyc = attach_single_truth(&cycle_specs, Some(&anchor), &cyc_ctx, &mut cycle_rows);
-    for row in &cycle_rows {
-        assert_eq!(row["single_truth"]["kind"], "unproven");
-    }
-    assert_eq!(s_cyc.unproven, 3);
-    assert!(s_cyc.root_proof_hash.is_none());
-
-    assert!(serde_json::from_str::<FeatureTruth>(r#"{"kind":"undefined","extra":1}"#).is_err());
     assert!(
-        serde_json::from_str::<FeatureTruth>(r#"{"kind":"unproven","reason":"x","extra":1}"#)
-            .is_err()
+        cycle_rows
+            .iter()
+            .all(|row| row["single_truth"]["kind"] == "unproven")
     );
+    assert!(s_cyc.unproven == 3 && s_cyc.root_proof_hash.is_none());
+    for bad in [
+        r#"{"kind":"undefined","extra":1}"#,
+        r#"{"kind":"unproven","reason":"x","extra":1}"#,
+    ] {
+        assert!(serde_json::from_str::<FeatureTruth>(bad).is_err());
+    }
 }
 
 #[test]
-fn proof_cache_hits_and_invalidates_on_digest_or_policy_change() {
+fn proof_cache_hits_invalidation_and_capacity_cap_contract() {
     let cache: Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> = Mutex::new(HashMap::new());
     let cas_dir = PathBuf::from("/tmp/w3b-cache-test-cas");
     let mut trust = TrustPolicy::default();
@@ -578,19 +619,38 @@ fn proof_cache_hits_and_invalidates_on_digest_or_policy_change() {
         })
         .expect("verified")
     };
-    let first = run(key1.clone());
-    assert_eq!(first, run(key1));
-    assert_eq!(calls.get(), 1, "identical key must hit cache");
+    assert_eq!(run(key1.clone()), run(key1));
+    assert_eq!(calls.get(), 1);
 
     task["chain"]["handoff_digest"] = json!(Sha256::of(b"handoff-b").to_string());
     run(build_proof_cache_key(&task, &policy_digest, Some(&cas_dir), None).expect("new key"));
-    assert_eq!(calls.get(), 2, "handoff_digest change must miss cache");
+    assert_eq!(calls.get(), 2);
 
     trust.gate_keys.insert("gate-1".to_string(), [2u8; 32]);
     let rotated = trust_policy_digest(&trust);
     assert_ne!(policy_digest, rotated);
     run(build_proof_cache_key(&task, &rotated, Some(&cas_dir), None).expect("rotated key"));
-    assert_eq!(calls.get(), 3, "trust_policy_digest change must miss cache");
+    assert_eq!(calls.get(), 3);
+
+    for idx in 0..=(PROOF_CACHE_CAP + 5) {
+        let k = ProofCacheKey {
+            task_id: 1000 + i64::try_from(idx).expect("idx"),
+            contract_digest: format!("c-{idx}"),
+            handoff_digest: format!("h-{idx}"),
+            verifier_digest: None,
+            gate_verdict: None,
+            trust_policy_digest: "tp".to_string(),
+            cas_dir: cas_dir.clone(),
+            persisted_chain_digest: None,
+        };
+        verify_task_with_cache(&cache, Some(k), || {
+            Ok(CachedTaskOutcome::Rejected {
+                reason: "cap".to_string(),
+            })
+        })
+        .expect("insert bounded");
+    }
+    assert!(cache.lock().expect("lock cache").len() <= PROOF_CACHE_CAP);
 }
 
 #[test]
@@ -623,14 +683,14 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
         .expect("uncached ok");
         assert!(matches!(out, CachedTaskOutcome::Verified { .. }));
     }
-    assert_eq!(calls.get(), 2, "None key must never cache");
+    assert_eq!(calls.get(), 2);
 
     let crypto_key = key_for(
         203,
         Sha256::of(b"c-203").to_string(),
         Sha256::of(b"h-203").to_string(),
     )
-    .expect("key");
+    .unwrap();
     let crypto_calls = Cell::new(0usize);
     for _ in 0..2 {
         let out = verify_task_with_cache(&cache, Some(crypto_key.clone()), || {
@@ -639,7 +699,7 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
                 "invalid_signature".to_string(),
             ))
         })
-        .expect("cryptographic rejection returned as CachedTaskOutcome::Rejected");
+        .unwrap();
         assert_eq!(
             out,
             CachedTaskOutcome::Rejected {
@@ -647,61 +707,24 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
             }
         );
     }
-    assert_eq!(
-        crypto_calls.get(),
-        1,
-        "cryptographic rejection must be cached"
-    );
+    assert_eq!(crypto_calls.get(), 1);
 
     let transient_key = key_for(
         204,
         Sha256::of(b"c-204").to_string(),
         Sha256::of(b"h-204").to_string(),
     )
-    .expect("key");
+    .unwrap();
     let transient_calls = Cell::new(0usize);
     for _ in 0..2 {
         let err = verify_task_with_cache(&cache, Some(transient_key.clone()), || {
             transient_calls.set(transient_calls.get() + 1);
             Err(TaskChainVerifyError::Transient("pg timeout".to_string()))
         })
-        .expect_err("transient error propagates as Err");
+        .unwrap_err();
         assert_eq!(err, "pg timeout");
     }
-    assert_eq!(
-        transient_calls.get(),
-        2,
-        "transient error must never be cached"
-    );
-}
-
-#[test]
-fn proof_cache_bounds_capacity_at_proof_cache_cap() {
-    let cache: Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> = Mutex::new(HashMap::new());
-    let cas_dir = PathBuf::from("/tmp/w3b-cache-test-cas-cap");
-    for idx in 0..=(PROOF_CACHE_CAP + 5) {
-        let k = ProofCacheKey {
-            task_id: 1000 + i64::try_from(idx).expect("idx"),
-            contract_digest: format!("c-{idx}"),
-            handoff_digest: format!("h-{idx}"),
-            verifier_digest: None,
-            gate_verdict: None,
-            trust_policy_digest: "tp".to_string(),
-            cas_dir: cas_dir.clone(),
-            persisted_chain_digest: None,
-        };
-        verify_task_with_cache(&cache, Some(k), || {
-            Ok(CachedTaskOutcome::Rejected {
-                reason: "cap".to_string(),
-            })
-        })
-        .expect("insert bounded");
-    }
-    let len = cache.lock().expect("lock cache").len();
-    assert!(
-        len <= PROOF_CACHE_CAP,
-        "cache len {len} > {PROOF_CACHE_CAP}"
-    );
+    assert_eq!(transient_calls.get(), 2);
 }
 
 fn put_src_tree(cas: &spawn_host::CasMerkleStore, files: &[(&[u8], &[u8])]) -> spawn_cas::Digest {

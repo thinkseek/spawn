@@ -2,11 +2,13 @@
 //! `verify-dag`: workspace impact slicing, ADR-013 checks, lease/protected/registry
 //! invariants, `DagPlan` validation/impact, chain verification, and malformed/oversize inputs.
 
+mod common;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use common::Scratch;
 use serde_json::{Value, json};
 use spawn_core::coord::dag::types::{
     DAG_SCHEMA_VERSION, DagBudget, DagEventEnvelope, DagEventKind, DagLeaseKind, DagLeaseSpec,
@@ -16,17 +18,10 @@ use spawn_core::coord::dag::wire_schema::DagVerifyRequest;
 use spawn_core::coord::{LeaseMode, Sha256};
 use spawn_core::id::CommitId;
 
-struct ScratchDir(PathBuf);
+struct ScratchDir(Scratch);
 impl ScratchDir {
     fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-preflight-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(Scratch::new("preflight", tag))
     }
     fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
         let p = self.0.join(rel);
@@ -35,11 +30,6 @@ impl ScratchDir {
         }
         std::fs::write(&p, bytes).unwrap();
         p
-    }
-}
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

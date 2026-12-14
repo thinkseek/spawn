@@ -124,6 +124,10 @@ fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
     }
 }
 
+fn settings_of(pairs: &[(&str, &str)]) -> Result<Option<PrimarySettings>, String> {
+    remote::primary_settings(lookup(pairs))
+}
+
 struct Fixture {
     ledger: Ledger,
     dir: Scratch,
@@ -222,27 +226,25 @@ impl Fixture {
 
 #[test]
 fn the_primary_path_is_off_unless_node_and_refuses_what_it_does_not_know() {
-    assert_eq!(remote::primary_settings(lookup(&[])), Ok(None));
-    assert_eq!(
-        remote::primary_settings(lookup(&[("SPAWN_GATE_REMOTE", "")])),
-        Ok(None)
-    );
-    assert_eq!(
-        remote::primary_settings(lookup(&[
+    for pairs in [
+        &[][..],
+        &[("SPAWN_GATE_REMOTE", "")],
+        &[
             ("SPAWN_GATE_REMOTE", " local "),
             ("SPAWN_GATE_REMOTE_BELIEVE_REJECT", "1"),
             ("SPAWN_NODE_ARTIFACTS", "/a"),
             ("SPAWN_NODE_RESULTS", "/r"),
-        ])),
-        Ok(None)
-    );
+        ],
+    ] {
+        assert_eq!(settings_of(pairs), Ok(None));
+    }
     for unknown in ["nodes", "remote", "1", "NODE"] {
-        let refused = remote::primary_settings(lookup(&[
+        let refused = settings_of(&[
             ("SPAWN_GATE_REMOTE", unknown),
             ("SPAWN_NODE_ARTIFACTS", "/a"),
             ("SPAWN_NODE_RESULTS", "/r"),
             ("CARGO_HOME", "/c"),
-        ]))
+        ])
         .expect_err(unknown);
         assert!(refused.contains("SPAWN_GATE_REMOTE"), "{refused}");
     }
@@ -275,9 +277,18 @@ fn m3a_an_acceptance_on_the_jobs_own_inputs_is_believed() {
     };
     assert!(b.verdict.accepted && b.belief == "M3a" && b.job_id == grant["job_id"]);
     assert_eq!(b.given, granted_inputs(&grant));
-    assert_eq!(b.given["base"], world.base.as_str());
-    assert_eq!(b.given["candidate"], world.candidate.as_str());
-    assert_eq!(b.given["controller"], "3".repeat(40));
+    assert_eq!(
+        (
+            &b.given["base"],
+            &b.given["candidate"],
+            &b.given["controller"]
+        ),
+        (
+            &json!(world.base),
+            &json!(world.candidate),
+            &json!("3".repeat(40))
+        )
+    );
     assert_eq!(
         b.given["scenarios_sha256"].as_str(),
         super::inputs::scenarios_sha256(&world.scenarios).as_deref()
@@ -289,12 +300,18 @@ fn m3a_an_acceptance_on_the_jobs_own_inputs_is_believed() {
     assert_eq!(world.ledger.strikes("n1"), (0, false));
     let row = world.ledger.store.remote_job(&b.job_id).unwrap().unwrap();
     assert_eq!(
-        (row.kind, row.state(), row.task_id),
-        (RemoteJobKind::Gate, RemoteJobState::Completed, Some(7))
-    );
-    assert_eq!(
-        row.judging_id.as_deref(),
-        Some("0123456789ab0123456789abcdef")
+        (
+            row.kind,
+            row.state(),
+            row.task_id,
+            row.judging_id.as_deref()
+        ),
+        (
+            RemoteJobKind::Gate,
+            RemoteJobState::Completed,
+            Some(7),
+            Some("0123456789ab0123456789abcdef")
+        )
     );
     assert_eq!(
         row.requires,
@@ -357,175 +374,104 @@ struct FaultRow {
     state: RemoteJobState,
 }
 
+impl FaultRow {
+    const fn new(
+        evidence: &'static str,
+        exit: Option<i64>,
+        fact: Option<&'static str>,
+        strikes: i32,
+        next: Option<&'static str>,
+    ) -> Self {
+        Self {
+            evidence,
+            exit,
+            fact,
+            stdout: "",
+            tweak: Tweak::None,
+            strikes,
+            next,
+            state: RemoteJobState::FallbackLocal,
+        }
+    }
+
+    const fn stdout(mut self, stdout: &'static str) -> Self {
+        self.stdout = stdout;
+        self
+    }
+
+    const fn tweak(mut self, tweak: Tweak) -> Self {
+        self.tweak = tweak;
+        self
+    }
+
+    const fn state(mut self, state: RemoteJobState) -> Self {
+        self.state = state;
+        self
+    }
+}
+
+const FL: Option<&str> = Some("fallback_local");
+const Q: Option<&str> = Some("queued");
+
 const FAULT_ROWS: &[FaultRow] = &[
-    FaultRow {
-        evidence: "cannot_judge",
-        exit: Some(6),
-        fact: Some(r#"{"v":1,"cannot_judge":true,"scenario":"t029.sh","reason":"no user scopes"}"#),
-        stdout: "",
-        tweak: Tweak::None,
-        strikes: 0,
-        next: Some("fallback_local"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "main_red",
-        exit: Some(6),
-        fact: Some(
+    FaultRow::new(
+        "cannot_judge",
+        Some(6),
+        Some(r#"{"v":1,"cannot_judge":true,"scenario":"t029.sh","reason":"no user scopes"}"#),
+        0,
+        FL,
+    ),
+    FaultRow::new(
+        "main_red",
+        Some(6),
+        Some(
             r#"{"v":1,"host_fault":true,"on":"main","scenario":"check-tests.sh","runs":"1, 1","failures":[{"test":"a::b","message":"m"}]}"#,
         ),
-        stdout: "",
-        tweak: Tweak::None,
-        strikes: 0,
-        next: Some("fallback_local"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "host_fault",
-        exit: Some(6),
-        fact: Some(
+        0,
+        FL,
+    ),
+    FaultRow::new(
+        "host_fault",
+        Some(6),
+        Some(
             r#"{"v":1,"host_fault":true,"scenario":"check-a.sh","on":"base","runs":"2","reason":"r"}"#,
         ),
-        stdout: "",
-        tweak: Tweak::None,
-        strikes: 1,
-        next: Some("fallback_local"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "aborted",
-        exit: Some(2),
-        fact: None,
-        stdout: "",
-        tweak: Tweak::None,
-        strikes: 1,
-        next: Some("queued"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "aborted",
-        exit: Some(3),
-        fact: None,
-        stdout: "",
-        tweak: Tweak::None,
-        strikes: 1,
-        next: Some("fallback_local"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "base_disagrees",
-        exit: Some(4),
-        fact: None,
-        stdout: "| check-x.sh exited 1, then 0 on the base: a harness error, not a verdict; \
-                 the gate aborts\n| stage gate aborted 12ms base: check-x.sh again \
-                 (unsolved needs two runs that agree)\n",
-        tweak: Tweak::None,
-        strikes: 1,
-        next: Some("queued"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "aborted",
-        exit: Some(4),
-        fact: None,
-        stdout: "| nothing\n",
-        tweak: Tweak::None,
-        strikes: 1,
-        next: Some("queued"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "no_room",
-        exit: Some(5),
-        fact: Some(
+        1,
+        FL,
+    ),
+    FaultRow::new("aborted", Some(2), None, 1, Q),
+    FaultRow::new("aborted", Some(3), None, 1, FL),
+    FaultRow::new("base_disagrees", Some(4), None, 1, Q).stdout(
+        "| check-x.sh exited 1, then 0 on the base: a harness error, not a verdict; \
+         the gate aborts\n| stage gate aborted 12ms base: check-x.sh again \
+         (unsolved needs two runs that agree)\n",
+    ),
+    FaultRow::new("aborted", Some(4), None, 1, Q).stdout("| nothing\n"),
+    FaultRow::new(
+        "no_room",
+        Some(5),
+        Some(
             r#"{"v":1,"no_room":true,"free_kb":10,"min_gb":8,"tmpdir":"/data01/spawn-node/w/0/t"}"#,
         ),
-        stdout: "",
-        tweak: Tweak::None,
-        strikes: 1,
-        next: Some("queued"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "aborted",
-        exit: Some(5),
-        fact: None,
-        stdout: "",
-        tweak: Tweak::None,
-        strikes: 1,
-        next: Some("fallback_local"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "aborted",
-        exit: Some(6),
-        fact: None,
-        stdout: "",
-        tweak: Tweak::None,
-        strikes: 1,
-        next: Some("fallback_local"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "wrapper_error",
-        exit: None,
-        fact: None,
-        stdout: "",
-        tweak: Tweak::WrapperErr("digest_mismatch"),
-        strikes: 1,
-        next: Some("queued"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "signal",
-        exit: None,
-        fact: None,
-        stdout: "",
-        tweak: Tweak::Signal(9),
-        strikes: 1,
-        next: Some("queued"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "signal",
-        exit: Some(137),
-        fact: None,
-        stdout: "",
-        tweak: Tweak::None,
-        strikes: 1,
-        next: Some("queued"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "timed_out",
-        exit: None,
-        fact: None,
-        stdout: "",
-        tweak: Tweak::TimedOut,
-        strikes: 1,
-        next: Some("fallback_local"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "unread_version",
-        exit: Some(0),
-        fact: Some(r#"{"v":2,"verdict":"accepted"}"#),
-        stdout: "",
-        tweak: Tweak::None,
-        strikes: 0,
-        next: Some("fallback_local"),
-        state: RemoteJobState::FallbackLocal,
-    },
-    FaultRow {
-        evidence: "self_fenced",
-        exit: Some(0),
-        fact: Some("ACCEPTED"),
-        stdout: "",
-        tweak: Tweak::SelfFenced,
-        strikes: 0,
-        next: None,
-        state: RemoteJobState::Completed,
-    },
+        1,
+        Q,
+    ),
+    FaultRow::new("aborted", Some(5), None, 1, FL),
+    FaultRow::new("aborted", Some(6), None, 1, FL),
+    FaultRow::new("wrapper_error", None, None, 1, Q).tweak(Tweak::WrapperErr("digest_mismatch")),
+    FaultRow::new("signal", None, None, 1, Q).tweak(Tweak::Signal(9)),
+    FaultRow::new("signal", Some(137), None, 1, Q),
+    FaultRow::new("timed_out", None, None, 1, FL).tweak(Tweak::TimedOut),
+    FaultRow::new(
+        "unread_version",
+        Some(0),
+        Some(r#"{"v":2,"verdict":"accepted"}"#),
+        0,
+        FL,
+    ),
+    FaultRow::new("self_fenced", Some(0), Some("ACCEPTED"), 0, None)
+        .tweak(Tweak::SelfFenced)
+        .state(RemoteJobState::Completed),
 ];
 
 #[test]
@@ -550,7 +496,9 @@ fn every_fault_row_is_settled_on_the_ledger_and_judged_here() {
                 c.exit,
                 verdict.as_deref(),
                 c.stdout,
-                |m| c.tweak.apply(m),
+                |m| {
+                    c.tweak.apply(m);
+                },
             );
             grant["job_id"].as_str().unwrap().to_string()
         });
@@ -573,9 +521,14 @@ fn every_fault_row_is_settled_on_the_ledger_and_judged_here() {
         match c.next {
             Some(next) => {
                 assert_eq!(faults.len(), 1, "{name}: {faults:?}");
-                assert_eq!(faults[0]["evidence"], c.evidence);
-                assert_eq!(faults[0]["next"], next);
-                assert_eq!(faults[0]["strike"], c.strikes == 1);
+                assert_eq!(
+                    (
+                        &faults[0]["evidence"],
+                        &faults[0]["next"],
+                        &faults[0]["strike"]
+                    ),
+                    (&json!(c.evidence), &json!(next), &json!(c.strikes == 1))
+                );
                 assert!(faults[0].get("judging").is_none());
             }
             None => assert!(faults.is_empty(), "{name}: {faults:?}"),
@@ -660,9 +613,14 @@ fn node_required_queues_an_owners_landing_gate_on_a_node_and_never_here() {
         .unwrap();
     assert_eq!(jobs.len(), 1);
     assert!(jobs[0].get::<_, String>(0).starts_with("owner-"));
-    assert_eq!(jobs[0].get::<_, i32>(1), remote::OWNER_PRIORITY);
-    assert_eq!(jobs[0].get::<_, Option<i64>>(2), None);
-    assert_eq!(jobs[0].get::<_, String>(3), "fallback_local");
+    assert_eq!(
+        (
+            jobs[0].get::<_, i32>(1),
+            jobs[0].get::<_, Option<i64>>(2),
+            jobs[0].get::<_, String>(3),
+        ),
+        (remote::OWNER_PRIORITY, None, "fallback_local".to_string())
+    );
     assert!(!marker.exists());
 }
 
@@ -671,6 +629,10 @@ fn write_token_file(dir: &Path, name: &str, body: &str, mode: u32) -> PathBuf {
     std::fs::write(&path, body).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
     path
+}
+
+fn default_token_file(dir: &Path, name: &str) -> PathBuf {
+    write_token_file(dir, name, &format!("{ADMIN_TOKEN}\n"), 0o600)
 }
 
 fn bridge_pairs<'a>(url: &'a str, token: &'a str) -> Vec<(&'static str, &'a str)> {
@@ -685,7 +647,7 @@ fn bridge_pairs<'a>(url: &'a str, token: &'a str) -> Vec<(&'static str, &'a str)
 #[test]
 fn the_primary_path_reaches_a_remote_gateway_through_its_admin_bridge_only_whole() {
     let dir = Scratch::new("admin-settings");
-    let token_path = write_token_file(&dir.0, "admin.token", &format!("{ADMIN_TOKEN}\n"), 0o600);
+    let token_path = default_token_file(&dir.0, "admin.token");
     let token = token_path.to_string_lossy().to_string();
     for url in [
         "http://127.0.0.1:18097",
@@ -693,9 +655,7 @@ fn the_primary_path_reaches_a_remote_gateway_through_its_admin_bridge_only_whole
         " http://127.0.0.2:9 ",
         "http://[::1]:18097",
     ] {
-        let on = remote::primary_settings(lookup(&bridge_pairs(url, &token)))
-            .unwrap()
-            .unwrap();
+        let on = settings_of(&bridge_pairs(url, &token)).unwrap().unwrap();
         assert!(matches!(on.spool, remote::Spool::Bridge(_)), "{url}");
         assert_eq!(on.fallback, remote::Fallback::RemoteRequired);
         assert!(!format!("{on:?}").contains(ADMIN_TOKEN));
@@ -703,7 +663,7 @@ fn the_primary_path_reaches_a_remote_gateway_through_its_admin_bridge_only_whole
 
     let url = "http://127.0.0.1:18097";
     let assert_refused = |pairs: &[(&str, &str)]| {
-        let err = remote::primary_settings(lookup(pairs))
+        let err = settings_of(pairs)
             .err()
             .unwrap_or_else(|| panic!("{pairs:?} is taken"));
         assert!(
@@ -747,7 +707,7 @@ fn the_primary_path_reaches_a_remote_gateway_through_its_admin_bridge_only_whole
     let link = dir.0.join("link.token");
     std::os::unix::fs::symlink(&token_path, &link).unwrap();
     let tok_nl = format!("{ADMIN_TOKEN}\n");
-    let bad_files = [
+    for file in [
         PathBuf::from("relative.token"),
         write_token_file(&dir.0, "short.token", "short-token\n", 0o600),
         write_token_file(&dir.0, "open.token", &tok_nl, 0o644),
@@ -755,21 +715,15 @@ fn the_primary_path_reaches_a_remote_gateway_through_its_admin_bridge_only_whole
         write_token_file(&dir.0, "exec.token", &tok_nl, 0o700),
         link,
         write_token_file(&dir.0, "huge.token", &"x".repeat(4097), 0o600),
-    ];
-    for file in bad_files {
-        assert_refused(&[
-            ("SPAWN_GATE_REMOTE", "node"),
-            (remote::ADMIN_URL_ENV, url),
-            (remote::ADMIN_TOKEN_FILE_ENV, &file.to_string_lossy()),
-            ("CARGO_HOME", "/c"),
-        ]);
+    ] {
+        assert_refused(&bridge_pairs(url, &file.to_string_lossy()));
     }
-    let shared = remote::primary_settings(lookup(&[
+    let shared = settings_of(&[
         ("SPAWN_GATE_REMOTE", "node"),
         (remote::ARTIFACTS_ENV, "/a"),
         (remote::RESULTS_ENV, "/r"),
         ("CARGO_HOME", "/c"),
-    ]))
+    ])
     .unwrap()
     .unwrap();
     assert_eq!(
@@ -813,8 +767,7 @@ impl FakeSweepBridge {
                     .map(|h| h.value.as_str().to_string())
                     .collect::<Vec<_>>()
                     == [format!("Bearer {ADMIN_TOKEN}")];
-                let mut body = Vec::new();
-                let _ = req.as_reader().read_to_end(&mut body);
+                let _ = req.as_reader().read_to_end(&mut Vec::new());
                 let mut s = st.lock().unwrap();
                 s.calls.push((method.clone(), target.clone(), auth));
                 let status = |c: u16| Response::from_data(Vec::new()).with_status_code(c);
@@ -886,15 +839,14 @@ fn the_bridge_sweep_removes_settled_agent_results_and_retries_a_refused_delete()
     let ledger = Ledger::new("agent_sweep_bridge");
     let dir = Scratch::new("agent-sweep-bridge");
     let fake = FakeSweepBridge::start(dir.0.join("gateway-results"));
-    let token = write_token_file(&dir.0, "sweep.token", &format!("{ADMIN_TOKEN}\n"), 0o600)
+    let token = default_token_file(&dir.0, "sweep.token")
         .to_string_lossy()
         .to_string();
-    let url = fake.url.clone();
     let root = dir.0.join("host");
     let results = super::AgentResults::configured(
         &root,
         &lookup(&[
-            (remote::ADMIN_URL_ENV, &url),
+            (remote::ADMIN_URL_ENV, &fake.url),
             (remote::ADMIN_TOKEN_FILE_ENV, &token),
         ]),
     )
@@ -1007,7 +959,7 @@ fn scripted_answer(status: u16, body: &str) -> String {
 #[test]
 fn the_bridges_answers_are_framed_strictly_and_said_without_their_bodies() {
     let dir = Scratch::new("admin-answers");
-    let token = write_token_file(&dir.0, "ans.token", &format!("{ADMIN_TOKEN}\n"), 0o600);
+    let token = default_token_file(&dir.0, "ans.token");
     let staged = dir.0.join("staged");
     let payload = vec![1_u8; 4 * 1024 * 1024];
     std::fs::write(&staged, &payload).unwrap();

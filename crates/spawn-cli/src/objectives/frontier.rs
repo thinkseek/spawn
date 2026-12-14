@@ -584,24 +584,15 @@ mod tests {
         ready, snapshot, stuck,
     };
     use crate::sources::test_git;
+    use crate::test_scratch::TestScratch;
 
-    /// A bare source whose main holds a registry of domain `core` (one
-    /// verified capability, one undefined) and `backlog` files, a CAS with
-    /// main's snapshot, and a gated mission whose backlog is
-    /// `docs/feature-map/backlog/core`, its feature map live at main.
     struct Fixture {
         schema: TestSchema,
         store: PostgresStore,
-        dir: PathBuf,
+        dir: TestScratch,
         gate: PathBuf,
         cas: String,
         mission: i64,
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
     }
 
     fn registry() -> Value {
@@ -620,14 +611,42 @@ mod tests {
                  "parent": "domain-web", "files": ["src/c.rs"]}]})
     }
 
+    fn register_mission(
+        store: &PostgresStore,
+        (title, resident, backlog): (&str, &str, &str),
+        bare: &str,
+        gate: &str,
+        head: &str,
+        reg_text: &str,
+    ) -> i64 {
+        store
+            .resident_propose(resident, "charter")
+            .expect("propose");
+        store.resident_approve(resident).expect("approve");
+        let mission = store
+            .mission_add(title, &json!([bare]), "human")
+            .expect("mission");
+        let objectives = json!({"backlog": backlog, "resident": resident, "workers": 1});
+        store
+            .mission_configure(mission, Some(gate), "gate", None, Some(&objectives), &[])
+            .expect("configure");
+        store
+            .feature_map_upsert(
+                mission,
+                head,
+                REGISTRY,
+                Some(reg_text),
+                &json!({}),
+                true,
+                None,
+            )
+            .expect("live map");
+        mission
+    }
+
     impl Fixture {
         fn new(case: &str, backlog: &[(&str, Value)]) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "spawn-frontier-{case}-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = TestScratch::new("frontier", case);
             let (seed, bare) = (dir.join("seed"), dir.join("source.git"));
             let gate = dir.join("gate");
             let cas = dir.join("ws/.d6/cas");
@@ -651,41 +670,27 @@ mod tests {
             std::fs::create_dir_all(&gate).expect("gate");
             std::fs::write(gate.join("check-features.sh"), "#!/bin/sh\n").expect("check");
             let _ = spawn_cas::Store::open(&cas).expect("cas");
-            let (seed, bare) = (seed.display().to_string(), bare.display().to_string());
-            test_git(&["init", "-q", "-b", "main", &seed]).expect("init");
-            test_git(&["-C", &seed, "add", "-A"]).expect("add");
-            test_git(&["-C", &seed, "commit", "-q", "-m", "v1"]).expect("commit");
-            test_git(&["clone", "-q", "--bare", &seed, &bare]).expect("bare");
-            let head = test_git(&["-C", &bare, "rev-parse", "main"]).expect("head");
+            let (seed_s, bare_s) = (seed.display().to_string(), bare.display().to_string());
+            test_git(&["init", "-q", "-b", "main", &seed_s]).expect("init");
+            test_git(&["-C", &seed_s, "add", "-A"]).expect("add");
+            test_git(&["-C", &seed_s, "commit", "-q", "-m", "v1"]).expect("commit");
+            test_git(&["clone", "-q", "--bare", &seed_s, &bare_s]).expect("bare");
+            let head = test_git(&["-C", &bare_s, "rev-parse", "main"]).expect("head");
             let head = head.trim();
             let schema = TestSchema::new(case);
             let store = schema.store();
             let snap = spawn_core::coord::Sha256::of(head.as_bytes()).to_string();
             store
-                .record_snapshot(&snap, head, &snap, &[], &bare, 1_000)
+                .record_snapshot(&snap, head, &snap, &[], &bare_s, 1_000)
                 .expect("snapshot");
-            store
-                .resident_propose("core_res", "charter")
-                .expect("propose");
-            store.resident_approve("core_res").expect("approve");
-            let mission = store
-                .mission_add("Demo: Core", &json!([bare]), "human")
-                .expect("mission");
-            let objectives = json!({"backlog": "docs/feature-map/backlog/core",
-                                    "resident": "core_res", "workers": 1});
-            store
-                .mission_configure(
-                    mission,
-                    Some(&gate.display().to_string()),
-                    "gate",
-                    None,
-                    Some(&objectives),
-                    &[],
-                )
-                .expect("configure");
-            store
-                .feature_map_upsert(mission, head, REGISTRY, Some(&text), &json!({}), true, None)
-                .expect("live map");
+            let mission = register_mission(
+                &store,
+                ("Demo: Core", "core_res", "docs/feature-map/backlog/core"),
+                &bare_s,
+                &gate.display().to_string(),
+                head,
+                &text,
+            );
             Self {
                 schema,
                 store,
@@ -702,7 +707,6 @@ mod tests {
             (missions.as_array().cloned().unwrap_or_default(), blockers)
         }
 
-        /// One planner pass over the mission: the guards' refusal, if one.
         fn pass(&self) -> Result<bool, String> {
             let (missions, blockers) = self.missions();
             let mission = missions
@@ -719,9 +723,10 @@ mod tests {
         }
 
         fn tasks(&self) -> Vec<Value> {
-            let (missions, _) = self.missions();
-            let mission = missions.into_iter().find(|m| m["id"] == self.mission);
-            mission
+            self.missions()
+                .0
+                .into_iter()
+                .find(|m| m["id"] == self.mission)
                 .and_then(|m| m["tasks"].as_array().cloned())
                 .unwrap_or_default()
         }
@@ -739,7 +744,6 @@ mod tests {
             self.count("select count(*) from spawn_alerts where kind = 'frontier_planner_stuck'")
         }
 
-        /// One `plan_due` pass: the errors it logged.
         fn due(&self) -> Vec<String> {
             plan_due(
                 &self.store,
@@ -748,19 +752,21 @@ mod tests {
             )
         }
 
-        /// Each frontier alert's key and state, the reason it was cleared.
         fn alert_states(&self) -> Vec<(String, String, Value)> {
-            let rows = self.store.alert_rows_of(&[ALERT_KIND]).expect("alerts");
-            rows.iter()
-                .map(|row| {
-                    let key = row["key"].as_str().unwrap_or_default().to_string();
-                    let state = row["state"].as_str().unwrap_or_default().to_string();
-                    (key, state, row["cleared_evidence"]["reason"].clone())
+            self.store
+                .alert_rows_of(&[ALERT_KIND])
+                .expect("alerts")
+                .iter()
+                .map(|r| {
+                    (
+                        r["key"].as_str().unwrap_or_default().to_string(),
+                        r["state"].as_str().unwrap_or_default().to_string(),
+                        r["cleared_evidence"]["reason"].clone(),
+                    )
                 })
                 .collect()
         }
 
-        /// Break (`false`) or restore the gate's `check-features.sh`.
         fn gate_check(&self, held: bool) {
             let check = self.gate.join("check-features.sh");
             if held {
@@ -771,10 +777,32 @@ mod tests {
         }
     }
 
-    /// An open gate alert clears once the gate holds `check-features.sh`,
-    /// even while the mission is paused, which still dispatches nothing.
+    fn base_planned(mission: &Value) -> Planned<'_> {
+        Planned {
+            mission,
+            id: 4,
+            head: "f".repeat(40),
+            backlog: "docs/feature-map/backlog/core".to_string(),
+            tasks: Vec::new(),
+            landings: Vec::new(),
+            intent: Vec::new(),
+            gaps: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn undefined_features(n: usize) -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                json!({
+                    "id": format!("cap-{i:03}"),
+                    "single_truth": {"kind": "undefined"}
+                })
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_gate_alert_clears_once_the_check_is_back_even_paused() {
+    fn frontier_alert_clearing_refire_closed_and_head_move_contract() {
         let fix = Fixture::new("frontier_clear_gate", &[]);
         let key = format!("frontier_planner:{}:gate", fix.mission);
         fix.gate_check(false);
@@ -788,15 +816,12 @@ mod tests {
             .expect("pause");
         fix.gate_check(true);
         assert!(fix.due().is_empty());
-        let cleared = (key, "cleared".into(), json!("gate check present"));
-        assert_eq!(fix.alert_states(), [cleared]);
+        assert_eq!(
+            fix.alert_states(),
+            [(key, "cleared".into(), json!("gate check present"))]
+        );
         assert!(fix.tasks().is_empty());
-    }
 
-    /// A gate broken again after its alert cleared fires a second alert,
-    /// `<key>:2`, which clears in turn once the check is back.
-    #[test]
-    fn a_gate_broken_again_fires_a_second_alert_that_clears() {
         let fix = Fixture::new("frontier_refire_gate", &[]);
         let key = format!("frontier_planner:{}:gate", fix.mission);
         for round in [key.clone(), format!("{key}:2")] {
@@ -814,11 +839,7 @@ mod tests {
             fix.store.mission_resume(fix.mission).expect("resume");
         }
         assert_eq!(fix.alerts(), 2);
-    }
 
-    /// A dropped mission's open alert clears, its cause gone with it.
-    #[test]
-    fn a_dropped_missions_alert_clears() {
         let fix = Fixture::new("frontier_clear_closed", &[]);
         fix.gate_check(false);
         assert!(fix.due().is_empty());
@@ -827,21 +848,20 @@ mod tests {
             .expect("drop");
         assert!(fix.due().is_empty());
         let key = format!("frontier_planner:{}:gate", fix.mission);
-        let cleared = (key, "cleared".into(), json!("mission closed"));
-        assert_eq!(fix.alert_states(), [cleared]);
-    }
+        assert_eq!(
+            fix.alert_states(),
+            [(key, "cleared".into(), json!("mission closed"))]
+        );
 
-    /// An alert stuck at main's head clears once main moves on.
-    #[test]
-    fn a_stuck_alert_clears_once_main_moves() {
         let fix = Fixture::new("frontier_clear_head", &[]);
-        let bare = fix.dir.join("source.git").display().to_string();
-        let seed = fix.dir.join("seed").display().to_string();
+        let (bare, seed) = (
+            fix.dir.join("source.git").display().to_string(),
+            fix.dir.join("seed").display().to_string(),
+        );
         let head = test_git(&["-C", &bare, "rev-parse", "main"]).expect("head");
         let head = head.trim();
         let fire = || fire_alert(&fix.store, fix.mission, head, "stuck");
-        assert_eq!(fire(), Ok(true));
-        assert_eq!(fire(), Ok(false), "open already");
+        assert_eq!((fire(), fire()), (Ok(true), Ok(false)));
         fix.store.mission_pause(fix.mission, None).expect("pause");
         std::fs::write(fix.dir.join("seed/src/d.rs"), "pub fn d() {}\n").expect("file");
         test_git(&["-C", &seed, "add", "-A"]).expect("add");
@@ -849,25 +869,22 @@ mod tests {
         test_git(&["-C", &seed, "push", "-q", &bare, "main"]).expect("push");
         assert!(fix.due().is_empty());
         let key = format!("frontier_planner:{}:{head}", fix.mission);
-        let cleared = (key, "cleared".into(), json!("main moved"));
-        assert_eq!(fix.alert_states(), [cleared]);
+        assert_eq!(
+            fix.alert_states(),
+            [(key, "cleared".into(), json!("main moved"))]
+        );
     }
 
-    /// A stalled domain (no open objective, an undefined and an unproven
-    /// capability) gets one stateless planner: ephemeral, no objective,
-    /// strictly `l3`, its contract leasing the registry and the backlog.
-    /// Its task in flight keeps the source busy (3); cancelled, main's head
-    /// is planned once only (4).
     #[test]
-    fn a_stalled_domain_gets_one_stateless_l3_planner_per_head() {
+    fn stalled_domain_dispatch_guards_and_sibling_exclusivity_contract() {
         let fix = Fixture::new("frontier_due", &[]);
         crate::grading::init_topdown(&fix.store, false, None).expect("catalog");
         assert!(fix.pass().expect("planned"));
         let tasks = fix.tasks();
-        assert_eq!(tasks.len(), 1, "{tasks:#?}");
+        assert_eq!(tasks.len(), 1);
         let task = &tasks[0];
         assert_eq!(task["kind"], "ephemeral");
-        assert!(task["objective"].is_null(), "{task:#}");
+        assert!(task["objective"].is_null());
         assert!(
             task["agent_id"]
                 .as_str()
@@ -879,205 +896,162 @@ mod tests {
                 .is_some_and(|b| b.starts_with("Frontier planner"))
         );
         let id = task["id"].as_i64().expect("id");
-        let sql = format!("select count(*) from mission_tasks where id = {id} and difficulty = 3");
-        assert_eq!(fix.count(&sql), 1, "routed at l3");
+        assert_eq!(
+            fix.count(&format!(
+                "select count(*) from mission_tasks where id = {id} and difficulty = 3"
+            )),
+            1
+        );
         let held = fix
             .store
             .task_contract_held(id)
             .expect("q")
-            .expect("a contract");
+            .expect("contract");
         let leases = serde_json::to_string(&held.contract.leases).expect("leases");
-        assert!(
-            leases.contains(REGISTRY) && leases.contains("backlog/core"),
-            "{leases}"
-        );
-        let error = fix.pass().expect_err("its task is in flight");
-        assert!(error.contains("in flight"), "{error}");
+        assert!(leases.contains(REGISTRY) && leases.contains("backlog/core"));
+        assert!(fix.pass().expect_err("in flight").contains("in flight"));
         fix.store.task_cancel(id).expect("cancel");
-        let error = fix.pass().expect_err("planned at this head");
-        assert!(error.contains("already"), "{error}");
+        assert!(fix.pass().expect_err("planned").contains("already"));
         assert_eq!(fix.tasks().len(), 1);
-    }
 
-    /// `l3` is routed strictly: with no `l3` preset in the catalog the
-    /// planner is refused, never placed on a weaker one, and no task stays.
-    #[test]
-    fn a_catalog_without_l3_refuses_the_planner() {
-        let fix = Fixture::new("frontier_no_l3", &[]);
-        let (missions, blockers) = fix.missions();
+        let no_l3 = Fixture::new("frontier_no_l3", &[]);
+        let (missions, blockers) = no_l3.missions();
         let mission = missions
             .iter()
-            .find(|m| m["id"] == fix.mission)
+            .find(|m| m["id"] == no_l3.mission)
             .expect("it");
-        let planned = ready(&fix.store, &missions, &blockers, mission).expect("ready");
-        let error = dispatch(&fix.store, &planned, "brief", Some(&fix.cas)).expect_err("no l3");
-        assert!(error.contains("agent grading"), "{error}");
-        assert!(fix.tasks().is_empty());
-    }
+        let planned = ready(&no_l3.store, &missions, &blockers, mission).expect("ready");
+        let err = dispatch(&no_l3.store, &planned, "brief", Some(&no_l3.cas)).expect_err("no l3");
+        assert!(err.contains("agent grading") && no_l3.tasks().is_empty());
 
-    /// An open objective is no stall (6); a gate without
-    /// `check-features.sh` (7) alerts once and plans nothing, also by hand.
-    #[test]
-    fn open_work_and_a_gate_without_the_features_check_plan_nothing() {
         let objective = json!({"id": 1, "title": "Done", "prompt": "p", "feature": "cap-done"});
-        let fix = Fixture::new("frontier_open", &[("001.json", objective)]);
-        std::fs::write(fix.gate.join("check-clippy.sh"), "#!/bin/sh\n").expect("its check");
-        fix.pass().expect("not stalled");
-        assert!(fix.tasks().is_empty());
-        let fix = Fixture::new("frontier_gate", &[]);
-        std::fs::remove_file(fix.gate.join("check-features.sh")).expect("no check");
-        fix.pass().expect("alerted");
-        fix.pass().expect("alerted again");
-        assert_eq!(fix.alerts(), 1);
-        assert!(fix.tasks().is_empty());
-        let error = plan_mission(
-            &fix.store,
-            fix.mission,
+        let open = Fixture::new("frontier_open", &[("001.json", objective)]);
+        std::fs::write(open.gate.join("check-clippy.sh"), "#!/bin/sh\n").expect("check");
+        open.pass().expect("not stalled");
+        assert!(open.tasks().is_empty());
+
+        let no_chk = Fixture::new("frontier_gate", &[]);
+        no_chk.gate_check(false);
+        no_chk.pass().expect("alerted");
+        no_chk.pass().expect("alerted again");
+        assert_eq!(no_chk.alerts(), 1);
+        assert!(no_chk.tasks().is_empty());
+        let err = plan_mission(
+            &no_chk.store,
+            no_chk.mission,
             true,
             crate::serve::feature_map::read_map,
         )
         .expect_err("no check");
-        assert!(error.contains("check-features.sh"), "{error}");
+        assert!(err.contains("check-features.sh"));
+
+        let sib = Fixture::new("frontier_siblings", &[]);
+        crate::grading::init_topdown(&sib.store, false, None).expect("catalog");
+        let bare = sib.dir.join("source.git").display().to_string();
+        let tip = test_git(&["-C", &bare, "rev-parse", "main"]).expect("head");
+        let text = serde_json::to_string_pretty(&registry()).expect("registry");
+        register_mission(
+            &sib.store,
+            ("Demo: Web", "web_res", "docs/feature-map/backlog/web"),
+            &bare,
+            &sib.gate.display().to_string(),
+            tip.trim(),
+            &text,
+        );
+        assert!(sib.due().is_empty());
+        let (missions, _) = sib.missions();
+        assert_eq!(missions.iter().flat_map(super::tasks).count(), 1);
     }
 
-    /// Open objectives whose check the gate lacks (`cap-done`'s clippy), or
-    /// that come after one (objective 2, however its own check), are no
-    /// open work: one stateless repair planner is dispatched per head,
-    /// briefed with the broken objectives and the repair rule.
     #[test]
-    fn objectives_whose_check_the_gate_lacks_get_one_repair_planner() {
+    fn repair_planner_scope_halts_and_stuck_guards_contract() {
         let broken = json!({"id": 1, "title": "Done", "prompt": "p", "feature": "cap-done"});
-        let after = json!({"id": 2, "title": "Open", "prompt": "p", "feature": "cap-open",
-                           "after": [1]});
+        let after = json!({
+            "id": 2,
+            "title": "Open",
+            "prompt": "p",
+            "feature": "cap-open",
+            "after": [1]
+        });
         let fix = Fixture::new(
             "frontier_repair",
             &[("001.json", broken), ("002.json", after)],
         );
         crate::grading::init_topdown(&fix.store, false, None).expect("catalog");
-        let read_map = crate::serve::feature_map::read_map;
-        let dry = plan_mission(&fix.store, fix.mission, true, read_map).expect("dry run");
+        let dry = plan_mission(
+            &fix.store,
+            fix.mission,
+            true,
+            crate::serve::feature_map::read_map,
+        )
+        .expect("dry run");
         let brief = dry["snapshot"].as_str().unwrap_or_default();
-        assert!(brief.len() <= super::SNAPSHOT_MAX, "{}", brief.len());
-        assert!(
-            brief.starts_with("Frontier planner (repair): mission"),
-            "{brief}"
-        );
-        assert!(
-            brief.contains(
-                "Gate checks/scenarios: check-features\nBroken objectives (check missing from \
-                 the gate): 1 (check-clippy.sh)\nAppend"
-            ),
-            "{brief}"
-        );
-        assert!(
-            brief.contains("Rules:\n- repair first: rebind each broken objective's"),
-            "{brief}"
-        );
-        assert!(
-            brief.contains(r#"`{"kind":"test","command":"<test>"}` when `check-tests`"#),
-            "{brief}"
-        );
-        assert!(
-            brief.contains("{id, title, prompt, feature, after, adt_contract}"),
-            "{brief}"
-        );
-        assert!(
-            brief.contains("plan each objective in order")
-                && brief.contains("{summary, types, invariants}"),
-            "{brief}"
-        );
+        assert!(brief.len() <= super::SNAPSHOT_MAX);
+        assert!(brief.starts_with("Frontier planner (repair): mission"));
+        for want in [
+            "Gate checks/scenarios: check-features\nBroken objectives (check missing from the gate): 1 (check-clippy.sh)\nAppend",
+            "Rules:\n- repair first: rebind each broken objective's",
+            r#"`{"kind":"test","command":"<test>"}` when `check-tests`"#,
+            "{id, title, prompt, feature, after, adt_contract}",
+            "plan each objective in order",
+            "{summary, types, invariants}",
+        ] {
+            assert!(brief.contains(want), "missing {want:?} in {brief}");
+        }
         assert!(fix.pass().expect("repair planned"));
         let tasks = fix.tasks();
-        assert_eq!(tasks.len(), 1, "{tasks:#?}");
-        let id = tasks[0]["id"].as_i64().expect("id");
+        assert_eq!(tasks.len(), 1);
         assert!(
             tasks[0]["brief"]
                 .as_str()
                 .is_some_and(|b| b.starts_with("Frontier planner (repair)"))
         );
-        fix.store.task_cancel(id).expect("cancel");
-        let error = fix.pass().expect_err("one repair per head");
-        assert!(error.contains("already"), "{error}");
-    }
+        fix.store
+            .task_cancel(tasks[0]["id"].as_i64().unwrap())
+            .expect("cancel");
+        assert!(
+            fix.pass()
+                .expect_err("one repair per head")
+                .contains("already")
+        );
 
-    /// Guards (1) to (3) read the board alone.
-    #[test]
-    fn scope_halts_and_busy_sources_are_refused() {
-        let fix = Fixture::new("frontier_scope", &[]);
         let none = json!([]);
         for backlog in [
             "/abs/backlog",
             "rsi/backlog",
             "docs/feature-map/backlog/../x",
         ] {
-            let mission = json!({"id": 9, "objectives": {"backlog": backlog}});
-            let error = ready(&fix.store, &[], &none, &mission)
-                .map(|_| ())
-                .expect_err(backlog);
-            assert!(error.contains("backlog"), "{error}");
+            let m = json!({"id": 9, "objectives": {"backlog": backlog}});
+            assert!(
+                ready(&fix.store, &[], &none, &m)
+                    .map(|_| ())
+                    .expect_err(backlog)
+                    .contains("backlog")
+            );
         }
-        let mission = json!({"id": 9, "sources": ["/src"],
-                             "objectives": {"backlog": "docs/feature-map/backlog/core"}});
+        let m = json!({
+            "id": 9,
+            "sources": ["/src"],
+            "objectives": { "backlog": "docs/feature-map/backlog/core" }
+        });
         let paused = json!([{"id": 9, "paused": {"reason": "owner"}}]);
-        let error = ready(&fix.store, &[], &paused, &mission)
-            .map(|_| ())
-            .expect_err("paused");
-        assert!(error.contains("halted or paused"), "{error}");
-        let busy = json!({"id": 8, "sources": ["/src"], "tasks": [{"state": "delivered"}]});
-        let error = ready(&fix.store, &[busy], &none, &mission)
-            .map(|_| ())
-            .expect_err("busy");
-        assert!(error.contains("in flight"), "{error}");
-    }
-
-    /// Two stalled sibling missions on one source (`core` and `web`): one
-    /// pass plans one of them only, the other's leases would overlap.
-    #[test]
-    fn one_pass_plans_one_of_two_stalled_siblings_on_a_source() {
-        let fix = Fixture::new("frontier_siblings", &[]);
-        crate::grading::init_topdown(&fix.store, false, None).expect("catalog");
-        let bare = fix.dir.join("source.git").display().to_string();
-        let head = test_git(&["-C", &bare, "rev-parse", "main"]).expect("head");
-        let text = serde_json::to_string_pretty(&registry()).expect("registry");
-        let store = &fix.store;
-        store
-            .resident_propose("web_res", "charter")
-            .expect("propose");
-        store.resident_approve("web_res").expect("approve");
-        let web = store.mission_add("Demo: Web", &json!([bare]), "human");
-        let web = web.expect("mission");
-        let objectives = json!({"backlog": "docs/feature-map/backlog/web",
-                                "resident": "web_res", "workers": 1});
-        let gate = fix.gate.display().to_string();
-        store
-            .mission_configure(web, Some(&gate), "gate", None, Some(&objectives), &[])
-            .expect("configure");
-        store
-            .feature_map_upsert(
-                web,
-                head.trim(),
-                REGISTRY,
-                Some(&text),
-                &json!({}),
-                true,
-                None,
-            )
-            .expect("live map");
-        let errors = plan_due(
-            &fix.store,
-            Some(&fix.cas),
-            crate::serve::feature_map::read_map,
+        assert!(
+            ready(&fix.store, &[], &paused, &m)
+                .map(|_| ())
+                .expect_err("paused")
+                .contains("halted or paused")
         );
-        assert!(errors.is_empty(), "{errors:?}");
-        let (missions, _) = fix.missions();
-        let planned = missions.iter().flat_map(super::tasks);
-        assert_eq!(planned.count(), 1, "{missions:#?}");
+        let busy = json!({"id": 8, "sources": ["/src"], "tasks": [{"state": "delivered"}]});
+        assert!(
+            ready(&fix.store, &[busy], &none, &m)
+                .map(|_| ())
+                .expect_err("busy")
+                .contains("in flight")
+        );
     }
 
-    /// Guard (5): three planner tasks in a row that did not land, or a
-    /// landed one that left no open objective, stop the planner.
     #[test]
-    fn a_planner_that_keeps_failing_or_plans_nothing_is_stuck() {
+    fn stuck_planner_guard_contract() {
         let task = |state: &str, planner: bool| {
             let agent = if planner {
                 "agent_worker_planner_1"
@@ -1091,152 +1065,93 @@ mod tests {
         assert!(stuck(&mission(failed.clone())));
         assert!(stuck(&mission(vec![task("landed", true)])));
         assert!(!stuck(&mission(failed[..2].to_vec())));
-        let mixed = vec![
+        assert!(!stuck(&mission(vec![
             task("cancelled", true),
             task("landed", false),
-            task("cancelled", true),
-        ];
-        assert!(!stuck(&mission(mixed)));
-        let flying = vec![task("delivered", true), task("landed", false)];
-        assert!(!stuck(&mission(flying)));
+            task("cancelled", true)
+        ])));
+        assert!(!stuck(&mission(vec![
+            task("delivered", true),
+            task("landed", false)
+        ])));
     }
 
-    /// The snapshot stays within 3500 bytes however wide the frontier,
-    /// ordered by truth then id, each reason cut, the rest counted.
     #[test]
-    fn the_snapshot_is_bounded_and_ordered() {
+    fn snapshot_ordering_gate_checks_and_root_intent_bounds_contract() {
         let mission = json!({"text": format!("Ship  the\ncore {}", "y".repeat(500))});
-        let planned = Planned {
-            mission: &mission,
-            id: 4,
-            head: "f".repeat(40),
-            backlog: "docs/feature-map/backlog/core".to_string(),
-            tasks: vec![super::super::Task::for_test(7, false)],
-            landings: serde_json::from_value(json!([{"objective": 7}, {"objective": 9}]))
-                .expect("landings"),
-            intent: Vec::new(),
-            gaps: std::collections::BTreeMap::new(),
-        };
+        let mut planned = base_planned(&mission);
+        planned.tasks = vec![super::super::Task::for_test(7, false)];
+        planned.landings =
+            serde_json::from_value(json!([{"objective": 7}, {"objective": 9}])).unwrap();
         let mut features: Vec<Value> = (0..300)
             .map(|n| {
-                json!({"id": format!("cap-{n:03}"), "single_truth":
-                            {"kind": "unproven", "reason": "x".repeat(500)}})
+                json!({
+                    "id": format!("cap-{n:03}"),
+                    "single_truth": {
+                        "kind": "unproven",
+                        "reason": "x".repeat(500)
+                    }
+                })
             })
             .collect();
         features.push(json!({"id": "cap-zzz", "single_truth": {"kind": "undefined"}}));
         features.push(json!({"id": "cap-live", "single_truth": {"kind": "live"}}));
         let text = snapshot(&planned, &features, &[]);
-        assert!(text.len() <= super::SNAPSHOT_MAX, "{}", text.len());
-        let intent = format!(
+        assert!(text.len() <= super::SNAPSHOT_MAX);
+        assert!(text.contains(&format!(
             ".\nIntent: Ship the core {}\nGate checks/scenarios: none\nAppend",
             "y".repeat(226)
-        );
-        assert!(text.contains(&intent), "{text}");
+        )));
+        assert!(text.contains("from 10 on") && text.contains("Closed objectives: 7"));
+        assert!(text.contains(r#"{"live":1,"undefined":1,"unproven":300}"#));
         assert!(
-            text.contains("from 10 on") && text.contains("Closed objectives: 7"),
-            "{text}"
+            text.find("- undefined cap-zzz").unwrap() < text.find("- unproven cap-000").unwrap()
         );
         assert!(
-            text.contains(r#"{"live":1,"undefined":1,"unproven":300}"#),
-            "{text}"
+            text.contains(&format!("cap-000: {}\n", "x".repeat(80)))
+                && text.contains("more not shown")
         );
-        let undefined = text.find("- undefined cap-zzz").expect("undefined first");
-        assert!(undefined < text.find("- unproven cap-000").expect("then unproven"));
-        assert!(
-            text.contains(&format!("cap-000: {}\n", "x".repeat(80))),
-            "{text}"
-        );
-        assert!(text.contains("more not shown"), "{text}");
-    }
 
-    /// The gate's scripts are listed sorted, without `.sh`, before the
-    /// rules, whose verification bullet requires naming one; still bounded.
-    #[test]
-    fn the_snapshot_lists_gate_checks_within_bounds() {
-        let gate = std::env::temp_dir().join(format!("spawn-frontier-gate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&gate);
-        std::fs::create_dir_all(&gate).expect("gate");
+        let gate = TestScratch::new("frontier", "gate-checks");
         for name in ["check-tests.sh", "check-features.sh", "notes.txt"] {
             std::fs::write(gate.join(name), "#!/bin/sh\n").expect("script");
         }
         for n in 0..200 {
             std::fs::write(gate.join(format!("check-x{n:03}.sh")), "").expect("script");
         }
-        let mission = json!({"text": "y".repeat(500), "gate": gate.to_str().expect("utf8")});
-        let planned = Planned {
-            mission: &mission,
-            id: 4,
-            head: "f".repeat(40),
-            backlog: "docs/feature-map/backlog/core".to_string(),
-            tasks: Vec::new(),
-            landings: Vec::new(),
-            intent: Vec::new(),
-            gaps: std::collections::BTreeMap::new(),
-        };
-        let features: Vec<Value> = (0..300)
-            .map(|n| json!({"id": format!("cap-{n:03}"), "single_truth": {"kind": "undefined"}}))
-            .collect();
-        let text = snapshot(&planned, &features, &[]);
-        let _ = std::fs::remove_dir_all(&gate);
-        assert!(text.len() <= super::SNAPSHOT_MAX, "{}", text.len());
+        let m_gate = json!({"text": "y".repeat(500), "gate": gate.to_str().expect("utf8")});
+        let undef = undefined_features(300);
+        let text = snapshot(&base_planned(&m_gate), &undef, &[]);
+        assert!(text.len() <= super::SNAPSHOT_MAX);
         let line = text
             .find("Gate checks/scenarios: check-features check-tests check-x000 ")
             .expect("sorted gate checks");
-        assert!(line < text.find("Append").expect("rules"), "{text}");
+        assert!(line < text.find("Append").expect("rules"));
+        assert!(!text.contains("notes") && text.contains(" ...\nAppend"));
         assert!(
-            !text.contains("notes") && text.contains(" ...\nAppend"),
-            "{text}"
+            text.contains("each `verification.check` names a gate check/scenario listed above")
+                && text.contains("never invent a missing scenario name")
+                && text.contains("- undefined cap-000")
         );
-        assert!(
-            text.contains("each `verification.check` names a gate check/scenario listed above"),
-            "{text}"
-        );
-        assert!(
-            text.contains("never invent a missing scenario name"),
-            "{text}"
-        );
-        assert!(text.contains("- undefined cap-000"), "{text}");
-    }
 
-    /// A declared root intent is rendered near the top (id, statement,
-    /// counterexamples) with its `derives_from` rule, still bounded.
-    #[test]
-    fn the_snapshot_renders_the_root_intent_within_bounds() {
-        let mission = json!({"text": "y".repeat(500)});
-        let clause = |id: &str| spawn_core::feature_coverage::IntentClause {
-            id: id.to_string(),
-            statement: format!("Serve {id} {}", "s".repeat(400)),
-            counterexamples: vec!["manual deploys".to_string(), "c".repeat(400)],
-            ..Default::default()
-        };
-        let planned = Planned {
-            mission: &mission,
-            id: 4,
-            head: "f".repeat(40),
-            backlog: "docs/feature-map/backlog/core".to_string(),
-            tasks: Vec::new(),
-            landings: Vec::new(),
-            intent: (0..20).map(|n| clause(&format!("i{n}"))).collect(),
-            gaps: std::collections::BTreeMap::new(),
-        };
-        let features: Vec<Value> = (0..300)
-            .map(|n| json!({"id": format!("cap-{n:03}"), "single_truth": {"kind": "undefined"}}))
+        let m_intent = json!({"text": "y".repeat(500)});
+        let mut p_intent = base_planned(&m_intent);
+        p_intent.intent = (0..20)
+            .map(|n| spawn_core::feature_coverage::IntentClause {
+                id: format!("i{n}"),
+                statement: format!("Serve i{n} {}", "s".repeat(400)),
+                counterexamples: vec!["manual deploys".to_string(), "c".repeat(400)],
+                ..Default::default()
+            })
             .collect();
-        let text = snapshot(&planned, &features, &[]);
-        assert!(text.len() <= super::SNAPSHOT_MAX, "{}", text.len());
-        let root = text
-            .find("Root intent:\n- i0: Serve i0 ")
-            .expect("root intent");
-        assert!(root < text.find("Append").expect("rules"), "{text}");
-        assert!(text.contains("(not: manual deploys; c"), "{text}");
+        let text = snapshot(&p_intent, &undef, &[]);
+        assert!(text.len() <= super::SNAPSHOT_MAX);
+        assert!(text.find("Root intent:\n- i0: Serve i0 ").unwrap() < text.find("Append").unwrap());
         assert!(
-            text.contains("more not shown)\nGate checks/scenarios: none\nAppend"),
-            "{text}"
+            text.contains("(not: manual deploys; c")
+                && text.contains("more not shown)\nGate checks/scenarios: none\nAppend")
+                && text.contains("`derives_from` names root intent ids")
+                && text.contains("- undefined cap-000")
         );
-        assert!(
-            text.contains("`derives_from` names root intent ids"),
-            "{text}"
-        );
-        assert!(text.contains("- undefined cap-000"), "{text}");
     }
 }

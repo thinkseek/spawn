@@ -49,11 +49,11 @@ fn assert_failed_reload_keeps_snapshot(text: &str, check_reason: impl FnOnce(&st
 }
 
 #[test]
-fn a_reload_that_changes_a_setting_taken_at_start_is_refused_and_swaps_nothing() {
-    let (mut reloader, streams, dir) = reloader_over(
+fn reload_refusal_valid_swap_and_ipc_core_contracts() {
+    let (mut refused, r_streams, r_dir) = reloader_over(
         "SPAWN_DATABASE_URL=postgres://spawn:new-secret@127.0.0.1/spawn\nSPAWN_SERVE_SSE_SLOTS=2\n",
     );
-    let outcome = reloader.reload(&environment);
+    let outcome = refused.reload(&environment);
     assert_eq!(
         outcome,
         Outcome::Refused {
@@ -67,12 +67,26 @@ fn a_reload_that_changes_a_setting_taken_at_start_is_refused_and_swaps_nothing()
             && !line.contains("postgres"),
         "key names only, never a value: {line}"
     );
-    assert_unchanged_snapshot(&reloader, &streams, 3);
-    std::fs::remove_dir_all(dir).ok();
-}
+    assert_unchanged_snapshot(&refused, &r_streams, 3);
+    std::fs::remove_dir_all(r_dir).ok();
 
-#[test]
-fn a_valid_reload_swaps_the_stream_limits_in_place() {
+    for key in [
+        "CREDENTIALS_DIRECTORY",
+        "HC_SOCKET",
+        "SPAWN_FEATURE_COVERAGE_SNAPSHOT",
+        "SPAWN_FEATURE_REGISTRY",
+        "SPAWN_FEATURE_ROOT",
+        "SPAWN_WEB_DIR",
+    ] {
+        let (mut r, _streams, dir) = reloader_over(&format!("{key}=/elsewhere\n"));
+        assert_eq!(
+            r.reload(&environment),
+            Outcome::Refused { keys: vec![key] },
+            "{key}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     let (mut reloader, streams, dir) = reloader_over(&format!(
         "# the unit's file\nSPAWN_DATABASE_URL={OLD_URL}\nSPAWN_SERVE_SSE_SLOTS = 3\nSPAWN_SERVE_STREAMS_PER_PEER='1'\n"
     ));
@@ -82,7 +96,7 @@ fn a_valid_reload_swaps_the_stream_limits_in_place() {
         outcome,
         Outcome::Reloaded {
             generation: 1,
-            keys: vec!["SPAWN_SERVE_SSE_SLOTS", "SPAWN_SERVE_STREAMS_PER_PEER"]
+            keys: vec!["SPAWN_SERVE_SSE_SLOTS", "SPAWN_SERVE_STREAMS_PER_PEER"],
         }
     );
     assert_eq!(
@@ -103,15 +117,34 @@ fn a_valid_reload_swaps_the_stream_limits_in_place() {
         }
     );
     std::fs::remove_dir_all(dir).ok();
+
+    let ipc_dir = crate::storage::tests::scratch("serve-reload-ipc");
+    let ipc_file = ipc_dir.join("spawn.env");
+    std::fs::write(
+        &ipc_file,
+        "SPAWN_SERVE_SSE_SLOTS=3\nSPAWN_SERVE_STREAMS_PER_PEER=1\n",
+    )
+    .expect("write");
+    let limits = StreamLimits::from_lookup(&environment).expect("limits");
+    let mut core = Reloader::new(Some(ipc_file), &environment, limits, None);
+    let ipc_out = core.reload(&environment);
+    assert_eq!(
+        ipc_out,
+        Outcome::Reloaded {
+            generation: 1,
+            keys: vec![]
+        }
+    );
+    assert_eq!(ipc_out.line(), "config.reloaded generation=1 keys=none");
+    std::fs::remove_dir_all(ipc_dir).ok();
 }
 
 #[test]
-fn a_reload_that_cannot_be_read_or_parsed_fails_and_keeps_the_settings() {
+fn reload_parse_failure_redaction_and_stream_limit_bounds_contracts() {
     let (mut reloader, streams, dir) =
         reloader_over("SPAWN_SERVE_SSE_SLOTS=4\nSPAWN_SERVE_STREAMS_PER_PEER=lots-of-them\n");
-    let outcome = reloader.reload(&environment);
-    let Outcome::Failed { reason } = &outcome else {
-        panic!("invalid value must fail reload: {outcome:?}");
+    let Outcome::Failed { reason } = reloader.reload(&environment) else {
+        panic!("invalid value must fail reload");
     };
     assert!(
         reason.contains("SPAWN_SERVE_STREAMS_PER_PEER") && !reason.contains("lots-of-them"),
@@ -129,71 +162,76 @@ fn a_reload_that_cannot_be_read_or_parsed_fails_and_keeps_the_settings() {
     ));
     assert_eq!((reloader.generation, unnamed.generation), (0, 0));
     assert_unchanged_snapshot(&reloader, &streams, 5);
-}
 
-#[test]
-fn a_nul_in_a_comment_fails_the_reload_and_keeps_the_snapshot() {
     assert_failed_reload_keeps_snapshot(
         "# the unit's file\u{0} for now\nSPAWN_SERVE_SSE_SLOTS=1\n",
-        |reason| {
+        |r| {
             assert!(
-                reason.contains("line 1") && reason.contains("control character"),
-                "{reason}"
-            );
-            assert!(
-                !reason.contains("for now"),
-                "the rule, never the line: {reason}"
+                r.contains("line 1") && r.contains("control character") && !r.contains("for now"),
+                "{r}"
             );
         },
     );
-}
-
-#[test]
-fn a_unicode_noncharacter_fails_the_reload_and_keeps_the_snapshot() {
     assert_failed_reload_keeps_snapshot(
         "SPAWN_UNRELATED=s3cr\u{FDD0}etv4lue\nSPAWN_SERVE_SSE_SLOTS=1\n",
-        |reason| {
+        |r| {
             assert!(
-                reason.contains("line 1") && reason.contains("noncharacter"),
-                "{reason}"
-            );
-            assert!(
-                !reason.contains("s3cr")
-                    && !reason.contains("etv4lue")
-                    && !reason.contains("SPAWN_UNRELATED"),
-                "the rule, never the line: {reason}"
+                r.contains("line 1")
+                    && r.contains("noncharacter")
+                    && !r.contains("s3cr")
+                    && !r.contains("etv4lue")
+                    && !r.contains("SPAWN_UNRELATED"),
+                "{r}"
             );
         },
     );
+    assert_failed_reload_keeps_snapshot(
+        "SPAWN_SERVE_TOKEN_NOTE=\"first\nSPAWN_SERVE_SSE_SLOTS=1\nlast\"\n",
+        |r| {
+            assert!(
+                r.starts_with("SPAWN_RELOAD_FILE line 1: ") && !r.contains("SSE_SLOTS"),
+                "{r}"
+            );
+        },
+    );
+    let hidden = PathBuf::from("/nonexistent/s3cr3t-reload-dir/spawn.env");
+    let limits = StreamLimits::from_lookup(&environment).expect("limits");
+    let mut unreadable = Reloader::new(Some(hidden), &environment, limits, None);
+    let outcome = unreadable.reload(&environment);
+    assert_eq!(
+        outcome,
+        Outcome::Failed {
+            reason: "SPAWN_RELOAD_FILE cannot be read (NotFound)".to_string()
+        }
+    );
+    assert!(!outcome.line().contains("s3cr3t"), "{}", outcome.line());
 }
 
 #[test]
-fn the_start_refuses_limits_out_of_range() {
-    let lookup = |key: &str| match key {
+fn stream_limit_bounds_contracts() {
+    let over = |k: &str| match k {
         "SPAWN_SERVE_SSE_SLOTS" => Some("8".to_string()),
         "SPAWN_SERVE_STREAMS_PER_PEER" => Some("9".to_string()),
         _ => None,
     };
-    let error = StreamLimits::from_lookup(&lookup).expect_err("more per address than slots");
-    assert!(error.contains("from 1 to 8"), "{error}");
-    let small = |key: &str| (key == "SPAWN_SERVE_SSE_SLOTS").then(|| "4".to_string());
+    assert!(
+        StreamLimits::from_lookup(&over)
+            .unwrap_err()
+            .contains("from 1 to 8")
+    );
+    let single =
+        |name: &'static str, val: &'static str| move |k: &str| (k == name).then(|| val.to_string());
     assert_eq!(
-        StreamLimits::from_lookup(&small),
+        (super::SSE_MAX_SLOTS_ENV, crate::serve::stream::SSE_SLOTS),
+        ("SPAWN_SSE_MAX_SLOTS", 64)
+    );
+    assert_eq!(
+        StreamLimits::from_lookup(&single("SPAWN_SERVE_SSE_SLOTS", "4")),
         Ok(StreamLimits {
             slots: 4,
             per_peer: 4
         })
     );
-}
-
-#[test]
-fn sse_max_slots_canonical_name_and_alias_precedence() {
-    assert_eq!(super::SSE_MAX_SLOTS_ENV, "SPAWN_SSE_MAX_SLOTS");
-    assert_eq!(crate::serve::stream::SSE_SLOTS, 64);
-
-    let single = |name: &'static str, val: &'static str| {
-        move |key: &str| (key == name).then(|| val.to_string())
-    };
     assert_eq!(
         StreamLimits::from_lookup(&single("SPAWN_SSE_MAX_SLOTS", "128")),
         Ok(StreamLimits {
@@ -208,7 +246,7 @@ fn sse_max_slots_canonical_name_and_alias_precedence() {
             per_peer: 16
         })
     );
-    let both = |key: &str| match key {
+    let both = |k: &str| match k {
         "SPAWN_SSE_MAX_SLOTS" => Some("200".to_string()),
         "SPAWN_SERVE_SSE_SLOTS" => Some("8".to_string()),
         _ => None,
@@ -227,96 +265,20 @@ fn sse_max_slots_canonical_name_and_alias_precedence() {
             per_peer: 16
         })
     );
-}
-
-#[test]
-fn sse_max_slots_rejects_zero_negative_and_absurd_values() {
     for bad in ["0", "-1", "-64", "lots", "4097", "999999999999999999999"] {
-        let lookup = |key: &str| (key == "SPAWN_SSE_MAX_SLOTS").then(|| bad.to_string());
-        let error =
-            StreamLimits::from_lookup(&lookup).expect_err(&format!("{bad:?} must be rejected"));
         assert_eq!(
-            error,
+            StreamLimits::from_lookup(&single("SPAWN_SSE_MAX_SLOTS", bad)).unwrap_err(),
             "SPAWN_SSE_MAX_SLOTS must be a whole number from 1 to 4096"
         );
     }
-    let alias_zero = |key: &str| (key == "SPAWN_SERVE_SSE_SLOTS").then(|| "0".to_string());
     assert_eq!(
-        StreamLimits::from_lookup(&alias_zero).expect_err("alias 0 rejected"),
+        StreamLimits::from_lookup(&single("SPAWN_SERVE_SSE_SLOTS", "0")).unwrap_err(),
         "SPAWN_SERVE_SSE_SLOTS must be a whole number from 1 to 4096"
     );
-    let max = |key: &str| (key == "SPAWN_SSE_MAX_SLOTS").then(|| "4096".to_string());
     assert_eq!(
-        StreamLimits::from_lookup(&max)
-            .expect("4096 accepted")
+        StreamLimits::from_lookup(&single("SPAWN_SSE_MAX_SLOTS", "4096"))
+            .unwrap()
             .slots,
         4096
     );
-}
-
-#[test]
-fn the_ipc_core_reload_names_no_stream_key_it_does_not_apply() {
-    let dir = crate::storage::tests::scratch("serve-reload-ipc");
-    let file = dir.join("spawn.env");
-    std::fs::write(
-        &file,
-        "SPAWN_SERVE_SSE_SLOTS=3\nSPAWN_SERVE_STREAMS_PER_PEER=1\n",
-    )
-    .expect("write");
-    let limits = StreamLimits::from_lookup(&environment).expect("limits");
-    let mut core = Reloader::new(Some(file), &environment, limits, None);
-    let outcome = core.reload(&environment);
-    assert_eq!(
-        outcome,
-        Outcome::Reloaded {
-            generation: 1,
-            keys: vec![]
-        }
-    );
-    assert_eq!(outcome.line(), "config.reloaded generation=1 keys=none");
-    std::fs::remove_dir_all(dir).ok();
-}
-
-#[test]
-fn a_reload_that_changes_a_startup_only_path_is_refused() {
-    for key in [
-        "CREDENTIALS_DIRECTORY",
-        "HC_SOCKET",
-        "SPAWN_FEATURE_COVERAGE_SNAPSHOT",
-        "SPAWN_FEATURE_REGISTRY",
-        "SPAWN_FEATURE_ROOT",
-        "SPAWN_WEB_DIR",
-    ] {
-        let (mut reloader, _streams, dir) = reloader_over(&format!("{key}=/elsewhere\n"));
-        assert_eq!(
-            reloader.reload(&environment),
-            Outcome::Refused { keys: vec![key] },
-            "{key}"
-        );
-        std::fs::remove_dir_all(dir).ok();
-    }
-}
-
-#[test]
-fn a_reload_file_systemd_could_read_otherwise_fails_and_names_no_path() {
-    assert_failed_reload_keeps_snapshot(
-        "SPAWN_SERVE_TOKEN_NOTE=\"first\nSPAWN_SERVE_SSE_SLOTS=1\nlast\"\n",
-        |reason| {
-            assert!(
-                reason.starts_with("SPAWN_RELOAD_FILE line 1: ") && !reason.contains("SSE_SLOTS"),
-                "{reason}"
-            );
-        },
-    );
-    let hidden = PathBuf::from("/nonexistent/s3cr3t-reload-dir/spawn.env");
-    let limits = StreamLimits::from_lookup(&environment).expect("limits");
-    let mut unreadable = Reloader::new(Some(hidden), &environment, limits, None);
-    let outcome = unreadable.reload(&environment);
-    assert_eq!(
-        outcome,
-        Outcome::Failed {
-            reason: "SPAWN_RELOAD_FILE cannot be read (NotFound)".to_string()
-        }
-    );
-    assert!(!outcome.line().contains("s3cr3t"), "{}", outcome.line());
 }

@@ -3,31 +3,19 @@
 
 #![allow(clippy::disallowed_methods)]
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
 
-struct Project(PathBuf);
-impl Project {
-    fn new(name: &str, table: &[(&str, &str)]) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "spawn-features-graph-{name}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        for (path, text) in table {
-            let f = root.join(path);
-            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-            std::fs::write(f, text).unwrap();
-        }
-        Self(root)
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn project(name: &str, table: &[(&str, &str)]) -> common::Scratch {
+    let root = common::Scratch::new("features-graph", name);
+    for (path, text) in table {
+        let f = root.join(path);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
     }
-}
-impl Drop for Project {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+    root
 }
 
 fn graph(root: &Path, extra: &[&str]) -> Output {
@@ -46,7 +34,7 @@ fn graph(root: &Path, extra: &[&str]) -> Output {
 #[test]
 fn graph_json_determinism_and_unknown_feature_contract() {
     let rust_reg = r#"{"schema_version":1,"initiative_id":"fx","boundary":{"project_name":"fx","description":"f","included_categories":[],"exclusions":[]},"features":[{"id":"dom-fx","title":"fx","kind":"domain","summary":""},{"id":"cap-app","title":"app","kind":"capability","parent":"dom-fx","summary":"","files":["app/Cargo.toml","app/src/main.rs"]},{"id":"cap-core","title":"core","kind":"capability","parent":"dom-fx","summary":"","files":["core/Cargo.toml","core/src/lib.rs","core/src/util.rs"]}]}"#;
-    let rust_proj = Project::new(
+    let rust_proj = project(
         "rust",
         &[
             ("Cargo.toml", "[workspace]\nmembers = [\"core\", \"app\"]\n"),
@@ -89,7 +77,7 @@ fn graph_json_determinism_and_unknown_feature_contract() {
 #[test]
 fn graph_polyglot_rust_ts_file_level_contract() {
     let poly_reg = r#"{"schema_version":1,"initiative_id":"fx","boundary":{"project_name":"fx","description":"f","included_categories":[],"exclusions":[]},"features":[{"id":"dom-fx","title":"fx","kind":"domain","summary":"","files":["Cargo.toml","src/lib.rs","src/util.rs","registry.json"]},{"id":"cap-web","title":"web","kind":"capability","parent":"dom-fx","summary":"","files":["web/package.json","web/tsconfig.json","web/src/main.ts","web/src/view.tsx","web/src/main.css","web/test/view.test.ts"]}]}"#;
-    let poly = Project::new(
+    let poly = project(
         "polyglot",
         &[
             (

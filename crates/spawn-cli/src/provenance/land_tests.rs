@@ -16,27 +16,13 @@ use super::{Landed, Target, blast, record_land, source_change, who};
 const SOURCE: &str = "/srv/prov-land.git";
 const LATER: i64 = 1_700_000_500;
 
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new(case: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let p = std::env::temp_dir().join(format!(
-            "spawn-prov-land-{case}-{}-{nanos:x}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&p).expect("scratch");
-        Self(p)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+use crate::test_scratch::TestScratch as Scratch;
+
+fn scratch(case: &str) -> Scratch {
+    Scratch::new("prov-land", case)
 }
 
-fn git_in(dir: &Path, clock: i64, args: &[&str]) -> String {
+pub(super) fn git_in(dir: &Path, clock: i64, args: &[&str]) -> String {
     let date = format!("{clock} +0000");
     let out = spawn_host::test_git_command()
         .arg("-C")
@@ -129,7 +115,7 @@ fn owner_with_facts(schema: &TestSchema) -> Client {
     c
 }
 
-fn canonical(c: &mut Client) -> BTreeMap<String, Value> {
+pub(super) fn canonical(c: &mut Client) -> BTreeMap<String, Value> {
     let names: HashMap<i64, String> = c
         .query("select id, change_id || '#' || rev from prov_changes", &[])
         .expect("q")
@@ -164,7 +150,7 @@ fn index_now(store: &PostgresStore, git_dir: &str) -> index::Summary {
 
 #[test]
 fn landing_hook_parity_blast_and_squashed_who_matrix() {
-    let sc = Scratch::new("hook-blast");
+    let sc = scratch("hook-blast");
     let (mut work, import, a1, a2) = branch(&sc.0);
     let git_dir = work.git_dir();
     let (hooked, fresh, failed) = (
@@ -363,7 +349,7 @@ fn run_commands(clone: &Path, commands: &Value) {
 
 #[test]
 fn plans_execute_exact_trees_without_mutating_repo_and_parse_helpers() {
-    let sc = Scratch::new("plan");
+    let sc = scratch("plan");
     let (mut work, import, a1, a2) = branch(&sc.0);
     let (landing, _) = land(&mut work, &a2);
     work.write("README.md", b"the project, again\n");

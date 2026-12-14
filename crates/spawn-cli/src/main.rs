@@ -65,6 +65,8 @@ mod sources;
 mod storage;
 mod storage_bytes;
 mod supervise;
+#[cfg(test)]
+mod test_scratch;
 mod text_util;
 mod toml_parser;
 mod verify;
@@ -579,58 +581,75 @@ mod tests {
     }
 
     #[test]
-    fn help_is_asked_at_the_top_and_after_a_command_but_not_of_a_program() {
-        for command in ["--help", "-h", "help"] {
-            assert!(help_requested(command, &[]), "{command}");
+    fn cli_help_usage_contract_and_version_matrix() {
+        for (cmd, args, want) in [
+            ("--help", "", true),
+            ("-h", "", true),
+            ("help", "", true),
+            ("task", "--help", true),
+            ("task", "assign --help", true),
+            ("fleet", "--help", true),
+            ("run", "--help", true),
+            ("ack", "--help", true),
+            ("ack", "12 declined see --help", false),
+            ("ack", "12 done --help works now", false),
+            ("task", "accept --id 3", false),
+            ("run", "claude --help", false),
+            ("run", "-- claude --help", false),
+            ("mask-hook", "--values f -- x --help", false),
+            ("nonsense", "", false),
+            ("--version", "", false),
+        ] {
+            assert_eq!(help_requested(cmd, &words(args)), want, "{cmd} {args}");
         }
-        assert!(help_requested("task", &words("--help")));
-        assert!(help_requested("task", &words("assign --help")));
-        assert!(help_requested("fleet", &words("--help")));
-        assert!(help_requested("run", &words("--help")));
-        assert!(help_requested("ack", &words("--help")));
-        assert!(!help_requested("ack", &words("12 declined see --help")));
-        assert!(!help_requested("ack", &words("12 done --help works now")));
-        assert!(!help_requested("task", &words("accept --id 3")));
-        assert!(!help_requested("run", &words("claude --help")));
-        assert!(!help_requested("run", &words("-- claude --help")));
-        assert!(!help_requested(
-            "mask-hook",
-            &words("--values f -- x --help")
-        ));
-        assert!(!help_requested("nonsense", &[]));
-    }
 
-    #[test]
-    fn the_whole_usage_says_where_the_database_setting_comes_from() {
         let usage = full_usage();
-        assert!(usage.starts_with(USAGE), "{usage}");
-        assert!(usage.contains(MORE_USAGE), "{usage}");
-        assert!(usage.contains("SPAWN_DATABASE_URL"), "{usage}");
-        assert!(usage.contains("spawn.env"), "{usage}");
-    }
-
-    #[test]
-    fn the_usage_names_the_backup_command() {
-        assert!(
-            MORE_USAGE.contains("spawn backup dump|bundle|verify"),
-            "{MORE_USAGE}"
-        );
-        assert!(
-            !USAGE.contains("backup"),
-            "the contract's line stays as it was"
-        );
-    }
-
-    #[test]
-    fn the_usage_names_the_node_command_after_the_contracts_line() {
-        for line in [
+        assert!(usage.starts_with(USAGE) && usage.contains(MORE_USAGE));
+        assert!(usage.contains("SPAWN_DATABASE_URL") && usage.contains("spawn.env"));
+        assert!(MORE_USAGE.trim_start().starts_with("spawn scorecard "));
+        for required in [
+            "spawn backup dump|bundle|verify",
+            "spawn backup cas snapshot|restore|verify|key-of",
+            "spawn store plan --area",
+            "[--only missions|controllers|transcripts|sync]",
+            "spawn features associate --path <file> --feature <id>",
             "spawn node list [--json]",
             "spawn node drain|undrain|remove <name>",
             "spawn node enroll-token <name>",
             "spawn node revoke <name>",
+            "spawn alerts --once",
+            "spawn alerts --follow",
+            "spawn alert judge <key> [<key>...] right|false|stale|duplicate",
+            "spawn ack <command id> done|declined [<why>]",
+            "spawn features scan|check ",
+            "spawn features graph [--root <dir>]",
+            "spawn storage reconcile [--root <dir>] [--cas-dir <dir>] [--reason <prefix>] [--json]",
+            "spawn storage gc [--root <dir>] [--cas-dir <dir>] [--grace-secs <secs>] [--json]",
+            "spawn storage verify-bundle --bundle <output-path> [--project <name>] [--repo <bare repo>] [--root <dir>] [--cas-dir <dir>] [--json]",
+            "spawn storage disks [--json]",
+            "spawn gc [--dry-run | --apply] [--json] [--db-only | --disk-only]",
+            "spawn gc (--host | --all) [--dry-run | --apply] [--json] [--ram-root <dir>]",
+            "spawn agent ls [--all] [--socket <path>] [--json]",
+            "spawn agent snapshot <addr> [--socket <path>] [--json]",
+            "spawn agent events <addr> [--limit <n>] [--after-key <key>] [--follow] [--interval <dur>] [--persist] [--socket <path>] [--json]",
+            "spawn agent send <addr> [<text>] [--if-guard <hash> | --force] [--mode auto|steer|queue|interrupt] [--key <idempotency-key>] [--socket <path>] [--json]",
+            "spawn agent keys <addr> <chord...> [--if-guard <hash>] [--socket <path>] [--json]",
+            "spawn agent interrupt <addr> [--timeout <duration>] [--socket <path>] [--json]",
+            "spawn agent wait <addr> [--timeout <duration>] [--after-turn <n>] [--output <text>] [--socket <path>] [--json]",
+            "spawn agent queue <list|get|add|edit|reorder|promote|requeue|cancel|drain> <addr> [...] [--socket <path>] [--json]",
+            "spawn auth list [--config <path>] [--json]",
+            "spawn auth add-relay <name> --url <url>",
+            "spawn auth login <agy|claude|codex>",
+            "spawn auth check [--config <path>] [--json]",
+            "spawn status [--json]",
+            "spawn say <agent> <message> [--session <sid>] [--key <idempotency-key>] [--json]",
         ] {
-            assert!(MORE_USAGE.contains(line), "{line}: {MORE_USAGE}");
+            assert!(MORE_USAGE.contains(required), "missing {required}");
         }
+    }
+
+    #[test]
+    fn cli_usage_retired_contract_and_version_matrix() {
         for retired in [
             "spawn node serve",
             "spawn node register",
@@ -643,90 +662,44 @@ mod tests {
             "--tcp",
             "--udp",
             "--coord",
+            "cutover",
+            "--rollback",
+            "--submit",
         ] {
-            assert!(!MORE_USAGE.contains(retired), "{retired}: {MORE_USAGE}");
+            assert!(!MORE_USAGE.contains(retired), "retired {retired}");
         }
-        assert!(
-            !USAGE.contains("node"),
-            "the contract's line stays as it was"
-        );
-    }
+        for post_contract in [
+            "backup",
+            "node",
+            "alerts",
+            "judge",
+            "ack",
+            "features",
+            "scorecard",
+            "storage",
+            "gc",
+            "agent",
+            "auth",
+            "status",
+            "say",
+        ] {
+            assert!(
+                !USAGE.contains(post_contract),
+                "contract line drift: {post_contract}"
+            );
+        }
 
-    #[test]
-    fn the_usage_names_the_alerts_command() {
-        assert!(
-            MORE_USAGE.contains("spawn alerts --once")
-                && MORE_USAGE.contains("spawn alerts --follow"),
-            "{MORE_USAGE}"
-        );
-        assert!(
-            !USAGE.contains("alerts"),
-            "the contract's line stays as it was"
-        );
-    }
-
-    #[test]
-    fn the_usage_names_the_owners_judgement_of_an_alert() {
-        assert!(
-            MORE_USAGE.contains("spawn alert judge <key> [<key>...] right|false|stale|duplicate"),
-            "{MORE_USAGE}"
-        );
-        assert!(
-            !USAGE.contains("judge"),
-            "the contract's line stays as it was"
-        );
-    }
-
-    #[test]
-    fn the_usage_names_the_ack_after_the_contracts_line() {
-        assert!(
-            MORE_USAGE.contains("spawn ack <command id> done|declined [<why>]"),
-            "{MORE_USAGE}"
-        );
-        assert!(
-            !USAGE.contains("ack"),
-            "the contract's line stays as it was"
-        );
-    }
-
-    #[test]
-    fn the_usage_names_the_features_graph_after_the_contracts_line() {
-        assert!(
-            MORE_USAGE.contains("spawn features scan|check ")
-                && MORE_USAGE.contains("spawn features graph [--root <dir>]"),
-            "{MORE_USAGE}"
-        );
-        assert!(
-            !USAGE.contains("features"),
-            "the contract's line stays as it was"
-        );
-    }
-
-    #[test]
-    fn the_usage_names_the_scorecard_on_a_line_of_its_own() {
-        assert!(MORE_USAGE.trim_start().starts_with("spawn scorecard "));
-        assert!(
-            !USAGE.contains("scorecard"),
-            "the contract's line stays as it was"
-        );
-    }
-
-    #[test]
-    fn the_usage_names_each_command_once_and_no_removed_one() {
         let list = USAGE
             .split_once('<')
-            .and_then(|(_, rest)| rest.strip_suffix('>'))
-            .expect("usage: spawn <a|b|…>");
+            .and_then(|(_, r)| r.strip_suffix('>'))
+            .unwrap();
         let words: Vec<&str> = list.split('|').collect();
-        let mut unique = words.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(unique.len(), words.len(), "a command listed twice: {list}");
+        let mut uniq = words.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), words.len());
         for removed in ["dispatch", "charter", "hook", "corpus", "judge", "secret"] {
-            assert!(
-                !words.contains(&removed),
-                "{removed} is no longer a command"
-            );
+            assert!(!words.contains(&removed) && find(removed).is_none());
         }
         for core in [
             "loop",
@@ -737,32 +710,40 @@ mod tests {
             "tail",
             "run",
         ] {
-            assert!(words.contains(&core), "{core} is a core command");
+            assert!(words.contains(&core));
         }
+
+        assert_eq!(super::config_file::MIN_GIT, super::config::MIN_GIT);
+        for word in ["version", "--version", "-V"] {
+            assert_eq!(find(word).map(|c| c.name), Some("version"));
+        }
+        assert_eq!(format_version("0.1.0", None), "spawn 0.1.0");
+        assert_eq!(
+            format_version("0.1.1458", Some("  a1b2c3d4e5f6  ")),
+            "spawn 0.1.1458 (a1b2c3d4e5f6)"
+        );
+        assert_eq!(format_version("0.1.1458", Some("   ")), "spawn 0.1.1458");
     }
 
-    /// A synopsis without the note after it (`   (owner only)`).
     fn bare(synopsis: &str) -> &str {
         synopsis
             .split_once("   (")
-            .map_or(synopsis, |(bare, _)| bare)
+            .map_or(synopsis, |(b, _)| b)
             .trim_end()
     }
 
-    /// The commands whose usage is on lines after the contract's.
     fn after_the_contracts_line() -> impl Iterator<Item = &'static Command> {
         COMMANDS
             .iter()
-            .filter(|command| !contract_commands().any(|word| word == command.name))
+            .filter(|c| !contract_commands().any(|word| word == c.name))
     }
 
-    /// The lines after the contract's line, trimmed.
     fn more_lines() -> impl Iterator<Item = &'static str> {
         MORE_USAGE.lines().map(str::trim)
     }
 
     #[test]
-    fn every_line_after_the_contracts_line_is_its_commands_own_usage() {
+    fn command_table_own_usage_and_per_command_help_contract() {
         for line in more_lines() {
             let name = command_of(line).unwrap_or_else(|| panic!("no command: {line}"));
             let command = find(name).unwrap_or_else(|| panic!("{name} is no command: {line}"));
@@ -770,270 +751,89 @@ mod tests {
             let exact = own.iter().any(|entry| bare(entry.synopsis) == bare(line));
             let summary = bare(line).strip_suffix(" ...").unwrap_or(bare(line))
                 == format!("spawn {name} {}", own_verbs(command).join("|"));
-            assert!(
-                exact || summary,
-                "{line}\nis neither a line of spawn {name}'s own usage nor all its verbs:\n{}",
-                own.iter()
-                    .map(|entry| entry.synopsis)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
+            assert!(exact || summary, "{line}");
         }
-    }
-
-    #[test]
-    fn every_verb_of_a_command_after_the_contracts_line_is_on_its_lines() {
         for command in after_the_contracts_line() {
             let named: Vec<&str> = more_lines()
                 .filter(|line| command_of(line) == Some(command.name))
                 .flat_map(verbs)
                 .collect();
-            assert!(
-                more_lines().any(|line| command_of(line) == Some(command.name)),
-                "spawn {} has no line after the contract's",
-                command.name
-            );
+            assert!(more_lines().any(|line| command_of(line) == Some(command.name)));
             for verb in own_verbs(command) {
-                assert!(
-                    named.contains(&verb),
-                    "spawn {} {verb} is in its usage but not after the contract's line",
-                    command.name
-                );
+                assert!(named.contains(&verb), "spawn {} {verb}", command.name);
             }
         }
-    }
-
-    #[test]
-    fn the_table_holds_every_command_of_the_usage_once_and_no_retired_word() {
         for word in contract_commands() {
-            assert!(find(word).is_some(), "{word} is on the contract's line");
+            assert!(find(word).is_some(), "{word}");
         }
-        for line in more_lines() {
-            let name = command_of(line).expect("a command");
-            assert!(find(name).is_some(), "{name}: {line}");
-        }
-        let mut words: Vec<&str> = COMMANDS
+        let mut all_words: Vec<&str> = COMMANDS
             .iter()
-            .flat_map(|command| {
-                std::iter::once(command.name).chain(command.aliases.iter().copied())
-            })
+            .flat_map(|c| std::iter::once(c.name).chain(c.aliases.iter().copied()))
             .collect();
-        let all = words.len();
-        words.sort_unstable();
-        words.dedup();
-        assert_eq!(words.len(), all, "a word names two rows: {words:?}");
-        for removed in ["dispatch", "charter", "hook", "corpus", "judge", "secret"] {
-            assert!(
-                find(removed).is_none(),
-                "{removed} stays an unknown command"
-            );
-        }
-        assert_eq!(COMMANDS.len(), 48, "the commands: {words:?}");
-    }
+        let n = all_words.len();
+        all_words.sort_unstable();
+        all_words.dedup();
+        assert_eq!((all_words.len(), COMMANDS.len()), (n, 48));
 
-    #[test]
-    fn the_usage_names_the_storage_command_after_the_contracts_line() {
-        for line in [
-            "spawn storage reconcile [--root <dir>] [--cas-dir <dir>] [--reason <prefix>] [--json]",
-            "spawn storage gc [--root <dir>] [--cas-dir <dir>] [--grace-secs <secs>] [--json]",
-            "spawn storage verify-bundle --bundle <output-path> [--project <name>] [--repo <bare repo>] [--root <dir>] [--cas-dir <dir>] [--json]",
-            "spawn storage disks [--json]",
-        ] {
-            assert!(MORE_USAGE.contains(line), "{line}: {MORE_USAGE}");
-        }
-        assert!(!MORE_USAGE.contains("cutover"), "{MORE_USAGE}");
-        assert!(!MORE_USAGE.contains("--rollback"), "{MORE_USAGE}");
-        assert!(
-            !USAGE.contains("storage"),
-            "the contract's line stays as it was: {USAGE}"
-        );
-    }
-
-    #[test]
-    fn the_usage_names_the_gc_command_after_the_contracts_line() {
-        assert!(
-            MORE_USAGE
-                .contains("spawn gc [--dry-run | --apply] [--json] [--db-only | --disk-only]"),
-            "{MORE_USAGE}"
-        );
-        assert!(
-            MORE_USAGE.contains(
-                "spawn gc (--host | --all) [--dry-run | --apply] [--json] [--ram-root <dir>]"
-            ),
-            "{MORE_USAGE}"
-        );
-        assert!(
-            !USAGE.contains("gc"),
-            "the contract's line stays as it was: {USAGE}"
-        );
-    }
-
-    #[test]
-    fn the_usage_names_the_agent_command_after_the_contracts_line() {
-        for line in [
-            "spawn agent ls [--all] [--socket <path>] [--json]",
-            "spawn agent snapshot <addr> [--socket <path>] [--json]",
-            "spawn agent events <addr> [--limit <n>] [--after-key <key>] [--follow] [--interval <dur>] [--persist] [--socket <path>] [--json]",
-            "spawn agent send <addr> [<text>] [--if-guard <hash> | --force] [--mode auto|steer|queue|interrupt] [--key <idempotency-key>] [--socket <path>] [--json]",
-            "spawn agent keys <addr> <chord...> [--if-guard <hash>] [--socket <path>] [--json]",
-            "spawn agent interrupt <addr> [--timeout <duration>] [--socket <path>] [--json]",
-            "spawn agent wait <addr> [--timeout <duration>] [--after-turn <n>] [--output <text>] [--socket <path>] [--json]",
-            "spawn agent queue <list|get|add|edit|reorder|promote|requeue|cancel|drain> <addr> [...] [--socket <path>] [--json]",
-        ] {
-            assert!(MORE_USAGE.contains(line), "{line}: {MORE_USAGE}");
-        }
-        assert!(!MORE_USAGE.contains("--submit"), "{MORE_USAGE}");
-        assert!(
-            !USAGE.contains("agent"),
-            "the contract's line stays as it was: {USAGE}"
-        );
-    }
-
-    #[test]
-    fn the_usage_names_the_auth_command_after_the_contracts_line() {
-        for line in [
-            "spawn auth list [--config <path>] [--json]",
-            "spawn auth add-relay <name> --url <url>",
-            "spawn auth login <agy|claude|codex>",
-            "spawn auth check [--config <path>] [--json]",
-        ] {
-            assert!(MORE_USAGE.contains(line), "{line}: {MORE_USAGE}");
-        }
-        assert!(
-            !USAGE.contains("auth"),
-            "the contract's line stays as it was: {USAGE}"
-        );
-    }
-
-    #[test]
-    fn the_usage_names_status_and_say_after_the_contracts_line() {
-        assert!(MORE_USAGE.contains("spawn status [--json]"), "{MORE_USAGE}");
-        assert!(
-            MORE_USAGE.contains(
-                "spawn say <agent> <message> [--session <sid>] [--key <idempotency-key>] [--json]"
-            ),
-            "{MORE_USAGE}"
-        );
-        assert!(
-            !USAGE.contains("status") && !USAGE.contains("say"),
-            "the contract's line stays as it was: {USAGE}"
-        );
-    }
-
-    #[test]
-    fn min_git_matches_config_module() {
-        assert_eq!(super::config_file::MIN_GIT, super::config::MIN_GIT);
-    }
-
-    #[test]
-    fn every_command_has_its_own_lines_in_its_usage() {
         for command in COMMANDS {
-            assert!(
-                !own_entries(command).is_empty(),
-                "spawn {} has no line of its own in its usage",
-                command.name
-            );
+            assert!(!own_entries(command).is_empty(), "{}", command.name);
         }
-        // The one usage the mission layer shares is split whole among its
-        // three commands.
-        let shared = entries(missions::USAGE).len();
         let split: usize = ["mission", "task", "resident"]
             .into_iter()
             .map(|name| own_entries(find(name).expect(name)).len())
             .sum();
-        assert_eq!(split, shared);
-    }
+        assert_eq!(split, entries(missions::USAGE).len());
 
-    #[test]
-    fn a_commands_help_is_the_contracts_line_then_its_own_usage() {
         let asked = vec!["--help".to_string()];
         for command in COMMANDS {
             let text = help(command.name, &asked);
-            assert!(text.starts_with(USAGE), "{text}");
             assert!(
-                text.contains("SPAWN_DATABASE_URL") && text.contains("spawn.env"),
-                "{text}"
+                text.starts_with(USAGE)
+                    && text.contains("SPAWN_DATABASE_URL")
+                    && text.contains("spawn.env")
             );
             for entry in own_entries(command) {
-                assert!(text.contains(entry.synopsis), "{}: {text}", command.name);
+                assert!(text.contains(entry.synopsis), "{}", command.name);
             }
             for line in text.lines().skip(1).map(str::trim) {
                 if let Some(other) = line.strip_prefix("spawn ") {
                     assert!(
-                        other.starts_with(&format!("{} ", command.name)) || other == command.name,
-                        "spawn {}'s help names another command: {line}",
-                        command.name
+                        other.starts_with(&format!("{} ", command.name)) || other == command.name
                     );
                 }
             }
             assert_eq!(text, help("help", &[command.name.to_string()]));
         }
         let mission = help("mission", &asked);
-        assert!(mission.contains("spawn mission add --text"), "{mission}");
-        assert!(!mission.contains("spawn task assign"), "{mission}");
-        let task = help("task", &["accept".to_string(), "--help".to_string()]);
-        assert!(task.contains("spawn task accept --id N"), "{task}");
-        assert!(!task.contains("spawn mission add"), "{task}");
+        assert!(
+            mission.contains("spawn mission add --text") && !mission.contains("spawn task assign")
+        );
+        let task = help("task", &["accept".into(), "--help".into()]);
+        assert!(task.contains("spawn task accept --id N") && !task.contains("spawn mission add"));
         for whole in [
             help("--help", &[]),
             help("-h", &[]),
             help("help", &[]),
-            help("help", &["nonsense".to_string()]),
+            help("help", &["nonsense".into()]),
             help("nonsense", &asked),
         ] {
             assert_eq!(whole, full_usage());
         }
-    }
 
-    #[test]
-    fn the_whole_usage_has_a_line_per_contract_command_and_points_at_their_help() {
         let usage = full_usage();
         let lines: Vec<&str> = usage.lines().map(str::trim).collect();
         for word in contract_commands() {
             assert!(
                 lines
                     .iter()
-                    .any(|line| command_of(line) == Some(word) && line.starts_with("spawn ")),
-                "{word}: {usage}"
+                    .any(|l| command_of(l) == Some(word) && l.starts_with("spawn "))
             );
         }
         assert!(
             usage.contains(
                 "spawn mission add|configure|objectives|pause|resume|push|pushes|moved|landing|deployed|hold|release|list|show|close ..."
-            ),
-            "{usage}"
+            ) && usage.contains(HELP_HINT)
+                && usage.contains("spawn task assign|accept|")
         );
-        assert!(usage.contains(HELP_HINT), "{usage}");
-        assert!(usage.contains("spawn task assign|accept|"), "{usage}");
-    }
-
-    #[test]
-    fn the_five_drifts_are_fixed() {
-        for line in [
-            "spawn backup cas snapshot|restore|verify|key-of",
-            "spawn store plan --area",
-            "[--only missions|controllers|transcripts|sync]",
-            "spawn features associate --path <file> --feature <id>",
-        ] {
-            assert!(MORE_USAGE.contains(line), "{line}: {MORE_USAGE}");
-        }
-    }
-
-    #[test]
-    fn version_answers_to_its_flag_spellings() {
-        for word in ["version", "--version", "-V"] {
-            assert_eq!(find(word).map(|command| command.name), Some("version"));
-        }
-        assert!(!help_requested("--version", &[]));
-    }
-
-    #[test]
-    fn version_line_appends_trimmed_build_sha() {
-        assert_eq!(format_version("0.1.0", None), "spawn 0.1.0");
-        assert_eq!(
-            format_version("0.1.1458", Some("  a1b2c3d4e5f6  ")),
-            "spawn 0.1.1458 (a1b2c3d4e5f6)"
-        );
-        assert_eq!(format_version("0.1.1458", Some("   ")), "spawn 0.1.1458");
     }
 }

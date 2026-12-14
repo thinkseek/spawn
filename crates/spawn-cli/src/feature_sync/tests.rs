@@ -9,25 +9,28 @@ use spawn_postgres::testing::TestSchema;
 
 use super::{REGISTRY, sync_source};
 use crate::sources::test_git;
+use crate::test_scratch::TestScratch;
 
 struct Repo {
-    dir: PathBuf,
+    _dir: TestScratch,
     work: String,
     bare: String,
 }
 
 impl Repo {
     fn new(case: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("spawn-feature-sync-{case}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestScratch::new("feature-sync", case);
         let (work, bare) = (
             dir.join("work").display().to_string(),
             dir.join("source.git").display().to_string(),
         );
         test_git(&["init", "-q", "-b", "main", &work]).unwrap();
         test_git(&["init", "-q", "--bare", "-b", "main", &bare]).unwrap();
-        Self { dir, work, bare }
+        Self {
+            _dir: dir,
+            work,
+            bare,
+        }
     }
     fn commit(&self, files: &[(&str, &str)], to: &str) -> String {
         for (path, text) in files {
@@ -53,11 +56,6 @@ impl Repo {
     }
     fn main(&self) -> String {
         test_git(&["--git-dir", &self.bare, "rev-parse", "refs/heads/main"]).unwrap()
-    }
-}
-impl Drop for Repo {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

@@ -64,24 +64,7 @@ impl Usage {
     }
 }
 
-fn plain(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn copy_file(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".jsonl") else {
-        return false;
-    };
-    match stem.rsplit_once('.') {
-        Some((native, copy)) => {
-            plain(native) && !copy.is_empty() && copy.bytes().all(|b| b.is_ascii_digit())
-        }
-        None => plain(stem),
-    }
-}
+use crate::cost::archive::copy_file;
 
 fn message_of(bytes: &[u8]) -> Option<(String, i64, String, i64)> {
     if !bytes.windows(7).any(|w| w == b"\"usage\"") {
@@ -277,7 +260,7 @@ fn read_agents(
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|k| k.is_dir()))
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| plain(n))
+        .filter(|n| crate::cost::archive::plain(n))
         .collect();
     agent_names.sort();
     let (mut out, mut older) = (Vec::new(), false);

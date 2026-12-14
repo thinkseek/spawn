@@ -1,19 +1,14 @@
 #![cfg(test)]
 
 use serde_json::json;
-use spawn_postgres::PostgresStore;
-use spawn_postgres::testing::{TestSchema, test_connect_options};
+use spawn_postgres::testing::TestSchema;
 
 use super::read_map;
 
 #[test]
 fn feature_map_read_dedups_source_siblings_against_pg() {
-    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
-        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database");
     let schema = TestSchema::new("fm_p3_dedup");
-    let store =
-        PostgresStore::connect_in_schema_with_options(&url, &schema, &test_connect_options())
-            .unwrap();
+    let store = schema.store();
     let m1 = store
         .mission_add("Open", &json!(["/p3/shared.git"]), "human")
         .unwrap();

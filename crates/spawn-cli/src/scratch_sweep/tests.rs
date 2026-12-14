@@ -727,15 +727,8 @@ fn pg_session_runs_and_worker_of_contract() {
     use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
     use spawn_core::port::EventLog;
 
-    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
-        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database");
     let schema = spawn_postgres::testing::TestSchema::new("sweep_runs");
-    let store = spawn_postgres::PostgresStore::connect_in_schema_with_options(
-        &url,
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("connect");
+    let store = schema.store();
     let mut seq = 0;
     let mut append = |kind: EventKind| {
         seq += 1;

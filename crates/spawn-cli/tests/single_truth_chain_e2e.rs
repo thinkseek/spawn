@@ -4,18 +4,15 @@
 
 #![allow(clippy::disallowed_methods)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use spawn_cas::{Digest, GcFenceBinding, GitOid, Store};
+use spawn_cas::{GcFenceBinding, Store};
 use spawn_core::coord::{
     Acceptance, AttestationKind, AttestationStatement, BaseRef, Canonical, ChainBundle,
     FileLockLease, HandoffPacket, Invariant, LeaseMode, LeasePath, MergeCandidateBinding, NonEmpty,
@@ -23,43 +20,27 @@ use spawn_core::coord::{
     merkle_changes_digest,
 };
 use spawn_core::id::CommitId;
-use spawn_host::{
-    CasMerkleStore, D6RefKind, D6StoreError, GitBorderAdapter, LedgerRef, LedgerSnapshot,
-    RefLedger, bind_store_gc_fence,
-};
+mod common;
+#[path = "common/pg_ledger.rs"]
+mod pg_ledger;
+#[path = "common/pg_schema.rs"]
+mod pg_schema;
+#[path = "common/serve_proc.rs"]
+mod serve_proc;
+
+use common::Scratch as ScratchDir;
+use pg_ledger::TestPgRefLedger;
+use pg_schema::schema_url;
+use serve_proc::ServeProcess;
+use spawn_host::{CasMerkleStore, GitBorderAdapter, bind_store_gc_fence};
 use spawn_node_proto::SigningKey;
-use spawn_postgres::testing::{TestSchema, test_connect_options};
-use spawn_postgres::{PostgresStore, RefKind, SnapshotRow, evidence_record_digest};
+use spawn_postgres::testing::TestSchema;
+use spawn_postgres::{PostgresStore, evidence_record_digest};
 
 const SPAWN_BIN: &str = env!("CARGO_BIN_EXE_spawn");
 
-struct ScratchDir(PathBuf);
-impl ScratchDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-w2-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn schema_url(s: &TestSchema) -> String {
-    let b = s.url();
-    format!(
-        "{b}{}options=-csearch_path%3D{}",
-        if b.contains('?') { '&' } else { '?' },
-        s.name()
-    )
+fn scratch(tag: &str) -> ScratchDir {
+    ScratchDir::new("w2", tag)
 }
 fn repo_root() -> PathBuf {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -107,168 +88,6 @@ fn commit_all(repo: &Path, msg: &str) -> String {
 
 fn source_main_oid(src: &Path) -> String {
     git_cmd(&["--git-dir", &pstr(src), "rev-parse", "refs/heads/main"])
-}
-
-fn le(e: impl std::fmt::Display) -> D6StoreError {
-    D6StoreError::Ledger(e.to_string())
-}
-fn ds(v: &[Digest]) -> Vec<String> {
-    v.iter().map(Digest::to_string).collect()
-}
-
-struct TestPgRefLedger(Arc<PostgresStore>);
-impl TestPgRefLedger {
-    const fn to_pg(k: D6RefKind) -> RefKind {
-        match k {
-            D6RefKind::Main => RefKind::Main,
-            D6RefKind::Branch => RefKind::Branch,
-            D6RefKind::Wip => RefKind::Wip,
-            D6RefKind::Tag => RefKind::Tag,
-        }
-    }
-    const fn from_pg(k: RefKind) -> D6RefKind {
-        match k {
-            RefKind::Main => D6RefKind::Main,
-            RefKind::Branch => D6RefKind::Branch,
-            RefKind::Wip => D6RefKind::Wip,
-            RefKind::Tag => D6RefKind::Tag,
-        }
-    }
-    fn parse(r: SnapshotRow) -> Result<LedgerSnapshot, D6StoreError> {
-        let parents = r
-            .parents
-            .iter()
-            .map(|s| Digest::parse(s))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(LedgerSnapshot {
-            id: Digest::parse(&r.id)?,
-            git_oid: GitOid::parse_hex(&r.git_oid)?,
-            tree: Digest::parse(&r.tree)?,
-            parents,
-            project: r.project,
-            created_at_ms: r.created_at_ms,
-        })
-    }
-    fn map_rows(rows: Vec<SnapshotRow>) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        rows.into_iter()
-            .map(|r| Self::parse(r).map(|s| (s.id.clone(), s)))
-            .collect()
-    }
-}
-impl RefLedger for TestPgRefLedger {
-    fn record_snapshot(
-        &self,
-        id: &Digest,
-        oid: &GitOid,
-        tree: &Digest,
-        parents: &[Digest],
-        proj: &str,
-        ms: i64,
-    ) -> Result<Digest, D6StoreError> {
-        let (is, os, ts, ps) = (id.to_string(), oid.to_hex(), tree.to_string(), ds(parents));
-        Ok(Digest::parse(
-            &self
-                .0
-                .record_snapshot(&is, &os, &ts, &ps, proj, ms)
-                .map_err(le)?,
-        )?)
-    }
-    fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
-        self.0
-            .get_snapshot(&id.to_string())
-            .map_err(le)?
-            .map(Self::parse)
-            .transpose()
-    }
-    fn get_snapshot_by_oid(&self, oid: &GitOid) -> Result<Option<LedgerSnapshot>, D6StoreError> {
-        self.0
-            .get_snapshot_by_oid(&oid.to_hex())
-            .map_err(le)?
-            .map(Self::parse)
-            .transpose()
-    }
-    fn snapshots_by_ids(
-        &self,
-        ids: &[Digest],
-    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        Self::map_rows(self.0.snapshots_by_ids(&ds(ids)).map_err(le)?)
-    }
-    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
-        self.0
-            .snapshot_reaches(&ds(roots), &target.to_string())
-            .map_err(le)
-    }
-    fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
-        self.0
-            .reachable_snapshots(&ds(roots))
-            .map_err(le)?
-            .into_iter()
-            .map(|id| Digest::parse(&id).map_err(le))
-            .collect()
-    }
-    fn reachable_snapshot_rows(
-        &self,
-        roots: &[Digest],
-    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        Self::map_rows(self.0.reachable_snapshot_rows(&ds(roots)).map_err(le)?)
-    }
-    fn cas_ref(
-        &self,
-        proj: &str,
-        name: &str,
-        kind: D6RefKind,
-        exp: Option<&Digest>,
-        new_s: &Digest,
-        reason: &str,
-    ) -> Result<u64, D6StoreError> {
-        let (e, ns) = (exp.map(Digest::to_string), new_s.to_string());
-        u64::try_from(
-            self.0
-                .cas_ref(proj, name, Self::to_pg(kind), e.as_deref(), &ns, reason)
-                .map_err(le)?,
-        )
-        .map_err(|_| le("neg"))
-    }
-    fn land_main_ref(
-        &self,
-        proj: &str,
-        name: &str,
-        exp: Option<&Digest>,
-        new_s: &Digest,
-        task: Option<i64>,
-        reason: &str,
-    ) -> Result<u64, D6StoreError> {
-        let (e, ns) = (exp.map(Digest::to_string), new_s.to_string());
-        u64::try_from(
-            self.0
-                .land_main_ref(proj, name, e.as_deref(), &ns, task, reason)
-                .map_err(le)?,
-        )
-        .map_err(|_| le("neg"))
-    }
-    fn list_refs(&self, proj: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
-        self.0
-            .list_refs(proj)
-            .map_err(le)?
-            .into_iter()
-            .map(|r| {
-                Ok(LedgerRef {
-                    project: r.project,
-                    name: r.name,
-                    kind: Self::from_pg(r.kind),
-                    snapshot: Digest::parse(&r.snapshot)?,
-                    updated_at_ms: r.updated_at_ms,
-                })
-            })
-            .collect()
-    }
-    fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
-        self.0.list_d6_projects().map_err(le)
-    }
-    fn retire_project_refs(&self, proj: &str, reason: &str) -> Result<usize, D6StoreError> {
-        usize::try_from(self.0.retire_project_refs(proj, reason).map_err(le)?)
-            .map_err(|_| le("neg"))
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -339,16 +158,9 @@ fn init_seed_bare_repo(base_dir: &Path) -> PathBuf {
 
 impl TruthE2eEnv {
     fn new(tag: &str) -> Self {
-        let (scratch, schema) = (ScratchDir::new(tag), TestSchema::new(tag));
+        let (scratch, schema) = (scratch(tag), TestSchema::new(tag));
         let db_url = schema_url(&schema);
-        let store = Arc::new(
-            PostgresStore::connect_in_schema_with_options(
-                schema.url(),
-                &schema,
-                &test_connect_options(),
-            )
-            .unwrap(),
-        );
+        let store = Arc::new(schema.store());
         let base_dir = scratch.0.clone();
         let (ws_root, thin_ws_root) = (base_dir.join("ws"), base_dir.join("thin-empty"));
         let cas_dir = ws_root.join(".d6/cas");
@@ -945,19 +757,22 @@ impl TruthE2eEnv {
                 "full",
             )
         };
-        ServeProcess::start(
-            var,
-            &self.db_url,
-            ws,
-            cas,
-            &self.anchors_path,
-            &self.base_dir,
-            tag,
-        )
+        ServeProcess::start(SPAWN_BIN, ws, &self.base_dir, tag, |cmd| {
+            cmd.env(var, &self.db_url)
+                .env("SPAWN_WORKSPACE_ROOT", ws)
+                .env("SPAWN_TRUST_ANCHORS_FILE", &self.anchors_path)
+                .env("SPAWN_MISSION_REPO", self.base_dir.join("source.git"));
+            if let Some(c) = cas {
+                cmd.env("SPAWN_D6_CAS_DIR", c);
+            }
+            if let Some(p) = std::env::var_os("PGPASSFILE") {
+                cmd.env("PGPASSFILE", p);
+            }
+        })
     }
 
     fn fetch(&self, srv: &mut ServeProcess) -> Value {
-        let (st, body) = srv.get(&format!("/api/features?mission={}", self.mission_id));
+        let (st, body) = srv.get(&format!("/api/features?mission={}", self.mission_id), "");
         assert_eq!(st, 200, "body={body}");
         serde_json::from_str(&body).unwrap()
     }
@@ -982,133 +797,6 @@ fn synth_undef_registry(dir: &Path, name: &str) -> PathBuf {
     let p = dir.join(name);
     fs::write(&p, json!({"schema_version": 1, "initiative_id": "d", "boundary": {"project_name": "D", "description": "", "included_categories": [], "exclusions": []}, "features": [{"id": "cap-undef", "title": "U", "kind": "capability", "summary": "", "files": ["clippy.toml"]}]}).to_string()).unwrap();
     p
-}
-
-struct ServeProcess {
-    child: Child,
-    log_path: PathBuf,
-}
-impl ServeProcess {
-    fn start(
-        db_var: &str,
-        db_url: &str,
-        ws: &Path,
-        cas: Option<&Path>,
-        anchors: &Path,
-        scratch: &Path,
-        tag: &str,
-    ) -> Self {
-        let (home, xdg) = (
-            scratch.join(format!("h-{tag}")),
-            scratch.join(format!("x-{tag}")),
-        );
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&xdg).unwrap();
-        let log_path = scratch.join(format!("serve-{tag}.log"));
-        let log = fs::File::create(&log_path).unwrap();
-        let mut cmd = Command::new(SPAWN_BIN);
-        cmd.arg("serve")
-            .current_dir(ws)
-            .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &xdg)
-            .env("SPAWN_SERVE_ADDRESS", "127.0.0.1:0")
-            .env(db_var, db_url)
-            .env("SPAWN_WORKSPACE_ROOT", ws)
-            .env("SPAWN_TRUST_ANCHORS_FILE", anchors)
-            .env("SPAWN_MISSION_REPO", scratch.join("source.git"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log));
-        if let Some(c) = cas {
-            cmd.env("SPAWN_D6_CAS_DIR", c);
-        }
-        if let Some(p) = std::env::var_os("PGPASSFILE") {
-            cmd.env("PGPASSFILE", p);
-        }
-        Self {
-            child: cmd.spawn().unwrap(),
-            log_path,
-        }
-    }
-    fn get(&mut self, pq: &str) -> (u16, String) {
-        let dl = Instant::now() + Duration::from_secs(30);
-        let port = loop {
-            if let Ok(Some(st)) = self.child.try_wait() {
-                panic!(
-                    "serve exited ({st}): {}",
-                    fs::read_to_string(&self.log_path).unwrap_or_default()
-                );
-            }
-            if let Ok(txt) = fs::read_to_string(&self.log_path)
-                && let Some(i) = txt.find("serve: http://127.0.0.1:")
-                && let Ok(p) = txt[i + 24..]
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse::<u16>()
-            {
-                break p;
-            }
-            assert!(Instant::now() < dl, "serve timeout");
-            std::thread::sleep(Duration::from_millis(40));
-        };
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        for _ in 0..40 {
-            if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
-                s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-                s.write_all(
-                    format!(
-                        "GET {pq} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-                let mut raw = Vec::new();
-                s.read_to_end(&mut raw).unwrap();
-                let txt = String::from_utf8_lossy(&raw);
-                let end = txt.find("\r\n\r\n").unwrap();
-                let hdr = &txt[..end];
-                let status = hdr.split_whitespace().nth(1).unwrap().parse().unwrap();
-                let body = if hdr
-                    .to_ascii_lowercase()
-                    .contains("transfer-encoding: chunked")
-                {
-                    let (mut out, mut rest) = (Vec::new(), &raw[end + 4..]);
-                    while let Some(le) = rest.windows(2).position(|w| w == b"\r\n") {
-                        let sz = usize::from_str_radix(
-                            String::from_utf8_lossy(&rest[..le])
-                                .split(';')
-                                .next()
-                                .unwrap_or("")
-                                .trim(),
-                            16,
-                        )
-                        .unwrap_or(0);
-                        rest = &rest[le + 2..];
-                        if sz == 0 {
-                            break;
-                        }
-                        out.extend_from_slice(&rest[..sz.min(rest.len())]);
-                        rest = rest.get(sz + 2..).unwrap_or(&[]);
-                    }
-                    String::from_utf8_lossy(&out).into_owned()
-                } else {
-                    String::from_utf8_lossy(&raw[end + 4..]).into_owned()
-                };
-                return (status, body);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("GET {pq} failed")
-    }
-}
-impl Drop for ServeProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 #[test]

@@ -272,13 +272,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::{why_old, why_old_walked};
     use crate::sources::test_git as git;
-
-    struct Scratch(std::path::PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_scratch::TestScratch;
 
     fn init_bare(repo: &str) -> String {
         git(&["init", "-q", "--bare", repo]).unwrap();
@@ -317,10 +311,7 @@ mod tests {
     fn commit_and_incremental_history_walk_refusal_contract() {
         let s1 = spawn_postgres::testing::TestSchema::new("rewrite_guard");
         let store = s1.store();
-        let base = Scratch(
-            std::env::temp_dir().join(format!("spawn-rewrite-guard-{}", std::process::id())),
-        );
-        let _ = std::fs::remove_dir_all(&base.0);
+        let base = TestScratch::new("rewrite-guard", "walk");
         let repo = base.0.join("repo.git").to_string_lossy().to_string();
         let empty = init_bare(&repo);
         let m0 = commit_tree(&repo, &empty, None, "m0");
@@ -374,15 +365,12 @@ mod tests {
 
     #[test]
     fn incremental_history_walk_and_proof_caching_contract() {
-        let base = Scratch(
-            std::env::temp_dir().join(format!("spawn-rewrite-guard-walk-{}", std::process::id())),
-        );
-        let _ = std::fs::remove_dir_all(&base.0);
+        let base = TestScratch::new("rewrite-guard", "walk");
         let s2 = spawn_postgres::testing::TestSchema::new("rewrite_guard_walk");
         let store2 = s2.store();
         let (mirror, own) = (
-            base.0.join("mirror.git").to_string_lossy().to_string(),
-            base.0.join("own.git").to_string_lossy().to_string(),
+            base.join("mirror.git").to_string_lossy().to_string(),
+            base.join("own.git").to_string_lossy().to_string(),
         );
         let em = init_bare(&mirror);
         let (mm0, mm1) = (

@@ -249,14 +249,14 @@ fn record_agent(
     Ok(counted)
 }
 
-fn plain(name: &str) -> bool {
+pub(crate) fn plain(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn copy_file(name: &str) -> bool {
+pub(crate) fn copy_file(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".jsonl") else {
         return false;
     };
@@ -408,24 +408,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    struct Scratch(PathBuf);
-    impl Scratch {
-        fn new(case: &str) -> Self {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos());
-            let dir = std::env::temp_dir().join(format!(
-                "spawn-cost-archive-{case}-{}-{nanos:x}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    use crate::test_scratch::TestScratch as Scratch;
+
+    fn scratch(case: &str) -> Scratch {
+        Scratch::new("cost-archive", case)
     }
 
     fn line(id: &str, model: &str, at: &str, [i, o, cw, cr]: [u64; 4]) -> String {
@@ -521,7 +507,7 @@ mod tests {
             assert!(!copy_file(bad), "{bad}");
         }
 
-        let dir = Scratch::new("fold");
+        let dir = scratch("fold");
         let (first, copy) = (dir.0.join("n.jsonl"), dir.0.join("n.1.jsonl"));
         std::fs::write(
             &first,
@@ -570,7 +556,7 @@ mod tests {
         );
         assert_eq!(plan(&now, &[], &state, "agent_none_2"), Plan::NoExecution);
 
-        let udir = Scratch::new("unplaced");
+        let udir = scratch("unplaced");
         std::fs::write(
             udir.0.join("n.jsonl"),
             [
@@ -613,19 +599,13 @@ mod tests {
         Scratch,
         Prices,
     ) {
-        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect("SPAWN_TEST_DATABASE_URL");
         let schema = spawn_postgres::testing::TestSchema::new(schema_tag);
-        let store = PostgresStore::connect_in_schema_with_options(
-            &url,
-            &schema,
-            &spawn_postgres::testing::test_connect_options(),
-        )
-        .unwrap();
-        let client = owner(&url, &schema);
+        let store = schema.store();
+        let client = owner(schema.url(), &schema);
         let prices =
             Prices::parse(r#"{"x":{"input":1,"output":1,"cache_write":1,"cache_read":1}}"#)
                 .unwrap();
-        (schema, store, client, Scratch::new(scratch_tag), prices)
+        (schema, store, client, scratch(scratch_tag), prices)
     }
 
     #[test]

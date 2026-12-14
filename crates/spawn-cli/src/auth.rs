@@ -2405,17 +2405,6 @@ fn run_login(cli_config: Option<&str>, args: &[String]) -> Result<i32, String> {
 mod tests {
     use super::*;
 
-    fn scratch_dir(label: &str) -> PathBuf {
-        let ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("spawn-auth-{label}-{}-{ns}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn url_secret_redaction_adt_bounds_and_toml_upsert_matrix() {
         let canary = "sk-b1-canary-never-leak-7741";
@@ -2586,7 +2575,7 @@ mod tests {
     fn containment_permissions_probes_tagged_json_and_env_translation_matrix() {
         use std::os::unix::fs::PermissionsExt;
 
-        let sc = scratch_dir("all");
+        let sc = crate::test_scratch::TestScratch::new("auth", "all");
         let (home, root, ext) = (
             sc.join("home"),
             sc.join("controlled/auth-profiles"),
@@ -2665,6 +2654,5 @@ mod tests {
         .unwrap();
         assert!(plan.engine == Engine::Agy && plan.env.set.contains_key("AGY_HOME"));
         verify_profile_report_and_env_translation(&sc, &root, &home, &iso, now);
-        let _ = fs::remove_dir_all(&sc);
     }
 }

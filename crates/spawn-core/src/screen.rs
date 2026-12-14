@@ -620,74 +620,70 @@ pub fn read_agy_screen(pane: &str) -> ScreenReading {
 }
 
 #[cfg(test)]
-mod agy_tests {
+mod tests {
     use super::{
-        ScreenState, agy_unknown_model, drop_agy_account_lines, is_agy_trust_dialog,
-        is_trust_dialog, read_agy_screen,
+        ScreenState, activity_region, agy_unknown_model, drop_agy_account_lines,
+        is_agy_trust_dialog, is_choice_footer, is_trust_dialog, prompt_body, read_agy_screen,
+        read_claude_screen, shows_background_shells, spinner_word, strip_ansi,
     };
 
-    #[test]
-    fn agys_unknown_model_warning_is_found_and_names_no_account() {
-        let pane = "▀▀▀▀▀▀ someone@example.invalid (Pro)\n\u{1b}[33mWarning: model \"gemini-9\" \
-                    is not recognized as a known model; using the default\u{1b}[0m\n>\n";
-        let line = agy_unknown_model(pane).expect("the warning");
-        assert_eq!(
-            line,
-            "Warning: model \"gemini-9\" is not recognized as a known model; using the default"
-        );
-        assert!(!line.contains('@'));
-        assert_eq!(agy_unknown_model("──\n>\n──\n? for shortcuts\n"), None);
-        assert_eq!(agy_unknown_model(""), None);
-    }
-
     const RULE: &str = "────────────────────────────────────────────────────────";
-
-    const TRUST: &str = "Accessing workspace:\n\n/tmp/ws/agent_a\n\n\
-                         Do you trust the contents of this project?\n\n\
-                         Antigravity CLI requires permission to read, edit, and execute files here.\n\n\
-                         > Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n";
-
-    fn banner() -> String {
-        "      ▄▀▀▄        Antigravity CLI 1.5.14\n     ▀▀▀▀▀▀       someone@example.invalid (Pro)\n    \
-         ▀▀▀▀▀▀▀▀      /tmp/ws/agent_a\n"
-            .to_string()
-    }
+    const BANNER: &str = "      ▄▀▀▄        Antigravity CLI 1.5.14\n     ▀▀▀▀▀▀       someone@example.invalid (Pro)\n    \
+                          ▀▀▀▀▀▀▀▀      /tmp/ws/agent_a\n";
+    const AGY_TRUST: &str = "Accessing workspace:\n\n/tmp/ws/agent_a\n\n\
+                             Do you trust the contents of this project?\n\n\
+                             Antigravity CLI requires permission to read, edit, and execute files here.\n\n\
+                             > Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n";
+    const OPEN_WORK_FOOTER: &str = "? for shortcuts            auto · Gemini 3.8 Flash · low · \
+                                    1 subagent(s) · 2 task(s) · /tasks";
+    const PANEL: &str = "● Start job A (sleep 25; echo JOB_A_DONE)\n\
+                         ● Start job B (sleep 40; echo JOB_B_DONE)\n\
+                         ● SSH File Counter (subagent)\n  ⎿ running\n";
 
     fn idle_with(above: &str, prompt: &str, footer: &str, below: &str) -> String {
-        format!(
-            "{}{above}{RULE}\n{prompt}\n{RULE}\n{footer}\n{below}",
-            banner()
-        )
+        format!("{BANNER}{above}{RULE}\n{prompt}\n{RULE}\n{footer}\n{below}")
+    }
+
+    fn with_panel(footer: &str, panel: &str) -> String {
+        format!("{BANNER}{RULE}\n>\n{RULE}\n{panel}{RULE}\n{footer}\n")
     }
 
     #[test]
-    fn the_trust_dialog_is_recognized_and_reads_as_nothing_yet() {
-        assert!(is_agy_trust_dialog(TRUST));
-        assert!(!is_trust_dialog(TRUST), "not Claude Code's dialog");
-        let reading = read_agy_screen(TRUST);
-        assert_eq!(reading.state, ScreenState::Unknown);
-        let padded = format!("{TRUST}{}", "\n".repeat(30));
-        assert!(is_agy_trust_dialog(&padded));
-        let after = format!("{TRUST}{}", idle_with("", ">", "? for shortcuts", ""));
+    fn agy_screen_trust_modes_open_work_dialogs_and_redaction_contract() {
+        let pane = "▀▀▀▀▀▀ someone@example.invalid (Pro)\n\u{1b}[33mWarning: model \"gemini-9\" \
+                    is not recognized as a known model; using the default\u{1b}[0m\n>\n";
+        let warn = agy_unknown_model(pane).expect("warning");
+        assert_eq!(
+            warn,
+            "Warning: model \"gemini-9\" is not recognized as a known model; using the default"
+        );
+        assert!(!warn.contains('@'));
+        assert_eq!(agy_unknown_model("──\n>\n──\n? for shortcuts\n"), None);
+        assert_eq!(agy_unknown_model(""), None);
+
+        assert!(is_agy_trust_dialog(AGY_TRUST) && !is_trust_dialog(AGY_TRUST));
+        assert_eq!(read_agy_screen(AGY_TRUST).state, ScreenState::Unknown);
+        assert!(is_agy_trust_dialog(&format!(
+            "{AGY_TRUST}{}",
+            "\n".repeat(30)
+        )));
+        let after = format!("{AGY_TRUST}{}", idle_with("", ">", "? for shortcuts", ""));
         assert!(!is_agy_trust_dialog(&after));
         assert_eq!(read_agy_screen(&after).state, ScreenState::Ready);
-    }
 
-    #[test]
-    fn agys_mode_hint_in_the_empty_prompt_is_ready() {
         let footer = "? for shortcuts            auto · Gemini 3.8 Flash · low";
         let hint = "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
-        let pane = idle_with("● Done: wrote the file.\n", hint, footer, "");
-        let reading = read_agy_screen(&pane);
-        assert_eq!(reading.state, ScreenState::Ready, "{reading:?}");
-        assert_eq!(reading.evidence, hint);
-        for other in [
+        let r = read_agy_screen(&idle_with("● Done: wrote the file.\n", hint, footer, ""));
+        assert_eq!((r.state, r.evidence.as_str()), (ScreenState::Ready, hint));
+        for ready in [
             "> Plan mode: read-only, nothing is changed (shift+tab to cycle)",
             "> Default mode: asks before edits (shift+tab to cycle)",
             "  >   Auto mode: edits & safe commands auto-approved (shift+tab to cycle)  ",
         ] {
-            let pane = idle_with("", other, footer, "");
-            assert_eq!(read_agy_screen(&pane).state, ScreenState::Ready, "{other}");
+            assert_eq!(
+                read_agy_screen(&idle_with("", ready, footer, "")).state,
+                ScreenState::Ready
+            );
         }
         for draft in [
             "> fix the bug",
@@ -696,412 +692,313 @@ mod agy_tests {
             "> Auto mode: (shift+tab to cycle)",
             "> rm -rf mode: x (shift+tab to cycle)",
             "> Auto mode: edits & safe commands auto-approved",
-        ] {
-            let pane = idle_with("", draft, footer, "");
-            assert_eq!(
-                read_agy_screen(&pane).state,
-                ScreenState::Drafted,
-                "{draft}"
-            );
-        }
-        let wrapped = idle_with(
-            "",
             &format!("{hint}\n  and more of what was typed"),
-            footer,
-            "",
-        );
-        assert_eq!(read_agy_screen(&wrapped).state, ScreenState::Drafted);
-        let busy = idle_with("", hint, "esc to cancel", "");
-        assert_eq!(read_agy_screen(&busy).state, ScreenState::Busy);
-    }
-
-    #[test]
-    fn the_idle_prompt_box_is_ready_under_any_banner() {
-        let plain = idle_with("", ">", "? for shortcuts", "");
-        assert_eq!(read_agy_screen(&plain).state, ScreenState::Ready);
-        let announced = idle_with(
-            "╭──────────────────────────╮\n│ New: Gemini 4 is here    │\n╰──────────────────────────╯\n\
-             ⚠ Warning\n  ⎿  model x is not recognized as a known model. Ignoring the flag.\n",
-            ">",
-            "? for shortcuts",
-            "",
-        );
-        let reading = read_agy_screen(&announced);
-        assert_eq!(reading.state, ScreenState::Ready, "{reading:?}");
-        let drafted = idle_with("", "> half a thought", "? for shortcuts", "");
-        assert_eq!(read_agy_screen(&drafted).state, ScreenState::Drafted);
-    }
-
-    const OPEN_WORK_FOOTER: &str = "? for shortcuts            auto · Gemini 3.8 Flash · low · \
-                                    1 subagent(s) · 2 task(s) · /tasks";
-
-    fn with_panel(footer: &str, panel: &str) -> String {
-        format!("{}{RULE}\n>\n{RULE}\n{panel}{RULE}\n{footer}\n", banner())
-    }
-
-    const PANEL: &str = "● Start job A (sleep 25; echo JOB_A_DONE)\n\
-                         ● Start job B (sleep 40; echo JOB_B_DONE)\n\
-                         ● SSH File Counter (subagent)\n  ⎿ running\n";
-
-    #[test]
-    fn open_tasks_or_subagents_keep_the_turn_busy_at_the_prompt() {
-        for footer in [
-            OPEN_WORK_FOOTER,
-            "? for shortcuts            auto · Gemini 3.8 Flash · low · 2 task(s) · /tasks",
-            "? for shortcuts            auto · Gemini 3.8 Flash · low · 1 subagent(s) · /tasks",
-            "? for shortcuts · 1 task · /tasks",
-            "? for shortcuts · 3 subagents · 2 tasks · /tasks",
         ] {
-            let pane = with_panel(footer, PANEL);
-            let reading = read_agy_screen(&pane);
-            assert_eq!(reading.state, ScreenState::Busy, "{footer}");
-            assert_eq!(reading.evidence, footer);
-            let bare = idle_with("", ">", footer, "");
-            assert_eq!(read_agy_screen(&bare).state, ScreenState::Busy, "{footer}");
-        }
-        for footer in [
-            "? for shortcuts            auto · Gemini 3.8 Flash · low · 0 subagent(s) · 0 task(s) · /tasks",
-            "? for shortcuts            auto · Gemini 3.8 Flash · low",
-            "? for shortcuts",
-        ] {
-            let pane = with_panel(footer, PANEL);
-            let reading = read_agy_screen(&pane);
-            assert_eq!(reading.state, ScreenState::Ready, "{footer}");
-            assert_eq!(reading.evidence, ">");
-            let empty = with_panel(footer, "");
             assert_eq!(
-                read_agy_screen(&empty).state,
+                read_agy_screen(&idle_with("", draft, footer, "")).state,
+                ScreenState::Drafted
+            );
+        }
+        assert_eq!(
+            read_agy_screen(&idle_with("", hint, "esc to cancel", "")).state,
+            ScreenState::Busy
+        );
+    }
+
+    #[test]
+    fn agy_screen_prompt_states_and_wrapped_draft_contract() {
+        for (above, prompt, ftr, want) in [
+            ("", ">", "? for shortcuts", ScreenState::Ready),
+            (
+                "╭──────────────────────────╮\n│ New: Gemini 4 is here    │\n╰──────────────────────────╯\n\
+                 ⚠ Warning\n  ⎿  model x is not recognized as a known model. Ignoring the flag.\n",
+                ">",
+                "? for shortcuts",
                 ScreenState::Ready,
-                "{footer}"
-            );
-        }
-        let odd = format!("{RULE}\n>\n{RULE}\nplain text\n{OPEN_WORK_FOOTER}\n");
-        assert_eq!(read_agy_screen(&odd).state, ScreenState::Unknown);
-        let unfinished = format!("{RULE}\n>\n{RULE}\n● Start job A\n{RULE}\n");
-        assert_eq!(read_agy_screen(&unfinished).state, ScreenState::Unknown);
-    }
-
-    #[test]
-    fn a_running_turn_is_busy() {
-        let footer = idle_with("⠋ Thinking about the change\n", ">", "esc to cancel", "");
-        let reading = read_agy_screen(&footer);
-        assert_eq!(reading.state, ScreenState::Busy);
-        assert_eq!(reading.evidence, "esc to cancel");
-        let spinner = idle_with("⠹ Reading files\n", ">", "? for shortcuts", "");
-        assert_eq!(read_agy_screen(&spinner).state, ScreenState::Busy);
-        let quoted = idle_with("⠿\n", ">", "? for shortcuts", "");
-        assert_eq!(read_agy_screen(&quoted).state, ScreenState::Ready);
-    }
-
-    #[test]
-    fn permission_and_question_dialogs_wait_for_an_answer() {
-        let permission = format!(
-            "{}Run command?\n  cargo test\n> 1. Yes\n  2. No\n\
-             ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel\n",
-            banner()
-        );
-        let reading = read_agy_screen(&permission);
-        assert_eq!(reading.state, ScreenState::Permission);
-        assert!(reading.evidence.contains("tab Amend"), "{reading:?}");
-        let diff = "Edit file?\n↑/↓ Navigate · tab Amend · f full diff\nesc to cancel\n";
-        assert_eq!(read_agy_screen(diff).state, ScreenState::Permission);
-        let question =
-            "Which one?\n> 1. A\n  2. B\n↑/↓ Navigate · enter Select · esc Skip\nesc to cancel\n";
-        assert_eq!(read_agy_screen(question).state, ScreenState::Permission);
-        let quoted = idle_with(
-            "it said ↑/↓ Navigate · tab Amend\n",
-            ">",
-            "? for shortcuts",
-            "",
-        );
-        assert_eq!(read_agy_screen(&quoted).state, ScreenState::Ready);
-    }
-
-    #[test]
-    fn an_interrupted_turn_is_back_at_the_prompt() {
-        let pane = idle_with(
-            "> do the thing\n  ⎿  Interrupted · What should Antigravity CLI do instead?\n",
-            ">",
-            "? for shortcuts",
-            "",
-        );
-        assert_eq!(read_agy_screen(&pane).state, ScreenState::Ready);
-    }
-
-    #[test]
-    fn nothing_known_is_unknown() {
-        for pane in ["", "\n\n", "$ ls\nCargo.toml\n", "> no box around me\n"] {
+            ),
+            (
+                "",
+                "> half a thought",
+                "? for shortcuts",
+                ScreenState::Drafted,
+            ),
+            (
+                "⠋ Thinking about the change\n",
+                ">",
+                "esc to cancel",
+                ScreenState::Busy,
+            ),
+            (
+                "⠹ Reading files\n",
+                ">",
+                "? for shortcuts",
+                ScreenState::Busy,
+            ),
+            ("⠿\n", ">", "? for shortcuts", ScreenState::Ready),
+            (
+                "it said ↑/↓ Navigate · tab Amend\n",
+                ">",
+                "? for shortcuts",
+                ScreenState::Ready,
+            ),
+            (
+                "> do the thing\n  ⎿  Interrupted · What should Antigravity CLI do instead?\n",
+                ">",
+                "? for shortcuts",
+                ScreenState::Ready,
+            ),
+            (
+                "",
+                ">\n  wrapped text",
+                "? for shortcuts",
+                ScreenState::Drafted,
+            ),
+            ("", "> short", "? for shortcuts", ScreenState::Drafted),
+            ("", "> queued\n  more", "esc to cancel", ScreenState::Busy),
+        ] {
             assert_eq!(
-                read_agy_screen(pane).state,
-                ScreenState::Unknown,
-                "{pane:?}"
+                read_agy_screen(&idle_with(above, prompt, ftr, "")).state,
+                want
             );
         }
-    }
-
-    #[test]
-    fn the_account_line_never_reaches_evidence_or_excerpts() {
-        let pane = idle_with("", "> mail someone@example.invalid", "? for shortcuts", "");
-        let reading = read_agy_screen(&pane);
-        assert!(!reading.evidence.contains("example.invalid"), "{reading:?}");
-        let kept = drop_agy_account_lines(&banner());
-        assert!(!kept.contains('@'), "{kept}");
-        assert!(kept.contains("Antigravity CLI 1.5.14"), "{kept}");
-        assert!(kept.contains("/tmp/ws/agent_a"), "{kept}");
-        let plain = drop_agy_account_lines("cargo@1.95 a@b\n@scope/pkg\n");
-        assert_eq!(plain, "cargo@1.95 a@b\n@scope/pkg\n");
-    }
-
-    #[test]
-    fn a_wrapped_draft_reads_drafted() {
+        assert_eq!(
+            read_agy_screen(&idle_with(
+                "⠋ Thinking about the change\n",
+                ">",
+                "esc to cancel",
+                ""
+            ))
+            .evidence,
+            "esc to cancel"
+        );
         let wrapped = idle_with(
             "",
             "> a long draft that agy wrapped because it is wider than the\n  box it is typed in, onto a second line",
             "? for shortcuts",
             "",
         );
-        let reading = read_agy_screen(&wrapped);
-        assert_eq!(reading.state, ScreenState::Drafted, "{wrapped}");
-        assert!(
-            reading.evidence.starts_with("> a long draft"),
-            "{reading:?}"
-        );
-        let first_empty = idle_with("", ">\n  wrapped text", "? for shortcuts", "");
-        assert_eq!(read_agy_screen(&first_empty).state, ScreenState::Drafted);
-        let one = idle_with("", "> short", "? for shortcuts", "");
-        assert_eq!(read_agy_screen(&one).state, ScreenState::Drafted);
-        let empty = idle_with("", ">", "? for shortcuts", "");
-        assert_eq!(read_agy_screen(&empty).state, ScreenState::Ready);
-        let busy = idle_with("", "> queued\n  more", "esc to cancel", "");
-        assert_eq!(read_agy_screen(&busy).state, ScreenState::Busy);
-        let unbounded = format!("{RULE}\n> text\n{}? for shortcuts\n", "  more\n".repeat(12));
-        assert_eq!(read_agy_screen(&unbounded).state, ScreenState::Unknown);
+        let wr = read_agy_screen(&wrapped);
+        assert!(wr.state == ScreenState::Drafted && wr.evidence.starts_with("> a long draft"));
     }
 
     #[test]
-    fn agy_1_5_25_two_line_footer_and_wrapped_mode_placeholder_parse_cleanly() {
+    fn agy_screen_open_work_dialogs_and_redaction_contract() {
+        for ftr in [
+            OPEN_WORK_FOOTER,
+            "? for shortcuts            auto · Gemini 3.8 Flash · low · 2 task(s) · /tasks",
+            "? for shortcuts            auto · Gemini 3.8 Flash · low · 1 subagent(s) · /tasks",
+            "? for shortcuts · 1 task · /tasks",
+            "? for shortcuts · 3 subagents · 2 tasks · /tasks",
+        ] {
+            let r = read_agy_screen(&with_panel(ftr, PANEL));
+            assert_eq!((r.state, r.evidence.as_str()), (ScreenState::Busy, ftr));
+            assert_eq!(
+                read_agy_screen(&idle_with("", ">", ftr, "")).state,
+                ScreenState::Busy
+            );
+        }
+        for ftr in [
+            "? for shortcuts            auto · Gemini 3.8 Flash · low · 0 subagent(s) · 0 task(s) · /tasks",
+            "? for shortcuts            auto · Gemini 3.8 Flash · low",
+            "? for shortcuts",
+        ] {
+            let r = read_agy_screen(&with_panel(ftr, PANEL));
+            assert_eq!((r.state, r.evidence.as_str()), (ScreenState::Ready, ">"));
+            assert_eq!(
+                read_agy_screen(&with_panel(ftr, "")).state,
+                ScreenState::Ready
+            );
+        }
+        for unknown in [
+            "",
+            "\n\n",
+            "$ ls\nCargo.toml\n",
+            "> no box around me\n",
+            &format!("{RULE}\n>\n{RULE}\nplain text\n{OPEN_WORK_FOOTER}\n"),
+            &format!("{RULE}\n>\n{RULE}\n● Start job A\n{RULE}\n"),
+            &format!("{RULE}\n> text\n{}? for shortcuts\n", "  more\n".repeat(12)),
+        ] {
+            assert_eq!(read_agy_screen(unknown).state, ScreenState::Unknown);
+        }
+
+        let perm = format!(
+            "{BANNER}Run command?\n  cargo test\n> 1. Yes\n  2. No\n\
+             ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel\n"
+        );
+        let pr = read_agy_screen(&perm);
+        assert!(pr.state == ScreenState::Permission && pr.evidence.contains("tab Amend"));
+        assert_eq!(
+            read_agy_screen("Edit file?\n↑/↓ Navigate · tab Amend · f full diff\nesc to cancel\n")
+                .state,
+            ScreenState::Permission
+        );
+        assert_eq!(
+            read_agy_screen("Which one?\n> 1. A\n  2. B\n↑/↓ Navigate · enter Select · esc Skip\nesc to cancel\n").state,
+            ScreenState::Permission
+        );
+
+        let mail = read_agy_screen(&idle_with(
+            "",
+            "> mail someone@example.invalid",
+            "? for shortcuts",
+            "",
+        ));
+        assert!(!mail.evidence.contains("example.invalid"));
+        let kept = drop_agy_account_lines(BANNER);
+        assert!(
+            !kept.contains('@')
+                && kept.contains("Antigravity CLI 1.5.14")
+                && kept.contains("/tmp/ws/agent_a")
+        );
+        assert_eq!(
+            drop_agy_account_lines("cargo@1.95 a@b\n@scope/pkg\n"),
+            "cargo@1.95 a@b\n@scope/pkg\n"
+        );
+    }
+
+    #[test]
+    fn agy_screen_two_line_footer_and_unknown_variants_contract() {
         let footer_2 = "? for shortcuts\nauto · Orchestrator · Gemini 4 Neon · high";
-        let idle_capture = idle_with(
+        let r2 = read_agy_screen(&idle_with(
             "",
             ">\nAuto mode: edits & safe commands auto-approved (shift+tab to cycle)",
             footer_2,
             "",
-        );
-        let reading = read_agy_screen(&idle_capture);
-        assert_eq!(reading.state, ScreenState::Ready, "{reading:?}");
-        assert_eq!(reading.evidence, ">");
-
+        ));
+        assert_eq!((r2.state, r2.evidence.as_str()), (ScreenState::Ready, ">"));
         for prompt in [
             ">\nAuto mode: edits & safe commands\nauto-approved (shift+tab to cycle)",
             "> Auto mode: edits & safe commands\n  auto-approved (shift+tab to cycle)",
         ] {
-            let wrapped_hint = idle_with("", prompt, footer_2, "");
-            let reading = read_agy_screen(&wrapped_hint);
-            assert_eq!(reading.state, ScreenState::Ready, "{prompt}: {reading:?}");
+            assert_eq!(
+                read_agy_screen(&idle_with("", prompt, footer_2, "")).state,
+                ScreenState::Ready
+            );
         }
-
-        let busy_cancel = idle_with(
+        let bc = read_agy_screen(&idle_with(
             "",
             ">\nAuto mode: edits & safe commands auto-approved (shift+tab to cycle)",
             "esc to cancel\nauto · Orchestrator · Gemini 4 Neon · high",
             "",
+        ));
+        assert_eq!(
+            (bc.state, bc.evidence.as_str()),
+            (ScreenState::Busy, "esc to cancel")
         );
-        let reading = read_agy_screen(&busy_cancel);
-        assert_eq!(reading.state, ScreenState::Busy, "{reading:?}");
-        assert_eq!(reading.evidence, "esc to cancel");
-
         let open_line2 = "auto · 1 subagent(s) · 2 task(s) · /tasks";
-        let open_footer = format!("? for shortcuts\n{open_line2}");
-        let bare_open = idle_with("", ">", &open_footer, "");
-        let reading = read_agy_screen(&bare_open);
-        assert_eq!(reading.state, ScreenState::Busy, "{reading:?}");
-        assert_eq!(reading.evidence, open_line2);
-
-        let panel_open = with_panel(&open_footer, PANEL);
-        let reading = read_agy_screen(&panel_open);
-        assert_eq!(reading.state, ScreenState::Busy, "{reading:?}");
-        assert_eq!(reading.evidence, open_line2);
-
-        for draft in ["> fix bug", ">\n  typed text"] {
-            let pane = idle_with("", draft, footer_2, "");
+        let open_f2 = format!("? for shortcuts\n{open_line2}");
+        for pane in [
+            idle_with("", ">", &open_f2, ""),
+            with_panel(&open_f2, PANEL),
+        ] {
+            let r = read_agy_screen(&pane);
             assert_eq!(
-                read_agy_screen(&pane).state,
-                ScreenState::Drafted,
-                "{draft}"
+                (r.state, r.evidence.as_str()),
+                (ScreenState::Busy, open_line2)
             );
         }
-
-        for malformed in [
+        for draft in ["> fix bug", ">\n  typed text"] {
+            assert_eq!(
+                read_agy_screen(&idle_with("", draft, footer_2, "")).state,
+                ScreenState::Drafted
+            );
+        }
+        for bad in [
             format!("{RULE}\n>\n{RULE}\nplain text\n? for shortcuts\n"),
             format!("{RULE}\n>\n{RULE}\n? for shortcuts\nplain text without dot\n"),
             format!("{RULE}\n>\n{RULE}\n? for shortcuts\n{RULE}\n"),
             format!("{RULE}\n>\n{RULE}\n? for shortcuts\nauto · model\nextra · line\ntoo · many\n"),
         ] {
-            assert_eq!(
-                read_agy_screen(&malformed).state,
-                ScreenState::Unknown,
-                "{malformed:?}"
-            );
+            assert_eq!(read_agy_screen(&bad).state, ScreenState::Unknown);
         }
     }
-}
 
-#[cfg(test)]
-mod trust_tests {
-    use super::{ScreenState, is_trust_dialog, read_claude_screen};
-
-    const DIALOG: &str = "[Screen Reader Mode: on via flag]
-Permission Required: Accessing workspace:
-/tmp/ws/agent_rsi
-Quick safety check: Is this a project you created or one you trust?
-Claude Code'll be able to read, edit, and execute files here.
-Security guide
-y. Yes, I trust this folder
-n. No, exit
-Enter y/n:
-Enter to confirm · Esc to cancel
-";
+    const CLAUDE_STATUS: &str = "  deepseek-ai/DeepSeek-V4.1-Flash · 余量未知 · 249 tok/s";
+    const CLAUDE_MODE: &str = "bypass permissions on (shift+tab to cycle)";
 
     #[test]
-    fn the_trust_dialog_is_recognized_and_not_ready() {
-        assert!(is_trust_dialog(DIALOG));
-        assert!(!read_claude_screen(DIALOG).state.accepts_input());
-    }
-
-    #[test]
-    fn the_trust_dialog_is_found_above_blank_rows_of_a_tall_pane() {
-        let pane = format!("{DIALOG}{}", "\n".repeat(40));
-        assert!(is_trust_dialog(&pane));
-    }
-
-    #[test]
-    fn a_ready_prompt_after_the_dialog_is_not_the_dialog() {
-        let pane =
+    fn claude_screen_trust_errors_shells_and_draft_contract() {
+        const DIALOG: &str = "[Screen Reader Mode: on via flag]\n\
+            Permission Required: Accessing workspace:\n/tmp/ws/agent_rsi\n\
+            Quick safety check: Is this a project you created or one you trust?\n\
+            Claude Code'll be able to read, edit, and execute files here.\nSecurity guide\n\
+            y. Yes, I trust this folder\nn. No, exit\nEnter y/n:\nEnter to confirm · Esc to cancel\n";
+        assert!(is_trust_dialog(DIALOG) && !read_claude_screen(DIALOG).state.accepts_input());
+        assert!(is_trust_dialog(&format!("{DIALOG}{}", "\n".repeat(40))));
+        let ready_after =
             format!("{DIALOG}Claude Code v2.1.317\n/tmp/ws/agent_rsi\n$ \nbypass permissions on\n");
-        assert!(!is_trust_dialog(&pane));
-        assert_eq!(read_claude_screen(&pane).state, ScreenState::Ready);
-    }
-}
+        assert!(!is_trust_dialog(&ready_after));
+        assert_eq!(read_claude_screen(&ready_after).state, ScreenState::Ready);
 
-#[cfg(test)]
-mod tool_error_tests {
-    use super::{ScreenState, read_claude_screen};
-
-    const RESUMED_AFTER_TOOL_ERROR: &str =
-        "tool error: Bash (rm -f .spawn/done; cat crates/spawn-core/src/ingest.rs)
-Error: Exit code 2
-//! Normalization of native engine events into [`EventKind`].
-… +267 lines (ctrl+o to expand)
-Listed 1 directory (ctrl+o to expand)
-bypass permissions on (shift+tab to cycle)
-$";
-
-    #[test]
-    fn a_failed_tool_call_in_the_transcript_does_not_block_input() {
+        let tool_err = "tool error: Bash (rm -f .spawn/done; cat crates/spawn-core/src/ingest.rs)\n\
+            Error: Exit code 2\n//! Normalization of native engine events into [`EventKind`].\n\
+            … +267 lines (ctrl+o to expand)\nListed 1 directory (ctrl+o to expand)\n\
+            bypass permissions on (shift+tab to cycle)\n$";
+        assert_eq!(read_claude_screen(tool_err).state, ScreenState::Ready);
         assert_eq!(
-            read_claude_screen(RESUMED_AFTER_TOOL_ERROR).state,
-            ScreenState::Ready
+            read_claude_screen("API Error: 529 overloaded_error\n$ \nbypass permissions on").state,
+            ScreenState::Error
         );
-    }
+        let failed = read_claude_screen(
+            "✻ Working… (esc to interrupt)\nAPI Error: 529 overloaded_error\n\n❯ ",
+        )
+        .state;
+        let running = read_claude_screen(
+            "API Error: 529 overloaded_error\n✻ Working… (esc to interrupt)\n\n❯ ",
+        )
+        .state;
+        assert!(failed == ScreenState::Error && failed.accepts_input());
+        assert!(running == ScreenState::Busy && !running.accepts_input());
 
-    #[test]
-    fn an_api_error_still_reads_as_an_error() {
-        let pane = "API Error: 529 overloaded_error\n$ \nbypass permissions on";
-        assert_eq!(read_claude_screen(pane).state, ScreenState::Error);
-    }
-
-    #[test]
-    fn the_line_nearest_the_prompt_decides_between_a_running_turn_and_a_failure() {
-        let failed = "✻ Working… (esc to interrupt)\nAPI Error: 529 overloaded_error\n\n❯ ";
-        assert_eq!(read_claude_screen(failed).state, ScreenState::Error);
-        assert!(read_claude_screen(failed).state.accepts_input());
-        let running = "API Error: 529 overloaded_error\n✻ Working… (esc to interrupt)\n\n❯ ";
-        assert_eq!(read_claude_screen(running).state, ScreenState::Busy);
-        assert!(!read_claude_screen(running).state.accepts_input());
-    }
-}
-
-#[cfg(test)]
-mod background_shell_tests {
-    use super::{ScreenState, read_claude_screen, shows_background_shells};
-
-    const STATUS: &str = "  deepseek-ai/DeepSeek-V4.1-Flash · 余量未知 · 249 tok/s";
-
-    #[test]
-    fn a_finished_turn_with_shells_running_is_ready_with_that_line_as_evidence() {
         for line in [
             "✻ Sautéed for 6s · done 11:27 PM · 5 shells still running",
             "✻ Baked for 2m 3s · done 9:01 AM · 1 shell still running",
         ] {
-            let reading =
-                read_claude_screen(&format!("claude: started them\n{line}\n❯ \n{STATUS}"));
-            assert_eq!(reading.state, ScreenState::Ready);
-            assert_eq!(reading.evidence, line);
-            assert!(shows_background_shells(&reading.evidence));
+            let r = read_claude_screen(&format!(
+                "claude: started them\n{line}\n❯ \n{CLAUDE_STATUS}"
+            ));
+            assert_eq!((r.state, r.evidence.as_str()), (ScreenState::Ready, line));
+            assert!(shows_background_shells(&r.evidence));
         }
-        let done = read_claude_screen(&format!("✻ Sautéed for 6s · done 11:27 PM\n❯ \n{STATUS}"));
-        assert_eq!(done.state, ScreenState::Ready);
-        assert!(!shows_background_shells(&done.evidence));
+        for pane in [
+            format!("✻ Sautéed for 6s · done 11:27 PM\n❯ \n{CLAUDE_STATUS}"),
+            format!(
+                "claude: ✻ Sautéed for 6s · done 11:27 PM · 5 shells still running\n❯ \n{CLAUDE_STATUS}"
+            ),
+        ] {
+            let r = read_claude_screen(&pane);
+            assert!(r.state == ScreenState::Ready && !shows_background_shells(&r.evidence));
+        }
         assert!(!shows_background_shells("❯"));
-    }
 
-    #[test]
-    fn a_quoted_shells_line_in_the_transcript_is_not_read() {
-        let pane = format!(
-            "claude: ✻ Sautéed for 6s · done 11:27 PM · 5 shells still running\n❯ \n{STATUS}"
-        );
-        let reading = read_claude_screen(&pane);
-        assert_eq!(reading.state, ScreenState::Ready);
-        assert!(!shows_background_shells(&reading.evidence));
-    }
-}
-
-#[cfg(test)]
-mod claude_2_1_330_tests {
-    use super::{
-        ScreenState, activity_region, is_choice_footer, is_trust_dialog, prompt_body,
-        read_claude_screen, spinner_word,
-    };
-
-    const STATUS: &str = "deepseek-ai/DeepSeek-V4.1-Flash · 余量未知 · 318 tok/s";
-    const MODE: &str = "bypass permissions on (shift+tab to cycle)";
-
-    #[test]
-    fn a_draft_after_a_no_break_space_reads_drafted() {
         assert_eq!(prompt_body("$\u{a0} fix the tests"), Some("fix the tests"));
         assert_eq!(prompt_body("❯\u{a0} fix the tests"), Some("fix the tests"));
         assert_eq!(prompt_body("$\u{a0}"), Some(""));
         assert_eq!(prompt_body("$HOME/bin"), None);
         for pane in [
-            format!("{STATUS}\n{MODE}\n$\u{a0} fix the tests"),
-            format!("you: hi\nclaude: hello\n{STATUS}\n$\u{a0} fix the tests\n{MODE}\n"),
+            format!("{CLAUDE_STATUS}\n{CLAUDE_MODE}\n$\u{a0} fix the tests"),
+            format!(
+                "you: hi\nclaude: hello\n{CLAUDE_STATUS}\n$\u{a0} fix the tests\n{CLAUDE_MODE}\n"
+            ),
         ] {
-            let reading = read_claude_screen(&pane);
-            assert_eq!(reading.state, ScreenState::Drafted, "{pane:?}");
-            assert!(reading.evidence.ends_with("fix the tests"), "{reading:?}");
+            let r = read_claude_screen(&pane);
+            assert!(r.state == ScreenState::Drafted && r.evidence.ends_with("fix the tests"));
         }
-        let empty = format!("{STATUS}\n{MODE}\n$\u{a0}");
-        assert_eq!(read_claude_screen(&empty).state, ScreenState::Ready);
+        assert_eq!(
+            read_claude_screen(&format!("{CLAUDE_STATUS}\n{CLAUDE_MODE}\n$\u{a0}")).state,
+            ScreenState::Ready
+        );
     }
 
-    const QUESTION: &str = "claude: I need a choice.\n\
-                            Which database should the service use?\n\
-                            1. PostgreSQL\n\
-                            2. SQLite\n\
-                            3. Type something.\n\
-                            Select with numbers [1-3]. Then Enter to submit or Escape to cancel:\n";
-
-    const TOOL: &str = "Bash command\n\
-                        rm -rf target/tmp\n\
-                        Do you want to proceed?\n\
-                        1. Yes\n\
-                        2. Yes, and don't ask again for rm commands\n\
-                        3. No, and tell Claude what to do differently\n\
-                        Select with numbers [1-3]. Then Enter to submit or Escape to cancel:\n\
-                        Esc to cancel\n";
-
     #[test]
-    fn a_question_or_tool_dialog_footer_is_a_permission() {
+    fn claude_screen_choice_dialogs_spinners_and_ansi_contract() {
+        const QUESTION: &str = "claude: I need a choice.\nWhich database should the service use?\n\
+            1. PostgreSQL\n2. SQLite\n3. Type something.\n\
+            Select with numbers [1-3]. Then Enter to submit or Escape to cancel:\n";
+        const TOOL: &str = "Bash command\nrm -rf target/tmp\nDo you want to proceed?\n\
+            1. Yes\n2. Yes, and don't ask again for rm commands\n\
+            3. No, and tell Claude what to do differently\n\
+            Select with numbers [1-3]. Then Enter to submit or Escape to cancel:\nEsc to cancel\n";
         for pane in [
             QUESTION.to_string(),
             TOOL.to_string(),
@@ -1109,27 +1006,21 @@ mod claude_2_1_330_tests {
             "Select with numbers [1-2]. Then Enter to submit or Escape to cancel: Esc to cancel\n"
                 .to_string(),
         ] {
-            assert!(is_choice_footer(&pane), "{pane:?}");
-            assert!(!is_trust_dialog(&pane), "{pane:?}");
-            let reading = read_claude_screen(&pane);
-            assert_eq!(reading.state, ScreenState::Permission, "{pane:?}");
+            assert!(is_choice_footer(&pane) && !is_trust_dialog(&pane));
+            let r = read_claude_screen(&pane);
             assert!(
-                reading.evidence.starts_with("Select with numbers ["),
-                "{reading:?}"
+                r.state == ScreenState::Permission
+                    && !r.state.accepts_input()
+                    && r.evidence.starts_with("Select with numbers [")
             );
-            assert!(!reading.state.accepts_input());
         }
-    }
-
-    #[test]
-    fn the_footers_words_elsewhere_are_no_permission() {
         let quoted = format!(
-            "claude: It ends with Select with numbers [1-3]. Then Enter to submit or Escape \
-             to cancel:\nSelect with numbers [1-3]. Then Enter to submit or Escape to cancel:\n\
-             {STATUS}\n{MODE}\n$ "
+            "claude: It ends with Select with numbers [1-3]. Then Enter to submit or Escape to cancel:\n\
+             Select with numbers [1-3]. Then Enter to submit or Escape to cancel:\n{CLAUDE_STATUS}\n{CLAUDE_MODE}\n$ "
         );
-        assert!(!is_choice_footer(&quoted));
-        assert_eq!(read_claude_screen(&quoted).state, ScreenState::Ready);
+        assert!(
+            !is_choice_footer(&quoted) && read_claude_screen(&quoted).state == ScreenState::Ready
+        );
         for prose in [
             "Select with numbers or letters, then press Enter.\n",
             "claude: Select with numbers [1-3]. Then Enter to submit or Escape to cancel:\n",
@@ -1137,70 +1028,70 @@ mod claude_2_1_330_tests {
             "Select with numbers [1-3]. Then Enter to submit or Escape to cancel: and more\n",
             "Select with numbers [1-3]. Then Enter to submit or Escape to cancel:\nplain text\n",
         ] {
-            assert!(!is_choice_footer(prose), "{prose:?}");
-            assert_ne!(
-                read_claude_screen(prose).state,
-                ScreenState::Permission,
-                "{prose:?}"
+            assert!(
+                !is_choice_footer(prose)
+                    && read_claude_screen(prose).state != ScreenState::Permission
             );
         }
         let trust = "Quick safety check: Is this a project you created or one you trust?\n\
-                     y. Yes, I trust this folder\nn. No, exit\nEnter y/n:\n\
-                     Enter to confirm · Esc to cancel\n";
-        assert!(is_trust_dialog(trust));
-        assert!(!is_choice_footer(trust));
-        assert_eq!(read_claude_screen(trust).state, ScreenState::Unknown);
+                     y. Yes, I trust this folder\nn. No, exit\nEnter y/n:\nEnter to confirm · Esc to cancel\n";
+        assert!(
+            is_trust_dialog(trust)
+                && !is_choice_footer(trust)
+                && read_claude_screen(trust).state == ScreenState::Unknown
+        );
     }
 
     #[test]
-    fn spinner_words_may_hold_an_apostrophe_or_a_hyphen() {
-        for line in [
+    fn claude_screen_spinners_herdr_and_ansi_contract() {
+        for good in [
             "Beboppin'…",
             "Beboppin'… (12s)",
             "Beboppin’…",
             "Topsy-turvying…",
             "Nucleating…",
         ] {
-            assert!(spinner_word(line), "{line}");
+            assert!(spinner_word(good), "{good}");
         }
-        for line in ["'…", "-…", "…", "two words…", "Beboppin'… and more", "1st…"] {
-            assert!(!spinner_word(line), "{line}");
+        for bad in ["'…", "-…", "…", "two words…", "Beboppin'… and more", "1st…"] {
+            assert!(!spinner_word(bad), "{bad}");
         }
-    }
 
-    #[test]
-    fn an_interrupt_hint_on_a_status_line_is_a_running_turn() {
         let herdr = format!(
-            "you: run the tests\nBeboppin'… (12s)\n{STATUS}\n\
-             bypass permissions on · esc to interrupt\n$ "
+            "you: run the tests\nBeboppin'… (12s)\n{CLAUDE_STATUS}\nbypass permissions on · esc to interrupt\n$ "
         );
         let tail: Vec<&str> = herdr.lines().collect();
         let region = activity_region(&tail, tail.len() - 1);
         assert_eq!(
-            region.first(),
-            Some(&"bypass permissions on · esc to interrupt")
+            (region.first(), region.len()),
+            (Some(&"bypass permissions on · esc to interrupt"), 2)
         );
-        assert_eq!(region.len(), 2, "{region:?}");
-        let reading = read_claude_screen(&herdr);
-        assert_eq!(reading.state, ScreenState::Busy, "{reading:?}");
-        assert!(!reading.state.accepts_input());
-        let hint =
-            format!("you: run the tests\n{STATUS}\nbypass permissions on · esc to interrupt\n$ ");
-        assert_eq!(read_claude_screen(&hint).state, ScreenState::Busy);
-        let spinner = format!("you: run the tests\nBeboppin'…\n{STATUS}\n{MODE}\n$ ");
-        assert_eq!(read_claude_screen(&spinner).state, ScreenState::Busy);
-        let done =
-            format!("you: run the tests\n✻ Bebopped for 12s · done 9:20 PM\n{STATUS}\n{MODE}\n$ ");
-        assert_eq!(read_claude_screen(&done).state, ScreenState::Ready);
-    }
-}
+        assert!(
+            read_claude_screen(&herdr).state == ScreenState::Busy
+                && !read_claude_screen(&herdr).state.accepts_input()
+        );
+        assert_eq!(
+            read_claude_screen(&format!(
+                "you: run the tests\n{CLAUDE_STATUS}\nbypass permissions on · esc to interrupt\n$ "
+            ))
+            .state,
+            ScreenState::Busy
+        );
+        assert_eq!(
+            read_claude_screen(&format!(
+                "you: run the tests\nBeboppin'…\n{CLAUDE_STATUS}\n{CLAUDE_MODE}\n$ "
+            ))
+            .state,
+            ScreenState::Busy
+        );
+        assert_eq!(
+            read_claude_screen(&format!(
+                "you: run the tests\n✻ Bebopped for 12s · done 9:20 PM\n{CLAUDE_STATUS}\n{CLAUDE_MODE}\n$ "
+            ))
+            .state,
+            ScreenState::Ready
+        );
 
-#[cfg(test)]
-mod strip_ansi_tests {
-    use super::strip_ansi;
-
-    #[test]
-    fn strip_ansi_handles_multibyte_after_esc_and_three_byte_nf_sequences() {
         assert_eq!(strip_ansi("x\x1b❯ 1. Allow"), "x❯ 1. Allow");
         assert_eq!(strip_ansi("\x1b(Bhello\x1b(0world"), "helloworld");
         assert_eq!(

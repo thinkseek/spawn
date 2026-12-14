@@ -3969,31 +3969,35 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn resolve_text_or_file_handles_inline_stdin_file_and_rejects_bad_inputs() {
         use std::io::Cursor;
+        let resolve = |args: &[&str], input: &[u8]| {
+            super::resolve_text_or_file(
+                &flags(args),
+                "brief",
+                "brief-file",
+                &mut Cursor::new(input),
+            )
+        };
+        let resolve_opt = |args: &[&str], input: &[u8]| {
+            super::resolve_optional_text_or_file(
+                &flags(args),
+                "reason",
+                "reason-file",
+                &mut Cursor::new(input),
+            )
+        };
 
         // 1. --brief <inline>
-        let inline = super::resolve_text_or_file(
-            &flags(&["--brief", "Fix typo"]),
-            "brief",
-            "brief-file",
-            &mut Cursor::new(b""),
-        )
-        .unwrap();
-        assert_eq!(inline, "Fix typo");
+        assert_eq!(resolve(&["--brief", "Fix typo"], b"").unwrap(), "Fix typo");
 
         // 2. --brief - from stdin with multiline & special characters verbatim
         let special =
             "Line 1: $HOME `whoami` $(id) \"quotes\" 'single'\nLine 2: 重大决策 & chmod\n";
-        let from_stdin = super::resolve_text_or_file(
-            &flags(&["--brief", "-"]),
-            "brief",
-            "brief-file",
-            &mut Cursor::new(special.as_bytes()),
-        )
-        .unwrap();
-        assert_eq!(from_stdin, special);
+        assert_eq!(
+            resolve(&["--brief", "-"], special.as_bytes()).unwrap(),
+            special
+        );
 
         // 3. --brief-file <path> with >8KB long UTF-8 text verbatim
         let tmp = std::env::temp_dir().join(format!("spawn-brief-test-{}.md", std::process::id()));
@@ -4004,173 +4008,90 @@ mod tests {
         );
         std::fs::write(&tmp, &long_brief).unwrap();
         let tmp_str = tmp.to_string_lossy().to_string();
-        let from_file = super::resolve_text_or_file(
-            &flags(&["--brief-file", &tmp_str]),
-            "brief",
-            "brief-file",
-            &mut Cursor::new(b""),
-        )
-        .unwrap();
-        assert_eq!(from_file, long_brief);
-
-        // 4. Reject mutually exclusive flags
-        let conflict = super::resolve_text_or_file(
-            &flags(&["--brief", "a", "--brief-file", &tmp_str]),
-            "brief",
-            "brief-file",
-            &mut Cursor::new(b""),
-        )
-        .unwrap_err();
-        assert!(conflict.contains("not both"), "{conflict}");
-
-        // 5. Reject missing brief / missing file / whitespace-only file / empty stdin
-        assert!(
-            super::resolve_text_or_file(&flags(&[]), "brief", "brief-file", &mut Cursor::new(b""))
-                .unwrap_err()
-                .contains("is required")
+        assert_eq!(
+            resolve(&["--brief-file", &tmp_str], b"").unwrap(),
+            long_brief
         );
+
+        // 4. Reject mutually exclusive flags & missing/empty inputs
+        for (args, input, needle) in [
+            (
+                vec!["--brief", "a", "--brief-file", &tmp_str],
+                &b""[..],
+                "not both",
+            ),
+            (vec![], &b""[..], "is required"),
+            (vec!["--brief", "-"], &b"   \n"[..], "empty input"),
+        ] {
+            let err = resolve(&args, input).unwrap_err();
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
         assert!(
-            super::resolve_text_or_file(
-                &flags(&["--brief-file", "/nonexistent/spawn-brief-missing.md"]),
-                "brief",
-                "brief-file",
-                &mut Cursor::new(b""),
+            resolve(
+                &["--brief-file", "/nonexistent/spawn-brief-missing.md"],
+                b""
             )
             .is_err()
         );
         std::fs::write(&tmp, "   \n\t  ").unwrap();
         assert!(
-            super::resolve_text_or_file(
-                &flags(&["--brief-file", &tmp_str]),
-                "brief",
-                "brief-file",
-                &mut Cursor::new(b""),
-            )
-            .unwrap_err()
-            .contains("is empty")
+            resolve(&["--brief-file", &tmp_str], b"")
+                .unwrap_err()
+                .contains("is empty")
         );
         let _ = std::fs::remove_file(&tmp);
 
-        assert!(
-            super::resolve_text_or_file(
-                &flags(&["--brief", "-"]),
-                "brief",
-                "brief-file",
-                &mut Cursor::new(b"   \n"),
-            )
-            .unwrap_err()
-            .contains("empty input")
-        );
-
         // 6. Optional --reason / --reason-file for reassign
+        assert_eq!(resolve_opt(&[], b"").unwrap(), None);
         assert_eq!(
-            super::resolve_optional_text_or_file(
-                &flags(&[]),
-                "reason",
-                "reason-file",
-                &mut Cursor::new(b""),
-            )
-            .unwrap(),
-            None
+            resolve_opt(&["--reason", "-"], b"worker stalled on OOM")
+                .unwrap()
+                .as_deref(),
+            Some("worker stalled on OOM")
         );
-        let reason_stdin = super::resolve_optional_text_or_file(
-            &flags(&["--reason", "-"]),
-            "reason",
-            "reason-file",
-            &mut Cursor::new(b"worker stalled on OOM"),
-        )
-        .unwrap();
-        assert_eq!(reason_stdin.as_deref(), Some("worker stalled on OOM"));
-        assert!(
-            super::resolve_optional_text_or_file(
-                &flags(&["--reason", "x", "--reason-file", "/tmp/r.txt"]),
-                "reason",
-                "reason-file",
-                &mut Cursor::new(b""),
-            )
-            .is_err()
-        );
+        assert!(resolve_opt(&["--reason", "x", "--reason-file", "/tmp/r.txt"], b"").is_err());
     }
 
     fn sample_parity_episodes() -> Vec<spawn_core::control::TaskEpisode> {
         use spawn_core::control::{ControlRecord, replay_task_episodes};
-
-        let events = [
+        let events: Vec<_> = [
+            json!({
+                "type": "mission.added",
+                "id": 10,
+                "text": "ship",
+                "origin": "human",
+                "sources": []
+            }),
+            json!({
+                "type": "task.assigned", "id": 50, "mission_id": 10, "kind": "ephemeral",
+                "agent_id": "agent_w_50", "session_id": "session_w_50", "brief": "fix parser",
+                "model": "cheap", "difficulty": "l1", "preset_id": "cheap-l1"
+            }),
+            json!({"type": "task.delivered", "id": 50, "command_id": 7}),
+            json!({"type": "task.reported", "id": 50, "report": "draft"}),
+            json!({
+                "type": "task.reviewed",
+                "id": 50,
+                "accepted": false,
+                "note": "edge case",
+                "revision": 0,
+            }),
+            json!({
+                "type": "task.rerouted", "id": 50, "preset_id": "neon-l2",
+                "model": "default", "from_preset_id": "cheap-l1", "revision": 1
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let seq = i64::try_from(i + 1).unwrap();
             (
-                1,
-                1000,
-                ControlRecord::from_value_strict(&json!({
-                    "type": "mission.added",
-                    "id": 10,
-                    "text": "ship",
-                    "origin": "human",
-                    "sources": []
-                }))
-                .unwrap(),
-            ),
-            (
-                2,
-                1001,
-                ControlRecord::from_value_strict(&json!({
-                    "type": "task.assigned",
-                    "id": 50,
-                    "mission_id": 10,
-                    "kind": "ephemeral",
-                    "agent_id": "agent_w_50",
-                    "session_id": "session_w_50",
-                    "brief": "fix parser",
-                    "model": "cheap",
-                    "difficulty": "l1",
-                    "preset_id": "cheap-l1"
-                }))
-                .unwrap(),
-            ),
-            (
-                3,
-                1002,
-                ControlRecord::from_value_strict(&json!({
-                    "type": "task.delivered",
-                    "id": 50,
-                    "command_id": 7
-                }))
-                .unwrap(),
-            ),
-            (
-                4,
-                1003,
-                ControlRecord::from_value_strict(&json!({
-                    "type": "task.reported",
-                    "id": 50,
-                    "report": "draft"
-                }))
-                .unwrap(),
-            ),
-            (
-                5,
-                1004,
-                ControlRecord::from_value_strict(&json!({
-                    "type": "task.reviewed",
-                    "id": 50,
-                    "accepted": false,
-                    "note": "edge case",
-                    "revision": 0
-                }))
-                .unwrap(),
-            ),
-            (
-                6,
-                1005,
-                ControlRecord::from_value_strict(&json!({
-                    "type": "task.rerouted",
-                    "id": 50,
-                    "preset_id": "neon-l2",
-                    "model": "default",
-                    "from_preset_id": "cheap-l1",
-                    "revision": 1
-                }))
-                .unwrap(),
-            ),
-        ];
+                seq,
+                999 + seq,
+                ControlRecord::from_value_strict(&v).unwrap(),
+            )
+        })
+        .collect();
         replay_task_episodes(&events)
     }
 
@@ -4432,53 +4353,39 @@ mod database_tests {
         run_test_git(Some(&work), &["commit", "-m", "base"]);
         run_test_git(Some(&work), &["push", "origin", "main:refs/heads/main"]);
 
-        std::fs::write(work.join("a.txt"), "branch\n").expect("write a");
-        run_test_git(Some(&work), &["add", "a.txt"]);
-        run_test_git(Some(&work), &["commit", "-m", "branch commit"]);
-        let sha_branch = run_test_git(Some(&work), &["rev-parse", "HEAD"]);
-        run_test_git(
-            Some(&work),
-            &[
-                "push",
-                "origin",
-                &format!("{sha_branch}:refs/heads/spawn/agent_w1"),
-            ],
-        );
-        let (r3, s3) = super::resolve_preserved_ref(&bare, 7, "agent_w1").expect("branch fallback");
-        assert_eq!(r3, "refs/heads/spawn/agent_w1");
-        assert_eq!(s3, sha_branch);
+        let push_commit = |file: &str, body: &str, msg: &str, refspec: &str| -> String {
+            std::fs::write(work.join(file), body).expect("write");
+            run_test_git(Some(&work), &["add", file]);
+            run_test_git(Some(&work), &["commit", "-m", msg]);
+            let sha = run_test_git(Some(&work), &["rev-parse", "HEAD"]);
+            run_test_git(
+                Some(&work),
+                &["push", "origin", &format!("{sha}:{refspec}")],
+            );
+            sha
+        };
 
-        std::fs::write(work.join("b.txt"), "worker\n").expect("write b");
-        run_test_git(Some(&work), &["add", "b.txt"]);
-        run_test_git(Some(&work), &["commit", "-m", "worker head"]);
-        let sha_worker = run_test_git(Some(&work), &["rev-parse", "HEAD"]);
-        run_test_git(
-            Some(&work),
-            &[
-                "push",
-                "origin",
-                &format!("{sha_worker}:refs/spawn/workers/agent_w1/head"),
-            ],
-        );
-        let (r2, s2) = super::resolve_preserved_ref(&bare, 7, "agent_w1").expect("worker fallback");
-        assert_eq!(r2, "refs/spawn/workers/agent_w1/head");
-        assert_eq!(s2, sha_worker);
-
-        std::fs::write(work.join("c.txt"), "task\n").expect("write c");
-        run_test_git(Some(&work), &["add", "c.txt"]);
-        run_test_git(Some(&work), &["commit", "-m", "task head"]);
-        let sha_task = run_test_git(Some(&work), &["rev-parse", "HEAD"]);
-        run_test_git(
-            Some(&work),
-            &[
-                "push",
-                "origin",
-                &format!("{sha_task}:refs/spawn/tasks/7/head"),
-            ],
-        );
-        let (r1, s1) = super::resolve_preserved_ref(&bare, 7, "agent_w1").expect("task primary");
-        assert_eq!(r1, "refs/spawn/tasks/7/head");
-        assert_eq!(s1, sha_task);
+        for (file, body, msg, refname) in [
+            (
+                "a.txt",
+                "branch\n",
+                "branch commit",
+                "refs/heads/spawn/agent_w1",
+            ),
+            (
+                "b.txt",
+                "worker\n",
+                "worker head",
+                "refs/spawn/workers/agent_w1/head",
+            ),
+            ("c.txt", "task\n", "task head", "refs/spawn/tasks/7/head"),
+        ] {
+            let sha = push_commit(file, body, msg, refname);
+            assert_eq!(
+                super::resolve_preserved_ref(&bare, 7, "agent_w1").expect(refname),
+                (refname.to_string(), sha)
+            );
+        }
 
         let missing =
             super::resolve_preserved_ref(&bare, 99, "agent_none").expect_err("missing ref");
@@ -4646,69 +4553,64 @@ mod database_tests {
 
     #[test]
     fn task_repo_landability_and_description_match_adt() {
-        let mk_ctx = |repo: super::TaskRepo, source: Option<&str>| super::TaskRepoContext {
-            task_id: 1,
-            mission_id: 1,
-            agent_id: "w_1".to_string(),
-            brief: "test".to_string(),
-            candidate: None,
-            repo,
-            root: None,
-            source: source.map(str::to_string),
+        let local = |p: &str, bare: bool| super::TaskRepo::LocalGit {
+            git_dir: std::path::PathBuf::from(p),
+            bare,
         };
-
-        let bare_local = mk_ctx(
-            super::TaskRepo::LocalGit {
-                git_dir: std::path::PathBuf::from("/tmp/origin.git"),
-                bare: true,
-            },
-            None,
-        );
-        assert!(bare_local.is_landable());
-        assert_eq!(
-            bare_local.repo.describe(),
-            "local repository /tmp/origin.git"
-        );
-
-        let work_local = mk_ctx(
-            super::TaskRepo::LocalGit {
-                git_dir: std::path::PathBuf::from("/tmp/work"),
-                bare: false,
-            },
-            Some("/tmp/work"),
-        );
-        assert!(!work_local.is_landable());
-
-        let remote_mirror = mk_ctx(
-            super::TaskRepo::LocalGit {
-                git_dir: std::path::PathBuf::from("/tmp/mirror.git"),
-                bare: true,
-            },
-            Some("https://github.com/org/repo.git"),
-        );
-        assert!(!remote_mirror.is_landable());
-
-        let d6_default = mk_ctx(
-            super::TaskRepo::D6Ledger {
-                project: "default".to_string(),
-            },
-            None,
-        );
-        assert!(d6_default.is_landable());
-        assert!(d6_default.repo.local_git_dir().is_none());
-        assert_eq!(d6_default.repo.describe(), "D6 ledger project \"default\"");
-
-        let d6_remote = mk_ctx(
-            super::TaskRepo::D6Ledger {
-                project: "https://github.com/org/repo.git".to_string(),
-            },
-            Some("https://github.com/org/repo.git"),
-        );
-        assert!(!d6_remote.is_landable());
-        assert_eq!(
-            d6_remote.repo.describe(),
-            "D6 ledger project \"https://github.com/org/repo.git\""
-        );
+        let d6 = |p: &str| super::TaskRepo::D6Ledger { project: p.into() };
+        for (repo, source, landable, desc, has_git_dir) in [
+            (
+                local("/tmp/origin.git", true),
+                None,
+                true,
+                Some("local repository /tmp/origin.git"),
+                true,
+            ),
+            (
+                local("/tmp/work", false),
+                Some("/tmp/work"),
+                false,
+                None,
+                true,
+            ),
+            (
+                local("/tmp/mirror.git", true),
+                Some("https://github.com/org/repo.git"),
+                false,
+                None,
+                true,
+            ),
+            (
+                d6("default"),
+                None,
+                true,
+                Some("D6 ledger project \"default\""),
+                false,
+            ),
+            (
+                d6("https://github.com/org/repo.git"),
+                Some("https://github.com/org/repo.git"),
+                false,
+                Some("D6 ledger project \"https://github.com/org/repo.git\""),
+                false,
+            ),
+        ] {
+            let ctx = super::TaskRepoContext {
+                task_id: 1,
+                mission_id: 1,
+                agent_id: "w_1".into(),
+                brief: "test".into(),
+                candidate: None,
+                repo,
+                root: None,
+                source: source.map(str::to_string),
+            };
+            assert_eq!(ctx.is_landable(), landable);
+            assert_eq!(ctx.repo.local_git_dir().is_some(), has_git_dir);
+            if let Some(expected) = desc {
+                assert_eq!(ctx.repo.describe(), expected);
+            }
+        }
     }
 
     /// Mission `text` on `project`, with a gate: only a gated mission's
@@ -4809,18 +4711,8 @@ mod database_tests {
 
     impl TestD6Harness {
         fn new(schema_name: &str, dir_prefix: &str, mark_d6: bool) -> Self {
-            let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
-                "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
-            );
             let schema = spawn_postgres::testing::TestSchema::new(schema_name);
-            let store = std::sync::Arc::new(
-                spawn_postgres::PostgresStore::connect_in_schema_with_options(
-                    &url,
-                    &schema,
-                    &spawn_postgres::testing::test_connect_options(),
-                )
-                .expect("test pg"),
-            );
+            let store = std::sync::Arc::new(schema.store());
             let guard = super::TempDirGuard::create(dir_prefix).expect("temp dir");
             let root = guard.path.join("ws-root");
             std::fs::create_dir_all(&root).expect("create root");

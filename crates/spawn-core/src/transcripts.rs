@@ -606,110 +606,139 @@ mod tests {
     use crate::time::SystemClock;
 
     const PATH: &str = "/projects/-w/n1.jsonl";
+    const SECRET: &str = "made-up-token-0123456789";
 
-    fn setup() -> (MemoryStore, AgentId, WorkspaceId) {
-        (
-            MemoryStore::new("shop", Arc::new(SystemClock)),
-            AgentId::new("agent_one").expect("valid agent"),
-            WorkspaceId::new("w:/w").expect("valid workspace"),
-        )
+    struct Harness {
+        store: MemoryStore,
+        agent: AgentId,
+        workspace: WorkspaceId,
     }
 
-    fn step(store: &MemoryStore, agent: &AgentId, workspace: &WorkspaceId) -> u64 {
-        archive(store, store, workspace, PATH, agent, "n1").expect("archive")
+    impl Harness {
+        fn new() -> Self {
+            Self {
+                store: MemoryStore::new("shop", Arc::new(SystemClock)),
+                agent: AgentId::new("agent_one").expect("valid agent"),
+                workspace: WorkspaceId::new("w:/w").expect("valid workspace"),
+            }
+        }
+
+        fn append(&self, data: &str) {
+            self.store.append_file(PATH, data);
+        }
+
+        fn replace(&self, data: &[u8]) {
+            self.store.replace_file(PATH, data);
+        }
+
+        fn remove(&self) {
+            self.store.remove_file(PATH);
+        }
+
+        fn step(&self) -> u64 {
+            archive(
+                &self.store,
+                &self.store,
+                &self.workspace,
+                PATH,
+                &self.agent,
+                "n1",
+            )
+            .expect("archive")
+        }
+
+        fn archive_raw(&self) -> super::Archived {
+            archive_to(
+                &self.store,
+                &self.store,
+                None,
+                &self.workspace,
+                PATH,
+                &self.agent,
+                "n1",
+            )
+            .expect("archive")
+        }
+
+        fn copies(&self) -> Vec<Vec<u8>> {
+            let lengths = self.store.copies(&self.agent, "n1").expect("copies");
+            (0..lengths.len())
+                .map(|copy| {
+                    self.store
+                        .read(&self.agent, "n1", copy, 0, usize::MAX)
+                        .expect("read copy")
+                })
+                .collect()
+        }
+
+        fn joined(&self) -> String {
+            String::from_utf8(self.copies().concat()).expect("utf-8")
+        }
+
+        fn file(&self) -> Vec<u8> {
+            self.store
+                .read_from(&self.workspace, PATH, 0)
+                .expect("read")
+                .expect("present")
+        }
+
+        fn restore_kept(&self, read_before: bool) -> Result<Option<Restored>, String> {
+            let keeper = Keeper {
+                archive: &self.store,
+                mask: Ok(None),
+            };
+            restore(
+                &self.store,
+                Some(keeper),
+                &self.workspace,
+                PATH,
+                &self.agent,
+                "n1",
+                read_before,
+            )
+        }
+
+        fn masked_step(&self, current: &dyn Fn() -> bool) -> Result<super::Archived, String> {
+            let masking = super::Masking {
+                mask: made_up_mask(),
+                current,
+            };
+            archive_to(
+                &self.store,
+                &self.store,
+                Some(&masking),
+                &self.workspace,
+                PATH,
+                &self.agent,
+                "n1",
+            )
+        }
+
+        fn restore_masked(&self, current: &dyn Fn() -> bool) -> Result<Option<Restored>, String> {
+            let keeper = Keeper {
+                archive: &self.store,
+                mask: Ok(Some(super::Masking {
+                    mask: made_up_mask(),
+                    current,
+                })),
+            };
+            restore(
+                &self.store,
+                Some(keeper),
+                &self.workspace,
+                PATH,
+                &self.agent,
+                "n1",
+                true,
+            )
+        }
     }
 
-    fn copies(store: &MemoryStore, agent: &AgentId) -> Vec<Vec<u8>> {
-        let lengths = store.copies(agent, "n1").expect("copies");
-        (0..lengths.len())
-            .map(|copy| {
-                store
-                    .read(agent, "n1", copy, 0, usize::MAX)
-                    .expect("read copy")
-            })
-            .collect()
-    }
-
-    #[test]
-    fn what_the_engine_appends_is_copied_once() {
-        let (store, agent, workspace) = setup();
-        assert_eq!(step(&store, &agent, &workspace), 0, "no file yet");
-        assert!(copies(&store, &agent).is_empty());
-        store.append_file(PATH, "{\"a\":1}\n");
-        assert_eq!(step(&store, &agent, &workspace), 8);
-        assert_eq!(step(&store, &agent, &workspace), 0, "nothing new");
-        store.append_file(PATH, "{\"b\":2}\n{\"c\"");
-        assert_eq!(step(&store, &agent, &workspace), 12);
-        assert_eq!(
-            copies(&store, &agent),
-            vec![b"{\"a\":1}\n{\"b\":2}\n{\"c\"".to_vec()]
-        );
-    }
-
-    #[test]
-    fn a_copy_says_how_long_the_archive_is_after_it() {
-        let (store, agent, workspace) = setup();
-        let copy = |store: &MemoryStore| {
-            archive_to(store, store, None, &workspace, PATH, &agent, "n1").expect("archive")
-        };
-        assert_eq!(copy(&store).length, None, "nothing archived, no file");
-        store.append_file(PATH, "{\"a\":1}\n");
-        assert_eq!(copy(&store).length, Some(8));
-        let again = copy(&store);
-        assert_eq!((again.copied, again.length), (0, Some(8)));
-    }
-
-    #[test]
-    fn rfc3339_times_read_as_epoch_milliseconds() {
-        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:01.5Z"), Some(1_500));
-        assert_eq!(
-            parse_rfc3339_ms("2026-11-10T08:15:30.123Z"),
-            Some(1_794_298_530_123)
-        );
-        assert_eq!(
-            parse_rfc3339_ms("2026-11-10T09:15:30.123+01:00"),
-            Some(1_794_298_530_123)
-        );
-        assert_eq!(
-            parse_rfc3339_ms("2000-03-01T00:00:00.000Z"),
-            Some(951_868_800_000)
-        );
-        assert_eq!(
-            parse_rfc3339_ms("2024-02-29T23:59:59.999999Z"),
-            Some(1_709_251_199_999)
-        );
-        assert_eq!(parse_rfc3339_ms("2024-02-29"), None);
-        assert_eq!(parse_rfc3339_ms("2024-13-01T00:00:00Z"), None);
-        assert_eq!(parse_rfc3339_ms("not a time at all, no"), None);
-    }
-
-    #[test]
-    fn the_first_line_the_archive_lacks_is_read_from_its_start() {
-        let (store, _, workspace) = setup();
-        assert_eq!(
-            first_line_ms(&store, &workspace, PATH, 0),
-            Ok(None),
-            "no file"
-        );
-        let one = "{\"timestamp\":\"1970-01-01T00:00:01.000Z\"}\n";
-        let two = "{\"type\":\"summary\"}\n{\"timestamp\":\"1970-01-01T00:00:02.000Z\"}\n";
-        store.append_file(PATH, one);
-        store.append_file(PATH, two);
-        let length = u64::try_from(one.len() + two.len()).expect("fits");
-        let first = u64::try_from(one.len()).expect("fits");
-        assert_eq!(first_line_ms(&store, &workspace, PATH, 0), Ok(Some(1_000)));
-        assert_eq!(
-            first_line_ms(&store, &workspace, PATH, first),
-            Ok(Some(2_000))
-        );
-        assert_eq!(first_line_ms(&store, &workspace, PATH, 5), Ok(Some(1_000)));
-        assert_eq!(first_line_ms(&store, &workspace, PATH, length), Ok(None));
-        store.append_file(PATH, "{\"half");
-        assert_eq!(
-            first_line_ms(&store, &workspace, PATH, length),
-            Ok(Some(i64::MIN))
-        );
+    fn made_up_mask() -> Arc<crate::mask::Mask> {
+        Arc::new(crate::mask::Mask::new(
+            &[("cred:TOKEN".to_string(), SECRET.as_bytes().to_vec())],
+            super::ARCHIVE_MARKER,
+        ))
     }
 
     fn record(live: bool, known_ms: i64, behind_ms: Option<i64>) -> ArchiveProgress {
@@ -727,7 +756,108 @@ mod tests {
     }
 
     #[test]
-    fn a_window_settles_once_nothing_before_its_end_can_be_missing() {
+    fn archive_copy_length_replacement_read_limit_and_cut_contracts() {
+        let h = Harness::new();
+        assert_eq!(h.step(), 0, "no file yet");
+        assert!(h.copies().is_empty());
+        h.append("{\"a\":1}\n");
+        assert_eq!(h.step(), 8);
+        assert_eq!(h.step(), 0, "nothing new");
+        h.append("{\"b\":2}\n{\"c\"");
+        assert_eq!(h.step(), 12);
+        assert_eq!(h.copies(), vec![b"{\"a\":1}\n{\"b\":2}\n{\"c\"".to_vec()]);
+
+        let len_h = Harness::new();
+        assert_eq!(len_h.archive_raw().length, None, "nothing archived");
+        len_h.append("{\"a\":1}\n");
+        assert_eq!(len_h.archive_raw().length, Some(8));
+        let again = len_h.archive_raw();
+        assert_eq!((again.copied, again.length), (0, Some(8)));
+
+        let repl = Harness::new();
+        repl.append("line one\nline two\n");
+        repl.step();
+        repl.replace(b"line one\n");
+        repl.step();
+        repl.replace(b"LINE ONE\n and more\n");
+        repl.step();
+        repl.append("next\n");
+        repl.step();
+        assert_eq!(
+            repl.copies(),
+            vec![
+                b"line one\nline two\n".to_vec(),
+                b"line one\n".to_vec(),
+                b"LINE ONE\n and more\nnext\n".to_vec(),
+            ]
+        );
+
+        let big_h = Harness::new();
+        let big = "x".repeat(READ_LIMIT + 10);
+        big_h.append(&big);
+        assert_eq!(big_h.step(), u64::try_from(big.len()).expect("fits"));
+        assert_eq!(big_h.copies()[0].len(), big.len());
+
+        let cut = Harness::new();
+        cut.append("a\n");
+        cut.step();
+        cut.store.forget_copy_sources();
+        cut.append("b\n");
+        cut.step();
+        assert_eq!(cut.copies(), vec![b"a\nb\n".to_vec()], "went on");
+        cut.store
+            .append(&cut.agent, "n1", 0, 4, b"c\n")
+            .expect("append");
+        cut.append("c\nd\n");
+        cut.step();
+        assert_eq!(
+            cut.copies(),
+            vec![b"a\nb\nc\n".to_vec(), b"a\nb\nc\nd\n".to_vec()],
+            "never appended to again"
+        );
+    }
+
+    #[test]
+    fn timestamps_first_line_and_settling_window_contracts() {
+        for (input, expected) in [
+            ("1970-01-01T00:00:00Z", Some(0)),
+            ("1970-01-01T00:00:01.5Z", Some(1_500)),
+            ("2026-11-10T08:15:30.123Z", Some(1_794_298_530_123)),
+            ("2026-11-10T09:15:30.123+01:00", Some(1_794_298_530_123)),
+            ("2000-03-01T00:00:00.000Z", Some(951_868_800_000)),
+            ("2024-02-29T23:59:59.999999Z", Some(1_709_251_199_999)),
+            ("2024-02-29", None),
+            ("2024-13-01T00:00:00Z", None),
+            ("not a time at all, no", None),
+        ] {
+            assert_eq!(parse_rfc3339_ms(input), expected, "{input}");
+        }
+
+        let h = Harness::new();
+        assert_eq!(first_line_ms(&h.store, &h.workspace, PATH, 0), Ok(None));
+        let one = "{\"timestamp\":\"1970-01-01T00:00:01.000Z\"}\n";
+        let two = "{\"type\":\"summary\"}\n{\"timestamp\":\"1970-01-01T00:00:02.000Z\"}\n";
+        h.append(one);
+        h.append(two);
+        let first = u64::try_from(one.len()).expect("fits");
+        let length = u64::try_from(one.len() + two.len()).expect("fits");
+        for (offset, expected) in [
+            (0, Some(1_000)),
+            (first, Some(2_000)),
+            (5, Some(1_000)),
+            (length, None),
+        ] {
+            assert_eq!(
+                first_line_ms(&h.store, &h.workspace, PATH, offset),
+                Ok(expected)
+            );
+        }
+        h.append("{\"half");
+        assert_eq!(
+            first_line_ms(&h.store, &h.workspace, PATH, length),
+            Ok(Some(i64::MIN))
+        );
+
         let idle = record(true, 100, None);
         assert!(!idle.holds_open(100));
         assert!(idle.holds_open(101), "not known since the window's end");
@@ -746,420 +876,253 @@ mod tests {
     }
 
     #[test]
-    fn a_shrunk_or_replaced_file_is_copied_whole_under_the_next_copy() {
-        let (store, agent, workspace) = setup();
-        store.append_file(PATH, "line one\nline two\n");
-        step(&store, &agent, &workspace);
-        store.replace_file(PATH, b"line one\n");
-        step(&store, &agent, &workspace);
-        store.replace_file(PATH, b"LINE ONE\n and more\n");
-        step(&store, &agent, &workspace);
-        store.append_file(PATH, "next\n");
-        step(&store, &agent, &workspace);
+    fn restore_missing_head_cut_and_host_contracts() {
+        let missing = Harness::new();
+        missing.append("old\n");
+        missing.step();
+        missing.replace(b"new\n");
+        missing.step();
+        missing.remove();
         assert_eq!(
-            copies(&store, &agent),
-            vec![
-                b"line one\nline two\n".to_vec(),
-                b"line one\n".to_vec(),
-                b"LINE ONE\n and more\nnext\n".to_vec(),
-            ],
-            "every earlier copy is kept as it was"
-        );
-    }
-
-    #[test]
-    fn a_file_over_the_read_limit_is_copied_in_reads() {
-        let (store, agent, workspace) = setup();
-        let big = "x".repeat(READ_LIMIT + 10);
-        store.append_file(PATH, &big);
-        assert_eq!(
-            step(&store, &agent, &workspace),
-            u64::try_from(big.len()).expect("fits")
-        );
-        assert_eq!(copies(&store, &agent)[0].len(), big.len());
-    }
-
-    fn keep(store: &MemoryStore) -> Keeper<'_> {
-        Keeper {
-            archive: store,
-            mask: Ok(None),
-        }
-    }
-
-    fn file(store: &MemoryStore, workspace: &WorkspaceId) -> Vec<u8> {
-        store
-            .read_from(workspace, PATH, 0)
-            .expect("read")
-            .expect("present")
-    }
-
-    fn restore_kept(
-        store: &MemoryStore,
-        agent: &AgentId,
-        workspace: &WorkspaceId,
-        read_before: bool,
-    ) -> Result<Option<Restored>, String> {
-        restore(
-            store,
-            Some(keep(store)),
-            workspace,
-            PATH,
-            agent,
-            "n1",
-            read_before,
-        )
-    }
-
-    fn restore_masked(
-        store: &MemoryStore,
-        agent: &AgentId,
-        workspace: &WorkspaceId,
-        current: &dyn Fn() -> bool,
-    ) -> Result<Option<Restored>, String> {
-        restore(
-            store,
-            Some(masked_keeper(store, current)),
-            workspace,
-            PATH,
-            agent,
-            "n1",
-            true,
-        )
-    }
-
-    #[test]
-    fn a_missing_transcript_is_restored_from_the_latest_copy() {
-        let (store, agent, workspace) = setup();
-        store.append_file(PATH, "old\n");
-        step(&store, &agent, &workspace);
-        store.replace_file(PATH, b"new\n");
-        step(&store, &agent, &workspace);
-        store.remove_file(PATH);
-        assert_eq!(
-            restore_kept(&store, &agent, &workspace, true),
+            missing.restore_kept(true),
             Ok(Some(Restored::Written { bytes: 8 }))
         );
-        assert_eq!(file(&store, &workspace), b"old\nnew\n");
-        assert_eq!(restore_kept(&store, &agent, &workspace, true), Ok(None));
-        store.append_file(PATH, "more\n");
-        step(&store, &agent, &workspace);
-        assert_eq!(file(&store, &workspace), b"old\nnew\nmore\n");
-    }
+        assert_eq!(missing.file(), b"old\nnew\n");
+        assert_eq!(missing.restore_kept(true), Ok(None));
+        missing.append("more\n");
+        missing.step();
+        assert_eq!(missing.file(), b"old\nnew\nmore\n");
 
-    #[test]
-    fn a_transcript_that_lost_its_head_is_restored_whole() {
         for archived in [true, false] {
-            let (store, agent, workspace) = setup();
-            store.append_file(PATH, "a\nb\n");
-            step(&store, &agent, &workspace);
-            store.remove_file(PATH);
-            store.append_file(PATH, "c\n");
+            let h = Harness::new();
+            h.append("a\nb\n");
+            h.step();
+            h.remove();
+            h.append("c\n");
             if archived {
-                step(&store, &agent, &workspace);
+                h.step();
             }
             assert_eq!(
-                restore_kept(&store, &agent, &workspace, true),
+                h.restore_kept(true),
                 Ok(Some(Restored::Replaced { bytes: 6, had: 2 })),
                 "archived {archived}"
             );
-            assert_eq!(
-                file(&store, &workspace),
-                b"a\nb\nc\n",
-                "archived {archived}"
-            );
-            assert_eq!(
-                restore_kept(&store, &agent, &workspace, true),
-                Ok(None),
-                "archived {archived}"
-            );
-            assert!(copies(&store, &agent).iter().any(|copy| copy == b"a\nb\n"));
-            assert!(copies(&store, &agent).iter().any(|copy| copy == b"c\n"));
+            assert_eq!(h.file(), b"a\nb\nc\n", "archived {archived}");
+            assert_eq!(h.restore_kept(true), Ok(None), "archived {archived}");
+            assert!(h.copies().iter().any(|copy| copy == b"a\nb\n"));
+            assert!(h.copies().iter().any(|copy| copy == b"c\n"));
         }
+
+        let cut = Harness::new();
+        cut.append("a\nb\n");
+        cut.step();
+        cut.replace(b"a\n");
+        assert_eq!(
+            cut.restore_kept(true),
+            Ok(Some(Restored::Replaced { bytes: 4, had: 2 }))
+        );
+        assert_eq!(cut.file(), b"a\nb\n");
+        cut.append("c\n");
+        assert_eq!(cut.restore_kept(true), Ok(None));
+        assert_eq!(cut.file(), b"a\nb\nc\n");
+
+        let host = Harness::new();
+        host.append("c\n");
+        assert!(
+            host.store
+                .replace_grown(&host.workspace, PATH, b"", b"c\n")
+                .is_err()
+        );
+        assert!(matches!(
+            host.store
+                .replace_grown(&host.workspace, PATH, b"x\nc\n", b"d\n"),
+            Ok(false)
+        ));
+        assert_eq!(host.file(), b"c\n");
+
+        let gone_h = Harness::new();
+        let gone = gone_h
+            .restore_kept(true)
+            .expect_err("events were read from it");
+        assert!(gone.contains("start the agent blank"), "{gone}");
+        assert!(
+            restore(
+                &gone_h.store,
+                None,
+                &gone_h.workspace,
+                PATH,
+                &gone_h.agent,
+                "n1",
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(gone_h.restore_kept(false), Ok(None));
     }
 
     #[test]
-    fn a_file_the_latest_copy_does_not_hold_is_left_as_it_is() {
-        let (store, agent, workspace) = setup();
-        store.append_file(PATH, "a\n");
-        step(&store, &agent, &workspace);
+    fn restore_leaves_diverged_file_and_joins_copies_without_dropping_lines() {
+        let h = Harness::new();
+        h.append("a\n");
+        h.step();
         let tail = "x".repeat(5000);
-        store.replace_file(PATH, format!("{tail}\n").as_bytes());
-        step(&store, &agent, &workspace);
+        h.replace(format!("{tail}\n").as_bytes());
+        h.step();
         let changed = format!("y{}\nz\n", &tail[1..]);
-        store.replace_file(PATH, changed.as_bytes());
+        h.replace(changed.as_bytes());
         let had = u64::try_from(changed.len()).expect("length");
         for resume in 0..2 {
             assert_eq!(
-                restore_kept(&store, &agent, &workspace, true),
+                h.restore_kept(true),
                 Ok(Some(Restored::Left { had })),
                 "resume {resume}"
             );
-            assert_eq!(
-                file(&store, &workspace),
-                changed.as_bytes(),
-                "resume {resume}"
-            );
+            assert_eq!(h.file(), changed.as_bytes(), "resume {resume}");
+        }
+
+        let cases: &[(&[&[u8]], &[u8])] = &[
+            (&[b"a\nb\n"], b"a\nb\n"),
+            (&[b"a\n", b"a\nb\n"], b"a\nb\n"),
+            (&[b"a\nb\n", b"a\n"], b"a\nb\n"),
+            (&[b"a\nb\n", b"c\n"], b"a\nb\nc\n"),
+            (&[b"a\nb\n", b"a\nc\n"], b"a\nb\nc\n"),
+            (&[b"a\nb", b"c\n"], b"a\nb\nc\n"),
+            (&[b"{\"x\":1}\n", b"{\"y\":2}\n"], b"{\"x\":1}\n{\"y\":2}\n"),
+            (
+                &[
+                    b"{\"uuid\":\"u1\",\"c\":\"go\"}\n{\"uuid\":\"u2\"}\n",
+                    b"{\"uuid\":\"u1\",\"c\":\"GO\"}\n",
+                ],
+                b"{\"uuid\":\"u1\",\"c\":\"GO\"}\n",
+            ),
+            (
+                &[
+                    b"{\"uuid\":\"u1\"}\n{\"uuid\":\"u2\"}\n",
+                    b"{\"uuid\":\"u3\"}\n",
+                ],
+                b"{\"uuid\":\"u1\"}\n{\"uuid\":\"u2\"}\n{\"uuid\":\"u3\"}\n",
+            ),
+        ];
+        for (parts, expected) in cases {
+            let owned: Vec<Vec<u8>> = parts.iter().map(|copy| copy.to_vec()).collect();
+            assert_eq!(whole(&owned), *expected);
         }
     }
 
     #[test]
-    fn a_transcript_cut_short_is_restored_and_one_that_went_on_is_left() {
-        let (store, agent, workspace) = setup();
-        store.append_file(PATH, "a\nb\n");
-        step(&store, &agent, &workspace);
-        store.replace_file(PATH, b"a\n");
-        assert_eq!(
-            restore_kept(&store, &agent, &workspace, true),
-            Ok(Some(Restored::Replaced { bytes: 4, had: 2 }))
-        );
-        assert_eq!(file(&store, &workspace), b"a\nb\n");
-        store.append_file(PATH, "c\n");
-        assert_eq!(restore_kept(&store, &agent, &workspace, true), Ok(None));
-        assert_eq!(file(&store, &workspace), b"a\nb\nc\n");
-    }
-
-    #[test]
-    fn the_copies_are_joined_without_dropping_a_line() {
-        let join =
-            |copies: &[&[u8]]| whole(&copies.iter().map(|copy| copy.to_vec()).collect::<Vec<_>>());
-        assert_eq!(join(&[b"a\nb\n"]), b"a\nb\n");
-        assert_eq!(join(&[b"a\n", b"a\nb\n"]), b"a\nb\n");
-        assert_eq!(join(&[b"a\nb\n", b"a\n"]), b"a\nb\n");
-        assert_eq!(join(&[b"a\nb\n", b"c\n"]), b"a\nb\nc\n");
-        assert_eq!(join(&[b"a\nb\n", b"a\nc\n"]), b"a\nb\nc\n");
-        assert_eq!(join(&[b"a\nb", b"c\n"]), b"a\nb\nc\n");
-        assert_eq!(
-            join(&[b"{\"x\":1}\n", b"{\"y\":2}\n"]),
-            b"{\"x\":1}\n{\"y\":2}\n"
-        );
-        assert_eq!(
-            join(&[
-                b"{\"uuid\":\"u1\",\"c\":\"go\"}\n{\"uuid\":\"u2\"}\n",
-                b"{\"uuid\":\"u1\",\"c\":\"GO\"}\n"
-            ]),
-            b"{\"uuid\":\"u1\",\"c\":\"GO\"}\n"
-        );
-        assert_eq!(
-            join(&[
-                b"{\"uuid\":\"u1\"}\n{\"uuid\":\"u2\"}\n",
-                b"{\"uuid\":\"u3\"}\n"
-            ]),
-            b"{\"uuid\":\"u1\"}\n{\"uuid\":\"u2\"}\n{\"uuid\":\"u3\"}\n"
-        );
-    }
-
-    #[test]
-    fn a_host_that_cannot_replace_says_so() {
-        let (store, _agent, workspace) = setup();
-        store.append_file(PATH, "c\n");
-        assert!(store.replace_grown(&workspace, PATH, b"", b"c\n").is_err());
-        assert!(matches!(
-            store.replace_grown(&workspace, PATH, b"x\nc\n", b"d\n"),
-            Ok(false)
-        ));
-        assert_eq!(file(&store, &workspace), b"c\n");
-    }
-
-    #[test]
-    fn a_transcript_gone_without_a_copy_fails_the_resume() {
-        let (store, agent, workspace) = setup();
-        let gone =
-            restore_kept(&store, &agent, &workspace, true).expect_err("events were read from it");
-        assert!(gone.contains("start the agent blank"), "{gone}");
-        assert!(restore(&store, None, &workspace, PATH, &agent, "n1", true).is_err());
-        assert_eq!(restore_kept(&store, &agent, &workspace, false), Ok(None));
-    }
-
-    const SECRET: &str = "made-up-token-0123456789";
-
-    fn made_up_mask() -> Arc<crate::mask::Mask> {
-        Arc::new(crate::mask::Mask::new(
-            &[("cred:TOKEN".to_string(), SECRET.as_bytes().to_vec())],
-            super::ARCHIVE_MARKER,
-        ))
-    }
-
-    fn masked_step(
-        store: &MemoryStore,
-        agent: &AgentId,
-        workspace: &WorkspaceId,
-        current: &dyn Fn() -> bool,
-    ) -> Result<super::Archived, String> {
-        let masking = super::Masking {
-            mask: made_up_mask(),
-            current,
-        };
-        archive_to(store, store, Some(&masking), workspace, PATH, agent, "n1")
-    }
-
-    fn joined(store: &MemoryStore, agent: &AgentId) -> String {
-        String::from_utf8(copies(store, agent).concat()).expect("utf-8")
-    }
-
-    #[test]
-    fn whole_lines_are_masked_and_a_value_cut_across_passes_is_copied_whole() {
-        let (store, agent, workspace) = setup();
+    fn masked_archive_split_line_replacement_and_stale_mask_contracts() {
         let yes = || true;
-        store.append_file(PATH, "{\"a\":\"plain\"}\n{\"b\":\"made-up-tok");
-        let first = masked_step(&store, &agent, &workspace, &yes).expect("archive");
-        assert_eq!(
-            joined(&store, &agent),
-            "{\"a\":\"plain\"}\n",
-            "the half line waits"
-        );
+        let split = Harness::new();
+        split.append("{\"a\":\"plain\"}\n{\"b\":\"made-up-tok");
+        let first = split.masked_step(&yes).expect("archive");
+        assert_eq!(split.joined(), "{\"a\":\"plain\"}\n", "the half line waits");
         assert_eq!(first.offset, Some(14));
-        store.append_file(PATH, "en-0123456789\"}\n");
-        masked_step(&store, &agent, &workspace, &yes).expect("archive");
+        split.append("en-0123456789\"}\n");
+        split.masked_step(&yes).expect("archive");
         assert_eq!(
-            joined(&store, &agent),
+            split.joined(),
             "{\"a\":\"plain\"}\n{\"b\":\"[REDACTED:cred:TOKEN]\"}\n"
         );
         assert!(
-            String::from_utf8(file(&store, &workspace))
+            String::from_utf8(split.file())
                 .expect("utf-8")
                 .contains(SECRET)
         );
-        let record = store
-            .source(&agent, "n1", 0)
+        let rec = split
+            .store
+            .source(&split.agent, "n1", 0)
             .expect("source")
-            .expect("a record");
+            .expect("record");
         assert_eq!(
-            record.source_offset,
-            u64::try_from(file(&store, &workspace).len()).expect("fits")
+            rec.source_offset,
+            u64::try_from(split.file().len()).expect("fits")
         );
-        assert_ne!(record.archive_length, record.source_offset);
-        assert!(record.masked);
-    }
+        assert_ne!(rec.archive_length, rec.source_offset);
+        assert!(rec.masked);
 
-    #[test]
-    fn a_masked_copy_goes_on_from_its_record_and_a_replaced_file_is_copied_whole() {
-        let (store, agent, workspace) = setup();
-        let yes = || true;
-        store.append_file(PATH, &format!("one {SECRET}\n"));
-        masked_step(&store, &agent, &workspace, &yes).expect("archive");
-        store.append_file(PATH, "two\n");
-        masked_step(&store, &agent, &workspace, &yes).expect("archive");
+        let repl = Harness::new();
+        repl.append(&format!("one {SECRET}\n"));
+        repl.masked_step(&yes).expect("archive");
+        repl.append("two\n");
+        repl.masked_step(&yes).expect("archive");
         assert_eq!(
-            copies(&store, &agent),
+            repl.copies(),
             vec![b"one [REDACTED:cred:TOKEN]\ntwo\n".to_vec()]
         );
-        store.replace_file(PATH, format!("ONE {SECRET}\n").as_bytes());
-        masked_step(&store, &agent, &workspace, &yes).expect("archive");
+        repl.replace(format!("ONE {SECRET}\n").as_bytes());
+        repl.masked_step(&yes).expect("archive");
         assert_eq!(
-            copies(&store, &agent),
+            repl.copies(),
             vec![
                 b"one [REDACTED:cred:TOKEN]\ntwo\n".to_vec(),
-                b"ONE [REDACTED:cred:TOKEN]\n".to_vec()
+                b"ONE [REDACTED:cred:TOKEN]\n".to_vec(),
             ]
         );
-    }
 
-    #[test]
-    fn a_cut_copy_starts_the_next_and_a_copy_without_a_record_goes_on() {
-        let (store, agent, workspace) = setup();
-        store.append_file(PATH, "a\n");
-        step(&store, &agent, &workspace);
-        store.forget_copy_sources();
-        store.append_file(PATH, "b\n");
-        step(&store, &agent, &workspace);
-        assert_eq!(copies(&store, &agent), vec![b"a\nb\n".to_vec()], "went on");
-        store.append(&agent, "n1", 0, 4, b"c\n").expect("append");
-        store.append_file(PATH, "c\nd\n");
-        step(&store, &agent, &workspace);
-        assert_eq!(
-            copies(&store, &agent),
-            vec![b"a\nb\nc\n".to_vec(), b"a\nb\nc\nd\n".to_vec()],
-            "never appended to again"
-        );
-    }
-
-    #[test]
-    fn a_mask_gone_stale_before_an_append_copies_nothing() {
-        let (store, agent, workspace) = setup();
+        let stale = Harness::new();
         let no = || false;
-        store.append_file(PATH, &format!("{SECRET}\n"));
-        let error = masked_step(&store, &agent, &workspace, &no).expect_err("stale");
-        assert_eq!(error, super::MASK_CHANGED);
-        assert!(copies(&store, &agent).is_empty());
-    }
-
-    fn masked_keeper<'a>(store: &'a MemoryStore, current: &'a dyn Fn() -> bool) -> Keeper<'a> {
-        Keeper {
-            archive: store,
-            mask: Ok(Some(super::Masking {
-                mask: made_up_mask(),
-                current,
-            })),
-        }
+        stale.append(&format!("{SECRET}\n"));
+        assert_eq!(
+            stale.masked_step(&no).expect_err("stale"),
+            super::MASK_CHANGED
+        );
+        assert!(stale.copies().is_empty());
     }
 
     #[test]
-    fn a_gone_file_is_put_back_masked_and_a_present_one_is_left() {
-        let (store, agent, workspace) = setup();
+    fn masked_restore_and_same_copy_continuation_contracts() {
         let yes = || true;
-        store.append_file(PATH, &format!("{{\"uuid\":\"u1\",\"t\":\"{SECRET}\"}}\n"));
-        masked_step(&store, &agent, &workspace, &yes).expect("archive");
-        store.replace_file(PATH, b"{\"uuid\":\"u2\"}\n");
-        masked_step(&store, &agent, &workspace, &yes).expect("archive");
-        assert_eq!(copies(&store, &agent).len(), 2);
-        let had = u64::try_from(file(&store, &workspace).len()).expect("fits");
+        let h = Harness::new();
+        h.append(&format!("{{\"uuid\":\"u1\",\"t\":\"{SECRET}\"}}\n"));
+        h.masked_step(&yes).expect("archive");
+        h.replace(b"{\"uuid\":\"u2\"}\n");
+        h.masked_step(&yes).expect("archive");
+        assert_eq!(h.copies().len(), 2);
+        let had = u64::try_from(h.file().len()).expect("fits");
         assert_eq!(
-            restore_masked(&store, &agent, &workspace, &yes),
+            h.restore_masked(&yes),
             Ok(Some(Restored::Left { had })),
             "never replaced by masked copies"
         );
-        assert_eq!(file(&store, &workspace), b"{\"uuid\":\"u2\"}\n");
-        store.forget_copy_sources();
-        assert_eq!(
-            restore_masked(&store, &agent, &workspace, &yes),
-            Ok(Some(Restored::Left { had }))
-        );
-        store.append_file(PATH, &format!("{SECRET}\n"));
-        let before = copies(&store, &agent);
+        assert_eq!(h.file(), b"{\"uuid\":\"u2\"}\n");
+        h.store.forget_copy_sources();
+        assert_eq!(h.restore_masked(&yes), Ok(Some(Restored::Left { had })));
+        h.append(&format!("{SECRET}\n"));
+        let before = h.copies();
         let gone = Some(Keeper {
-            archive: &store as &dyn crate::port::TranscriptArchive,
+            archive: &h.store as &dyn crate::port::TranscriptArchive,
             mask: Err("the credential file cannot be read"),
         });
         assert!(matches!(
-            restore(&store, gone, &workspace, PATH, &agent, "n1", true),
+            restore(&h.store, gone, &h.workspace, PATH, &h.agent, "n1", true),
             Ok(Some(Restored::Left { .. }))
         ));
-        assert_eq!(
-            copies(&store, &agent),
-            before,
-            "nothing copied without the mask"
-        );
-        store.remove_file(PATH);
-        let restored = restore_masked(&store, &agent, &workspace, &yes);
+        assert_eq!(h.copies(), before, "nothing copied without the mask");
+        h.remove();
+        let restored = h.restore_masked(&yes);
         assert!(
             matches!(restored, Ok(Some(Restored::Written { .. }))),
             "{restored:?}"
         );
-        let back = String::from_utf8(file(&store, &workspace)).expect("utf-8");
+        let back = String::from_utf8(h.file()).expect("utf-8");
         assert!(
             back.contains("[REDACTED:cred:TOKEN]") && !back.contains(SECRET),
             "{back}"
         );
-    }
 
-    #[test]
-    fn a_restored_file_is_archived_on_in_the_same_copy() {
-        let (store, agent, workspace) = setup();
-        let yes = || true;
-        store.append_file(PATH, &format!("{{\"uuid\":\"u1\",\"t\":\"{SECRET}\"}}\n"));
-        masked_step(&store, &agent, &workspace, &yes).expect("archive");
-        store.replace_file(PATH, b"{\"uuid\":\"u2\"}\n");
-        masked_step(&store, &agent, &workspace, &yes).expect("archive");
-        store.remove_file(PATH);
-        let Ok(Some(Restored::Written { bytes })) =
-            restore_masked(&store, &agent, &workspace, &yes)
-        else {
+        let cont = Harness::new();
+        cont.append(&format!("{{\"uuid\":\"u1\",\"t\":\"{SECRET}\"}}\n"));
+        cont.masked_step(&yes).expect("archive");
+        cont.replace(b"{\"uuid\":\"u2\"}\n");
+        cont.masked_step(&yes).expect("archive");
+        cont.remove();
+        let Ok(Some(Restored::Written { bytes })) = cont.restore_masked(&yes) else {
             panic!("put back");
         };
-        let before = copies(&store, &agent);
-        store.append_file(PATH, "{\"uuid\":\"u3\"}\n");
-        masked_step(&store, &agent, &workspace, &yes).expect("archive");
-        let after = copies(&store, &agent);
+        let before = cont.copies();
+        cont.append("{\"uuid\":\"u3\"}\n");
+        cont.masked_step(&yes).expect("archive");
+        let after = cont.copies();
         assert_eq!(after.len(), before.len(), "no new copy");
         let grown = after.concat().len() - before.concat().len();
         assert_eq!(grown, "{\"uuid\":\"u3\"}\n".len());

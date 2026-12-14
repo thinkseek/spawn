@@ -6,18 +6,10 @@ use serde_json::{Value, json};
 use spawn_core::event::{ENGINE, EndCause, EventKind, ModelProfile, NewEvent, Source};
 use spawn_core::id::{AgentId, CommandId, ExecutionId, IdempotencyKey, SessionId, WorkspaceId};
 use spawn_core::port::EventLog;
-use spawn_postgres::{
-    ConnectOptions, MasterMessageMode, PostgresStore, TriageMark, TriageSet, TriageTo,
-    role_url_with_passfile,
-};
+use spawn_postgres::{MasterMessageMode, PostgresStore, TriageMark, TriageSet, TriageTo};
 
 mod common;
-use common::{admin, as_login, schema_url, store};
-
-fn login_store(schema: &str, base: &str) -> PostgresStore {
-    let u = role_url_with_passfile(&schema_url(schema), base, None).unwrap();
-    PostgresStore::connect_with_options(&u, &ConnectOptions::default()).unwrap()
-}
+use common::{admin, as_login, login_store, store};
 
 #[test]
 fn dashboard_fleet_board_health_home_liveness_parity_and_serve_watermark() {

@@ -1118,34 +1118,30 @@ fn verify_link_continuity(
                     actual: link.judged_base().clone(),
                 });
             }
-            if link.contract.base != *anchor
-                && !matches!(
-                    link.attestation,
-                    ChainAttestation::Gate { .. } | ChainAttestation::GateAndReview { .. }
-                )
-            {
+            if link.contract.base != *anchor && !is_gate_attestation(&link.attestation) {
                 violations.push(ChainViolation::InvalidMergeBinding {
                     index,
-                    reason: "link 0 advanced judged_base requires a Gate attestation".to_string(),
+                    reason: "link 0 advanced judged_base requires a Gate attestation".into(),
                 });
             }
         }
         Some(expected_base) => {
-            if link.judged_base() != expected_base {
-                violations.push(ChainViolation::BrokenChainLink {
-                    index,
-                    expected_base: expected_base.clone(),
-                    actual_base: link.judged_base().clone(),
-                });
+            let actual_base = if link.judged_base() != expected_base {
+                Some(link.judged_base().clone())
             } else if continuity
                 .seen_heads
                 .get(link.contract.base.commit.as_str())
                 != Some(&link.contract.base.snapshot)
             {
+                Some(link.contract.base.clone())
+            } else {
+                None
+            };
+            if let Some(actual_base) = actual_base {
                 violations.push(ChainViolation::BrokenChainLink {
                     index,
                     expected_base: expected_base.clone(),
-                    actual_base: link.contract.base.clone(),
+                    actual_base,
                 });
             }
         }
@@ -1162,10 +1158,21 @@ fn verify_link_continuity(
     }
 }
 
+fn is_gate_attestation(att: &ChainAttestation) -> bool {
+    matches!(
+        att,
+        ChainAttestation::Gate { .. } | ChainAttestation::GateAndReview { .. }
+    )
+}
+
 fn verify_merge_binding(index: usize, link: &ChainLink, violations: &mut Vec<ChainViolation>) {
-    let invalid = |reason: &str| ChainViolation::InvalidMergeBinding {
-        index,
-        reason: reason.to_string(),
+    let invalid = |v: &mut Vec<ChainViolation>, cond: bool, reason: &str| {
+        if cond {
+            v.push(ChainViolation::InvalidMergeBinding {
+                index,
+                reason: reason.into(),
+            });
+        }
     };
     match &link.result_merge {
         ResultMerge::Direct {} | ResultMerge::Rebased { .. } => {
@@ -1176,47 +1183,39 @@ fn verify_merge_binding(index: usize, link: &ChainLink, violations: &mut Vec<Cha
                     result_commit: link.result.commit.clone(),
                 });
             }
-            if let ResultMerge::Rebased { judged_base } = &link.result_merge
-                && judged_base == &link.contract.base
-            {
-                violations.push(invalid(
-                    "rebased result binding requires judged_base distinct from contract.base",
-                ));
-            }
+            invalid(
+                violations,
+                matches!(&link.result_merge, ResultMerge::Rebased { judged_base } if judged_base == &link.contract.base),
+                "rebased result binding requires judged_base distinct from contract.base",
+            );
         }
-        ResultMerge::Merged(binding) => {
-            if !matches!(
-                link.attestation,
-                ChainAttestation::Gate { .. } | ChainAttestation::GateAndReview { .. }
-            ) {
-                violations.push(invalid(
-                    "merge candidate binding is valid only on a Gate attestation",
-                ));
-            }
-            if link.handoff.commit == link.result.commit {
-                violations.push(invalid(
-                    "merged result binding must differ from handoff commit",
-                ));
-            }
-            if binding.base_snapshot != link.contract.base.snapshot {
-                violations.push(invalid(
-                    "merge binding base_snapshot differs from contract.base.snapshot",
-                ));
-            }
-            if binding.handoff_commit != link.handoff.commit {
-                violations.push(invalid(
-                    "merge binding handoff_commit differs from handoff.commit",
-                ));
-            }
-            if !binding
-                .result_parents
-                .contains(&binding.judged_base.snapshot)
-                || !binding.result_parents.contains(&binding.handoff_snapshot)
-            {
-                violations.push(invalid(
-                    "merge binding result_parents must include both judged_base.snapshot and handoff_snapshot",
-                ));
-            }
+        ResultMerge::Merged(b) => {
+            invalid(
+                violations,
+                !is_gate_attestation(&link.attestation),
+                "merge candidate binding is valid only on a Gate attestation",
+            );
+            invalid(
+                violations,
+                link.handoff.commit == link.result.commit,
+                "merged result binding must differ from handoff commit",
+            );
+            invalid(
+                violations,
+                b.base_snapshot != link.contract.base.snapshot,
+                "merge binding base_snapshot differs from contract.base.snapshot",
+            );
+            invalid(
+                violations,
+                b.handoff_commit != link.handoff.commit,
+                "merge binding handoff_commit differs from handoff.commit",
+            );
+            invalid(
+                violations,
+                !b.result_parents.contains(&b.judged_base.snapshot)
+                    || !b.result_parents.contains(&b.handoff_snapshot),
+                "merge binding result_parents must include both judged_base.snapshot and handoff_snapshot",
+            );
         }
     }
 }
@@ -1278,28 +1277,24 @@ fn verify_merkle_and_protected<'a>(
             });
             continue;
         }
-        match change {
+        let noop_change = match change {
             MerkleFileChange::Modified {
                 base_blob,
                 result_blob,
                 ..
-            } if base_blob == result_blob => {
-                violations.push(ChainViolation::MerkleDiffMismatch {
-                    index,
-                    path: path.clone(),
-                });
-            }
+            } => base_blob == result_blob,
             MerkleFileChange::ModeChanged {
                 base_mode,
                 result_mode,
                 ..
-            } if base_mode == result_mode => {
-                violations.push(ChainViolation::MerkleDiffMismatch {
-                    index,
-                    path: path.clone(),
-                });
-            }
-            _ => {}
+            } => base_mode == result_mode,
+            _ => false,
+        };
+        if noop_change {
+            violations.push(ChainViolation::MerkleDiffMismatch {
+                index,
+                path: path.clone(),
+            });
         }
         check_path_scope_and_protection(
             index,
@@ -1497,23 +1492,10 @@ fn is_valid_principal_identity(raw: &str) -> bool {
 fn is_ignorable_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{115F}'
-            | '\u{1160}'
-            | '\u{17B4}'
-            | '\u{17B5}'
-            | '\u{180B}'..='\u{180F}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF0}'..='\u{FFFF}'
-            | '\u{E0000}'..='\u{E01EF}'
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}'
+            | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFF}' | '\u{E0000}'..='\u{E01EF}'
     )
 }
 
@@ -2242,26 +2224,15 @@ pub fn find_test_env_in_production(path: &RepoPath, content: &str) -> Option<Str
         .extension()
         .and_then(std::ffi::OsStr::to_str)
         .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("rs") => find_test_env_in_rust(content),
-        Some("sh" | "bash") => {
-            let prod = strip_shell_comments(content);
-            first_test_env_token(&prod)
-        }
-        Some("ts" | "tsx" | "js" | "mjs") => {
-            let prod = strip_js_comments(content);
-            first_test_env_token(&prod)
-        }
-        Some("go") => {
-            let prod = strip_go_comments(content);
-            first_test_env_token(&prod)
-        }
-        Some("py") => {
-            let prod = strip_python_comments(content);
-            first_test_env_token(&prod)
-        }
-        _ => first_test_env_token(content),
-    }
+    let stripper: fn(&str) -> String = match ext.as_deref() {
+        Some("rs") => return find_test_env_in_rust(content),
+        Some("sh" | "bash") => strip_shell_comments,
+        Some("ts" | "tsx" | "js" | "mjs") => strip_js_comments,
+        Some("go") => strip_go_comments,
+        Some("py") => strip_python_comments,
+        _ => return first_test_env_token(content),
+    };
+    first_test_env_token(&stripper(content))
 }
 
 fn is_test_only_path(path: &RepoPath) -> bool {
@@ -2536,34 +2507,30 @@ fn try_lex_rs_quoted_string(
     bytes: &[u8],
     start: usize,
 ) -> Option<(RsStrFlavor, bool, usize)> {
-    let (flavor, idx) = if bytes[start] == b'"' {
-        (
+    let (flavor, mut i) = match (bytes[start], bytes.get(start + 1)) {
+        (b'"', _) => (
             RsStrFlavor {
                 allow_high_hex: false,
                 allow_unicode: true,
             },
             start + 1,
-        )
-    } else if bytes.get(start) == Some(&b'b') && bytes.get(start + 1) == Some(&b'"') {
-        (
+        ),
+        (b'b', Some(&b'"')) => (
             RsStrFlavor {
                 allow_high_hex: true,
                 allow_unicode: false,
             },
             start + 2,
-        )
-    } else if bytes.get(start) == Some(&b'c') && bytes.get(start + 1) == Some(&b'"') {
-        (
+        ),
+        (b'c', Some(&b'"')) => (
             RsStrFlavor {
                 allow_high_hex: true,
                 allow_unicode: true,
             },
             start + 2,
-        )
-    } else {
-        return None;
+        ),
+        _ => return None,
     };
-    let mut i = idx;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => {
@@ -3303,25 +3270,25 @@ fn try_lex_js_regex(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 fn js_ident_allows_regex(ident: &str) -> bool {
-    matches!(
-        ident,
-        "return"
-            | "case"
-            | "throw"
-            | "in"
-            | "of"
-            | "instanceof"
-            | "typeof"
-            | "void"
-            | "delete"
-            | "yield"
-            | "await"
-            | "new"
-            | "else"
-            | "do"
-            | "export"
-            | "default"
-    )
+    const KW: &[&str] = &[
+        "return",
+        "case",
+        "throw",
+        "in",
+        "of",
+        "instanceof",
+        "typeof",
+        "void",
+        "delete",
+        "yield",
+        "await",
+        "new",
+        "else",
+        "do",
+        "export",
+        "default",
+    ];
+    KW.contains(&ident)
 }
 
 fn lex_js_ident(bytes: &[u8], start: usize) -> usize {

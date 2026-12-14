@@ -7,7 +7,6 @@ use spawn_core::coord::{
 };
 use spawn_core::id::CommitId;
 use spawn_node_proto::SigningKey;
-use spawn_postgres::PostgresStore;
 use spawn_postgres::testing::TestSchema;
 
 use super::super::chain_proof::{
@@ -19,15 +18,8 @@ const SIGNER: &str = "orb-gate";
 
 #[test]
 fn signed_baseline_attestation_lifts_trusted_and_rejects_tampered() {
-    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
-        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database");
     let schema = TestSchema::new("fm_baseline");
-    let store = PostgresStore::connect_in_schema_with_options(
-        &url,
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .unwrap();
+    let store = schema.store();
     let mission_id = store
         .mission_add(
             "Baseline Mission",

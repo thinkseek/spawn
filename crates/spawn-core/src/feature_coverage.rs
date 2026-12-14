@@ -1161,31 +1161,22 @@ fn validate_registry_with(
         }
     }
 
-    detect_cycles(
-        "parent",
-        &known_ids,
-        &parent_edges,
+    for (label, edges) in [
+        ("parent", &parent_edges),
+        ("depends_on", &depends_edges),
+        ("contains", &contains_edges),
+    ] {
+        detect_cycles(label, &known_ids, edges, &mut report.cycle_errors);
+    }
+    for v in [
+        &mut report.orphan_features,
+        &mut report.dangling_relations,
+        &mut report.self_links,
         &mut report.cycle_errors,
-    );
-    detect_cycles(
-        "depends_on",
-        &known_ids,
-        &depends_edges,
-        &mut report.cycle_errors,
-    );
-    detect_cycles(
-        "contains",
-        &known_ids,
-        &contains_edges,
-        &mut report.cycle_errors,
-    );
-
-    sort_and_dedup(&mut report.orphan_features);
-    sort_and_dedup(&mut report.dangling_relations);
-    sort_and_dedup(&mut report.self_links);
-    sort_and_dedup(&mut report.cycle_errors);
-    sort_and_dedup(&mut report.invalid_paths);
-
+        &mut report.invalid_paths,
+    ] {
+        sort_and_dedup(v);
+    }
     report
 }
 
@@ -1522,19 +1513,16 @@ fn index_registry_files(
     boundary: &CompiledBoundary<'_>,
     in_scope_map: &BTreeMap<String, InventoryEntry>,
 ) -> IndexedFiles {
-    let mut feature_to_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut file_to_features: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut stale_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-
+    let (mut feature_to_files, mut file_to_features, mut stale_map): IndexedFiles =
+        Default::default();
+    let valid_norm = |raw: &str| {
+        normalize_repo_path(raw)
+            .ok()
+            .filter(|n| boundary.match_exclusion(n).is_none())
+    };
     for feature in &registry.features {
         let files_set = feature_to_files.entry(feature.id.clone()).or_default();
-        for raw_path in &feature.files {
-            let Ok(norm) = normalize_repo_path(raw_path) else {
-                continue;
-            };
-            if boundary.match_exclusion(&norm).is_some() {
-                continue;
-            }
+        for norm in feature.files.iter().filter_map(|p| valid_norm(p)) {
             if in_scope_map.contains_key(&norm) {
                 files_set.insert(norm.clone());
                 file_to_features
@@ -1548,31 +1536,21 @@ fn index_registry_files(
                     .insert(feature.id.clone());
             }
         }
-
-        for raw_path in feature
+        for norm in feature
             .provenance
             .artifacts
             .iter()
-            .chain(feature.provenance.tests.iter())
+            .chain(&feature.provenance.tests)
+            .filter(|p| looks_like_repo_path(p))
+            .filter_map(|p| valid_norm(p))
+            .filter(|n| !in_scope_map.contains_key(n))
         {
-            if !looks_like_repo_path(raw_path) {
-                continue;
-            }
-            let Ok(norm) = normalize_repo_path(raw_path) else {
-                continue;
-            };
-            if boundary.match_exclusion(&norm).is_some() {
-                continue;
-            }
-            if !in_scope_map.contains_key(&norm) {
-                stale_map
-                    .entry(norm)
-                    .or_default()
-                    .insert(feature.id.clone());
-            }
+            stale_map
+                .entry(norm)
+                .or_default()
+                .insert(feature.id.clone());
         }
     }
-
     (feature_to_files, file_to_features, stale_map)
 }
 

@@ -16,6 +16,7 @@ use super::{
 #[cfg(target_os = "linux")]
 use super::{restore, restore_with};
 use crate::backup::{hex, md5_hex};
+use crate::test_scratch::TestScratch;
 
 #[derive(Default)]
 struct Memory {
@@ -74,16 +75,8 @@ fn open(inp: &Path, out: &Path) -> Result<(), String> {
     let b = fs::read(inp).map_err(|e| e.to_string())?;
     fs::write(out, b.strip_prefix(MARK).ok_or("not sealed")?).map_err(|e| e.to_string())
 }
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "spawn-backup-store-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |t| t.subsec_nanos())
-    ));
-    fs::create_dir_all(&d).unwrap();
-    d
+fn scratch(name: &str) -> TestScratch {
+    TestScratch::new("backup-store", name)
 }
 fn keys() -> Keys {
     Keys {
@@ -117,21 +110,31 @@ fn set_mtime(path: &Path, secs: u64) {
         .unwrap();
 }
 
+macro_rules! delegate_reader {
+    ($ty:ty, $field:tt $(, $extra:item)*) => {
+        impl Reader for $ty {
+            fn head(&self, k: &str) -> Result<Option<Head>, String> {
+                self.$field.head(k)
+            }
+            fn get(&self, k: &str) -> Result<Option<Vec<u8>>, String> {
+                self.$field.get(k)
+            }
+            fn list(&self, p: &str) -> Result<Vec<Listed>, String> {
+                self.$field.list(p)
+            }
+            $($extra)*
+        }
+    };
+}
+
 struct Sealed<'a>(&'a Memory, &'static str);
-impl Reader for Sealed<'_> {
-    fn head(&self, k: &str) -> Result<Option<Head>, String> {
-        self.0.head(k)
-    }
-    fn get(&self, k: &str) -> Result<Option<Vec<u8>>, String> {
-        self.0.get(k)
-    }
-    fn list(&self, p: &str) -> Result<Vec<Listed>, String> {
-        self.0.list(p)
-    }
+delegate_reader!(
+    Sealed<'_>,
+    0,
     fn sealed_with(&self, _: &str) -> Result<String, String> {
         crate::backup::key_name(Some(self.1))
     }
-}
+);
 
 struct Multipart {
     inner: Memory,
@@ -180,17 +183,15 @@ impl Bucket for Raced {
         self.inner.put_new(k, f, s)
     }
 }
-impl Reader for Raced {
-    fn head(&self, k: &str) -> Result<Option<Head>, String> {
-        self.inner.head(k)
-    }
-    fn get(&self, k: &str) -> Result<Option<Vec<u8>>, String> {
-        self.inner.get(k)
-    }
-    fn list(&self, p: &str) -> Result<Vec<Listed>, String> {
-        self.inner.list(p)
+delegate_reader!(Raced, inner);
+
+struct Refusing<'a>(&'a Memory);
+impl Bucket for Refusing<'_> {
+    fn put_new(&self, k: &str, _: &Path, _: &str) -> Result<Put, String> {
+        panic!("plan wrote {k}");
     }
 }
+delegate_reader!(Refusing<'_>, 0);
 
 #[test]
 fn store_hmac_plan_and_allowlist_contract() {
@@ -362,9 +363,6 @@ fn store_put_append_dedup_and_verify_contract() {
         .borrow_mut()
         .remove(&st.keys.segment(&newest.files[0].segments[0].name));
     assert_eq!(st.verify(&newest).unwrap().missing, 1);
-    for d in [dir, work] {
-        fs::remove_dir_all(&d).unwrap();
-    }
 }
 
 #[test]
@@ -459,9 +457,6 @@ fn store_manifest_generation_and_key_rotation_contract() {
             .unwrap_err()
             .contains("is sealed with k9")
     );
-    for d in [d2, w2, dk, wk] {
-        fs::remove_dir_all(&d).unwrap();
-    }
 }
 
 #[test]
@@ -503,13 +498,12 @@ fn store_sessions_discovery_and_claude_dir_contract() {
     );
     for bad_root in ["projects", "file-history"] {
         let h2 = scratch(&format!("sr-{bad_root}"));
-        std::os::unix::fs::symlink(&sh, h2.join(bad_root)).unwrap();
+        std::os::unix::fs::symlink(&*sh, h2.join(bad_root)).unwrap();
         assert!(
             sources("sessions", &h2, &mut said)
                 .unwrap_err()
                 .contains("a symlink is refused")
         );
-        fs::remove_dir_all(&h2).unwrap();
     }
     let home = Path::new("/home/o");
     assert_eq!(
@@ -529,7 +523,6 @@ fn store_sessions_discovery_and_claude_dir_contract() {
             PathBuf::from("/home/o/.claude")
         );
     }
-    fs::remove_dir_all(&sh).unwrap();
 }
 
 #[test]
@@ -612,9 +605,6 @@ fn store_verify_multipart_etag_adoption_and_credentials_contract() {
         .unwrap_err();
     assert!(err.starts_with(&dk) && err.contains("not one PUT's MD5"));
     verify_store_adoption_and_race(&dir, &work, &dk);
-    for d in [dir, work] {
-        fs::remove_dir_all(&d).unwrap();
-    }
 }
 
 fn verify_store_adoption_and_race(dir: &Path, work: &Path, dk: &str) {
@@ -716,29 +706,10 @@ fn store_credentials_mode_and_keep_precedence_contract() {
     fs::set_permissions(&kfile, fs::Permissions::from_mode(0o640)).unwrap();
     let ke = resolve_store_credential_path(Some(&cdir), None, &home).unwrap_err();
     assert!(ke.starts_with("credential r2-store.credentials") && !ke.contains("ksecret"));
-    fs::remove_dir_all(&cd).unwrap();
 }
 
 #[test]
 fn store_plan_dry_run_groups_and_private_list_contract() {
-    struct Refusing<'a>(&'a Memory);
-    impl Bucket for Refusing<'_> {
-        fn put_new(&self, k: &str, _: &Path, _: &str) -> Result<Put, String> {
-            panic!("plan wrote {k}");
-        }
-    }
-    impl Reader for Refusing<'_> {
-        fn head(&self, k: &str) -> Result<Option<Head>, String> {
-            self.0.head(k)
-        }
-        fn get(&self, k: &str) -> Result<Option<Vec<u8>>, String> {
-            self.0.get(k)
-        }
-        fn list(&self, p: &str) -> Result<Vec<Listed>, String> {
-            self.0.list(p)
-        }
-    }
-
     // Group naming rules
     for (area, path, exp) in [
         ("transcripts", "agent_x/a.jsonl", "agent_x"),
@@ -819,14 +790,6 @@ fn store_plan_dry_run_groups_and_private_list_contract() {
         }
     }
 
-    for d in [dir, work] {
-        fs::remove_dir_all(&d).unwrap();
-    }
-}
-
-#[test]
-fn store_private_list_creation_contract() {
-    let work = scratch("plan-list");
     // --list creates 0600 file once and refuses existing file/symlink
     let list_p = work.join("list.txt");
     let mut f = create_list(&list_p).unwrap();
@@ -847,7 +810,6 @@ fn store_private_list_creation_contract() {
     let link = work.join("link.txt");
     std::os::unix::fs::symlink(work.join("target.txt"), &link).unwrap();
     assert!(create_list(&link).is_err() && !work.join("target.txt").exists());
-    fs::remove_dir_all(&work).unwrap();
 }
 
 #[test]
@@ -858,7 +820,7 @@ fn store_restore_symlink_partial_and_otmpfile_atomicity_contract() {
     assert_eq!(fs::read(into.join("projects/p/s.jsonl")).unwrap(), b"bytes");
 
     // Refuses symlinked parent, deep symlinked parent, dangling target, existing file, path traversal
-    std::os::unix::fs::symlink(&elsewhere, into.join("linked")).unwrap();
+    std::os::unix::fs::symlink(&*elsewhere, into.join("linked")).unwrap();
     assert!(
         restore(&into, "linked/s.jsonl", b"bytes")
             .unwrap_err()
@@ -866,7 +828,7 @@ fn store_restore_symlink_partial_and_otmpfile_atomicity_contract() {
             && !elsewhere.join("s.jsonl").exists()
     );
     fs::create_dir_all(into.join("deep")).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, into.join("deep/linked")).unwrap();
+    std::os::unix::fs::symlink(&*elsewhere, into.join("deep/linked")).unwrap();
     assert!(
         restore(&into, "deep/linked/x/s.jsonl", b"bytes").is_err() && !elsewhere.join("x").exists()
     );
@@ -885,9 +847,6 @@ fn store_restore_symlink_partial_and_otmpfile_atomicity_contract() {
     assert!(
         restore(&into, "../out", b"bytes").is_err() && restore(&into, "/abs", b"bytes").is_err()
     );
-    for d in [into, elsewhere] {
-        fs::remove_dir_all(&d).unwrap();
-    }
 }
 
 #[test]
@@ -988,7 +947,4 @@ fn store_restore_partial_and_otmpfile_atomicity_contract() {
         .contains("have no name")
             && !elsewhere.join("t2").exists()
     );
-    for d in [into, elsewhere] {
-        fs::remove_dir_all(&d).unwrap();
-    }
 }

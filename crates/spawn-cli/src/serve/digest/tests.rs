@@ -169,19 +169,13 @@ fn digest_serves_complete_parts_under_a_single_slot_reader_pool() {
     use std::time::Duration;
     use zeroize::Zeroizing;
 
-    let Ok(url) = std::env::var("SPAWN_TEST_DATABASE_URL") else {
+    let Ok(_) = std::env::var("SPAWN_TEST_DATABASE_URL") else {
         eprintln!("SPAWN_TEST_DATABASE_URL unset; skipping POOL=1 digest regression");
         return;
     };
     let schema = spawn_postgres::testing::TestSchema::new("serve_digest_pool1");
-    spawn_postgres::PostgresStore::connect_in_schema_with_options(
-        &url,
-        schema.name(),
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("migrate digest single-slot schema");
-    let sep = if url.contains('?') { '&' } else { '?' };
-    let owner = format!("{url}{sep}options=-csearch_path%3D{}", schema.name());
+    let _ = schema.store();
+    let owner = spawn_postgres::testing::common::schema_url(&schema);
     let pool = crate::serve::ipc::RoleConnPool::new(
         "reads-digest-pool1-test",
         Zeroizing::new(owner),

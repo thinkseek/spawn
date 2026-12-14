@@ -1,17 +1,12 @@
 # Engine configuration: keeping engines off `~/.claude/settings.json`
 
-Claude Code merges the inline `--settings` Spawn passes each engine over the
-user's own settings files. Any key Spawn leaves out comes from
-`~/.claude/settings.json`, and that file can change while the fleet runs
-(issue #79: a rewrite to a raw provider model and an expired token stopped
-every worker). Spawn has two defences against this.
+Claude Code merges inline `--settings` over `~/.claude/settings.json`; omitted keys inherit host edits (issue #79). Spawn defends via model-slot pinning and config-dir isolation.
 
-Note: `SPAWN_ENGINES` defaults to `claude` alone (`crates/spawn-core/src/driver.rs::DEFAULT`); additional registered drivers (`agy`, `codex`, `gemini`) run only when named in `SPAWN_ENGINES` (for example `SPAWN_ENGINES=claude,agy` or `SPAWN_ENGINES=claude,agy,codex,gemini`). The `gemini` driver is the native Google Gemini CLI adapter (issue #383, Wave 2B-2); see [§7](#7-gemini-cli-driver-issue-383) for its home, arguments and transcript layout.
+`SPAWN_ENGINES` defaults to `claude` (`driver.rs::DEFAULT`); registered drivers (`agy`, `codex`, `gemini`) run only when listed. See [§7](#7-gemini-cli-driver-issue-383) for `gemini`.
 
 ## 1. Every model slot is pinned when a relay is configured
 
-With `SPAWN_MODEL_RELAY` set, the inline `env` of every engine names
-`ANTHROPIC_BASE_URL` and all six model slots, whatever the profile:
+With `SPAWN_MODEL_RELAY` set, inline `env` pins `ANTHROPIC_BASE_URL` and all six slots:
 
 | Slot | Cheap profile | Default profile |
 | --- | --- | --- |
@@ -22,94 +17,27 @@ With `SPAWN_MODEL_RELAY` set, the inline `env` of every engine names
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `SPAWN_SMALL_MODEL` | `SPAWN_SMALL_MODEL` |
 | `ANTHROPIC_SMALL_FAST_MODEL` | `SPAWN_SMALL_MODEL` | `SPAWN_SMALL_MODEL` |
 
-Claude Code reads an empty slot (and empty top-level `"model"`) as unset, so
-default slots fall back on Claude Code's built-in model. Neither `env` slots
-nor top-level `"model"` ever fall back on a value from host
-`~/.claude/settings.json`.
-
-Spawn never sets credentials. `ANTHROPIC_AUTH_TOKEN` still comes from the
-engine's Claude Code directory. Without a relay, Spawn sets no model keys.
-
-`spawn doctor --json` lists the pinned slots under
-`model_endpoints.pinned_slots`.
+Empty slots and empty `"model"` fall back to Claude Code's built-in model, never host `~/.claude/settings.json`. Spawn never sets credentials (`ANTHROPIC_AUTH_TOKEN` stays in the config dir);
+without a relay, no model keys are set. `spawn doctor --json` reports `model_endpoints.pinned_slots`.
 
 ## 2. Default-isolated Claude Code directory (with `inherit` opt-out)
 
-By default, Spawn isolates engines away from host `~/.claude` into a
-fleet-owned directory outside workspaces so host `settings.json` edits,
-plugins, or memory cannot drift the fleet:
+By default Spawn isolates engines from host `~/.claude` (relative paths fail `spawn loop`):
 
-1. `SPAWN_CLAUDE_CONFIG_DIR=/abs/path` (or `[engines.claude].config_dir` in
-   `spawn.toml`) uses that explicit directory.
-2. When `SPAWN_CLAUDE_CONFIG_DIR` is unset or empty (and ambient
-   `CLAUDE_CONFIG_DIR` is unset or points at `~/.claude`), Spawn resolves a
-   deterministic managed directory outside `workspaces/`:
-   - `$SPAWN_CLAUDE_DATA_DIR/config` when `SPAWN_CLAUDE_DATA_DIR` is set;
-   - else `$XDG_STATE_HOME/spawn/claude-config`;
-   - else `$HOME/.local/state/spawn/claude-config`.
-3. `SPAWN_CLAUDE_CONFIG_DIR=inherit` (or `host`, case-insensitive) explicitly
-   opts out and runs engines on host `~/.claude` (`doctor` emits a drift
-   warning).
+1. `SPAWN_CLAUDE_CONFIG_DIR=/abs/path` or `spawn.toml` `[engines.claude].config_dir = "~/.claude-spawn"`.
+2. Unset/empty (and ambient `CLAUDE_CONFIG_DIR` unset or `~/.claude`): `$SPAWN_CLAUDE_DATA_DIR/config`, else `$XDG_STATE_HOME/spawn/claude-config`, else `$HOME/.local/state/spawn/claude-config`.
+3. `SPAWN_CLAUDE_CONFIG_DIR=inherit` (or `host`): opts out to host `~/.claude` (`doctor` warns).
 
-```sh
-SPAWN_CLAUDE_CONFIG_DIR=/srv/spawn/claude    # explicit directory (absolute path only)
-SPAWN_CLAUDE_CONFIG_DIR=inherit              # opt out to host ~/.claude
-```
+On first `spawn loop` start, the managed dir (`0700`) performs a one-time noclobber bootstrap from `~/.claude/settings.json` (`0600`), copying only auth keys (`apiKeyHelper`,
+`env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY`, plus `env.ANTHROPIC_BASE_URL` when relay unset) and `.credentials.json` — never model slots or plugins. Engines receive `CLAUDE_CONFIG_DIR`,
+`BwrapView` (`SPAWN_CLAUDE_SANDBOX=1`) bind-mounts settings/creds/plugins RO, non-Claude engines mask managed dirs, deny rules guard sensitive files, transcripts default to `<dir>/projects`.
 
-```toml
-# spawn.toml (absolute or ~/ path; resolves to SPAWN_CLAUDE_CONFIG_DIR)
-[engines.claude]
-config_dir = "~/.claude-spawn"
-```
-
-When the default managed directory is active, `spawn loop` startup creates it
-with mode `0700` and performs a one-time, noclobber, sanitized bootstrap when
-`<managed>/settings.json` is absent and `~/.claude/settings.json` exists:
-
-- copies only authentication keys (`apiKeyHelper`, `env.ANTHROPIC_AUTH_TOKEN`,
-  `env.ANTHROPIC_API_KEY`, plus `env.ANTHROPIC_BASE_URL` only when
-  `SPAWN_MODEL_RELAY` is unset), never copying model slots or plugins;
-- writes `settings.json` and noclobber-copies `.credentials.json` atomically
-  with mode `0600`, never logging file contents.
-
-For the resolved isolated directory:
-
-- engines get it as `CLAUDE_CONFIG_DIR`. Under `BwrapView` with
-  `SPAWN_CLAUDE_SANDBOX=1`, it is the host directory whose `settings.json`,
-  `.credentials.json`, and `plugins/` are bind-mounted read-only into each
-  worker, and whose `projects/` receives transcripts;
-- non-Claude sandboxed engines (e.g. `agy`) also have
-  `~/.local/state/spawn/claude-config` and `$XDG_STATE_HOME/spawn/claude-config`
-  masked alongside `~/.claude`;
-- its sensitive files are denied to Claude Code via `--settings` deny rules;
-- transcripts default to `<resolved-dir>/projects`.
-
-A relative path (other than `inherit` / `host`) stops `spawn loop`.
-
-`spawn doctor` shows which directory engines use (reading metadata only, never
-file contents):
-
-```
-claude_config: source=default-isolated, path=/home/owner/.local/state/spawn/claude-config, isolated=true, settings_json=present
-```
-
-`source` is `SPAWN_CLAUDE_CONFIG_DIR`, `[engines.claude].config_dir`,
-`default-isolated`, or `inherit`. Doctor warns when `inherit` is active, when a
-path is invalid, and when an isolated directory has no `settings.json`.
-
-Note on sandbox `$HOME` isolation (`BwrapView`): `ViewConfig::from_env`
-defaults to `Blacklist` (masking known credential and sibling-engine paths,
-including managed `claude-config`), because `Whitelist` rejects workspaces inside
-`$HOME` unless `SPAWN_SANDBOX_CANONICAL_WORKSPACE` is configured (as generated
-`spawn.toml` profiles do). Set `SPAWN_SANDBOX_HOME_ISOLATION=whitelist` with a
-canonical workspace mount for strict allowlist isolation.
+`spawn doctor` prints metadata only (`claude_config: source=..., path=..., isolated=..., settings_json=...`). `BwrapView` defaults to `Blacklist` `$HOME` isolation; set
+`SPAWN_SANDBOX_HOME_ISOLATION=whitelist` with `SPAWN_SANDBOX_CANONICAL_WORKSPACE` for strict allowlist isolation.
 
 ## 3. Control-plane PostgreSQL connection pools (1C/1G safe defaults)
 
-Both `spawn serve` (TCP & UDS `--ipc`) and `spawn-node-gateway` bound their
-PostgreSQL connection pools at startup. Default pool sizes are tuned so the
-combined control plane stays at **<= 22 connections**, safely below a 1C/1G
-PostgreSQL instance configured with `max_connections = 30`:
+`spawn serve` and `spawn-node-gateway` bound PG pools at startup to **<= 22 connections** (below 1C/1G `max_connections = 30`):
 
 | Variable | Default | Component | Role / purpose |
 | --- | --- | --- | --- |
@@ -120,52 +48,18 @@ PostgreSQL instance configured with `max_connections = 30`:
 | `SPAWN_SERVE_POOL_WAIT_MS` | `10000` | `spawn serve` (TCP & `--ipc`) | Max milliseconds a request waits for a free pooled connection before the bounded pool answers `503 busy`; whole number `1..=600000` (issue #553) |
 | `SPAWN_NODE_GATEWAY_WORKERS` | `6` | `spawn-node-gateway` | Synchronous worker threads (one warm DB connection per worker) |
 
-On larger database servers, any of these variables can be raised explicitly.
-Values must parse as integers `>= 1`; empty strings, `0`, negative numbers,
-or non-integer values fail closed at process startup before binding sockets.
-`SPAWN_SERVE_POOL_WAIT_MS` must be a whole millisecond count in `1..=600000`;
-an invalid value fails startup the same way.
+Pool sizes must be integers `>= 1` (`SPAWN_SERVE_POOL_WAIT_MS` in `1..=600000`); invalid values fail closed before binding sockets.
 
 ### PostgreSQL sizing for high-concurrency dashboards (issue #553)
 
-The default pool budget is tuned for a 1C/1G PostgreSQL with
-`max_connections = 30` (combined control plane `<= 22` connections). For a
-500-client control-plane dashboard, size the PostgreSQL instance to the sum of
-every pool's ceiling plus headroom for migrations, the gateway and ad-hoc
-clients:
-
-- `max_connections`: set to at least
-  `SPAWN_SERVE_READS_POOL + SPAWN_SERVE_WRITES_POOL + SPAWN_SERVE_NODE_POOL + SPAWN_SERVE_EVENTS_POOL`
-  across each `spawn serve` replica, plus `SPAWN_NODE_GATEWAY_WORKERS` per
-  gateway replica, plus ~20 headroom. A single 500-client `spawn serve` with
-  the defaults needs only ~16 serve connections; a tuned profile with
-  `SPAWN_SERVE_READS_POOL=16` needs ~26 serve connections. The N252 500-client
-  benchmark used an ephemeral PG16 with `max_connections=400` and
-  `shared_buffers=512MB` (plus `fsync=off` only because it was a scratch
-  cluster).
-- `shared_buffers`: ~25% of dedicated database RAM for a PostgreSQL-only host
-  (e.g. `512MB` on a 2 GiB scratch box; `2–4 GB` on a production 16 GiB host),
-  leaving room for the OS page cache and `work_mem` per sort/hash.
-- The dashboard hot SQL is sub-millisecond to ~3 ms (EXPLAIN ANALYZE on the
-  seeded 5,336-event / 24-node dataset); the shared board answers
-  (`answers::ANSWERS` single-flight + the 1 s share window and ETag/`gzip`)
-  and the per-target `TtlCache` absorb polling herds. Reproducible 500-client
-  mixed six-endpoint runs on current `main` (N252, ephemeral PG16,
-  500 concurrency / 15 s, gzip + keep-alive + conditional ETag) kept
-  **0 errors / 0 5xx** with p99 ≈ 0.58 s at the default `reads=6`; raising
-  `SPAWN_SERVE_READS_POOL` to `16` did not improve p99 (≈ 0.58 s), so the
-  conservative default stays and pool enlargement is only warranted when
-  pool-wait `503 busy` lines or `pg_stat_activity` queueing show the reader
-  pool is the binding constraint. Use `SPAWN_SERVE_POOL_WAIT_MS` to bound how
-  long queued requests wait before that backpressure answer.
+- `max_connections`: sum of `READS + WRITES + NODE + EVENTS` per `spawn serve` replica + `GATEWAY_WORKERS` per gateway + ~20 headroom (defaults: ~16 serve conns; `reads=16` needs ~26).
+- `shared_buffers`: ~25% of dedicated DB RAM (e.g. `512MB` on 2 GiB, `2–4 GB` on 16 GiB).
+- Hot SQL runs `<= 3 ms`; single-flight `answers::ANSWERS` (1 s window, ETag/gzip) + `TtlCache` absorb herds (500-client N252 runs: 0 errors, p99 ≈ 0.58 s at `reads=6`). Raise `READS_POOL` only when
+  `503 busy` or `pg_stat_activity` queueing appears.
 
 ### Limits a SIGHUP reload changes in place
 
-`systemctl --user reload <unit>` reads the unit's environment file again
-(`SPAWN_RELOAD_FILE`, set by each unit). It swaps these limits and nothing
-else. Changing any other setting refuses the whole reload, and the
-settings in force stay. Details: deploy/systemd/README.md, "Socket
-activation, drain and reload".
+`systemctl --user reload <unit>` re-reads `SPAWN_RELOAD_FILE` and swaps only these limits; any other edit refuses the reload (`deploy/systemd/README.md`).
 
 | Variable | Default | Component | Role / purpose |
 | --- | --- | --- | --- |
@@ -176,23 +70,11 @@ activation, drain and reload".
 | `SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW` | `200` | `spawn-node-gateway` | Artifact and manifest GETs per 10 s |
 | `SPAWN_RELOAD_FILE` | unset | all three | The environment file a SIGHUP reads again; unset, a reload fails and changes nothing |
 
-The SSE slot cap is a **per-process** admission ceiling, not a cluster-wide
-quota: each `spawn serve` process admits up to `SPAWN_SSE_MAX_SLOTS` streams
-independently, so `N` replicas behind a load balancer serve up to
-`N × sse_slots` concurrent SSE subscribers in total (and each replica keeps
-the fail-closed `503` backpressure for its own overflow). For a 100–500
-SSE-client deployment either raise `SPAWN_SSE_MAX_SLOTS` on a single process
-(up to `4096`; size it against the process's file descriptors and the reader
-pool) or run multiple replicas and let clients reconnect/balance; there is no
-cross-process global slot counter. The cap is the value tuned after the
-N252 reset-streams incident (default `64`); the 100-stream D3 probe admitted
-exactly 64 and returned the designed `503` for the other 36 with zero frame
-loss on admitted streams.
+`SPAWN_SSE_MAX_SLOTS` is **per-process** (no cross-process counter); scale via `N` replicas or raise up to `4096`. Overflow returns `503` with zero frame loss on admitted streams.
 
 ## 4. Bridge throughput, session scanning, and horizontal sharding
 
-The Bridge event loop and `spawn-host` directory scanner expose bounded scaling
-knobs plus fail-closed horizontal sharding configuration read once at startup:
+Read once at startup; bad bounds/whitespace/booleans, mixed shard totals (`All` vs `N/M`), or duplicate live shard slots (PG advisory locks) fail closed (`StoreError::Rejected`):
 
 | Variable | Default | Bounds / values | Purpose & notes |
 | --- | --- | --- | --- |
@@ -203,10 +85,6 @@ knobs plus fail-closed horizontal sharding configuration read once at startup:
 | `SPAWN_LIST_DIRS_LIMIT` | `4096` | `1..=16384` | Max directory entries scanned when discovering reported-binding sessions via `TerminalHost::list_dirs_up_to`; the parse default is `spawn_core::port::DEFAULT_SESSION_SCAN_LIMIT` = `4096` (`crates/spawn-core/src/port.rs:928`; wired at `crates/spawn-cli/src/runtime.rs:320`), lifting the legacy trait constant `LIST_DIRS_LIMIT` = `64` (`port.rs:922`) cap |
 | `SPAWN_BRIDGE_SHARD` | unset (`All`) | `<index>/<total>` (`0 <= index < total <= 65535`) | Horizontal partition (`64`-bit FNV-1a of `session_id`); auto-sets default `SPAWN_WORKER` to `spawn-worker-shard-<index>-of-<total>` when unset |
 | `SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS` | `false` | `true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off` | When `false` (`RequireComplete`), sharded `Bridge::work` refuses to run with `total > 1` until all `[0..total)` partition workers hold live registrations |
-
-Fail-closed rules enforced at Bridge startup and Postgres claim boundaries:
-- Non-empty invalid integer bounds, out-of-range values, whitespace around `SPAWN_BRIDGE_SHARD`, or unrecognized booleans in `SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS` fail closed before connecting or claiming work.
-- Mixed shard totals across workers on the same schema (`All` vs `N/M`, or `M != M'`) and duplicate live workers claiming the same `index/total` slot fail closed (`StoreError::Rejected`). Clean resharding to a new `total` is permitted once all previous shard workers have exited (verified live via PostgreSQL session advisory locks).
 
 ## 5. Watchdog stall alerts, server-error spool & gateway admin bridge
 

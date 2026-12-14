@@ -378,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_nothing_clean_followed_stays_the_latest_error() {
+    fn last_error_retention_and_clearing_contracts() {
         assert_eq!(
             last_error(vec![started(), tool("t1"), tool_failed("t1")]).as_deref(),
             Some("exit status 101")
@@ -404,21 +404,14 @@ mod tests {
             .as_deref(),
             Some("exit status 101")
         );
-    }
 
-    #[test]
-    fn a_tool_completed_after_a_failed_one_clears_the_error() {
-        let mut kinds = vec![started(), tool("t1"), tool_failed("t1")];
+        let mut cleared_by_tools = vec![started(), tool("t1"), tool_failed("t1")];
         for n in 2..300 {
             let id = format!("t{n}");
-            kinds.push(tool(&id));
-            kinds.push(tool_completed(&id));
+            cleared_by_tools.push(tool(&id));
+            cleared_by_tools.push(tool_completed(&id));
         }
-        assert_eq!(last_error(kinds), None);
-    }
-
-    #[test]
-    fn a_turn_stopped_after_a_failed_tool_clears_the_error() {
+        assert_eq!(last_error(cleared_by_tools), None);
         assert_eq!(
             last_error(vec![
                 started(),
@@ -428,15 +421,7 @@ mod tests {
             ]),
             None
         );
-    }
-
-    #[test]
-    fn a_new_execution_clears_a_failed_turns_error() {
         assert_eq!(last_error(vec![started(), turn_failed(), started()]), None);
-    }
-
-    #[test]
-    fn a_message_or_typed_input_clears_a_failed_turns_error() {
         assert_eq!(
             last_error(vec![
                 started(),
@@ -445,6 +430,7 @@ mod tests {
             ]),
             None
         );
+
         let ready = (
             Source::Bridge,
             EventKind::ScreenObserved {
@@ -471,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_turn_stopped_clears_residual_open_jobs_while_claude_keeps_them() {
+    fn open_jobs_stalled_execution_and_non_evidence_event_contracts() {
         let run = |engine: &str| {
             let mut snap = Snapshot::default();
             let ex = exec("exec_1");
@@ -514,33 +500,110 @@ mod tests {
         assert_eq!(
             run("claude"),
             (1, 0),
-            "Claude Code keeps open_jobs across TurnStopped until JobEnded"
+            "Claude Code keeps open_jobs across TurnStopped"
         );
-    }
 
-    #[test]
-    fn late_job_started_after_execution_ended_does_not_reopen_jobs() {
-        let mut snap = Snapshot::default();
+        let mut late = Snapshot::default();
         let ex = exec("exec_1");
-        apply_rec(&mut snap, 1, ex.clone(), Source::Bridge, started().1);
+        apply_rec(&mut late, 1, ex.clone(), Source::Bridge, started().1);
         apply_rec(
-            &mut snap,
+            &mut late,
             2,
             ex.clone(),
             Source::Bridge,
             end(None, EndCause::Stopped, Some(0)).1,
         );
         apply_rec(
-            &mut snap,
+            &mut late,
             3,
-            ex,
+            ex.clone(),
             Source::Claude,
             EventKind::JobStarted {
                 job_id: "late_job".into(),
                 kind: BackgroundJobKind::Bash,
             },
         );
-        assert_eq!(snap_input(&snap, 10_000).open_jobs, 0);
+        assert_eq!(snap_input(&late, 10_000).open_jobs, 0);
+    }
+
+    #[test]
+    fn stalled_execution_and_non_evidence_event_contracts() {
+        let ex = exec("exec_1");
+        let mut stalled = Snapshot::default();
+        apply_rec(&mut stalled, 1, ex.clone(), Source::Bridge, started().1);
+        apply_rec(
+            &mut stalled,
+            2,
+            ex.clone(),
+            Source::Bridge,
+            EventKind::ExecutionEndStalled {
+                cause: EndCause::Stopped,
+                exit_code: Some(0),
+                failures: 3,
+                error: "checkpoint failed".into(),
+            },
+        );
+        apply_rec(
+            &mut stalled,
+            3,
+            ex.clone(),
+            Source::Claude,
+            EventKind::JobStarted {
+                job_id: "job_1".into(),
+                kind: BackgroundJobKind::Bash,
+            },
+        );
+        let stalled_in = snap_input(&stalled, 10_000);
+        assert_eq!(
+            (stalled_in.phase, stalled_in.open_jobs),
+            (super::ExecutionPhase::EndStalled(EndCause::Stopped), 1)
+        );
+
+        let mut quiet = Snapshot::default();
+        apply_rec(&mut quiet, 1, ex.clone(), Source::Bridge, started().1);
+        apply_rec(&mut quiet, 2, ex.clone(), Source::Claude, tool("t1").1);
+        let before = snap_input(&quiet, 10_000);
+        apply_rec(
+            &mut quiet,
+            3,
+            ex.clone(),
+            Source::Gateway,
+            EventKind::AgentQueueUpdated {
+                terminal_address: "t1".into(),
+                managed_session_id: Some("session_w".into()),
+                queue_id: 11,
+                action: "reordered".into(),
+                mode: "queue".into(),
+                status: "queued".into(),
+                principal: "human".into(),
+                summary: Some("reorder".into()),
+                error: None,
+            },
+        );
+        apply_rec(
+            &mut quiet,
+            4,
+            ex,
+            Source::Observer,
+            EventKind::AgentObserved {
+                terminal_address: "t1".into(),
+                managed_session_id: Some("session_w".into()),
+                engine: Some("claude".into()),
+                native_session_id: None,
+                fidelity: "screen_only".into(),
+                origins: vec!["herdr_pty".into()],
+                event_kind: "screen_changed".into(),
+                summary: Some("redraw".into()),
+                observed_at_ms: Some(4_000),
+                metadata: serde_json::json!({}),
+            },
+        );
+        let after = snap_input(&quiet, 10_000);
+        assert_eq!(after, before);
+        assert_eq!(
+            (after.evidence_seq, after.quiet_ms, after.progress_ms),
+            (SessionSeq(2), Some(8_000), Some(8_000))
+        );
     }
 
     type Step = (Option<ExecutionId>, EventKind);
@@ -611,7 +674,7 @@ mod tests {
             cause: EndCause::Stopped,
             exit_code: Some(0),
         };
-        let table = [
+        for (what, step, after) in [
             ("start of a new execution", start("exec_2"), [Running; 4]),
             (
                 "stall of the current execution",
@@ -643,97 +706,12 @@ mod tests {
                 end(exec("exec_9"), EndCause::Stopped, Some(0)),
                 [clean, Running, stalled_before, ended_before],
             ),
-        ];
-        for (what, step, after) in table {
+        ] {
             for (starting, expected) in starts.into_iter().zip(after) {
                 let mut events = reach(starting);
                 events.push(step.clone());
                 assert_eq!(phase_after(events), expected, "{what} from {starting:?}");
             }
         }
-    }
-
-    #[test]
-    fn a_stalled_execution_is_still_live() {
-        let mut snap = Snapshot::default();
-        let ex = exec("exec_1");
-        apply_rec(&mut snap, 1, ex.clone(), Source::Bridge, started().1);
-        apply_rec(
-            &mut snap,
-            2,
-            ex.clone(),
-            Source::Bridge,
-            EventKind::ExecutionEndStalled {
-                cause: EndCause::Stopped,
-                exit_code: Some(0),
-                failures: 3,
-                error: "checkpoint failed".into(),
-            },
-        );
-        apply_rec(
-            &mut snap,
-            3,
-            ex,
-            Source::Claude,
-            EventKind::JobStarted {
-                job_id: "job_1".into(),
-                kind: BackgroundJobKind::Bash,
-            },
-        );
-        let input = snap_input(&snap, 10_000);
-        assert_eq!(
-            input.phase,
-            super::ExecutionPhase::EndStalled(EndCause::Stopped)
-        );
-        assert_eq!(input.open_jobs, 1);
-    }
-
-    #[test]
-    fn agent_queue_and_observed_events_leave_snapshot_and_quiet_ms_unchanged() {
-        let mut snap = Snapshot::default();
-        let ex = exec("exec_1");
-        apply_rec(&mut snap, 1, ex.clone(), Source::Bridge, started().1);
-        apply_rec(&mut snap, 2, ex.clone(), Source::Claude, tool("t1").1);
-        let before = snap_input(&snap, 10_000);
-        apply_rec(
-            &mut snap,
-            3,
-            ex.clone(),
-            Source::Gateway,
-            EventKind::AgentQueueUpdated {
-                terminal_address: "t1".into(),
-                managed_session_id: Some("session_w".into()),
-                queue_id: 11,
-                action: "reordered".into(),
-                mode: "queue".into(),
-                status: "queued".into(),
-                principal: "human".into(),
-                summary: Some("reorder".into()),
-                error: None,
-            },
-        );
-        apply_rec(
-            &mut snap,
-            4,
-            ex,
-            Source::Observer,
-            EventKind::AgentObserved {
-                terminal_address: "t1".into(),
-                managed_session_id: Some("session_w".into()),
-                engine: Some("claude".into()),
-                native_session_id: None,
-                fidelity: "screen_only".into(),
-                origins: vec!["herdr_pty".into()],
-                event_kind: "screen_changed".into(),
-                summary: Some("redraw".into()),
-                observed_at_ms: Some(4_000),
-                metadata: serde_json::json!({}),
-            },
-        );
-        let after = snap_input(&snap, 10_000);
-        assert_eq!(after, before);
-        assert_eq!(after.evidence_seq, SessionSeq(2));
-        assert_eq!(after.quiet_ms, Some(8_000));
-        assert_eq!(after.progress_ms, Some(8_000));
     }
 }

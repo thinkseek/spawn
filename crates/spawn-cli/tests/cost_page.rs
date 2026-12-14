@@ -1,6 +1,8 @@
 //! The cost page's words (objective 060): web/src/cost.ts's `costView`,
 //! `coverageView`, `perLanding`, and `reconciliationView` under node alone.
 
+mod common;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -106,8 +108,7 @@ fn the_cost_page_says_what_a_landing_cost() {
         .join("../../web/src/cost.ts")
         .canonicalize()
         .expect("web/src/cost.ts");
-    let dir = std::env::temp_dir().join(format!("spawn-cost-page-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::Scratch::new("cost", "page");
     let test = dir.join("cost.test.mjs");
     std::fs::write(&test, TEST).unwrap();
     let run = Command::new("node")
@@ -115,7 +116,6 @@ fn the_cost_page_says_what_a_landing_cost() {
         .arg(&test)
         .env("COST_TS", &cost_ts)
         .output();
-    let _ = std::fs::remove_dir_all(&dir);
     let output = match run {
         Ok(o) => o,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,

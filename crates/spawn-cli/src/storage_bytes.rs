@@ -759,17 +759,8 @@ mod shared_cache_tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-sb-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(tag: &str) -> crate::test_scratch::TestScratch {
+        crate::test_scratch::TestScratch::new("sb", tag)
     }
 
     type SharedCacheCase<'a> = (Option<&'a Path>, &'a [(&'a str, &'a str)], Vec<PathBuf>);
@@ -839,7 +830,6 @@ mod shared_cache_tests {
         for (root, pairs, expected) in cases {
             assert_eq!(build_cache_roots_for(*root, env_of(pairs)), *expected);
         }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -917,7 +907,6 @@ mod shared_cache_tests {
             ),
             vec![xdg, outside]
         );
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1008,6 +997,5 @@ mod shared_cache_tests {
         ] {
             assert!(keys.contains_key(k), "missing {k}");
         }
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

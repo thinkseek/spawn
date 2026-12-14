@@ -12,7 +12,7 @@ use spawn_core::command::CommandAction;
 use spawn_core::event::{CommandStep, EventKind};
 use spawn_core::id::{CommandId, TerminalName, WorkspaceId};
 use spawn_core::memory::MemoryStore;
-use spawn_core::port::{Launch, TerminalError, TerminalHost};
+use spawn_core::port::{TerminalError, TerminalHost};
 
 struct Flaky {
     inner: Arc<MemoryStore>,
@@ -33,9 +33,10 @@ impl Flaky {
 }
 
 impl TerminalHost for Flaky {
-    fn start(&self, launch: &Launch) -> Result<(), TerminalError> {
-        self.inner.start(launch)
-    }
+    spawn_core::delegate_terminal_host!(
+        inner;
+        start, send_keys, is_alive, read_from, write_new, terminate
+    );
     fn stage_text(
         &self,
         t: &TerminalName,
@@ -54,17 +55,6 @@ impl TerminalHost for Flaky {
         }
         self.inner.submit_staged(t, w)
     }
-    fn send_keys(
-        &self,
-        t: &TerminalName,
-        w: &WorkspaceId,
-        keys: &[&str],
-    ) -> Result<(), TerminalError> {
-        self.inner.send_keys(t, w, keys)
-    }
-    fn is_alive(&self, t: &TerminalName, w: &WorkspaceId) -> Result<bool, TerminalError> {
-        self.inner.is_alive(t, w)
-    }
     fn capture_tail(
         &self,
         t: &TerminalName,
@@ -79,20 +69,6 @@ impl TerminalHost for Flaky {
             return Err(TerminalError("capture-pane failed: timed out".to_string()));
         }
         self.inner.capture_tail(t, w, lines)
-    }
-    fn read_from(
-        &self,
-        w: &WorkspaceId,
-        path: &str,
-        offset: u64,
-    ) -> Result<Option<Vec<u8>>, TerminalError> {
-        self.inner.read_from(w, path, offset)
-    }
-    fn write_new(&self, w: &WorkspaceId, path: &str, bytes: &[u8]) -> Result<bool, TerminalError> {
-        self.inner.write_new(w, path, bytes)
-    }
-    fn terminate(&self, t: &TerminalName, w: &WorkspaceId) -> Result<(), TerminalError> {
-        self.inner.terminate(t, w)
     }
 }
 
@@ -220,59 +196,50 @@ impl Rig {
 }
 
 #[test]
-fn a_start_survives_one_refused_capture() {
-    let mut rig = Rig::new();
-    rig.host.refuse_captures.store(1, Ordering::SeqCst);
-    rig.start("do the task");
-    let (ok, err) = rig.finished(1);
-    assert!(ok, "{err}");
-    assert_eq!(rig.typed("do the task"), 1);
-    assert!(!rig.ended());
+fn start_and_input_survive_single_refused_capture_or_staging() {
+    for refuse_stages in [false, true] {
+        let mut rig = Rig::new();
+        let target = if refuse_stages {
+            &rig.host.refuse_stages
+        } else {
+            &rig.host.refuse_captures
+        };
+        target.store(1, Ordering::SeqCst);
+        rig.start("do the task");
+        let (ok, err) = rig.finished(1);
+        assert!(ok, "{err}");
+        assert_eq!(rig.typed("do the task"), 1);
+        assert!(!rig.ended());
+        if refuse_stages {
+            assert_eq!(
+                rig.steps(1)
+                    .iter()
+                    .filter(|s| **s == CommandStep::Typing)
+                    .count(),
+                1
+            );
+        }
+
+        let mut rig = Rig::new();
+        rig.start("");
+        let target = if refuse_stages {
+            &rig.host.refuse_stages
+        } else {
+            &rig.host.refuse_captures
+        };
+        target.store(1, Ordering::SeqCst);
+        rig.input("key_input", "delete the old table");
+        let (ok, err) = rig.finished(2);
+        assert!(ok, "{err}");
+        assert_eq!(rig.typed("delete the old table"), 1);
+        if refuse_stages {
+            assert_eq!(rig.steps(2), [CommandStep::Typing, CommandStep::Typed]);
+        }
+    }
 }
 
 #[test]
-fn a_start_survives_one_refused_staging() {
-    let mut rig = Rig::new();
-    rig.host.refuse_stages.store(1, Ordering::SeqCst);
-    rig.start("do the task");
-    let (ok, err) = rig.finished(1);
-    assert!(ok, "{err}");
-    assert_eq!(rig.typed("do the task"), 1);
-    assert_eq!(
-        rig.steps(1)
-            .iter()
-            .filter(|s| **s == CommandStep::Typing)
-            .count(),
-        1
-    );
-    assert!(!rig.ended());
-}
-
-#[test]
-fn an_input_survives_one_refused_capture() {
-    let mut rig = Rig::new();
-    rig.start("");
-    rig.host.refuse_captures.store(1, Ordering::SeqCst);
-    rig.input("key_input", "delete the old table");
-    let (ok, err) = rig.finished(2);
-    assert!(ok, "{err}");
-    assert_eq!(rig.typed("delete the old table"), 1);
-}
-
-#[test]
-fn an_input_survives_one_refused_staging() {
-    let mut rig = Rig::new();
-    rig.start("");
-    rig.host.refuse_stages.store(1, Ordering::SeqCst);
-    rig.input("key_input", "delete the old table");
-    let (ok, err) = rig.finished(2);
-    assert!(ok, "{err}");
-    assert_eq!(rig.typed("delete the old table"), 1);
-    assert_eq!(rig.steps(2), [CommandStep::Typing, CommandStep::Typed]);
-}
-
-#[test]
-fn an_input_refused_before_typing_is_not_ready_and_says_nothing_typed() {
+fn persistent_refusals_and_dead_terminal_fail_closed() {
     let mut rig = Rig::new();
     rig.start("");
     rig.host.refuse_stages.store(100, Ordering::SeqCst);
@@ -282,17 +249,13 @@ fn an_input_refused_before_typing_is_not_ready_and_says_nothing_typed() {
         !ok && err.contains(PANE_NOT_READY) && !err.contains(MAY_HAVE_TYPED),
         "{err}"
     );
-    assert!(rig.steps(2).is_empty());
-    assert_eq!(rig.typed("delete the old table"), 0);
+    assert!(rig.steps(2).is_empty() && rig.typed("delete the old table") == 0);
     rig.host.refuse_stages.store(0, Ordering::SeqCst);
     rig.input("key_again", "delete the old table");
     let (ok, err) = rig.finished(3);
     assert!(ok, "{err}");
     assert_eq!(rig.typed("delete the old table"), 1);
-}
 
-#[test]
-fn an_input_whose_captures_keep_failing_is_not_ready() {
     let mut rig = Rig::new();
     rig.start("");
     rig.host.refuse_captures.store(100, Ordering::SeqCst);
@@ -303,22 +266,15 @@ fn an_input_whose_captures_keep_failing_is_not_ready() {
         "{err}"
     );
     assert!(rig.steps(2).is_empty());
-}
 
-#[test]
-fn a_start_whose_terminal_is_gone_fails_at_once() {
     let mut rig = Rig::new();
     rig.host.die.store(true, Ordering::SeqCst);
     rig.start("do the task");
     let (ok, err) = rig.finished(1);
     assert!(!ok && err.contains("terminal disappeared"), "{err}");
     assert_eq!(rig.host.captures.load(Ordering::SeqCst), 1);
-    assert!(rig.ended());
-    assert_eq!(rig.typed("do the task"), 0);
-}
+    assert!(rig.ended() && rig.typed("do the task") == 0);
 
-#[test]
-fn an_input_whose_terminal_is_gone_fails_at_once() {
     let mut rig = Rig::new();
     rig.start("");
     rig.host

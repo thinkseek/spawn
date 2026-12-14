@@ -15,18 +15,7 @@ use std::time::{Duration, Instant};
 
 const MIB: u64 = 1_048_576;
 
-struct Scratch(PathBuf);
-impl std::ops::Deref for Scratch {
-    type Target = PathBuf;
-    fn deref(&self) -> &PathBuf {
-        &self.0
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::test_scratch::TestScratch as Scratch;
 
 fn answer() -> Map<String, Value> {
     Map::from_iter([

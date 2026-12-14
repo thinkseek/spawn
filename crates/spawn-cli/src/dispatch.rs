@@ -146,7 +146,7 @@ fn deserialize_dispatch_command_state<'de, D: serde::Deserializer<'de>>(
     })
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct Facts {
     pub(crate) session_id: String,
     pub(crate) agent_id: String,
@@ -1720,12 +1720,12 @@ pub(crate) fn merge_main_before(
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::{
-        BridgeWatch, DispatchCommandState, Facts, Sent, decide, decide_with, decide_with_deferred,
+        BridgeWatch, Facts, Sent, decide, decide_with, decide_with_deferred,
         deferred_follow_up_sessions, idle_drain_wake_ms, job_items, step,
     };
     use crate::deliver::{PausedMission, Work};
     use spawn_core::command::CommandAction;
-    use spawn_core::event::{ModelProfile, SessionSeq};
+    use spawn_core::event::SessionSeq;
     use spawn_core::observation::{Ambiguity, Confidence, Observation, SemanticState};
     use spawn_core::time::Timestamp;
     use std::collections::BTreeSet;
@@ -1753,29 +1753,13 @@ mod tests {
             live: true,
             execution_id: Some("exec_5".into()),
             watch: BridgeWatch::Watched,
-            end_cause: None,
             observation: Some(obs),
             observation_event_id: Some(100),
             observation_at_ms: Some(NOW - 1_000),
             evidence_seq: Some(9),
             episode: Some(7),
-            stops: Vec::new(),
-            command_state: DispatchCommandState::Idle,
-            dispatched: Vec::new(),
-            told: BTreeSet::new(),
-            last_delivery: None,
-            model: ModelProfile::Default,
-            resumed_young: 0,
-            failed_resume: None,
             turn_ended: true,
-            turn_seq: None,
-            checkpoint: None,
-            charter: None,
-            jobs: Vec::new(),
-            recovered: None,
-            engine: None,
-            model_label: None,
-            last_liveness_recovery_ms: None,
+            ..Facts::default()
         }
     }
 

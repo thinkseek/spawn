@@ -56,13 +56,20 @@ fn feed(v: &Value, cursor: &mut LineCursor) -> spawn_core::driver::LineFacts {
     gemini_line(&v.to_string(), cursor)
 }
 
+const YOLO: &[&str] = &["--approval-mode", "yolo", "--skip-trust"];
+
+fn with_yolo<'a>(prefix: &[&'a str]) -> Vec<&'a str> {
+    [prefix, YOLO].concat()
+}
+
 #[test]
-fn registry_registers_gemini_as_fourth_driver_with_sandbox_traits() {
-    assert_eq!(drivers().len(), 4);
-    assert_eq!(drivers()[3].id(), GEMINI_ID);
+fn registry_launch_args_env_and_version_contracts() {
+    assert_eq!((drivers().len(), drivers()[3].id()), (4, GEMINI_ID));
     let reg = driver(GEMINI_ID).expect("gemini registered");
-    assert_eq!(reg.id(), "gemini");
-    assert_eq!(reg.title(), GEMINI_TITLE);
+    assert_eq!(
+        (reg.id(), reg.title(), GEMINI_HOME),
+        ("gemini", "Gemini CLI", ".gemini")
+    );
     assert_eq!(GEMINI_TITLE, "Gemini CLI");
     assert_eq!(
         reg.traits(),
@@ -72,7 +79,6 @@ fn registry_registers_gemini_as_fourth_driver_with_sandbox_traits() {
             guard: Guard::Sandbox,
         }
     );
-    assert_eq!(GEMINI_HOME, ".gemini");
     assert_eq!(reg.spec().id, GEMINI_SPEC.id);
     assert!(driver("GEMINI").is_none() && driver("Gemini").is_none());
     assert_eq!(driver("gemini").map(AgentDriver::id), Some("gemini"));
@@ -85,16 +91,7 @@ fn registry_registers_gemini_as_fourth_driver_with_sandbox_traits() {
         NativeSessionHook::Reported { .. }
     ));
     assert_eq!(reg.reported_session("{}"), None);
-}
 
-const YOLO: &[&str] = &["--approval-mode", "yolo", "--skip-trust"];
-
-fn with_yolo<'a>(prefix: &[&'a str]) -> Vec<&'a str> {
-    [prefix, YOLO].concat()
-}
-
-#[test]
-fn launch_builds_fresh_and_resume_args_with_unattended_flags() {
     let home = gemini_home();
     let fresh = GeminiDriver.launch(
         &home,
@@ -142,7 +139,7 @@ fn launch_builds_fresh_and_resume_args_with_unattended_flags() {
 }
 
 #[test]
-fn gemini_arguments_drop_unsafe_model_and_resume_tokens() {
+fn gemini_args_safety_and_env_contracts() {
     assert_eq!(
         gemini_arguments(Some("--evil-model"), Some("--danger-id")),
         YOLO
@@ -155,7 +152,6 @@ fn gemini_arguments_drop_unsafe_model_and_resume_tokens() {
         gemini_arguments(Some("gemini-2.5-pro"), Some(UUID)),
         with_yolo(&["--resume", UUID, "--model", "gemini-2.5-pro"])
     );
-
     for bad in ["-o", "bad model", ""] {
         assert!(!is_safe_gemini_model(bad), "{bad:?}");
     }
@@ -176,10 +172,7 @@ fn gemini_arguments_drop_unsafe_model_and_resume_tokens() {
     for good in [UUID, "session_123", "ABC-DEF_012"] {
         assert!(is_safe_gemini_session_id(good), "{good:?}");
     }
-}
 
-#[test]
-fn env_allowlist_strips_secrets_control_chars_and_dedupes() {
     for blocked in [
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
@@ -190,20 +183,19 @@ fn env_allowlist_strips_secrets_control_chars_and_dedupes() {
     for allowed in ["HOME", "TERM"] {
         assert!(GEMINI_ENV_ALLOWLIST.contains(&allowed));
     }
-    let filtered = filter_gemini_env(&[
-        ("GEMINI_API_KEY", "AIzaSy-secret-key-value"),
-        ("GOOGLE_API_KEY", "AIzaSy-another-secret"),
-        ("AWS_SECRET_ACCESS_KEY", "topsecret"),
-        ("HOME", " /home/u "),
-        ("TERM", "xterm-256color"),
-        ("PATH", "/usr/bin:/bin"),
-        ("HOME", "/home/other"),
-        ("NO_COLOR", ""),
-        ("LANG", "bad\nlang"),
-        ("TMPDIR", "/tmp\revil"),
-    ]);
     assert_eq!(
-        filtered,
+        filter_gemini_env(&[
+            ("GEMINI_API_KEY", "AIzaSy-secret-key-value"),
+            ("GOOGLE_API_KEY", "AIzaSy-another-secret"),
+            ("AWS_SECRET_ACCESS_KEY", "topsecret"),
+            ("HOME", " /home/u "),
+            ("TERM", "xterm-256color"),
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/home/other"),
+            ("NO_COLOR", ""),
+            ("LANG", "bad\nlang"),
+            ("TMPDIR", "/tmp\revil"),
+        ]),
         vec![
             ("HOME".to_string(), "/home/other".to_string()),
             ("TERM".to_string(), "xterm-256color".to_string()),
@@ -213,7 +205,7 @@ fn env_allowlist_strips_secrets_control_chars_and_dedupes() {
 }
 
 #[test]
-fn transcript_paths_scan_dir_and_chat_filename_recognition() {
+fn paths_reported_session_start_command_and_version_contracts() {
     let home = gemini_home();
     let gemini = driver(GEMINI_ID).expect("gemini registered");
     assert_eq!(
@@ -256,11 +248,7 @@ fn transcript_paths_scan_dir_and_chat_filename_recognition() {
     ] {
         assert_eq!(is_gemini_chat_filename(&name, id), ok, "{name}");
     }
-}
 
-#[test]
-fn reported_session_extracts_stream_init_chat_metadata_and_plain_text() {
-    let gemini = driver(GEMINI_ID).expect("gemini registered");
     for line in [
         json!({"type":"init","timestamp":"2026-12-06T10:00:00.000Z","session_id":UUID,"model":"gemini-2.5-pro"}).to_string(),
         format!(r#"{{"sessionId":"{UUID}","projectHash":"slug","startTime":"2026-12-06T10:00:00.000Z"}}"#),
@@ -277,6 +265,37 @@ fn reported_session_extracts_stream_init_chat_metadata_and_plain_text() {
     ] {
         assert_eq!(gemini.reported_session(bad), None, "{bad}");
     }
+
+    let raw =
+        r#"{"type":"start","engine":"gemini","prompt":"do the work","parent_session_id":null}"#;
+    let action: CommandAction = serde_json::from_str(raw).expect("gemini start parses");
+    assert!(
+        matches!(&action, CommandAction::Start { engine, prompt, .. } if engine == "gemini" && prompt == "do the work")
+    );
+    assert_eq!(serde_json::to_string(&action).expect("serialize"), raw);
+    let defaulted: CommandAction =
+        serde_json::from_str(r#"{"type":"start","prompt":"x"}"#).expect("default");
+    assert!(matches!(defaulted, CommandAction::Start { ref engine, .. } if engine == "claude"));
+    let text = serde_json::from_str::<CommandAction>(
+        r#"{"type":"start","engine":"geminix","prompt":"x"}"#,
+    )
+    .expect_err("unknown engine")
+    .to_string();
+    assert!(
+        text.contains("unknown engine geminix") && text.contains("gemini"),
+        "{text}"
+    );
+
+    for (input, expected) in [
+        ("gemini-cli 0.32.0\n", Some("0.32.0")),
+        ("0.32.0", Some("0.32.0")),
+        ("gemini version v1.2.3 (abc)", Some("1.2.3")),
+        ("no version here", None),
+    ] {
+        assert_eq!(GeminiDriver::version(input).as_deref(), expected, "{input}");
+    }
+    assert!(GEMINI_TESTED.is_empty());
+    assert!(!GeminiDriver::version_tested("0.32.0"));
 }
 
 #[test]
@@ -467,22 +486,19 @@ fn chat_jsonl_records_parse_messages_tool_calls_usage_and_patches() {
 }
 
 #[test]
-fn screen_classification_covers_ready_drafted_busy_permission_trust_error() {
+fn screen_excerpt_dialog_and_hard_block_contracts() {
     let gemini = driver(GEMINI_ID).expect("gemini registered");
     let ready = "Fixed the parser.\n\n> Type your message or @path/to/file\n~/workspaces/agent_gemini  main  gemini-2.5-pro  context 12% used\n";
     assert_eq!(gemini.read_screen(ready).state, ScreenState::Ready);
-
     let permission = "Action Required\nShell\nAllow Gemini to run the following command:\n$ cargo test\n\n○ Allow once\n● Allow for this session\n  Allow this command for all future sessions\n  No, suggest changes (esc)\n";
     let reading = read_gemini_screen(permission);
     assert_eq!(reading.state, ScreenState::Permission);
     assert!(
         reading.evidence.contains("Allow once") || reading.evidence.contains("Action Required")
     );
-
     let trust = "Do you trust the files in this folder?\nTrusting a folder allows Gemini CLI to load its local configurations.\n\n○ Trust folder (agent_gemini)\n○ Trust parent folder (/workspaces)\n○ Don't trust\n";
     assert!(is_gemini_trust_dialog(trust));
     assert_eq!(gemini.startup_answer(trust), None);
-
     for (pane, state) in [
         (ready, ScreenState::Ready),
         (
@@ -503,10 +519,7 @@ fn screen_classification_covers_ready_drafted_busy_permission_trust_error() {
     ] {
         assert_eq!(read_gemini_screen(pane).state, state, "{pane:?}");
     }
-}
 
-#[test]
-fn excerpt_masking_removes_account_and_gemini_secrets_but_keeps_paths() {
     let raw = "\
 Account: user@example.invalid (Pro)\n\
 GEMINI_API_KEY=AIzaSyA1234567890abcdefghijklmnopqrstuvw\n\
@@ -528,19 +541,15 @@ checking disk-usage and ok output\n";
         masked.contains("disk-usage") && masked.contains("checking"),
         "{masked}"
     );
-    assert_eq!(
-        driver(GEMINI_ID).expect("gemini").excerpt_source(raw),
-        masked
-    );
+    assert_eq!(gemini.excerpt_source(raw), masked);
 }
 
 #[test]
-fn dialog_hard_block_and_start_refusal_tables_are_fail_closed() {
+fn gemini_dialog_and_hard_block_contracts() {
     let gemini = driver(GEMINI_ID).expect("gemini registered");
     assert!(!GEMINI_DIALOG_RULES.is_empty() && !GEMINI_HARD_BLOCK_RULES.is_empty());
     assert_eq!(gemini.dialog_rules(), GEMINI_DIALOG_RULES);
     assert_eq!(gemini.hard_block_rules(), GEMINI_HARD_BLOCK_RULES);
-
     let choices = strings(&[
         "Allow once",
         "Allow for this session",
@@ -561,8 +570,7 @@ fn dialog_hard_block_and_start_refusal_tables_are_fail_closed() {
         table_answer("gemini", &perm, &ws()),
         Answer::Escalate(_)
     ));
-
-    let trust = Dialog {
+    let trust_d = Dialog {
         rule: Some("folder_trust"),
         kind: "trust",
         cursor: Some("Trust folder (agent_gemini)"),
@@ -573,10 +581,9 @@ fn dialog_hard_block_and_start_refusal_tables_are_fail_closed() {
         ]),
     };
     assert!(matches!(
-        gemini.dialog_answer(&trust, &ws()),
+        gemini.dialog_answer(&trust_d, &ws()),
         Answer::Escalate(_)
     ));
-
     for rule in ["permission_prompt", "loop_detection", "unknown_gemini_rule"] {
         let dialog = Dialog {
             rule: Some(rule),
@@ -590,21 +597,27 @@ fn dialog_hard_block_and_start_refusal_tables_are_fail_closed() {
             "{rule}"
         );
     }
-
-    for (line, expected) in [
+    for (driver_id, line, expected) in [
         (
+            Some("gemini"),
             "Error: Please set the GEMINI_API_KEY environment variable",
             Some("login required"),
         ),
-        ("429 RESOURCE_EXHAUSTED for model", Some("quota reached")),
-        ("Rate limit exceeded, retry later", Some("rate limit")),
-        ("everything fine at the prompt", None),
+        (
+            Some("gemini"),
+            "429 RESOURCE_EXHAUSTED for model",
+            Some("quota reached"),
+        ),
+        (
+            Some("gemini"),
+            "Rate limit exceeded, retry later",
+            Some("rate limit"),
+        ),
+        (Some("gemini"), "quota exceeded", Some("quota reached")),
+        (Some("gemini"), "everything fine at the prompt", None),
+        (None, "Please run /login", Some("login required")),
     ] {
-        assert_eq!(
-            hard_block_for(Some("gemini"), line, &[]),
-            expected,
-            "{line}"
-        );
+        assert_eq!(hard_block_for(driver_id, line, &[]), expected, "{line}");
     }
     let why = gemini
         .start_refusal("Error: When using Gemini API, you must specify the GEMINI_API_KEY environment variable.")
@@ -614,77 +627,4 @@ fn dialog_hard_block_and_start_refusal_tables_are_fail_closed() {
         "{why}"
     );
     assert!(gemini.start_refusal("Ready.\n> ").is_none());
-}
-
-#[test]
-fn start_command_accepts_gemini_through_the_registry_allowlist() {
-    let raw =
-        r#"{"type":"start","engine":"gemini","prompt":"do the work","parent_session_id":null}"#;
-    let action: CommandAction = serde_json::from_str(raw).expect("gemini start parses");
-    assert!(
-        matches!(&action, CommandAction::Start { engine, prompt, .. } if engine == "gemini" && prompt == "do the work")
-    );
-    assert_eq!(serde_json::to_string(&action).expect("serialize"), raw);
-
-    let defaulted: CommandAction =
-        serde_json::from_str(r#"{"type":"start","prompt":"x"}"#).expect("default");
-    assert!(matches!(defaulted, CommandAction::Start { ref engine, .. } if engine == "claude"));
-
-    let text = serde_json::from_str::<CommandAction>(
-        r#"{"type":"start","engine":"geminix","prompt":"x"}"#,
-    )
-    .expect_err("unknown engine")
-    .to_string();
-    assert!(
-        text.contains("unknown engine geminix") && text.contains("gemini"),
-        "{text}"
-    );
-}
-
-#[test]
-fn version_helper_parses_cli_output_and_claims_no_live_tested_minor_yet() {
-    for (input, expected) in [
-        ("gemini-cli 0.32.0\n", Some("0.32.0")),
-        ("0.32.0", Some("0.32.0")),
-        ("gemini version v1.2.3 (abc)", Some("1.2.3")),
-        ("no version here", None),
-    ] {
-        assert_eq!(GeminiDriver::version(input).as_deref(), expected, "{input}");
-    }
-    assert!(GEMINI_TESTED.is_empty());
-    assert!(!GeminiDriver::version_tested("0.32.0"));
-}
-
-#[test]
-fn three_hook_contract_holds_for_every_registered_driver_including_gemini() {
-    let exec = ExecutionId::for_command(CommandId(77));
-    for d in drivers() {
-        let spec = d.spec();
-        assert_eq!(d.id(), spec.id);
-        assert_eq!(d.title(), spec.title);
-        assert_eq!(d.traits(), spec.traits);
-        assert_eq!(d.tested_versions(), spec.tested_versions);
-        let hook = d.session_binding();
-        assert_eq!(hook.binding(), spec.traits.session, "{}", d.id());
-        match spec.traits.session {
-            SessionBinding::Assigned => {
-                assert!(matches!(hook, NativeSessionHook::Assigned { .. }));
-                assert!(d.new_session_id(&exec).is_some());
-                assert_eq!(d.reported_session("{}"), None);
-            }
-            SessionBinding::Reported => {
-                assert!(matches!(hook, NativeSessionHook::Reported { .. }));
-                assert_eq!(d.new_session_id(&exec), None);
-            }
-        }
-    }
-    assert_eq!(driver(GEMINI_ID).unwrap().spec().id, GEMINI_SPEC.id);
-    assert_eq!(
-        hard_block_for(Some("gemini"), "quota exceeded", &[]),
-        Some("quota reached")
-    );
-    assert_eq!(
-        hard_block_for(None, "Please run /login", &[]),
-        Some("login required")
-    );
 }

@@ -103,19 +103,23 @@ pub(crate) enum CasError {
     },
 }
 
+macro_rules! cas_pair_ctors {
+    ($($fn_name:ident => $var:ident { $f1:ident, $f2:ident }),* $(,)?) => {
+        impl CasError {
+            $(fn $fn_name($f1: impl Into<String>, $f2: impl Into<String>) -> Self {
+                Self::$var { $f1: $f1.into(), $f2: $f2.into() }
+            })*
+        }
+    };
+}
+cas_pair_ctors! {
+    invalid_path => InvalidPath { path, reason },
+    invalid_key => InvalidKey { key, reason },
+    manifest => ManifestIntegrity { snapshot_key, reason },
+    fm_graph => FmGraphIntegrity { fm_graph_key, reason },
+    unsafe_target => UnsafeRestoreTarget { path, reason },
+}
 impl CasError {
-    fn invalid_path(path: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self::InvalidPath {
-            path: path.into(),
-            reason: reason.into(),
-        }
-    }
-    fn invalid_key(key: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self::InvalidKey {
-            key: key.into(),
-            reason: reason.into(),
-        }
-    }
     fn missing(key: impl Into<String>, affected: &[String]) -> Self {
         Self::MissingObject {
             key: key.into(),
@@ -148,26 +152,8 @@ impl CasError {
             affected_paths: affected.to_vec(),
         }
     }
-    fn manifest(snapshot_key: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self::ManifestIntegrity {
-            snapshot_key: snapshot_key.into(),
-            reason: reason.into(),
-        }
-    }
-    fn fm_graph(fm_graph_key: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self::FmGraphIntegrity {
-            fm_graph_key: fm_graph_key.into(),
-            reason: reason.into(),
-        }
-    }
     fn fm_consistency(reason: impl Into<String>) -> Self {
         Self::FmGraphConsistency {
-            reason: reason.into(),
-        }
-    }
-    fn unsafe_target(path: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self::UnsafeRestoreTarget {
-            path: path.into(),
             reason: reason.into(),
         }
     }
@@ -3413,13 +3399,17 @@ pub(super) fn prepare_source_for_bundle(
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
-    use std::sync::Arc;
-    use std::thread;
+    use std::{sync::Arc, thread};
+
+    macro_rules! assert_err {
+        ($expr:expr, $pat:pat $(if $guard:expr)?) => {
+            assert!(matches!($expr, Err($pat) $(if $guard)?));
+        };
+    }
 
     struct TempDir {
         path: PathBuf,
     }
-
     impl TempDir {
         fn new(label: &str) -> Self {
             use std::os::unix::fs::DirBuilderExt;
@@ -3433,7 +3423,7 @@ mod tests {
                 let cand = root.join(format!("sp-cas-{label}-{}-{seq}", std::process::id()));
                 match fs::DirBuilder::new().mode(0o700).create(&cand) {
                     Ok(()) => return Self { path: cand },
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(e) => panic!("create temp dir {}: {e}", cand.display()),
                 }
             }
@@ -3443,7 +3433,6 @@ mod tests {
             &self.path
         }
     }
-
     impl Drop for TempDir {
         fn drop(&mut self) {
             make_tree_writable_best_effort(&self.path);
@@ -3462,59 +3451,70 @@ mod tests {
         set_file_mtime(&f, mtime_ns, path).unwrap();
     }
 
-    fn sample_fm_graph() -> FmGraphSnapshot {
+    fn fm_feat(id: &str, files: Vec<(&str, FileAssocStatus)>) -> FmFeature {
+        FmFeature {
+            id: id.into(),
+            title: id.into(),
+            summary: None,
+            parent_id: None,
+            files: files
+                .into_iter()
+                .map(|(p, status)| FmFileAssoc {
+                    path: p.into(),
+                    status,
+                })
+                .collect(),
+            provenance: Vec::new(),
+        }
+    }
+
+    fn fm_rel(from: &str, to: &str) -> FmRelation {
+        FmRelation {
+            from: from.into(),
+            to: to.into(),
+            kind: RelationKind::DependsOn,
+        }
+    }
+
+    fn fm_graph(features: Vec<FmFeature>, relations: Vec<FmRelation>) -> FmGraphSnapshot {
         FmGraphSnapshot {
             schema_version: SCHEMA_VERSION.into(),
-            features: vec![
-                FmFeature {
-                    id: "storage-core".into(),
-                    title: "Recoverable CAS Core".into(),
-                    summary: Some("Deterministic keys and blobs".into()),
-                    parent_id: None,
-                    files: vec![
-                        FmFileAssoc {
-                            path: "src/lib.rs".into(),
-                            status: FileAssocStatus::Present,
-                        },
-                        FmFileAssoc {
-                            path: "docs/external.md".into(),
-                            status: FileAssocStatus::External,
-                        },
-                    ],
-                    provenance: vec![FmProvenanceRef {
-                        kind: "objective".into(),
-                        reference: "objective:4/559".into(),
-                        title: Some("Recoverable storage keys".into()),
-                        url: None,
-                    }],
-                },
-                FmFeature {
-                    id: "cli-layer".into(),
-                    title: "CLI Subcommand".into(),
-                    summary: None,
-                    parent_id: Some("storage-core".into()),
-                    files: vec![FmFileAssoc {
-                        path: "bin/run.sh".into(),
-                        status: FileAssocStatus::Present,
-                    }],
-                    provenance: Vec::new(),
-                },
+            features,
+            relations,
+            boundaries: FmBoundaries::default(),
+        }
+    }
+
+    fn sample_fm_graph() -> FmGraphSnapshot {
+        let mut core = fm_feat(
+            "storage-core",
+            vec![
+                ("src/lib.rs", FileAssocStatus::Present),
+                ("docs/external.md", FileAssocStatus::External),
             ],
-            relations: vec![FmRelation {
-                from: "cli-layer".into(),
-                to: "storage-core".into(),
-                kind: RelationKind::DependsOn,
-            }],
+        );
+        core.title = "Recoverable CAS Core".into();
+        core.summary = Some("Deterministic keys and blobs".into());
+        core.provenance.push(FmProvenanceRef {
+            kind: "objective".into(),
+            reference: "objective:4/559".into(),
+            title: Some("Recoverable storage keys".into()),
+            url: None,
+        });
+        let mut cli = fm_feat("cli-layer", vec![("bin/run.sh", FileAssocStatus::Present)]);
+        cli.title = "CLI Subcommand".into();
+        cli.parent_id = Some("storage-core".into());
+        FmGraphSnapshot {
             boundaries: FmBoundaries {
                 include_roots: vec!["src".into(), "bin".into()],
                 exclude_globs: vec!["target/**".into()],
             },
+            ..fm_graph(vec![core, cli], vec![fm_rel("cli-layer", "storage-core")])
         }
     }
 
     #[test]
     fn cas_determinism_identity_chunking_and_round_trip_contract() {
-        // Domain-separated keys & logical IDs
         let data = b"hello recoverable storage";
         let (bk, ck, sk) = (
             blob_key(data),
@@ -3541,7 +3541,6 @@ mod tests {
 
     #[test]
     fn cas_cross_store_determinism_and_round_trip_contract() {
-        // Cross-store determinism + FM graph permutation invariance
         let (src, st_a, st_b, out_dir, fm_dir) = (
             TempDir::new("rt-src"),
             TempDir::new("rt-a"),
@@ -3557,15 +3556,14 @@ mod tests {
         );
         let all_bytes: Vec<u8> = (0u8..=255).collect();
         let large: Vec<u8> = (0..3500).map(|i| u8::try_from(i % 251).unwrap()).collect();
-        write_meta(&src.path().join("empty.bin"), b"", 0o644, file_mt);
-        write_meta(&src.path().join("src/lib.rs"), &all_bytes, 0o644, file_mt);
-        write_meta(&src.path().join("bin/run.sh"), &large, 0o755, pre_mt);
-        write_meta(
-            &src.path().join("ro_dir/secret.txt"),
-            b"readonly",
-            0o444,
-            file_mt,
-        );
+        for (rel, data, mode, mt) in [
+            ("empty.bin", &b""[..], 0o644, file_mt),
+            ("src/lib.rs", &all_bytes, 0o644, file_mt),
+            ("bin/run.sh", &large, 0o755, pre_mt),
+            ("ro_dir/secret.txt", b"readonly", 0o444, file_mt),
+        ] {
+            write_meta(&src.path().join(rel), data, mode, mt);
+        }
         fs::create_dir_all(src.path().join("empty/deep")).unwrap();
         create_symlink("../src/lib.rs", &src.path().join("bin/lib_link")).unwrap();
         set_path_mtime_nofollow(&src.path().join("bin/lib_link"), sym_mt).unwrap();
@@ -3573,15 +3571,15 @@ mod tests {
             set_path_mtime_nofollow(&src.path().join(rel), dir_mt).unwrap();
         }
         set_file_mode(&src.path().join("ro_dir"), 0o555).unwrap();
-
         let graph = sample_fm_graph();
         let mut perm = graph.clone();
         perm.features.reverse();
         perm.features[1].files.reverse();
         assert_eq!(fm_graph_key(&graph).unwrap(), fm_graph_key(&perm).unwrap());
-
-        let cas_a = CasStore::open_with_chunk_size(st_a.path(), 1024).unwrap();
-        let cas_b = CasStore::open_with_chunk_size(st_b.path(), 1024).unwrap();
+        let (cas_a, cas_b) = (
+            CasStore::open_with_chunk_size(st_a.path(), 1024).unwrap(),
+            CasStore::open_with_chunk_size(st_b.path(), 1024).unwrap(),
+        );
         let snap_a = cas_a
             .create_snapshot(src.path(), Some(&graph), None)
             .unwrap();
@@ -3597,18 +3595,13 @@ mod tests {
             ),
             (&snap_b.snapshot_key, &snap_b.fm_graph_key, 4)
         );
-        let verified = cas_a.verify_snapshot(&snap_a.snapshot_key).unwrap();
+        let v = cas_a.verify_snapshot(&snap_a.snapshot_key).unwrap();
         assert_eq!(
-            (
-                verified.chunks_verified,
-                verified.symlinks_verified,
-                verified.features_verified
-            ),
+            (v.chunks_verified, v.symlinks_verified, v.features_verified),
             (4, 1, 2)
         );
-
-        let restored_tree = out_dir.path().join("tree");
-        let restored_fm = fm_dir.path().join("fm.json");
+        let (restored_tree, restored_fm) =
+            (out_dir.path().join("tree"), fm_dir.path().join("fm.json"));
         let restored = cas_a
             .restore_snapshot(&snap_a.snapshot_key, &restored_tree, Some(&restored_fm))
             .unwrap();
@@ -3634,38 +3627,35 @@ mod tests {
         [pre_mt, sym_mt, dir_mt]: [i128; 3],
         expected_fm_key: Option<&str>,
     ) {
-        assert_eq!(fs::read(restored_tree.join("empty.bin")).unwrap(), b"");
-        assert_eq!(
-            fs::read(restored_tree.join("src/lib.rs")).unwrap(),
-            all_bytes
-        );
-        assert_eq!(fs::read(restored_tree.join("bin/run.sh")).unwrap(), large);
+        for (rel, want) in [
+            ("empty.bin", &b""[..]),
+            ("src/lib.rs", all_bytes),
+            ("bin/run.sh", large),
+        ] {
+            assert_eq!(fs::read(restored_tree.join(rel)).unwrap(), want);
+        }
         assert_eq!(
             fs::read_link(restored_tree.join("bin/lib_link")).unwrap(),
             PathBuf::from("../src/lib.rs")
         );
-        assert_eq!(
-            extract_mode(&fs::symlink_metadata(restored_tree.join("ro_dir")).unwrap()),
-            0o555
-        );
-        assert_eq!(
-            extract_mode(&fs::symlink_metadata(restored_tree.join("ro_dir/secret.txt")).unwrap()),
-            0o444
-        );
-        assert_eq!(
-            extract_mtime_ns(&fs::symlink_metadata(restored_tree.join("bin/run.sh")).unwrap())
-                .unwrap(),
-            pre_mt
-        );
-        assert_eq!(
-            extract_mtime_ns(&fs::symlink_metadata(restored_tree.join("bin/lib_link")).unwrap())
-                .unwrap(),
-            sym_mt
-        );
-        for rel in ["empty/deep", "empty", "src", "bin", "ro_dir"] {
+        for (rel, mode) in [("ro_dir", 0o555), ("ro_dir/secret.txt", 0o444)] {
+            assert_eq!(
+                extract_mode(&fs::symlink_metadata(restored_tree.join(rel)).unwrap()),
+                mode
+            );
+        }
+        for (rel, mt) in [
+            ("bin/run.sh", pre_mt),
+            ("bin/lib_link", sym_mt),
+            ("empty/deep", dir_mt),
+            ("empty", dir_mt),
+            ("src", dir_mt),
+            ("bin", dir_mt),
+            ("ro_dir", dir_mt),
+        ] {
             assert_eq!(
                 extract_mtime_ns(&fs::symlink_metadata(restored_tree.join(rel)).unwrap()).unwrap(),
-                dir_mt
+                mt
             );
         }
         let r_graph: FmGraphSnapshot =
@@ -3676,9 +3666,8 @@ mod tests {
     #[test]
     fn cas_dedup_renames_delta_and_rollback_contract() {
         let file_mt = 1_750_000_111_222_333_444_i128;
-        let out_dir = TempDir::new("dup-out");
-        // Duplicates, renames, unix socket skipping, parentless delta restore, rollback guard, read-only open
-        let (dsrc, ds1, ds2) = (
+        let (out_dir, dsrc, ds1, ds2) = (
+            TempDir::new("dup-out"),
             TempDir::new("dup-src"),
             TempDir::new("dup-s1"),
             TempDir::new("dup-s2"),
@@ -3687,14 +3676,13 @@ mod tests {
             CasStore::open(ds1.path()).unwrap(),
             CasStore::open(ds2.path()).unwrap(),
         );
-        write_meta(&dsrc.path().join("dup_a.txt"), b"same", 0o644, file_mt);
-        write_meta(&dsrc.path().join("dup_b.txt"), b"same", 0o644, file_mt);
-        write_meta(
-            &dsrc.path().join("orig.txt"),
-            b"moved payload",
-            0o644,
-            file_mt,
-        );
+        for (rel, data) in [
+            ("dup_a.txt", &b"same"[..]),
+            ("dup_b.txt", b"same"),
+            ("orig.txt", b"moved payload"),
+        ] {
+            write_meta(&dsrc.path().join(rel), data, 0o644, file_mt);
+        }
         #[cfg(unix)]
         let _sock = std::os::unix::net::UnixListener::bind(dsrc.path().join("ctrl.sock")).unwrap();
         let s1 = c1.create_snapshot(dsrc.path(), None, None).unwrap();
@@ -3708,12 +3696,9 @@ mod tests {
             }]
         );
         let m1 = c1.load_and_verify_manifest(&s1.snapshot_key).unwrap();
-        let (ea, eb) = (
-            m1.entries.iter().find(|e| e.path == "dup_a.txt").unwrap(),
-            m1.entries.iter().find(|e| e.path == "dup_b.txt").unwrap(),
-        );
+        let ea = m1.entries.iter().find(|e| e.path == "dup_a.txt").unwrap();
+        let eb = m1.entries.iter().find(|e| e.path == "dup_b.txt").unwrap();
         assert!(ea.blob_key == eb.blob_key && ea.logical_file_id != eb.logical_file_id);
-
         fs::create_dir_all(dsrc.path().join("moved")).unwrap();
         fs::rename(
             dsrc.path().join("orig.txt"),
@@ -3725,26 +3710,22 @@ mod tests {
             .unwrap();
         assert_eq!((s2.renamed_count, s2.blobs_written), (1, 0));
         let m2 = c1.load_and_verify_manifest(&s2.snapshot_key).unwrap();
-        assert_eq!(
-            m2.entries
-                .iter()
-                .find(|e| e.path == "moved/renamed.txt")
-                .unwrap()
-                .renamed_from
-                .as_deref(),
-            Some("orig.txt")
+        let moved = m2
+            .entries
+            .iter()
+            .find(|e| e.path == "moved/renamed.txt")
+            .unwrap();
+        assert_eq!(moved.renamed_from.as_deref(), Some("orig.txt"));
+        let cp = |from: PathBuf, to: PathBuf| {
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(from, to).unwrap();
+        };
+        cp(
+            c1.snapshot_path(&s2.snapshot_key).unwrap(),
+            c2.snapshot_path(&s2.snapshot_key).unwrap(),
         );
-
-        // Delta-replicate only s2 + its blobs into c2 (without s1) and verify/restore
-        let dst_m = c2.snapshot_path(&s2.snapshot_key).unwrap();
-        fs::create_dir_all(dst_m.parent().unwrap()).unwrap();
-        fs::copy(c1.snapshot_path(&s2.snapshot_key).unwrap(), &dst_m).unwrap();
-        for e in &m2.entries {
-            if let Some(bk) = &e.blob_key {
-                let dst_b = c2.blob_path(bk).unwrap();
-                fs::create_dir_all(dst_b.parent().unwrap()).unwrap();
-                fs::copy(c1.blob_path(bk).unwrap(), &dst_b).unwrap();
-            }
+        for bk in m2.entries.iter().filter_map(|e| e.blob_key.as_deref()) {
+            cp(c1.blob_path(bk).unwrap(), c2.blob_path(bk).unwrap());
         }
         c2.verify_snapshot(&s2.snapshot_key).unwrap();
         let delta_out = out_dir.path().join("delta");
@@ -3755,16 +3736,15 @@ mod tests {
             b"moved payload"
         );
         assert!(!delta_out.join("ctrl.sock").exists());
-        assert!(matches!(
+        assert_err!(
             inspect_key_of(&dsrc.path().join("dup_a.txt"), None, 0),
-            Err(CasError::InvalidKey { .. })
-        ));
+            CasError::InvalidKey { .. }
+        );
     }
 
     #[test]
     fn cas_rollback_guard_and_read_only_open_contract() {
         let out_dir = TempDir::new("rb-out");
-        // Rollback guard & read-only open
         for created_root in [true, false] {
             let p = out_dir
                 .path()
@@ -3772,9 +3752,7 @@ mod tests {
             fs::create_dir_all(p.join("ro")).unwrap();
             fs::write(p.join("ro/part.txt"), b"x").unwrap();
             set_file_mode(&p.join("ro"), 0o555).unwrap();
-            {
-                let _g = RestoreRollbackGuard::new(p.clone(), created_root);
-            }
+            drop(RestoreRollbackGuard::new(p.clone(), created_root));
             if created_root {
                 assert!(!p.exists());
             } else {
@@ -3782,11 +3760,11 @@ mod tests {
             }
         }
         let untouched = TempDir::new("ro-empty");
-        assert!(matches!(
+        assert_err!(
             CasStore::open_read_only(untouched.path())
                 .verify_snapshot(&format!("{PREFIX_SNAPSHOT}{}", "0".repeat(64))),
-            Err(CasError::MissingObject { .. })
-        ));
+            CasError::MissingObject { .. }
+        );
         assert!(!untouched.path().join("fm-cas").exists());
     }
 
@@ -3815,66 +3793,60 @@ mod tests {
             .chunks[0]
             .chunk_key
             .clone();
-
-        // Bit-flip chunk, bit-flip blob (verify + write-once), missing blob
         let cp = cas.chunk_path(&chunk0_key).unwrap();
         let orig_c = fs::read(&cp).unwrap();
         let mut bad_c = orig_c.clone();
         bad_c[17] ^= 0x01;
         fs::write(&cp, &bad_c).unwrap();
-        assert!(
-            matches!(cas.verify_snapshot(&snap.snapshot_key), Err(CasError::CorruptedObject { ref key, ref affected_paths, .. }) if key == &chunk0_key && affected_paths.contains(&"big.bin".into()))
+        assert_err!(
+            cas.verify_snapshot(&snap.snapshot_key),
+            CasError::CorruptedObject { ref key, ref affected_paths, .. }
+                if key == &chunk0_key && affected_paths.contains(&"big.bin".into())
         );
         fs::write(&cp, &orig_c).unwrap();
-
         let bp = cas.blob_path(&small_key).unwrap();
         let orig_b = fs::read(&bp).unwrap();
         let mut bad_b = orig_b.clone();
         bad_b[0] ^= 0x80;
         fs::write(&bp, &bad_b).unwrap();
-        assert!(
-            matches!(cas.verify_snapshot(&snap.snapshot_key), Err(CasError::CorruptedObject { ref key, .. }) if key == &small_key)
-        );
-        assert!(matches!(
+        assert_err!(cas.verify_snapshot(&snap.snapshot_key), CasError::CorruptedObject { ref key, .. } if key == &small_key);
+        assert_err!(
             cas.create_snapshot(src.path(), None, None),
-            Err(CasError::CorruptedObject { .. })
-        ));
-        fs::remove_file(&bp).unwrap();
-        assert!(
-            matches!(cas.verify_snapshot(&snap.snapshot_key), Err(CasError::MissingObject { ref key, .. }) if key == &small_key)
+            CasError::CorruptedObject { .. }
         );
+        fs::remove_file(&bp).unwrap();
+        assert_err!(cas.verify_snapshot(&snap.snapshot_key), CasError::MissingObject { ref key, .. } if key == &small_key);
         fs::write(&bp, &orig_b).unwrap();
-
-        // Manifest tampering: trailing ws, unknown field, reordered entries
         let mp = cas.snapshot_path(&snap.snapshot_key).unwrap();
         let orig_m = fs::read(&mp).unwrap();
         let mut ws = orig_m.clone();
         ws.push(b'\n');
-        fs::write(&mp, &ws).unwrap();
-        assert!(matches!(
-            cas.verify_snapshot(&snap.snapshot_key),
-            Err(CasError::ManifestIntegrity { .. })
-        ));
-        assert!(matches!(
-            cas.create_snapshot(src.path(), None, None),
-            Err(CasError::CorruptedObject { .. })
-        ));
-        let mut val: Value = serde_json::from_slice(&orig_m).unwrap();
-        val.as_object_mut()
+        let mut inj: Value = serde_json::from_slice(&orig_m).unwrap();
+        inj.as_object_mut()
             .unwrap()
             .insert("injected".into(), json!("evil"));
-        fs::write(&mp, serde_json::to_vec(&val).unwrap()).unwrap();
-        assert!(matches!(
-            cas.verify_snapshot(&snap.snapshot_key),
-            Err(CasError::ManifestIntegrity { .. })
-        ));
         let mut reord: Value = serde_json::from_slice(&orig_m).unwrap();
         reord["entries"].as_array_mut().unwrap().reverse();
-        fs::write(&mp, serde_json::to_vec(&reord).unwrap()).unwrap();
-        assert!(matches!(
-            cas.verify_snapshot(&snap.snapshot_key),
-            Err(CasError::ManifestIntegrity { .. })
-        ));
+        for (i, bad) in [
+            ws,
+            serde_json::to_vec(&inj).unwrap(),
+            serde_json::to_vec(&reord).unwrap(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fs::write(&mp, &bad).unwrap();
+            assert_err!(
+                cas.verify_snapshot(&snap.snapshot_key),
+                CasError::ManifestIntegrity { .. }
+            );
+            if i == 0 {
+                assert_err!(
+                    cas.create_snapshot(src.path(), None, None),
+                    CasError::CorruptedObject { .. }
+                );
+            }
+        }
         fs::write(&mp, &orig_m).unwrap();
         cas.verify_snapshot(&snap.snapshot_key).unwrap();
     }
@@ -3885,7 +3857,6 @@ mod tests {
         let cas = CasStore::open_with_chunk_size(st.path(), 512).unwrap();
         let mt = 1_750_000_300_000_000_000_i128;
         write_meta(&src.path().join("small.txt"), b"integrity test", 0o644, mt);
-        // Crafted manifests: hierarchy collision, dup size lie, bad parent, conflicting FM statuses, bad index schema
         let hello = b"hello";
         let hk = blob_key(hello);
         let hd = parse_key_digest(&hk, PREFIX_BLOB).unwrap();
@@ -3915,13 +3886,13 @@ mod tests {
             .unwrap();
             k
         };
-        let reg = |p: &str, sz: u64| SnapshotEntry {
+        let reg = |p: &str, size: u64| SnapshotEntry {
             path: p.into(),
             logical_file_id: logical_file_id(p).unwrap(),
             kind: EntryKind::Regular,
             mode: 0o644,
             mtime_ns: mt,
-            size: sz,
+            size,
             blob_key: Some(hk.clone()),
             chunks: Vec::new(),
             symlink_blob_key: None,
@@ -3929,113 +3900,78 @@ mod tests {
             renamed_from: None,
             feature_ids: Vec::new(),
         };
-        assert!(
-            matches!(cas.verify_snapshot(&write_m(None, vec![reg("a", 5), reg("a/b", 5)])), Err(CasError::ManifestIntegrity { ref reason, .. }) if reason.contains("hierarchy conflict"))
+        assert_err!(
+            cas.verify_snapshot(&write_m(None, vec![reg("a", 5), reg("a/b", 5)])),
+            CasError::ManifestIntegrity { ref reason, .. } if reason.contains("hierarchy conflict")
         );
-        assert!(matches!(
+        assert_err!(
             cas.verify_snapshot(&write_m(None, vec![reg("f1.txt", 5), reg("f2.txt", 999)])),
-            Err(CasError::SizeMismatch {
+            CasError::SizeMismatch {
                 expected: 999,
                 actual: 5,
                 ..
-            })
-        ));
-        assert!(matches!(
+            }
+        );
+        assert_err!(
             cas.verify_snapshot(&write_m(
                 Some("not-a-snapshot-key".into()),
                 vec![reg("ok.txt", 5)]
             )),
-            Err(CasError::InvalidKey { .. })
-        ));
+            CasError::InvalidKey { .. }
+        );
         fs::write(
             cas.index_path(),
             br#"{"schema_version":"fm-cas/v99","snapshots":[]}"#,
         )
         .unwrap();
-        assert!(matches!(
-            cas.read_index(),
-            Err(CasError::ManifestIntegrity { .. })
-        ));
+        assert_err!(cas.read_index(), CasError::ManifestIntegrity { .. });
     }
 
     #[test]
     fn cas_fm_graph_validation_contract() {
         let (src, st) = (TempDir::new("fmv-src"), TempDir::new("fmv-store"));
         let cas = CasStore::open_with_chunk_size(st.path(), 512).unwrap();
-        let mt = 1_750_000_300_000_000_000_i128;
-        write_meta(&src.path().join("small.txt"), b"integrity test", 0o644, mt);
-        // FM graph validation: dangling relation, cycle, missing file, conflicting statuses
-        let fm_feat = |id: &str, files: Vec<(&str, FileAssocStatus)>| FmFeature {
-            id: id.into(),
-            title: id.into(),
-            summary: None,
-            parent_id: None,
-            files: files
-                .into_iter()
-                .map(|(p, s)| FmFileAssoc {
-                    path: p.into(),
-                    status: s,
-                })
-                .collect(),
-            provenance: Vec::new(),
-        };
+        write_meta(
+            &src.path().join("small.txt"),
+            b"integrity test",
+            0o644,
+            1_750_000_300_000_000_000,
+        );
         for bad_fm in [
-            FmGraphSnapshot {
-                schema_version: SCHEMA_VERSION.into(),
-                features: vec![fm_feat("f1", vec![("small.txt", FileAssocStatus::Present)])],
-                relations: vec![FmRelation {
-                    from: "f1".into(),
-                    to: "ghost".into(),
-                    kind: RelationKind::DependsOn,
-                }],
-                boundaries: FmBoundaries::default(),
-            },
-            FmGraphSnapshot {
-                schema_version: SCHEMA_VERSION.into(),
-                features: vec![fm_feat("f1", vec![]), fm_feat("f2", vec![])],
-                relations: vec![
-                    FmRelation {
-                        from: "f1".into(),
-                        to: "f2".into(),
-                        kind: RelationKind::DependsOn,
-                    },
-                    FmRelation {
-                        from: "f2".into(),
-                        to: "f1".into(),
-                        kind: RelationKind::DependsOn,
-                    },
-                ],
-                boundaries: FmBoundaries::default(),
-            },
-            FmGraphSnapshot {
-                schema_version: SCHEMA_VERSION.into(),
-                features: vec![fm_feat(
+            fm_graph(
+                vec![fm_feat("f1", vec![("small.txt", FileAssocStatus::Present)])],
+                vec![fm_rel("f1", "ghost")],
+            ),
+            fm_graph(
+                vec![fm_feat("f1", vec![]), fm_feat("f2", vec![])],
+                vec![fm_rel("f1", "f2"), fm_rel("f2", "f1")],
+            ),
+            fm_graph(
+                vec![fm_feat(
                     "f1",
                     vec![("missing.rs", FileAssocStatus::Present)],
                 )],
-                relations: vec![],
-                boundaries: FmBoundaries::default(),
-            },
+                vec![],
+            ),
         ] {
-            assert!(matches!(
+            assert_err!(
                 cas.create_snapshot(src.path(), Some(&bad_fm), None),
-                Err(CasError::FmGraphConsistency { .. })
-            ));
+                CasError::FmGraphConsistency { .. }
+            );
         }
-        let conflict = FmGraphSnapshot {
-            schema_version: SCHEMA_VERSION.into(),
-            features: vec![fm_feat(
+        let conflict = fm_graph(
+            vec![fm_feat(
                 "f1",
                 vec![
                     ("ok.txt", FileAssocStatus::Present),
                     ("ok.txt", FileAssocStatus::Missing),
                 ],
             )],
-            relations: vec![],
-            boundaries: FmBoundaries::default(),
-        };
-        assert!(
-            matches!(conflict.validate_structure(), Err(CasError::FmGraphConsistency { ref reason }) if reason.contains("conflicting statuses"))
+            vec![],
+        );
+        assert_err!(
+            conflict.validate_structure(),
+            CasError::FmGraphConsistency { ref reason } if reason.contains("conflicting statuses")
         );
     }
 
@@ -4044,7 +3980,6 @@ mod tests {
         let st = TempDir::new("sec-store");
         let cas = CasStore::open_with_chunk_size(st.path(), 512).unwrap();
         let mt = 1_750_000_300_000_000_000_i128;
-        // Path & symlink security + symlink chain escape / loop + preflight restore-fm / dangling checks
         for p in ["../escape", "/etc/passwd", "a/.git/config", "a//b", "a/./b"] {
             assert!(canonicalize_posix_path(p).is_err());
         }
@@ -4052,37 +3987,31 @@ mod tests {
         for t in ["../../escape", "/etc/passwd", "../.git/HEAD"] {
             assert!(validate_symlink_target("bin/link", t).is_err());
         }
-
-        let (sym_src, loop_src, pf_out) = (
-            TempDir::new("sym"),
-            TempDir::new("loop"),
-            TempDir::new("pf"),
-        );
-        fs::create_dir_all(sym_src.path().join("a/b")).unwrap();
-        create_symlink("../..", &sym_src.path().join("a/b/jump")).unwrap();
-        create_symlink("jump/../../etc/passwd", &sym_src.path().join("a/b/escape")).unwrap();
-        let sym_s = cas.create_snapshot(sym_src.path(), None, None).unwrap();
-        let t_sym = pf_out.path().join("t_sym");
-        assert!(
-            matches!(
-                cas.restore_snapshot(&sym_s.snapshot_key, &t_sym, None),
-                Err(CasError::UnsafeRestoreTarget { .. })
-            ) && !t_sym.exists()
-        );
-
-        fs::create_dir_all(loop_src.path().join("loop")).unwrap();
-        create_symlink("y", &loop_src.path().join("loop/x")).unwrap();
-        create_symlink("x", &loop_src.path().join("loop/y")).unwrap();
-        let loop_s = cas.create_snapshot(loop_src.path(), None, None).unwrap();
-        let t_loop = pf_out.path().join("t_loop");
-        assert!(
-            matches!(
-                cas.restore_snapshot(&loop_s.snapshot_key, &t_loop, None),
-                Err(CasError::UnsafeRestoreTarget { .. })
-            ) && !t_loop.exists()
-        );
-
-        // Preflight --restore-fm & dangling symlink targets leave no output
+        let pf_out = TempDir::new("pf");
+        for (label, dir, links) in [
+            (
+                "sym",
+                "a/b",
+                [
+                    ("a/b/jump", "../.."),
+                    ("a/b/escape", "jump/../../etc/passwd"),
+                ],
+            ),
+            ("loop", "loop", [("loop/x", "y"), ("loop/y", "x")]),
+        ] {
+            let sdir = TempDir::new(label);
+            fs::create_dir_all(sdir.path().join(dir)).unwrap();
+            for (p, target) in links {
+                create_symlink(target, &sdir.path().join(p)).unwrap();
+            }
+            let snap = cas.create_snapshot(sdir.path(), None, None).unwrap();
+            let dst = pf_out.path().join(format!("t_{label}"));
+            assert_err!(
+                cas.restore_snapshot(&snap.snapshot_key, &dst, None),
+                CasError::UnsafeRestoreTarget { .. }
+            );
+            assert!(!dst.exists());
+        }
         let fm_src = TempDir::new("pf-fm-src");
         write_meta(&fm_src.path().join("src/lib.rs"), b"fn x() {}", 0o644, mt);
         write_meta(&fm_src.path().join("bin/run.sh"), b"#!/bin/sh\n", 0o755, mt);
@@ -4091,38 +4020,31 @@ mod tests {
             .create_snapshot(fm_src.path(), Some(&sample_fm_graph()), None)
             .unwrap();
         let t1 = pf_out.path().join("t1");
-        assert!(
-            matches!(
-                cas.restore_snapshot(
-                    &s_no_fm.snapshot_key,
-                    &t1,
-                    Some(&pf_out.path().join("fm1.json"))
-                ),
-                Err(CasError::FmGraphConsistency { .. })
-            ) && !t1.exists()
+        assert_err!(
+            cas.restore_snapshot(
+                &s_no_fm.snapshot_key,
+                &t1,
+                Some(&pf_out.path().join("fm1.json"))
+            ),
+            CasError::FmGraphConsistency { .. }
         );
+        assert!(!t1.exists());
         let dangling_fm = pf_out.path().join("dangling_fm.json");
         create_symlink("does-not-exist", &dangling_fm).unwrap();
-        let t2 = pf_out.path().join("t2");
-        assert!(
-            matches!(
-                cas.restore_snapshot(&s_with_fm.snapshot_key, &t2, Some(&dangling_fm)),
-                Err(CasError::UnsafeRestoreTarget { .. })
-            ) && !t2.exists()
-        );
-        let t3 = pf_out.path().join("t3");
-        assert!(
-            matches!(
-                cas.restore_snapshot(&s_with_fm.snapshot_key, &t3, Some(&t3.join("fm.json"))),
-                Err(CasError::UnsafeRestoreTarget { .. })
-            ) && !t3.exists()
-        );
+        let (t2, t3) = (pf_out.path().join("t2"), pf_out.path().join("t3"));
+        for (dst, fm) in [(&t2, &dangling_fm), (&t3, &t3.join("fm.json"))] {
+            assert_err!(
+                cas.restore_snapshot(&s_with_fm.snapshot_key, dst, Some(fm)),
+                CasError::UnsafeRestoreTarget { .. }
+            );
+            assert!(!dst.exists());
+        }
         let dangling_into = pf_out.path().join("dangling_into");
         create_symlink("nowhere", &dangling_into).unwrap();
-        assert!(matches!(
+        assert_err!(
             cas.restore_snapshot(&s_no_fm.snapshot_key, &dangling_into, None),
-            Err(CasError::UnsafeRestoreTarget { .. })
-        ));
+            CasError::UnsafeRestoreTarget { .. }
+        );
     }
 
     #[test]
@@ -4137,7 +4059,6 @@ mod tests {
         fs::write(&dead_tmp, b"partial").unwrap();
         fs::write(&live_tmp, b"active").unwrap();
         create_symlink("hello", &sym_tmp).unwrap();
-
         let keys: Vec<String> = (0..6u32)
             .map(|w| {
                 let c = Arc::clone(&cas);
@@ -4165,13 +4086,12 @@ mod tests {
             .map(|h| h.join().unwrap())
             .collect();
         let idx = cas.read_index().unwrap();
-        for k in &keys {
-            assert!(idx.snapshots.iter().any(|e| &e.snapshot_key == k));
-        }
+        assert!(
+            keys.iter()
+                .all(|k| idx.snapshots.iter().any(|e| &e.snapshot_key == k))
+        );
         assert_eq!(cas.sweep_staging().unwrap(), 1);
         assert!(!dead_tmp.exists() && live_tmp.exists() && fs::symlink_metadata(&sym_tmp).is_ok());
-
-        // `cas snapshot` CLI sweeps stale staging even when snapshot fails
         let stray2 = cas.staging_dir().join(".tmp-999999-7");
         fs::write(&stray2, b"stray").unwrap();
         let args: Vec<String> = [
@@ -4190,7 +4110,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn export_reclaim_and_temp_export_lock_contract() {
-        // Stale export reclaim & TempExportDir locking
         let (base, outside) = (TempDir::new("reclaim-base"), TempDir::new("reclaim-out"));
         fs::write(outside.path().join("keep.txt"), b"keep").unwrap();
         let label = "backup-d6-export";
@@ -4210,7 +4129,6 @@ mod tests {
         fs::write(&plain, b"f").unwrap();
         let other = mk("spawn-other-999999-6");
         let bad = mk(&format!("spawn-{label}-999999-x"));
-
         assert_eq!(
             reclaim_stale_exports(base.path(), label),
             Reclaimed {
@@ -4223,14 +4141,15 @@ mod tests {
                 && outside.path().join("keep.txt").exists()
                 && fs::symlink_metadata(&link).is_ok()
         );
-        for kept in [&live, &locked, &plain, &other, &bad] {
-            assert!(kept.exists());
-        }
+        assert!(
+            [&live, &locked, &plain, &other, &bad]
+                .into_iter()
+                .all(|p| p.exists())
+        );
         held.unlock().unwrap();
         drop(held);
         assert_eq!(reclaim_stale_exports(base.path(), label).removed, 1);
         assert!(!locked.exists() && live.exists());
-
         let stale = mk(&format!("spawn-{label}-999999-9"));
         File::create(stale.join(EXPORT_LOCK)).unwrap();
         let export = TempExportDir::create(Some(base.path()), label).unwrap();
@@ -4249,13 +4168,13 @@ mod tests {
 
     fn put_state_tree(cas: &spawn_host::CasMerkleStore, bytes: &[u8]) -> spawn_cas::Digest {
         use spawn_cas::{Tree, TreeEntry, TreeEntryKind};
-        let (b, len) = cas.put_bytes_blob(bytes).unwrap();
+        let (b, size) = cas.put_bytes_blob(bytes).unwrap();
         cas.put_tree_cached(
             &Tree::from_entries(vec![TreeEntry {
                 kind: TreeEntryKind::File,
                 name: b"state.txt".to_vec(),
                 id: b.as_bytes(),
-                size: len,
+                size,
             }])
             .unwrap(),
         )
@@ -4271,11 +4190,8 @@ mod tests {
         parents: &[spawn_cas::Digest],
         ts: i64,
     ) -> spawn_host::PublishedSnapshot {
-        let body = spawn_host::format_commit_body(
-            "Backup Test <backup@spawn.local> 1700001000 +0000",
-            "Backup Test <backup@spawn.local> 1700001000 +0000",
-            msg,
-        );
+        let who = format!("Backup Test <backup@spawn.local> {} +0000", ts / 1000);
+        let body = spawn_host::format_commit_body(&who, &who, msg);
         cas.publish_snapshot(
             ledger,
             &spawn_host::PublishRequest {
@@ -4296,19 +4212,9 @@ mod tests {
 
     #[test]
     fn d6_backup_source_preparation_full_incremental_and_fail_closed_contract() {
-        use spawn_host::{CasMerkleStore, D6RefKind};
-
-        let url =
-            std::env::var("SPAWN_TEST_DATABASE_URL").expect("SPAWN_TEST_DATABASE_URL required");
+        use spawn_host::{CasMerkleStore, D6RefKind, RefLedger as _};
         let schema = spawn_postgres::testing::TestSchema::new("backup_d6_export");
-        let store = Arc::new(
-            spawn_postgres::PostgresStore::connect_in_schema_with_options(
-                &url,
-                &schema,
-                &spawn_postgres::testing::test_connect_options(),
-            )
-            .unwrap(),
-        );
+        let store = Arc::new(schema.store());
         let ledger = crate::sources::PostgresRefLedger::new(Arc::clone(&store));
         let temp = TempDir::new("d6-backup-bundle");
         let root = temp.path().join("ws-root");
@@ -4320,8 +4226,10 @@ mod tests {
             .join("pure-d6-mission.git")
             .to_string_lossy()
             .into_owned();
-
-        let t1 = put_state_tree(&cas, b"day1 content\n");
+        let (t1, t2) = (
+            put_state_tree(&cas, b"day1 content\n"),
+            put_state_tree(&cas, b"day2 increment\n"),
+        );
         let p1 = publish_d6_test_ref(
             &cas,
             &ledger,
@@ -4331,15 +4239,16 @@ mod tests {
             &[],
             1_700_001_000_000,
         );
-
-        let full_prep = super::prepare_source_for_bundle_with_cas(
-            &store,
-            &root,
-            &project,
-            Some(&cas_dir),
-            Some(temp.path()),
-        )
-        .unwrap();
+        let prep = |proj: &str, cdir: &Path| {
+            super::prepare_source_for_bundle_with_cas(
+                &store,
+                &root,
+                proj,
+                Some(cdir),
+                Some(temp.path()),
+            )
+        };
+        let full_prep = prep(&project, &cas_dir).unwrap();
         assert!(full_prep.is_d6());
         assert_eq!(
             super::super::heads_of(full_prep.git_dir())
@@ -4348,11 +4257,12 @@ mod tests {
                 .map(String::as_str),
             Some(p1.git_oid.to_hex().as_str())
         );
-        let full_bundle = temp.path().join("full.bundle");
+        let (full_bundle, incr_bundle) = (
+            temp.path().join("full.bundle"),
+            temp.path().join("incr.bundle"),
+        );
         super::super::git_bundle(full_prep.git_dir(), &full_bundle, &[]).unwrap();
         drop(full_prep);
-
-        let t2 = put_state_tree(&cas, b"day2 increment\n");
         let p2 = publish_d6_test_ref(
             &cas,
             &ledger,
@@ -4362,15 +4272,7 @@ mod tests {
             std::slice::from_ref(&p1.snapshot),
             1_700_002_000_000,
         );
-
-        let incr_prep = super::prepare_source_for_bundle_with_cas(
-            &store,
-            &root,
-            &project,
-            Some(&cas_dir),
-            Some(temp.path()),
-        )
-        .unwrap();
+        let incr_prep = prep(&project, &cas_dir).unwrap();
         let heads2 = super::super::heads_of(incr_prep.git_dir()).unwrap();
         assert_eq!(
             heads2.get("refs/heads/feat/d6-inc").map(String::as_str),
@@ -4381,116 +4283,67 @@ mod tests {
             super::super::holds(incr_prep.git_dir(), &not[0])
                 && super::super::bundle_would_write(incr_prep.git_dir(), &not).unwrap()
         );
-        let incr_bundle = temp.path().join("incr.bundle");
         super::super::git_bundle(incr_prep.git_dir(), &incr_bundle, &not).unwrap();
         drop(incr_prep);
-
-        verify_d6_bundle_restore_and_fail_closed(
-            &store,
-            &cas,
-            &ledger,
-            &root,
-            temp.path(),
-            (&project, &t1, &heads2),
-        );
-    }
-
-    fn verify_d6_bundle_restore_and_fail_closed(
-        store: &spawn_postgres::PostgresStore,
-        cas: &spawn_host::CasMerkleStore,
-        ledger: &crate::sources::PostgresRefLedger,
-        root: &Path,
-        temp: &Path,
-        (project, t1, heads2): (
-            &str,
-            &spawn_cas::Digest,
-            &std::collections::BTreeMap<String, String>,
-        ),
-    ) {
-        use spawn_host::{D6RefKind, PublishRequest, RefLedger as _, format_commit_body};
-
-        let (full_bundle, incr_bundle) = (temp.join("full.bundle"), temp.join("incr.bundle"));
-        let restored = temp.join("restored.git");
-        assert!(
-            crate::sources::controller_git()
-                .args(["clone", "--mirror"])
-                .arg(&full_bundle)
-                .arg(&restored)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        assert!(
-            crate::sources::controller_git()
-                .arg("-C")
-                .arg(&restored)
-                .arg("fetch")
-                .arg(&incr_bundle)
-                .arg("refs/heads/*:refs/heads/*")
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+        let restored = temp.path().join("restored.git");
+        let git_ok = |args: &[&std::ffi::OsStr]| {
+            assert!(
+                crate::sources::controller_git()
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        git_ok(&[
+            "clone".as_ref(),
+            "--mirror".as_ref(),
+            full_bundle.as_os_str(),
+            restored.as_os_str(),
+        ]);
+        git_ok(&[
+            "-C".as_ref(),
+            restored.as_os_str(),
+            "fetch".as_ref(),
+            incr_bundle.as_os_str(),
+            "refs/heads/*:refs/heads/*".as_ref(),
+        ]);
         assert_eq!(
             super::super::heads_of(&restored.to_string_lossy()).unwrap(),
-            *heads2
+            heads2
         );
-
-        let missing_cas = temp.join("missing-cas");
+        let missing_cas = temp.path().join("missing-cas");
         assert!(
-            super::prepare_source_for_bundle_with_cas(
-                store,
-                root,
-                project,
-                Some(&missing_cas),
-                Some(temp)
-            )
-            .err()
-            .unwrap()
-            .contains("D6 CAS store missing")
+            prep(&project, &missing_cas)
+                .err()
+                .unwrap()
+                .contains("D6 CAS store missing")
         );
         assert!(!missing_cas.join(spawn_cas::CAS_MARKER).exists());
-
-        let wip_proj = temp.join("wip-only.git").to_string_lossy().into_owned();
-        let wip_c = format_commit_body(
-            "Backup Test <backup@spawn.local> 1700003000 +0000",
-            "Backup Test <backup@spawn.local> 1700003000 +0000",
-            "wip\n",
+        let wip_proj = temp
+            .path()
+            .join("wip-only.git")
+            .to_string_lossy()
+            .into_owned();
+        publish_d6_test_ref(
+            &cas,
+            &ledger,
+            (&wip_proj, "wip/scratch", "wip\n"),
+            D6RefKind::Wip,
+            &t1,
+            &[],
+            1_700_003_000_000,
         );
-        cas.publish_snapshot(
-            ledger,
-            &PublishRequest {
-                project: &wip_proj,
-                ref_name: "wip/scratch",
-                kind: D6RefKind::Wip,
-                expected_ref: None,
-                tree: t1,
-                parents: &[],
-                commit_body: &wip_c,
-                created_at_ms: 1_700_003_000_000,
-                reason: "wip",
-                landing_task_id: None,
-            },
-        )
-        .unwrap();
-        let git_pass = super::prepare_source_for_bundle_with_cas(
-            store,
-            root,
-            &wip_proj,
-            Some(&missing_cas),
-            Some(temp),
-        )
-        .unwrap();
+        let git_pass = prep(&wip_proj, &missing_cas).unwrap();
         assert!(!git_pass.is_d6() && git_pass.git_dir() == wip_proj);
         assert!(
-            super::BorrowedPgRefLedger(store)
-                .retire_project_refs(project, "ro")
+            super::BorrowedPgRefLedger(&store)
+                .retire_project_refs(&project, "ro")
                 .unwrap_err()
                 .to_string()
                 .contains("read-only")
         );
-        assert!(!store.list_refs(Some(project)).unwrap().is_empty());
+        assert!(!store.list_refs(Some(&project)).unwrap().is_empty());
     }
 }

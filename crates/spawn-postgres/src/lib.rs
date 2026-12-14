@@ -1608,38 +1608,146 @@ mod tests {
     }
 
     #[test]
-    fn the_login_passwords_are_the_ones_installs_have() {
-        for (owner, salt, role, password) in [
+    fn role_password_url_maintenance_and_schema_identifier_contracts() {
+        let salt = "ab".repeat(32);
+        for (owner, s, role, expected) in [
             (
                 "owner",
-                "ab".repeat(32),
+                salt.as_str(),
                 "spawn_reader_db",
                 "f4e769b999554a01831a49183a5a9ffe13646043436172744f18a3fed9cc7185",
             ),
             (
                 "",
-                "00".to_string(),
+                "00",
                 "spawn_human_x",
                 "b06e99b80df3e38614f43f508ccd574abe465cfad207b8f37bbf23b6313b5798",
             ),
             (
                 "p\u{e4}ssw\u{f6}rd with spaces",
-                "cd".repeat(32),
+                &"cd".repeat(32),
                 "spawn_supervisor_spawn_test",
                 "b369a5c6b48d61eab9515eebe860416ee78c572573d7f450db8171e28804ddad",
             ),
             (
                 "fleet-owner-secret",
-                "0123456789abcdef".repeat(4),
+                &"0123456789abcdef".repeat(4),
                 "spawn_supervisor_spawn",
                 "2b9dc89a75cd2e38bf9d10f7272d67a6c698e8e1fa53fd4ae8498d40f66a3b6a",
             ),
         ] {
+            let derived = role_password(owner, s, role);
+            assert_eq!(derived.expose_secret(), expected, "{role}");
+            assert_eq!(derived.expose_secret().len(), 64);
+        }
+        let pw = role_password("owner", &salt, "spawn_reader_db");
+        assert_eq!(
+            pw.expose_secret(),
+            role_password("owner", &salt, "spawn_reader_db").expose_secret()
+        );
+        for other in [
+            role_password("owner", &"cd".repeat(32), "spawn_reader_db"),
+            role_password("owner", &salt, "spawn_supervisor_db"),
+            role_password("other", &salt, "spawn_reader_db"),
+        ] {
+            assert_ne!(pw.expose_secret(), other.expose_secret());
+        }
+
+        for (input, expected) in [
+            ("postgres://o:p%40ss@h/db", "p@ss"),
+            ("postgres://o@h/db?password=p%40ss", "p@ss"),
+            ("host=h user=o password=p@ss dbname=db", "p@ss"),
+            ("postgres://o@h/db", ""),
+            ("not a url", ""),
+        ] {
+            assert_eq!(url_password(input), expected);
+        }
+        for no_pw in [
+            "postgres://spawn@localhost/spawn",
+            "host=/run/postgresql dbname=spawn",
+        ] {
+            assert!(role_url_with_passfile(no_pw, "spawn_reader", None).is_err());
+        }
+        for (rest, expected) in [
+            (
+                "o:pw@h:1/db?sslmode=disable",
+                "postgres://spawn_reader_db:secret@h:1/db?sslmode=disable",
+            ),
+            (
+                "o@h:1/db?password=owner&application_name=a@b&user=o",
+                "postgres://spawn_reader_db:secret@h:1/db?application_name=a@b",
+            ),
+            ("o:p%40ss@h/db", "postgres://spawn_reader_db:secret@h/db"),
+        ] {
             assert_eq!(
-                role_password(owner, &salt, role).expose_secret(),
-                password,
-                "{role}"
+                login_url("postgres", rest, "spawn_reader_db", "secret"),
+                Ok(expected.to_string())
             );
+        }
+    }
+
+    #[test]
+    fn maintenance_config_and_schema_identifier_contracts() {
+        let cfg =
+            super::maintenance_config("postgres://u:p%40ss@db.local:5433/spawn?sslmode=disable")
+                .expect("parses");
+        assert_eq!(
+            (
+                cfg.get_dbname(),
+                cfg.get_user(),
+                cfg.get_password(),
+                cfg.get_ports()
+            ),
+            (Some("postgres"), Some("u"), Some(&b"p@ss"[..]), &[5433][..])
+        );
+        let sock =
+            super::maintenance_config("postgres://u@%2Frun%2Fpostgresql/spawn").expect("parses");
+        assert_eq!(sock.get_dbname(), Some("postgres"));
+        assert_eq!(
+            sock.get_hosts(),
+            [postgres::config::Host::Unix("/run/postgresql".into())]
+        );
+        let bad = super::maintenance_config("not a url secret_pw").expect_err("invalid url");
+        assert!(!bad.to_string().contains("secret_pw"), "{bad}");
+
+        let max_len = "a".repeat(MAX_SCHEMA_NAME_BYTES);
+        let too_long = "a".repeat(MAX_SCHEMA_NAME_BYTES + 1);
+        for good in [
+            "spawn_test_1",
+            "_private",
+            "PublicSchema",
+            "a",
+            "select",
+            &max_len,
+        ] {
+            let parsed = ValidatedSchemaName::parse(good).expect(good);
+            assert_eq!(parsed.as_str(), good);
+            assert_eq!(parsed.quote_ident(), format!("\"{good}\""));
+            assert_eq!(
+                SchemaScope::isolated(good)
+                    .expect(good)
+                    .set_search_path_sql(),
+                Some(format!("set search_path to \"{good}\""))
+            );
+        }
+        assert_eq!(
+            (
+                SchemaScope::Default.schema_name(),
+                SchemaScope::Default.set_search_path_sql()
+            ),
+            (None, None)
+        );
+        for bad in [
+            "",
+            "1abc",
+            "a-b",
+            "a; drop table x",
+            "a b",
+            "\"quoted\"",
+            &too_long,
+        ] {
+            assert!(ValidatedSchemaName::parse(bad).is_err(), "{bad}");
+            assert!(SchemaScope::isolated(bad).is_err(), "{bad}");
         }
     }
 
@@ -2096,91 +2204,53 @@ mod tests {
     }
 
     #[test]
-    fn the_migration_lock_lives_in_the_servers_maintenance_database() {
-        use super::maintenance_config;
-        let config = maintenance_config("postgres://u:p%40ss@db.local:5433/spawn?sslmode=disable")
-            .expect("parses");
-        assert_eq!(config.get_dbname(), Some("postgres"));
-        assert_eq!(config.get_user(), Some("u"));
-        assert_eq!(config.get_password(), Some(&b"p@ss"[..]));
-        assert_eq!(config.get_ports(), [5433]);
-        let socket = maintenance_config("postgres://u@%2Frun%2Fpostgresql/spawn").expect("parses");
-        assert_eq!(socket.get_dbname(), Some("postgres"));
-        assert_eq!(
-            socket.get_hosts(),
-            [postgres::config::Host::Unix("/run/postgresql".into())]
-        );
-        let err = maintenance_config("not a url secret_pw").expect_err("invalid url");
-        assert!(!err.to_string().contains("secret_pw"), "{err}");
-    }
-
-    #[test]
     fn server_migration_lock_fails_closed_and_retries_boundedly_on_transient_errors() {
         const URL: &str = "postgres://u:pw@127.0.0.1/spawn";
-        let mut calls = 0u32;
-        let bad_url = acquire_server_migration_lock_with::<(), _, _>(
-            "not a url super_secret",
-            None,
-            5,
-            |_| {
-                calls += 1;
-                Ok(())
-            },
-            |_| {},
-        )
-        .expect_err("invalid URL");
+        fn run<T>(
+            url: &str,
+            max: u32,
+            mut f: impl FnMut(u32) -> Result<T, LockAttemptFailure>,
+        ) -> (u32, Vec<u32>, Result<ServerMigrationLock<T>, StoreError>) {
+            let (mut calls, mut pauses) = (0u32, Vec::new());
+            let res = acquire_server_migration_lock_with(
+                url,
+                None,
+                max,
+                |_| {
+                    calls += 1;
+                    f(calls)
+                },
+                |attempt| pauses.push(attempt),
+            );
+            (calls, pauses, res)
+        }
+
+        let (calls, _, bad_url) = run("not a url super_secret", 5, |_| Ok(()));
         assert_eq!(calls, 0);
-        assert!(!bad_url.to_string().contains("super_secret"));
+        assert!(!bad_url.unwrap_err().to_string().contains("super_secret"));
 
-        let mut ok_calls = 0u32;
-        let held = acquire_server_migration_lock_with(
-            URL,
-            None,
-            5,
-            |_| {
-                ok_calls += 1;
-                Ok(42usize)
-            },
-            |_| {},
-        )
-        .expect("immediate lock");
-        assert_eq!((ok_calls, held), (1, ServerMigrationLock::Held(42usize)));
-
-        let (mut retry_calls, mut pauses) = (0u32, Vec::new());
-        let retried = acquire_server_migration_lock_with(
-            URL,
-            None,
-            5,
-            |_| {
-                retry_calls += 1;
-                if retry_calls < 3 {
-                    Err(LockAttemptFailure::Transient)
-                } else {
-                    Ok("locked")
-                }
-            },
-            |attempt| pauses.push(attempt),
-        )
-        .expect("retries transiently");
+        let (ok_calls, _, held) = run(URL, 5, |_| Ok(42usize));
         assert_eq!(
-            (retry_calls, pauses, retried),
+            (ok_calls, held.unwrap()),
+            (1, ServerMigrationLock::Held(42))
+        );
+
+        let (retry_calls, pauses, retried) = run(URL, 5, |c| {
+            if c < 3 {
+                Err(LockAttemptFailure::Transient)
+            } else {
+                Ok("locked")
+            }
+        });
+        assert_eq!(
+            (retry_calls, pauses, retried.unwrap()),
             (3, vec![1, 2], ServerMigrationLock::Held("locked"))
         );
 
-        let (mut ex_calls, mut ex_pauses) = (0u32, Vec::new());
-        let exhausted = acquire_server_migration_lock_with::<(), _, _>(
-            URL,
-            None,
-            4,
-            |_| {
-                ex_calls += 1;
-                Err(LockAttemptFailure::Transient)
-            },
-            |attempt| ex_pauses.push(attempt),
-        )
-        .expect("transient exhaustion");
+        let (ex_calls, ex_pauses, exhausted) =
+            run::<()>(URL, 4, |_| Err(LockAttemptFailure::Transient));
         assert_eq!(
-            (ex_calls, ex_pauses, exhausted),
+            (ex_calls, ex_pauses, exhausted.unwrap()),
             (
                 4,
                 vec![1, 2, 3],
@@ -2188,199 +2258,76 @@ mod tests {
             )
         );
 
-        let mut denied_calls = 0u32;
-        let denied = acquire_server_migration_lock_with::<(), _, _>(
-            URL,
-            None,
-            5,
-            |_| {
-                denied_calls += 1;
-                Err(LockAttemptFailure::MaintenanceDbInaccessible)
-            },
-            |_| panic!("should not retry inaccessible maintenance db"),
-        )
-        .expect("inaccessible fallback");
+        let (denied_calls, denied_pauses, denied) = run::<()>(URL, 5, |_| {
+            Err(LockAttemptFailure::MaintenanceDbInaccessible)
+        });
         assert_eq!(
-            (denied_calls, denied),
+            (denied_calls, denied_pauses, denied.unwrap()),
             (
                 1,
+                Vec::new(),
                 ServerMigrationLock::Fallback(MigrationLockFallback::MaintenanceDbInaccessible)
             )
         );
 
-        let fatal = acquire_server_migration_lock_with::<(), _, _>(
-            URL,
-            None,
-            5,
-            |_| {
-                Err(LockAttemptFailure::Fatal(
-                    "syntax error (42601)".to_string(),
-                ))
-            },
-            |_| panic!("should not retry fatal SQL error"),
-        )
-        .expect_err("fatal SQL error");
-        assert!(fatal.to_string().contains("42601"), "{fatal}");
+        let (_, fatal_pauses, fatal) = run::<()>(URL, 5, |_| {
+            Err(LockAttemptFailure::Fatal(
+                "syntax error (42601)".to_string(),
+            ))
+        });
+        assert!(fatal_pauses.is_empty());
+        assert!(fatal.unwrap_err().to_string().contains("42601"));
     }
 
     #[test]
-    fn validated_schema_name_and_scope_enforce_plain_identifiers() {
-        let max_len = "a".repeat(MAX_SCHEMA_NAME_BYTES);
-        let too_long = "a".repeat(MAX_SCHEMA_NAME_BYTES + 1);
-        for good in [
-            "spawn_test_1",
-            "_private",
-            "PublicSchema",
-            "a",
-            "select",
-            max_len.as_str(),
-        ] {
-            let parsed = ValidatedSchemaName::parse(good).expect(good);
-            assert_eq!(parsed.as_str(), good);
-            assert_eq!(parsed.quote_ident(), format!("\"{good}\""));
-            assert_eq!(
-                SchemaScope::isolated(good)
-                    .expect(good)
-                    .set_search_path_sql(),
-                Some(format!("set search_path to \"{good}\""))
-            );
-        }
-        assert_eq!(SchemaScope::Default.schema_name(), None);
-        assert_eq!(SchemaScope::Default.set_search_path_sql(), None);
-        for bad in [
-            "",
-            "1abc",
-            "a-b",
-            "a; drop table x",
-            "a b",
-            "\"quoted\"",
-            too_long.as_str(),
-        ] {
-            assert!(ValidatedSchemaName::parse(bad).is_err(), "{bad}");
-            assert!(SchemaScope::isolated(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn secret_string_and_store_debug_redact_credentials() {
+    fn passfile_redaction_and_driver_error_classification_contracts() {
         let secret = SecretString::new("top-secret-pw-991");
         assert_eq!(secret.expose_secret(), "top-secret-pw-991");
         assert_eq!(format!("{secret:?}"), "[REDACTED]");
         drop(secret);
-        let Ok(url) = std::env::var(crate::testing::TEST_DATABASE_URL) else {
-            return;
-        };
-        let schema = crate::testing::TestSchema::new("debug_redact");
-        let store = schema.store();
-        assert!(matches!(store.schema_scope(), SchemaScope::Isolated(_)));
-        let connector = store.connector(Duration::from_secs(5));
-        let pw = super::url_password_with_passfile(&url, None);
-        for dbg in [
-            format!("{store:?}"),
-            format!("{connector:?}"),
-            format!("{schema:?}"),
-        ] {
-            assert!(dbg.contains("[REDACTED]"), "{dbg}");
-            assert!(!dbg.contains(&url), "Debug leaked DB URL");
-            if !pw.is_empty() {
-                assert!(!dbg.contains(pw.expose_secret()), "Debug leaked password");
+        if let Ok(url) = std::env::var(crate::testing::TEST_DATABASE_URL) {
+            let schema = crate::testing::TestSchema::new("debug_redact");
+            let store = schema.store();
+            assert!(matches!(store.schema_scope(), SchemaScope::Isolated(_)));
+            let connector = store.connector(Duration::from_secs(5));
+            let pw = super::url_password_with_passfile(&url, None);
+            for dbg in [
+                format!("{store:?}"),
+                format!("{connector:?}"),
+                format!("{schema:?}"),
+            ] {
+                assert!(dbg.contains("[REDACTED]"), "{dbg}");
+                assert!(!dbg.contains(&url), "Debug leaked DB URL");
+                if !pw.is_empty() {
+                    assert!(!dbg.contains(pw.expose_secret()), "Debug leaked password");
+                }
             }
         }
-    }
 
-    #[test]
-    fn every_spelling_of_the_owner_password_is_one_password() {
-        for (input, expected) in [
-            ("postgres://o:p%40ss@h/db", "p@ss"),
-            ("postgres://o@h/db?password=p%40ss", "p@ss"),
-            ("host=h user=o password=p@ss dbname=db", "p@ss"),
-            ("postgres://o@h/db", ""),
-            ("not a url", ""),
-        ] {
-            assert_eq!(url_password(input), expected);
-        }
-    }
-
-    #[test]
-    fn a_login_password_is_salted_per_login_and_derived_slowly() {
-        let salt = "ab".repeat(32);
-        let password = role_password("owner", &salt, "spawn_reader_db");
-        let pw = password.expose_secret();
-        assert_eq!(pw.len(), 64);
-        assert_eq!(
-            pw,
-            role_password("owner", &salt, "spawn_reader_db").expose_secret()
-        );
-        assert_ne!(
-            pw,
-            role_password("owner", &"cd".repeat(32), "spawn_reader_db").expose_secret()
-        );
-        assert_ne!(
-            pw,
-            role_password("owner", &salt, "spawn_supervisor_db").expose_secret()
-        );
-        assert_ne!(
-            pw,
-            role_password("other", &salt, "spawn_reader_db").expose_secret()
-        );
-        assert_eq!(
-            pw,
-            "f4e769b999554a01831a49183a5a9ffe13646043436172744f18a3fed9cc7185"
-        );
-    }
-
-    #[test]
-    fn no_owner_password_means_no_login_url() {
-        for no_pw in [
-            "postgres://spawn@localhost/spawn",
-            "host=/run/postgresql dbname=spawn",
-        ] {
-            assert!(role_url_with_passfile(no_pw, "spawn_reader", None).is_err());
-        }
-        for (rest, expected) in [
-            (
-                "o:pw@h:1/db?sslmode=disable",
-                "postgres://spawn_reader_db:secret@h:1/db?sslmode=disable",
-            ),
-            (
-                "o@h:1/db?password=owner&application_name=a@b&user=o",
-                "postgres://spawn_reader_db:secret@h:1/db?application_name=a@b",
-            ),
-            ("o:p%40ss@h/db", "postgres://spawn_reader_db:secret@h/db"),
-        ] {
-            assert_eq!(
-                login_url("postgres", rest, "spawn_reader_db", "secret"),
-                Ok(expected.to_string())
-            );
-        }
-    }
-
-    #[test]
-    fn explicit_passfile_resolves_url_password_and_connect_options_connects() {
-        let (dir, pf) = temp_passfile(
+        let (ok_dir, ok_pf) = temp_passfile(
             "passfile",
             b"db.local:5433:spawn_db:spawn_u:passfileSecret!\n",
         );
-        let url = "postgres://spawn_u@db.local:5433/spawn_db";
+        let ok_url = "postgres://spawn_u@db.local:5433/spawn_db";
         assert_eq!(
-            super::url_password_with_passfile(url, None).expose_secret(),
+            super::url_password_with_passfile(ok_url, None).expose_secret(),
             ""
         );
         assert_eq!(
-            super::url_password_with_passfile(url, Some(&pf)).expose_secret(),
+            super::url_password_with_passfile(ok_url, Some(&ok_pf)).expose_secret(),
             "passfileSecret!"
         );
-        let opts = ConnectOptions {
-            passfile: Some(pf.clone()),
+        let ok_opts = ConnectOptions {
+            passfile: Some(ok_pf.clone()),
             statement_timeout: None,
         };
-        assert_eq!(opts.passfile.as_deref(), Some(pf.as_path()));
-        assert!(opts.statement_timeout.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ok_opts.passfile.as_deref(), Some(ok_pf.as_path()));
+        assert!(ok_opts.statement_timeout.is_none());
+        let _ = std::fs::remove_dir_all(&ok_dir);
     }
 
     #[test]
-    fn passfile_errors_and_driver_config_errors_fail_closed() {
+    fn bad_passfile_and_driver_error_classification_contracts() {
         let (dir, pf) = temp_passfile("badpf", &[0xff, 0xfe, b'\n']);
         let url = "postgres://spawn_u@127.0.0.1:5432/spawn_db";
         let opts = ConnectOptions {
@@ -2393,7 +2340,7 @@ mod tests {
         ));
         assert!(
             role_url_with_passfile(url, "spawn_reader", Some(&pf))
-                .expect_err("role_url")
+                .unwrap_err()
                 .contains("invalid passfile")
         );
         assert!(matches!(
@@ -2402,7 +2349,7 @@ mod tests {
         ));
         assert!(
             super::parallel_query_probe_with_passfile(url, Duration::from_secs(1), Some(&pf))
-                .expect_err("probe")
+                .unwrap_err()
                 .error
                 .contains("invalid passfile")
         );
@@ -2426,7 +2373,7 @@ mod tests {
         let cfg_err = postgres::Config::new()
             .connect(NoTls)
             .err()
-            .expect("empty Config");
+            .expect("empty config must fail");
         assert!(matches!(
             super::classify_maintenance_connect_error(&cfg_err),
             LockAttemptFailure::Fatal(ref msg) if msg.contains("invalid configuration")
@@ -2438,6 +2385,27 @@ mod tests {
         assert!(matches!(
             super::backend(&cfg_err),
             StoreError::Backend(ref msg) if msg.contains("invalid configuration")
+        ));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        let refused = postgres::Config::new()
+            .host("127.0.0.1")
+            .port(port)
+            .user("spawn")
+            .dbname("spawn")
+            .connect(NoTls)
+            .err()
+            .expect("closed port must refuse");
+        assert!(super::is_transient_driver_error(&refused), "{refused}");
+        assert!(matches!(
+            super::backend(&refused),
+            StoreError::Unreachable(_)
+        ));
+        assert!(matches!(
+            super::classify_maintenance_connect_error(&refused),
+            LockAttemptFailure::Transient
         ));
     }
 
@@ -2552,26 +2520,5 @@ mod tests {
                 *candidate
             );
         }
-    }
-
-    #[test]
-    fn refused_connection_maps_to_transient_and_unreachable() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-        let port = listener.local_addr().expect("local addr").port();
-        drop(listener);
-        let err = postgres::Config::new()
-            .host("127.0.0.1")
-            .port(port)
-            .user("spawn")
-            .dbname("spawn")
-            .connect(NoTls)
-            .err()
-            .expect("refused");
-        assert!(super::is_transient_driver_error(&err), "{err}");
-        assert!(matches!(super::backend(&err), StoreError::Unreachable(_)));
-        assert!(matches!(
-            super::classify_maintenance_connect_error(&err),
-            LockAttemptFailure::Transient
-        ));
     }
 }

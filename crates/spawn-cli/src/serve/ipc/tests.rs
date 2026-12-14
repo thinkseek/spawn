@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use spawn_cas::{NS_ARTIFACTS, Store};
-use spawn_postgres::PostgresStore;
 use zeroize::Zeroizing;
 
 use super::routes::{PgRole, PoolKind, canonical_ipc_routes};
@@ -147,17 +146,9 @@ fn ipc_golden_routes_pools_uds_permissions_and_cas_bridge() {
 
 #[test]
 fn ipc_pool_reuse_eviction_and_end_to_end_pg_routes() {
-    let base_url = std::env::var("SPAWN_TEST_DATABASE_URL")
-        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database");
     let schema = spawn_postgres::testing::TestSchema::new("ipc_matrix");
-    let _store = PostgresStore::connect_in_schema_with_options(
-        &base_url,
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .unwrap();
-    let sep = if base_url.contains('?') { '&' } else { '?' };
-    let owner = format!("{base_url}{sep}options=-csearch_path%3D{}", &*schema);
+    let _store = schema.store();
+    let owner = spawn_postgres::testing::common::schema_url(&schema);
     let reader_url = spawn_postgres::role_url_with_passfile(&owner, "spawn_reader", None).unwrap();
 
     let pool = RoleConnPool::new(

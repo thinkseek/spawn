@@ -2,6 +2,8 @@
 //! emission, `--ttl` upper-bound rejection, credential-file permissions, help,
 //! and zero leakage of `SPAWN_SERVE_TOKEN`.
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 
@@ -51,9 +53,7 @@ fn viewer_token_cli_emits_tokens_enforces_cred_mode_rejects_bad_flags_and_prints
         );
     }
 
-    let dir = std::env::temp_dir().join(format!("spawn-viewer-cred-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::Scratch::new("viewer", "cred");
     let cred = dir.join("spawn-serve.token");
     std::fs::write(&cred, format!("{MASTER}\n")).unwrap();
     std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -71,7 +71,6 @@ fn viewer_token_cli_emits_tokens_enforces_cred_mode_rejects_bad_flags_and_prints
 
     std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o644)).unwrap();
     let bad_mode = run(&["serve", "viewer-token"], &[("CREDENTIALS_DIRECTORY", ds)]);
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         bad_mode.status.code() == Some(78)
             && bad_mode.stdout.is_empty()

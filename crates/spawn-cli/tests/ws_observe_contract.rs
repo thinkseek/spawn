@@ -3,13 +3,15 @@
 //! keep-alive pipelining, ambiguous CL/TE 400 rejection, and attach-ticket
 //! terminal binding, replay refusal, and 4-way concurrent redemption race.
 
+mod common;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -18,14 +20,6 @@ const BIN: &str = env!("CARGO_BIN_EXE_spawn");
 const MARKER: &[u8] = b"permanent-http-contract-marker-8dQ4mX2";
 const RFC_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 const RFC_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct ScratchGuard(PathBuf);
-impl Drop for ScratchGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct FakeHerdr {
     path: PathBuf,
@@ -139,34 +133,14 @@ fn serve_fake_herdr(mut s: UnixStream) {
 
 struct Server {
     child: Child,
-    dir: PathBuf,
+    dir: common::Scratch,
     port: u16,
     viewer: String,
     herdr: FakeHerdr,
 }
 impl Server {
     fn start() -> Self {
-        use std::os::unix::fs::DirBuilderExt;
-        let root = if Path::new("/tmp").is_dir() {
-            fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
-        } else {
-            std::env::temp_dir()
-        };
-        let dir = (0..32)
-            .find_map(|_| {
-                let cand = root.join(format!(
-                    "sp-woc-{}-{}",
-                    std::process::id(),
-                    SEQ.fetch_add(1, Ordering::Relaxed)
-                ));
-                fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&cand)
-                    .ok()
-                    .map(|()| cand)
-            })
-            .expect("unique dir");
-        let guard = ScratchGuard(dir.clone());
+        let dir = common::Scratch::new("woc", "srv");
         fs::create_dir_all(dir.join("web")).unwrap();
         fs::write(
             dir.join("web/index.html"),
@@ -203,7 +177,6 @@ impl Server {
             viewer: String::new(),
             herdr,
         };
-        std::mem::forget(guard);
         let dl = Instant::now() + Duration::from_secs(45);
         srv.port = loop {
             if let Ok(Some(st)) = srv.child.try_wait() {
@@ -272,7 +245,6 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.herdr.stop();
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 

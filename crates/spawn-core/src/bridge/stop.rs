@@ -53,19 +53,7 @@ impl Bridge {
             tick.warnings.append(&mut report.warnings);
             return Ok(Handled::Finished(Outcome::Succeeded));
         }
-        if let Some(held) = self
-            .sessions
-            .get_mut(&claimed.session_id)
-            .and_then(|view| view.active.as_mut())
-        {
-            held.reported_end = active.reported_end;
-            held.follow.end_failures = active.follow.end_failures;
-            held.follow.end_tried_at = active.follow.end_tried_at;
-            held.follow.kill_failed_at = active.follow.kill_failed_at;
-            held.follow.end_error.clone_from(&active.follow.end_error);
-            held.follow.killing.clone_from(&active.follow.killing);
-            held.follow.evidence = active.follow.evidence;
-        }
+        self.sync_held_end(&claimed.session_id, &mut active);
         if active.follow.killing.is_some() {
             tick.warnings.append(&mut report.warnings);
             return Ok(Handled::Waiting {

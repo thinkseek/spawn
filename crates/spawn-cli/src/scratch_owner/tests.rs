@@ -6,18 +6,10 @@ use super::{Claim, OWNER_FILE, Parsed, build_path_ok, change, claim, claim_in};
 
 const HOUR_MS: i64 = 3_600_000;
 
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new(tag: &str) -> Self {
-        let root = crate::storage::tests::scratch(tag);
-        std::fs::create_dir_all(&root).unwrap();
-        Self(std::fs::canonicalize(&root).unwrap())
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+use crate::test_scratch::TestScratch as Scratch;
+
+fn scratch(tag: &str) -> Scratch {
+    Scratch::new("owner", tag)
 }
 
 fn claimed(dir: &Path, words: &[&str], now: i64) -> Result<Claim, String> {
@@ -103,7 +95,7 @@ fn claim_schema_and_build_path_validation_contract() {
 
 #[test]
 fn claim_refusal_lease_lifecycle_symlink_safety_and_gone_contract() {
-    let sc = Scratch::new("claim-all");
+    let sc = scratch("claim-all");
     let (dir, outside) = (sc.0.join("c"), sc.0.join("outside"));
     std::fs::create_dir_all(dir.join("t")).unwrap();
     std::fs::create_dir_all(outside.join("target")).unwrap();
@@ -203,7 +195,7 @@ fn claim_refusal_lease_lifecycle_symlink_safety_and_gone_contract() {
 
 #[test]
 fn owner_temp_symlink_safety_and_gone_detection_contract() {
-    let sc = Scratch::new("claim-gone");
+    let sc = scratch("claim-gone");
     // Temp file symlink is never followed.
     let td = sc.0.join("tmp-guard");
     std::fs::create_dir_all(&td).unwrap();

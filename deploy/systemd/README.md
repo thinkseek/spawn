@@ -1,558 +1,167 @@
 # systemd user units
 
-The units this host runs, with `%h` for the home directory.
+User units run with `%h` for home. **An owner edit is live only after its deploy**: binaries and UI live under
+`~/.local/share/spawn-rsi` (`deploy/deploy.sh`), while the gate, scenarios, backlog, and maintenance scripts come from
+the deployed controller tree.
 
-**An owner edit is live only after its deploy.** No unit runs or reads
-anything from the owner's checkout (`~/projects/Spawn`): binaries and UI come
-from `~/.local/share/spawn-rsi` (installed by `deploy/deploy.sh`), and the
-gate, its scenarios, the objective backlog and the maintenance script from
-the controller, the deployed commit's tree (below). Editing `gate.sh`, a
-scenario or `rsi/backlog` in the checkout, or merging it to the checkout's
-main, changes nothing live until that commit is gated and deployed.
-
-| Unit | Runs | Stops on its own |
+| Unit | Runs | Stop / Restart |
 | --- | --- | --- |
-| `spawn-loop` | `spawn loop`: Bridge, Observer, dispatcher, supervisor and resident liveness | never (`Restart=always`) |
-| `spawn-hc` | `spawn-hc serve`: the Herdr terminal host (herdr-core) owning `%t/herdr-core/default.sock` and the agents' live PTYs; the Go `spawn-node` config's `herdr_socket` and the controller's terminal client connect here. Its own user unit/cgroup is independent of `spawn-loop`/`spawn-node`, so restarting those never signals agent panes; `KillMode=process` plus the holder/adoption protocol survives a core restart | never (`Restart=always`) |
-| `spawn-integrate` | `spawn integrate`: lands gated missions' work through the controller's `scripts/rsi/gate.sh` (below), assigns objective tasks (RSI is an objective mission) | never; a halt is per mission, cleared by `spawn mission resume` |
-| `spawn-serve` | `spawn serve`: UI and API, read as `spawn_reader`, and human/UI writes as `spawn_human` across the 9 canonical POST routes (7 `spawn_human_*` writes under `/api/sessions/<id>/*`, `/api/missions/<id>/resume`, `/api/master/message`, `/api/approvals/<session_id>/act` plus `/api/features/scan` and `/api/features/associate`) and out-of-table `/api/agents*` and `/api/auth/*` endpoints ([docs/api.md](../../docs/api.md)); the UI is the build `deploy.sh` installs in `~/.local/share/spawn-rsi/web` (`SPAWN_WEB_DIR`), on `SPAWN_SERVE_ADDRESS` (default `127.0.0.1:8787`). Off loopback (e.g. `0.0.0.0:8787` for the LAN) it refuses to start without `SPAWN_SERVE_TOKEN`; open the UI once as `http://<host>:8787/?token=<token>` | never; without the token it exits and restarts every 3 s |
-| `spawn-jev-relay` (and `.path`, `spawn-jev-relay-reload.service`) | `scripts/jev-relay.py` on 127.0.0.1:8790, holding the API key (Keep's `/run/keep/typesafe.api-key`, by `LoadCredential`; objective 201). Without the file (after a reboot, until Keep delivers again) it fails with 243 and stays stopped. `spawn-jev-relay.path` watches the delivery and triggers `spawn-jev-relay-reload.service`, a oneshot running `systemctl --user restart spawn-jev-relay.service` (issue #347): a direct path→service start is a no-op while the relay runs, so the restart chain is what loads a rotated key; it also starts the relay on first delivery. `sync-units.sh --apply` installs the chain on a host that already runs the relay/path and runs `systemctl --user enable --now spawn-jev-relay.path` | never; stopped while the key file is absent or empty, until Keep writes it |
-| `spawn-model-relay` (and `.path`) | `scripts/model-relay.py` on 127.0.0.1:8791 (`GET /healthz` -> `{"ok":true}`): the engines' model calls, `deepseek-*` to DeepSeek with the DeepSeek key. Wave K1 is cut over in tree (issue `#98`): Keep delivers `/run/keep/deepseek.api-key` (mode `0600`) and the unit loads it with `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` (`spawn-model-relay.service:13`) into `$CREDENTIALS_DIRECTORY`; the relay reads that file (stripping at most one trailing newline) and exits `78` fail-closed on a missing/unreadable/non-UTF-8/empty credential, while the `DEEPSEEK_API_KEY` environment fallback stays for hosts without Keep. Everything else goes to the gateway of `~/.claude/settings.json` with the engine's own auth ([fleet-architecture.md §3.3](../../docs/fleet-architecture.md#33-engine-models)). `spawn-model-relay.path` (`PathChanged=/run/keep/deepseek.api-key`, `Unit=spawn-model-relay.service`) starts the unit on first delivery and on Keep rewrites | never; the unit ships `RestartPreventExitStatus=243 78` at `spawn-model-relay.service:27`: `243` covers systemd failing to load the LoadCredential source before Keep delivers it (e.g. right after a reboot) and `78` is the relay's own `EX_CONFIG`, so neither case retry-loops; the `.path` unit starts the relay once the key is written. The pre-K1 `EnvironmentFile=%h/.config/spawn/model-relay.env` directive is gone from the unit and the plaintext file is retired on cutover hosts; the operator rollout and rollback are the Wave K1 procedure below |
-| `spawn-node-gateway` | `spawn-node-gateway` on `SPAWN_NODE_GATEWAY_LISTEN` (default 127.0.0.1:18096): the signed HTTP front of the node ledger for spawn-node v1 ([node-protocol-v1.md](../../docs/node-protocol-v1.md)), logged in as the restricted `spawn_node_gateway` login from `~/.config/spawn/node-gateway.env` (0600), never `spawn.env`; installed by hand (below) | never (`Restart=always`) |
-| `spawn-core` | **Phase 2 opt-in** (`SPAWN_DEPLOY_EDGE_MODE=go-uds`): `spawn serve --ipc --ipc-sock %t/spawn/core.sock`, the local UDS IPC control core with zero direct TCP edge exposure ([spawn-ipc-v1.md](../../docs/spawn-ipc-v1.md)) | never (`Restart=always`) |
-| `spawn-node-edge` (and `.path` staged) | **Phase 2 opt-in** (`SPAWN_DEPLOY_EDGE_MODE=go-uds`): `spawn-node front --serve edge --core-sock %t/spawn/core.sock --listen ${SPAWN_SERVE_ADDRESS} --web ${SPAWN_WEB_DIR}` HTTP/SSE & PWA front (dual-mode ready for Keep `$CREDENTIALS_DIRECTORY/spawn-serve.token` + `--require-serve-token-credential` fail-closed exit `78` per `thinkseek/spawn-node#12`; currently retains optional `EnvironmentFile=-%h/.config/spawn/node-edge.env` until Wave K2 cutover; zero `spawn.env` / `*DATABASE_URL*`) | never (`RestartPreventExitStatus=243 78` once cut over to Keep) |
-| `spawn-node-gw` | **Phase 2 opt-in** (`SPAWN_DEPLOY_EDGE_MODE=go-uds`): `spawn-node front --serve node --core-sock %t/spawn/core.sock` signed node gateway front (zero `spawn.env` / `*DATABASE_URL*`) | never (`Restart=always`) |
-| `spawn-node-out` | **Phase 2 opt-in** (`SPAWN_DEPLOY_EDGE_MODE=go-uds`): `spawn-node front --serve outbound --out-sock %t/spawn/out.sock` outbound Jev relay with `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key`, `RestartPreventExitStatus=243 78`, and zero `spawn.env` / `*DATABASE_URL*` | never; stays stopped while Keep key is absent or empty |
-| `spawn-fleet-test-db` | PostgreSQL 16 on a Unix socket only (`~/.local/share/spawn-rsi/fleet-pg`): the fleet's test server, which engines get as `SPAWN_TEST_DATABASE_URL` once it checks out (below) | never (`Restart=on-failure`) |
-| `spawn-backup` (`.timer`) | `spawn backup dump`: the hourly encrypted `pg_dump` of the event log to R2, bucket-locked, expired by R2's lifecycle; install, keys, windows and cost in [deploy/backup](../backup/README.md) | oneshot, hourly at :00 + up to 5 min |
-| `spawn-backup-bundle` (`.timer`) | `spawn backup bundle`: the daily encrypted bundle of the mission sources and the 14-day transcript window — a full bundle the ISO week's first (or when none is within 7 days), an increment against its base otherwise; with `SPAWN_BACKUP_SYNC_DIR` (the unit sets `/var/tmp/spawn/sync`) the notes folder too, read only, staged on the workspace's disk (never /tmp), its new or changed files scanned for credential values first (a hit, a place the scan could not search or a file it cannot read drops that part, never the rest); a failed run retries twice (15 min apart) | oneshot, daily at 04:00 + up to 30 min (`RandomizedDelaySec=30min`) |
-| `spawn-backup-verify` (`.timer`) | `spawn backup verify`: the daily restore drill — the newest dump restored into a scratch database of its own on `SPAWN_BACKUP_DRILL_DATABASE_URL` and compared with its record (never the live database), and the newest bundle fetched, unpacked and compared with its own | oneshot, daily at 05:00 + up to 15 min (`RandomizedDelaySec=15min`) |
-| `spawn-backup-restore-drill` (`.timer`), `spawn-backup-restore-drill-{controllers,missions,sync,transcripts}` (`.service`, `.timer`) | `spawn backup restore-drill [--only controllers\|missions\|sync\|transcripts]`: combined and scoped daily restore drills of the newest R2 bundle chain into scratch, verified against live mirrors, manifests and SHA-256 digests and recorded as `backup.drilled.*` ([deploy/backup](../backup/README.md)) | oneshot (`05:30` combined; `05:45` missions; `06:00` controllers; `06:15` transcripts; `06:30` sync) |
-| `spawn-nightly@<source>` (`.timer`) | `scripts/rsi/nightly.sh <source>` from the controller: the scenarios in `rsi/scenarios/nightly/` (moved out of the gate), each judged by the gate on live `main` against itself, alone on a held host; the fact file `$SPAWN_WORKSPACE_ROOT/nightly/<source>.json` (green, red, flaky or skipped) and one `nightly_red` alert per red (below) | oneshot, daily at 02:30 + up to 10 min |
-| `spawn-nightly-stale@<source>` (`.timer`) | `scripts/rsi/nightly.sh --stale <source>`: whether the nightly covers anything (two skipped runs in a row, no fact younger than 26 h, or none though its timer fired: one `nightly_stale` alert); no run, no gate | oneshot, hourly |
-| `spawn-credential-health` (`.timer`) | `scripts/keep/credential-health.sh` from the controller, every 5 minutes, for each row of `scripts/keep/credentials.manifest` (today two: `typesafe.api-key` for `spawn-jev-relay.service` and the Wave K1 `deepseek.api-key` for `spawn-model-relay.service`): Keep's `/run/keep/<id>` is present (after a 15-minute boot grace), and its SHA-256 matches the copy the active unit loaded at its start in the user credentials directory (`/run/user/<uid>/credentials/<unit>/<id>`; issue #347 — a digest mismatch is `not_loaded`, a same-bytes rewrite with a new mtime is healthy, and the mtime rule remains only as a fallback when the loaded copy is not visible), the unit is up, its newest relayed calls are not refused (401/403) or failing (3 non-200), and no legacy env file (`typesafe.env`, `model-relay.env`), `EnvironmentFile=` naming it or `Environment=` setting its keys (`TYPESAFE_API_KEY`, `DEEPSEEK_API_KEY`) is back in any `spawn-*` unit or drop-in. One owner alert per row and fault class (kind `credential_health`, subject the id), cleared when it ends; the check hashes credential bytes but never prints or records their contents (only short digest prefixes). With `CH_DEPLOY_SYSTEMD_DIR` set (the unit sets none) it also compares the installed `spawn-*` units with that folder (`unit_drift`) | oneshot, every 5 min (first 5 min after boot) |
-| `spawn-deploy-on-landing` (`.timer`) | `deploy/on-landing.sh` from the controller (#54): deploys what the fleet landed on the Spawn source, `deploy.sh --main` from its own checkout of main, once the store holds a gate-accepted landing of it, after a quiet spell (at the latest a max wait), never while the source is held, a deploy is pending or running, or the nightly is red (below) | oneshot, a minute after the last tick |
-| `spawn-upgrade-watchdog` (`.timer`) | `ops/upgrade-watchdog.sh` (installed alongside `ops/self-upgrade.sh` outside `current/`): independent external rollback watchdog (`deploy/upgrade-watchdog.sh`), transitions `status` to `superseded` if an external deploy replaces managed symlinks, otherwise monitors `upgrade-state.json` during an active post-upgrade window, probes units (`ActiveState=active`, `SubState=running`, `NRestarts==0`) and control-plane HTTP endpoints without invoking `bin/spawn`, atomically flips `current -> previous` at `--failure-threshold` (`3` by default), and debounces once `status` leaves `active` | oneshot, every 30 s after completion |
-| `spawn-maintenance` (`.timer`) | `scripts/maintenance.sh` from the controller: the gate's leftover scratch (`$TMPDIR/spawn-gate.XXXXXX` whose gate is gone, by the pid, start time and boot the gate recorded in it; never a running gate's, whatever its age), deploy.sh's dumps in the backups directory beyond the newest 5, and a VACUUM (ANALYZE) of the test databases' own catalogs, the fleet's and the gates' shared spawn_test (`scripts/vacuum-catalogs.sh`, P21: refused on the live database's port or name, left alone while another session is connected, drops no schema; `--url-var SPAWN_TEST_DATABASE_URL --full`, a dry run unless `--apply`, is the one-time rewrite that gives a leak's room back, run by hand at a quiet moment, never on the timer); nothing Spawn did not create ([docs/storage.md](../../docs/storage.md#disk-room)) | oneshot, hourly |
-| `spawn-ops-patrol` (`.timer`) | `scripts/ops-patrol.sh` from the controller: every 5 minutes a health snapshot (`~/.local/state/spawn/ops-health-snapshot.txt`: this host's load against its cores, memory and swap, the processes that have held a core for half an hour or more, then the units, disk, nodes, remote jobs and open alerts) and a debounced wake of the ops resident (`agent_resident_ops`, by `spawn submit`): when the open alerts change, once per change and then no sooner than `SPAWN_OPS_ANOMALY_COOLDOWN_SECS` (1200); otherwise every `SPAWN_OPS_PERIODIC_INTERVAL_SECS` (1800). A wake counts as delivered only once the resident's own transcript records `message.taken` for the command `spawn submit` printed (`spawn tail`); until then it stays pending in `ops-patrol.state.json`, the same alert is not dispatched again, and past `WAKE_TAKE_DEADLINE_SECS` (900) one takeover goes to `agent_supervisor` (at most `MAX_TAKEOVER_ATTEMPTS`, 3, spaced by `TAKEOVER_RETRY_AFTER_SECS`, 300, or any `Retry-After` from `submit`; nothing sent with no live supervisor), with the auditable record and blocker persisted in state and the snapshot's `ops wake` section. The loop's `load_high` alert is what says the host is overloaded; woken on it, the resident is asked for what is runaway to be stopped, and nothing else: a build or a task still at work is not; an engine started in the sandbox cannot see the host's processes (the `ops` resident starts on `agy`, in the engine view), so it reports the snapshot's host load section to the owner instead, and the snapshot's first section says which processes hold a core. Tests: `bash scripts/test-ops-patrol.sh` | oneshot, every 5 min |
-| `spawn-gc` (`.timer`) | `spawn gc --apply --json`: periodic 3-layer systemic auto-GC running under the owner role via `~/.local/share/spawn-rsi/spawn.env` (isolated from `spawn-serve`'s restricted logins, ordered `After=spawn-loop.service`), bounded-sweeping stale Bridge shards, expired `spawn_agent_queue` leases (emitting standard `agent.queue_updated` / `lease_expired` ledger events via `spawn_agent_queue_expire_leases`), terminal operational rows past retention, `spawn_node_sweep()`, immutable `releases/` & `web-extracted/` beyond `--keep-releases` (detaching doomed trees to `.gc-trash-*` under sub-millisecond `self-upgrade.lock` flock and unlinking after release), and orphan `node-artifacts/` & `node-results/` ([docs/storage.md](../../docs/storage.md#systemic-auto-gc)) | oneshot, every 15 min (`OnCalendar=*:0/15`, `Persistent=true`, +60 s jitter) |
-| `spawn-session-backup` (`.timer`), `spawn-session-backup-drill` (`.timer`) | `deploy/session-backup.sh`: every account's Claude Code sessions (`~/.claude/projects`, `history.jsonl`, `file-history`) copied as a version (a reflink copy, its manifest and its file and dir counts), thinned to one version per day after 48 h but never a version that holds a file no later one holds (both units run `thin --dry-run`: print-only); daily, a restore of the newest into scratch, checked file by file. **System** units, run as root, installed by hand (below, "Session backups") | oneshot, every 15 min; the drill daily at 05:30 |
-
-`spawn-loop` uses `KillMode=process` so a restart keeps the agents' Herdr
-terminal server alive. That only works because `ExecStart` is `spawn loop` itself: with
-a wrapper script as the main process, systemd would kill the wrapper and leave
-the old loop running beside the new one. SIGTERM (a stop or a deploy's
-restart) ends `spawn loop` after its current pass, once the branch pushes
-still queued in its memory are made; `TimeoutStopSec` leaves room for that.
-A loop killed outright loses none either: the next one publishes again the
-branch of every agent with an open task.
+| `spawn-loop` | `spawn loop`: Bridge, Observer, dispatcher, supervisor, resident liveness (`KillMode=process` keeps Herdr PTYs alive across restarts) | `Restart=always`; SIGTERM drains current pass and pending branch pushes |
+| `spawn-hc` | `spawn-hc serve`: independent Herdr terminal host owning `%t/herdr-core/default.sock` and live PTYs (`KillMode=process`) | `Restart=always`; isolated cgroup survives `spawn-loop`/`spawn-node` restarts |
+| `spawn-integrate` | `spawn integrate`: lands gated missions via controller `scripts/rsi/gate.sh` and assigns objective tasks | `Restart=always`; per-mission halts clear via `spawn mission resume` |
+| `spawn-serve` | `spawn serve`: UI/API (`spawn_reader` reads; `spawn_human` canonical POSTs; [docs/api.md](../../docs/api.md)); off-loopback requires `SPAWN_SERVE_TOKEN` | `Restart=always` |
+| `spawn-jev-relay` (`.path`, `-reload.service`) | `scripts/jev-relay.py` on `127.0.0.1:8790` with Keep `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` | Stopped on exit `243` until Keep writes key; `.path` triggers reload oneshot |
+| `spawn-model-relay` (`.path`) | `scripts/model-relay.py` on `127.0.0.1:8791` (`GET /healthz`), Keep `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` ([fleet-architecture.md §3.3](../../docs/fleet-architecture.md#33-engine-models)) | `RestartPreventExitStatus=243 78`; `.path` starts on delivery |
+| `spawn-node-gateway` | Signed node ledger front on `SPAWN_NODE_GATEWAY_LISTEN` (`127.0.0.1:18096`; [node-protocol-v1.md](../../docs/node-protocol-v1.md)) using restricted `spawn_node_gateway` login in `~/.config/spawn/node-gateway.env` (`0600`) | `Restart=always` |
+| `spawn-core` | Phase 2 (`go-uds`): `spawn serve --ipc --ipc-sock %t/spawn/core.sock` ([spawn-ipc-v1.md](../../docs/spawn-ipc-v1.md)), zero TCP exposure | `Restart=always` |
+| `spawn-node-edge` (`.path`) | Phase 2 (`go-uds`): `spawn-node front --serve edge` HTTP/SSE/PWA front (zero `spawn.env`/`*DATABASE_URL*`; Keep `spawn-serve.token` ready) | `RestartPreventExitStatus=243 78` once cut over |
+| `spawn-node-gw` | Phase 2 (`go-uds`): `spawn-node front --serve node` signed gateway front (zero PG env) | `Restart=always` |
+| `spawn-node-out` | Phase 2 (`go-uds`): `spawn-node front --serve outbound` Jev relay with Keep `typesafe.api-key` (zero PG env) | `RestartPreventExitStatus=243 78` |
+| `spawn-fleet-test-db` | User PostgreSQL 16 on Unix socket (`~/.local/share/spawn-rsi/fleet-pg`) for worker `SPAWN_TEST_DATABASE_URL` | `Restart=on-failure` |
+| `spawn-backup` (`.timer`) | Hourly `spawn backup dump` encrypted `pg_dump` to bucket-locked R2 ([deploy/backup](../backup/README.md)) | Oneshot, hourly `:00` + 5m jitter |
+| `spawn-backup-bundle` (`.timer`) | Daily `spawn backup bundle` encrypted git/transcript/sync archive (retries twice, 15m apart) | Oneshot, daily `04:00` + 30m jitter |
+| `spawn-backup-verify` (`.timer`) | Daily `spawn backup verify` scratch restore of newest dump & bundle | Oneshot, daily `05:00` + 15m jitter |
+| `spawn-backup-restore-drill*` (`.timer`) | Daily combined & scoped (`missions`, `controllers`, `transcripts`, `sync`) R2 bundle chain restore drills ([deploy/backup](../backup/README.md)) | Oneshot (`05:30`–`06:30`) |
+| `spawn-nightly@<source>` (`.timer`) | Daily `scripts/rsi/nightly.sh <source>` across `rsi/scenarios/nightly/*.sh`; writes `$SPAWN_WORKSPACE_ROOT/nightly/<source>.json` and `nightly_red` alert | Oneshot, daily `02:30` + 10m jitter |
+| `spawn-nightly-stale@<source>` (`.timer`) | Hourly `scripts/rsi/nightly.sh --stale <source>` firing `nightly_stale` after 2 skips or >26h stale | Oneshot, hourly |
+| `spawn-credential-health` (`.timer`) | Every 5m `scripts/keep/credential-health.sh` verifying `/run/keep/*`, loaded SHA-256, unit health, 401/403/5xx logs, and zero legacy env leaks | Oneshot, every 5m |
+| `spawn-deploy-on-landing` (`.timer`) | `deploy/on-landing.sh`: auto-deploys gate-accepted Spawn `main` after quiet window when not held/red | Oneshot, every 1m |
+| `spawn-upgrade-watchdog` (`.timer`) | `ops/upgrade-watchdog.sh`: external rollback watchdog flipping `current -> previous` after `--failure-threshold` (default `3`) failed probes | Oneshot, every 30s |
+| `spawn-maintenance` (`.timer`) | Hourly `scripts/maintenance.sh`: dead gate scratch, dump pruning (>5), test catalog `VACUUM (ANALYZE)` ([docs/storage.md](../../docs/storage.md#disk-room)) | Oneshot, hourly |
+| `spawn-ops-patrol` (`.timer`) | Every 5m `scripts/ops-patrol.sh`: host snapshot (`~/.local/state/spawn/ops-health-snapshot.txt`) and debounced wake of `agent_resident_ops` (takeover to `agent_supervisor` past 900s) | Oneshot, every 5m |
+| `spawn-gc` (`.timer`) | Every 15m `spawn gc --apply --json`: 3-layer DB/artifact/release GC (`Nice=19`, `IOSchedulingClass=idle`, `MemoryMax=128M`; [docs/storage.md](../../docs/storage.md#systemic-auto-gc)) | Oneshot, `*:0/15` + 60s jitter |
+| `spawn-session-backup*` (`.timer`) | Root **system** units (`deploy/systemd/system/`) running `deploy/session-backup.sh` (`thin --dry-run`) and daily drill | Oneshot, every 15m / drill `05:30` |
 
 ### `spawn-hc`: the independent terminal host
 
-`spawn-hc` (the `herdr-core` companion binary that `scripts/release-spawn.sh`
-builds with `--bin spawn-hc`) is the terminal runtime behind every agent pane
-and the Observe/control stream. Until `spawn-hc.service` existed it was
-started on demand by the terminal client (`spawn-hc server start`), which
-records a hash-named transient `hc-serve-<id>.service`; that unit is not
-enabled and disappears at reboot, so after a host restart the canonical
-socket `/run/user/<uid>/herdr-core/default.sock` was absent until the first
-pane opened (the fleet runbook therefore re-ran `spawn-hc server start` and
-checked the socket after every rollout).
-
-`spawn-hc.service` runs the foreground `spawn-hc serve` from the deployed
-release bin (`%h/.local/share/spawn-rsi/bin/spawn-hc`, a symlink to
-`current/spawn-hc`) in its own user cgroup, with `Restart=always` and
-`KillMode=process` (only the core main process is signalled on a core
-stop/restart; live PTY children stay and the herdr holder/adoption protocol
-reconnects them to the new core — the same setting the proven transient
-`hc-serve` unit used). The default socket path is 38 bytes for UID 1000 and
-at most 44 bytes for a 10-digit UID, inside the 107-byte `AF_UNIX` limit.
-With lingering enabled (`loginctl enable-linger <user>`, already set on the
-fleet compute nodes) the user manager starts at boot and
-`WantedBy=default.target` brings the socket up before `spawn-node` or the
-controller connects. Restarting `spawn-loop.service` or `spawn-node.service`
-cannot touch it: they are separate units in separate cgroups.
-
-Install on a host with the spawn-rsi layout:
+`spawn-hc.service` runs `%h/.local/share/spawn-rsi/bin/spawn-hc serve` in its own user cgroup (`Restart=always`,
+`KillMode=process`, `WantedBy=default.target`) so `/run/user/<uid>/herdr-core/default.sock` stays up across boots (with
+`loginctl enable-linger`) and `spawn-loop`/`spawn-node` restarts. Lean compute nodes override `ExecStart` via
+`~/.config/systemd/user/spawn-hc.service.d/10-exec-path.conf`. Contract pinned in `deploy/test-sync-units.sh`.
 
 ```sh
 cp deploy/systemd/spawn-hc.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now spawn-hc
-systemctl --user status spawn-hc
+systemctl --user daemon-reload && systemctl --user enable --now spawn-hc
 ls -l "/run/user/$(id -u)/herdr-core/default.sock"
 ```
 
-On a lean compute node that runs only the Go `spawn-node` (binaries under
-`/data00/spawn-node`, no `~/.local/share/spawn-rsi` tree), point the unit at
-the node's binary with a host-local drop-in
-(`~/.config/systemd/user/spawn-hc.service.d/10-exec-path.conf` overriding
-`ExecStart`), or place the binary at the same
-`%h/.local/share/spawn-rsi/bin/spawn-hc` path; the committed unit file is
-unchanged. The contract in `deploy/test-sync-units.sh` pins the `serve`
-invocation, `Restart=always`, `WantedBy=default.target`, `KillMode=process`,
-the credential-free surface and the `SUN_PATH` length, and runs
-`systemd-analyze verify` when available.
-
-Install: copy to `~/.config/systemd/user/`, then
-`systemctl --user daemon-reload && systemctl --user enable --now spawn-loop spawn-hc spawn-integrate spawn-serve spawn-jev-relay spawn-jev-relay.path spawn-model-relay`.
+Install core user units once: copy to `~/.config/systemd/user/`, then `systemctl --user daemon-reload && systemctl
+--user enable --now spawn-loop spawn-hc spawn-integrate spawn-serve spawn-jev-relay spawn-jev-relay.path
+spawn-model-relay`.
 
 ### Keep rotation: the Jev relay reload chain (#347)
 
-Keep delivers (and rotates) `typesafe.api-key` to `/run/keep/typesafe.api-key`;
-`spawn-jev-relay.service` loads it with `LoadCredential=` at process start,
-so a running relay keeps the start-time copy until it is restarted. The chain
-that closes the rotation gap is three units:
-
-1. `spawn-jev-relay.path` watches `PathChanged=/run/keep/typesafe.api-key`
-   (PathChanged only, never PathExists, for the reasons in its comments);
-2. it triggers `spawn-jev-relay-reload.service`, a `Type=oneshot` with
-   `ExecStart=/usr/bin/systemctl --user restart spawn-jev-relay.service`;
-3. the restarted relay re-runs `LoadCredential` and reads the new key.
-
-The reload indirection is the fix: pointing the path directly at the relay
-service only *starts* it, and systemd turns a start of an already-active
-service into a no-op, so the old path did nothing for a rotation while the
-relay ran. The same restart starts the relay on the first delivery after a
-boot when it is stopped/failed with 243. The reload unit has no `[Install]`
-section: it is triggered only by the path and must not be enabled.
-`deploy/sync-units.sh --apply` installs the chain on a host that already has
-the relay service or its path (a go-uds-only host consumes the same Keep id
-via `spawn-node-out` and is deliberately left without the Jev chain) and runs
-`systemctl --user enable --now spawn-jev-relay.path`; the behavior and the
-stateful re-delivery simulation are pinned in `deploy/test-sync-units.sh`
-(the `JEV #347` cases). `scripts/keep/credential-health.sh`'s `not_loaded`
-class now compares the delivered file's SHA-256 with the copy in
-`/run/user/<uid>/credentials/spawn-jev-relay.service/typesafe.api-key`
-(`CH_CREDENTIALS_ROOT` overrides the root for tests), so a rotated-but-not-
-reloaded key alerts on digest mismatch instead of the old mtime heuristic
-(which remains only as a fallback when the loaded copy is unreadable).
+`spawn-jev-relay.path` (`PathChanged=/run/keep/typesafe.api-key`) triggers `spawn-jev-relay-reload.service`
+(`Type=oneshot`, no `[Install]`), which runs `systemctl --user restart spawn-jev-relay.service` so `LoadCredential`
+reloads rotated keys (direct path->service start is a no-op when active). `deploy/sync-units.sh --apply`
+installs/enables the chain on legacy relay hosts; `scripts/keep/credential-health.sh` compares delivered SHA-256 against
+`/run/user/<uid>/credentials/<unit>/<id>`.
 
 ### Backup verify/drill runtime contract (#348)
 
-The six `spawn-backup-verify` / `spawn-backup-restore-drill*` units run
-`deploy/backup/pg-client-check.sh` as `ExecStartPre`, require a PostgreSQL
-client major `>= 17` (PG17 client compatibility; `SPAWN_BACKUP_PG_MIN_MAJOR`
-overrides), set `Environment=TMPDIR=/data/tmp` to keep scratch off the
-RAM-backed `/tmp` tmpfs, and carry `MemoryMax=2G` (from `1G`). A non-standard
-PG17 client path is a host-local drop-in setting
-`SPAWN_BACKUP_PG_BIN=<pg17-bin-dir>`; the six conventional
-`spawn-backup-*.service.d/50-pg17-client.conf` names are listed in
-`host-local`. Full details and the manual recipe are in
-[deploy/backup/README.md](../backup/README.md#unit-runtime-contract-pg17-client-gate-disk-scratch-and-memory-issue-348);
-the gate's truth table is `deploy/backup/test-pg-client-check.sh` and the
-unit contracts are pinned in `deploy/test-sync-units.sh` (the `#348` cases).
+All six `spawn-backup-verify` / `spawn-backup-restore-drill*` units run `deploy/backup/pg-client-check.sh` as
+`ExecStartPre` (requiring PG client major `>= 17`, override `SPAWN_BACKUP_PG_MIN_MAJOR` / `SPAWN_BACKUP_PG_BIN` drop-in
+in `host-local`), set `Environment=TMPDIR=/data/tmp`, and set `MemoryMax=2G`. Details in
+[deploy/backup/README.md](../backup/README.md#unit-runtime-contract-pg17-client-gate-disk-scratch-and-memory-issue-348).
 
 ### Installed units follow the deployed commit
 
-Installing and enabling a unit is the owner's step, once (above, and each
-unit's section). After that every deploy keeps it current:
-`deploy/deploy.sh` runs `deploy/sync-units.sh --apply` with the deployed
-controller's `deploy/systemd` once main moved, before the services restart.
-Each unit installed in `~/.config/systemd/user` that differs from the
-commit's file gets it (mode kept), then one `daemon-reload`; a changed
-`.timer` or `.path` is try-restarted, `spawn-loop`, `spawn-integrate` and
-`spawn-serve` restart with the deploy, a relay whose unit changed is
-try-restarted, and any other changed service is named with the restart that
-applies it (a oneshot takes it at its next run). A unit the commit has and
-the host has not installed is named, never installed. Before this, nothing
-installed a unit after the first time, so `spawn-maintenance.service` kept
-`SPAWN_MAINTENANCE_SCRATCH_AGE_MIN=180` for two weeks after main removed it
-(issue #98). To look without changing anything:
+After initial install, `deploy/deploy.sh` runs `deploy/sync-units.sh --apply` to update already-installed user units
+from the deployed commit (never installing absent units; host-local units and `spawn-*.service.d/*.conf` drop-ins are
+tracked in [`host-local`](host-local)). Dry-run check:
 
 ```sh
 bash ~/.local/share/spawn-rsi/controllers/spawn/deploy/sync-units.sh --check \
-  ~/.local/share/spawn-rsi/controllers/spawn/deploy/systemd   # exit 1: something to install or to list
+  ~/.local/share/spawn-rsi/controllers/spawn/deploy/systemd
 ```
 
-It prints names only, never a unit's text; `diff -u <installed> <commit's>`
-by hand shows a difference. Not installed on purpose today:
-`spawn-backup-restore-drill` (the combined drill, after 149b:
-[deploy/backup](../backup/README.md)).
-
-**Host-local units and drop-ins** are the host's own and never synced: an
-installed `spawn-*` unit with no file here, and every drop-in
-(`spawn-*.service.d/*.conf`). Each is listed with its reason in
-[`host-local`](host-local); the sync names any that is not (a `--check`
-exits 1 for it). Keep the list short: a unit or setting every host needs
-belongs in this directory (as `SPAWN_FEATURE_ROOT`, once a drop-in, is now in
-`spawn-serve.service`).
-
-The relays' scripts run from `~/.local/share/spawn-rsi/bin/`, installed by
-hand the first time; after that `deploy.sh` installs a changed relay script and try-restarts its unit (a unit that is not installed is skipped). The model relay:
+Relay scripts (`scripts/model-relay.py`, `scripts/jev-relay.py`) install to `~/.local/share/spawn-rsi/bin/` and
+auto-update on deploy:
 
 ```sh
 install -m 755 scripts/model-relay.py ~/.local/share/spawn-rsi/bin/
-python3 -I scripts/model-relay-test.py        # self-test, loopback only
+python3 -I scripts/model-relay-test.py
 cp deploy/systemd/spawn-model-relay.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now spawn-model-relay
-curl -s http://127.0.0.1:8791/healthz         # {"ok":true}
-journalctl --user -u spawn-model-relay -n 5   # the upstream hosts it routes to
+systemctl --user daemon-reload && systemctl --user enable --now spawn-model-relay
+curl -fsS http://127.0.0.1:8791/healthz
 ```
 
-Then point the loop at it: `SPAWN_MODEL_RELAY=http://127.0.0.1:8791` in
-`spawn.env`, and restart `spawn-loop` (agents keep running,
-`KillMode=process`). Unset or `off`, engines run on Claude Code's own
-settings and cheap tasks fail. The loop checks the relay before every Claude
-start: while it is down, default engines start without it (a tick warning)
-and cheap starts fail; engines already running keep the settings they
-started with. `SPAWN_CHEAP_MODEL` (default `deepseek-flash`) and
-`SPAWN_SMALL_MODEL` (default `deepseek-flash`) go in `spawn.env` too. The relay's gateway is `MODEL_RELAY_UPSTREAM`, else the
-`env.ANTHROPIC_BASE_URL` of `~/.claude/settings.json` read at start.
-Configuration lives in `~/.local/share/spawn-rsi/spawn.env` (KEY=VALUE),
-including `SPAWN_SUPERVISOR=1`, `SPAWN_MISSION_FILE`, and `SPAWN_SERVE_ADDRESS`
-with `SPAWN_SERVE_TOKEN` when the UI serves the LAN (a URL-safe secret, e.g.
-`openssl rand -hex 32`). `SPAWN_SERVE_OPEN_NETWORKS` (e.g. `192.168.31.0/24`)
-lets the owner's intranet read without the token, by the server's address
-(`http://192.168.31.112:8787/`); a client elsewhere (Tailscale, a container)
-still needs it.
-
-The node gateway (`spawn-node-gateway.service`) runs the binary `deploy.sh`
-builds with `spawn` and installs as `~/.local/share/spawn-rsi/bin/spawn-node-gateway`
-(rollback copy `spawn-node-gateway.prev`); a deploy try-restarts it when the
-binary or its unit changed, and skips it while the unit is not installed. Its
-one secret is `SPAWN_NODE_GATEWAY_DATABASE_URL`, the restricted
-`spawn_node_gateway` login `spawn init-db` creates (it may only call the
-`spawn_node_gw_*` functions), in `~/.config/spawn/node-gateway.env` (0600,
-written without echoing it); never `spawn.env`, so the gateway never holds the
-owner's database URL. Per-host overrides (`SPAWN_NODE_GATEWAY_LISTEN`,
-`SPAWN_NODE_GATEWAY_CELLS`, `SPAWN_NODE_GATEWAY_PUBLIC_PREFIX`) go in the same
-file, read after the unit's defaults. The primary key
-(`~/.config/spawn/node-gateway.pk8`, 0600) is created on first start.
+Configuration lives in `~/.local/share/spawn-rsi/spawn.env` (`SPAWN_MODEL_RELAY`, `SPAWN_CHEAP_MODEL`,
+`SPAWN_SMALL_MODEL`, `SPAWN_SUPERVISOR=1`, `SPAWN_SERVE_ADDRESS`, `SPAWN_SERVE_TOKEN`, `SPAWN_SERVE_OPEN_NETWORKS`).
+`spawn-node-gateway` reads only `~/.config/spawn/node-gateway.env` (`0600`, `SPAWN_NODE_GATEWAY_DATABASE_URL`, never
+`spawn.env`) and generates `~/.config/spawn/node-gateway.pk8` (`0600`) on first start:
 
 ```sh
 mkdir -p -m 755 ~/.local/share/spawn-rsi/node-artifacts ~/.local/share/spawn-rsi/node-results
 # write ~/.config/spawn/node-gateway.env (0600): SPAWN_NODE_GATEWAY_DATABASE_URL=...
 cp deploy/systemd/spawn-node-gateway.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now spawn-node-gateway
-journalctl --user -u spawn-node-gateway -n 5   # listen address, cells, public primary key
+systemctl --user daemon-reload && systemctl --user enable --now spawn-node-gateway
 ```
 
 ### S3/R2/COS artifact offload (opt-in on `spawn-node-gateway`)
 
-By default `spawn-node-gateway` stores and serves artifacts from local disk. To mirror large packs (such as Cloudflare R2, S3, or COS) and serve short-lived SigV4 presigned `https://` URLs in job grants and `registry-manifest.json`, set the opt-in `SPAWN_NODE_ARTIFACTS_S3_*` variables in `node-gateway.env` alongside Keep credentials:
-
-- **Endpoint & bucket** (required together when enabling offload):
-  - `SPAWN_NODE_ARTIFACTS_S3_ENDPOINT`: `https://host[:port]` (no userinfo, query, or fragment).
-  - `SPAWN_NODE_ARTIFACTS_S3_BUCKET`: destination bucket name.
-- **Optional tuning**:
-  - `SPAWN_NODE_ARTIFACTS_S3_REGION`: SigV4 signing region (default `auto`).
-  - `SPAWN_NODE_ARTIFACTS_S3_PREFIX`: object key prefix inside the bucket (default `artifacts/`, normalized with a trailing `/`).
-  - `SPAWN_NODE_ARTIFACTS_S3_PRESIGN_TTL_SECS`: presigned `GET` lifetime in seconds (default `900`, clamped to `60..=3600`).
-  - `SPAWN_NODE_ARTIFACTS_S3_MIN_BYTES`: minimum artifact size in bytes to offload (default `262144` / 256 KiB; smaller blobs stay local-only).
-- **Credentials**: stored in Keep as `$CREDENTIALS_DIRECTORY/artifacts-s3.credentials` (or override path `SPAWN_NODE_ARTIFACTS_S3_CREDENTIALS_FILE`), regular non-symlink file with mode `0600` or `0400`, containing `ACCESS_KEY_ID=...` and `SECRET_ACCESS_KEY=...`. Missing or partial configuration fails closed at startup; transient S3 upload errors fail open to local gateway serving while logging a warning. These variables are immutable on SIGHUP reload (restart `spawn-node-gateway` to change them).
+Optional offload variables in `node-gateway.env` (immutable on SIGHUP; restart to apply):
+- Required pair: `SPAWN_NODE_ARTIFACTS_S3_ENDPOINT` (`https://host[:port]`, no userinfo/query/fragment),
+  `SPAWN_NODE_ARTIFACTS_S3_BUCKET`.
+- Tuning: `SPAWN_NODE_ARTIFACTS_S3_REGION` (`auto`), `SPAWN_NODE_ARTIFACTS_S3_PREFIX` (`artifacts/`),
+  `SPAWN_NODE_ARTIFACTS_S3_PRESIGN_TTL_SECS` (`900`, `60..=3600`), `SPAWN_NODE_ARTIFACTS_S3_MIN_BYTES` (`262144`).
+- Credentials: `$CREDENTIALS_DIRECTORY/artifacts-s3.credentials` (or `SPAWN_NODE_ARTIFACTS_S3_CREDENTIALS_FILE`),
+  regular `0600`/`0400` file with `ACCESS_KEY_ID=...` and `SECRET_ACCESS_KEY=...`. Bad config fails closed at startup;
+  transient upload errors fall back to local serving.
 
 ### Socket activation, drain and reload (opt-in per host)
 
-`spawn-serve`, `spawn-node-gateway` and `spawn-core` stop gracefully and
-reload in place:
-
-- **SIGTERM drains** (a stop, a restart, a deploy). Streams are told
-  `retry: 250` then `event: restart`, so the page reconnects within a
-  quarter second with its `Last-Event-ID` (nothing is lost up to 500
-  events). The answers under way get up to 10 s, then the process exits 0
-  (`KillMode=mixed`, `TimeoutStopSec=20`). Each connection already taken,
-  one still waiting for a worker included, gets one answer, saying
-  `Connection: close`; no later request on it is read. A connection not
-  yet taken stays in the socket's queue for the next process.
-- **SIGHUP reloads** (`systemctl --user reload <unit>`). It reads the
-  unit's environment file again (`SPAWN_RELOAD_FILE`) and changes these
-  limits in place:
-  - serve: `SPAWN_SERVE_SSE_SLOTS` and `SPAWN_SERVE_STREAMS_PER_PEER`;
-  - gateway: `SPAWN_NODE_GATEWAY_API_PER_WINDOW` and
-    `SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW`.
-
-  Changing anything only a restart can apply (a database URL, the
-  address, a socket path, the token, a pool size, the workers) refuses
-  the whole reload, and the settings in force stay. The file is read as
-  one `NAME=value` per line, a value bare or in one pair of quotes on its
-  line, spaces and tabs around the name and the value dropped as systemd
-  drops them: a quoted value over several lines, a line (a comment's too)
-  ending in `\`, a backslash, a carriage return inside a line, or an
-  `export NAME=value` line fails the whole reload (systemd could read
-  those lines otherwise; it drops `export NAME` as no name, so a reload
-  taking it would set what a restart ignores). The journal says `config.reloaded`, `config.reload_refused`
-  or `config.reload_failed`, with the keys' names and the rule broken,
-  never their values or the file's path. A reload runs on a thread of its
-  own: one that stalls reading its file never holds a stop.
-- **The `.socket` units hold the port across restarts.** With one
-  installed, systemd keeps the port (`spawn-serve.socket`: 8787,
-  `spawn-node-gateway.socket`: 18096, `spawn-core.socket`: `core.sock`) and
-  passes it to each new process. A connection made during a restart waits
-  in the socket's queue instead of being refused, so a node keeps beating
-  through a gateway restart and its leases are not fenced. Without a
-  `.socket` unit each service binds its port itself, as before (the
-  services only `Wants=` their socket).
-- **`READY=1` without `Type=notify`.** Each of the three services tells
-  systemd `READY=1` once it serves (its socket bound or taken, its signal
-  and reload threads up), and `RELOADING=1`, `STOPPING=1` and `STATUS=`.
-  The units stay `Type=simple` with `NotifyAccess=main`, so systemd
-  takes those notices but never waits for `READY=1`: an automated
-  rollback (`deploy/self-upgrade.sh`, `deploy/upgrade-watchdog.sh`, which
-  restart the installed units) or a manual one to a binary older than
-  this, which never says it, does not hang its restart. Whether a front
-  serves is checked by its caller instead (`deploy/deploy.sh` below,
-  `self-upgrade.sh`'s health probes). `Type=notify` can follow once every
-  rollback target says `READY=1`.
-
-`deploy/sync-units.sh` never installs a new unit, so enable each socket
-once by hand. Check first that its listen address matches the service:
-
-- `spawn-serve.socket` must listen on `SPAWN_SERVE_ADDRESS`;
-- `spawn-node-gateway.socket` must listen on `SPAWN_NODE_GATEWAY_LISTEN`.
-
-If they differ, the service refuses the socket and exits 78, and its unit
-does not restart. A LAN host overrides `ListenStream=` in the drop-in
-named in `host-local`:
+- **SIGTERM drain**: streams emit `retry: 250` + `event: restart` (client reconnects with `Last-Event-ID`, up to 500
+  events buffered); in-flight requests get up to 10s (`KillMode=mixed`, `TimeoutStopSec=20`).
+- **SIGHUP reload** (`SPAWN_RELOAD_FILE`): updates live limits (`SPAWN_SERVE_SSE_SLOTS`, `SPAWN_SERVE_STREAMS_PER_PEER`,
+  `SPAWN_NODE_GATEWAY_API_PER_WINDOW`, `SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW`). Refuses restart-only changes or
+  malformed lines (`export`, multiline quotes, `\`), logging
+  `config.reloaded`/`config.reload_refused`/`config.reload_failed` without values.
+- **Socket units** (`spawn-serve.socket`, `spawn-node-gateway.socket`, `spawn-core.socket`): hold ports across restarts
+  (`NotifyAccess=main`, `Type=simple` for safe rollback to pre-notify releases). Mismatched listen addresses exit `78`.
+  Always stop socket and service together (`systemctl --user stop <name>.socket <name>.service`). `spawn-core.socket`
+  uses `core.sock.lock` + `core.sock.systemd` marker to avoid bind races.
 
 ```sh
-# Only where SPAWN_SERVE_ADDRESS is not 127.0.0.1:8787 (e.g. 0.0.0.0:8787):
-mkdir -p ~/.config/systemd/user/spawn-serve.socket.d
-printf '[Socket]\nListenStream=\nListenStream=0.0.0.0:8787\n' \
-  >~/.config/systemd/user/spawn-serve.socket.d/50-listen.conf
-# The same for the gateway: spawn-node-gateway.socket.d/50-listen.conf.
-
+# Optional non-loopback drop-in: ~/.config/systemd/user/spawn-serve.socket.d/50-listen.conf
 cp deploy/systemd/spawn-serve.socket deploy/systemd/spawn-node-gateway.socket ~/.config/systemd/user/
 systemctl --user daemon-reload
-# A running service holds its port: stop it, let the socket take the port,
-# then start the service on the socket.
 systemctl --user stop spawn-serve.service
 systemctl --user enable --now spawn-serve.socket
 systemctl --user start spawn-serve.service
-journalctl --user -u spawn-serve -n 3     # "on the socket systemd passed"
-# The same three steps for spawn-node-gateway, and on a go-uds host for
-# spawn-core (spawn-core.socket).
 ```
 
-Stop a socket with its service, in one call (`systemctl --user stop
-spawn-serve.socket spawn-serve.service`), never the service first: a
-connection queued on the socket in between starts the service again.
+Automated rollback (`deploy/self-upgrade.sh --rollback`, `deploy/upgrade-watchdog.sh`) stops `.path` + `.socket` +
+`.service` together before restarting with `--job-mode=ignore-requirements`, tracking state in `rollback-stopped-units`
+(`stopping`/`stopped`/`restarted`) so cleanly owner-stopped units stay down. To retire a socket permanently for a
+pre-handover binary, move `~/.config/systemd/user/<name>.socket` to `~/.config/spawn/sockets-off/`, `daemon-reload`, and
+`mask` it (reverse with `unmask` + move back).
 
-A `spawn serve --ipc` started without `spawn-core.socket` never removes
-what is at its `core.sock` path: it refuses to start over a path that is
-not a socket, one a socket listens on, or a socket file left behind
-(removing that could race `spawn-core.socket` replacing it). It sets up
-everything that can fail (its pools, its signal handlers, its reload
-thread) before it publishes its socket, so a start that fails leaves no
-socket behind. A core removes the socket it bound when it exits, but one
-killed first (past `TimeoutStopSec=`) leaves it: stop the socket unit, or
-remove the file left behind (`rm "$XDG_RUNTIME_DIR/spawn/core.sock"`),
-then start it again.
-
-`spawn-core.socket` and a core that binds the socket itself never publish
-at one path. The socket unit's `ExecStartPre=` takes `core.sock.lock` with
-`flock -n` (the lock a core holds while it serves) and leaves
-`core.sock.systemd` before systemd binds the socket; its `ExecStopPost=`
-removes that marker. A core refuses to bind while the marker is there,
-and at its exit removes its own socket only while it holds the lock and
-the marker is absent. So start the socket unit with no core running (stop
-the service first, as above): while a core holds the lock, the socket
-unit fails to start. A marker left by a socket unit that never stopped
-(its user manager killed) is removed by hand: `rm
-"$XDG_RUNTIME_DIR/spawn/core.sock.systemd"`.
-
-An automated rollback (`deploy/self-upgrade.sh --rollback`,
-`deploy/upgrade-watchdog.sh`) brings its units back one at a time. Where
-a unit's socket unit is installed (neither not found nor masked) and it,
-or the gateway's credential watcher `spawn-node-gateway.path`, is not
-inactive, the watcher, the socket and the unit stop in one call
-(`systemctl --user stop spawn-node-gateway.path spawn-node-gateway.socket
-spawn-node-gateway.service`), so a release older than the handover can
-bind its port itself, and the rollback says so; then the unit restarts
-(`--job-mode=ignore-requirements`, which does not start the socket
-again). A failed stop or restart fails the rollback there, every unit
-before it already back; so does a socket or watcher whose `LoadState`
-cannot be read (`systemctl show` fails, or answers nothing usable), before
-the unit restarts. A unit stopped this way and not yet back verified
-healthy is named in `rollback-stopped-units` in the RSI dir, one
-`<role> <state> <unit>` line each (by its full name: `--units
-spawn-node-gateway` means `spawn-node-gateway.service`). `stopped` (its
-restart not done, or failed) means still down from the rollback's own
-stop: a retried rollback (or the next upgrade) of that role brings it
-back instead of taking it for one its owner stopped. A stop call that
-fails records `stopped` only when the unit ran before the call and no
-longer runs after it (its stop took effect though another unit named in
-the call did not stop); a unit that did not run before (crashed, say), or
-still runs, gets back the line it had before (none, `restarted` or
-`stopped`). `stopping` (written just before the stop; left by a run
-killed during it, or by a failed stop call when the unit's `ActiveState`
-could not be read) counts as down while the unit does not run, and is
-dropped once it runs. A `stopped` unit found running (its owner started
-it) is recorded `restarted`. `restarted` (restarted by a rollback or an
-upgrade, or started by its owner, not yet verified) means an ordinary
-unit again: brought back if it crashed, left stopped, and its line
-dropped, if its owner stopped it cleanly since. A start and a clean stop
-both made between two runs, of a `stopped` unit or of a `stopping` one a
-killed run left, are not seen: the unit is brought back. A run reads and changes only its own role's lines, and
-removes only the units it restarted and verified; a run with `--units`
-that leaves a recorded unit out keeps it there, and a later run of its
-role without `--units` brings it back. A unit stopped cleanly by its
-owner is not restarted, and its socket and watcher are left as they
-are. The socket and the watcher
-stay stopped, but a plain restart of the service (its `Wants=`), a
-credential written once the watcher runs again, or a reboot starts the
-socket again: put the socket away as below until a release with the
-handover is back, then start the watcher again. Where the release rolled
-back to takes the socket, hand the port back as above (stop the service,
-start the socket, start the service).
-
-Before a rollback to a binary older than the socket handover, take the
-sockets away for good. `disable --now` alone is not enough: the services
-installed now say `Wants=<name>.socket`, so starting one starts its
-socket again, and an old binary, which binds the port itself, finds it
-taken. A mask stops that, but `systemctl --user mask` makes its link to
-`/dev/null` at the unit's own name in `~/.config/systemd/user/`, and fails
-("File exists") while the regular file copied there above is in its place.
-So move that file out of systemd's search path first. For each socket
-installed:
-
-```sh
-systemctl --user stop spawn-serve.socket spawn-serve.service
-systemctl --user disable spawn-serve.socket
-mkdir -p ~/.config/spawn/sockets-off      # not a directory systemd reads
-mv ~/.config/systemd/user/spawn-serve.socket ~/.config/spawn/sockets-off/
-systemctl --user daemon-reload
-systemctl --user mask spawn-serve.socket  # Wants= can no longer start it
-# The same for spawn-node-gateway and spawn-core. Then install the old
-# binary and its own service files (deploy/sync-units.sh from that commit,
-# which have no Wants= line), daemon-reload, and start the services.
-```
-
-Coming back to a binary with the handover, for each socket put away:
-
-```sh
-systemctl --user unmask spawn-serve.socket  # removes the /dev/null link
-mv ~/.config/spawn/sockets-off/spawn-serve.socket ~/.config/systemd/user/
-systemctl --user daemon-reload
-# Then hand it the port as above: stop the service, enable --now the
-# socket, start the service.
-```
-
-On a go-uds host (Phase 2 below) the Go fronts bind 8787 and 18096
-themselves. A switch stops each outgoing front with every way systemd
-has to start it, in one call: its `.path` credential watcher (it starts
-the service when Keep writes the credential), its `.socket` and its
-`.service`, each one installed. The cutover stops `spawn-serve.socket`
-with `spawn-serve.service`, `spawn-node-gateway.path` and
-`spawn-node-gateway.socket` with `spawn-node-gateway.service`, and
-`spawn-jev-relay.path` with `spawn-jev-relay.service`, then starts an
-installed `spawn-node-edge.path` again. A rollback stops
-`spawn-node-edge.path` with `spawn-node-edge.service`, and
-`spawn-core.socket` with `spawn-core.service`, then restarts
-`spawn-node-gateway.path` and the jev relay. The cutover stops the
-legacy fronts only once spawn-core answers a request on `core.sock`
-(`GET /ipc/v1/hello`, with `curl`): the socket file alone is no sign the
-core is up, since `spawn-core.socket` makes it first.
-
-A switch then waits, within the same `SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS`
-(default 15 s), for each front it starts to serve, not only to be
-active: the cutover for spawn-core (`GET /ipc/v1/hello` on `core.sock`),
-`spawn-node-edge` and `spawn-node-gw` (any HTTP answer, on
-`SPAWN_SERVE_ADDRESS` and `SPAWN_NODE_GATEWAY_LISTEN`, a wildcard address
-asked on loopback) and `spawn-node-out` (`GET /out/v1/health` on
-`out.sock`); the rollback for `spawn-serve`, `spawn-node-gateway` (any
-HTTP answer) and `spawn-jev-relay` (`GET /healthz`, 200). The answer
-counts only from the unit itself: systemd must say it is active and
-running, and its main process must hold the socket listening there
-(`/proc`), before the probe and again after it, with the same main
-process. For a Unix socket that is the very file at the path, by inode,
-whatever name it was bound at (the kernel's socket table, unix_diag, read
-with `python3`; a core binds at a temporary name and hard-links it into
-place); where unix_diag cannot be asked, only the listener's
-`SO_PEERCRED` naming the main process counts (so a socket systemd bound
-and passed fails there), never the socket's bound name, which outlives an
-unlink and a replacement; without `python3` it fails. Another process answering on the port or
-the path, or a front still retrying its bind, does not count. Each
-address is the one the unit runs with, read from its installed files,
-never from the deploy's shell: its `EnvironmentFile=` files over its
-drop-ins' `Environment=` over its own `Environment=` over the default,
-words quoted and C-escaped as systemd (v257) reads them, an
-`EnvironmentFile=` path never unquoted and ignored unless absolute. An IPv6 address is written in
-brackets (`[fd00::1]:18096`); an unspecified one (`[::]`) is asked on
-`[::1]`. A front that fails, stops, or does not
-serve in time fails the deploy there. From the first front a switch
-stops until every front it starts serves, `phase2-rollback.pending` in
-the live directory says a rollback is pending: a legacy deploy run then,
-after a cutover or a rollback that failed midway, brings every legacy
-front back even with every Phase 2 unit already stopped.
-
-A deploy stops units; it does not change what starts at boot. Every
-front's service and watcher says `WantedBy=default.target`, so after a
-switch take the outgoing mode out of boot too, or a reboot starts the
-old fronts beside the new ones and one of them takes the shared port:
-
-- **go-uds host:** disable the legacy fronts, those installed:
-
-  ```sh
-  systemctl --user disable spawn-serve.service spawn-node-gateway.service \
-    spawn-node-gateway.path spawn-jev-relay.service spawn-jev-relay.path
-  ```
-
-  and put away `spawn-serve.socket` and `spawn-node-gateway.socket`;
-- **legacy host:** disable the Phase 2 units, those installed:
-
-  ```sh
-  systemctl --user disable spawn-node-edge.service spawn-node-edge.path \
-    spawn-node-gw.service spawn-node-out.service spawn-core.service
-  ```
-
-  and put away `spawn-core.socket`.
-
-Put a socket away the same way as for a rollback above (stop with the
-service, disable, move the file out, daemon-reload, mask), so neither a
-reboot nor a service's `Wants=` starts it. Switching back: `enable` the
-incoming mode's services and `.path` units again (the same lists), and
-bring each of its sockets back as above (unmask, move the file back,
-daemon-reload, enable). `systemctl --user disable` fails on a unit that
-is not installed: name only those that are.
+On `go-uds` hosts, mode switches stop outgoing `.path`/`.socket`/`.service` units together, verify each incoming front
+listens on its expected socket/port (inode/`SO_PEERCRED` check via `/proc` + `python3`) within
+`SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS` (15s), track unfinished rollbacks via `phase2-rollback.pending`, and require
+disabling the outgoing mode's units so reboots do not collide on `:8787`/`:18096`.
 
 ### Smooth self-upgrade and external watchdog
 
-Because `deploy/sync-units.sh` only updates units already present in
-`~/.config/systemd/user/`, install the standalone `ops/` scripts and enable the
-watchdog timer explicitly on each host (`docs/upgrading.md`):
+Install standalone `ops/` scripts outside `current/` ([docs/upgrading.md](../../docs/upgrading.md)):
 
 ```sh
 install -d -m 755 ~/.local/share/spawn-rsi/ops
 install -m 755 deploy/self-upgrade.sh deploy/upgrade-watchdog.sh ~/.local/share/spawn-rsi/ops/
 install -m 644 deploy/systemd/spawn-upgrade-watchdog.service deploy/systemd/spawn-upgrade-watchdog.timer ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now spawn-upgrade-watchdog.timer
+systemctl --user daemon-reload && systemctl --user enable --now spawn-upgrade-watchdog.timer
 ```
 
-For a single host running co-located control-plane and worker units together, pass `--role unified` to `deploy/self-upgrade.sh` (and `deploy/upgrade-watchdog.sh`). It verifies control-plane binaries (`spawn-node-gateway`) and web assets, runs `--pre-backup-cmd` / `--backup-unit`, drains active `spawn-integrate` (then cleanly stops `spawn-integrate.service` before flipping `current`/`previous`/`bin`/`web` symlinks so `Restart=always` cannot respawn it with `NRestarts > 0`), installs control-plane feature snapshot drop-ins, runs `spawn init-db`, restarts active units in order (`spawn-node-gateway`, `spawn-serve`, `spawn-loop`, `spawn-integrate`, and `spawn-node` if active, leaving cleanly stopped units untouched), checks unit health + HTTP/feature-contract probes + `--worker-settle-secs`, and records `deploy.finished` cleanly (or performs symmetric rollback across all active unified units on failure).
+Pass `--role unified` on single-host control-plane+worker machines to drain/stop `spawn-integrate`, run `spawn init-db`,
+restart active units in order, verify probes + `--worker-settle-secs`, and record `deploy.finished` (with symmetric
+rollback on failure).
 
 ## Session backups
 
-`deploy/session-backup.sh` copies the Claude Code sessions as versions into
-`/var/backups/spawn-sessions`. Its header has the rules: what a version is,
-thinning (never a version holding a file that no later version holds; the
-first thinning of a root only prints), restore (into scratch only) and the
-drill. Its test runs under a scratch root and HOME only:
-`bash deploy/test-session-backup.sh`.
-
-The units are **system** units, in `deploy/systemd/system/`. The versions
-are owned by `spawn-backup`, a system user with no login, no home and no
-supplementary group. The root directory is 0711, each account's directory
-0700, and `status.json` 0644. Root only starts each account, which reads its
-own sessions, and `spawn-backup`, which writes its own tree, and joins their
-pipes. Both units run `thin --dry-run` until the owner allows removal.
-
-Since objective 147, every new version is also written as blocks beside its
-directory (`deploy/session-blocks.py`, stage 1 of
-sync/design-143-session-block-store.md), and copy, thin, restore and the drill
-take a lock on the root (the script's header says how). The directory stays
-the version; nothing is converted or removed.
-
-**Nothing here is live until it is installed by hand, with sudo (the lead's
-only).** The units run `/usr/local/lib/spawn/session-backup.sh`, a root-owned
-copy, which runs `session-blocks.py` from beside itself, and `deploy.sh`
-installs neither the scripts nor the units. These are the reviewed files of
-this tree. Until the lead installs 147, the host runs 146's
-`session-backup.sh` (a2437d463f2769bfff4f2da9065dde20ed6570b3218bee40f87e74774555ca85,
-installed 2026-11-12 from 4f247ef1) and has no `session-blocks.py`:
+System units in `deploy/systemd/system/` run root-owned `/usr/local/lib/spawn/session-backup.sh` + `session-blocks.py`
+(`spawn-backup` user, `/var/backups/spawn-sessions` `0711`, per-account `0700`, `thin --dry-run`; test: `bash
+deploy/test-session-backup.sh`). Never auto-deployed; verify all seven SHA-256 digests before manual root install:
 
 ```text
 02fc1258370b90dac07aaf70183deb70a224ac057fbc5edbefc5ffd8597bf10e  deploy/session-backup.sh
@@ -564,37 +173,8 @@ c7bccae226da53c5a7ec8c3597bdb71a35b7d8eb3f70fb3ebc1bf10ef1b02148  deploy/systemd
 229ab22eb5e4604125e4a677cf1d5a52f67912de63a8578414e6d0d3d4c0dccb  deploy/systemd/system/spawn-session-backup.timer
 ```
 
-> **Hash reverification (2026-12-02, audit pin `66cfaab5b7eb09c96c531abf0afe45700d36fd01`):**
-> all seven `sha256sum` values in the fence above were recomputed from the
-> pinned tree and match the seven reviewed files byte-for-byte. The five unit
-> and `session-blocks.py` entries were already current; the two script entries
-> are updated here to their HEAD hashes — `deploy/session-backup.sh` is
-> `02fc1258370b90dac07aaf70183deb70a224ac057fbc5edbefc5ffd8597bf10e` and
-> `deploy/test-session-backup.sh` is
-> `57287b69ae1f14342cb74fcca9d9f56d158cb07da1df4c6765d1800521aac7c2` —
-> replacing the earlier #147-era manifest strings
-> `e9e5f2431e1e8289972fe969eee7a386d8e5fb5fd4c82827a7eebdca0c898589` and
-> `d9befa41fdb9743f6eebfc257bf3b26ea54a24dc95b0af90fe40d319f8695a14`.
-> Re-run `sha256sum` on these seven paths at every reviewed commit before the
-> root install described below.
-
-A later change installs the same way. Root never runs or installs a file an
-account can change, and runs no git in a checkout. Root copies the files
-into a new root-owned directory, checks each sha256 against the reviewed
-commit's, and only then installs: `session-backup.sh` with `install -o root
--g root -m 755` and `session-blocks.py` with `-m 644`, both to
-`/usr/local/lib/spawn/`; the units (when they change) with `-m 644` to
-`/etc/systemd/system/`, then `systemctl daemon-reload`. Before the install,
-the test runs as root from that copy, in the pilot's form
-(`SPAWN_TEST_ACCOUNT`, `SPAWN_TEST_BACKUP_USER`).
-
-`spawn serve` reads the status file the units write: `SPAWN_SESSION_BACKUP_STATUS`
-for the storage figure, and `recoverability.session_backup_status` for the
-core lines' backup age.
-
-Restore is never onto the live sessions. It goes into scratch, then is
-copied by hand. `spawn-backup` archives the version, and the account
-extracts it into a directory it made and hashes what it wrote.
+Install verified copies as root to `/usr/local/lib/spawn/` (`755`/`644`) and `/etc/systemd/system/` (`644`), run
+`systemctl daemon-reload`, and restore only into scratch:
 
 ```sh
 sudo SPAWN_SESSION_BACKUP_ROOT=/var/backups/spawn-sessions SPAWN_SESSION_HOMES=/home/ckl \
@@ -605,547 +185,148 @@ sudo SPAWN_SESSION_BACKUP_ROOT=/var/backups/spawn-sessions SPAWN_SESSION_HOMES=/
 
 ## Fleet test database and credentials
 
-Workers run tests that need PostgreSQL. They get a server of their own,
-never the gates' shared one (the system cluster `16-test` that the loop's
-and the integrator's `SPAWN_TEST_DATABASE_URL` names) and never the live
-one: a worker's test load there failed fleet gates, and a worker without a
-test database went looking for one in `spawn.env` (2026-11-08).
-
-`spawn-test` is a system cluster (`postgresql@16-test`, run by `postgres`,
-created with root). The fleet's is a user cluster instead, like the relays:
-no root, created by a script in the checkout, kept running by a user unit
-(the user lingers, so it starts at boot), and `spawn-loop` wants it and
-starts after it. Its data is test data, `fsync` off; lost, it is made again.
-Engines log in as `spawn_fleet`, not a superuser: a superuser login would
-turn `COPY ... PROGRAM` and `pg_read_file` into a way around every deny
-rule an engine has. Spawn's spawn-postgres tests pass on it, 144 of 144
-(the script's header; the two checks that need a superuser skip with a
-reason).
-
-What protects the credentials ships in the binary: the deploy, then the
-units, in this order.
-
-1. Deploy the commit (`deploy/deploy.sh`, above). The new binary gives
-   engines the deny rules (`CREDENTIAL_DENY` defined at
-   `crates/spawn-core/src/bridge/deny.rs:86` and re-exported via
-   `crates/spawn-core/src/bridge/mod.rs`: Claude Code rules in bypass mode,
-   not a sandbox, [design.md](../../docs/design.md)), makes `spawn loop`,
-   `spawn integrate` and `spawn serve` not dumpable (their
-   `/proc/<pid>/environ` is no longer readable by the engines, which run as
-   the same user), and passes the fleet test URL only once it checks out.
-   This deploy's own base-cache warm-up finds no gate environment file yet
-   (step 2) and says "not warmed"; the next deploy warms it.
-2. Install the units: `spawn-integrate` now writes its gate environment to
-   `~/.config/spawn/gate-env` (0600; `SPAWN_GATE_ENV_FILE` in its unit),
-   which `deploy.sh` reads instead of the integrator's environ.
+Workers use an isolated user-level PostgreSQL 16 cluster (`spawn-fleet-test-db`, non-superuser `spawn_fleet` login,
+`fsync=off`), never the live DB or gate cluster. `spawn-loop` validates `system_identifier` separation fail-closed
+before passing `SPAWN_FLEET_TEST_DATABASE_URL` as `SPAWN_TEST_DATABASE_URL` via private pane env files; binaries install
+`CREDENTIAL_DENY` (`crates/spawn-core/src/bridge/deny.rs`; [design.md](../../docs/design.md)) and mark daemons
+undumpable.
 
 ```sh
-sh deploy/fleet-test-db.sh       # once: initdb, logins spawn_fleet_admin and spawn_fleet, database spawn_fleet_test
-printf 'SPAWN_FLEET_TEST_DATABASE_URL=%s\n' "$(cat ~/.config/spawn/fleet-test-database.url)" \
-    >> ~/.local/share/spawn-rsi/spawn.env
-cp deploy/systemd/spawn-fleet-test-db.service deploy/systemd/spawn-loop.service \
-    deploy/systemd/spawn-integrate.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now spawn-fleet-test-db
-systemctl --user restart spawn-loop spawn-integrate   # agents keep running (KillMode=process)
+sh deploy/fleet-test-db.sh
+printf 'SPAWN_FLEET_TEST_DATABASE_URL=%s\n' "$(cat ~/.config/spawn/fleet-test-database.url)" >> ~/.local/share/spawn-rsi/spawn.env
+cp deploy/systemd/spawn-fleet-test-db.service deploy/systemd/spawn-loop.service deploy/systemd/spawn-integrate.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now spawn-fleet-test-db
+systemctl --user restart spawn-loop spawn-integrate
 ```
-
-3. **Running engines keep the settings and environment they started with.**
-   The deny rules and the test URL reach an engine only at its next start
-   or resume: an engine that was running before the deploy has neither
-   until then. Stop and resume the idle workers after the restart to close
-   that window; a busy one gets them at its next resume.
-
-The loop gives an engine that URL as `SPAWN_TEST_DATABASE_URL` (the pane's
-private environment file, never a command line), and the task prompt says
-so. It fails closed: the URL is given only once the fleet's server and
-every other one configured (the gates' `SPAWN_TEST_DATABASE_URL`, the live
-`SPAWN_DATABASE_URL`) answer with their `system_identifier`, and the
-fleet's differs from each. Until then each launch goes without it, the
-loop's log says why once, and the next launch checks again (a fleet server
-that comes up late is given from then on). Without
-`SPAWN_FLEET_TEST_DATABASE_URL`, engines get no test database at all.
 
 ## Disk room
 
-Three guards keep a full disk from corrupting state or wedging the fleet
-([docs/storage.md](../../docs/storage.md#disk-room)); the first two ship in
-the binary and the checkout, the third is a timer to install.
-
-- The gate exits 5 with a `{"v":1,"no_room":true,...}` fact when less than
-  `SPAWN_GATE_MIN_FREE_GB` (default 10) GiB is free in `TMPDIR`
-  (`scripts/disk.sh`; `scripts/rsi/gate.sh` maps the low-room result to
-  `exit 5` before any scratch is made). This is distinct from exit 3, the
-  gate's preflight/infrastructure refusal class (a `TMPDIR` outside the
-  allowed tree, a bad root or bind setup, a missing required tool, or any
-  other disk-check error): the integrator records the exit-5 fact as
-  `no_room`, retries with backoff, and never counts it as a candidate
-  verdict or toward a halt. See [storage.md](../../docs/storage.md#disk-room).
-- `spawn loop` records a `host.disk` warning when the workspace root or
-  `TMPDIR` falls under `SPAWN_DISK_WARN_GB` (default 20) GiB free, and starts
-  no new executions under `SPAWN_DISK_FLOOR_GB` (default 2). The fleet view's
-  health strip shows free space now.
-- `spawn-maintenance.timer`, installed by hand. Look first at what it would
-  remove (it deletes nothing in a dry run):
+Three layered guards ([docs/storage.md](../../docs/storage.md#disk-room)):
+- **Gate low-room exit `5`** (`SPAWN_GATE_MIN_FREE_GB=10`, distinct from preflight exit `3`): integrator records
+  `no_room` and retries without counting toward halt.
+- **Loop disk thresholds**: warns under `SPAWN_DISK_WARN_GB=20`, pauses new executions under `SPAWN_DISK_FLOOR_GB=2`.
+- **Timers**: `spawn-maintenance.timer` (hourly; `SPAWN_MAINTENANCE_KEEP_DUMPS=5`,
+  `SPAWN_MAINTENANCE_SCRATCH_AGE_MIN=1440`, catalog `VACUUM (ANALYZE)` via `scripts/vacuum-catalogs.sh`),
+  `spawn-gc.timer` (`OnCalendar=*:0/15`, `Persistent=true`, `MemoryMax=128M`), `spawn-nightly@spawn.timer` +
+  `spawn-nightly-stale@spawn.timer` (holds non-owner landings while red; retire by disabling timers and removing
+  `ws/nightly/spawn.json`), and `spawn-deploy-on-landing.timer` (`SPAWN_DEPLOY_QUIET_SECS=60`,
+  `SPAWN_DEPLOY_MAX_WAIT_SECS=1800`, `SPAWN_DEPLOY_ON_LANDING=0` to pause).
 
 ```sh
-set -a; . ~/.local/share/spawn-rsi/spawn.env; set +a
 SPAWN_MAINTENANCE_DRY_RUN=1 sh ~/.local/share/spawn-rsi/controllers/spawn/scripts/maintenance.sh
-sh scripts/test-maintenance.sh                    # in a checkout; throwaway directories only
-bash scripts/test-vacuum-catalogs.sh              # in a checkout; a throwaway cluster of its own, a fake HOME
-cp deploy/systemd/spawn-maintenance.service deploy/systemd/spawn-maintenance.timer ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now spawn-maintenance.timer
-systemctl --user start spawn-maintenance.service  # one run now, optional
-journalctl --user -u spawn-maintenance -n 20
+cp deploy/systemd/spawn-maintenance.{service,timer} deploy/systemd/spawn-gc.{service,timer} ~/.config/systemd/user/
+cp deploy/systemd/spawn-nightly@.{service,timer} deploy/systemd/spawn-nightly-stale@.{service,timer} ~/.config/systemd/user/
+cp deploy/systemd/spawn-deploy-on-landing.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now spawn-maintenance.timer spawn-gc.timer
 ```
-
-Settings, in `spawn.env`: `SPAWN_MAINTENANCE_KEEP_DUMPS` (5),
-`SPAWN_MAINTENANCE_SCRATCH_AGE_MIN` (1440: only for a scratch that holds no
-record of its gate, and never under `SPAWN_GATE_WALL_CLOCK_MINUTES`).
-
-- `spawn-gc.timer` (installed alongside `spawn-gc.service`): the timer fires
-  every 15 minutes on the calendar (`OnCalendar=*:0/15`) with
-  `RandomizedDelaySec=60s` jitter and `Persistent=true` (a run missed while
-  the host was off happens at boot); the timer has no `OnBootSec` directive.
-  The paired `spawn-gc.service` runs
-  `ExecStart=%h/.local/share/spawn-rsi/bin/spawn gc --apply --json`
-  (`spawn-gc.service:14`) under the owner role via
-  `~/.local/share/spawn-rsi/spawn.env` (isolated from `spawn-serve`'s
-  restricted `spawn_reader`/`spawn_human` logins), and carries the resource
-  controls `Nice=19` (`:16`), `IOSchedulingClass=idle` (`:17`) and
-  `MemoryMax=128M` (`:18`). The boot-relative `OnBootSec=5min` plus
-  `OnUnitActiveSec=5min` cadence belongs to `spawn-credential-health.timer`
-  (the every-5-minute credential check in the table above), not to the GC
-  timer. Preview with `spawn gc --json` before enabling:
-
-```sh
-cp deploy/systemd/spawn-gc.service deploy/systemd/spawn-gc.timer ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now spawn-gc.timer
-```
-
-- `spawn-nightly@spawn.timer` (gate v2 step 5a, sync/design-nightly-min.md),
-  installed by hand. It takes every host scenario slot as the run holding
-  it ends (up to 2 h, else the fact file says `skipped`), so the host
-  drains instead of having to fall quiet by itself, then lets slot 1 go to
-  its own gate and holds 2..N for its whole run (a gate that needs one
-  meanwhile waits, and past its `SPAWN_GATE_SLOT_WAIT_SECS` has no room:
-  judged again after the backoff),
-  and judges each `rsi/scenarios/nightly/*.sh` with the gate: main against
-  itself, the scenario as a check (run again on a failure; a pass the second
-  time is `flaky`), with the integrator's gate environment
-  (`SPAWN_GATE_ENV_FILE`). A red run fires one `nightly_red` alert (`spawn
-  alerts`, the home page), keyed by the red's first main, naming the failed
-  scenarios and the landings since the last green; the first green or flaky
-  run clears it. The gate's log of each scenario's last run is kept at
-  `$SPAWN_WORKSPACE_ROOT/nightly/<source>.<scenario>.log`. While a red
-  lasts (the fact's `red_since`, kept through a skipped run), the
-  integrator judges no task of that source, so none lands ("held: main of
-  <source> is red since <sha> on the nightly"); the owner's pushes still
-  land, and the first green or flaky run, the timer's or
-  `nightly.sh <source>` by hand after the fix, releases the tasks (step
-  5b). A run stopped by its unit's timeout (6 h)
-  writes `skipped`, saying so. Two skipped runs in a row, or no fact younger
-  than 26 h, fire one `nightly_stale` alert (from the run itself, and hourly
-  from `spawn-nightly-stale@spawn.timer`, so a nightly that never runs is
-  told too); the first run that judges clears it.
-
-```sh
-SPAWN_TEST_DATABASE_URL=… SPAWN_BIN=target/debug/spawn bash scripts/rsi/test-nightly.sh   # in a checkout
-cp deploy/systemd/spawn-nightly@.service deploy/systemd/spawn-nightly@.timer \
-  deploy/systemd/spawn-nightly-stale@.service deploy/systemd/spawn-nightly-stale@.timer ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now spawn-nightly@spawn.timer spawn-nightly-stale@spawn.timer
-systemctl --user start spawn-nightly@spawn.service   # one run now, optional (after a fix: clears a red)
-jq . ~/.local/share/spawn-rsi/ws/nightly/spawn.json
-journalctl --user -u spawn-nightly@spawn -n 20
-```
-
-- `spawn-deploy-on-landing.timer` (#54), installed by hand. A landing the
-  integrator makes on the Spawn source (`<live>/missions/spawn.git`, whose
-  main is the live system) is deployed without a hand step. Only that
-  source: a landing on any other (Supply PA's) deploys nothing. Each tick
-  (deploy/on-landing.sh, which says why it waits, once per change) deploys
-  the missions main when the store holds a gate-accepted landing of exactly
-  that commit (`spawn mission landing`: a task.landed of a task of a
-  mission on the source, or an owner's gated source.moved; never a file)
-  and no landing came for `SPAWN_DEPLOY_QUIET_SECS` (60; objective 235), or
-  `SPAWN_DEPLOY_MAX_WAIT_SECS` (1800) after the first landing not live yet.
-  It waits while the source is held (an owner gate, or another deploy),
-  while `deploy.pending` exists, while another deploy holds the lock, and
-  while the nightly is red (`red_since` in the fact: a red main is a known
-  regression; deployed at the first tick after a green night, or by
-  hand). It holds the source while it deploys, so no landing moves main
-  under the build (reason `deploy-on-landing <main>`, at most
-  `SPAWN_DEPLOY_HOLD_SECS`, 3600); a tick or deploy killed outright leaves
-  that hold, and the next tick releases it. It deploys with main's own
-  `deploy/deploy.sh --main` from `<live>/deploy-checkout` (a clone it makes;
-  the UI's dependencies installed with pnpm when the lockfile changed), as
-  the owner deploys: the drain, the integrator's restart and the gates that
-  outlive it are deploy.sh's. Every deploy, the owner's too, records how it
-  ended (`deploy.finished`); a failure raises one `deploy_failed` alert,
-  which the next successful deploy clears, and a failed main is tried again
-  after `SPAWN_DEPLOY_RETRY_SECS` (1800) or at the next landing.
-  `SPAWN_DEPLOY_ON_LANDING=0` in `spawn.env` pauses it. The base cache's
-  warm-up that a deploy starts runs in a unit of its own
-  (`spawn-warm-base-<commit>-<pid>`, deploy/detach.sh): the tick's unit is
-  a oneshot, and a child left in its cgroup would be stopped with it.
-
-  `<live>/deploy-checkout` is a build input, like the owner's checkout:
-  deploy.sh exports its HEAD and links its `web/node_modules` into the
-  build. Agents run as the owner's uid, so they can write it, as they can
-  write the owner's checkout (the same-uid limit, docs/fleet-architecture.md
-  §10.2); the build runs in the sandbox (no network, `$HOME` hidden), and
-  the tick checks the tree out with `--force` at main before each deploy.
-
-  Its unit's environment is `spawn.env` and the unit's PATH, not the
-  owner's shell: start it once by hand, with `SPAWN_DEPLOY_ON_LANDING=0`
-  set in `spawn.env` (it then reads the store and says it is paused), and
-  read its journal before enabling the timer.
-
-```sh
-SPAWN_BIN=target/debug/spawn bash deploy/test-on-landing.sh   # in a checkout; a throwaway database
-cp deploy/systemd/spawn-deploy-on-landing.service deploy/systemd/spawn-deploy-on-landing.timer ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user start spawn-deploy-on-landing.service   # once by hand, paused (above); then:
-journalctl --user -u spawn-deploy-on-landing -n 20
-systemctl --user enable --now spawn-deploy-on-landing.timer
-```
-
-To retire a source's nightly, stop its timers and remove its fact file
-with them: a red fact left behind holds that source's tasks for good (step
-5b reads it whether or not a nightly still runs).
-
-```sh
-systemctl --user disable --now spawn-nightly@spawn.timer spawn-nightly-stale@spawn.timer
-systemctl --user stop spawn-nightly@spawn.service   # a run in progress would write the fact again
-rm -f ~/.local/share/spawn-rsi/ws/nightly/spawn.json
-```
-
-Settings, in `spawn.env`: `SPAWN_NIGHTLY_WAIT_SECS` (7200),
-`SPAWN_NIGHTLY_POLL_SECS` (60, only without a slot budget),
-`SPAWN_NIGHTLY_SAMPLE_SECS` (15), `SPAWN_NIGHTLY_STALE_SECS` (93600),
-`SPAWN_NIGHTLY_STALE_RUNS` (2), `SPAWN_NIGHTLY_LOCK_WAIT_SECS` (120: how long a run waits for an hourly check to let go of the lock).
 
 ## Deploying
 
-**Hold, then gate, then deploy.** Before the owner gate, run
-`deploy/hold.sh [<candidate>]` (default: the checkout's HEAD) instead of
-stopping `spawn-integrate`. It records the owner's hold on the missions repo
-(`spawn mission hold --source ~/.local/share/spawn-rsi/missions/spawn.git
---reason "owner gate <candidate>"`): no task lands on Spawn's `main` while the
-gate judges against it, so the verdict's base stays the live `main` and the
-deploy accepts it (on 2026-11-06 at 21:45 a landing during the owner's gate
-made the verdict stale). `spawn-integrate` keeps running: every mission's
-gates go on (a Spawn task the gate accepts waits to land), objective
-assignment goes on (stopping the integrator held Supply PA's new objectives
-for the whole deploy), and so do the other sources. The script prints the
-hold, the `main` it was taken at and the gate command over that `main`. Then
-run the gate and `deploy/deploy.sh <verdict-file>`, which releases the hold on
-every exit path once it holds the deploy lock: after a success, once `main`
-moved forward and `spawn mission moved` recorded it (the tasks that waited
-land at the next pass, judged again on the new `main`), and after any failure.
-A hold nobody releases (a deploy given up, a crash) expires by itself after
-`SPAWN_SOURCE_HOLD_SECS` (3 h by default) and the supervisor is told;
-`spawn mission release --source <that repo>` ends it at once, and
-`spawn mission list` shows it (`holds`). The deploy itself still stops the
-integrator for its few seconds of install. The first deploy of the hold
-itself has no hold to take (the live binary predates it): stop
-`spawn-integrate` for that gate as before.
-
-`deploy/deploy.sh <verdict-file>` deploys the checked-out commit, and only one the gate accepted: the verdict file must be the gate's, accepted, with `"candidate"` = HEAD and `"base"` = the missions repo's current `main` (the script's header shows the gate command). Then: backup, release build (no kache) and UI build from a `git archive` export of HEAD (nothing untracked in the checkout is built) inside the bubblewrap sandbox of `scripts/sandbox.sh` (no network, `$HOME` hidden; the target directory `~/.cache/spawn/deploy-target` persists, so builds stay incremental), then with the integrator stopped it migrates the schema with the staged binary and only then swaps binary and UI (`spawn.prev` and `web.prev` kept; a deploy run again with the same build leaves them alone), switches the controller to HEAD's tree (below), moves the missions repo's `main` forward (never forced) and records `spawn mission moved`, so gated missions take the new main as their baseline instead of halting as if someone had pushed outside the gate. Between the push and that record it keeps `deploy.pending` in the live directory; a deploy that dies there is completed on its exit or by the next deploy. It takes `deploy.lock` in the live directory, so two deploys never run at once. It refuses a dirty tree, a HEAD that tracks files under a `node_modules/`, a HEAD that does not contain the current `main`, or less than `SPAWN_DEPLOY_MIN_FREE_GB` (default 10) free in `$TMPDIR` or the target directory, and restarts the services if anything fails after it stopped the integrator. `deploy/test-deploy.sh` runs it end to end against a fake live directory. It releases the owner's hold on the missions repo on every exit path (above). With `SPAWN_DEPLOY_MIRROR` set (a URL or a remote of the missions repo, in the environment or in `spawn.env`; unset, nothing is published), a deploy that succeeded then publishes the `main` it deployed there, last of all, after the restart and the hold's release: a plain `git push <mirror> <head>:refs/heads/main` from the missions repo, never forced, so a mirror whose `main` HEAD does not contain refuses it and the deploy names both commits. That, a mirror out of reach or without a credential, and a push not done within `SPAWN_DEPLOY_MIRROR_SECS` (default and at most 60) are one line on stderr and never the deploy's failure; the script holds no credential, the push authenticates as this user's `git push` does and never prompts, and pushes `main` alone (`--no-follow-tags`). The credential goes in a credential helper (`gh auth setup-git`) or a deploy key over ssh, never in the URL: git passes a URL to its helpers as an argument, readable in `/proc` by every process on the host, so a mirror that carries one (an http(s) URL with any user part, any URL with `user:password`, a remote or a `url.*.insteadOf` rewrite that resolves to one) is refused before anything is done, without the URL being printed or run; an empty `SPAWN_DEPLOY_MIRROR` in the environment deploys without the mirror. Rolling back to `spawn.prev` goes with `deploy/controller.sh switch spawn <the previous commit>` (`controllers/spawn.prev` names it), and is unsafe once the new binary has written an event kind the old one lacks ([docs/upgrading.md](../../docs/upgrading.md#deploying)).
+**Hold -> gate -> deploy.** Run `deploy/hold.sh [<candidate>]` to pause Spawn `main` landings during owner gating
+without stopping `spawn-integrate`, run the gate, then run `deploy/deploy.sh <verdict-file>`. Under `deploy.lock`,
+`deploy.sh` validates the verdict, backs up, builds Rust+Web from `git archive` inside `scripts/sandbox.sh`, runs `spawn
+init-db`, swaps `spawn`/`web` (keeping `.prev`), switches the controller, advances `missions/spawn.git` `main` + `spawn
+mission moved` (tracking via `deploy.pending`), releases the hold, and optionally pushes to `SPAWN_DEPLOY_MIRROR`
+(credential-free URLs only). Rollback requires matching controller switch
+([docs/upgrading.md](../../docs/upgrading.md#deploying)).
 
 ### Phase 2 opt-in cutover and rollback
 
-`deploy/deploy.sh` and `deploy/sync-units.sh` default to `SPAWN_DEPLOY_EDGE_MODE=legacy` so automated landings (`deploy/on-landing.sh`) keep existing legacy units running without disruption. Any value other than `legacy` or `go-uds` is refused fail-closed before taking the deploy lock or touching systemd.
-
-1. **Read-only preflight check** (modifies nothing on the host):
-   ```sh
-   bash deploy/deploy.sh --check-phase2-cutover
-   ```
-   Verifies:
-   - executable `spawn-node` binary at `$SPAWN_NODE_BIN` or `~/.local/share/spawn-rsi/bin/spawn-node`;
-   - all 4 Phase 2 unit files exist in `deploy/systemd/` (`spawn-core.service`, `spawn-node-edge.service`, `spawn-node-gw.service`, `spawn-node-out.service`);
-   - all 3 Go front units (`spawn-node-{edge,gw,out}.service`) and their systemd drop-ins contain zero `spawn.env` or `*DATABASE_URL*` references (D3 isolation);
-   - `spawn-node-out.service` declares `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` and `RestartPreventExitStatus=243 78`.
-
-2. **Opt-in cutover (`SPAWN_DEPLOY_EDGE_MODE=go-uds`)**:
-   Ensure `~/.local/share/spawn-rsi/bin/spawn-node` is installed (and optional per-host non-secret overrides live in `~/.config/spawn/node-{edge,gw,out}.env` without Postgres URLs), then deploy with:
-   ```sh
-   SPAWN_DEPLOY_EDGE_MODE=go-uds bash deploy/deploy.sh <verdict-file>   # or --main / --landed
-   ```
-   The deploy runs in strict sequence: preflight check (before backup/stop) -> `sync-units.sh --apply` (installs/updates the 4 Phase 2 units) -> restarts `spawn-core.service` and waits up to `SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS` (default 15 s) for the core to answer `GET /ipc/v1/hello` on `$XDG_RUNTIME_DIR/spawn/core.sock` (`curl --unix-socket`; the socket file alone is not enough, `spawn-core.socket` makes it before the core is up) -> if the core does not answer in time, **aborts fail-closed without stopping any legacy unit** -> once it answers, stops the legacy fronts, each with its installed `.path` and `.socket` in one call whatever state the units are in, an activating service too (`spawn-serve.socket spawn-serve.service`, `spawn-node-gateway.path spawn-node-gateway.socket spawn-node-gateway.service`, `spawn-jev-relay.path spawn-jev-relay.service`; a unit never installed is left out and said) -> starts `spawn-node-edge`, `spawn-node-gw`, `spawn-node-out`, restarts `spawn-loop` / `spawn-integrate`, and waits until each of the 4 Phase 2 fronts serves, not only is `active` ("Socket activation" above; a failure keeps `phase2-rollback.pending`, so the next legacy deploy rolls back).
-
-3. **Post-cutover verification**:
-   ```sh
-   systemctl --user status spawn-core spawn-node-edge spawn-node-gw spawn-node-out
-   curl -fsS --unix-socket "${XDG_RUNTIME_DIR}/spawn/core.sock" http://localhost/ipc/v1/hello
-   CH_DEPLOY_SYSTEMD_DIR=~/.local/share/spawn-rsi/controllers/spawn/deploy/systemd \
-     bash ~/.local/share/spawn-rsi/controllers/spawn/scripts/keep/credential-health.sh
-   ```
-
-4. **Reversible rollback (`go-uds` -> `legacy`)**:
-   Running a normal deploy (or omitting `SPAWN_DEPLOY_EDGE_MODE`) with `SPAWN_DEPLOY_EDGE_MODE=legacy` automatically detects running Phase 2 units (activating ones too), stops `spawn-node-{edge,gw,out}.service` (the edge with `spawn-node-edge.path`, in one call) and `spawn-core.service` (with `spawn-core.socket`, in one call) **before** restarting `spawn-loop`, `spawn-integrate`, `spawn-serve`, `spawn-node-gateway` (and its `.path`), and `spawn-jev-relay` (preventing `:8787` / `:18096` port conflicts), each waited for until it serves, and clears `phase2-rollback.pending` only then (a rollback that fails keeps it, and the next legacy deploy finishes it); then disable the Phase 2 units for boot ("Socket activation" above):
-   ```sh
-   SPAWN_DEPLOY_EDGE_MODE=legacy bash deploy/deploy.sh <verdict-file>   # or --main
-   ```
-   For immediate manual unit rollback without rebuilding:
-   ```sh
-   systemctl --user stop spawn-node-edge spawn-node-gw spawn-node-out spawn-core
-   # With spawn-node-edge.path or spawn-core.socket installed, name each in
-   # that same call (... spawn-node-edge.path spawn-core.socket ...), or a
-   # Keep token write or a connection starts its service again.
-   systemctl --user restart spawn-loop spawn-integrate spawn-serve spawn-node-gateway spawn-jev-relay.path spawn-jev-relay
-   ```
+`SPAWN_DEPLOY_EDGE_MODE` defaults to `legacy` (`legacy` or `go-uds` only, fail-closed):
+1. Preflight (read-only): `bash deploy/deploy.sh --check-phase2-cutover` (verifies `spawn-node`, 4 Phase 2 units, zero
+   PG env in Go units, and Keep `LoadCredential` on `spawn-node-out`).
+2. Cutover: `SPAWN_DEPLOY_EDGE_MODE=go-uds bash deploy/deploy.sh <verdict-file>` — starts `spawn-core`, waits for `GET
+   /ipc/v1/hello` on `core.sock` (aborting fail-closed before stopping legacy fronts on timeout), stops legacy units,
+   starts `spawn-node-{edge,gw,out}`, and verifies all 4 listeners.
+3. Verify: `curl -fsS --unix-socket "${XDG_RUNTIME_DIR}/spawn/core.sock" http://localhost/ipc/v1/hello` and `bash
+   scripts/keep/credential-health.sh`.
+4. Rollback: `SPAWN_DEPLOY_EDGE_MODE=legacy bash deploy/deploy.sh <verdict-file>` (or manually stop
+   `spawn-node-{edge,gw,out}` + `spawn-core` + `.path`/`.socket` and restart legacy units, then disable the outgoing
+   mode's units).
 
 ## Keep Credential Migration Matrix (`#98` Item 3)
 
-Keep (`~/.keep` on the owner host, delivered to `/run/keep/<id>` mode `0600`) keeps plaintext credentials out of process environments and `EnvironmentFile=` units. Remaining `EnvironmentFile=` references are being migrated unit-by-unit (`#98` Item 3):
+> **Safety rule:** Never add a credential ID to `scripts/keep/credentials.manifest` until `/run/keep/<id>` (`0600`) is
+> actively delivered on the host. `credential-health.sh` never prints secret bytes.
 
-> **Production safety rule:** NEVER append a new credential ID to `scripts/keep/credentials.manifest` until `/run/keep/<id>` is actively delivered on the VM, or the 5-minute `spawn-credential-health.timer` will immediately raise `delivery_missing` alerts. Keep `scripts/keep/credential-health.sh` read-only with respect to secret bytes (inspect unit directives, filenames, HTTP codes, and mode bits only).
-
-| Service / Group | Current Status | Current Source | Target Keep ID(s) | Target Integration |
+| Service / Group | Status | Source | Target Keep ID(s) | Notes |
 | --- | --- | --- | --- | --- |
-| `spawn-jev-relay.service` | `keep_managed` | `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` | `typesafe.api-key` | Delivered (`RestartPreventExitStatus=243 78`, `http://127.0.0.1:8790/healthz`) |
-| `spawn-node-out.service` | `keep_managed` | `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` (`EnvironmentFile=-%h/.config/spawn/node-out.env` optional non-secret override only) | `typesafe.api-key` | Delivered (`RestartPreventExitStatus=243 78`, probe `unix://%t/spawn/out.sock\|/out/v1/health`: HTTP `200` healthy, `503` -> `service_down`) |
-| `spawn-fleet-test-db.service` | `no_secrets` | None | None | No `EnvironmentFile=` / `LoadCredential=` needed |
-| `spawn-node-gw.service` | `no_secrets` | Optional `EnvironmentFile=-%h/.config/spawn/node-gw.env` non-secret host overrides only (zero `spawn.env` / `*DATABASE_URL*`) | None | `go_unit_pg_isolation` enforced continuously |
-| `spawn-node-edge.service` | `pending_migration` (Wave K2 prepared) | Optional `EnvironmentFile=-%h/.config/spawn/node-edge.env` (`SPAWN_SERVE_TOKEN` off loopback; zero `spawn.env` / `*DATABASE_URL*`); `spawn-node` (`thinkseek/spawn-node#12`) supports `$CREDENTIALS_DIRECTORY/spawn-serve.token` + `--require-serve-token-credential` (exit `78` fail-closed), and `spawn-node-edge.path` is staged | `spawn-serve.token` | `LoadCredential=spawn-serve.token:/run/keep/spawn-serve.token` + `RestartPreventExitStatus=243 78` + `--require-serve-token-credential` (`go_units_pg_isolation` enforced continuously) |
-| `spawn-model-relay.service` | `keep_managed` (Wave K1 cut over in tree, issue `#98`, 2026-12-06) | `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` (no `EnvironmentFile=`); `model-relay.py` reads `$CREDENTIALS_DIRECTORY/deepseek.api-key` with exit `78` fail-closed and keeps the `DEEPSEEK_API_KEY` fallback; `spawn-model-relay.path` is committed with the same `PathChanged` contract | `deepseek.api-key` | Cut-over contract active in the tree: `RestartPreventExitStatus=243 78`, `http://127.0.0.1:8791/healthz`, manifest row + `secret-values.KEEP` pair; the owner rollout enables the `.path` and retires `~/.config/spawn/model-relay.env` per the Wave K1 procedure below |
-| `spawn-node-gateway.service` (and `.path` staged) | `pending_migration` (Wave K3 prepared) | `EnvironmentFile=%h/.config/spawn/node-gateway.env` (`SPAWN_NODE_GATEWAY_DATABASE_URL`); binary supports `$CREDENTIALS_DIRECTORY/spawn-node-gateway.database-url` (exit `78` fail-closed), and `spawn-node-gateway.path` is staged | `spawn-node-gateway.database-url` | `LoadCredential=spawn-node-gateway.database-url:/run/keep/spawn-node-gateway.database-url` + `RestartPreventExitStatus=243 78` |
-| `spawn-serve.service`, `spawn-core.service` | `pending_migration` | `EnvironmentFile=%h/.local/share/spawn-rsi/spawn.env` (`spawn serve` also reads `$CREDENTIALS_DIRECTORY/spawn.database-url` & `spawn-serve.token`) | `spawn.database-url`, `spawn-serve.token` | `LoadCredential=` or restricted config + `SPAWN_SERVE_TOKEN` delivery |
-| `spawn-backup.service`, `spawn-backup-bundle.service`, `spawn-backup-verify.service`, `spawn-backup-restore-drill*.service` | `pending_migration` (Wave K3 prepared) | `EnvironmentFile=%h/.local/share/spawn-rsi/spawn.env` retained on live hosts (units add `RestartPreventExitStatus=78 243`; `spawn backup`/`store`/`lib.sh` support `$CREDENTIALS_DIRECTORY/{r2.credentials,r2-store.credentials,backup.key.k1,backup.encryption-key,spawn.database-url,spawn.backup-drill-database-url}`) | `spawn.database-url`, `backup.encryption-key`, `r2.credentials` | `LoadCredential=` delivery per backup/R2 secret |
-| `spawn-loop.service`, `spawn-integrate.service`, `spawn-credential-health.service`, `spawn-deploy-on-landing.service`, `spawn-maintenance.service`, `spawn-nightly*.service` | `pending_migration` | `EnvironmentFile=%h/.local/share/spawn-rsi/spawn.env` | `spawn.database-url` | Role-scoped `LoadCredential=` delivery replacing `spawn.env` |
+| `spawn-jev-relay.service` | `keep_managed` | `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` | `typesafe.api-key` | `RestartPreventExitStatus=243 78`, `:8790/healthz` |
+| `spawn-node-out.service` | `keep_managed` | `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` | `typesafe.api-key` | Zero PG env; `unix://%t/spawn/out.sock\|/out/v1/health` |
+| `spawn-model-relay.service` | `keep_managed` | `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` | `deepseek.api-key` | Wave K1 cut over (`RestartPreventExitStatus=243 78`, `:8791/healthz`) |
+| `spawn-fleet-test-db`, `spawn-node-gw` | `no_secrets` | None / optional non-secret override | None | `go_units_pg_isolation=ok` |
+| `spawn-node-edge.service` | `pending_migration` | Optional `node-edge.env` (zero PG env) | `spawn-serve.token` | Wave K2 prepared (`--require-serve-token-credential` + `.path` staged) |
+| `spawn-node-gateway.service` | `pending_migration` | `node-gateway.env` | `spawn-node-gateway.database-url` | Wave K3 prepared (binary reads `$CREDENTIALS_DIRECTORY`, `.path` staged) |
+| `spawn-serve`, `spawn-core`, `spawn-backup*`, control daemons | `pending_migration` | `spawn.env` | `spawn.database-url`, backup/R2/serve Keep IDs | Wave K3 dual-mode binary support active (`RestartPreventExitStatus=78 243`) |
 
 ### Read-Only Audit & Pre-Cutover Validation
 
-Inspect the live migration status without opening any `.env` file, touching Postgres, or emitting alerts:
-
 ```sh
-bash scripts/keep/credential-health.sh --audit-keep-migration
 bash scripts/keep/credential-health.sh --audit-keep-migration --json | jq .
-```
-
-The classification below is the **2026-11-27 snapshot at commit `372f31a5`** (feat(keep) Wave K1, PR #202), when the non-recursive glob `deploy/systemd/spawn-*.service` held 27 units: `total=27`, `keep_managed=2`, `no_secrets=5`, `pending_migration=20`, `go_units_pg_isolation=ok`. The five `no_secrets` units at that snapshot were `spawn-agent-presence`, `spawn-agent-presence-upload`, `spawn-fleet-test-db`, `spawn-node-gw` and `spawn-shadow-observe`.
-
-Recomputed at the audit pin `66cfaab5b7eb09c96c531abf0afe45700d36fd01` (2026-12-02) with `CH_UNIT_DIR=deploy/systemd bash scripts/keep/credential-health.sh --audit-keep-migration` (exit 0), the same non-recursive glob holds **28** units and the summary line is `total=28 keep_managed=2 no_secrets=4 pending_migration=22 go_units_pg_isolation=ok`. The delta is fully accounted for: `spawn-shadow-observe.service` was deleted by the Purge-2A change `5fc1aeaa` (PR #303), moving `no_secrets` 5 -> 4; `spawn-gc.service` (added in `91099b99`, PR #298) and `spawn-upgrade-watchdog.service` (added in `53cdb006`, PR #247) are both classified `pending_migration`, moving that count 20 -> 22. The two `keep_managed` units are unchanged: `spawn-jev-relay.service` and `spawn-node-out.service`.
-
-Recomputed on the Wave K1 cutover tree (issue `#98`, 2026-12-06) with `CH_DEPLOY_SYSTEMD_DIR="" CH_UNIT_DIR="" bash scripts/keep/credential-health.sh --audit-keep-migration` (exit 0; the empty overrides select the repository's `deploy/systemd`), the non-recursive glob held **30** units (`keep_managed=3 no_secrets=6 pending_migration=21`). After adding `spawn-ops-patrol.service` and `spawn-bloat-audit.service` (`pending_migration`, +2) and removing the unused `spawn-agent-presence{,-upload}.service` pair (`no_secrets`, -2), the tree held **30** units with observed summary lines `summary: total=30 keep_managed=3 no_secrets=4 pending_migration=23 go_units_pg_isolation=ok`. The Wave 1B safe-deletion pass removed the one-off Seed bloat patrol (`spawn-bloat-audit.service` plus its `.timer` and the `scripts/bloat-audit-*` auditors; `pending_migration`, -1), so the current committed tree holds **29** units with `summary: total=29 keep_managed=3 no_secrets=4 pending_migration=22 go_units_pg_isolation=ok` and `summary_k4: core_daemon_units=2/6(restart_guard_ready=6)` (pinned in `scripts/keep/test-credential-health.sh`). The Wave K1 delta moved `spawn-model-relay.service` from `pending_migration` -> `keep_managed` with `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` and no `EnvironmentFile=`, paired with the `deepseek.api-key` manifest row and `KEEP` entry in `scripts/redact/secret-values.py`; Wave K2b static files (`/run/keep/{orb.spawn.env,gcp-edge.spawn.env,spawn.r2.env,orb.spawn.r2-store.env,spawn.backup.key.k1,spawn.backup.key.k2}`) are checked for regular non-empty mode `0600` whenever present in `/run/keep`.
-
-Validate a staged multi-row manifest (including `unix://%t/spawn/out.sock|/out/v1/health` or `http://127.0.0.1:8791/healthz`) offline before cutting over `scripts/keep/credentials.manifest`:
-
-```sh
 bash scripts/keep/credential-health.sh --validate-manifest /path/to/staged.manifest
 ```
 
+Current tree baseline (pinned in `scripts/keep/test-credential-health.sh`): `total=29 keep_managed=3 no_secrets=4
+pending_migration=22 go_units_pg_isolation=ok` and `core_daemon_units=2/6(restart_guard_ready=6)`.
+
 ### Wave K1 Cutover Procedure (Model Relay -> Keep)
 
-Wave K1 first shipped dual-mode support safely before Keep delivers `deepseek.api-key`: `scripts/model-relay.py` reads `$CREDENTIALS_DIRECTORY/deepseek.api-key` (stripping at most one trailing `\n`, exiting `78` fail-closed on missing/unreadable/non-UTF-8/empty) when `CREDENTIALS_DIRECTORY` is set and falls back to `DEEPSEEK_API_KEY` otherwise; `GET /healthz` answers `200 {"ok":true}` without touching upstreams; `deploy/systemd/spawn-model-relay.path` (`PathChanged=/run/keep/deepseek.api-key`, `Unit=spawn-model-relay.service`) is committed.
+In-tree cutover is complete (`spawn-model-relay.service` uses
+`LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key`, `KEEP` map in `scripts/redact/secret-values.py`, manifest
+row in `scripts/keep/credentials.manifest`). Operator rollout once `/run/keep/deepseek.api-key` (`0600`) is delivered:
 
-The **in-tree cutover is applied** by the Wave K1 cutover change for issue `#98` (the former step 2):
+```sh
+test -s /run/keep/deepseek.api-key && [ "$(stat -c %a /run/keep/deepseek.api-key)" = 600 ]
+bash scripts/keep/credential-health.sh --validate-manifest scripts/keep/credentials.manifest
+cp deploy/systemd/spawn-model-relay.{path,service} ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now spawn-model-relay.path
+systemctl --user restart spawn-model-relay.service && curl -fsS http://127.0.0.1:8791/healthz
+```
 
-- `deploy/systemd/spawn-model-relay.service` replaces `EnvironmentFile=%h/.config/spawn/model-relay.env` with `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` and carries `RestartPreventExitStatus=243 78` (`243`: systemd cannot load the LoadCredential source before Keep delivers it, e.g. after a reboot; `78`: the relay's own `EX_CONFIG` for a missing/invalid/empty credential). The `spawn-model-relay.path` contract is unchanged.
-- `scripts/redact/secret-values.py` maps `"deepseek.api-key": ".config/spawn/model-relay.env"` in `KEEP`; `/run/keep/deepseek.api-key` is then read whole as a Keep source (`WHOLE_ABSOLUTE`) and `MOVED_TO_KEEP` accepts the retired plaintext as missing only while the Keep file exists and is non-empty — the same Keep-first contract as `typesafe.api-key`.
-- `scripts/keep/credentials.manifest` holds the two live rows, including `deepseek.api-key | spawn-model-relay.service | http://127.0.0.1:8791/healthz | model-relay | ~/.config/spawn/model-relay.env | DEEPSEEK_API_KEY | -`.
-- The hermetic pins track the active state: `scripts/keep/test-credential-health.sh` asserts the `keep_managed` classification and the `total=30 keep_managed=3 no_secrets=6 pending_migration=21` / `core_daemon_units=2/6` audit counts, runs a healthy periodic check over the committed two-row manifest with fakes, and pins the new unit/path static contract; `scripts/redact/test-secret-values.sh` covers both KEEP pairs; `deploy/test-sync-units.sh` pins the LoadCredential/omitted-EnvironmentFile contract.
-
-**Operator rollout on the owner host** (only after the cutover commit is deployed to `~/.local/share/spawn-rsi/` and Keep delivers `/run/keep/deepseek.api-key` mode `0600`):
-
-1. Confirm delivery and validate the committed two-row manifest:
-   ```sh
-   test -s /run/keep/deepseek.api-key && [ "$(stat -c %a /run/keep/deepseek.api-key)" = 600 ]
-   bash scripts/keep/credential-health.sh --validate-manifest scripts/keep/credentials.manifest
-   # credential-health: manifest ok: 2 row(s) valid
-   ```
-2. Install the cut-over unit and path, reload, and restart the relay:
-   ```sh
-   cp deploy/systemd/spawn-model-relay.path deploy/systemd/spawn-model-relay.service ~/.config/systemd/user/
-   systemctl --user daemon-reload
-   systemctl --user enable --now spawn-model-relay.path
-   systemctl --user restart spawn-model-relay.service
-   curl -fsS http://127.0.0.1:8791/healthz   # {"ok":true}
-   bash scripts/keep/credential-health.sh --audit-keep-migration
-   bash scripts/keep/credential-health.sh
-   ```
-3. Once the relay is healthy on the Keep credential, retire `~/.config/spawn/model-relay.env` (delete it or move it out of `~/.config/spawn/`). If the key is rotated at cutover, first record the old value in `~/.config/spawn/retired-values.env` as `RETIRED_<date>_DEEPSEEK_API_KEY=<old-value>` per the collector's RETIRED convention (it stays scanned and redacted until marked `DEAD_...` at the issuer). The 5-minute `spawn-credential-health.timer` then watches the `deepseek.api-key` row: delivery mode/size, SHA-256 against the copy systemd placed in `/run/user/<uid>/credentials/spawn-model-relay.service/deepseek.api-key`, healthz, the `model-relay:` journal status lines, and any legacy `model-relay.env` / `DEEPSEEK_API_KEY` wiring.
-
-**Rollback**: at the host level, restore `~/.config/spawn/model-relay.env` (`0600`, current DeepSeek key), restore the pre-K1 `spawn-model-relay.service` with `EnvironmentFile=%h/.config/spawn/model-relay.env` and without the `LoadCredential=deepseek.api-key:` line (the `RestartPreventExitStatus=78 243` pair may stay), disable `spawn-model-relay.path`, run `systemctl --user daemon-reload`, and `systemctl --user restart spawn-model-relay.service`. The code-side rollback is a `git revert` of the Wave K1 cutover change, which removes the manifest row and the `KEEP` entry and restores the EnvironmentFile unit and the pre-cutover test pins.
+Retire `~/.config/spawn/model-relay.env` once healthy (record rotated keys in `retired-values.env`). Rollback: restore
+`model-relay.env` (`0600`), restore `EnvironmentFile=` unit, disable `.path`, reload & restart.
 
 ### Wave K2 Cutover Procedure (Node Edge -> Keep)
 
-Wave K2 prepares `spawn-node-edge.service` for Keep delivery of `spawn-serve.token` safely before `/run/keep/spawn-serve.token` exists on live hosts:
-
-- **Pre-cutover safety (safe on live VMs now)**:
-  - Merged `thinkseek/spawn-node#12` (`spawn-node front --serve edge`) resolves `$CREDENTIALS_DIRECTORY/spawn-serve.token` (stripping at most one trailing `\n` and validating `1..=256` visible ASCII bytes), fails closed with exit `78` (`EX_CONFIG`) without echoing secret bytes or falling back to `SPAWN_SERVE_TOKEN` whenever the credential file is unreadable/empty/invalid or `--require-serve-token-credential` is passed, preserves transitional fallback to `SPAWN_SERVE_TOKEN` when `CREDENTIALS_DIRECTORY` is unset (and `--require-serve-token-credential` is omitted), and enforces `CheckZeroDatabaseEnv` before credential loading.
-  - `deploy/systemd/spawn-node-edge.path` (`PathChanged=/run/keep/spawn-serve.token` -> `Unit=spawn-node-edge.service`) is committed and ignored by `deploy/sync-units.sh` while uninstalled.
-  - `deploy/systemd/spawn-node-edge.service` intentionally retains `EnvironmentFile=-%h/.config/spawn/node-edge.env` (and omits `LoadCredential=` / `--require-serve-token-credential`), and `scripts/keep/credentials.manifest` omits `spawn-serve.token` until Keep actively delivers `/run/keep/spawn-serve.token`.
-- **Operator cutover steps** (only after `thinkseek/spawn-node#12` is deployed to `~/.local/share/spawn-rsi/bin/spawn-node` and Keep delivers `/run/keep/spawn-serve.token` mode `0600`):
-  1. Confirm delivery, verify `go_units_pg_isolation=ok`, and dry-run validate a 3-row staged manifest (`typesafe.api-key`, `deepseek.api-key`, and `spawn-serve.token` -> `spawn-node-edge.service`):
-     ```sh
-     test -s /run/keep/spawn-serve.token && [ "$(stat -c %a /run/keep/spawn-serve.token)" = 600 ]
-     bash scripts/keep/credential-health.sh --audit-keep-migration
-     bash scripts/keep/credential-health.sh --validate-manifest /path/to/wave-k2-staged.manifest
-     ```
-  2. Cut over unit, redaction map, and health manifest in the follow-up cutover commit (preserving `go_units_pg_isolation` across unit and `~/.config/systemd/user/spawn-node-edge.service.d/*.conf` with zero `spawn.env` / `*DATABASE_URL*`):
-     - In `deploy/systemd/spawn-node-edge.service`, remove `EnvironmentFile=-%h/.config/spawn/node-edge.env` (keep any non-secret host overrides such as `SPAWN_SERVE_ADDRESS` in a host-local drop-in listed in `deploy/systemd/host-local`, since `credential-health.sh` flags any `EnvironmentFile=` on a Keep-managed unit), add `LoadCredential=spawn-serve.token:/run/keep/spawn-serve.token` and `RestartPreventExitStatus=243 78`, and append `--require-serve-token-credential` to `ExecStart` so missing or malformed credentials fail closed with exit `78` (`EX_CONFIG`).
-     - Add `"spawn-serve.token": ".config/spawn/node-edge.env"` to `KEEP` in `scripts/redact/secret-values.py` before retiring `~/.config/spawn/node-edge.env`.
-     - Append the `spawn-serve.token` row (`spawn-serve.token | spawn-node-edge.service | - | - | ~/.config/spawn/node-edge.env | SPAWN_SERVE_TOKEN | -`) to `scripts/keep/credentials.manifest`.
-  3. Install and enable the `.path` unit, restart `spawn-node-edge.service`, retire `~/.config/spawn/node-edge.env` (recording any retired value if rotating), and verify:
-     ```sh
-     cp deploy/systemd/spawn-node-edge.path deploy/systemd/spawn-node-edge.service ~/.config/systemd/user/
-     systemctl --user daemon-reload
-     systemctl --user enable --now spawn-node-edge.path
-     systemctl --user restart spawn-node-edge.service
-     systemctl --user is-active spawn-node-edge.service
-     bash scripts/keep/credential-health.sh --audit-keep-migration
-     bash scripts/keep/credential-health.sh
-     ```
-  4. **Rollback**: restore `~/.config/spawn/node-edge.env` (`0600`, zero Postgres credentials), revert `deploy/systemd/spawn-node-edge.service` to `EnvironmentFile=-%h/.config/spawn/node-edge.env` without `LoadCredential=`, `RestartPreventExitStatus=243 78`, or `--require-serve-token-credential`, disable `spawn-node-edge.path`, run `systemctl --user daemon-reload`, and restart `spawn-node-edge.service`.
+`spawn-node-edge.path` is staged and `spawn-node` supports `$CREDENTIALS_DIRECTORY/spawn-serve.token` +
+`--require-serve-token-credential` (exit `78` fail-closed, `CheckZeroDatabaseEnv`). Once `/run/keep/spawn-serve.token`
+(`0600`) is delivered: validate a 3-row staged manifest, switch unit from `EnvironmentFile=` to `LoadCredential=` +
+`RestartPreventExitStatus=243 78` + `--require-serve-token-credential`, add `KEEP` + manifest entries, install/enable
+`.path`, restart, and retire `node-edge.env`. Rollback restores `node-edge.env` and pre-K2 unit.
 
 ### Wave K3 Cutover Procedure (Backup Suite & Node Gateway -> Keep)
 
-Wave K3 prepares `spawn backup` / `spawn store` / `deploy/backup/lib.sh`, `spawn serve` (`spawn-serve.token`), and `spawn-node-gateway` for Keep delivery safely while active timers (including Vultr SG `spawn-backup.timer`) continue reading `~/.config/spawn/*` and `spawn.env`:
-
-- **Pre-cutover safety (safe on live VMs now)**:
-  - `crates/spawn-cli/src/{config.rs,backup.rs,backup/store.rs,serve.rs}` and `deploy/backup/lib.sh` prefer `$CREDENTIALS_DIRECTORY/{spawn.database-url,spawn.backup-drill-database-url,r2.credentials,r2-store.credentials,backup.key.k1,backup.encryption-key,spawn-serve.token}` when present (failing closed with exit `78` / `EX_CONFIG` on symlinks, empty files, bad permissions, or missing required keys without falling back to `.env`), and fall back smoothly when Keep files are absent.
-  - All 8 `spawn-backup*.service` units retain `EnvironmentFile=%h/.local/share/spawn-rsi/spawn.env` while adding `78 243` to `RestartPreventExitStatus=`.
-  - `crates/spawn-node-gateway` prefers `$CREDENTIALS_DIRECTORY/spawn-node-gateway.database-url` (exit `78` fail-closed) and `deploy/systemd/spawn-node-gateway.path` (`PathChanged=/run/keep/spawn-node-gateway.database-url`) is staged and ignored by `deploy/sync-units.sh` while uninstalled.
-- **Operator cutover steps** (only after Keep delivers the corresponding `/run/keep/*` files mode `0600`):
-  1. Confirm delivery and run the dry-run manifest validator across Wave K1 + K2 + K3 rows:
-     ```sh
-     bash scripts/keep/credential-health.sh --audit-keep-migration
-     bash scripts/keep/credential-health.sh --validate-manifest /path/to/wave-k3-staged.manifest
-     ```
-  2. In the follow-up cutover commit, move non-secret host overrides (e.g. `SPAWN_WORKSPACE_ROOT`, `SPAWN_R2_ENDPOINT`, `SPAWN_R2_BUCKET`, `SPAWN_NODE_GATEWAY_LISTEN`, `SPAWN_NODE_GATEWAY_CELLS`) out of secret `.env` files, replace `EnvironmentFile=` on each cut-over unit with explicit `LoadCredential=` lines (`spawn.database-url`, `r2.credentials`, `backup.encryption-key` / `backup.key.k1`, `spawn.backup-drill-database-url`, `spawn-node-gateway.database-url`), update `KEEP` in `scripts/redact/secret-values.py`, and append the cut-over rows to `scripts/keep/credentials.manifest`.
-  3. Reload units (`systemctl --user daemon-reload`), enable `spawn-node-gateway.path`, verify oneshot runs (`systemctl --user start spawn-backup.service`), and run `bash scripts/keep/credential-health.sh`.
-  4. **Rollback**: restore private `0600` `.env` / key files, restore `EnvironmentFile=` (dropping `LoadCredential=`), disable `spawn-node-gateway.path`, `systemctl --user daemon-reload`, and restart services.
+Binaries and `deploy/backup/lib.sh` prefer `$CREDENTIALS_DIRECTORY/` files (`spawn.database-url`,
+`spawn.backup-drill-database-url`, `r2.credentials`, `r2-store.credentials`, `backup.key.k1`, `backup.encryption-key`,
+`spawn-serve.token`, `spawn-node-gateway.database-url`) with fail-closed exit `78` on bad files and fallback when absent.
+Once Keep delivers `/run/keep/*` (`0600`): separate
+non-secret env overrides, switch units to `LoadCredential=`, update `KEEP` + manifest, enable `spawn-node-gateway.path`,
+verify oneshot runs + `credential-health.sh`. Rollback restores `0600` `.env` files and `EnvironmentFile=` units.
 
 ## The controller
 
-`~/.local/share/spawn-rsi/controllers/<name>` is a symlink to
-`<name>-<commit>`, that commit's `git archive`, read-only, with what the gate
-needs from a controller that git does not hold (for Spawn, `web/node_modules`,
-which `check-web.sh` builds the UI with: a reflink copy of the deploying
-checkout's, a few MB of metadata on btrfs; refused unless it was installed from
-the commit's lockfile). `deploy/controller.sh` builds one and switches the
-symlink atomically (rename over it); the one it replaces stays as
-`<name>.prev`, and older ones are removed once no process uses them. The
-integrator resolves the symlink once per step (gate and scenarios), so a gate
-runs on one commit's files even across a switch. `deploy/test-controller.sh`
-tests the switch (scratch directories only).
-
-Between a deploy's pre-stop build and its cutover activate, the built
-generation is pinned by a marker in
-`controllers/.pins/<generation-basename>.<deploy-pid>`: while that PID is
-alive, `gc` and activate's cleanup keep the pinned generation even when it
-is neither current nor previous; activate removes the marker only after the
-atomic symlink swap, and `gc` prunes markers whose owner PID is dead. The
-restore drill classifies `.pins/` as internal metadata. `switch <name>
-<commit>` resolves a commit to the exact `<name>-<commit>` primary, then a
-`<name>.prev` whose `.controller` names the commit (so a rollback to a
-commit whose primary was pruned still lands on the surviving gate
-generation), then the matching current link, then the newest surviving
-`<name>-<commit>-<gate8>` generation; it fails when nothing of the commit
-survives.
+`~/.local/share/spawn-rsi/controllers/<name>` symlinks to read-only `<name>-<commit>` (`git archive` + reflinked
+`web/node_modules` for Spawn; atomic swap via `deploy/controller.sh`, keeping `<name>.prev`, pinned during deploy by
+`controllers/.pins/<gen>.<pid>`).
 
 | Controller | Commit | Read by | Moved by |
 | --- | --- | --- | --- |
-| `spawn` | the deployed commit (the missions repo's `main` after a deploy) | `spawn-integrate` (`SPAWN_GATE`), `spawn-maintenance`, mission 4's `--gate .../rsi/scenarios` and `--backlog .../rsi/backlog` | `deploy/deploy.sh`, with the install |
-| `supply-pa` | the live `main` of `missions/supply-pa.git` | mission 6's `--gate .../gate/scenarios` and `--backlog .../gate/backlog` (the gate script is Spawn's) | the owner's push to that repo, below |
+| `spawn` | Deployed `main` | `spawn-integrate` (`SPAWN_GATE`), `spawn-maintenance`, mission 4 | `deploy/deploy.sh` |
+| `supply-pa` | Live `missions/supply-pa.git` `main` | Mission 6 gate & backlog | `deploy/controller.sh update supply-pa ...` |
 
-Supply PA's tree runs on dependencies git does not hold: `pnpm install`
-output from its lockfile (its manifests and lockfile are protected, so only
-an owner install changes them). They live in a deps store, one tree per
-lockfile hash, never in the owner's checkout, whose `.pnpm` every agent may
-write:
-
-    ~/.local/share/spawn-rsi/deps/supply-pa/<sha256 of pnpm-lock.yaml>/
-    ~/.local/share/spawn-rsi/deps/supply-pa/current -> <that hash>
-
-`deploy/controller.sh deps supply-pa <git-dir> <commit>` installs a tree
-(`pnpm install --frozen-lockfile --ignore-scripts
---config.package-import-method=clone-or-copy` from the commit's lockfile,
-then read-only; a hardlink into pnpm's store is refused, since making it
-read-only would change the store). `--ignore-scripts` is deliberate: the
-install runs as the owner with network, and a lifecycle script in the root
-or a workspace package would run there. Nothing in the tree needs one
-(`pnpm-workspace.yaml` sets `allowBuilds: esbuild: false`, and esbuild's
-binary comes from its platform package); a dependency that does need a
-build step is an owner decision and a reason to revisit the line. `update`
-installs the tree when the lockfile's has none, and `build` refuses a commit
-whose tree is missing. A switch points `current` at that commit's tree and
-removes the trees nothing uses: not the current or the previous controller's
-(`.deps` in each), not one an agent's workspace links into
-(`ws/<agent>/node_modules/.pnpm`), not one a process holds. An agent's
-workspace therefore keeps the dependencies it built with until the
-workspace is gone.
-
-"Read-only" is a boundary against accidents, not against agents. Engines run
-as the same uid as everything else here: one that means to can hardlink a
-store file (the inode is then writable by its workspace and the store
-together) and write it, or chmod a file it copies. What the modes give is
-the accident: a build, a test or an engine's Write tool cannot change the
-store by mistake, the gate's sandbox shows it read-only, and a deliberate
-change has to be a deliberate act (a hardlink, a chmod) instead of a slip.
-Confining a deliberate agent takes per-agent uids or a mount per engine,
-which is the owner's decision.
-
-Engines and gates read the store through `SUPPLY_PA_DEPS`: a line
-`SUPPLY_PA_DEPS=/home/ckl/.local/share/spawn-rsi/deps/supply-pa/current`
-in `spawn.env` (a literal path, as systemd's EnvironmentFile does not expand
-`$HOME`); Spawn hands it to every engine's pane, and the gate carries it into
-its sandbox. Unset, `gate/scenarios/build`, the drivers and the default in
-`gate/scenarios/bind` use that pointer anyway, and the owner's checkout is
-never a source.
-
-An owner push to a gated source other than Spawn (Supply PA): stop
-`spawn-integrate`, push to `~/.local/share/spawn-rsi/missions/<repo>.git`, run
-`spawn mission moved --source <that repo> --from <old> --to <new>`, then
-
-```sh
-deploy/controller.sh update supply-pa ~/.local/share/spawn-rsi/missions/supply-pa.git main
-```
-
-and start `spawn-integrate` again. Until that update, the mission keeps
-judging with the scenarios and backlog of the commit before. The update
-installs the new lockfile's deps tree first when it has none (it needs
-network and `pnpm`), so a push that changes the lockfile is complete only
-once that has run.
-
-The move to controllers was made once per host by a cutover script, retired
-(ADR-008 Purge-3) once every host ran on the controllers: a new host starts on
-them through `deploy/controller.sh` and `deploy/deploy.sh`.
+Supply PA lockfile dependencies live read-only under `~/.local/share/spawn-rsi/deps/supply-pa/<lockfile-sha256>/`
+(`current` symlink, `SUPPLY_PA_DEPS`), installed with `pnpm install --frozen-lockfile --ignore-scripts
+--config.package-import-method=clone-or-copy` (`deploy/controller.sh deps`). Owner push to non-Spawn source: stop
+`spawn-integrate`, push, run `spawn mission moved`, run `deploy/controller.sh update <name> <repo> main`, restart
+`spawn-integrate`.
 
 ## Which objectives the gate cannot judge
 
-The gate's sandbox is not the host: it has no systemd user manager and no
-delegated cgroup (the owner's ruling, 2026-11-06), so an objective whose
-scenario judges the host's resource envelopes cannot run in it. Such a
-scenario exits 6, the gate's host-fault exit, with its own `cannot_judge`
-fact (`rsi/scenarios/nightly/029.sh`'s `cannot_judge()`). On the base the gate
-caches the result `cannot_judge`, so the scenario stops no other landing;
-on the candidate it is skipped as a regression, and an objective-29 task is
-never rejected or aborted for it: the integrator records a `host_fault`
-with the evidence `cannot_judge`, retried after the backoff and counted
-toward no halt. The owner judges that objective outside the gate (mission
-7), and marks its scenario `# rsi: task-only`, so the gate runs it only as
-its own task's scenario, never on the base for another gate nor as a
-regression (scripts/rsi/gate.sh).
+The gate sandbox lacks a systemd user manager and delegated cgroups. Host-envelope scenarios emit `cannot_judge` and
+exit `6` (`# rsi: task-only`); the integrator records `host_fault` without rejecting or halting. Missing offline cargo
+crates emit `{"cannot_judge":true,"scenario":"dependencies",...}` (exit `6`) similarly.
 
 | Objective | Scenario | Why the gate cannot judge it |
 | --- | --- | --- |
-| 029 | `rsi/scenarios/nightly/029.sh` | every execution and gate runs in a systemd user scope with memory and CPU limits; the sandbox has no user manager to make one |
-| 238 | `rsi/scenarios/nightly/238.sh` | spawn-backup.service's start limit is the user manager's: the scenario runs the unit's settings in a transient user timer and service, and the sandbox has no user manager to make them |
-
-A new objective of this kind says so in its scenario's header and adds a row
-here.
-
-One fact of the same kind comes from the gate itself, not from a scenario:
-`dependencies`. When a candidate's dependency graph does not resolve
-offline and its base's does not either, the host's cargo registry lacks a
-crate main needs (a runner never sent it, a pruned cache): the gate writes
-`{"cannot_judge":true,"scenario":"dependencies","runs":"1",...}` and exits
-6, and the integrator records it as above. It is any objective's, and it
-ends when the host gets the crate; a candidate whose base resolves is
-still rejected for its graph.
+| 029 | `rsi/scenarios/nightly/029.sh` | Requires systemd user scope memory/CPU limits unavailable in sandbox |
+| 238 | `rsi/scenarios/nightly/238.sh` | Requires transient user timer/service for `spawn-backup.service` start limits |

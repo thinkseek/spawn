@@ -45,14 +45,7 @@ quiet=$WORK/owner-gate.state
 SPAWN_STORAGE_EXTENTS=$extents
 export SPAWN_DISPATCH SPAWN_CORE_LINES_FILE SPAWN_STORAGE_EXTENTS
 
-tries=0
-while :; do
-    capture env -u SPAWN_TEST_DATABASE_URL "$SPAWN_BIN" init-db
-    [ "$status" -eq 0 ] && break
-    tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || harness "init-db failed $tries times: $(err)"
-    sleep 1
-done
+bb_scenario_init_db
 
 start_loop_180() {
     env -u SPAWN_TEST_DATABASE_URL "$SPAWN_BIN" loop --repo "$repo" --root "$SPAWN_WORKSPACE_ROOT" >>"$WORK/loop.log" 2>&1 &

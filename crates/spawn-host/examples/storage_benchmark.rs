@@ -68,13 +68,12 @@ const CDC_FIXED_BLOCK_MAX_RATIO: f64 = 1.2;
 const TORN_JOURNAL_TAIL: &[u8] =
     b"{\"seq\":99999999,\"project\":\"proj-bench\",\"name\":\"branch/torn";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ScratchCleanup {
     Remove,
     Keep,
 }
 
-#[derive(Debug)]
 struct Config {
     root: Option<PathBuf>,
     source_revision: Option<String>,
@@ -130,9 +129,8 @@ fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn u64_to_f64(value: u64) -> f64 {
-    let hi = u32::try_from(value >> 32).unwrap_or(u32::MAX);
-    let lo = u32::try_from(value & 0xffff_ffff).unwrap_or(u32::MAX);
-    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+    f64::from(u32::try_from(value >> 32).unwrap_or(u32::MAX)) * 4_294_967_296.0
+        + f64::from(u32::try_from(value & 0xffff_ffff).unwrap_or(u32::MAX))
 }
 
 fn epoch_nanos() -> u128 {
@@ -145,8 +143,7 @@ fn write_file(path: &Path, bytes: impl AsRef<[u8]>) -> BenchResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, bytes)?;
-    Ok(())
+    Ok(fs::write(path, bytes)?)
 }
 
 fn next_arg(args: &mut impl Iterator<Item = String>, name: &str) -> BenchResult<String> {
@@ -163,37 +160,52 @@ fn number<T: std::str::FromStr>(
         .map_err(|_| format!("{name} needs a positive whole number").into())
 }
 
+fn check(cond: bool, msg: impl Into<String>) -> BenchResult<()> {
+    cond.then_some(()).ok_or_else(|| msg.into().into())
+}
+
 fn validate_config(c: &Config) -> BenchResult<()> {
-    if c.concurrency == 0
-        || c.iterations == 0
-        || c.files == 0
-        || c.file_bytes == 0
-        || c.edits == 0
-        || c.edits > c.files
-        || c.transcript_bytes == 0
-        || c.land_payload_bytes == 0
-    {
-        return Err(
-            "concurrency, iterations, files, file-bytes, edits, transcript-bytes and land-payload-bytes must be positive; edits cannot exceed files"
-                .into(),
-        );
-    }
-    if c.oversized_file_bytes.is_some_and(|b| b <= c.file_bytes) {
-        return Err("--oversized-file-bytes must exceed --file-bytes".into());
-    }
-    if c.oversized_file_bytes.is_some() && c.remount_every > 0 {
-        return Err("--oversized-file-bytes cannot be combined with --remount-every".into());
-    }
-    if c.recreate_every > 0 {
-        return Err("--recreate-every is not supported on pure D6 storage".into());
-    }
-    if c.save_crash_manifest.is_some() && !c.crash_restart_drill {
-        return Err("--save-crash-manifest requires --crash-restart-drill".into());
-    }
-    if let Some(rev) = &c.source_revision
-        && (rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err("--source-revision must be a full 40-character Git commit id".into());
+    let pos = [
+        c.concurrency,
+        c.iterations,
+        c.files,
+        c.file_bytes,
+        c.edits,
+        c.transcript_bytes,
+        c.land_payload_bytes,
+    ];
+    let rules = [
+        (
+            pos.contains(&0) || c.edits > c.files,
+            "concurrency, iterations, files, file-bytes, edits, transcript-bytes and land-payload-bytes must be positive; edits cannot exceed files",
+        ),
+        (
+            c.oversized_file_bytes.is_some_and(|b| b <= c.file_bytes),
+            "--oversized-file-bytes must exceed --file-bytes",
+        ),
+        (
+            c.oversized_file_bytes.is_some() && c.remount_every > 0,
+            "--oversized-file-bytes cannot be combined with --remount-every",
+        ),
+        (
+            c.recreate_every > 0,
+            "--recreate-every is not supported on pure D6 storage",
+        ),
+        (
+            c.save_crash_manifest.is_some() && !c.crash_restart_drill,
+            "--save-crash-manifest requires --crash-restart-drill",
+        ),
+        (
+            c.source_revision
+                .as_deref()
+                .is_some_and(|r| r.len() != 40 || !r.bytes().all(|b| b.is_ascii_hexdigit())),
+            "--source-revision must be a full 40-character Git commit id",
+        ),
+    ];
+    for (bad, msg) in rules {
+        if bad {
+            return Err(msg.into());
+        }
     }
     let last_cycle = c
         .warmup
@@ -201,12 +213,10 @@ fn validate_config(c: &Config) -> BenchResult<()> {
         .and_then(|n| n.checked_sub(1))
         .ok_or("warmup plus iterations is too large")?;
     let min_bytes = format!("// cycle={last_cycle} edit={} worker=999\n", c.edits - 1).len();
-    if c.file_bytes < min_bytes {
-        return Err(
-            format!("--file-bytes must be at least {min_bytes} to hold the edit marker").into(),
-        );
-    }
-    Ok(())
+    check(
+        c.file_bytes >= min_bytes,
+        format!("--file-bytes must be at least {min_bytes} to hold the edit marker"),
+    )
 }
 
 fn parse_config() -> BenchResult<Option<Config>> {
@@ -262,7 +272,11 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(configured: Option<PathBuf>, tmpfs: Option<PathBuf>, keep: bool) -> BenchResult<Self> {
+    fn new(
+        configured: Option<PathBuf>,
+        tmpfs_root: Option<PathBuf>,
+        keep: bool,
+    ) -> BenchResult<Self> {
         let root = configured.unwrap_or_else(|| {
             env::temp_dir().join(format!(
                 "spawn-storage-benchmark-{}-{:x}",
@@ -271,12 +285,12 @@ impl Scratch {
             ))
         });
         fs::create_dir(&root)?;
-        if let Some(t) = &tmpfs {
+        if let Some(t) = &tmpfs_root {
             fs::create_dir_all(t)?;
         }
         Ok(Self {
             root,
-            tmpfs_root: tmpfs,
+            tmpfs_root,
             keep,
         })
     }
@@ -304,6 +318,20 @@ impl Samples {
             .push(elapsed.as_secs_f64() * 1000.0);
     }
 
+    fn time<T>(
+        &mut self,
+        op: &'static str,
+        measured: bool,
+        f: impl FnOnce() -> BenchResult<T>,
+    ) -> BenchResult<T> {
+        let t0 = Instant::now();
+        let out = f()?;
+        if measured {
+            self.push(op, t0.elapsed());
+        }
+        Ok(out)
+    }
+
     fn merge_from(&mut self, other: Self) {
         for (k, mut v) in other.0 {
             self.0.entry(k).or_default().append(&mut v);
@@ -318,10 +346,6 @@ impl Samples {
     }
 }
 
-fn sample_count(count: usize) -> BenchResult<f64> {
-    Ok(f64::from(u32::try_from(count)?))
-}
-
 fn percentile(sorted: &[f64], pct: u32) -> BenchResult<f64> {
     let len = u128::try_from(sorted.len())?;
     let idx = usize::try_from(
@@ -334,30 +358,20 @@ fn percentile(sorted: &[f64], pct: u32) -> BenchResult<f64> {
 }
 
 fn summary(values: &[f64]) -> BenchResult<Value> {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let sum: f64 = sorted.iter().sum();
+    let mut s = values.to_vec();
+    s.sort_by(f64::total_cmp);
     Ok(json!({
-        "n": sorted.len(),
-        "min_ms": sorted[0],
-        "p50_ms": percentile(&sorted, 50)?,
-        "p95_ms": percentile(&sorted, 95)?,
-        "p99_ms": percentile(&sorted, 99)?,
-        "max_ms": sorted[sorted.len() - 1],
-        "mean_ms": sum / sample_count(sorted.len())?,
+        "n": s.len(), "min_ms": s[0], "p50_ms": percentile(&s, 50)?,
+        "p95_ms": percentile(&s, 95)?, "p99_ms": percentile(&s, 99)?,
+        "max_ms": s[s.len() - 1],
+        "mean_ms": s.iter().sum::<f64>() / f64::from(u32::try_from(s.len())?),
     }))
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Serialize)]
 struct DirStats {
     bytes: u64,
     files: u64,
-}
-
-impl DirStats {
-    fn to_json(self) -> Value {
-        json!({"bytes": self.bytes, "files": self.files})
-    }
 }
 
 fn walk_dir_stats(root: &Path, strict: bool) -> BenchResult<DirStats> {
@@ -372,8 +386,7 @@ fn walk_dir_stats(root: &Path, strict: bool) -> BenchResult<DirStats> {
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
-            let path = entry.path();
-            let kind = entry.file_type()?;
+            let (path, kind) = (entry.path(), entry.file_type()?);
             if strict && kind.is_symlink() {
                 return Err(format!("unexpected symlink in CAS: {}", path.display()).into());
             }
@@ -424,16 +437,6 @@ fn fill_mixed_payload(seed: u64, marker: &str, size: usize) -> Vec<u8> {
     out
 }
 
-fn build_shifted_oversized_payload(base: &[u8], idx: usize) -> Vec<u8> {
-    let offset = (4096 + idx * 137).min(base.len());
-    let ins = fill_mixed_payload(
-        0x5348_4946_u64 ^ ((idx as u64).wrapping_add(1) << 24),
-        &format!("// fastcdc-shift branch={idx} offset={offset}\n"),
-        383 + idx * 97,
-    );
-    [&base[..offset], &ins, &base[offset..]].concat()
-}
-
 fn edit_workspace(ws: &Path, c: &Config, idx: usize, cycle: usize) -> BenchResult<u64> {
     let mut written = 0_u64;
     for edit in 0..c.edits {
@@ -468,27 +471,16 @@ fn git_version() -> String {
         )
 }
 
-fn binary_sha256() -> BenchResult<String> {
-    let out = Command::new("sha256sum")
-        .arg(env::current_exe()?)
-        .output()?;
-    if !out.status.success() {
-        return Err(format!(
-            "sha256sum failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )
-        .into());
-    }
-    let ans = String::from_utf8_lossy(&out.stdout);
-    let hash = ans.split_whitespace().next().unwrap_or_default();
-    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("sha256sum returned an invalid binary hash".into());
-    }
-    Ok(hash.into())
-}
-
 struct PgRefLedger {
     pg: Arc<PostgresStore>,
+}
+
+fn ledger_err(e: impl std::fmt::Display) -> D6StoreError {
+    D6StoreError::Ledger(e.to_string())
+}
+
+fn to_seq(seq: i64) -> Result<u64, D6StoreError> {
+    u64::try_from(seq).map_err(|_| D6StoreError::Ledger("negative seq".into()))
 }
 
 fn parse_pg_snapshot(r: spawn_postgres::SnapshotRow) -> Result<LedgerSnapshot, D6StoreError> {
@@ -504,10 +496,6 @@ fn parse_pg_snapshot(r: spawn_postgres::SnapshotRow) -> Result<LedgerSnapshot, D
         project: r.project,
         created_at_ms: r.created_at_ms,
     })
-}
-
-fn ledger_err(e: impl std::fmt::Display) -> D6StoreError {
-    D6StoreError::Ledger(e.to_string())
 }
 
 impl RefLedger for PgRefLedger {
@@ -570,18 +558,18 @@ impl RefLedger for PgRefLedger {
             D6RefKind::Tag => RefKind::Tag,
         };
         let exp = expected.map(Digest::to_string);
-        let seq = self
-            .pg
-            .cas_ref(
-                project,
-                name,
-                pg_kind,
-                exp.as_deref(),
-                &new_snapshot.to_string(),
-                reason,
-            )
-            .map_err(ledger_err)?;
-        u64::try_from(seq).map_err(|_| D6StoreError::Ledger("negative seq".into()))
+        to_seq(
+            self.pg
+                .cas_ref(
+                    project,
+                    name,
+                    pg_kind,
+                    exp.as_deref(),
+                    &new_snapshot.to_string(),
+                    reason,
+                )
+                .map_err(ledger_err)?,
+        )
     }
 
     fn land_main_ref(
@@ -594,18 +582,18 @@ impl RefLedger for PgRefLedger {
         reason: &str,
     ) -> Result<u64, D6StoreError> {
         let exp = expected_base.map(Digest::to_string);
-        let seq = self
-            .pg
-            .land_main_ref(
-                project,
-                name,
-                exp.as_deref(),
-                &new_snapshot.to_string(),
-                task_id,
-                reason,
-            )
-            .map_err(ledger_err)?;
-        u64::try_from(seq).map_err(|_| D6StoreError::Ledger("negative seq".into()))
+        to_seq(
+            self.pg
+                .land_main_ref(
+                    project,
+                    name,
+                    exp.as_deref(),
+                    &new_snapshot.to_string(),
+                    task_id,
+                    reason,
+                )
+                .map_err(ledger_err)?,
+        )
     }
 
     fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
@@ -614,16 +602,15 @@ impl RefLedger for PgRefLedger {
             .map_err(ledger_err)?
             .into_iter()
             .map(|r| {
-                let kind = match r.kind {
-                    RefKind::Main => D6RefKind::Main,
-                    RefKind::Branch => D6RefKind::Branch,
-                    RefKind::Wip => D6RefKind::Wip,
-                    RefKind::Tag => D6RefKind::Tag,
-                };
                 Ok(LedgerRef {
                     project: r.project,
                     name: r.name,
-                    kind,
+                    kind: match r.kind {
+                        RefKind::Main => D6RefKind::Main,
+                        RefKind::Branch => D6RefKind::Branch,
+                        RefKind::Wip => D6RefKind::Wip,
+                        RefKind::Tag => D6RefKind::Tag,
+                    },
                     snapshot: Digest::parse(&r.snapshot)?,
                     updated_at_ms: r.updated_at_ms,
                 })
@@ -690,6 +677,43 @@ fn publish_snapshot(
     Ok((snap_id, oid))
 }
 
+fn land_main_mutations(
+    store: &D6Workspace<PgRefLedger>,
+    ledger: &PgRefLedger,
+    cas: &CasMerkleStore,
+    project: &str,
+    mutations: &[TreeMutation],
+    meta: (&str, &str, &str, i64),
+) -> BenchResult<()> {
+    let (msg, source, reason, ts_ms) = meta;
+    let main_now = store.main_snapshot()?.ok_or("main snapshot missing")?;
+    let next_tree = cas.apply_mutations(&main_now.tree, mutations)?;
+    let (snap_id, oid) =
+        publish_snapshot(cas, ledger, project, &next_tree, &[&main_now], ts_ms, msg)?;
+    let mission = create_mission(&ledger.pg, "D6 benchmark gate", source)?;
+    let task_id = assign_reported_task(&ledger.pg, mission, "w_bench", "land benchmark main")?;
+    record_task_gated(&ledger.pg, task_id, project, &main_now.git_oid, &oid)?;
+    let _ = store.land_main_snapshot(Some(&main_now.id), &snap_id, Some(task_id), reason)?;
+    Ok(())
+}
+
+fn put_file_mutation(
+    cas: &CasMerkleStore,
+    path: Vec<Vec<u8>>,
+    data: &[u8],
+) -> BenchResult<(TreeMutation, u64)> {
+    let (d, size) = cas.put_bytes_blob(data)?;
+    Ok((
+        TreeMutation::Upsert {
+            path,
+            kind: TreeEntryKind::File,
+            id: d.as_bytes(),
+            size,
+        },
+        size,
+    ))
+}
+
 fn d6_seed_initial_main(
     store: &D6Workspace<PgRefLedger>,
     ledger: &PgRefLedger,
@@ -698,11 +722,11 @@ fn d6_seed_initial_main(
     config: &Config,
 ) -> BenchResult<u64> {
     let _ = store.ensure_branch(&BranchName::new("agent_bench_bootstrap")?, None)?;
-    let main0 = store.main_snapshot()?.ok_or("bootstrap main missing")?;
-    let mut blobs = Vec::with_capacity(config.files + 3);
+    let (mut mutations, mut logical_bytes) = (Vec::with_capacity(config.files + 3), 0_u64);
     let mut put = |path: Vec<Vec<u8>>, data: &[u8]| -> BenchResult<()> {
-        let (d, len) = cas.put_bytes_blob(data)?;
-        blobs.push((path, d, len));
+        let (m, sz) = put_file_mutation(cas, path, data)?;
+        logical_bytes = logical_bytes.saturating_add(sz);
+        mutations.push(m);
         Ok(())
     };
     put(vec![b".gitignore".to_vec()], b"*.tmp\n")?;
@@ -729,32 +753,19 @@ fn d6_seed_initial_main(
             &fill_mixed_payload(0x4F56_4552_5349_5A45, "BINv1\n", bytes),
         )?;
     }
-    let logical_bytes = blobs
-        .iter()
-        .fold(0_u64, |acc, (_, _, sz)| acc.saturating_add(*sz));
-    let mutations: Vec<TreeMutation> = blobs
-        .into_iter()
-        .map(|(path, d, size)| TreeMutation::Upsert {
-            path,
-            kind: TreeEntryKind::File,
-            id: d.as_bytes(),
-            size,
-        })
-        .collect();
-    let tree = cas.apply_mutations(&main0.tree, &mutations)?;
-    let (snap_id, oid) = publish_snapshot(
-        cas,
+    land_main_mutations(
+        store,
         ledger,
+        cas,
         project,
-        &tree,
-        &[&main0],
-        1_700_000_010_000,
-        "benchmark: seed main\n",
+        &mutations,
+        (
+            "benchmark: seed main\n",
+            "/tmp/d6-bench-seed.git",
+            "seed main",
+            1_700_000_010_000,
+        ),
     )?;
-    let mission = create_mission(&ledger.pg, "D6 benchmark gate", "/tmp/d6-bench-seed.git")?;
-    let task_id = assign_reported_task(&ledger.pg, mission, "w_bench", "land benchmark main")?;
-    record_task_gated(&ledger.pg, task_id, project, &main0.git_oid, &oid)?;
-    let _ = store.land_main_snapshot(Some(&main0.id), &snap_id, Some(task_id), "seed main")?;
     store.main_snapshot()?.ok_or("seeded main vanished")?;
     Ok(logical_bytes)
 }
@@ -806,47 +817,42 @@ impl WorkerState {
     }
 
     fn append_transcript(&mut self, measured: bool) -> BenchResult<()> {
-        let t0 = Instant::now();
-        self.archive.append(
+        let (archive, agent, offset, payload) = (
+            &self.archive,
             &self.agent,
-            "storage-benchmark",
-            0,
             self.transcript_offset,
             &self.transcript_payload,
-        )?;
-        let dur = t0.elapsed();
+        );
+        self.samples.time("transcript_append", measured, || {
+            Ok(archive.append(agent, "storage-benchmark", 0, offset, payload)?)
+        })?;
         self.transcript_offset = self
             .transcript_offset
             .checked_add(u64::try_from(self.transcript_payload.len())?)
             .ok_or("transcript offset overflow")?;
-        if measured {
-            self.samples.push("transcript_append", dur);
-        }
         Ok(())
     }
 
     fn database_cycle(&mut self, cycle: usize, measured: bool) -> BenchResult<()> {
-        let Some(db) = self.database.as_deref() else {
+        let Some(db) = self.database.clone() else {
             return Ok(());
         };
-        let t0 = Instant::now();
-        let ev = db.host_record(&json!({
-            "type": "host.storage", "archive_bytes": self.transcript_offset,
-            "archive_files": 1, "projects_bytes": 0, "projects_files": 0, "benchmark_cycle": cycle,
-        }))?;
-        let app_dur = t0.elapsed();
+        let offset = self.transcript_offset;
+        let ev = self.samples.time("postgres_append", measured, || {
+            Ok(db.host_record(&json!({
+                "type": "host.storage", "archive_bytes": offset,
+                "archive_files": 1, "projects_bytes": 0, "projects_files": 0, "benchmark_cycle": cycle,
+            }))?)
+        })?;
         if self.last_database_event.is_some_and(|prev| ev <= prev) {
             return Err(format!("cycle {cycle}: database event ids did not advance").into());
         }
         self.last_database_event = Some(ev);
-        if measured {
-            self.samples.push("postgres_append", app_dur);
-        }
-        let t1 = Instant::now();
-        let read_bytes = db.host_storage(0, i64::MAX)?["before"]["archive_bytes"].as_u64();
-        let read_dur = t1.elapsed();
+        let read_bytes = self.samples.time("postgres_read", measured, || {
+            Ok(db.host_storage(0, i64::MAX)?["before"]["archive_bytes"].as_u64())
+        })?;
         let ok = if self.single_worker {
-            read_bytes == Some(self.transcript_offset)
+            read_bytes == Some(offset)
         } else {
             read_bytes.is_some_and(|b| b > 0)
         };
@@ -854,9 +860,6 @@ impl WorkerState {
             return Err(
                 format!("cycle {cycle}: database read did not return latest sample").into(),
             );
-        }
-        if measured {
-            self.samples.push("postgres_read", read_dur);
         }
         Ok(())
     }
@@ -884,6 +887,10 @@ struct AlwaysOnD6State {
     land_deltas: Vec<u64>,
     land_cas_retries: usize,
     merged_files_verified: usize,
+    crash_drill: Option<Value>,
+}
+
+struct CdcReport {
     fastcdc_chunked_files: usize,
     fastcdc_chunks_count: usize,
     cdc_shifted_files: usize,
@@ -892,7 +899,6 @@ struct AlwaysOnD6State {
     cdc_fixed_block_unique_bytes: u64,
     cdc_dedup_ratio: f64,
     cdc_fixed_block_dedup_ratio: f64,
-    crash_drill: Option<Value>,
 }
 
 fn cas_blob_disk_bytes(
@@ -944,7 +950,6 @@ impl Write for FixedBlockHasher {
         }
         Ok(total)
     }
-
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -1003,13 +1008,13 @@ fn measure_landing_closure_bytes(
     Ok(total)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CrashAck {
     branch: String,
     snapshot: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CrashManifest {
     project: String,
     schema: String,
@@ -1107,6 +1112,25 @@ fn read_complete_crash_acks(ack_path: &Path) -> BenchResult<Vec<CrashAck>> {
         .collect()
 }
 
+fn commit_crash_file(
+    ws_store: &D6Workspace<PgRefLedger>,
+    ws: &WorkspaceId,
+    branch_name: &str,
+    rel: &str,
+    payload: Vec<u8>,
+    msg: &str,
+) -> BenchResult<String> {
+    write_file(&Path::new(ws.path()).join(rel), payload)?;
+    match ws_store.commit(ws, msg)? {
+        Commit::Created(_) | Commit::Recreated { .. } => Ok(ws_store
+            .branch_snapshot(branch_name)?
+            .ok_or("missing crash snapshot")?
+            .id
+            .to_string()),
+        Commit::Unchanged => Err(format!("unexpected unchanged commit: {msg}").into()),
+    }
+}
+
 fn internal_crash_writer_main(manifest_path: &Path) -> BenchResult<()> {
     let h = CrashHandles::open(manifest_path)?;
     let mut branch_ws = Vec::with_capacity(2);
@@ -1124,31 +1148,25 @@ fn internal_crash_writer_main(manifest_path: &Path) -> BenchResult<()> {
 
     for step in 0_usize.. {
         let (branch_name, ws) = &branch_ws[step % branch_ws.len()];
-        let len = if step < 6 { 8 * 1024 } else { 128 * 1024 };
-        write_file(
-            &Path::new(ws.path()).join(format!("crash/step_{step:05}.dat")),
-            fill_mixed_payload(
-                0x4352_4153_0000_u64.wrapping_add(step as u64),
-                &format!("// crash-writer step={step} branch={branch_name}\n"),
-                len,
-            ),
+        let payload = fill_mixed_payload(
+            0x4352_4153_0000_u64.wrapping_add(step as u64),
+            &format!("// crash-writer step={step} branch={branch_name}\n"),
+            if step < 6 { 8 * 1024 } else { 128 * 1024 },
+        );
+        let snapshot = commit_crash_file(
+            &h.ws,
+            ws,
+            branch_name,
+            &format!("crash/step_{step:05}.dat"),
+            payload,
+            &format!("crash drill commit {step}"),
         )?;
-        match h.ws.commit(ws, &format!("crash drill commit {step}"))? {
-            Commit::Created(_) | Commit::Recreated { .. } => {
-                let head =
-                    h.ws.branch_snapshot(branch_name)?
-                        .ok_or("missing crash snapshot")?;
-                let ack_json = serde_json::to_string(&CrashAck {
-                    branch: branch_name.clone(),
-                    snapshot: head.id.to_string(),
-                })?;
-                ack_file.write_all(format!("{ack_json}\n").as_bytes())?;
-                ack_file.sync_all()?;
-            }
-            Commit::Unchanged => {
-                return Err(format!("unexpected unchanged commit at step {step}").into());
-            }
-        }
+        let ack_json = serde_json::to_string(&CrashAck {
+            branch: branch_name.clone(),
+            snapshot,
+        })?;
+        ack_file.write_all(format!("{ack_json}\n").as_bytes())?;
+        ack_file.sync_all()?;
     }
     Ok(())
 }
@@ -1168,9 +1186,7 @@ fn verify_reopened_objects(
         }
     }
     for blob in &blobs {
-        if cas.cas().stream_blob(blob, &mut std::io::sink()).is_err() {
-            corrupt_objects += 1;
-        }
+        corrupt_objects += usize::from(cas.cas().stream_blob(blob, &mut std::io::sink()).is_err());
     }
     (lost_commits, corrupt_objects, blobs.len())
 }
@@ -1182,15 +1198,12 @@ fn verify_manifest_refs(
     let mut snapshots = BTreeSet::new();
     let expected_main = Digest::parse(&h.manifest.expected_main)?;
     snapshots.insert(expected_main.clone());
-    if !matches!(h.ws.main_snapshot(), Ok(Some(live)) if live.id == expected_main) {
-        lost_refs += 1;
-    }
+    lost_refs += usize::from(!matches!(h.ws.main_snapshot(), Ok(Some(l)) if l.id == expected_main));
     for (branch, hex) in &h.manifest.expected_branches {
         let id = Digest::parse(hex)?;
         snapshots.insert(id.clone());
-        if !matches!(h.ws.branch_snapshot(branch), Ok(Some(live)) if live.id == id) {
-            lost_refs += 1;
-        }
+        lost_refs +=
+            usize::from(!matches!(h.ws.branch_snapshot(branch), Ok(Some(l)) if l.id == id));
     }
     for (branch, hex) in &h.manifest.expected_crash_branches {
         let acked = Digest::parse(hex)?;
@@ -1198,9 +1211,8 @@ fn verify_manifest_refs(
         match h.ws.branch_snapshot(branch) {
             Ok(Some(live)) => {
                 snapshots.insert(live.id.clone());
-                if !is_snapshot_ancestor(&h.cas, &live.id, &acked).unwrap_or(false) {
-                    lost_refs += 1;
-                }
+                lost_refs +=
+                    usize::from(!is_snapshot_ancestor(&h.cas, &live.id, &acked).unwrap_or(false));
             }
             _ => lost_refs += 1,
         }
@@ -1218,113 +1230,38 @@ fn verify_manifest_refs(
     Ok((lost_refs, ack_ok, missing_pg_ack, snapshots))
 }
 
-fn commit_post_torn_healing(
-    ws_store: &D6Workspace<PgRefLedger>,
-    branch_name: &str,
-) -> BenchResult<String> {
-    let ws = ws_store.mount(&BranchName::new(branch_name.to_string())?)?;
-    let (pid, nanos) = (std::process::id(), epoch_nanos());
-    let res = (|| -> BenchResult<String> {
-        let seed = 0x504F_5354_544F_524E_u64
-            ^ u64::from(pid)
-            ^ u64::try_from(nanos & 0xFFFF_FFFF).unwrap_or(0);
-        write_file(
-            &Path::new(ws.path()).join(format!("crash/post_torn_heal_{pid}_{nanos:x}.dat")),
-            fill_mixed_payload(
-                seed,
-                &format!("// post-torn heal commit pid={pid} nanos={nanos}\n"),
-                4096,
-            ),
-        )?;
-        match ws_store.commit(&ws, &format!("post-torn heal commit pid={pid}"))? {
-            Commit::Created(_) | Commit::Recreated { .. } => Ok(ws_store
-                .branch_snapshot(branch_name)?
-                .ok_or("missing post-torn snapshot")?
-                .id
-                .to_string()),
-            Commit::Unchanged => Err("post-torn commit returned Unchanged".into()),
-        }
-    })();
-    let _ = ws_store.unmount(&ws);
-    res
-}
-
-enum HealOutcome {
-    NotHealed,
-    HealedOnly,
-    HealedAndCommitted,
-}
-
-struct PostTornCheck {
-    branch: String,
-    snap: String,
-    entries_after: usize,
-    heal: HealOutcome,
-    pg_seq_post: u64,
-    rec_post: spawn_host::ReconcileReport,
-    conv_considered: usize,
-    converged: bool,
-}
-
-fn run_post_torn_reconcile(
-    h: &CrashHandles,
-    entries_before: usize,
-    pre_max_seq: u64,
-    pre_rec_seq: u64,
-    pg_seq_pre: u64,
-) -> BenchResult<PostTornCheck> {
+fn commit_post_torn_heal(h: &CrashHandles, jpath: &Path) -> BenchResult<(String, String, bool)> {
     let branch = h
         .manifest
         .expected_crash_branches
         .first()
         .map(|(b, _)| b.clone())
         .ok_or("crash manifest missing crash branch")?;
-    let snap = commit_post_torn_healing(&h.ws, &branch)?;
-    let raw_after = fs::read(h.cas.cas().refs_journal_path())?;
+    let (pid, nanos) = (std::process::id(), epoch_nanos());
+    let ws = h.ws.mount(&BranchName::new(branch.clone())?)?;
+    let seed = 0x504F_5354_544F_524E_u64
+        ^ u64::from(pid)
+        ^ u64::try_from(nanos & 0xFFFF_FFFF).unwrap_or(0);
+    let snap_res = commit_crash_file(
+        &h.ws,
+        &ws,
+        &branch,
+        &format!("crash/post_torn_heal_{pid}_{nanos:x}.dat"),
+        fill_mixed_payload(
+            seed,
+            &format!("// post-torn heal commit pid={pid} nanos={nanos}\n"),
+            4096,
+        ),
+        &format!("post-torn heal commit pid={pid}"),
+    );
+    let _ = h.ws.unmount(&ws);
+    let snap = snap_res?;
+    let raw_after = fs::read(jpath)?;
     let healed_disk = raw_after.ends_with(b"\n")
         && !raw_after
             .windows(TORN_JOURNAL_TAIL.len())
             .any(|w| w == TORN_JOURNAL_TAIL);
-    let journal_after = h.cas.cas().read_ref_journal()?;
-    let post_max_seq = journal_after.last().map_or(0, |e| e.seq);
-    let committed_new =
-        journal_after.len() == entries_before.saturating_add(1) && post_max_seq > pre_max_seq;
-    let heal = match (healed_disk, committed_new) {
-        (true, true) => HealOutcome::HealedAndCommitted,
-        (true, false) => HealOutcome::HealedOnly,
-        (false, _) => HealOutcome::NotHealed,
-    };
-    let rec_post = reconcile_refs_journal(
-        &h.cas,
-        h.ledger.as_ref(),
-        pg_seq_pre,
-        "bench:crash-verify-post-torn",
-    )?;
-    let pg_seq_post = h.ledger.pg.latest_ref_log_seq()?;
-    let rec_conv = reconcile_refs_journal(
-        &h.cas,
-        h.ledger.as_ref(),
-        pg_seq_post,
-        "bench:crash-verify-converged",
-    )?;
-    let converged = rec_post.entries_considered >= 1
-        && rec_post.already_applied >= 1
-        && rec_post.entries_replayed == 0
-        && rec_post.last_journal_seq > pre_rec_seq
-        && rec_post.last_journal_seq == post_max_seq
-        && rec_conv.entries_considered == 0
-        && rec_conv.last_journal_seq == post_max_seq
-        && rec_conv.last_ledger_seq == pg_seq_post;
-    Ok(PostTornCheck {
-        branch,
-        snap,
-        entries_after: journal_after.len(),
-        heal,
-        pg_seq_post,
-        rec_post,
-        conv_considered: rec_conv.entries_considered,
-        converged,
-    })
+    Ok((branch, snap, healed_disk))
 }
 
 fn internal_crash_verify_main(manifest_path: &Path, inject_torn: bool) -> BenchResult<Value> {
@@ -1340,16 +1277,12 @@ fn internal_crash_verify_main(manifest_path: &Path, inject_torn: bool) -> BenchR
         }
         let _ = inject_torn_journal_tail(&jpath)?;
     }
+    let reconcile = |seq, reason| reconcile_refs_journal(&h.cas, h.ledger.as_ref(), seq, reason);
     let torn_present =
         h.manifest.torn_tail_bytes > 0 && fs::read(&jpath)?.ends_with(TORN_JOURNAL_TAIL);
     let journal = h.cas.cas().read_ref_journal()?;
     let pg_seq_pre = h.ledger.pg.latest_ref_log_seq()?;
-    let rec_pre = reconcile_refs_journal(
-        &h.cas,
-        h.ledger.as_ref(),
-        pg_seq_pre,
-        "bench:crash-verify-pre",
-    )?;
+    let rec_pre = reconcile(pg_seq_pre, "bench:crash-verify-pre")?;
     let min_j = h
         .manifest
         .min_journal_entries
@@ -1362,23 +1295,32 @@ fn internal_crash_verify_main(manifest_path: &Path, inject_torn: bool) -> BenchR
         verify_manifest_refs(&h, usize::from(!torn_ok_pre))?;
     let (lost_c, corrupt_objects, blobs_verified) = verify_reopened_objects(&h.cas, &snapshots);
     let lost_commits = lost_c.saturating_add(missing_pg_ack);
-
-    let post = run_post_torn_reconcile(
-        &h,
-        journal.len(),
+    let (branch, snap, healed_disk) = commit_post_torn_heal(&h, &jpath)?;
+    let journal_after = h.cas.cas().read_ref_journal()?;
+    let (pre_max_seq, post_max_seq) = (
         journal.last().map_or(0, |e| e.seq),
-        rec_pre.last_journal_seq,
-        pg_seq_pre,
-    )?;
-    let healed_disk = !matches!(post.heal, HealOutcome::NotHealed);
-    let torn_healed =
-        torn_present && torn_ok_pre && matches!(post.heal, HealOutcome::HealedAndCommitted);
+        journal_after.last().map_or(0, |e| e.seq),
+    );
+    let committed_new =
+        journal_after.len() == journal.len().saturating_add(1) && post_max_seq > pre_max_seq;
+    let rec_post = reconcile(pg_seq_pre, "bench:crash-verify-post-torn")?;
+    let pg_seq_post = h.ledger.pg.latest_ref_log_seq()?;
+    let rec_conv = reconcile(pg_seq_post, "bench:crash-verify-converged")?;
+    let converged = rec_post.entries_considered >= 1
+        && rec_post.already_applied >= 1
+        && rec_post.entries_replayed == 0
+        && rec_post.last_journal_seq > rec_pre.last_journal_seq
+        && rec_post.last_journal_seq == post_max_seq
+        && rec_conv.entries_considered == 0
+        && rec_conv.last_journal_seq == post_max_seq
+        && rec_conv.last_ledger_seq == pg_seq_post;
+    let torn_healed = torn_present && torn_ok_pre && healed_disk && committed_new;
     let verified = lost_refs == 0
         && lost_commits == 0
         && corrupt_objects == 0
         && ack_ok == h.manifest.acked_snapshots.len()
         && torn_healed
-        && post.converged;
+        && converged;
     let branches_verified =
         h.manifest.expected_branches.len() + h.manifest.expected_crash_branches.len();
 
@@ -1387,20 +1329,20 @@ fn internal_crash_verify_main(manifest_path: &Path, inject_torn: bool) -> BenchR
         "branches_verified": branches_verified, "refs_verified": branches_verified + 1,
         "snapshots_verified": snapshots.len(), "blobs_verified": blobs_verified,
         "acknowledged_recovered": ack_ok, "journal_entries_before_commit": journal.len(),
-        "journal_entries_after_commit": post.entries_after, "torn_tail_present_before_commit": torn_present,
+        "journal_entries_after_commit": journal_after.len(), "torn_tail_present_before_commit": torn_present,
         "torn_tail_healed_on_disk": healed_disk, "torn_tail_healed_and_committed": torn_healed,
-        "post_torn_commit_reconciled": post.converged, "post_torn_commit_branch": post.branch,
-        "post_torn_commit_snapshot": post.snap, "pg_latest_ref_seq_before_commit": pg_seq_pre,
-        "pg_latest_ref_seq_after_commit": post.pg_seq_post,
+        "post_torn_commit_reconciled": converged, "post_torn_commit_branch": branch,
+        "post_torn_commit_snapshot": snap, "pg_latest_ref_seq_before_commit": pg_seq_pre,
+        "pg_latest_ref_seq_after_commit": pg_seq_post,
         "reconcile_pre_entries_considered": rec_pre.entries_considered,
         "reconcile_pre_last_journal_seq": rec_pre.last_journal_seq,
         "reconcile_pre_last_ledger_seq": rec_pre.last_ledger_seq,
-        "reconcile_post_entries_considered": post.rec_post.entries_considered,
-        "reconcile_post_entries_replayed": post.rec_post.entries_replayed,
-        "reconcile_post_already_applied": post.rec_post.already_applied,
-        "reconcile_post_last_journal_seq": post.rec_post.last_journal_seq,
-        "reconcile_post_last_ledger_seq": post.rec_post.last_ledger_seq,
-        "reconcile_converged_entries_considered": post.conv_considered,
+        "reconcile_post_entries_considered": rec_post.entries_considered,
+        "reconcile_post_entries_replayed": rec_post.entries_replayed,
+        "reconcile_post_already_applied": rec_post.already_applied,
+        "reconcile_post_last_journal_seq": rec_post.last_journal_seq,
+        "reconcile_post_last_ledger_seq": rec_post.last_ledger_seq,
+        "reconcile_converged_entries_considered": rec_conv.entries_considered,
         "lost_commits": lost_commits, "lost_refs": lost_refs, "corrupt_objects": corrupt_objects,
         "recovery_ms": t0.elapsed().as_secs_f64() * 1000.0,
     }))
@@ -1412,10 +1354,7 @@ struct D6Driver {
     cas_root: PathBuf,
     scratch_root: PathBuf,
     cas: Arc<CasMerkleStore>,
-    coord_ledger: Arc<PgRefLedger>,
-    coord_store: D6Workspace<PgRefLedger>,
-    worker_ledgers: Vec<Arc<PgRefLedger>>,
-    worker_stores: Vec<D6Workspace<PgRefLedger>>,
+    workers: Vec<(Arc<PgRefLedger>, D6Workspace<PgRefLedger>)>,
     pg_url: String,
     schema: String,
     oversized_ingested: bool,
@@ -1427,6 +1366,10 @@ struct D6Driver {
 }
 
 impl D6Driver {
+    fn coord(&self) -> &(Arc<PgRefLedger>, D6Workspace<PgRefLedger>) {
+        &self.workers[0]
+    }
+
     fn open(
         config: &Config,
         scratch: &Scratch,
@@ -1443,40 +1386,28 @@ impl D6Driver {
         } else {
             spawn_host::DEFAULT_MAX_FILE_BYTES
         };
-        let make_ws = |ledger: Arc<PgRefLedger>| {
-            let mut ws = D6Workspace::new(&project, &disk_root, cas.clone(), ledger, max_bytes);
-            if let Some(t) = &config.tmpfs_root {
-                ws = ws.with_l1_policy(L1TmpfsPolicy::new(t, config.tmpfs_budget_mb));
-            }
-            ws
-        };
-        let coord_ledger = Arc::new(PgRefLedger {
-            pg: pg_pool[0].clone(),
-        });
-        let coord_store = make_ws(coord_ledger.clone());
+        let workers: Vec<_> = (0..config.concurrency)
+            .map(|i| {
+                let l = Arc::new(PgRefLedger {
+                    pg: pg_pool[i % pg_pool.len()].clone(),
+                });
+                let mut ws =
+                    D6Workspace::new(&project, &disk_root, cas.clone(), l.clone(), max_bytes);
+                if let Some(t) = &config.tmpfs_root {
+                    ws = ws.with_l1_policy(L1TmpfsPolicy::new(t, config.tmpfs_budget_mb));
+                }
+                (l, ws)
+            })
+            .collect();
         let base_main_bytes =
-            d6_seed_initial_main(&coord_store, &coord_ledger, &cas, &project, config)?;
-        let (mut worker_ledgers, mut worker_stores) = (
-            Vec::with_capacity(config.concurrency),
-            Vec::with_capacity(config.concurrency),
-        );
-        for i in 0..config.concurrency {
-            let l = Arc::new(PgRefLedger {
-                pg: pg_pool[i % pg_pool.len()].clone(),
-            });
-            worker_ledgers.push(l.clone());
-            worker_stores.push(make_ws(l));
-        }
+            d6_seed_initial_main(&workers[0].1, &workers[0].0, &cas, &project, config)?;
         Ok(Self {
             project,
             disk_root,
             cas_root,
             scratch_root: scratch.root.clone(),
             cas,
-            coord_ledger,
-            coord_store,
-            worker_ledgers,
-            worker_stores,
+            workers,
             pg_url,
             schema,
             oversized_ingested: config.oversized_file_bytes.is_some(),
@@ -1536,9 +1467,15 @@ impl D6Driver {
         branch: &BranchName,
         expected_size: usize,
     ) -> BenchResult<(ChunkedBlob, ChunkedBlob)> {
-        let idx = worker_index(branch.as_str());
+        let idx = branch
+            .as_str()
+            .rsplit('_')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         let head = self
-            .coord_store
+            .coord()
+            .1
             .branch_snapshot(branch.as_str())?
             .ok_or("missing branch snapshot")?;
         let flat = self.cas.flatten_tree(&head.tree)?;
@@ -1551,7 +1488,7 @@ impl D6Driver {
     }
 
     fn seed_branch(&self, idx: usize, branch: &BranchName, c: &Config) -> BenchResult<WorkspaceId> {
-        let store = &self.worker_stores[idx];
+        let store = &self.workers[idx].1;
         let _ = store.ensure_branch(branch, None)?;
         let ws = store.mount(branch)?;
         let mut written = 0_u64;
@@ -1570,10 +1507,14 @@ impl D6Driver {
             )?;
         }
         if c.oversized_file_bytes.is_some() {
-            let shifted = build_shifted_oversized_payload(
-                &fs::read(Path::new(ws.path()).join("oversized.bin"))?,
-                idx,
+            let base = fs::read(Path::new(ws.path()).join("oversized.bin"))?;
+            let offset = (4096 + idx * 137).min(base.len());
+            let ins = fill_mixed_payload(
+                0x5348_4946_u64 ^ ((idx as u64).wrapping_add(1) << 24),
+                &format!("// fastcdc-shift branch={idx} offset={offset}\n"),
+                383 + idx * 97,
             );
+            let shifted = [&base[..offset], &ins, &base[offset..]].concat();
             written = written.saturating_add(u64::try_from(shifted.len()).unwrap_or(u64::MAX));
             write_file(
                 &Path::new(ws.path()).join(format!("branches/w{idx:03}/oversized_shift.bin")),
@@ -1599,62 +1540,34 @@ impl D6Driver {
     }
 
     fn advance_main(&self, step: usize) -> BenchResult<()> {
-        let main_now = self
-            .coord_store
-            .main_snapshot()?
-            .ok_or("main snapshot missing")?;
-        let (bd, blen) = self.cas.put_bytes_blob(&fill_mixed_payload(
+        let payload = fill_mixed_payload(
             0x4D41_494E_0000_u64.wrapping_add(step as u64),
             &format!("// merge step {step}\n"),
             512,
-        ))?;
-        let next_tree = self.cas.apply_mutations(
-            &main_now.tree,
-            &[TreeMutation::Upsert {
-                path: vec![
-                    b"merge_bench".to_vec(),
-                    format!("step_{step}.txt").into_bytes(),
-                ],
-                kind: TreeEntryKind::File,
-                id: bd.as_bytes(),
-                size: blen,
-            }],
+        );
+        let (m, _) = put_file_mutation(
+            &self.cas,
+            vec![
+                b"merge_bench".to_vec(),
+                format!("step_{step}.txt").into_bytes(),
+            ],
+            &payload,
         )?;
         let ts_ms = 1_700_000_100_000_i64 + i64::try_from(step).unwrap_or(0) * 1_000;
-        let (snap_id, oid) = publish_snapshot(
+        let (ledger, store) = self.coord();
+        land_main_mutations(
+            store,
+            ledger,
             &self.cas,
-            &self.coord_ledger,
             &self.project,
-            &next_tree,
-            &[&main_now],
-            ts_ms,
-            &format!("main step {step}\n"),
-        )?;
-        let mission = create_mission(
-            &self.coord_ledger.pg,
-            "D6 benchmark gate",
-            &format!("/tmp/d6-bench-merge-{step}.git"),
-        )?;
-        let task_id = assign_reported_task(
-            &self.coord_ledger.pg,
-            mission,
-            "w_bench",
-            "land benchmark main",
-        )?;
-        record_task_gated(
-            &self.coord_ledger.pg,
-            task_id,
-            &self.project,
-            &main_now.git_oid,
-            &oid,
-        )?;
-        let _ = self.coord_store.land_main_snapshot(
-            Some(&main_now.id),
-            &snap_id,
-            Some(task_id),
-            "bench merge advance",
-        )?;
-        Ok(())
+            &[m],
+            (
+                &format!("main step {step}\n"),
+                &format!("/tmp/d6-bench-merge-{step}.git"),
+                "bench merge advance",
+                ts_ms,
+            ),
+        )
     }
 
     fn try_land_worker(
@@ -1663,7 +1576,7 @@ impl D6Driver {
         task_id: i64,
         attempt: usize,
     ) -> BenchResult<Option<(Duration, u64)>> {
-        let (store, ledger) = (&self.worker_stores[w.idx], &self.worker_ledgers[w.idx]);
+        let (ledger, store) = &self.workers[w.idx];
         let t0 = Instant::now();
         let main_now = store.main_snapshot()?.ok_or("main missing before land")?;
         let branch_head = store
@@ -1725,18 +1638,15 @@ impl D6Driver {
         }
     }
 
-    fn prepare_land_deliverables(
-        &self,
-        c: &Config,
-        workers: &[WorkerState],
-    ) -> BenchResult<Vec<(String, Digest, i64)>> {
+    fn run_land_phase(&self, c: &Config, workers: &mut [WorkerState]) -> BenchResult<()> {
+        let coord_pg = &self.coord().0.pg;
         let mission = create_mission(
-            &self.coord_ledger.pg,
+            coord_pg,
             "D6 benchmark concurrent land",
             "/tmp/d6-bench-land.git",
         )?;
         let mut prepared = Vec::with_capacity(workers.len());
-        for w in workers {
+        for w in workers.iter() {
             let rel = format!("branches/w{:03}/deliverable.bin", w.idx);
             let payload = fill_mixed_payload(
                 0x4445_4C49_u64 ^ ((w.idx as u64).wrapping_add(1)),
@@ -1748,13 +1658,14 @@ impl D6Driver {
                 Ordering::Relaxed,
             );
             write_file(&Path::new(w.workspace.path()).join(&rel), payload)?;
-            let store = &self.worker_stores[w.idx];
-            if !matches!(
-                store.commit(&w.workspace, &format!("deliverable for {}", w.branch))?,
-                Commit::Created(_)
-            ) {
-                return Err(format!("deliverable commit on {} did not create", w.branch).into());
-            }
+            let store = &self.workers[w.idx].1;
+            check(
+                matches!(
+                    store.commit(&w.workspace, &format!("deliverable for {}", w.branch))?,
+                    Commit::Created(_)
+                ),
+                format!("deliverable commit on {} did not create", w.branch),
+            )?;
             let head = store
                 .branch_snapshot(w.branch.as_str())?
                 .ok_or("missing deliverable head")?;
@@ -1765,18 +1676,14 @@ impl D6Driver {
                 .and_then(spawn_cas::TreeEntry::digest)
                 .ok_or_else(|| format!("deliverable {rel} missing in branch tree"))?;
             let tid = assign_reported_task(
-                &self.coord_ledger.pg,
+                coord_pg,
                 mission,
                 &format!("w_bench_{}", w.idx),
                 &format!("land benchmark branch {}", w.branch),
             )?;
             prepared.push((rel, digest, tid));
         }
-        Ok(prepared)
-    }
 
-    fn run_land_phase(&self, c: &Config, workers: &mut [WorkerState]) -> BenchResult<()> {
-        let prepared = self.prepare_land_deliverables(c, workers)?;
         let max_attempts = workers.len().saturating_mul(12).max(32);
         let results: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::with_capacity(workers.len()));
         run_parallel_workers(workers, |w| {
@@ -1800,7 +1707,8 @@ impl D6Driver {
         })?;
 
         let final_main = self
-            .coord_store
+            .coord()
+            .1
             .main_snapshot()?
             .ok_or("main missing after land")?;
         let final_flat = self.cas.flatten_tree(&final_main.tree)?;
@@ -1809,9 +1717,10 @@ impl D6Driver {
                 .get(rel.as_bytes())
                 .and_then(spawn_cas::TreeEntry::digest)
                 .ok_or_else(|| format!("landed main missing deliverable {rel}"))?;
-            if actual != *expected {
-                return Err(format!("deliverable {rel} mismatch: {actual} != {expected}").into());
-            }
+            check(
+                actual == *expected,
+                format!("deliverable {rel} mismatch: {actual} != {expected}"),
+            )?;
         }
         let items = results
             .into_inner()
@@ -1877,17 +1786,21 @@ impl D6Driver {
         );
         let _ = fs::remove_file(&ack_path);
         let expected_main = self
-            .coord_store
+            .coord()
+            .1
             .main_snapshot()?
             .ok_or("main missing before crash drill")?;
-        let mut expected_branches = Vec::with_capacity(workers.len());
-        for w in workers {
-            let head = self
-                .coord_store
-                .branch_snapshot(w.branch.as_str())?
-                .ok_or("branch missing")?;
-            expected_branches.push((w.branch.as_str().to_string(), head.id.to_string()));
-        }
+        let expected_branches = workers
+            .iter()
+            .map(|w| {
+                let head = self
+                    .coord()
+                    .1
+                    .branch_snapshot(w.branch.as_str())?
+                    .ok_or("branch missing")?;
+                Ok((w.branch.as_str().to_string(), head.id.to_string()))
+            })
+            .collect::<BenchResult<Vec<_>>>()?;
         let pre_j = self.cas.cas().read_ref_journal()?.len();
         let mut manifest = CrashManifest {
             project: self.project.clone(),
@@ -1958,7 +1871,7 @@ impl D6Driver {
         Ok(())
     }
 
-    fn verify_final(&self, branches: &[BranchName], c: &Config) -> BenchResult<()> {
+    fn verify_final(&self, branches: &[BranchName], c: &Config) -> BenchResult<CdcReport> {
         let (mut unique_chunked, mut total_chunks, mut shifted) =
             (BTreeSet::new(), 0_usize, Vec::with_capacity(branches.len()));
         for b in branches {
@@ -1975,7 +1888,8 @@ impl D6Driver {
                 }
             }
             let head = self
-                .coord_store
+                .coord()
+                .1
                 .branch_snapshot(b.as_str())?
                 .ok_or("missing branch head")?;
             if !self.cas.cas().has(&head.id) {
@@ -2009,24 +1923,24 @@ impl D6Driver {
             fixed.flush_block();
         }
         let fixed_unique: u64 = fixed.unique.values().copied().sum();
-        let mut g = lock_unpoison(&self.always_on);
-        g.fastcdc_chunked_files = unique_chunked.len();
-        g.fastcdc_chunks_count = total_chunks;
-        g.cdc_shifted_files = shifted.len();
-        g.cdc_shifted_logical_bytes = sh_logical;
-        g.cdc_unique_stored_bytes = cdc_unique;
-        g.cdc_fixed_block_unique_bytes = fixed_unique;
-        g.cdc_dedup_ratio = if shifted.is_empty() {
-            0.0
-        } else {
-            u64_to_f64(sh_logical) / u64_to_f64(cdc_unique.max(1))
-        };
-        g.cdc_fixed_block_dedup_ratio = if shifted.is_empty() {
-            0.0
-        } else {
-            u64_to_f64(sh_logical) / u64_to_f64(fixed_unique.max(1))
-        };
-        Ok(())
+        Ok(CdcReport {
+            fastcdc_chunked_files: unique_chunked.len(),
+            fastcdc_chunks_count: total_chunks,
+            cdc_shifted_files: shifted.len(),
+            cdc_shifted_logical_bytes: sh_logical,
+            cdc_unique_stored_bytes: cdc_unique,
+            cdc_fixed_block_unique_bytes: fixed_unique,
+            cdc_dedup_ratio: if shifted.is_empty() {
+                0.0
+            } else {
+                u64_to_f64(sh_logical) / u64_to_f64(cdc_unique.max(1))
+            },
+            cdc_fixed_block_dedup_ratio: if shifted.is_empty() {
+                0.0
+            } else {
+                u64_to_f64(sh_logical) / u64_to_f64(fixed_unique.max(1))
+            },
+        })
     }
 
     fn disk_json(&self, scratch: &Scratch, active_paths: &[PathBuf]) -> BenchResult<Value> {
@@ -2051,16 +1965,21 @@ impl D6Driver {
             .saturating_add(tr_s.bytes);
         let ws_logical = self.logical_workspace_bytes.load(Ordering::Relaxed);
         Ok(json!({
-            "repository": DirStats::default().to_json(), "workspace": active_ws.to_json(),
-            "workspaces_root": ws_root_s.to_json(), "cas": cas_s.to_json(),
-            "layer0": layer0_s.to_json(), "l1_tmpfs": l1_s.to_json(),
-            "transcripts": tr_s.to_json(), "total_bytes": total,
+            "repository": DirStats::default(), "workspace": active_ws,
+            "workspaces_root": ws_root_s, "cas": cas_s,
+            "layer0": layer0_s, "l1_tmpfs": l1_s,
+            "transcripts": tr_s, "total_bytes": total,
             "logical_workspace_bytes": ws_logical,
             "disk_amplification_ratio": u64_to_f64(total) / u64_to_f64(ws_logical.max(1)),
         }))
     }
 
-    fn always_on_json(&self, c: &Config, written_logical: u64) -> BenchResult<Option<Value>> {
+    fn always_on_json(
+        &self,
+        c: &Config,
+        written_logical: u64,
+        cdc: &CdcReport,
+    ) -> BenchResult<Option<Value>> {
         if !c.land_branches && !c.crash_restart_drill {
             return Ok(None);
         }
@@ -2086,13 +2005,13 @@ impl D6Driver {
             && max_delta > 0
             && max_delta < LAND_DELTA_SLO_BYTES;
         let cdc_slo = c.concurrency > 0
-            && g.cdc_shifted_files == c.concurrency
-            && g.cdc_shifted_logical_bytes > 0
-            && g.cdc_unique_stored_bytes > 0
-            && g.cdc_fixed_block_unique_bytes > 0
-            && g.cdc_dedup_ratio >= CDC_DEDUP_MIN_RATIO
-            && g.cdc_fixed_block_dedup_ratio > 0.0
-            && g.cdc_fixed_block_dedup_ratio < CDC_FIXED_BLOCK_MAX_RATIO;
+            && cdc.cdc_shifted_files == c.concurrency
+            && cdc.cdc_shifted_logical_bytes > 0
+            && cdc.cdc_unique_stored_bytes > 0
+            && cdc.cdc_fixed_block_unique_bytes > 0
+            && cdc.cdc_dedup_ratio >= CDC_DEDUP_MIN_RATIO
+            && cdc.cdc_fixed_block_dedup_ratio > 0.0
+            && cdc.cdc_fixed_block_dedup_ratio < CDC_FIXED_BLOCK_MAX_RATIO;
         Ok(Some(json!({
             "expected_landings": expected_landings, "landings_completed": landings,
             "land_cas_retries": g.land_cas_retries, "merged_files_verified": g.merged_files_verified,
@@ -2101,21 +2020,13 @@ impl D6Driver {
             "slo_bytes_per_landing_limit": LAND_DELTA_SLO_BYTES, "slo_bytes_per_landing_passed": slo_passed,
             "logical_written_bytes": written_logical, "cas_stored_bytes": cas_bytes,
             "dedup_ratio": u64_to_f64(written_logical) / u64_to_f64(cas_bytes.max(1)),
-            "cdc_shifted_files": g.cdc_shifted_files, "cdc_shifted_logical_bytes": g.cdc_shifted_logical_bytes,
-            "cdc_unique_stored_bytes": g.cdc_unique_stored_bytes, "cdc_fixed_block_unique_bytes": g.cdc_fixed_block_unique_bytes,
-            "cdc_dedup_ratio": g.cdc_dedup_ratio, "cdc_fixed_block_dedup_ratio": g.cdc_fixed_block_dedup_ratio,
-            "slo_cdc_dedup_passed": cdc_slo, "fastcdc_chunked_files": g.fastcdc_chunked_files,
-            "fastcdc_chunks_count": g.fastcdc_chunks_count, "crash_restart_drill": g.crash_drill,
+            "cdc_shifted_files": cdc.cdc_shifted_files, "cdc_shifted_logical_bytes": cdc.cdc_shifted_logical_bytes,
+            "cdc_unique_stored_bytes": cdc.cdc_unique_stored_bytes, "cdc_fixed_block_unique_bytes": cdc.cdc_fixed_block_unique_bytes,
+            "cdc_dedup_ratio": cdc.cdc_dedup_ratio, "cdc_fixed_block_dedup_ratio": cdc.cdc_fixed_block_dedup_ratio,
+            "slo_cdc_dedup_passed": cdc_slo, "fastcdc_chunked_files": cdc.fastcdc_chunked_files,
+            "fastcdc_chunks_count": cdc.fastcdc_chunks_count, "crash_restart_drill": g.crash_drill,
         })))
     }
-}
-
-fn worker_index(branch: &str) -> usize {
-    branch
-        .rsplit('_')
-        .next()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
 }
 
 fn run_worker_cycles(drv: &D6Driver, c: &Config, w: &mut WorkerState) -> BenchResult<()> {
@@ -2124,7 +2035,7 @@ fn run_worker_cycles(drv: &D6Driver, c: &Config, w: &mut WorkerState) -> BenchRe
         .checked_add(c.iterations)
         .ok_or("warmup plus iterations overflow")?;
     let progress_every = (c.iterations / 10).max(1);
-    let store = &drv.worker_stores[w.idx];
+    let store = &drv.workers[w.idx].1;
     for cycle in 0..total {
         let measured = cycle >= c.warmup;
         let t_cycle = Instant::now();
@@ -2132,44 +2043,35 @@ fn run_worker_cycles(drv: &D6Driver, c: &Config, w: &mut WorkerState) -> BenchRe
         drv.logical_written_bytes
             .fetch_add(bytes, Ordering::Relaxed);
 
-        let t0 = Instant::now();
-        let committed = store.commit(&w.workspace, &format!("benchmark: cycle {cycle}"))?;
-        let ck_dur = t0.elapsed();
+        let committed = w.samples.time("checkpoint_changed", measured, || {
+            Ok(store.commit(&w.workspace, &format!("benchmark: cycle {cycle}"))?)
+        })?;
         if !matches!(committed, Commit::Created(_)) {
             return Err(format!("cycle {cycle}: checkpoint returned {committed:?}").into());
         }
         if let Some(sz) = c.oversized_file_bytes {
             let _ = drv.verify_oversized_in_cas(&w.branch, sz)?;
         }
-        if measured {
-            w.samples.push("checkpoint_changed", ck_dur);
-        }
 
-        let t1 = Instant::now();
-        let noop = store.commit(&w.workspace, "benchmark: unchanged")?;
-        let noop_dur = t1.elapsed();
+        let noop = w.samples.time("checkpoint_noop", measured, || {
+            Ok(store.commit(&w.workspace, "benchmark: unchanged")?)
+        })?;
         if !matches!(noop, Commit::Unchanged) {
             return Err(format!("cycle {cycle}: noop checkpoint returned {noop:?}").into());
         }
         if let Some(sz) = c.oversized_file_bytes {
             let _ = drv.verify_oversized_in_cas(&w.branch, sz)?;
         }
-        if measured {
-            w.samples.push("checkpoint_noop", noop_dur);
-        }
         w.append_transcript(measured)?;
         w.database_cycle(cycle, measured)?;
         if c.remount_every > 0 && (cycle + 1).is_multiple_of(c.remount_every) {
-            let tu = Instant::now();
-            store.unmount(&w.workspace)?;
-            let u_dur = tu.elapsed();
-            let tm = Instant::now();
-            w.workspace = store.mount(&w.branch)?;
-            let m_dur = tm.elapsed();
-            if measured {
-                w.samples.push("unmount", u_dur);
-                w.samples.push("mount", m_dur);
-            }
+            let ws_cur = &w.workspace;
+            w.samples
+                .time("unmount", measured, || Ok(store.unmount(ws_cur)?))?;
+            let branch = &w.branch;
+            w.workspace = w
+                .samples
+                .time("mount", measured, || Ok(store.mount(branch)?))?;
         }
         if measured {
             w.cycle_times.push(t_cycle.elapsed().as_secs_f64() * 1000.0);
@@ -2204,8 +2106,7 @@ fn run_parallel_workers(
         let handles: Vec<_> = workers
             .iter_mut()
             .map(|w| {
-                let b = bar.clone();
-                let f_ref = &f;
+                let (b, f_ref) = (bar.clone(), &f);
                 scope.spawn(move || {
                     b.wait();
                     f_ref(w)
@@ -2244,14 +2145,14 @@ fn build_report(
             last_db_event = Some(last_db_event.map_or(ev, |cur| cur.max(ev)));
         }
     }
-    drv.verify_final(&branches, c)?;
+    let cdc = drv.verify_final(&branches, c)?;
 
     let mut operations = samples.report()?;
     operations["cycle"] = summary(&all_cycles)?;
     let cycle_secs = all_cycles.iter().sum::<f64>() / 1000.0;
     let total_measured = c.concurrency.saturating_mul(c.iterations);
     let written_logical = drv.logical_written_bytes.load(Ordering::Relaxed);
-    let l1_reserved = drv.worker_stores.iter().fold(0_u64, |acc, s| {
+    let l1_reserved = drv.workers.iter().fold(0_u64, |acc, (_, s)| {
         acc.saturating_add(s.l1_total_reserved_bytes())
     });
 
@@ -2285,13 +2186,14 @@ fn build_report(
             "tmpfs_root": c.tmpfs_root,
             "tmpfs_budget_mb": c.tmpfs_root.as_ref().map(|_| c.tmpfs_budget_mb),
             "git_version": git_version(), "spawn_source_revision": c.source_revision.as_deref(),
-            "benchmark_binary_sha256": binary_sha256()?, "scratch_root": &scratch.root,
+            "benchmark_binary_sha256": sha256_of(&fs::read(env::current_exe()?)?).hex(),
+            "scratch_root": &scratch.root,
         },
         "operations": operations,
         "totals": {
             "wall_ms": wall_ms,
-            "measured_cycles_per_second": sample_count(total_measured)? / cycle_secs.max(1e-6),
-            "aggregate_cycles_per_second": (sample_count(c.iterations)? * f64::from(u32::try_from(c.concurrency).unwrap_or(1))) / (wall_ms / 1000.0).max(1e-6),
+            "measured_cycles_per_second": f64::from(u32::try_from(total_measured)?) / cycle_secs.max(1e-6),
+            "aggregate_cycles_per_second": (f64::from(u32::try_from(c.iterations)?) * f64::from(u32::try_from(c.concurrency).unwrap_or(1))) / (wall_ms / 1000.0).max(1e-6),
             "total_measured_cycles": total_measured, "transcript_bytes_verified": transcript_bytes,
             "last_database_event": last_db_event, "integrity": "passed",
             "oversized_ingested": drv.oversized_ingested, "oversized_chunked": drv.oversized_ingested,
@@ -2300,7 +2202,7 @@ fn build_report(
         "disk": drv.disk_json(scratch, &active_paths)?,
         "scratch_kept": c.cleanup == ScratchCleanup::Keep,
     });
-    if let Some(always_on) = drv.always_on_json(c, written_logical)? {
+    if let Some(always_on) = drv.always_on_json(c, written_logical, &cdc)? {
         report["always_on_d6"] = always_on;
     }
     Ok(report)
@@ -2361,13 +2263,13 @@ fn run(c: &Config) -> BenchResult<Value> {
     for step in 0..(c.iterations / 10).clamp(2, 6) {
         drv.advance_main(step)?;
         run_parallel_workers(&mut workers, |w| {
-            let t0 = Instant::now();
-            let res = drv.worker_stores[w.idx].merge_base(&w.workspace)?;
-            let dur = t0.elapsed();
+            let (ws_id, store) = (&w.workspace, &drv.workers[w.idx].1);
+            let res = w
+                .samples
+                .time("merge_base", true, || Ok(store.merge_base(ws_id)?))?;
             if !matches!(res, BaseMerge::Merged { .. }) {
                 return Err(format!("merge_bench step {step} returned {res:?}").into());
             }
-            w.samples.push("merge_base", dur);
             Ok(())
         })?;
     }
@@ -2386,51 +2288,42 @@ fn run(c: &Config) -> BenchResult<Value> {
     )
 }
 
+fn run_subcommand(flag: &str, raw: &mut impl Iterator<Item = String>) -> BenchResult<()> {
+    if flag == "--internal-crash-writer" {
+        let p = raw
+            .next()
+            .ok_or("--internal-crash-writer requires a manifest path")?;
+        return internal_crash_writer_main(Path::new(&p));
+    }
+    let mut arg = raw.next();
+    let inject_torn = arg.as_deref() == Some("--inject-torn-tail");
+    if inject_torn {
+        arg = raw.next();
+    }
+    let p = arg.ok_or("--internal-crash-verify requires a manifest path")?;
+    let report = internal_crash_verify_main(Path::new(&p), inject_torn)?;
+    println!(
+        "{}",
+        serde_json::to_string(&report).expect("JSON verifier report")
+    );
+    let _ = std::io::stdout().flush();
+    check(
+        report["verified"].as_bool() == Some(true),
+        "crash verification failed",
+    )
+}
+
 fn main() {
     let mut raw = env::args().skip(1);
-    match raw.next().as_deref() {
-        Some("--internal-crash-writer") => {
-            let Some(p) = raw.next() else {
-                eprintln!("--internal-crash-writer requires a manifest path");
-                std::process::exit(2);
-            };
-            if let Err(err) = internal_crash_writer_main(Path::new(&p)) {
-                eprintln!("storage benchmark internal-crash-writer: {err}");
-                std::process::exit(1);
-            }
-            return;
+    if let Some(first @ ("--internal-crash-writer" | "--internal-crash-verify")) =
+        raw.next().as_deref()
+    {
+        if let Err(err) = run_subcommand(first, &mut raw) {
+            eprintln!("storage benchmark {first}: {err}");
+            std::process::exit(1);
         }
-        Some("--internal-crash-verify") => {
-            let mut arg = raw.next();
-            let inject_torn = arg.as_deref() == Some("--inject-torn-tail");
-            if inject_torn {
-                arg = raw.next();
-            }
-            let Some(p) = arg else {
-                eprintln!("--internal-crash-verify requires a manifest path");
-                std::process::exit(2);
-            };
-            match internal_crash_verify_main(Path::new(&p), inject_torn) {
-                Ok(report) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&report).expect("JSON verifier report")
-                    );
-                    let _ = std::io::stdout().flush();
-                    if report["verified"].as_bool() != Some(true) {
-                        std::process::exit(1);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("storage benchmark internal-crash-verify: {err}");
-                    std::process::exit(1);
-                }
-            }
-            return;
-        }
-        _ => {}
+        return;
     }
-
     match parse_config() {
         Ok(None) => print!("{USAGE}"),
         Ok(Some(c)) => match run(&c) {

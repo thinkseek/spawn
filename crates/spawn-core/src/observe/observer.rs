@@ -749,134 +749,18 @@ mod tests {
     }
 
     #[test]
-    fn a_ticking_timer_is_not_a_new_situation() {
-        let mut input = JudgeInput {
+    fn fingerprint_human_question_and_verdict_resolution_contracts() {
+        let mut timer = JudgeInput {
             screen_tail: Some("✽ Working… (12s · 1.2k tokens)".into()),
             ..JudgeInput::default()
         };
-        let first = fingerprint_of(&input, SessionSeq(1));
-        input.screen_tail = Some("✽ Working… (47s · 3.9k tokens)".into());
-        assert_eq!(fingerprint_of(&input, SessionSeq(1)), first);
-        input.screen_tail = Some("HUMAN: which region?".into());
-        assert_ne!(fingerprint_of(&input, SessionSeq(1)), first);
-    }
+        let first = fingerprint_of(&timer, SessionSeq(1));
+        timer.screen_tail = Some("✽ Working… (47s · 3.9k tokens)".into());
+        assert_eq!(fingerprint_of(&timer, SessionSeq(1)), first);
+        timer.screen_tail = Some("HUMAN: which region?".into());
+        assert_ne!(fingerprint_of(&timer, SessionSeq(1)), first);
 
-    #[test]
-    fn a_question_for_a_person_is_a_line_of_the_models_reply() {
-        assert!(asks_human("Done with the build.\nHUMAN: which region?"));
-        assert!(asks_human("The key is missing.\n  HUMAN: please add it"));
-        assert!(!asks_human("a human should look at the HUMAN: tag docs"));
-        assert!(asks_human("Done.\nHUMAN: which region?\n\n  "));
-        assert!(!asks_human("HUMAN: which region?\nI will use us-east."));
-    }
-
-    #[test]
-    fn resolve_verdict_folds_perpetual_completed_and_derives_wait_reason() {
-        let mut input = verdict_input();
-        input.perpetual = true;
-        let raw = judgement(
-            SemanticState::Completed,
-            0.85,
-            [0.0, 0.12, 0.03, 0.85, 0.0],
-            0.04,
-            0.01,
-        );
-        let verdict = resolve_model_verdict(
-            &input,
-            Ambiguity::TurnStoppedIdle,
-            SemanticState::Waiting,
-            &raw,
-        );
-        assert_eq!(verdict.state, SemanticState::Waiting);
-        assert_eq!(verdict.wait_reason, Some(WaitReason::WaitingForUserInput));
-        assert!(!verdict.attention);
-        assert_eq!(verdict.attention_reason, None);
-        assert_eq!(verdict.human_question, None);
-    }
-
-    #[test]
-    fn resolve_verdict_trailing_human_question_overrides_attention() {
-        let mut input = verdict_input();
-        input.reply =
-            Some("Dry run succeeded.\nHUMAN: Should I apply the destructive column drop?".into());
-        let raw = judgement(
-            SemanticState::Waiting,
-            0.92,
-            [0.0, 0.92, 0.04, 0.04, 0.0],
-            0.12,
-            0.02,
-        );
-        let verdict = resolve_model_verdict(
-            &input,
-            Ambiguity::TurnStoppedIdle,
-            SemanticState::Waiting,
-            &raw,
-        );
-        assert_eq!(verdict.state, SemanticState::Waiting);
-        assert_eq!(verdict.wait_reason, Some(WaitReason::WaitingForUserInput));
-        assert_eq!(
-            verdict.human_question.as_deref(),
-            Some("Should I apply the destructive column drop?")
-        );
-        assert!(verdict.attention);
-        assert_eq!(verdict.attention_reason.as_deref(), Some("human_question"));
-    }
-
-    #[test]
-    fn resolve_verdict_quiet_live_unknown_screen_has_no_wait_reason() {
-        let input = JudgeInput {
-            phase: ExecutionPhase::Running,
-            screen: Some(ScreenState::Unknown),
-            quiet_ms: Some(185_000),
-            progress_ms: Some(185_000),
-            ..JudgeInput::default()
-        };
-        let raw = judgement(
-            SemanticState::Waiting,
-            0.84,
-            [0.10, 0.84, 0.06, 0.0, 0.0],
-            0.12,
-            0.08,
-        );
-        let verdict =
-            resolve_model_verdict(&input, Ambiguity::QuietLive, SemanticState::Working, &raw);
-        assert_eq!(verdict.state, SemanticState::Waiting);
-        assert_eq!(verdict.wait_reason, None);
-        assert!(!verdict.attention);
-        assert_eq!(verdict.attention_reason, None);
-    }
-
-    #[test]
-    fn resolve_verdict_failing_exit_raises_failing_exit_reason() {
-        let input = JudgeInput {
-            phase: ExecutionPhase::Ended {
-                cause: EndCause::Exited,
-                exit_code: Some(1),
-            },
-            ..JudgeInput::default()
-        };
-        let raw = judgement(
-            SemanticState::Completed,
-            0.80,
-            [0.0, 0.0, 0.20, 0.80, 0.0],
-            0.10,
-            0.05,
-        );
-        let verdict = resolve_model_verdict(
-            &input,
-            Ambiguity::ExitedOnItsOwn,
-            SemanticState::Blocked,
-            &raw,
-        );
-        assert_eq!(verdict.state, SemanticState::Completed);
-        assert_eq!(verdict.wait_reason, None);
-        assert!(verdict.attention);
-        assert_eq!(verdict.attention_reason.as_deref(), Some("failing_exit"));
-    }
-
-    #[test]
-    fn a_phase_keeps_the_fingerprint_its_loose_fields_had() {
-        let input = |phase| JudgeInput {
+        let phase_input = |phase| JudgeInput {
             agent_id: "agent_a".into(),
             session_id: "session_a".into(),
             engine: Some("claude".into()),
@@ -908,15 +792,147 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                fingerprint_of(&input(phase), SessionSeq(3)),
+                fingerprint_of(&phase_input(phase), SessionSeq(3)),
                 golden,
                 "{phase:?}"
             );
         }
+
+        for (reply, expected) in [
+            ("Done with the build.\nHUMAN: which region?", true),
+            ("The key is missing.\n  HUMAN: please add it", true),
+            ("a human should look at the HUMAN: tag docs", false),
+            ("Done.\nHUMAN: which region?\n\n  ", true),
+            ("HUMAN: which region?\nI will use us-east.", false),
+        ] {
+            assert_eq!(asks_human(reply), expected, "{reply:?}");
+        }
     }
 
     #[test]
-    fn agent_queue_and_observed_events_never_retrigger_or_add_sessions() {
+    fn perpetual_and_human_question_verdict_resolution() {
+        let mut perpetual = verdict_input();
+        perpetual.perpetual = true;
+        let v1 = resolve_model_verdict(
+            &perpetual,
+            Ambiguity::TurnStoppedIdle,
+            SemanticState::Waiting,
+            &judgement(
+                SemanticState::Completed,
+                0.85,
+                [0.0, 0.12, 0.03, 0.85, 0.0],
+                0.04,
+                0.01,
+            ),
+        );
+        assert_eq!(
+            (
+                v1.state,
+                v1.wait_reason,
+                v1.attention,
+                v1.attention_reason,
+                v1.human_question
+            ),
+            (
+                SemanticState::Waiting,
+                Some(WaitReason::WaitingForUserInput),
+                false,
+                None,
+                None
+            )
+        );
+
+        let mut asked = verdict_input();
+        asked.reply =
+            Some("Dry run succeeded.\nHUMAN: Should I apply the destructive column drop?".into());
+        let v2 = resolve_model_verdict(
+            &asked,
+            Ambiguity::TurnStoppedIdle,
+            SemanticState::Waiting,
+            &judgement(
+                SemanticState::Waiting,
+                0.92,
+                [0.0, 0.92, 0.04, 0.04, 0.0],
+                0.12,
+                0.02,
+            ),
+        );
+        assert_eq!(
+            (
+                v2.state,
+                v2.wait_reason,
+                v2.attention,
+                v2.attention_reason.as_deref(),
+                v2.human_question.as_deref()
+            ),
+            (
+                SemanticState::Waiting,
+                Some(WaitReason::WaitingForUserInput),
+                true,
+                Some("human_question"),
+                Some("Should I apply the destructive column drop?"),
+            )
+        );
+    }
+
+    #[test]
+    fn quiet_live_and_failing_exit_verdict_resolution() {
+        let quiet = JudgeInput {
+            phase: ExecutionPhase::Running,
+            screen: Some(ScreenState::Unknown),
+            quiet_ms: Some(185_000),
+            progress_ms: Some(185_000),
+            ..JudgeInput::default()
+        };
+        let v3 = resolve_model_verdict(
+            &quiet,
+            Ambiguity::QuietLive,
+            SemanticState::Working,
+            &judgement(
+                SemanticState::Waiting,
+                0.84,
+                [0.10, 0.84, 0.06, 0.0, 0.0],
+                0.12,
+                0.08,
+            ),
+        );
+        assert_eq!(
+            (v3.state, v3.wait_reason, v3.attention, v3.attention_reason),
+            (SemanticState::Waiting, None, false, None)
+        );
+
+        let failing = JudgeInput {
+            phase: ExecutionPhase::Ended {
+                cause: EndCause::Exited,
+                exit_code: Some(1),
+            },
+            ..JudgeInput::default()
+        };
+        let v4 = resolve_model_verdict(
+            &failing,
+            Ambiguity::ExitedOnItsOwn,
+            SemanticState::Blocked,
+            &judgement(
+                SemanticState::Completed,
+                0.80,
+                [0.0, 0.0, 0.20, 0.80, 0.0],
+                0.10,
+                0.05,
+            ),
+        );
+        assert_eq!(
+            (
+                v4.state,
+                v4.wait_reason,
+                v4.attention,
+                v4.attention_reason.as_deref()
+            ),
+            (SemanticState::Completed, None, true, Some("failing_exit"))
+        );
+    }
+
+    #[test]
+    fn non_session_events_and_certain_verdicts_contracts() {
         let (clock, store, mut observer) = test_observer();
         let agent = AgentId::new("agent_w").expect("agent");
         let session = SessionId::new("session_w").expect("session");
@@ -938,9 +954,13 @@ mod tests {
                 },
             })
             .expect("seed started");
-        assert_eq!(observer.tick().expect("initial tick"), 1);
-        assert_eq!(observer.session_count(), 1);
-
+        assert_eq!(
+            (
+                observer.tick().expect("initial tick"),
+                observer.session_count()
+            ),
+            (1, 1)
+        );
         clock.advance(Duration::from_secs(5));
         store
             .append(NewEvent {
@@ -985,22 +1005,19 @@ mod tests {
             })
             .expect("append observed event to terminal fallback session");
         assert_eq!(
-            observer.tick().expect("second tick"),
-            0,
-            "queue/observed events must not trigger observation"
-        );
-        assert_eq!(
-            observer.session_count(),
-            1,
-            "fallback ledger session must not pollute Observer.sessions"
+            (
+                observer.tick().expect("second tick"),
+                observer.session_count()
+            ),
+            (0, 1)
         );
     }
 
     #[test]
-    fn remote_usage_never_triggers_or_adds_sessions() {
-        let (_clock, store, mut observer) = test_observer();
-        assert_eq!(observer.tick().expect("an empty tick"), 0);
-        store
+    fn remote_usage_and_certain_verdicts_contracts() {
+        let (_c2, store2, mut obs2) = test_observer();
+        assert_eq!(obs2.tick().expect("an empty tick"), 0);
+        store2
             .append(NewEvent {
                 agent_id: AgentId::new("agent_term_n252_agent_0123456789abcdef")
                     .expect("term agent"),
@@ -1020,14 +1037,10 @@ mod tests {
                 },
             })
             .expect("append remote usage");
-        assert_eq!(observer.tick().expect("a tick"), 0, "nothing judged");
-        assert_eq!(observer.session_count(), 0, "no session tracked");
-    }
+        assert_eq!((obs2.tick().expect("a tick"), obs2.session_count()), (0, 0));
 
-    #[test]
-    fn resolve_certain_verdict_matches_observer_certain() {
         let seq = SessionSeq(7);
-        let cases = [
+        for (state, input, expected) in [
             (
                 SemanticState::Blocked,
                 JudgeInput {
@@ -1070,20 +1083,28 @@ mod tests {
                     attention_reason: None,
                 },
             ),
-        ];
-        for (state, input, expected) in cases {
+        ] {
             let verdict = resolve_certain_verdict(state, &input);
             assert_eq!(verdict, expected);
             let classified = Observer::certain(state, &input, seq);
-            assert_eq!(classified.observation.state, verdict.state);
-            assert_eq!(classified.observation.reason, verdict.wait_reason);
-            assert_eq!(classified.observation.attention, verdict.attention);
             assert_eq!(
-                classified.observation.attention_reason,
-                verdict.attention_reason
+                (
+                    classified.observation.state,
+                    classified.observation.reason,
+                    classified.observation.attention,
+                    &classified.observation.attention_reason,
+                    classified.observation.judge.as_str(),
+                    classified.observation.based_on_seq,
+                ),
+                (
+                    verdict.state,
+                    verdict.wait_reason,
+                    verdict.attention,
+                    &verdict.attention_reason,
+                    "rules",
+                    seq
+                )
             );
-            assert_eq!(classified.observation.judge, "rules");
-            assert_eq!(classified.observation.based_on_seq, seq);
         }
     }
 }

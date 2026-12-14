@@ -9,45 +9,25 @@ mod toml_parser;
 #[path = "../src/config_file.rs"]
 mod config_file;
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
+use common::Scratch as TempDir;
 use config_file::{
     ConfigOrigin, SecretRef, SecretString, SpawnConfig, WorkspaceBackend, effective_json_with,
     resolve_env_entries_with,
 };
 use serde_json::{Value, json};
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-cfg-test-{prefix}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        Self(dir)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> TempDir {
+    TempDir::new("cfg-test", prefix)
 }
 
 fn spawn_bin(args: &[&str], extra_env: &[(&str, &str)]) -> Output {
@@ -329,12 +309,12 @@ impl<T: PartialEq> CheckEq<T> {
 
 #[test]
 fn spawn_config_env_projection_and_redaction() {
-    let dir = TempDir::new("resolve-full");
+    let dir = temp_dir("resolve-full");
     let (pw, tok, bin, data) = (
-        dir.path().join("pg.pw"),
-        dir.path().join("serve.tok"),
-        dir.path().join("bin"),
-        dir.path().join("data"),
+        dir.as_path().join("pg.pw"),
+        dir.as_path().join("serve.tok"),
+        dir.as_path().join("bin"),
+        dir.as_path().join("data"),
     );
     fs::write(&pw, "S3cr3tPgPass!\r\n").unwrap();
     fs::set_permissions(&pw, fs::Permissions::from_mode(0o600)).unwrap();
@@ -450,8 +430,8 @@ fn proxy_redaction_secret_string_guards_and_cli_entrypoints() {
     assert!(config_file::MIN_GIT >= (2, 43));
     assert!(config_file::CONFIG_USAGE.contains("spawn config check"));
     assert!(config_file::DOCTOR_USAGE.contains("spawn doctor"));
-    let dir = TempDir::new("cli-entrypoints");
-    let missing = dir.path().join("missing-spawn.toml");
+    let dir = temp_dir("cli-entrypoints");
+    let missing = dir.as_path().join("missing-spawn.toml");
     let missing_s = missing.display().to_string();
     assert!(
         config_file::config_command(
@@ -477,11 +457,11 @@ fn proxy_redaction_secret_string_guards_and_cli_entrypoints() {
 
 #[test]
 fn cli_config_check_effective_and_injection_e2e() {
-    let dir = TempDir::new("cli-e2e");
+    let dir = temp_dir("cli-e2e");
     let (data_dir, pw_file, cfg_path) = (
-        dir.path().join("spawn-data-uncreated"),
-        dir.path().join("db.secret"),
-        dir.path().join("spawn.toml"),
+        dir.as_path().join("spawn-data-uncreated"),
+        dir.as_path().join("db.secret"),
+        dir.as_path().join("spawn.toml"),
     );
     let (db_sec, tok_sec) = ("UltraSecretDbPass_98765", "UltraSecretServeToken_54321");
     fs::write(&pw_file, format!("{db_sec}\r\n")).unwrap();
@@ -523,7 +503,7 @@ fn cli_config_check_effective_and_injection_e2e() {
     );
     assert_eq!(fleet.status.code(), Some(1));
     assert!(!String::from_utf8_lossy(&fleet.stderr).contains("SPAWN_DATABASE_URL is not set"));
-    let tmux_cfg = dir.path().join("tmux.toml");
+    let tmux_cfg = dir.as_path().join("tmux.toml");
     fs::write(
         &tmux_cfg,
         "schema_version = 1\n[instance]\ndata_dir = \"/srv/s\"\n[terminal]\nbackend = \"tmux\"\n",
@@ -540,13 +520,13 @@ fn cli_config_check_effective_and_injection_e2e() {
 
 #[test]
 fn cli_config_init_from_host_and_docker_plan_e2e() {
-    let dir = TempDir::new("cli-init-plan");
-    let fake_home = dir.path().join("home");
+    let dir = temp_dir("cli-init-plan");
+    let fake_home = dir.as_path().join("home");
     fs::create_dir_all(fake_home.join(".ssh")).unwrap();
     fs::write(fake_home.join(".gitconfig"), "[user]\n\tname = Ada\n").unwrap();
     fs::write(fake_home.join(".ssh/id_ed25519"), "SECRET_SSH_KEY").unwrap();
-    let gen_toml = dir.path().join("from-host.toml");
-    let init_data = dir.path().join("init-data");
+    let gen_toml = dir.as_path().join("from-host.toml");
+    let init_data = dir.as_path().join("init-data");
     let init = spawn_bin(
         &[
             "config",
@@ -636,9 +616,9 @@ fn verify_unreachable_endpoint_redaction(root_s: &str) {
 
 #[test]
 fn cli_doctor_origins_and_model_endpoint_probing_matrix() {
-    let dir = TempDir::new("doctor");
-    let root_s = dir.path().to_str().unwrap();
-    let cfg_path = dir.path().join("spawn.toml");
+    let dir = temp_dir("doctor");
+    let root_s = dir.as_path().to_str().unwrap();
+    let cfg_path = dir.as_path().join("spawn.toml");
     fs::write(
         &cfg_path,
         format!("schema_version = 1\n[instance]\ndata_dir = \"{root_s}\"\n"),

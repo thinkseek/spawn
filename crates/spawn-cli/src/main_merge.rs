@@ -1099,17 +1099,58 @@ mod tests {
             // Dropped after the store (declared after it), when the test passes (P19).
             let schema = spawn_postgres::testing::TestSchema::new(case);
             let url = schema.url().to_string();
-            let store = spawn_postgres::PostgresStore::connect_in_schema_with_options(
-                &url,
-                &schema,
-                &spawn_postgres::testing::test_connect_options(),
-            )
-            .expect("connect");
+            let store = schema.store();
             Self {
                 store: std::sync::Arc::new(store),
                 url,
                 schema,
             }
+        }
+
+        fn admin(&self) -> postgres::Client {
+            let mut client =
+                postgres::Client::connect(&self.url, postgres::NoTls).expect("connection");
+            client
+                .batch_execute(&format!("set search_path to {}", self.schema))
+                .expect("schema");
+            client
+        }
+
+        fn task_agent_session(&self, task_id: i64) -> (String, String) {
+            let row = self
+                .admin()
+                .query_one(
+                    "select agent_id, session_id from mission_tasks where id = $1",
+                    &[&task_id],
+                )
+                .expect("the task");
+            (row.get(0), row.get(1))
+        }
+
+        fn setup_objective_mission(&self, resident: &str, source: &str) -> i64 {
+            self.store
+                .resident_propose(resident, "objectives")
+                .expect("propose");
+            self.store.resident_approve(resident).expect("approve");
+            let mission = self
+                .store
+                .mission_add("fork", &serde_json::json!([source]), "human")
+                .expect("mission");
+            self.store
+                .mission_configure(
+                    mission,
+                    Some("/nowhere/scenarios"),
+                    "gate",
+                    None,
+                    Some(&serde_json::json!({
+                        "backlog": "/nowhere",
+                        "resident": resident,
+                        "workers": 3
+                    })),
+                    &[],
+                )
+                .expect("configure");
+            mission
         }
 
         /// A task on a mission whose source is `source`: its agent and
@@ -1126,18 +1167,7 @@ mod tests {
                 .store
                 .task_assign(mission, "ephemeral", label, "brief", "default")
                 .expect("task");
-            let mut client =
-                postgres::Client::connect(&self.url, postgres::NoTls).expect("connection");
-            client
-                .batch_execute(&format!("set search_path to {}", self.schema))
-                .expect("schema");
-            let row = client
-                .query_one(
-                    "select agent_id, session_id from mission_tasks where id = $1",
-                    &[&task],
-                )
-                .expect("the task");
-            let (agent, session): (String, String) = (row.get(0), row.get(1));
+            let (agent, session) = self.task_agent_session(task);
             self.store
                 .append(NewEvent {
                     agent_id: AgentId::new(agent.clone()).expect("agent"),
@@ -1164,74 +1194,24 @@ mod tests {
         source: &str,
         work: impl Fn(&Path),
     ) -> ((i64, String, String), (i64, String, String), i64) {
-        use spawn_core::event::{ArtifactRef, CheckpointReason, EventKind, NewEvent, Source};
-        use spawn_core::id::{AgentId, CommitId, SessionId};
-        use spawn_core::port::EventLog;
-        db.store
-            .resident_propose("rf", "objectives")
-            .expect("propose");
-        db.store.resident_approve("rf").expect("approve");
-        let mission = db
-            .store
-            .mission_add("fork", &serde_json::json!([source]), "human")
-            .expect("mission");
-        db.store
-            .mission_configure(
-                mission,
-                Some("/nowhere/scenarios"),
-                "gate",
-                None,
-                Some(&serde_json::json!({"backlog": "/nowhere", "resident": "rf",
-                                          "workers": 3})),
-                &[],
-            )
-            .expect("configure");
-        let task = |objective: i32| {
-            let id = db
-                .store
-                .objective_assign(mission, objective, None, "brief")
-                .expect("assign");
-            let mut client =
-                postgres::Client::connect(&db.url, postgres::NoTls).expect("connection");
-            client
-                .batch_execute(&format!("set search_path to {}", db.schema))
-                .expect("schema");
-            let row = client
-                .query_one(
-                    "select agent_id, session_id from mission_tasks where id = $1",
-                    &[&id],
-                )
-                .expect("the task");
-            (id, row.get::<_, String>(0), row.get::<_, String>(1))
-        };
-        let _resident = task(9);
-        let first = task(7);
+        let mission = db.setup_objective_mission("rf", source);
+        let _resident = assigned(db, mission, 9);
+        let first = assigned(db, mission, 7);
         let workspace = agent_with_work(store, &first.1, work);
         store.unmount(&workspace).expect("its execution ended");
+        checkpoint_record(
+            db,
+            &first,
+            &head(store, &first.1),
+            spawn_core::event::CheckpointReason::ToolCompleted,
+            None,
+        );
         db.store
-            .append(NewEvent {
-                agent_id: AgentId::new(first.1.clone()).expect("agent"),
-                session_id: SessionId::new(first.2.clone()).expect("session"),
-                execution_id: None,
-                source: Source::Bridge,
-                source_event_id: None,
-                kind: EventKind::ArtifactCommitted {
-                    reason: CheckpointReason::ToolCompleted,
-                    artifact: ArtifactRef {
-                        project: "missions".to_string(),
-                        branch: BranchName::new(first.1.clone()).expect("branch"),
-                        commit: CommitId::new(head(store, &first.1)).expect("commit"),
-                    },
-                    files: vec!["work".to_string()],
-                },
-            })
-            .expect("its checkpoint");
-        db.store
-            .integrator_record(&serde_json::json!({"type": "task.cancelled", "id": first.0,
-                                                    "yielded": true}))
+            .integrator_record(
+                &serde_json::json!({"type": "task.cancelled", "id": first.0, "yielded": true}),
+            )
             .expect("it yields");
-        let second = task(7);
-        (first, second, mission)
+        (first, assigned(db, mission, 7), mission)
     }
 
     /// The Start the dispatcher sends for `task`'s first delivery.
@@ -1323,35 +1303,17 @@ mod tests {
         );
 
         // Another objective, never tried: nothing.
-        let fresh = db
-            .store
-            .objective_assign(mission, 8, None, "brief")
-            .expect("assign");
-        let (agent, session) = {
-            let mut client =
-                postgres::Client::connect(&db.url, postgres::NoTls).expect("connection");
-            client
-                .batch_execute(&format!("set search_path to {}", db.schema))
-                .expect("schema");
-            let row = client
-                .query_one(
-                    "select agent_id, session_id from mission_tasks where id = $1",
-                    &[&fresh],
-                )
-                .expect("the task");
-            (row.get::<_, String>(0), row.get::<_, String>(1))
-        };
-        let mut order = start(&(fresh, agent.clone(), session));
+        let fresh = assigned(&db, mission, 8);
+        let mut order = start(&fresh);
         assert_eq!(
             crate::dispatch::fork_before(&db.store, &root, &mut order).expect("no fork"),
             None
         );
         assert_eq!(prompt(&order), "the task");
         assert!(
-            !branch_exists(&store, &agent),
+            !branch_exists(&store, &fresh.1),
             "its branch forks from main at the Start"
         );
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The prior-work fork when main conflicts with the work: the markers
@@ -1465,17 +1427,8 @@ mod tests {
             .store
             .objective_assign(mission, objective, None, "brief")
             .expect("assign");
-        let mut client = postgres::Client::connect(&db.url, postgres::NoTls).expect("connection");
-        client
-            .batch_execute(&format!("set search_path to {}", db.schema))
-            .expect("schema");
-        let row = client
-            .query_one(
-                "select agent_id, session_id from mission_tasks where id = $1",
-                &[&id],
-            )
-            .expect("the task");
-        (id, row.get(0), row.get(1))
+        let (agent, session) = db.task_agent_session(id);
+        (id, agent, session)
     }
 
     /// rev-e on a114a9e: a resident predecessor. Its window ends at its
@@ -1487,26 +1440,8 @@ mod tests {
     fn a_resident_predecessors_work_is_its_checkpoint_before_its_set_aside() {
         use spawn_core::event::CheckpointReason;
         let db = Db::new("prior_fork_resident");
-        let (base, source, root, _mirror, store) = world(Some(&db), "prior-fork-resident");
-        db.store
-            .resident_propose("rr", "objectives")
-            .expect("propose");
-        db.store.resident_approve("rr").expect("approve");
-        let mission = db
-            .store
-            .mission_add("fork", &serde_json::json!([source]), "human")
-            .expect("mission");
-        db.store
-            .mission_configure(
-                mission,
-                Some("/nowhere/scenarios"),
-                "gate",
-                None,
-                Some(&serde_json::json!({"backlog": "/nowhere", "resident": "rr",
-                                          "workers": 3})),
-                &[],
-            )
-            .expect("configure");
+        let (_base, source, root, _mirror, store) = world(Some(&db), "prior-fork-resident");
+        let mission = db.setup_objective_mission("rr", &source);
         // The resident's task for objective 7 works, then yields; its work
         // is set aside and main merged on top for its next task.
         let first = assigned(&db, mission, 7);
@@ -1580,7 +1515,6 @@ mod tests {
         );
         // Objective 177: after a history rewrite, the work by its new commit.
         fork_reads_the_rewritten_work(&db, second.0, first.0, &work);
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// `task`'s fork reads `prior`'s `work` by its new commit once the commit
@@ -1606,7 +1540,7 @@ mod tests {
     fn a_commit_from_before_the_rewrite_is_never_written_into_a_ref() {
         use crate::set_aside::{Done, set_aside};
         let db = Db::new("rewrite_writers");
-        let (base, source, root, _mirror, store) = world(Some(&db), "rewrite-writers");
+        let (_base, source, root, _mirror, store) = world(Some(&db), "rewrite-writers");
         let (first, second, _) = reassigned(&db, &store, &source, |directory| {
             std::fs::write(directory.join("work.txt"), "before the rewrite\n").expect("write");
         });
@@ -1663,11 +1597,8 @@ mod tests {
             "set aside to main's tree, never the dropped start's"
         );
 
-        let mut client = postgres::Client::connect(&db.url, postgres::NoTls).expect("connection");
-        client
-            .batch_execute(&format!("set search_path to {}", db.schema))
-            .expect("schema");
-        let mut keys: Vec<String> = client
+        let mut keys: Vec<String> = db
+            .admin()
             .query(
                 "select key from spawn_alerts where kind = 'rewrite_refused'",
                 &[],
@@ -1683,7 +1614,6 @@ mod tests {
         ];
         want.sort();
         assert_eq!(keys, want);
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Issue #7 through `merge_main` in pure D6: with an input in flight in

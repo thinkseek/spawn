@@ -418,7 +418,7 @@ mod tests {
     const NOW: u64 = 1_795_838_000;
 
     #[test]
-    fn ttl_parser_enforces_units_bounds_and_max_24h() {
+    fn viewer_token_ttl_mint_verify_and_auth_contracts() {
         for (raw, secs) in [
             ("1s", 1),
             ("30m", 1_800),
@@ -446,10 +446,15 @@ mod tests {
         ] {
             assert!(parse_ttl_secs(bad).is_err(), "{bad:?}");
         }
-    }
+        for (secret, now, ttl) in [
+            ("", NOW, 60),
+            (MASTER, NOW, 0),
+            (MASTER, NOW, MAX_VIEWER_TTL_SECS + 1),
+            (MASTER, u64::MAX - 10, 60),
+        ] {
+            assert!(mint_viewer_token(secret, now, ttl).is_err());
+        }
 
-    #[test]
-    fn minted_token_is_header_safe_domain_separated_and_deterministic() {
         let (tok, exp_ms) = mint_viewer_token(MASTER, NOW, 7_200).expect("mint");
         assert_eq!(exp_ms, i64::try_from(NOW + 7_200).expect("i64") * 1_000);
         assert!(tok.starts_with(&format!("{VIEWER_TOKEN_PREFIX}.{}.", NOW + 7_200)));
@@ -459,7 +464,6 @@ mod tests {
             mint_viewer_token(MASTER, NOW, 7_200).unwrap(),
             (tok.clone(), exp_ms)
         );
-
         let raw_key = hmac::Key::new(hmac::HMAC_SHA256, MASTER.as_bytes());
         let raw_sig = URL_SAFE_NO_PAD.encode(hmac::sign(
             &raw_key,
@@ -470,38 +474,35 @@ mod tests {
     }
 
     #[test]
-    fn verify_and_authenticate_enforce_expiry_tamper_and_format_fail_closed() {
-        let (tok, exp_ms) = mint_viewer_token(MASTER, NOW, 3_600).expect("mint");
+    fn viewer_token_verify_and_bearer_auth_contracts() {
+        let (vtok, vexp_ms) = mint_viewer_token(MASTER, NOW, 3_600).expect("mint");
         let ok_viewer = Ok(AuthPrincipal::ReadOnlyViewer {
-            expires_at_ms: exp_ms,
+            expires_at_ms: vexp_ms,
         });
-        assert_eq!(verify_viewer_token(&tok, MASTER, NOW), ok_viewer);
-        assert_eq!(verify_viewer_token(&tok, MASTER, NOW + 3_599), ok_viewer);
+        assert_eq!(verify_viewer_token(&vtok, MASTER, NOW), ok_viewer);
+        assert_eq!(verify_viewer_token(&vtok, MASTER, NOW + 3_599), ok_viewer);
         for expired_at in [NOW + 3_600, NOW + 5_000] {
             assert_eq!(
-                verify_viewer_token(&tok, MASTER, expired_at),
+                verify_viewer_token(&vtok, MASTER, expired_at),
                 Err(ViewerTokenError::Expired)
             );
         }
         assert_eq!(
-            verify_viewer_token(&tok, "wrong-secret", NOW),
+            verify_viewer_token(&vtok, "wrong-secret", NOW),
             Err(ViewerTokenError::InvalidSignature)
         );
         assert_eq!(
-            verify_viewer_token(&tok, "", NOW),
+            verify_viewer_token(&vtok, "", NOW),
             Err(ViewerTokenError::EmptyMasterSecret)
         );
-
-        let mut flipped = tok.clone().into_bytes();
+        let mut flipped = vtok.clone().into_bytes();
         let last = flipped.len() - 1;
         flipped[last] = if flipped[last] == b'A' { b'B' } else { b'A' };
-        let sig_res = verify_viewer_token(&String::from_utf8(flipped).unwrap(), MASTER, NOW);
         assert!(matches!(
-            sig_res,
+            verify_viewer_token(&String::from_utf8(flipped).unwrap(), MASTER, NOW),
             Err(ViewerTokenError::InvalidSignature | ViewerTokenError::InvalidSignatureEncoding)
         ));
-
-        let tampered_exp = format!("sv1.{}.{}", NOW + 9_999, tok.rsplit('.').next().unwrap());
+        let tampered_exp = format!("sv1.{}.{}", NOW + 9_999, vtok.rsplit('.').next().unwrap());
         assert_eq!(
             verify_viewer_token(&tampered_exp, MASTER, NOW),
             Err(ViewerTokenError::InvalidSignature)
@@ -526,15 +527,19 @@ mod tests {
         assert!(admin.as_ref().is_some_and(AuthPrincipal::can_mutate));
         let opened = Instant::now();
         for unbounded in [AuthPrincipal::LocalOwner, AuthPrincipal::AdminToken] {
-            assert_eq!(unbounded.stream_deadline(opened), StreamDeadline::Unbounded);
-            assert_eq!(unbounded.credential_expires_at_ms(), None);
+            assert_eq!(
+                (
+                    unbounded.stream_deadline(opened),
+                    unbounded.credential_expires_at_ms()
+                ),
+                (StreamDeadline::Unbounded, None)
+            );
         }
-
-        let viewer = authenticate_bearer(&tok, MASTER, Some(NOW)).unwrap();
+        let viewer = authenticate_bearer(&vtok, MASTER, Some(NOW)).unwrap();
         assert_eq!(
             viewer,
             AuthPrincipal::ReadOnlyViewer {
-                expires_at_ms: exp_ms
+                expires_at_ms: vexp_ms
             }
         );
         assert!(!viewer.can_mutate());
@@ -542,14 +547,14 @@ mod tests {
             assert_eq!(
                 viewer.stream_deadline(t),
                 StreamDeadline::WallClock {
-                    expires_at_ms: exp_ms
+                    expires_at_ms: vexp_ms
                 }
             );
         }
-        assert_eq!(viewer.credential_expires_at_ms(), Some(exp_ms));
+        assert_eq!(viewer.credential_expires_at_ms(), Some(vexp_ms));
         for (cand, now) in [
-            (tok.as_str(), Some(NOW + 3_600)),
-            (tok.as_str(), None),
+            (vtok.as_str(), Some(NOW + 3_600)),
+            (vtok.as_str(), None),
             (tampered_exp.as_str(), Some(NOW)),
         ] {
             assert_eq!(authenticate_bearer(cand, MASTER, now), None);
@@ -557,11 +562,13 @@ mod tests {
     }
 
     #[test]
-    fn device_token_mint_format_hash_and_principal_capabilities() {
+    fn device_token_principal_deadlines_and_constant_time_eq_contracts() {
         let (dev_id, raw, hash_hex) = super::mint_device_token().expect("mint device token");
         assert!(raw.starts_with("sd1.dev_") && super::is_device_token_format(&raw));
-        assert_eq!(hash_hex.len(), 64);
-        assert_eq!(super::hash_device_token(&raw), hash_hex);
+        assert_eq!(
+            (hash_hex.len(), super::hash_device_token(&raw)),
+            (64, hash_hex)
+        );
         for bad in [
             "",
             "sv1.1795838000.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -577,13 +584,11 @@ mod tests {
             label: "iPad".into(),
             via_cookie: true,
         };
-        assert!(op.can_mutate() && op.is_cookie_auth());
-        assert_eq!(op.device_id(), Some(dev_id.as_str()));
+        assert!(op.can_mutate() && op.is_cookie_auth() && op.device_id() == Some(dev_id.as_str()));
         assert_eq!(
             (op.role_name(), op.principal_name()),
             ("operator", "device_operator")
         );
-
         let vw = AuthPrincipal::DeviceViewer {
             device_id: dev_id,
             label: "Display".into(),
@@ -594,25 +599,10 @@ mod tests {
             (vw.role_name(), vw.principal_name()),
             ("viewer", "device_viewer")
         );
-    }
 
-    #[test]
-    fn device_streams_close_after_a_bounded_window_while_the_credential_never_lapses() {
-        let devices = [
-            AuthPrincipal::DeviceOperator {
-                device_id: "dev_0123456789abcdef".into(),
-                label: "iPad".into(),
-                via_cookie: true,
-            },
-            AuthPrincipal::DeviceViewer {
-                device_id: "dev_fedcba9876543210".into(),
-                label: "Display".into(),
-                via_cookie: false,
-            },
-        ];
         assert_eq!(super::DEVICE_STREAM_WINDOW, Duration::from_mins(5));
         let opened = Instant::now();
-        for device in &devices {
+        for device in [op, vw] {
             for t in [opened, opened + Duration::from_secs(1)] {
                 assert_eq!(
                     device.stream_deadline(t),
@@ -623,25 +613,10 @@ mod tests {
             }
             assert_eq!(device.credential_expires_at_ms(), None);
         }
-    }
 
-    #[test]
-    fn constant_time_eq_compares_bytes_accurately() {
         assert!(constant_time_eq(b"abc", b"abc"));
         for other in [&b"abd"[..], b"ab", b""] {
             assert!(!constant_time_eq(other, b"abc"));
-        }
-    }
-
-    #[test]
-    fn mint_rejects_empty_secret_and_overlong_or_overflowing_ttls() {
-        for (secret, now, ttl) in [
-            ("", NOW, 60),
-            (MASTER, NOW, 0),
-            (MASTER, NOW, MAX_VIEWER_TTL_SECS + 1),
-            (MASTER, u64::MAX - 10, 60),
-        ] {
-            assert!(mint_viewer_token(secret, now, ttl).is_err());
         }
     }
 }

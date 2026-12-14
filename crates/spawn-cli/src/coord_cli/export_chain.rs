@@ -967,13 +967,35 @@ mod tests {
         };
     }
 
+    fn standard_trust(
+        gate_seed: u8,
+        gate_name: &str,
+        vd_tag: &[u8],
+        review_seed: Option<u8>,
+    ) -> (SigningKey, Option<SigningKey>, Sha256, TrustPolicy) {
+        let (gk, vd) = (key(gate_seed), Sha256::of(vd_tag));
+        let mut trust = TrustPolicy::default();
+        trust.insert_gate_key(gate_name, gk.public_key().0);
+        trust.insert_gate_verifier_digest(gate_name, vd);
+        let rk = review_seed.map(|seed| {
+            let k = key(seed);
+            trust.insert_review_key("reviewer-1", k.public_key().0);
+            k
+        });
+        (gk, rk, vd, trust)
+    }
+
+    fn plain_bundle(
+        ev: &[TaskChainEvidence],
+        merkle: &[Vec<MerkleFileChange>],
+        snaps: &[Vec<ProductionSource>],
+    ) -> ChainBundle {
+        build_bundle(ev, merkle, snaps, BTreeMap::new(), vec![], vec![]).expect("bundle")
+    }
+
     #[test]
     fn build_bundle_attestations_waves_and_unverified_refusal_matrix() {
-        let (gk, rk, vd) = (key(7), key(9), Sha256::of(b"gate-bin"));
-        let mut trust = TrustPolicy::default();
-        trust.insert_gate_key("gate-runner-1", gk.public_key().0);
-        trust.insert_gate_verifier_digest("gate-runner-1", vd);
-        trust.insert_review_key("reviewer-1", rk.public_key().0);
+        let (gk, _, vd, trust) = standard_trust(7, "gate-runner-1", b"gate-bin", Some(9));
         let (m, s) = added(b"pub fn ok() {}\n");
         let (c1, c2, c3, h2) = (
             "1".repeat(40),
@@ -993,15 +1015,11 @@ mod tests {
         attach_gate(&mut e1, &gk, "gate-runner-1", vd, b"g1", &m);
         let mut e2 = evidence(2, &c2, &c3, s1, s2, "w2", gate_acc());
         attach_gate(&mut e2, &gk, "gate-runner-1", vd, b"g2", &m);
-        let b2 = build_bundle(
+        let b2 = plain_bundle(
             &[e1.clone(), e2],
             &[m.clone(), m.clone()],
             &[s.clone(), s.clone()],
-            BTreeMap::new(),
-            vec![],
-            vec![],
-        )
-        .expect("b");
+        );
         assert_eq!(
             verify_chain(&b2, &trust, verify_ed25519_raw)
                 .expect("ok")
@@ -1029,15 +1047,11 @@ mod tests {
                 if merged { b"gm" } else { b"gr" },
                 &m,
             );
-            let bw = build_bundle(
+            let bw = plain_bundle(
                 &[e1.clone(), ew],
                 &[m.clone(), m.clone()],
                 &[s.clone(), s.clone()],
-                BTreeMap::new(),
-                vec![],
-                vec![],
-            )
-            .expect("bw");
+            );
             assert_eq!(
                 verify_chain(&bw, &trust, verify_ed25519_raw)
                     .expect("wave")
@@ -1049,11 +1063,8 @@ mod tests {
 
     #[test]
     fn build_bundle_unverified_review_and_mixed_contract() {
-        let (gk, rk, vd) = (key(7), key(9), Sha256::of(b"gate-bin"));
-        let mut trust = TrustPolicy::default();
-        trust.insert_gate_key("gate-runner-1", gk.public_key().0);
-        trust.insert_gate_verifier_digest("gate-runner-1", vd);
-        trust.insert_review_key("reviewer-1", rk.public_key().0);
+        let (_, rk, _, trust) = standard_trust(7, "gate-runner-1", b"gate-bin", Some(9));
+        let rk = rk.expect("rk");
         let (m, s) = added(b"pub fn ok() {}\n");
         let (c1, c2) = ("1".repeat(40), "2".repeat(40));
         let (s0, s1) = (Sha256::of(b"s0"), Sha256::of(b"s1"));
@@ -1068,18 +1079,14 @@ mod tests {
             "w1",
             NonEmpty::new(vec![Acceptance::Review {}]).expect("a"),
         );
-        let bu = build_bundle(
+        let bu = plain_bundle(
             std::slice::from_ref(&unv),
             &[vec![MerkleFileChange::Deleted {
                 path: RepoPath::new("crates/demo/lib.rs").expect("p"),
                 base_blob: Sha256::of(b"old"),
             }]],
             &[vec![]],
-            BTreeMap::new(),
-            vec![],
-            vec![],
-        )
-        .expect("bu");
+        );
         assert!(
             verify_chain(&bu, &TrustPolicy::default(), verify_ed25519_raw)
                 .expect_err("unv")
@@ -1105,15 +1112,7 @@ mod tests {
                 },
             ),
         };
-        let br = build_bundle(
-            &[rev],
-            std::slice::from_ref(&m),
-            std::slice::from_ref(&s),
-            BTreeMap::new(),
-            vec![],
-            vec![],
-        )
-        .expect("br");
+        let br = plain_bundle(&[rev], std::slice::from_ref(&m), std::slice::from_ref(&s));
         assert_eq!(
             verify_chain(&br, &trust, verify_ed25519_raw)
                 .expect("rev")
@@ -1124,11 +1123,8 @@ mod tests {
 
     #[test]
     fn build_bundle_mixed_gate_and_review_contract() {
-        let (gk, rk, vd) = (key(7), key(9), Sha256::of(b"gate-bin"));
-        let mut trust = TrustPolicy::default();
-        trust.insert_gate_key("gate-runner-1", gk.public_key().0);
-        trust.insert_gate_verifier_digest("gate-runner-1", vd);
-        trust.insert_review_key("reviewer-1", rk.public_key().0);
+        let (gk, rk, vd, trust) = standard_trust(7, "gate-runner-1", b"gate-bin", Some(9));
+        let rk = rk.expect("rk");
         let (m, s) = added(b"pub fn ok() {}\n");
         let (c1, c2) = ("1".repeat(40), "2".repeat(40));
         let (s0, s1) = (Sha256::of(b"s0"), Sha256::of(b"s1"));
@@ -1173,7 +1169,7 @@ mod tests {
             review_evidence_digest: red2,
             review_signature: rsig,
         };
-        let bm = build_bundle(&[mix], &[m], &[s], BTreeMap::new(), vec![], vec![]).expect("bm");
+        let bm = plain_bundle(&[mix], &[m], &[s]);
         assert_eq!(
             verify_chain(&bm, &trust, verify_ed25519_raw)
                 .expect("mix")
@@ -1184,10 +1180,7 @@ mod tests {
 
     #[test]
     fn persisted_bundle_cross_bind_and_split_provenance_fail_closed_matrix() {
-        let (gk, vd) = (key(11), Sha256::of(b"gate-bin-p"));
-        let mut trust = TrustPolicy::default();
-        trust.insert_gate_key("gate-runner-p", gk.public_key().0);
-        trust.insert_gate_verifier_digest("gate-runner-p", vd);
+        let (gk, _, vd, trust) = standard_trust(11, "gate-runner-p", b"gate-bin-p", None);
         let (m, s) = added(b"pub fn thin() {}\n");
 
         // 1. Plain persisted bundle cross-binding + 7 tamper cases.
@@ -1201,15 +1194,11 @@ mod tests {
             gate_acc(),
         );
         attach_gate(&mut ev, &gk, "gate-runner-p", vd, b"ev42", &m);
-        let bundle = build_bundle(
+        let bundle = plain_bundle(
             std::slice::from_ref(&ev),
             std::slice::from_ref(&m),
             std::slice::from_ref(&s),
-            BTreeMap::new(),
-            vec![],
-            vec![],
-        )
-        .expect("b");
+        );
         let rcpt = verify_chain(&bundle, &trust, verify_ed25519_raw).expect("v");
         let (dig, raw) = (
             rcpt.chain_digest.to_string(),
@@ -1247,10 +1236,7 @@ mod tests {
 
     #[test]
     fn persisted_bundle_split_provenance_fail_closed_contract() {
-        let (gk, vd) = (key(11), Sha256::of(b"gate-bin-p"));
-        let mut trust = TrustPolicy::default();
-        trust.insert_gate_key("gate-runner-p", gk.public_key().0);
-        trust.insert_gate_verifier_digest("gate-runner-p", vd);
+        let (gk, _, vd, trust) = standard_trust(11, "gate-runner-p", b"gate-bin-p", None);
         let (m, s) = added(b"pub fn thin() {}\n");
         let (c1, c2) = ("1".repeat(40), "2".repeat(40));
         let (s0, s1) = (Sha256::of(b"s0"), Sha256::of(b"s1"));
@@ -1507,17 +1493,8 @@ mod tests {
         store
             .mission_configure(mission, Some("/bin/true"), "gate", None, None, &[])
             .expect("g");
-        let (gk, vd) = (key(21), Sha256::of(b"gate-bin-mc"));
-        let mut trust = TrustPolicy::default();
-        trust.insert_gate_key("gate-runner-mc", gk.public_key().0);
-        trust.insert_gate_verifier_digest("gate-runner-mc", vd);
-        let scratch = std::env::temp_dir().join(format!(
-            "spawn-cli-mc-{}-{:x}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
+        let (gk, _, vd, trust) = standard_trust(21, "gate-runner-mc", b"gate-bin-mc", None);
+        let scratch = crate::test_scratch::TestScratch::new("cli-mc", "chain");
         let cas_dir = scratch.join("cas");
         let cas = CasMerkleStore::open(&cas_dir).expect("cas");
         let (ab, bb, kb) = (
@@ -1586,7 +1563,6 @@ mod tests {
             pdig,
             (&mc.m1, &mc.m2),
         );
-        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     fn record_both_split_children(

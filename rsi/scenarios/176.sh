@@ -46,21 +46,12 @@ alerts_json() { bb_api_get /api/alerts "$WORK/alerts.json"; }
 answer() { jq -c "$1" "$WORK/lines.json"; }
 
 seed_now=$(bb_db_now_ms)
-{
-    bb_sql_seed_preamble "$seed_now"
-    cat <<'SQL'
-create function pg_temp.bridge(h numeric, name text, detail jsonb) returns void language sql as $$
-    insert into spawn_events (agent_id, session_id, execution_id, source, source_event_id,
-                              kind, session_seq, recorded_at_ms)
-    values ('agent_worker_w_1', 'session_worker_w_1', 'exec_bb_176_w', 'bridge', null,
-            jsonb_build_object('name', name, 'detail', detail), nextval('seed_seq'), pg_temp.ms(h)) $$;
+bb_seed_stdin "$seed_now" <<'SQL'
 select pg_temp.bridge(-10, 'execution.started', '{"engine":"claude","workspace":"local:/w/a","command_id":176}');
 select pg_temp.bridge(-2, 'execution.ended', '{"cause":"exited","exit_code":0}');
 select pg_temp.rec_h(-5, '{"type":"mission.resumed","id":1}');
 commit;
 SQL
-} >"$WORK/seed.sql"
-bb_seed_sql "$WORK/seed.sql"
 
 S=$WORK/scratch
 mkdir -p "$S/idle" "$SPAWN_WORKSPACE_ROOT/nightly"

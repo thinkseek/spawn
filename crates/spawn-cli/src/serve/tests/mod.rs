@@ -182,53 +182,17 @@ fn seed_and_run(
     }
 }
 
-pub(in crate::serve) struct UdsScratch(PathBuf);
-
-impl std::ops::Deref for UdsScratch {
-    type Target = std::path::Path;
-
-    fn deref(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for UdsScratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+pub(in crate::serve) type UdsScratch = crate::test_scratch::TestScratch;
 
 pub(in crate::serve) fn short_uds_sock_dir(_tag: &str) -> UdsScratch {
-    use std::os::unix::fs::DirBuilderExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let root = if std::path::Path::new("/tmp").is_dir() {
-        std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
-    } else {
-        std::env::temp_dir()
-    };
-    for _ in 0..32 {
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = root.join(format!("sp-sv-{}-{seq}", std::process::id()));
-        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => {
-                let scratch = UdsScratch(dir);
-                let socket = scratch.0.join("hc.sock");
-                assert!(
-                    socket.as_os_str().len() < 100,
-                    "mock agent socket path must stay under SUN_LEN: {}",
-                    socket.display()
-                );
-                return scratch;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => panic!("create the UDS scratch {}: {error}", dir.display()),
-        }
-    }
-    panic!(
-        "could not allocate a unique UDS scratch under {}",
-        root.display()
-    )
+    let scratch = crate::test_scratch::TestScratch::short("sp-sv");
+    let socket = scratch.join("hc.sock");
+    assert!(
+        socket.as_os_str().len() < 100,
+        "mock agent socket path must stay under SUN_LEN: {}",
+        socket.display()
+    );
+    scratch
 }
 
 fn address(text: &str) -> SocketAddr {
@@ -249,17 +213,9 @@ const TCP6: &str = "  sl  local_address                         remote_address  
 ";
 
 pub(super) fn in_test_schema(case: impl FnOnce(&str, &spawn_postgres::PostgresStore)) {
-    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
-        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip");
     let schema = spawn_postgres::testing::TestSchema::new("serve_input");
-    let store = spawn_postgres::PostgresStore::connect_in_schema_with_options(
-        &url,
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("a schema of its own, migrated");
-    let separator = if url.contains('?') { '&' } else { '?' };
-    let owner = format!("{url}{separator}options=-csearch_path%3D{schema}");
+    let store = schema.store();
+    let owner = spawn_postgres::testing::common::schema_url(&schema);
     seed_and_run(&owner, &store, case);
 }
 

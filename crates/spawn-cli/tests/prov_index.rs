@@ -3,12 +3,14 @@
 
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use common::Scratch as SharedScratch;
 use postgres::{Client, NoTls};
 use serde_json::{Value, json};
 use spawn_cas::{Manifest, Store, sha256_of};
@@ -20,32 +22,16 @@ const TREE_FIXTURE_SHA256: &str =
     "191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707";
 const CODE: &str = "0123456789abcdef0123456789abcdef01234567";
 
-struct Scratch(PathBuf);
+struct Scratch(SharedScratch);
 impl Scratch {
     fn new(case: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let mut base = std::env::temp_dir();
-        if base.ancestors().any(|a| a.join(".transcripts").exists()) {
-            base = PathBuf::from("/tmp");
-        }
-        let p = base.join(format!(
-            "spawn-prov-{case}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        Self(p)
+        Self(SharedScratch::new("prov", case))
     }
     fn join(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }
     fn cas(&self) -> String {
         self.join("cas").display().to_string()
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

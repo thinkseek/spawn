@@ -701,34 +701,12 @@ mod pv4 {
 
 mod pv4_hook {
     use super::super::index::{self, Repo};
+    use super::super::land_tests::{canonical, git_in as git};
     use super::super::{Landed, mirror_root, record_land};
     use postgres::{Client, NoTls};
-    use serde_json::{Value, json};
+    use serde_json::json;
     use spawn_postgres::testing::TestSchema;
-    use std::collections::{BTreeMap, HashMap};
     use std::path::Path;
-
-    fn git(dir: &Path, clock: i64, args: &[&str]) -> String {
-        let date = format!("{clock} +0000");
-        let o = spawn_host::test_git_command()
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .env("GIT_AUTHOR_DATE", &date)
-            .env("GIT_COMMITTER_DATE", &date)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .expect("git");
-        assert!(
-            o.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-        String::from_utf8_lossy(&o.stdout).trim().to_string()
-    }
 
     fn seed_pg(s: &TestSchema) -> Client {
         let mut c = Client::connect(s.url(), NoTls).expect("pg");
@@ -742,31 +720,6 @@ mod pv4_hook {
         c.execute("insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms) values ('spawn_supervisor', 'session_control', 'control', $1, 1, 1000)",
             &[&json!({"name":"control.recorded","detail":{"record":{"type":"task.assigned","id":12,"brief":"Undo 11\n\nreverts: task 11\nfixes: task 11"}}})]).expect("ev");
         c
-    }
-
-    fn canonical(c: &mut Client) -> BTreeMap<String, Value> {
-        let names: HashMap<i64, String> = c
-            .query("select id, change_id || '#' || rev from prov_changes", &[])
-            .expect("q")
-            .iter()
-            .map(|r| (r.get(0), r.get(1)))
-            .collect();
-        c.query(
-            "select change_id || '#' || rev, spawn_prov_canonical(id) from prov_changes",
-            &[],
-        )
-        .expect("q")
-        .iter()
-        .map(|r| {
-            let mut v: Value = r.get(1);
-            for e in v["entries"].as_array_mut().into_iter().flatten() {
-                if let Some(o) = e["origin"].as_i64() {
-                    e["origin"] = json!(names[&o]);
-                }
-            }
-            (r.get(0), v)
-        })
-        .collect()
     }
 
     fn build_pv4_repo(
@@ -929,7 +882,7 @@ mod pv4_hook {
                 .expect("m");
             assert_eq!(
                 (&model["after"], &model["size"], &model["before"]),
-                (&json!(digest), &json!(big_len), &Value::Null)
+                (&json!(digest), &json!(big_len), &serde_json::Value::Null)
             );
         });
         let _ = std::fs::remove_dir_all(&scratch);

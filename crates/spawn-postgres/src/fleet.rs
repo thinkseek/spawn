@@ -5,7 +5,51 @@ use spawn_core::port::StoreError;
 
 use crate::PostgresStore;
 
-pub(crate) const FLEET_BOARD: &str = r"
+macro_rules! supervisor_attention_expr {
+    () => {
+        r"(case when s.agent_id = 'agent_supervisor'
+               and not coalesce(s.live, false)
+          then false
+          when s.agent_id = 'agent_supervisor'
+               and not coalesce(t.event_name = 'message.received', false)
+               and ot.tool_name is null
+               and coalesce(sc.state, '') <> 'permission'
+          then false
+          else coalesce((p.observation ->> 'attention')::boolean, false)
+     end)"
+    };
+}
+
+macro_rules! supervisor_tag_inputs_sql {
+    ($prefix:literal) => {
+        concat!(
+            r"(select coalesce(jsonb_agg(jsonb_build_object(
+                     'id', c.id,
+                     'key', c.idempotency_key,
+                     'hash', t.hash,
+                     'finished_at_ms', c.finished_at_ms,
+                     'succeeded', c.succeeded,
+                     'error', c.error) order by c.id), '[]'::jsonb)
+                   from spawn_commands c
+                   cross join lateral (
+                     select min(substr(tag, length('",
+            $prefix,
+            r"') + 1)) as hash
+                       from jsonb_array_elements_text(
+                              case when jsonb_typeof(c.action -> 'tags') = 'array'
+                                   then c.action -> 'tags' else '[]'::jsonb end) tag
+                      where starts_with(tag, '",
+            $prefix,
+            r"')) t
+                  where c.session_id = s.session_id and c.principal = 'spawn-dispatch'
+                    and c.action ->> 'type' = 'input' and t.hash is not null
+                    and c.id > coalesce(born.command_id, 0))"
+        )
+    };
+}
+
+pub(crate) const FLEET_BOARD: &str = concat!(
+    r"
 select coalesce(jsonb_agg(row_to_json(a) order by a.role_rank, a.session_id), '[]'::jsonb)
 from (
   select
@@ -45,16 +89,9 @@ from (
     coalesce(s.state, 'UNKNOWN') as state,
     p.observation as judgement,
     p.observation_at_ms as judged_at_ms,
-    (case when s.agent_id = 'agent_supervisor'
-               and not coalesce(s.live, false)
-          then false
-          when s.agent_id = 'agent_supervisor'
-               and not coalesce(t.event_name = 'message.received', false)
-               and ot.tool_name is null
-               and coalesce(sc.state, '') <> 'permission'
-          then false
-          else coalesce((p.observation ->> 'attention')::boolean, false)
-     end) as attention,
+    ",
+    supervisor_attention_expr!(),
+    r" as attention,
     case when s.remote_job_id is not null then s.started_at_ms else
     (select min(j.recorded_at_ms) from agent_judgements j
       where j.session_id = s.session_id
@@ -63,16 +100,9 @@ from (
                where k.session_id = s.session_id and k.state is distinct from s.state
                order by k.recorded_at_ms desc limit 1), 0)
     ) end as state_since_ms,
-    case when (case when s.agent_id = 'agent_supervisor'
-                         and not coalesce(s.live, false)
-                    then false
-                    when s.agent_id = 'agent_supervisor'
-                         and not coalesce(t.event_name = 'message.received', false)
-                         and ot.tool_name is null
-                         and coalesce(sc.state, '') <> 'permission'
-                    then false
-                    else coalesce((p.observation ->> 'attention')::boolean, false)
-               end) then
+    case when ",
+    supervisor_attention_expr!(),
+    r" then
       (select min(j.recorded_at_ms) from agent_judgements j
         where j.session_id = s.session_id
           and j.recorded_at_ms > coalesce((
@@ -137,7 +167,8 @@ from (
      where s.live and e.session_id = s.session_id and e.event_name = 'screen.observed'
        and e.execution_id = s.execution_id
      order by e.id desc limit 1) sc on true
-) a";
+) a"
+);
 
 pub(crate) const FLEET_HEALTH: &str = r"
 with
@@ -327,43 +358,15 @@ from (
     case when s.session_id = 'session_supervisor' then jsonb_build_object(
       'start', born.command_id,
       'given', born.charter,
-      'inputs', (select coalesce(jsonb_agg(jsonb_build_object(
-                     'id', c.id,
-                     'key', c.idempotency_key,
-                     'hash', t.hash,
-                     'finished_at_ms', c.finished_at_ms,
-                     'succeeded', c.succeeded,
-                     'error', c.error) order by c.id), '[]'::jsonb)
-                   from spawn_commands c
-                   cross join lateral (
-                     select min(substr(tag, length('charter ') + 1)) as hash
-                       from jsonb_array_elements_text(
-                              case when jsonb_typeof(c.action -> 'tags') = 'array'
-                                   then c.action -> 'tags' else '[]'::jsonb end) tag
-                      where starts_with(tag, 'charter ')) t
-                  where c.session_id = s.session_id and c.principal = 'spawn-dispatch'
-                    and c.action ->> 'type' = 'input' and t.hash is not null
-                    and c.id > coalesce(born.command_id, 0)),
+      'inputs', ",
+    supervisor_tag_inputs_sql!("charter "),
+    r",
       'compacted', (select max(e.id) from spawn_events e
                      where e.session_id = s.session_id and e.event_name = 'session.compacted'
                        and e.id > coalesce(born.native_event, 0)),
-      'contexts', (select coalesce(jsonb_agg(jsonb_build_object(
-                     'id', c.id,
-                     'key', c.idempotency_key,
-                     'hash', t.hash,
-                     'finished_at_ms', c.finished_at_ms,
-                     'succeeded', c.succeeded,
-                     'error', c.error) order by c.id), '[]'::jsonb)
-                   from spawn_commands c
-                   cross join lateral (
-                     select min(substr(tag, length('context ') + 1)) as hash
-                       from jsonb_array_elements_text(
-                              case when jsonb_typeof(c.action -> 'tags') = 'array'
-                                   then c.action -> 'tags' else '[]'::jsonb end) tag
-                      where starts_with(tag, 'context ')) t
-                  where c.session_id = s.session_id and c.principal = 'spawn-dispatch'
-                    and c.action ->> 'type' = 'input' and t.hash is not null
-                    and c.id > coalesce(born.command_id, 0)))
+      'contexts', ",
+    supervisor_tag_inputs_sql!("context "),
+    r")
     end as charter,
     (select max(r.id) from spawn_events r
       where r.session_id = 'session_control' and r.event_name = 'control.recorded'

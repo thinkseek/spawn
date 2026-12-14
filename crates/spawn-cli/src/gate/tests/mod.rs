@@ -733,16 +733,20 @@ fn base_disagrees_and_host_fault_contract() {
     ));
 }
 
+fn verdict_exit(fact: &str, code: u8) -> Result<super::Verdict, GateFailure> {
+    FakeGate::new(&format!(
+        "echo '{fact}' >\"$SPAWN_GATE_VERDICT\"\nexit {code}\n"
+    ))
+    .judge(&path_only())
+}
+
 #[test]
 fn host_fault_and_cannot_judge_contract() {
     // 3. MainRed, ValidatorDefect, HostFault (base/sandbox/test_server), CannotJudge (+ load_sensitive), judge_seeing base_check.
     let mr_fact = r#"{"host_fault":true,"scenario":"check-tests.sh","on":"main","runs":"1,1","reason":"r","failures":[{"test":"api::one","message":"boom"},{"test":"","message":"x"}]}"#;
     let Err(GateFailure::MainRed {
         scenario, failures, ..
-    }) = FakeGate::new(&format!(
-        "echo '{mr_fact}' >\"$SPAWN_GATE_VERDICT\"\nexit 6\n"
-    ))
-    .judge(&path_only())
+    }) = verdict_exit(mr_fact, 6)
     else {
         panic!("main red")
     };
@@ -756,9 +760,11 @@ fn host_fault_and_cannot_judge_contract() {
             }]
         )
     );
-    assert!(
-        matches!(FakeGate::new("echo '{\"v\":1,\"host_fault\":true,\"scenario\":\"028.sh\",\"on\":\"candidate and base\",\"runs\":\"1,1\",\"reason\":\"r\",\"evidence\":\"validator_defect\",\"validator_defects\":[\"028.sh\"]}' >\"$SPAWN_GATE_VERDICT\"\nexit 6\n").judge(&path_only()), Err(GateFailure::ValidatorDefect { defects, .. }) if defects == ["028.sh"])
-    );
+    let vd_fact = r#"{"v":1,"host_fault":true,"scenario":"028.sh","on":"candidate and base","runs":"1,1","reason":"r","evidence":"validator_defect","validator_defects":["028.sh"]}"#;
+    assert!(matches!(
+        verdict_exit(vd_fact, 6),
+        Err(GateFailure::ValidatorDefect { defects, .. }) if defects == ["028.sh"]
+    ));
     let sb_fact = HOST_FAULT_FACT
         .replace("\"on\":\"base\"", "\"on\":\"sandbox\"")
         .replace("\"runs\":\"1, then 0\"", "\"runs\":\"never started\"")
@@ -767,10 +773,7 @@ fn host_fault_and_cannot_judge_contract() {
             ",\"evidence\":\"sandbox_never_started\",\"tree\":\"base\"}",
         );
     assert!(matches!(
-        FakeGate::new(&format!(
-            "echo '{sb_fact}' >\"$SPAWN_GATE_VERDICT\"\nexit 6\n"
-        ))
-        .judge(&path_only()),
+        verdict_exit(&sb_fact, 6),
         Err(GateFailure::HostFault {
             tree: Some(SandboxTree::Base),
             ..
@@ -785,28 +788,25 @@ fn host_fault_and_cannot_judge_contract() {
             ",\"evidence\":\"test_server_never_started\",\"tree\":\"gate\"}",
         );
     assert!(matches!(
-        FakeGate::new(&format!(
-            "echo '{ts_fact}' >\"$SPAWN_GATE_VERDICT\"\nexit 6\n"
-        ))
-        .judge(&path_only()),
+        verdict_exit(&ts_fact, 6),
         Err(GateFailure::HostFault {
             tree: Some(SandboxTree::Gate),
             ..
         })
     ));
     assert!(matches!(
-        FakeGate::new(&format!(
-            "echo '{HOST_FAULT_FACT}' >\"$SPAWN_GATE_VERDICT\"\nexit 4\n"
-        ))
-        .judge(&path_only()),
+        verdict_exit(HOST_FAULT_FACT, 4),
         Err(GateFailure::Aborted { .. })
     ));
-    assert!(
-        matches!(FakeGate::new(&format!("echo '{CANNOT_JUDGE_FACT}' >\"$SPAWN_GATE_VERDICT\"\nexit 6\n")).judge(&path_only()), Err(GateFailure::CannotJudge { scenario, .. }) if scenario == "029.sh")
-    );
-    assert!(
-        matches!(FakeGate::new("echo '{\"v\":1,\"cannot_judge\":true,\"scenario\":\"099.sh\",\"runs\":\"r\",\"load_sensitive\":[{\"scenario\":\"099.sh\"},{\"scenario\":\"bad name\"}]}' >\"$SPAWN_GATE_VERDICT\"\nexit 6\n").judge(&path_only()), Err(GateFailure::CannotJudge { load_sensitive, .. }) if load_sensitive == ["099.sh"])
-    );
+    assert!(matches!(
+        verdict_exit(CANNOT_JUDGE_FACT, 6),
+        Err(GateFailure::CannotJudge { scenario, .. }) if scenario == "029.sh"
+    ));
+    let ls_fact = r#"{"v":1,"cannot_judge":true,"scenario":"099.sh","runs":"r","load_sensitive":[{"scenario":"099.sh"},{"scenario":"bad name"}]}"#;
+    assert!(matches!(
+        verdict_exit(ls_fact, 6),
+        Err(GateFailure::CannotJudge { load_sensitive, .. }) if load_sensitive == ["099.sh"]
+    ));
     let (res_to, seen_bc) = FakeGate::new(
         "echo '{\"base_check\":\"check-tests.sh\"}' >\"$SPAWN_GATE_VERDICT\"\nexec sleep 30\n",
     )
@@ -819,10 +819,7 @@ fn host_fault_and_cannot_judge_contract() {
 #[test]
 fn no_room_verdict_contract() {
     assert!(matches!(
-        FakeGate::new(&format!(
-            "echo '{NO_ROOM_FACT}' >\"$SPAWN_GATE_VERDICT\"\nexit 5\n"
-        ))
-        .judge(&path_only()),
+        verdict_exit(NO_ROOM_FACT, 5),
         Err(GateFailure::NoRoom {
             short: Shortfall::Disk {
                 free_kb: 2_097_152,
@@ -869,10 +866,7 @@ fn no_room_verdict_contract() {
         Err(GateFailure::Aborted { .. })
     ));
     assert!(matches!(
-        FakeGate::new(&format!(
-            "echo '{NO_ROOM_FACT}' >\"$SPAWN_GATE_VERDICT\"\nexit 3\n"
-        ))
-        .judge(&path_only()),
+        verdict_exit(NO_ROOM_FACT, 3),
         Err(GateFailure::Aborted { .. })
     ));
 }

@@ -1,18 +1,14 @@
 # spawn-node v1 protocol (sections 2–3)
 
-This is the wire between a node daemon and the gateway (`crates/spawn-node-gateway`).
-It covers sections 2 (transport and trust) and 3 (the verbs) of the spawn-node v1 design.
-The bytes are defined by `crates/spawn-node-proto`. Its golden fixtures (`crates/spawn-node-proto/testdata/node-protocol-v1/`) are shared with the Go daemon, and both sides test against them.
-Where this text and the fixtures disagree, the fixtures win.
-
-No JSON is canonicalised anywhere. Every signature covers the bytes as sent. A receiver hashes the bytes it received, then parses those same bytes.
+Wire between a node daemon and `crates/spawn-node-gateway` (§2 transport/trust, §3 verbs). Bytes are pinned by `crates/spawn-node-proto` and its shared Rust/Go golden fixtures
+(`crates/spawn-node-proto/testdata/node-protocol-v1/`); fixtures win on disagreement. No JSON canonicalization: signatures cover exact bytes sent.
 
 ## 2. Transport and trust
 
 ### 2.1 Route
 
-Only the gateway faces the nodes. It listens on `SPAWN_NODE_GATEWAY_LISTEN` (default `127.0.0.1:18096`), usually behind a reverse proxy that terminates TLS.
-When the proxy keeps a path prefix, the gateway strips it first: `--public-prefix /p`, or `SPAWN_NODE_GATEWAY_PUBLIC_PREFIX`. Only a whole prefix is stripped. A target that does not start with it is `400 bad_request`. Signatures cover the target **without** the prefix.
+Listens on `SPAWN_NODE_GATEWAY_LISTEN` (`127.0.0.1:18096`). `--public-prefix` / `SPAWN_NODE_GATEWAY_PUBLIC_PREFIX` strips a whole path prefix first (mismatch → `400 bad_request`); signatures cover
+the stripped target.
 
 | Method | Target | Signed body | Body cap |
 | --- | --- | --- | --- |
@@ -24,13 +20,12 @@ When the proxy keeps a path prefix, the gateway strips it first: `--public-prefi
 | `GET` | `/node/v1/artifacts/<algo>:<64 hex>` | empty | 0 |
 | `GET` | `/node/v1/registry-manifest` | empty | 0 |
 
-The gateway logs in to PostgreSQL as the restricted `spawn_node_gateway_<db>` login (`SPAWN_NODE_GATEWAY_DATABASE_URL`).
-That login may call only `spawn_node_gw_enroll`, `spawn_node_gw_beat`, `spawn_node_gw_spec`, `spawn_node_gw_result`, `spawn_node_gw_result_preflight` (read only) and `spawn_node_gw_agent_events`, and it can read no table.
-Its role defaults are `statement_timeout 5s`, `lock_timeout 2s` and `idle_in_transaction_session_timeout 5s`.
+Gateway uses restricted PG login `spawn_node_gateway_<db>` (`SPAWN_NODE_GATEWAY_DATABASE_URL`; callable only on `spawn_node_gw_{enroll,beat,spec,result,result_preflight,agent_events}`, zero table
+access, `statement_timeout=5s`, `lock_timeout=2s`, `idle_in_transaction_session_timeout=5s`).
 
 ### 2.2 Request envelope
 
-Every request carries five headers, each exactly once:
+Five headers (each once):
 
 | Header | Value |
 | --- | --- |
@@ -40,50 +35,18 @@ Every request carries five headers, each exactly once:
 | `Spawn-Node-Ts` | decimal Unix ms: the node's clock plus its learned offset |
 | `Spawn-Node-Sig` | strict unpadded base64url of the 64-byte Ed25519 signature |
 
-The structural rules below come before any signature check, and any failure is `400 bad_request`:
+Structural rules checked before signature (`400 bad_request`, except result over cap → `413 too_large`): known route & exact `GET`/`POST`; raw target matches
+`^/node/v1/[A-Za-z0-9._:/-]{1,220}(\?[A-Za-z0-9._=&-]{1,200})?$` (no `%`, `//`, `.`, `..`); unsigned canonical decimals `< 2^53`; strict unpadded base64url; POST requires one `Content-Length` and no
+`Transfer-Encoding` (checked before reading body); strict UTF-8 JSON (no BOM, no duplicate keys, integers `< 2^53`).
 
-1. A target that is neither `/node/v1/...` nor a known route, or a method that is not exactly `GET` or `POST` for its route.
-2. The target, byte for byte as sent (never percent-decoded), must match `^/node/v1/[A-Za-z0-9._:/-]{1,220}(\?[A-Za-z0-9._=&-]{1,200})?$`. It may contain no `%`, no `//`, and no `.` or `..` segment.
-3. Decimals have no sign, no leading zero (except `0` itself) and no spaces, and are below 2^53.
-4. Base64url is strict: the alphabet `A-Z a-z 0-9 - _`, no `=`, the canonical spelling, and the exact length.
-5. A POST carries exactly one `Content-Length`, a canonical decimal, and no `Transfer-Encoding`. A GET carries no body. A body over its verb's cap is refused **before any body byte is read**. A result over its cap is `413 too_large`; any other verb over its cap is `400`.
-6. JSON is strict: UTF-8 without a BOM, no duplicate key at any depth, integers only, and every integer below 2^53 in magnitude.
-
-The signing input is eight ASCII lines, each ended by `\n`:
-
-```
-spawn-node-req-v1
-<METHOD>
-<target, without the public prefix>
-<node_id>
-<boot_id>
-<seq>
-<ts_ms>
-<hex SHA-256 of the signed body>
-```
-
-A GET's signed body is empty (`e3b0c442...b855`).
+Signing input (8 `\n`-terminated ASCII lines; GET body hash = empty SHA-256 `e3b0c442...b855`):
+`spawn-node-req-v1\n<METHOD>\n<stripped_target>\n<node_id>\n<boot_id>\n<seq>\n<ts_ms>\n<sha256_hex(signed_body)>\n`
 
 ### 2.3 Response signature
 
-Every response the gateway itself produces is signed, success or refusal, including `GET /node/v1/registry-manifest`. The one exception is the body of an artifact GET, `GET /node/v1/artifacts/...` (`200`, `206`, and its `416`; section 3.6).
-A signed response carries `Spawn-Primary-Key` (the primary's key id: hex SHA-256 of its raw public key) and `Spawn-Primary-Sig` (base64url). The signature covers seven lines:
-
-```
-spawn-node-resp-v1
-<status>
-<node_id>
-<boot_id>
-<seq>
-<server_time_ms>
-<hex SHA-256 of the response body>
-```
-
-Every signed body is JSON with `"server_time_ms"`, and that value equals line 6.
-Every gateway answer, signed or not (artifacts included), carries `Cache-Control: no-store, no-transform`: no cache may keep a refusal or a grant, and no proxy may rewrite a signed body.
-The daemon believes nothing unsigned. It checks the key id against the key it pinned at enroll and verifies the signature. Any failure is a transport failure, with no state change.
-`server_time_ms` is the only clock a node adapts to.
-A response to a request whose headers were malformed binds the headers that were well formed. A malformed one (or a repeated one) binds `""`, or `0` for the seq.
+Every gateway response is signed (`Spawn-Primary-Key`, `Spawn-Primary-Sig`, `Cache-Control: no-store, no-transform`) except artifact bodies (`GET /node/v1/artifacts/...` `200`/`206`/`416`, §3.6).
+7 `\n`-terminated lines: `spawn-node-resp-v1\n<status>\n<node_id>\n<boot_id>\n<seq>\n<server_time_ms>\n<sha256_hex(body)>\n`. Body JSON carries matching `server_time_ms` (sole clock source);
+malformed request headers bind `""` (or `0` for `seq`). Unsigned/bad-sig responses fail transport with no state change.
 
 ### 2.4 Refusals
 
@@ -108,89 +71,51 @@ Outside the table, a missing artifact or manifest is a signed `404 {"v":1,"error
 
 #### Order of checks
 
-1. Strip the prefix. Check the target grammar and the route, the five headers (each once), seq 0 for enroll only, and `Content-Length`: `400` (or `413`), before any body byte is read.
-2. Pacing: `429`.
-3. Clock: `409 clock_skew`.
-4. Read the signed body (a result's metadata line only) and check it as strict JSON: `400`.
-5. Key cache (node id → public key and boot, 120 s TTL, at most 4096 entries). A hit verifies at once. A bad signature is `401 bad_signature` with **zero database calls**.
-6. Run one `spawn_node_gw_*` call in a transaction of its own, **verify-then-commit**. The function's answer carries the node's key (standard base64). The gateway verifies the request against that key and commits only if the signature verifies and the answer could be built. Otherwise it rolls the whole call back and answers `401 bad_signature`. A verified call fills the cache. `revoked` and `unknown_node` evict.
+1. Prefix, target/route, 5 headers, seq 0 enroll-only, `Content-Length` (`400`/`413`, before body read) → 2. Pacing (`429`) → 3. Clock (`409 clock_skew`) → 4. Strict JSON (`400`) →
+5. Key cache (120 s TTL, 4096 entries; bad sig → `401`, 0 DB calls) → 6. Single-tx `spawn_node_gw_*` **verify-then-commit** (rollback + `401` on bad sig; fill on ok; evict `revoked`/`unknown_node`).
 
 ### 2.5 Enrollment and key pinning
 
-The owner makes a one-time token, `sne1.<b64u 32 random bytes>.<b64u first 16 bytes of SHA-256(primary public key)>`. The ledger keeps only the SHA-256 of the whole token string, for at most 10 minutes (`spawn_node_enroll_token`).
-
-`POST /node/v1/enroll` (seq 0) carries `{"v":1,"token":"sne1...","pubkey":"<b64u raw key>","spec":{...}}`. The gateway then:
-
-1. checks that the token pins this gateway's primary (`400` otherwise) and that the spec's cell is one it serves (`SPAWN_NODE_GATEWAY_CELLS`, default `c0`);
-2. checks **proof of possession**: the request must be signed by `pubkey`, and `Spawn-Node-Id` must be its SHA-256 (`401 bad_signature`, no database call);
-3. hashes the `spec` member's bytes exactly as received (`spec_sha256`, the same digest the node puts in its heartbeats);
-4. calls `spawn_node_gw_enroll`, which consumes the token, pins the key and fences whatever an earlier key of the same name held;
-5. answers `200 {"v":1,"server_time_ms":N,"primary_pubkey":"<b64u>"}`, signed.
-
-The daemon accepts `primary_pubkey` only if its SHA-256 starts with the token's 16 pinned bytes. From then on it believes only responses signed by that key.
-
-The primary key lives in `SPAWN_NODE_GATEWAY_KEY_FILE`, a PKCS#8 Ed25519 document of mode `0600`.
-If the file is missing, the gateway makes it on first start (mode `0600`, written whole and synced). It refuses a file that others may read or write.
+One-time token (`<= 10m`, stored as SHA-256 via `spawn_node_enroll_token`): `sne1.<b64u 32B rand>.<b64u 16B SHA-256(primary_pub)>`. `POST /node/v1/enroll` (`seq=0`) checks primary pin & served cell
+(`SPAWN_NODE_GATEWAY_CELLS`, default `c0`), verifies proof-of-possession vs `pubkey`/`Spawn-Node-Id` (0 DB calls), hashes `spec` (`spec_sha256`), calls `spawn_node_gw_enroll` (fences old key),
+and returns signed `200 {"v":1,"server_time_ms":N,"primary_pubkey":"<b64u>"}`. Primary key lives at `SPAWN_NODE_GATEWAY_KEY_FILE` (PKCS#8 Ed25519 `0600`, auto-created if absent).
 
 ### 2.6 Heartbeat and pacing
 
-Pacing uses token buckets **per source address and per `node_id`**: 20 requests per 10 s for the API verbs, and 200 per 10 s for artifact and manifest GETs. Over either bucket the answer is `429 busy`.
-The source address is the TCP peer. When the peer is loopback (a reverse proxy on this host), it is the last `X-Forwarded-For` entry, the one that proxy appended.
-
-The primary currently answers `next_beat_ms` = 5 000 whether the node is busy or idle, so work queued just after an idle beat is leased well inside the 30 s default queue wait (an idle 30 000, with ±20% node jitter, slept up to 36 s). The wire protocol still accepts any bounded `next_beat_ms`, and the frozen P6 wire vectors keep their example values.
-A node coalesces edges closer than 500 ms into one beat. Leases follow the database failover policy (`spawn_node_failover_policy` row `id = 1`, owner-configurable within `lost_ms` 10–300 s, `lease_ttl_ms` 15–300 s, `grace_ms` 5–300 s; compressed defaults are `30 s` lost / `30 s` `lease_ttl_s` / `30 s` grace, giving ~60 s MTTR on a dead node). Live beats listing a job in `leases` renew its lease by `lease_ttl_s`; once a job finishes or expires into `result_pending`, live beats listing it in `lease_results_pending` monotonically extend its `grace_until_ms` by `grace_ms` up to `max(grace_ms, 180 000)` ms past `lease_expires_ms` so large (<= 32 MiB) log uploads survive slow links while wedged or dead nodes still fence on schedule. Trade-off: with the 30 s default lease TTL, a control-plane or database outage longer than `lease_ttl_s` causes nodes to trigger `self_fenced` on in-flight jobs.
+Token buckets per source IP (last `X-Forwarded-For` behind loopback proxy) and `node_id`: 20 req/10s API, 200 req/10s artifacts/manifest (`429 busy`). `next_beat_ms = 5000` (coalesce < 500ms).
+Failover policy (`spawn_node_failover_policy` row 1; defaults `30s` lost / `30s` `lease_ttl_s` / `30s` grace → ~60s MTTR) renews active `leases` and extends `lease_results_pending` `grace_until_ms`
+up to `max(grace_ms, 180_000)` ms past `lease_expires_ms`. Outages `> lease_ttl_s` cause `self_fenced`.
 
 ## 3. The verbs
 
 ### 3.1 Heartbeat
 
-The request (at most 4096 bytes) contains `v`, `cell_id`, `state` (`idle|active|draining`), `spec_sha256`, `capacities` (pool → `{free,total}`), `tmpfs_budget_mb`, `leases` (`{job_id, lease_epoch, phase?, elapsed_s?}`), `lease_results_pending`, `warm_bases` (at most 4), optionally `load1_milli`, `mem_available_mb`, `build_sha` (the daemon's embedded commit, 7–64 lowercase hex) and `node_version`, and `edge` (`boot|timer|slot_free|completed|grant|sync`). A beat may also carry the optional `upgrade` progress block described in [§3.1.1](#node-auto-upgrade-offer-and-progress-issue-350).
-A beat over 4 KB drops the leases' `phase` and `elapsed_s` first; one that still does not fit is refused locally.
+Request (`<= 4096 B`; drops `phase`/`elapsed_s` first to fit): `v`, `cell_id`, `state` (`idle|active|draining`), `spec_sha256`, `capacities`, `tmpfs_budget_mb`, `leases`, `lease_results_pending`,
+`warm_bases` (`<= 4`), optional `load1_milli`, `mem_available_mb`, `build_sha` (7–64 hex), `node_version`, `edge`, optional `upgrade` ([§3.1.1](#node-auto-upgrade-offer-and-progress-issue-350)).
 
-The answer (`200`, signed) contains `v`, `server_time_ms`, `next_beat_ms`, `lease_ttl_s`, `need_spec`, `need_sync`, `renewed`, `fenced` (`{job_id, lease_epoch, reason}`), `acked_results`, `grants` (at most 2) and `drain`. It may additionally carry the optional `release` offer object described in [§3.1.1](#node-auto-upgrade-offer-and-progress-issue-350); older nodes ignore the unknown key, and a missing key means no offer. It also carries an optional `features` map (`{name: version}`): the extensions this gateway accepts. A missing key means none. `features["usage-report"] = 1` advertises the usage-source report of [§3.7](#37-remote-agent-observations-post-nodev1agent-events); a node sends that extension only while its last signed answer advertises it, so the reader deploys first and a rolled-back gateway never receives it.
-
-A new boot counter fences every lease of the old boot at once. A lease granted earlier but missing from a later beat was never received, so it is given back along with its attempt (`grant_lost`).
+Signed `200`: `v`, `server_time_ms`, `next_beat_ms`, `lease_ttl_s`, `need_spec`, `need_sync`, `renewed`, `fenced`, `acked_results`, `grants` (`<= 2`), `drain`, optional `release`
+([§3.1.1](#node-auto-upgrade-offer-and-progress-issue-350)), optional `features` (e.g. `features["usage-report"] = 1`, [§3.7](#37-remote-agent-observations-post-nodev1agent-events)).
+New boot fences old boot leases; missing granted leases return as `grant_lost`.
 
 #### Grants
 
-The gateway builds each grant from the ledger's lease. The grant contains `v`, `job_id`, `lease_epoch`, `node_id`, `kind` (`gate|build|de_batch|agent`; historical `gate_shadow` jobs run as `gate`), `expires_ms` (the ledger's time + `lease_ttl_s`) and `attempt`. It also carries `cost` and, from the job's spec, `timeout_s`, `inputs`, `env`, `requires` and `artifact_urls`.
-It signs the grant's **exact JSON bytes**, apart from the response, so a node can store them and verify them again after a crash:
-
-```
-spawn-node-grant-v1
-<hex SHA-256 of the grant bytes>
-```
-
-On the wire a grant is `{"grant":"<b64u bytes>","sig":"<b64u>"}`, at most 32 KiB of grant.
-The node verifies the signature, then parses those same bytes. It refuses a grant for another node, an expired one, or one whose `env` names a variable the node sets itself (`PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`, `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`).
-The gateway drops a lease whose grant cannot be built, and logs it. The node never holds that lease, so its next beat gives it back.
+Wire: `{"grant":"<b64u bytes>","sig":"<b64u>"}` (`<= 32 KiB`), signed over `spawn-node-grant-v1\n<sha256_hex(grant_bytes)>\n`. Contains `v`, `job_id`, `lease_epoch`, `node_id`, `kind`
+(`gate|build|de_batch|agent`; `gate_shadow` → `gate`), `expires_ms`, `attempt`, `cost`, `timeout_s`, `inputs`, `env`, `requires`, `artifact_urls`. Node rejects wrong node, expired grants, or
+node-owned env (`PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`, `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`). Unbuildable grants drop locally and return on next beat.
 
 #### Node auto-upgrade offer and progress (Issue #350)
 
-The control plane owns a singleton fleet release row (`spawn_node_release`, written only by the owner-only `spawn node release <tag> [--dir <path>] [--build-sha <sha>]` / `spawn node release off`; the gateway role never holds the setter). A publish stages each canonical node binary as a content-addressed blob under `SPAWN_NODE_ARTIFACTS/sha256/<2-hex shard>/<64-hex>` (atomic temp-file + fsync + rename, exact SHA-256 verified) and records `seq` (monotonic, never reused even after `off`), `tag` (`^v?[A-Za-z0-9._-]{1,64}$` with the optional leading `v` outside the 1–64 body), `build_sha` (7–64 lowercase hex) and `assets` (`{"linux/amd64":"sha256:<64 hex>", "linux/arm64":"sha256:<64 hex>", "darwin/arm64":"sha256:<64 hex>"}`, at most 16 entries). GC keeps every release asset digest alongside active-job digests and `registry-manifest.json`.
+Owner-only `spawn node release <tag>|off` writes singleton `spawn_node_release` (`seq` monotonic, `tag` `^v?[A-Za-z0-9._-]{1,64}$`, `build_sha`, `assets` `<= 16` platform digests staged in
+`SPAWN_NODE_ARTIFACTS` and GC-protected). `spawn_node_gw_beat` emits optional `release` (omitted when none) only if: (1) active release has node's `spawn_node_platform` (`linux/amd64`, `linux/arm64`,
+`darwin/arm64`), (2) `build_sha` differs under `spawn_build_sha_same` prefix match, (3) zero nodes report `upgrade.state = "upgrading"`, (4) zero nodes report `rolled_back` for this `seq`.
 
-The signed heartbeat answer carries an optional `release` object with exactly that shape (`seq`, `tag`, `build_sha`, `assets`), copied by the gateway from the ledger answer and strictly validated by `Release::validate`; the key is `skip_serializing_if`-omitted when no offer applies, so the frozen golden `heartbeat.resp.json` is byte-identical. The ledger's `spawn_node_gw_beat` adds `release` to the answer **only when all** hold:
-
-1. an active release row exists and its `assets` has an entry for the node's platform, derived from `spec->'labels'` via `spawn_node_platform` (canonical `linux/amd64` / `linux/arm64` / `darwin/arm64`);
-2. the node's latest beat reported `build_sha` differs from the release `build_sha` under `spawn_build_sha_same`: both are 7–64 lowercase hex and they are equal or a prefix of one another in either direction (so a daemon reporting a 12-char prefix still counts as the target build);
-3. no node's latest beat reports `upgrade.state = "upgrading"` — the fleet upgrades strictly one node at a time;
-4. no node's latest beat reports `upgrade.state = "rolled_back"` for this release's `seq` (a rollback of the active release pauses the offer until the owner republishes a new seq).
-
-A beat may carry an optional `upgrade` block reporting the node's own progress:
-
-```json
-{ "seq": 7, "state": "upgrading", "build_sha": "0123456789abcdef0123456789abcdef01234567" }
-{ "seq": 7, "state": "rolled_back", "build_sha": "0123456789abcdef0123456789abcdef01234567", "reason": "no_beat" }
-```
-
-`seq` is `1..=9007199254740991` (`2^53 - 1`); `state` is the closed vocabulary `upgrading|rolled_back` (snake_case on the wire); `build_sha` follows the same 7–64 lowercase-hex grammar; `reason` is one of the closed words `fetch_failed|verify_failed|crash_loop|no_beat` and is **required** for `rolled_back` (optional for `upgrading`). The gateway validates the block with `Upgrade::validate` and the ledger's `spawn_node_beat_valid` applies the same grammar; a malformed block is dropped from the projection rather than failing the beat. The control plane derives one closed rollout verdict per node for `spawn node list`, `/api/nodes`, `/api/hardware` and the Web UI, with the exact wording `current`, `upgrading to <tag>` (for a stale-seq upgrading block whose seq is not the active release's, the target's 12-hex prefix names it), `rolled back from <tag>: <reason>` where the reasons read `fetch failed`, `verify failed`, `crash loop` and `no beat within 120 s`, and `behind`. Stale blocks for older monotonic seqs do not dominate the active release: a stale `rolled_back` (or one missing its reason) falls through to the build-prefix comparison.
+Optional beat `upgrade`: `{"seq": 1..2^53-1, "state": "upgrading"|"rolled_back", "build_sha": "<7-64 hex>", "reason"?: "fetch_failed"|"verify_failed"|"crash_loop"|"no_beat"}` (`reason` required on
+`rolled_back`; malformed blocks dropped). Rollout verdict wording: `current`, `upgrading to <tag>`, `rolled back from <tag>: <reason>`, `behind` (stale seqs do not override active release).
 
 ### 3.2 Backoff and timeouts
 
-Every refusal whose reaction is "backoff" (section 2.4), and every transport failure (no answer, an unsigned answer, or one whose signature does not verify), is retried with **Full Jitter**: the n-th retry waits a uniformly random time in `[0, min(cap, base · 2^n))`. The daemon owns `base` and `cap` (design §3.2), and a signed success resets `n`.
-`429` and `503` are always `busy`, so a node cannot tell pacing from an outage, and backs off from both the same way.
-
-The gateway bounds every wait, so slow or idle peers cannot hold a worker for more than 15 s; enough of them can still fill the configured workers (`SPAWN_NODE_GATEWAY_WORKERS`, default `6`) and the 64-connection backlog:
+Backoff refusals (§2.4) and transport/sig failures use **Full Jitter** `[0, min(cap, base * 2^n))` (`429`/`503` both return `busy`). Gateway worker timeouts (`SPAWN_NODE_GATEWAY_WORKERS`, default 6,
+backlog 64):
 
 | Wait | Bound |
 | --- | --- |
@@ -203,50 +128,29 @@ The gateway bounds every wait, so slow or idle peers cannot hold a worker for mo
 
 ### 3.3 Spec
 
-`POST /node/v1/spec` (at most 64 KiB) carries `v`, `name`, `cell_id`, `labels`, `resources_total` (`cores`, `mem_mb`, `disk_mb`), `capacities_total`, `tmpfs_budget_mb`, `holds` and optionally `versions`.
-The gateway hashes the body itself and never takes the node's word for `spec_sha256`.
-The ledger takes it only from the node's current boot (`409 beat_first` otherwise). The answer is `200 {"v":1,"server_time_ms":N,"changed":bool}`.
-A node that sleeps (a laptop, a workstation) puts `availability:intermittent` among its `labels` (issue #622): the control plane then reads it as `always_on: false`, and its loss leaves the cluster healthy while an always-on node is live. The label changes no scheduling; a node without it is always on.
+`POST /node/v1/spec` (`<= 64 KiB`) sends `v`, `name`, `cell_id`, `labels`, `resources_total`, `capacities_total`, `tmpfs_budget_mb`, `holds`, optional `versions`. Gateway computes `spec_sha256`;
+requires current boot (`409 beat_first`). Label `availability:intermittent` (#622) marks `always_on: false` without changing scheduling.
 
 ### 3.4 Holds and scheduling
 
-A node's `spec.holds` and a job's `requires` are maps over `registry` (`tree_sha256_v1` of the cargo registry), `web_lock` (SHA-256 of `web/package-lock.json` when present, else `web/pnpm-lock.yaml`), `toolchain` (the `rust-toolchain.toml` channel) and `pg` (the gate's PostgreSQL major version).
-A job is leased to a node only when `requires <@ holds`, key by key. Otherwise the answer's `need_sync` names what to fetch.
-Grants are given only when the node is not drained or degraded, needs no spec, and does not say `draining`. They go in priority order and then by age. Each grant must fit the `free` capacities and tmpfs the beat reports, after the grants before it in the same answer. Jobs are taken with `SKIP LOCKED`, so two beating nodes never share a job.
-
-A gate's inputs are fetched **delta-first**: the grant always lists the delta bundle (the candidate against its base) and the controller pack. It lists the baseline bundle only when the node needs the base. The ledger answers `needs_baseline: false` when the job's base commit is among the beat's `warm_bases`, and the gateway then leaves every `baseline_bundle` entry out of `artifact_urls` before it signs the grant.
+`spec.holds` / `job.requires` cover `registry` (`tree_sha256_v1`), `web_lock`, `toolchain`, `pg`. Grants require `requires <@ holds` (else `need_sync`), healthy non-draining node, priority/age
+order, capacity/tmpfs fit, and `SKIP LOCKED`. Gate inputs are **delta-first**: `baseline_bundle` is omitted when `warm_bases` holds the base (`needs_baseline: false`).
 
 ### 3.5 Result framing
 
-`POST /node/v1/jobs/<job_id>/result` carries one line of metadata JSON, one `\n`, then the raw log bytes (stdout, then stderr).
-The signature covers the metadata line without its newline. `log_sha256` inside the line binds the log.
+`POST /node/v1/jobs/<job_id>/result`: metadata JSON line (`<= 256 KiB`, signed without `\n`) + `\n` + raw log (`<= 32 MiB`, bound by `log_sha256`, truncated to first 4 MiB + tail per stream with
+`truncated: true`).
 
-The metadata line contains `v`, `job_id`, `lease_epoch`, `exit_code` (or null), `signal` (number, name, or null), `timed_out`, `self_fenced`, `seconds`, `verdict_raw` (at most 64 KiB, or null), `stdout_bytes`, `log_bytes` and `log_sha256`. It may also contain `truncated`, `inputs`, `env` and `wrapper_error`.
-
-The gateway:
-
-1. reads the metadata line only (at most 256 KiB; `413` past it, `400` without a newline);
-2. requires the node's cached key for this boot (`409 beat_first` on a miss, zero database calls) and verifies the signature (`401`);
-3. checks that `job_id` is the path's, that the log's length (`Content-Length − line − 1`) is `log_bytes`, and that it is at most 32 MiB (`413`);
-3a. refuses (`400`) a line holding a NUL (`\u0000`) in any string or member name, which the ledger's `jsonb` cannot keep; then, holding the result's in-flight claim, asks `spawn_node_gw_result_preflight` what the result comes to, before any spool room is taken or a file written: `acked` (this node completed the job at that epoch, the one its stored result is stamped with, with this very line, its SHA-256, judged since or not) is answered `200` as in step 6 at once; `fenced` (the lease is not this node's at that epoch: moved, requeued by a W3 spill, the epoch a judging moved the row to, another node's, no such job, the node not active) is `409 lease_fenced` at once; `conflict` (this node completed that epoch with another line) reads the body against its line, never writing it (`400` on a mismatch), then `409 lease_fenced`; `accept` (the node holds that epoch's lease) goes on. So a retry whose answer was lost, or one for an epoch the ledger moved past, is never refused by a full spool and never writes back a result the integrator reclaimed;
-4. streams the log to `SPAWN_NODE_RESULTS/<job>.<epoch>/log.part`, hashing and counting as it goes and reading at most 32 MiB + 1. The log is never held in memory. A mismatch is `400` and removes the partial file;
-5. syncs `log.part` and renames it to `log`, then writes `meta.json` (the line as received; synced, renamed), **before** the ledger call. The same result sent again rewrites nothing. A different result already stored for that epoch is `409 lease_fenced`, and its files are left untouched;
-6. calls `spawn_node_gw_result` with the metadata plus `result_sha256` (SHA-256 of the line). A `lease_epoch` in the metadata other than the call's is refused; the stored result always carries the call's. True means this call, or an identical earlier one, completed the job; the answer is `200 {"v":1,"server_time_ms":N,"job_id":"...","lease_epoch":E}`. False means the lease moved: the files this request wrote are removed, and the answer is `409 lease_fenced`.
-
-A node never sends a log over 32 MiB. For each stream, stdout and stderr, it keeps its first 4 MiB and its last part (up to ~12 MiB per stream when both are large), so that the whole log fits in 32 MiB. A marker line between the two parts says how much was cut, and the node sets `truncated: true`. `log_bytes`, `log_sha256` and `stdout_bytes` describe the bytes actually sent. A `413 too_large` (section 2.4) means the node did not truncate, and it truncates and resends.
+1. Read line (`413`/`400`), verify cached boot key (`409 beat_first`, `401`), check `job_id`, `log_bytes <= 32 MiB`, and reject `\u0000` (`400`).
+2. Under in-flight claim, `spawn_node_gw_result_preflight` returns `acked` (`200`) or `fenced` (`409`) using zero spool, verifies body on `conflict` (`400`/`409`), or continues on `accept`.
+3. Stream log to `SPAWN_NODE_RESULTS/<job>.<epoch>/log.part` (hash+count; `400` on mismatch), sync & rename `log` then `meta.json` before ledger call.
+4. `spawn_node_gw_result` commits `result_sha256` at exact `lease_epoch` (`200` on match/idempotent replay; `409 lease_fenced` + cleanup if moved).
 
 ### 3.6 Artifacts and the registry manifest
 
-`GET /node/v1/artifacts/sha256:<hex>` serves `SPAWN_NODE_ARTIFACTS/sha256/<first 2 hex>/<hex>`.
-It requires the node's cached key for its current boot (`409 beat_first` on a miss, zero database calls) and a valid signature.
-It answers with `Content-Length` and `Accept-Ranges: bytes`. One `bytes` range gets `206` with `Content-Range`. Several ranges, or a malformed range, get the whole file. A range starting past the end gets `416`.
-The artifact bodies (and the `416`) are **not signed**: a node believes an artifact only if it hashes to its address.
-`blake3:` addresses parse but have no file in v1 (`400`).
-
-`GET /node/v1/registry-manifest` is not an artifact. It needs the same cached key and signature, and it answers **signed JSON**, as section 2.3 requires of every gateway answer.
-The gateway reads `SPAWN_NODE_ARTIFACTS/registry-manifest.json` (at most 1 MiB). The file must be a strict JSON object with `registry` (64 lowercase hex: the `tree_sha256_v1` of the cargo registry) and `pack` (`{"digest":"sha256:<hex>","size":N}`: the packed registry, itself fetched as an artifact).
-The answer keeps the file's members, sets `"v":1` and `"server_time_ms":N`, and is `200` with `Content-Type: application/json`, `Spawn-Primary-Key` and `Spawn-Primary-Sig`.
-A missing file is a signed `404 not_found`. A file that is not a manifest is logged and answered with a signed `503 busy`.
+`GET /node/v1/artifacts/sha256:<hex>` serves `SPAWN_NODE_ARTIFACTS/sha256/<2 hex>/<hex>` (cached boot key + sig, 0 DB calls; single `bytes` range → `206`, past-end → `416`, unsigned body verified
+by hash; `blake3:` → `400`). `GET /node/v1/registry-manifest` returns **signed JSON** (`v: 1`, `server_time_ms`) from `registry-manifest.json` (`<= 1 MiB`, `registry` + `pack`; missing → `404`,
+corrupt → `503 busy`).
 
 ### 3.7 Remote agent observations (`POST /node/v1/agent-events`)
 
@@ -273,17 +177,14 @@ A missing file is a signed `404 not_found`. A file that is not a manifest is log
 
 ## The primary remote gate (design §6.1, §6.2, §12.2 S5, §12.4 M3a/M3b)
 
-This section is not wire. It says what the integrator (`crates/spawn-cli/src/integrate/remote.rs`, `Primary`) does with a `gate` job whose verdict may decide a landing.
-
-- **Off by default.** With `SPAWN_GATE_REMOTE` unset, empty or `local`, every candidate gate runs on the primary exactly as before, and nothing is queued. Any other value except `node` is refused with a message, and the gates stay local. `SPAWN_GATE_REMOTE=node` also needs `SPAWN_NODE_ARTIFACTS`, `SPAWN_NODE_RESULTS` (absolute) and `CARGO_HOME` (or `HOME`).
-- **Enqueue.** For a task's candidate (never an adopted judging, an owner's judging or a head's re-judging), the integrator writes the `delta_bundle` (none when the candidate is the base: the baseline brings it), the `baseline_bundle`, the `controller_pack` (of a snapshot of the gate directory, so `scenarios_sha256` names what the node receives) and the registry pack with `registry-manifest.json`. It then queues kind `gate` with the five inputs (`base`, `candidate`, `controller`, `scenarios_sha256`, `scenario`) and `requires` (`registry`, `pg`, and `web_lock` and `toolchain` when the controller names them). The job names its judging `judging_id` (F11).
-- **Wait.** The integrator waits up to `SPAWN_REMOTE_QUEUE_WAIT_SECS` (30 s) for a lease. When the wait is over it calls `spawn_remote_job_take_local(job_id, lease_epoch)`. Only a win of that fenced compare-and-set judges locally (fallback_local). A node granted the job meanwhile keeps it, and its result is waited for. A lease fenced back to the queue starts a whole new wait. The nodes' sweep stays the integrator pass's own: it is never run from the wait.
-- **M3a (default).** A node's exit 0 `accepted`, with the verdict's base and candidate and all five inputs equal to the job's, is the task's `task.gated accepted`. Its `inputs` are what the node judged, and its `env.runner` is `node:<name>`. A node's exit 0 `rejected` on equal inputs is a valid run: no strike and no fault on the ledger, and the node's strikes go back to 0. The task is judged again by the local gate, and no rejection is recorded from the node's run.
-- **M3b** (`SPAWN_GATE_REMOTE_BELIEVE_REJECT=1`, only beside `node`). A rejection on equal inputs is believed too, as `task.gated rejected`. There is one exception: when the rejection names no failure of the work's (only test-database connection or database errors), the task is judged locally. The primary's own test-server crash log says nothing about the node's, so such a rejection is never turned into a host fault of the task.
-- **A red main is judged here.** While the source's main is red, the gate runs the red check on the base first (`SPAWN_GATE_BASE_CHECK`). A grant cannot carry that variable: it is not in `GATE_ENV`, and a node refuses it. So a gate given a base check is never queued: it runs locally, where it stops at `main_red` or records `source.main_green`.
-- **Everything else** goes through `spawn_remote_job_fault` (strike, exclusion, degraded at three, poison-pill refund), with the `next` of the outcomes matrix. This covers unequal inputs, no verdict, exits 2–6, a signal, `timed_out`, `wrapper_error` and an unreadable result. A job re-queued to another node is waited for again. Any other `next` sends the task to the local gate. A `self_fenced` run is judged by nothing, and the task goes to the local gate. None of these records an abort, a `host_fault` or a `no_room` for the task or its mission, and a remote exit 5 is never measured against the primary's disk (NB9).
-- **Stops.** An owner's urgent landing that stops a judging while it waits discards that judging (`task.gated stale`, found `discarded`) and takes its job back if it is still queued. A leased job's result is then never read. The first pass of an integrator with the primary path on takes back every `gate` job a predecessor left queued.
-- **A valid run resets the strikes.** Any verdict on equal inputs (an M3a acceptance, an M3a rejection judged again locally, or an M3b believed acceptance or rejection) goes through `spawn_remote_job_valid(job_id, lease_epoch)` (owner only, never the gateway). It puts the node's `host_fault_strikes` back to 0, once per completion: the row stays `completed` and its `lease_epoch` moves, so a second call, or a `spawn_remote_job_fault` at the old epoch, answers `ok: false`. It leaves `degraded` untouched: only `spawn node undrain` clears that. A ledger error is logged and never drops a believed verdict. A `self_fenced` run (no verdict) resets nothing. Neither does a rejection on a test database that names only connection or database errors (the M3b exception above, under M3a and M3b alike): the node's own test server may have crashed, so its strikes and the job's epoch stay as they were, neither struck nor reset.
+Integrator (`crates/spawn-cli/src/integrate/remote.rs`, `Primary`):
+- **Off by default**: `SPAWN_GATE_REMOTE=node` requires absolute `SPAWN_NODE_ARTIFACTS`, `SPAWN_NODE_RESULTS`, and `CARGO_HOME`/`HOME`.
+- **Enqueue & Wait**: stages `delta_bundle`, `baseline_bundle`, `controller_pack`, and registry pack; queues `gate` with 5 inputs + `requires` + `judging_id`; waits `SPAWN_REMOTE_QUEUE_WAIT_SECS`
+  (30 s) before fenced CAS `spawn_remote_job_take_local` fallback. Red-main `SPAWN_GATE_BASE_CHECK` always runs locally.
+- **M3a (default) vs M3b (`SPAWN_GATE_REMOTE_BELIEVE_REJECT=1`)**: matching-input exit-0 `accepted` records `task.gated accepted` (`runner=node:<name>`); M3a re-judges `rejected` locally, M3b
+  believes it except test-DB-only failures. Both valid outcomes reset `host_fault_strikes` via `spawn_remote_job_valid` (leaving `degraded` intact).
+- **Faults & Stops**: unequal inputs, exits 2–6, signals, timeouts, `wrapper_error`, or unreadable results route through `spawn_remote_job_fault`; `self_fenced` falls back locally without strike;
+  urgent owner landings discard waiting judgings (`task.gated stale`, `found=discarded`) and reclaim queued jobs.
 
 ## Gateway configuration
 

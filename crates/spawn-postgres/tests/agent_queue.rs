@@ -24,17 +24,10 @@ use spawn_core::memory::MemoryStore;
 use spawn_core::port::{CommandQueue, EventLog};
 use spawn_core::time::SystemClock;
 use spawn_core::tui::{TerminalAddress, TerminalOrigin};
-use spawn_postgres::{
-    AgentQueueEnqueueParams, AgentQueueError, ConnectOptions, PostgresStore, role_url_with_passfile,
-};
+use spawn_postgres::{AgentQueueEnqueueParams, AgentQueueError, PostgresStore};
 
 mod common;
-use common::{admin, schema_url, store};
-
-fn login_store(schema: &str, base: &str) -> PostgresStore {
-    let u = role_url_with_passfile(&schema_url(schema), base, None).unwrap();
-    PostgresStore::connect_with_options(&u, &ConnectOptions::default()).unwrap()
-}
+use common::{admin, login_store, store};
 
 #[test]
 fn agent_queue_crud_replay_claim_complete_events_ingest_and_rbac() {

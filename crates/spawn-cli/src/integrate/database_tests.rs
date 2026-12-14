@@ -21,12 +21,7 @@ impl Db {
     fn new(case: &str) -> Self {
         let schema = spawn_postgres::testing::TestSchema::new(case);
         let url = schema.url().to_string();
-        let store = PostgresStore::connect_in_schema_with_options(
-            &url,
-            &schema,
-            &spawn_postgres::testing::test_connect_options(),
-        )
-        .expect("connect");
+        let store = schema.store();
         Self {
             store: Arc::new(store),
             url,

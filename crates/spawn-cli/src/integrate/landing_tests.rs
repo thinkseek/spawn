@@ -17,12 +17,7 @@ use spawn_postgres::PostgresStore;
 use super::foreign;
 use crate::sources::test_git as git;
 
-struct TempDir(PathBuf);
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::test_scratch::TestScratch as TempDir;
 
 #[test]
 fn a_landing_candidate_that_does_not_descend_from_its_base_is_named_why() {
@@ -102,14 +97,7 @@ const VERIFIER: &str = "gate-landing-test";
 impl ContractedHarness {
     fn new() -> Self {
         let schema = spawn_postgres::testing::TestSchema::new("landing_verify_chain");
-        let store = Arc::new(
-            PostgresStore::connect_in_schema_with_options(
-                schema.url(),
-                &schema,
-                &spawn_postgres::testing::test_connect_options(),
-            )
-            .expect("connect"),
-        );
+        let store = Arc::new(schema.store());
         let base_dir =
             std::env::temp_dir().join(format!("spawn-landing-verify-chain-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base_dir);

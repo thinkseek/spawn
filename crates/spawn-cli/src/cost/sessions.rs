@@ -353,30 +353,21 @@ mod tests {
     use std::io::Write as _;
 
     struct FakeHome {
+        _root: crate::test_scratch::TestScratch,
         projects: PathBuf,
-    }
-    impl Drop for FakeHome {
-        fn drop(&mut self) {
-            if let Some(home) = self.projects.parent().and_then(Path::parent) {
-                let _ = std::fs::remove_dir_all(home);
-            }
-        }
     }
 
     fn fake_projects(case: &str) -> FakeHome {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let home = std::env::temp_dir().join(format!(
-            "spawn-cost-sessions-{case}-{}-{nanos:x}",
-            std::process::id()
-        ));
+        let root = crate::test_scratch::TestScratch::new("cost-sessions", case);
         if let Some(real) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            assert!(!home.starts_with(PathBuf::from(real).join(".claude")));
+            assert!(!root.starts_with(PathBuf::from(real).join(".claude")));
         }
-        let projects = home.join(".claude").join("projects");
+        let projects = root.join(".claude").join("projects");
         std::fs::create_dir_all(&projects).unwrap();
-        FakeHome { projects }
+        FakeHome {
+            _root: root,
+            projects,
+        }
     }
 
     fn line(id: &str, at: &str, [i, o, cw, cr]: [u64; 4]) -> String {

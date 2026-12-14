@@ -105,28 +105,10 @@ mod tests {
 
     use serde_json::json;
 
-    use std::path::PathBuf;
+    use crate::test_scratch::TestScratch as Scratch;
 
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(case: &str) -> Self {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "spawn-inputs-test-{case}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn scratch(case: &str) -> Scratch {
+        Scratch::new("inputs-test", case)
     }
 
     /// The digest as the scenario's shell computes it, with sha256sum.
@@ -146,7 +128,7 @@ mod tests {
 
     #[test]
     fn the_scenario_set_digest_counts_every_file_bytewise_and_sees_a_file_added() {
-        let dir = Scratch::new("digest");
+        let dir = scratch("digest");
         std::fs::create_dir_all(dir.0.join("sub")).unwrap();
         std::fs::write(dir.0.join("check-b.sh"), "b\n").unwrap();
         std::fs::write(dir.0.join("B.sh"), "B\n").unwrap();

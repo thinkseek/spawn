@@ -405,10 +405,11 @@ pub struct RemotePlacementTask {
 }
 
 /// Stored node lifecycle state in `spawn_node_state.status`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeStatus {
     /// Enrolled by token; waiting for key registration.
+    #[default]
     Pending,
     /// Key pinned and eligible for heartbeats and grants.
     Active,
@@ -913,7 +914,7 @@ pub struct NodeDisk {
 }
 
 /// A v1 node as the ledger holds it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct NodeV1 {
     /// Unique node name.

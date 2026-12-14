@@ -7,17 +7,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use spawn_core::coord::{
-    Acceptance, BaseRef, Canonical, ContextRef, FileLockLease, Invariant, LeaseMode, LeasePath,
-    NonEmpty, RepoPath, TaskContract, Text,
-};
+use spawn_core::coord::{BaseRef, Canonical, ContextRef, TaskContract, Text};
 use spawn_core::event::ModelProfile;
-use spawn_core::feature_coverage::{FeatureCheck, FeatureRegistry, FeatureVerificationSpec};
+use spawn_core::feature_coverage::FeatureRegistry;
 use spawn_core::grading::{DifficultyClassification, RoutingDecision, TaskDifficulty};
 use spawn_core::id::CommitId;
-use spawn_core::path_role::classify_path;
 use spawn_postgres::PostgresStore;
 
+use crate::coord_cli::revision::acceptance_from_feature_check;
 use crate::coord_store::cas::ContextCas;
 use crate::integrate::Mission;
 
@@ -1130,13 +1127,6 @@ pub(crate) fn assign_next(
     }
 }
 
-struct DerivedFeatureSpec {
-    goal: Text<4096>,
-    leases: BTreeSet<FileLockLease>,
-    invariants: BTreeSet<Invariant>,
-    acceptance: NonEmpty<Vec<Acceptance>>,
-}
-
 struct ObjectiveContractParams<'a> {
     store: &'a PostgresStore,
     root: Option<&'a Path>,
@@ -1150,40 +1140,6 @@ struct ObjectiveContractParams<'a> {
     difficulty: i32,
     preset: Option<&'a str>,
     classification: Option<&'a Value>,
-}
-
-fn acceptance_from_feature_check(check: &FeatureCheck) -> Result<Acceptance, String> {
-    match check {
-        FeatureCheck::Scenario { name } => Ok(Acceptance::Scenario {
-            name: Text::new(name).map_err(|e| format!("verification check scenario: {e}"))?,
-        }),
-        FeatureCheck::Check { name } => Ok(Acceptance::Check {
-            name: Text::new(name).map_err(|e| format!("verification check name: {e}"))?,
-        }),
-        FeatureCheck::Test { command } => Ok(Acceptance::Test {
-            name: Text::new(command).map_err(|e| format!("verification check test: {e}"))?,
-        }),
-        FeatureCheck::Review {} => Ok(Acceptance::Review {}),
-    }
-}
-
-fn invariants_from_verification(
-    spec: &FeatureVerificationSpec,
-) -> Result<BTreeSet<Invariant>, String> {
-    spec.invariants
-        .iter()
-        .map(|raw| match raw.trim() {
-            "leases_respected" => Ok(Invariant::LeasesRespected {}),
-            "registry_covers_files" => Ok(Invariant::RegistryCoversFiles {}),
-            "base_tests_kept" => Ok(Invariant::BaseTestsKept {}),
-            "no_build_time_code" => Ok(Invariant::NoBuildTimeCode {}),
-            "protected_paths_untouched" => Err(
-                "invariant `protected_paths_untouched` requires a digest-bound protected list file"
-                    .to_string(),
-            ),
-            o => Err(format!("unknown verification invariant {o:?}")),
-        })
-        .collect()
 }
 
 fn load_feature_registry_bytes(
@@ -1228,77 +1184,13 @@ fn derive_feature_contract_spec(
     feature_id: &str,
     registry: &FeatureRegistry,
     source_label: &str,
-) -> Result<DerivedFeatureSpec, String> {
-    let fid = feature_id.trim();
-    if fid.is_empty() {
-        return Err("objective feature id must be non-empty".to_string());
-    }
-    let node = registry
-        .features
-        .iter()
-        .find(|f| f.id == fid)
-        .ok_or_else(|| format!("unknown feature `{fid}` in {source_label}"))?;
-    let ver = node.verification().ok_or_else(|| {
-        format!("undefined feature `{fid}`: no verification spec in {source_label}")
-    })?;
-    let mut owners: BTreeMap<&str, usize> = BTreeMap::new();
-    for feat in &registry.features {
-        for p in feat
-            .files
-            .iter()
-            .map(|r| r.trim().trim_start_matches("./"))
-            .collect::<BTreeSet<_>>()
-        {
-            *owners.entry(p).or_default() += 1;
-        }
-    }
-    let mut leases = BTreeSet::new();
-    for raw in &node.files {
-        let norm = raw.trim().trim_start_matches("./");
-        if classify_path(norm).is_excluded_from_prod_dep_graph() {
-            continue;
-        }
-        if norm.contains(['*', '?']) {
-            return Err(format!(
-                "feature `{fid}` lists glob path {raw:?}, which cannot be leased as a concrete production file"
-            ));
-        }
-        if norm.ends_with('/') {
-            return Err(format!(
-                "feature `{fid}` lists directory path {raw:?}, which cannot be leased as a file"
-            ));
-        }
-        let rp = RepoPath::new(norm)
-            .map_err(|e| format!("feature `{fid}` invalid file path {raw:?}: {e}"))?;
-        let mode = if owners.get(norm).copied().unwrap_or(1) <= 1 {
-            LeaseMode::Exclusive
-        } else {
-            LeaseMode::Shared
-        };
-        leases.insert(FileLockLease {
-            path: LeasePath::File(rp),
-            mode,
-        });
-    }
-    if leases.is_empty() {
-        return Err(format!("feature `{fid}` has no production files to lease"));
-    }
-    let mut invariants = invariants_from_verification(ver)?;
-    invariants.insert(Invariant::LeasesRespected {});
-    let acceptance = NonEmpty::new(vec![acceptance_from_feature_check(&ver.check)?])
-        .map_err(|e| e.to_string())?;
-    let raw_goal = format!("Deliver verified feature `{fid}`: {}", node.title.trim());
-    let mut end = raw_goal.len().min(4096);
-    while end > 0 && !raw_goal.is_char_boundary(end) {
-        end -= 1;
-    }
-    let goal = Text::new(&raw_goal[..end]).map_err(|e| format!("feature `{fid}` goal: {e}"))?;
-    Ok(DerivedFeatureSpec {
-        goal,
-        leases,
-        invariants,
-        acceptance,
-    })
+) -> Result<crate::coord_cli::revision::DerivedFeatureSpec, String> {
+    crate::coord_cli::revision::derive_feature_contract_spec(
+        feature_id,
+        registry,
+        source_label,
+        "objective feature id must be non-empty",
+    )
 }
 
 pub(crate) fn resolve_objective_base(

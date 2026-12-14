@@ -15,11 +15,7 @@ export TZ=UTC
 bb_stage_web
 
 # (1) build and web tests
-if (cd "$WORK/web" && npm run build -- --configLoader runner --outDir "$WORK/dist") >"$WORK/build.out" 2>&1; then
-    note "(1) checked: the UI builds"
-else
-    check_failed "(1) UI does not build: $(grep -E 'error|Error' "$WORK/build.out" | head -n 5 | tr '\n' ' ' | head -c 500)"
-fi
+bb_web_build "(1)" && note "(1) checked: the UI builds"
 if (cd "$WORK/web" && node --test) >"$WORK/test.out" 2>&1; then
     note "(1) checked: $(sed -n 's/^. pass //p' "$WORK/test.out" | tail -n 1) web tests pass"
 else
@@ -131,38 +127,21 @@ JS
     if ! (cd "$WORK/web" && node --import "$WORK/window.mjs" "$entry" "$WORK/renders.json") >"$WORK/ssr-run.out" 2>&1; then
         check_failed "(2) SSR render failed: $(grep -m 3 -E 'Error|at ' "$WORK/ssr-run.out" | tr '\n' ' ' | head -c 400)"
     else
-        cat >"$WORK/check.mjs" <<'JS'
+        {
+            cat <<'JS'
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+JS
+            bb_web_css_resolver_js
+            cat <<'JS'
 const [renders, web] = process.argv.slice(2);
 const { renders: list } = JSON.parse(readFileSync(renders, "utf8"));
 const unescape = (s) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'").replace(/&amp;/g, "&");
-const rules = (css) => [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => {
-  const decls = new Map();
-  for (const d of m[2].split(";")) { const i = d.indexOf(":"); if (i > 0) decls.set(d.slice(0, i).trim(), d.slice(i + 1).trim()); }
-  return { selector: m[1].trim(), decls };
-});
 const styles = join(web, "src/styles");
 const files = readdirSync(styles).filter((n) => n.endsWith(".css") && n !== "aui.css").map((n) => join(styles, n));
 files.push(join(web, "src/index.css"));
 if (readdirSync(styles).includes("aui.css")) files.push(join(styles, "aui.css"));
-const all = files.flatMap((f) => rules(readFileSync(f, "utf8")));
-const resolver = (theme) => {
-  const tokens = new Map();
-  for (const r of all) {
-    if (!r.selector.includes(`[data-theme="${theme}"]`) && !/(^|\s)@theme\b/.test(r.selector)) continue;
-    for (const [k, v] of r.decls) if (k.startsWith("--")) tokens.set(k, v);
-  }
-  return (name) => {
-    let v = tokens.get(name);
-    for (let depth = 0; v !== undefined && depth < 8; depth++) {
-      const ref = /^var\((--[\w-]+)\s*(?:,[^)]*)?\)$/.exec(v);
-      if (!ref) return v;
-      v = tokens.get(ref[1]);
-    }
-    return v ?? null;
-  };
-};
+const resolver = makeResolver(files.flatMap((f) => rules(readFileSync(f, "utf8"))));
 for (const r of list) {
   const at = `(${r.name}, ${r.theme})`;
   const styleless = r.html.replace(/<style[\s\S]*?<\/style>/g, "");
@@ -184,6 +163,7 @@ for (const r of list) {
   console.log(`OK ${at} ${r.expect.length} texts, ${r.charts.length} charts, ${names.size} --aui- names`);
 }
 JS
+        } >"$WORK/check.mjs"
         node "$WORK/check.mjs" "$WORK/renders.json" "$WORK/web" >"$WORK/check.out" 2>&1 ||
             harness "render check failed: $(head -c 300 "$WORK/check.out")"
         grep '^FAIL ' "$WORK/check.out" | sed 's/^FAIL //' | while IFS= read -r line; do check_failed "$line"; done

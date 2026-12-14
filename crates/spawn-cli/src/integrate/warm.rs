@@ -506,25 +506,10 @@ mod tests {
 
     use std::time::{Duration, Instant};
 
-    struct Scratch(PathBuf);
+    use crate::test_scratch::TestScratch as Scratch;
 
-    impl Scratch {
-        fn new(case: &str) -> Self {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "spawn-warm-test-{case}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&path).expect("scratch");
-            Self(path)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn scratch(case: &str) -> Scratch {
+        Scratch::new("warm-test", case)
     }
 
     /// A fake gate.sh: writes its arguments, then sleeps `secs`.
@@ -583,7 +568,7 @@ mod tests {
     /// on the mirror, the commit and the scenarios; the pass does not wait.
     #[test]
     fn a_wanted_commit_is_warmed_in_the_background_with_base_only() {
-        let scratch = Scratch::new("start");
+        let scratch = scratch("start");
         let mut warms = warms(&scratch, 30);
         warms.want(want("abc123"));
         let begun = Instant::now();
@@ -616,7 +601,7 @@ mod tests {
     /// not started twice.
     #[test]
     fn a_warm_main_moved_past_is_abandoned_for_the_new_commit() {
-        let scratch = Scratch::new("supersede");
+        let scratch = scratch("supersede");
         let mut warms = warms(&scratch, 30);
         warms.want(want("aaa111"));
         warms.poll(&|_| Some(PathBuf::from("/mirror.git")));
@@ -637,7 +622,7 @@ mod tests {
     /// same commit. A pid used again, or another program, is left alone.
     #[test]
     fn a_predecessors_warm_is_stopped_only_when_the_pid_file_still_names_it() {
-        let scratch = Scratch::new("takeover");
+        let scratch = scratch("takeover");
         let mut old = warms(&scratch, 30);
         old.want(want("fff666"));
         old.poll(&|_| Some(PathBuf::from("/mirror.git")));
@@ -766,7 +751,7 @@ mod tests {
     /// source's main as it is, with its scenarios.
     #[test]
     fn a_gone_warm_with_a_source_is_warmed_again() {
-        let scratch = Scratch::new("again-gone");
+        let scratch = scratch("again-gone");
         write_pid_file(
             &scratch,
             &format!(
@@ -808,7 +793,7 @@ mod tests {
     /// new main is warmed, never the commit the lost warm had.
     #[test]
     fn a_lost_warm_whose_main_moved_warms_the_new_main() {
-        let scratch = Scratch::new("again-moved");
+        let scratch = scratch("again-moved");
         write_pid_file(
             &scratch,
             &format!(

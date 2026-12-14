@@ -851,19 +851,10 @@ fn seed_owner_judgings_missions(client: &mut postgres::Client, src: &str) {
 
 #[test]
 fn owner_judgings_and_from_ms_through_postgres_store() {
-    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
-        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database");
     let schema = spawn_postgres::testing::TestSchema::new("gate_owner");
-    let store = spawn_postgres::PostgresStore::connect_in_schema_with_options(
-        &url,
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("connect");
+    let store = schema.store();
     let root = temp_archive("pg-owner");
-    let sep = if url.contains('?') { '&' } else { '?' };
-    let owner = format!("{url}{sep}options=-csearch_path%3D{schema}");
-    let mut client = postgres::Client::connect(&owner, postgres::NoTls).expect("owner");
+    let mut client = spawn_postgres::testing::common::admin(&schema);
     let src = "/srv/source.git";
     seed_owner_judgings_missions(&mut client, src);
 

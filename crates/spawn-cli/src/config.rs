@@ -1174,93 +1174,6 @@ pub(crate) fn checkpoint_cas_dir() -> Option<PathBuf> {
     env_value("SPAWN_CAS_DIR").map(PathBuf::from)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cli_git_and_backend_contract_matrix() {
-        assert_eq!(message_taken_bound(None), (120_000, None));
-        assert_eq!(message_taken_bound(Some(" 0 ")), (0, None));
-        for bad in ["1.5", "-3", "two", "6s"] {
-            let (b, w) = message_taken_bound(Some(bad));
-            assert_eq!(b, 120_000);
-            assert!(w.unwrap().contains("SPAWN_MESSAGE_TAKEN_SECS"));
-        }
-        assert_eq!(
-            resolve_spawn_program(Some("/opt/spawn".into()), Some(PathBuf::from("/bin/x"))),
-            "/opt/spawn"
-        );
-        assert_eq!(
-            resolve_spawn_program(None, Some(PathBuf::from("/usr/local/bin/spawn"))),
-            "/usr/local/bin/spawn"
-        );
-        assert_eq!(resolve_spawn_program(None, None), "spawn");
-        assert_eq!(
-            resolve_workspace_root(Some("/flag".into()), Some("/env".into())).as_deref(),
-            Some("/flag")
-        );
-        assert_eq!(
-            resolve_workspace_root(None, Some("/env".into())).as_deref(),
-            Some("/env")
-        );
-        assert_eq!(resolve_workspace_root(None, None), None);
-        assert_eq!(
-            git_version("git version 2.39.5 (Apple Git-154)"),
-            Some((2, 39))
-        );
-        assert_eq!(git_version("git version 3.0"), Some((3, 0)));
-        assert_eq!(git_version("hub version 2.14.2"), None);
-        assert!(check_git_version("git version 2.43.0").is_ok());
-        assert!(check_git_version("git version 3.1.0").is_ok());
-        let old = check_git_version("git version 2.42.0").unwrap_err();
-        assert!(
-            old.contains("2.43 or later") && old.contains("--attr-source"),
-            "{old}"
-        );
-        assert!(check_git_version("not git").is_err());
-        require_git().expect("host git new enough");
-        assert!(not_set("SPAWN_DATABASE_URL").contains("spawn.env"));
-        assert_eq!(not_set("SPAWN_OTHER"), "SPAWN_OTHER is not set");
-        assert_eq!(check_terminal_backend(None), Ok(()));
-        assert_eq!(check_terminal_backend(Some(" herdr ")), Ok(()));
-        assert!(
-            check_terminal_backend(Some("tmux"))
-                .unwrap_err()
-                .contains("removed")
-        );
-        assert!(
-            check_terminal_backend(Some("screen"))
-                .unwrap_err()
-                .contains("herdr (the default)")
-        );
-        assert_eq!(herdr_mode(None), Ok(HerdrMode::Core));
-        assert_eq!(herdr_mode(Some(" core ")), Ok(HerdrMode::Core));
-        assert!(herdr_mode(Some("legacy")).unwrap_err().contains("retired"));
-        assert!(herdr_mode(Some("tmux")).is_err());
-    }
-
-    #[test]
-    fn workspace_root_resolves_symlinks_and_flags() {
-        let base = std::env::temp_dir().join(format!("spawn-root-config-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("real/ws")).unwrap();
-        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
-        let real = std::fs::canonicalize(base.join("real/ws")).unwrap();
-        let configured = base.join("link/ws").display().to_string();
-        assert_eq!(
-            canonical_workspace_root(&configured),
-            real.display().to_string()
-        );
-        let flags = Flags::parse(&["--root".to_string(), configured]).unwrap();
-        assert_eq!(
-            workspace_root(&flags).as_deref(),
-            Some(real.display().to_string().as_str())
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct Flags {
     values: HashMap<String, String>,
@@ -1398,12 +1311,11 @@ pub(crate) fn terminal_host() -> Result<spawn_host::LocalTerminalHost, String> {
 }
 
 #[cfg(test)]
-mod workspace_tests {
+mod tests {
     use super::*;
     use crate::config_file::{ConfigOrigin, SpawnConfig};
+    use crate::test_scratch::TestScratch;
     use serde_json::json;
-    use std::collections::{HashMap, HashSet};
-    use std::path::{Path, PathBuf};
 
     #[allow(clippy::unnecessary_wraps)]
     fn unmarked(_: &Path) -> Result<Option<spawn_host::WorkspaceBackend>, String> {
@@ -1420,6 +1332,96 @@ mod workspace_tests {
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
         move |name: &str| map.get(name).cloned()
+    }
+
+    #[test]
+    fn cli_git_backend_and_root_symlink_matrix() {
+        assert_eq!(
+            (message_taken_bound(None), message_taken_bound(Some(" 0 "))),
+            ((120_000, None), (0, None))
+        );
+        for bad in ["1.5", "-3", "two", "6s"] {
+            let (b, w) = message_taken_bound(Some(bad));
+            assert!(b == 120_000 && w.unwrap().contains("SPAWN_MESSAGE_TAKEN_SECS"));
+        }
+        assert_eq!(
+            resolve_spawn_program(Some("/opt/spawn".into()), Some(PathBuf::from("/bin/x"))),
+            "/opt/spawn"
+        );
+        assert_eq!(
+            resolve_spawn_program(None, Some(PathBuf::from("/usr/local/bin/spawn"))),
+            "/usr/local/bin/spawn"
+        );
+        assert_eq!(resolve_spawn_program(None, None), "spawn");
+        assert_eq!(
+            resolve_workspace_root(Some("/flag".into()), Some("/env".into())).as_deref(),
+            Some("/flag")
+        );
+        assert_eq!(
+            resolve_workspace_root(None, Some("/env".into())).as_deref(),
+            Some("/env")
+        );
+        assert_eq!(resolve_workspace_root(None, None), None);
+        for (raw, expected) in [
+            ("git version 2.39.5 (Apple Git-154)", Some((2, 39))),
+            ("git version 3.0", Some((3, 0))),
+            ("hub version 2.14.2", None),
+        ] {
+            assert_eq!(git_version(raw), expected);
+        }
+        assert!(
+            check_git_version("git version 2.43.0").is_ok()
+                && check_git_version("git version 3.1.0").is_ok()
+        );
+        let old = check_git_version("git version 2.42.0").unwrap_err();
+        assert!(
+            old.contains("2.43 or later") && old.contains("--attr-source"),
+            "{old}"
+        );
+        assert!(check_git_version("not git").is_err());
+        require_git().expect("host git new enough");
+        assert!(not_set("SPAWN_DATABASE_URL").contains("spawn.env"));
+        assert_eq!(not_set("SPAWN_OTHER"), "SPAWN_OTHER is not set");
+        assert_eq!(
+            (
+                check_terminal_backend(None),
+                check_terminal_backend(Some(" herdr "))
+            ),
+            (Ok(()), Ok(()))
+        );
+        assert!(
+            check_terminal_backend(Some("tmux"))
+                .unwrap_err()
+                .contains("removed")
+        );
+        assert!(
+            check_terminal_backend(Some("screen"))
+                .unwrap_err()
+                .contains("herdr (the default)")
+        );
+        assert_eq!(
+            (herdr_mode(None), herdr_mode(Some(" core "))),
+            (Ok(HerdrMode::Core), Ok(HerdrMode::Core))
+        );
+        assert!(
+            herdr_mode(Some("legacy")).unwrap_err().contains("retired")
+                && herdr_mode(Some("tmux")).is_err()
+        );
+
+        let base = TestScratch::new("config", "root-config");
+        std::fs::create_dir_all(base.join("real/ws")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        let real = std::fs::canonicalize(base.join("real/ws")).unwrap();
+        let configured = base.join("link/ws").display().to_string();
+        assert_eq!(
+            canonical_workspace_root(&configured),
+            real.display().to_string()
+        );
+        let flags = Flags::parse(&["--root".to_string(), configured]).unwrap();
+        assert_eq!(
+            workspace_root(&flags).as_deref(),
+            Some(real.display().to_string().as_str())
+        );
     }
 
     #[test]
@@ -1467,7 +1469,7 @@ mod workspace_tests {
                 .is_string()
         );
 
-        let base = crate::storage::tests::scratch("config-d6-roots");
+        let base = TestScratch::new("config", "d6-roots");
         std::fs::create_dir_all(base.join("legacy-agent")).unwrap();
         std::fs::write(base.join("legacy-agent/.git"), "gitdir: /nowhere\n").unwrap();
         let host = Probes::host();
@@ -1494,7 +1496,6 @@ mod workspace_tests {
             resolved.store(Path::new("/r.git"), &d6_root).backend_name(),
             "d6"
         );
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1518,7 +1519,7 @@ mod workspace_tests {
             Some(&ConfigOrigin::Default)
         );
 
-        let dir = crate::storage::tests::scratch("config-load-credential");
+        let dir = TestScratch::new("config", "load-credential");
         assert_eq!(load_credential_file(None, "spawn.database-url"), Ok(None));
         let canary = "canary-cred-val-8391";
         for (name, content, mode) in [
@@ -1556,7 +1557,6 @@ mod workspace_tests {
                 "{err}"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1690,7 +1690,7 @@ mod workspace_tests {
         let pg_a = std::sync::Arc::new(schema_a.store());
         let schema_b = spawn_postgres::testing::TestSchema::new("cfg_bind_fence_b");
         let pg_b = std::sync::Arc::new(schema_b.store());
-        let root = crate::storage::tests::scratch("config-pg-bind-fence");
+        let root = TestScratch::new("config", "pg-bind-fence");
         let settings = WorkspaceSettings::resolve(
             WorkspaceBackend::D6,
             &root,
@@ -1716,6 +1716,5 @@ mod workspace_tests {
             err.contains("GC fence") || err.contains("mismatch"),
             "{err}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

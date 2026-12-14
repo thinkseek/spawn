@@ -156,11 +156,11 @@ fn a_registry_maps_provenance_into_sources_and_shares_objectives() {
 }
 
 #[test]
-fn the_repository_registry_reads_as_a_feature_map() {
-    let path = repo_root().join("docs/feature-map/registry.json");
+fn the_repository_registry_reads_and_covers_backlog_objectives() {
+    let root = repo_root();
+    let path = root.join("docs/feature-map/registry.json");
     let specs = read_mapping(&path, 4).expect("docs/feature-map/registry.json reads");
-    let raw: Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).expect("the registry")).expect("JSON");
+    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let nodes = raw["features"].as_array().expect("features");
     assert_eq!(specs.len(), nodes.len());
     assert!(specs.len() >= 40, "the curated hierarchy, not a stub");
@@ -222,19 +222,17 @@ fn the_repository_registry_reads_as_a_feature_map() {
         specs
             .iter()
             .flat_map(|s| &s.sources)
-            .any(|s| s.reference == "external-objective:t559u"),
-        "the initiative id is an external link, not a parse failure"
+            .any(|s| s.reference == "external-objective:t559u")
     );
-    let summary = super::graph_summary(&specs);
     assert!(
-        summary["hierarchy_roots"]
+        super::graph_summary(&specs)["hierarchy_roots"]
             .as_array()
             .is_some_and(|roots| !roots.is_empty())
     );
 }
 
 #[test]
-fn the_repository_registry_maps_every_backlog_objective() {
+fn the_repository_registry_covers_backlog_objectives() {
     let root = repo_root();
     let specs = read_mapping(&root.join("docs/feature-map/registry.json"), 4)
         .expect("docs/feature-map/registry.json reads");
@@ -260,8 +258,7 @@ fn the_repository_registry_maps_every_backlog_objective() {
         specs
             .iter()
             .flat_map(|s| &s.objectives)
-            .all(|o| backlog.contains(o)),
-        "no registry objective is missing from rsi/backlog"
+            .all(|o| backlog.contains(o))
     );
     let envelopes: Vec<&str> = specs
         .iter()
@@ -387,18 +384,26 @@ fn mission_qualified_objectives_are_strictly_scoped_and_bare_ones_bind() {
 }
 
 #[test]
-fn mission_ones_own_declared_objectives_still_hold_their_capabilities_planned() {
+fn declared_objectives_bind_fresh_mission_and_block_historical_rebind() {
     let registry = json!({
         "schema_version": 1,
-        "features": [{"id": "cap-m1-work", "title": "Mission 1 work", "kind": "capability",
-                      "summary": "fresh mission work", "provenance": {"objectives": ["4/001"]}}]
+        "features": [{
+            "id": "cap-m1-work",
+            "title": "Mission 1 work",
+            "kind": "capability",
+            "summary": "fresh mission work",
+            "provenance": {"objectives": ["4/001"]}
+        }]
     });
-    let objectives = json!([
-        {"id": 1, "title": "Fresh Mission #1 objective", "status": "open",
-         "landings": [], "solved_on_base": null, "feature": "cap-m1-work"}
-    ]);
-    let specs = parse_mapping_declared(&registry, 1, &Declared::of(&objectives))
-        .expect("a declared registry reads");
+    let objectives = json!([{
+        "id": 1,
+        "title": "Fresh Mission #1 objective",
+        "status": "open",
+        "landings": [],
+        "solved_on_base": null,
+        "feature": "cap-m1-work"
+    }]);
+    let specs = parse_mapping_declared(&registry, 1, &Declared::of(&objectives)).unwrap();
     assert_eq!(specs[0].objectives, [1]);
     let native: Vec<&str> = specs[0]
         .sources
@@ -411,38 +416,81 @@ fn mission_ones_own_declared_objectives_still_hold_their_capabilities_planned() 
         specs[0]
             .sources
             .iter()
-            .any(|s| s.reference == "external-objective:4/001"),
-        "the archived token remains a link beside the new declaration"
+            .any(|s| s.reference == "external-objective:4/001")
     );
     let answer = build_with_registry("reg-m1", &registry, |owner| {
         owner["id"] = json!(1);
         owner["objectives"] = objectives;
     });
     let row = &answer["missions"][0]["features"][0];
-    assert_eq!(row["objectives"], json!([1]), "{row}");
-    assert_eq!(row["single_truth"]["kind"], "undefined", "{row}");
+    assert_eq!(
+        (&row["objectives"], &row["single_truth"]["kind"]),
+        (&json!([1]), &json!("undefined"))
+    );
+
+    let reg = |obj: &str| {
+        json!({
+            "schema_version": 1,
+            "features": [
+                {"id": "cap-engine", "title": "Engine", "kind": "capability",
+                 "provenance": {"objectives": [obj]}},
+                {"id": "cap-store", "title": "Store", "kind": "capability"}
+            ]
+        })
+    };
+    let hist = reg("4/1");
+    let strict = parse_mapping_declared(&hist, 12, &Declared::none()).unwrap();
+    assert!(
+        strict[0].objectives.is_empty()
+            && strict[0].sources[0].reference == "external-objective:4/1"
+    );
+    let declared =
+        Declared::of(&json!([{"id": 1, "title": "Keep the store", "feature": "cap-store"}]));
+    let specs = parse_mapping_declared(&hist, 12, &declared).unwrap();
+    assert!(
+        specs[0].objectives.is_empty() && specs[0].sources[0].reference == "external-objective:4/1"
+    );
+    assert_eq!(
+        (
+            specs[1].objectives.as_slice(),
+            specs[1].sources[0].reference.as_str()
+        ),
+        (&[1][..], "objective:12/001")
+    );
+
+    let specs = parse_mapping_declared(&reg("001"), 12, &declared).unwrap();
+    assert!(
+        specs[0].objectives.is_empty() && specs[0].sources.is_empty() && specs[1].objectives == [1]
+    );
 }
 
 #[test]
 fn an_objective_that_names_its_capability_binds_it_and_decides_its_state() {
     let registry = json!({
         "schema_version": 1,
-        "features": [{"id": "cap-engine", "title": "Engine", "kind": "capability",
-                      "summary": "runs the work", "provenance": {"commits": ["a".repeat(40)]},
-                      "verification": {"check": {"kind": "check", "name": "tests"}}}]
+        "features": [{
+            "id": "cap-engine",
+            "title": "Engine",
+            "kind": "capability",
+            "summary": "runs the work",
+            "provenance": {"commits": ["a".repeat(40)]},
+            "verification": {"check": {"kind": "check", "name": "tests"}}
+        }]
     });
     assert!(
-        parse_mapping_declared(&registry, 4, &Declared::none()).expect("a registry reads")[0]
+        parse_mapping_declared(&registry, 4, &Declared::none()).unwrap()[0]
             .objectives
-            .is_empty(),
-        "nothing binds it without an objective naming it"
+            .is_empty()
     );
-    let objectives = json!([
-        {"id": 7, "title": "Make the engine run", "status": "open", "landings": [],
-         "solved_on_base": null, "feature": "cap-engine"}
-    ]);
-    let specs =
-        parse_mapping_declared(&registry, 4, &Declared::of(&objectives)).expect("a registry reads");
+    let objectives = json!([{
+        "id": 7,
+        "title": "Make the engine run",
+        "status": "open",
+        "landings": [],
+        "solved_on_base": null,
+        "feature": "cap-engine"
+    }]);
+    let specs = parse_mapping_declared(&registry, 4, &Declared::of(&objectives)).unwrap();
     assert_eq!(specs[0].objectives, [7]);
     let native: Vec<(&str, Option<&str>)> = specs[0]
         .sources
@@ -450,20 +498,15 @@ fn an_objective_that_names_its_capability_binds_it_and_decides_its_state() {
         .filter(|s| s.kind == "objective")
         .map(|s| (s.reference.as_str(), s.title.as_deref()))
         .collect();
-    assert_eq!(
-        native,
-        [("objective:4/007", Some("Make the engine run"))],
-        "{:?}",
-        specs[0].sources
-    );
+    assert_eq!(native, [("objective:4/007", Some("Make the engine run"))]);
     with_temp_registry("obj-bind", &registry, |reg_path| {
         let mut owner = mission();
         owner["objectives"] = objectives;
         owner["features_file"] = json!(reg_path.display().to_string());
         let unverified = build(&[owner.clone()], &json!([]), &Value::Null, &json!([]), 0);
         assert_eq!(
-            unverified["missions"][0]["features"][0]["single_truth"]["kind"], "unproven",
-            "{unverified}"
+            unverified["missions"][0]["features"][0]["single_truth"]["kind"],
+            "unproven"
         );
         let single_truth_by_mission = BTreeMap::from([(
             4,
@@ -492,44 +535,10 @@ fn an_objective_that_names_its_capability_binds_it_and_decides_its_state() {
             },
         );
         assert_eq!(
-            verified["missions"][0]["features"][0]["single_truth"]["kind"], "verified",
-            "{verified}"
+            verified["missions"][0]["features"][0]["single_truth"]["kind"],
+            "verified"
         );
     });
-}
-
-#[test]
-fn a_declared_objective_stops_a_historical_prefix_from_being_rebound() {
-    let reg = |obj: &str| {
-        json!({
-            "schema_version": 1,
-            "features": [
-                {"id": "cap-engine", "title": "Engine", "kind": "capability",
-                 "provenance": {"objectives": [obj]}},
-                {"id": "cap-store", "title": "Store", "kind": "capability"}
-            ]
-        })
-    };
-    let registry = reg("4/1");
-    let strict = parse_mapping_declared(&registry, 12, &Declared::none()).expect("registry reads");
-    assert!(
-        strict[0].objectives.is_empty(),
-        "{:?}",
-        strict[0].objectives
-    );
-    assert_eq!(strict[0].sources[0].reference, "external-objective:4/1");
-    let declared =
-        Declared::of(&json!([{"id": 1, "title": "Keep the store", "feature": "cap-store"}]));
-    let specs = parse_mapping_declared(&registry, 12, &declared).expect("registry reads");
-    assert!(specs[0].objectives.is_empty(), "{:?}", specs[0].sources);
-    assert_eq!(specs[0].sources[0].reference, "external-objective:4/1");
-    assert_eq!(specs[1].objectives, [1]);
-    assert_eq!(specs[1].sources[0].reference, "objective:12/001");
-
-    let specs = parse_mapping_declared(&reg("001"), 12, &declared).expect("registry reads");
-    assert!(specs[0].objectives.is_empty(), "{:?}", specs[0].sources);
-    assert!(specs[0].sources.is_empty(), "{:?}", specs[0].sources);
-    assert_eq!(specs[1].objectives, [1]);
 }
 
 fn resolve_repo_scenario_file(repo_root: &Path, raw: &str) -> Result<PathBuf, String> {

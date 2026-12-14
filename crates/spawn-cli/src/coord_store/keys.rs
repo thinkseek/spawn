@@ -467,8 +467,6 @@ pub(crate) fn read_d6_production_sources(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use spawn_cas::{Tree, TreeEntry, TreeEntryKind};
     use spawn_core::coord::{FileMode, MerkleFileChange, RepoPath, Sha256};
     use spawn_node_proto::SigningKey;
@@ -477,29 +475,11 @@ mod tests {
         compute_d6_merkle_changes, load_trust_policy, read_d6_production_sources,
         read_d6_tree_text_file,
     };
-
-    struct Scratch(std::path::PathBuf);
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(1);
-            let dir = std::env::temp_dir().join(format!(
-                "spawn-keys-{tag}-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_scratch::TestScratch;
 
     #[test]
     fn load_trust_policy_and_d6_merkle_tree_readers_contract() {
-        let dir = Scratch::new("keys");
+        let dir = TestScratch::new("keys", "keys");
         let key = SigningKey::from_seed(&[7u8; 32]).unwrap();
         let pk = key.public_key().to_b64u();
         let bad_p = dir.0.join("missing.json");

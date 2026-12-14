@@ -16,17 +16,10 @@ use spawn_core::memory::MemoryStore;
 use spawn_core::node_proto::handoff::{RecoverableScope, UnsyncedRisk};
 use spawn_core::port::{EventLog, FoldSnapshotRow, SessionFoldSnapshotStore};
 use spawn_core::time::SystemClock;
-use spawn_postgres::{
-    ConnectOptions, GcPolicy, PostgresStore, RemoteJobKind, RemoteJobSpec, role_url_with_passfile,
-};
+use spawn_postgres::{GcPolicy, RemoteJobKind, RemoteJobSpec};
 
 mod common;
-use common::{LOGIN_BASES, admin, as_login, login, schema_url, store};
-
-fn login_store(schema: &str, base: &str) -> PostgresStore {
-    let url = role_url_with_passfile(&schema_url(schema), base, None).unwrap();
-    PostgresStore::connect_with_options(&url, &ConnectOptions::default()).unwrap()
-}
+use common::{LOGIN_BASES, admin, as_login, login, login_store, store};
 
 #[test]
 fn gc_sweep_rbac_dry_run_bounds_and_immutable_ledgers() {

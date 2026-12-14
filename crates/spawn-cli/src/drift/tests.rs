@@ -24,19 +24,10 @@ use crate::deliver::D6Tree;
 
 const REGISTRY: &str = "docs/feature-map/registry.json";
 
-struct Scratch(std::path::PathBuf);
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("spawn-drift-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+use crate::test_scratch::TestScratch as Scratch;
+
+fn scratch(name: &str) -> Scratch {
+    Scratch::new("drift", name)
 }
 
 fn file(cas: &CasMerkleStore, path: &str, text: &str) -> TreeMutation {
@@ -116,7 +107,7 @@ struct Case {
 
 impl Case {
     fn new(name: &str) -> Self {
-        let scratch = Scratch::new(name);
+        let scratch = scratch(name);
         let cas = CasMerkleStore::open(scratch.0.join("cas")).unwrap();
         let base = tree(
             &cas,
