@@ -30,7 +30,7 @@ use crate::nodes::availability::NodeAvailability;
 use crate::nodes::rollout::{rollout_for, rollout_json};
 
 use super::answers;
-use super::host_pressure::{PressureEntry, PressureEpisodes, PressureKind, severe_kinds};
+use super::host_pressure::{PressureEntry, PressureEpisodes, PressureReading};
 use super::ipc::RoleConnPool;
 use super::{
     BAD_REQUEST, open_optional_store, parameter, percent_decoded, run_with_reader_pool_status,
@@ -39,7 +39,7 @@ use super::{
 const MIB: u64 = 1024 * 1024;
 const ONE_MINUTE_MS: i64 = 60_000;
 const SEVEN_DAYS_MS: i64 = 7 * 86_400_000;
-const MIN_SAMPLE_GAP_MS: i64 = 55_000;
+const MIN_SAMPLE_GAP_MS: i64 = 45_000;
 const MAX_SAMPLES_PER_NODE: usize = 10_080;
 const DISK_FLUSH_INTERVAL_MS: i64 = 5 * 60_000;
 const HEARTBEAT_HISTORY_LIMIT: i64 = 5_000;
@@ -565,19 +565,21 @@ impl HardwareTelemetryStore {
                 cards
                     .iter()
                     .filter(|c| card_is_live(c, now_ms))
-                    .map(|c| (c.name.as_str(), card_severe_kinds(c))),
+                    .map(|c| (c.name.as_str(), card_pressure_reading(c))),
                 now_ms,
             );
     }
 
-    /// The `pressure` a card shows: its severe kinds while live, each with
-    /// its episode's start when the sampler has seen it.
+    /// The `pressure` a card shows: its active/emergency kinds while live,
+    /// each with its episode's start when the sampler has confirmed it.
     fn pressure_of(&self, card: &NodeHardwareCard, now_ms: i64) -> Vec<PressureEntry> {
         if !card_is_live(card, now_ms) {
             return Vec::new();
         }
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.episodes.entries(&card.name, &card_severe_kinds(card))
+        guard
+            .episodes
+            .entries(&card.name, &card_pressure_reading(card))
     }
 
     fn latest_host(&self) -> Option<LocalHostSnapshot> {
@@ -659,7 +661,9 @@ fn parse_proc_stat_cpu(text: &str) -> Option<(u64, u64)> {
     if nums.len() < 4 {
         return None;
     }
-    let total: u64 = nums.iter().copied().sum();
+    // Sum only the first 8 columns (user..steal); Linux columns 9-10 (guest,
+    // guest_nice) are already included in user/nice.
+    let total: u64 = nums.iter().take(8).copied().sum();
     let idle = nums[3].saturating_add(*nums.get(4).unwrap_or(&0));
     Some((total, idle))
 }
@@ -838,8 +842,12 @@ pub(super) fn card_is_live(c: &NodeHardwareCard, now_ms: i64) -> bool {
             }
 }
 
-fn card_severe_kinds(c: &NodeHardwareCard) -> BTreeSet<PressureKind> {
-    severe_kinds(c.cpu_pct, c.mem_used_pct, &c.disks)
+fn card_pressure_reading(c: &NodeHardwareCard) -> PressureReading<'_> {
+    PressureReading {
+        cpu_pct: c.cpu_pct,
+        mem_used_pct: c.mem_used_pct,
+        disks: &c.disks,
+    }
 }
 
 fn epoch_now_ms() -> i64 {
@@ -1356,10 +1364,24 @@ fn compute_summary(
     let peak =
         |vals: &[f64]| -> Option<f64> { vals.iter().copied().reduce(f64::max).map(round_1dp) };
 
-    let current_cpu = avg(&visible_cards
-        .iter()
-        .filter_map(|c| c.cpu_pct)
-        .collect::<Vec<_>>());
+    let mut weighted_cpu_num = 0.0;
+    let mut weighted_cpu_den = 0.0;
+    let mut plain_cpu = Vec::new();
+    for card in visible_cards {
+        if let Some(cpu) = card.cpu_pct {
+            plain_cpu.push(cpu);
+            if let Some(cores) = card.cores.filter(|c| *c > 0) {
+                let weight = cores as f64;
+                weighted_cpu_num += cpu * weight;
+                weighted_cpu_den += weight;
+            }
+        }
+    }
+    let current_cpu = if weighted_cpu_den > 0.0 {
+        Some(round_1dp(weighted_cpu_num / weighted_cpu_den))
+    } else {
+        avg(&plain_cpu)
+    };
     let total_cores: u64 = visible_cards.iter().filter_map(|c| c.cores).sum();
     let total_mem_bytes: u64 = visible_cards.iter().filter_map(|c| c.mem_total_bytes).sum();
     let used_mem_bytes: u64 = visible_cards.iter().filter_map(|c| c.mem_used_bytes).sum();
@@ -1705,5 +1727,191 @@ mod tests {
         let store = HardwareTelemetryStore::from_path(Some(dir.join("ring.json")));
         store.flush_now(1_000_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ring_keeps_50s_gap_and_throttles_20s_gap() {
+        let now = 2_000_000_000_000_i64;
+        let store = HardwareTelemetryStore::from_path(None);
+        store.record_samples(
+            &[
+                (
+                    "n252",
+                    TelemetrySample {
+                        at_ms: now - 120_000,
+                        cpu_pct: Some(10.0),
+                        ..TelemetrySample::default()
+                    },
+                ),
+                (
+                    "n252",
+                    TelemetrySample {
+                        at_ms: now - 100_000, // 20s gap -> throttled
+                        cpu_pct: Some(99.0),
+                        ..TelemetrySample::default()
+                    },
+                ),
+                (
+                    "n252",
+                    TelemetrySample {
+                        at_ms: now - 70_000, // 50s after -120s -> kept
+                        cpu_pct: Some(20.0),
+                        ..TelemetrySample::default()
+                    },
+                ),
+            ],
+            now,
+        );
+        let snap = store.snapshot_samples(now - 200_000, now, Some("n252"));
+        let cpus: Vec<_> = snap["n252"].iter().map(|s| s.cpu_pct).collect();
+        assert_eq!(cpus, vec![Some(10.0), Some(20.0)]);
+    }
+
+    #[test]
+    fn proc_stat_excludes_guest_columns_and_summary_weights_cpu_by_cores() {
+        // 10-column Linux /proc/stat: guest (col 9 = 80) and guest_nice (col 10 = 5)
+        // must not be double-counted into total.
+        assert_eq!(
+            parse_proc_stat_cpu(
+                "cpu  100 10 50 800 40 0 0 0 80 5\ncpu0 50 5 25 400 20 0 0 0 40 2\n",
+            ),
+            Some((1000, 840))
+        );
+        assert_eq!(
+            compute_proc_stat_delta((1000, 800), (1200, 920)),
+            Some(40.0)
+        );
+        assert_eq!(compute_proc_stat_delta((1000, 800), (1000, 800)), None);
+
+        let mut small = card_from_v1(&sample_v1("vultr"), 1_000_000, 30_000, 20, None);
+        small.kind = "relay";
+        small.cores = Some(1);
+        small.cpu_pct = Some(100.0);
+        let mut big = card_from_v1(&sample_v1("n252"), 1_000_000, 30_000, 20, None);
+        big.cores = Some(192);
+        big.cpu_pct = Some(10.0);
+        let cards = [small, big];
+        let visible: Vec<&NodeHardwareCard> = cards.iter().collect();
+        // (100*1 + 10*192) / 193 = 10.466... -> 10.5 (not unweighted 55.0).
+        assert_eq!(
+            compute_summary(&cards, &[], &visible)["current_cpu_pct"],
+            json!(10.5)
+        );
+
+        // When no cards report cores, fall back to unweighted average.
+        let mut a = card_from_v1(&sample_v1("a"), 1_000_000, 30_000, 20, None);
+        a.cores = None;
+        a.cpu_pct = Some(100.0);
+        let mut b = card_from_v1(&sample_v1("b"), 1_000_000, 30_000, 20, None);
+        b.cores = None;
+        b.cpu_pct = Some(10.0);
+        let no_core_cards = [a, b];
+        let no_core_visible: Vec<&NodeHardwareCard> = no_core_cards.iter().collect();
+        assert_eq!(
+            compute_summary(&no_core_cards, &[], &no_core_visible)["current_cpu_pct"],
+            json!(55.0)
+        );
+    }
+
+    #[test]
+    fn pressure_episode_sustain_and_relay_disk_pressure() {
+        let store = HardwareTelemetryStore::from_path(None);
+        let now = 2_000_000_000_000_i64;
+        let host = |at_ms: i64, mem_used_pct: f64| LocalHostSnapshot {
+            at_ms,
+            arch: "x86_64".into(),
+            os: "linux".into(),
+            cores: Some(4),
+            load1: Some(1.0),
+            cpu_pct: Some(10.0),
+            mem_total_bytes: Some(1000),
+            mem_available_bytes: Some(50),
+            mem_used_bytes: Some(950),
+            mem_used_pct: Some(mem_used_pct),
+            disk_total_bytes: None,
+            disk_free_bytes: None,
+            disks: Vec::new(),
+        };
+        let pressure = |at: i64| {
+            build_hardware_payload("window=1h", at, &store, None).expect("payload")["nodes"][0]
+                ["pressure"]
+                .clone()
+        };
+
+        store.set_latest_host(host(now, 95.0));
+        assert_eq!(
+            pressure(now),
+            json!([{ "kind": "memory", "severe_since_ms": null }]),
+            "severe before any tick: start unknown"
+        );
+        assert_eq!(pressure(now + 1), pressure(now), "a GET opens no episode");
+
+        let tick = |at: i64, pct: f64| {
+            store.set_latest_host(host(at, pct));
+            store.advance_episodes(&[card_from_local_host(&host(at, pct))], at);
+        };
+        tick(now, 95.0);
+        tick(now + 60_000, 96.0);
+        assert_eq!(
+            pressure(now + 60_000),
+            json!([{ "kind": "memory", "severe_since_ms": now }])
+        );
+        tick(now + 120_000, 50.0);
+        assert_eq!(pressure(now + 120_000), json!([]));
+        // 91% memory requires 2 consecutive ticks, backdating severe_since_ms to tick 1.
+        tick(now + 180_000, 91.0);
+        assert_eq!(pressure(now + 180_000), json!([]));
+        tick(now + 240_000, 91.0);
+        assert_eq!(
+            pressure(now + 240_000),
+            json!([{ "kind": "memory", "severe_since_ms": now + 180_000 }]),
+            "a relapse opens after sustain with tick 1 as start"
+        );
+        // A card not seen for over two minutes shows no pressure.
+        assert_eq!(pressure(now + 240_000 + 121_000), json!([]));
+
+        // Relay host with full root disk triggers immediate emergency disk pressure.
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-hw-relay-disk-pressure-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join("vultr.json"),
+            json!({
+                "name": "vultr",
+                "at_ms": now - 30_000,
+                "arch": "x86_64",
+                "os": "linux",
+                "cores": 1,
+                "cpu_pct": 12.0,
+                "mem_total_bytes": 1000,
+                "mem_available_bytes": 500,
+                "disk_total_bytes": 1000,
+                "disk_free_bytes": 40
+            })
+            .to_string(),
+        )
+        .expect("write relay snapshot");
+
+        let mut cards = Vec::new();
+        super::super::hardware_extra::apply_extra_hosts_dir(&mut cards, &dir, now);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].disks.len(), 1);
+        assert_eq!(cards[0].disks[0].used_pct, 96);
+
+        let relay_store = HardwareTelemetryStore::from_path(None);
+        assert_eq!(
+            serde_json::to_value(relay_store.pressure_of(&cards[0], now)).expect("json"),
+            json!([{ "kind": "disk", "severe_since_ms": null }])
+        );
+        relay_store.advance_episodes(&cards, now);
+        assert_eq!(
+            serde_json::to_value(relay_store.pressure_of(&cards[0], now)).expect("json"),
+            json!([{ "kind": "disk", "severe_since_ms": now }])
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
