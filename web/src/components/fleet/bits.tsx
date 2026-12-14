@@ -7,49 +7,50 @@ import type { FleetAgent, FleetState, Role } from "../../fleet";
 import { ROLE_LABEL, jobsText, judgeKind, onOwnJob, percent, sessionState } from "../../fleet";
 import { currentToolText } from "../../home";
 import type { StatusWords } from "../../agentStatus";
-import { StateBadge, StateDot } from "../StateDot";
-import { FOCUS_RING, cx, tr, useLocale } from "../ui";
+import {
+  CAPS_LABEL,
+  FOCUS_RING,
+  ProgressBar,
+  StateBadge,
+  StateDot,
+  TONE_CHIP,
+  TONE_DOT,
+  cx,
+  useLocale,
+  type Tone,
+} from "../ui";
 
-/** Who decided a state. Jev (the model) is violet; the rules are neutral. */
-export function JudgeBadge({
-  judge,
-  compact = false,
-}: {
-  judge: string | null | undefined;
-  compact?: boolean;
-}) {
-  const { locale } = useLocale();
-  const kind = judgeKind(judge);
-  const style = {
-    jev: {
-      className: "bg-judge-tint text-jev ring-jev/30",
-      icon: <Sparkles size={11} />,
-      label: "Jev",
-      title: tr(locale, "由模型判断（Jev）给出", "Decided by Jev, the model judge"),
-    },
-    rules: {
-      className: "bg-muted text-muted-foreground ring-surface-border",
-      icon: <ListChecks size={11} />,
-      label: tr(locale, "规则", "Rules"),
-      title: tr(locale, "由确定性规则判定", "Settled by the deterministic rules"),
-    },
-    other: {
-      className: "bg-transparent text-faint-foreground ring-surface-border",
-      icon: null,
-      label: judge || "—",
-      title: judge ? `${tr(locale, "判断方", "Judge")}: ${judge}` : tr(locale, "尚无判断", "No judgement yet"),
-    },
-  }[kind];
+const PILL =
+  "inline-flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-micro font-medium ring-1 ring-inset";
+
+export function JudgeBadge(p: { judge: string | null | undefined; compact?: boolean }) {
+  const { t } = useLocale();
+  const kind = judgeKind(p.judge);
+  const style =
+    kind === "jev"
+      ? {
+          cls: "bg-judge-tint text-jev ring-jev/30",
+          icon: <Sparkles size={11} />,
+          label: "Jev",
+          title: t("由模型判断（Jev）给出", "Decided by Jev, the model judge"),
+        }
+      : kind === "rules"
+        ? {
+            cls: "bg-muted text-muted-foreground ring-surface-border",
+            icon: <ListChecks size={11} />,
+            label: t("规则", "Rules"),
+            title: t("由确定性规则判定", "Settled by the deterministic rules"),
+          }
+        : {
+            cls: "bg-transparent text-faint-foreground ring-surface-border",
+            icon: null,
+            label: p.judge || "—",
+            title: p.judge ? `${t("判断方", "Judge")}: ${p.judge}` : t("尚无判断", "No judgement yet"),
+          };
   return (
-    <span
-      title={style.title}
-      className={cx(
-        "inline-flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-micro font-medium ring-1 ring-inset",
-        style.className,
-      )}
-    >
+    <span title={style.title} className={cx(PILL, style.cls)}>
       {style.icon}
-      {!compact || !style.icon ? style.label : null}
+      {!p.compact || !style.icon ? style.label : null}
     </span>
   );
 }
@@ -59,19 +60,15 @@ const ROLE_STYLE: Record<Role, string> = {
   worker: "bg-muted text-muted-foreground ring-surface-border",
   rsi: "bg-chart-line/[0.06] text-muted-foreground ring-surface-border",
 };
-
-const ROLE_ZH: Record<Role, string> = {
-  supervisor: "主控",
-  worker: "工作者",
-  rsi: "RSI",
-};
+const ROLE_ZH: Record<Role, string> = { supervisor: "主控", worker: "工作者", rsi: "RSI" };
 
 export function RoleBadge({ role }: { role: Role }) {
   const { locale } = useLocale();
   return (
     <span
       className={cx(
-        "inline-flex h-[18px] shrink-0 items-center rounded px-1.5 text-micro font-medium uppercase tracking-[0.06em] ring-1 ring-inset",
+        "inline-flex h-[18px] shrink-0 items-center rounded px-1.5 text-micro font-medium",
+        "uppercase tracking-[0.06em] ring-1 ring-inset",
         ROLE_STYLE[role],
       )}
     >
@@ -80,84 +77,42 @@ export function RoleBadge({ role }: { role: Role }) {
   );
 }
 
-export function FleetStateBadge({
-  state,
-  size,
-  pulse,
-}: {
+export const FleetStateBadge = (props: {
   state: FleetState;
   size?: "sm" | "md";
   pulse?: boolean;
-}) {
-  return <StateBadge state={sessionState(state)} size={size} pulse={pulse} />;
-}
+}) => <StateBadge state={sessionState(props.state)} size={props.size} pulse={props.pulse} />;
 
-export function FleetStateDot({
-  state,
-  size,
-  pulse,
-}: {
+export const FleetStateDot = (props: {
   state: FleetState;
   size?: "sm" | "md";
   pulse?: boolean;
-}) {
-  return <StateDot state={sessionState(state)} size={size} pulse={pulse} />;
-}
+}) => <StateDot state={sessionState(props.state)} size={props.size} pulse={props.pulse} />;
 
-const STATUS_TONE: Record<StatusWords["tone"], { badge: string; dot: string }> = {
-  success: {
-    badge: "bg-ok-tint text-success ring-success/25",
-    dot: "bg-success",
-  },
-  info: {
-    badge: "bg-info-tint text-info ring-info/25",
-    dot: "bg-info",
-  },
-  warning: {
-    badge: "bg-wait-tint text-warning ring-warning/25",
-    dot: "bg-warning",
-  },
-  muted: {
-    badge: "bg-muted text-muted-foreground ring-surface-border",
-    dot: "bg-muted-foreground",
-  },
+const STATUS_MAP: Record<StatusWords["tone"], { tone: Tone; ring: string }> = {
+  success: { tone: "ok", ring: "ring-success/25" },
+  info: { tone: "info", ring: "ring-info/25" },
+  warning: { tone: "warn", ring: "ring-warning/25" },
+  muted: { tone: "idle", ring: "ring-surface-border" },
 };
 
-/** The agent's one status pill: one of the four labels in its tone
- * (agentStatus.ts `statusWords`), pulsing while it works; its reason and
- * next action are written beside it, never a second badge. */
-export function StatusPill({ words, pulse, title }: { words: StatusWords; pulse: boolean; title?: string }) {
-  const tone = STATUS_TONE[words.tone];
+export function StatusPill(p: { words: StatusWords; pulse: boolean; title?: string }) {
+  const { tone, ring } = STATUS_MAP[p.words.tone];
   return (
-    <span
-      title={title}
-      className={cx(
-        "inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-micro font-medium ring-1 ring-inset",
-        tone.badge,
-      )}
-    >
-      <span aria-hidden="true" className={cx("size-1.5 rounded-full", tone.dot, pulse && "animate-spawn-pulse")} />
-      {words.label}
+    <span title={p.title} className={cx(PILL, "rounded", TONE_CHIP[tone], ring)}>
+      <span
+        aria-hidden="true"
+        className={cx("size-1.5 rounded-full", TONE_DOT[tone], p.pulse && "animate-spawn-pulse")}
+      />
+      {p.words.label}
     </span>
   );
 }
 
-/**
- * A 0..1 risk score as a short bar. It turns amber past one half and red
- * past four fifths, because the score only matters when it is high.
- */
-export function Meter({
-  label,
-  value,
-  className,
-}: {
-  label: ReactNode;
-  value: number | null;
-  className?: string;
-}) {
-  const fraction = value == null ? 0 : Math.max(0, Math.min(1, value));
+export function Meter(p: { label: ReactNode; value: number | null; className?: string }) {
+  const fraction = p.value == null ? 0 : Math.max(0, Math.min(1, p.value));
   const tone =
-    value == null
+    p.value == null
       ? "bg-faint-foreground"
       : fraction >= 0.8
         ? "bg-destructive"
@@ -165,100 +120,45 @@ export function Meter({
           ? "bg-warning"
           : "bg-muted-foreground";
   return (
-    <div className={cx("min-w-0", className)}>
+    <div className={cx("min-w-0", p.className)}>
       <div className="flex items-baseline justify-between gap-2 text-caption">
-        <span className="text-muted-foreground">{label}</span>
-        <span className="tnum font-medium text-foreground">
-          {percent(value)}
-        </span>
+        <span className="text-muted-foreground">{p.label}</span>
+        <span className="tnum font-medium text-foreground">{percent(p.value)}</span>
       </div>
-      <div className="mt-1 h-1 overflow-hidden rounded-full bg-muted">
-        <div
-          className={cx("h-full rounded-full", tone)}
-          style={{ width: `${fraction * 100}%` }}
-        />
-      </div>
+      <ProgressBar pct={fraction * 100} fillClass={tone} trackClass="mt-1 h-1 bg-muted" />
     </div>
   );
 }
 
-/** Small label/value pair for dense fact rows. */
-export function Fact({
-  label,
-  children,
-  mono = false,
-  className,
-}: {
-  label: ReactNode;
-  children: ReactNode;
-  mono?: boolean;
-  className?: string;
-}) {
-  return (
-    <div className={cx("min-w-0", className)}>
-      <div className="text-micro text-faint-foreground">{label}</div>
-      <div
-        className={cx(
-          "truncate text-caption text-foreground",
-          mono && "font-mono",
-        )}
-      >
-        {children}
-      </div>
-    </div>
-  );
-}
+export const Fact = (p: { label: ReactNode; children: ReactNode; mono?: boolean; className?: string }) => (
+  <div className={cx("min-w-0", p.className)}>
+    <div className="text-micro text-faint-foreground">{p.label}</div>
+    <div className={cx("truncate text-caption text-foreground", p.mono && "font-mono")}>{p.children}</div>
+  </div>
+);
 
-/** Uppercase section label used inside cards. */
-export function SectionLabel({
-  children,
-  trailing,
-}: {
-  children: ReactNode;
-  trailing?: ReactNode;
-}) {
-  return (
-    <div className="flex items-center gap-2 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
-      {children}
-      {trailing && (
-        <span className="ml-auto normal-case tracking-normal">{trailing}</span>
-      )}
-    </div>
-  );
-}
+export const SectionLabel = (p: { children: ReactNode; trailing?: ReactNode }) => (
+  <div className={cx("flex items-center gap-2", CAPS_LABEL)}>
+    {p.children}
+    {p.trailing && <span className="ml-auto normal-case tracking-normal">{p.trailing}</span>}
+  </div>
+);
 
-/** One line for "what is it doing right now": its open tool; else, when the
- * rules judged it waiting at its prompt on a background job of its own, that
- * job and its age (`job`); else its latest event. */
-export function doingNow(agent: FleetAgent): {
-  label: string;
-  tool: boolean;
-  job: boolean;
-  at: number | null;
-} {
-  const activity = agent.activity;
+export function doingNow(agent: FleetAgent): { label: string; tool: boolean; job: boolean; at: number | null } {
+  const { activity } = agent;
   const tool = currentToolText(activity);
-  if (tool) {
-    return { label: tool, tool: true, job: false, at: activity.last_event_at_ms };
-  }
+  if (tool) return { label: tool, tool: true, job: false, at: activity.last_event_at_ms };
   const jobs = onOwnJob(agent) ? jobsText(activity.jobs) : null;
-  if (jobs) {
-    return { label: `background job: ${jobs}`, tool: false, job: true, at: activity.last_event_at_ms };
-  }
-  return {
-    label: activity.last_event_name ?? "—",
-    tool: false,
-    job: false,
-    at: activity.last_event_at_ms,
-  };
+  if (jobs) return { label: `background job: ${jobs}`, tool: false, job: true, at: activity.last_event_at_ms };
+  return { label: activity.last_event_name ?? "—", tool: false, job: false, at: activity.last_event_at_ms };
 }
 
-/** The icon of "doing now": a tool, or a background job. */
-export function DoingIcon({ now, size = 12 }: { now: { tool: boolean; job: boolean }; size?: number }) {
-  if (now.tool) return <Wrench size={size} className="shrink-0 text-success" />;
-  if (now.job) return <Hourglass size={size} className="shrink-0 text-success" />;
-  return null;
-}
+export const DoingIcon = (p: { now: { tool: boolean; job: boolean }; size?: number }) =>
+  p.now.tool ? (
+    <Wrench size={p.size ?? 12} className="shrink-0 text-success" />
+  ) : p.now.job ? (
+    <Hourglass size={p.size ?? 12} className="shrink-0 text-success" />
+  ) : null;
 
 export function PrincipalBadge({ principal }: { principal: string }) {
   const { locale } = useLocale();
@@ -269,20 +169,14 @@ export function PrincipalBadge({ principal }: { principal: string }) {
         ? "bg-foreground/[0.07] text-foreground ring-border-strong"
         : "bg-muted text-muted-foreground ring-surface-border";
   return (
-    <span
-      title={principal}
-      className={cx(
-        "inline-flex h-5 shrink-0 items-center rounded-md px-1.5 text-micro font-medium ring-1 ring-inset",
-        cls,
-      )}
-    >
+    <span title={principal} className={cx(PILL, cls)}>
       {principalWords(principal, locale)}
     </span>
   );
 }
 
 export function CopyIds({ agentId, sessionId }: { agentId: string; sessionId: string }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
   const ids = [agentId, sessionId].filter(Boolean).join(" ");
   return (
@@ -297,12 +191,13 @@ export function CopyIds({ agentId, sessionId }: { agentId: string; sessionId: st
         }
         title={
           copied === "failed"
-            ? tr(locale, `复制失败，请手动选择：${ids}`, `Could not copy; select them: ${ids}`)
-            : tr(locale, `复制 ID：${ids}`, `Copy the ids: ${ids}`)
+            ? t(`复制失败，请手动选择：${ids}`, `Could not copy; select them: ${ids}`)
+            : t(`复制 ID：${ids}`, `Copy the ids: ${ids}`)
         }
-        aria-label={tr(locale, "复制 Agent 与会话 ID", "Copy the agent and session ids")}
+        aria-label={t("复制 Agent 与会话 ID", "Copy the agent and session ids")}
         className={cx(
-          "inline-flex h-6 shrink-0 items-center gap-1 rounded-chip px-1 text-micro text-faint-foreground hover:bg-surface-hover hover:text-foreground",
+          "inline-flex h-6 shrink-0 items-center gap-1 rounded-chip px-1 text-micro",
+          "text-faint-foreground hover:bg-surface-hover hover:text-foreground",
           FOCUS_RING,
         )}
       >
@@ -311,11 +206,10 @@ export function CopyIds({ agentId, sessionId }: { agentId: string; sessionId: st
         ) : (
           <Copy size={11} aria-hidden="true" />
         )}
-        {copied === "copied" ? (
-          <span>{tr(locale, "已复制", "Copied")}</span>
-        ) : copied === "failed" ? (
-          <span className="text-destructive">{tr(locale, "未复制", "Not copied")}</span>
-        ) : null}
+        {copied === "copied" && <span>{t("已复制", "Copied")}</span>}
+        {copied === "failed" && (
+          <span className="text-destructive">{t("未复制", "Not copied")}</span>
+        )}
       </button>
     </span>
   );

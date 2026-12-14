@@ -1,6 +1,3 @@
-// A live list's misclick guard: a row that moved (or arrived) with no input of
-// the owner's just before swallows a press within MOVED_ROW_PRESS_DELAY_MS,
-// with its click, so a poll's reorder never turns into the wrong row's click.
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 
 export const MOVED_ROW_PRESS_DELAY_MS = 500;
@@ -8,7 +5,6 @@ export const OWN_INPUT_WINDOW_MS = 500;
 
 const FOLLOW_UPS = ["click", "auxclick", "dblclick", "contextmenu"] as const;
 
-/** `measure` reads the rows' `offsetTop`s; call it after every layout. */
 export type ShiftGuard = { measure(): void; dispose(): void };
 
 export function createShiftGuard(list: HTMLElement, clock: () => number = Date.now): ShiftGuard {
@@ -23,7 +19,6 @@ export function createShiftGuard(list: HTMLElement, clock: () => number = Date.n
     e.preventDefault();
     e.stopImmediatePropagation();
   };
-  // Typing into a field is not the owner's move; Enter, a shortcut or j/k is.
   const onKey = (e: KeyboardEvent) => {
     const el = e.target as HTMLElement | null;
     const typing = Boolean(el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName ?? "")));
@@ -40,8 +35,6 @@ export function createShiftGuard(list: HTMLElement, clock: () => number = Date.n
     blocked.clear();
     lastOwnInputAt = clock();
   };
-  // A touch's click comes a task after pointerup: release on that click, or
-  // soon after a press that never clicks (a scroll's pointercancel).
   const onPointerEnd = (e: PointerEvent) => {
     if (blocked.has(e.pointerId)) setTimeout(() => blocked.delete(e.pointerId), MOVED_ROW_PRESS_DELAY_MS);
   };
@@ -78,8 +71,6 @@ export function createShiftGuard(list: HTMLElement, clock: () => number = Date.n
   };
 }
 
-/** Guard the list `listRef` points at; `commitKey` changes whenever its
- * rows may have moved (their keys in order, say). */
 export function useShiftGuard(listRef: RefObject<HTMLElement | null>, commitKey: string): void {
   const held = useRef<{ list: HTMLElement; guard: ShiftGuard } | null>(null);
   useLayoutEffect(() => {

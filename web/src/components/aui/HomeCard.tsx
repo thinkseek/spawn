@@ -6,26 +6,18 @@ import { Card, CardHeader, Loading, Skeleton } from "./kit";
  * of the title line (a count, a toggle), then its content. `id` lands on the
  * card section so in-page anchors (the System Status `#action-required`
  * pill) can scroll to it. */
-export function HomeCard({
-  icon,
-  title,
-  meta,
-  id,
-  children,
-}: {
+export const HomeCard = (p: {
   icon?: ReactNode;
   title: ReactNode;
   meta?: ReactNode;
   id?: string;
   children: ReactNode;
-}) {
-  return (
-    <Card as="section" id={id}>
-      <CardHeader titleAs="h2" icon={icon} title={title} action={meta || undefined} />
-      {children}
-    </Card>
-  );
-}
+}) => (
+  <Card as="section" id={p.id}>
+    <CardHeader titleAs="h2" icon={p.icon} title={p.title} action={p.meta || undefined} />
+    {p.children}
+  </Card>
+);
 
 /** A block still loading: the kit's skeletons, in the shape of a few lines. */
 export function LoadingLines({ label, lines = 3 }: { label: string; lines?: number }) {

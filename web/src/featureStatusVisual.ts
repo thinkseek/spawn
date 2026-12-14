@@ -1,4 +1,5 @@
 import {
+  FEATURE_TRUTH_KINDS,
   emptySingleTruthCounts,
   featureTitle,
   type EvidenceBaseline,
@@ -120,21 +121,20 @@ export const evidenceGapNextStep = (
     ? EVIDENCE_GAP_TEXT[cause].nextZh
     : serverNextStep?.trim() || EVIDENCE_GAP_TEXT[cause].nextEn;
 
+const TTL_LABEL: Record<string, readonly [zh: string, en: string]> = {
+  expired: ["签核过期", "expired"],
+  missing_timestamp: ["缺签发时间", "no timestamp"],
+  rollback_grace: ["回滚宽限", "rollback grace"],
+};
+
 export function baselineTtlLabel(
   baseline: Pick<EvidenceBaseline, "signed" | "ttl_state">,
   locale: FeatureLocale,
 ): string {
-  const zh = locale === "zh";
-  switch (baseline.ttl_state) {
-    case "expired":
-      return zh ? "签核过期" : "expired";
-    case "missing_timestamp":
-      return zh ? "缺签发时间" : "no timestamp";
-    case "rollback_grace":
-      return zh ? "回滚宽限" : "rollback grace";
-    default:
-      return baseline.signed ? (zh ? "已签核" : "signed") : zh ? "未签核" : "unsigned";
-  }
+  const idx = locale === "zh" ? 0 : 1;
+  const known = baseline.ttl_state ? TTL_LABEL[baseline.ttl_state] : undefined;
+  if (known) return known[idx];
+  return (baseline.signed ? ["已签核", "signed"] : ["未签核", "unsigned"])[idx];
 }
 
 export function humanizeTruthReason(reason: string, locale: FeatureLocale): string {
@@ -167,14 +167,12 @@ function dominantUnprovenReason(features: ReadonlyArray<Feature>): string | null
   return top;
 }
 
+const truthTotal = (c: SingleTruthCounts): number =>
+  c.live + c.verified + c.unproven + c.unverified_live_drift + c.undefined;
+
 export function deriveMissionStatusSummary(mission: FeatureMission) {
   const counts = mission.graph.single_truth_counts;
-  const total =
-    counts.live +
-    counts.verified +
-    counts.unproven +
-    counts.unverified_live_drift +
-    counts.undefined;
+  const total = truthTotal(counts);
   const denom = Math.max(total, 1);
   const livePct = total > 0 ? Math.round((counts.live / denom) * 100) : 0;
   const verifiedPlusLivePct =
@@ -382,25 +380,11 @@ export function directDependencyRoles(selectedId: string | null, relationIndex: 
 }
 
 export function truthSegmentWidths(counts: SingleTruthCounts): TruthBarSegment[] {
-  const total =
-    counts.live +
-    counts.verified +
-    counts.unproven +
-    counts.unverified_live_drift +
-    counts.undefined;
+  const total = truthTotal(counts);
   if (total <= 0) return [];
-  const kinds: FeatureTruthKind[] = [
-    "live",
-    "verified",
-    "unproven",
-    "unverified_live_drift",
-    "undefined",
-  ];
-  return kinds
-    .filter((kind) => counts[kind] > 0)
-    .map((kind) => ({
-      kind,
-      count: counts[kind],
-      pct: Math.round((counts[kind] / total) * 1000) / 10,
-    }));
+  return FEATURE_TRUTH_KINDS.filter((kind) => counts[kind] > 0).map((kind) => ({
+    kind,
+    count: counts[kind],
+    pct: Math.round((counts[kind] / total) * 1000) / 10,
+  }));
 }

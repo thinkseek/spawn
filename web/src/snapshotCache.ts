@@ -1,12 +1,18 @@
-// Safe browser localStorage persistence (sessionStorage where there is none)
-// for read-only dashboard snapshots and their ETags, so a revisit paints every
-// main view at once (never stored in Service Worker Cache Storage, never
-// stores raw serve tokens). Pure apart from the injected Storage interface so
-// Node tests exercise every quota, expiration, and token-scope guard directly.
+// Browser localStorage/sessionStorage persistence for read-only dashboard snapshots and ETags.
+import { isRecord, readOptionalNumber, readOptionalText } from "./wire.ts";
+
+export function scopeHash(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x050c5d1f;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193);
+    h2 = Math.imul(h2 ^ ((code + i) & 0xffff), 0x01000193);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
 
 export const SNAPSHOT_PREFIX = "spawn.snap.v1:";
-
-/** Read-only endpoints safe to hydrate across reloads and revisits. */
 export const SNAPSHOT_PATHS: ReadonlyArray<string> = [
   "/api/home",
   "/api/overview",
@@ -28,12 +34,7 @@ export const SNAPSHOT_PATHS: ReadonlyArray<string> = [
   "/api/core-lines",
   "/api/grading",
 ];
-
-/** Skip individual entries larger than ~900 KB to stay comfortably inside quota. */
 export const MAX_ENTRY_CHARS = 900_000;
-
-/** Discard snapshots older than a day instead of hydrating stale state (a
- * hydrated copy is revalidated by its ETag at once). */
 export const MAX_SNAPSHOT_AGE_MS = 24 * 60 * 60_000;
 
 export interface SnapshotEntry {
@@ -53,8 +54,6 @@ export interface SnapshotStorageLike {
 
 const SNAPSHOT_ALLOWED = new Set<string>(SNAPSHOT_PATHS);
 
-/** Where snapshots persist: `localStorage`, else `sessionStorage` (a
- * browser that refuses the first), else nowhere. */
 export function snapshotStorage(): SnapshotStorageLike | null {
   if (typeof window === "undefined") return null;
   for (const pick of [() => window.localStorage, () => window.sessionStorage]) {
@@ -62,48 +61,36 @@ export function snapshotStorage(): SnapshotStorageLike | null {
       const storage = pick();
       if (storage) return storage;
     } catch {
-      // Refused (privacy mode, sandboxed frame): try the next.
+      /* privacy mode or sandboxed frame */
     }
   }
   return null;
 }
 
-export function isSnapshotAllowed(url: string): boolean {
-  return SNAPSHOT_ALLOWED.has(url);
-}
+export const isSnapshotAllowed = (url: string): boolean => SNAPSHOT_ALLOWED.has(url);
 
-/** Non-reversible 64-bit hex scope fingerprint derived from the active credential
- * (separates tokenless loopback and distinct tokens without storing any secret). */
-export function tokenScope(token: string | null): string {
-  const input = token === null ? "open" : `tok:${token}`;
-  let h1 = 0x811c9dc5;
-  let h2 = 0x050c5d1f;
-  for (let i = 0; i < input.length; i += 1) {
-    const code = input.charCodeAt(i);
-    h1 ^= code;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= (code + i) & 0xffff;
-    h2 = Math.imul(h2, 0x01000193);
+export const tokenScope = (token: string | null): string =>
+  scopeHash(token === null ? "open" : `tok:${token}`);
+
+const storageKey = (scope: string, url: string): string => `${SNAPSHOT_PREFIX}${scope}:${url}`;
+
+const tryRemove = (storage: SnapshotStorageLike, key: string) => {
+  try {
+    storage.removeItem(key);
+  } catch {
+    /* ignore storage deletion errors */
   }
-  const hi = (h1 >>> 0).toString(16).padStart(8, "0");
-  const lo = (h2 >>> 0).toString(16).padStart(8, "0");
-  return `${hi}${lo}`;
-}
-
-function storageKey(scope: string, url: string): string {
-  return `${SNAPSHOT_PREFIX}${scope}:${url}`;
-}
+};
 
 function listSnapshotKeys(storage: SnapshotStorageLike): string[] {
   const keys: string[] = [];
   for (let i = 0; i < storage.length; i += 1) {
     const k = storage.key(i);
-    if (k !== null && k.startsWith(SNAPSHOT_PREFIX)) keys.push(k);
+    if (k?.startsWith(SNAPSHOT_PREFIX)) keys.push(k);
   }
   return keys;
 }
 
-/** Load valid snapshots matching `scope`, removing expired or foreign-scope entries. */
 export function loadSnapshots(
   storage: SnapshotStorageLike | null | undefined,
   scope: string,
@@ -120,56 +107,39 @@ export function loadSnapshots(
   }
   for (const key of keys) {
     if (!key.startsWith(prefixForScope)) {
-      try {
-        storage.removeItem(key);
-      } catch {
-        // Ignore storage deletion errors.
-      }
+      tryRemove(storage, key);
       continue;
     }
     try {
       const rawText = storage.getItem(key);
-      if (!rawText) {
-        storage.removeItem(key);
+      const parsed: unknown = rawText ? JSON.parse(rawText) : null;
+      if (!isRecord(parsed)) {
+        tryRemove(storage, key);
         continue;
       }
-      const parsed: unknown = JSON.parse(rawText);
-      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-        storage.removeItem(key);
-        continue;
-      }
-      const record = parsed as Record<string, unknown>;
-      const url = typeof record.url === "string" ? record.url : null;
-      const etag = typeof record.etag === "string" && record.etag.length > 0 ? record.etag : null;
-      const savedAtMs =
-        typeof record.savedAtMs === "number" && Number.isFinite(record.savedAtMs)
-          ? record.savedAtMs
-          : null;
+      const url = typeof parsed.url === "string" ? parsed.url : null;
+      const etag = readOptionalText(parsed.etag);
+      const savedAtMs = readOptionalNumber(parsed.savedAtMs);
       const age = savedAtMs === null ? Infinity : now - savedAtMs;
       if (
         url === null ||
         !isSnapshotAllowed(url) ||
         etag === null ||
-        !("raw" in record) ||
+        !("raw" in parsed) ||
         age > MAX_SNAPSHOT_AGE_MS ||
         age < -60_000
       ) {
-        storage.removeItem(key);
+        tryRemove(storage, key);
         continue;
       }
-      loaded.push({ url, etag, raw: record.raw, savedAtMs: savedAtMs as number });
+      loaded.push({ url, etag, raw: parsed.raw, savedAtMs: savedAtMs as number });
     } catch {
-      try {
-        storage.removeItem(key);
-      } catch {
-        // Ignore storage deletion errors.
-      }
+      tryRemove(storage, key);
     }
   }
   return loaded;
 }
 
-/** Persist one allowlisted snapshot under `scope`, failing closed on oversized values or quota errors. */
 export function saveSnapshot(
   storage: SnapshotStorageLike | null | undefined,
   scope: string,
@@ -189,32 +159,19 @@ export function saveSnapshot(
   }
 }
 
-/** Remove one allowlisted snapshot for `(scope, url)` (e.g. malformed payload eviction). */
 export function removeSnapshot(
   storage: SnapshotStorageLike | null | undefined,
   scope: string,
   url: string,
 ): void {
-  if (!storage || !isSnapshotAllowed(url)) return;
-  try {
-    storage.removeItem(storageKey(scope, url));
-  } catch {
-    // Ignore storage removal errors.
-  }
+  if (storage && isSnapshotAllowed(url)) tryRemove(storage, storageKey(scope, url));
 }
 
-/** Remove all cached Spawn snapshots from `storage` (e.g. on sign-out or 401). */
 export function clearSnapshots(storage: SnapshotStorageLike | null | undefined): void {
   if (!storage) return;
   try {
-    for (const key of listSnapshotKeys(storage)) {
-      try {
-        storage.removeItem(key);
-      } catch {
-        // Ignore individual removal errors.
-      }
-    }
+    for (const key of listSnapshotKeys(storage)) tryRemove(storage, key);
   } catch {
-    // Ignore storage enumeration errors.
+    /* ignore storage enumeration errors */
   }
 }

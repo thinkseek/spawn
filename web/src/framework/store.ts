@@ -365,6 +365,36 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     }
   }
 
+  private canRun(entry: Entry<TTopic>): boolean {
+    return !this.disposed && !this.suspended && entry.refcount > 0;
+  }
+
+  private removeTopicUrl(topic: TTopic, url: string): void {
+    const urls = this.topicIndex.get(topic);
+    urls?.delete(url);
+    if (urls?.size === 0) this.topicIndex.delete(topic);
+  }
+
+  private stopEntry(entry: Entry<TTopic>, clearPending = false): void {
+    this.clearPollTimer(entry);
+    this.clearInvalidationTimer(entry);
+    if (clearPending) entry.pendingInvalidation = false;
+    for (const c of entry.controllers) c.abort();
+    entry.controllers.clear();
+  }
+
+  private clearMutations(entry: Entry<TTopic>): void {
+    for (const m of entry.mutations) this.mutationsById.delete(m.id);
+    entry.mutations = [];
+  }
+
+  private resyncPollCadence(entry: Entry<TTopic>, changed: boolean): void {
+    if (changed && this.canRun(entry) && entry.pollTimer !== undefined) {
+      this.clearPollTimer(entry);
+      this.schedulePoll(entry);
+    }
+  }
+
   private applySpecUpdate<T>(entry: Entry<TTopic>, spec: ResourceSpec<T, TTopic>): void {
     const isLoad = typeof spec.load === "function";
     entry.load = isLoad ? (spec.load as (signal: AbortSignal) => Promise<unknown>) : null;
@@ -373,9 +403,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     const nextTopics = new Set<TTopic>(spec.topics ?? []);
     for (const t of [...entry.topics]) {
       if (nextTopics.has(t)) continue;
-      const urls = this.topicIndex.get(t);
-      urls?.delete(entry.url);
-      if (urls?.size === 0) this.topicIndex.delete(t);
+      this.removeTopicUrl(t, entry.url);
       entry.topics.delete(t);
     }
     const added = new Set<TTopic>();
@@ -396,16 +424,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     entry.intervalMs = nextInterval;
     entry.liveIntervalMs = nextLive;
     entry.hiddenIntervalMs = nextHidden;
-    if (
-      changed &&
-      !this.suspended &&
-      !this.disposed &&
-      entry.refcount > 0 &&
-      entry.pollTimer !== undefined
-    ) {
-      this.clearPollTimer(entry);
-      this.schedulePoll(entry);
-    }
+    this.resyncPollCadence(entry, changed);
   }
 
   private handleFor<T>(entry: Entry<TTopic>): ResourceHandle<T> {
@@ -468,10 +487,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     entry.refcount = Math.max(0, entry.refcount - 1);
     if (entry.refcount === 0) {
       entry.claimEpoch += 1;
-      this.clearPollTimer(entry);
-      this.clearInvalidationTimer(entry);
-      for (const c of entry.controllers) c.abort();
-      entry.controllers.clear();
+      this.stopEntry(entry);
       this.enforceCapacity();
     }
   }
@@ -512,7 +528,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   }
 
   private invalidateEntry(entry: Entry<TTopic>): void {
-    if (this.disposed || this.suspended || entry.refcount <= 0 || !this.visible) return;
+    if (!this.canRun(entry) || !this.visible) return;
     if (entry.activeRead?.fresh) {
       entry.pendingInvalidation = true;
       return;
@@ -524,8 +540,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         if (entry.invalidationTimer === undefined) {
           entry.invalidationTimer = this.setTimer(() => {
             entry.invalidationTimer = undefined;
-            if (!this.disposed && !this.suspended && this.visible && entry.refcount > 0)
-              this.invalidateEntry(entry);
+            if (this.canRun(entry) && this.visible) this.invalidateEntry(entry);
           }, gap - elapsed);
         }
         return;
@@ -583,10 +598,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     if (cadence.intervalMs !== undefined) entry.intervalMs = cadence.intervalMs;
     if (cadence.liveIntervalMs !== undefined) entry.liveIntervalMs = cadence.liveIntervalMs;
     if (cadence.hiddenIntervalMs !== undefined) entry.hiddenIntervalMs = cadence.hiddenIntervalMs;
-    if (!this.suspended && entry.refcount > 0 && entry.pollTimer !== undefined) {
-      this.clearPollTimer(entry);
-      this.schedulePoll(entry);
-    }
+    this.resyncPollCadence(entry, true);
   }
 
   applyOptimistic<T>(url: string, apply: (data: T) => T, options: { id?: string } = {}): string {
@@ -686,8 +698,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   rollbackAll(url?: string): void {
     for (const entry of this.entries.values()) {
       if ((url !== undefined && entry.url !== url) || entry.mutations.length === 0) continue;
-      for (const m of entry.mutations) this.mutationsById.delete(m.id);
-      entry.mutations = [];
+      this.clearMutations(entry);
       this.bump(entry);
     }
   }
@@ -695,13 +706,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const entry of this.entries.values()) {
-      this.clearPollTimer(entry);
-      this.clearInvalidationTimer(entry);
-      entry.pendingInvalidation = false;
-      for (const c of entry.controllers) c.abort();
-      entry.controllers.clear();
-    }
+    for (const entry of this.entries.values()) this.stopEntry(entry, true);
     this.listeners.clear();
   }
 
@@ -721,15 +726,10 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         hadPaintSeed;
 
       entry.readSeq += 1;
-      for (const c of entry.controllers) c.abort();
-      entry.controllers.clear();
+      this.stopEntry(entry, true);
       entry.activeRead = null;
-      entry.pendingInvalidation = false;
-      this.clearPollTimer(entry);
-      this.clearInvalidationTimer(entry);
       entry.lastInvalidationAt = null;
-      for (const m of entry.mutations) this.mutationsById.delete(m.id);
-      entry.mutations = [];
+      this.clearMutations(entry);
       entry.server = undefined;
       entry.hasServer = false;
       entry.etag = null;
@@ -741,7 +741,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       if (revalidate && entry.refcount > 0) {
         entry.pollTimer = this.setTimer(() => {
           entry.pollTimer = undefined;
-          if (!this.disposed && !this.suspended && entry.refcount > 0) this.kick(entry, true);
+          if (this.canRun(entry)) this.kick(entry, true);
         }, 0);
       }
     }
@@ -814,7 +814,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
 
   private schedulePoll(entry: Entry<TTopic>): void {
     this.clearPollTimer(entry);
-    if (this.disposed || this.suspended || entry.refcount <= 0) return;
+    if (!this.canRun(entry)) return;
     const delay = this.pollDelay(entry);
     if (delay === null) return;
     entry.pollTimer = this.setTimer(() => {
@@ -825,9 +825,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
 
   private rearmPollIfIdle(entry: Entry<TTopic>): void {
     if (
-      this.disposed ||
-      this.suspended ||
-      entry.refcount <= 0 ||
+      !this.canRun(entry) ||
       entry.pollTimer !== undefined ||
       entry.activeRead !== null ||
       entry.pendingInvalidation
@@ -852,27 +850,18 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   }
 
   private evictEntry(entry: Entry<TTopic>): void {
-    this.clearPollTimer(entry);
-    this.clearInvalidationTimer(entry);
-    entry.pendingInvalidation = false;
+    this.stopEntry(entry, true);
     entry.readSeq += 1;
-    for (const c of entry.controllers) c.abort();
-    entry.controllers.clear();
     entry.activeRead = null;
-    for (const m of entry.mutations) this.mutationsById.delete(m.id);
-    entry.mutations = [];
-    for (const [t, urls] of this.topicIndex) {
-      urls.delete(entry.url);
-      if (urls.size === 0) this.topicIndex.delete(t);
-    }
+    this.clearMutations(entry);
+    for (const t of [...this.topicIndex.keys()]) this.removeTopicUrl(t, entry.url);
     this.entries.delete(entry.url);
   }
 
   private async pollTick(entry: Entry<TTopic>): Promise<void> {
-    if (this.disposed || this.suspended || entry.refcount <= 0) return;
+    if (!this.canRun(entry)) return;
     if (entry.activeRead !== null) {
-      if (!this.disposed && !this.suspended && entry.refcount > 0 && entry.pollTimer === undefined)
-        this.schedulePoll(entry);
+      if (this.canRun(entry) && entry.pollTimer === undefined) this.schedulePoll(entry);
       return;
     }
     let outcome: ReadOutcome<unknown> | null = null;
@@ -885,11 +874,11 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   }
 
   private kick(entry: Entry<TTopic>, fresh: boolean): void {
-    if (this.disposed || this.suspended || entry.refcount <= 0) return;
+    if (!this.canRun(entry)) return;
     if (!entry.hasServer && entry.status !== "loading") {
       entry.status = "loading";
       this.bump(entry);
-      if (this.disposed || this.suspended || entry.refcount <= 0) return;
+      if (!this.canRun(entry)) return;
     }
     if (fresh && entry.activeRead?.fresh) {
       entry.pendingInvalidation = true;

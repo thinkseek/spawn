@@ -1,5 +1,23 @@
 import type { TriageSet } from "./attentionTriage.ts";
 import { normalizeAttention, type Attention } from "./attention.ts";
+import {
+  approvePublishPayload,
+  normalizeAutomationsBoard,
+  type AutomationsBoard,
+} from "./automations.ts";
+import {
+  coverageUrl,
+  normalizeCoverageProjects,
+  parseCoverageHttpResponse,
+  parseFeatureCoverageResponse,
+  parseFeatureTruthResponse,
+  truthUrl,
+  type CoverageProject,
+  type FeatureCoverageResponse,
+  type FeatureTruthResponse,
+} from "./featureCoverage.ts";
+import { normalizeGrading, type GradingCatalog } from "./grading.ts";
+import { SUBSCRIPTIONS_URL, normalizeSubscriptions, type Subscriptions } from "./subscriptions.ts";
 import type { CheckpointActionRequest } from "./taskCheckpoints.ts";
 import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
@@ -58,53 +76,141 @@ import { CHANNEL_NAME, LiveStream } from "./stream.ts";
 import { actUrl } from "./approvals.ts";
 import { MASTER_TIMEOUT_MS, MASTER_URL } from "./master.ts";
 import {
+  isRecord,
   readObject as obj,
   readList as list,
   readText as text,
   readNumber as num,
   readOptionalNumber as optNum,
   readOptionalTextAny as optText,
+  wList,
+  wObj,
+  wOptObj,
+  wStr,
 } from "./wire.ts";
 
 export type SessionState = "working" | "waiting" | "blocked" | "completed" | "unknown";
 
-export interface Observation {
-  state: string;
-  reason: string | null;
-  based_on_seq: number;
-  confidence: number;
-  judge: string;
+const SESSION_STATES = new Set<SessionState>(["working", "waiting", "blocked", "completed"]);
+const toState = (v: unknown): SessionState => {
+  if (typeof v !== "string") return "unknown";
+  const k = v.toLowerCase() as SessionState;
+  return SESSION_STATES.has(k) ? k : "unknown";
+};
+
+const readObservation = wOptObj({
+  state: wStr("unknown"),
+  reason: "s!?",
+  based_on_seq: "n",
+  confidence: "n",
+  judge: wStr("unknown"),
+});
+
+const readOpenTask = wObj({
+  id: "n",
+  state: wStr("unknown"),
+  objective: "n?",
+  revisions: "n",
+  session_id: "s!?",
+  last_verdict: "s!?",
+});
+
+const readObjectives = wObj({ open: "n", solved: "n", met: "n", owner_judged: "n" });
+
+function normalizeRsi(v: unknown) {
+  if (!isRecord(v)) return null;
+  const mission = optNum(v.mission);
+  if (mission === null) return null;
+  const t = obj(v.open_task);
+  return {
+    mission,
+    halted: optText(v.halted),
+    baseline: optText(v.baseline),
+    resident_session: optText(obj(v.resident).session_id),
+    next_objective: optNum(v.next_objective),
+    open_task: typeof t.id === "number" ? readOpenTask(t) : null,
+    objectives: readObjectives(v.objectives),
+  };
 }
-export interface OverviewSession {
-  session_id: string;
-  agent_id: string;
-  state: SessionState;
-  session_seq: number;
-  recorded_at_ms: number;
-  observation: Observation | null;
+
+export function normalizeOverview(value: unknown) {
+  const r = obj(value);
+  return {
+    generated_at_ms: num(r.generated_at_ms, Date.now()),
+    sessions: list(r.sessions).flatMap((entry) => {
+      const s = obj(entry);
+      const id = text(s.session_id);
+      if (!id) return [];
+      const obs = readObservation(s.observation);
+      return [
+        {
+          session_id: id,
+          agent_id: text(s.agent_id),
+          state: toState(s.state ?? obs?.state),
+          session_seq: num(s.session_seq ?? obs?.based_on_seq),
+          recorded_at_ms: num(s.recorded_at_ms),
+          observation: obs,
+        },
+      ];
+    }),
+    rsi: normalizeRsi(r.rsi),
+  };
 }
-export interface RsiOpenTask {
-  id: number;
-  state: string;
-  objective: number | null;
-  revisions: number;
-  session_id: string | null;
-  last_verdict: string | null;
-}
-export interface RsiSummary {
-  mission: number;
-  halted: string | null;
-  baseline: string | null;
-  resident_session: string | null;
-  next_objective: number | null;
-  open_task: RsiOpenTask | null;
-  objectives: { open: number; solved: number; met: number; owner_judged: number };
-}
-export interface Overview {
-  generated_at_ms: number;
-  sessions: OverviewSession[];
-  rsi: RsiSummary | null;
-}
+
+const taskLink = (v: unknown) => {
+  const l = obj(v);
+  const task = optNum(l.task);
+  const session_id = optText(l.session_id);
+  return task !== null && session_id ? { task, session_id } : null;
+};
+
+const readExecution = wObj({
+  execution_id: "s",
+  engine: "s",
+  started_at_ms: "n",
+  ended_at_ms: "n?",
+  cause: "s!?",
+  exit_code: "n?",
+  exit_reported: "b",
+  duration_ms: "n?",
+  restart_of: "s!?",
+});
+
+const readOpenTool = wObj({
+  execution_id: "s!?",
+  tool_use_id: "s",
+  tool_name: wStr("tool"),
+  session_seq: "n",
+});
+
+const readFreshness = wOptObj({
+  last_session_seq: "n",
+  last_event_id: "n",
+  last_event_at_ms: "n",
+  event_count: "n",
+});
+
+const readTimelineEvent = wObj({
+  session_seq: "n",
+  event_id: "n",
+  execution_id: "s!?",
+  source: wStr("unknown"),
+  event_name: wStr("unknown"),
+  detail: (v: unknown) => v,
+  recorded_at_ms: "n",
+});
+
+export type Observation = NonNullable<ReturnType<typeof readObservation>>;
+export type RsiSummary = NonNullable<ReturnType<typeof normalizeRsi>>;
+export type Overview = ReturnType<typeof normalizeOverview>;
+export type OverviewSession = Overview["sessions"][number];
+export type TaskLink = NonNullable<ReturnType<typeof taskLink>>;
+export type Execution = Omit<ReturnType<typeof readExecution>, "restart_of"> & {
+  restart_of?: string | null;
+};
+export type OpenTool = ReturnType<typeof readOpenTool>;
+export type Freshness = NonNullable<ReturnType<typeof readFreshness>>;
+export type TimelineEvent = ReturnType<typeof readTimelineEvent>;
 
 export interface Alert {
   key: string;
@@ -123,42 +229,7 @@ export interface Alert {
   superseded_by?: string | null;
   verdict?: string | null;
 }
-export interface Execution {
-  execution_id: string;
-  engine: string;
-  started_at_ms: number;
-  ended_at_ms: number | null;
-  cause: string | null;
-  exit_code: number | null;
-  exit_reported: boolean;
-  duration_ms: number | null;
-  restart_of?: string | null;
-}
-export interface TaskLink {
-  task: number;
-  session_id: string;
-}
-export interface OpenTool {
-  execution_id: string | null;
-  tool_use_id: string;
-  tool_name: string;
-  session_seq: number;
-}
-export interface Freshness {
-  last_session_seq: number;
-  last_event_id: number;
-  last_event_at_ms: number;
-  event_count: number;
-}
-export interface TimelineEvent {
-  session_seq: number;
-  event_id: number;
-  execution_id: string | null;
-  source: string;
-  event_name: string;
-  detail: unknown;
-  recorded_at_ms: number;
-}
+
 export interface SessionDetail {
   session_id: string;
   agent_id: string;
@@ -172,144 +243,23 @@ export interface SessionDetail {
   timeline: TimelineEvent[];
 }
 
-const SESSION_STATES = new Set<SessionState>(["working", "waiting", "blocked", "completed"]);
-const toState = (v: unknown): SessionState => {
-  if (typeof v !== "string") return "unknown";
-  const k = v.toLowerCase() as SessionState;
-  return SESSION_STATES.has(k) ? k : "unknown";
-};
-
-function normalizeObservation(v: unknown): Observation | null {
-  if (v === null || typeof v !== "object") return null;
-  const r = obj(v);
-  return {
-    state: text(r.state, "unknown"),
-    reason: optText(r.reason),
-    based_on_seq: num(r.based_on_seq),
-    confidence: num(r.confidence),
-    judge: text(r.judge, "unknown"),
-  };
-}
-
-function normalizeRsi(v: unknown): RsiSummary | null {
-  if (v === null || typeof v !== "object") return null;
-  const r = obj(v);
-  const mission = optNum(r.mission);
-  if (mission === null) return null;
-  const t = obj(r.open_task);
-  const c = obj(r.objectives);
-  return {
-    mission,
-    halted: optText(r.halted),
-    baseline: optText(r.baseline),
-    resident_session: optText(obj(r.resident).session_id),
-    next_objective: optNum(r.next_objective),
-    open_task:
-      typeof t.id === "number"
-        ? {
-            id: num(t.id),
-            state: text(t.state, "unknown"),
-            objective: optNum(t.objective),
-            revisions: num(t.revisions),
-            session_id: optText(t.session_id),
-            last_verdict: optText(t.last_verdict),
-          }
-        : null,
-    objectives: {
-      open: num(c.open),
-      solved: num(c.solved),
-      met: num(c.met),
-      owner_judged: num(c.owner_judged),
-    },
-  };
-}
-
-export function normalizeOverview(value: unknown): Overview {
-  const r = obj(value);
-  return {
-    generated_at_ms: num(r.generated_at_ms, Date.now()),
-    sessions: list(r.sessions).flatMap((entry) => {
-      const s = obj(entry);
-      const id = text(s.session_id);
-      if (!id) return [];
-      const obs = normalizeObservation(s.observation);
-      return [
-        {
-          session_id: id,
-          agent_id: text(s.agent_id),
-          state: toState(s.state ?? obs?.state),
-          session_seq: num(s.session_seq ?? obs?.based_on_seq),
-          recorded_at_ms: num(s.recorded_at_ms),
-          observation: obs,
-        },
-      ];
-    }),
-    rsi: normalizeRsi(r.rsi),
-  };
-}
-
-const taskLink = (v: unknown): TaskLink | null => {
-  const l = obj(v);
-  const task = optNum(l.task);
-  const session_id = optText(l.session_id);
-  return task !== null && session_id ? { task, session_id } : null;
-};
-
 export function normalizeSession(value: unknown): SessionDetail {
   const r = obj(value);
-  const stObj = r.state !== null && typeof r.state === "object" ? obj(r.state) : {};
-  const obs = normalizeObservation(stObj.observation);
-  const fr = r.freshness !== null && typeof r.freshness === "object" ? obj(r.freshness) : null;
+  const stObj = isRecord(r.state) ? r.state : {};
+  const obs = readObservation(stObj.observation);
   return {
     session_id: text(r.session_id),
     agent_id: text(r.agent_id, text(stObj.agent_id)),
     state: toState(typeof r.state === "string" ? r.state : obs?.state),
     session_seq: num(r.session_seq ?? stObj.session_seq),
-    executions: list(r.executions).map((e) => {
-      const x = obj(e);
-      return {
-        execution_id: text(x.execution_id),
-        engine: text(x.engine),
-        started_at_ms: num(x.started_at_ms),
-        ended_at_ms: optNum(x.ended_at_ms),
-        cause: optText(x.cause),
-        exit_code: optNum(x.exit_code),
-        exit_reported: x.exit_reported === true,
-        duration_ms: optNum(x.duration_ms),
-        restart_of: optText(x.restart_of),
-      };
-    }),
+    executions: wList(readExecution)(r.executions),
     reassigned_to: taskLink(r.reassigned_to),
     reassigned_from: taskLink(r.reassigned_from),
-    open_tools: list(r.open_tools).map((e) => {
-      const t = obj(e);
-      return {
-        execution_id: optText(t.execution_id),
-        tool_use_id: text(t.tool_use_id),
-        tool_name: text(t.tool_name, "tool"),
-        session_seq: num(t.session_seq),
-      };
-    }),
-    freshness: fr && {
-      last_session_seq: num(fr.last_session_seq),
-      last_event_id: num(fr.last_event_id),
-      last_event_at_ms: num(fr.last_event_at_ms),
-      event_count: num(fr.event_count),
-    },
-    timeline: list(r.timeline)
-      .map((e) => {
-        const ev = obj(e);
-        return {
-          session_seq: num(ev.session_seq),
-          event_id: num(ev.event_id),
-          execution_id: optText(ev.execution_id),
-          source: text(ev.source, "unknown"),
-          event_name: text(ev.event_name, "unknown"),
-          detail: ev.detail,
-          recorded_at_ms: num(ev.recorded_at_ms),
-        };
-      })
-      .sort((a, b) => a.session_seq - b.session_seq || a.event_id - b.event_id),
+    open_tools: wList(readOpenTool)(r.open_tools),
+    freshness: readFreshness(r.freshness),
+    timeline: wList(readTimelineEvent)(r.timeline).sort(
+      (a, b) => a.session_seq - b.session_seq || a.event_id - b.event_id,
+    ),
   };
 }
 
@@ -832,71 +782,69 @@ const warnOfDeviceLeftActive = (r: CookieBindResult) => {
   if (w) console.warn(`spawn: ${w}`);
 };
 
-export async function bindDeviceCookieWithToken(
-  rawToken: string,
+async function bindDeviceCookie(
   body: DeviceCookieRequest,
-  signal?: AbortSignal,
+  headers: Record<string, string>,
+  signal: AbortSignal | undefined,
+  opts: { report401?: boolean; checkBearer?: string | null },
 ): Promise<CookieBindResult> {
-  if (signal?.aborted) return { kind: "stale" };
-  const checked = validateSubmittedToken(rawToken);
-  if (!checked.ok)
-    return { kind: "refused", status: 400, message: checked.message, code: "invalid_token_format" };
-  authCredentialSyncEpoch += 1;
   const ep = getAuthEpoch();
   const sync = authSyncEpoch;
-  const stale = (expectedEp = ep) =>
-    Boolean(signal?.aborted) || getAuthEpoch() !== expectedEp || authSyncEpoch !== sync;
+  const stale = (expectedEp = ep, expectedSync = sync) =>
+    Boolean(signal?.aborted) || getAuthEpoch() !== expectedEp || authSyncEpoch !== expectedSync;
+  const bearerChanged = () => opts.checkBearer !== undefined && serveToken !== opts.checkBearer;
   let res: CookieBindResult;
   try {
-    res = await bindDeviceCookieWithFetch(
-      sameOriginFetch,
-      body,
-      { Accept: "application/json", Authorization: `Bearer ${checked.token}` },
-      signal,
-    );
+    res = await bindDeviceCookieWithFetch(sameOriginFetch, body, headers, signal);
   } catch (cause) {
     if (isAbortError(cause) || stale()) return { kind: "stale" };
     throw cause;
   }
   warnOfDeviceLeftActive(res);
   if (stale()) return { kind: "stale" };
+  if (opts.report401 && res.kind === "refused") {
+    const expSync = res.status === 401 ? sync + 1 : sync;
+    reportUnauthorizedStatus(res.status);
+    if (stale(ep, expSync) || bearerChanged()) return { kind: "stale" };
+  }
   if (res.kind === "bound") {
     advanceAuthEpoch("updated");
-    if (stale(ep + 1)) return { kind: "stale" };
+    if (stale(ep + 1) || bearerChanged()) return { kind: "stale" };
   }
   return res;
 }
 
-export async function bindCurrentDeviceCookie(
-  body: DeviceCookieRequest = {},
+export function bindDeviceCookieWithToken(
+  rawToken: string,
+  body: DeviceCookieRequest,
   signal?: AbortSignal,
 ): Promise<CookieBindResult> {
-  if (signal?.aborted) return { kind: "stale" };
-  const ep = getAuthEpoch();
-  const sync = authSyncEpoch;
-  const bearer = serveToken;
-  const stale = (expectedEp = ep, expectedSync = sync) =>
-    Boolean(signal?.aborted) || getAuthEpoch() !== expectedEp || authSyncEpoch !== expectedSync;
-  let res: CookieBindResult;
-  try {
-    res = await bindDeviceCookieWithFetch(sameOriginFetch, body, apiHeaders(), signal);
-  } catch (cause) {
-    if (isAbortError(cause) || stale()) return { kind: "stale" };
-    throw cause;
+  if (signal?.aborted) return Promise.resolve({ kind: "stale" });
+  const checked = validateSubmittedToken(rawToken);
+  if (!checked.ok) {
+    return Promise.resolve({
+      kind: "refused",
+      status: 400,
+      message: checked.message,
+      code: "invalid_token_format",
+    });
   }
-  warnOfDeviceLeftActive(res);
-  if (stale()) return { kind: "stale" };
-  if (res.kind === "refused") {
-    const expSync = res.status === 401 ? sync + 1 : sync;
-    reportUnauthorizedStatus(res.status);
-    if (stale(ep, expSync) || serveToken !== bearer) return { kind: "stale" };
-  }
-  if (res.kind === "bound") {
-    advanceAuthEpoch("updated");
-    if (stale(ep + 1) || serveToken !== bearer) return { kind: "stale" };
-  }
-  return res;
+  authCredentialSyncEpoch += 1;
+  return bindDeviceCookie(
+    body,
+    { Accept: "application/json", Authorization: `Bearer ${checked.token}` },
+    signal,
+    {},
+  );
 }
+
+export const bindCurrentDeviceCookie = (
+  body: DeviceCookieRequest = {},
+  signal?: AbortSignal,
+): Promise<CookieBindResult> =>
+  signal?.aborted
+    ? Promise.resolve({ kind: "stale" })
+    : bindDeviceCookie(body, apiHeaders(), signal, { report401: true, checkBearer: serveToken });
 
 export const mintPairingDevice = (
   body: Pick<BindDeviceRequest, "label" | "role">,
@@ -958,3 +906,78 @@ export const revokeBoundDevice = (deviceId: string, signal?: AbortSignal) =>
   reportIfUnauthorized(signal, () =>
     revokeDeviceWithFetch(sameOriginFetch, deviceId, apiHeaders(), signal),
   );
+
+export const fetchGrading = (signal: AbortSignal): Promise<GradingCatalog> =>
+  readApi("/api/grading", signal, normalizeGrading);
+export const peekGrading = (): GradingCatalog | null => peekApi("/api/grading", normalizeGrading);
+
+export const fetchSubscriptions = (signal: AbortSignal): Promise<Subscriptions> =>
+  readApi(SUBSCRIPTIONS_URL, signal, normalizeSubscriptions);
+export const peekSubscriptions = (): Subscriptions | null =>
+  peekApi(SUBSCRIPTIONS_URL, normalizeSubscriptions);
+
+export const fetchAutomations = (signal: AbortSignal): Promise<AutomationsBoard> =>
+  readApi("/api/automations", signal, normalizeAutomationsBoard);
+export const peekAutomations = (): AutomationsBoard | null =>
+  peekApi("/api/automations", normalizeAutomationsBoard);
+
+export async function postAutomationAct(
+  payload: Record<string, unknown>,
+  idempotencyKey: string,
+): Promise<unknown> {
+  const response = await sameOriginFetch("/api/automations/act", {
+    method: "POST",
+    headers: { ...apiHeaders(), "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw apiError(response.status, await response.text(), "write");
+  return response.json();
+}
+
+export const approveAutomationPublish = (
+  runId: number,
+  idempotencyKey = `ui-auto-approve-publish-${runId}-${Date.now()}`,
+): Promise<unknown> => postAutomationAct(approvePublishPayload(runId), idempotencyKey);
+
+export const fetchCoverageProjects = (signal: AbortSignal): Promise<CoverageProject[]> =>
+  readApi("/api/features/coverage/projects", signal, normalizeCoverageProjects);
+export const fetchFeatureCoverage = (
+  signal: AbortSignal,
+  mission: number | null = null,
+): Promise<FeatureCoverageResponse> =>
+  readApi(coverageUrl("/api/features/coverage", mission), signal, parseFeatureCoverageResponse);
+export const fetchFeatureTruth = (
+  signal: AbortSignal,
+  mission: number | null = null,
+  project: string | null = null,
+): Promise<FeatureTruthResponse> =>
+  readApi(truthUrl({ mission, project }), signal, parseFeatureTruthResponse);
+
+async function postCoverage(
+  path: string,
+  body: unknown,
+  signal?: AbortSignal,
+  mission: number | null = null,
+): Promise<FeatureCoverageResponse> {
+  const response = await sameOriginFetch(coverageUrl(path, mission), {
+    method: "POST",
+    signal,
+    cache: "no-store",
+    headers: { ...apiHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  reportUnauthorizedStatus(response.status);
+  return parseCoverageHttpResponse(response, (status, detail) => apiError(status, detail, "write"));
+}
+
+export const runWildFileScan = (
+  signal?: AbortSignal,
+  mission: number | null = null,
+): Promise<FeatureCoverageResponse> => postCoverage("/api/features/scan", {}, signal, mission);
+export const associateWildFile = (
+  path: string,
+  features: string[],
+  signal?: AbortSignal,
+  mission: number | null = null,
+): Promise<FeatureCoverageResponse> =>
+  postCoverage("/api/features/associate", { path, features }, signal, mission);

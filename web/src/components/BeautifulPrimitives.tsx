@@ -10,33 +10,16 @@ const TONE_BG = {
   muted: "bg-muted-foreground",
 } as const;
 
-const GRID_SIZE = {
-  xs: "gap-[1.5px]",
-  sm: "gap-[2px]",
-  md: "gap-[2.5px]",
-} as const;
+const GRID_SIZE = { xs: "gap-[1.5px]", sm: "gap-[2px]", md: "gap-[2.5px]" } as const;
+const CELL_SIZE = { xs: "size-[2.5px]", sm: "size-[3px]", md: "size-[3.5px]" } as const;
 
-const CELL_SIZE = {
-  xs: "size-[2.5px]",
-  sm: "size-[3px]",
-  md: "size-[3.5px]",
-} as const;
-
-/**
- * Beautiful UI `01 Loading State` — crisp 3x3 pixel-grid shimmer loader.
- * Respects `prefers-reduced-motion: reduce` via `.bui-pixel-cell` in `index.css`.
- */
-export function PixelGridLoader({
-  tone = "accent",
-  size = "sm",
-  label,
-  className,
-}: {
+export function PixelGridLoader(p: {
   tone?: keyof typeof TONE_BG;
   size?: keyof typeof GRID_SIZE;
   label?: string;
   className?: string;
 }) {
+  const { tone = "accent", size = "sm", label, className } = p;
   return (
     <span
       role={label ? "status" : undefined}
@@ -55,17 +38,7 @@ export function PixelGridLoader({
   );
 }
 
-/**
- * Beautiful UI `05 Tool Chips` — compact monospace chip for active tools and jobs.
- */
-export function ToolChip({
-  icon,
-  label,
-  count,
-  title,
-  tone = "neutral",
-  className,
-}: {
+export function ToolChip(p: {
   icon?: ReactNode;
   label: string;
   count?: number;
@@ -73,34 +46,24 @@ export function ToolChip({
   tone?: "neutral" | "active";
   className?: string;
 }) {
+  const { icon, label, count, title, tone = "neutral", className } = p;
   return (
     <span
       title={title ?? label}
       className={cx(
-        "inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-chip px-2 py-0.5 font-mono text-micro shadow-hairline",
-        tone === "active"
-          ? "bg-inset text-foreground"
-          : "bg-inset text-muted-foreground",
+        "inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-chip bg-inset px-2 py-0.5 font-mono text-micro shadow-hairline",
+        tone === "active" ? "text-foreground" : "text-muted-foreground",
         className,
       )}
     >
       {icon && <span className="flex shrink-0 items-center">{icon}</span>}
       <span className="min-w-0 truncate">{label}</span>
-      {count !== undefined && count > 1 && (
-        <span className="tnum shrink-0 text-faint-foreground">×{count}</span>
-      )}
+      {count !== undefined && count > 1 && <span className="tnum shrink-0 text-faint-foreground">×{count}</span>}
     </span>
   );
 }
 
-/** Tactile hairline `<kbd>` keycap badge for prompt shortcuts and numbered approval choices. */
-export function KeyCap({
-  children,
-  className,
-}: {
-  children: ReactNode;
-  className?: string;
-}) {
+export function KeyCap({ children, className }: { children: ReactNode; className?: string }) {
   return (
     <kbd
       className={cx(
@@ -113,13 +76,6 @@ export function KeyCap({
   );
 }
 
-/** Subtle breathing text treatment paired with PixelGridLoader during live async states. */
-export function ShimmerLabel({
-  children,
-  className,
-}: {
-  children: ReactNode;
-  className?: string;
-}) {
+export function ShimmerLabel({ children, className }: { children: ReactNode; className?: string }) {
   return <span className={cx("bui-shimmer-text", className)}>{children}</span>;
 }

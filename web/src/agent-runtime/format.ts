@@ -31,11 +31,11 @@ export function formatDurationCompact(ms: number): string {
   const safe = Math.max(0, Math.round(ms));
   if (safe < 1_000) return `${safe}ms`;
   if (safe < 60_000) return `${(safe / 1_000).toFixed(1)}s`;
-  const mins = Math.floor(safe / 60_000),
-    secs = Math.floor((safe % 60_000) / 1_000);
+  const mins = Math.floor(safe / 60_000);
+  const secs = Math.floor((safe % 60_000) / 1_000);
   if (safe < 3_600_000) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
-  const hrs = Math.floor(safe / 3_600_000),
-    rem = Math.floor((safe % 3_600_000) / 60_000);
+  const hrs = Math.floor(safe / 3_600_000);
+  const rem = Math.floor((safe % 3_600_000) / 60_000);
   return rem > 0 ? `${hrs}h ${rem}m` : `${hrs}h`;
 }
 
@@ -43,48 +43,35 @@ export function describeAgentHealth(
   health: AgentHealth,
   locale: Locale,
 ): { label: string; detail: string | null; tone: ObservabilityBadgeTone; live: boolean } {
+  const mk = (
+    zh: string,
+    en: string,
+    tone: ObservabilityBadgeTone,
+    detail: string | null = null,
+    live = false,
+  ) => ({ label: tr(locale, zh, en), detail, tone, live });
   switch (health.health) {
     case "healthy":
-      return {
-        label: tr(locale, "健康在线", "Healthy"),
-        detail: null,
-        tone: "success",
-        live: false,
-      };
+      return mk("健康在线", "Healthy", "success");
     case "busy":
-      return { label: tr(locale, "运行中", "Busy"), detail: null, tone: "info", live: true };
+      return mk("运行中", "Busy", "info", null, true);
     case "blocked":
-      return {
-        label: tr(locale, "等待确认", "Blocked"),
-        detail: health.rule,
-        tone: "warning",
-        live: false,
-      };
+      return mk("等待确认", "Blocked", "warning", health.rule);
     case "stalled": {
       const d = formatDurationCompact(health.silent_ms);
-      return {
-        label: tr(locale, "疑似停滞", "Stalled"),
-        detail: tr(locale, `静默 ${d}`, `silent ${d}`),
-        tone: "warning",
-        live: false,
-      };
+      return mk("疑似停滞", "Stalled", "warning", tr(locale, `静默 ${d}`, `silent ${d}`));
     }
     case "erroring":
-      return {
-        label: tr(locale, "异常出错", "Erroring"),
-        detail: tr(locale, `${health.error_count} 项错误`, `${health.error_count} errors`),
-        tone: "danger",
-        live: false,
-      };
+      return mk(
+        "异常出错",
+        "Erroring",
+        "danger",
+        tr(locale, `${health.error_count} 项错误`, `${health.error_count} errors`),
+      );
     case "degraded":
-      return {
-        label: tr(locale, "观测降级", "Degraded"),
-        detail: health.reason,
-        tone: "warning",
-        live: false,
-      };
+      return mk("观测降级", "Degraded", "warning", health.reason);
     case "exited":
-      return { label: tr(locale, "已退出", "Exited"), detail: null, tone: "neutral", live: false };
+      return mk("已退出", "Exited", "neutral");
   }
 }
 
@@ -92,33 +79,27 @@ export function describeSessionDiscovery(
   status: SessionDiscoveryStatus,
   locale: Locale,
 ): { label: string; detail: string | null; tone: ObservabilityBadgeTone } {
+  const mk = (zh: string, en: string, tone: ObservabilityBadgeTone, detail: string | null = null) => ({
+    label: tr(locale, zh, en),
+    detail,
+    tone,
+  });
   switch (status.status) {
     case "attached":
-      return {
-        label: tr(locale, "已挂载会话", "Session Attached"),
-        detail: `${status.method} · ${status.confidence}`,
-        tone: "success",
-      };
+      return mk("已挂载会话", "Session Attached", "success", `${status.method} · ${status.confidence}`);
     case "no_live_pid":
-      return { label: tr(locale, "无活跃 PID", "No Live PID"), detail: null, tone: "neutral" };
+      return mk("无活跃 PID", "No Live PID", "neutral");
     case "remote_terminal_unscanned":
-      return { label: tr(locale, "远端未扫描", "Remote Unscanned"), detail: null, tone: "info" };
+      return mk("远端未扫描", "Remote Unscanned", "info");
     case "no_matching_session_file":
-      return {
-        label: tr(locale, "未匹配会话日志", "No Session File"),
-        detail: tr(
-          locale,
-          `已扫描 ${status.scanned_roots} 个目录`,
-          `scanned ${status.scanned_roots} roots`,
-        ),
-        tone: "neutral",
-      };
+      return mk(
+        "未匹配会话日志",
+        "No Session File",
+        "neutral",
+        tr(locale, `已扫描 ${status.scanned_roots} 个目录`, `scanned ${status.scanned_roots} roots`),
+      );
     case "read_failed":
-      return {
-        label: tr(locale, "读取失败", "Read Failed"),
-        detail: status.reason,
-        tone: "warning",
-      };
+      return mk("读取失败", "Read Failed", "warning", status.reason);
   }
 }
 
@@ -126,86 +107,66 @@ export function describeFusedEvent(
   event: FusedAgentEvent,
   locale: Locale,
 ): { badge: string; tone: ObservabilityBadgeTone; text: string; detail: string | null } {
+  const t = (zh: string, en: string) => tr(locale, zh, en);
+  const ev = (
+    badge: string,
+    tone: ObservabilityBadgeTone,
+    text: string,
+    detail: string | null = null,
+  ) => ({ badge, tone, text, detail });
+  const optDur = (ms: number | null, fallback: string | null = null) =>
+    ms !== null ? formatDurationCompact(ms) : fallback;
   const k = event.kind;
   switch (k.kind) {
     case "session_meta":
-      return {
-        badge: "meta",
-        tone: "purple",
-        text:
-          [k.engine, k.model, k.cli_version].filter(Boolean).join(" · ") ||
-          tr(locale, "会话元数据", "Session metadata"),
-        detail: k.cwd,
-      };
+      return ev(
+        "meta",
+        "purple",
+        [k.engine, k.model, k.cli_version].filter(Boolean).join(" · ") || t("会话元数据", "Session metadata"),
+        k.cwd,
+      );
     case "turn_started":
-      return {
-        badge: "turn+",
-        tone: "info",
-        text: tr(locale, "回合开始", "Turn started"),
-        detail: k.turn_id,
-      };
+      return ev("turn+", "info", t("回合开始", "Turn started"), k.turn_id);
     case "turn_completed":
-      return {
-        badge: k.error ? "turn!" : "turn✓",
-        tone: k.error ? "danger" : "success",
-        text: k.error
-          ? tr(locale, `回合失败：${k.error}`, `Turn failed: ${k.error}`)
-          : tr(locale, "回合完成", "Turn completed"),
-        detail: k.duration_ms !== null ? formatDurationCompact(k.duration_ms) : k.turn_id,
-      };
+      return ev(
+        k.error ? "turn!" : "turn✓",
+        k.error ? "danger" : "success",
+        k.error ? t(`回合失败：${k.error}`, `Turn failed: ${k.error}`) : t("回合完成", "Turn completed"),
+        optDur(k.duration_ms, k.turn_id),
+      );
     case "user_input":
-      return { badge: tr(locale, "输入", "input"), tone: "neutral", text: k.summary, detail: null };
+      return ev(t("输入", "input"), "neutral", k.summary);
     case "thinking":
-      return {
-        badge: tr(locale, "思考", "think"),
-        tone: "purple",
-        text: k.summary,
-        detail: k.duration_ms !== null ? formatDurationCompact(k.duration_ms) : null,
-      };
+      return ev(t("思考", "think"), "purple", k.summary, optDur(k.duration_ms));
     case "assistant_message":
-      return { badge: tr(locale, "回复", "reply"), tone: "info", text: k.summary, detail: null };
+      return ev(t("回复", "reply"), "info", k.summary);
     case "tool_started":
-      return {
-        badge: `⚙ ${k.tool_name}`,
-        tone: "info",
-        text: k.summary || k.tool_name,
-        detail: k.tool_call_id,
-      };
+      return ev(`⚙ ${k.tool_name}`, "info", k.summary || k.tool_name, k.tool_call_id);
     case "tool_completed":
-      return {
-        badge: `${k.ok ? "✓" : "✕"} ${k.tool_name}`,
-        tone: k.ok ? "success" : "danger",
-        text: k.summary || k.tool_name,
-        detail: k.duration_ms !== null ? formatDurationCompact(k.duration_ms) : k.tool_call_id,
-      };
+      return ev(
+        `${k.ok ? "✓" : "✕"} ${k.tool_name}`,
+        k.ok ? "success" : "danger",
+        k.summary || k.tool_name,
+        optDur(k.duration_ms, k.tool_call_id),
+      );
     case "usage_recorded": {
       const total = `${formatTokenCount(k.input_tokens)}/${formatTokenCount(k.output_tokens)}`;
-      return {
-        badge: k.cumulative ? "usage∑" : "usage",
-        tone: "neutral",
-        text: tr(
-          locale,
-          `输入/输出 ${total}${k.cache_read_tokens > 0 ? ` · 缓存读 ${formatTokenCount(k.cache_read_tokens)}` : ""}`,
-          `in/out ${total}${k.cache_read_tokens > 0 ? ` · cache ${formatTokenCount(k.cache_read_tokens)}` : ""}`,
+      const cache = k.cache_read_tokens > 0 ? formatTokenCount(k.cache_read_tokens) : null;
+      return ev(
+        k.cumulative ? "usage∑" : "usage",
+        "neutral",
+        t(
+          `输入/输出 ${total}${cache ? ` · 缓存读 ${cache}` : ""}`,
+          `in/out ${total}${cache ? ` · cache ${cache}` : ""}`,
         ),
-        detail: k.model,
-      };
+        k.model,
+      );
     }
     case "prompt_blocked":
-      return {
-        badge: tr(locale, "阻塞", "blocked"),
-        tone: "warning",
-        text: `${k.rule} (${k.choices_count})`,
-        detail: null,
-      };
+      return ev(t("阻塞", "blocked"), "warning", `${k.rule} (${k.choices_count})`);
     case "process_state":
-      return {
-        badge: "proc",
-        tone: k.status === "exited" ? "neutral" : "info",
-        text: k.rule ? `${k.status} (${k.rule})` : k.status,
-        detail: null,
-      };
+      return ev("proc", k.status === "exited" ? "neutral" : "info", k.rule ? `${k.status} (${k.rule})` : k.status);
     case "error_observed":
-      return { badge: tr(locale, "错误", "error"), tone: "danger", text: k.message, detail: null };
+      return ev(t("错误", "error"), "danger", k.message);
   }
 }

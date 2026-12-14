@@ -1,6 +1,3 @@
-// Where everything stands in the Show scene, in a 1600 × 900 view box,
-// and the curves marks travel. Three columns: control on the left, compute
-// in the middle, storage on the right.
 import { scaleLinear } from "d3-scale";
 import { curveNatural, line } from "d3-shape";
 
@@ -21,7 +18,6 @@ export interface PlaceSpec extends Point {
   shape: Shape;
 }
 
-/** The sources' ring of GitHub around them. */
 export const SOURCES: Point = { x: 1400, y: 560 };
 export const GITHUB_RADIUS = 92;
 
@@ -35,7 +31,6 @@ export const PLACE_SPECS: Record<Exclude<Place, "supervisor">, PlaceSpec> = {
   transcripts: { x: 1330, y: 250, label: "transcripts", shape: "storage" },
   workspace: { x: 1060, y: 560, label: "workspaces", shape: "storage" },
   sources: { ...SOURCES, label: "mission sources", shape: "storage" },
-  // A point on the ring, up and out: where a landing leaves for GitHub.
   github: {
     x: SOURCES.x + GITHUB_RADIUS * Math.cos(-Math.PI / 5),
     y: SOURCES.y + GITHUB_RADIUS * Math.sin(-Math.PI / 5),
@@ -44,7 +39,6 @@ export const PLACE_SPECS: Record<Exclude<Place, "supervisor">, PlaceSpec> = {
   },
 };
 
-/** Column headings, faint, above each column. */
 export const COLUMNS = [
   { x: 210, label: "control" },
   { x: 690, label: "compute" },
@@ -56,35 +50,22 @@ const SUPERVISOR: Point = { x: 210, y: 310 };
 const RESIDENT_ROW = { x: 590, y: 310, step: 200 };
 const WORKERS = { x: 470, y: 470, columns: 6, step: 88, rowStep: 84 };
 
-/** Fixed spot of the n-th resident (in stage order). */
-function residentPoint(index: number): Point {
-  return { x: RESIDENT_ROW.x + index * RESIDENT_ROW.step, y: RESIDENT_ROW.y };
-}
-
-/** A worker's spot: its slot in a grid under the residents. */
 export function workerPoint(slot: number): Point {
   const column = slot % WORKERS.columns;
   const row = Math.floor(slot / WORKERS.columns) % 3;
-  // Odd rows sit half a step over, so the grid reads as a loose field.
   const shift = row % 2 === 1 ? WORKERS.step / 2 : 0;
   return { x: WORKERS.x + column * WORKERS.step + shift, y: WORKERS.y + row * WORKERS.rowStep };
 }
 
-/** The residents in stage order: the standing ones first, then any other. */
+const residentRank = (id: string) => (id.endsWith("_rsi") ? 0 : id.endsWith("_supply") ? 1 : 2);
+
 export function residentOrder(stage: Stage): string[] {
   return Object.values(stage.agents)
-    .filter((agent) => agent.role === "resident")
-    .map((agent) => agent.agentId)
+    .filter((a) => a.role === "resident")
+    .map((a) => a.agentId)
     .sort((a, b) => residentRank(a) - residentRank(b) || a.localeCompare(b));
 }
 
-function residentRank(agentId: string): number {
-  if (agentId.endsWith("_rsi")) return 0;
-  if (agentId.endsWith("_supply")) return 1;
-  return 2;
-}
-
-/** Where a node stands now; null for an agent not on stage. */
 export function pointOf(key: NodeKey, stage: Stage): Point | null {
   if (key === "supervisor") return SUPERVISOR;
   if (!key.startsWith("agent:")) {
@@ -95,17 +76,17 @@ export function pointOf(key: NodeKey, stage: Stage): Point | null {
   const agent = stage.agents[agentId];
   if (!agent) return null;
   if (agent.role === "supervisor") return SUPERVISOR;
-  if (agent.role === "resident") return residentPoint(residentOrder(stage).indexOf(agentId));
+  if (agent.role === "resident") {
+    return { x: RESIDENT_ROW.x + residentOrder(stage).indexOf(agentId) * RESIDENT_ROW.step, y: RESIDENT_ROW.y };
+  }
   return workerPoint(agent.slot);
 }
 
 const curve = line<Point>()
-  .x((point) => point.x)
-  .y((point) => point.y)
+  .x((p) => p.x)
+  .y((p) => p.y)
   .curve(curveNatural);
 
-/** A gentle bow through the middle of each leg, always to the same side,
- * so two marks between the same nodes in opposite directions part. */
 function bowed(points: Point[]): Point[] {
   const out: Point[] = [points[0]];
   for (let i = 1; i < points.length; i += 1) {
@@ -113,28 +94,20 @@ function bowed(points: Point[]): Point[] {
     const b = points[i];
     const dx = b.x - a.x;
     const dy = b.y - a.y;
-    const length = Math.hypot(dx, dy) || 1;
-    const bow = Math.min(60, length * 0.12);
-    out.push({ x: (a.x + b.x) / 2 - (dy / length) * bow, y: (a.y + b.y) / 2 + (dx / length) * bow });
-    out.push(b);
+    const len = Math.hypot(dx, dy) || 1;
+    const bow = Math.min(60, len * 0.12);
+    out.push({ x: (a.x + b.x) / 2 - (dy / len) * bow, y: (a.y + b.y) / 2 + (dx / len) * bow }, b);
   }
   return out;
 }
 
-/** The SVG path of a route, or null when one of its nodes is gone. */
 export function routePath(route: NodeKey[], stage: Stage): string | null {
   const points = route.map((key) => pointOf(key, stage));
-  if (points.some((point) => point === null)) return null;
-  return curve(bowed(points as Point[]));
+  return points.some((p) => p === null) ? null : curve(bowed(points as Point[]));
 }
 
-/** Seconds a mark takes: longer paths a little slower, never sluggish. */
 export const travelSeconds = scaleLinear().domain([0, 1400]).range([1.1, 3.2]).clamp(true);
 
-/** Mark colours: the trace kinds' slots (spawn.css --trace-*, muted and
- * stepped per theme), one per kind of work, the attention mark for a
- * landing, and a quiet neutral for plain log appends. CSS variables, so the
- * scene follows the theme. */
 export const TONE_COLOR: Record<Tone, string> = {
   commit: "var(--trace-execution)",
   command: "var(--trace-turn)",
@@ -151,5 +124,4 @@ export const TONE_LABEL: Record<Tone, string> = {
   landing: "landing",
 };
 
-/** Status colours, reserved for the gate's verdict and always labelled. */
 export const VERDICT_COLOR = { accepted: "var(--ok-mark)", rejected: "var(--fail-mark)" } as const;

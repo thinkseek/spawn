@@ -1,25 +1,17 @@
-// `#/show`: a calm, full-bleed picture of Spawn at work, driven by the
-// event log. The scene is SVG (Scene.tsx); over it, a few live numbers in
-// large type, the missions' open objectives, a key to the marks and a
-// small control for live or replay.
 import { MotionConfig, motion, useMotionValueEvent, useReducedMotion, useTransform } from "motion/react";
 import { useState } from "react";
 
 import { useStorePoll, type PollResult } from "../../storePoll";
 import type { Fleet } from "../../fleet";
 import { clockTime } from "../../format";
-import { focusObjective, fetchDashboard, peekDashboard } from "../../rsi";
-import type { RsiMission } from "../../rsi";
-import { REPLAY_HOURS, REPLAY_SPEEDS, missionLastLanding } from "../../show";
-import type { Mode, Tone } from "../../show";
-import { FOCUS_RING, chip, cx } from "../ui";
+import { focusObjective, fetchDashboard, peekDashboard, type RsiMission } from "../../rsi";
+import { REPLAY_HOURS, REPLAY_SPEEDS, missionLastLanding, type Mode, type Tone } from "../../show";
+import { FilterChips, cx } from "../ui";
 import { TONE_COLOR, TONE_LABEL } from "./layout";
 import { Scene } from "./Scene";
-import { useShowFeed } from "./useShowFeed";
-import type { ShowFeed, ShowNumbers } from "./useShowFeed";
+import { useShowFeed, type ShowFeed, type ShowNumbers } from "./useShowFeed";
 
 export function ShowView({ fleet, present }: { fleet: PollResult<Fleet>; present: boolean }) {
-  // `#/show?replay` opens in replay mode.
   const [mode, setMode] = useState<Mode>(() =>
     new URLSearchParams(window.location.hash.split("?")[1] ?? "").has("replay") ? "replay" : "live",
   );
@@ -35,7 +27,12 @@ export function ShowView({ fleet, present }: { fleet: PollResult<Fleet>; present
         <Scene stage={feed.stage} marks={feed.marks} reduced={reduced} onMarkDone={feed.removeMark} />
         <Numbers numbers={feed.numbers} />
         <Missions missions={missions.data?.missions ?? []} numbers={feed.numbers} />
-        <div className={cx("absolute right-6 bottom-5 flex flex-col items-end gap-3", present && "opacity-60 hover:opacity-100")}>
+        <div
+          className={cx(
+            "absolute right-6 bottom-5 flex flex-col items-end gap-3",
+            present && "opacity-60 hover:opacity-100",
+          )}
+        >
           <Key />
           <TimeControl
             feed={feed}
@@ -72,7 +69,6 @@ function Numbers({ numbers }: { numbers: ShowNumbers }) {
   );
 }
 
-/** Mission names on the wall: by resident, else the mission's own text. */
 function missionName(mission: RsiMission): string {
   const resident = mission.resident?.name;
   if (resident === "rsi") return "Spawn";
@@ -80,26 +76,19 @@ function missionName(mission: RsiMission): string {
   return mission.text?.split("\n")[0]?.slice(0, 40) || `mission ${mission.id}`;
 }
 
-/** The objective being worked on when it is open, else the next open one. */
 function openObjective(mission: RsiMission) {
   const focus = focusObjective(mission);
-  if (focus?.status === "open") return focus;
-  return mission.objectives.find((objective) => objective.id === mission.next_objective) ?? null;
-}
-
-/** The mission's last landing by scene time, from its whole history (the
- * answer) and what the scene has seen since: in replay it agrees with the
- * clock, not with the wall. */
-function lastLanding(mission: RsiMission, numbers: ShowNumbers): number | null {
-  return missionLastLanding(mission, numbers.landings, numbers.at);
+  return focus?.status === "open"
+    ? focus
+    : (mission.objectives.find((o) => o.id === mission.next_objective) ?? null);
 }
 
 function landedText(at: number | null, now: number): string {
   if (at === null) return "no landing yet";
   const minutes = Math.max(0, Math.round((now - at) / 60_000));
-  if (minutes < 1) return `landed just now · ${clockTime(at).slice(0, 5)}`;
-  if (minutes < 120) return `landed ${minutes}m ago · ${clockTime(at).slice(0, 5)}`;
-  return `landed ${Math.round(minutes / 60)}h ago · ${clockTime(at).slice(0, 5)}`;
+  const clock = clockTime(at).slice(0, 5);
+  if (minutes < 1) return `landed just now · ${clock}`;
+  return `landed ${minutes < 120 ? `${minutes}m` : `${Math.round(minutes / 60)}h`} ago · ${clock}`;
 }
 
 function Missions({ missions, numbers }: { missions: RsiMission[]; numbers: ShowNumbers }) {
@@ -114,7 +103,9 @@ function Missions({ missions, numbers }: { missions: RsiMission[]; numbers: Show
             <div className="truncate text-caption text-muted-foreground">
               {open ? `open: ${open}` : mission.halted ? "halted" : "no open objective"}
             </div>
-            <div className="tnum text-caption text-faint-foreground">{landedText(lastLanding(mission, numbers), numbers.at)}</div>
+            <div className="tnum text-caption text-faint-foreground">
+              {landedText(missionLastLanding(mission, numbers.landings, numbers.at), numbers.at)}
+            </div>
           </div>
         );
       })}
@@ -123,8 +114,13 @@ function Missions({ missions, numbers }: { missions: RsiMission[]; numbers: Show
 }
 
 const KEY_TONES: Tone[] = ["commit", "command", "task", "landing", "trace"];
+const MODE_OPTS: ReadonlyArray<{ id: Mode; label: string }> = [
+  { id: "live", label: "live" },
+  { id: "replay", label: "replay" },
+];
+const HOUR_OPTS = REPLAY_HOURS.map((h) => ({ id: h, label: `${h}h` }));
+const SPEED_OPTS = REPLAY_SPEEDS.map((s) => ({ id: s, label: `${s}×` }));
 
-/** What each mark colour means: identity never rests on colour alone. */
 function Key() {
   return (
     <ul className="flex flex-wrap justify-end gap-x-4 gap-y-1 text-micro text-faint-foreground">
@@ -138,43 +134,7 @@ function Key() {
   );
 }
 
-function Segment<T extends string | number>({
-  options,
-  value,
-  label,
-  onChange,
-}: {
-  options: readonly T[];
-  value: T;
-  label: (option: T) => string;
-  onChange: (option: T) => void;
-}) {
-  return (
-    <div className="flex gap-1.5">
-      {options.map((option) => (
-        <button
-          key={option}
-          type="button"
-          aria-pressed={option === value}
-          onClick={() => onChange(option)}
-          className={cx(chip(option === value), FOCUS_RING)}
-        >
-          {label(option)}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function TimeControl({
-  feed,
-  mode,
-  speed,
-  hours,
-  onMode,
-  onSpeed,
-  onHours,
-}: {
+function TimeControl(p: {
   feed: ShowFeed;
   mode: Mode;
   speed: number;
@@ -183,6 +143,7 @@ function TimeControl({
   onSpeed: (speed: number) => void;
   onHours: (hours: number) => void;
 }) {
+  const { feed, mode, speed, hours } = p;
   const [now, setNow] = useState<number | null>(null);
   useMotionValueEvent(feed.clock, "change", (value) => {
     const second = Math.floor(value / 1000) * 1000;
@@ -190,7 +151,9 @@ function TimeControl({
   });
   const span = feed.span;
   const progress = useTransform(feed.clock, (value) =>
-    span && span.to > span.from ? Math.min(1, Math.max(0, (value - span.from) / (span.to - span.from))) : 0,
+    span && span.to > span.from
+      ? Math.min(1, Math.max(0, (value - span.from) / (span.to - span.from)))
+      : 0,
   );
   const status =
     feed.status === "loading"
@@ -204,19 +167,32 @@ function TimeControl({
     <div className="flex flex-col items-end gap-1.5">
       <div className="flex items-center gap-3">
         <span className="tnum text-micro text-faint-foreground">
-          {status ?? (mode === "live" ? `live · ${clockTime(now)}` : `replay · ${clockTime(now)}`)}
+          {status ?? `${mode} · ${clockTime(now)}`}
         </span>
-        <Segment<Mode> options={["live", "replay"]} value={mode} label={(m) => m} onChange={onMode} />
+        <FilterChips label="Mode" options={MODE_OPTS} value={mode} onChange={p.onMode} />
         {mode === "replay" && (
           <>
-            <Segment options={REPLAY_HOURS} value={hours as (typeof REPLAY_HOURS)[number]} label={(h) => `${h}h`} onChange={onHours} />
-            <Segment options={REPLAY_SPEEDS} value={speed as (typeof REPLAY_SPEEDS)[number]} label={(s) => `${s}×`} onChange={onSpeed} />
+            <FilterChips
+              label="Window"
+              options={HOUR_OPTS}
+              value={hours as (typeof REPLAY_HOURS)[number]}
+              onChange={p.onHours}
+            />
+            <FilterChips
+              label="Speed"
+              options={SPEED_OPTS}
+              value={speed as (typeof REPLAY_SPEEDS)[number]}
+              onChange={p.onSpeed}
+            />
           </>
         )}
       </div>
       {mode === "replay" && (
         <div className="h-px w-56 bg-foreground/[0.06]">
-          <motion.div className="h-px origin-left bg-muted-foreground/60" style={{ scaleX: progress }} />
+          <motion.div
+            className="h-px origin-left bg-muted-foreground/60"
+            style={{ scaleX: progress }}
+          />
         </div>
       )}
     </div>

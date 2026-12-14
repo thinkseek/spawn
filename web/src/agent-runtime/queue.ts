@@ -2,10 +2,17 @@
 import { tr, type Locale } from "../i18n.ts";
 import { sameJsonValue } from "./events.ts";
 import { formatDurationCompact, type ObservabilityBadgeTone } from "./format.ts";
-import { guardRefusal, type ActionCapabilities, type BuildRefusal } from "./snapshot.ts";
+import {
+  guardRefusal,
+  isForbiddenErrorKind,
+  pickAddressData,
+  terminalFetchFailure,
+  type ActionCapabilities,
+  type BuildRefusal,
+  type TerminalAccessErrorState,
+} from "./snapshot.ts";
 import type {
   AgentHttpError,
-  AgentLedgerSyncSummary,
   AgentQueueDispatchOutcome,
   AgentQueueDispatchRequest,
   AgentQueueDrainOutcome,
@@ -23,12 +30,7 @@ export const isQueueStatusOpen = (status: AgentQueueStatus): boolean =>
 
 export type AgentQueueLoadState =
   | { kind: "idle" }
-  | {
-      kind: "loading";
-      address: string;
-      includeClosed: boolean;
-      previous: AgentQueueList | null;
-    }
+  | { kind: "loading"; address: string; includeClosed: boolean; previous: AgentQueueList | null }
   | {
       kind: "ready";
       address: string;
@@ -36,21 +38,7 @@ export type AgentQueueLoadState =
       list: AgentQueueList;
       fetchedAtMs: number;
     }
-  | {
-      kind: "unauthorized";
-      address: string;
-      message: string;
-    }
-  | {
-      kind: "forbidden_external";
-      address: string;
-      message: string;
-    }
-  | {
-      kind: "not_found";
-      address: string;
-      message: string;
-    }
+  | TerminalAccessErrorState
   | {
       kind: "error";
       address: string;
@@ -61,11 +49,7 @@ export type AgentQueueLoadState =
 
 export type AgentQueueEvent =
   | { type: "cleared" }
-  | {
-      type: "selected";
-      address: string;
-      includeClosed: boolean;
-    }
+  | { type: "selected"; address: string; includeClosed: boolean }
   | {
       type: "fetch_succeeded";
       address: string;
@@ -73,24 +57,9 @@ export type AgentQueueEvent =
       list: AgentQueueList;
       nowMs: number;
     }
-  | {
-      type: "item_upserted";
-      address: string;
-      item: AgentQueueItem;
-      nowMs: number;
-    }
-  | {
-      type: "items_replaced";
-      address: string;
-      items: AgentQueueItem[];
-      nowMs: number;
-    }
-  | {
-      type: "fetch_failed";
-      address: string;
-      includeClosed: boolean;
-      error: AgentHttpError;
-    };
+  | { type: "item_upserted"; address: string; item: AgentQueueItem; nowMs: number }
+  | { type: "items_replaced"; address: string; items: AgentQueueItem[]; nowMs: number }
+  | { type: "fetch_failed"; address: string; includeClosed: boolean; error: AgentHttpError };
 
 function previousQueueForAddress(
   state: AgentQueueLoadState,
@@ -101,9 +70,8 @@ function previousQueueForAddress(
     (state.kind === "loading" || state.kind === "error") &&
     state.address === address &&
     state.previous?.address === address
-  ) {
+  )
     return state.previous;
-  }
   return null;
 }
 
@@ -187,39 +155,24 @@ export function reduceAgentQueue(
         : event.items.filter((i) => isQueueStatusOpen(i.status));
       return readyQueue(event.address, includeClosed, filtered, event.nowMs);
     }
-    case "fetch_failed": {
-      const { kind, message } = event.error;
-      if (kind === "unauthorized") return { kind: "unauthorized", address: event.address, message };
-      if (kind === "forbidden_external" || kind === "forbidden_origin")
-        return { kind: "forbidden_external", address: event.address, message };
-      if (kind === "not_found") return { kind: "not_found", address: event.address, message };
-      return {
-        kind: "error",
-        address: event.address,
-        includeClosed: event.includeClosed,
-        message,
-        previous: previousQueueForAddress(state, event.address),
-      };
-    }
+    case "fetch_failed":
+      return (
+        terminalFetchFailure(event.address, event.error) ?? {
+          kind: "error",
+          address: event.address,
+          includeClosed: event.includeClosed,
+          message: event.error.message,
+          previous: previousQueueForAddress(state, event.address),
+        }
+      );
   }
 }
 
-export function queueListFromState(
+export const queueListFromState = (
   state: AgentQueueLoadState,
   selectedAddress: string | null,
-): AgentQueueList | null {
-  if (selectedAddress === null) return null;
-  if (state.kind === "ready")
-    return state.address === selectedAddress && state.list.address === selectedAddress
-      ? state.list
-      : null;
-  if (state.kind === "loading" || state.kind === "error") {
-    return state.address === selectedAddress && state.previous?.address === selectedAddress
-      ? state.previous
-      : null;
-  }
-  return null;
-}
+): AgentQueueList | null =>
+  pickAddressData(state, selectedAddress, (s) => (s.kind === "ready" ? s.list : null));
 
 export type QueueMutationOp =
   | "dispatch"
@@ -232,24 +185,9 @@ export type QueueMutationOp =
 
 export type QueueMutationState =
   | { kind: "idle" }
-  | {
-      kind: "submitting";
-      address: string;
-      op: QueueMutationOp;
-    }
-  | {
-      kind: "succeeded";
-      address: string;
-      op: QueueMutationOp;
-      message: string;
-      atMs: number;
-    }
-  | {
-      kind: "conflict_idempotency";
-      address: string;
-      op: QueueMutationOp;
-      message: string;
-    }
+  | { kind: "submitting"; address: string; op: QueueMutationOp }
+  | { kind: "succeeded"; address: string; op: QueueMutationOp; message: string; atMs: number }
+  | { kind: "conflict_idempotency"; address: string; op: QueueMutationOp; message: string }
   | {
       kind: "conflict_guard_mismatch";
       address: string;
@@ -258,155 +196,51 @@ export type QueueMutationState =
       actualGuard: string | null;
       message: string;
     }
-  | {
-      kind: "conflict_state";
-      address: string;
-      op: QueueMutationOp;
-      message: string;
-    }
-  | {
-      kind: "forbidden_readonly";
-      address: string;
-      message: string;
-    }
-  | {
-      kind: "unauthorized";
-      address: string;
-      message: string;
-    }
-  | {
-      kind: "failed";
-      address: string;
-      op: QueueMutationOp;
-      message: string;
-    };
+  | { kind: "conflict_state"; address: string; op: QueueMutationOp; message: string }
+  | { kind: "forbidden_readonly"; address: string; message: string }
+  | { kind: "unauthorized"; address: string; message: string }
+  | { kind: "failed"; address: string; op: QueueMutationOp; message: string };
 
 export type QueueMutationEvent =
   | { type: "reset" }
-  | {
-      type: "started";
-      address: string;
-      op: QueueMutationOp;
-    }
-  | {
-      type: "succeeded";
-      address: string;
-      op: QueueMutationOp;
-      message: string;
-      nowMs: number;
-    }
-  | {
-      type: "failed";
-      address: string;
-      op: QueueMutationOp;
-      error: AgentHttpError;
-    };
-
-const isForbiddenKind = (k: AgentHttpError["kind"]) =>
-  k === "forbidden_readonly" || k === "forbidden_external" || k === "forbidden_origin";
+  | { type: "started"; address: string; op: QueueMutationOp }
+  | { type: "succeeded"; address: string; op: QueueMutationOp; message: string; nowMs: number }
+  | { type: "failed"; address: string; op: QueueMutationOp; error: AgentHttpError };
 
 export function reduceQueueMutation(
   _state: QueueMutationState,
   event: QueueMutationEvent,
 ): QueueMutationState {
-  switch (event.type) {
-    case "reset":
-      return { kind: "idle" };
-    case "started":
-      return { kind: "submitting", address: event.address, op: event.op };
-    case "succeeded":
-      return {
-        kind: "succeeded",
-        address: event.address,
-        op: event.op,
-        message: event.message,
-        atMs: event.nowMs,
-      };
-    case "failed": {
-      const { error: err, address, op } = event;
-      if (err.kind === "idempotency_conflict")
-        return { kind: "conflict_idempotency", address, op, message: err.message };
-      if (err.kind === "guard_mismatch") {
-        return {
-          kind: "conflict_guard_mismatch",
-          address,
-          op,
-          expectedGuard: err.expectedGuard,
-          actualGuard: err.actualGuard,
-          message: err.message,
-        };
-      }
-      if (err.kind === "state_conflict" || err.kind === "unobservable_selection")
-        return { kind: "conflict_state", address, op, message: err.message };
-      if (isForbiddenKind(err.kind))
-        return { kind: "forbidden_readonly", address, message: err.message };
-      if (err.kind === "unauthorized")
-        return { kind: "unauthorized", address, message: err.message };
-      return { kind: "failed", address, op, message: err.message };
-    }
-  }
-}
-
-export type EventsSyncState =
-  | { kind: "idle" }
-  | { kind: "syncing"; address: string }
-  | {
-      kind: "succeeded";
-      address: string;
-      summary: AgentLedgerSyncSummary;
-      syncedAtMs: number;
-    }
-  | {
-      kind: "forbidden_readonly";
-      address: string;
-      message: string;
-    }
-  | {
-      kind: "unauthorized";
-      address: string;
-      message: string;
-    }
-  | {
-      kind: "failed";
-      address: string;
-      message: string;
+  if (event.type === "reset") return { kind: "idle" };
+  if (event.type === "started") return { kind: "submitting", address: event.address, op: event.op };
+  if (event.type === "succeeded") {
+    return {
+      kind: "succeeded",
+      address: event.address,
+      op: event.op,
+      message: event.message,
+      atMs: event.nowMs,
     };
-
-export type EventsSyncEvent =
-  | { type: "reset" }
-  | { type: "started"; address: string }
-  | {
-      type: "succeeded";
-      address: string;
-      summary: AgentLedgerSyncSummary;
-      nowMs: number;
-    }
-  | {
-      type: "failed";
-      address: string;
-      error: AgentHttpError;
-    };
-
-export function reduceEventsSync(_state: EventsSyncState, event: EventsSyncEvent): EventsSyncState {
-  switch (event.type) {
-    case "reset":
-      return { kind: "idle" };
-    case "started":
-      return { kind: "syncing", address: event.address };
-    case "succeeded":
-      return {
-        kind: "succeeded",
-        address: event.address,
-        summary: event.summary,
-        syncedAtMs: event.nowMs,
-      };
-    case "failed":
-      if (isForbiddenKind(event.error.kind))
-        return { kind: "forbidden_readonly", address: event.address, message: event.error.message };
-      if (event.error.kind === "unauthorized")
-        return { kind: "unauthorized", address: event.address, message: event.error.message };
-      return { kind: "failed", address: event.address, message: event.error.message };
   }
+  const { error: err, address, op } = event;
+  if (err.kind === "idempotency_conflict")
+    return { kind: "conflict_idempotency", address, op, message: err.message };
+  if (err.kind === "guard_mismatch") {
+    return {
+      kind: "conflict_guard_mismatch",
+      address,
+      op,
+      expectedGuard: err.expectedGuard,
+      actualGuard: err.actualGuard,
+      message: err.message,
+    };
+  }
+  if (err.kind === "state_conflict" || err.kind === "unobservable_selection")
+    return { kind: "conflict_state", address, op, message: err.message };
+  if (isForbiddenErrorKind(err.kind))
+    return { kind: "forbidden_readonly", address, message: err.message };
+  if (err.kind === "unauthorized") return { kind: "unauthorized", address, message: err.message };
+  return { kind: "failed", address, op, message: err.message };
 }
 
 export type QueueGuardOption = "none" | "expected_guard" | "force";
@@ -438,18 +272,15 @@ export interface QueueRequestIdentity {
 }
 export type QueueKeyUse = { kind: "sent"; request: QueueRequestIdentity } | { kind: "taken" };
 
-export function queueKeyServes(
+export const queueKeyServes = (
   use: QueueKeyUse | undefined,
   request: QueueRequestIdentity,
-): boolean {
-  if (use === undefined) return true;
-  return (
-    use.kind === "sent" &&
+): boolean =>
+  use === undefined ||
+  (use.kind === "sent" &&
     use.request.address === request.address &&
     use.request.mode === request.mode &&
-    use.request.text === request.text
-  );
-}
+    use.request.text === request.text);
 
 export interface HeldQueueKey {
   origin: "auto" | "manual";
@@ -504,66 +335,62 @@ export function buildQueueDispatchRequest(params: {
   }
   const guard = buildQueueGuardFields(params.guardOption, params.capabilities);
   if (!guard.ok) return guard;
-  const request: AgentQueueDispatchRequest = {
-    mode: params.mode,
-    key: params.key,
-    ...(params.text.length > 0 || !allowEmpty ? { text: params.text } : {}),
-    ...guard.fields,
+  return {
+    ok: true,
+    request: {
+      mode: params.mode,
+      key: params.key,
+      ...(params.text.length > 0 || !allowEmpty ? { text: params.text } : {}),
+      ...guard.fields,
+    },
   };
-  return { ok: true, request };
 }
 
-const QUEUE_MODE_META: Record<
-  AgentQueueMode,
-  { zh: string; en: string; tone: ObservabilityBadgeTone }
-> = {
-  auto: {
-    zh: "终端空闲且队列为空时立即发送，否则持久入队",
-    en: "Deliver now if idle and queue empty; otherwise enqueue persistently",
-    tone: "info",
-  },
-  steer: {
-    zh: "如代理忙碌则先中断再立即插队发送",
-    en: "Interrupt active turn if busy and deliver immediately",
-    tone: "purple",
-  },
-  queue: {
-    zh: "不打扰当前回合，持久化追加到队尾",
-    en: "Append persistently to tail without disturbing current turn",
-    tone: "neutral",
-  },
-  interrupt: {
-    zh: "发送终端中断信号（可选附带后续指令文本）",
-    en: "Send terminal interrupt (optional follow-up text)",
-    tone: "warning",
-  },
+const QUEUE_MODE_META: Record<AgentQueueMode, [string, string, ObservabilityBadgeTone]> = {
+  auto: [
+    "终端空闲且队列为空时立即发送，否则持久入队",
+    "Deliver now if idle and queue empty; otherwise enqueue persistently",
+    "info",
+  ],
+  steer: [
+    "如代理忙碌则先中断再立即插队发送",
+    "Interrupt active turn if busy and deliver immediately",
+    "purple",
+  ],
+  queue: [
+    "不打扰当前回合，持久化追加到队尾",
+    "Append persistently to tail without disturbing current turn",
+    "neutral",
+  ],
+  interrupt: [
+    "发送终端中断信号（可选附带后续指令文本）",
+    "Send terminal interrupt (optional follow-up text)",
+    "warning",
+  ],
 };
 
 export function describeQueueMode(
   mode: AgentQueueMode,
   locale: Locale,
 ): { label: string; hint: string; tone: ObservabilityBadgeTone } {
-  const m = QUEUE_MODE_META[mode];
-  return { label: mode, hint: tr(locale, m.zh, m.en), tone: m.tone };
+  const [zh, en, tone] = QUEUE_MODE_META[mode];
+  return { label: mode, hint: tr(locale, zh, en), tone };
 }
 
-const QUEUE_STATUS_META: Record<
-  AgentQueueStatus,
-  { zh: string; en: string; tone: ObservabilityBadgeTone; live: boolean }
-> = {
-  queued: { zh: "排队中", en: "queued", tone: "info", live: false },
-  delivering: { zh: "投递中", en: "delivering", tone: "warning", live: true },
-  delivered: { zh: "已送达", en: "delivered", tone: "success", live: false },
-  cancelled: { zh: "已取消", en: "cancelled", tone: "neutral", live: false },
-  failed: { zh: "失败", en: "failed", tone: "danger", live: false },
+const QUEUE_STATUS_META: Record<AgentQueueStatus, [string, string, ObservabilityBadgeTone, boolean]> = {
+  queued: ["排队中", "queued", "info", false],
+  delivering: ["投递中", "delivering", "warning", true],
+  delivered: ["已送达", "delivered", "success", false],
+  cancelled: ["已取消", "cancelled", "neutral", false],
+  failed: ["失败", "failed", "danger", false],
 };
 
 export function describeQueueStatus(
   status: AgentQueueStatus,
   locale: Locale,
 ): { label: string; tone: ObservabilityBadgeTone; live: boolean } {
-  const s = QUEUE_STATUS_META[status];
-  return { label: tr(locale, s.zh, s.en), tone: s.tone, live: s.live };
+  const [zh, en, tone, live] = QUEUE_STATUS_META[status];
+  return { label: tr(locale, zh, en), tone, live };
 }
 
 export interface QueueLeaseView {
@@ -636,9 +463,6 @@ export type SendPolicyMode =
   | "force_even_if_blocked"
   | "only_if_idle"
   | "only_if_working";
-
-export const isGuardedPolicyMode = (mode: SendPolicyMode): boolean =>
-  mode === "only_if_guard" || mode === "only_if_guard_idle" || mode === "only_if_guard_working";
 
 export const defaultSendPolicyMode = (snapshot: TuiSnapshot | null): SendPolicyMode =>
   snapshot !== null && snapshot.fidelity.fidelity === "styled_vt"

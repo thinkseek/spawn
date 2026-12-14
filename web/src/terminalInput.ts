@@ -1,21 +1,10 @@
-// Chunked interactive terminal input. xterm hands `onData` a whole paste in
-// one call, but the attach protocol rejects any `input` frame above
-// ATTACH_INPUT_MAX_UTF8_BYTES. The writer splits input on code point
-// boundaries, drains one chunk per macrotask (so the UI stays responsive and
-// a Ctrl+C keystroke can land between chunks), and closes an interrupted
-// bracketed paste (`ESC[201~`) so a remote TUI never stays in paste mode.
-// Pure module (no DOM, no xterm): runs under `node --test`.
-
 import { ATTACH_INPUT_MAX_UTF8_BYTES } from "./agentAttach.ts";
 
 export const TERMINAL_INPUT_CHUNK_BYTES = 16 * 1024;
-
 const CTRL_C = "\x03";
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
-/** Split `data` into chunks of at most `maxBytes` UTF-8 bytes (clamped to
- * 4..ATTACH_INPUT_MAX_UTF8_BYTES) without splitting a code point. */
 export function chunkUtf8Input(data: string, maxBytes = TERMINAL_INPUT_CHUNK_BYTES): string[] {
   const limit = Math.min(Math.max(4, Math.floor(maxBytes) || 0), ATTACH_INPUT_MAX_UTF8_BYTES);
   const chunks: string[] = [];
@@ -36,7 +25,6 @@ export function chunkUtf8Input(data: string, maxBytes = TERMINAL_INPUT_CHUNK_BYT
   return chunks;
 }
 
-/** Delivers one chunk; `false` (or a throw) means it was not sent. */
 export type TerminalInputSend = (chunk: string) => boolean;
 export type TerminalInputSchedule = (run: () => void) => void;
 
@@ -48,7 +36,6 @@ export class TerminalInputWriter {
   private disposed = false;
   private pasteOpen = false;
   private needsPasteClose = false;
-  /** Tail of the last sent chunk, so a marker split across chunks is seen. */
   private tail = "";
 
   constructor(send: TerminalInputSend, schedule: TerminalInputSchedule = (run) => void setTimeout(run, 0)) {
@@ -56,7 +43,6 @@ export class TerminalInputWriter {
     this.schedule = schedule;
   }
 
-  /** Queue native input. A lone Ctrl+C preempts whatever is still queued. */
   sendInput(data: string): void {
     if (this.disposed || !data) return;
     if (data === CTRL_C) {
@@ -68,8 +54,6 @@ export class TerminalInputWriter {
     if (!this.draining) this.drain();
   }
 
-  /** Drop queued chunks and close a bracketed paste left open mid-flight;
-   * if that close cannot be sent now it goes out before the next input. */
   abort(): void {
     this.fail();
     this.recover();

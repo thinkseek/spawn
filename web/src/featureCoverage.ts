@@ -1,307 +1,133 @@
+import { FEATURE_KINDS, RELATION_KINDS, type FeatureKind, type RelationKind } from "./features.ts";
 import {
   isRecord,
-  readObject as obj,
   readList as arr,
-  readText as str,
-  readOptionalTextAny as optStr,
   readNumber as num,
+  readNumRecord as numRecord,
+  readObject as obj,
+  readOptionalTextAny as optStr,
+  readText as str,
+  wEnum,
+  wList,
+  wNum,
+  wObj,
+  wStr,
 } from "./wire.ts";
 
-export type FeatureKind =
-  | "domain"
-  | "capability"
-  | "initiative"
-  | "slice"
-  | "research-initiative"
-  | "subsystem";
-export type RelationKind =
-  | "depends_on"
-  | "blocks"
-  | "implements"
-  | "extends"
-  | "relates_to"
-  | "supersedes"
-  | "verifies"
-  | "documented_by"
-  | "contains";
+export type { FeatureKind, RelationKind };
 
-export interface ExclusionRule {
-  id: string;
-  pattern: string;
-  category: string;
-  reason: string;
-}
+const readExclusionRule = wObj({
+  id: "s",
+  pattern: "s",
+  category: wStr("excluded"),
+  reason: "s",
+});
 
-export interface BoundaryPolicy {
-  project_name: string;
-  description: string;
-  included_categories: string[];
-  exclusions: ExclusionRule[];
-}
+const readBoundaryPolicy = wObj({
+  project_name: wStr("Spawn"),
+  description: "s",
+  included_categories: "s[]!",
+  exclusions: wList(readExclusionRule),
+});
 
-export interface FeatureRelation {
-  kind: RelationKind;
-  target: string;
-  note: string | null;
-}
+const readFeatureRelation = wObj({
+  kind: wEnum(RELATION_KINDS, "relates_to"),
+  target: "s",
+  note: "s!?",
+});
 
-export interface FeatureProvenance {
-  objectives: string[];
-  tasks: string[];
-  agents: string[];
-  commits: string[];
-  tests: string[];
-  deploys: string[];
-  artifacts: string[];
-  discussions: string[];
-}
+const readProvenance = wObj({
+  objectives: "s[]!",
+  tasks: "s[]!",
+  agents: "s[]!",
+  commits: "s[]!",
+  tests: "s[]!",
+  deploys: "s[]!",
+  artifacts: "s[]!",
+  discussions: "s[]!",
+});
 
-export interface CoverageFeatureSummary {
-  id: string;
-  title: string;
-  kind: FeatureKind;
-  parent: string | null;
-  summary: string;
-  status_note: string | null;
-  file_count: number;
-  relations: FeatureRelation[];
-  provenance: FeatureProvenance;
-}
+const normalizeFeatureSummary = wObj({
+  id: "s",
+  title: "s",
+  kind: wEnum(FEATURE_KINDS, "capability"),
+  parent: "s!?",
+  summary: "s",
+  status_note: "s!?",
+  file_count: "n",
+  relations: wList(readFeatureRelation),
+  provenance: readProvenance,
+});
+export type CoverageFeatureSummary = ReturnType<typeof normalizeFeatureSummary>;
 
-export interface ScanCounts {
-  total_seen: number;
-  in_scope: number;
-  covered: number;
-  unassociated_wild: number;
-  stale_references: number;
-  explicit_exclusions: number;
-  multi_feature_files: number;
-  orphan_features: number;
-  invalid_relations: number;
-}
+const readScanCounts = wObj({
+  total_seen: "n",
+  in_scope: "n",
+  covered: "n",
+  unassociated_wild: "n",
+  stale_references: "n",
+  explicit_exclusions: "n",
+  multi_feature_files: "n",
+  orphan_features: "n",
+  invalid_relations: "n",
+});
 
-export interface WildFileFinding {
-  path: string;
-  tracked: boolean;
-  size_bytes: number;
-  reason: string;
-  evidence: string[];
-  suggested_features: string[];
-}
+const readWildFile = wObj({
+  path: "s",
+  tracked: "b",
+  size_bytes: "n",
+  reason: "s",
+  evidence: "s[]!",
+  suggested_features: "s[]!",
+});
+export type WildFileFinding = ReturnType<typeof readWildFile>;
 
-export interface StaleFileReference {
-  path: string;
-  referencing_features: string[];
-  rename_candidates: string[];
-}
+const readStaleRef = wObj({
+  path: "s",
+  referencing_features: "s[]!",
+  rename_candidates: "s[]!",
+});
 
-export interface ExcludedFileEntry {
-  path: string;
-  rule_id: string;
-  category: string;
-  reason: string;
-}
+const readExcludedFile = wObj({ path: "s", rule_id: "s", category: "s", reason: "s" });
 
-export interface BidirectionalIndex {
-  feature_to_files: Record<string, string[]>;
-  file_to_features: Record<string, string[]>;
-}
+const readBidirectionalIndex = wObj({ feature_to_files: "rec<s[]>", file_to_features: "rec<s[]>" });
 
-export interface ConsistencyReport {
-  orphan_features: string[];
-  dangling_relations: string[];
-  self_links: string[];
-  cycle_errors: string[];
-  duplicate_feature_ids: string[];
-  invalid_paths: string[];
-}
+const readConsistency = wObj({
+  orphan_features: "s[]!",
+  dangling_relations: "s[]!",
+  self_links: "s[]!",
+  cycle_errors: "s[]!",
+  duplicate_feature_ids: "s[]!",
+  invalid_paths: "s[]!",
+});
+export type ConsistencyReport = ReturnType<typeof readConsistency>;
 
-export interface ScanReport {
-  schema_version: number;
-  scanned_at_ms: number;
-  initiative_id: string;
-  boundary: BoundaryPolicy;
-  counts: ScanCounts;
-  unassociated_files: WildFileFinding[];
-  stale_references: StaleFileReference[];
-  excluded_files: ExcludedFileEntry[];
-  bidirectional_index: BidirectionalIndex;
-  consistency: ConsistencyReport;
-}
+export const normalizeScanReport = wObj({
+  schema_version: wNum(1),
+  scanned_at_ms: "n",
+  initiative_id: wStr("t559u"),
+  boundary: readBoundaryPolicy,
+  counts: readScanCounts,
+  unassociated_files: wList(readWildFile),
+  stale_references: wList(readStaleRef),
+  excluded_files: wList(readExcludedFile),
+  bidirectional_index: readBidirectionalIndex,
+  consistency: readConsistency,
+});
+export type ScanReport = ReturnType<typeof normalizeScanReport>;
 
-export interface AssociationUpdate {
-  path: string;
-  added_to_features: string[];
-  already_associated_features: string[];
-  all_associated_features: string[];
-}
+const readUpdateFields = wObj({
+  path: "s",
+  added_to_features: "s[]!",
+  already_associated_features: "s[]!",
+  all_associated_features: "s[]!",
+});
+export type AssociationUpdate = ReturnType<typeof readUpdateFields>;
 
-export interface FeatureCoverageResponse {
-  root: string;
-  registry_path: string;
-  registry_writable: boolean;
-  read_only_reason: string | null;
-  report: ScanReport;
-  features: CoverageFeatureSummary[];
-  update: AssociationUpdate | null;
-}
+const normalizeUpdate = (value: unknown): AssociationUpdate | null =>
+  isRecord(value) && str(value.path) ? readUpdateFields(value) : null;
 
-const strList = (v: unknown): string[] => arr(v).filter((e): e is string => typeof e === "string");
-
-function strRecord(v: unknown): Record<string, string[]> {
-  const out: Record<string, string[]> = {};
-  for (const [k, val] of Object.entries(obj(v))) out[k] = strList(val);
-  return out;
-}
-
-const FEATURE_KINDS = new Set<FeatureKind>([
-  "domain",
-  "capability",
-  "initiative",
-  "slice",
-  "research-initiative",
-  "subsystem",
-]);
-const RELATION_KINDS = new Set<RelationKind>([
-  "depends_on",
-  "blocks",
-  "implements",
-  "extends",
-  "relates_to",
-  "supersedes",
-  "verifies",
-  "documented_by",
-  "contains",
-]);
-
-const featureKind = (v: unknown): FeatureKind =>
-  typeof v === "string" && FEATURE_KINDS.has(v as FeatureKind) ? (v as FeatureKind) : "capability";
-
-const relationKind = (v: unknown): RelationKind =>
-  typeof v === "string" && RELATION_KINDS.has(v as RelationKind)
-    ? (v as RelationKind)
-    : "relates_to";
-
-export function normalizeScanReport(value: unknown): ScanReport {
-  const raw = obj(value);
-  const b = obj(raw.boundary);
-  const c = obj(raw.counts);
-  const bi = obj(raw.bidirectional_index);
-  const cs = obj(raw.consistency);
-  return {
-    schema_version: num(raw.schema_version, 1),
-    scanned_at_ms: num(raw.scanned_at_ms),
-    initiative_id: str(raw.initiative_id, "t559u"),
-    boundary: {
-      project_name: str(b.project_name, "Spawn"),
-      description: str(b.description),
-      included_categories: strList(b.included_categories),
-      exclusions: arr(b.exclusions).map((e) => {
-        const r = obj(e);
-        return {
-          id: str(r.id),
-          pattern: str(r.pattern),
-          category: str(r.category, "excluded"),
-          reason: str(r.reason),
-        };
-      }),
-    },
-    counts: {
-      total_seen: num(c.total_seen),
-      in_scope: num(c.in_scope),
-      covered: num(c.covered),
-      unassociated_wild: num(c.unassociated_wild),
-      stale_references: num(c.stale_references),
-      explicit_exclusions: num(c.explicit_exclusions),
-      multi_feature_files: num(c.multi_feature_files),
-      orphan_features: num(c.orphan_features),
-      invalid_relations: num(c.invalid_relations),
-    },
-    unassociated_files: arr(raw.unassociated_files).map((e) => {
-      const i = obj(e);
-      return {
-        path: str(i.path),
-        tracked: i.tracked === true,
-        size_bytes: num(i.size_bytes),
-        reason: str(i.reason),
-        evidence: strList(i.evidence),
-        suggested_features: strList(i.suggested_features),
-      };
-    }),
-    stale_references: arr(raw.stale_references).map((e) => {
-      const i = obj(e);
-      return {
-        path: str(i.path),
-        referencing_features: strList(i.referencing_features),
-        rename_candidates: strList(i.rename_candidates),
-      };
-    }),
-    excluded_files: arr(raw.excluded_files).map((e) => {
-      const i = obj(e);
-      return {
-        path: str(i.path),
-        rule_id: str(i.rule_id),
-        category: str(i.category),
-        reason: str(i.reason),
-      };
-    }),
-    bidirectional_index: {
-      feature_to_files: strRecord(bi.feature_to_files),
-      file_to_features: strRecord(bi.file_to_features),
-    },
-    consistency: {
-      orphan_features: strList(cs.orphan_features),
-      dangling_relations: strList(cs.dangling_relations),
-      self_links: strList(cs.self_links),
-      cycle_errors: strList(cs.cycle_errors),
-      duplicate_feature_ids: strList(cs.duplicate_feature_ids),
-      invalid_paths: strList(cs.invalid_paths),
-    },
-  };
-}
-
-function normalizeFeatureSummary(value: unknown): CoverageFeatureSummary {
-  const r = obj(value);
-  const p = obj(r.provenance);
-  return {
-    id: str(r.id),
-    title: str(r.title),
-    kind: featureKind(r.kind),
-    parent: optStr(r.parent),
-    summary: str(r.summary),
-    status_note: optStr(r.status_note),
-    file_count: num(r.file_count),
-    relations: arr(r.relations).map((e) => {
-      const rel = obj(e);
-      return { kind: relationKind(rel.kind), target: str(rel.target), note: optStr(rel.note) };
-    }),
-    provenance: {
-      objectives: strList(p.objectives),
-      tasks: strList(p.tasks),
-      agents: strList(p.agents),
-      commits: strList(p.commits),
-      tests: strList(p.tests),
-      deploys: strList(p.deploys),
-      artifacts: strList(p.artifacts),
-      discussions: strList(p.discussions),
-    },
-  };
-}
-
-function normalizeUpdate(value: unknown): AssociationUpdate | null {
-  if (!isRecord(value)) return null;
-  const path = str(value.path);
-  return path
-    ? {
-        path,
-        added_to_features: strList(value.added_to_features),
-        already_associated_features: strList(value.already_associated_features),
-        all_associated_features: strList(value.all_associated_features),
-      }
-    : null;
-}
-
-export function normalizeFeatureCoverage(value: unknown): FeatureCoverageResponse {
+export function normalizeFeatureCoverage(value: unknown) {
   const r = obj(value);
   return {
     root: str(r.root),
@@ -313,12 +139,14 @@ export function normalizeFeatureCoverage(value: unknown): FeatureCoverageRespons
     update: normalizeUpdate(r.update),
   };
 }
+export type FeatureCoverageResponse = ReturnType<typeof normalizeFeatureCoverage>;
 
 export function parseFeatureCoverageResponse(value: unknown): FeatureCoverageResponse {
   if (!isRecord(value)) throw new Error("Invalid coverage response: expected a JSON object");
   if (!isRecord(value.report)) throw new Error("Invalid coverage response: missing report object");
-  if (!Array.isArray(value.features))
+  if (!Array.isArray(value.features)) {
     throw new Error("Invalid coverage response: missing features array");
+  }
   const report = value.report;
   if (!isRecord(report.counts)) throw new Error("Invalid coverage response: missing report.counts");
   for (const key of [
@@ -384,13 +212,8 @@ export async function parseCoverageHttpResponse(
 }
 
 export const initialWildFileSelection = (_finding?: WildFileFinding): string[] => [];
-
-export const toggleWildFileSelection = (
-  selected: readonly string[],
-  featureId: string,
-): string[] =>
+export const toggleWildFileSelection = (selected: readonly string[], featureId: string): string[] =>
   selected.includes(featureId) ? selected.filter((i) => i !== featureId) : [...selected, featureId];
-
 export const canSubmitWildFileAssociation = (
   selected: readonly string[],
   saving = false,
@@ -401,12 +224,10 @@ export const REGISTRY_READ_ONLY_CODE = "registry_read_only";
 const DEFAULT_READ_ONLY_REASON =
   "The feature registry on this server is read-only, so associations cannot be saved here.";
 
-export function registryReadOnlyNotice(
+export const registryReadOnlyNotice = (
   data: Pick<FeatureCoverageResponse, "registry_writable" | "read_only_reason">,
-): string | null {
-  if (data.registry_writable) return null;
-  return data.read_only_reason?.trim() || DEFAULT_READ_ONLY_REASON;
-}
+): string | null =>
+  data.registry_writable ? null : data.read_only_reason?.trim() || DEFAULT_READ_ONLY_REASON;
 
 export const isRegistryReadOnlyRefusal = (
   status: number,
@@ -447,7 +268,6 @@ export function accountingIdentitiesHold(report: ScanReport): boolean {
 
 export const fileAssociatedFeatures = (r: ScanReport, path: string): string[] =>
   r.bidirectional_index.file_to_features[path] ?? [];
-
 export const featureAssociatedFiles = (r: ScanReport, featureId: string): string[] =>
   r.bidirectional_index.feature_to_files[featureId] ?? [];
 
@@ -476,8 +296,9 @@ export function normalizeCoverageProjects(value: unknown): CoverageProject[] {
       !Number.isInteger(mission) ||
       typeof registry !== "string" ||
       !registry
-    )
+    ) {
       return [];
+    }
     const title = (typeof p.text === "string" ? p.text : "").split("\n")[0]?.trim() ?? "";
     const short = title.length > 48 ? `${title.slice(0, 47)}…` : title;
     return [
@@ -494,36 +315,34 @@ export interface CoverageScope {
   mission: number | null;
   epoch: number;
 }
-
 export const INITIAL_COVERAGE_SCOPE: CoverageScope = { mission: null, epoch: 0 };
 export const nextCoverageScope = (
   current: CoverageScope,
   mission: number | null,
-): CoverageScope => ({
-  mission,
-  epoch: current.epoch + 1,
-});
+): CoverageScope => ({ mission, epoch: current.epoch + 1 });
 export const isCurrentCoverageScope = (started: CoverageScope, current: CoverageScope): boolean =>
   started.epoch === current.epoch && started.mission === current.mission;
 
-export type TruthSeverity = "error" | "warn" | "info";
+const TRUTH_SEVERITIES = ["error", "warn", "info"] as const;
+export type TruthSeverity = (typeof TRUTH_SEVERITIES)[number];
 
-export interface TruthEvidenceEdge {
-  from: string;
-  to: string;
-  kind: string;
-  scope: string;
-  line: number;
-  via: string | null;
-  precision: string;
-}
+const readTruthEvidenceEdge = wObj({
+  from: "s",
+  to: "s",
+  kind: "s",
+  scope: wStr("prod"),
+  line: "n",
+  via: "s!?",
+  precision: wStr("item"),
+});
 
-export interface TruthSuppressedPair {
-  from_any_of: string[];
-  to_any_of: string[];
-  reason: string;
-  prod_edges: number;
-}
+const readSuppressedPair = wObj({
+  from_any_of: "s[]!",
+  to_any_of: "s[]!",
+  reason: "s",
+  prod_edges: "n",
+});
+export type TruthSuppressedPair = ReturnType<typeof readSuppressedPair>;
 
 export interface TruthSuppressed {
   total: number;
@@ -531,166 +350,23 @@ export interface TruthSuppressed {
   pairs: TruthSuppressedPair[];
 }
 
-export interface TruthFinding {
-  code: string;
-  severity: TruthSeverity;
-  waived: boolean;
-  from_any_of: string[];
-  to_any_of: string[];
-  features: string[];
-  evidence_total: number;
-  evidence: TruthEvidenceEdge[];
-  fix: string;
-  suppressed: TruthSuppressed | null;
-}
+const readTruthFindingCore = wObj({
+  code: wStr("unknown"),
+  severity: wEnum(TRUTH_SEVERITIES, "info"),
+  waived: "b",
+  from_any_of: "s[]!",
+  to_any_of: "s[]!",
+  features: "s[]!",
+  evidence: wList(readTruthEvidenceEdge),
+  fix: "s",
+});
 
-export interface TruthCounts {
-  error: number;
-  warn: number;
-  info: number;
-  waived: number;
-  enforced_violations: number;
-  under_declared: number;
-  implied_only: number;
-  test_only_undeclared: number;
-  ghost: number;
-  inverted: number;
-  unverifiable: number;
-  static_cycle: number;
-  basis_without_note: number;
-  kernel_leak: number;
-  entrypoint_imported: number;
-  waiver_unused: number;
-  by_code: Record<string, number>;
-}
-
-export interface PurityFinding {
-  code: string;
-  severity: TruthSeverity;
-  feature_id: string;
-  detail: string;
-  sample_paths: string[];
-  fix: string;
-}
-
-export interface PurityCounts {
-  error: number;
-  warn: number;
-  by_code: Record<string, number>;
-}
-
-export interface PurityReport {
-  schema_version: number;
-  clean: boolean;
-  counts: PurityCounts;
-  findings: PurityFinding[];
-}
-
-export interface TruthProjectionSummary {
-  file_edges: number;
-  structural: number;
-  unowned: number;
-  internal: number;
-  hierarchy: number;
-  declared: number;
-  implied: number;
-  undeclared: number;
-}
-
-export interface TruthGraphSummary {
-  units: number;
-  files: number;
-  edges: number;
-  diagnostics: number;
-}
-
-export interface FeatureTruthResponse {
-  schema_version: number;
-  project: string;
-  root: string;
-  registry_path: string;
-  git_head: string | null;
-  today: string;
-  projection: TruthProjectionSummary;
-  counts: TruthCounts;
-  enforced_violations: TruthFinding[];
-  findings: TruthFinding[];
-  purity: PurityReport;
-  graph: TruthGraphSummary;
-}
-
-const ENFORCED_TRUTH_CODES = new Set([
-  "under_declared",
-  "ghost",
-  "inverted",
-  "basis_without_note",
-  "kernel_leak",
-]);
-
-export const isEnforcedTruthFinding = (f: TruthFinding): boolean =>
-  !f.waived && f.severity === "error" && ENFORCED_TRUTH_CODES.has(f.code);
-
-export type TruthVerdict =
-  | { kind: "violations"; count: number }
-  | { kind: "warnings"; count: number }
-  | { kind: "unchecked" }
-  | { kind: "match" };
-
-export function truthVerdict(truth: FeatureTruthResponse): TruthVerdict {
-  if (truth.counts.enforced_violations > 0)
-    return { kind: "violations", count: truth.counts.enforced_violations };
-  if (truth.counts.warn > 0) return { kind: "warnings", count: truth.counts.warn };
-  return truth.graph.units === 0 ? { kind: "unchecked" } : { kind: "match" };
-}
-
-export function truthUrl(
-  options: { mission?: number | null; project?: string | null } = {},
-): string {
-  if (typeof options.mission === "number" && Number.isInteger(options.mission)) {
-    return `/api/features/truth?mission=${encodeURIComponent(String(options.mission))}`;
-  }
-  const project = options.project?.trim() ?? "";
-  return project
-    ? `/api/features/truth?project=${encodeURIComponent(project)}`
-    : "/api/features/truth";
-}
-
-const truthSeverity = (v: unknown): TruthSeverity =>
-  v === "error" || v === "warn" || v === "info" ? v : "info";
-
-function numRecord(v: unknown): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const [k, val] of Object.entries(obj(v))) {
-    if (typeof val === "number" && Number.isFinite(val)) out[k] = val;
-  }
-  return out;
-}
-
-function normalizeTruthFinding(value: unknown): TruthFinding {
+function normalizeTruthFinding(value: unknown) {
   const r = obj(value);
-  const evidence = arr(r.evidence).map((e) => {
-    const d = obj(e);
-    return {
-      from: str(d.from),
-      to: str(d.to),
-      kind: str(d.kind),
-      scope: str(d.scope, "prod"),
-      line: num(d.line),
-      via: optStr(d.via),
-      precision: str(d.precision, "item"),
-    };
-  });
-  const sup = isRecord(r.suppressed)
+  const core = readTruthFindingCore(r);
+  const suppressed: TruthSuppressed | null = isRecord(r.suppressed)
     ? (() => {
-        const pairs = arr(r.suppressed.pairs).map((e) => {
-          const p = obj(e);
-          return {
-            from_any_of: strList(p.from_any_of),
-            to_any_of: strList(p.to_any_of),
-            reason: str(p.reason),
-            prod_edges: num(p.prod_edges),
-          };
-        });
+        const pairs = arr(r.suppressed.pairs).map(readSuppressedPair);
         return {
           total: num(r.suppressed.total, pairs.length),
           file_edges: num(r.suppressed.file_edges),
@@ -699,20 +375,59 @@ function normalizeTruthFinding(value: unknown): TruthFinding {
       })()
     : null;
   return {
-    code: str(r.code, "unknown"),
-    severity: truthSeverity(r.severity),
-    waived: r.waived === true,
-    from_any_of: strList(r.from_any_of),
-    to_any_of: strList(r.to_any_of),
-    features: strList(r.features),
-    evidence_total: num(r.evidence_total, evidence.length),
-    evidence,
-    fix: str(r.fix),
-    suppressed: sup,
+    ...core,
+    evidence_total: num(r.evidence_total, core.evidence.length),
+    suppressed,
   };
 }
+export type TruthFinding = ReturnType<typeof normalizeTruthFinding>;
 
-function normalizeTruthCounts(value: unknown, findings: readonly TruthFinding[]): TruthCounts {
+const readPurityFinding = wObj({
+  code: wStr("unknown"),
+  severity: wEnum(TRUTH_SEVERITIES, "info"),
+  feature_id: "s",
+  detail: "s",
+  sample_paths: "s[]!",
+  fix: "s",
+});
+export type PurityFinding = ReturnType<typeof readPurityFinding>;
+
+export interface PurityCounts {
+  error: number;
+  warn: number;
+  by_code: Record<string, number>;
+}
+export interface PurityReport {
+  schema_version: number;
+  clean: boolean;
+  counts: PurityCounts;
+  findings: PurityFinding[];
+}
+
+const readTruthProjection = wObj({
+  file_edges: "n",
+  structural: "n",
+  unowned: "n",
+  internal: "n",
+  hierarchy: "n",
+  declared: "n",
+  implied: "n",
+  undeclared: "n",
+});
+
+const readTruthGraph = wObj({ units: "n", files: "n", edges: "n", diagnostics: "n" });
+
+const ENFORCED_TRUTH_CODES = new Set([
+  "under_declared",
+  "ghost",
+  "inverted",
+  "basis_without_note",
+  "kernel_leak",
+]);
+export const isEnforcedTruthFinding = (f: TruthFinding): boolean =>
+  !f.waived && f.severity === "error" && ENFORCED_TRUTH_CODES.has(f.code);
+
+function normalizeTruthCounts(value: unknown, findings: readonly TruthFinding[]) {
   const r = obj(value);
   const by_code = numRecord(r.by_code);
   const cc = (code: string) =>
@@ -742,42 +457,25 @@ function normalizeTruthCounts(value: unknown, findings: readonly TruthFinding[])
   };
 }
 
-export function normalizeFeatureTruth(value: unknown): FeatureTruthResponse {
+const readTruthHeader = wObj({
+  schema_version: wNum(1),
+  project: wStr("Spawn"),
+  root: "s",
+  registry_path: "s",
+  git_head: "s!?",
+  today: "s",
+  projection: readTruthProjection,
+  graph: readTruthGraph,
+});
+
+export function normalizeFeatureTruth(value: unknown) {
   const r = obj(value);
   const findings = arr(r.findings).map(normalizeTruthFinding);
-  const p = obj(r.projection);
-  const g = obj(r.graph);
   const pur = obj(r.purity);
   const purCounts = obj(pur.counts);
-  const purFindings = arr(pur.findings).map((e): PurityFinding => {
-    const i = obj(e);
-    return {
-      code: str(i.code, "unknown"),
-      severity: truthSeverity(i.severity),
-      feature_id: str(i.feature_id),
-      detail: str(i.detail),
-      sample_paths: strList(i.sample_paths),
-      fix: str(i.fix),
-    };
-  });
   const purErr = num(purCounts.error);
   return {
-    schema_version: num(r.schema_version, 1),
-    project: str(r.project, "Spawn"),
-    root: str(r.root),
-    registry_path: str(r.registry_path),
-    git_head: optStr(r.git_head),
-    today: str(r.today),
-    projection: {
-      file_edges: num(p.file_edges),
-      structural: num(p.structural),
-      unowned: num(p.unowned),
-      internal: num(p.internal),
-      hierarchy: num(p.hierarchy),
-      declared: num(p.declared),
-      implied: num(p.implied),
-      undeclared: num(p.undeclared),
-    },
+    ...readTruthHeader(r),
     counts: normalizeTruthCounts(r.counts, findings),
     enforced_violations: Array.isArray(r.enforced_violations)
       ? arr(r.enforced_violations).map(normalizeTruthFinding)
@@ -787,15 +485,36 @@ export function normalizeFeatureTruth(value: unknown): FeatureTruthResponse {
       schema_version: num(pur.schema_version, 1),
       clean: typeof pur.clean === "boolean" ? pur.clean : purErr === 0,
       counts: { error: purErr, warn: num(purCounts.warn), by_code: numRecord(purCounts.by_code) },
-      findings: purFindings,
-    },
-    graph: {
-      units: num(g.units),
-      files: num(g.files),
-      edges: num(g.edges),
-      diagnostics: num(g.diagnostics),
-    },
+      findings: arr(pur.findings).map(readPurityFinding),
+    } as PurityReport,
   };
+}
+export type FeatureTruthResponse = ReturnType<typeof normalizeFeatureTruth>;
+
+export type TruthVerdict =
+  | { kind: "violations"; count: number }
+  | { kind: "warnings"; count: number }
+  | { kind: "unchecked" }
+  | { kind: "match" };
+
+export function truthVerdict(truth: FeatureTruthResponse): TruthVerdict {
+  if (truth.counts.enforced_violations > 0) {
+    return { kind: "violations", count: truth.counts.enforced_violations };
+  }
+  if (truth.counts.warn > 0) return { kind: "warnings", count: truth.counts.warn };
+  return truth.graph.units === 0 ? { kind: "unchecked" } : { kind: "match" };
+}
+
+export function truthUrl(
+  options: { mission?: number | null; project?: string | null } = {},
+): string {
+  if (typeof options.mission === "number" && Number.isInteger(options.mission)) {
+    return `/api/features/truth?mission=${encodeURIComponent(String(options.mission))}`;
+  }
+  const project = options.project?.trim() ?? "";
+  return project
+    ? `/api/features/truth?project=${encodeURIComponent(project)}`
+    : "/api/features/truth";
 }
 
 export function parseFeatureTruthResponse(value: unknown): FeatureTruthResponse {
@@ -804,12 +523,15 @@ export function parseFeatureTruthResponse(value: unknown): FeatureTruthResponse 
     throw new Error("Invalid truth response: missing numeric schema_version");
   }
   if (!isRecord(value.counts)) throw new Error("Invalid truth response: missing counts object");
-  if (!Array.isArray(value.findings))
+  if (!Array.isArray(value.findings)) {
     throw new Error("Invalid truth response: missing findings array");
-  if (!isRecord(value.purity) || !isRecord(value.purity.counts))
+  }
+  if (!isRecord(value.purity) || !isRecord(value.purity.counts)) {
     throw new Error("Invalid truth response: missing purity object");
-  if (!Array.isArray(value.purity.findings))
+  }
+  if (!Array.isArray(value.purity.findings)) {
     throw new Error("Invalid truth response: missing purity.findings array");
+  }
   return normalizeFeatureTruth(value);
 }
 
@@ -820,48 +542,49 @@ export interface TruthFindingFilter {
   query?: string;
 }
 
-export function filterTruthFindings(
-  findings: readonly TruthFinding[],
-  filter: TruthFindingFilter,
-): TruthFinding[] {
+function matchFindingFilter<T extends { code: string; severity: TruthSeverity }>(
+  findings: readonly T[],
+  filter: { code?: string; severity?: "all" | TruthSeverity; query?: string },
+  skip: (f: T) => boolean,
+  haystack: (f: T) => string[],
+): T[] {
   const code = filter.code && filter.code !== "all" ? filter.code : null;
   const severity = filter.severity && filter.severity !== "all" ? filter.severity : null;
-  const includeWaived = filter.includeWaived !== false;
   const needle = filter.query?.trim().toLowerCase() ?? "";
   return findings.filter((f) => {
-    if (
-      (!includeWaived && f.waived) ||
-      (code && f.code !== code) ||
-      (severity && f.severity !== severity)
-    )
-      return false;
-    if (!needle) return true;
-    return [
+    if (skip(f) || (code && f.code !== code) || (severity && f.severity !== severity)) return false;
+    return !needle || haystack(f).some((s) => s.toLowerCase().includes(needle));
+  });
+}
+
+export const filterTruthFindings = (
+  findings: readonly TruthFinding[],
+  filter: TruthFindingFilter,
+): TruthFinding[] =>
+  matchFindingFilter(
+    findings,
+    filter,
+    (f) => filter.includeWaived === false && f.waived,
+    (f) => [
       f.code,
       f.fix,
       ...f.from_any_of,
       ...f.to_any_of,
       ...f.features,
       ...f.evidence.flatMap((e) => [e.from, e.to, e.via ?? ""]),
-    ].some((s) => s.toLowerCase().includes(needle));
-  });
-}
+    ],
+  );
 
-export function filterPurityFindings(
+export const filterPurityFindings = (
   findings: readonly PurityFinding[],
   filter: { code?: string; severity?: "all" | TruthSeverity; query?: string },
-): PurityFinding[] {
-  const code = filter.code && filter.code !== "all" ? filter.code : null;
-  const severity = filter.severity && filter.severity !== "all" ? filter.severity : null;
-  const needle = filter.query?.trim().toLowerCase() ?? "";
-  return findings.filter((f) => {
-    if ((code && f.code !== code) || (severity && f.severity !== severity)) return false;
-    if (!needle) return true;
-    return [f.code, f.feature_id, f.detail, f.fix, ...f.sample_paths].some((s) =>
-      s.toLowerCase().includes(needle),
-    );
-  });
-}
+): PurityFinding[] =>
+  matchFindingFilter(
+    findings,
+    filter,
+    () => false,
+    (f) => [f.code, f.feature_id, f.detail, f.fix, ...f.sample_paths],
+  );
 
 export interface FeatureTruthNodeSummary {
   status: "clean" | "warn" | "error";
@@ -932,7 +655,6 @@ const TRUTH_CODE_LABELS: Record<string, string> = {
   entrypoint_imported: "Entrypoint imported",
   waiver_unused: "Waiver unused",
 };
-
 const PURITY_CODE_LABELS: Record<string, string> = {
   domain_direct_files: "Domain direct files",
   glob_catch_all: "Glob catch-all",

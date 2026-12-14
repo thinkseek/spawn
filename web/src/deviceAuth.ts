@@ -7,46 +7,48 @@ import {
   type ApplyTokenResult,
   type SessionRole,
 } from "./token.ts";
-import {
-  isRecord,
-  readOptionalTextAny as asString,
-  readOptionalNumber as asFiniteNumber,
-} from "./wire.ts";
+import { isRecord, readOptionalTextAny as asString, strictSchema } from "./wire.ts";
 
-export type DeviceRole = "operator" | "viewer";
-export type AuthPrincipalKind =
-  | "local_owner"
-  | "admin_token"
-  | "device_operator"
-  | "device_viewer"
-  | "readonly_viewer";
+const TEN_YEARS_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+const PRINCIPALS = ["local_owner", "admin_token", "device_operator", "device_viewer", "readonly_viewer"] as const;
+const ROLES = ["operator", "viewer"] as const;
+const S = strictSchema();
+const sNonEmpty = (v: unknown, p: string): string => {
+  if (typeof v !== "string" || !v) throw new Error(`expected non-empty string at ${p}`);
+  return v;
+};
+const tryParse = <T>(fn: (v: unknown, p: string) => T, raw: unknown): T | null => {
+  try {
+    return fn(raw, "auth");
+  } catch {
+    return null;
+  }
+};
 
-export interface AuthDeviceSummary {
-  id: string;
-  label: string;
-  role: DeviceRole;
-}
-export interface AuthSessionInfo {
-  authenticated: boolean;
-  principal: AuthPrincipalKind;
-  role: DeviceRole;
-  can_mutate: boolean;
-  persistent: boolean;
-  expires_at_ms: number | null;
-  cookie_bound: boolean;
-  device: AuthDeviceSummary | null;
-}
+const readDevice = S.obj({
+  id: sNonEmpty,
+  label: "s",
+  role: S.oneOf(ROLES),
+  user_agent: "s?",
+  created_at_ms: "n",
+  last_seen_at_ms: "n",
+  revoked_at_ms: "n?",
+});
+const readAuthDevice = S.obj({ id: sNonEmpty, label: "s", role: S.oneOf(ROLES) });
+const readAuthSession = S.obj({
+  authenticated: "b",
+  principal: S.oneOf(PRINCIPALS),
+  role: S.oneOf(ROLES),
+  can_mutate: "b",
+  persistent: "b",
+  expires_at_ms: "n?",
+  cookie_bound: "b",
+  device: S.opt(readAuthDevice),
+});
 
-export interface DeviceTokenRecord {
-  id: string;
-  label: string;
-  role: DeviceRole;
-  user_agent: string | null;
-  created_at_ms: number;
-  last_seen_at_ms: number;
-  revoked_at_ms: number | null;
-  is_current?: boolean;
-}
+export type DeviceRole = (typeof ROLES)[number];
+export type AuthSessionInfo = ReturnType<typeof readAuthSession>;
+export type DeviceTokenRecord = ReturnType<typeof readDevice> & { is_current?: boolean };
 
 export interface BindDeviceRequest {
   label?: string;
@@ -94,28 +96,11 @@ export interface SignOutCoordinatorDeps {
   getAuthSync?: () => number;
   stopLive: () => void;
   invalidatePendingOps: () => void;
-  logout: (
-    body: LogoutDeviceRequest,
-    signal?: AbortSignal,
-  ) => Promise<DeviceAuthResult<LogoutDeviceResponse>>;
+  logout: (body: LogoutDeviceRequest, signal?: AbortSignal) => Promise<DeviceAuthResult<LogoutDeviceResponse>>;
   clearTokenForSignOut: () => boolean;
   onSignedOut: (detail: { problem: string | null }) => void;
   onPendingChange?: (pending: boolean) => void;
 }
-
-const TEN_YEARS_MS = 10 * 365 * 24 * 60 * 60 * 1000;
-const PRINCIPALS = new Set<AuthPrincipalKind>([
-  "local_owner",
-  "admin_token",
-  "device_operator",
-  "device_viewer",
-  "readonly_viewer",
-]);
-const asDeviceRole = (v: unknown): DeviceRole | null =>
-  v === "operator" || v === "viewer" ? v : null;
-const asPrincipalKind = (v: unknown): AuthPrincipalKind | null =>
-  typeof v === "string" && PRINCIPALS.has(v as AuthPrincipalKind) ? (v as AuthPrincipalKind) : null;
-const asBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
 
 export function isDeviceTokenFormat(raw: string | null | undefined): boolean {
   const token = serveCredential(typeof raw === "string" ? raw.trim() : raw);
@@ -124,16 +109,20 @@ export function isDeviceTokenFormat(raw: string | null | undefined): boolean {
   return parts.length === 3 && parts[1].length > 0 && parts[2].length > 0;
 }
 
+const UA_LABELS: ReadonlyArray<[string, string]> = [
+  ["ipad", "iPad Browser"],
+  ["iphone", "iPhone Browser"],
+  ["macintosh", "Mac Browser"],
+  ["mac os", "Mac Browser"],
+  ["windows", "Windows Browser"],
+  ["linux", "Linux Browser"],
+];
+
 export function suggestDefaultDeviceLabel(userAgent?: string | null): string {
   const ua = (userAgent ?? "").toLowerCase();
   if (!ua) return "Browser device";
-  if (ua.includes("ipad")) return "iPad Browser";
-  if (ua.includes("iphone")) return "iPhone Browser";
   if (ua.includes("android")) return ua.includes("mobile") ? "Android Phone" : "Android Tablet";
-  if (ua.includes("macintosh") || ua.includes("mac os")) return "Mac Browser";
-  if (ua.includes("windows")) return "Windows Browser";
-  if (ua.includes("linux")) return "Linux Browser";
-  return "Browser device";
+  return UA_LABELS.find(([needle]) => ua.includes(needle))?.[1] ?? "Browser device";
 }
 
 export function buildDevicePairingUrl(originHref: string, token: string): string {
@@ -164,10 +153,11 @@ export function sessionRoleForVerifiedSession(
 ): SessionRole {
   if (session) return sessionRoleFromAuthSession(session, fallbackToken, nowMs);
   const tokenRole = classifyTokenRole(fallbackToken);
-  return tokenRole.kind === "viewer"
-    ? tokenRole
-    : { kind: "viewer", expiresAtMs: nowMs + TEN_YEARS_MS };
+  return tokenRole.kind === "viewer" ? tokenRole : { kind: "viewer", expiresAtMs: nowMs + TEN_YEARS_MS };
 }
+
+const epochAdvanced = (beforeE: number, afterE: number, beforeS: number, afterS: number) =>
+  afterE === beforeE + 1 && afterS === beforeS;
 
 export const shouldClearBearerAfterAutoBind = (
   bind: CookieBindResult | null,
@@ -178,11 +168,9 @@ export const shouldClearBearerAfterAutoBind = (
   syncGenBeforeBind = 0,
   syncGenAfterBind = 0,
 ): boolean =>
-  bind !== null &&
-  bind.kind === "bound" &&
+  bind?.kind === "bound" &&
   currentBearer === boundBearer &&
-  epochAfterBind === epochBeforeBind + 1 &&
-  syncGenAfterBind === syncGenBeforeBind;
+  epochAdvanced(epochBeforeBind, epochAfterBind, syncGenBeforeBind, syncGenAfterBind);
 
 export const shouldCompleteGateBind = (
   bind: CookieBindResult,
@@ -190,10 +178,7 @@ export const shouldCompleteGateBind = (
   epochAfterBind: number,
   syncBeforeBind: number,
   syncAfterBind: number,
-): boolean =>
-  bind.kind === "bound" &&
-  epochAfterBind === epochBeforeBind + 1 &&
-  syncAfterBind === syncBeforeBind;
+): boolean => bind.kind === "bound" && epochAdvanced(epochBeforeBind, epochAfterBind, syncBeforeBind, syncAfterBind);
 
 export const shouldCompleteGateVerify = (
   verdict: ApplyTokenResult,
@@ -202,9 +187,7 @@ export const shouldCompleteGateVerify = (
   syncBeforeVerify: number,
   syncAfterVerify: number,
 ): boolean =>
-  verdict.kind === "applied" &&
-  epochAfterVerify === epochBeforeVerify + 1 &&
-  syncAfterVerify === syncBeforeVerify;
+  verdict.kind === "applied" && epochAdvanced(epochBeforeVerify, epochAfterVerify, syncBeforeVerify, syncAfterVerify);
 
 export function shouldClearAfterLogout(
   logout: DeviceAuthResult<LogoutDeviceResponse> | null,
@@ -217,11 +200,7 @@ export function shouldClearAfterLogout(
 ): boolean {
   if (logout && !logout.ok && logout.code === "stale") return false;
   const expectedEpoch = logout?.ok ? epochBeforeLogout + 1 : epochBeforeLogout;
-  return (
-    currentToken === tokenBeforeLogout &&
-    epochAfterLogout === expectedEpoch &&
-    syncAfterLogout === syncBeforeLogout
-  );
+  return currentToken === tokenBeforeLogout && epochAfterLogout === expectedEpoch && syncAfterLogout === syncBeforeLogout;
 }
 
 export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
@@ -260,7 +239,6 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
         existing.sync === syncBefore;
       if (sameCtx && (!revokeCurrent || existing.revokeCurrent)) return existing.promise;
       const upgrading = sameCtx && !existing.revokeCurrent && revokeCurrent ? existing : null;
-      const wasUpgrade = upgrading !== null;
 
       let resolvePromise!: (result: SignOutResult) => void;
       const promise = new Promise<SignOutResult>((resolve) => {
@@ -300,6 +278,12 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
       };
       const isSupersededOrStale = () =>
         controller.signal.aborted || entry.supersededBy !== null || !deps.isAppMounted();
+      const completeLocalClear = (problem: string | null, res: SignOutResult) => {
+        if (!deps.clearTokenForSignOut() || isSupersededOrStale()) return finish({ kind: "stale" });
+        deps.invalidatePendingOps();
+        deps.onSignedOut({ problem });
+        return finish(res);
+      };
 
       let logoutPromise: Promise<DeviceAuthResult<LogoutDeviceResponse> | null>;
       try {
@@ -314,9 +298,7 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
           finish({ kind: "stale" });
           return promise;
         }
-        logoutPromise = Promise.resolve(
-          deps.logout({ revoke_current: revokeCurrent }, controller.signal),
-        ).catch(() => null);
+        logoutPromise = Promise.resolve(deps.logout({ revoke_current: revokeCurrent }, controller.signal)).catch(() => null);
       } catch {
         finish({ kind: "stale" });
         return promise;
@@ -339,9 +321,8 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
             return finish({ kind: "stale" });
           }
           if (revokeCurrent && !(logoutRes?.ok && logoutRes.data.revoked)) {
-            const droppedToGate =
-              deps.getAuthSync !== undefined && deps.getAuthSync() !== authSyncBefore;
-            if (!(Boolean(logoutRes?.ok) || wasUpgrade || droppedToGate)) {
+            const droppedToGate = deps.getAuthSync !== undefined && deps.getAuthSync() !== authSyncBefore;
+            if (!(Boolean(logoutRes?.ok) || upgrading !== null || droppedToGate)) {
               const message =
                 logoutRes && !logoutRes.ok && logoutRes.message
                   ? logoutRes.message
@@ -352,22 +333,14 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
                     );
               return finish({ kind: "revoke_failed", signedOut: false, message });
             }
-            if (!deps.clearTokenForSignOut() || isSupersededOrStale())
-              return finish({ kind: "stale" });
             const warning = tr(
               getLocale(),
               "此浏览器已退出登录，但服务端未能吊销该记住的设备凭据；请重新登录后在「设备与访问」中手动吊销。",
               "Signed out of this browser, but the remembered device credential was not revoked on the server. Sign in again and revoke it under Devices & access.",
             );
-            deps.invalidatePendingOps();
-            deps.onSignedOut({ problem: warning });
-            return finish({ kind: "revoke_failed", signedOut: true, message: warning });
+            return completeLocalClear(warning, { kind: "revoke_failed", signedOut: true, message: warning });
           }
-          if (!deps.clearTokenForSignOut() || isSupersededOrStale())
-            return finish({ kind: "stale" });
-          deps.invalidatePendingOps();
-          deps.onSignedOut({ problem: null });
-          return finish({
+          return completeLocalClear(null, {
             kind: "signed_out",
             revoked: Boolean(logoutRes?.ok && logoutRes.data.revoked),
           });
@@ -379,108 +352,33 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
   };
 }
 
-const optionalTyped = <T>(
-  raw: unknown,
-  parse: (v: unknown) => T | null,
-): { ok: true; value: T | null } | { ok: false } => {
-  if (raw === undefined || raw === null) return { ok: true, value: null };
-  const parsed = parse(raw);
-  return parsed === null ? { ok: false } : { ok: true, value: parsed };
-};
+export const normalizeDeviceRecord = (raw: unknown): DeviceTokenRecord | null =>
+  tryParse((v, p) => {
+    const rec = readDevice(v, p);
+    const o = v as Record<string, unknown>;
+    return typeof o.is_current === "boolean" ? { ...rec, is_current: o.is_current } : rec;
+  }, raw);
 
-export function normalizeDeviceRecord(raw: unknown): DeviceTokenRecord | null {
-  if (!isRecord(raw)) return null;
-  const id = asString(raw.id);
-  const label = asString(raw.label);
-  const role = asDeviceRole(raw.role);
-  const createdAtMs = asFiniteNumber(raw.created_at_ms);
-  const lastSeenAtMs = asFiniteNumber(raw.last_seen_at_ms);
-  const ua = optionalTyped(raw.user_agent, asString);
-  const revokedAt = optionalTyped(raw.revoked_at_ms, asFiniteNumber);
-  if (
-    !id ||
-    label === null ||
-    !role ||
-    createdAtMs === null ||
-    lastSeenAtMs === null ||
-    !ua.ok ||
-    !revokedAt.ok
-  )
-    return null;
-  return {
-    id,
-    label,
-    role,
-    user_agent: ua.value,
-    created_at_ms: createdAtMs,
-    last_seen_at_ms: lastSeenAtMs,
-    revoked_at_ms: revokedAt.value,
-    ...(typeof raw.is_current === "boolean" ? { is_current: raw.is_current } : {}),
-  };
-}
+export const normalizeAuthSession = (raw: unknown): AuthSessionInfo | null => tryParse(readAuthSession, raw);
 
-export function normalizeAuthSession(raw: unknown): AuthSessionInfo | null {
-  if (!isRecord(raw)) return null;
-  const authenticated = asBool(raw.authenticated);
-  const principal = asPrincipalKind(raw.principal);
-  const role = asDeviceRole(raw.role);
-  const canMutate = asBool(raw.can_mutate);
-  const persistent = asBool(raw.persistent);
-  const cookieBound = asBool(raw.cookie_bound);
-  const expiresAt = optionalTyped(raw.expires_at_ms, asFiniteNumber);
-  if (
-    authenticated === null ||
-    !principal ||
-    !role ||
-    canMutate === null ||
-    persistent === null ||
-    cookieBound === null ||
-    !expiresAt.ok
-  ) {
-    return null;
-  }
-  let device: AuthDeviceSummary | null = null;
-  if (raw.device !== null && raw.device !== undefined) {
-    if (!isRecord(raw.device)) return null;
-    const id = asString(raw.device.id);
-    const label = asString(raw.device.label);
-    const devRole = asDeviceRole(raw.device.role);
-    if (!id || label === null || !devRole) return null;
-    device = { id, label, role: devRole };
-  }
-  return {
-    authenticated,
-    principal,
-    role,
-    can_mutate: canMutate,
-    persistent,
-    expires_at_ms: expiresAt.value,
-    cookie_bound: cookieBound,
-    device,
-  };
-}
+export const normalizeBindDeviceResponse = (raw: unknown): BindDeviceResponse | null =>
+  tryParse((v, p) => {
+    const r = S.reader(v, p);
+    const device = normalizeDeviceRecord(r.o.device);
+    if (!device) throw new Error("invalid device");
+    const token = r.o.token === undefined ? undefined : r.str("token");
+    return { device, ...(token ? { token } : {}), reused: r.bool("reused"), cookie_bound: r.bool("cookie_bound") };
+  }, raw);
 
-export function normalizeBindDeviceResponse(raw: unknown): BindDeviceResponse | null {
-  if (!isRecord(raw)) return null;
-  const device = normalizeDeviceRecord(raw.device);
-  const reused = asBool(raw.reused);
-  const cookieBound = asBool(raw.cookie_bound);
-  if (!device || reused === null || cookieBound === null) return null;
-  const token = raw.token === undefined ? undefined : asString(raw.token);
-  if (raw.token !== undefined && token === null) return null;
-  return { device, ...(token ? { token } : {}), reused, cookie_bound: cookieBound };
-}
-
-export function normalizeDeviceListResponse(raw: unknown): DeviceTokenRecord[] | null {
-  if (!isRecord(raw) || !Array.isArray(raw.devices)) return null;
-  const out: DeviceTokenRecord[] = [];
-  for (const item of raw.devices) {
-    const rec = normalizeDeviceRecord(item);
-    if (!rec) return null;
-    out.push(rec);
-  }
-  return out;
-}
+export const normalizeDeviceListResponse = (raw: unknown): DeviceTokenRecord[] | null =>
+  tryParse((v, p) => {
+    const r = S.reader(v, p);
+    return r.arr("devices", (item) => {
+      const rec = normalizeDeviceRecord(item);
+      if (!rec) throw new Error("invalid device");
+      return rec;
+    });
+  }, raw);
 
 async function readJsonSafe(response: Response): Promise<unknown> {
   const text = await response.text();
@@ -492,10 +390,7 @@ async function readJsonSafe(response: Response): Promise<unknown> {
   }
 }
 
-function errorMessageFromPayload(
-  payload: unknown,
-  status: number,
-): { message: string; code?: string } {
+function errorMessageFromPayload(payload: unknown, status: number): { message: string; code?: string } {
   if (isRecord(payload)) {
     const code = asString(payload.code) ?? undefined;
     const err = asString(payload.error) ?? asString(payload.message);
@@ -518,14 +413,9 @@ async function requestJson<T>(
   normalize: (raw: unknown) => T | null,
 ): Promise<DeviceAuthResult<T>> {
   let response: Response;
-  try {
-    response = await fetcher(url, { credentials: "same-origin", cache: "no-store", ...init });
-  } catch (err) {
-    if (isAbortError(err)) throw err;
-    return networkErr(err);
-  }
   let payload: unknown;
   try {
+    response = await fetcher(url, { credentials: "same-origin", cache: "no-store", ...init });
     payload = await readJsonSafe(response);
   } catch (err) {
     if (isAbortError(err)) throw err;
@@ -537,39 +427,25 @@ async function requestJson<T>(
   }
   const parsed = normalize(payload);
   return parsed === null
-    ? {
-        ok: false,
-        status: response.status,
-        message: "Unexpected auth server response",
-        code: "invalid_payload",
-      }
+    ? { ok: false, status: response.status, message: "Unexpected auth server response", code: "invalid_payload" }
     : { ok: true, data: parsed };
 }
 
 const JSON_ACCEPT: Record<string, string> = { Accept: "application/json" };
-const jsonInit = (
-  method: string,
-  body: unknown,
-  headers: Record<string, string>,
-  signal?: AbortSignal,
-): RequestInit => ({
+const jsonInit = (method: string, body: unknown, headers: Record<string, string>, signal?: AbortSignal): RequestInit => ({
   method,
   headers: { "Content-Type": "application/json", ...headers },
   body: JSON.stringify(body),
   signal,
 });
+const unwrapDevice = (raw: unknown) => (isRecord(raw) ? normalizeDeviceRecord(raw.device) : null);
 
 export const fetchAuthSessionWithFetch = (
   fetcher: DeviceAuthFetch,
   headers: Record<string, string> = JSON_ACCEPT,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<AuthSessionInfo>> =>
-  requestJson(
-    fetcher,
-    "/api/auth/session",
-    { method: "GET", headers, signal },
-    normalizeAuthSession,
-  );
+  requestJson(fetcher, "/api/auth/session", { method: "GET", headers, signal }, normalizeAuthSession);
 
 export const bindDeviceWithFetch = (
   fetcher: DeviceAuthFetch,
@@ -577,28 +453,13 @@ export const bindDeviceWithFetch = (
   headers: Record<string, string> = JSON_ACCEPT,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<BindDeviceResponse>> =>
-  requestJson(
-    fetcher,
-    "/api/auth/device/bind",
-    jsonInit("POST", body, headers, signal),
-    normalizeBindDeviceResponse,
-  );
+  requestJson(fetcher, "/api/auth/device/bind", jsonInit("POST", body, headers, signal), normalizeBindDeviceResponse);
 
 export function cookieBindWarning(result: CookieBindResult): string | null {
   if (result.kind !== "cookie_not_kept" || result.left_active === null) return null;
   const { device, left_active: failure } = result;
-  const answer =
-    failure.status > 0 ? `HTTP ${failure.status}: ${failure.message}` : failure.message;
+  const answer = failure.status > 0 ? `HTTP ${failure.status}: ${failure.message}` : failure.message;
   return `device ${device.id} (${device.label}) was made for a cookie this browser did not keep and could not be revoked (${answer}); it is still active, revoke it in the device list`;
-}
-
-async function deviceCookieIsSent(
-  fetcher: DeviceAuthFetch,
-  deviceId: string,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  const session = await fetchAuthSessionWithFetch(fetcher, JSON_ACCEPT, signal);
-  return session.ok && session.data.cookie_bound && session.data.device?.id === deviceId;
 }
 
 export async function bindDeviceCookieWithFetch(
@@ -608,16 +469,16 @@ export async function bindDeviceCookieWithFetch(
   signal?: AbortSignal,
 ): Promise<CookieBindResult> {
   const bound = await bindDeviceWithFetch(fetcher, { ...body, set_cookie: true }, headers, signal);
-  if (!bound.ok)
-    return {
-      kind: "refused",
-      status: bound.status,
-      message: bound.message,
-      ...(bound.code ? { code: bound.code } : {}),
-    };
+  if (!bound.ok) {
+    return { kind: "refused", status: bound.status, message: bound.message, ...(bound.code ? { code: bound.code } : {}) };
+  }
   const { device, reused, cookie_bound: cookieSet } = bound.data;
-  if (cookieSet && (await deviceCookieIsSent(fetcher, device.id, signal)))
-    return { kind: "bound", device };
+  if (cookieSet) {
+    const session = await fetchAuthSessionWithFetch(fetcher, JSON_ACCEPT, signal);
+    if (session.ok && session.data.cookie_bound && session.data.device?.id === device.id) {
+      return { kind: "bound", device };
+    }
+  }
   if (reused) return { kind: "cookie_not_kept", device, left_active: null };
   const revoked = await revokeDeviceWithFetch(fetcher, device.id, headers, signal);
   return {
@@ -652,8 +513,6 @@ export const listDevicesWithFetch = (
     normalizeDeviceListResponse,
   );
 
-const unwrapDevice = (raw: unknown) => (isRecord(raw) ? normalizeDeviceRecord(raw.device) : null);
-
 export const renameDeviceWithFetch = (
   fetcher: DeviceAuthFetch,
   deviceId: string,
@@ -661,12 +520,7 @@ export const renameDeviceWithFetch = (
   headers: Record<string, string> = JSON_ACCEPT,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<DeviceTokenRecord>> =>
-  requestJson(
-    fetcher,
-    `/api/auth/devices/${encodeURIComponent(deviceId)}`,
-    jsonInit("PATCH", { label }, headers, signal),
-    unwrapDevice,
-  );
+  requestJson(fetcher, `/api/auth/devices/${encodeURIComponent(deviceId)}`, jsonInit("PATCH", { label }, headers, signal), unwrapDevice);
 
 export const revokeDeviceWithFetch = (
   fetcher: DeviceAuthFetch,
@@ -674,9 +528,4 @@ export const revokeDeviceWithFetch = (
   headers: Record<string, string> = JSON_ACCEPT,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<DeviceTokenRecord>> =>
-  requestJson(
-    fetcher,
-    `/api/auth/devices/${encodeURIComponent(deviceId)}/revoke`,
-    jsonInit("POST", {}, headers, signal),
-    unwrapDevice,
-  );
+  requestJson(fetcher, `/api/auth/devices/${encodeURIComponent(deviceId)}/revoke`, jsonInit("POST", {}, headers, signal), unwrapDevice);

@@ -1,6 +1,3 @@
-// The tab's unread badge (`act_count`) and opt-in desktop alerts: once per newly
-// arrived active item, only while nobody looks, only after the owner opted in
-// by hand. The first reading seeds the seen set, so a load never floods.
 import { useEffect, useRef } from "react";
 
 import { browserStorage, readStoredText, writeStoredText } from "./browserStorage.ts";
@@ -8,17 +5,14 @@ import { useStableCallback } from "./hooks/useStableCallback.ts";
 
 export const DESKTOP_ALERTS_KEY = "spawn.desktopAlerts";
 
-/** `(N) base` while N items wait on the owner, else `base`. */
 export function formatTabTitle(baseTitle: string, actCount: number): string {
   return actCount > 0 ? `(${actCount}) ${baseTitle}` : baseTitle;
 }
 
-/** Someone is looking: the tab is shown and its window has focus. */
 export function isWindowAttended(doc: Pick<Document, "visibilityState" | "hasFocus">): boolean {
   return doc.visibilityState === "visible" && doc.hasFocus();
 }
 
-/** The items neither seen (nor already alerted) nor snoozed or settled. */
 export function diffUnseenAlerts<T extends { key: string }>(
   items: readonly T[],
   seenKeys: ReadonlySet<string>,
@@ -27,11 +21,9 @@ export function diffUnseenAlerts<T extends { key: string }>(
   return items.filter((item) => !seenKeys.has(item.key) && !mutedKeys.has(item.key));
 }
 
-// The opt-in, kept in localStorage; a refused write keeps it for this page.
 let optedIn = readStoredText(browserStorage(), DESKTOP_ALERTS_KEY) === "on";
 export const desktopAlertsOptedIn = () => optedIn;
 
-/** Flip the opt-in; only on a gesture, as turning it on asks permission. */
 export async function toggleDesktopAlerts(): Promise<void> {
   const next = !desktopAlertsOptedIn();
   if (next && typeof Notification !== "undefined" && Notification.permission === "default") {
@@ -41,8 +33,6 @@ export async function toggleDesktopAlerts(): Promise<void> {
   writeStoredText(browserStorage(), DESKTOP_ALERTS_KEY, next ? "on" : "off");
 }
 
-/** Keep the tab title on `actCount` and alert on newly arrived act items;
- * `describe` names an item and the hash its alert opens. */
 export function useAttentionAlerts<T extends { key: string; tone: string; attention: { kind: string } }>(
   actCount: number,
   items: readonly T[] | null,
@@ -57,7 +47,6 @@ export function useAttentionAlerts<T extends { key: string; tone: string; attent
     document.title = formatTabTitle(baseTitle.current, actCount);
   }, [actCount]);
 
-  // The visit watermark moves only while someone is looking.
   const markSeen = useStableCallback(() => {
     if (items === null || seen.current === null || !isWindowAttended(document)) return;
     for (const item of items) seen.current.add(item.key);
@@ -93,5 +82,5 @@ export function useAttentionAlerts<T extends { key: string; tone: string; attent
         notice.close();
       };
     }
-  }, [items]); // eslint-disable-line react-hooks/exhaustive-deps -- `describe` is read at arrival
+  }, [items]); // eslint-disable-line react-hooks/exhaustive-deps
 }

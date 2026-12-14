@@ -5,7 +5,6 @@ import {
   MessageSquarePlus,
   OctagonAlert,
   PauseCircle,
-  RefreshCw,
   ShieldCheck,
   Target,
   Users,
@@ -26,26 +25,22 @@ import { fetchDashboard, peekDashboard } from "../../rsi";
 import { useStorePoll, type PollResult } from "../../storePoll";
 import { freshAt } from "../../validated";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
+import { DetailFact } from "../timeaxis/TimeAxis";
 import {
   Ago,
+  BTN_PRIMARY,
+  BTN_SUBTLE,
   Drawer,
   EmptyState,
   FOCUS_RING,
   LiveStatus,
-  PageHeader,
+  PageShell,
   cx,
-  tr,
   useLocale,
   useNow,
 } from "../ui";
 import { Markdown } from "./Markdown";
-import {
-  CopyCommand,
-  MissionAskMasterButton,
-  PauseButton,
-  ResumeButton,
-  refreshMissions,
-} from "./MissionActions";
+import { CopyCommand, MissionQuickActions, MissionRetryButtons } from "./MissionActions";
 import { ObjectivesPanel } from "./Objectives";
 import type { HaltGuards } from "./TaskGate";
 import { AgentLink } from "./parts";
@@ -69,16 +64,15 @@ interface MissionsViewProps {
   onNavigateHash?: (hash: string) => void;
 }
 
-export function MissionsView({
-  missions,
-  target: targetProp,
-  readOnly = false,
-  onSelectMission,
-  onOpenNewTask,
-  resolveTakeoverHash,
-  onNavigateHash,
-}: MissionsViewProps) {
-  const { locale } = useLocale();
+const GHOST_BAR_BTN = cx(
+  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption font-medium",
+  "text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
+  FOCUS_RING,
+);
+
+export function MissionsView(p: MissionsViewProps) {
+  const { missions, readOnly = false } = p;
+  const { locale, t } = useLocale();
   const now = useNow(15_000);
   const [residentsOpen, setResidentsOpen] = useState(false);
   const [hashTarget, setHashTarget] = useState<MissionTarget>(() =>
@@ -89,7 +83,7 @@ export function MissionsView({
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
-  const target = targetProp ?? hashTarget;
+  const target = p.target ?? hashTarget;
   const data = missions.data;
   const generatedAt = data?.generated_at_ms ?? null;
   const freshnessAt = generatedAt !== null ? freshAt(generatedAt, missions.checkedAt) : null;
@@ -105,85 +99,49 @@ export function MissionsView({
   const residents = data?.residents ?? [];
 
   return (
-    <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
-      <PageHeader
-        repeatsNav
-        title={
-          <h1 className="truncate text-body font-semibold text-foreground">
-            {tr(locale, "项目", "Projects")}
-          </h1>
-        }
-      >
-        {residents.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setResidentsOpen(true)}
-            className={cx(
-              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-              FOCUS_RING,
-            )}
-          >
-            <Users size={13} aria-hidden="true" />
-            {tr(locale, "常驻", "Residents")}
-            <span className="tnum text-faint-foreground">{residents.length}</span>
-          </button>
-        )}
-        <LiveStatus
-          error={missions.error}
-          freshness={freshness.level}
-          label={
-            data
-              ? freshness.level === "fresh"
-                ? tr(
-                    locale,
-                    `${data.missions.length} 个任务`,
-                    `${data.missions.length} mission${data.missions.length === 1 ? "" : "s"}`,
-                  )
-                : `${freshness.label} · ${data.missions.length}`
-              : tr(locale, "连接中", "Connecting")
-          }
-        />
-      </PageHeader>
-
+    <PageShell
+      title={<h1 className="truncate text-body font-semibold text-foreground">{t("项目", "Projects")}</h1>}
+      actions={
+        <>
+          {residents.length > 0 && (
+            <button type="button" onClick={() => setResidentsOpen(true)} className={GHOST_BAR_BTN}>
+              <Users size={13} aria-hidden="true" />
+              {t("常驻", "Residents")}
+              <span className="tnum text-faint-foreground">{residents.length}</span>
+            </button>
+          )}
+          <LiveStatus
+            error={missions.error}
+            freshness={freshness.level}
+            label={
+              data
+                ? freshness.level === "fresh"
+                  ? t(
+                      `${data.missions.length} 个任务`,
+                      `${data.missions.length} mission${data.missions.length === 1 ? "" : "s"}`,
+                    )
+                  : `${freshness.label} · ${data.missions.length}`
+                : t("连接中", "Connecting")
+            }
+          />
+        </>
+      }
+      bodyClassName="flex flex-col overflow-hidden"
+    >
       {!data ? (
         <div className="grid flex-1 place-items-center p-6">
           {missions.error ? (
             <div className="flex max-w-md flex-col items-center gap-3 text-center">
               <p className="text-caption text-destructive">
-                {tr(
-                  locale,
-                  `无法获取项目与任务列表：${missions.error}`,
-                  `Could not reach the projects API: ${missions.error}`,
-                )}
+                {t(`无法获取项目与任务列表：${missions.error}`, `Could not reach the projects API: ${missions.error}`)}
               </p>
-              <div className="flex flex-wrap justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={refreshMissions}
-                  className={cx(
-                    "inline-flex h-8 items-center gap-1.5 rounded-control bg-primary px-3 text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90",
-                    FOCUS_RING,
-                  )}
-                >
-                  <RefreshCw size={12} aria-hidden="true" />
-                  {tr(locale, "重新加载", "Retry")}
-                </button>
-                <a
-                  href="#/fleet"
-                  onClick={(e) => handleHashLinkClick(e, "#/fleet", onNavigateHash)}
-                  className={cx(
-                    "inline-flex h-8 items-center rounded-control bg-inset px-3 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover",
-                    FOCUS_RING,
-                  )}
-                >
-                  {tr(locale, "前往首页检查连接", "Check Home")}
-                </a>
-              </div>
+              <MissionRetryButtons
+                onNavigateHash={p.onNavigateHash}
+                homeLabel={t("前往首页检查连接", "Check Home")}
+              />
             </div>
           ) : (
-            <p className="text-caption text-faint-foreground">
-              {tr(locale, "正在加载项目与任务…", "Loading projects…")}
-            </p>
+            <p className="text-caption text-faint-foreground">{t("正在加载项目与任务…", "Loading projects…")}</p>
           )}
         </div>
       ) : (
@@ -191,37 +149,30 @@ export function MissionsView({
           data={data}
           target={target}
           readOnly={readOnly}
-          onSelectMission={onSelectMission}
-          onOpenNewTask={onOpenNewTask}
-          resolveTakeoverHash={resolveTakeoverHash}
-          onNavigateHash={onNavigateHash}
+          onSelectMission={p.onSelectMission}
+          onOpenNewTask={p.onOpenNewTask}
+          resolveTakeoverHash={p.resolveTakeoverHash}
+          onNavigateHash={p.onNavigateHash}
         />
       )}
-      {residentsOpen && (
-        <ResidentsDrawer residents={residents} onClose={() => setResidentsOpen(false)} />
-      )}
-    </main>
+      {residentsOpen && <ResidentsDrawer residents={residents} onClose={() => setResidentsOpen(false)} />}
+    </PageShell>
   );
 }
 
-function MissionsBody({
-  data,
-  target,
-  readOnly,
-  onSelectMission,
-  onOpenNewTask,
-  resolveTakeoverHash,
-  onNavigateHash,
-}: Omit<MissionsViewProps, "missions" | "target"> & {
-  data: Missions;
-  target: MissionTarget;
-  readOnly: boolean;
-}) {
-  const { locale } = useLocale();
+function MissionsBody(
+  p: Omit<MissionsViewProps, "missions" | "target"> & {
+    data: Missions;
+    target: MissionTarget;
+    readOnly: boolean;
+  },
+) {
+  const { data, target, readOnly } = p;
+  const { t } = useLocale();
   const [picked, setPicked] = useState<number | null>(() => target.missionId);
   const selectMission = (next: number | null) => {
     setPicked(next);
-    onSelectMission?.(next);
+    p.onSelectMission?.(next);
   };
   const objectives = useStorePoll("objectives", fetchDashboard, 15_000, {
     live: ["missions"],
@@ -232,7 +183,7 @@ function MissionsBody({
     () =>
       target.taskId === null
         ? null
-        : (data.missions.find((m) => m.tasks.some((t) => t.id === target.taskId))?.id ?? null),
+        : (data.missions.find((m) => m.tasks.some((tk) => tk.id === target.taskId))?.id ?? null),
     [data.missions, target.taskId],
   );
   const deepMissionId = taskOwnerMissionId ?? target.missionId;
@@ -261,45 +212,34 @@ function MissionsBody({
         <div className="flex max-w-md flex-col items-center gap-4 text-center">
           <EmptyState
             icon={<Target size={20} />}
-            title={tr(locale, "暂无项目任务", "No project tasks yet")}
+            title={t("暂无项目任务", "No project tasks yet")}
             hint={
               readOnly
-                ? tr(
-                    locale,
-                    "当前为只读模式；有项目任务后会显示在这里。",
-                    "Read-only mode: project tasks appear here once started.",
-                  )
-                : tr(
-                    locale,
+                ? t("当前为只读模式；有项目任务后会显示在这里。", "Read-only mode: project tasks appear here once started.")
+                : t(
                     "从这里发起你的首个任务，随后在同一项目跟进进度、交付物、费用和验证证据。",
                     "Start your first task here, then track progress, deliverables, spend and verification evidence in one place.",
                   )
             }
           />
           <div className="flex flex-wrap justify-center gap-2">
-            {!readOnly && onOpenNewTask && (
+            {!readOnly && p.onOpenNewTask && (
               <button
                 type="button"
                 data-testid="create-first-task"
-                onClick={() => onOpenNewTask(null)}
-                className={cx(
-                  "inline-flex h-9 items-center gap-1.5 rounded-control bg-primary px-4 text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90 pointer-coarse:h-11",
-                  FOCUS_RING,
-                )}
+                onClick={() => p.onOpenNewTask?.(null)}
+                className={cx(BTN_PRIMARY, "h-9 px-4 pointer-coarse:h-11", FOCUS_RING)}
               >
                 <MessageSquarePlus size={14} aria-hidden="true" />
-                {tr(locale, "创建首个任务", "Create first task")}
+                {t("创建首个任务", "Create first task")}
               </button>
             )}
             <a
               href="#/settings"
-              onClick={(e) => handleHashLinkClick(e, "#/settings", onNavigateHash)}
-              className={cx(
-                "inline-flex h-9 items-center rounded-control bg-inset px-3.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-11",
-                FOCUS_RING,
-              )}
+              onClick={(e) => handleHashLinkClick(e, "#/settings", p.onNavigateHash)}
+              className={cx(BTN_SUBTLE, "h-9 bg-inset px-3.5 text-foreground pointer-coarse:h-11", FOCUS_RING)}
             >
-              {tr(locale, "检查订阅与策略", "Check subscriptions & policies")}
+              {t("检查订阅与策略", "Check subscriptions & policies")}
             </a>
           </div>
         </div>
@@ -315,8 +255,8 @@ function MissionsBody({
             mission={focus}
             holds={data.holds}
             readOnly={readOnly}
-            onOpenNewTask={onOpenNewTask}
-            onNavigateHash={onNavigateHash}
+            onOpenNewTask={p.onOpenNewTask}
+            onNavigateHash={p.onNavigateHash}
           />
         )}
         {focus && focusObjectives && <ObjectivesPanel mission={focusObjectives} />}
@@ -331,8 +271,8 @@ function MissionsBody({
             guards={guards}
             highlightTaskId={target.taskId}
             readOnly={readOnly}
-            resolveTakeoverHash={resolveTakeoverHash}
-            onNavigateHash={onNavigateHash}
+            resolveTakeoverHash={p.resolveTakeoverHash}
+            onNavigateHash={p.onNavigateHash}
           />
         </Suspense>
       </RouteErrorBoundary>
@@ -347,36 +287,39 @@ const STATE_TONE: Record<string, { dot: string; zh: string; en: string }> = {
   paused: { dot: "bg-faint-foreground", zh: "已暂停", en: "paused" },
 };
 
-function MissionBar({
-  mission,
-  holds,
-  readOnly,
-  onOpenNewTask,
-  onNavigateHash,
-}: {
+function MissionBar(p: {
   mission: Mission;
   holds: readonly SourceHold[];
   readOnly: boolean;
   onOpenNewTask?: (missionId: number | null) => void;
   onNavigateHash?: (hash: string) => void;
 }) {
-  const { locale } = useLocale();
+  const { mission, holds, readOnly } = p;
+  const { t } = useLocale();
   const [panel, setPanel] = useState<Panel | null>(null);
   const hold = mission.hold !== null ? (holds.find((e) => e.hold === mission.hold) ?? null) : null;
-  const state = mission.halted
-    ? "halted"
-    : mission.paused
-      ? "paused"
-      : (mission.state ?? "unknown");
+  const state = mission.halted ? "halted" : mission.paused ? "paused" : (mission.state ?? "unknown");
   const tone = STATE_TONE[state];
   const toggle = (next: Panel) => setPanel((cur) => (cur === next ? null : next));
   const evidenceHash = withRouteContext("#/features", {
     missionId: mission.id,
     from: mission.id !== null ? `#/missions?mission=${mission.id}` : "#/missions",
   });
+  const toggleBtn = (key: Panel, icon: ReactNode, label: string) => (
+    <button
+      type="button"
+      onClick={() => toggle(key)}
+      aria-expanded={panel === key}
+      className={cx(GHOST_BAR_BTN, panel === key && "bg-surface-selected text-foreground")}
+    >
+      {icon}
+      {label}
+    </button>
+  );
+
   return (
     <section
-      aria-label={tr(locale, `项目 ${missionName(mission)}`, `Project ${missionName(mission)}`)}
+      aria-label={t(`项目 ${missionName(mission)}`, `Project ${missionName(mission)}`)}
       className="rounded-card bg-surface shadow-card"
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
@@ -388,73 +331,33 @@ function MissionBar({
             {missionName(mission)}
           </span>
           <span className="flex shrink-0 items-center gap-1.5 text-caption font-normal text-muted-foreground">
-            <span
-              aria-hidden="true"
-              className={cx("size-1.5 rounded-full", tone?.dot ?? "bg-faint-foreground")}
-            />
-            {tone ? tr(locale, tone.zh, tone.en) : state}
+            <span aria-hidden="true" className={cx("size-1.5 rounded-full", tone?.dot ?? "bg-faint-foreground")} />
+            {tone ? t(tone.zh, tone.en) : state}
           </span>
         </h2>
         <div className="flex flex-wrap items-center gap-1.5">
-          {!readOnly && onOpenNewTask && (
+          {!readOnly && p.onOpenNewTask && (
             <button
               type="button"
               data-testid="project-new-task"
-              onClick={() => onOpenNewTask(mission.id)}
-              className={cx(
-                "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-primary px-2.5 " +
-                  "text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90 " +
-                  "pointer-coarse:h-9",
-                FOCUS_RING,
-              )}
+              onClick={() => p.onOpenNewTask?.(mission.id)}
+              className={cx(BTN_PRIMARY, "h-7 px-2.5 pointer-coarse:h-9", FOCUS_RING)}
             >
               <MessageSquarePlus size={12} aria-hidden="true" />
-              {tr(locale, "发起任务", "New task")}
+              {t("发起任务", "New task")}
             </button>
           )}
-          {!readOnly && mission.halt && mission.id !== null && (
-            <ResumeButton
-              key={`${mission.id}:${mission.halt.event}`}
-              resume={{ mission: mission.id, halt: mission.halt.event }}
-            />
-          )}
-          {!readOnly && mission.id !== null && (
-            <MissionAskMasterButton mission={mission.id} title={missionName(mission)} />
-          )}
-          {!readOnly &&
-            mission.id !== null &&
-            !mission.halted &&
-            !mission.paused &&
-            missionClass(mission) !== "closed" && (
-              <PauseButton mission={mission.id} onPaused={refreshMissions} />
-            )}
+          <MissionQuickActions mission={mission} readOnly={readOnly} />
           <a
             href={evidenceHash}
-            onClick={(e) => handleHashLinkClick(e, evidenceHash, onNavigateHash)}
-            className={cx(
-              "inline-flex h-7 shrink-0 items-center gap-1 rounded-control px-2 text-caption font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-              FOCUS_RING,
-            )}
+            onClick={(e) => handleHashLinkClick(e, evidenceHash, p.onNavigateHash)}
+            className={cx(GHOST_BAR_BTN, "gap-1")}
           >
             <ShieldCheck size={12} aria-hidden="true" />
-            {tr(locale, "验证证据", "Evidence")}
+            {t("验证证据", "Evidence")}
           </a>
-          {hold && (
-            <BarButton
-              active={panel === "hold"}
-              onClick={() => toggle("hold")}
-              icon={<Lock size={12} />}
-            >
-              {tr(locale, "源已锁定", "Source held")}
-            </BarButton>
-          )}
-          <BarButton
-            active={panel === "info"}
-            onClick={() => toggle("info")}
-            icon={<Info size={12} />}
-          >
-            {tr(locale, "信息", "Info")}
-          </BarButton>
+          {hold && toggleBtn("hold", <Lock size={12} />, t("源已锁定", "Source held"))}
+          {toggleBtn("info", <Info size={12} />, t("信息", "Info"))}
         </div>
       </div>
       {mission.halted && (
@@ -467,11 +370,9 @@ function MissionBar({
         <p className="flex items-start gap-2 border-t border-surface-border px-3 py-2 text-caption text-muted-foreground">
           <PauseCircle size={13} className="mt-px shrink-0" aria-hidden="true" />
           <span className="min-w-0 break-words">
-            {mission.paused.reason ?? tr(locale, "所有者已暂停此任务", "Paused by the owner")}
+            {mission.paused.reason ?? t("所有者已暂停此任务", "Paused by the owner")}
           </span>
-          {mission.id !== null && (
-            <CopyCommand command={`spawn mission resume --id ${mission.id}`} />
-          )}
+          {mission.id !== null && <CopyCommand command={`spawn mission resume --id ${mission.id}`} />}
         </p>
       )}
       {panel === "hold" && hold && <HoldPanel hold={hold} />}
@@ -480,76 +381,41 @@ function MissionBar({
   );
 }
 
-function BarButton({
-  active,
-  onClick,
-  icon,
-  children,
-}: {
-  active: boolean;
-  onClick: () => void;
-  icon: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-expanded={active}
-      className={cx(
-        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption font-medium transition-colors",
-        active
-          ? "bg-surface-selected text-foreground"
-          : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-        FOCUS_RING,
-      )}
-    >
-      {icon}
-      {children}
-    </button>
-  );
-}
-
 function HoldPanel({ hold }: { hold: SourceHold }) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const left = hold.expires_ms === null ? null : hold.expires_ms - Date.now();
   return (
     <div className="space-y-2 border-t border-surface-border px-3 py-2.5 text-caption">
       <p className="text-muted-foreground">
-        {tr(
-          locale,
+        {t(
           "代码源已锁定：门禁照常运行，通过的任务等待合入。",
           "Source held: gates still run; accepted tasks wait to land.",
         )}
       </p>
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
-        <Fact label={tr(locale, "代码源", "Source")}>
+        <DetailFact label={t("代码源", "Source")}>
           <span className="break-all font-mono">{hold.source}</span>
-        </Fact>
-        {hold.reason && <Fact label={tr(locale, "原因", "Reason")}>{hold.reason}</Fact>}
-        <Fact label={tr(locale, "锁定于", "Taken")}>
+        </DetailFact>
+        {hold.reason && <DetailFact label={t("原因", "Reason")}>{hold.reason}</DetailFact>}
+        <DetailFact label={t("锁定于", "Taken")}>
           <span title={absoluteTitle(hold.held_at_ms, locale)}>
             {relativeTime(hold.held_at_ms, locale)}
             {hold.by ? ` · ${hold.by}` : ""}
           </span>
-        </Fact>
+        </DetailFact>
         {left !== null && (
-          <Fact label={tr(locale, "到期", "Expires")}>
+          <DetailFact label={t("到期", "Expires")}>
             <span className="tnum" title={absoluteTitle(hold.expires_ms, locale)}>
               {left > 0
-                ? tr(locale, `${formatDuration(left)} 后`, `in ${formatDuration(left)}`)
-                : tr(
-                    locale,
-                    "已过期，集成器下一轮解除",
-                    "past its bound: ends at the integrator's next pass",
-                  )}
+                ? t(`${formatDuration(left)} 后`, `in ${formatDuration(left)}`)
+                : t("已过期，集成器下一轮解除", "past its bound: ends at the integrator's next pass")}
             </span>
-          </Fact>
+          </DetailFact>
         )}
         {hold.waiting.length > 0 && (
-          <Fact label={tr(locale, "等待合入", "Waiting")}>
-            <span className="tnum font-mono">{hold.waiting.map((t) => `T${t}`).join(" ")}</span>
-          </Fact>
+          <DetailFact label={t("等待合入", "Waiting")}>
+            <span className="tnum font-mono">{hold.waiting.map((tk) => `T${tk}`).join(" ")}</span>
+          </DetailFact>
         )}
       </dl>
       <CopyCommand command={`spawn mission release --source ${hold.source}`} />
@@ -558,17 +424,17 @@ function HoldPanel({ hold }: { hold: SourceHold }) {
 }
 
 function InfoPanel({ mission }: { mission: Mission }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   const accept =
     mission.accept === "gate"
-      ? tr(locale, "仅门禁", "gate alone")
+      ? t("仅门禁", "gate alone")
       : mission.accept === "review"
-        ? tr(locale, "评审后门禁", "review, then gate")
+        ? t("评审后门禁", "review, then gate")
         : mission.accept;
   const budget = mission.budget
     ? [
-        mission.budget.minutes !== null ? `${mission.budget.minutes} min` : null,
-        mission.budget.tool_calls !== null ? `${mission.budget.tool_calls} tool calls` : null,
+        mission.budget.minutes !== null && `${mission.budget.minutes} min`,
+        mission.budget.tool_calls !== null && `${mission.budget.tool_calls} tool calls`,
       ]
         .filter(Boolean)
         .join(" · ")
@@ -576,34 +442,34 @@ function InfoPanel({ mission }: { mission: Mission }) {
   return (
     <div className="space-y-2.5 border-t border-surface-border px-3 py-2.5 text-caption">
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)_auto_minmax(0,1fr)]">
-        {mission.origin && <Fact label={tr(locale, "来源", "Origin")}>{mission.origin}</Fact>}
-        <Fact label={tr(locale, "创建", "Created")}>
+        {mission.origin && <DetailFact label={t("来源", "Origin")}>{mission.origin}</DetailFact>}
+        <DetailFact label={t("创建", "Created")}>
           <Ago ms={mission.created_at_ms} />
-        </Fact>
-        <Fact label={tr(locale, "更新", "Updated")}>
+        </DetailFact>
+        <DetailFact label={t("更新", "Updated")}>
           <Ago ms={mission.updated_at_ms} />
-        </Fact>
+        </DetailFact>
         {mission.gate && (
-          <Fact label={tr(locale, "门禁", "Gate")}>
+          <DetailFact label={t("门禁", "Gate")}>
             <span className="break-all font-mono">{mission.gate}</span>
-          </Fact>
+          </DetailFact>
         )}
-        {accept && <Fact label={tr(locale, "接受方式", "Accept")}>{accept}</Fact>}
+        {accept && <DetailFact label={t("接受方式", "Accept")}>{accept}</DetailFact>}
         {mission.baseline && (
-          <Fact label={tr(locale, "基线", "Baseline")}>
+          <DetailFact label={t("基线", "Baseline")}>
             <span className="select-all font-mono" title={mission.baseline}>
               {mission.baseline.slice(0, 10)}
             </span>
-          </Fact>
+          </DetailFact>
         )}
-        {budget && <Fact label={tr(locale, "预算", "Budget")}>{budget}</Fact>}
+        {budget && <DetailFact label={t("预算", "Budget")}>{budget}</DetailFact>}
         {mission.objectives?.backlog && (
-          <Fact label={tr(locale, "待办", "Backlog")}>
+          <DetailFact label={t("待办", "Backlog")}>
             <span className="break-all font-mono">{mission.objectives.backlog}</span>
-          </Fact>
+          </DetailFact>
         )}
         {mission.objectives?.resident && (
-          <Fact label={tr(locale, "常驻", "Resident")}>{mission.objectives.resident}</Fact>
+          <DetailFact label={t("常驻", "Resident")}>{mission.objectives.resident}</DetailFact>
         )}
       </dl>
       {mission.sources.length > 0 && (
@@ -629,29 +495,19 @@ function InfoPanel({ mission }: { mission: Mission }) {
   );
 }
 
-function Fact({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <>
-      <dt className="text-faint-foreground">{label}</dt>
-      <dd className="min-w-0 text-foreground">{children}</dd>
-    </>
-  );
-}
-
 function ApprovalQueue({ residents }: { residents: Resident[] }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   const proposed = residents.filter((r) => r.state === "proposed");
   if (proposed.length === 0) return null;
   return (
     <section
-      aria-label={tr(locale, "等待审批的常驻 Agent", "Residents waiting for approval")}
+      aria-label={t("等待审批的常驻 Agent", "Residents waiting for approval")}
       className="shrink-0 rounded-card border border-warning/30 bg-wait-tint"
     >
       <header className="flex items-center gap-2 px-3 py-2">
         <Hourglass size={14} className="shrink-0 text-warning" aria-hidden="true" />
         <h2 className="text-label font-medium text-foreground">
-          {tr(
-            locale,
+          {t(
             `${proposed.length} 个常驻 Agent 等待审批`,
             `${proposed.length} resident${proposed.length === 1 ? "" : "s"} waiting for approval`,
           )}
@@ -664,7 +520,7 @@ function ApprovalQueue({ residents }: { residents: Resident[] }) {
               <span className="text-label font-semibold text-foreground">{r.name ?? "—"}</span>
               {r.proposed_by && (
                 <span className="text-muted-foreground">
-                  {tr(locale, `由 ${r.proposed_by} 提议`, `proposed by ${r.proposed_by}`)}
+                  {t(`由 ${r.proposed_by} 提议`, `proposed by ${r.proposed_by}`)}
                 </span>
               )}
               <Ago ms={r.created_at_ms} className="tnum ml-auto text-micro text-faint-foreground" />
@@ -686,7 +542,7 @@ const RESIDENT_STYLE: Record<Resident["state"], string> = {
 };
 
 function ResidentsDrawer({ residents, onClose }: { residents: Resident[]; onClose: () => void }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   return (
     <Drawer
       onClose={onClose}
@@ -694,7 +550,7 @@ function ResidentsDrawer({ residents, onClose }: { residents: Resident[]; onClos
       header={
         <h2 className="flex items-center gap-2 text-body font-semibold text-foreground">
           <Users size={15} aria-hidden="true" />
-          {tr(locale, "常驻 Agent", "Residents")}
+          {t("常驻 Agent", "Residents")}
           <span className="tnum text-caption font-normal text-faint-foreground">
             {residents.length}
           </span>
@@ -722,9 +578,7 @@ function ResidentsDrawer({ residents, onClose }: { residents: Resident[]; onClos
             </div>
             {r.charter && <Markdown source={r.charter} className="text-muted-foreground" />}
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-micro text-faint-foreground">
-              {r.approved_by && (
-                <span>{tr(locale, `审批：${r.approved_by}`, `approved by ${r.approved_by}`)}</span>
-              )}
+              {r.approved_by && <span>{t(`审批：${r.approved_by}`, `approved by ${r.approved_by}`)}</span>}
               <AgentLink sessionId={r.session_id} agentId={r.agent_id} />
             </div>
             {r.state === "proposed" && <CopyCommand command={approveCommand(r.name)} />}

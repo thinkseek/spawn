@@ -1,16 +1,10 @@
-// Types for the feature mind map: relation metadata, tree and file indexes,
-// validation issues, positioned layout nodes, and UI options.
-
-import { type Feature, type FeatureState, type RelationKind, type SingleTruthCounts } from "../features.ts";
+import type { Feature, FeatureState, RelationKind, SingleTruthCounts } from "../features.ts";
 
 export interface RelationMeta {
   label: string;
   inverseLabel: string;
-  /** CSS custom property used for SVG stroke & arrowhead fill. */
   strokeVar: string;
-  /** Tailwind badge styling using Spawn design tokens. */
   badgeClass: string;
-  /** Optional SVG stroke-dasharray pattern for visual distinction. */
   dashArray?: string;
 }
 
@@ -77,7 +71,6 @@ export const RELATION_META: Record<RelationKind, RelationMeta> = {
 };
 
 export type GraphGroupingMode = "auto" | "topic" | "state";
-
 export type MindMapNodeKind = "mission" | "cluster" | "feature";
 
 export interface MindMapTreeNode {
@@ -86,17 +79,11 @@ export interface MindMapTreeNode {
   title: string;
   subtitle: string | null;
   feature: Feature | null;
-  /** Feature state distribution across this node's subtree (including self if feature). */
   stateCounts: Record<FeatureState, number>;
-  /** Canonical single-truth distribution across this node's subtree. */
   truthCounts: SingleTruthCounts;
-  /** Total feature nodes contained in this subtree (including self if feature). */
   totalFeatures: number;
-  /** Unique repository files across this node and its descendants. */
   totalFiles: number;
-  /** Number of descendant tree nodes (direct + transitive children). */
   descendantCount: number;
-  /** Direct child IDs in deterministic display order. */
   children: string[];
   parentId: string | null;
   depth: number;
@@ -106,20 +93,14 @@ export interface MindMapTreeNode {
 export interface FeatureMindMapTree {
   rootId: string;
   nodes: Record<string, MindMapTreeNode>;
-  /** Feature id -> tree node id (identical for feature nodes). */
   featureIds: string[];
-  /** Whether explicit `parent` hierarchy links shaped the tree. */
   hasExplicitHierarchy: boolean;
-  /** Effective grouping used when organizing flat roots. */
   effectiveGrouping: "explicit" | "flat" | "topic" | "state";
 }
 
 export interface FileIndex {
-  /** Repo-relative file path -> sorted owning features. */
   fileToFeatures: Record<string, Feature[]>;
-  /** Only files owned by > 1 feature (many-to-many shared files). */
   sharedFiles: Record<string, Feature[]>;
-  /** Sorted unique file paths across the mission. */
   allFiles: string[];
 }
 
@@ -140,7 +121,6 @@ export interface IncomingRelation {
 export interface RelationIndex {
   outgoing: Record<string, OutgoingRelation[]>;
   incoming: Record<string, IncomingRelation[]>;
-  /** Counts per relation kind across the mission. */
   countsByKind: Record<RelationKind, number>;
   total: number;
 }
@@ -172,7 +152,6 @@ export interface PositionedMindMapNode {
   height: number;
   expanded: boolean;
   hasChildren: boolean;
-  /** Count of hidden descendant nodes when collapsed (0 when expanded or leaf). */
   collapsedCount: number;
   isMatch: boolean;
   isDimmed: boolean;
@@ -191,7 +170,6 @@ export interface MindMapRelationEdge {
   targetId: string;
   kind: RelationKind;
   label: string | null;
-  /** Number of individual edges aggregated into this bundled arc (> 1 when bundled). */
   bundleCount?: number;
   path: string;
   labelX: number;
@@ -199,13 +177,11 @@ export interface MindMapRelationEdge {
 }
 
 export interface MindMapLayout {
-  /** The cards alone, excluding routed arcs and the scene margin. */
   bounds: { x: number; y: number; width: number; height: number };
   nodes: PositionedMindMapNode[];
   nodeMap: Record<string, PositionedMindMapNode>;
   hierarchyEdges: MindMapHierarchyEdge[];
   relationEdges: MindMapRelationEdge[];
-  /** Number of relations whose endpoints are currently collapsed/hidden. */
   hiddenRelationCount: number;
   width: number;
   height: number;
@@ -215,7 +191,6 @@ export interface MindMapLayout {
 
 export interface BuildTreeOptions {
   groupingMode?: GraphGroupingMode;
-  /** Max direct feature leaves in a flat cluster before splitting into range sub-branches. */
   maxDirectChildren?: number;
 }
 

@@ -21,81 +21,84 @@ import {
   type FeatureCoverageResponse,
   type WildFileFinding,
 } from "../../featureCoverage";
-import { Card, CardHeader, FOCUS_RING, StartTruncatedPath, cx, tr, useLocale } from "../ui";
+import {
+  BTN_PRIMARY,
+  Card,
+  CardHeader,
+  FOCUS_RING,
+  StartTruncatedPath,
+  ToneChip,
+  cx,
+  useLocale,
+} from "../ui";
 
-export function WildFileScanPanel({
-  data,
-  actionError,
-  actionNotice,
-  onAssociate,
-}: {
+export function WildFileScanPanel(p: {
   data: FeatureCoverageResponse;
   actionError: string | null;
   actionNotice: string | null;
   onAssociate: (path: string, featureIds: string[]) => Promise<void>;
 }) {
-  const { locale } = useLocale();
+  const { data, actionError, actionNotice, onAssociate } = p;
+  const { t } = useLocale();
   const { report, features } = data;
   const { counts } = report;
   const clean = isScanClean(report);
   const consistencyIssues = consistencyIssueCount(report.consistency);
   const readOnlyNotice = registryReadOnlyNotice(data);
   const registryWritable = readOnlyNotice === null;
+  const consistencyLines = [
+    ...report.consistency.orphan_features.map((x) => `orphan: ${x}`),
+    ...report.consistency.dangling_relations.map((x) => `dangling: ${x}`),
+    ...report.consistency.self_links.map((x) => `self-link: ${x}`),
+    ...report.consistency.cycle_errors.map((x) => `cycle: ${x}`),
+    ...report.consistency.duplicate_feature_ids.map((x) => `duplicate: ${x}`),
+    ...report.consistency.invalid_paths.map((x) => `invalid-path: ${x}`),
+  ];
+
+  const notice = (key: string, cls: string, icon: ReactNode, text: string, extra?: Record<string, string>) => (
+    <p key={key} {...extra} className={cx("mt-2 flex items-start gap-2 text-caption", cls)}>
+      {icon}
+      {text}
+    </p>
+  );
 
   return (
     <div className="flex flex-col gap-3">
       <Card className="px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <span
-            className={cx(
-              "inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro font-medium",
-              clean ? "bg-ok-tint text-success" : "bg-wait-tint text-warning",
-            )}
-          >
+          <ToneChip tone={clean ? "ok" : "warn"} className="px-2 py-0.5">
             {clean ? <ShieldCheck size={12} /> : <AlertTriangle size={12} />}
-            {clean ? tr(locale, "无漂移", "Zero drift") : tr(locale, "需要处理", "Needs a look")}
-          </span>
+            {clean ? t("无漂移", "Zero drift") : t("需要处理", "Needs a look")}
+          </ToneChip>
           <span className="tnum text-caption text-muted-foreground">
-            {tr(
-              locale,
+            {t(
               `${counts.covered}/${counts.in_scope} 个文件已关联能力 · ${counts.unassociated_wild} 个未关联 · ${counts.stale_references} 个失效引用 · ${counts.multi_feature_files} 个多能力共享`,
               `${counts.covered}/${counts.in_scope} files linked · ${counts.unassociated_wild} unlinked · ${counts.stale_references} stale · ${counts.multi_feature_files} shared`,
             )}
           </span>
         </div>
-        {readOnlyNotice && counts.unassociated_wild > 0 && (
-          <p
-            role="status"
-            data-testid="registry-read-only-banner"
-            className="mt-2 flex items-start gap-2 text-caption text-warning"
-            title={readOnlyNotice}
-          >
-            <Lock size={13} className="mt-px shrink-0" aria-hidden="true" />
-            {tr(
-              locale,
+        {readOnlyNotice &&
+          counts.unassociated_wild > 0 &&
+          notice(
+            "ro",
+            "text-warning",
+            <Lock size={13} className="mt-px shrink-0" aria-hidden="true" />,
+            t(
               "此服务器的 registry 为只读：请在可写的仓库副本中关联文件后重新部署。",
               "This server's registry is read-only: link files in a writable checkout and deploy again.",
-            )}
-          </p>
-        )}
-        {actionError && (
-          <p className="mt-2 flex items-start gap-2 text-caption text-destructive">
-            <ShieldAlert size={13} className="mt-px shrink-0" aria-hidden="true" />
-            {actionError}
-          </p>
-        )}
-        {actionNotice && (
-          <p className="mt-2 flex items-start gap-2 text-caption text-success">
-            <CheckCircle2 size={13} className="mt-px shrink-0" aria-hidden="true" />
-            {actionNotice}
-          </p>
-        )}
+            ),
+            { role: "status", "data-testid": "registry-read-only-banner", title: readOnlyNotice },
+          )}
+        {actionError &&
+          notice("err", "text-destructive", <ShieldAlert size={13} className="mt-px shrink-0" aria-hidden="true" />, actionError)}
+        {actionNotice &&
+          notice("ok", "text-success", <CheckCircle2 size={13} className="mt-px shrink-0" aria-hidden="true" />, actionNotice)}
       </Card>
 
       {report.unassociated_files.length > 0 && (
         <Card>
           <CardHeader
-            title={tr(locale, "未关联文件（野文件）", "Unlinked (wild) files")}
+            title={t("未关联文件（野文件）", "Unlinked (wild) files")}
             meta={<span className="tnum">{report.unassociated_files.length}</span>}
           />
           <div className="divide-y divide-surface-border">
@@ -115,7 +118,7 @@ export function WildFileScanPanel({
       {report.stale_references.length > 0 && (
         <Card>
           <CardHeader
-            title={tr(locale, "失效的文件引用", "Stale file references")}
+            title={t("失效的文件引用", "Stale file references")}
             meta={<span className="tnum">{report.stale_references.length}</span>}
           />
           <ul className="divide-y divide-surface-border">
@@ -126,14 +129,12 @@ export function WildFileScanPanel({
                   className="font-mono text-label font-medium text-destructive"
                 />
                 <p className="text-micro text-muted-foreground">
-                  {tr(locale, "引用方：", "Named by: ")}
-                  <span className="font-mono text-foreground">
-                    {s.referencing_features.join(", ")}
-                  </span>
+                  {t("引用方：", "Named by: ")}
+                  <span className="font-mono text-foreground">{s.referencing_features.join(", ")}</span>
                 </p>
                 {s.rename_candidates.length > 0 && (
                   <p className="text-micro text-faint-foreground">
-                    {tr(locale, "可能的新路径：", "Possibly renamed to: ")}
+                    {t("可能的新路径：", "Possibly renamed to: ")}
                     <span className="font-mono">{s.rename_candidates.join(", ")}</span>
                   </p>
                 )}
@@ -146,18 +147,11 @@ export function WildFileScanPanel({
       {consistencyIssues > 0 && (
         <Card>
           <CardHeader
-            title={tr(locale, "能力图一致性问题", "Graph consistency issues")}
+            title={t("能力图一致性问题", "Graph consistency issues")}
             meta={<span className="tnum text-destructive">{consistencyIssues}</span>}
           />
           <ul className="space-y-1 px-4 py-2.5 font-mono text-micro text-destructive">
-            {[
-              ...report.consistency.orphan_features.map((x) => `orphan: ${x}`),
-              ...report.consistency.dangling_relations.map((x) => `dangling: ${x}`),
-              ...report.consistency.self_links.map((x) => `self-link: ${x}`),
-              ...report.consistency.cycle_errors.map((x) => `cycle: ${x}`),
-              ...report.consistency.duplicate_feature_ids.map((x) => `duplicate: ${x}`),
-              ...report.consistency.invalid_paths.map((x) => `invalid-path: ${x}`),
-            ].map((line) => (
+            {consistencyLines.map((line) => (
               <li key={line} className="break-all">
                 {line}
               </li>
@@ -166,87 +160,66 @@ export function WildFileScanPanel({
         </Card>
       )}
 
-      <Disclosure
-        title={tr(locale, "显式排除", "Explicit exclusions")}
-        meta={tr(
-          locale,
-          `${report.excluded_files.length} 个文件 · ${report.boundary.exclusions.length} 条规则`,
-          `${report.excluded_files.length} file${report.excluded_files.length === 1 ? "" : "s"} · ${report.boundary.exclusions.length} rule${report.boundary.exclusions.length === 1 ? "" : "s"}`,
-        )}
-      >
-        {report.boundary.description && (
-          <p className="text-caption text-muted-foreground">{report.boundary.description}</p>
-        )}
-        {report.excluded_files.length > 0 && (
-          <ul className="space-y-1">
-            {report.excluded_files.map((item) => (
-              <li
-                key={`${item.rule_id}:${item.path}`}
-                className="flex flex-wrap items-baseline gap-x-2 text-micro"
-              >
-                <StartTruncatedPath
-                  path={item.path}
-                  className="max-w-full font-mono text-foreground"
-                />
-                <span className="text-faint-foreground">{item.reason}</span>
+      <details className="group rounded-card bg-surface shadow-card">
+        <summary
+          className={cx(
+            "flex cursor-pointer list-none items-center gap-2 rounded-card px-4 py-2.5 [&::-webkit-details-marker]:hidden",
+            FOCUS_RING,
+          )}
+        >
+          <ChevronRight
+            size={13}
+            aria-hidden="true"
+            className="shrink-0 text-faint-foreground transition-transform group-open:rotate-90"
+          />
+          <span className="text-label font-medium text-foreground">
+            {t("显式排除", "Explicit exclusions")}
+          </span>
+          <span className="tnum ml-auto text-caption text-faint-foreground">
+            {t(
+              `${report.excluded_files.length} 个文件 · ${report.boundary.exclusions.length} 条规则`,
+              `${report.excluded_files.length} file${report.excluded_files.length === 1 ? "" : "s"} · ${report.boundary.exclusions.length} rule${report.boundary.exclusions.length === 1 ? "" : "s"}`,
+            )}
+          </span>
+        </summary>
+        <div className="space-y-2.5 border-t border-surface-border px-4 py-3">
+          {report.boundary.description && (
+            <p className="text-caption text-muted-foreground">{report.boundary.description}</p>
+          )}
+          {report.excluded_files.length > 0 && (
+            <ul className="space-y-1">
+              {report.excluded_files.map((item) => (
+                <li
+                  key={`${item.rule_id}:${item.path}`}
+                  className="flex flex-wrap items-baseline gap-x-2 text-micro"
+                >
+                  <StartTruncatedPath path={item.path} className="max-w-full font-mono text-foreground" />
+                  <span className="text-faint-foreground">{item.reason}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <ul className="grid grid-cols-1 gap-1 md:grid-cols-2">
+            {report.boundary.exclusions.map((r) => (
+              <li key={r.id} className="text-micro text-muted-foreground">
+                <span className="font-mono text-foreground">{r.pattern}</span> — {r.reason}
               </li>
             ))}
           </ul>
-        )}
-        <ul className="grid grid-cols-1 gap-1 md:grid-cols-2">
-          {report.boundary.exclusions.map((r) => (
-            <li key={r.id} className="text-micro text-muted-foreground">
-              <span className="font-mono text-foreground">{r.pattern}</span> — {r.reason}
-            </li>
-          ))}
-        </ul>
-      </Disclosure>
+        </div>
+      </details>
     </div>
   );
 }
 
-function Disclosure({
-  title,
-  meta,
-  children,
-}: {
-  title: string;
-  meta: string;
-  children: ReactNode;
-}) {
-  return (
-    <details className="group rounded-card bg-surface shadow-card">
-      <summary
-        className={cx(
-          "flex cursor-pointer list-none items-center gap-2 rounded-card px-4 py-2.5 [&::-webkit-details-marker]:hidden",
-          FOCUS_RING,
-        )}
-      >
-        <ChevronRight
-          size={13}
-          aria-hidden="true"
-          className="shrink-0 text-faint-foreground transition-transform group-open:rotate-90"
-        />
-        <span className="text-label font-medium text-foreground">{title}</span>
-        <span className="tnum ml-auto text-caption text-faint-foreground">{meta}</span>
-      </summary>
-      <div className="space-y-2.5 border-t border-surface-border px-4 py-3">{children}</div>
-    </details>
-  );
-}
-
-function WildFileRow({
-  finding,
-  features,
-  registryWritable,
-  onAssociate,
-}: {
+function WildFileRow(p: {
   finding: WildFileFinding;
   features: CoverageFeatureSummary[];
   registryWritable: boolean;
   onAssociate: (path: string, featureIds: string[]) => Promise<void>;
 }) {
-  const { locale } = useLocale();
+  const { finding, features, registryWritable, onAssociate } = p;
+  const { t } = useLocale();
   const [selected, setSelected] = useState<string[]>(() => initialWildFileSelection(finding));
   const [filter, setFilter] = useState("");
   const [saving, setSaving] = useState(false);
@@ -275,6 +248,27 @@ function WildFileRow({
     }
   };
 
+  const renderToggle = (id: string, activeClass: string, idleClass: string, title?: string) => {
+    const active = selected.includes(id);
+    return (
+      <button
+        key={id}
+        type="button"
+        onClick={() => toggle(id)}
+        aria-pressed={active}
+        title={title}
+        className={cx(
+          "inline-flex items-center gap-1 rounded-chip px-2 py-0.5 font-mono text-micro transition-colors",
+          FOCUS_RING,
+          active ? activeClass : idleClass,
+        )}
+      >
+        <span>{active ? "✓" : "+"}</span>
+        <span>{id}</span>
+      </button>
+    );
+  };
+
   return (
     <div className="space-y-2 px-4 py-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -282,12 +276,10 @@ function WildFileRow({
           path={finding.path}
           className="max-w-full font-mono text-label font-semibold text-foreground"
         />
-        <span className="rounded-chip bg-wait-tint px-1.5 py-px text-micro text-warning">
+        <ToneChip tone="warn" className="font-normal">
           {finding.tracked ? "git-tracked" : "untracked"}
-        </span>
-        <span className="tnum text-micro text-faint-foreground">
-          {formatBytes(finding.size_bytes)}
-        </span>
+        </ToneChip>
+        <span className="tnum text-micro text-faint-foreground">{formatBytes(finding.size_bytes)}</span>
       </div>
       <p className="text-caption text-muted-foreground">{finding.reason}</p>
       {finding.evidence.length > 0 && (
@@ -299,38 +291,22 @@ function WildFileRow({
       {!registryWritable ? (
         finding.suggested_features.length > 0 && (
           <p className="text-micro text-muted-foreground">
-            {tr(locale, "建议关联：", "Suggested: ")}
-            <span className="font-mono text-foreground">
-              {finding.suggested_features.join(", ")}
-            </span>
+            {t("建议关联：", "Suggested: ")}
+            <span className="font-mono text-foreground">{finding.suggested_features.join(", ")}</span>
           </p>
         )
       ) : (
         <>
           {finding.suggested_features.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 text-micro">
-              <span className="text-faint-foreground">{tr(locale, "建议：", "Suggested:")}</span>
-              {finding.suggested_features.map((fid) => {
-                const active = selected.includes(fid);
-                return (
-                  <button
-                    key={fid}
-                    type="button"
-                    onClick={() => toggle(fid)}
-                    aria-pressed={active}
-                    className={cx(
-                      "rounded-chip px-2 py-0.5 font-mono transition-colors",
-                      FOCUS_RING,
-                      active
-                        ? "bg-surface-selected font-medium text-foreground ring-1 ring-foreground/25"
-                        : "bg-muted text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {active ? "✓ " : "+ "}
-                    {fid}
-                  </button>
-                );
-              })}
+              <span className="text-faint-foreground">{t("建议：", "Suggested:")}</span>
+              {finding.suggested_features.map((fid) =>
+                renderToggle(
+                  fid,
+                  "bg-surface-selected font-medium text-foreground ring-1 ring-foreground/25",
+                  "bg-muted text-muted-foreground hover:text-foreground",
+                ),
+              )}
             </div>
           )}
           <div className="flex flex-col gap-2 rounded-control border border-surface-border bg-page-canvas p-2.5">
@@ -339,16 +315,8 @@ function WildFileRow({
                 type="search"
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
-                placeholder={tr(
-                  locale,
-                  "筛选要关联的能力（可多选）…",
-                  "Filter features to link (many allowed)…",
-                )}
-                aria-label={tr(
-                  locale,
-                  `为 ${finding.path} 筛选能力`,
-                  `Filter features for ${finding.path}`,
-                )}
+                placeholder={t("筛选要关联的能力（可多选）…", "Filter features to link (many allowed)…")}
+                aria-label={t(`为 ${finding.path} 筛选能力`, `Filter features for ${finding.path}`)}
                 className={cx(
                   "h-7 min-w-0 flex-1 basis-48 rounded-control border border-surface-border bg-surface px-2.5 text-caption text-foreground placeholder:text-faint-foreground",
                   FOCUS_RING,
@@ -358,46 +326,23 @@ function WildFileRow({
                 type="button"
                 disabled={!canSubmit}
                 onClick={() => void submit()}
-                className={cx(
-                  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-foreground px-2.5 " +
-                    "text-caption font-medium text-background transition-opacity hover:opacity-90 " +
-                    "disabled:opacity-40",
-                  FOCUS_RING,
-                )}
+                className={cx(BTN_PRIMARY, "h-7 px-2.5 font-medium", FOCUS_RING)}
               >
                 <Link2 size={12} aria-hidden="true" />
                 {saving
-                  ? tr(locale, "关联中…", "Linking…")
-                  : tr(
-                      locale,
-                      `关联所选（${selected.length}）`,
-                      `Link selected (${selected.length})`,
-                    )}
+                  ? t("关联中…", "Linking…")
+                  : t(`关联所选（${selected.length}）`, `Link selected (${selected.length})`)}
               </button>
             </div>
             <div className="flex max-h-28 flex-wrap gap-1 overflow-y-auto pt-0.5">
-              {filteredFeatures.map((f) => {
-                const checked = selected.includes(f.id);
-                return (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => toggle(f.id)}
-                    aria-pressed={checked}
-                    title={`${f.title} — ${f.summary}`}
-                    className={cx(
-                      "inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro transition-colors",
-                      FOCUS_RING,
-                      checked
-                        ? "bg-ok-tint font-medium text-success ring-1 ring-success/30"
-                        : "bg-surface text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                    )}
-                  >
-                    <span>{checked ? "✓" : "+"}</span>
-                    <span className="font-mono">{f.id}</span>
-                  </button>
-                );
-              })}
+              {filteredFeatures.map((f) =>
+                renderToggle(
+                  f.id,
+                  "bg-ok-tint font-medium text-success ring-1 ring-success/30",
+                  "bg-surface text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                  `${f.title} — ${f.summary}`,
+                ),
+              )}
             </div>
           </div>
         </>

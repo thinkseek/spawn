@@ -30,7 +30,7 @@ import { browserStorage, readStoredText } from "../browserStorage";
 import { PaletteButton } from "./CommandPalette";
 import { useStoredChoice } from "./ViewToggle";
 import { sseUp } from "../linkHealth";
-import { FOCUS_RING_INSET, cx, useLinkHealth, useLocale } from "./ui";
+import { BTN_ICON, BTN_PRIMARY, FOCUS_RING_INSET, cx, useLinkHealth, useLocale } from "./ui";
 
 export interface HumanCount {
   count: number | null;
@@ -88,13 +88,13 @@ function OfflineNote({
   transport: TransportHealth;
   compact?: boolean;
 }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   const { sseState } = useLinkHealth();
   if (transport.kind !== "backoff_reconnecting" || sseUp(sseState)) return null;
   const error =
     transport.reason ??
-    tr(locale, `第 ${transport.attempt} 次重连`, `reconnect attempt ${transport.attempt}`);
-  const label = tr(locale, "无法连接服务端", "Server unreachable");
+    t(`第 ${transport.attempt} 次重连`, `reconnect attempt ${transport.attempt}`);
+  const label = t("无法连接服务端", "Server unreachable");
   return (
     <span
       role="status"
@@ -105,65 +105,48 @@ function OfflineNote({
       )}
     >
       <WifiOff size={12} className="shrink-0" aria-hidden="true" />
-      {compact ? (
-        <span className="sr-only">{label}</span>
-      ) : (
-        <span className="truncate">{label}</span>
-      )}
+      <span className={compact ? "sr-only" : "truncate"}>{label}</span>
     </span>
   );
 }
 
 function compactHomeLabel(attention: HumanCount, locale: Locale): string {
   const base = navLabel("home", locale);
-  if (attention.count !== null && attention.count > 0)
-    return tr(
-      locale,
-      `${base}（${attention.count} 项待处理）`,
-      `${base} (${attention.count} pending)`,
-    );
+  if (attention.count !== null && attention.count > 0) {
+    return tr(locale, `${base}（${attention.count} 项待处理）`, `${base} (${attention.count} pending)`);
+  }
   return attention.count === null && attention.error
     ? `${base} (/api/home: ${attention.error})`
     : base;
 }
 
-function SideTabList({
-  view,
-  locale,
-  compact = false,
-  attention,
-  onNavigate,
-}: {
+function SideTabList(p: {
   view: NavView;
-  locale: Locale;
   compact?: boolean;
   attention: HumanCount;
   onNavigate: (view: NavView) => void;
 }) {
-  const activeEntry = primaryEntryOf(view);
+  const { locale, t } = useLocale();
+  const activeEntry = primaryEntryOf(p.view);
   return (
-    <nav aria-label={tr(locale, "主导航", "Sections")} className="px-2 pt-2.5 pb-2">
+    <nav aria-label={t("主导航", "Sections")} className="px-2 pt-2.5 pb-2">
       <div className="space-y-0.5">
         {FIVE_ENTRIES.map((entry) => {
           const isHome = entry.id === "home";
           const active = activeEntry === entry.id;
-          const label =
-            compact && isHome ? compactHomeLabel(attention, locale) : navLabel(entry.id, locale);
-          const warm = () => prefetchIntent(entry.defaultView);
+          const label = p.compact && isHome ? compactHomeLabel(p.attention, locale) : navLabel(entry.id, locale);
           return (
             <button
               key={entry.id}
               type="button"
-              onClick={() => onNavigate(entry.defaultView)}
-              onPointerEnter={warm}
-              onPointerDown={warm}
-              onFocus={warm}
+              onClick={() => p.onNavigate(entry.defaultView)}
+              {...intentProps(entry.defaultView)}
               aria-current={active ? "page" : undefined}
-              title={compact ? label : undefined}
-              aria-label={compact ? label : undefined}
+              title={p.compact ? label : undefined}
+              aria-label={p.compact ? label : undefined}
               className={cx(
                 "relative flex h-8 w-full items-center rounded-control text-left text-label transition-colors pointer-coarse:h-11",
-                compact ? "justify-center px-0" : "gap-2.5 px-2.5",
+                p.compact ? "justify-center px-0" : "gap-2.5 px-2.5",
                 FOCUS_RING_INSET,
                 active
                   ? "bg-surface-selected font-semibold text-foreground"
@@ -173,15 +156,15 @@ function SideTabList({
               <span className={active ? "text-foreground" : "text-faint-foreground"}>
                 {ENTRY_ICONS[entry.id]}
               </span>
-              {compact && isHome && (
+              {p.compact && isHome && (
                 <span className="pointer-events-none absolute top-0.5 right-0.5">
-                  <AttentionCount {...attention} badgeOnly />
+                  <AttentionCount {...p.attention} badgeOnly />
                 </span>
               )}
-              {!compact && <span className="min-w-0 truncate">{label}</span>}
-              {!compact && isHome && (
+              {!p.compact && <span className="min-w-0 truncate">{label}</span>}
+              {!p.compact && isHome && (
                 <span className="ml-auto shrink-0">
-                  <AttentionCount {...attention} />
+                  <AttentionCount {...p.attention} />
                 </span>
               )}
             </button>
@@ -192,35 +175,27 @@ function SideTabList({
   );
 }
 
-function DevicesButton({
-  onOpenDevices,
-  deviceLabel,
-  compact = false,
-}: {
-  onOpenDevices: () => void;
-  deviceLabel: string | null;
-  compact?: boolean;
-}) {
-  const { locale } = useLocale();
-  const label = deviceLabel
-    ? tr(locale, `设备：${deviceLabel}`, `Device: ${deviceLabel}`)
-    : tr(locale, "设备与访问", "Devices & access");
+function DevicesButton(p: { onOpenDevices: () => void; deviceLabel: string | null; compact?: boolean }) {
+  const { t } = useLocale();
+  const label = p.deviceLabel
+    ? t(`设备：${p.deviceLabel}`, `Device: ${p.deviceLabel}`)
+    : t("设备与访问", "Devices & access");
   return (
     <button
       type="button"
-      onClick={onOpenDevices}
+      onClick={p.onOpenDevices}
       {...intentProps("devices")}
       title={label}
-      aria-label={compact ? label : undefined}
+      aria-label={p.compact ? label : undefined}
       className={cx(
-        compact
-          ? "grid size-7 place-items-center rounded-control text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+        p.compact
+          ? BTN_ICON
           : "flex h-7 w-full items-center gap-1.5 rounded-control px-1.5 text-caption font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-9",
         FOCUS_RING_INSET,
       )}
     >
-      <KeyRound size={compact ? 13 : 12} strokeWidth={2} className="shrink-0" aria-hidden="true" />
-      {!compact && (
+      <KeyRound size={p.compact ? 13 : 12} strokeWidth={2} className="shrink-0" aria-hidden="true" />
+      {!p.compact && (
         <>
           <span className="min-w-0 flex-1 truncate text-left">{label}</span>
           <ChevronRight size={12} className="shrink-0 opacity-60" aria-hidden="true" />
@@ -230,24 +205,94 @@ function DevicesButton({
   );
 }
 
-export const Sidebar = memo(function Sidebar({
-  view,
-  transport,
-  attention,
-  onNavigate,
-  onOpenMaster,
-  onOpenDevices,
-  deviceLabel = null,
-  readOnly = false,
-  onSignOut,
-}: SidebarProps) {
-  const { locale } = useLocale();
-  const [railMode, setRailMode] = useStoredChoice(
-    "spawn.sidebar.collapsed",
-    ["expanded", "collapsed"] as const,
-    "expanded",
+function SidebarFooter(p: {
+  transport: TransportHealth;
+  onOpenDevices?: () => void;
+  deviceLabel: string | null;
+  onSignOut?: () => void;
+  compact?: boolean;
+  className?: string;
+}) {
+  return (
+    <div
+      className={cx(
+        "shrink-0 border-t border-sidebar-border text-micro text-faint-foreground",
+        p.compact ? "flex flex-col items-center gap-1.5 px-2.5 py-2" : "space-y-1.5 px-3 py-2",
+        p.className,
+      )}
+    >
+      <OfflineNote transport={p.transport} compact={p.compact} />
+      {p.onOpenDevices && (
+        <DevicesButton onOpenDevices={p.onOpenDevices} deviceLabel={p.deviceLabel} compact={p.compact} />
+      )}
+      {p.compact ? (
+        <>
+          <PaletteButton />
+          <LocaleSwitch compact />
+          <ThemeSwitch compact />
+          {p.onSignOut && <SignOutButton onSignOut={p.onSignOut} iconOnly />}
+        </>
+      ) : (
+        <div className="flex items-center gap-1.5">
+          <LocaleSwitch />
+          <div className="ml-auto flex items-center gap-1.5">
+            <PaletteButton />
+            {p.onSignOut && <SignOutButton onSignOut={p.onSignOut} />}
+            <ThemeSwitch />
+          </div>
+        </div>
+      )}
+    </div>
   );
+}
+
+function MasterAction(p: { readOnly: boolean; onOpenMaster?: () => void; variant: "desktop" | "compact" | "mobile" }) {
+  const { t } = useLocale();
+  const mobile = p.variant === "mobile";
+  const compact = p.variant === "compact";
+  if (!p.readOnly && p.onOpenMaster) {
+    const btn = (
+      <button
+        type="button"
+        onClick={p.onOpenMaster}
+        {...intentProps("master")}
+        title={t("发消息给主控", "Message Master")}
+        aria-label={t("发消息给主控", "Message Master")}
+        className={cx(
+          BTN_PRIMARY,
+          mobile
+            ? "h-8 gap-1 px-2.5 pointer-coarse:h-9"
+            : cx("gap-2 pointer-coarse:min-h-10", compact ? "size-9 px-0" : "h-9 w-full text-label"),
+          FOCUS_RING_INSET,
+        )}
+      >
+        <MessageSquareText size={mobile ? 13 : 15} strokeWidth={2} aria-hidden="true" />
+        {!compact && <span className={mobile ? undefined : "truncate"}>{mobile ? t("主控", "Master") : t("发消息给主控", "Message Master")}</span>}
+      </button>
+    );
+    return mobile ? btn : <div className={cx("shrink-0 px-2 pt-2.5", compact && "flex justify-center")}>{btn}</div>;
+  }
+  if (!p.readOnly || compact) return null;
+  const badge = (
+    <span
+      data-testid={mobile ? "mobile-readonly-badge" : "sidebar-readonly-badge"}
+      className={cx(
+        "items-center rounded-control bg-inset font-medium text-muted-foreground shadow-hairline",
+        mobile ? "inline-flex h-7 shrink-0 gap-1 rounded-chip px-2 text-micro" : "flex gap-1.5 px-2.5 py-1.5 text-caption",
+      )}
+    >
+      <Lock size={mobile ? 11 : 12} className="shrink-0 text-warning" aria-hidden="true" />
+      <span className={mobile ? undefined : "truncate"}>{mobile ? t("只读", "Read-only") : t("只读访问模式", "Read-only access")}</span>
+    </span>
+  );
+  return mobile ? badge : <div className="px-2 pt-2.5">{badge}</div>;
+}
+
+export const Sidebar = memo(function Sidebar(p: SidebarProps) {
+  const { t } = useLocale();
+  const [railMode, setRailMode] = useStoredChoice("spawn.sidebar.collapsed", ["expanded", "collapsed"] as const, "expanded");
   const compact = railMode === "collapsed";
+  const toggleLabel = compact ? t("展开侧栏", "Expand sidebar") : t("收起侧栏", "Collapse sidebar");
 
   return (
     <aside
@@ -266,153 +311,59 @@ export const Sidebar = memo(function Sidebar({
         <button
           type="button"
           onClick={() => setRailMode(compact ? "expanded" : "collapsed")}
-          title={
-            compact
-              ? tr(locale, "展开侧栏", "Expand sidebar")
-              : tr(locale, "收起侧栏", "Collapse sidebar")
-          }
-          aria-label={
-            compact
-              ? tr(locale, "展开侧栏", "Expand sidebar")
-              : tr(locale, "收起侧栏", "Collapse sidebar")
-          }
-          className={cx(
-            "grid size-7 shrink-0 place-items-center rounded-control text-faint-foreground hover:bg-surface-hover hover:text-foreground",
-            FOCUS_RING_INSET,
-          )}
+          title={toggleLabel}
+          aria-label={toggleLabel}
+          className={cx(BTN_ICON, "text-faint-foreground", FOCUS_RING_INSET)}
         >
           {compact ? <PanelLeftOpen size={14} /> : <PanelLeftClose size={14} />}
         </button>
       </div>
-
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        {!readOnly && onOpenMaster ? (
-          <div className={cx("shrink-0 px-2 pt-2.5", compact && "flex justify-center")}>
-            <button
-              type="button"
-              onClick={onOpenMaster}
-              {...intentProps("master")}
-              title={tr(locale, "发消息给主控", "Message Master")}
-              aria-label={tr(locale, "发消息给主控", "Message Master")}
-              className={cx(
-                "inline-flex items-center justify-center gap-2 rounded-control bg-primary " +
-                  "font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 " +
-                  "pointer-coarse:min-h-10",
-                compact ? "size-9" : "h-9 w-full px-3 text-label",
-                FOCUS_RING_INSET,
-              )}
-            >
-              <MessageSquareText size={15} strokeWidth={2} aria-hidden="true" />
-              {!compact && (
-                <span className="truncate">{tr(locale, "发消息给主控", "Message Master")}</span>
-              )}
-            </button>
-          </div>
-        ) : readOnly && !compact ? (
-          <div className="px-2 pt-2.5">
-            <div
-              data-testid="sidebar-readonly-badge"
-              className="flex items-center gap-1.5 rounded-control bg-inset px-2.5 py-1.5 text-caption font-medium text-muted-foreground shadow-hairline"
-            >
-              <Lock size={12} className="shrink-0 text-warning" aria-hidden="true" />
-              <span className="truncate">{tr(locale, "只读访问模式", "Read-only access")}</span>
-            </div>
-          </div>
-        ) : null}
-        <SideTabList
-          view={view}
-          locale={locale}
-          compact={compact}
-          attention={attention}
-          onNavigate={onNavigate}
-        />
+        <MasterAction readOnly={p.readOnly ?? false} onOpenMaster={p.onOpenMaster} variant={compact ? "compact" : "desktop"} />
+        <SideTabList view={p.view} compact={compact} attention={p.attention} onNavigate={p.onNavigate} />
       </div>
-
-      <div
-        className={cx(
-          "shrink-0 border-t border-sidebar-border py-2 text-micro text-faint-foreground",
-          compact ? "flex flex-col items-center gap-1.5 px-2.5" : "space-y-1.5 px-3",
-        )}
-      >
-        {compact ? (
-          <>
-            <OfflineNote transport={transport} compact />
-            {onOpenDevices && (
-              <DevicesButton onOpenDevices={onOpenDevices} deviceLabel={deviceLabel} compact />
-            )}
-            <PaletteButton />
-            <LocaleSwitch compact />
-            <ThemeSwitch compact />
-            {onSignOut && <SignOutButton onSignOut={onSignOut} compact iconOnly />}
-          </>
-        ) : (
-          <>
-            <OfflineNote transport={transport} />
-            {onOpenDevices && (
-              <DevicesButton onOpenDevices={onOpenDevices} deviceLabel={deviceLabel} />
-            )}
-            <div className="flex items-center gap-1.5">
-              <LocaleSwitch />
-              <div className="ml-auto flex items-center gap-1.5">
-                <PaletteButton />
-                {onSignOut && <SignOutButton onSignOut={onSignOut} compact />}
-                <ThemeSwitch />
-              </div>
-            </div>
-          </>
-        )}
-      </div>
+      <SidebarFooter
+        transport={p.transport}
+        onOpenDevices={p.onOpenDevices}
+        deviceLabel={p.deviceLabel ?? null}
+        onSignOut={p.onSignOut}
+        compact={compact}
+      />
     </aside>
   );
 });
 
 function AttentionCount({ count, error, badgeOnly = false }: HumanCount & { badgeOnly?: boolean }) {
-  const { locale } = useLocale();
-  if (count === null) {
-    if (!error) return null;
-    return (
-      <span
-        title={`/api/home: ${error}`}
-        className={cx(
-          "tnum font-medium text-faint-foreground",
-          badgeOnly
-            ? "inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-muted px-1 text-[10px] leading-none ring-1 ring-sidebar"
-            : "rounded bg-muted px-1.5 py-px text-micro",
-        )}
-      >
-        ?
-      </span>
-    );
-  }
-  if (count <= 0) return null;
+  const { t } = useLocale();
+  const isError = count === null;
+  if (isError ? !error : count <= 0) return null;
   return (
     <span
-      data-testid="home-act-count"
-      title={tr(locale, `${count} 项待处理`, `${count} pending action${count === 1 ? "" : "s"}`)}
+      data-testid={isError ? undefined : "home-act-count"}
+      title={
+        isError
+          ? `/api/home: ${error}`
+          : t(`${count} 项待处理`, `${count} pending action${count === 1 ? "" : "s"}`)
+      }
       className={cx(
-        "tnum font-medium text-warning",
+        "tnum font-medium",
+        isError ? "text-faint-foreground" : "text-warning",
         badgeOnly
-          ? "inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-wait-tint px-1 text-[10px] leading-none font-semibold ring-1 ring-sidebar"
-          : "rounded bg-wait-tint px-1.5 py-px text-micro",
+          ? cx(
+              "inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1",
+              "text-[10px] leading-none ring-1 ring-sidebar",
+              isError ? "bg-muted" : "bg-wait-tint font-semibold",
+            )
+          : cx("rounded px-1.5 py-px text-micro", isError ? "bg-muted" : "bg-wait-tint"),
       )}
     >
-      {badgeOnly && count > 99 ? "99+" : count}
+      {isError ? "?" : badgeOnly && count > 99 ? "99+" : count}
     </span>
   );
 }
 
-export const MobileNav = memo(function MobileNav({
-  view,
-  transport,
-  attention,
-  onNavigate,
-  onOpenMaster,
-  onOpenDevices,
-  deviceLabel = null,
-  readOnly = false,
-  onSignOut,
-}: SidebarProps) {
-  const { locale } = useLocale();
+export const MobileNav = memo(function MobileNav(p: SidebarProps) {
+  const { locale, t } = useLocale();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const drawerRef = useRef<HTMLElement>(null);
@@ -430,30 +381,21 @@ export const MobileNav = memo(function MobileNav({
     wasOpenRef.current = true;
     (closeBtnRef.current ?? drawerRef.current)?.focus();
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setDrawerOpen(false);
-        return;
-      }
+      if (e.key === "Escape") return setDrawerOpen(false);
       if (e.key !== "Tab" || !drawerRef.current) return;
       const focusables = Array.from(
         drawerRef.current.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE),
       ).filter((el) => el.offsetParent !== null || el === document.activeElement);
-      if (focusables.length === 0) {
-        e.preventDefault();
-        drawerRef.current.focus();
-        return;
-      }
       const [first, last] = [focusables[0], focusables[focusables.length - 1]];
       const active = document.activeElement as HTMLElement | null;
-      if (!active || !drawerRef.current.contains(active)) {
+      const target = !first
+        ? drawerRef.current
+        : !active || !drawerRef.current.contains(active)
+          ? e.shiftKey ? last : first
+          : e.shiftKey && active === first ? last : !e.shiftKey && active === last ? first : null;
+      if (target) {
         e.preventDefault();
-        (e.shiftKey ? last : first).focus();
-      } else if (e.shiftKey && active === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && active === last) {
-        e.preventDefault();
-        first.focus();
+        target.focus();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -468,45 +410,23 @@ export const MobileNav = memo(function MobileNav({
           type="button"
           onClick={() => setDrawerOpen(true)}
           aria-expanded={drawerOpen}
-          aria-label={tr(locale, "打开侧边导航", "Open side navigation")}
+          aria-label={t("打开侧边导航", "Open side navigation")}
           className={cx(
-            "relative inline-flex size-9 shrink-0 items-center justify-center rounded-control text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:size-10",
+            "relative inline-flex size-9 shrink-0 items-center justify-center rounded-control",
+            "text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:size-10",
             FOCUS_RING_INSET,
           )}
         >
           <Menu size={18} />
           <span className="pointer-events-none absolute top-0.5 right-0.5">
-            <AttentionCount {...attention} badgeOnly />
+            <AttentionCount {...p.attention} badgeOnly />
           </span>
         </button>
         <span className="min-w-0 flex-1 truncate text-body font-semibold text-foreground">
-          {navLabel(primaryEntryOf(view) ?? view, locale)}
+          {navLabel(primaryEntryOf(p.view) ?? p.view, locale)}
         </span>
-        <OfflineNote transport={transport} compact />
-        {!readOnly && onOpenMaster ? (
-          <button
-            type="button"
-            onClick={onOpenMaster}
-            {...intentProps("master")}
-            title={tr(locale, "发消息给主控", "Message Master")}
-            aria-label={tr(locale, "发消息给主控", "Message Master")}
-            className={cx(
-              "inline-flex h-8 shrink-0 items-center gap-1 rounded-control bg-primary px-2.5 text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90 pointer-coarse:h-9",
-              FOCUS_RING_INSET,
-            )}
-          >
-            <MessageSquareText size={13} aria-hidden="true" />
-            <span>{tr(locale, "主控", "Master")}</span>
-          </button>
-        ) : readOnly ? (
-          <span
-            data-testid="mobile-readonly-badge"
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-chip bg-inset px-2 text-micro font-medium text-muted-foreground shadow-hairline"
-          >
-            <Lock size={11} className="text-warning" aria-hidden="true" />
-            {tr(locale, "只读", "Read-only")}
-          </span>
-        ) : null}
+        <OfflineNote transport={p.transport} compact />
+        <MasterAction readOnly={p.readOnly ?? false} onOpenMaster={p.onOpenMaster} variant="mobile" />
       </header>
 
       {drawerOpen && (
@@ -521,7 +441,7 @@ export const MobileNav = memo(function MobileNav({
             tabIndex={-1}
             role="dialog"
             aria-modal="true"
-            aria-label={tr(locale, "侧边导航栏", "Side navigation")}
+            aria-label={t("侧边导航栏", "Side navigation")}
             className="relative flex h-full w-72 max-w-[85vw] flex-col border-r border-sidebar-border bg-sidebar shadow-[var(--floating-shadow)] focus:outline-none"
           >
             <div className="flex h-12 shrink-0 items-center justify-between border-b border-sidebar-border px-3.5">
@@ -530,46 +450,36 @@ export const MobileNav = memo(function MobileNav({
                 ref={closeBtnRef}
                 type="button"
                 onClick={() => setDrawerOpen(false)}
-                aria-label={tr(locale, "关闭侧边导航", "Close navigation")}
-                className={cx(
-                  "grid size-8 place-items-center rounded-control text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                  FOCUS_RING_INSET,
-                )}
+                aria-label={t("关闭侧边导航", "Close navigation")}
+                className={cx(BTN_ICON, "size-8", FOCUS_RING_INSET)}
               >
                 <X size={16} />
               </button>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
               <SideTabList
-                view={view}
-                locale={locale}
-                attention={attention}
+                view={p.view}
+                attention={p.attention}
                 onNavigate={(next) => {
-                  onNavigate(next);
+                  p.onNavigate(next);
                   setDrawerOpen(false);
                 }}
               />
             </div>
-            <div className="shrink-0 space-y-2 border-t border-sidebar-border px-3 py-2.5">
-              <OfflineNote transport={transport} />
-              {onOpenDevices && (
-                <DevicesButton
-                  onOpenDevices={() => {
-                    setDrawerOpen(false);
-                    onOpenDevices();
-                  }}
-                  deviceLabel={deviceLabel}
-                />
-              )}
-              <div className="flex items-center gap-1.5">
-                <LocaleSwitch />
-                <div className="ml-auto flex items-center gap-1.5">
-                  <PaletteButton />
-                  {onSignOut && <SignOutButton onSignOut={onSignOut} compact />}
-                  <ThemeSwitch />
-                </div>
-              </div>
-            </div>
+            <SidebarFooter
+              transport={p.transport}
+              onOpenDevices={
+                p.onOpenDevices
+                  ? () => {
+                      setDrawerOpen(false);
+                      p.onOpenDevices?.();
+                    }
+                  : undefined
+              }
+              deviceLabel={p.deviceLabel ?? null}
+              onSignOut={p.onSignOut}
+              className="space-y-2 py-2.5"
+            />
           </aside>
         </div>
       )}
@@ -578,11 +488,11 @@ export const MobileNav = memo(function MobileNav({
 });
 
 export function LocaleSwitch({ compact = false }: { compact?: boolean }) {
-  const { locale, setLocale } = useLocale();
+  const { locale, setLocale, t } = useLocale();
   return (
     <span
       role="radiogroup"
-      aria-label={tr(locale, "界面语言", "Language")}
+      aria-label={t("界面语言", "Language")}
       className={cx(
         "inline-flex shrink-0 items-center gap-px rounded-md bg-inset p-px ring-1 ring-surface-border",
         compact && "text-micro",
@@ -613,19 +523,17 @@ export function LocaleSwitch({ compact = false }: { compact?: boolean }) {
 
 function SignOutButton({
   onSignOut,
-  compact = false,
   iconOnly = false,
 }: {
   onSignOut: () => void;
-  compact?: boolean;
   iconOnly?: boolean;
 }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   const [confirming, setConfirming] = useState(false);
   useEffect(() => {
     if (!confirming) return;
-    const t = window.setTimeout(() => setConfirming(false), 4_000);
-    return () => window.clearTimeout(t);
+    const timer = window.setTimeout(() => setConfirming(false), 4_000);
+    return () => window.clearTimeout(timer);
   }, [confirming]);
 
   return (
@@ -645,45 +553,36 @@ function SignOutButton({
       }}
       title={
         confirming
-          ? tr(locale, "再次点击确认清除 Token 并退出", "Click again to clear token and sign out")
-          : tr(locale, "退出登录 / 更换 Token", "Sign out / switch token")
+          ? t("再次点击确认清除 Token 并退出", "Click again to clear token and sign out")
+          : t("退出登录 / 更换 Token", "Sign out / switch token")
       }
-      aria-label={
-        confirming
-          ? tr(locale, "确认退出登录", "Confirm sign out")
-          : tr(locale, "退出登录", "Sign out")
-      }
+      aria-label={confirming ? t("确认退出登录", "Confirm sign out") : t("退出登录", "Sign out")}
       className={cx(
         "inline-flex shrink-0 items-center gap-1 rounded-control text-caption font-medium transition-colors",
-        iconOnly
-          ? "size-7 justify-center px-0"
-          : compact
-            ? "h-7 px-2 pointer-coarse:h-10"
-            : "h-9 px-2 pointer-coarse:h-11",
+        iconOnly ? "size-7 justify-center px-0" : "h-7 px-2 pointer-coarse:h-10",
         confirming
           ? "bg-fail-tint text-destructive"
           : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
         FOCUS_RING_INSET,
       )}
     >
-      <LogOut size={iconOnly || compact ? 12 : 14} strokeWidth={2} aria-hidden="true" />
-      {!iconOnly && (
-        <span>{confirming ? tr(locale, "确认", "Confirm") : tr(locale, "退出", "Exit")}</span>
-      )}
+      <LogOut size={12} strokeWidth={2} aria-hidden="true" />
+      {!iconOnly && <span>{confirming ? t("确认", "Confirm") : t("退出", "Exit")}</span>}
     </button>
   );
 }
 
 export function ThemeSwitch({ compact = false }: { compact?: boolean }) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const [choice, choose] = useStoredChoice<ThemeChoice>(THEME_KEY, THEME_CHOICES, "system");
   useTheme(choice);
 
   useEffect(() => {
     const sync = () => {
       const stored = readStoredText(browserStorage(), THEME_KEY);
-      if (THEME_CHOICES.includes(stored as ThemeChoice) && stored !== choice)
+      if (THEME_CHOICES.includes(stored as ThemeChoice) && stored !== choice) {
         choose(stored as ThemeChoice);
+      }
     };
     window.addEventListener(THEME_EVENT, sync);
     return () => window.removeEventListener(THEME_EVENT, sync);
@@ -695,28 +594,19 @@ export function ThemeSwitch({ compact = false }: { compact?: boolean }) {
   };
 
   if (compact) {
-    const nextOption = THEME_CHOICES[(THEME_CHOICES.indexOf(choice) + 1) % THEME_CHOICES.length];
+    const next = THEME_CHOICES[(THEME_CHOICES.indexOf(choice) + 1) % THEME_CHOICES.length];
     const Icon = THEME_ICON[choice];
-    const currentLabel = THEME_LABELS[choice][locale];
-    const nextLabel = THEME_LABELS[nextOption][locale];
+    const cur = THEME_LABELS[choice][locale];
     return (
       <button
         type="button"
-        onClick={() => selectTheme(nextOption)}
-        title={tr(
-          locale,
-          `主题：${currentLabel}（点击切换为${nextLabel}）`,
-          `Theme: ${currentLabel} (switch to ${nextLabel})`,
+        onClick={() => selectTheme(next)}
+        title={t(
+          `主题：${cur}（点击切换为${THEME_LABELS[next][locale]}）`,
+          `Theme: ${cur} (switch to ${THEME_LABELS[next][locale]})`,
         )}
-        aria-label={tr(
-          locale,
-          `切换主题（当前：${currentLabel}）`,
-          `Switch theme (current: ${currentLabel})`,
-        )}
-        className={cx(
-          "grid size-7 place-items-center rounded-control text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-          FOCUS_RING_INSET,
-        )}
+        aria-label={t(`切换主题（当前：${cur}）`, `Switch theme (current: ${cur})`)}
+        className={cx(BTN_ICON, FOCUS_RING_INSET)}
       >
         <Icon size={13} strokeWidth={2} />
       </button>
@@ -726,16 +616,12 @@ export function ThemeSwitch({ compact = false }: { compact?: boolean }) {
   return (
     <span
       role="radiogroup"
-      aria-label={tr(locale, "主题模式", "Theme")}
+      aria-label={t("主题模式", "Theme")}
       className="flex items-center gap-px rounded-md p-px ring-1 ring-surface-border"
     >
       {THEME_CHOICES.map((opt) => {
         const Icon = THEME_ICON[opt];
-        const tip = tr(
-          locale,
-          `主题：${THEME_LABELS[opt][locale]}`,
-          `Theme: ${THEME_LABELS[opt][locale]}`,
-        );
+        const tip = t(`主题：${THEME_LABELS[opt][locale]}`, `Theme: ${THEME_LABELS[opt][locale]}`);
         return (
           <button
             key={opt}

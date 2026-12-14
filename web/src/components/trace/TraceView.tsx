@@ -1,7 +1,6 @@
 import { AlertTriangle, ChevronRight, Crosshair, FoldHorizontal } from "lucide-react";
 import { AnimatePresence, useReducedMotion } from "motion/react";
 import {
-  memo,
   useCallback,
   useEffect,
   useId,
@@ -9,26 +8,29 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent,
+  type ReactNode,
 } from "react";
-import type { KeyboardEvent, MouseEvent, PointerEvent, ReactNode } from "react";
 
 import { VirtualViewport } from "../../framework/VirtualViewport.tsx";
-import {
-  VirtualLayout,
-  scrollTopForIndex,
-  type VirtualRange,
-} from "../../framework/virtualList.ts";
+import { VirtualLayout, scrollTopForIndex, type VirtualRange } from "../../framework/virtualList.ts";
 import { retainTreeFocus } from "../../framework/treeFocus.ts";
 import { useKeyScrollAnchor } from "../../framework/useKeyScrollAnchor.ts";
 import type { TimelineEvent } from "../../api";
 import { pairs } from "../../eventFormat";
 import { clockTime, formatDuration } from "../../format";
-import { LINEAR, sameFoldMap } from "../../timeFold";
+import { LINEAR } from "../../timeFold";
 import { fitDomain } from "../../timeWindow";
 import {
+  KIND_COLOR,
+  KIND_LABEL,
+  KIND_ORDER,
   chainOf,
   deriveTrace,
   foldRuns,
+  markerColor,
   rowText,
   runEnd,
   spanEnd,
@@ -42,33 +44,35 @@ import {
 } from "../../trace";
 import { fitExecution, runWindow, spanCounts, traceFold } from "../../traceWindow";
 import { useStoredChoice } from "../ViewToggle";
-import { Overview, type OverviewLine } from "../timeaxis/Overview";
+import type { OverviewLine } from "../timeaxis/Overview";
 import {
   AxisRow,
-  BreakBands,
   FloatingTip,
   IconButton,
-  Gridlines,
   LIVE_TAIL_PX,
   LiveTail,
-  NowLine,
+  MarkerDots,
+  OverviewStrip,
+  PlotSvg,
   TailGradient,
   ZoomControls,
+  rangeIndices,
   useBreaks,
   useTicks,
   type BreakMark,
   type Tick,
 } from "../timeaxis/TimeAxis";
 import {
-  useDragPan,
+  handleAxisZoomKey,
+  nearestPoint,
+  toggleSet,
+  useAxisPointer,
   useNowWhile,
-  useTimeWindow,
-  useWheelZoom,
+  useTimelineAxis,
   useWidth,
 } from "../timeaxis/useTimeWindow";
-import { cx, tr, useLocale } from "../ui";
+import { JumpToLatestButton, cx, useLocale } from "../ui";
 import { SpanDetail } from "./SpanDetail";
-import { KIND_COLOR, KIND_LABEL, KIND_ORDER, markerColor } from "./style";
 
 const ROW_H = 28;
 const BAR_H: Record<SpanKind, number> = { command: 12, execution: 12, turn: 10, tool: 10 };
@@ -88,16 +92,15 @@ interface Hover {
   x: number;
   y: number;
 }
+interface PlotCtx {
+  px: (time: number) => number;
+  plotW: number;
+  now: number;
+  gradientId: string;
+  chain: Set<string> | null;
+}
 
-export function TraceView({
-  events,
-  executions,
-  commands,
-  to = null,
-  header,
-  sidePanelOpen = false,
-  onSpanOpen,
-}: {
+export function TraceView(p: {
   events: TimelineEvent[];
   executions: readonly KnownExecution[];
   commands: ReadonlyMap<string, KnownCommand>;
@@ -106,7 +109,8 @@ export function TraceView({
   sidePanelOpen?: boolean;
   onSpanOpen?: () => void;
 }) {
-  const { locale } = useLocale();
+  const { events, executions, commands, to = null, header, sidePanelOpen = false, onSpanOpen } = p;
+  const { locale, t } = useLocale();
   const reduceMotion = useReducedMotion() ?? false;
   const gradientId = useId();
   const trace = useMemo(
@@ -142,10 +146,9 @@ export function TraceView({
   useEffect(() => {
     if (sidePanelOpen) setSelected(null);
   }, [sidePanelOpen]);
-  const spanOpen = selected !== null;
   useEffect(() => {
-    if (spanOpen) onSpanOpen?.();
-  }, [spanOpen, onSpanOpen]);
+    if (selected !== null) onSpanOpen?.();
+  }, [selected, onSpanOpen]);
 
   const rows = useMemo<Row[]>(() => {
     const list: Row[] =
@@ -179,11 +182,8 @@ export function TraceView({
     [layout, keyAnchor, rowKeys],
   );
 
-  const view = useTimeWindow(extent, plotW, reduceMotion);
-  const { domain, glideTo, zoomBy, px: viewPx, refold } = view;
-  const px = useCallback((time: number) => viewPx(fold.fold(time)), [viewPx, fold]);
-  useWheelZoom(scrollRef, view, labelW);
-  const pan = useDragPan(view);
+  const { view, px, pan } = useTimelineAxis(extent, fold, scrollRef, labelW, plotW, reduceMotion);
+  const { domain } = view;
   const zoomToSpan = useCallback(
     (span: Span) => view.zoomTo(fold.fold(span.start), fold.fold(spanEnd(span, traceEnd))),
     [view, fold, traceEnd],
@@ -202,14 +202,6 @@ export function TraceView({
     },
     [trace, fold, traceEnd, view],
   );
-
-  const shownFold = useRef(fold);
-  useLayoutEffect(() => {
-    const old = shownFold.current;
-    if (sameFoldMap(old, fold)) return;
-    shownFold.current = fold;
-    refold((t) => fold.fold(old.unfold(t)));
-  }, [fold, refold]);
 
   const fitted = useRef(false);
   useEffect(() => {
@@ -235,105 +227,56 @@ export function TraceView({
     const rect = rowsRef.current!.getBoundingClientRect();
     const row = rows[Math.floor((e.clientY - rect.top) / ROW_H)] ?? null;
     const x = e.clientX - rect.left - labelW;
-    let marker: TraceMarker | null = null;
-    if (row && x >= 0) {
-      let best = 7;
-      for (const c of row.markers) {
-        const d = Math.abs(px(c.at) - x);
-        if (d < best) {
-          best = d;
-          marker = c;
-        }
-      }
-    }
-    return { row, x, marker };
+    return { row, x, marker: row && x >= 0 ? nearestPoint(row.markers, x, px) : null };
   };
 
-  const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || locate(e).x < 0) return;
-    pan.begin(e.clientX);
-    e.currentTarget.setPointerCapture(e.pointerId);
-  };
-  const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    if (pan.move(e.clientX)) {
-      setHover(null);
-      return;
-    }
-    const { row, marker } = locate(e);
-    const rootRect = rootRef.current!.getBoundingClientRect();
-    setHover(
-      row
-        ? { rowKey: row.key, marker, x: e.clientX - rootRect.left, y: e.clientY - rootRect.top }
-        : null,
-    );
-  };
-  const onPointerUp = (e: PointerEvent<HTMLDivElement>) => {
-    if (pan.end()) return;
-    const { row, marker } = locate(e);
-    if (!row) return;
-    setSelected(row.key);
-    setSelectedEvent(marker?.event.event_id ?? null);
-  };
+  const pointerHandlers = useAxisPointer({
+    pan,
+    rootRef,
+    locate,
+    onHover: (loc, x, y) => setHover(loc?.row ? { rowKey: loc.row.key, marker: loc.marker, x, y } : null),
+    onClick: ({ row, marker }) => {
+      if (!row) return;
+      setSelected(row.key);
+      setSelectedEvent(marker?.event.event_id ?? null);
+    },
+    onDoubleClick: ({ row, x }) => {
+      if (row?.span && x >= 0) zoomToSpan(row.span);
+    },
+  });
 
   const select = (key: string | null) => {
     setSelected(key);
     setSelectedEvent(null);
   };
-  const flip = (cur: Set<string>, id: string) => {
-    const n = new Set(cur);
-    if (!n.delete(id)) n.add(id);
-    return n;
-  };
-  const toggle = (id: string) => setCollapsed((c) => flip(c, id));
-  const toggleRun = (id: string) => setUnfoldedRuns((c) => flip(c, id));
+  const toggle = (id: string) => setCollapsed((c) => toggleSet(c, id));
+  const toggleRun = (id: string) => setUnfoldedRuns((c) => toggleSet(c, id));
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (handleAxisZoomKey(e.key, view)) return;
     const index = selected ? (rowIndex.get(selected) ?? -1) : -1;
     const row = index >= 0 ? rows[index] : null;
     const span = row?.span ?? null;
-    switch (e.key) {
-      case "ArrowDown":
-      case "ArrowUp": {
-        retainTreeFocus(e.currentTarget, document.activeElement);
-        e.preventDefault();
-        const next =
-          rows[Math.min(rows.length - 1, Math.max(0, index + (e.key === "ArrowDown" ? 1 : -1)))];
-        if (next) {
-          select(next.key);
-          revealRow(rowIndex.get(next.key) ?? 0);
-        }
-        break;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      retainTreeFocus(e.currentTarget, document.activeElement);
+      e.preventDefault();
+      const next =
+        rows[Math.min(rows.length - 1, Math.max(0, index + (e.key === "ArrowDown" ? 1 : -1)))];
+      if (next) {
+        select(next.key);
+        revealRow(rowIndex.get(next.key) ?? 0);
       }
-      case "ArrowLeft":
-      case "ArrowRight":
-        if (span && span.childIds.length > 0) {
-          e.preventDefault();
-          if (collapsed.has(span.id) === (e.key === "ArrowRight")) toggle(span.id);
-        } else if (span && row && row.run.length > 1) {
-          e.preventDefault();
-          if (row.unfolded === (e.key === "ArrowLeft")) toggleRun(span.id);
-        }
-        break;
-      case "Enter":
-        if (span) zoomToSpan(span);
-        break;
-      case "Escape":
-        select(null);
-        break;
-      case "+":
-      case "=":
-        zoomBy(0.5);
-        break;
-      case "-":
-        zoomBy(2);
-        break;
-      case "0":
-        glideTo(extent);
-        break;
-      case "e":
-        fitRun(selected);
-        break;
-    }
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      if (span && span.childIds.length > 0) {
+        e.preventDefault();
+        if (collapsed.has(span.id) === (e.key === "ArrowRight")) toggle(span.id);
+      } else if (span && row && row.run.length > 1) {
+        e.preventDefault();
+        if (row.unfolded === (e.key === "ArrowLeft")) toggleRun(span.id);
+      }
+    } else if (e.key === "Enter" && span) zoomToSpan(span);
+    else if (e.key === "Escape") select(null);
+    else if (e.key === "e") fitRun(selected);
   };
 
   const focusKey = hover?.rowKey ?? selected;
@@ -357,18 +300,14 @@ export function TraceView({
     }));
   }, [trace, traceEnd, fold]);
 
-  const height = rows.length * ROW_H;
   const selectedRow = selected ? rows[rowIndex.get(selected) ?? -1] : undefined;
-  const nowX = trace.openCount > 0 ? px(now) : null;
+  const plotCtx: PlotCtx = { px, plotW, now, gradientId, chain };
 
   return (
     <div ref={rootRef} className="relative flex min-h-0 flex-1 flex-col">
       <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1 sm:px-5">
         {header}
-        <ul
-          className="hidden items-center gap-3 2xl:flex"
-          aria-label={tr(locale, "Span 类型", "Span kinds")}
-        >
+        <ul className="hidden items-center gap-3 2xl:flex" aria-label={t("Span 类型", "Span kinds")}>
           {KIND_ORDER.map((kind) => (
             <li
               key={kind}
@@ -384,7 +323,7 @@ export function TraceView({
           ))}
           <li className="flex items-center gap-1.5 text-caption text-muted-foreground">
             <AlertTriangle size={11} className="text-destructive" aria-hidden="true" />
-            {tr(locale, "失败", "Failed")}
+            {t("失败", "Failed")}
           </li>
         </ul>
         <div className="ml-auto flex shrink-0 items-center gap-1">
@@ -392,16 +331,11 @@ export function TraceView({
             <IconButton
               label={
                 folding === "on"
-                  ? tr(
-                      locale,
+                  ? t(
                       "已折叠空闲时段（≥10 分钟）；点击切换线性时间轴",
                       "Idle stretches (≥10 min) folded; click for a linear axis",
                     )
-                  : tr(
-                      locale,
-                      "线性时间轴；点击折叠空闲时段",
-                      "Linear axis; click to fold idle stretches",
-                    )
+                  : t("线性时间轴；点击折叠空闲时段", "Linear axis; click to fold idle stretches")
               }
               active={folding === "on"}
               pressed={folding === "on"}
@@ -414,40 +348,28 @@ export function TraceView({
             <IconButton
               label={
                 selected
-                  ? tr(locale, "适配所选 Span 的执行 (e)", "Fit the selected span's execution (e)")
-                  : tr(locale, "适配当前执行 (e)", "Fit the current execution (e)")
+                  ? t("适配所选 Span 的执行 (e)", "Fit the selected span's execution (e)")
+                  : t("适配当前执行 (e)", "Fit the current execution (e)")
               }
               onClick={() => fitRun(selected)}
             >
               <Crosshair size={13} />
             </IconButton>
           )}
-          <ZoomControls
-            view={view}
-            fitLabel={tr(locale, "适配整个会话", "Fit the whole session")}
-          />
+          <ZoomControls view={view} fitLabel={t("适配整个会话", "Fit the whole session")} />
         </div>
       </div>
 
-      <div className="flex shrink-0 items-stretch px-4 sm:px-5">
-        <div
-          className="flex shrink-0 flex-col justify-center pr-3 text-caption"
-          style={{ width: labelW - 16 }}
-        >
-          <span className="tnum text-muted-foreground">
-            {formatDuration(traceEnd - trace.start)}
-          </span>
-          <span className="tnum truncate text-faint-foreground">{spanCounts(trace, locale)}</span>
-        </div>
-        <Overview
-          lines={overviewLines}
-          extent={extent}
-          domain={domain}
-          width={plotW}
-          onDomain={view.setDomain}
-          onGlide={glideTo}
-        />
-      </div>
+      <OverviewStrip
+        labelW={labelW}
+        plotW={plotW}
+        duration={formatDuration(traceEnd - trace.start)}
+        subtitle={spanCounts(trace, locale)}
+        lines={overviewLines}
+        extent={extent}
+        domain={domain}
+        view={view}
+      />
 
       <div className="relative flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
@@ -456,7 +378,7 @@ export function TraceView({
             breaks={breaks}
             labelW={labelW}
             plotW={plotW}
-            caption={tr(locale, "跨度", "Span")}
+            caption={t("跨度", "Span")}
           />
           <VirtualViewport
             layout={layout}
@@ -478,18 +400,10 @@ export function TraceView({
             }}
             contentProps={{
               role: "tree",
-              "aria-label": tr(locale, "会话 Trace", "Session trace"),
+              "aria-label": t("会话 Trace", "Session trace"),
               tabIndex: 0,
               onKeyDown,
-              onPointerDown,
-              onPointerMove,
-              onPointerUp,
-              onPointerCancel: () => pan.cancel(),
-              onPointerLeave: () => setHover(null),
-              onDoubleClick: (e) => {
-                const { row, x } = locate(e);
-                if (row?.span && x >= 0) zoomToSpan(row.span);
-              },
+              ...pointerHandlers,
             }}
             renderRow={(index) => {
               const row = rows[index];
@@ -516,17 +430,13 @@ export function TraceView({
                 rows={rows}
                 rowIndex={rowIndex}
                 trace={trace}
-                plotW={plotW}
-                height={height}
+                height={rows.length * ROW_H}
                 labelW={labelW}
-                gradientId={gradientId}
                 breaks={breaks}
                 ticks={ticks}
-                nowX={nowX}
-                px={px}
-                now={now}
-                chain={chain}
+                nowX={trace.openCount > 0 ? px(now) : null}
                 hover={hover}
+                ctx={plotCtx}
               />
             )}
           />
@@ -564,8 +474,8 @@ export function TraceView({
       )}
 
       {!following && (
-        <button
-          type="button"
+        <JumpToLatestButton
+          label={t("跳到最新", "Jump to latest")}
           onClick={() => {
             const el = scrollRef.current;
             if (!el) return;
@@ -574,192 +484,84 @@ export function TraceView({
             setFollowing(true);
             el.scrollTo({ top: el.scrollHeight, behavior: reduceMotion ? "auto" : "smooth" });
           }}
-          className={[
-            "absolute bottom-4 left-1/2 inline-flex h-7 -translate-x-1/2 items-center gap-1.5",
-            "rounded-md border border-border-strong bg-surface-raised px-2.5 text-caption",
-            "font-medium text-foreground shadow-[var(--floating-shadow)] hover:bg-surface-selected",
-          ].join(" ")}
-        >
-          {tr(locale, "跳到最新", "Jump to latest")}
-        </button>
+        />
       )}
     </div>
   );
 }
 
-const TracePlotStatic = memo(function TracePlotStatic({
-  plotW,
-  height,
-  breaks,
-  ticks,
-  nowX,
-  rows,
-  rowIndex,
-  trace,
-  px,
-  now,
-  chain,
-}: {
-  plotW: number;
-  height: number;
-  breaks: BreakMark[];
-  ticks: Tick[];
-  nowX: number | null;
-  rows: Row[];
-  rowIndex: Map<string, number>;
-  trace: Trace;
-  px: (time: number) => number;
-  now: number;
-  chain: Set<string> | null;
-}) {
-  return (
-    <>
-      <BreakBands breaks={breaks} height={height} />
-      <Gridlines ticks={ticks} height={height} />
-      <NowLine x={nowX} height={height} plotW={plotW} />
-      <Connectors
-        rows={rows}
-        rowIndex={rowIndex}
-        trace={trace}
-        px={px}
-        plotW={plotW}
-        now={now}
-        chain={chain}
-      />
-    </>
-  );
-});
-
-function TracePlot({
-  range,
-  rows,
-  rowIndex,
-  trace,
-  plotW,
-  height,
-  labelW,
-  gradientId,
-  breaks,
-  ticks,
-  nowX,
-  px,
-  now,
-  chain,
-  hover,
-}: {
+function TracePlot(p: {
   range: VirtualRange;
   rows: Row[];
   rowIndex: Map<string, number>;
   trace: Trace;
-  plotW: number;
   height: number;
   labelW: number;
-  gradientId: string;
   breaks: BreakMark[];
   ticks: Tick[];
   nowX: number | null;
-  px: (time: number) => number;
-  now: number;
-  chain: Set<string> | null;
   hover: Hover | null;
+  ctx: PlotCtx;
 }) {
-  const indices = Array.from({ length: range.end - range.start }, (_, o) => range.start + o);
+  const indices = rangeIndices(p.range);
+  const { plotW, px, gradientId, chain } = p.ctx;
   return (
-    <svg
-      aria-hidden="true"
-      width={plotW}
-      height={height}
-      className="pointer-events-none absolute top-0 overflow-hidden"
-      style={{ left: labelW }}
+    <PlotSvg
+      clipId={`${gradientId}-plot`}
+      plotW={plotW}
+      height={p.height}
+      labelW={p.labelW}
+      breaks={p.breaks}
+      ticks={p.ticks}
+      nowX={p.nowX}
+      defs={KIND_ORDER.map((k) => (
+        <TailGradient key={k} id={`${gradientId}-${k}`} color={KIND_COLOR[k]} />
+      ))}
     >
-      <defs>
-        {KIND_ORDER.map((k) => (
-          <TailGradient key={k} id={`${gradientId}-${k}`} color={KIND_COLOR[k]} />
-        ))}
-        <clipPath id={`${gradientId}-plot`}>
-          <rect x={0} y={0} width={plotW} height={height} />
-        </clipPath>
-      </defs>
-      <g clipPath={`url(#${gradientId}-plot)`}>
-        <TracePlotStatic
-          plotW={plotW}
-          height={height}
-          breaks={breaks}
-          ticks={ticks}
-          nowX={nowX}
-          rows={rows}
-          rowIndex={rowIndex}
-          trace={trace}
-          px={px}
-          now={now}
-          chain={chain}
-        />
-        {indices.flatMap((index) => {
-          const row = rows[index];
-          if (!row) return [];
-          return (row.unfolded ? row.run.slice(0, 1) : row.run).map((span) => (
-            <SpanBar
-              key={span.id}
-              span={span}
-              labelled={row.unfolded || row.run.length === 1}
+      <Connectors rows={p.rows} rowIndex={p.rowIndex} trace={p.trace} ctx={p.ctx} />
+      {indices.flatMap((index) => {
+        const row = p.rows[index];
+        if (!row) return [];
+        return (row.unfolded ? row.run.slice(0, 1) : row.run).map((span) => (
+          <SpanBar
+            key={span.id}
+            span={span}
+            labelled={row.unfolded || row.run.length === 1}
+            cy={index * ROW_H + ROW_H / 2}
+            dimmed={chain !== null && !chain.has(row.key)}
+            ctx={p.ctx}
+          />
+        ));
+      })}
+      {indices.map((index) => {
+        const row = p.rows[index];
+        if (!row || row.markers.length === 0) return null;
+        return (
+          <g
+            key={row.key}
+            style={{
+              opacity: chain !== null && !(row.span && chain.has(row.span.id)) ? 0.3 : 1,
+              transition: "opacity 150ms ease",
+            }}
+          >
+            <MarkerDots
+              items={row.markers}
               cy={index * ROW_H + ROW_H / 2}
-              px={px}
               plotW={plotW}
-              now={now}
-              gradientId={gradientId}
-              dimmed={chain !== null && !chain.has(row.key)}
+              px={px}
+              keyOf={(m) => m.event.event_id}
+              atOf={(m) => m.at}
+              colorOf={markerColor}
+              hovered={p.hover?.rowKey === row.key ? p.hover.marker : null}
             />
-          ));
-        })}
-        {indices.map((index) => {
-          const row = rows[index];
-          if (!row || row.markers.length === 0) return null;
-          const cy = index * ROW_H + ROW_H / 2;
-          const hoveredMarker = hover?.rowKey === row.key ? hover.marker : null;
-          return (
-            <g
-              key={row.key}
-              style={{
-                opacity: chain !== null && !(row.span && chain.has(row.span.id)) ? 0.3 : 1,
-                transition: "opacity 150ms ease",
-              }}
-            >
-              {row.markers.map((m) => {
-                const x = px(m.at);
-                if (x < -6 || x > plotW + 6) return null;
-                return (
-                  <circle
-                    key={m.event.event_id}
-                    cx={x}
-                    cy={cy}
-                    r={hoveredMarker === m ? 5.5 : 4}
-                    fill={markerColor(m)}
-                    stroke="var(--page-canvas)"
-                    strokeWidth={2}
-                  />
-                );
-              })}
-            </g>
-          );
-        })}
-      </g>
-    </svg>
+          </g>
+        );
+      })}
+    </PlotSvg>
   );
 }
 
-function RowLabel({
-  row,
-  trace,
-  top,
-  labelW,
-  hovered,
-  selected,
-  dimmed,
-  collapsed,
-  onToggle,
-  onToggleRun,
-  onSelect,
-}: {
+function RowLabel(p: {
   row: Row;
   trace: Trace;
   top: number;
@@ -772,38 +574,39 @@ function RowLabel({
   onToggleRun: (id: string) => void;
   onSelect: (key: string) => void;
 }) {
-  const { locale } = useLocale();
+  const { row, trace } = p;
+  const { locale, t } = useLocale();
   const span = row.span;
   const depth = span?.depth ?? 0;
   const isRun = row.run.length > 1;
   const hasChildren = (span?.childIds.length ?? 0) > 0 || isRun;
-  const shut = isRun ? !row.unfolded : collapsed;
+  const shut = isRun ? !row.unfolded : p.collapsed;
   const commandRun = isRun && !row.unfolded && span?.kind === "command";
   const text = span
     ? commandRun
       ? span.label
       : rowText(span, trace, locale)
-    : tr(locale, "会话", "Session");
+    : t("会话", "Session");
   const last = row.run.at(-1);
 
   return (
     <div
       role="treeitem"
       aria-level={depth + 1}
-      aria-selected={selected}
+      aria-selected={p.selected}
       aria-expanded={hasChildren ? !shut : undefined}
       className={cx(
         "absolute inset-x-0 flex items-center transition-colors duration-150 motion-reduce:transition-none",
-        selected ? "bg-surface-selected" : hovered ? "bg-surface-hover" : "",
+        p.selected ? "bg-surface-selected" : p.hovered ? "bg-surface-hover" : "",
       )}
-      style={{ top, height: ROW_H }}
+      style={{ top: p.top, height: ROW_H }}
     >
       <div
         className={cx(
           "flex h-full shrink-0 items-center gap-1.5 pr-3 transition-opacity duration-150 motion-reduce:transition-none",
-          dimmed && "opacity-50",
+          p.dimmed && "opacity-50",
         )}
-        style={{ width: labelW, paddingLeft: 12 + depth * INDENT_PX }}
+        style={{ width: p.labelW, paddingLeft: 12 + depth * INDENT_PX }}
         onPointerDown={(e) => e.stopPropagation()}
       >
         {hasChildren ? (
@@ -813,13 +616,13 @@ function RowLabel({
             aria-label={
               isRun
                 ? shut
-                  ? tr(locale, `展开 ${row.run.length} 次调用`, `List the ${row.run.length} calls`)
-                  : tr(locale, "折叠调用", "Fold the calls")
+                  ? t(`展开 ${row.run.length} 次调用`, `List the ${row.run.length} calls`)
+                  : t("折叠调用", "Fold the calls")
                 : shut
-                  ? tr(locale, "展开", "Expand")
-                  : tr(locale, "折叠", "Collapse")
+                  ? t("展开", "Expand")
+                  : t("折叠", "Collapse")
             }
-            onClick={() => span && (isRun ? onToggleRun(span.id) : onToggle(span.id))}
+            onClick={() => span && (isRun ? p.onToggleRun(span.id) : p.onToggle(span.id))}
             className="grid size-4 shrink-0 place-items-center rounded text-faint-foreground hover:text-foreground"
           >
             <ChevronRight
@@ -836,7 +639,7 @@ function RowLabel({
         <button
           type="button"
           tabIndex={-1}
-          onClick={() => onSelect(row.key)}
+          onClick={() => p.onSelect(row.key)}
           title={span?.summary ? `${span.label} · ${span.summary}` : undefined}
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
@@ -876,7 +679,7 @@ function RowLabel({
               <AlertTriangle
                 size={11}
                 className="shrink-0 text-destructive"
-                aria-label={tr(locale, "失败", "Failed")}
+                aria-label={t("失败", "Failed")}
               />
               <span className="truncate">{span.outcome}</span>
             </span>
@@ -886,11 +689,11 @@ function RowLabel({
           )}
           {span?.state === "orphan" && (
             <span className="shrink-0 text-caption text-faint-foreground">
-              {tr(locale, "无开始", "no start")}
+              {t("无开始", "no start")}
             </span>
           )}
           {span?.state === "open" && span.kind !== "tool" && (
-            <span className="sr-only">{tr(locale, "运行中", "running")}</span>
+            <span className="sr-only">{t("运行中", "running")}</span>
           )}
         </button>
       </div>
@@ -898,30 +701,15 @@ function RowLabel({
   );
 }
 
-function Connectors({
-  rows,
-  rowIndex,
-  trace,
-  px,
-  plotW,
-  now,
-  chain,
-}: {
-  rows: Row[];
-  rowIndex: Map<string, number>;
-  trace: ReturnType<typeof deriveTrace>;
-  px: (time: number) => number;
-  plotW: number;
-  now: number;
-  chain: Set<string> | null;
-}) {
+function Connectors(p: { rows: Row[]; rowIndex: Map<string, number>; trace: Trace; ctx: PlotCtx }) {
+  const { px, plotW, now, chain } = p.ctx;
   const quiet: string[] = [];
   const lit: Array<{ d: string; color: string }> = [];
-  rows.forEach((row, index) => {
+  p.rows.forEach((row, index) => {
     const span = row.span;
     if (!span?.parentId) return;
-    const parentIndex = rowIndex.get(span.parentId);
-    const parent = trace.byId.get(span.parentId);
+    const parentIndex = p.rowIndex.get(span.parentId);
+    const parent = p.trace.byId.get(span.parentId);
     if (parentIndex === undefined || !parent) return;
     const parentBottom = parentIndex * ROW_H + ROW_H / 2 + BAR_H[parent.kind] / 2;
     const childMid = index * ROW_H + ROW_H / 2;
@@ -953,25 +741,9 @@ function Connectors({
   );
 }
 
-function SpanBar({
-  span,
-  cy,
-  px,
-  plotW,
-  now,
-  gradientId,
-  dimmed,
-  labelled = true,
-}: {
-  span: Span;
-  cy: number;
-  px: (time: number) => number;
-  plotW: number;
-  now: number;
-  gradientId: string;
-  dimmed: boolean;
-  labelled?: boolean;
-}) {
+function SpanBar(p: { span: Span; cy: number; dimmed: boolean; labelled?: boolean; ctx: PlotCtx }) {
+  const { span, cy, dimmed, labelled = true } = p;
+  const { px, plotW, now, gradientId } = p.ctx;
   const color = span.failed && span.kind === "tool" ? "var(--destructive)" : KIND_COLOR[span.kind];
   const h = BAR_H[span.kind];
   const start = px(span.start);
@@ -1055,20 +827,9 @@ function SpanBar({
   );
 }
 
-function Tooltip({
-  hover,
-  row,
-  trace,
-  now,
-  flip,
-}: {
-  hover: Hover;
-  row: Row | undefined;
-  trace: Trace;
-  now: number;
-  flip: boolean;
-}) {
-  const { locale } = useLocale();
+function Tooltip(p: { hover: Hover; row: Row | undefined; trace: Trace; now: number; flip: boolean }) {
+  const { hover, row, trace, now, flip } = p;
+  const { locale, t } = useLocale();
   if (!row) return null;
   let body: ReactNode;
   if (hover.marker) {
@@ -1111,7 +872,7 @@ function Tooltip({
           </span>
           <span className="shrink-0 text-white/50">
             {folded
-              ? tr(locale, `×${row.run.length} 次调用`, `×${row.run.length} calls`)
+              ? t(`×${row.run.length} 次调用`, `×${row.run.length} calls`)
               : KIND_LABEL[span.kind][locale].toLowerCase()}
           </span>
         </div>
@@ -1120,7 +881,7 @@ function Tooltip({
           {span.state !== "orphan" && (
             <>
               {" "}
-              → {span.end === null ? tr(locale, "运行中", "running") : clockTime(end)} ·{" "}
+              → {span.end === null ? t("运行中", "running") : clockTime(end)} ·{" "}
               {formatDuration(end - span.start)}
             </>
           )}
@@ -1133,21 +894,13 @@ function Tooltip({
         )}
         {span.state === "orphan" && (
           <div className="mt-0.5 text-white/60">
-            {tr(
-              locale,
-              "在此结束；开始时间不在日志中。",
-              "Ended here; its start is not in the log.",
-            )}
+            {t("在此结束；开始时间不在日志中。", "Ended here; its start is not in the log.")}
           </div>
         )}
       </>
     );
   } else {
-    body = (
-      <div>
-        {tr(locale, `${row.markers.length} 条会话事件`, `${row.markers.length} session events`)}
-      </div>
-    );
+    body = <div>{t(`${row.markers.length} 条会话事件`, `${row.markers.length} session events`)}</div>;
   }
   return (
     <FloatingTip x={hover.x} y={hover.y} flip={flip}>

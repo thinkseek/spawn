@@ -1,5 +1,6 @@
 import { compactCount } from "./format.ts";
 import { tr, type Locale } from "./i18n.ts";
+import { readNumber as finiteOr, readTrimmedText as optNonEmpty } from "./wire.ts";
 
 export { compactCount };
 
@@ -49,65 +50,40 @@ export interface CostExecution extends CostEntry {
 }
 
 interface CostReconciliation {
-  watermark: { event_id: number; as_of_ms: number };
-  allocation_basis: string;
   summary: {
     status: string;
     estimated_usd: number | null;
     actual_usd: number | null;
     delta_usd: number | null;
-    delta_pct: number | null;
-    unreconciled_reasons: string[];
-    bill_documents: number;
-    model_mismatches: number;
-    attested_executions: number;
-    potential_duplicate_charges: number;
+    unreconciled_reasons?: string[];
   };
-  documents: Array<{
+  documents?: Array<{
     source: string;
     document_id: string;
     currency: string;
     period_start_ms: number;
     period_end_ms: number;
     ingested_at_ms: number;
-    lines: number;
     actual_amount: number;
     actual_usd: number | null;
-    estimated_usd: number | null;
     delta_usd: number | null;
     status: string;
-    unreconciled_reason: string | null;
   }>;
   total: number;
-  listed: number;
   truncated: boolean;
-  executions: Array<{
+  executions?: Array<{
     execution: string;
     task_id: number | null;
-    mission_id: number | null;
-    agent: string | null;
-    attempts: number;
-    outcome: string;
     requested_model: string | null;
     reported_model: string | null;
-    reported_models: string[];
     attested_model: string | null;
-    attestation_kind: string | null;
-    attestation_ref: string | null;
-    model_mismatch: boolean;
-    grading_excluded: boolean;
-    usage_sources: string[];
-    usage_status: string;
+    model_mismatch?: boolean;
+    usage_sources?: string[];
     missing_reason: string | null;
     estimated_usd: number | null;
-    tokens: CostTokens;
-    unpriced_tokens: number;
     allocated_actual_usd: number | null;
-    delta_usd: number | null;
-    reconciliation_status: string;
-    potential_duplicate_charge: boolean;
-    duplicate_charge_reason: string | null;
-    duplicate_charge_chain: string[];
+    potential_duplicate_charge?: boolean;
+    duplicate_charge_chain?: string[];
   }>;
 }
 
@@ -205,35 +181,11 @@ export interface Row {
   share: string | null;
   mission_id?: number | null;
 }
-export interface RowLines {
-  first: { key: string; label: string | null; usd: string; share: string | null };
-  second: string[];
-}
-export function rowLines(row: Row): RowLines {
+export function rowLines(row: Row) {
   const second: string[] = [];
   if (row.unpriced_text) second.push(row.unpriced_text);
   if (row.per_landing !== undefined) second.push(row.per_landing);
   return { first: { key: row.key, label: row.label, usd: row.usd, share: row.share }, second };
-}
-
-export interface Fold {
-  count: number;
-  usd: number;
-  text: string;
-}
-export interface CostView {
-  locale: Locale;
-  total: string;
-  unpriced: boolean;
-  unpriced_note: string | null;
-  unpriced_note_compact: string | null;
-  per_landing: string;
-  missions: Row[];
-  tasks: Row[];
-  tasks_more: Fold | null;
-  agents: Row[];
-  agents_more: Fold | null;
-  since: string | null;
 }
 
 const DOLLARS = new Intl.NumberFormat("en-US", {
@@ -271,9 +223,7 @@ export const unpricedShort = (tokens: number, locale: Locale = "en"): string | n
 
 export const unpricedWord = (locale: Locale = "en"): string => tr(locale, "未定价", "unpriced");
 
-const count = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-const finiteOr = (v: unknown, fallback: number): number =>
-  typeof v === "number" && Number.isFinite(v) ? v : fallback;
+const count = (v: unknown): number => finiteOr(v, 0);
 const tokenSum = (tokens: unknown): number => {
   if (typeof tokens !== "object" || tokens === null) return 0;
   const r = tokens as Record<string, unknown>;
@@ -320,12 +270,7 @@ export function shareText(usd: number, windowUsd: number): string | null {
 
 const NOUN_ZH: Record<string, string> = { task: "任务", agent: "Agent", mission: "任务组" };
 
-export function fold(
-  dollars: number[],
-  noun: string,
-  top = TOP_ROWS,
-  locale: Locale = "en",
-): Fold | null {
+export function fold(dollars: number[], noun: string, top = TOP_ROWS, locale: Locale = "en") {
   const rest = dollars.slice(top);
   if (!rest.length) return null;
   const sum = rest.reduce((all, usd) => all + (Number.isFinite(usd) ? usd : 0), 0);
@@ -340,6 +285,7 @@ export function fold(
     ),
   };
 }
+export type Fold = NonNullable<ReturnType<typeof fold>>;
 
 export function costApiUrl(window: string, missionId: number | null = null): string {
   const params = new URLSearchParams({ window });
@@ -404,9 +350,6 @@ function rows<T>(
   };
 }
 
-const optNonEmpty = (v: unknown): string | null =>
-  typeof v === "string" && v.trim() !== "" ? v : null;
-
 export function unpricedNote(
   answer: Partial<CostAnswer> | null | undefined,
   say: (tokens: number) => string = formatTokens,
@@ -424,26 +367,29 @@ export function unpricedNote(
     .filter((m) => m.tokens > 0 && m.name !== "")
     .sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
   const share = all > 0 ? unpriced / all : 0;
-  if (locale === "zh") {
-    const pct = share >= 0.01 ? `${Math.round(share * 100)}%` : "不足 1%";
-    const of = all >= unpriced && all > 0 ? `（占 ${say(all)} 的 ${pct}）` : "";
-    const named =
-      models.length === 1
-        ? `（${models[0].name}）`
-        : models.length > 1
-          ? `（${models.map((m) => `${m.name} ${say(m.tokens)}`).join("、")}）`
-          : "";
-    return `${say(unpriced)} 个 token${of}运行在未定价的模型上${named}：其费用未计入本页数字。可在 SPAWN_MODEL_PRICES 中为其定价（每百万 token 美元价：input、output、cache_write、cache_read）。`;
-  }
-  const pct = share >= 0.01 ? `${Math.round(share * 100)}%` : "under 1%";
-  const of = all >= unpriced && all > 0 ? ` of ${say(all)} tokens (${pct})` : " tokens";
+  const zh = locale === "zh";
+  const pct = share >= 0.01 ? `${Math.round(share * 100)}%` : zh ? "不足 1%" : "under 1%";
   const named =
     models.length === 1
-      ? ` (${models[0].name})`
+      ? zh
+        ? `（${models[0].name}）`
+        : ` (${models[0].name})`
       : models.length > 1
-        ? ` (${models.map((m) => `${m.name} ${say(m.tokens)}`).join(", ")})`
+        ? zh
+          ? `（${models.map((m) => `${m.name} ${say(m.tokens)}`).join("、")}）`
+          : ` (${models.map((m) => `${m.name} ${say(m.tokens)}`).join(", ")})`
         : "";
-  return `${say(unpriced)}${of} ran on ${models.length === 1 ? "a model" : "models"} with no price${named}: their cost is not in these figures. Price ${models.length === 1 ? "it" : "them"} in SPAWN_MODEL_PRICES (US dollars per million tokens: input, output, cache_write, cache_read).`;
+  if (zh) {
+    const of = all >= unpriced && all > 0 ? `（占 ${say(all)} 的 ${pct}）` : "";
+    return `${say(unpriced)} 个 token${of}运行在未定价的模型上${named}：其费用未计入本页数字。可在 SPAWN_MODEL_PRICES 中为其定价（每百万 token 美元价：input、output、cache_write、cache_read）。`;
+  }
+  const of = all >= unpriced && all > 0 ? ` of ${say(all)} tokens (${pct})` : " tokens";
+  const one = models.length === 1;
+  return (
+    `${say(unpriced)}${of} ran on ${one ? "a model" : "models"} with no price${named}: ` +
+    `their cost is not in these figures. Price ${one ? "it" : "them"} in SPAWN_MODEL_PRICES ` +
+    `(US dollars per million tokens: input, output, cache_write, cache_read).`
+  );
 }
 
 export function countedSince(
@@ -477,10 +423,7 @@ export function unpricedNoteTitle(
   return view.unpriced_note ? `${view.unpriced_note}\n\n${hint}` : hint;
 }
 
-export function costView(
-  answer: Partial<CostAnswer> | null | undefined,
-  locale: Locale = "en",
-): CostView {
+export function costView(answer: Partial<CostAnswer> | null | undefined, locale: Locale = "en") {
   const total = shown(answer?.total);
   const windowUsd = total.order;
   const missions = rows<CostMission>(
@@ -523,41 +466,9 @@ export function costView(
     since: countedSince(answer, locale),
   };
 }
+export type CostView = ReturnType<typeof costView>;
 
 export const COVERAGE_ROWS_SHOWN = 50;
-
-export interface CoverageRowView {
-  key: string;
-  execution: string;
-  job: string;
-  node: string | null;
-  nodeVersion: string | null;
-  engine: string | null;
-  outcomeText: string;
-  status: CoverageStatus;
-  statusText: string;
-  reasonText: string | null;
-  mismatchText: string | null;
-  attempts: number;
-  usageText: string;
-  estimateText: string;
-  paidText: string;
-  unpricedText: string | null;
-}
-
-export interface CoverageView {
-  total: number;
-  withUsage: number;
-  missing: number;
-  headline: string;
-  detail: string;
-  outcomes: string;
-  columns: { status: string; usage: string; estimate: string; paid: string };
-  paidNote: string;
-  rows: CoverageRowView[];
-  shown: number;
-  truncated: boolean;
-}
 
 const COV_STATUS: Record<CoverageStatus, [string, string]> = {
   collected: ["已采集", "recorded"],
@@ -565,8 +476,8 @@ const COV_STATUS: Record<CoverageStatus, [string, string]> = {
   not_provided: ["未提供", "not provided"],
   collection_failed: ["采集失败", "collection failed"],
 };
-const COV_REASON: Record<CoverageReason, [string, string]> = {
-  unsupported: ["不支持（无法读取原生用量）", "unsupported (no native usage to read)"],
+const COV_REASON_SHORT: Record<CoverageReason, [string, string]> = {
+  unsupported: ["不支持", "unsupported"],
   unknown: ["原因未知", "reason unknown"],
   no_execution: ["无执行记录", "no execution record"],
   failed: ["运行失败", "run failed"],
@@ -581,7 +492,7 @@ const OUTCOME_TEXT: Record<string, [string, string]> = {
 const outcomeWord = (o: string, locale: Locale): string =>
   OUTCOME_TEXT[o]?.[locale === "zh" ? 0 : 1] ?? o;
 
-function coverageRowView(row: CostCoverageRow, locale: Locale): CoverageRowView {
+function coverageRowView(row: CostCoverageRow, locale: Locale) {
   const tokens = tokenSum(row.tokens);
   const unpriced = count(row.unpriced_tokens);
   const hasUsage = count(row.messages) > 0;
@@ -597,7 +508,11 @@ function coverageRowView(row: CostCoverageRow, locale: Locale): CoverageRowView 
     outcomeText: outcomeWord(String(row.outcome ?? ""), locale),
     status: row.coverage,
     statusText: COV_STATUS[row.coverage][li],
-    reasonText: row.reason ? COV_REASON[row.reason][li] : null,
+    reasonText: row.reason
+      ? row.reason === "unsupported"
+        ? tr(locale, "不支持（无法读取原生用量）", "unsupported (no native usage to read)")
+        : COV_REASON_SHORT[row.reason][li]
+      : null,
     mismatchText:
       row.model_mismatch === true
         ? tr(
@@ -621,7 +536,7 @@ function coverageRowView(row: CostCoverageRow, locale: Locale): CoverageRowView 
 export function coverageView(
   answer: Partial<CostAnswer> | null | undefined,
   locale: Locale = "en",
-): CoverageView {
+) {
   const cov = answer?.coverage;
   const total = count(cov?.total);
   const withUsage = count(cov?.with_usage);
@@ -630,28 +545,22 @@ export function coverageView(
   const pct =
     total <= 0 ? "0%" : withUsage > 0 && share < 0.01 ? "<1%" : `${Math.round(share * 100)}%`;
   const reasons = cov?.reasons ?? {};
-  const reasonBits = (
-    [
-      ["unsupported", tr(locale, "不支持", "unsupported")],
-      ["unknown", tr(locale, "原因未知", "reason unknown")],
-      ["no_execution", tr(locale, "无执行记录", "no execution record")],
-      ["failed", tr(locale, "运行失败", "run failed")],
-    ] as [CoverageReason, string][]
-  )
-    .filter(([r]) => count(reasons[r]) > 0)
-    .map(([r, w]) => `${count(reasons[r])} ${w}`);
+  const li = locale === "zh" ? 0 : 1;
+  const reasonBits = (Object.keys(COV_REASON_SHORT) as CoverageReason[])
+    .filter((r) => count(reasons[r]) > 0)
+    .map((r) => `${count(reasons[r])} ${COV_REASON_SHORT[r][li]}`);
   const outcomes = cov?.outcomes ?? {};
+  const optCount = (n: unknown, zh: string, en: string) =>
+    count(n) > 0 ? [`${count(n)} ${tr(locale, zh, en)}`] : [];
   const outcomeBits = [
-    `${count(outcomes.completed)} ${outcomeWord("completed", locale)}`,
-    `${count(outcomes.failed)} ${outcomeWord("failed", locale)}`,
-    `${count(outcomes.cancelled)} ${outcomeWord("cancelled", locale)}`,
+    ...(["completed", "failed", "cancelled"] as const).map(
+      (k) => `${count(outcomes[k])} ${outcomeWord(k, locale)}`,
+    ),
     ...(count(outcomes.fallback_local) > 0
       ? [`${count(outcomes.fallback_local)} ${outcomeWord("fallback_local", locale)}`]
       : []),
-    ...(count(cov?.retried) > 0 ? [`${count(cov?.retried)} ${tr(locale, "重试", "retried")}`] : []),
-    ...(count(cov?.model_mismatch) > 0
-      ? [`${count(cov?.model_mismatch)} ${tr(locale, "模型标识不符", "model mismatches")}`]
-      : []),
+    ...optCount(cov?.retried, "重试", "retried"),
+    ...optCount(cov?.model_mismatch, "模型标识不符", "model mismatches"),
   ];
   const all = Array.isArray(cov?.executions) ? cov.executions : [];
   const covRows = all.slice(0, COVERAGE_ROWS_SHOWN).map((r) => coverageRowView(r, locale));
@@ -687,39 +596,8 @@ export function coverageView(
   };
 }
 
-export interface Tile {
-  value: string;
-  detail: string;
-  title: string;
-}
-export interface TrendBar {
-  label: string;
-  title: string;
-  height: number;
-  unpriced: boolean;
-}
-export interface BudgetGauge {
-  key: string;
-  label: string | null;
-  text: string;
-  percent: string;
-  width: number;
-  over: boolean;
-}
-export interface RankBar extends Row {
-  width: number;
-}
-export interface Dashboard {
-  spend: Tile;
-  tokens: Tile;
-  cache: Tile;
-  landing: Tile;
-  trend: TrendBar[];
-  trend_note: string;
-  trend_unpriced: number;
-  budgets: BudgetGauge[];
-  models: RankBar[];
-}
+export type CoverageRowView = ReturnType<typeof coverageRowView>;
+export type CoverageView = ReturnType<typeof coverageView>;
 export const TOP_BARS = 5;
 const HOUR_MS = 3_600_000;
 
@@ -777,10 +655,7 @@ const utcMinute = (ms: number): string => {
   return Number.isNaN(at.getTime()) ? "" : at.toISOString().slice(0, 16).replace("T", " ");
 };
 
-export function trendBars(
-  answer: Partial<CostAnswer> | null | undefined,
-  locale: Locale = "en",
-): TrendBar[] {
+export function trendBars(answer: Partial<CostAnswer> | null | undefined, locale: Locale = "en") {
   const steps = Array.isArray(answer?.trend) ? answer.trend : [];
   const step = finiteOr(answer?.trend_step_ms, HOUR_MS);
   const until = finiteOr(answer?.until_ms, Infinity);
@@ -803,7 +678,7 @@ export function trendBars(
 export function budgetGauges(
   answer: Partial<CostAnswer> | null | undefined,
   locale: Locale = "en",
-): BudgetGauge[] {
+) {
   const names = new Map<number, string | null>(
     (Array.isArray(answer?.missions) ? answer.missions : []).map((m) => [
       m.mission,
@@ -831,10 +706,7 @@ export function budgetGauges(
     });
 }
 
-export function dashboard(
-  answer: Partial<CostAnswer> | null | undefined,
-  locale: Locale = "en",
-): Dashboard {
+export function dashboard(answer: Partial<CostAnswer> | null | undefined, locale: Locale = "en") {
   const total = shown(answer?.total);
   const windowUsd = total.order;
   const { all, input, cache_read } = tokenParts(answer?.total);
@@ -918,40 +790,10 @@ export function dashboard(
   };
 }
 
-export interface ReconciliationView {
-  status_label: string;
-  reconciled: boolean;
-  estimated: string;
-  actual: string;
-  delta: string;
-  unreconciled_note: string | null;
-  documents: Array<{
-    key: string;
-    source: string;
-    document_id: string;
-    actual_amount: string;
-    actual_usd: string;
-    delta_usd: string;
-    period_label: string;
-    ingested_label: string;
-    status_label: string;
-  }>;
-  executions: Array<{
-    execution: string;
-    task_id: number | null;
-    requested_model: string;
-    reported_model: string;
-    attested_model: string;
-    model_mismatch: boolean;
-    usage_sources: string;
-    missing_reason: string | null;
-    estimated_usd: string;
-    allocated_actual_usd: string;
-    potential_duplicate_charge: boolean;
-    duplicate_charge_title: string | undefined;
-  }>;
-  truncated_note: string | null;
-}
+export type TrendBar = ReturnType<typeof trendBars>[number];
+export type BudgetGauge = ReturnType<typeof budgetGauges>[number];
+export type Dashboard = ReturnType<typeof dashboard>;
+export type RankBar = Dashboard["models"][number];
 
 const REC_STATUS: Record<string, [string, string]> = {
   reconciled: ["已对账", "Reconciled"],
@@ -961,8 +803,7 @@ const REC_STATUS: Record<string, [string, string]> = {
 };
 const recStatus = (s: string, locale: Locale) =>
   (REC_STATUS[s] ?? ["未对账", "Unreconciled"])[locale === "zh" ? 0 : 1];
-const fmtOptUsd = (v: number | null | undefined) =>
-  typeof v === "number" && Number.isFinite(v) ? formatUsd(v) : "—";
+const fmtOptUsd = (v: number | null | undefined) => formatUsd(v ?? null);
 const fmtSignedUsd = (v: number | null | undefined) =>
   typeof v !== "number" || !Number.isFinite(v)
     ? "—"
@@ -974,7 +815,7 @@ const fmtIsoDay = (ms: number) => (Number.isFinite(ms) ? `${utcMinute(ms)}Z` : "
 export function reconciliationView(
   answer: Partial<CostAnswer> | null | undefined,
   locale: Locale = "en",
-): ReconciliationView | null {
+) {
   const rec = answer?.reconciliation;
   if (!rec) return null;
   const reasons = rec.summary.unreconciled_reasons ?? [];
@@ -1025,3 +866,4 @@ export function reconciliationView(
         : null,
   };
 }
+export type ReconciliationView = NonNullable<ReturnType<typeof reconciliationView>>;

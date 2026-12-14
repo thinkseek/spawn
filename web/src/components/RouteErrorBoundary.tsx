@@ -20,17 +20,10 @@ import {
   syncRouteErrorResetKey,
   type RouteErrorState,
 } from "../routeErrorBoundary.ts";
-import { cx, tr, useLocale } from "./ui";
+import { cx, useLocale } from "./ui";
 
 const RouteRetryContext = createContext(0);
 
-/**
- * Wrap `React.lazy(loader)` so a rejected dynamic-import (e.g. stale hashed
- * chunk returning 404 right after a frontend rebuild) is re-created cleanly
- * when `RouteErrorBoundary` bumps its retry nonce instead of staying permanently
- * rejected inside React's lazy payload cache — while keeping already-resolved
- * modules cached across normal route switches with zero Suspense flicker.
- */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function retryableLazy<T extends ComponentType<any>>(
   loader: () => Promise<{ default: T }>,
@@ -56,20 +49,20 @@ export function retryableLazy<T extends ComponentType<any>>(
   };
 }
 
-function RouteErrorFallback({
-  message,
-  isChunkError,
-  onRetry,
-  onReload,
-  compact,
-}: {
+const ERR_BTN = cx(
+  "inline-flex min-h-11 items-center gap-1.5 rounded border px-3.5 py-2 text-caption font-medium",
+  "transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50",
+);
+
+function RouteErrorFallback(p: {
   message: string;
   isChunkError: boolean;
   onRetry: () => void;
   onReload: () => void;
   compact?: boolean;
 }) {
-  const { locale } = useLocale();
+  const { message, isChunkError, onRetry, onReload, compact } = p;
+  const { t } = useLocale();
   return (
     <div
       role="alert"
@@ -84,18 +77,16 @@ function RouteErrorFallback({
       <div className="space-y-1.5">
         <h2 className="text-body font-semibold text-foreground">
           {isChunkError
-            ? tr(locale, "页面资源已更新或加载失败", "Updated assets or module load failed")
-            : tr(locale, "视图加载失败", "Failed to load view")}
+            ? t("页面资源已更新或加载失败", "Updated assets or module load failed")
+            : t("视图加载失败", "Failed to load view")}
         </h2>
         <p className="text-caption text-muted-foreground">
           {isChunkError
-            ? tr(
-                locale,
+            ? t(
                 "控制台可能刚完成了新版本构建，旧版本分块已失效。可重试加载或刷新整个页面。",
                 "A newer console build may have replaced stale asset chunks. Retry loading this view or reload the page.",
               )
-            : tr(
-                locale,
+            : t(
                 "该子视图在加载或渲染时出现异常，其余控制台功能仍可正常使用。",
                 "This view hit an error while loading. The rest of the console remains responsive.",
               )}
@@ -110,18 +101,21 @@ function RouteErrorFallback({
         <button
           type="button"
           onClick={onRetry}
-          className="inline-flex min-h-11 items-center gap-1.5 rounded border border-brand/40 bg-brand/15 px-3.5 py-2 text-caption font-medium text-brand-light transition-colors hover:bg-brand/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50"
+          className={cx(ERR_BTN, "border-brand/40 bg-brand/15 text-brand-light hover:bg-brand/25")}
         >
           <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>{tr(locale, "重试", "Retry")}</span>
+          <span>{t("重试", "Retry")}</span>
         </button>
         <button
           type="button"
           onClick={onReload}
-          className="inline-flex min-h-11 items-center gap-1.5 rounded border border-surface-border bg-subtle px-3.5 py-2 text-caption font-medium text-foreground transition-colors hover:border-foreground/25 hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50"
+          className={cx(
+            ERR_BTN,
+            "border-surface-border bg-subtle text-foreground hover:border-foreground/25 hover:bg-surface",
+          )}
         >
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>{tr(locale, "刷新页面", "Reload page")}</span>
+          <span>{t("刷新页面", "Reload page")}</span>
         </button>
       </div>
     </div>
@@ -129,7 +123,6 @@ function RouteErrorFallback({
 }
 
 export interface RouteErrorBoundaryProps {
-  /** Changing this key (for example the active route hash or view id) clears any prior error. */
   resetKey: string;
   children: ReactNode;
   compact?: boolean;
@@ -144,11 +137,8 @@ export class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, Route
   }
 
   static getDerivedStateFromError(error: unknown): Partial<RouteErrorState> {
-    return {
-      hasError: true,
-      message: routeErrorFromCaught(error, createRouteErrorState()).message,
-      isChunkError: routeErrorFromCaught(error, createRouteErrorState()).isChunkError,
-    };
+    const caught = routeErrorFromCaught(error, createRouteErrorState());
+    return { hasError: true, message: caught.message, isChunkError: caught.isChunkError };
   }
 
   static getDerivedStateFromProps(
@@ -160,8 +150,6 @@ export class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, Route
   }
 
   componentDidCatch(error: unknown, _info: ErrorInfo): void {
-    // A stale chunk (a rollout replaced it) reloads silently, once per
-    // build; otherwise the fallback card shows what getDerivedStateFromError caught.
     if (isChunkLoadError(error)) reloadForStaleChunk();
   }
 
@@ -171,13 +159,8 @@ export class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, Route
   };
 
   private handleReload = (): void => {
-    if (this.props.onReload) {
-      this.props.onReload();
-      return;
-    }
-    if (typeof window !== "undefined") {
-      window.location.reload();
-    }
+    if (this.props.onReload) this.props.onReload();
+    else if (typeof window !== "undefined") window.location.reload();
   };
 
   render(): ReactNode {

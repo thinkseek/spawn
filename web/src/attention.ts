@@ -1,102 +1,150 @@
-import { labels, type Labels } from "./label.ts";
+import { labels } from "./label.ts";
 import {
   readList as list,
+  readMapped,
   readObjectOrNull as object,
   readOptionalNumber as optionalNumber,
   readOptionalText as optionalText,
   readText as text,
+  wBool,
+  wMapList,
+  wObj,
+  wOptEnum,
+  wOptObj,
+  wStr,
 } from "./wire.ts";
 
-export interface AttentionItem extends Labels {
-  session_id: string;
-  agent_id: string | null;
-  why: string;
-  line: string;
-  tag: string;
-  since_ms: number | null;
-  told: boolean;
-  told_at_ms: number | null;
+const readItemFields = wObj({
+  session_id: "s",
+  agent_id: "s?",
+  why: wStr("escalation"),
+  line: "s",
+  tag: "s",
+  since_ms: "n?",
+});
+
+function normalizeItem(value: unknown, told: boolean) {
+  const raw = object(value);
+  if (!raw) return null;
+  const f = readItemFields(raw);
+  if (!f.session_id && !f.tag) return null;
+  return { ...labels(raw), ...f, told, told_at_ms: told ? optionalNumber(raw.told_at_ms) : null };
 }
 
-export interface SupervisorJudgement {
-  state: string;
-  needs_human: number | null;
-  stuck: number | null;
-  ambiguity: string | null;
-  confidence: number | null;
-  judge: string;
-  attention: boolean;
-  attention_reason: string | null;
-  judged_at_ms: number | null;
-  current: boolean;
-}
+const readSupervisorJudgement = wOptObj({
+  state: (v) => text(v, "UNKNOWN").toUpperCase(),
+  needs_human: "n?",
+  stuck: "n?",
+  ambiguity: "s?",
+  confidence: "n?",
+  judge: wStr("unknown"),
+  attention: "b",
+  attention_reason: "s?",
+  judged_at_ms: "n?",
+  current: "b",
+});
 
-export interface SupervisorQuestion {
-  text: string | null;
-  source: "transcript" | "screen" | null;
-  asked_at_ms: number | null;
-  human: { text: string; at_ms: number | null } | null;
-}
+const readSupervisorQuestion = wOptObj({
+  text: "s?",
+  source: wOptEnum(["transcript", "screen"] as const),
+  asked_at_ms: "n?",
+  human: (v) => {
+    const h = object(v);
+    const hText = h ? optionalText(h.text) : null;
+    return h && hText ? { text: hText, at_ms: optionalNumber(h.at_ms) } : null;
+  },
+});
+export type SupervisorQuestion = NonNullable<ReturnType<typeof readSupervisorQuestion>>;
 
-export interface NoteTask {
-  id: number;
-  state: string;
-}
+const normalizeNoteTask = (t: unknown) => {
+  const o = object(t);
+  const id = o ? optionalNumber(o.id) : null;
+  return o && id !== null ? { id, state: optionalText(o.state) ?? "unknown" } : null;
+};
 
-export interface OwnerNote {
-  text: string;
-  at_ms: number | null;
-  tasks: NoteTask[];
-  settled: boolean;
-  current: boolean;
-}
+const readOwnerNoteFields = wObj({
+  text: "s",
+  at_ms: "n?",
+  tasks: wMapList(normalizeNoteTask),
+  settled: "b",
+  current: wBool(true),
+});
+const normalizeOwnerNote = (v: unknown) => {
+  const r = object(v);
+  return r && optionalText(r.text) ? readOwnerNoteFields(r) : null;
+};
 
-export interface SupervisorView extends Labels {
-  session_id: string;
-  agent_id: string;
-  live: boolean;
-  execution_id: string | null;
-  end_cause: string | null;
-  busy: boolean;
-  turn_ended: boolean;
-  judgement: SupervisorJudgement | null;
-  question: SupervisorQuestion | null;
-  for_owner: OwnerNote[];
-}
+const readSupervisorFields = wObj({
+  session_id: wStr("session_supervisor"),
+  agent_id: wStr("agent_supervisor"),
+  live: "b",
+  execution_id: "s?",
+  end_cause: "s?",
+  busy: "b",
+  turn_ended: "b",
+  judgement: readSupervisorJudgement,
+  question: readSupervisorQuestion,
+  for_owner: wMapList(normalizeOwnerNote),
+});
+const normalizeSupervisor = (v: unknown) => {
+  const raw = object(v);
+  return raw ? { ...labels(raw), ...readSupervisorFields(raw) } : null;
+};
 
-export interface OwnJob {
-  id: string;
-  kind: string;
-  started_at_ms: number | null;
-  age_ms: number | null;
-}
-export interface OnOwnJob extends Labels {
-  session_id: string;
-  agent_id: string;
-  judged_at_ms: number | null;
-  jobs: OwnJob[];
-}
+const readOwnJob = wObj({ id: "s", kind: wStr("job"), started_at_ms: "n?", age_ms: "n?" });
+const normalizeOwnJob = (v: unknown) => {
+  const f = object(v);
+  return f && optionalText(f.id) ? readOwnJob(f) : null;
+};
 
-export interface SourceHold {
-  source: string;
-  hold: number;
-  main: string | null;
-  by: string | null;
-  reason: string | null;
-  held_at_ms: number | null;
-  expires_ms: number | null;
-  waiting: number[];
-}
+const normalizeOnOwnJob = (entry: unknown) => {
+  const r = object(entry);
+  const session_id = r ? optionalText(r.session_id) : null;
+  if (!r || !session_id) return null;
+  return {
+    ...labels(r),
+    session_id,
+    agent_id: text(r.agent_id),
+    judged_at_ms: optionalNumber(r.judged_at_ms),
+    jobs: readMapped(r.jobs, normalizeOwnJob),
+  };
+};
 
-export interface Attention {
-  generated_at_ms: number;
-  pending: AttentionItem[];
-  told: AttentionItem[];
-  supervisor: SupervisorView | null;
-  on_own_jobs: OnOwnJob[];
-  holds: SourceHold[];
-  warnings: string[];
+const readHoldFields = wObj({
+  source: "s",
+  hold: "n",
+  main: "s?",
+  by: "s?",
+  reason: "s?",
+  held_at_ms: "n?",
+  expires_ms: "n?",
+  waiting: "n[]",
+});
+export const normalizeHolds = (value: unknown) =>
+  readMapped(value, (entry) => {
+    const r = object(entry);
+    return r && optionalText(r.source) !== null && optionalNumber(r.hold) !== null
+      ? readHoldFields(r)
+      : null;
+  });
+export type SourceHold = ReturnType<typeof normalizeHolds>[number];
+
+export function normalizeAttention(value: unknown) {
+  const raw = object(value);
+  if (!raw || !Array.isArray(raw.pending)) {
+    throw new Error("not a dispatcher view: no pending list");
+  }
+  return {
+    generated_at_ms: optionalNumber(raw.generated_at_ms) ?? Date.now(),
+    pending: readMapped(raw.pending, (e) => normalizeItem(e, false)),
+    told: readMapped(raw.told, (e) => normalizeItem(e, true)),
+    supervisor: normalizeSupervisor(raw.supervisor),
+    on_own_jobs: readMapped(raw.on_own_jobs, normalizeOnOwnJob),
+    holds: normalizeHolds(raw.holds),
+    warnings: list(raw.warnings).filter((w): w is string => typeof w === "string"),
+  };
 }
+export type Attention = ReturnType<typeof normalizeAttention>;
 
 export interface FleetWatch {
   session_id: string;
@@ -106,156 +154,6 @@ export interface FleetWatch {
 export interface NeedsHuman {
   count: number;
   ids: ReadonlySet<string>;
-}
-
-function normalizeItem(value: unknown, told: boolean): AttentionItem | null {
-  const raw = object(value);
-  if (!raw) return null;
-  const session_id = text(raw.session_id),
-    tag = text(raw.tag);
-  if (!session_id && !tag) return null;
-  return {
-    ...labels(raw),
-    session_id,
-    agent_id: optionalText(raw.agent_id),
-    why: text(raw.why, "escalation"),
-    line: text(raw.line),
-    tag,
-    since_ms: optionalNumber(raw.since_ms),
-    told,
-    told_at_ms: told ? optionalNumber(raw.told_at_ms) : null,
-  };
-}
-
-function normalizeSupervisor(value: unknown): SupervisorView | null {
-  const raw = object(value);
-  if (!raw) return null;
-  const j = object(raw.judgement);
-  const q = object(raw.question);
-  const h = q ? object(q.human) : null;
-  const hText = h ? optionalText(h.text) : null;
-  return {
-    ...labels(raw),
-    session_id: text(raw.session_id, "session_supervisor"),
-    agent_id: text(raw.agent_id, "agent_supervisor"),
-    live: raw.live === true,
-    execution_id: optionalText(raw.execution_id),
-    end_cause: optionalText(raw.end_cause),
-    busy: raw.busy === true,
-    turn_ended: raw.turn_ended === true,
-    judgement: j
-      ? {
-          state: text(j.state, "UNKNOWN").toUpperCase(),
-          needs_human: optionalNumber(j.needs_human),
-          stuck: optionalNumber(j.stuck),
-          ambiguity: optionalText(j.ambiguity),
-          confidence: optionalNumber(j.confidence),
-          judge: text(j.judge, "unknown"),
-          attention: j.attention === true,
-          attention_reason: optionalText(j.attention_reason),
-          judged_at_ms: optionalNumber(j.judged_at_ms),
-          current: j.current === true,
-        }
-      : null,
-    question: q
-      ? {
-          text: optionalText(q.text),
-          source: q.source === "transcript" || q.source === "screen" ? q.source : null,
-          asked_at_ms: optionalNumber(q.asked_at_ms),
-          human: h && hText ? { text: hText, at_ms: optionalNumber(h.at_ms) } : null,
-        }
-      : null,
-    for_owner: list(raw.for_owner).flatMap((entry) => {
-      const r = object(entry);
-      const note = r ? optionalText(r.text) : null;
-      if (!r || !note) return [];
-      const tasks = list(r.tasks).flatMap((t) => {
-        const o = object(t),
-          id = o ? optionalNumber(o.id) : null;
-        return o && id !== null ? [{ id, state: optionalText(o.state) ?? "unknown" }] : [];
-      });
-      return [
-        {
-          text: note,
-          at_ms: optionalNumber(r.at_ms),
-          tasks,
-          settled: r.settled === true,
-          current: r.current !== false,
-        },
-      ];
-    }),
-  };
-}
-
-export function normalizeHolds(value: unknown): SourceHold[] {
-  return list(value).flatMap((entry) => {
-    const r = object(entry);
-    const source = r ? optionalText(r.source) : null;
-    const hold = r ? optionalNumber(r.hold) : null;
-    if (!r || source === null || hold === null) return [];
-    return [
-      {
-        source,
-        hold,
-        main: optionalText(r.main),
-        by: optionalText(r.by),
-        reason: optionalText(r.reason),
-        held_at_ms: optionalNumber(r.held_at_ms),
-        expires_ms: optionalNumber(r.expires_ms),
-        waiting: list(r.waiting).flatMap((t) => {
-          const id = optionalNumber(t);
-          return id === null ? [] : [id];
-        }),
-      },
-    ];
-  });
-}
-
-export function normalizeAttention(value: unknown): Attention {
-  const raw = object(value);
-  if (!raw || !Array.isArray(raw.pending))
-    throw new Error("not a dispatcher view: no pending list");
-  const items = (entries: unknown, told: boolean) =>
-    list(entries).flatMap((e) => {
-      const item = normalizeItem(e, told);
-      return item ? [item] : [];
-    });
-  return {
-    generated_at_ms: optionalNumber(raw.generated_at_ms) ?? Date.now(),
-    pending: items(raw.pending, false),
-    told: items(raw.told, true),
-    supervisor: normalizeSupervisor(raw.supervisor),
-    on_own_jobs: list(raw.on_own_jobs).flatMap((entry) => {
-      const r = object(entry),
-        session = r ? optionalText(r.session_id) : null;
-      if (!r || !session) return [];
-      const jobs = list(r.jobs).flatMap((j) => {
-        const f = object(j),
-          id = f ? optionalText(f.id) : null;
-        return f && id
-          ? [
-              {
-                id,
-                kind: text(f.kind, "job"),
-                started_at_ms: optionalNumber(f.started_at_ms),
-                age_ms: optionalNumber(f.age_ms),
-              },
-            ]
-          : [];
-      });
-      return [
-        {
-          ...labels(r),
-          session_id: session,
-          agent_id: text(r.agent_id),
-          judged_at_ms: optionalNumber(r.judged_at_ms),
-          jobs,
-        },
-      ];
-    }),
-    holds: normalizeHolds(raw.holds),
-    warnings: list(raw.warnings).filter((w): w is string => typeof w === "string"),
-  };
 }
 
 function supervisorAsks(
@@ -290,31 +188,20 @@ export function needsHuman(attention: Attention, agents: readonly FleetWatch[] |
   return { count: attention.pending.length + attention.told.length + (question ? 1 : 0), ids };
 }
 
-function agentNeedsHuman(
-  needs: NeedsHuman | null,
-  agent: { session_id: string; agent_id: string },
-): boolean {
-  return (
-    needs !== null &&
-    (needs.ids.has(agent.session_id) || (agent.agent_id !== "" && needs.ids.has(agent.agent_id)))
-  );
-}
-
 export function markNeedsHuman<
   T extends { session_id: string; agent_id: string; attention: boolean },
 >(agents: readonly T[], needs: NeedsHuman | null): T[] {
   return agents.map((a) => {
-    const attention = agentNeedsHuman(needs, a);
+    const attention =
+      needs !== null &&
+      (needs.ids.has(a.session_id) || (a.agent_id !== "" && needs.ids.has(a.agent_id)));
     return a.attention === attention ? a : { ...a, attention };
   });
 }
 
-export function lastParagraph(text: string): string | null {
-  return (
-    text
-      .split(/\n[ \t]*\n/)
-      .map((p) => p.trim())
-      .filter(Boolean)
-      .at(-1) ?? null
-  );
-}
+export const lastParagraph = (src: string): string | null =>
+  src
+    .split(/\n[ \t]*\n/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .at(-1) ?? null;

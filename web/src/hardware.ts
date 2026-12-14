@@ -1,12 +1,25 @@
-import { pressureOf, type HostPressure } from "./hostPressureMute.ts";
-import { rolloutOf, type NodeRollout } from "./nodes.ts";
-import { readObjectOrNull as obj, readOptionalNumber as num } from "./wire.ts";
+import { pressureOf } from "./hostPressureMute.ts";
+import { gpuText, powerOf, rolloutOf } from "./nodes.ts";
+import {
+  readEnum,
+  readNonNeg,
+  readObjectOrNull as obj,
+  readOptNonNeg as optNonNeg,
+  readOptionalNumber as num,
+  readTrimmedText as txt,
+  wBool,
+  wEnum,
+  wObj,
+} from "./wire.ts";
 
 export const HARDWARE_WINDOWS = ["1h", "6h", "24h", "7d"] as const;
 export type HardwareWindow = (typeof HARDWARE_WINDOWS)[number];
-export type HardwareNodeKind = "node-v1" | "node-p1" | "control-plane" | "relay";
+const NODE_KINDS = ["node-v1", "node-p1", "control-plane", "relay"] as const;
 export type HardwareTrafficCapKind = "hard" | "free";
-export type HardwareDiskRole = "root" | "data" | "memory" | "other";
+const DISK_ROLES = ["root", "data", "memory", "other"] as const;
+export type HardwareDiskRole = (typeof DISK_ROLES)[number];
+
+const roundNonNeg = (v: unknown): number => Math.max(0, Math.round(readNonNeg(v)));
 
 export interface HardwareNodeTraffic {
   month: string;
@@ -29,131 +42,6 @@ export interface HardwareDisk {
   used_pct: number;
 }
 
-export interface HardwareNodePower {
-  on_ac: boolean;
-  battery_pct: number | null;
-  charging: boolean;
-  remaining_mins: number | null;
-}
-
-export interface HardwareNode {
-  name: string;
-  kind: HardwareNodeKind;
-  state: string;
-  schedulable: boolean | null;
-  always_on: boolean;
-  arch: string | null;
-  os: string | null;
-  labels: string[];
-  cores: number | null;
-  load1: number | null;
-  cpu_pct: number | null;
-  mem_total_bytes: number | null;
-  mem_available_bytes: number | null;
-  mem_used_bytes: number | null;
-  mem_used_pct: number | null;
-  disk_total_bytes: number | null;
-  disk_free_bytes: number | null;
-  disks: HardwareDisk[];
-  tmpfs_free_mb: number | null;
-  tmpfs_total_mb: number | null;
-  ephemeral_ram_budget_bytes: number | null;
-  gpu: string | null;
-  power: HardwareNodePower | null;
-  build_sha: string | null;
-  node_version: string | null;
-  rollout: NodeRollout | null;
-  pressure: HostPressure[];
-  traffic: HardwareNodeTraffic | null;
-  last_seen_ms: number | null;
-  samples_count: number;
-}
-
-export interface HardwareSeriesPoint {
-  at_ms: number;
-  cpu_pct: number | null;
-  load1: number | null;
-  mem_used_pct: number | null;
-  mem_used_bytes: number | null;
-  mem_total_bytes: number | null;
-  tokens: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_tokens: number;
-  usd: number;
-  samples: number;
-}
-
-export interface HardwareSummary {
-  current_cpu_pct: number | null;
-  avg_cpu_pct: number | null;
-  peak_cpu_pct: number | null;
-  current_mem_used_pct: number | null;
-  avg_mem_used_pct: number | null;
-  peak_mem_used_pct: number | null;
-  total_tokens: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_tokens: number;
-  total_usd: number;
-  live_nodes: number;
-  total_nodes: number;
-  total_cores: number;
-  total_mem_bytes: number;
-  used_mem_bytes: number;
-  total_disk_bytes: number;
-  free_disk_bytes: number;
-}
-
-export interface HardwareResponse {
-  generated_at_ms: number | null;
-  window: HardwareWindow;
-  since_ms: number;
-  until_ms: number;
-  step_ms: number;
-  selected_node: string | null;
-  tokens_scope: "fleet" | "node";
-  summary: HardwareSummary;
-  nodes: HardwareNode[];
-  series: HardwareSeriesPoint[];
-}
-
-const nonNegNum = (v: unknown): number => {
-  const n = num(v);
-  return n !== null && n >= 0 ? n : 0;
-};
-const optNonNeg = (v: unknown): number | null => {
-  const n = num(v);
-  return n !== null && n >= 0 ? n : null;
-};
-const txt = (v: unknown): string | null =>
-  typeof v === "string" && v.trim() !== "" ? v.trim() : null;
-
-function gpuText(raw: unknown): string | null {
-  if (typeof raw === "string") return txt(raw);
-  if (!Array.isArray(raw) || raw.length === 0) return null;
-  const first = obj(raw[0]);
-  const name = txt(first?.name)?.replace(/^NVIDIA\s+(GeForce\s+)?/, "");
-  if (!name) return null;
-  const mb = num(first?.memory_mb);
-  return mb === null ? name : `${name} ${Math.round(mb / 1024)}G`;
-}
-
-function powerOf(raw: unknown): HardwareNodePower | null {
-  const p = obj(raw);
-  if (!p || typeof p.on_ac !== "boolean") return null;
-  const pct = num(p.battery_pct);
-  const mins = num(p.remaining_mins);
-  return {
-    on_ac: p.on_ac,
-    battery_pct: pct === null ? null : Math.max(0, Math.min(100, Math.round(pct))),
-    charging: p.charging === true,
-    remaining_mins: mins === null || mins < 0 ? null : Math.round(mins),
-  };
-}
-
-const DISK_ROLES = new Set<HardwareDiskRole>(["root", "data", "memory", "other"]);
-
 function trafficOf(raw: unknown): HardwareNodeTraffic | null {
   const t = obj(raw);
   const month = txt(t?.month);
@@ -172,9 +60,8 @@ function trafficOf(raw: unknown): HardwareNodeTraffic | null {
   };
 }
 
-export function trafficUsedPct(t: HardwareNodeTraffic): number | null {
-  return t.cap_bytes !== null && t.cap_bytes > 0 ? (t.tx_bytes / t.cap_bytes) * 100 : null;
-}
+export const trafficUsedPct = (t: HardwareNodeTraffic): number | null =>
+  t.cap_bytes !== null && t.cap_bytes > 0 ? (t.tx_bytes / t.cap_bytes) * 100 : null;
 
 export function trafficTone(t: HardwareNodeTraffic): "ok" | "warn" | "bad" {
   if (t.tripped) return "bad";
@@ -198,7 +85,7 @@ function parseDisks(raw: unknown): HardwareDisk[] {
       !d ||
       !mountPoint ||
       !roleRaw ||
-      !DISK_ROLES.has(roleRaw as HardwareDiskRole) ||
+      !(DISK_ROLES as readonly string[]).includes(roleRaw) ||
       totalBytes === null ||
       totalBytes < 0 ||
       availBytes === null ||
@@ -207,8 +94,9 @@ function parseDisks(raw: unknown): HardwareDisk[] {
       usedPct === null ||
       usedPct < 0 ||
       usedPct > 100
-    )
+    ) {
       continue;
+    }
     out.push({
       mount_point: mountPoint,
       fs_type: txt(d.fs_type) ?? "unknown",
@@ -223,15 +111,10 @@ function parseDisks(raw: unknown): HardwareDisk[] {
 }
 
 const ROLE_ORDER: Record<HardwareDiskRole, number> = { root: 0, data: 1, other: 2, memory: 3 };
-
-export function physicalDisks(disks: readonly HardwareDisk[]): HardwareDisk[] {
-  return disks
+export const physicalDisks = (disks: readonly HardwareDisk[]): HardwareDisk[] =>
+  disks
     .filter((d) => d.role !== "memory")
-    .sort(
-      (a, b) =>
-        ROLE_ORDER[a.role] - ROLE_ORDER[b.role] || a.mount_point.localeCompare(b.mount_point),
-    );
-}
+    .sort((a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role] || a.mount_point.localeCompare(b.mount_point));
 
 export function hardwareUrl(window: HardwareWindow = "24h", node: string | null = null): string {
   const w = HARDWARE_WINDOWS.includes(window) ? window : "24h";
@@ -241,135 +124,132 @@ export function hardwareUrl(window: HardwareWindow = "24h", node: string | null 
     : `/api/hardware?window=${encodeURIComponent(w)}&node=${encodeURIComponent(trimmed)}`;
 }
 
-export function normalizeHardware(raw: unknown): HardwareResponse {
+const readHardwareNodeFields = wObj({
+  kind: wEnum(NODE_KINDS, "node-v1"),
+  state: (v) => txt(v) ?? "live",
+  schedulable: "b?",
+  always_on: wBool(true),
+  arch: "s~?",
+  os: "s~?",
+  labels: "s[]",
+  cores: "n?",
+  load1: "n?",
+  cpu_pct: "n?",
+  mem_total_bytes: "n?",
+  mem_available_bytes: "n?",
+  mem_used_bytes: "n?",
+  mem_used_pct: "n?",
+  disk_total_bytes: "n?",
+  disk_free_bytes: "n?",
+  disks: parseDisks,
+  tmpfs_free_mb: "n?",
+  tmpfs_total_mb: "n?",
+  ephemeral_ram_budget_bytes: "n?",
+  gpu: gpuText,
+  power: powerOf,
+  build_sha: "s~?",
+  node_version: "s~?",
+  rollout: rolloutOf,
+  pressure: pressureOf,
+  traffic: trafficOf,
+  last_seen_ms: "n?",
+  samples_count: roundNonNeg,
+});
+export type HardwareNode = ReturnType<typeof readHardwareNodeFields> & { name: string };
+
+const readSeriesPointFields = wObj({
+  cpu_pct: "n?",
+  load1: "n?",
+  mem_used_pct: "n?",
+  mem_used_bytes: "n?",
+  mem_total_bytes: "n?",
+  tokens: "n+",
+  input_tokens: "n+",
+  output_tokens: "n+",
+  cache_tokens: "n+",
+  usd: "n+",
+  samples: roundNonNeg,
+});
+export type HardwareSeriesPoint = ReturnType<typeof readSeriesPointFields> & { at_ms: number };
+
+const readHardwareSummary = wObj({
+  current_cpu_pct: "n?",
+  avg_cpu_pct: "n?",
+  peak_cpu_pct: "n?",
+  current_mem_used_pct: "n?",
+  avg_mem_used_pct: "n?",
+  peak_mem_used_pct: "n?",
+  total_tokens: "n+",
+  input_tokens: "n+",
+  output_tokens: "n+",
+  cache_tokens: "n+",
+  total_usd: "n+",
+  live_nodes: roundNonNeg,
+  total_nodes: roundNonNeg,
+  total_cores: roundNonNeg,
+  total_mem_bytes: "n+",
+  used_mem_bytes: "n+",
+  total_disk_bytes: "n+",
+  free_disk_bytes: "n+",
+});
+
+export function normalizeHardware(raw: unknown) {
   const root = obj(raw);
   if (!root || !Array.isArray(root.nodes) || !Array.isArray(root.series)) {
     throw new Error("not a valid hardware telemetry payload");
   }
-  const rawWindow = txt(root.window);
-  const window: HardwareWindow =
-    rawWindow && (HARDWARE_WINDOWS as readonly string[]).includes(rawWindow)
-      ? (rawWindow as HardwareWindow)
-      : "24h";
-
   const nodes: HardwareNode[] = root.nodes.map((item) => {
     const n = obj(item);
     const name = txt(n?.name);
-    if (!n || !name)
+    if (!n || !name) {
       throw new Error("not a valid hardware telemetry payload: malformed node entry");
-    const rk = txt(n.kind);
-    return {
-      name,
-      kind: rk === "node-p1" || rk === "control-plane" || rk === "relay" ? rk : "node-v1",
-      state: txt(n.state) ?? "live",
-      schedulable: typeof n.schedulable === "boolean" ? n.schedulable : null,
-      always_on: n.always_on !== false,
-      arch: txt(n.arch),
-      os: txt(n.os),
-      labels: Array.isArray(n.labels)
-        ? n.labels.filter((l): l is string => typeof l === "string" && l.trim() !== "")
-        : [],
-      cores: num(n.cores),
-      load1: num(n.load1),
-      cpu_pct: num(n.cpu_pct),
-      mem_total_bytes: num(n.mem_total_bytes),
-      mem_available_bytes: num(n.mem_available_bytes),
-      mem_used_bytes: num(n.mem_used_bytes),
-      mem_used_pct: num(n.mem_used_pct),
-      disk_total_bytes: num(n.disk_total_bytes),
-      disk_free_bytes: num(n.disk_free_bytes),
-      disks: parseDisks(n.disks),
-      tmpfs_free_mb: num(n.tmpfs_free_mb),
-      tmpfs_total_mb: num(n.tmpfs_total_mb),
-      ephemeral_ram_budget_bytes: num(n.ephemeral_ram_budget_bytes),
-      gpu: gpuText(n.gpu),
-      power: powerOf(n.power),
-      build_sha: txt(n.build_sha),
-      node_version: txt(n.node_version),
-      rollout: rolloutOf(n.rollout),
-      pressure: pressureOf(n.pressure),
-      traffic: trafficOf(n.traffic),
-      last_seen_ms: num(n.last_seen_ms),
-      samples_count: Math.max(0, Math.round(nonNegNum(n.samples_count))),
-    };
+    }
+    return { name, ...readHardwareNodeFields(n) };
   });
-
   const series: HardwareSeriesPoint[] = root.series.map((item) => {
     const pt = obj(item);
     const atMs = num(pt?.at_ms);
-    if (!pt || atMs === null)
+    if (!pt || atMs === null) {
       throw new Error("not a valid hardware telemetry payload: malformed series entry");
-    return {
-      at_ms: atMs,
-      cpu_pct: num(pt.cpu_pct),
-      load1: num(pt.load1),
-      mem_used_pct: num(pt.mem_used_pct),
-      mem_used_bytes: num(pt.mem_used_bytes),
-      mem_total_bytes: num(pt.mem_total_bytes),
-      tokens: nonNegNum(pt.tokens),
-      input_tokens: nonNegNum(pt.input_tokens),
-      output_tokens: nonNegNum(pt.output_tokens),
-      cache_tokens: nonNegNum(pt.cache_tokens),
-      usd: nonNegNum(pt.usd),
-      samples: Math.max(0, Math.round(nonNegNum(pt.samples))),
-    };
+    }
+    return { at_ms: atMs, ...readSeriesPointFields(pt) };
   });
-
   if (root.summary !== undefined && !obj(root.summary)) {
     throw new Error("not a valid hardware telemetry payload: malformed summary");
   }
-  const sum = obj(root.summary) ?? {};
   return {
     generated_at_ms: num(root.generated_at_ms),
-    window,
+    window: readEnum(txt(root.window), HARDWARE_WINDOWS, "24h"),
     since_ms: num(root.since_ms) ?? series[0]?.at_ms ?? 0,
     until_ms: num(root.until_ms) ?? series[series.length - 1]?.at_ms ?? 0,
     step_ms: num(root.step_ms) ?? 60_000,
     selected_node: txt(root.selected_node),
-    tokens_scope: root.tokens_scope === "node" ? "node" : "fleet",
-    summary: {
-      current_cpu_pct: num(sum.current_cpu_pct),
-      avg_cpu_pct: num(sum.avg_cpu_pct),
-      peak_cpu_pct: num(sum.peak_cpu_pct),
-      current_mem_used_pct: num(sum.current_mem_used_pct),
-      avg_mem_used_pct: num(sum.avg_mem_used_pct),
-      peak_mem_used_pct: num(sum.peak_mem_used_pct),
-      total_tokens: nonNegNum(sum.total_tokens),
-      input_tokens: nonNegNum(sum.input_tokens),
-      output_tokens: nonNegNum(sum.output_tokens),
-      cache_tokens: nonNegNum(sum.cache_tokens),
-      total_usd: nonNegNum(sum.total_usd),
-      live_nodes: Math.max(0, Math.round(nonNegNum(sum.live_nodes))),
-      total_nodes: Math.max(0, Math.round(nonNegNum(sum.total_nodes))),
-      total_cores: Math.max(0, Math.round(nonNegNum(sum.total_cores))),
-      total_mem_bytes: nonNegNum(sum.total_mem_bytes),
-      used_mem_bytes: nonNegNum(sum.used_mem_bytes),
-      total_disk_bytes: nonNegNum(sum.total_disk_bytes),
-      free_disk_bytes: nonNegNum(sum.free_disk_bytes),
-    },
+    tokens_scope: (root.tokens_scope === "node" ? "node" : "fleet") as "fleet" | "node",
+    summary: readHardwareSummary(root.summary),
     nodes,
     series,
   };
 }
+export type HardwareResponse = ReturnType<typeof normalizeHardware>;
 
 export function formatCompactTokens(tokens: number | null | undefined): string {
   if (tokens == null || !Number.isFinite(tokens) || tokens < 0) return "—";
   if (tokens === 0) return "0";
   if (tokens < 1_000) return String(Math.round(tokens));
-  if (tokens < 1_000_000) {
-    const k = tokens / 1_000;
-    return k < 10 ? `${k.toFixed(1)}K` : `${Math.round(k)}K`;
-  }
-  if (tokens < 1_000_000_000) {
-    const m = tokens / 1_000_000;
-    return m < 10 ? `${m.toFixed(1)}M` : `${Math.round(m)}M`;
+  for (const [div, suf] of [
+    [1_000, "K"],
+    [1_000_000, "M"],
+  ] as const) {
+    if (tokens < div * 1_000) {
+      const scaled = tokens / div;
+      return scaled < 10 ? `${scaled.toFixed(1)}${suf}` : `${Math.round(scaled)}${suf}`;
+    }
   }
   return `${(tokens / 1_000_000_000).toFixed(1)}B`;
 }
 
-export function formatPct(pct: number | null | undefined): string {
-  return pct == null || !Number.isFinite(pct) ? "—" : `${pct.toFixed(1)}%`;
-}
+export const formatPct = (pct: number | null | undefined): string =>
+  pct == null || !Number.isFinite(pct) ? "—" : `${pct.toFixed(1)}%`;
 
 export function formatMemBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "—";
@@ -399,14 +279,14 @@ export interface TelemetryCoverage {
 }
 
 export function telemetryCoverage(series: readonly HardwareSeriesPoint[]): TelemetryCoverage {
-  let sampledBuckets = 0,
-    totalSamples = 0,
-    hasCpu = false,
-    hasMem = false,
-    maxTokens = 0;
+  let sampledBuckets = 0;
+  let totalSamples = 0;
+  let hasCpu = false;
+  let hasMem = false;
+  let maxTokens = 0;
   for (const pt of series) {
-    const cpu = pt.cpu_pct !== null,
-      mem = pt.mem_used_pct !== null;
+    const cpu = pt.cpu_pct !== null;
+    const mem = pt.mem_used_pct !== null;
     if (cpu || mem) sampledBuckets += 1;
     hasCpu ||= cpu;
     hasMem ||= mem;
@@ -415,15 +295,7 @@ export function telemetryCoverage(series: readonly HardwareSeriesPoint[]): Telem
   }
   const phase: TelemetryPhase =
     sampledBuckets === 0 ? "empty" : sampledBuckets <= 2 ? "warming" : "ready";
-  return {
-    phase,
-    sampledBuckets,
-    totalSamples,
-    hasCpu,
-    hasMem,
-    hasTokens: maxTokens > 0,
-    maxTokens,
-  };
+  return { phase, sampledBuckets, totalSamples, hasCpu, hasMem, hasTokens: maxTokens > 0, maxTokens };
 }
 
 export function isolatedIndices(
@@ -445,8 +317,8 @@ export function isolatedIndices(
 
 export function nearestBucket(series: readonly HardwareSeriesPoint[], atMs: number): number {
   if (series.length === 0 || !Number.isFinite(atMs)) return -1;
-  let lo = 0,
-    hi = series.length - 1;
+  let lo = 0;
+  let hi = series.length - 1;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
     if (series[mid]!.at_ms < atMs) lo = mid + 1;
@@ -460,17 +332,21 @@ export type DiskSpace =
   | { kind: "total"; total_bytes: number }
   | null;
 
-export function diskSpace(freeBytes: number | null, totalBytes: number | null): DiskSpace {
-  if (freeBytes !== null) return { kind: "free", free_bytes: freeBytes, total_bytes: totalBytes };
-  return totalBytes !== null ? { kind: "total", total_bytes: totalBytes } : null;
-}
+export const diskSpace = (freeBytes: number | null, totalBytes: number | null): DiskSpace =>
+  freeBytes !== null
+    ? { kind: "free", free_bytes: freeBytes, total_bytes: totalBytes }
+    : totalBytes !== null
+      ? { kind: "total", total_bytes: totalBytes }
+      : null;
 
-export function usedOfTotalText(usedBytes: number | null, totalBytes: number | null): string {
-  if (totalBytes === null) return usedBytes === null ? "—" : formatMemBytes(usedBytes);
-  return usedBytes === null
-    ? formatMemBytes(totalBytes)
-    : `${formatMemBytes(usedBytes)} / ${formatMemBytes(totalBytes)}`;
-}
+export const usedOfTotalText = (usedBytes: number | null, totalBytes: number | null): string =>
+  totalBytes === null
+    ? usedBytes === null
+      ? "—"
+      : formatMemBytes(usedBytes)
+    : usedBytes === null
+      ? formatMemBytes(totalBytes)
+      : `${formatMemBytes(usedBytes)} / ${formatMemBytes(totalBytes)}`;
 
 export interface PctAxisScale {
   max: number;
@@ -484,15 +360,17 @@ export function pctAxisScale(
 ): PctAxisScale {
   let maxPct = 0;
   for (const pt of series) {
-    if (visible.cpu && pt.cpu_pct !== null && Number.isFinite(pt.cpu_pct) && pt.cpu_pct > maxPct)
+    if (visible.cpu && pt.cpu_pct !== null && Number.isFinite(pt.cpu_pct) && pt.cpu_pct > maxPct) {
       maxPct = pt.cpu_pct;
+    }
     if (
       visible.mem &&
       pt.mem_used_pct !== null &&
       Number.isFinite(pt.mem_used_pct) &&
       pt.mem_used_pct > maxPct
-    )
+    ) {
       maxPct = pt.mem_used_pct;
+    }
   }
   if (maxPct <= 100) return { max: 100, ticks: [0, 25, 50, 75, 100], over100: false };
   const max = Math.ceil(maxPct / 50) * 50;

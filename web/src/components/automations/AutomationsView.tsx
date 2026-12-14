@@ -7,39 +7,32 @@ import {
   type AutomationItem,
   type AutomationsBoard,
 } from "../../automations";
-import { approveAutomationPublish, fetchAutomations, peekAutomations, postAutomationAct } from "../../automationsApi";
+import {
+  approveAutomationPublish,
+  fetchAutomations,
+  peekAutomations,
+  postAutomationAct,
+} from "../../api";
 import { useStorePoll } from "../../storePoll";
-import { tr, useLocale } from "../ui";
+import { NoticeBanner, useLocale } from "../ui";
 import { Badge, type BadgeTone } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 
-interface AutomationsViewProps {
-  canMutate: boolean;
-}
-
-/** Warm `/api/automations` on hover/idle prefetch. */
 export function warmAutomations(): Promise<AutomationsBoard> {
   return fetchAutomations(new AbortController().signal);
 }
 
-function stateTone(kind: AutomationItem["state"]["kind"]): BadgeTone {
-  switch (kind) {
-    case "active":
-      return "success";
-    case "paused":
-      return "warning";
-    case "auth_revoked":
-    case "cancelled":
-    case "stopped":
-      return "danger";
-    default:
-      return "neutral";
-  }
-}
+const STATE_TONE: Record<string, BadgeTone> = {
+  active: "success",
+  paused: "warning",
+  auth_revoked: "danger",
+  cancelled: "danger",
+  stopped: "danger",
+};
 
-export function AutomationsView({ canMutate }: AutomationsViewProps) {
-  const { locale } = useLocale();
+export function AutomationsView({ canMutate }: { canMutate: boolean }) {
+  const { t } = useLocale();
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [busyRunId, setBusyRunId] = useState<number | null>(null);
@@ -57,8 +50,8 @@ export function AutomationsView({ canMutate }: AutomationsViewProps) {
     try {
       await postAutomationAct({ op, id }, `ui-auto-${op}-${id}-${Date.now()}`);
       setRefreshSeq((n) => n + 1);
-    } catch (error) {
-      setActError(error instanceof Error ? error.message : String(error));
+    } catch (err) {
+      setActError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyId(null);
     }
@@ -70,134 +63,116 @@ export function AutomationsView({ canMutate }: AutomationsViewProps) {
     try {
       await approveAutomationPublish(runId);
       setRefreshSeq((n) => n + 1);
-    } catch (error) {
-      setActError(error instanceof Error ? error.message : String(error));
+    } catch (err) {
+      setActError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyRunId(null);
     }
   };
 
   const data = board.data;
+  const stats = data
+    ? [
+        [t("总执行", "Total runs"), data.summary.total_runs],
+        [t("总费用", "Total cost"), formatUsdMicros(data.summary.total_cost_usd_micros)],
+        [t("交付成果", "Deliverables"), data.summary.deliverables.length],
+        [t("需要决定", "Needs decision"), data.summary.decisions_needed.length],
+      ]
+    : [];
+
   return (
-    <section className="space-y-4" aria-label={tr(locale, "自动化与定时运行", "Automations & Schedules")}>
-      {actError && (
-        <div className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-caption text-danger">
-          {actError}
-        </div>
-      )}
+    <section className="space-y-4" aria-label={t("自动化与定时运行", "Automations & Schedules")}>
+      {actError && <NoticeBanner tone="fail">{actError}</NoticeBanner>}
 
-      {data && (
+      {stats.length > 0 && (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <Card className="p-3">
-            <div className="text-micro text-muted-foreground">{tr(locale, "总执行", "Total runs")}</div>
-            <div className="text-heading font-semibold">{data.summary.total_runs}</div>
-          </Card>
-          <Card className="p-3">
-            <div className="text-micro text-muted-foreground">{tr(locale, "总费用", "Total cost")}</div>
-            <div className="text-heading font-semibold">{formatUsdMicros(data.summary.total_cost_usd_micros)}</div>
-          </Card>
-          <Card className="p-3">
-            <div className="text-micro text-muted-foreground">{tr(locale, "交付成果", "Deliverables")}</div>
-            <div className="text-heading font-semibold">{data.summary.deliverables.length}</div>
-          </Card>
-          <Card className="p-3">
-            <div className="text-micro text-muted-foreground">{tr(locale, "需要决定", "Needs decision")}</div>
-            <div className="text-heading font-semibold">{data.summary.decisions_needed.length}</div>
-          </Card>
+          {stats.map(([label, val]) => (
+            <Card key={String(label)} className="p-3">
+              <div className="text-micro text-muted-foreground">{label}</div>
+              <div className="text-heading font-semibold">{val}</div>
+            </Card>
+          ))}
         </div>
       )}
 
-      <Card className="p-4 space-y-3">
+      <Card className="space-y-3 p-4">
         <h2 className="text-body font-semibold">
-          {tr(locale, "计划、事件与长期任务", "Schedules, Events & Long-Running Goals")}
+          {t("计划、事件与长期任务", "Schedules, Events & Long-Running Goals")}
         </h2>
         {!data || data.automations.length === 0 ? (
           <p className="text-caption text-muted-foreground">
-            {tr(locale, "暂无已配置的自动化任务。", "No automations configured yet.")}
+            {t("暂无已配置的自动化任务。", "No automations configured yet.")}
           </p>
         ) : (
           <div className="divide-y divide-border">
-            {data.automations.map((item) => (
-              <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-foreground">{item.name}</span>
-                    <Badge tone={stateTone(item.state.kind)}>{item.state.kind}</Badge>
-                    <Badge tone="neutral">
-                      {item.paid_auth.kind === "subscription_only"
-                        ? tr(locale, "仅订阅", "subscription-only")
-                        : `paid <= ${formatUsdMicros(item.paid_auth.max_usd_micros)}`}
-                    </Badge>
-                    <Badge tone="neutral">
-                      {item.outbound_auth.kind === "draft_only"
-                        ? tr(locale, "仅草稿", "draft-only")
-                        : `publish:${item.outbound_auth.channel}`}
-                    </Badge>
+            {data.automations.map((item: AutomationItem) => {
+              const kind = item.state.kind;
+              const actions: ReadonlyArray<
+                readonly ["pause" | "resume" | "cancel" | "revoke_auth", string, "secondary" | "destructive"]
+              > = [
+                ...(kind === "active" ? [["pause", t("暂停", "Pause"), "secondary"] as const] : []),
+                ...(kind === "paused" ? [["resume", t("恢复", "Resume"), "secondary"] as const] : []),
+                ...(kind !== "cancelled" && kind !== "completed"
+                  ? [["cancel", t("取消", "Cancel"), "secondary"] as const]
+                  : []),
+                ...(kind !== "auth_revoked"
+                  ? [["revoke_auth", t("撤销授权", "Revoke auth"), "destructive"] as const]
+                  : []),
+              ];
+              return (
+                <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-foreground">{item.name}</span>
+                      <Badge tone={STATE_TONE[kind] ?? "neutral"}>{kind}</Badge>
+                      <Badge tone="neutral">
+                        {item.paid_auth.kind === "subscription_only"
+                          ? t("仅订阅", "subscription-only")
+                          : `paid <= ${formatUsdMicros(item.paid_auth.max_usd_micros)}`}
+                      </Badge>
+                      <Badge tone="neutral">
+                        {item.outbound_auth.kind === "draft_only"
+                          ? t("仅草稿", "draft-only")
+                          : `publish:${item.outbound_auth.channel}`}
+                      </Badge>
+                    </div>
+                    <div className="text-caption text-muted-foreground">
+                      #{item.id} · mission #{item.mission_id} · {describeTrigger(item.trigger_spec)} ·{" "}
+                      {t("轮次", "rounds")} {item.rounds_completed} ·{" "}
+                      {formatUsdMicros(item.spent_usd_micros)}
+                    </div>
                   </div>
-                  <div className="text-caption text-muted-foreground">
-                    #{item.id} · mission #{item.mission_id} · {describeTrigger(item.trigger_spec)} ·{" "}
-                    {tr(locale, "轮次", "rounds")} {item.rounds_completed} ·{" "}
-                    {formatUsdMicros(item.spent_usd_micros)}
-                  </div>
+                  {canMutate && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {actions.map(([op, label, variant]) => (
+                        <Button
+                          key={op}
+                          size="sm"
+                          variant={variant}
+                          disabled={busyId === item.id}
+                          onClick={() => void runAction(item.id, op)}
+                        >
+                          {label}
+                        </Button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                {canMutate && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {item.state.kind === "active" && (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={busyId === item.id}
-                        onClick={() => void runAction(item.id, "pause")}
-                      >
-                        {tr(locale, "暂停", "Pause")}
-                      </Button>
-                    )}
-                    {item.state.kind === "paused" && (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={busyId === item.id}
-                        onClick={() => void runAction(item.id, "resume")}
-                      >
-                        {tr(locale, "恢复", "Resume")}
-                      </Button>
-                    )}
-                    {item.state.kind !== "cancelled" && item.state.kind !== "completed" && (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={busyId === item.id}
-                        onClick={() => void runAction(item.id, "cancel")}
-                      >
-                        {tr(locale, "取消", "Cancel")}
-                      </Button>
-                    )}
-                    {item.state.kind !== "auth_revoked" && (
-                      <Button
-                        size="sm"
-                        variant="destructive"
-                        disabled={busyId === item.id}
-                        onClick={() => void runAction(item.id, "revoke_auth")}
-                      >
-                        {tr(locale, "撤销授权", "Revoke auth")}
-                      </Button>
-                    )}
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </Card>
 
       {data && data.summary.decisions_needed.length > 0 && (
-        <Card className="p-4 space-y-2">
-          <h2 className="text-body font-semibold">
-            {tr(locale, "需要决定的事项", "Decisions Needed")}
-          </h2>
+        <Card className="space-y-2 p-4">
+          <h2 className="text-body font-semibold">{t("需要决定的事项", "Decisions Needed")}</h2>
           <ul className="space-y-1.5 text-caption">
             {data.summary.decisions_needed.map((item, idx) => (
-              <li key={`${item.automation_id}-${item.run_id ?? idx}`} className="flex flex-wrap items-center justify-between gap-2">
+              <li
+                key={`${item.automation_id}-${item.run_id ?? idx}`}
+                className="flex flex-wrap items-center justify-between gap-2"
+              >
                 <div className="flex min-w-0 items-start gap-2">
                   <Badge tone="warning">{item.category}</Badge>
                   <span className="min-w-0 break-words">{item.summary}</span>
@@ -211,8 +186,8 @@ export function AutomationsView({ canMutate }: AutomationsViewProps) {
                     onClick={() => void runApprovePublish(item.run_id)}
                   >
                     {busyRunId === item.run_id
-                      ? tr(locale, "审批中…", "Approving…")
-                      : tr(locale, "批准发布", "Approve publish")}
+                      ? t("审批中…", "Approving…")
+                      : t("批准发布", "Approve publish")}
                   </Button>
                 )}
               </li>
@@ -222,13 +197,13 @@ export function AutomationsView({ canMutate }: AutomationsViewProps) {
       )}
 
       {data && (
-        <Card className="p-4 space-y-2">
+        <Card className="space-y-2 p-4">
           <h2 className="text-body font-semibold">
-            {tr(locale, "执行时间线与成果", "Execution Timeline & Deliverables")}
+            {t("执行时间线与成果", "Execution Timeline & Deliverables")}
           </h2>
           {data.timeline.length === 0 ? (
             <p className="text-caption text-muted-foreground">
-              {tr(locale, "尚无执行记录。", "No executions recorded yet.")}
+              {t("尚无执行记录。", "No executions recorded yet.")}
             </p>
           ) : (
             <div className="divide-y divide-border text-caption">
@@ -249,7 +224,15 @@ export function AutomationsView({ canMutate }: AutomationsViewProps) {
                     )}
                   </div>
                   <div className="flex items-center gap-2">
-                    <Badge tone={run.status === "completed" ? "success" : run.status === "blocked" ? "warning" : "neutral"}>
+                    <Badge
+                      tone={
+                        run.status === "completed"
+                          ? "success"
+                          : run.status === "blocked"
+                            ? "warning"
+                            : "neutral"
+                      }
+                    >
                       {run.status}
                     </Badge>
                     <Badge tone="neutral">{run.outbound_state.kind}</Badge>

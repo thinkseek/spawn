@@ -1,4 +1,3 @@
-// Browser HTTP client wrapper for global Agent Runtime endpoints.
 import {
   AttachTicketHttpError,
   attachTicketPath,
@@ -14,19 +13,8 @@ import {
   subscribeAuthEpoch,
   subscribeAuthSync,
 } from "./api.ts";
-import {
-  recordReadCancel,
-  recordReadFailure,
-  recordReadStart,
-  recordReadSuccess,
-} from "./linkHealth.ts";
-import {
-  loadSnapshots,
-  removeSnapshot,
-  saveSnapshot,
-  snapshotStorage,
-  tokenScope,
-} from "./snapshotCache.ts";
+import { recordReadCancel, recordReadFailure, recordReadStart, recordReadSuccess } from "./linkHealth.ts";
+import { loadSnapshots, removeSnapshot, saveSnapshot, snapshotStorage, tokenScope } from "./snapshotCache.ts";
 import { isAbortError } from "./token.ts";
 import {
   agentEventsUrl,
@@ -66,19 +54,17 @@ const snapshotEtagCache = new Map<string, AgentEtagEntry<TuiSnapshot>>();
 const eventsEtagCache = new Map<string, AgentEtagEntry<FusedEventsReport>>();
 const queueListEtagCache = new Map<string, AgentEtagEntry<AgentQueueList>>();
 const queueItemEtagCache = new Map<string, AgentEtagEntry<AgentQueueItem>>();
+const ALL_ETAG_CACHES = [listEtagCache, snapshotEtagCache, eventsEtagCache, queueListEtagCache, queueItemEtagCache] as const;
 const MAX_BOUNDED_ETAG_ENTRIES = 32;
 
-function pruneBoundedUrlEtagCache<T>(
-  cache: Map<string, AgentEtagEntry<T>>,
-  targetUrl: string,
-  replacePrefix?: string,
-): void {
-  if (replacePrefix) {
-    for (const k of Array.from(cache.keys())) {
-      if ((k === replacePrefix || k.startsWith(`${replacePrefix}?`)) && k !== targetUrl)
-        cache.delete(k);
-    }
+function prunePrefix<T>(cache: Map<string, AgentEtagEntry<T>>, prefix: string, keepUrl?: string): void {
+  for (const k of [...cache.keys()]) {
+    if ((k === prefix || k.startsWith(`${prefix}?`)) && k !== keepUrl) cache.delete(k);
   }
+}
+
+function pruneBoundedEtagCache<T>(cache: Map<string, AgentEtagEntry<T>>, targetUrl: string, prefix?: string): void {
+  if (prefix) prunePrefix(cache, prefix, targetUrl);
   while (cache.size >= MAX_BOUNDED_ETAG_ENTRIES) {
     const oldest = cache.keys().next().value;
     if (oldest === undefined) break;
@@ -124,16 +110,11 @@ export function sanitizeAgentsListForCache(data: AgentsListResponse): AgentsList
 
 function clearAgentRuntimeCaches(): void {
   cacheGeneration += 1;
-  listEtagCache.clear();
-  snapshotEtagCache.clear();
-  eventsEtagCache.clear();
-  queueListEtagCache.clear();
-  queueItemEtagCache.clear();
-  const storage = snapshotStorage(),
-    scope = tokenScope(getServeToken());
+  for (const c of ALL_ETAG_CACHES) c.clear();
+  const storage = snapshotStorage();
+  const scope = tokenScope(getServeToken());
   removeSnapshot(storage, scope, "/api/agents");
-  if (hydratedAgentsScope && hydratedAgentsScope !== scope)
-    removeSnapshot(storage, hydratedAgentsScope, "/api/agents");
+  if (hydratedAgentsScope && hydratedAgentsScope !== scope) removeSnapshot(storage, hydratedAgentsScope, "/api/agents");
   latestGlobalAgents = null;
   hydratedAgentsScope = null;
   warmAgentsController?.abort();
@@ -145,6 +126,7 @@ subscribeAuthEpoch(clearAgentRuntimeCaches);
 subscribeAuthSync(clearAgentRuntimeCaches);
 
 const browserFetch: AgentFetch = (url, init) => fetch(url, { credentials: "same-origin", ...init });
+const abortError = () => new DOMException("The operation was aborted.", "AbortError");
 
 function epochGuards(requestEpoch: number, signal?: AbortSignal) {
   const requestGeneration = cacheGeneration;
@@ -152,10 +134,9 @@ function epochGuards(requestEpoch: number, signal?: AbortSignal) {
   const isCurrent = () =>
     !signal?.aborted && getAuthEpoch() === requestEpoch && cacheGeneration === requestGeneration;
   const onUnauthorized = () => {
-    if (isCurrent()) {
-      reportUnauthorizedStatus(401);
-      selfUnauthorizedGen = cacheGeneration;
-    }
+    if (!isCurrent()) return;
+    reportUnauthorizedStatus(401);
+    selfUnauthorizedGen = cacheGeneration;
   };
   return {
     isCurrent,
@@ -195,20 +176,20 @@ export function invalidateGlobalAgentQueueCache(address?: string): void {
     return;
   }
   const prefix = `/api/agents/${encodeURIComponent(address)}/queue`;
-  for (const k of Array.from(queueListEtagCache.keys()))
-    if (k === prefix || k.startsWith(`${prefix}?`)) queueListEtagCache.delete(k);
-  for (const k of Array.from(queueItemEtagCache.keys()))
+  prunePrefix(queueListEtagCache, prefix);
+  for (const k of [...queueItemEtagCache.keys()]) {
     if (k.startsWith(`${prefix}/`)) queueItemEtagCache.delete(k);
+  }
 }
 
 export async function fetchGlobalAgents(
   includeAll: boolean,
   signal: AbortSignal,
 ): Promise<AgentResult<AgentsListResponse>> {
-  const requestEpoch = getAuthEpoch(),
-    requestScope = tokenScope(getServeToken());
+  const requestEpoch = getAuthEpoch();
+  const requestScope = tokenScope(getServeToken());
   const { isCurrent, onUnauthorized, isSelfUnauthorized } = epochGuards(requestEpoch, signal);
-  if (!isCurrent()) throw new DOMException("The operation was aborted.", "AbortError");
+  if (!isCurrent()) throw abortError();
   const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
   const startedAt = now();
   recordReadStart();
@@ -229,7 +210,7 @@ export async function fetchGlobalAgents(
     const elapsed = now() - startedAt;
     if (!isCurrent() && !(isSelfUnauthorized() && !result.ok)) {
       settle(recordReadCancel);
-      throw new DOMException("The operation was aborted.", "AbortError");
+      throw abortError();
     }
     if (result.ok) {
       settle(() => recordReadSuccess(elapsed));
@@ -262,13 +243,9 @@ export function warmGlobalAgents(): Promise<void> {
   if (warmAgentsPromise) return warmAgentsPromise;
   const controller = new AbortController();
   warmAgentsController = controller;
-  const timer =
-    typeof window !== "undefined" ? window.setTimeout(() => controller.abort(), 10_000) : null;
+  const timer = typeof window !== "undefined" ? window.setTimeout(() => controller.abort(), 10_000) : null;
   const run = fetchGlobalAgents(false, controller.signal)
-    .then(
-      () => undefined,
-      () => undefined,
-    )
+    .then(() => undefined, () => undefined)
     .finally(() => {
       if (timer !== null && typeof window !== "undefined") window.clearTimeout(timer);
       if (warmAgentsController === controller) {
@@ -295,74 +272,61 @@ export function fetchGlobalAgentSnapshot(
   });
 }
 
-export function fetchGlobalAgentEvents(
+function fetchBounded<T, O extends { signal?: AbortSignal }>(
   address: string,
-  options: { limit?: number; afterKey?: string | null; bypassEtag?: boolean; signal: AbortSignal },
-): Promise<AgentResult<FusedEventsReport>> {
+  suffix: string,
+  cache: Map<string, AgentEtagEntry<T>>,
+  urlOf: (addr: string, opts: O) => string,
+  run: (
+    f: AgentFetch,
+    h: Record<string, string>,
+    addr: string,
+    opts: O & { etagCache: Map<string, AgentEtagEntry<T>>; onUnauthorized: () => void; isCurrent: () => boolean },
+  ) => Promise<AgentResult<T>>,
+  options: O,
+): Promise<AgentResult<T>> {
   const { isCurrent, onUnauthorized } = epochGuards(getAuthEpoch(), options.signal);
   if (validateTerminalAddress(address)) {
     try {
-      pruneBoundedUrlEtagCache(
-        eventsEtagCache,
-        agentEventsUrl(address, options),
-        `/api/agents/${encodeURIComponent(address)}/events`,
-      );
+      pruneBoundedEtagCache(cache, urlOf(address, options), `/api/agents/${encodeURIComponent(address)}/${suffix}`);
     } catch {
-      /* let fetchAgentEventsWithFetch return bad_request */
+      /* underlying fetch returns bad_request */
     }
   }
-  return fetchAgentEventsWithFetch(browserFetch, apiHeaders(), address, {
-    ...options,
-    etagCache: eventsEtagCache,
-    onUnauthorized,
-    isCurrent,
-  });
+  return run(browserFetch, apiHeaders(), address, { ...options, etagCache: cache, onUnauthorized, isCurrent });
 }
 
-export function postGlobalAgentAction(
+export const fetchGlobalAgentEvents = (
+  address: string,
+  options: { limit?: number; afterKey?: string | null; bypassEtag?: boolean; signal: AbortSignal },
+): Promise<AgentResult<FusedEventsReport>> =>
+  fetchBounded(address, "events", eventsEtagCache, agentEventsUrl, fetchAgentEventsWithFetch, options);
+
+export const postGlobalAgentAction = (
   address: string,
   action: TuiAction,
   signal?: AbortSignal,
-): Promise<AgentResult<TuiActionOutcome>> {
+): Promise<AgentResult<TuiActionOutcome>> => {
   const { onUnauthorized } = epochGuards(getAuthEpoch(), signal);
-  return postAgentActionWithFetch(browserFetch, apiHeaders(), address, action, {
-    signal,
-    onUnauthorized,
-  });
-}
+  return postAgentActionWithFetch(browserFetch, apiHeaders(), address, action, { signal, onUnauthorized });
+};
 
-export function fetchGlobalAgentQueue(
+export const fetchGlobalAgentQueue = (
   address: string,
   options: { all?: boolean; limit?: number; bypassEtag?: boolean; signal?: AbortSignal } = {},
-): Promise<AgentResult<AgentQueueList>> {
-  const { isCurrent, onUnauthorized } = epochGuards(getAuthEpoch(), options.signal);
-  if (validateTerminalAddress(address)) {
-    try {
-      pruneBoundedUrlEtagCache(
-        queueListEtagCache,
-        agentQueueListUrl(address, options),
-        `/api/agents/${encodeURIComponent(address)}/queue`,
-      );
-    } catch {
-      /* let fetchAgentQueueListWithFetch return bad_request */
-    }
-  }
-  return fetchAgentQueueListWithFetch(browserFetch, apiHeaders(), address, {
-    ...options,
-    etagCache: queueListEtagCache,
-    onUnauthorized,
-    isCurrent,
-  });
-}
+): Promise<AgentResult<AgentQueueList>> =>
+  fetchBounded(address, "queue", queueListEtagCache, agentQueueListUrl, fetchAgentQueueListWithFetch, options);
+
+type MutateOpts = { signal?: AbortSignal; onUnauthorized: () => void };
 
 async function queueMutate<T>(
   address: string,
   signal: AbortSignal | undefined,
-  run: (opts: { signal?: AbortSignal; onUnauthorized: () => void }) => Promise<AgentResult<T>>,
+  run: (f: AgentFetch, h: Record<string, string>, opts: MutateOpts) => Promise<AgentResult<T>>,
 ): Promise<AgentResult<T>> {
   const requestEpoch = getAuthEpoch();
   const { onUnauthorized, requestGeneration } = epochGuards(requestEpoch, signal);
-  const result = await run({ signal, onUnauthorized });
+  const result = await run(browserFetch, apiHeaders(), { signal, onUnauthorized });
   if (result.ok && getAuthEpoch() === requestEpoch && cacheGeneration === requestGeneration) {
     invalidateGlobalAgentQueueCache(address);
   }
@@ -373,83 +337,55 @@ export function postGlobalAgentQueueDispatch(
   address: string,
   request: AgentQueueDispatchRequest,
   signal?: AbortSignal,
-  guards?: {
-    readonly expectedPrincipal?: string | null;
-    readonly expectedTargetSession?: string | null;
-  },
+  guards?: { readonly expectedPrincipal?: string | null; readonly expectedTargetSession?: string | null },
 ): Promise<AgentResult<AgentQueueDispatchOutcome>> {
   const extraHeaders: Record<string, string> = {};
-  if (guards?.expectedPrincipal)
-    extraHeaders["X-Spawn-Expected-Principal"] = guards.expectedPrincipal;
-  if (guards?.expectedTargetSession)
-    extraHeaders["X-Spawn-Expected-Target-Session"] = guards.expectedTargetSession;
-  return queueMutate(address, signal, (opts) =>
-    postAgentQueueDispatchWithFetch(browserFetch, apiHeaders(), address, request, {
+  if (guards?.expectedPrincipal) extraHeaders["X-Spawn-Expected-Principal"] = guards.expectedPrincipal;
+  if (guards?.expectedTargetSession) extraHeaders["X-Spawn-Expected-Target-Session"] = guards.expectedTargetSession;
+  return queueMutate(address, signal, (f, h, opts) =>
+    postAgentQueueDispatchWithFetch(f, h, address, request, {
       ...opts,
       ...(Object.keys(extraHeaders).length > 0 ? { extraHeaders } : {}),
     }),
   );
 }
 
-export const patchGlobalAgentQueueItem = (
-  address: string,
-  id: number,
-  text: string,
-  signal?: AbortSignal,
-) =>
-  queueMutate(address, signal, (opts) =>
-    patchAgentQueueItemWithFetch(browserFetch, apiHeaders(), address, id, text, opts),
-  );
+export const patchGlobalAgentQueueItem = (address: string, id: number, text: string, signal?: AbortSignal) =>
+  queueMutate(address, signal, (f, h, o) => patchAgentQueueItemWithFetch(f, h, address, id, text, o));
 
 export const deleteGlobalAgentQueueItem = (address: string, id: number, signal?: AbortSignal) =>
-  queueMutate(address, signal, (opts) =>
-    deleteAgentQueueItemWithFetch(browserFetch, apiHeaders(), address, id, opts),
-  );
+  queueMutate(address, signal, (f, h, o) => deleteAgentQueueItemWithFetch(f, h, address, id, o));
 
-export const postGlobalAgentQueueReorder = (
-  address: string,
-  id: number,
-  beforeId: number | null,
-  signal?: AbortSignal,
-) =>
-  queueMutate(address, signal, (opts) =>
-    postAgentQueueReorderWithFetch(browserFetch, apiHeaders(), address, id, beforeId, opts),
-  );
+export const postGlobalAgentQueueReorder = (address: string, id: number, beforeId: number | null, signal?: AbortSignal) =>
+  queueMutate(address, signal, (f, h, o) => postAgentQueueReorderWithFetch(f, h, address, id, beforeId, o));
 
 export const postGlobalAgentQueuePromote = (
   address: string,
   id: number,
   request: AgentQueuePromoteRequest = {},
   signal?: AbortSignal,
-) =>
-  queueMutate(address, signal, (opts) =>
-    postAgentQueuePromoteWithFetch(browserFetch, apiHeaders(), address, id, request, opts),
-  );
+) => queueMutate(address, signal, (f, h, o) => postAgentQueuePromoteWithFetch(f, h, address, id, request, o));
 
 export const postGlobalAgentQueueRequeue = (address: string, id: number, signal?: AbortSignal) =>
-  queueMutate(address, signal, (opts) =>
-    postAgentQueueRequeueWithFetch(browserFetch, apiHeaders(), address, id, opts),
-  );
+  queueMutate(address, signal, (f, h, o) => postAgentQueueRequeueWithFetch(f, h, address, id, o));
 
 export const postGlobalAgentQueueDrain = (
   address: string,
   request: AgentQueueDrainRequest = {},
   signal?: AbortSignal,
-) =>
-  queueMutate(address, signal, (opts) =>
-    postAgentQueueDrainWithFetch(browserFetch, apiHeaders(), address, request, opts),
-  );
+) => queueMutate(address, signal, (f, h, o) => postAgentQueueDrainWithFetch(f, h, address, request, o));
 
 export async function postGlobalAgentAttachTicket(
   address: string,
   signal?: AbortSignal,
   mode: AttachMode = "observe",
 ): Promise<AttachTicketResponse> {
-  if (!validateTerminalAddress(address))
+  if (!validateTerminalAddress(address)) {
     throw new AttachTicketHttpError(400, `invalid terminal address: ${address}`);
+  }
   const { isCurrent, onUnauthorized } = epochGuards(getAuthEpoch(), signal);
   const check = () => {
-    if (!isCurrent()) throw new DOMException("The operation was aborted.", "AbortError");
+    if (!isCurrent()) throw abortError();
   };
   check();
   const headers = apiHeaders();
@@ -473,15 +409,12 @@ export async function postGlobalAgentAttachTicket(
     if (res.status === 401) onUnauthorized();
     throw new AttachTicketHttpError(
       res.status,
-      detail
-        ? `attach-ticket ${res.status}: ${detail}`
-        : `attach-ticket request failed with status ${res.status}`,
+      detail ? `attach-ticket ${res.status}: ${detail}` : `attach-ticket request failed with status ${res.status}`,
     );
   }
   const body: unknown = await res.json();
   check();
   const parsed = parseAttachTicketResponse(body);
-  if (!parsed)
-    throw new AttachTicketHttpError(502, "attach-ticket response failed strict validation");
+  if (!parsed) throw new AttachTicketHttpError(502, "attach-ticket response failed strict validation");
   return parsed;
 }

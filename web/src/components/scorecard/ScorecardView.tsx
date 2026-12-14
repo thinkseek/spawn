@@ -1,4 +1,4 @@
-import { ChevronRight, Gauge, Info, OctagonAlert, Target } from "lucide-react";
+import { Gauge, Info, OctagonAlert, Target } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { peekApi, readApi } from "../../api";
@@ -34,13 +34,26 @@ import {
   type WindowPreset,
 } from "../../scorecard";
 import { hasSystemFriction } from "../../systemFriction";
-import { ownerRunsTileNote, tileNote, type GateSpending } from "../../scorecardFormat";
+import { ownerRunsTileNote, settlingNote, tileNote, type GateSpending } from "../../scorecardFormat";
 import { SectionLabel } from "../fleet/bits";
-import { Collapsible } from "../missions/parts";
-import { Card, EmptyState, LiveStatus, PageHeader, cx, tr, useLocale, useNow } from "../ui";
+import {
+  Card,
+  CardHeader,
+  EmptyState,
+  FOCUS_RING,
+  FoldSection,
+  LiveStatus,
+  NoticeBanner,
+  PageShell,
+  TD_CLS,
+  TH_CLS,
+  cx,
+  tr,
+  useLocale,
+  useNow,
+} from "../ui";
 import { ViewToggle, useStoredChoice, type ViewOption } from "../ViewToggle";
 import { keptAnswer } from "../../keptAnswer.ts";
-import { settlingNote } from "../../settling.ts";
 import { tokenReachNote } from "../../tokenReach.ts";
 import { CoreLinesSection } from "./CoreLines";
 import { FleetDecisions } from "./FleetDecisions";
@@ -73,9 +86,20 @@ const firstLine = (text: string | null): string | null => {
 
 const missionOption = (id: number, title: string | undefined, locale: Locale): string => {
   const name = tr(locale, `任务 #${id}`, `Mission #${id}`);
-  if (!title) return name;
-  return `${name} — ${title.length > 48 ? `${title.slice(0, 47)}…` : title}`;
+  return title ? `${name} — ${title.length > 48 ? `${title.slice(0, 47)}…` : title}` : name;
 };
+
+function useEpochState<T>(epoch: number, initial: T): [T, (next: T | ((prev: T) => T)) => void] {
+  const [state, setState] = useState<{ epoch: number; value: T }>({ epoch, value: initial });
+  const value = state.epoch === epoch ? state.value : initial;
+  const setValue = (next: T | ((prev: T) => T)) =>
+    setState((prev) => {
+      const cur = prev.epoch === epoch ? prev.value : initial;
+      const val = typeof next === "function" ? (next as (p: T) => T)(cur) : next;
+      return prev.epoch === epoch && Object.is(cur, val) ? prev : { epoch, value: val };
+    });
+  return [value, setValue];
+}
 
 export function ScorecardView({
   missions,
@@ -85,23 +109,16 @@ export function ScorecardView({
   health: FleetHealth | null;
 }) {
   useNow(10_000);
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const [since, chooseSince] = useStoredChoice<WindowPreset>(
     "spawn.scorecard.window",
     WINDOW_PRESETS,
     "7d",
   );
   const resetCount = useStoreResetCount();
-  const [missionState, setMissionState] = useState<{ epoch: number; id: number | null }>({
-    epoch: resetCount,
-    id: null,
-  });
-  const mission = missionState.epoch === resetCount ? missionState.id : null;
-  const setMission = (next: number | null | ((prev: number | null) => number | null)): void =>
-    setMissionState((prev) => ({
-      epoch: resetCount,
-      id: typeof next === "function" ? next(prev.epoch === resetCount ? prev.id : null) : next,
-    }));
+  const [mission, setMission] = useEpochState<number | null>(resetCount, null);
+  const [lastLoaded, setLastLoaded] = useEpochState<Loaded | null>(resetCount, null);
+  const [seen, setSeen] = useEpochState<number[]>(resetCount, []);
 
   const query = { mission, since };
   const scorecard = useStorePoll<Loaded>(
@@ -115,19 +132,10 @@ export function ScorecardView({
       },
     },
   );
-  const [lastLoadedState, setLastLoadedState] = useState<{ epoch: number; value: Loaded } | null>(
-    null,
-  );
   useEffect(() => {
-    if (scorecard.data) setLastLoadedState({ epoch: resetCount, value: scorecard.data });
+    if (scorecard.data) setLastLoaded(scorecard.data);
   }, [scorecard.data, resetCount]);
-  const effectiveLastLoaded =
-    lastLoadedState !== null && lastLoadedState.epoch === resetCount ? lastLoadedState.value : null;
-  const { shown: loaded, refreshing } = keptAnswer(
-    scorecard.data,
-    scorecard.error,
-    effectiveLastLoaded,
-  );
+  const { shown: loaded, refreshing } = keptAnswer(scorecard.data, scorecard.error, lastLoaded);
   const data = loaded?.card ?? null;
 
   const fleetWindow = useStorePoll(
@@ -154,22 +162,17 @@ export function ScorecardView({
     [data, missions, mission],
   );
 
-  const [seenState, setSeenState] = useState<{ epoch: number; ids: number[] }>({
-    epoch: 0,
-    ids: [],
-  });
   useEffect(() => {
     const ids = (data?.scopes ?? [])
       .map((s) => s.mission)
       .filter((id): id is number => id !== null);
     if (ids.length === 0) return;
-    setSeenState((cur) => {
-      if (cur.epoch !== resetCount) return { epoch: resetCount, ids };
-      const merged = new Set([...cur.ids, ...ids]);
-      return merged.size === cur.ids.length ? cur : { epoch: resetCount, ids: [...merged] };
+    setSeen((cur) => {
+      const merged = new Set([...cur, ...ids]);
+      return merged.size === cur.length ? cur : [...merged];
     });
   }, [data, resetCount]);
-  const seen = seenState.epoch === resetCount ? seenState.ids : [];
+
   const choices = useMemo(() => {
     const ids = new Set<number>([...seen, ...titles.keys()]);
     if (mission !== null) ids.add(mission);
@@ -177,88 +180,68 @@ export function ScorecardView({
   }, [seen, titles, mission]);
 
   return (
-    <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
-      <PageHeader
-        title={
-          <h1 className="truncate text-body font-semibold text-foreground">
-            {tr(locale, "评分卡", "Scorecard")}
-          </h1>
-        }
-      >
-        <ViewToggle
-          label={tr(locale, "时间窗", "Window")}
-          options={WINDOW_OPTIONS}
-          value={since}
-          onChange={chooseSince}
-        />
-        <ScopeSelect
-          value={mission}
-          onChange={setMission}
-          choices={choices}
-          titles={titles}
-          className="hidden h-7 max-w-56 sm:block"
-        />
-        <LiveStatus
-          error={scorecard.error}
-          label={
-            refreshing
-              ? tr(locale, "更新中…", "Updating…")
-              : loaded
-                ? `${tr(locale, "更新于", "Updated")} ${relativeTime(loaded.at_ms, locale)}`
-                : tr(locale, "连接中", "Connecting")
-          }
-        />
-      </PageHeader>
-
+    <PageShell
+      repeatsNav={false}
+      title={
+        <h1 className="truncate text-body font-semibold text-foreground">
+          {t("评分卡", "Scorecard")}
+        </h1>
+      }
+      actions={
+        <>
+          <ViewToggle label={t("时间窗", "Window")} options={WINDOW_OPTIONS} value={since} onChange={chooseSince} />
+          <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="hidden h-7 max-w-56 sm:block" />
+          <LiveStatus
+            error={scorecard.error}
+            label={
+              refreshing
+                ? t("更新中…", "Updating…")
+                : loaded
+                  ? `${t("更新于", "Updated")} ${relativeTime(loaded.at_ms, locale)}`
+                  : t("连接中", "Connecting")
+            }
+          />
+        </>
+      }
+      bodyClassName="flex flex-col overflow-hidden"
+    >
       <div className="flex shrink-0 items-center gap-2 border-b border-surface-border px-3 py-2 sm:hidden">
-        <span className="text-caption text-muted-foreground">{tr(locale, "作用域", "Scope")}</span>
-        <ScopeSelect
-          value={mission}
-          onChange={setMission}
-          choices={choices}
-          titles={titles}
-          className="h-7 min-w-0 flex-1"
-        />
+        <span className="text-caption text-muted-foreground">{t("作用域", "Scope")}</span>
+        <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-7 min-w-0 flex-1" />
       </div>
 
       {!data ? (
         <div className="grid flex-1 place-items-center px-6 text-center">
           <p className="max-w-xl text-caption text-faint-foreground">
             {scorecard.error
-              ? `${tr(locale, "评分卡加载失败：", "Could not load the scorecard: ")}${scorecard.error}`
-              : tr(locale, "正在加载评分卡…", "Loading the scorecard…")}
+              ? `${t("评分卡加载失败：", "Could not load the scorecard: ")}${scorecard.error}`
+              : t("正在加载评分卡…", "Loading the scorecard…")}
           </p>
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex max-w-[1600px] flex-col gap-5 p-4 sm:p-6">
             {scorecard.error && (
-              <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-fail-tint px-3 py-2">
-                <OctagonAlert size={14} className="mt-0.5 shrink-0 text-destructive" />
-                <div className="min-w-0 text-label">
+              <NoticeBanner tone="fail" icon={<OctagonAlert size={14} className="text-destructive" />}>
+                <div className="text-label">
                   <span className="font-medium text-destructive">
-                    {tr(locale, "最近一次刷新失败", "The last refresh failed")}
+                    {t("最近一次刷新失败", "The last refresh failed")}
                   </span>
                   <span className="text-foreground/85"> — {scorecard.error}</span>
                   <div className="text-caption text-muted-foreground">
-                    {tr(locale, "显示的是", "Showing the answer from")}{" "}
-                    {relativeTime(loaded?.at_ms, locale)}
-                    {tr(locale, "的结果。", ".")}
+                    {t("显示的是", "Showing the answer from")} {relativeTime(loaded?.at_ms, locale)}
+                    {t("的结果。", ".")}
                   </div>
                 </div>
-              </div>
+              </NoticeBanner>
             )}
             <WindowNotes card={data} />
             {scopes.length === 0 ? (
               <Card>
                 <EmptyState
                   icon={<Gauge size={20} />}
-                  title={tr(locale, "暂无可评分数据", "Nothing to score")}
-                  hint={tr(
-                    locale,
-                    "此时间窗内没有舰队或任务数据。",
-                    "No fleet or mission scope in this window.",
-                  )}
+                  title={t("暂无可评分数据", "Nothing to score")}
+                  hint={t("此时间窗内没有舰队或任务数据。", "No fleet or mission scope in this window.")}
                 />
               </Card>
             ) : (
@@ -283,40 +266,33 @@ export function ScorecardView({
           </div>
         </div>
       )}
-    </main>
+    </PageShell>
   );
 }
 
-function ScopeSelect({
-  value,
-  onChange,
-  choices,
-  titles,
-  className,
-}: {
+function ScopeSelect(p: {
   value: number | null;
   onChange: (mission: number | null) => void;
   choices: number[];
   titles: Map<number, string>;
   className?: string;
 }) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   return (
     <select
-      aria-label={tr(locale, "作用域", "Scope")}
-      value={value === null ? "" : String(value)}
-      onChange={(e) => onChange(e.target.value === "" ? null : Number(e.target.value))}
+      aria-label={t("作用域", "Scope")}
+      value={p.value === null ? "" : String(p.value)}
+      onChange={(e) => p.onChange(e.target.value === "" ? null : Number(e.target.value))}
       className={cx(
-        "truncate rounded-md border border-surface-border bg-surface px-2 text-caption " +
-          "font-medium text-foreground transition-colors hover:border-border-strong " +
-          "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-        className,
+        "truncate rounded-md border border-surface-border bg-surface px-2 text-caption font-medium text-foreground transition-colors hover:border-border-strong",
+        FOCUS_RING,
+        p.className,
       )}
     >
-      <option value="">{tr(locale, "全部作用域", "All scopes")}</option>
-      {choices.map((id) => (
+      <option value="">{t("全部作用域", "All scopes")}</option>
+      {p.choices.map((id) => (
         <option key={id} value={String(id)}>
-          {missionOption(id, titles.get(id), locale)}
+          {missionOption(id, p.titles.get(id), locale)}
         </option>
       ))}
     </select>
@@ -330,36 +306,29 @@ function WindowNotes({ card }: { card: Scorecard }) {
   );
   if (notes.length === 0) return null;
   return (
-    <div
+    <NoticeBanner
+      tone="idle"
       role="note"
-      className="flex min-w-0 items-start gap-2 rounded-md border border-surface-border bg-surface px-3 py-2 text-caption text-muted-foreground"
+      icon={<Info size={14} aria-hidden="true" className="text-faint-foreground" />}
+      className="bg-surface text-muted-foreground"
     >
-      <Info size={14} aria-hidden="true" className="mt-0.5 shrink-0 text-faint-foreground" />
-      <div className="min-w-0 space-y-0.5 break-words">
+      <div className="space-y-0.5 break-words">
         {notes.map((n) => (
           <p key={n}>{n}</p>
         ))}
       </div>
-    </div>
+    </NoticeBanner>
   );
 }
 
-function QuietScopes({
-  scopes,
-  window,
-  titles,
-}: {
-  scopes: ScorecardScope[];
-  window: WindowPreset;
-  titles: Map<number, string>;
-}) {
-  const { locale } = useLocale();
-  if (scopes.length === 0) return null;
+function QuietScopes(p: { scopes: ScorecardScope[]; window: WindowPreset; titles: Map<number, string> }) {
+  const { locale, t } = useLocale();
+  if (p.scopes.length === 0) return null;
   return (
     <Card className="min-w-0">
       <ul className="divide-y divide-surface-border">
-        {scopes.map((scope, index) => {
-          const title = scope.mission === null ? null : titles.get(scope.mission);
+        {p.scopes.map((scope, index) => {
+          const title = scope.mission === null ? null : p.titles.get(scope.mission);
           return (
             <li
               key={`${scope.mission ?? "all"}-${index}`}
@@ -367,8 +336,7 @@ function QuietScopes({
             >
               <Target size={13} aria-hidden="true" className="shrink-0 text-faint-foreground" />
               <span className="shrink-0 font-medium text-muted-foreground">
-                {scopeLabel(scope, locale)} ·{" "}
-                {tr(locale, `${window} 内无落地`, `no landings in ${window}`)}
+                {scopeLabel(scope, locale)} · {t(`${p.window} 内无落地`, `no landings in ${p.window}`)}
               </span>
               {title && (
                 <span className="min-w-0 truncate text-faint-foreground" title={title}>
@@ -383,51 +351,42 @@ function QuietScopes({
   );
 }
 
-function ScopeCard({
-  scope,
-  minN,
-  title,
-  sinceMs,
-  ownerRunsFromMs,
-}: {
+function ScopeCard(p: {
   scope: ScorecardScope;
   minN: number;
   title: string | null;
   sinceMs: number | null;
   ownerRunsFromMs: number | null | undefined;
 }) {
-  const { locale } = useLocale();
+  const { scope, minN, title } = p;
+  const { locale, t } = useLocale();
   const landings = scope.dimensions.throughput.n;
   return (
     <Card className="min-w-0">
-      <header className="flex min-w-0 flex-wrap items-center gap-2 border-b border-surface-border px-4 py-2.5">
-        <span className="flex shrink-0 text-faint-foreground">
-          {scope.scope === "fleet" ? <Gauge size={14} /> : <Target size={14} />}
-        </span>
-        <h2 className="text-label font-semibold text-foreground">{scopeLabel(scope, locale)}</h2>
-        {title && (
-          <span
-            className="min-w-0 flex-1 truncate text-caption text-muted-foreground"
-            title={title}
-          >
-            {title}
-          </span>
-        )}
-        <span className="tnum ml-auto text-caption text-muted-foreground">
-          {landings} {nUnit("throughput", landings, locale)}
-        </span>
-      </header>
-      <div
-        data-sc-kpi-grid
-        className="grid grid-cols-2 gap-3 p-4 sm:gap-4 lg:grid-cols-3 [&>*]:min-w-0"
-      >
+      <CardHeader
+        icon={scope.scope === "fleet" ? <Gauge size={14} /> : <Target size={14} />}
+        title={scopeLabel(scope, locale)}
+        meta={
+          <>
+            {title && (
+              <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground" title={title}>
+                {title}
+              </span>
+            )}
+            <span className="tnum ml-auto text-caption text-muted-foreground">
+              {landings} {nUnit("throughput", landings, locale)}
+            </span>
+          </>
+        }
+      />
+      <div data-sc-kpi-grid className="grid grid-cols-2 gap-3 p-4 sm:gap-4 lg:grid-cols-3 [&>*]:min-w-0">
         {DIMENSION_KEYS.map((key) => (
           <DimensionTile
             key={key}
             dimKey={key}
             dimensions={scope.dimensions}
             minN={minN}
-            ownerNote={ownerRunsTileNote(key, sinceMs, ownerRunsFromMs, locale)}
+            ownerNote={ownerRunsTileNote(key, p.sinceMs, p.ownerRunsFromMs, locale)}
           />
         ))}
       </div>
@@ -438,33 +397,25 @@ function ScopeCard({
       )}
       <div className="border-t border-surface-border px-4 py-3">
         {scope.days.length === 0 ? (
-          <SectionLabel>
-            {tr(locale, "按天 · 此时间窗无数据", "Per day · no days in this window")}
-          </SectionLabel>
+          <SectionLabel>{t("按天 · 此时间窗无数据", "Per day · no days in this window")}</SectionLabel>
         ) : (
-          <Collapsible
-            label={`${tr(locale, "按天（UTC）", "Per day (UTC)")} · ${scope.days.length}`}
-          >
+          <FoldSection boxed title={`${t("按天（UTC）", "Per day (UTC)")} · ${scope.days.length}`}>
             <DaysTable days={scope.days} minN={minN} />
-          </Collapsible>
+          </FoldSection>
         )}
       </div>
     </Card>
   );
 }
 
-function DimensionTile({
-  dimKey,
-  dimensions,
-  minN,
-  ownerNote,
-}: {
+function DimensionTile(p: {
   dimKey: DimensionKey;
   dimensions: Dimensions;
   minN: number;
   ownerNote: string | null;
 }) {
-  const { locale } = useLocale();
+  const { dimKey, dimensions, minN, ownerNote } = p;
+  const { locale, t } = useLocale();
   const dimension = dimensions[dimKey];
   const info = DIMENSION_INFO[dimKey];
   const label = say(locale, info.label);
@@ -485,7 +436,7 @@ function DimensionTile({
         </div>
         {mark && (
           <span
-            title={`${mark.label}${dimension.previous === null ? "" : ` (${tr(locale, "上一窗口", "previous")} ${previous})`}`}
+            title={`${mark.label}${dimension.previous === null ? "" : ` (${t("上一窗口", "previous")} ${previous})`}`}
             className={cx(
               "inline-flex h-5 shrink-0 items-center gap-0.5 rounded-md px-1.5 text-micro font-medium ring-1 ring-inset",
               TONE_STYLE[mark.tone],
@@ -521,7 +472,7 @@ function DimensionTile({
         </span>
         {dimension.previous !== null && (
           <span className="tnum min-w-0 truncate">
-            {tr(locale, "上一窗口", "prev")}{" "}
+            {t("上一窗口", "prev")}{" "}
             <span
               className="text-muted-foreground"
               title={rawTitle(dimKey, dimension.previous) || undefined}
@@ -536,41 +487,24 @@ function DimensionTile({
           {ownerNote}
         </p>
       )}
-      <details className="group min-w-0 border-t border-surface-border pt-1.5">
-        <summary className="flex cursor-pointer list-none items-center gap-1 text-micro text-faint-foreground select-none hover:text-muted-foreground [&::-webkit-details-marker]:hidden">
-          <ChevronRight
-            size={11}
-            aria-hidden="true"
-            className="transition-transform group-open:rotate-90"
-          />
-          {tr(locale, "构成", "Breakdown")}
-        </summary>
-        <div className="mt-1 space-y-1.5">
+      <FoldSection title={t("构成", "Breakdown")} className="border-t border-surface-border pt-1.5">
+        <div className="space-y-1.5">
           {groups.map((g, i) => (
             <div key={g.title ?? `own-${i}`}>
               {g.title && <div className="text-micro text-faint-foreground">{g.title}</div>}
               {g.parts.length === 0 ? (
-                <p className="text-micro text-faint-foreground">{tr(locale, "无", "none")}</p>
+                <p className="text-micro text-faint-foreground">{t("无", "none")}</p>
               ) : (
                 <dl className="space-y-px">
                   {g.parts.map((p) => (
                     <div
                       key={p.label}
-                      className={cx(
-                        "flex min-w-0 flex-wrap items-baseline gap-x-2 text-caption",
-                        g.title && "pl-2",
-                      )}
+                      className={cx("flex min-w-0 flex-wrap items-baseline gap-x-2 text-caption", g.title && "pl-2")}
                     >
-                      <dt
-                        className="max-w-full shrink-0 truncate text-muted-foreground"
-                        title={p.title ?? p.label}
-                      >
+                      <dt className="max-w-full shrink-0 truncate text-muted-foreground" title={p.title ?? p.label}>
                         {p.label}
                       </dt>
-                      <dd
-                        className="tnum ml-auto min-w-0 max-w-full truncate text-right text-foreground"
-                        title={p.title}
-                      >
+                      <dd className="tnum ml-auto min-w-0 max-w-full truncate text-right text-foreground" title={p.title}>
                         {p.value}
                       </dd>
                     </div>
@@ -580,28 +514,28 @@ function DimensionTile({
             </div>
           ))}
         </div>
-      </details>
+      </FoldSection>
     </section>
   );
 }
 
 function DaysTable({ days, minN }: { days: ScorecardDay[]; minN: number }) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   return (
     <div className="-mx-3 -my-2">
       <div className="overflow-x-auto">
         <table className="tnum w-full min-w-[760px] border-collapse text-caption">
           <thead>
-            <tr className="border-b border-surface-border text-micro text-faint-foreground">
-              <th scope="col" className="px-3 py-1.5 text-left font-medium">
-                {tr(locale, "日期", "Day")}
+            <tr className="border-b border-surface-border">
+              <th scope="col" className={cx(TH_CLS, "text-left")}>
+                {t("日期", "Day")}
               </th>
               {DIMENSION_KEYS.map((key) => (
                 <th
                   key={key}
                   scope="col"
                   title={`${say(locale, DIMENSION_INFO[key].label)}: ${say(locale, DIMENSION_INFO[key].unit)}`}
-                  className="px-3 py-1.5 text-right font-medium whitespace-nowrap"
+                  className={cx(TH_CLS, "text-right whitespace-nowrap")}
                 >
                   {say(locale, DIMENSION_INFO[key].label)}
                 </th>
@@ -613,7 +547,7 @@ function DaysTable({ days, minN }: { days: ScorecardDay[]; minN: number }) {
               <tr key={day.day || `index-${i}`} className="hover:bg-surface-hover/50">
                 <th
                   scope="row"
-                  className="px-3 py-1.5 text-left font-mono font-normal whitespace-nowrap text-muted-foreground"
+                  className={cx(TD_CLS, "text-left font-mono font-normal whitespace-nowrap text-muted-foreground")}
                 >
                   {day.day || "—"}
                 </th>
@@ -624,16 +558,14 @@ function DaysTable({ days, minN }: { days: ScorecardDay[]; minN: number }) {
                       key={key}
                       title={cell.title}
                       className={cx(
-                        "px-3 py-1.5 text-right whitespace-nowrap",
+                        TD_CLS,
+                        "text-right whitespace-nowrap",
                         cell.enough ? "text-foreground" : "text-faint-foreground",
                       )}
                     >
                       {cell.text}
                       {!cell.enough && (
-                        <span className="sr-only">
-                          {" "}
-                          {tr(locale, "数据不足", "not enough data")}
-                        </span>
+                        <span className="sr-only"> {t("数据不足", "not enough data")}</span>
                       )}
                     </td>
                   );
@@ -644,8 +576,7 @@ function DaysTable({ days, minN }: { days: ScorecardDay[]; minN: number }) {
         </table>
       </div>
       <p className="border-t border-surface-border px-3 py-1.5 text-micro text-faint-foreground">
-        {tr(
-          locale,
+        {t(
           `— 表示当天数据不足（少于 ${minN}）；悬停单元格查看原始值与 n。`,
           `— not enough data that day (fewer than ${minN}); hover a cell for its raw value and n.`,
         )}

@@ -1,5 +1,5 @@
 import { Eye, EyeOff, Laptop, LockKeyhole, Orbit } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
 
 import {
   bindDeviceCookieWithToken,
@@ -14,9 +14,39 @@ import {
   shouldCompleteGateVerify,
   suggestDefaultDeviceLabel,
 } from "../deviceAuth";
+import { useMountedRef } from "../hooks/useCommon";
 import type { AuthPromptReason } from "../token";
 import { LocaleSwitch, ThemeSwitch } from "./Sidebar";
-import { FOCUS_RING, cx, tr, useLocale } from "./ui";
+import {
+  BTN_PRIMARY,
+  BTN_SUBTLE,
+  FIELD_INPUT,
+  FOCUS_RING,
+  NoticeBanner,
+  cx,
+  useLocale,
+} from "./ui";
+
+export function AuthGateShell(p: { maxWidth?: string; ariaLabelledBy?: string; children: ReactNode }) {
+  return (
+    <div className="h-dvh w-full overflow-y-auto bg-page-canvas text-label text-foreground">
+      <div className="flex min-h-full flex-col">
+        <header className="flex shrink-0 items-center justify-end gap-2 px-4 pt-3 sm:px-6 sm:pt-4">
+          <LocaleSwitch compact />
+          <ThemeSwitch />
+        </header>
+        <main className="flex flex-1 items-center justify-center px-4 py-4 sm:px-6">
+          <section
+            aria-labelledby={p.ariaLabelledBy}
+            className={cx("w-full rounded-card bg-surface p-6 shadow-card sm:p-7", p.maxWidth ?? "max-w-[420px]")}
+          >
+            {p.children}
+          </section>
+        </main>
+      </div>
+    </div>
+  );
+}
 
 interface TokenGateProps {
   reason: AuthPromptReason;
@@ -26,17 +56,12 @@ interface TokenGateProps {
   onClearStoredAndRetry: () => Promise<boolean>;
 }
 
-export function TokenGate({
-  reason,
-  problem,
-  hasStoredToken,
-  onAuthenticated,
-  onClearStoredAndRetry,
-}: TokenGateProps) {
-  const { locale } = useLocale();
-  const inputId = useId(),
-    rememberId = useId(),
-    deviceLabelId = useId();
+export function TokenGate(p: TokenGateProps) {
+  const { reason, problem, hasStoredToken, onAuthenticated, onClearStoredAndRetry } = p;
+  const { t } = useLocale();
+  const inputId = useId();
+  const rememberId = useId();
+  const deviceLabelId = useId();
   const [token, setToken] = useState("");
   const [rememberDevice, setRememberDevice] = useState(true);
   const [deviceLabel, setDeviceLabel] = useState("");
@@ -45,13 +70,7 @@ export function TokenGate({
   const [clearing, setClearing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [clearedNote, setClearedNote] = useState<string | null>(null);
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const mountedRef = useMountedRef();
   const host = typeof window !== "undefined" ? window.location.host : "";
   const defaultDeviceName = useMemo(
     () => suggestDefaultDeviceLabel(typeof navigator !== "undefined" ? navigator.userAgent : null),
@@ -60,17 +79,12 @@ export function TokenGate({
 
   const reasonNotice =
     reason === "rejected_token"
-      ? tr(
-          locale,
+      ? t(
           "当前保存的凭据无效、已过期或已被吊销，请重新输入。",
           "Saved credentials are invalid, expired, or revoked. Please sign in again.",
         )
       : reason === "invalid_token"
-        ? tr(
-            locale,
-            "令牌格式不正确，请重新输入。",
-            "That token doesn't look right. Please enter it again.",
-          )
+        ? t("令牌格式不正确，请重新输入。", "That token doesn't look right. Please enter it again.")
         : null;
   const statusNote = error ?? clearedNote ?? reasonNotice ?? problem;
 
@@ -80,75 +94,57 @@ export function TokenGate({
     setBusy(true);
     setError(null);
     setClearedNote(null);
-    let stepEpoch = getAuthEpoch(),
-      stepSync = getAuthSyncEpoch();
+    let stepEpoch = getAuthEpoch();
+    let stepSync = getAuthSyncEpoch();
     try {
       if (rememberDevice) {
-        const epochBeforeBind = stepEpoch,
-          syncBeforeBind = stepSync;
+        const epochBeforeBind = stepEpoch;
+        const syncBeforeBind = stepSync;
         const bind = await bindDeviceCookieWithToken(token, {
           label: deviceLabel.trim() || undefined,
         });
-        if (!mountedRef.current) return;
-        let fallBackToBearer = false;
-        switch (bind.kind) {
-          case "stale":
-            return;
-          case "bound": {
-            if (
-              !shouldCompleteGateBind(
-                bind,
-                epochBeforeBind,
-                getAuthEpoch(),
-                syncBeforeBind,
-                getAuthSyncEpoch(),
-              )
+        if (!mountedRef.current || bind.kind === "stale") return;
+        if (bind.kind === "bound") {
+          if (
+            !shouldCompleteGateBind(
+              bind,
+              epochBeforeBind,
+              getAuthEpoch(),
+              syncBeforeBind,
+              getAuthSyncEpoch(),
             )
-              return;
-            const epochBeforeClear = getAuthEpoch(),
-              syncBeforeClear = getAuthSyncEpoch();
-            setServeToken(null, { keepLive: true });
-            if (
-              getServeToken() !== null ||
-              getAuthEpoch() !== epochBeforeClear + 1 ||
-              getAuthSyncEpoch() !== syncBeforeClear
-            )
-              return;
-            setToken("");
-            onAuthenticated();
+          ) {
             return;
           }
-          case "cookie_not_kept":
-            if (getAuthEpoch() !== epochBeforeBind || getAuthSyncEpoch() !== syncBeforeBind) return;
-            fallBackToBearer = true;
-            break;
-          case "refused":
-            if (getAuthEpoch() !== epochBeforeBind || getAuthSyncEpoch() !== syncBeforeBind) return;
-            if (bind.status === 401) {
-              setError(
-                tr(
-                  locale,
-                  "令牌无效或已过期，请核对后重试。",
-                  "Token rejected or expired. Please check and try again.",
-                ),
-              );
-              return;
-            }
-            if (bind.status === 400) {
-              setError(bind.message);
-              return;
-            }
-            fallBackToBearer = true;
-            break;
+          const epochBeforeClear = getAuthEpoch();
+          const syncBeforeClear = getAuthSyncEpoch();
+          setServeToken(null, { keepLive: true });
+          if (
+            getServeToken() !== null ||
+            getAuthEpoch() !== epochBeforeClear + 1 ||
+            getAuthSyncEpoch() !== syncBeforeClear
+          ) {
+            return;
+          }
+          setToken("");
+          onAuthenticated();
+          return;
         }
-        if (!fallBackToBearer) return;
+        if (getAuthEpoch() !== epochBeforeBind || getAuthSyncEpoch() !== syncBeforeBind) return;
+        if (bind.kind === "refused" && (bind.status === 401 || bind.status === 400)) {
+          setError(
+            bind.status === 401
+              ? t("令牌无效或已过期，请核对后重试。", "Token rejected or expired. Please check and try again.")
+              : bind.message,
+          );
+          return;
+        }
       }
 
       const epochBeforeVerify = (stepEpoch = getAuthEpoch());
       const syncBeforeVerify = (stepSync = getAuthSyncEpoch());
       const verdict = await verifyAndApplyToken(token);
-      if (!mountedRef.current) return;
-      if (verdict.kind === "stale") return;
+      if (!mountedRef.current || verdict.kind === "stale") return;
       if (verdict.kind === "applied") {
         if (
           !shouldCompleteGateVerify(
@@ -158,8 +154,9 @@ export function TokenGate({
             syncBeforeVerify,
             getAuthSyncEpoch(),
           )
-        )
+        ) {
           return;
+        }
         setToken("");
         onAuthenticated();
         return;
@@ -171,7 +168,7 @@ export function TokenGate({
         setError(
           cause instanceof Error
             ? cause.message
-            : tr(locale, "登录请求失败，请稍后重试。", "Sign-in request failed; try again."),
+            : t("登录请求失败，请稍后重试。", "Sign-in request failed; try again."),
         );
       }
     } finally {
@@ -189,8 +186,7 @@ export function TokenGate({
       const stillNeedsToken = await onClearStoredAndRetry();
       if (mountedRef.current && stillNeedsToken) {
         setClearedNote(
-          tr(
-            locale,
+          t(
             "已清除保存的令牌；服务端仍需要有效令牌。",
             "Saved token cleared; the server still needs a valid token.",
           ),
@@ -201,19 +197,11 @@ export function TokenGate({
     }
   };
 
+  const toggleTip = visible ? t("隐藏令牌", "Hide token") : t("显示令牌", "Show token");
+
   return (
-    <div className="h-dvh w-full overflow-y-auto bg-page-canvas text-label text-foreground">
-      <div className="flex min-h-full flex-col">
-        <header className="flex shrink-0 items-center justify-end gap-2 px-4 pt-3 sm:px-6 sm:pt-4">
-          <LocaleSwitch compact />
-          <ThemeSwitch />
-        </header>
-        <main className="flex flex-1 items-center justify-center px-4 py-4 sm:px-6">
-          <section
-            aria-labelledby="token-gate-title"
-            className="w-full max-w-[420px] rounded-card bg-surface p-6 shadow-card sm:p-7"
-          >
-            <div className="flex items-center gap-3">
+    <AuthGateShell ariaLabelledBy="token-gate-title">
+      <div className="flex items-center gap-3">
               <span className="grid size-9 shrink-0 place-items-center rounded-control border border-border-strong bg-inset text-foreground">
                 <Orbit size={18} strokeWidth={2} />
               </span>
@@ -229,7 +217,7 @@ export function TokenGate({
                   )}
                 </div>
                 <p className="mt-0.5 text-caption text-muted-foreground">
-                  {tr(locale, "输入访问令牌或配对令牌", "Enter an access token or a pairing token")}
+                  {t("输入访问令牌或配对令牌", "Enter an access token or a pairing token")}
                 </p>
               </div>
             </div>
@@ -238,7 +226,7 @@ export function TokenGate({
               id="token-gate-title"
               className="mt-5 text-title font-semibold tracking-tight text-foreground"
             >
-              {tr(locale, "登录 Spawn 控制台", "Sign in to Spawn")}
+              {t("登录 Spawn 控制台", "Sign in to Spawn")}
             </h1>
 
             <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-4">
@@ -248,9 +236,15 @@ export function TokenGate({
                   className="mb-1.5 flex items-center gap-1.5 text-caption font-medium text-muted-foreground"
                 >
                   <LockKeyhole size={12} aria-hidden="true" />
-                  {tr(locale, "访问令牌", "Access token")}
+                  {t("访问令牌", "Access token")}
                 </label>
-                <div className="relative flex items-center rounded-control bg-inset shadow-inset-field ring-1 ring-inset ring-line transition-[background-color,box-shadow] focus-within:bg-surface focus-within:shadow-raised focus-within:ring-ring">
+                <div
+                  className={cx(
+                    "relative flex items-center rounded-control bg-inset shadow-inset-field ring-1",
+                    "ring-inset ring-line transition-[background-color,box-shadow]",
+                    "focus-within:bg-surface focus-within:shadow-raised focus-within:ring-ring",
+                  )}
+                >
                   <input
                     id={inputId}
                     type={visible ? "text" : "password"}
@@ -261,36 +255,24 @@ export function TokenGate({
                     autoCapitalize="off"
                     autoCorrect="off"
                     spellCheck={false}
-                    placeholder={tr(
-                      locale,
-                      "粘贴访问令牌或配对令牌",
-                      "Paste an access or pairing token",
-                    )}
+                    placeholder={t("粘贴访问令牌或配对令牌", "Paste an access or pairing token")}
                     onChange={(e) => {
                       setToken(e.target.value);
                       if (error) setError(null);
                     }}
-                    className={[
+                    className={cx(
                       "h-11 w-full min-w-0 bg-transparent pr-10 pl-3 font-mono text-body text-foreground",
-                      "placeholder:font-sans placeholder:text-faint-foreground focus:outline-none",
-                      "disabled:cursor-not-allowed",
-                    ].join(" ")}
+                      "placeholder:font-sans placeholder:text-faint-foreground focus:outline-none disabled:cursor-not-allowed",
+                    )}
                   />
                   <button
                     type="button"
                     onClick={() => setVisible((v) => !v)}
-                    aria-label={
-                      visible
-                        ? tr(locale, "隐藏令牌", "Hide token")
-                        : tr(locale, "显示令牌", "Show token")
-                    }
-                    title={
-                      visible
-                        ? tr(locale, "隐藏令牌", "Hide token")
-                        : tr(locale, "显示令牌", "Show token")
-                    }
+                    aria-label={toggleTip}
+                    title={toggleTip}
                     className={cx(
-                      "absolute right-1.5 grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                      "absolute right-1.5 grid size-8 place-items-center rounded-md text-muted-foreground",
+                      "hover:bg-surface-hover hover:text-foreground",
                       FOCUS_RING,
                     )}
                   >
@@ -314,11 +296,10 @@ export function TokenGate({
                   />
                   <span className="min-w-0">
                     <span className="block text-label font-medium text-foreground">
-                      {tr(locale, "记住此设备", "Remember this device")}
+                      {t("记住此设备", "Remember this device")}
                     </span>
                     <span className="mt-0.5 block text-caption text-muted-foreground">
-                      {tr(
-                        locale,
+                      {t(
                         "下次免密访问；可随时在「设备与访问」中吊销。",
                         "Sign in without a token next time; revoke it any time under Devices & access.",
                       )}
@@ -333,7 +314,7 @@ export function TokenGate({
                       className="mb-1 flex items-center gap-1.5 text-caption font-medium text-muted-foreground"
                     >
                       <Laptop size={12} aria-hidden="true" />
-                      {tr(locale, "设备名称（可选）", "Device name (optional)")}
+                      {t("设备名称（可选）", "Device name (optional)")}
                     </label>
                     <input
                       id={deviceLabelId}
@@ -343,41 +324,27 @@ export function TokenGate({
                       disabled={busy || clearing}
                       placeholder={defaultDeviceName}
                       onChange={(e) => setDeviceLabel(e.target.value)}
-                      className={[
-                        "h-9 w-full rounded-control bg-surface px-2.5 text-label text-foreground",
-                        "shadow-inset-field ring-1 ring-inset ring-line placeholder:text-faint-foreground",
-                        "focus:ring-ring focus:outline-none disabled:cursor-not-allowed",
-                      ].join(" ")}
+                      className={cx(FIELD_INPUT, "h-9 w-full disabled:cursor-not-allowed")}
                     />
                   </div>
                 )}
               </div>
 
               {statusNote && (
-                <p
+                <NoticeBanner
+                  tone={error || reason === "rejected_token" ? "fail" : "warn"}
                   role={error || problem ? "alert" : "status"}
-                  className={cx(
-                    "rounded-control px-3 py-2 text-caption",
-                    error || reason === "rejected_token"
-                      ? "bg-fail-tint text-destructive"
-                      : "bg-wait-tint text-warning",
-                  )}
                 >
                   {statusNote}
-                </p>
+                </NoticeBanner>
               )}
 
               <button
                 type="submit"
                 disabled={busy || clearing}
-                className={cx(
-                  "inline-flex h-11 w-full items-center justify-center rounded-control bg-primary px-4 " +
-                    "text-body font-semibold text-primary-foreground shadow-btn transition-opacity " +
-                    "hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50",
-                  FOCUS_RING,
-                )}
+                className={cx(BTN_PRIMARY, "h-11 w-full px-4 text-body", FOCUS_RING)}
               >
-                {busy ? tr(locale, "正在验证…", "Verifying…") : tr(locale, "登录", "Sign in")}
+                {busy ? t("正在验证…", "Verifying…") : t("登录", "Sign in")}
               </button>
 
               {hasStoredToken && (
@@ -386,30 +353,24 @@ export function TokenGate({
                   disabled={busy || clearing}
                   onClick={() => void handleClearAndRetry()}
                   className={cx(
-                    "inline-flex h-11 w-full items-center justify-center rounded-control bg-inset px-4 " +
-                      "text-caption font-medium text-muted-foreground shadow-hairline transition-colors " +
-                      "hover:bg-surface-hover hover:text-foreground disabled:cursor-not-allowed " +
-                      "disabled:opacity-50",
+                    BTN_SUBTLE,
+                    "h-11 w-full justify-center bg-inset px-4 disabled:cursor-not-allowed disabled:opacity-50",
                     FOCUS_RING,
                   )}
                 >
                   {clearing
-                    ? tr(locale, "正在清除…", "Clearing…")
-                    : tr(locale, "清除已保存的令牌并重试", "Clear saved token and retry")}
+                    ? t("正在清除…", "Clearing…")
+                    : t("清除已保存的令牌并重试", "Clear saved token and retry")}
                 </button>
               )}
             </form>
 
             <p className="mt-4 text-caption leading-relaxed text-faint-foreground">
-              {tr(
-                locale,
+              {t(
                 "令牌在服务端 spawn.env 的 SPAWN_SERVE_TOKEN 中；也可在已登录设备的「设备与访问」里生成配对链接。",
                 "The token is SPAWN_SERVE_TOKEN in the server's spawn.env; or create a pairing link under Devices & access on a signed-in device.",
               )}
             </p>
-          </section>
-        </main>
-      </div>
-    </div>
+    </AuthGateShell>
   );
 }

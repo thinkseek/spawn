@@ -34,12 +34,7 @@ export function useStoredChoice<T extends string>(
   return [value, choose];
 }
 
-export function ViewToggle<T extends string>({
-  label,
-  options,
-  value,
-  onChange,
-}: {
+export function ViewToggle<T extends string>(p: {
   label: string;
   options: ReadonlyArray<ViewOption<T>>;
   value: T;
@@ -48,19 +43,19 @@ export function ViewToggle<T extends string>({
   return (
     <div
       role="radiogroup"
-      aria-label={label}
+      aria-label={p.label}
       className="inline-flex shrink-0 items-center rounded-md bg-muted p-0.5"
     >
-      {options.map((option) => (
+      {p.options.map((option) => (
         <button
           key={option.id}
           type="button"
           role="radio"
-          aria-checked={value === option.id}
-          onClick={() => onChange(option.id)}
+          aria-checked={p.value === option.id}
+          onClick={() => p.onChange(option.id)}
           className={cx(
             "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2 text-caption font-medium transition-colors",
-            value === option.id
+            p.value === option.id
               ? "bg-surface-selected text-foreground shadow-[var(--surface-shadow)]"
               : "text-muted-foreground hover:text-foreground",
           )}

@@ -1,7 +1,15 @@
 // Pure sequential Step-Stream derivation from `/api/sessions/<id>` timeline events.
 import type { TimelineEvent } from "./api.ts";
 import { commandSummary } from "./commands.ts";
-import { deriveTrace, type KnownCommand, type KnownExecution, type Span } from "./trace.ts";
+import {
+  deriveTrace,
+  isFailureEvent,
+  spanEvents,
+  type KnownCommand,
+  type KnownExecution,
+  type Span,
+} from "./trace.ts";
+import { readNumber, readObjectOrNull } from "./wire.ts";
 
 export type StreamStepKind =
   | "prompt"
@@ -140,11 +148,8 @@ export function classifyToolCategory(
   return "tool";
 }
 
-const detailObj = (d: unknown): Record<string, unknown> | null =>
-  d && typeof d === "object" && !Array.isArray(d) ? (d as Record<string, unknown>) : null;
-
 function strField(detail: unknown, ...keys: string[]): string | null {
-  const obj = detailObj(detail);
+  const obj = readObjectOrNull(detail);
   if (!obj) return null;
   for (const k of keys) {
     const v = obj[k];
@@ -153,10 +158,7 @@ function strField(detail: unknown, ...keys: string[]): string | null {
   return null;
 }
 
-function numField(detail: unknown, key: string): number {
-  const val = detailObj(detail)?.[key];
-  return typeof val === "number" && Number.isFinite(val) ? val : 0;
-}
+const numField = (detail: unknown, key: string): number => readNumber(readObjectOrNull(detail)?.[key]);
 
 function firstLine(text: string | null, maxLen = 140): string | null {
   const trimmed = text?.trim();
@@ -278,10 +280,7 @@ function markerToStep(
       );
     }
     default: {
-      const failed =
-        /fail|error|lost|crash|conflict/i.test(event.event_name) ||
-        (event.event_name === "execution.ended" && strField(event.detail, "cause") === "lost");
-      if (!failed) return null;
+      if (!isFailureEvent(event)) return null;
       const errBody = strField(event.detail, "error", "reason", "cause", "message");
       return pointStep(
         event,
@@ -297,15 +296,11 @@ function markerToStep(
 }
 
 function toolSpanToRawStep(span: Span, now: number): RawStep {
-  const events = [
-    ...(span.startEvent ? [span.startEvent] : []),
-    ...span.markers.map((m) => m.event),
-    ...(span.endEvent ? [span.endEvent] : []),
-  ].sort((a, b) => a.session_seq - b.session_seq || a.event_id - b.event_id);
+  const events = spanEvents(span);
   const endMs = span.end;
   const computedDuration =
     numField(span.endEvent?.detail, "duration_ms") ||
-    (endMs !== null ? Math.max(0, endMs - span.start) : Math.max(0, now - span.start));
+    Math.max(0, (endMs ?? now) - span.start);
   const body = extractBody(span.endEvent) ?? extractBody(span.startEvent) ?? (span.summary || null);
   return {
     id: span.id,

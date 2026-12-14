@@ -1,4 +1,3 @@
-// @xterm/xterm live observe & interactive terminal surface (lazy-loaded vendor-xterm chunk).
 import { useEffect, useRef, useState } from "react";
 import type { Terminal as XtermTerminal } from "@xterm/xterm";
 import {
@@ -15,10 +14,11 @@ import {
 import { peekGlobalAgents, postGlobalAgentAttachTicket } from "../../agentRuntimeApi.ts";
 import { copyText } from "../../clipboard.ts";
 import { getServeToken } from "../../api.ts";
+import { useLatestRef } from "../../hooks/useCommon.ts";
 import { TerminalInputWriter } from "../../terminalInput.ts";
 import { createTerminalLinkProvider, type TerminalLinkRow } from "../../terminalLinks.ts";
 import { classifyTokenRole } from "../../token.ts";
-import { FOCUS_RING, cx, tr, useLocale } from "../ui";
+import { FOCUS_RING, cx, useLocale } from "../ui";
 import {
   FIT_FONT_MAX_PX,
   MONO_CHAR_ADVANCE_RATIO,
@@ -32,8 +32,29 @@ import {
   observePassiveKey,
   type InteractiveGrid,
 } from "./agentConsoleHelpers";
-import { loadXterm } from "./xtermLoader";
 import { resolveXtermTheme } from "./xtermTheme";
+
+function cachedLoader<T>(load: () => Promise<T>): () => Promise<T> {
+  let pending: Promise<T> | null = null;
+  return () => {
+    if (pending === null) {
+      const p = load();
+      pending = p;
+      p.catch(() => {
+        if (pending === p) pending = null;
+      });
+    }
+    return pending;
+  };
+}
+
+const loadXtermTerminal = cachedLoader(() => import("@xterm/xterm").then((m) => m.Terminal));
+const loadXtermCss = cachedLoader(() => import("@xterm/xterm/css/xterm.css").then(() => undefined));
+
+export async function loadXterm(): Promise<{ Terminal: typeof XtermTerminal }> {
+  const [Terminal] = await Promise.all([loadXtermTerminal(), loadXtermCss()]);
+  return { Terminal };
+}
 
 export interface AgentObserveViewportProps {
   address: string;
@@ -53,6 +74,16 @@ interface ViewSession {
 }
 
 type FollowState = "bottom" | "away" | "new";
+
+const INITIAL_COLS = 80;
+const INITIAL_ROWS = 24;
+const BUFFER_HOOK_LINES = 60;
+const BUFFER_HOOK_MAX_CHARS = 4000;
+const BUFFER_HOOK_THROTTLE_MS = 150;
+const ACK_COALESCE_BYTES = 8 * 1024;
+const ACK_COALESCE_MS = 60;
+const GRID_RESIZE_DEBOUNCE_MS = 80;
+const INTERACTIVE_FONT_FALLBACK = 14;
 
 function readLinkRow(term: XtermTerminal, y: number): TerminalLinkRow | undefined {
   const line = term.buffer.active.getLine(y);
@@ -87,18 +118,10 @@ function resolveAutoInteractive(address: string): boolean {
 function createBrowserAttachSocket(url: string, protocols: readonly string[]): AttachWebSocketLike {
   const socket = new WebSocket(url, [...protocols]);
   const adapter: AttachWebSocketLike = {
-    get protocol() {
-      return socket.protocol;
-    },
-    get readyState() {
-      return socket.readyState;
-    },
-    get binaryType() {
-      return socket.binaryType;
-    },
-    set binaryType(v: string | undefined) {
-      if (v !== undefined) socket.binaryType = v as BinaryType;
-    },
+    get protocol() { return socket.protocol; },
+    get readyState() { return socket.readyState; },
+    get binaryType() { return socket.binaryType; },
+    set binaryType(v: string | undefined) { if (v !== undefined) socket.binaryType = v as BinaryType; },
     send: (d) => socket.send(d),
     close: (code, reason) => (code === undefined ? socket.close() : socket.close(code, reason)),
     onopen: null,
@@ -113,15 +136,18 @@ function createBrowserAttachSocket(url: string, protocols: readonly string[]): A
   return adapter;
 }
 
-const INITIAL_COLS = 80;
-const INITIAL_ROWS = 24;
-const BUFFER_HOOK_LINES = 60;
-const BUFFER_HOOK_MAX_CHARS = 4000;
-const BUFFER_HOOK_THROTTLE_MS = 150;
-const ACK_COALESCE_BYTES = 8 * 1024;
-const ACK_COALESCE_MS = 60;
-const GRID_RESIZE_DEBOUNCE_MS = 80;
-const INTERACTIVE_FONT_FALLBACK = 14;
+const clearTimer = (t: number | null) => {
+  if (t !== null) window.clearTimeout(t);
+  return null;
+};
+
+const safeCall = (fn: () => void) => {
+  try {
+    fn();
+  } catch {
+    /* noop */
+  }
+};
 
 export function AgentObserveViewport({
   address,
@@ -133,34 +159,46 @@ export function AgentObserveViewport({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const internalControllerRef = useRef<TerminalInputWriter | null>(null);
   const controllerSink = controllerRef ?? internalControllerRef;
-  const { locale } = useLocale();
+  const { t } = useLocale();
   const [follow, setFollow] = useState<FollowState>("bottom");
   const jumpToBottomRef = useRef<() => void>(() => {});
   const colsRef = useRef(INITIAL_COLS);
   const rowsRef = useRef(INITIAL_ROWS);
   const charRatioRef = useRef(MONO_CHAR_ADVANCE_RATIO);
-  const onStateChangeRef = useRef(onStateChange);
-  const onTerminalExitedRef = useRef(onTerminalExited);
-  onStateChangeRef.current = onStateChange;
-  onTerminalExitedRef.current = onTerminalExited;
+  const onStateChangeRef = useLatestRef(onStateChange);
+  const onTerminalExitedRef = useLatestRef(onTerminalExited);
   const interactive = interactiveProp ?? resolveAutoInteractive(address);
 
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
-    let disposed = false,
-      sessionSeq = 0,
-      readyCount = 0,
-      hostPinned = true;
+    let disposed = false;
+    let sessionSeq = 0;
+    let readyCount = 0;
+    let hostPinned = true;
     let controller: AgentAttachController | null = null;
     let resizeObserver: ResizeObserver | null = null;
-    let bufferHookTimer: number | null = null,
-      gridDebounceTimer: number | null = null;
+    let bufferHookTimer: number | null = null;
+    let gridDebounceTimer: number | null = null;
     let activeSession: ViewSession | null = null;
     let sessionInteractive = interactive;
     let appliedGrid: InteractiveGrid | null = null;
     let followState: FollowState = "bottom";
     const inputWriter = new TerminalInputWriter((chunk) => controller?.sendInput(chunk) ?? false);
+
+    const setDims = (cols: number, rows: number, fontSize?: number) => {
+      colsRef.current = cols;
+      rowsRef.current = rows;
+      host.dataset.xtermCols = String(cols);
+      host.dataset.xtermRows = String(rows);
+      if (fontSize !== undefined) host.dataset.xtermFontSize = String(fontSize);
+    };
+    const measureGrid = () =>
+      computeInteractiveGrid({
+        widthPx: host.clientWidth,
+        heightPx: host.clientHeight,
+        charAdvanceRatio: charRatioRef.current,
+      });
 
     const setFollowState = (next: FollowState) => {
       if (!disposed && next !== followState) {
@@ -187,36 +225,20 @@ export function AgentObserveViewport({
       activeSession?.term.focus();
     };
 
-    const clearTimer = (t: number | null) => {
-      if (t !== null) window.clearTimeout(t);
-      return null;
-    };
-    const clearAckTimer = (s: ViewSession) => {
-      s.ackTimer = clearTimer(s.ackTimer);
-    };
     const flushSessionAck = (s: ViewSession) => {
-      clearAckTimer(s);
+      s.ackTimer = clearTimer(s.ackTimer);
       if (disposed || activeSession !== s || !s.ackCtx?.isActive()) return;
       const frame = s.tracker.collectAck();
       if (frame) s.ackCtx.ack(frame.bytes);
     };
     const teardownSession = (s: ViewSession) => {
       bufferHookTimer = clearTimer(bufferHookTimer);
-      clearAckTimer(s);
+      s.ackTimer = clearTimer(s.ackTimer);
       s.ackCtx = null;
       inputWriter.abort();
-      try {
-        s.writer.dispose();
-      } catch {
-        /* noop */
-      }
-      try {
-        s.term.dispose();
-      } catch {
-        /* noop */
-      }
+      safeCall(() => s.writer.dispose());
+      safeCall(() => s.term.dispose());
     };
-
     const emitState = (state: AttachConnectionState) => {
       if (disposed) return;
       host.dataset.xtermLive = state.kind === "live" ? "1" : "0";
@@ -224,9 +246,28 @@ export function AgentObserveViewport({
       onStateChangeRef.current?.(state);
     };
 
-    const applyObserveFont = () => {
+    const applyInteractiveGrid = (s: ViewSession | null = activeSession, notify = true) => {
+      if (!s) return;
+      const grid = measureGrid();
+      const unchanged =
+        appliedGrid !== null &&
+        appliedGrid.cols === grid.cols &&
+        appliedGrid.rows === grid.rows &&
+        appliedGrid.fontSize === grid.fontSize;
+      appliedGrid = grid;
+      setDims(grid.cols, grid.rows, grid.fontSize);
+      if (s.term.options.fontSize !== grid.fontSize) s.term.options.fontSize = grid.fontSize;
+      if (s.term.cols !== grid.cols || s.term.rows !== grid.rows) s.term.resize(grid.cols, grid.rows);
+      if (notify && !unchanged) controller?.sendResize(grid.cols, grid.rows);
+    };
+
+    const applyCurrentFont = () => {
       const s = activeSession;
       if (!s) return;
+      if (sessionInteractive) {
+        applyInteractiveGrid(s, true);
+        return;
+      }
       const next = fitScreenFontSize(
         typeof host.clientWidth === "number" ? host.clientWidth : 0,
         colsRef.current,
@@ -236,58 +277,18 @@ export function AgentObserveViewport({
       host.dataset.xtermFontSize = String(next);
     };
 
-    const applyInteractiveGrid = () => {
-      const s = activeSession;
-      if (!s) return;
-      const grid = computeInteractiveGrid({
-        widthPx: host.clientWidth,
-        heightPx: host.clientHeight,
-        charAdvanceRatio: charRatioRef.current,
-      });
-      const unchanged =
-        appliedGrid !== null &&
-        appliedGrid.cols === grid.cols &&
-        appliedGrid.rows === grid.rows &&
-        appliedGrid.fontSize === grid.fontSize;
-      appliedGrid = grid;
-      colsRef.current = grid.cols;
-      rowsRef.current = grid.rows;
-      host.dataset.xtermCols = String(grid.cols);
-      host.dataset.xtermRows = String(grid.rows);
-      host.dataset.xtermFontSize = String(grid.fontSize);
-      if (s.term.options.fontSize !== grid.fontSize) s.term.options.fontSize = grid.fontSize;
-      if (s.term.cols !== grid.cols || s.term.rows !== grid.rows)
-        s.term.resize(grid.cols, grid.rows);
-      if (!unchanged) controller?.sendResize(grid.cols, grid.rows);
-    };
-
-    const applyCurrentFont = () => {
-      if (sessionInteractive) applyInteractiveGrid();
-      else applyObserveFont();
-    };
-
     const publishBufferHook = (s: ViewSession | null = activeSession) => {
       bufferHookTimer = clearTimer(bufferHookTimer);
       if (!s) return;
-      try {
-        const buf = s.term.buffer.active,
-          lines: string[] = [];
+      safeCall(() => {
+        const buf = s.term.buffer.active;
+        const lines: string[] = [];
         for (let i = Math.max(0, buf.length - BUFFER_HOOK_LINES); i < buf.length; i += 1) {
           const l = buf.getLine(i);
           if (l) lines.push(l.translateToString(true));
         }
         host.dataset.xtermBuffer = lines.join("\n").slice(0, BUFFER_HOOK_MAX_CHARS);
-      } catch {
-        /* diagnostic only */
-      }
-    };
-
-    const scheduleBufferHook = (s: ViewSession) => {
-      if (disposed || activeSession !== s || bufferHookTimer !== null) return;
-      bufferHookTimer = window.setTimeout(() => {
-        bufferHookTimer = null;
-        if (!disposed && activeSession === s) publishBufferHook(s);
-      }, BUFFER_HOOK_THROTTLE_MS);
+      });
     };
 
     emitState({
@@ -297,18 +298,13 @@ export function AgentObserveViewport({
       attempt: 1,
       maxAttempts: ATTACH_MAX_ATTEMPTS,
     });
-    if (!observeCapable())
+    if (!observeCapable()) {
       return () => {
         disposed = true;
       };
+    }
 
-    const focusActiveTerm = () => {
-      try {
-        activeSession?.term.focus();
-      } catch {
-        /* noop */
-      }
-    };
+    const focusActiveTerm = () => safeCall(() => activeSession?.term.focus());
     const trackHostScroll = () => {
       hostPinned = isScrolledNearBottom(host);
       syncFollow(activeSession, false);
@@ -332,20 +328,13 @@ export function AgentObserveViewport({
         if (disposed) return;
         charRatioRef.current = measureCharAdvanceRatio();
         const theme = resolveXtermTheme(host);
-        const bootGrid = interactive
-          ? computeInteractiveGrid({
-              widthPx: host.clientWidth,
-              heightPx: host.clientHeight,
-              charAdvanceRatio: charRatioRef.current,
-            })
-          : null;
+        const bootGrid = interactive ? measureGrid() : null;
 
         const createSession = (
           cols: number,
           rows: number,
           opts: { interactive: boolean; fontSize: number },
         ): ViewSession => {
-          const id = ++sessionSeq;
           const term = new TerminalCtor({
             cols,
             rows,
@@ -359,28 +348,26 @@ export function AgentObserveViewport({
             theme,
           });
           term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
-            if (readyCount > 0 ? sessionInteractive : opts.interactive) {
-              if (interactiveKeyAction(event, term.hasSelection()) === "copy-selection") {
-                const sel = term.getSelection();
-                if (sel) void copyText(sel);
-                return false;
-              }
-              return true;
-            }
-            if (observePassiveKey(event, term.hasSelection())) {
+            const isInt = readyCount > 0 ? sessionInteractive : opts.interactive;
+            const copySel = isInt
+              ? interactiveKeyAction(event, term.hasSelection()) === "copy-selection"
+              : observePassiveKey(event, term.hasSelection());
+            if (copySel) {
               const sel = term.getSelection();
               if (sel) void copyText(sel);
+              return false;
             }
-            return false;
+            return isInt;
           });
-          if (opts.interactive)
+          if (opts.interactive) {
             term.onData((data) => {
               if (!disposed) inputWriter.sendInput(data);
             });
+          }
           term.registerLinkProvider(createTerminalLinkProvider((y) => readLinkRow(term, y)));
           term.open(host);
           const session: ViewSession = {
-            id,
+            id: ++sessionSeq,
             term,
             writer: new OrderedTerminalWriter(),
             tracker: new AckCreditTracker(),
@@ -391,30 +378,24 @@ export function AgentObserveViewport({
           return session;
         };
 
-        if (bootGrid) {
-          appliedGrid = bootGrid;
-          colsRef.current = bootGrid.cols;
-          rowsRef.current = bootGrid.rows;
-          activeSession = createSession(bootGrid.cols, bootGrid.rows, {
-            interactive: true,
-            fontSize: bootGrid.fontSize,
-          });
-          host.dataset.xtermCols = String(bootGrid.cols);
-          host.dataset.xtermRows = String(bootGrid.rows);
-          host.dataset.xtermFontSize = String(bootGrid.fontSize);
-          host.dataset.interactive = "true";
-        } else {
-          activeSession = createSession(INITIAL_COLS, INITIAL_ROWS, {
-            interactive: false,
-            fontSize: FIT_FONT_MAX_PX,
-          });
-          host.dataset.xtermCols = String(INITIAL_COLS);
-          host.dataset.xtermRows = String(INITIAL_ROWS);
-          host.dataset.xtermFontSize = String(FIT_FONT_MAX_PX);
-          host.dataset.interactive = "false";
-          applyObserveFont();
-        }
+        const initCols = bootGrid?.cols ?? INITIAL_COLS;
+        const initRows = bootGrid?.rows ?? INITIAL_ROWS;
+        const initFont = bootGrid?.fontSize ?? FIT_FONT_MAX_PX;
+        if (bootGrid) appliedGrid = bootGrid;
+        activeSession = createSession(initCols, initRows, {
+          interactive: Boolean(bootGrid),
+          fontSize: initFont,
+        });
+        setDims(initCols, initRows, initFont);
+        host.dataset.interactive = bootGrid ? "true" : "false";
+        if (!bootGrid) applyCurrentFont();
         publishBufferHook();
+
+        const syncLayout = () => {
+          applyCurrentFont();
+          pinHostToBottom();
+          publishBufferHook();
+        };
 
         controller = new AgentAttachController({
           location: { protocol: window.location.protocol, host: window.location.host },
@@ -438,71 +419,41 @@ export function AgentObserveViewport({
               appliedGrid = null;
               gridDebounceTimer = clearTimer(gridDebounceTimer);
             }
-            colsRef.current = msg.cols;
-            rowsRef.current = msg.rows;
-            host.dataset.xtermCols = String(msg.cols);
-            host.dataset.xtermRows = String(msg.rows);
-            if (readyCount === 1) {
+            setDims(msg.cols, msg.rows);
+            if (readyCount === 1 && activeSession && !(interactive && !confirmedInteractive)) {
               const s = activeSession;
-              if (!s) return;
-              if (interactive && !confirmedInteractive) {
-                teardownSession(s);
-                host.replaceChildren();
-                activeSession = createSession(msg.cols, msg.rows, {
-                  interactive: false,
-                  fontSize: FIT_FONT_MAX_PX,
-                });
-              } else {
-                s.term.reset();
-                s.writer.enqueueSize(msg.cols, msg.rows, (c, r) => resizeKeepingBottom(s, c, r));
-              }
+              s.term.reset();
+              s.writer.enqueueSize(msg.cols, msg.rows, (c, r) => resizeKeepingBottom(s, c, r));
             } else {
               if (activeSession) teardownSession(activeSession);
               host.replaceChildren();
-              const fresh = confirmedInteractive
-                ? createSession(appliedGrid?.cols ?? msg.cols, appliedGrid?.rows ?? msg.rows, {
-                    interactive: true,
-                    fontSize: appliedGrid?.fontSize ?? INTERACTIVE_FONT_FALLBACK,
-                  })
-                : createSession(msg.cols, msg.rows, {
-                    interactive: false,
-                    fontSize: FIT_FONT_MAX_PX,
-                  });
-              activeSession = fresh;
-              if (confirmedInteractive) {
-                appliedGrid = computeInteractiveGrid({
-                  widthPx: host.clientWidth,
-                  heightPx: host.clientHeight,
-                  charAdvanceRatio: charRatioRef.current,
-                });
-                host.dataset.xtermCols = String(appliedGrid.cols);
-                host.dataset.xtermRows = String(appliedGrid.rows);
-                host.dataset.xtermFontSize = String(appliedGrid.fontSize);
-                fresh.term.options.fontSize = appliedGrid.fontSize;
-                fresh.term.resize(appliedGrid.cols, appliedGrid.rows);
-              }
+              const useGrid = readyCount > 1 && confirmedInteractive;
+              activeSession = createSession(
+                useGrid ? (appliedGrid?.cols ?? msg.cols) : msg.cols,
+                useGrid ? (appliedGrid?.rows ?? msg.rows) : msg.rows,
+                {
+                  interactive: confirmedInteractive,
+                  fontSize: useGrid
+                    ? (appliedGrid?.fontSize ?? INTERACTIVE_FONT_FALLBACK)
+                    : FIT_FONT_MAX_PX,
+                },
+              );
+              if (useGrid) applyInteractiveGrid(activeSession, false);
             }
             host.dataset.xtermLive = "1";
-            applyCurrentFont();
-            pinHostToBottom();
-            publishBufferHook();
+            syncLayout();
           },
           onSize: (msg: AttachSizeMessage) => {
             if (disposed || !activeSession) return;
-            colsRef.current = msg.cols;
-            rowsRef.current = msg.rows;
-            host.dataset.xtermCols = String(msg.cols);
-            host.dataset.xtermRows = String(msg.rows);
+            setDims(msg.cols, msg.rows);
             const s = activeSession;
             s.writer.enqueueSize(msg.cols, msg.rows, (c, r) => resizeKeepingBottom(s, c, r));
-            applyCurrentFont();
-            pinHostToBottom();
-            publishBufferHook();
+            syncLayout();
           },
           onBinary: (bytes: ArrayBuffer, ctx) => {
             if (disposed || !activeSession) return;
-            const s = activeSession,
-              byteCount = bytes.byteLength;
+            const s = activeSession;
+            const byteCount = bytes.byteLength;
             s.tracker.receive(byteCount);
             s.writer.enqueueData(
               new Uint8Array(bytes),
@@ -510,7 +461,7 @@ export function AgentObserveViewport({
               () => {
                 if (disposed || activeSession !== s) return;
                 if (s.ackCtx && s.ackCtx !== ctx && s.ackCtx.isActive()) {
-                  clearAckTimer(s);
+                  s.ackTimer = clearTimer(s.ackTimer);
                   const prev = s.tracker.collectAck();
                   if (prev) s.ackCtx.ack(prev.bytes);
                 }
@@ -523,7 +474,12 @@ export function AgentObserveViewport({
                     flushSessionAck(s);
                   }, ACK_COALESCE_MS);
                 }
-                scheduleBufferHook(s);
+                if (bufferHookTimer === null) {
+                  bufferHookTimer = window.setTimeout(() => {
+                    bufferHookTimer = null;
+                    if (!disposed && activeSession === s) publishBufferHook(s);
+                  }, BUFFER_HOOK_THROTTLE_MS);
+                }
                 syncFollow(s, true);
               },
             );
@@ -537,11 +493,7 @@ export function AgentObserveViewport({
         controller.start(
           address,
           interactive
-            ? {
-                mode: "interactive",
-                cols: bootGrid?.cols ?? INITIAL_COLS,
-                rows: bootGrid?.rows ?? INITIAL_ROWS,
-              }
+            ? { mode: "interactive", cols: initCols, rows: initRows }
             : undefined,
         );
 
@@ -582,7 +534,6 @@ export function AgentObserveViewport({
       inputWriter.dispose();
       controller?.stop();
       if (controllerSink.current === inputWriter) controllerSink.current = null;
-      controller = null;
       if (activeSession) {
         teardownSession(activeSession);
         activeSession = null;
@@ -599,18 +550,16 @@ export function AgentObserveViewport({
           data-terminal-jump={follow}
           onClick={() => jumpToBottomRef.current()}
           className={cx(
-            "pointer-events-auto absolute bottom-3 right-5 z-10 inline-flex items-center gap-1.5 " +
-              "rounded-full border border-white/15 bg-black/75 px-3 py-1 text-micro text-foreground " +
-              "shadow-lg transition-colors hover:border-info/60 hover:text-info",
+            "pointer-events-auto absolute right-5 bottom-3 z-10 inline-flex items-center gap-1.5",
+            "rounded-full border border-white/15 bg-black/75 px-3 py-1 text-micro text-foreground",
+            "shadow-lg transition-colors hover:border-info/60 hover:text-info",
             FOCUS_RING,
           )}
         >
           {follow === "new" && (
             <span className="size-1.5 rounded-full bg-info" aria-hidden="true" />
           )}
-          {follow === "new"
-            ? tr(locale, "↓ 有新输出", "↓ New output")
-            : tr(locale, "↓ 回到底部", "↓ Jump to bottom")}
+          {follow === "new" ? t("↓ 有新输出", "↓ New output") : t("↓ 回到底部", "↓ Jump to bottom")}
         </button>
       )}
     </>

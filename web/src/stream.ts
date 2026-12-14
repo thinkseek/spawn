@@ -271,122 +271,123 @@ export const ALL_TOPICS: readonly LiveTopic[] = [
   "core_lines",
 ];
 
-export const EVENT_NAMES = [
-  "session.native_started",
-  "session.compacted",
-  "session.linked",
-  "message.received",
-  "message.typed",
-  "message.taken",
-  "message.acted",
-  "tool.started",
-  "tool.completed",
-  "tool.failed",
-  "turn.stopped",
-  "model.usage",
-  "turn.failed",
-  "job.started",
-  "job.ended",
-  "execution.started",
-  "execution.terminal_started",
-  "execution.ended",
-  "execution.end_stalled",
-  "execution.unmounting",
-  "command.step",
-  "artifact.committed",
-  "artifact.branch_recreated",
-  "merge.conflicted",
-  "archive.failed",
-  "archive.resumed",
-  "command.accepted",
-  "command.finished",
-  "screen.observed",
-  "observation.recorded",
-  "control.recorded",
-  "node.recorded",
-  "grading.recorded",
-  "agent.observed",
-  "agent.queue_updated",
-] as const;
-export type EventName = (typeof EVENT_NAMES)[number];
+const EVENT_GROUPS = {
+  session: [
+    "session.native_started",
+    "session.compacted",
+    "session.linked",
+    "message.received",
+    "message.typed",
+    "message.taken",
+    "message.acted",
+    "execution.started",
+    "execution.terminal_started",
+    "execution.ended",
+    "execution.end_stalled",
+    "execution.unmounting",
+    "artifact.committed",
+    "artifact.branch_recreated",
+    "merge.conflicted",
+    "archive.failed",
+    "archive.resumed",
+    "screen.observed",
+    "observation.recorded",
+    "agent.observed",
+    "agent.queue_updated",
+  ],
+  engine_output: [
+    "tool.started",
+    "tool.completed",
+    "tool.failed",
+    "turn.stopped",
+    "model.usage",
+    "turn.failed",
+    "job.started",
+    "job.ended",
+  ],
+  command: ["command.step", "command.accepted", "command.finished"],
+  node: ["node.recorded"],
+  grading: ["grading.recorded"],
+} as const;
 
-export const CONTROL_RECORD_TYPES = [
-  "mission.added",
-  "mission.configured",
-  "mission.closed",
-  "mission.halted",
-  "mission.resumed",
-  "mission.paused",
-  "mission.unpaused",
-  "task.assigned",
-  "task.delivered",
-  "task.reported",
-  "task.report_unfinished",
-  "task.fork_failed",
-  "task.reviewed",
-  "task.rerouted",
-  "task.restarted",
-  "task.cancelled",
-  "task.stolen",
-  "task.aborted",
-  "task.over_budget",
-  "task.gated",
-  "task.shadow_gated",
-  "task.held",
-  "task.released",
-  "task.landed",
-  "task.contracted",
-  "task.drifted",
-  "decision.recorded",
-  "resident.proposed",
-  "resident.approved",
-  "resident.retired",
-  "objective.solved",
-  "objective.verified",
-  "objective.retired",
-  "source.moved",
-  "source.held",
-  "source.released",
-  "source.hold_expired",
-  "source.push_requested",
-  "source.push_refused",
-  "source.push_no_verdict",
-  "source.main_red",
-  "source.main_probe",
-  "source.main_green",
-  "integrator.started",
-  "integrator.draining",
-  "integrator.drained",
-  "integrator.drain_expired",
-  "host.disk",
-  "host.storage",
-  "host.core_lines",
-  "host.storage_bytes",
-  "host.judge",
-  "host.gc",
-  "host.messages_marked",
-  "host.loop_started",
-  "execution.interrupted",
-  "execution.cleared",
-  "alert.fired",
-  "alert.updated",
-  "alert.judged",
-  "alert.cleared",
-  "deploy.finished",
-  "backup.dumped",
-  "backup.bundled",
-  "backup.verified",
-  "backup.stored",
-  "backup.drilled.transcripts",
-  "backup.drilled.missions",
-  "backup.drilled.controllers",
-  "backup.drilled.sync",
-  "legacy.imported",
-  "follow_up.set",
-  "follow_up.cancelled",
-  "follow_up.told",
-] as const;
-export type ControlRecordType = (typeof CONTROL_RECORD_TYPES)[number];
+const CONTROL_GROUPS = {
+  work: [
+    "mission.added",
+    "mission.configured",
+    "mission.closed",
+    "mission.halted",
+    "mission.resumed",
+    "mission.paused",
+    "mission.unpaused",
+    "task.assigned",
+    "task.delivered",
+    "task.reported",
+    "task.report_unfinished",
+    "task.fork_failed",
+    "task.reviewed",
+    "task.rerouted",
+    "task.restarted",
+    "task.cancelled",
+    "task.stolen",
+    "task.aborted",
+    "task.over_budget",
+    "task.gated",
+    "task.shadow_gated",
+    "task.held",
+    "task.released",
+    "task.landed",
+    "task.contracted",
+    "task.drifted",
+    "decision.recorded",
+    "resident.proposed",
+    "resident.approved",
+    "resident.retired",
+    "objective.solved",
+    "objective.verified",
+    "objective.retired",
+    "source.moved",
+    "source.held",
+    "source.released",
+    "source.hold_expired",
+    "source.push_requested",
+    "source.push_refused",
+    "source.push_no_verdict",
+    "source.main_red",
+    "source.main_probe",
+    "source.main_green",
+    "integrator.started",
+    "integrator.draining",
+    "integrator.drained",
+    "integrator.drain_expired",
+    "legacy.imported",
+    "follow_up.set",
+    "follow_up.cancelled",
+    "follow_up.told",
+  ],
+  host: [
+    "host.disk",
+    "host.storage",
+    "host.core_lines",
+    "host.storage_bytes",
+    "host.judge",
+    "host.gc",
+    "host.messages_marked",
+    "host.loop_started",
+  ],
+  session: ["execution.interrupted", "execution.cleared"],
+  alert: ["alert.fired", "alert.updated", "alert.judged", "alert.cleared"],
+  deploy: ["deploy.finished"],
+  backup: [
+    "backup.dumped",
+    "backup.bundled",
+    "backup.verified",
+    "backup.stored",
+    "backup.drilled.transcripts",
+    "backup.drilled.missions",
+    "backup.drilled.controllers",
+    "backup.drilled.sync",
+  ],
+} as const;
 
 export type LiveDomain =
   | "session"
@@ -401,119 +402,29 @@ export type LiveDomain =
   | "deploy"
   | "cost";
 
-const EVENT_DOMAIN: { readonly [Name in Exclude<EventName, "control.recorded">]: LiveDomain } = {
-  "session.native_started": "session",
-  "session.compacted": "session",
-  "session.linked": "session",
-  "message.received": "session",
-  "message.typed": "session",
-  "message.taken": "session",
-  "message.acted": "session",
-  "tool.started": "engine_output",
-  "tool.completed": "engine_output",
-  "tool.failed": "engine_output",
-  "turn.stopped": "engine_output",
-  "model.usage": "engine_output",
-  "turn.failed": "engine_output",
-  "job.started": "engine_output",
-  "job.ended": "engine_output",
-  "execution.started": "session",
-  "execution.terminal_started": "session",
-  "execution.ended": "session",
-  "execution.end_stalled": "session",
-  "execution.unmounting": "session",
-  "command.step": "command",
-  "command.accepted": "command",
-  "command.finished": "command",
-  "artifact.committed": "session",
-  "artifact.branch_recreated": "session",
-  "merge.conflicted": "session",
-  "archive.failed": "session",
-  "archive.resumed": "session",
-  "screen.observed": "session",
-  "observation.recorded": "session",
-  "node.recorded": "node",
-  "grading.recorded": "grading",
-  "agent.observed": "session",
-  "agent.queue_updated": "session",
-};
+type GroupValues<G extends Record<string, readonly string[]>> = G[keyof G][number];
+export type EventName = GroupValues<typeof EVENT_GROUPS> | "control.recorded";
 
-const CONTROL_RECORD_DOMAIN: { readonly [Type in ControlRecordType]: LiveDomain } = {
-  "mission.added": "work",
-  "mission.configured": "work",
-  "mission.closed": "work",
-  "mission.halted": "work",
-  "mission.resumed": "work",
-  "mission.paused": "work",
-  "mission.unpaused": "work",
-  "task.assigned": "work",
-  "task.delivered": "work",
-  "task.reported": "work",
-  "task.report_unfinished": "work",
-  "task.fork_failed": "work",
-  "task.reviewed": "work",
-  "task.rerouted": "work",
-  "task.restarted": "work",
-  "task.cancelled": "work",
-  "task.stolen": "work",
-  "task.aborted": "work",
-  "task.over_budget": "work",
-  "task.gated": "work",
-  "task.shadow_gated": "work",
-  "task.held": "work",
-  "task.released": "work",
-  "task.landed": "work",
-  "task.contracted": "work",
-  "task.drifted": "work",
-  "decision.recorded": "work",
-  "resident.proposed": "work",
-  "resident.approved": "work",
-  "resident.retired": "work",
-  "objective.solved": "work",
-  "objective.verified": "work",
-  "objective.retired": "work",
-  "source.moved": "work",
-  "source.held": "work",
-  "source.released": "work",
-  "source.hold_expired": "work",
-  "source.push_requested": "work",
-  "source.push_refused": "work",
-  "source.push_no_verdict": "work",
-  "source.main_red": "work",
-  "source.main_probe": "work",
-  "source.main_green": "work",
-  "integrator.started": "work",
-  "integrator.draining": "work",
-  "integrator.drained": "work",
-  "integrator.drain_expired": "work",
-  "host.disk": "host",
-  "host.storage": "host",
-  "host.core_lines": "host",
-  "host.storage_bytes": "host",
-  "host.judge": "host",
-  "host.gc": "host",
-  "host.messages_marked": "host",
-  "host.loop_started": "host",
-  "execution.interrupted": "session",
-  "execution.cleared": "session",
-  "alert.fired": "alert",
-  "alert.updated": "alert",
-  "alert.judged": "alert",
-  "alert.cleared": "alert",
-  "deploy.finished": "deploy",
-  "backup.dumped": "backup",
-  "backup.bundled": "backup",
-  "backup.verified": "backup",
-  "backup.stored": "backup",
-  "backup.drilled.transcripts": "backup",
-  "backup.drilled.missions": "backup",
-  "backup.drilled.controllers": "backup",
-  "backup.drilled.sync": "backup",
-  "legacy.imported": "work",
-  "follow_up.set": "work",
-  "follow_up.cancelled": "work",
-  "follow_up.told": "work",
-};
+function invertDomains<G extends Partial<Record<LiveDomain, readonly string[]>>>(
+  groups: G,
+): Record<string, LiveDomain> {
+  const map: Record<string, LiveDomain> = Object.create(null);
+  for (const [domain, names] of Object.entries(groups) as [
+    LiveDomain,
+    readonly string[] | undefined,
+  ][]) {
+    for (const name of names ?? []) map[name] = domain;
+  }
+  return map;
+}
+
+const EVENT_DOMAIN = invertDomains(EVENT_GROUPS);
+const CONTROL_RECORD_DOMAIN = invertDomains(CONTROL_GROUPS);
+
+export const EVENT_NAMES: readonly EventName[] = [
+  ...(Object.keys(EVENT_DOMAIN) as GroupValues<typeof EVENT_GROUPS>[]),
+  "control.recorded",
+];
 
 export const BOARD_READS: Readonly<Record<LiveTopic, readonly LiveDomain[]>> = {
   overview: ["session", "engine_output", "command", "work"],
@@ -527,9 +438,7 @@ export const BOARD_READS: Readonly<Record<LiveTopic, readonly LiveDomain[]>> = {
 };
 
 export const recordDomain = (type: string | null): LiveDomain | null =>
-  type !== null && (CONTROL_RECORD_TYPES as readonly string[]).includes(type)
-    ? CONTROL_RECORD_DOMAIN[type as ControlRecordType]
-    : null;
+  type !== null ? (CONTROL_RECORD_DOMAIN[type] ?? null) : null;
 
 export function recordType(data: unknown): string | null {
   const t = record(record(record(data).detail).record).type;
@@ -537,10 +446,9 @@ export function recordType(data: unknown): string | null {
 }
 
 export function eventDomain(name: string, data: unknown): LiveDomain | null {
-  if (!(EVENT_NAMES as readonly string[]).includes(name)) return null;
   return name === "control.recorded"
     ? recordDomain(recordType(data))
-    : EVENT_DOMAIN[name as Exclude<EventName, "control.recorded">];
+    : (EVENT_DOMAIN[name] ?? null);
 }
 
 const boardsReading = (domain: LiveDomain): readonly LiveTopic[] =>
@@ -603,6 +511,7 @@ export interface LiveDeps {
 }
 
 type Wire = { type: "signal"; signal: LiveSignal } | { type: "hello" } | { type: "wake" };
+const QUIET_FAILURE = "no keepalive: the stream went quiet";
 
 export class LiveStream {
   private readonly deps: Required<Omit<LiveDeps, "channel" | "locks" | "document" | "online">> &
@@ -658,6 +567,13 @@ export class LiveStream {
     return () => this.listeners.delete(listener);
   }
 
+  private pauseIfSoloHidden(): boolean {
+    if (!this.solo || !this.hidden()) return false;
+    this.paused = true;
+    this.setStatus({ state: "paused", retry_at_ms: null, leader: true });
+    return true;
+  }
+
   start(): void {
     this.stopped = false;
     if (this.started) {
@@ -665,10 +581,7 @@ export class LiveStream {
       this.attempt = 0;
       if (!this.solo && !this.leader) return this.requestLeadership();
       if (!this.leader) return this.wake();
-      if (this.solo && this.hidden()) {
-        this.paused = true;
-        return this.setStatus({ state: "paused", retry_at_ms: null, leader: true });
-      }
+      if (this.pauseIfSoloHidden()) return;
       if (this.abort !== null) {
         this.reconnectNow = true;
         return this.abort.abort();
@@ -693,10 +606,7 @@ export class LiveStream {
     if (!(this.channel ? this.deps.locks : null)) {
       this.solo = true;
       this.leader = true;
-      if (this.hidden()) {
-        this.paused = true;
-        return this.setStatus({ state: "paused", retry_at_ms: null, leader: true });
-      }
+      if (this.pauseIfSoloHidden()) return;
       this.leader = false;
       return this.lead();
     }
@@ -930,11 +840,11 @@ export class LiveStream {
         failure = `HTTP ${res.status}`;
       } else {
         failure = await this.read(res.body.getReader(), controller);
-        if (controller.signal.aborted) failure = "no keepalive: the stream went quiet";
+        if (controller.signal.aborted) failure = QUIET_FAILURE;
       }
     } catch (cause) {
       failure = controller.signal.aborted
-        ? "no keepalive: the stream went quiet"
+        ? QUIET_FAILURE
         : cause instanceof Error
           ? cause.message
           : "the server was not reached";

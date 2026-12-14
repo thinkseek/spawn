@@ -2598,8 +2598,7 @@
         "evals/onboarding/l3-toposort/spec.md",
         "web/src/components/grading/GradingView.tsx",
         "web/src/components/scorecard/SystemFriction.tsx",
-        "web/src/grading.ts",
-        "web/src/gradingApi.ts"
+        "web/src/grading.ts"
       ],
       "relations": [
         {
@@ -3918,7 +3917,6 @@
         "web/src/components/agents/QuickKeyBar.tsx",
         "web/src/components/agents/StandaloneTerminalView.tsx",
         "web/src/components/agents/agentConsoleHelpers.ts",
-        "web/src/components/agents/xtermLoader.ts",
         "web/src/components/agents/xtermTheme.ts",
         "web/src/composerErgonomics.ts",
         "web/src/components/fleet/AgentDetail.tsx",
@@ -3942,7 +3940,6 @@
         "web/test/liveTopics.test.ts",
         "web/test/validated.test.ts",
         "web/src/components/home/ActionRequired.tsx",
-        "web/src/replyFocus.ts",
         "web/src/homeResource.ts",
         "web/src/causalTrace.ts",
         "web/src/triage.ts",
@@ -3964,7 +3961,8 @@
         "web/test/attach.test.ts",
         "web/test/console.test.ts",
         "web/test/runtime.test.ts",
-        "crates/spawn-postgres/tests/dashboard.rs"
+        "crates/spawn-postgres/tests/dashboard.rs",
+        "web/src/components/agents/terminalPrimitives.tsx"
       ],
       "relations": [
         {
@@ -4152,7 +4150,6 @@
         "web/src/components/features/CoveragePage.tsx",
         "web/src/components/features/WildFileScanPanel.tsx",
         "web/src/featureCoverage.ts",
-        "web/src/featureCoverageApi.ts",
         "web/test/featureCoverage.test.ts",
         "crates/spawn-cli/src/feature_inventory.rs",
         "web/test/featuresCore.test.ts"
@@ -4267,11 +4264,9 @@
         "web/src/components/DeviceAuthModal.tsx",
         "web/src/components/RouteErrorBoundary.tsx",
         "web/src/components/Sidebar.tsx",
-        "web/src/components/StateDot.tsx",
         "web/src/components/TokenGate.tsx",
         "web/src/components/ViewToggle.tsx",
         "web/src/components/aui/HomeCard.tsx",
-        "web/src/components/aui/NorthStarChart.tsx",
         "web/src/components/aui/kit.ts",
         "web/src/components/ui.tsx",
         "web/src/components/ui/affectui.sha256",
@@ -4333,7 +4328,6 @@
         "web/test/storePoll.test.ts",
         "web/test/harness/miniDom.ts",
         "web/test/harness/tsxLoader.ts",
-        "web/src/delayedStatus.ts",
         "web/src/hooks/useStableCallback.ts",
         "web/scripts/primitiveStyleLint.ts",
         "web/test/primitiveStyleLint.test.ts",
@@ -4342,15 +4336,14 @@
         "web/src/components/CommandPalette.tsx",
         "web/src/shiftGuard.ts",
         "web/src/attentionAlerts.ts",
-        "web/src/hooks/usePasteToFocusComposer.ts",
         "web/src/clipboard.ts",
         "web/src/composerTypingGuard.ts",
-        "web/src/hooks/useOrderWhileOpen.ts",
         "web/src/taskRecovery.ts",
         "web/test/auth.test.ts",
         "web/test/framework.test.ts",
         "web/test/pure.test.ts",
-        "web/test/shellUi.test.ts"
+        "web/test/shellUi.test.ts",
+        "web/src/hooks/useCommon.ts"
       ],
       "relations": [],
       "provenance": {
@@ -4437,13 +4430,11 @@
         "web/src/components/home/ActionRequired.tsx",
         "web/src/components/scorecard/CoreLines.tsx",
         "web/src/components/home/Home.tsx",
-        "web/src/components/home/HomeView.tsx",
         "web/src/coreLines.ts",
         "web/src/hardware.ts",
         "web/src/home.ts",
         "web/src/keptAnswer.ts",
         "web/src/resources.ts",
-        "web/src/settling.ts",
         "web/test/pollCadence.test.ts",
         "web/test/home.test.ts",
         "web/src/homeApi.ts",
@@ -4674,8 +4665,7 @@
       "summary": "Connect, verify, reauthorize and revoke account subscriptions from the Web (`#/subscriptions`): the engines' own zero-cost status interfaces and Keep's agent `GET /v1/state` leases, a masked account, the quota (unknown without an official figure), its source and next probe, concurrency slots, shared quota pools counted once, and no credential, token or raw account in the answer, browser storage or an export.",
       "files": [
         "web/src/components/subscriptions/SubscriptionsView.tsx",
-        "web/src/subscriptions.ts",
-        "web/src/subscriptionsApi.ts"
+        "web/src/subscriptions.ts"
       ],
       "relations": [
         {
@@ -4865,7 +4855,6 @@
         "rsi/scenarios/nightly/matrix-dispatch-missions.sh",
         "rsi/scenarios/nightly/211.sh",
         "web/src/automations.ts",
-        "web/src/automationsApi.ts",
         "web/src/causalTrace.ts",
         "web/src/components/automations/AutomationsView.tsx",
         "web/src/components/causal/CausalChain.tsx",
@@ -4874,13 +4863,11 @@
         "web/src/components/missions/MissionTimeline.tsx",
         "web/src/components/missions/MissionsView.tsx",
         "web/src/components/missions/Objectives.tsx",
-        "web/src/components/missions/TaskActivity.tsx",
         "web/src/components/missions/TaskCheckpoints.tsx",
         "web/src/components/missions/TaskGate.tsx",
         "web/src/components/missions/TaskPanel.tsx",
         "web/src/components/missions/TaskTexts.tsx",
         "web/src/components/missions/parts.tsx",
-        "web/src/components/missions/timelineStyle.ts",
         "web/src/components/rsi/Phase.tsx",
         "web/src/missionTimeline.ts",
         "web/src/missions.ts",
@@ -4949,10 +4936,8 @@
         "rsi/backlog/063.json",
         "rsi/scenarios/052.sh",
         "rsi/scenarios/nightly/matrix-integration-gate.sh",
-        "web/src/components/rsi/GateLog.tsx",
         "web/src/components/rsi/MetricChart.tsx",
         "web/src/components/rsi/Phase.tsx",
-        "web/src/components/rsi/metric.ts",
         "web/src/fleet.ts",
         "web/src/rsi.ts",
         "web/src/rsiProgress.ts"
@@ -5024,9 +5009,7 @@
         "web/src/components/trace/SessionStreamView.tsx",
         "web/src/components/trace/SpanDetail.tsx",
         "web/src/components/trace/TraceView.tsx",
-        "web/src/components/trace/style.ts",
         "web/src/eventFormat.ts",
-        "web/src/events.ts",
         "web/src/executionFacts.ts",
         "web/src/fleet.ts",
         "web/src/messages.ts",
@@ -5043,7 +5026,6 @@
         "web/src/sideChat.ts",
         "web/src/components/trace/SideChatPanel.tsx",
         "web/src/streamFind.ts",
-        "web/src/components/trace/SelectionToolbar.tsx",
         "web/test/traceSessions.test.ts"
       ],
       "relations": [
@@ -5197,8 +5179,7 @@
         "crates/spawn-core/src/feature_coverage.rs",
         "rsi/scenarios/check-features.sh",
         "crates/spawn-cli/src/feature_observe.rs",
-        "web/src/featureCoverage.ts",
-        "web/src/featureCoverageApi.ts"
+        "web/src/featureCoverage.ts"
       ],
       "relations": [
         {
@@ -5262,7 +5243,8 @@
         "web/src/agentRuntimeApi.ts",
         "web/src/components/agents/StandaloneTerminalView.tsx",
         "web/src/components/agents/agentConsoleHelpers.ts",
-        "web/test/attach.test.ts"
+        "web/test/attach.test.ts",
+        "web/src/components/agents/terminalPrimitives.tsx"
       ],
       "relations": [
         {

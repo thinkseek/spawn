@@ -20,14 +20,13 @@ import {
 } from "../../agentAttach.ts";
 import { shortAgentId } from "../../home.ts";
 import { tr, type Locale } from "../../i18n.ts";
-import { cx } from "../ui";
+import { utf8Bytes } from "../../validated.ts";
+import { FOCUS_RING, cx } from "../ui";
 import type { BadgeTone } from "../ui/badge";
 
 export const DISCOVERY_POLL_MS = 3_000;
 export const SNAPSHOT_POLL_MS = 2_000;
 export const SNAPSHOT_POLL_LIVE_MS = 5_000;
-export const MONO_FONT_STACK =
-  'ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace';
 export const EVENTS_POLL_MS = 2_000;
 export const QUEUE_POLL_MS = 2_500;
 export const FIT_FONT_MIN_PX = 9.5;
@@ -36,6 +35,8 @@ export const MONO_CHAR_ADVANCE_RATIO = 0.6;
 export const INTERACTIVE_FONT_SIZE_PX = 14;
 export const INTERACTIVE_FONT_MIN_PX = 13;
 export const INTERACTIVE_LINE_HEIGHT = 1.25;
+export const MONO_FONT_STACK =
+  'ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace';
 
 export function fitScreenFontSize(
   availableWidthPx: number,
@@ -47,8 +48,9 @@ export function fitScreenFontSize(
     availableWidthPx <= 0 ||
     !Number.isInteger(cols) ||
     cols <= 0
-  )
+  ) {
     return FIT_FONT_MAX_PX;
+  }
   const ratio =
     Number.isFinite(charAdvanceRatio) && charAdvanceRatio > 0
       ? charAdvanceRatio
@@ -59,8 +61,9 @@ export function fitScreenFontSize(
 
 export function measureCharAdvanceRatio(): number {
   try {
-    if (typeof document === "undefined" || typeof document.createElement !== "function")
+    if (typeof document === "undefined" || typeof document.createElement !== "function") {
       return MONO_CHAR_ADVANCE_RATIO;
+    }
     const ctx = document.createElement("canvas").getContext?.("2d");
     if (!ctx) return MONO_CHAR_ADVANCE_RATIO;
     ctx.font = `12px ${MONO_FONT_STACK}`;
@@ -70,26 +73,6 @@ export function measureCharAdvanceRatio(): number {
     /* canvas fallback */
   }
   return MONO_CHAR_ADVANCE_RATIO;
-}
-
-export function measureContentWidthPx(
-  node: { clientWidth?: unknown },
-  fallbackPaddingX = 28,
-): number | null {
-  const cw = typeof node.clientWidth === "number" ? node.clientWidth : 0;
-  if (cw <= 0) return null;
-  let paddingX = fallbackPaddingX;
-  try {
-    if (typeof getComputedStyle === "function") {
-      const c = getComputedStyle(node as Element);
-      const pl = Number.parseFloat(c.paddingLeft),
-        pr = Number.parseFloat(c.paddingRight);
-      if (Number.isFinite(pl) && Number.isFinite(pr)) paddingX = pl + pr;
-    }
-  } catch {
-    /* fallbackPaddingX */
-  }
-  return Math.max(0, cw - paddingX);
 }
 
 function charDisplayWidth(cp: number): number {
@@ -108,8 +91,9 @@ function charDisplayWidth(cp: number): number {
       (cp >= 0xffe0 && cp <= 0xffe6) ||
       (cp >= 0x1f300 && cp <= 0x1faf8) ||
       (cp >= 0x20000 && cp <= 0x3fffd))
-  )
+  ) {
     return 2;
+  }
   return 1;
 }
 
@@ -138,14 +122,11 @@ export interface ObserveKeyLike {
   altKey?: boolean;
 }
 
-export function observePassiveKey(event: ObserveKeyLike, hasSelection: boolean): boolean {
-  return (
-    hasSelection &&
-    event.altKey !== true &&
-    (event.ctrlKey === true || event.metaKey === true) &&
-    (event.key === "c" || event.key === "C" || event.key === "Insert")
-  );
-}
+export const observePassiveKey = (event: ObserveKeyLike, hasSelection: boolean): boolean =>
+  hasSelection &&
+  event.altKey !== true &&
+  (event.ctrlKey === true || event.metaKey === true) &&
+  (event.key === "c" || event.key === "C" || event.key === "Insert");
 
 export interface InteractiveGridInput {
   widthPx: number;
@@ -200,12 +181,10 @@ export function computeInteractiveGrid(input: InteractiveGridInput): Interactive
 
 export type InteractiveKeyAction = "copy-selection" | "passthrough";
 
-export function interactiveKeyAction(
+export const interactiveKeyAction = (
   event: ObserveKeyLike,
   hasSelection: boolean,
-): InteractiveKeyAction {
-  return observePassiveKey(event, hasSelection) ? "copy-selection" : "passthrough";
-}
+): InteractiveKeyAction => (observePassiveKey(event, hasSelection) ? "copy-selection" : "passthrough");
 
 export const shouldUseInteractiveAttach = (roleCanMutate: boolean, observeOnly: boolean): boolean =>
   roleCanMutate && !observeOnly;
@@ -221,8 +200,9 @@ export function terminalInputMode(attach: {
   interactiveAttach: boolean;
   attachState: AttachStateKind;
 }): TerminalInputMode {
-  if (attach.closed || attach.liveAddress === null || !attach.interactiveAttach)
+  if (attach.closed || attach.liveAddress === null || !attach.interactiveAttach) {
     return { kind: "fallback" };
+  }
   if (attach.attachState === "live") return { kind: "interactive" };
   return attach.attachState === "fallback" ? { kind: "fallback" } : { kind: "connecting" };
 }
@@ -236,30 +216,33 @@ export const isScrolledNearBottom = (node: {
 export const attachModeBadgeLabel = (interactive: boolean, locale: Locale): string =>
   interactive ? tr(locale, "实时交互", "Interactive") : tr(locale, "只读观察", "Read-only");
 
-export const QUICK_INPUT_KEYS: readonly { id: string; label: string; data: string }[] = [
-  { id: "ctrl-c", label: "Ctrl+C", data: "\x03" },
-  { id: "esc", label: "Esc", data: "\x1b" },
-  { id: "tab", label: "Tab", data: "\t" },
-  { id: "up", label: "↑", data: "\x1b[A" },
-  { id: "down", label: "↓", data: "\x1b[B" },
-  { id: "enter", label: "Enter", data: "\r" },
+const QUICK_KEY_SPECS: readonly {
+  id: string;
+  label: string;
+  data: string;
+  zh: string;
+  en: string;
+}[] = [
+  {
+    id: "ctrl-c",
+    label: "Ctrl+C",
+    data: "\x03",
+    zh: "发送 Ctrl+C：无选区时中断前台进程（SIGINT）；有选区时 Ctrl+C 复制选区",
+    en: "Send Ctrl+C: interrupts the foreground process (SIGINT) without a selection; with a selection it copies",
+  },
+  { id: "esc", label: "Esc", data: "\x1b", zh: "发送 Esc（退出弹窗/菜单）", en: "Send Esc (dismiss dialogs/menus)" },
+  { id: "tab", label: "Tab", data: "\t", zh: "发送 Tab（补全/焦点切换）", en: "Send Tab (completion / focus)" },
+  { id: "up", label: "↑", data: "\x1b[A", zh: "发送 ↑（上一条历史）", en: "Send Up arrow (previous history)" },
+  { id: "down", label: "↓", data: "\x1b[B", zh: "发送 ↓（下一条历史）", en: "Send Down arrow (next history)" },
+  { id: "enter", label: "Enter", data: "\r", zh: "发送 Enter（执行/换行）", en: "Send Enter (run / newline)" },
 ];
 
-const QUICK_KEY_TITLES: Record<string, [string, string]> = {
-  "ctrl-c": [
-    "发送 Ctrl+C：无选区时中断前台进程（SIGINT）；有选区时 Ctrl+C 复制选区",
-    "Send Ctrl+C: interrupts the foreground process (SIGINT) without a selection; with a selection it copies",
-  ],
-  esc: ["发送 Esc（退出弹窗/菜单）", "Send Esc (dismiss dialogs/menus)"],
-  tab: ["发送 Tab（补全/焦点切换）", "Send Tab (completion / focus)"],
-  up: ["发送 ↑（上一条历史）", "Send Up arrow (previous history)"],
-  down: ["发送 ↓（下一条历史）", "Send Down arrow (next history)"],
-  enter: ["发送 Enter（执行/换行）", "Send Enter (run / newline)"],
-};
+export const QUICK_INPUT_KEYS: readonly { id: string; label: string; data: string }[] =
+  QUICK_KEY_SPECS.map(({ id, label, data }) => ({ id, label, data }));
 
 export function quickKeyTitle(id: string, locale: Locale): string {
-  const pair = QUICK_KEY_TITLES[id];
-  return pair ? tr(locale, pair[0], pair[1]) : id;
+  const spec = QUICK_KEY_SPECS.find((k) => k.id === id);
+  return spec ? tr(locale, spec.zh, spec.en) : id;
 }
 
 export type OriginFilter = "all" | "spawn_managed" | "external";
@@ -271,19 +254,16 @@ export interface AgentStatusPill {
   detail: string | null;
 }
 
+const AGENT_STATUS_META: Record<AgentStatus, [string, string, BadgeTone, boolean]> = {
+  working: ["运行中", "Working", "info", true],
+  blocked: ["等待输入", "Needs input", "warning", false],
+  idle: ["空闲", "Idle", "success", false],
+  unknown: ["未知", "Unknown", "neutral", false],
+};
+
 function agentStatusLabel(status: AgentStatus, locale: Locale): AgentStatusPill {
-  if (status === "working")
-    return { label: tr(locale, "运行中", "Working"), tone: "info", live: true, detail: null };
-  if (status === "blocked")
-    return {
-      label: tr(locale, "等待输入", "Needs input"),
-      tone: "warning",
-      live: false,
-      detail: null,
-    };
-  if (status === "idle")
-    return { label: tr(locale, "空闲", "Idle"), tone: "success", live: false, detail: null };
-  return { label: tr(locale, "未知", "Unknown"), tone: "neutral", live: false, detail: null };
+  const [zh, en, tone, live] = AGENT_STATUS_META[status];
+  return { label: tr(locale, zh, en), tone, live, detail: null };
 }
 
 function exitedLabel(
@@ -377,39 +357,30 @@ export function queueModeLabel(
   return { label: tr(locale, zl, el), hint: tr(locale, zh, eh) };
 }
 
-const FG_CLASS: Record<AnsiColorTone, string> = {
-  danger: "text-destructive",
-  success: "text-success",
-  warning: "text-warning",
-  info: "text-info",
-  accent: "text-info",
-  purple: "text-jev",
-  muted: "text-faint-foreground",
-  bright: "text-foreground",
-};
-const BG_CLASS: Record<AnsiColorTone, string> = {
-  danger: "bg-fail-tint",
-  success: "bg-ok-tint",
-  warning: "bg-wait-tint",
-  info: "bg-info-tint",
-  accent: "bg-info-tint",
-  purple: "bg-judge-tint",
-  muted: "bg-white/10",
-  bright: "bg-white/10",
+const ANSI_CLASS: Record<AnsiColorTone, [string, string]> = {
+  danger: ["text-destructive", "bg-fail-tint"],
+  success: ["text-success", "bg-ok-tint"],
+  warning: ["text-warning", "bg-wait-tint"],
+  info: ["text-info", "bg-info-tint"],
+  accent: ["text-info", "bg-info-tint"],
+  purple: ["text-jev", "bg-judge-tint"],
+  muted: ["text-faint-foreground", "bg-white/10"],
+  bright: ["text-foreground", "bg-white/10"],
 };
 
 export function spanClassName(span: StyledSpan): string {
-  if (span.inverse)
+  if (span.inverse) {
     return cx(
       "rounded-[2px] bg-white px-0.5 font-semibold text-black",
       span.underline && "underline",
     );
+  }
   return cx(
     span.bold && "font-semibold",
     span.dim && "opacity-70",
     span.underline && "underline",
-    span.fg && FG_CLASS[span.fg],
-    span.bg && BG_CLASS[span.bg],
+    span.fg && ANSI_CLASS[span.fg][0],
+    span.bg && ANSI_CLASS[span.bg][1],
   );
 }
 
@@ -428,19 +399,19 @@ export function formatActionOutcome(outcome: TuiActionOutcome, locale: Locale): 
       ...(outcome.started === true ? [tr(locale, "新回合已开始", "new turn started")] : []),
     ].join(" · ");
   }
-  if (outcome.outcome_kind === "keys_sent")
+  if (outcome.outcome_kind === "keys_sent") {
     return [
       tr(locale, "已发送按键", "Keys sent"),
       turnOf(outcome.turn),
       ...statusOf(outcome.status),
     ].join(" · ");
+  }
   return outcome.outcome_kind === "interrupted"
     ? tr(locale, "已中断", "Interrupted")
     : tr(locale, "终端已稳定", "Terminal settled");
 }
 
-const utf8Encoder = new TextEncoder();
-export const utf8ByteLength = (text: string): number => utf8Encoder.encode(text).byteLength;
+export const utf8ByteLength = utf8Bytes;
 
 export function matchesSearch(agent: DiscoveredTerminal, query: string): boolean {
   const needle = query.trim().toLowerCase();
@@ -466,17 +437,14 @@ export const isObserveOnlyTerminal = (
   agent: Pick<DiscoveredTerminal, "labels"> | null | undefined,
 ): boolean => agent?.labels?.["spawn.control"] === "observe_only";
 
-export function preferredDefaultTerminal(
+export const preferredDefaultTerminal = (
   terminals: readonly DiscoveredTerminal[],
-): DiscoveredTerminal | null {
-  return (
-    terminals.find((t) => !isObserveOnlyTerminal(t) && t.state.state === "live") ??
-    terminals.find((t) => t.state.state === "live") ??
-    terminals.find((t) => !isObserveOnlyTerminal(t)) ??
-    terminals[0] ??
-    null
-  );
-}
+): DiscoveredTerminal | null =>
+  terminals.find((t) => !isObserveOnlyTerminal(t) && t.state.state === "live") ??
+  terminals.find((t) => t.state.state === "live") ??
+  terminals.find((t) => !isObserveOnlyTerminal(t)) ??
+  terminals[0] ??
+  null;
 
 export function terminalControlBadge(
   terminal: Pick<DiscoveredTerminal, "state" | "labels">,
@@ -520,6 +488,11 @@ export const DARK_SEGMENTED_ACTIVE = "bg-white/[0.14] font-medium text-foregroun
 export const DARK_SEGMENTED_INACTIVE = "text-muted-foreground hover:text-foreground";
 export const DARK_TOOLBAR_BUTTON =
   "inline-flex h-7 items-center gap-1.5 rounded-md border px-2 font-mono text-[11px] leading-none whitespace-nowrap transition-colors pointer-coarse:h-8";
+export const DARK_BTN = cx(
+  DARK_TOOLBAR_BUTTON,
+  "border-white/[0.14] bg-white/[0.05] text-foreground hover:bg-white/[0.1]",
+  FOCUS_RING,
+);
 
 export function terminalCarrierLabel(
   agent: DiscoveredTerminal | null | undefined,
@@ -542,11 +515,10 @@ export interface TerminalSidebarRowMeta {
   tooltip: string;
 }
 
-export function stripTerminalMachine(address: string, machine: string | null): string {
-  return machine && (address.startsWith(`${machine}/`) || address.startsWith(`${machine}:`))
+export const stripTerminalMachine = (address: string, machine: string | null): string =>
+  machine && (address.startsWith(`${machine}/`) || address.startsWith(`${machine}:`))
     ? address.slice(machine.length + 1)
     : address;
-}
 
 const isHostnameLike = (v: string, machine: string | null): boolean =>
   Boolean(
@@ -576,23 +548,16 @@ export function terminalSidebarRow(
 ): TerminalSidebarRowMeta {
   const machine = terminal.machine?.trim() || terminalMachine(terminal.address);
   const shortAddress = stripTerminalMachine(terminal.address, machine);
-  const rawName = terminal.name?.trim() || null,
-    rawTitle = terminal.title?.trim() || null;
+  const rawName = terminal.name?.trim() || null;
+  const rawTitle = terminal.title?.trim() || null;
   const agentLabel = terminal.agent?.trim() ? shortAgentId(terminal.agent.trim()) : null;
   const procName = terminal.argv[0]?.trim().split("/").filter(Boolean).pop()?.trim() || null;
+  const distinct = (v: string | null) =>
+    v && !isHostnameLike(v, machine) && v !== terminal.address ? v : null;
   const title =
-    (rawName && !isHostnameLike(rawName, machine) && rawName !== terminal.address
-      ? rawName
-      : null) ??
-    agentLabel ??
-    (rawTitle && !isHostnameLike(rawTitle, machine) && rawTitle !== terminal.address
-      ? rawTitle
-      : null) ??
-    rawName ??
-    procName ??
-    (shortAddress || terminal.address);
-  const seen = new Set<string>([title.toLowerCase()]),
-    meta: string[] = [];
+    distinct(rawName) ?? agentLabel ?? distinct(rawTitle) ?? rawName ?? procName ?? (shortAddress || terminal.address);
+  const seen = new Set<string>([title.toLowerCase()]);
+  const meta: string[] = [];
   const push = (raw: string | null | undefined) => {
     const v = raw?.trim();
     if (!v || seen.has(v.toLowerCase())) return;

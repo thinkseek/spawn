@@ -8,24 +8,31 @@ import type {
   TuiSnapshot,
 } from "./types.ts";
 
+type AddrMsg<K extends string> = { kind: K; address: string; message: string };
+
+export type TerminalAccessErrorState = AddrMsg<"unauthorized" | "forbidden_external" | "not_found">;
+
+export const isForbiddenErrorKind = (k: AgentHttpError["kind"]): boolean =>
+  k === "forbidden_readonly" || k === "forbidden_external" || k === "forbidden_origin";
+
+export function terminalFetchFailure(
+  address: string,
+  error: AgentHttpError,
+): TerminalAccessErrorState | null {
+  const kind =
+    error.kind === "unauthorized" || error.kind === "not_found"
+      ? error.kind
+      : error.kind === "forbidden_external" || error.kind === "forbidden_origin"
+        ? "forbidden_external"
+        : null;
+  return kind ? { kind, address, message: error.message } : null;
+}
+
 export type AgentDiscoveryState =
   | { kind: "loading"; includeAll: boolean }
-  | {
-      kind: "ready";
-      includeAll: boolean;
-      agents: DiscoveredTerminal[];
-      refreshedAtMs: number;
-    }
-  | {
-      kind: "unauthorized";
-      includeAll: boolean;
-      lastReadAtMs: number | null;
-    }
-  | {
-      kind: "forbidden";
-      includeAll: boolean;
-      lastReadAtMs: number | null;
-    }
+  | { kind: "ready"; includeAll: boolean; agents: DiscoveredTerminal[]; refreshedAtMs: number }
+  | { kind: "unauthorized"; includeAll: boolean; lastReadAtMs: number | null }
+  | { kind: "forbidden"; includeAll: boolean; lastReadAtMs: number | null }
   | {
       kind: "error";
       includeAll: boolean;
@@ -36,107 +43,47 @@ export type AgentDiscoveryState =
 
 export type DiscoveryEvent =
   | { type: "fetch_started"; includeAll: boolean }
-  | {
-      type: "fetch_succeeded";
-      includeAll: boolean;
-      agents: DiscoveredTerminal[];
-      nowMs: number;
-    }
-  | {
-      type: "fetch_failed";
-      includeAll: boolean;
-      error: AgentHttpError;
-    };
+  | { type: "fetch_succeeded"; includeAll: boolean; agents: DiscoveredTerminal[]; nowMs: number }
+  | { type: "fetch_failed"; includeAll: boolean; error: AgentHttpError };
 
 export function reduceDiscovery(
   state: AgentDiscoveryState,
   event: DiscoveryEvent,
 ): AgentDiscoveryState {
-  const previous =
-    state.kind === "ready" ? state.agents : state.kind === "error" ? state.previous : null;
+  const { includeAll } = event;
+  if (event.type === "fetch_started")
+    return state.includeAll === includeAll ? state : { kind: "loading", includeAll };
+  if (event.type === "fetch_succeeded")
+    return { kind: "ready", includeAll, agents: event.agents, refreshedAtMs: event.nowMs };
   const lastReadAtMs =
     state.kind === "ready"
       ? state.refreshedAtMs
       : state.kind === "loading"
         ? null
         : state.lastReadAtMs;
-  switch (event.type) {
-    case "fetch_started":
-      return state.includeAll === event.includeAll
-        ? state
-        : { kind: "loading", includeAll: event.includeAll };
-    case "fetch_succeeded":
-      return {
-        kind: "ready",
-        includeAll: event.includeAll,
-        agents: event.agents,
-        refreshedAtMs: event.nowMs,
-      };
-    case "fetch_failed": {
-      const k = event.error.kind;
-      if (k === "unauthorized")
-        return { kind: "unauthorized", includeAll: event.includeAll, lastReadAtMs };
-      if (k === "forbidden_origin" || k === "forbidden_readonly" || k === "forbidden_external") {
-        return { kind: "forbidden", includeAll: event.includeAll, lastReadAtMs };
-      }
-      return { kind: "error", includeAll: event.includeAll, cause: k, previous, lastReadAtMs };
-    }
-  }
+  const k = event.error.kind;
+  if (k === "unauthorized") return { kind: "unauthorized", includeAll, lastReadAtMs };
+  if (isForbiddenErrorKind(k)) return { kind: "forbidden", includeAll, lastReadAtMs };
+  const previous =
+    state.kind === "ready" ? state.agents : state.kind === "error" ? state.previous : null;
+  return { kind: "error", includeAll, cause: k, previous, lastReadAtMs };
 }
 
 export type SnapshotLoadState =
   | { kind: "idle" }
-  | {
-      kind: "loading";
-      address: string;
-      previous: TuiSnapshot | null;
-    }
-  | {
-      kind: "ready";
-      address: string;
-      snapshot: TuiSnapshot;
-      capturedAtMs: number;
-    }
-  | {
-      kind: "unauthorized";
-      address: string;
-      message: string;
-    }
-  | {
-      kind: "forbidden_external";
-      address: string;
-      message: string;
-    }
-  | {
-      kind: "not_found";
-      address: string;
-      message: string;
-    }
-  | {
-      kind: "error";
-      address: string;
-      message: string;
-      previous: TuiSnapshot | null;
-    };
+  | { kind: "loading"; address: string; previous: TuiSnapshot | null }
+  | { kind: "ready"; address: string; snapshot: TuiSnapshot; capturedAtMs: number }
+  | TerminalAccessErrorState
+  | { kind: "error"; address: string; message: string; previous: TuiSnapshot | null };
 
 export type SnapshotEvent =
   | { type: "cleared" }
   | { type: "selected"; address: string }
-  | {
-      type: "fetch_succeeded";
-      address: string;
-      snapshot: TuiSnapshot;
-      nowMs: number;
-    }
-  | {
-      type: "fetch_failed";
-      address: string;
-      error: AgentHttpError;
-    };
+  | { type: "fetch_succeeded"; address: string; snapshot: TuiSnapshot; nowMs: number }
+  | { type: "fetch_failed"; address: string; error: AgentHttpError };
 
-function stringArrayEqual(a: readonly string[], b: readonly string[]): boolean {
-  return a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
-}
+const sameStrings = (a: readonly string[], b: readonly string[]) =>
+  a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
 
 function snapshotsEquivalent(a: TuiSnapshot, b: TuiSnapshot): boolean {
   if (a === b) return true;
@@ -150,90 +97,58 @@ function snapshotsEquivalent(a: TuiSnapshot, b: TuiSnapshot): boolean {
     a.blocker_visible !== b.blocker_visible ||
     a.choices.length !== b.choices.length ||
     a.fidelity.fidelity !== b.fidelity.fidelity ||
-    !stringArrayEqual(a.plain_lines, b.plain_lines)
+    !sameStrings(a.plain_lines, b.plain_lines)
   )
     return false;
   return (
     a.fidelity.fidelity !== "styled_vt" ||
     b.fidelity.fidelity !== "styled_vt" ||
-    stringArrayEqual(a.fidelity.styled_lines, b.fidelity.styled_lines)
+    sameStrings(a.fidelity.styled_lines, b.fidelity.styled_lines)
   );
 }
 
-function previousSnapshotFor(state: SnapshotLoadState, address: string): TuiSnapshot | null {
-  if (
-    (state.kind === "ready" || state.kind === "loading" || state.kind === "error") &&
-    state.address === address
-  ) {
-    return state.kind === "ready" ? state.snapshot : state.previous;
-  }
-  return null;
-}
+const previousSnapshotFor = (state: SnapshotLoadState, address: string): TuiSnapshot | null =>
+  (state.kind === "ready" || state.kind === "loading" || state.kind === "error") &&
+  state.address === address
+    ? state.kind === "ready"
+      ? state.snapshot
+      : state.previous
+    : null;
 
 export function reduceSnapshot(state: SnapshotLoadState, event: SnapshotEvent): SnapshotLoadState {
-  switch (event.type) {
-    case "cleared":
-      return { kind: "idle" };
-    case "selected":
-      if (state.kind === "ready" && state.address === event.address) return state;
-      return {
-        kind: "loading",
-        address: event.address,
-        previous: previousSnapshotFor(state, event.address),
-      };
-    case "fetch_succeeded":
-      if (
-        state.kind === "ready" &&
-        state.address === event.address &&
-        snapshotsEquivalent(state.snapshot, event.snapshot)
-      ) {
-        if (event.nowMs === state.capturedAtMs || event.nowMs - state.capturedAtMs < 15_000)
-          return state;
-        return {
-          kind: "ready",
-          address: event.address,
-          snapshot: state.snapshot,
-          capturedAtMs: event.nowMs,
-        };
-      }
-      return {
-        kind: "ready",
-        address: event.address,
-        snapshot: event.snapshot,
-        capturedAtMs: event.nowMs,
-      };
-    case "fetch_failed": {
-      const { kind, message } = event.error;
-      if (kind === "unauthorized") return { kind: "unauthorized", address: event.address, message };
-      if (kind === "forbidden_external" || kind === "forbidden_origin")
-        return { kind: "forbidden_external", address: event.address, message };
-      if (kind === "not_found") return { kind: "not_found", address: event.address, message };
-      return {
-        kind: "error",
-        address: event.address,
-        message,
-        previous: previousSnapshotFor(state, event.address),
-      };
-    }
+  if (event.type === "cleared") return { kind: "idle" };
+  if (event.type === "selected") {
+    if (state.kind === "ready" && state.address === event.address) return state;
+    return { kind: "loading", address: event.address, previous: previousSnapshotFor(state, event.address) };
   }
+  if (event.type === "fetch_succeeded") {
+    if (
+      state.kind === "ready" &&
+      state.address === event.address &&
+      snapshotsEquivalent(state.snapshot, event.snapshot)
+    ) {
+      return event.nowMs === state.capturedAtMs || event.nowMs - state.capturedAtMs < 15_000
+        ? state
+        : { kind: "ready", address: event.address, snapshot: state.snapshot, capturedAtMs: event.nowMs };
+    }
+    return { kind: "ready", address: event.address, snapshot: event.snapshot, capturedAtMs: event.nowMs };
+  }
+  return (
+    terminalFetchFailure(event.address, event.error) ?? {
+      kind: "error",
+      address: event.address,
+      message: event.error.message,
+      previous: previousSnapshotFor(state, event.address),
+    }
+  );
 }
 
 export type ConflictRefreshPhase = "refreshing" | "refreshed" | "refresh_failed";
 
 export type ActionSubmissionState =
   | { kind: "idle" }
-  | {
-      kind: "submitting";
-      address: string;
-      action: TuiAction;
-    }
-  | {
-      kind: "succeeded";
-      address: string;
-      action: TuiAction;
-      outcome: TuiActionOutcome;
-      completedAtMs: number;
-    }
+  | { kind: "submitting"; address: string; action: TuiAction }
+  | { kind: "succeeded"; address: string; action: TuiAction; outcome: TuiActionOutcome; completedAtMs: number }
   | {
       kind: "conflict_guard_mismatch";
       address: string;
@@ -244,59 +159,22 @@ export type ActionSubmissionState =
       refreshPhase: ConflictRefreshPhase;
       freshGuard: string | null;
     }
-  | {
-      kind: "blocked_unobservable_selection";
-      address: string;
-      message: string;
-    }
-  | {
-      kind: "forbidden_readonly";
-      address: string;
-      message: string;
-    }
-  | {
-      kind: "unauthorized";
-      address: string;
-      message: string;
-    }
-  | {
-      kind: "failed";
-      address: string;
-      message: string;
-    };
+  | AddrMsg<"blocked_unobservable_selection" | "forbidden_readonly" | "unauthorized" | "failed">;
 
 export type ActionEvent =
   | { type: "reset" }
-  | {
-      type: "submit_started";
-      address: string;
-      action: TuiAction;
-    }
-  | {
-      type: "submit_succeeded";
-      address: string;
-      action: TuiAction;
-      outcome: TuiActionOutcome;
-      nowMs: number;
-    }
-  | {
-      type: "submit_failed";
-      address: string;
-      action: TuiAction;
-      error: AgentHttpError;
-    }
-  | {
-      type: "conflict_snapshot_refreshed";
-      address: string;
-      freshGuard: string;
-    }
+  | { type: "submit_started"; address: string; action: TuiAction }
+  | { type: "submit_succeeded"; address: string; action: TuiAction; outcome: TuiActionOutcome; nowMs: number }
+  | { type: "submit_failed"; address: string; action: TuiAction; error: AgentHttpError }
+  | { type: "conflict_snapshot_refreshed"; address: string; freshGuard: string }
   | { type: "conflict_snapshot_refresh_failed"; address: string };
 
-function guardFromAction(action: TuiAction): string | null {
-  if (action.action === "send_text" && action.policy.kind === "only_if")
-    return action.policy.expected_guard;
-  return action.action === "send_keys" ? (action.expected_guard ?? null) : null;
-}
+const guardFromAction = (action: TuiAction): string | null =>
+  action.action === "send_text" && action.policy.kind === "only_if"
+    ? action.policy.expected_guard
+    : action.action === "send_keys"
+      ? (action.expected_guard ?? null)
+      : null;
 
 export function reduceAction(
   state: ActionSubmissionState,
@@ -329,18 +207,15 @@ export function reduceAction(
           freshGuard: err.actualGuard,
         };
       }
-      if (err.kind === "unobservable_selection")
-        return { kind: "blocked_unobservable_selection", address, message: err.message };
-      if (
-        err.kind === "forbidden_readonly" ||
-        err.kind === "forbidden_external" ||
-        err.kind === "forbidden_origin"
-      ) {
-        return { kind: "forbidden_readonly", address, message: err.message };
-      }
-      if (err.kind === "unauthorized")
-        return { kind: "unauthorized", address, message: err.message };
-      return { kind: "failed", address, message: err.message };
+      const kind =
+        err.kind === "unobservable_selection"
+          ? "blocked_unobservable_selection"
+          : isForbiddenErrorKind(err.kind)
+            ? "forbidden_readonly"
+            : err.kind === "unauthorized"
+              ? "unauthorized"
+              : "failed";
+      return { kind, address, message: err.message };
     }
     case "conflict_snapshot_refreshed":
       return state.kind === "conflict_guard_mismatch" && state.address === event.address
@@ -353,14 +228,13 @@ export function reduceAction(
   }
 }
 
-export function visibleAgentsForRole(
+export const visibleAgentsForRole = (
   agents: readonly DiscoveredTerminal[],
   role: SessionRole,
-): DiscoveredTerminal[] {
-  return role.kind === "viewer"
+): DiscoveredTerminal[] =>
+  role.kind === "viewer"
     ? agents.filter((a) => a.origin.kind === "spawn_managed")
     : [...agents];
-}
 
 export type GuardedDisableReason =
   | "none"
@@ -372,11 +246,7 @@ export type GuardedDisableReason =
 
 export type GuardedCapability =
   | { allowed: true; guard: string }
-  | {
-      allowed: false;
-      reason: Exclude<GuardedDisableReason, "none">;
-      message: string;
-    };
+  | { allowed: false; reason: Exclude<GuardedDisableReason, "none">; message: string };
 
 export interface ActionCapabilities {
   canMutate: boolean;
@@ -393,24 +263,22 @@ export const PLAIN_TEXT_GUARDED_MSG =
 const STALE_AFTER_ACTION_MSG =
   "上一个动作之后的屏幕快照尚未刷新成功，现有 Guard 属于动作之前的屏幕：带 Guard 的动作未发送。请等待下一次快照刷新，或点击「刷新」后重试。";
 
-export function withStaleGuard(capabilities: ActionCapabilities): ActionCapabilities {
-  return capabilities.guarded.allowed
+export const withStaleGuard = (capabilities: ActionCapabilities): ActionCapabilities =>
+  capabilities.guarded.allowed
     ? {
         ...capabilities,
         guarded: { allowed: false, reason: "stale_after_action", message: STALE_AFTER_ACTION_MSG },
       }
     : capabilities;
-}
 
 export type BuildRefusal = { ok: false; message: string; staleGuard?: true };
 
-export function guardRefusal(
+export const guardRefusal = (
   guarded: Extract<GuardedCapability, { allowed: false }>,
-): BuildRefusal {
-  return guarded.reason === "stale_after_action"
+): BuildRefusal =>
+  guarded.reason === "stale_after_action"
     ? { ok: false, message: guarded.message, staleGuard: true }
     : { ok: false, message: guarded.message };
-}
 
 export function evaluateActionCapabilities(
   role: SessionRole,
@@ -421,72 +289,56 @@ export function evaluateActionCapabilities(
   const snapshot = snapshotFromState(snapshotState, selectedAddress);
   const terminalExited = snapshot !== null && snapshot.live_state.state === "exited";
   const selectionObservable = snapshot !== null && snapshot.fidelity.fidelity === "styled_vt";
+  const blocked = (
+    reason: Exclude<GuardedDisableReason, "none">,
+    message: string,
+    readOnlyReason: string | null = null,
+  ): ActionCapabilities => ({
+    canMutate: false,
+    readOnlyReason,
+    terminalExited,
+    selectionObservable,
+    guarded: { allowed: false, reason, message },
+  });
   if (role.kind === "viewer" || serverReadOnlyRefused) {
-    return {
-      canMutate: false,
-      readOnlyReason: VIEWER_READONLY_MSG,
-      terminalExited,
-      selectionObservable,
-      guarded: { allowed: false, reason: "viewer_readonly", message: VIEWER_READONLY_MSG },
-    };
+    return blocked("viewer_readonly", VIEWER_READONLY_MSG, VIEWER_READONLY_MSG);
   }
   if (!snapshot) {
-    return {
-      canMutate: false,
-      readOnlyReason: null,
-      terminalExited: false,
-      selectionObservable: false,
-      guarded: {
-        allowed: false,
-        reason: "no_snapshot",
-        message: "正在等待终端实时快照加载完成后才能操作。",
-      },
-    };
+    return blocked("no_snapshot", "正在等待终端实时快照加载完成后才能操作。");
   }
   if (terminalExited) {
-    return {
-      canMutate: false,
-      readOnlyReason: null,
-      terminalExited: true,
-      selectionObservable,
-      guarded: {
-        allowed: false,
-        reason: "terminal_exited",
-        message: "目标终端进程已退出，无法发送输入或按键。",
-      },
-    };
-  }
-  if (!selectionObservable) {
-    return {
-      canMutate: true,
-      readOnlyReason: null,
-      terminalExited: false,
-      selectionObservable: false,
-      guarded: { allowed: false, reason: "plain_text_only", message: PLAIN_TEXT_GUARDED_MSG },
-    };
+    return blocked("terminal_exited", "目标终端进程已退出，无法发送输入或按键。");
   }
   return {
     canMutate: true,
     readOnlyReason: null,
     terminalExited: false,
-    selectionObservable: true,
-    guarded: { allowed: true, guard: snapshot.guard },
+    selectionObservable,
+    guarded: selectionObservable
+      ? { allowed: true, guard: snapshot.guard }
+      : { allowed: false, reason: "plain_text_only", message: PLAIN_TEXT_GUARDED_MSG },
   };
 }
 
-export function snapshotFromState(
+export function pickAddressData<S extends { kind: string }, T extends { address: string }>(
+  state: S,
+  selectedAddress: string | null,
+  fromReady: (s: S) => T | null,
+): T | null {
+  if (!selectedAddress) return null;
+  const s = state as unknown as { address?: string; previous?: T | null };
+  if (s.address !== selectedAddress) return null;
+  const val =
+    state.kind === "ready"
+      ? fromReady(state)
+      : state.kind === "loading" || state.kind === "error"
+        ? (s.previous ?? null)
+        : null;
+  return val?.address === selectedAddress ? val : null;
+}
+
+export const snapshotFromState = (
   state: SnapshotLoadState,
   selectedAddress: string | null,
-): TuiSnapshot | null {
-  if (selectedAddress === null) return null;
-  if (state.kind === "ready")
-    return state.address === selectedAddress && state.snapshot.address === selectedAddress
-      ? state.snapshot
-      : null;
-  if (state.kind === "loading" || state.kind === "error") {
-    return state.address === selectedAddress && state.previous?.address === selectedAddress
-      ? state.previous
-      : null;
-  }
-  return null;
-}
+): TuiSnapshot | null =>
+  pickAddressData(state, selectedAddress, (s) => (s.kind === "ready" ? s.snapshot : null));

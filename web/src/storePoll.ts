@@ -49,101 +49,67 @@ interface PollProjection<T> {
   result: PollResult<T>;
 }
 
+const subscribeAppStore = (onChange: () => void) => appStore.subscribe(onChange);
+
 function projectPollResult<T>(
-  storeKey: string,
+  key: string,
   checked: boolean,
   snapshot: ResourceSnapshot<T>,
   cache: PollProjection<T> | null,
   resetCount: number,
 ): PollProjection<T> {
-  const data = snapshot.data;
+  const { data, revision, updatedAt } = snapshot;
   const error = snapshot.error?.message ?? null;
+  const sameScope = cache && cache.key === key && cache.checked === checked && cache.resetCount === resetCount;
 
   if (
-    cache &&
-    cache.key === storeKey &&
-    cache.checked === checked &&
-    cache.resetCount === resetCount &&
-    cache.revision === snapshot.revision &&
+    sameScope &&
+    cache.revision === revision &&
     Object.is(cache.data, data) &&
     cache.error === error &&
-    cache.lastUpdatedAt === snapshot.updatedAt
+    cache.lastUpdatedAt === updatedAt
   ) {
     return cache;
   }
 
-  if (
-    !cache ||
-    cache.key !== storeKey ||
-    cache.checked !== checked ||
-    cache.resetCount !== resetCount
-  ) {
-    const freshness = nextFreshness(null, {
-      hasData: data !== null,
-      dataChanged: true,
-      error,
-      updatedAt: snapshot.updatedAt,
-    });
-    return {
-      key: storeKey,
-      checked,
-      resetCount,
-      revision: snapshot.revision,
-      data,
-      error,
-      checkedAt: null,
-      freshness,
-      lastUpdatedAt: snapshot.updatedAt,
-      result: { data, error, checkedAt: null, freshness },
-    };
-  }
-
-  const dataChanged = !Object.is(cache.data, data);
-  const freshness = nextFreshness(cache.freshness, {
+  const dataChanged = !sameScope || !Object.is(cache.data, data);
+  const freshness = nextFreshness(sameScope ? cache.freshness : null, {
     hasData: data !== null,
     dataChanged,
     error,
-    updatedAt: snapshot.updatedAt,
+    updatedAt,
   });
-  const checkedAt = nextCheckedAt({
-    checked,
-    updatedAt: snapshot.updatedAt,
-    lastUpdatedAt: cache.lastUpdatedAt,
-    dataChanged,
-    lastCheckedAt: cache.checkedAt,
-  });
+  const checkedAt = sameScope
+    ? nextCheckedAt({
+        checked,
+        updatedAt,
+        lastUpdatedAt: cache.lastUpdatedAt,
+        dataChanged,
+        lastCheckedAt: cache.checkedAt,
+      })
+    : null;
 
-  if (
-    Object.is(cache.data, data) &&
-    cache.error === error &&
-    cache.checkedAt === checkedAt &&
-    cache.freshness === freshness
-  ) {
-    return {
-      ...cache,
-      revision: snapshot.revision,
-      lastUpdatedAt: snapshot.updatedAt,
-      result: cache.result,
-    };
+  if (sameScope && !dataChanged && cache.error === error && cache.checkedAt === checkedAt && cache.freshness === freshness) {
+    return { ...cache, revision, lastUpdatedAt: updatedAt };
   }
 
   return {
-    key: storeKey,
+    key,
     checked,
     resetCount,
-    revision: snapshot.revision,
+    revision,
     data,
     error,
     checkedAt,
     freshness,
-    lastUpdatedAt: snapshot.updatedAt,
-    result: { data, error, checkedAt: checked ? checkedAt : null, freshness },
+    lastUpdatedAt: updatedAt,
+    result: { data, error, checkedAt: sameScope && checked ? checkedAt : null, freshness },
   };
 }
 
-interface LoadHolder<T> {
-  load: (signal: AbortSignal) => Promise<T>;
-}
+const pruneExcept = <V>(map: Map<string, V>, keep: string) => {
+  for (const k of [...map.keys()]) if (k !== keep) map.delete(k);
+};
 
 export function useStorePoll<T>(
   key: string,
@@ -165,10 +131,10 @@ export function useStorePoll<T>(
   );
 
   const projectionRef = useRef(new Map<string, PollProjection<T>>());
-  const activeHolderRef = useRef<{ storeKey: string; holder: LoadHolder<T> } | null>(null);
-  const syntheticRef = useRef(
-    new Map<string, { resetCount: number; snapshot: ResourceSnapshot<T> }>(),
+  const activeHolderRef = useRef<{ storeKey: string; holder: { load: (signal: AbortSignal) => Promise<T> } } | null>(
+    null,
   );
+  const syntheticRef = useRef(new Map<string, { resetCount: number; snapshot: ResourceSnapshot<T> }>());
 
   const getSyntheticSnapshot = (): ResourceSnapshot<T> => {
     const resetCount = appStore.resetCount;
@@ -190,9 +156,7 @@ export function useStorePoll<T>(
   };
 
   const getSnapshot = useCallback((): PollResult<T> => {
-    const snapshot = appStore.has(storeKey)
-      ? appStore.getSnapshot<T>(storeKey)
-      : getSyntheticSnapshot();
+    const snapshot = appStore.has(storeKey) ? appStore.getSnapshot<T>(storeKey) : getSyntheticSnapshot();
     const projection = projectPollResult(
       storeKey,
       checked,
@@ -205,15 +169,11 @@ export function useStorePoll<T>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storeKey, checked]);
 
-  const subscribe = useCallback((onChange: () => void) => appStore.subscribe(onChange), []);
-
   useEffect(() => {
     if (!enabled) return undefined;
-    for (const k of [...projectionRef.current.keys()])
-      if (k !== storeKey) projectionRef.current.delete(k);
-    for (const k of [...syntheticRef.current.keys()])
-      if (k !== storeKey) syntheticRef.current.delete(k);
-    const holder: LoadHolder<T> = { load };
+    pruneExcept(projectionRef.current, storeKey);
+    pruneExcept(syntheticRef.current, storeKey);
+    const holder = { load };
     activeHolderRef.current = { storeKey, holder };
     appStore.register<T>({
       key: storeKey,
@@ -223,8 +183,9 @@ export function useStorePoll<T>(
       liveIntervalMs: sseIntervalMs,
       initial: () => {
         const cached = syntheticRef.current.get(storeKey);
-        if (cached && !appStore.isSuspended && cached.resetCount === appStore.resetCount)
+        if (cached && !appStore.isSuspended && cached.resetCount === appStore.resetCount) {
           return cached.snapshot.data as T | null;
+        }
         return appStore.isSuspended ? null : options.initial ? options.initial() : null;
       },
     });
@@ -250,13 +211,9 @@ export function useStorePoll<T>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storeKey, load, intervalMs, sseIntervalMs, liveTopicsKey, enabled]);
 
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return useSyncExternalStore(subscribeAppStore, getSnapshot, getSnapshot);
 }
 
 export function useStoreResetCount(): number {
-  return useSyncExternalStore(
-    (onChange: () => void) => appStore.subscribe(onChange),
-    () => appStore.resetCount,
-    () => appStore.resetCount,
-  );
+  return useSyncExternalStore(subscribeAppStore, () => appStore.resetCount, () => appStore.resetCount);
 }

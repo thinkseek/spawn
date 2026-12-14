@@ -1,7 +1,9 @@
 import {
+  readEnum,
   readObjectOrNull as object,
   readOptionalNumber as number,
   readOptionalText as text,
+  readTrimmedText as trimmedText,
   type JsonObject,
 } from "./wire.ts";
 
@@ -24,48 +26,13 @@ export interface NodePower {
   remaining_mins: number | null;
 }
 
-export interface NodeRow {
-  name: string;
-  state: NodeState;
-  arch: string | null;
-  os: string | null;
-  labels: string[];
-  cores: number | null;
-  cpu_limit: number | null;
-  mem_bytes: number | null;
-  mem_available_bytes: number | null;
-  mem_used_bytes: number | null;
-  mem_used_pct: number | null;
-  disk_total_bytes: number | null;
-  disk_free_bytes: number | null;
-  load1: number | null;
-  cpu_pct: number | null;
-  tmpfs_free_mb: number | null;
-  tmpfs_total_mb: number | null;
-  gpu: string | null;
-  sampled_ms: number | null;
-  lost_since_ms: number | null;
-  transport: NodeTransport;
-  mode: NodeMode;
-  via: string[];
-  power: NodePower | null;
-  low_battery_drain: boolean;
-  effective_drained: boolean;
-  schedulable: boolean | null;
-  build_sha: string | null;
-  node_version: string | null;
-  rollout: NodeRollout | null;
-}
-
-const trimmedText = (v: unknown): string | null =>
-  typeof v === "string" && v.trim() !== "" ? v.trim() : null;
-const STATES: readonly string[] = ["live", "lost", "drained"];
-const TRANSPORTS: readonly string[] = ["ssh", "tcp", "udp"];
-const MODES: readonly string[] = ["direct", "relay", "hole_punch"];
+const STATES: readonly NodeState[] = ["live", "lost", "drained"];
+const TRANSPORTS: readonly NodeTransport[] = ["ssh", "tcp", "udp"];
+const MODES: readonly NodeMode[] = ["direct", "relay", "hole_punch"];
 
 function normalizeNodeState(node: JsonObject): NodeState | null {
   if (typeof node.state !== "string") return null;
-  if (STATES.includes(node.state)) return node.state as NodeState;
+  if ((STATES as readonly string[]).includes(node.state)) return node.state as NodeState;
   const [base, ...flags] = node.state.split(",");
   if (!flags.every((f) => f === "drained" || f === "degraded")) return null;
   if (base === "lost") return "lost";
@@ -78,116 +45,106 @@ function normalizeNodeState(node: JsonObject): NodeState | null {
 
 export function cpuLimit(cpuMax: unknown): number | null {
   const words = typeof cpuMax === "string" ? cpuMax.trim().split(/\s+/) : [];
-  const quota = Number(words[0]),
-    period = Number(words[1]);
+  const quota = Number(words[0]);
+  const period = Number(words[1]);
   return words.length === 2 && quota > 0 && period > 0
     ? Math.round((quota / period) * 10) / 10
     : null;
 }
 
-function gpuText(gpu: unknown): string | null {
+export function gpuText(gpu: unknown): string | null {
+  if (typeof gpu === "string") return trimmedText(gpu);
   const first = Array.isArray(gpu) ? object(gpu[0]) : null;
-  const name = text(first?.name)?.replace(/^NVIDIA\s+(GeForce\s+)?/, "");
+  const name = trimmedText(first?.name)?.replace(/^NVIDIA\s+(GeForce\s+)?/, "");
   if (!name) return null;
   const mb = number(first?.memory_mb);
   return mb === null ? name : `${name} ${Math.round(mb / 1024)}G`;
 }
 
-export function normalizeNodeList(raw: unknown): NodeRow[] {
-  if (!Array.isArray(raw)) return [];
-  const rows: NodeRow[] = [];
-  for (const entry of raw) {
-    const node = object(entry);
-    const name = text(node?.name);
-    const state = node ? normalizeNodeState(node) : null;
-    if (!node || name === null || state === null) continue;
-    const beat = object(node.heartbeat);
-    const total = number(node.mem_total),
-      max = number(node.mem_max);
-    const memBytes = total !== null && max !== null ? Math.min(total, max) : total;
-    const cores = number(node.cores);
-    const memAvailableBytes = number(beat?.mem_available) ?? number(node.mem_available);
-    const load1 = number(beat?.load1) ?? number(node.load1);
-    const memUsedBytes =
-      number(node.mem_used_bytes) ??
-      (memBytes !== null && memAvailableBytes !== null
-        ? Math.max(0, memBytes - memAvailableBytes)
-        : null);
-    const memUsedPct =
-      number(node.mem_used_pct) ??
-      (memBytes !== null && memBytes > 0 && memUsedBytes !== null
-        ? Math.round((memUsedBytes / memBytes) * 1000) / 10
-        : null);
-    const cpuPct =
-      number(node.cpu_pct) ??
-      (load1 !== null && cores !== null && cores > 0
-        ? Math.round((load1 / cores) * 1000) / 10
-        : null);
-    const via = Array.isArray(node.via)
-      ? node.via.filter((h): h is string => text(h) !== null)
-      : [];
-    rows.push({
-      name,
-      state,
-      arch: text(node.arch),
-      os: text(node.os),
-      labels: Array.isArray(node.labels)
-        ? node.labels.filter((l): l is string => text(l) !== null)
-        : [],
-      cores,
-      cpu_limit: cpuLimit(node.cpu_max),
-      mem_bytes: memBytes,
-      mem_available_bytes: memAvailableBytes,
-      mem_used_bytes: memUsedBytes,
-      mem_used_pct: memUsedPct,
-      disk_total_bytes: number(node.disk_total),
-      disk_free_bytes: number(beat?.disk_free) ?? number(node.disk_free),
-      load1,
-      cpu_pct: cpuPct,
-      tmpfs_free_mb: number(beat?.tmpfs_free_mb) ?? number(node.tmpfs_free_mb),
-      tmpfs_total_mb: number(beat?.tmpfs_total_mb) ?? number(node.tmpfs_total_mb),
-      gpu: gpuText(node.gpu),
-      sampled_ms: number(beat?.at_ms) ?? number(node.last_beat_ms),
-      lost_since_ms: number(node.lost_since_ms),
-      transport: TRANSPORTS.includes(node.transport as string)
-        ? (node.transport as NodeTransport)
-        : "ssh",
-      mode: MODES.includes(node.mode as string)
-        ? (node.mode as NodeMode)
-        : via.length
-          ? "relay"
-          : "direct",
-      via,
-      power: powerOf(node.power),
-      low_battery_drain: node.low_battery_drain === true,
-      effective_drained:
-        node.effective_drained === true || node.drained === true || state === "drained",
-      schedulable: typeof node.schedulable === "boolean" ? node.schedulable : null,
-      build_sha: trimmedText(node.build_sha) ?? trimmedText(beat?.build_sha),
-      node_version: trimmedText(node.node_version) ?? trimmedText(beat?.node_version),
-      rollout: rolloutOf(node.rollout),
-    });
-  }
-  return rows.sort((a, b) => a.name.localeCompare(b.name));
-}
-
-export function normalizeNodes(raw: unknown): NodeRow[] {
-  const nodes = object(raw)?.nodes;
-  if (!Array.isArray(nodes)) throw new Error("not a list of nodes");
-  return normalizeNodeList(nodes);
-}
-
-function powerOf(raw: unknown): NodePower | null {
+export function powerOf(raw: unknown): NodePower | null {
   const p = object(raw);
   if (!p || typeof p.on_ac !== "boolean") return null;
-  const pct = number(p.battery_pct),
-    mins = number(p.remaining_mins);
+  const pct = number(p.battery_pct);
+  const mins = number(p.remaining_mins);
   return {
     on_ac: p.on_ac,
     battery_pct: pct === null ? null : Math.max(0, Math.min(100, Math.round(pct))),
     charging: p.charging === true,
     remaining_mins: mins === null || mins < 0 ? null : Math.round(mins),
   };
+}
+
+function normalizeNodeRow(entry: unknown) {
+  const node = object(entry);
+  const name = text(node?.name);
+  const state = node ? normalizeNodeState(node) : null;
+  if (!node || name === null || state === null) return null;
+  const beat = object(node.heartbeat);
+  const total = number(node.mem_total);
+  const max = number(node.mem_max);
+  const memBytes = total !== null && max !== null ? Math.min(total, max) : total;
+  const cores = number(node.cores);
+  const memAvailableBytes = number(beat?.mem_available) ?? number(node.mem_available);
+  const load1 = number(beat?.load1) ?? number(node.load1);
+  const memUsedBytes =
+    number(node.mem_used_bytes) ??
+    (memBytes !== null && memAvailableBytes !== null ? Math.max(0, memBytes - memAvailableBytes) : null);
+  const memUsedPct =
+    number(node.mem_used_pct) ??
+    (memBytes !== null && memBytes > 0 && memUsedBytes !== null
+      ? Math.round((memUsedBytes / memBytes) * 1000) / 10
+      : null);
+  const cpuPct =
+    number(node.cpu_pct) ??
+    (load1 !== null && cores !== null && cores > 0 ? Math.round((load1 / cores) * 1000) / 10 : null);
+  const via = Array.isArray(node.via) ? node.via.filter((h): h is string => text(h) !== null) : [];
+  return {
+    name,
+    state,
+    arch: text(node.arch),
+    os: text(node.os),
+    labels: Array.isArray(node.labels) ? node.labels.filter((l): l is string => text(l) !== null) : [],
+    cores,
+    cpu_limit: cpuLimit(node.cpu_max),
+    mem_bytes: memBytes,
+    mem_available_bytes: memAvailableBytes,
+    mem_used_bytes: memUsedBytes,
+    mem_used_pct: memUsedPct,
+    disk_total_bytes: number(node.disk_total),
+    disk_free_bytes: number(beat?.disk_free) ?? number(node.disk_free),
+    load1,
+    cpu_pct: cpuPct,
+    tmpfs_free_mb: number(beat?.tmpfs_free_mb) ?? number(node.tmpfs_free_mb),
+    tmpfs_total_mb: number(beat?.tmpfs_total_mb) ?? number(node.tmpfs_total_mb),
+    gpu: gpuText(node.gpu),
+    sampled_ms: number(beat?.at_ms) ?? number(node.last_beat_ms),
+    lost_since_ms: number(node.lost_since_ms),
+    transport: readEnum(node.transport, TRANSPORTS, "ssh"),
+    mode: readEnum(node.mode, MODES, via.length ? "relay" : "direct"),
+    via,
+    power: powerOf(node.power),
+    low_battery_drain: node.low_battery_drain === true,
+    effective_drained: node.effective_drained === true || node.drained === true || state === "drained",
+    schedulable: typeof node.schedulable === "boolean" ? node.schedulable : null,
+    build_sha: trimmedText(node.build_sha) ?? trimmedText(beat?.build_sha),
+    node_version: trimmedText(node.node_version) ?? trimmedText(beat?.node_version),
+    rollout: rolloutOf(node.rollout),
+  };
+}
+export type NodeRow = NonNullable<ReturnType<typeof normalizeNodeRow>>;
+
+export function normalizeNodeList(raw: unknown): NodeRow[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map(normalizeNodeRow)
+    .filter((r): r is NodeRow => r !== null)
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export function normalizeNodes(raw: unknown): NodeRow[] {
+  const nodes = object(raw)?.nodes;
+  if (!Array.isArray(nodes)) throw new Error("not a list of nodes");
+  return normalizeNodeList(nodes);
 }
 
 export function powerText(row: Pick<NodeRow, "power">): string | null {
@@ -197,22 +154,21 @@ export function powerText(row: Pick<NodeRow, "power">): string | null {
   if (p.battery_pct !== null) words.push(`${p.battery_pct}%`);
   if (p.charging) words.push("charging");
   else if (!p.on_ac) words.push("discharging");
-  if (p.remaining_mins !== null)
-    words.push(
-      `${Math.floor(p.remaining_mins / 60)}h${String(p.remaining_mins % 60).padStart(2, "0")}m`,
-    );
+  if (p.remaining_mins !== null) {
+    words.push(`${Math.floor(p.remaining_mins / 60)}h${String(p.remaining_mins % 60).padStart(2, "0")}m`);
+  }
   return words.join(" ");
 }
 
-export function shortBuildSha(sha: string | null | undefined, length = 8): string | null {
+export const shortBuildSha = (sha: string | null | undefined, length = 8): string | null => {
   const full = trimmedText(sha);
   return full === null ? null : full.slice(0, Math.max(1, length));
-}
+};
 
-export function nodeVersionText(row: Pick<NodeRow, "node_version">): string | null {
+export const nodeVersionText = (row: Pick<NodeRow, "node_version">): string | null => {
   const version = trimmedText(row.node_version);
   return version === null ? null : /^\d/.test(version) ? `v${version}` : version;
-}
+};
 
 const ROLLOUT_REASONS: Record<RolloutReason, string> = {
   fetch_failed: "fetch failed",
@@ -220,10 +176,7 @@ const ROLLOUT_REASONS: Record<RolloutReason, string> = {
   crash_loop: "crash loop",
   no_beat: "no beat within 120 s",
 };
-
-export function rolloutReasonText(reason: RolloutReason): string {
-  return ROLLOUT_REASONS[reason];
-}
+export const rolloutReasonText = (reason: RolloutReason): string => ROLLOUT_REASONS[reason];
 
 const LOWER_HEX_SHA_7_TO_64 = /^[0-9a-f]{7,64}$/;
 const ROLLOUT_TAG_GRAMMAR = /^(?!v$)v?[A-Za-z0-9._-]{1,64}$/;
@@ -242,17 +195,17 @@ export function rolloutOf(raw: unknown): NodeRollout | null {
     return tag === null ? null : { state: r.state, tag };
   }
   if (r.state === "upgrading") {
-    const seq = rolloutSeq(r.seq),
-      build_sha = rolloutSha(r.build_sha);
+    const seq = rolloutSeq(r.seq);
+    const build_sha = rolloutSha(r.build_sha);
     if (seq === null || build_sha === null) return null;
     if (r.tag === null) return { state: "upgrading", seq, tag: null, build_sha };
     const tag = rolloutTag(r.tag);
     return tag === null ? null : { state: "upgrading", seq, tag, build_sha };
   }
   if (r.state === "rolled_back") {
-    const seq = rolloutSeq(r.seq),
-      build_sha = rolloutSha(r.build_sha),
-      tag = rolloutTag(r.tag);
+    const seq = rolloutSeq(r.seq);
+    const build_sha = rolloutSha(r.build_sha);
+    const tag = rolloutTag(r.tag);
     const reason =
       typeof r.reason === "string" && r.reason in ROLLOUT_REASONS
         ? (r.reason as RolloutReason)
@@ -277,12 +230,11 @@ export function rolloutText(rollout: NodeRollout): string {
   }
 }
 
-export function rolloutTone(rollout: NodeRollout): RolloutTone {
-  return rollout.state === "current"
+export const rolloutTone = (rollout: NodeRollout): RolloutTone =>
+  rollout.state === "current"
     ? "ok"
     : rollout.state === "upgrading"
       ? "info"
       : rollout.state === "rolled_back"
         ? "bad"
         : "warn";
-}
