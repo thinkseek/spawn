@@ -1,100 +1,11 @@
 #!/usr/bin/env python3
-"""Local relay between Spawn's Claude Code engines and their model APIs.
+"""Local loopback relay between Spawn's Claude Code engines and model APIs.
 
-Engines reach their models through this relay (`ANTHROPIC_BASE_URL` in the
-inline `--settings` the Bridge passes). Every request under `/v1/` is routed
-by the `model` of its JSON body:
-
-- `deepseek-*` goes to DeepSeek's Anthropic-compatible endpoint with only
-  the headers in `DEEPSEEK_HEADERS` from the client (no auth, cookie or
-  gateway header) plus `x-api-key: $DEEPSEEK_API_KEY`.
-- Everything else goes unchanged to the upstream gateway, with the client's
-  own auth headers. The relay never holds the gateway's token.
-- With `MODEL_RELAY_EVERY_MODEL_AS` set (a `deepseek-*` name), every other
-  model goes to DeepSeek too, as that model (a value that is not
-  `deepseek-*` is cleared and ignored, with a warning at start, not refused,
-  so the relay does not crash-loop). For when the gateway cannot
-  serve (its quota spent), so engines keep working without a restart; unset
-  it to send them back. The request's `model` is rewritten, and its history
-  made one DeepSeek takes (checked 2026-11-07 with deepseek-v4-pro):
-  DeepSeek always thinks, and refuses an assistant message without a
-  thinking block ("must be passed back") or with a `redacted_thinking` one.
-  So each assistant message gets an empty thinking block first where it has
-  none, and a redacted one becomes empty. Signed thinking blocks, tool calls
-  and everything else pass as they are.
-
-Responses, server-sent events included, are passed on as they arrive, with
-one hold for DeepSeek's streams. Loaded, DeepSeek (seen 2026-11-07) answered
-500 after 15 s to a quarter or more of requests, held requests over 120 s
-without headers, sent a 200 and then only keep-alive comments, and closed
-streams partway without `message_stop`, over HTTP/1.1 and HTTP/2 alike:
-
-- Nothing reaches the client before the stream's first event (a line that
-  is neither blank nor a `:` comment such as DeepSeek's keep-alive). Until
-  then a failed attempt is asked for again: a SERVER_ERRORS status,
-  DEEPSEEK_SILENCE seconds without headers or without an event (keep-alives
-  are no progress), a stream that ends or breaks. Up to STREAM_ATTEMPTS
-  attempts, all within STREAM_BUDGET seconds of the request's arrival; then
-  the client gets a 529 `overloaded_error`, which Claude Code retries as it
-  does the API's.
-  This is the only real protection: the client never sees a failed attempt.
-- From the first event on, the stream passes as it arrives and a cut can no
-  longer be mended. A stream DeepSeek breaks off, or ends without
-  `message_stop`, ends with an `overloaded_error` event instead of a dropped
-  connection, which names the cause. It does not save the turn: once a
-  content block has finished and output is shown, Claude Code (checked in
-  2.1.319) keeps the partial output and ends the turn whatever the relay
-  sends ("Server error mid-response" after the event, "Connection lost
-  mid-response" after a dropped connection); before that it retries on
-  either.
-
-Holding a stream until whole (tried first) left the client without content
-for minutes on a long answer, and Claude Code gave up on it after 5 to 8
-minutes, pings or not. Waiting for the first event costs a retried request
-its place in DeepSeek's queue. The hold has one deadline, STREAM_BUDGET
-(120 s) from the request's arrival: every wait (for headers, for the first
-event, for a socket read) is capped at what is left of it, so the client
-has its first byte or its 529 within 120 s, well inside the 180 s
-byte-idle default of Claude Code (2.1.319).
-
-A request that is not streamed waits up to TIMEOUT for its answer, DeepSeek's
-too: DeepSeek sends a non-streamed body only once it is done, so a silence
-bound would cut every long answer (seen 2026-11-07 17:23), and Claude Code
-falls back to such a request when a stream fails.
-
-A redirect is passed back to the client, never followed: following it would
-send the request's credentials to whatever host it names.
-
-The DeepSeek key stays in this process. It never enters Spawn's environment,
-the engine's environment, the event log, or an agent's terminal.
-
-The key (Wave K1): under systemd's LoadCredential, the unit's credential
-`deepseek.api-key` (Keep's /run/keep/deepseek.api-key, copied by systemd into
-the unit's own $CREDENTIALS_DIRECTORY), and only that: with a credentials
-directory and no readable, non-empty UTF-8 `deepseek.api-key` in it, the relay
-refuses to start (exit 78) and says which. Without a credentials directory
-(the unit before its move), DEEPSEEK_API_KEY.
-
-Environment:
-  CREDENTIALS_DIRECTORY   set by systemd for a unit with LoadCredential=
-  DEEPSEEK_API_KEY        the key when there is no credentials directory
-  DEEPSEEK_ANTHROPIC_URL  default https://api.deepseek.com/anthropic
-  MODEL_RELAY_EVERY_MODEL_AS  a deepseek-* model every other model is sent
-                          to DeepSeek as; unset (the default) for none; a
-                          value that is not deepseek-* is cleared and
-                          ignored, with a warning at start
-  MODEL_RELAY_UPSTREAM    the gateway every other model goes to; default the
-                          `env.ANTHROPIC_BASE_URL` of Claude Code's user
-                          settings ($CLAUDE_CONFIG_DIR or ~/.claude), which
-                          is where the engines would go without the relay
-  MODEL_RELAY_ADDRESS     default 127.0.0.1:8791; a bare port (":8791" or
-                          "8791") means host 127.0.0.1
-  MODEL_RELAY_MAX_BODY    request cap in bytes, default 32 MiB (the
-                          Messages API's own limit)
-  MODEL_RELAY_CLIENT_TIMEOUT  seconds a client socket may stall (a request
-                          that stops arriving, a stream it stops reading),
-                          default 60
-  http_proxy, https_proxy honored for both upstreams; no_proxy too
+Routes `deepseek-*` (and all models when MODEL_RELAY_EVERY_MODEL_AS=deepseek-*) to
+DeepSeek's Anthropic endpoint with allow-listed headers + LoadCredential/env key,
+and forwards all other `/v1/*` requests to MODEL_RELAY_UPSTREAM with client auth.
+DeepSeek streams are buffered until the first non-comment SSE event and retried within
+STREAM_BUDGET; redirects are never followed.
 """
 
 import json
@@ -107,85 +18,41 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# Headers that describe one hop, never forwarded either way.
 HOP = {
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "host",
-    "content-length",
-    # Compressed bodies would hold back server-sent events until a block
-    # fills; the hop to the client is loopback, so plain is free.
-    "accept-encoding",
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
+    "host", "content-length", "accept-encoding",
 }
-# The only client headers DeepSeek gets: the Messages API's own. Anything
-# else (the gateway's auth, cookies, a gateway's custom header) stays here;
-# DeepSeek gets its own key.
 DEEPSEEK_HEADERS = {"content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent"}
-# A model's first token can take minutes behind a long prompt, and a stream
-# may pause as long between events.
 TIMEOUT = 600
 CHUNK = 64 * 1024
-# A DeepSeek stream is asked for this many times in all before the client is
-# told the upstream is overloaded; the waits between attempts, in seconds.
 STREAM_ATTEMPTS = 5
 STREAM_BACKOFF = (2, 4, 8, 16)
-# The bytes kept of a stream's end, to find its `message_stop` in.
 STREAM_TAIL = CHUNK + 64
-# Statuses of an upstream that could not serve this time: asked again.
 SERVER_ERRORS = {429, 500, 502, 503, 504, 529}
-# Seconds a DeepSeek stream may send nothing at all (no headers, not even
-# its keep-alive comment, which it sends every 10-15 s while a request
-# waits), and after its headers the seconds it may send no event, its
-# keep-alives not counting: then the attempt is over. Seen 2026-11-07: a
-# request held over 120 s without headers.
 DEEPSEEK_SILENCE = 60
-# Seconds from a DeepSeek stream request's arrival to its first byte or its
-# 529, whatever DeepSeek does: inside Claude Code's 180 s byte-idle default,
-# with room to spare.
 STREAM_BUDGET = 120
+CREDENTIAL = "deepseek.api-key"
+CREDENTIAL_EXIT = 78  # EX_CONFIG
+EMPTY_THINKING = {"type": "thinking", "thinking": "", "signature": ""}
+EVERY_MODEL_AS_SHOWN = 80
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Hands a 3xx back as an HTTPError instead of following it."""
-
     def redirect_request(self, *_args, **_kwargs):
         return None
 
 
 def opener():
-    """An opener with the environment's proxies (read now, as urlopen
-    would) that never follows a redirect."""
     return urllib.request.build_opener(NoRedirect)
 
 
-# The key's name as a credential: Keep's file name, LoadCredential's name.
-CREDENTIAL = "deepseek.api-key"
-# The exit status when systemd gives a credentials directory but the
-# credential in it is no key (unreadable, not UTF-8 or empty): the unit lists
-# it in RestartPreventExitStatus beside 243, so such a start stops once,
-# saying why, as a missing file does, rather than restarting every 3 s.
-CREDENTIAL_EXIT = 78  # EX_CONFIG
-
-
 def key_from(environ):
-    """(the API key, why there is none): the credential CREDENTIAL in
-    $CREDENTIALS_DIRECTORY when systemd gives the relay one, and nothing else
-    then; else DEEPSEEK_API_KEY. A why names the credential or the variable,
-    never a value. The key is the file's text as Keep writes it (the raw value,
-    no newline); one trailing newline, as a file written by hand ends, is taken
-    off, and nothing else."""
     directory = environ.get("CREDENTIALS_DIRECTORY", "")
     if directory:
         try:
-            with open(os.path.join(directory, CREDENTIAL), "rb") as credential:
-                key = credential.read().decode("utf-8")
+            with open(os.path.join(directory, CREDENTIAL), "rb") as fh:
+                key = fh.read().decode("utf-8")
             key = key[:-1] if key.endswith("\n") else key
         except OSError as error:
             return "", f"the credential {CREDENTIAL} cannot be read ({error.strerror})"
@@ -201,33 +68,26 @@ def key_from(environ):
 
 
 def exit_status(environ):
-    """The status the relay exits with when it has no key: CREDENTIAL_EXIT
-    under a credentials directory (the unit stays stopped), else 1."""
     return CREDENTIAL_EXIT if environ.get("CREDENTIALS_DIRECTORY", "") else 1
 
 
 def settings_upstream():
-    """`env.ANTHROPIC_BASE_URL` of Claude Code's user settings, if any."""
     home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
     try:
-        with open(os.path.join(home, "settings.json"), encoding="utf-8") as file:
-            return json.load(file).get("env", {}).get("ANTHROPIC_BASE_URL", "")
+        with open(os.path.join(home, "settings.json"), encoding="utf-8") as fh:
+            return json.load(fh).get("env", {}).get("ANTHROPIC_BASE_URL", "")
     except (OSError, ValueError, AttributeError):
         return ""
 
 
 def config(environ):
-    """The relay's settings from `environ`."""
     host, _, port = environ.get("MODEL_RELAY_ADDRESS", "127.0.0.1:8791").rpartition(":")
     key, key_missing = key_from(environ)
     return {
         "key": key,
         "key_missing": key_missing,
-        "deepseek": environ.get(
-            "DEEPSEEK_ANTHROPIC_URL", "https://api.deepseek.com/anthropic"
-        ).rstrip("/"),
+        "deepseek": environ.get("DEEPSEEK_ANTHROPIC_URL", "https://api.deepseek.com/anthropic").rstrip("/"),
         "upstream": (environ.get("MODEL_RELAY_UPSTREAM") or settings_upstream()).rstrip("/"),
-        # An empty host would bind every interface; a bare port means loopback.
         "host": host or "127.0.0.1",
         "port": int(port),
         "max_body": int(environ.get("MODEL_RELAY_MAX_BODY", str(32 * 1024 * 1024))),
@@ -237,7 +97,6 @@ def config(environ):
 
 
 def routed_model(body):
-    """The `model` a JSON request body names, or "" for anything else."""
     try:
         model = json.loads(body).get("model", "")
     except (ValueError, AttributeError, UnicodeDecodeError):
@@ -245,12 +104,7 @@ def routed_model(body):
     return model if isinstance(model, str) else ""
 
 
-EMPTY_THINKING = {"type": "thinking", "thinking": "", "signature": ""}
-
-
 def as_model(body, model):
-    """`body` (a JSON object naming a model) naming `model` instead, its
-    assistant messages each with a thinking block DeepSeek takes."""
     request = json.loads(body)
     request["model"] = model
     for message in request.get("messages") or []:
@@ -262,20 +116,16 @@ def as_model(body, model):
         if not isinstance(content, list):
             continue
         content = [
-            dict(EMPTY_THINKING)
-            if isinstance(block, dict) and block.get("type") == "redacted_thinking"
-            else block
-            for block in content
+            dict(EMPTY_THINKING) if isinstance(b, dict) and b.get("type") == "redacted_thinking" else b
+            for b in content
         ]
-        thinks = (isinstance(block, dict) and block.get("type") == "thinking" for block in content)
-        if not any(thinks):
+        if not any(isinstance(b, dict) and b.get("type") == "thinking" for b in content):
             content.insert(0, dict(EMPTY_THINKING))
         message["content"] = content
     return json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
 
 
 def wants_stream(body):
-    """Whether the JSON request `body` asks for a stream."""
     try:
         return json.loads(body).get("stream") is True
     except (ValueError, AttributeError, UnicodeDecodeError):
@@ -283,63 +133,37 @@ def wants_stream(body):
 
 
 def error_body(message, kind="api_error"):
-    """An error in the Messages API's shape, which Claude Code shows."""
-    return json.dumps(
-        {"type": "error", "error": {"type": kind, "message": f"model relay: {message}"}}
-    ).encode()
+    return json.dumps({"type": "error", "error": {"type": kind, "message": f"model relay: {message}"}}).encode()
 
 
 class ClientGone(Exception):
-    """A write to the client failed: it went away, or stopped reading for
-    longer than the client timeout. Only this counts as the client's; any
-    other error once a response has started is the upstream's."""
+    """Write to client failed or timed out."""
 
 
 def sse_lines(data):
-    """The whole lines in `data`, part of a server-sent event stream, without
-    their line ends."""
     return [line.rstrip(b"\r") for line in data.split(b"\n")[:-1]]
 
 
 def has_event(data):
-    """Whether `data`, the start of a stream, holds a line of an event: one
-    that is neither blank nor a comment (DeepSeek's `: keep-alive`)."""
     return any(line and not line.startswith(b":") for line in sse_lines(data))
 
 
 def read_timeout(response, seconds):
-    """Make the next socket reads of `response` wait at most `seconds`.
-    http.client keeps its socket private (`fp.raw._sock`); without it, reads
-    keep the timeout the request was opened with."""
     sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
     if sock is not None:
         sock.settimeout(max(seconds, 0.001))
 
 
 def ends_whole(tail):
-    """Whether `tail`, the end of a stream, holds its `message_stop` event.
-    Matched as a whole line: the same words inside an event's JSON data
-    (a model writing about this relay) are never a line of their own, since
-    a JSON string holds no raw newline."""
-    return any(
-        line.startswith(b"event:") and line[6:].strip() == b"message_stop"
-        for line in sse_lines(tail)
-    )
+    return any(line.startswith(b"event:") and line[6:].strip() == b"message_stop" for line in sse_lines(tail))
 
 
 def handler(settings):
-    """A request handler class bound to `settings`."""
-
     class Relay(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        # The client socket's timeout: a client that stalls (a body that
-        # never arrives, an idle keep-alive, a stream left unread) frees its
-        # thread instead of holding it forever.
         timeout = settings["client_timeout"]
 
         def _send(self, data=b"", headers=False):
-            """Write to the client the headers sent so far (with `headers`),
-            then `data`. Any failure is the client's: ClientGone."""
             try:
                 if headers:
                     self.end_headers()
@@ -359,19 +183,26 @@ def handler(settings):
                 self.close_connection = True
             self._send(body, headers=True)
 
+        def _start_upstream_response(self, status, response_headers, length=None):
+            self._started = True
+            self._status = status
+            self.send_response(status)
+            for name, value in response_headers.items():
+                if name.lower() not in HOP:
+                    self.send_header(name, value)
+            if length is not None:
+                self.send_header("Content-Length", length)
+            else:
+                self.send_header("Transfer-Encoding", "chunked")
+            self._send(headers=True)
+
         def _relay(self):
             started = self._arrived = time.monotonic()
-            # Set once the response's status line is out: an error after it
-            # can only cut the connection.
-            self._started = False
-            # What the log reports: the status the client got (502 when the
-            # upstream failed before any) and the body bytes it was sent.
-            self._status, self._sent = 502, 0
+            self._started, self._status, self._sent = False, 502, 0
             if self.path == "/healthz" and self.command == "GET":
                 self._reply(200, b'{"ok":true}')
                 return
             if not self.path.startswith("/v1/"):
-                # Any body stays unread, so the connection cannot be reused.
                 self._reply(404, error_body("only /v1/ is relayed"), close=True)
                 return
             if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
@@ -383,32 +214,22 @@ def handler(settings):
                 self._reply(400, error_body("Content-Length is not a number"), close=True)
                 return
             if length < 0 or length > settings["max_body"]:
-                # The body stays unread, so the connection cannot be reused.
-                self._reply(
-                    413, error_body(f"body over {settings['max_body']} bytes"), close=True
-                )
+                self._reply(413, error_body(f"body over {settings['max_body']} bytes"), close=True)
                 return
             body = self.rfile.read(length) if length else b""
             if len(body) != length:
                 self._reply(400, error_body("body is shorter than Content-Length"), close=True)
                 return
+
             model = routed_model(body) if body else ""
             sent_as = model
             if model and not model.startswith("deepseek-") and settings["every_model_as"]:
                 sent_as = settings["every_model_as"]
                 body = as_model(body, sent_as)
-            headers = {
-                name: value
-                for name, value in self.headers.items()
-                if name.lower() not in HOP
-            }
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
             if sent_as.startswith("deepseek-"):
                 route, base = "deepseek", settings["deepseek"]
-                headers = {
-                    name: value
-                    for name, value in headers.items()
-                    if name.lower() in DEEPSEEK_HEADERS
-                }
+                headers = {k: v for k, v in headers.items() if k.lower() in DEEPSEEK_HEADERS}
                 headers["x-api-key"] = settings["key"]
             else:
                 route, base = "upstream", settings["upstream"]
@@ -418,14 +239,8 @@ def handler(settings):
                 method=self.command,
                 headers=headers,
             )
-            # An error's first bytes, logged: the upstream's reason, never a
-            # request's content.
-            self._error_head = b""
-            # Why a response stopped partway, if it did: the client sees only
-            # a connection lost.
-            cut = ""
-            # The attempts at a DeepSeek stream, and why each failed one failed.
-            self._attempts, self._failures = 1, []
+
+            self._error_head, cut, self._attempts, self._failures = b"", "", 1, []
             try:
                 if route == "deepseek" and wants_stream(body):
                     cut = self._pass_deepseek_stream(request)
@@ -437,10 +252,9 @@ def handler(settings):
                     status = response.status if hasattr(response, "status") else response.code
                     self._pass(response, status)
             except ClientGone as error:
-                # The client went away; the upstream response is dropped with it.
                 self.close_connection = True
                 cut = f"client gone: {error}"
-            except Exception as error:  # the upstream: network, TLS, a timeout, a reset
+            except Exception as error:
                 if not self._started:
                     try:
                         self._reply(502, error_body(f"{route}: {error}"), close=True)
@@ -450,44 +264,21 @@ def handler(settings):
                     self.close_connection = True
                     cut = f"{route} cut: {error!r}"
             elapsed = (time.monotonic() - started) * 1000
+            err_part = f" {self._error_head.decode('utf-8', 'replace')!r}" if self._error_head else ""
+            att_part = f" after {self._attempts} attempts ({'; '.join(self._failures)})" if self._attempts > 1 else ""
+            cut_part = f" CUT {cut}" if cut else ""
             sys.stderr.write(
                 f"model-relay: {self.command} {self.path.split('?')[0]} "
                 f"{model or '-'}{'' if sent_as == model else ' as ' + sent_as} "
                 f"-> {route} {self._status} {elapsed:.0f}ms "
-                f"{len(body)}B in {self._sent}B out"
-                + (
-                    f" {self._error_head.decode('utf-8', 'replace')!r}"
-                    if self._error_head
-                    else ""
-                )
-                + (
-                    f" after {self._attempts} attempts ({'; '.join(self._failures)})"
-                    if self._attempts > 1
-                    else ""
-                )
-                + (f" CUT {cut}" if cut else "")
-                + "\n"
+                f"{len(body)}B in {self._sent}B out{err_part}{att_part}{cut_part}\n"
             )
 
         def _pass(self, response, status):
-            """Send `response` to the client as it arrives. An upstream error
-            while reading it propagates; a failed write is ClientGone."""
             with response:
-                self._started = True
-                self._status = status
-                self.send_response(status)
                 length = response.headers.get("Content-Length")
-                for name, value in response.headers.items():
-                    if name.lower() not in HOP:
-                        self.send_header(name, value)
-                if length is not None:
-                    self.send_header("Content-Length", length)
-                else:
-                    self.send_header("Transfer-Encoding", "chunked")
-                self._send(headers=True)
+                self._start_upstream_response(status, response.headers, length)
                 while True:
-                    # read1 returns what has arrived, without waiting to fill
-                    # the buffer: each event goes on as soon as it lands.
                     chunk = response.read1(CHUNK)
                     if not chunk:
                         break
@@ -507,11 +298,6 @@ def handler(settings):
             self._send(f"{len(data):x}\r\n".encode() + data + b"\r\n")
 
         def _open(self, request, seconds):
-            """One attempt at a DeepSeek request, waited for at most `seconds`
-            of wall clock (connect, TLS and headers together): its response,
-            its status and "", or None, None and why. The open runs in a
-            thread, since a socket timeout bounds each step, not their sum;
-            one given up on closes its own response when it comes."""
             got, lock, done = {}, threading.Lock(), threading.Event()
 
             def run():
@@ -537,17 +323,9 @@ def handler(settings):
                     got["given up"] = True
                     return None, None, got.get("why") or f"no headers in {seconds:.1f}s"
             response = got["response"]
-            status = response.status if hasattr(response, "status") else response.code
-            return response, status, ""
+            return response, (response.status if hasattr(response, "status") else response.code), ""
 
         def _first_event(self, response, deadline):
-            """Read DeepSeek's 200 stream up to its first event, keep-alive
-            comments before it being no progress. Returns the bytes read and
-            "", or None and why: the stream ended or broke first, or brought
-            no event by `deadline` (monotonic). The response is then closed.
-            Each read waits only for what is left until the deadline, so
-            neither a keep-alive just before it nor a silence after one
-            stretches the attempt."""
             began, data = time.monotonic(), b""
             try:
                 while not has_event(data):
@@ -562,37 +340,26 @@ def handler(settings):
                         break
                     data += chunk
                 else:
-                    # The live stream gets the open's own timeout back.
                     read_timeout(response, DEEPSEEK_SILENCE)
                     return data, ""
             except TimeoutError:
                 why = f"no event in {time.monotonic() - began:.0f}s"
-            except Exception as error:  # a reset: nothing was sent yet
+            except Exception as error:
                 why = f"cut before an event: {error!r}"[:120]
             response.close()
             return None, why
 
         def _pass_deepseek_stream(self, request):
-            """DeepSeek's stream for `request`, held until its first event and
-            asked for again until then (see the module's notes). Records the
-            attempts and their failures; returns why the stream was cut after
-            it started, if it was."""
-            # One deadline for the whole hold, from the request's arrival:
-            # every wait below is capped at what is left of it.
             end = self._arrived + STREAM_BUDGET
             self._attempts = 0
             while True:
                 self._attempts += 1
-                response, status, why = self._open(
-                    request, min(DEEPSEEK_SILENCE, end - time.monotonic())
-                )
+                response, status, why = self._open(request, min(DEEPSEEK_SILENCE, end - time.monotonic()))
                 if response is not None and status == 200:
-                    deadline = min(time.monotonic() + DEEPSEEK_SILENCE, end)
-                    start, why = self._first_event(response, deadline)
+                    start, why = self._first_event(response, min(time.monotonic() + DEEPSEEK_SILENCE, end))
                     if start is not None:
                         return self._pass_live(response, start)
                 elif response is not None and status not in SERVER_ERRORS:
-                    # A refusal of the request itself: asking again cannot mend it.
                     self._pass(response, status)
                     return ""
                 elif response is not None:
@@ -600,30 +367,14 @@ def handler(settings):
                     why = str(status)
                 self._failures.append(why)
                 backoff = STREAM_BACKOFF[min(self._attempts, len(STREAM_BACKOFF)) - 1]
-                # No attempt starts at or after the deadline, its backoff included.
                 if self._attempts >= STREAM_ATTEMPTS or time.monotonic() + backoff >= end:
-                    body = error_body(
-                        f"DeepSeek failed {self._attempts} times; try again", "overloaded_error"
-                    )
-                    self._reply(529, body)
+                    self._reply(529, error_body(f"DeepSeek failed {self._attempts} times; try again", "overloaded_error"))
                     return ""
                 time.sleep(backoff)
 
         def _pass_live(self, response, start):
-            """Send DeepSeek's 200 stream from `start` (its bytes up to the
-            first event) as it arrives. A stream DeepSeek breaks off (a reset,
-            a timeout) or ends without `message_stop` gets an
-            `overloaded_error` event. Returns why it was cut, if it was; a
-            failed write to the client raises ClientGone."""
             with response:
-                self._started = True
-                self._status = 200
-                self.send_response(200)
-                for name, value in response.headers.items():
-                    if name.lower() not in HOP:
-                        self.send_header(name, value)
-                self.send_header("Transfer-Encoding", "chunked")
-                self._send(headers=True)
+                self._start_upstream_response(200, response.headers, length=None)
                 chunk, tail, cut = start, b"", ""
                 while chunk:
                     self._chunk(chunk)
@@ -631,21 +382,16 @@ def handler(settings):
                     tail = (tail + chunk)[-STREAM_TAIL:]
                     try:
                         chunk = response.read1(CHUNK)
-                    except Exception as error:  # DeepSeek's side only
+                    except Exception as error:
                         chunk, cut = b"", f"deepseek cut: {error!r}"
                 if not ends_whole(tail):
                     cut = cut or "deepseek ended the stream without message_stop"
-                    message = "DeepSeek cut the stream partway; try again"
-                    event = b"event: error\ndata: " + error_body(message, "overloaded_error")
+                    event = b"event: error\ndata: " + error_body("DeepSeek cut the stream partway; try again", "overloaded_error")
                     self._chunk(event + b"\n\n")
                 self._send(b"0\r\n\r\n")
                 return cut
 
-        do_POST = _relay
-        do_GET = _relay
-        do_PUT = _relay
-        do_PATCH = _relay
-        do_DELETE = _relay
+        do_POST = do_GET = do_PUT = do_PATCH = do_DELETE = _relay
 
         def log_message(self, *_args):
             pass
@@ -654,36 +400,22 @@ def handler(settings):
 
 
 def serve(settings):
-    """A server for `settings`, bound and not yet serving."""
     server = ThreadingHTTPServer((settings["host"], settings["port"]), handler(settings))
     server.daemon_threads = True
     return server
 
 
 def refusal(settings):
-    """Why the relay must not start with `settings`, or None."""
     if not settings["key"]:
         return settings.get("key_missing") or "DEEPSEEK_API_KEY is not set"
     if not settings["upstream"]:
         return "no upstream; set MODEL_RELAY_UPSTREAM"
-    # A bad MODEL_RELAY_EVERY_MODEL_AS is not refused here: an exit under
-    # systemd's Restart=always would loop and take every worker's model
-    # down. normalize_every_model_override() clears it with a warning.
-    # Whoever reaches the relay spends the key, so it serves loopback only.
     if settings["host"] not in ("127.0.0.1", "::1", "[::1]", "localhost"):
         return f"refusing to listen on {settings['host']}; use 127.0.0.1"
     return None
 
 
-EVERY_MODEL_AS_SHOWN = 80
-
-
 def normalize_every_model_override(settings):
-    """Clears a MODEL_RELAY_EVERY_MODEL_AS that does not name a deepseek-*
-    model, so the relay serves the normal route instead of exiting (and
-    crash-looping under Restart=always). Returns the one-line warning to
-    write, or None when the setting is empty or valid. The value shown is
-    flattened to one line and at most EVERY_MODEL_AS_SHOWN characters."""
     value = settings["every_model_as"]
     if not value or value.startswith("deepseek-"):
         return None
@@ -698,21 +430,15 @@ def normalize_every_model_override(settings):
 
 
 def not_dumpable():
-    """Makes this process not dumpable (prctl PR_SET_DUMPABLE=0): another
-    process of this user can no longer read its environment, where the
-    key lives. A child it execs is dumpable again (the kernel resets the
-    flag at execve), so nothing else changes. Best effort: a kernel without
-    prctl leaves the relay as it was."""
     try:
         import ctypes
-
         ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
-    except Exception:  # noqa: BLE001 - a relay must start whatever the kernel says
-        pass
+    except (OSError, AttributeError, ImportError):
+        return
 
 
 def main():
-    not_dumpable()  # its memory (and, without a credential, its environment) holds the key
+    not_dumpable()
     settings = config(os.environ)
     problem = refusal(settings)
     if problem:
@@ -724,11 +450,7 @@ def main():
     server = serve(settings)
     upstream = urllib.parse.urlsplit(settings["upstream"]).hostname
     deepseek = urllib.parse.urlsplit(settings["deepseek"]).hostname
-    others = (
-        f"others to {deepseek} as {settings['every_model_as']}"
-        if settings["every_model_as"]
-        else f"others to {upstream}"
-    )
+    others = f"others to {deepseek} as {settings['every_model_as']}" if settings["every_model_as"] else f"others to {upstream}"
     sys.stderr.write(
         f"model-relay: http://{settings['host']}:{server.server_port}/v1/ -> "
         f"deepseek-* to {deepseek}, {others}\n"

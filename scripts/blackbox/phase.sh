@@ -1,97 +1,60 @@
-# The preamble every black-box scenario (rsi/scenarios/0xx.sh) repeated:
-# its exit contract, its own database and herdr-core session, its cleanup, and the
-# assertions. Sourced right after `set -eu`, with:
-#
-#   PHASE=011             the scenario's number: its messages' prefix, and
-#                         its database's and session's names
-#   PHASE_DB=covered      the database name's word (bb_<PHASE>_<word>_<run>)
-#   PHASE_TOOLS="..."     programs it needs beyond psql git jq od bash sed
-#   PHASE_LOOP_TAIL=15    lines of $WORK/loop.log shown on a failure (10)
-#
-# A scenario may define, before or after sourcing (they are called at exit):
-#   phase_cleanup         its own teardown, run first (a loop wrapper, relays)
-#   phase_diagnose        what to print on a failure, beside the loop's tail
-#
-# Exit contract, the gate's (scripts/rsi/gate.sh): 0 every check passed; 1
-# an assertion failed (`fail`, which sets `asserted`); 2 a harness or
-# infrastructure failure (`harness`, or any unexpected exit). INT and TERM
-# exit 130: cleanup runs on the way out.
-#
-# It never puts a database URL on a command line: libpq reads the test
-# server from the environment pg_url_export sets (scripts/pg-url.sh).
+# shellcheck shell=sh
+# Preamble for POSIX black-box scenarios (rsi/scenarios/0xx.sh).
+# Expects PHASE, PHASE_DB, SPAWN_BIN, SPAWN_TEST_DATABASE_URL; optional PHASE_TOOLS,
+# PHASE_LOOP_TAIL, phase_cleanup, phase_diagnose. Exit: 0 pass, 1 fail, 2 harness.
 
 asserted=""
-harness() {
-    echo "$PHASE: harness: $*" >&2
-    exit 2
-}
+harness() { echo "$PHASE: harness: $*" >&2; exit 2; }
+phase_rm_tree() { python3 -I -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$1"; }
 
 [ -n "${PHASE-}" ] || { echo "phase.sh: PHASE is not set" >&2; exit 2; }
 [ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
 
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
+[ -f "$controller/scripts/blackbox/assertions.sh" ] || harness "no $controller/scripts/blackbox/assertions.sh"
 for tool in psql git jq od bash sed ${PHASE_TOOLS-}; do
     command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
 done
 
 WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
-trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor is
-# left outside it (cc-rules (a), 2026-11-12).
+trap 'phase_rm_tree "$WORK"' EXIT
 real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
 HOME=$WORK/home
 mkdir -p "$HOME"
 [ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home" ;; esac
 export HOME
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK (or a
-# short private runtime dir if sun_path requires), never in the user's own.
 real_runtime=${XDG_RUNTIME_DIR-}
 if [ -z "${DBUS_SESSION_BUS_ADDRESS-}" ] && [ -S "$real_runtime/bus" ]; then
-    DBUS_SESSION_BUS_ADDRESS=unix:path=$real_runtime/bus
-    export DBUS_SESSION_BUS_ADDRESS
+    DBUS_SESSION_BUS_ADDRESS=unix:path=$real_runtime/bus; export DBUS_SESSION_BUS_ADDRESS
 fi
-# Not $$ alone: the gate's PID namespace makes it the same small number.
 run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+# shellcheck source=scripts/blackbox/lib-herdr.sh
 . "$controller/scripts/blackbox/lib-herdr.sh"
 herdr_setup "$WORK" "p$PHASE"
-trap 'set +e; herdr_cleanup >/dev/null 2>&1 || true; chmod -R u+rwX "$WORK" 2>/dev/null || true; rm -rf "$WORK"' EXIT
+trap 'set +e; herdr_cleanup >/dev/null 2>&1 || true; chmod -R u+rwX "$WORK" 2>/dev/null || true; phase_rm_tree "$WORK"' EXIT
 SPAWN_DB_NAME="bb_${PHASE}_${PHASE_DB:?PHASE_DB is not set}_$run"
 SPAWN_PSQL=psql
 export WORK SPAWN_DB_NAME SPAWN_PSQL
 
 # shellcheck source=scripts/pg-url.sh
 . "$controller/scripts/pg-url.sh"
-pg_url_export "$SPAWN_TEST_DATABASE_URL" ||
-    harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
+pg_url_export "$SPAWN_TEST_DATABASE_URL" || harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
 server_url=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
 
-database_made=""
-loop_pid=""
+database_made="" loop_pid=""
 phase_teardown() {
     set +e
     if command -v phase_cleanup >/dev/null 2>&1; then phase_cleanup || true; fi
-    if [ -n "$loop_pid" ]; then
-        kill "$loop_pid" 2>/dev/null || true
-        wait "$loop_pid" 2>/dev/null || true
-    fi
+    if [ -n "$loop_pid" ]; then kill "$loop_pid" 2>/dev/null || true; wait "$loop_pid" 2>/dev/null || true; fi
     herdr_cleanup || true
-    if [ -n "$database_made" ]; then
-        # The database and the logins init-db made for it.
-        sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1 || true
-    fi
+    [ -z "$database_made" ] || sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1 || true
     chmod -R u+rwX "$WORK" 2>/dev/null || true
-    rm -rf "$WORK" 2>/dev/null || true
+    phase_rm_tree "$WORK"
     return 0
 }
 phase_finish() {
-    rc=$?
-    trap - EXIT
-    set +e
+    rc=$?; trap - EXIT; set +e
     if [ "$rc" -ne 0 ]; then
         if [ -s "$WORK/loop.log" ]; then
             echo "$PHASE: the loop's last lines:" >&2
@@ -108,22 +71,16 @@ phase_finish() {
 trap phase_finish EXIT
 trap 'exit 130' INT TERM
 
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
 sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1 || true
-psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 ||
-    harness "cannot create the scenario database"
+psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 || harness "cannot create the scenario database"
 database_made=1
 
+# shellcheck source=scripts/blackbox/assertions.sh
 . "$controller/scripts/blackbox/assertions.sh"
 
-# An assertion exits 1, unless the database is gone: then nothing the
-# scenario read can be trusted, and that is the harness's failure.
 fail() {
     if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1; then
         harness "the database is unreachable (while checking: $*)"
     fi
-    asserted=1
-    echo "blackbox: $*" >&2
-    exit 1
+    asserted=1; echo "blackbox: $*" >&2; exit 1
 }

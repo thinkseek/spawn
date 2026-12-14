@@ -1,31 +1,5 @@
 #!/usr/bin/env bash
-# Hold landings on the Spawn source for the owner gate.
-#
-#   deploy/hold.sh [<candidate>]   # <candidate>: what the gate judges, HEAD by default
-#
-# Run it before the owner gate, instead of stopping spawn-integrate. It records
-# the owner's hold on the missions repo (`spawn mission hold`, objective 034,
-# docs/fleet-architecture.md §10.3, "Landing: the owner's hold") with the
-# reason "owner gate <candidate>": no task lands on that main while the gate
-# judges against it, so the verdict's base stays the live main and
-# deploy/deploy.sh accepts it. Everything else goes on: every mission's gates
-# (an accepted Spawn task waits to land), objective assignment, the other
-# sources.
-#
-# It prints the hold as the command does, `{hold, source, main, expires_ms,
-# renews}`, then the gate command over that `main`. Gate against it, then run
-# deploy/deploy.sh <verdict>: the deploy releases the hold on every exit path
-# (once main moved forward and `spawn mission moved` recorded it, or on any
-# failure), and the tasks that waited land at the integrator's next pass
-# (judged again on the new main). Not deploying after all:
-# `spawn mission release --source <the missions repo>`. A hold nobody
-# releases expires by itself after SPAWN_SOURCE_HOLD_SECS (default 10800, 3 h:
-# longer than the slowest owner gate plus a deploy), and the supervisor is
-# told. Running it again renews the hold (a new bound, the main as it is then).
-#
-# The binary and the database are the live ones ($SPAWN_LIVE, default
-# ~/.local/share/spawn-rsi: bin/spawn and spawn.env); the URL never reaches a
-# command line.
+# Hold landings on the Spawn source for an owner gate: deploy/hold.sh [<candidate>]
 set -euo pipefail
 
 PROG=hold

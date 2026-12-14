@@ -1,16 +1,6 @@
-"""Adversarial timing: the screen lags the engine.
+"""Adversarial timing: delay engine stdout/stderr chunks to the pane (relay.py <dir> <name>)."""
 
-The engine proxy (scripts/timing/timing.sh, `engine-proxy`) points the
-engine's stdout and stderr at this relay, which writes them to the pane
-late, in order: each chunk the engine writes is held by a seeded delay, and a
-chunk that draws the prompt (`❯`) by a longer one, so the screen can still
-read Busy after the transcript says the turn ended, and the prompt can show
-late after a turn's end. What is typed into the pane is echoed by the
-terminal at once, as it is with a real engine.
-
-usage: relay.py <timing-dir> <name>
-"""
-
+import contextlib
 import os
 import sys
 import threading
@@ -20,26 +10,25 @@ import zlib
 PROMPT = "❯".encode()
 
 
-def config(directory):
+def load_config(directory):
     values = {}
-    with open(os.path.join(directory, "config")) as handle:
-        for line in handle:
+    with open(os.path.join(directory, "config")) as fh:
+        for line in fh:
             line = line.strip()
             if "=" in line and not line.startswith("#"):
-                key, _, value = line.partition("=")
-                values[key] = value.strip("'\"")
+                k, _, v = line.partition("=")
+                values[k] = v.strip("'\"")
     return values
 
 
 def main():
     directory, name = sys.argv[1], sys.argv[2]
-    values = config(directory)
-    seed = values.get("TIMING_SEED", "0")
-    scale = int(values.get("TIMING_SCALE", "100"))
-    chunk_p = int(values.get("P_SCREEN_CHUNK", "0"))
-    chunk_range = (int(values.get("SCREEN_CHUNK_MIN", "0")), int(values.get("SCREEN_CHUNK_MAX", "0")))
-    prompt_p = int(values.get("P_SCREEN_PROMPT", "0"))
-    prompt_range = (int(values.get("SCREEN_PROMPT_MIN", "0")), int(values.get("SCREEN_PROMPT_MAX", "0")))
+    vals = load_config(directory)
+    seed, scale = vals.get("TIMING_SEED", "0"), int(vals.get("TIMING_SCALE", "100"))
+    chunk_p = int(vals.get("P_SCREEN_CHUNK", "0"))
+    chunk_range = (int(vals.get("SCREEN_CHUNK_MIN", "0")), int(vals.get("SCREEN_CHUNK_MAX", "0")))
+    prompt_p = int(vals.get("P_SCREEN_PROMPT", "0"))
+    prompt_range = (int(vals.get("SCREEN_PROMPT_MIN", "0")), int(vals.get("SCREEN_PROMPT_MAX", "0")))
     log_path = os.path.join(directory, "perturbations.log")
 
     def roll(salt):
@@ -47,15 +36,10 @@ def main():
 
     def log(n, action, detail):
         stamp = time.strftime("%H:%M:%S") + ".%03d" % (int(time.time() * 1000) % 1000)
-        try:
-            with open(log_path, "a") as handle:
-                handle.write(f"{stamp} screen#{name}.{n} {action} {detail}\n")
-        except OSError:
-            pass
+        with contextlib.suppress(OSError), open(log_path, "a") as fh:
+            fh.write(f"{stamp} screen#{name}.{n} {action} {detail}\n")
 
-    queue = []
-    lock = threading.Condition()
-    done = [False]
+    queue, lock, done = [], threading.Condition(), [False]
 
     def writer():
         last = 0.0
@@ -89,12 +73,12 @@ def main():
         n += 1
         delay = 0
         if PROMPT in data and roll(f"screen:{name}:{n}:prompt") < prompt_p:
-            low, high = prompt_range
-            delay = (low + roll(f"screen:{name}:{n}:prompt:delay") * (high - low) // 999) * scale // 100
+            lo, hi = prompt_range
+            delay = (lo + roll(f"screen:{name}:{n}:prompt:delay") * (hi - lo) // 999) * scale // 100
             log(n, f"delay={delay}ms", "prompt shown late")
         elif roll(f"screen:{name}:{n}") < chunk_p:
-            low, high = chunk_range
-            delay = (low + roll(f"screen:{name}:{n}:delay") * (high - low) // 999) * scale // 100
+            lo, hi = chunk_range
+            delay = (lo + roll(f"screen:{name}:{n}:delay") * (hi - lo) // 999) * scale // 100
             log(n, f"delay={delay}ms", f"screen lags ({len(data)} bytes)")
         with lock:
             queue.append((time.monotonic() + delay / 1000.0, data))

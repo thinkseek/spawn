@@ -1,34 +1,14 @@
 #!/usr/bin/env bash
-# Run the black-box scenarios, the e2e and the solved RSI scenarios under
-# adversarial timing (scripts/timing/timing.sh), for N seeds, and summarise
-# pass and fail per scenario per seed.
-#
-# usage: scripts/timing/run.sh [-n <seeds>] [-s "<seed> ..."] [-o <dir>] [-j <jobs>]
-#                              [-k <kinds>] [-x <scale>] [<target> ...]
-#
-#   -n N        seeds 1..N (default 3)
-#   -s LIST     these seeds instead; `off` is a run without perturbation
-#   -o DIR      results (default $TMPDIR/spawn-timing-<time>): per seed and
-#               target the log, the perturbation log, and summary.{tsv,md}
-#   -j N        targets of one seed run N at a time (default 1)
-#   -k KINDS    SPAWN_TIMING_KINDS (default all; `all,-push` leaves one out)
-#   -x PCT      SPAWN_TIMING_SCALE (default 100)
-#   target      bb:<scenario> (scripts/blackbox/scenarios/<scenario>.sh),
-#               bb (all of them), e2e, rsi:<NNN> (rsi/scenarios/NNN.sh);
-#               default: bb e2e rsi:001 rsi:003 rsi:004
-#
-# Needs SPAWN_BIN (the binary under test) and SPAWN_TEST_DATABASE_URL (the
-# test server), like the gate's checks. Exit 0 when every run passed, 1
-# otherwise.
+# Run blackbox/e2e/RSI scenarios under adversarial timing across N seeds and summarize results.
+# usage: scripts/timing/run.sh [-n <seeds>] [-s "<seed> ..."] [-o <dir>] [-j <jobs>] [-k <kinds>] [-x <scale>] [<target> ...]
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-seeds=""
-count=3
-out=""
-jobs=1
-kinds=${SPAWN_TIMING_KINDS:-all}
-scale=${SPAWN_TIMING_SCALE:-100}
+seeds="" count=3 out="" jobs=1 kinds=${SPAWN_TIMING_KINDS:-all} scale=${SPAWN_TIMING_SCALE:-100}
+usage() {
+    echo "usage: scripts/timing/run.sh [-n <seeds>] [-s \"<seed> ...\"] [-o <dir>] [-j <jobs>] [-k <kinds>] [-x <scale>] [<target> ...]" >&2
+    exit 2
+}
 while getopts "n:s:o:j:k:x:" option; do
     case "$option" in
     n) count=$OPTARG ;;
@@ -37,7 +17,7 @@ while getopts "n:s:o:j:k:x:" option; do
     j) jobs=$OPTARG ;;
     k) kinds=$OPTARG ;;
     x) scale=$OPTARG ;;
-    *) sed -n '2,24p' "$0" >&2; exit 2 ;;
+    *) usage ;;
     esac
 done
 shift $((OPTIND - 1))
@@ -68,33 +48,22 @@ done
 pg_url_export "$SPAWN_TEST_DATABASE_URL" || { echo "timing: bad SPAWN_TEST_DATABASE_URL" >&2; exit 2; }
 pg_base=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
 
-# run_one <seed> <target>: one run, its log in $out/<seed>/<target>.log and
-# its result line in $out/<seed>/<target>.result: "<rc> <seconds>".
 run_one() {
     local seed=$1 target=$2 name=${2//:/-}
-    local dir=$out/$seed log=$out/$seed/$name.log
-    local started=$SECONDS rc
+    local dir=$out/$seed log=$out/$seed/$name.log started=$SECONDS rc
     mkdir -p "$dir"
     (
-        if [ "$seed" = off ]; then
-            unset SPAWN_TIMING SPAWN_TIMING_SEED
+        if [ "$seed" = off ]; then unset SPAWN_TIMING SPAWN_TIMING_SEED
         else
-            export SPAWN_TIMING=adversarial SPAWN_TIMING_SEED=$seed
-            export SPAWN_TIMING_KINDS=$kinds SPAWN_TIMING_SCALE=$scale
-            export SPAWN_TIMING_OUT=$dir/$name.timing
+            export SPAWN_TIMING=adversarial SPAWN_TIMING_SEED=$seed \
+                SPAWN_TIMING_KINDS=$kinds SPAWN_TIMING_SCALE=$scale SPAWN_TIMING_OUT=$dir/$name.timing
         fi
         case "$target" in
-        bb:*)
-            SPAWN_PSQL=psql SPAWN_PG_BASE=$pg_base \
-                exec bash "$root/scripts/blackbox/run-scenarios.sh" "${target#bb:}.sh" ;;
-        e2e)
-            SPAWN_DATABASE_URL=$SPAWN_TEST_DATABASE_URL exec bash "$root/scripts/e2e.sh" ;;
+        bb:*) SPAWN_PSQL=psql SPAWN_PG_BASE=$pg_base exec bash "$root/scripts/blackbox/run-scenarios.sh" "${target#bb:}.sh" ;;
+        e2e) SPAWN_DATABASE_URL=$SPAWN_TEST_DATABASE_URL exec bash "$root/scripts/e2e.sh" ;;
         rsi:*)
-            if [ "$seed" = off ]; then
-                exec sh "$root/rsi/scenarios/${target#rsi:}.sh"
-            fi
-            exec bash "$root/scripts/timing/with.sh" -d "$SPAWN_TIMING_OUT/timing-rsi" \
-                sh "$root/rsi/scenarios/${target#rsi:}.sh" ;;
+            if [ "$seed" = off ]; then exec sh "$root/rsi/scenarios/${target#rsi:}.sh"; fi
+            exec bash "$root/scripts/timing/with.sh" -d "$SPAWN_TIMING_OUT/timing-rsi" sh "$root/rsi/scenarios/${target#rsi:}.sh" ;;
         *) echo "timing: unknown target $target" >&2; exit 2 ;;
         esac
     ) >"$log" 2>&1 </dev/null
@@ -110,17 +79,12 @@ for seed in $seeds; do
     for target in "${expanded[@]}"; do
         run_one "$seed" "$target" &
         running=$((running + 1))
-        if [ "$running" -ge "$jobs" ]; then
-            wait -n
-            running=$((running - 1))
-        fi
+        if [ "$running" -ge "$jobs" ]; then wait -n; running=$((running - 1)); fi
     done
     wait
-    # Mirror daemons outlive nothing: their scenario's directory is gone.
     pkill -f "python3 -I $out/$seed/.*/mirror.py" 2>/dev/null || true
 done
 
-# The table: one row per target, one column per seed.
 {
     printf 'target'
     for seed in $seeds; do printf '\t%s' "$seed"; done

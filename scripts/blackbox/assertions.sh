@@ -1,86 +1,29 @@
 #!/bin/sh
-# Shared helpers for black-box scenarios.
-#
-# A scenario is a POSIX shell script that drives the `spawn` binary and reads
-# only what an outside observer can see: exit codes, standard output, the
-# database, the workspace directory and the terminal pane.
-#
-# The runner exports, for every scenario:
-#
-#   SPAWN_BIN               the binary under test
-#   SPAWN_DATABASE_URL      a database of this scenario alone
-#   SPAWN_DB_NAME           its name, for `sql`
-#   SPAWN_PSQL              command prefix of psql, e.g. `docker exec c psql -U postgres`
-#   SPAWN_GIT_REPO          a bare repository holding one `main` commit
-#   SPAWN_WORKSPACE_ROOT    an empty directory
-#   SPAWN_CLAUDE_PROGRAM    a fake engine that echoes each typed line
-#   SPAWN_HERDR_SESSION     a private herdr-core session name (HC_SOCKET in runtime dir)
-#   WORK                    scratch directory of this scenario
-#
-# Transient output of `capture` lands in `$WORK/out.txt` and `$WORK/err.txt`.
-
+# Shared POSIX helpers for black-box scenarios (assertions, SQL, HTTP, pane, bb_engine).
 set -eu
 
-fail() {
-    echo "blackbox: $*" >&2
-    exit 1
-}
-
-assert_eq() {
-    [ "$1" = "$2" ] || fail "${3:-value}: expected [$2], got [$1]"
-}
-
-assert_contains() {
-    case "$1" in
-        *"$2"*) ;;
-        *) fail "${3:-text}: expected to contain [$2], got [$1]" ;;
-    esac
-}
-
-assert_not_contains() {
-    case "$1" in
-        *"$2"*) fail "${3:-text}: must not contain [$2]" ;;
-    esac
-}
-
+fail() { echo "blackbox: $*" >&2; exit 1; }
+assert_eq() { [ "$1" = "$2" ] || fail "${3:-value}: expected [$2], got [$1]"; }
+assert_contains() { case "$1" in *"$2"*) ;; *) fail "${3:-text}: expected to contain [$2], got [$1]" ;; esac; }
+assert_not_contains() { case "$1" in *"$2"*) fail "${3:-text}: must not contain [$2]" ;; esac; }
 assert_file() { [ -f "$1" ] || fail "missing file $1"; }
 assert_no_file() { [ ! -e "$1" ] || fail "unexpected path $1"; }
-
-# One SQL statement, tuples only.
 sql() { $SPAWN_PSQL -d "$SPAWN_DB_NAME" -tA -c "$1"; }
-
-# One SQL statement reduced to its first line, without its trailing newline.
-# Internal spaces are kept: a scalar may be a prompt, not only a number.
 scalar() { sql "$1" | head -1; }
+capture() { status=0; "$@" >"$WORK/out.txt" 2>"$WORK/err.txt" || status=$?; return 0; }
+out() { cat "$WORK/out.txt"; }
+err() { cat "$WORK/err.txt"; }
 
-# Run a command and record its exit code, without tripping `set -e`.
-capture() {
-    status=0
-    "$@" >"$WORK/out.txt" 2>"$WORK/err.txt" || status=$?
-    return 0
-}
-
-# bb_http <file> <curl arguments...>: one HTTP request through curl, its
-# body into <file>; prints the status code once (000 when curl got no
-# answer). Why curl got none goes to <file>.why (empty on an answer) and to
-# stderr: curl's exit code and error text, and whether serve still runs
-# (`serve_pid`, when the scenario sets it). A connection-level failure is
-# retried once, and said: curl exit 7 (refused: nothing was sent) for any
-# request; 52 and 56 (empty reply, reset) for a GET only, since a POST may
-# have been acted on. A serve that has died fails the retry too.
-bb_http() {
-    bb_http_out=$1
-    shift
-    bb_http_url=""
-    bb_http_method=GET
+bb_http() { # <file> <curl arguments...>
+    bb_http_out=$1; shift
+    bb_http_url="" bb_http_method=GET
     for bb_http_arg in "$@"; do
         case $bb_http_arg in
         http://* | https://*) bb_http_url=$bb_http_arg ;;
         -X | --request | -d | --data | --data-* | -F | --form) bb_http_method=POST ;;
         esac
     done
-    bb_http_try=1
-    bb_http_first=""
+    bb_http_try=1 bb_http_first=""
     while :; do
         bb_http_rc=0
         bb_http_code=$(curl -sS -o "$bb_http_out" -w '%{http_code}' "$@" 2>"$bb_http_out.curl") || bb_http_rc=$?
@@ -107,39 +50,27 @@ bb_http() {
         if [ "$bb_http_try" -eq 1 ] && [ "$bb_http_again" = yes ]; then
             bb_http_first=$bb_http_why
             echo "blackbox: $bb_http_method $bb_http_url: $bb_http_why; retrying once" >&2
-            bb_http_try=2
-            sleep 1
-            continue
+            bb_http_try=2; sleep 1; continue
         fi
-        printf '%s%s\n' "$bb_http_why" "${bb_http_first:+; it failed on the retry too, the first try: $bb_http_first}" >"$bb_http_out.why"
+        printf '%s%s\n' "$bb_http_why" \
+            "${bb_http_first:+; it failed on the retry too, the first try: $bb_http_first}" >"$bb_http_out.why"
         echo "blackbox: $bb_http_method $bb_http_url: no answer: $(cat "$bb_http_out.why")" >&2
         bb_http_code=000
         break
     done
     printf '%s\n' "${bb_http_code:-000}"
 }
-# bb_http_why <file>: " (why)" after a request bb_http made, if curl said why.
 bb_http_why() { [ -s "$1.why" ] && printf ' (%s)' "$(cat "$1.why")"; }
 
-out() { cat "$WORK/out.txt"; }
-err() { cat "$WORK/err.txt"; }
-
-# Poll a command until it succeeds, up to `limit` quarter seconds.
-wait_for() {
-    limit=$1
-    shift
-    n=0
+wait_for() { # <quarter-seconds> <command...>
+    limit=$1; shift; n=0
     while [ "$n" -lt "$limit" ]; do
-        if "$@" >/dev/null 2>&1; then
-            return 0
-        fi
-        sleep 0.25
-        n=$((n + 1))
+        if "$@" >/dev/null 2>&1; then return 0; fi
+        sleep 0.25; n=$((n + 1))
     done
     return 1
 }
 
-# Last lines of the only terminal of this scenario.
 pane() {
     if command -v herdr_pane_text >/dev/null 2>&1; then
         herdr_pane_text "$(terminal)" 80
@@ -156,12 +87,7 @@ terminal() {
     fi
 }
 
-# What a scenario prints to stderr when it gives up waiting for a
-# supervisor's turn, so the gate log shows where the line stopped: the
-# commands submitted, the newest events, and every pane on the scenario's
-# own herdr-core socket. Everything comes from the scenario's own database and
-# socket, never a live one. The credentials of any URL are masked.
-supervisor_turn_dump() { # <what the scenario waited for>
+supervisor_turn_dump() {
     {
         echo "-- gave up waiting for: $1"
         echo "-- spawn_commands, newest 10:"
@@ -189,34 +115,9 @@ supervisor_turn_dump() { # <what the scenario waited for>
     } 2>&1 | sed -E 's#(://)[^@[:space:]]*@#\1***@#g' >&2 || true
 }
 
-# bb_engine >FILE <<'ENGINE' ... ENGINE: writes a fake engine (a bash
-# script, its `#!` line first) with bb_read_line defined right after that
-# line, for its input loop:
-#
-#   if bb_read_line typed; then ...    # a whole typed line in $typed
-#   elif ...                           # a second with no whole line
-#
-# bb_read_line VAR waits a second for a line, and returns read's status
-# when none came (the engine's quiet). bash's `read -t` keeps what it read of
-# a line when it times out, which happens when a paste straddles the second
-# (a loaded host): reading that part into the line's variable and dropping it
-# turned "BB:SAY ..." into "AY ..." (070's gate failure, sync/flake-070.md).
-# bb_read_line holds that part and goes on reading, so a cut line is no quiet
-# and a turn does not end mid-paste (objective 078's engine did the same);
-# the rest of the line joins it. A part held 10 s with no end of line is
-# returned as the line, so a line that never ends cannot stall the engine.
-#
-# The end of input is no line either, once: a turn the engine still owes
-# runs on it. At the next call nothing more can come, and the engine ends
-# there. It used to ask again and again, with nothing to wait on: on
-# 2026-12-10 eight engines whose run had gone (their writer closed, their
-# parent gone) each held a core of the host for 23 hours.
 bb_engine() {
     IFS= read -r bb_engine_first || fail "bb_engine: no engine on standard input"
-    case $bb_engine_first in
-    '#!'*bash*) ;;
-    *) fail "bb_engine: the engine's first line is not a bash #! line: $bb_engine_first" ;;
-    esac
+    case $bb_engine_first in '#!'*bash*) ;; *) fail "bb_engine: the engine's first line is not a bash #! line: $bb_engine_first" ;; esac
     printf '%s\n' "$bb_engine_first"
     cat <<'READ'
 # bb_read_line VAR: scripts/blackbox/assertions.sh's (bb_engine).
@@ -230,7 +131,6 @@ bb_read_line() {
     IFS= read -r -t 1 bb_rl_part || bb_rl_status=$?
     bb_rl_held=$bb_rl_held$bb_rl_part
     if [ "$bb_rl_status" != 0 ] && { [ "$bb_rl_status" -le 128 ] || [ -z "$bb_rl_held" ]; }; then
-      # Quiet (or the end of input) with no part held: no line.
       [ "$bb_rl_status" != 1 ] || bb_rl_ended=1
       return "$bb_rl_status"
     fi

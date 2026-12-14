@@ -1,76 +1,62 @@
 #!/bin/sh
-# Shared harness helpers for the backup, R2 and restore scenario cluster.
-#
-# This file lives below rsi/scenarios/lib/ so neither the gate's top-level
-# `*.sh` discovery nor the nightly `nightly/*.sh` discovery treats it as a
-# scenario. Each caller sources it after blackbox-common.sh and after
-# resolving `controller`; the shared fixtures (a scratch world, the local R2
-# stand-in, the transcript archive), the backup query helpers and the exit
-# policy live here. Scenario-specific setup, diagnostics and assertions stay
-# in the scenario itself.
-#
-# The helpers use the caller's existing globals (WORK, R2, GNUPGHOME, run,
-# SPAWN_DB_NAME, passphrase, r2_secret, access_key) exactly as the inline
-# blocks they replace did. They are POSIX sh and must remain safe under the
-# caller's `set -eu`.
+# Shared POSIX sh helpers for backup, R2 stand-in, and restore scenarios.
+# Sourced after blackbox-common.sh; safe under caller's `set -eu`.
 
-# Give one backup scenario a scratch world: no R2, backup or workspace
-# setting from outside; HOME and git's config in WORK; this run's backup
-# key, R2 secret and access key (the tag names the scenario that generated
-# it). $GNUPGHOME must already name the scenario's scratch home.
 bb_backup_world() {
     bb_world_tag=$1
-# Nothing of the owner's: no R2 or backup setting from outside, HOME and
-# git's config in the scratch.
-for name in SPAWN_R2_ENDPOINT SPAWN_R2_BUCKET SPAWN_R2_ACCESS_KEY_ID SPAWN_R2_SECRET_ACCESS_KEY \
-    SPAWN_R2_ENV_FILE SPAWN_BACKUP_KEY_FILE SPAWN_BACKUP_DRILL_DATABASE_URL SPAWN_BACKUP_R2_BUDGET_MB \
-    SPAWN_BACKUP_R2_ALERT_MB SPAWN_BACKUP_R2_LIMIT_MB SPAWN_BACKUP_TRANSCRIPT_DAYS \
-    SPAWN_BACKUP_PG_BIN SPAWN_BACKUP_DUMP_COMPRESS SPAWN_ENV_FILE SPAWN_BACKUP_DIR XDG_CONFIG_HOME \
-    SPAWN_WORKSPACE_ROOT SPAWN_GIT_REPO; do
-    unset "$name" 2>/dev/null || true
-done
-HOME=$WORK/home
-mkdir -p "$HOME/.config/spawn"
-export HOME
-bb_scenario_git_config
-mkdir -m 700 "$GNUPGHOME"
-
-umask 077
-od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$WORK/backup.key"
-passphrase=$(cat "$WORK/backup.key")
-r2_secret=$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')
-printf '%s' "$r2_secret" >"$WORK/r2.secret"
-access_key="bb$bb_world_tag$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+    for name in SPAWN_R2_ENDPOINT SPAWN_R2_BUCKET SPAWN_R2_ACCESS_KEY_ID SPAWN_R2_SECRET_ACCESS_KEY \
+        SPAWN_R2_ENV_FILE SPAWN_BACKUP_KEY_FILE SPAWN_BACKUP_DRILL_DATABASE_URL SPAWN_BACKUP_R2_BUDGET_MB \
+        SPAWN_BACKUP_R2_ALERT_MB SPAWN_BACKUP_R2_LIMIT_MB SPAWN_BACKUP_TRANSCRIPT_DAYS \
+        SPAWN_BACKUP_PG_BIN SPAWN_BACKUP_DUMP_COMPRESS SPAWN_ENV_FILE SPAWN_BACKUP_DIR XDG_CONFIG_HOME \
+        SPAWN_WORKSPACE_ROOT SPAWN_GIT_REPO; do
+        unset "$name" 2>/dev/null || true
+    done
+    HOME=$WORK/home
+    mkdir -p "$HOME/.config/spawn"
+    export HOME
+    bb_scenario_git_config
+    mkdir -m 700 "$GNUPGHOME"
+    umask 077
+    od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$WORK/backup.key"
+    passphrase=$(cat "$WORK/backup.key")
+    r2_secret=$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')
+    printf '%s' "$r2_secret" >"$WORK/r2.secret"
+    access_key="bb$bb_world_tag$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 }
 
-# Start the local stand-in for Cloudflare R2 on this scenario's bucket. It
-# writes $WORK/r2.py (below), starts it on 127.0.0.1, waits for its port and
-# writes $WORK/r2.env. Sets r2_pid, r2_endpoint and bucket; needs $access_key
-# and $r2_secret from bb_backup_world.
+bb_backup_four_sources() {
+    src_spawn=$WORK/spawn.git
+    src_other=$WORK/other.git
+    src_empty=$WORK/empty.git
+    src_tag=$WORK/tag.git
+    git init -q --initial-branch=main "$WORK/seed"
+    printf 'spawn\n' >"$WORK/seed/README.md"
+    mkdir -p "$WORK/seed/crates"
+    printf 'fn main() {}\n' >"$WORK/seed/crates/main.rs"
+    git -C "$WORK/seed" add -A
+    git -C "$WORK/seed" commit -qm base
+    git init -q --bare --initial-branch=main "$src_spawn"
+    git -C "$WORK/seed" push -q "$src_spawn" main:main
+    git -C "$WORK/seed" checkout -q -b work
+    printf 'the agent work, checkpointed\n' >"$WORK/seed/work.txt"
+    git -C "$WORK/seed" add -A
+    git -C "$WORK/seed" commit -qm "spawn checkpoint exec_7"
+    git -C "$WORK/seed" push -q "$src_spawn" work:refs/heads/spawn/agent_worker_objective_7
+    seed2_head=$(bb_git_bare_repo "$src_other" "$WORK/seed2" README.md other)
+    remote_ref=refs/remotes/github/main
+    git --git-dir="$src_other" update-ref "$remote_ref" "$seed2_head"
+    git init -q --bare --initial-branch=main "$src_empty"
+    git init -q --bare --initial-branch=main "$src_tag"
+    git -C "$WORK/seed2" push -q "$src_tag" main:main
+    git --git-dir="$src_tag" update-ref refs/heads/scratch "$seed2_head"
+}
+
 bb_r2_stand_in() {
-bucket=spawn-bb
-umask 022
-
-# The stand-in for R2 (its header says what it answers).
-mkdir -p "$R2"
-cat >"$WORK/r2.py" <<'PY'
-"""A local stand-in for Cloudflare R2's S3 API, for one scenario.
-
-argv: <directory> <bucket> <access key id> <secret file>
-Writes <directory>/port once it listens on 127.0.0.1. Objects live in
-<directory>/objects/<hex of the key> with a .json beside each (ETag, size,
-last modified, x-amz-meta-* headers). Every request is one line of
-<directory>/requests.log: method, key or ?query, status, why.
-
-Every request must carry a valid AWS Signature Version 4 (region auto or
-us-east-1, service s3) for the access key: anything else is 403
-SignatureDoesNotMatch, as R2 answers. PUT stores (ETag = MD5 of the body);
-an existing object under a locked prefix is not overwritten (409
-ObjectLockedByBucketPolicy), and DELETE is always 409, as the bucket's lock
-rules answer the host's key. GET and HEAD read an object; GET on the bucket
-with list-type=2 lists, at most 4 keys a page (S3 may return fewer than
-max-keys), with continuation tokens.
-"""
+    bucket=spawn-bb
+    umask 022
+    mkdir -p "$R2"
+    cat >"$WORK/r2.py" <<'PY'
+"""Local SigV4 S3/R2 stand-in for backup scenarios."""
 import datetime, hashlib, hmac, json, os, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -103,9 +89,7 @@ def hm(key, msg):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-
-    def log_message(self, *_args):
-        pass
+    def log_message(self, *_args): pass
 
     def reply(self, status, body=b"", headers=(), key="-", why=""):
         log(self, key, status, why)
@@ -118,7 +102,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def error(self, status, code, key, why=""):
-        body = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>%s</Code><Message>%s</Message></Error>"
+        body = ('<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>%s</Message></Error>'
                 % (code, why or code)).encode()
         self.reply(status, body, [("Content-Type", "application/xml")], key, code + (": " + why if why else ""))
 
@@ -138,10 +122,7 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("AWS4-HMAC-SHA256 "):
             return "no AWS4-HMAC-SHA256 Authorization"
-        fields = {}
-        for part in auth[len("AWS4-HMAC-SHA256 "):].split(","):
-            name, _, value = part.strip().partition("=")
-            fields[name] = value
+        fields = dict(p.strip().partition("=")[::2] for p in auth[17:].split(","))
         credential = fields.get("Credential", "").split("/")
         if len(credential) != 5 or credential[0] != access_key or credential[3] != "s3" \
                 or credential[2] not in ("auto", "us-east-1") or credential[4] != "aws4_request":
@@ -182,16 +163,14 @@ class Handler(BaseHTTPRequestHandler):
         for part in credential[2:]:
             key = hm(key, part)
         signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(signature, fields.get("Signature", "")):
-            return "signature"
-        return None
+        return None if hmac.compare_digest(signature, fields.get("Signature", "")) else "signature"
 
     def target(self):
         raw_path, _, raw_query = self.path.partition("?")
         path = urllib.parse.unquote(raw_path)
         query = dict(urllib.parse.parse_qsl(raw_query, keep_blank_values=True))
         prefix = "/" + bucket
-        if path == prefix or path == prefix + "/":
+        if path in (prefix, prefix + "/"):
             return "", query
         if path.startswith(prefix + "/"):
             return path[len(prefix) + 1:], query
@@ -214,8 +193,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "PUT":
             if os.path.exists(file) and key.startswith(LOCKED):
                 return self.error(409, "ObjectLockedByBucketPolicy", key)
-            meta = {name.lower(): value for name, value in self.headers.items()
-                    if name.lower().startswith("x-amz-meta-")}
+            meta = {k.lower(): v for k, v in self.headers.items() if k.lower().startswith("x-amz-meta-")}
             etag = hashlib.md5(payload).hexdigest()
             with open(file + ".part", "wb") as out:
                 out.write(payload)
@@ -233,32 +211,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error(404, "NoSuchKey", key)
             info = json.load(open(file + ".json"))
             data = open(file, "rb").read()
-            headers = [("ETag", '"%s"' % info["etag"]), ("Content-Type", "application/octet-stream"),
-                       ("Last-Modified", datetime.datetime.strptime(info["modified"], "%Y-%m-%dT%H:%M:%S.%fZ")
-                        .strftime("%a, %d %b %Y %H:%M:%S GMT"))]
+            lm = datetime.datetime.strptime(info["modified"], "%Y-%m-%dT%H:%M:%S.%fZ").strftime("%a, %d %b %Y %H:%M:%S GMT")
+            headers = [("ETag", '"%s"' % info["etag"]), ("Content-Type", "application/octet-stream"), ("Last-Modified", lm)]
             headers += sorted(info["meta"].items())
             return self.reply(200, data, headers, key)
         return self.error(405, "MethodNotAllowed", shown)
 
     def listing(self, query, shown):
         prefix = query.get("prefix", "")
-        infos = []
-        for name in os.listdir(objects):
-            if name.endswith(".json"):
-                info = json.load(open(os.path.join(objects, name)))
-                if info["key"].startswith(prefix):
-                    infos.append(info)
-        infos.sort(key=lambda info: info["key"])
+        infos = [json.load(open(os.path.join(objects, n))) for n in os.listdir(objects) if n.endswith(".json")]
+        infos = sorted((i for i in infos if i["key"].startswith(prefix)), key=lambda i: i["key"])
         after = query.get("continuation-token") or ""
         after = bytes.fromhex(after).decode() if after else query.get("start-after", "")
-        infos = [info for info in infos if info["key"] > after]
+        infos = [i for i in infos if i["key"] > after]
         try:
             limit = max(1, min(int(query.get("max-keys", "1000")), 1000, PAGE))
         except ValueError:
             return self.error(400, "InvalidArgument", shown, "max-keys")
         page, more = infos[:limit], len(infos) > limit
-        parts = ['<?xml version="1.0" encoding="UTF-8"?>',
-                 '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">',
+        parts = ['<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">',
                  "<Name>%s</Name><Prefix>%s</Prefix><KeyCount>%d</KeyCount><MaxKeys>%d</MaxKeys><IsTruncated>%s</IsTruncated>"
                  % (bucket, prefix, len(page), limit, "true" if more else "false")]
         if more:
@@ -279,59 +250,101 @@ with open(os.path.join(root, "port.part"), "w") as out:
 os.replace(os.path.join(root, "port.part"), os.path.join(root, "port"))
 server.serve_forever()
 PY
-: >"$R2/requests.log"
-python3 -I "$WORK/r2.py" "$R2" "$bucket" "$access_key" "$WORK/r2.secret" 2>"$R2/err" &
-r2_pid=$!
-tries=0
-while [ ! -s "$R2/port" ]; do
-    tries=$((tries + 1))
-    [ "$tries" -lt 100 ] || harness "the R2 stand-in did not start within 10 s: $(cat "$R2/err")"
-    kill -0 "$r2_pid" 2>/dev/null || harness "the R2 stand-in exited: $(cat "$R2/err")"
-    sleep 0.1
-done
-r2_endpoint="http://127.0.0.1:$(cat "$R2/port")"
-umask 077
-cat >"$WORK/r2.env" <<EOF
+    : >"$R2/requests.log"
+    python3 -I "$WORK/r2.py" "$R2" "$bucket" "$access_key" "$WORK/r2.secret" 2>"$R2/err" &
+    r2_pid=$!
+    tries=0
+    while [ ! -s "$R2/port" ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 100 ] || harness "the R2 stand-in did not start within 10 s: $(cat "$R2/err")"
+        kill -0 "$r2_pid" 2>/dev/null || harness "the R2 stand-in exited: $(cat "$R2/err")"
+        sleep 0.1
+    done
+    r2_endpoint="http://127.0.0.1:$(cat "$R2/port")"
+    umask 077
+    cat >"$WORK/r2.env" <<EOF
 SPAWN_R2_ENDPOINT=$r2_endpoint
 SPAWN_R2_BUCKET=$bucket
 SPAWN_R2_ACCESS_KEY_ID=$access_key
 SPAWN_R2_SECRET_ACCESS_KEY=$r2_secret
 EOF
-umask 022
+    umask 022
 }
 
-# The transcript archive the Bridge keeps beside the workspaces: three
-# agents' sessions, the third written 20 days ago (outside the bundles'
-# 14-day window, SPAWN_BACKUP_TRANSCRIPT_DAYS). Needs $SPAWN_WORKSPACE_ROOT;
-# sets $archive and $old_transcript.
+bb_backup_transcript_lines() { # <start> <end> <type> <uuid-prefix> <content-fmt>
+    awk -v s="$1" -v e="$2" -v t="$3" -v u="$4" -v c="$5" 'BEGIN {
+        for (i = s; i <= e; i++)
+            printf "{\"type\":\"%s\",\"uuid\":\"%s-%d\",\"message\":{\"role\":\"%s\",\"content\":%s}}\n",
+                t, u, i, t, sprintf(c, i, i * 7)
+    }'
+}
+
 bb_backup_transcript_archive() {
-archive=$SPAWN_WORKSPACE_ROOT/.transcripts
-mkdir -p "$archive/agent_supervisor" "$archive/agent_worker_objective_7"
-awk 'BEGIN { for (i = 1; i <= 1500; i++)
-    printf "{\"type\":\"assistant\",\"uuid\":\"s-%d\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"step %d: I read the fleet and the missions, and nothing needs a person\"}]}}\n", i, i }' \
-    >"$archive/agent_supervisor/0b7e3c52-5d1e-4c1a-9a36-1f0c6f2d0001.jsonl"
-awk 'BEGIN { for (i = 1; i <= 400; i++)
-    printf "{\"type\":\"user\",\"uuid\":\"w-%d\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_%d\",\"content\":\"ok %d\"}]}}\n", i, i, i * 7 }' \
-    >"$archive/agent_worker_objective_7/5f2a9e10-7c44-4b8e-8f00-2a4e9d3c0002.jsonl"
-
-# A third agent's transcript, last written 20 days ago: outside the
-# bundles' 14-day window (SPAWN_BACKUP_TRANSCRIPT_DAYS).
-old_transcript=agent_worker_objective_3/3e8b1f20-4a6c-4d2e-9b70-6c1a2f8e0004.jsonl
-mkdir -p "$archive/agent_worker_objective_3"
-awk 'BEGIN { for (i = 1; i <= 50; i++)
-    printf "{\"type\":\"user\",\"uuid\":\"o-%d\",\"message\":{\"role\":\"user\",\"content\":\"an old session, line %d\"}}\n", i, i }' \
-    >"$archive/$old_transcript"
-touch -d '20 days ago' "$archive/$old_transcript"
+    archive=$SPAWN_WORKSPACE_ROOT/.transcripts
+    mkdir -p "$archive/agent_supervisor" "$archive/agent_worker_objective_7" "$archive/agent_worker_objective_3"
+    bb_backup_transcript_lines 1 1500 assistant s \
+        '[{"type":"text","text":"step %d: I read the fleet and the missions, and nothing needs a person"}]' \
+        >"$archive/agent_supervisor/0b7e3c52-5d1e-4c1a-9a36-1f0c6f2d0001.jsonl"
+    bb_backup_transcript_lines 1 400 user w \
+        '[{"type":"tool_result","tool_use_id":"toolu_%d","content":"ok %d"}]' \
+        >"$archive/agent_worker_objective_7/5f2a9e10-7c44-4b8e-8f00-2a4e9d3c0002.jsonl"
+    old_transcript=agent_worker_objective_3/3e8b1f20-4a6c-4d2e-9b70-6c1a2f8e0004.jsonl
+    bb_backup_transcript_lines 1 50 user o '"an old session, line %d"' >"$archive/$old_transcript"
+    touch -d '20 days ago' "$archive/$old_transcript"
 }
 
-# --- backup query helpers ----------------------------------------------------
-# The backup records of a type, the objects the R2 stand-in holds, the
-# archives a dump writes, and the run helpers every backup scenario needs.
-# They resolve `sql`, `scalar` and `capture` from assertions.sh when called.
+bb_backup_add_missions() { # <tag> <from> <to>
+    bb_am_tag=$1
+    bb_am_i=$2
+    while [ "$bb_am_i" -le "$3" ]; do
+        if [ $((bb_am_i % 2)) -eq 0 ]; then bb_am_src=$src_spawn; else bb_am_src=$src_other; fi
+        capture "$SPAWN_BIN" mission add --source "$bb_am_src" \
+            --text "$bb_am_tag mission $bb_am_i: back the fleet's record up off this host, every hour, and prove it restores"
+        [ "$status" -eq 0 ] || harness "mission add failed: $(err)"
+        bb_am_i=$((bb_am_i + 1))
+    done
+}
+
+bb_init_backup_world() { # <label> <db_prefix> <world_tag> <ws_mode: work|home>
+    bb_ibw_label=$1
+    bb_ibw_db=$2
+    bb_ibw_tag=$3
+    bb_ibw_ws=$4
+    bb_scenario_bootstrap "$bb_ibw_label" "$bb_ibw_db" --no-runtime-dir \
+        psql pg_dump pg_restore gpg git jq od sha256sum python3 tar gzip awk sed cmp
+    bb_scenario_xdg_dirs "$WORK"
+    db_password=${PGPASSWORD-}
+    r2_pid=""
+    serve_pid=""
+    R2=$WORK/r2
+    GNUPGHOME=$WORK/gnupg
+    export GNUPGHOME
+    finish() { bb_backup_finish $? "$bb_ibw_label"; }
+    trap finish EXIT
+    trap 'exit 130' INT TERM
+    bb_scenario_database_create
+    # shellcheck source=scripts/blackbox/assertions.sh
+    . "$controller/scripts/blackbox/assertions.sh"
+    bb_scenario_install_db_fail
+    bb_backup_world "$bb_ibw_tag"
+    bb_r2_stand_in
+    bb_backup_four_sources
+    if [ "$bb_ibw_ws" = home ]; then
+        live_dir=$HOME/.local/share/spawn-rsi
+        SPAWN_WORKSPACE_ROOT=$live_dir/ws
+    else
+        SPAWN_WORKSPACE_ROOT=$WORK/ws
+    fi
+    bb_backup_transcript_archive
+    SPAWN_DATABASE_URL="$server_url/$SPAWN_DB_NAME"
+    SPAWN_R2_ENV_FILE=$WORK/r2.env
+    SPAWN_BACKUP_KEY_FILE=$WORK/backup.key
+    export SPAWN_DATABASE_URL SPAWN_WORKSPACE_ROOT SPAWN_R2_ENV_FILE SPAWN_BACKUP_KEY_FILE
+    bb_scenario_init_db
+}
 
 q() { scalar "$1"; }
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
-# The backup records of a type, `<event id>|<record>`, oldest first.
 records() {
     sql "select e.id || '|' || (e.kind -> 'detail' -> 'record')::text from spawn_events e
           where e.session_id = 'session_control' and e.event_name = 'control.recorded'
@@ -341,15 +354,12 @@ newest() { records "$1" | tail -n 1; }
 count_records() { records "$1" | grep -c . || true; }
 field() { printf '%s' "$1" | cut -d'|' -f2- | jq -r "$2"; }
 event_of() { printf '%s' "$1" | cut -d'|' -f1; }
-# The events of the source that are not backup records: what a drill must
-# leave alone.
 others() {
     q "select count(*) || ' ' || coalesce(max(id), 0) from spawn_events
         where coalesce(kind -> 'detail' -> 'record' ->> 'type', '') not like 'backup.%'"
 }
 events_now() { q "select count(*) || ' ' || coalesce(max(id), 0) from spawn_events"; }
-hexkey() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
-object() { echo "$R2/objects/$(hexkey "$1")"; }
+object() { echo "$R2/objects/$(printf '%s' "$1" | od -An -tx1 | tr -d ' \n')"; }
 has_object() { [ -f "$(object "$1").json" ]; }
 meta() { jq -r --arg h "$2" '.meta[$h] // empty' "$(object "$1").json"; }
 held() {
@@ -358,14 +368,12 @@ held() {
 }
 log_lines() { wc -l <"$R2/requests.log" | tr -d ' '; }
 requests_since() { tail -n "+$(($1 + 1))" "$R2/requests.log"; }
-
-decrypt() { # decrypt <file> <out>
+decrypt() {
     gpg --batch --quiet --no-tty --pinentry-mode loopback --no-symkey-cache \
         --passphrase-file "$SPAWN_BACKUP_KEY_FILE" -o "$2" -d "$1" 2>"$WORK/gpg.err"
 }
 sha() { sha256sum <"$1" | cut -d' ' -f1; }
 size() { wc -c <"$1" | tr -d ' '; }
-# The events and the highest event id in a pg_dump archive.
 dump_events() {
     pg_restore -a -t spawn_events -f - "$1" | awk '
         /^COPY [a-z_."]*spawn_events / {
@@ -379,27 +387,15 @@ dump_events() {
         on { rows++; split($0, f, "\t"); if (f[col] + 0 > max) max = f[col] + 0 }
         END { print rows + 0, max + 0 }'
 }
-# The run in a subshell whose environment holds the NAME=value settings it
-# is given: never on a command line (`env VAR=value`), which every local
-# user reads in /proc. The drill's database URL is one of them.
-backup_env() { # backup_env <verb> [NAME=value ...]
-    bv_verb=$1
-    shift
-    (
-        for bv_setting in "$@"; do export "$bv_setting"; done
-        exec "$SPAWN_BIN" backup "$bv_verb"
-    )
-}
-backup() { # backup <verb> [NAME=value ...]: run `spawn backup <verb>`, timed
+backup() {
     verb=$1
     shift
     started=$(now_ms)
-    capture backup_env "$verb" "$@"
+    capture sh -c 'b=$1 v=$2; shift 2; for s in "$@"; do export "$s"; done; exec "$b" backup "$v"' sh "$SPAWN_BIN" "$verb" "$@"
     took=$(($(now_ms) - started))
     cat "$WORK/out.txt" "$WORK/err.txt" >>"$WORK/backup.log"
 }
-
-secrets_leaked() { # where a secret shows: the output or the database
+secrets_leaked() {
     for secret in "$passphrase" "$r2_secret"; do
         if grep -qF -- "$secret" "$WORK/backup.log" 2>/dev/null; then echo "the command's output"; return; fi
         if [ "$(q "select count(*) from spawn_events where kind::text like '%$secret%'")" != 0 ] ||
@@ -409,38 +405,17 @@ secrets_leaked() { # where a secret shows: the output or the database
         fi
     done
 }
-
 db_exists() { [ "$(psql -d postgres -tA -c "select count(*) from pg_database where datname = '$1'")" != 0 ]; }
 
-# --- exit policy -------------------------------------------------------------
-
-# Stop this scenario's servers and its gpg agent, drop the databases and
-# logins it made (only names of this run's), and remove WORK. bb_scenario_finish
-# calls it; r2s_pid is 114/116's second stand-in and is unset elsewhere.
-bb_backup_cleanup() {
-    if [ -n "${serve_pid-}" ]; then
-        kill "$serve_pid" 2>/dev/null || true
-        wait "$serve_pid" 2>/dev/null || true
-    fi
-    if [ -n "${r2_pid-}" ]; then
-        kill "$r2_pid" 2>/dev/null || true
-        wait "$r2_pid" 2>/dev/null || true
-    fi
-    if [ -n "${r2s_pid-}" ]; then
-        kill "$r2s_pid" 2>/dev/null || true
-        wait "$r2s_pid" 2>/dev/null || true
-    fi
+cleanup() {
+    bb_scenario_kill_pid "${serve_pid-}"
+    bb_scenario_kill_pid "${r2_pid-}"
+    bb_scenario_kill_pid "${r2s_pid-}"
     if command -v gpgconf >/dev/null 2>&1 && [ -d "$GNUPGHOME" ]; then
         gpgconf --homedir "$GNUPGHOME" --kill gpg-agent >/dev/null 2>&1 || true
-        # gpg puts a scratch home's agent sockets in /run/user/<uid>/gnupg/d.*
-        # whatever XDG_RUNTIME_DIR says (S20): that directory goes too.
         gpgconf --homedir "$GNUPGHOME" --remove-socketdir >/dev/null 2>&1 || true
     fi
     if [ -n "$database_made" ]; then
-        # A scratch database a drill named and left behind goes too, but only
-        # a name of this run's (it contains this run's id): candidate code may
-        # name any database in a backup.verified record, and a database a
-        # parallel gate is using is not this run's to drop.
         for left in $(psql -d "$SPAWN_DB_NAME" -tA -c "select distinct e.kind -> 'detail' -> 'record' ->> 'database'
                 from spawn_events e where e.session_id = 'session_control'
                  and e.kind -> 'detail' -> 'record' ->> 'type' = 'backup.verified'" 2>/dev/null); do
@@ -448,23 +423,11 @@ bb_backup_cleanup() {
             *"$run"*) sh "$controller/scripts/blackbox/scenario-db.sh" drop "$left" >/dev/null 2>&1 || true ;;
             esac
         done
-        # The database and the logins init-db made for it.
         sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1 || true
     fi
-    chmod -R u+rwX "$WORK" 2>/dev/null || true
-    # A new helper removes its scratch with Python's shutil, never a
-    # recursive rm; ignore_errors keeps a repeated cleanup harmless.
-    python3 -I -c 'import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$WORK"
+    bb_rm_tree "$WORK"
 }
 
-
-# bb_scenario_finish calls `cleanup`; a scenario with a different cleanup
-# (check-j12-hold-told.sh) defines its own after sourcing this file.
-cleanup() { bb_backup_cleanup; }
-
-# The scenario's trap target: bb_backup_finish <rc> <label> keeps the
-# original diagnostics (the stand-in's last requests and errors, the backup
-# records) and the exit-status policy in bb_scenario_finish.
 bb_backup_finish() {
     bb_finish_rc=$1
     bb_finish_label=$2

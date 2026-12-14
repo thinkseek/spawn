@@ -1,56 +1,24 @@
-# Adversarial timing for the black-box scenarios and the e2e: perturb the
-# orderings between Spawn's independently ticking loops (Bridge, Observer,
-# dispatcher, integrator) through wrappers and the fake engine only, never
-# by changing Spawn.
-#
-#   SPAWN_TIMING=adversarial   turn it on (run-scenarios.sh and e2e.sh call
-#                              timing_enable; scripts/timing/run.sh too)
-#   SPAWN_TIMING_SEED=<n>      the seed (default: a random one, printed)
-#   SPAWN_TIMING_KINDS=<list>  comma list of kinds, default all; `-<kind>`
-#                              leaves one out (`all,-push`):
-#       checkpoint  git commit-tree and update-ref run late
-#       push        git push runs late (the pusher lags the checkpoint)
-#       screen      the engine's output reaches the pane late, the prompt
-#                   later still (the screen lags the transcript)
-#       transcript  the Bridge reads a mirror of the projects directory that
-#                   gets each line late, a turn's end later still (the
-#                   transcript lags the screen)
-#       integrate   an `integrate` pass starts late
-#   SPAWN_TIMING_SCALE=<pct>   multiply every delay (default 100)
-#
-# timing_enable <dir> writes <dir>/config, <dir>/bin/{git,spawn,
-# engine-proxy} and puts <dir>/bin first in PATH. Afterwards TIMING_SPAWN is
-# the spawn wrapper to use as SPAWN_BIN. Git calls are only ever delayed.
-# Spawn's terminal is Herdr alone (the tmux backend is gone), so there is no
-# tmux shim and no tmux or flaky kind.
-# Every perturbation is a line of <dir>/perturbations.log; timing_report
-# <dir> prints the seed and a count per kind and action.
-#
-# POSIX sh; sourced.
+# shellcheck shell=sh
+# POSIX-sh adversarial timing harness (sourced by run-scenarios.sh, e2e.sh, with.sh).
+# timing_enable <dir> [<spawn-bin>] installs git/spawn/engine-proxy shims on PATH;
+# timing_report <dir> summarizes recorded perturbations.
 
 timing_lib=${timing_lib:-$(cd "$(dirname "${BASH_SOURCE:-$0}")" 2>/dev/null && pwd)}
 
 timing_seed() {
-    if [ -n "${SPAWN_TIMING_SEED:-}" ]; then
-        echo "$SPAWN_TIMING_SEED"
-    else
-        od -An -N2 -tu2 /dev/urandom | tr -d ' '
+    if [ -n "${SPAWN_TIMING_SEED:-}" ]; then echo "$SPAWN_TIMING_SEED"
+    else od -An -N2 -tu2 /dev/urandom | tr -d ' '
     fi
 }
 
-# timing_enable <dir> [<spawn-binary>]
 timing_enable() {
-    timing_dir=$1
-    timing_real_spawn=${2:-${SPAWN_BIN:-}}
-    # Enabled again inside an enabled run (with.sh around check-blackbox.sh):
-    # wrap the real binary, not the outer wrapper.
+    timing_dir=$1 timing_real_spawn=${2:-${SPAWN_BIN:-}}
     if [ -f "$timing_real_spawn" ] && grep -q 'timing-shim' "$timing_real_spawn" 2>/dev/null; then
         timing_real_spawn=$(sed -n "s/^D='\(.*\)'$/\1/p" "$timing_real_spawn")/config
         timing_real_spawn=$(sed -n "s/^REAL_SPAWN='\(.*\)'$/\1/p" "$timing_real_spawn")
     fi
     mkdir -p "$timing_dir/bin" "$timing_dir/n" || return 1
     timing_dir=$(cd "$timing_dir" && pwd)
-    # The real tools: the first in PATH that is not a timing shim.
     timing_real_git=$(timing_which git) || return 1
     TIMING_SEED=$(timing_seed)
     cat >"$timing_dir/config" <<EOF
@@ -87,46 +55,31 @@ INTEGRATE_MAX=3000
 EOF
     cp "$timing_lib/lib.sh" "$timing_lib/relay.py" "$timing_lib/mirror.py" "$timing_dir/" || return 1
     for shim in git spawn engine-proxy; do
-        {
-            echo '#!/usr/bin/env bash'
-            echo "D='$timing_dir'"
-            cat "$timing_lib/shim-$shim.bash"
-        } >"$timing_dir/bin/$shim" || return 1
+        { echo '#!/usr/bin/env bash'; echo "D='$timing_dir'"; cat "$timing_lib/shim-$shim.bash"; } \
+            >"$timing_dir/bin/$shim" || return 1
         chmod 755 "$timing_dir/bin/$shim"
     done
     : >>"$timing_dir/perturbations.log"
-    PATH=$timing_dir/bin:$PATH
-    TIMING_SPAWN=$timing_dir/bin/spawn
+    PATH=$timing_dir/bin:$PATH TIMING_SPAWN=$timing_dir/bin/spawn
     export PATH TIMING_SPAWN
     echo "timing: adversarial seed=$TIMING_SEED kinds=${SPAWN_TIMING_KINDS:-all} scale=${SPAWN_TIMING_SCALE:-100} dir=$timing_dir" >&2
 }
 
-# The first `name` in PATH that is not one of our shims (a shim says
-# "timing-shim"): a nested enable, as the runner's around run-scenarios.sh,
-# chains to the real tool, not to an outer shim.
 timing_which() {
-    timing_old_ifs=$IFS
-    IFS=:
+    timing_old_ifs=$IFS; IFS=:
     for timing_path in $PATH; do
         [ -x "$timing_path/$1" ] && [ ! -d "$timing_path/$1" ] || continue
         grep -q 'timing-shim' "$timing_path/$1" 2>/dev/null && continue
-        IFS=$timing_old_ifs
-        echo "$timing_path/$1"
-        return 0
+        IFS=$timing_old_ifs; echo "$timing_path/$1"; return 0
     done
-    IFS=$timing_old_ifs
-    echo "timing: no $1 in PATH" >&2
-    return 1
+    IFS=$timing_old_ifs; echo "timing: no $1 in PATH" >&2; return 1
 }
 
-# timing_report <dir>: the seed and what was applied, per kind and action.
 timing_report() {
     [ -f "$1/config" ] || return 0
     timing_report_seed=$(sed -n "s/^TIMING_SEED='\(.*\)'$/\1/p" "$1/config")
     timing_report_total=$(wc -l <"$1/perturbations.log" | tr -d ' ')
     echo "timing: seed=$timing_report_seed perturbations=$timing_report_total" >&2
-    awk '{ kind = $2; sub(/#.*/, "", kind); action = $3; sub(/=.*/, "", action);
-           count[kind " " action]++ }
-         END { for (k in count) printf "timing:   %-28s %d\n", k, count[k] }' \
-        "$1/perturbations.log" | sort >&2
+    awk '{ kind = $2; sub(/#.*/, "", kind); action = $3; sub(/=.*/, "", action); count[kind " " action]++ }
+         END { for (k in count) printf "timing:   %-28s %d\n", k, count[k] }' "$1/perturbations.log" | sort >&2
 }

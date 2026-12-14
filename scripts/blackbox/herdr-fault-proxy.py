@@ -2,6 +2,7 @@
 """JSON-RPC fault-injection proxy in front of `spawn-hc` (herdr-core) for scenarios."""
 
 import argparse
+import contextlib
 import json
 import os
 import signal
@@ -12,18 +13,10 @@ import threading
 import time
 
 
-def load_lines(path):
+def read_text(path):
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            return [line.strip() for line in fh if line.strip()]
-    except OSError:
-        return []
-
-
-def load_trimmed(path):
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return fh.read().strip()
+            return fh.read()
     except OSError:
         return ""
 
@@ -31,11 +24,28 @@ def load_trimmed(path):
 def terminal_matches(label, target):
     if not label or not target:
         return False
-    return label == target or label.removeprefix("spawn-") == target.removeprefix("spawn-")
+    strip = lambda s: s[6:] if s.startswith("spawn-") else s
+    return label == target or strip(label) == strip(target)
 
 
 def norm(text):
     return (text or "").lower().replace("_", "-")
+
+
+def iter_json_lines(sock):
+    buf = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+        while b"\n" in buf:
+            raw, buf = buf.split(b"\n", 1)
+            try:
+                msg = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                msg = None
+            yield raw, msg
 
 
 class FaultPolicy:
@@ -44,10 +54,7 @@ class FaultPolicy:
         self.read_delay_ms = args.read_delay_ms
         self.refuse_stage_terminals = args.refuse_stage_terminals
         self.refuse_stage_file = args.refuse_stage_file
-        self.refuse_stage_agents = []
-        for spec in args.refuse_stage_agent or []:
-            flag_file, substr = spec.split(":", 1)
-            self.refuse_stage_agents.append((flag_file, substr))
+        self.refuse_stage_agents = [spec.split(":", 1) for spec in (args.refuse_stage_agent or [])]
         self.refuse_kill_file = args.refuse_kill_file
         self.log_lock = threading.Lock()
 
@@ -55,10 +62,8 @@ class FaultPolicy:
         if not self.log_path:
             return
         name = "capture-pane" if method == "terminal.read" else method
-        ts_ms = int(time.time() * 1000)
-        with self.log_lock:
-            with open(self.log_path, "a", encoding="utf-8") as fh:
-                fh.write(f"{ts_ms} {name}\n")
+        with self.log_lock, open(self.log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{int(time.time() * 1000)} {name}\n")
 
     def maybe_delay(self, method):
         if method == "terminal.read" and self.read_delay_ms > 0:
@@ -71,61 +76,38 @@ class FaultPolicy:
         labels = info.get("labels") if isinstance(info, dict) else None
         if not isinstance(labels, dict):
             return False
-        term = labels.get("spawn_terminal", "")
-        ws = labels.get("spawn_workspace", "")
-
+        term, ws = labels.get("spawn_terminal", ""), labels.get("spawn_workspace", "")
         if self.refuse_stage_terminals:
-            for item in load_lines(self.refuse_stage_terminals):
+            for item in (ln.strip() for ln in read_text(self.refuse_stage_terminals).splitlines() if ln.strip()):
                 if terminal_matches(term, item):
                     return True
-
         if self.refuse_stage_file:
-            held = load_trimmed(self.refuse_stage_file)
+            held = read_text(self.refuse_stage_file).strip()
             if held and terminal_matches(term, held):
                 return True
-
-        norm_ws = norm(ws)
-        norm_term = norm(term)
+        nws, nterm = norm(ws), norm(term)
         for flag_file, substr in self.refuse_stage_agents:
-            if os.path.exists(flag_file):
-                needle = norm(substr)
-                if needle in norm_ws or needle in norm_term:
-                    return True
-
+            if os.path.exists(flag_file) and (norm(substr) in nws or norm(substr) in nterm):
+                return True
         return False
 
 
 def relay_upstream_to_client(up_sock, cli_sock, pending, pending_lock, policy):
-    buf = b""
     try:
-        while True:
-            chunk = up_sock.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
-            while b"\n" in buf:
-                raw_line, buf = buf.split(b"\n", 1)
-                out_line = raw_line
-                try:
-                    msg = json.loads(raw_line.decode("utf-8"))
-                except Exception:
-                    msg = None
-                if isinstance(msg, dict) and "id" in msg and "result" in msg:
-                    req_id = msg.get("id")
-                    with pending_lock:
-                        method = pending.pop(req_id, None)
-                    if method == "terminal.get" and isinstance(msg.get("result"), dict):
-                        if policy.should_pend_stage(msg["result"]):
-                            msg["result"]["reason"] = "spawn_pending"
-                            out_line = json.dumps(msg, separators=(",", ":")).encode("utf-8")
-                cli_sock.sendall(out_line + b"\n")
+        for raw, msg in iter_json_lines(up_sock):
+            out = raw
+            if isinstance(msg, dict) and "id" in msg and "result" in msg:
+                with pending_lock:
+                    method = pending.pop(msg.get("id"), None)
+                if method == "terminal.get" and isinstance(msg.get("result"), dict) and policy.should_pend_stage(msg["result"]):
+                    msg["result"]["reason"] = "spawn_pending"
+                    out = json.dumps(msg, separators=(",", ":")).encode("utf-8")
+            cli_sock.sendall(out + b"\n")
     except OSError:
-        pass
+        return
     finally:
-        try:
+        with contextlib.suppress(OSError):
             cli_sock.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
 
 
 def handle_client(cli_sock, upstream_path, policy):
@@ -136,57 +118,32 @@ def handle_client(cli_sock, upstream_path, policy):
         cli_sock.close()
         return
 
-    pending = {}
-    pending_lock = threading.Lock()
-    t = threading.Thread(
-        target=relay_upstream_to_client,
-        args=(up_sock, cli_sock, pending, pending_lock, policy),
-        daemon=True,
-    )
+    pending, pending_lock = {}, threading.Lock()
+    t = threading.Thread(target=relay_upstream_to_client, args=(up_sock, cli_sock, pending, pending_lock, policy), daemon=True)
     t.start()
-
-    buf = b""
     try:
-        while True:
-            chunk = cli_sock.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
-            while b"\n" in buf:
-                raw_line, buf = buf.split(b"\n", 1)
-                try:
-                    msg = json.loads(raw_line.decode("utf-8"))
-                except Exception:
-                    msg = None
-                if isinstance(msg, dict) and isinstance(msg.get("method"), str):
-                    method = msg["method"]
-                    req_id = msg.get("id")
-                    policy.record(method)
-                    policy.maybe_delay(method)
-                    if method == "terminal.kill" and policy.refuses_kill():
-                        if req_id is not None:
-                            err = {
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {
-                                    "code": -32000,
-                                    "message": "kill-session refused by the scenario",
-                                    "data": {"kind": "refused"},
-                                },
-                            }
-                            cli_sock.sendall((json.dumps(err) + "\n").encode("utf-8"))
-                        continue
+        for raw, msg in iter_json_lines(cli_sock):
+            if isinstance(msg, dict) and isinstance(msg.get("method"), str):
+                method, req_id = msg["method"], msg.get("id")
+                policy.record(method)
+                policy.maybe_delay(method)
+                if method == "terminal.kill" and policy.refuses_kill():
                     if req_id is not None:
-                        with pending_lock:
-                            pending[req_id] = method
-                up_sock.sendall(raw_line + b"\n")
+                        err = {
+                            "jsonrpc": "2.0", "id": req_id,
+                            "error": {"code": -32000, "message": "kill-session refused by the scenario", "data": {"kind": "refused"}},
+                        }
+                        cli_sock.sendall((json.dumps(err) + "\n").encode("utf-8"))
+                    continue
+                if req_id is not None:
+                    with pending_lock:
+                        pending[req_id] = method
+            up_sock.sendall(raw + b"\n")
     except OSError:
-        pass
+        return
     finally:
-        try:
+        with contextlib.suppress(OSError):
             up_sock.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
         t.join(timeout=2.0)
         up_sock.close()
         cli_sock.close()
@@ -194,9 +151,8 @@ def handle_client(cli_sock, upstream_path, policy):
 
 def socket_alive(path):
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(path)
-        s.close()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(path)
         return True
     except OSError:
         return False
@@ -206,14 +162,9 @@ def start_upstream(program, session, sock_path):
     if socket_alive(sock_path):
         return
     os.makedirs(os.path.dirname(sock_path), mode=0o700, exist_ok=True)
-    if os.path.exists(sock_path):
-        try:
-            os.unlink(sock_path)
-        except OSError:
-            pass
-    env = os.environ.copy()
-    env["HC_SESSION"] = session
-    env["HC_SOCKET"] = sock_path
+    with contextlib.suppress(OSError):
+        os.unlink(sock_path)
+    env = {**os.environ, "HC_SESSION": session, "HC_SOCKET": sock_path}
     res = subprocess.run([program, "server", "start"], env=env, capture_output=True, text=True)
     if res.returncode != 0 and not socket_alive(sock_path):
         raise RuntimeError(f"upstream server start failed ({res.returncode}): {res.stderr.strip()}")
@@ -228,9 +179,7 @@ def start_upstream(program, session, sock_path):
 def run_server(args, ready_write_fd=None):
     if args.upstream_program:
         start_upstream(args.upstream_program, args.upstream_session, args.upstream_socket)
-
-    listen_dir = os.path.dirname(args.listen)
-    os.makedirs(listen_dir, mode=0o700, exist_ok=True)
+    os.makedirs(os.path.dirname(args.listen), mode=0o700, exist_ok=True)
     if os.path.exists(args.listen):
         if socket_alive(args.listen):
             if ready_write_fd is not None:
@@ -243,45 +192,31 @@ def run_server(args, ready_write_fd=None):
     srv.bind(args.listen)
     os.chmod(args.listen, 0o600)
     srv.listen(128)
-
     if args.pidfile:
         with open(args.pidfile, "w", encoding="utf-8") as fh:
             fh.write(f"{os.getpid()}\n")
-
     if ready_write_fd is not None:
         os.write(ready_write_fd, b"ready\n")
         os.close(ready_write_fd)
 
-    policy = FaultPolicy(args)
-    stopping = False
+    policy, stopping = FaultPolicy(args), False
 
     def handle_sig(_signum, _frame):
         nonlocal stopping
         stopping = True
-        try:
+        with contextlib.suppress(OSError):
             srv.close()
-        except OSError:
-            pass
 
     signal.signal(signal.SIGTERM, handle_sig)
     signal.signal(signal.SIGINT, handle_sig)
-
     while not stopping:
         try:
             cli, _ = srv.accept()
         except OSError:
             break
-        threading.Thread(
-            target=handle_client,
-            args=(cli, args.upstream_socket, policy),
-            daemon=True,
-        ).start()
-
-    try:
-        if os.path.exists(args.listen):
-            os.unlink(args.listen)
-    except OSError:
-        pass
+        threading.Thread(target=handle_client, args=(cli, args.upstream_socket, policy), daemon=True).start()
+    with contextlib.suppress(OSError):
+        os.unlink(args.listen)
 
 
 def parse_args():
@@ -317,8 +252,7 @@ def main():
         if args.upstream_program:
             start_upstream(args.upstream_program, args.upstream_session, args.upstream_socket)
         rfd, wfd = os.pipe()
-        pid = os.fork()
-        if pid > 0:
+        if os.fork() > 0:
             os.close(wfd)
             data = os.read(rfd, 32)
             os.close(rfd)
@@ -326,9 +260,8 @@ def main():
         os.close(rfd)
         os.setsid()
         devnull = os.open(os.devnull, os.O_RDWR)
-        os.dup2(devnull, 0)
-        os.dup2(devnull, 1)
-        os.dup2(devnull, 2)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
         if devnull > 2:
             os.close(devnull)
         run_server(args, ready_write_fd=wfd)
