@@ -1944,6 +1944,9 @@ pub struct SweepOutcome {
     pub waiting: i64,
     /// Expired leases fenced after their grace period elapsed.
     pub fenced: i64,
+    /// Invalid queued jobs deterministically cancelled (terminal task/mission or expired queue deadline).
+    #[serde(default)]
+    pub cancelled: i64,
     /// Nodes marked `lost` after missing their heartbeat threshold.
     pub lost: i64,
     /// Active nodes in a correlated stale cohort deferred this pass because
@@ -1958,23 +1961,14 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, StoreError>
     serde_json::from_value(value).map_err(|error| StoreError::Backend(error.to_string()))
 }
 
-/// Every active agent job Home's and Fleet's agent views need
-/// ([`PostgresStore::home_remote_agents`]): `leased` jobs always show because
-/// they hold a node slot; a `queued` job shows only when it names no task or
-/// its task is still executable (`assigned`/`delivered`/`revise`), so an
-/// orphan queue entry whose task was cancelled/landed is not drawn as a
-/// zombie "queued" thread (#748). Home's board reads these sessions from
-/// nowhere else: a remote worker has no local fleet row, so without them it
-/// is invisible while it works. The authoritative agent and session are the
-/// mission task's (`mission_tasks.agent_id/session_id`): a task delivery's job
-/// spec does not carry them, so reading only `spec ->> 'agent_id'` left the
-/// resident behind an empty `agent_id`. The mission and task text come along
-/// so the serve layer names them with the same label rules as the board;
-/// `resident_name` is set when the task's agent is a registered resident.
+/// Remote job labels and queue positions. The runtime view selects the
+/// execution and its vouch, including for a first delivery on a node.
 const HOME_REMOTE_AGENTS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
            'job_id', j.job_id,
            'state', j.state,
+           'vouch', l.vouch,
+           'as_of_ms', (extract(epoch from statement_timestamp()) * 1000)::bigint,
            'session_id', coalesce(nullif(mt.session_id, ''), j.spec ->> 'session_id'),
            'agent_id', coalesce(nullif(mt.agent_id, ''), j.spec ->> 'agent_id'),
            'node', n.name,
@@ -1996,6 +1990,7 @@ select coalesce(jsonb_agg(jsonb_build_object(
            'resident_name', mr.name
        ) order by j.state, coalesce(j.leased_at_ms, j.enqueued_at_ms), j.job_id), '[]'::jsonb)
   from spawn_remote_jobs j
+  left join spawn_agent_leases l on l.job_id = j.job_id
   left join spawn_node_state n on n.node_id = j.node_id
   left join mission_tasks mt on mt.id = j.task_id
   left join mission_missions mm on mm.id = j.mission_id
@@ -2003,8 +1998,8 @@ select coalesce(jsonb_agg(jsonb_build_object(
     on mr.agent_id = coalesce(nullif(mt.agent_id, ''), nullif(j.spec ->> 'agent_id', ''))
  where j.kind = 'agent'
    and (j.state = 'leased'
-        or (j.state = 'queued'
-            and (mt.state is null or mt.state in ('assigned', 'delivered', 'revise'))))";
+        or exists (select 1 from spawn_remote_queue q
+                    where q.job_id = j.job_id and q.cancelled_reason is null))";
 
 /// The remote job each open task waits on now
 /// ([`PostgresStore::home_task_jobs`]): the delivery's canonical agent job

@@ -297,20 +297,9 @@ fn remote_residents(board: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-/// The active remote agent jobs (`PostgresStore::home_remote_agents`, states
-/// `leased` and `queued`) merged into `rows`: a worker running on a node has
-/// no live local session row, so without them Home and Fleet count no agent
-/// for it.
-///
-/// Identity is the mission task's (`agent_id`/`session_id` in the read),
-/// which is why a resident the job serves is named instead of an empty
-/// worker. A job whose agent or session a local row already names is that
-/// agent: when the local row is not live (its terminal ended or never
-/// started while the job runs elsewhere), the remote reality **overlays**
-/// the row so it stops reading `ended / never_started`; a live local row
-/// stays the local truth. A job with no local row is appended as its own
-/// remote work thread. Each row carries the same `remote` descriptor the
-/// web draws the node, engine/model, task and job from (#748).
+/// The board already selected each managed execution. Add labels for the
+/// selected job, and keep queue entries and standalone terminals visible.
+/// Metadata from another snapshot must never replace a live grant.
 pub(in crate::serve) fn merge_remote_agents(rows: &mut Vec<Value>, jobs: &Value) {
     let mut by_agent: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_session: BTreeMap<String, usize> = BTreeMap::new();
@@ -343,9 +332,10 @@ pub(in crate::serve) fn merge_remote_agents(rows: &mut Vec<Value>, jobs: &Value)
             .copied();
         match matched {
             Some(idx) if !overlaid.contains(&idx) => {
-                // A live local session is the truth; an ended/never-started
-                // one is the stale projection the remote job replaces.
-                if rows[idx]["live"].as_bool() == Some(true) {
+                if rows[idx]["live"] == true
+                    && (rows[idx]["remote_job_id"].is_null()
+                        || rows[idx]["remote_job_id"] != job["job_id"])
+                {
                     continue;
                 }
                 overlaid.insert(idx);
@@ -430,33 +420,47 @@ fn remote_task_title(job: &Value) -> Option<String> {
 
 /// A fleet/Home row for a remote job with no local session row.
 fn remote_row(session_id: &str, agent_id: Option<&str>, remote: &Value, job: &Value) -> Value {
-    let state = text(remote, "state").unwrap_or("leased");
-    let since = int(remote, "since_ms");
     let mut row = json!({
         "session_id": session_id,
         "agent_id": agent_id.unwrap_or_default(),
         "role": "worker",
-        "live": true,
-        "engine": remote["engine"],
-        "label": remote_label(job),
-        "task_title": remote["task_title"],
-        "mission_name": remote["mission_name"],
-        "activity": {"last_event_at_ms": since},
-        "status": remote_status(state, since),
-        "remote": remote,
+        "activity": {},
     });
-    if let (Some(mission), Some(task)) = (int(job, "mission_id"), int(job, "task_id")) {
-        row["remote_task"] = json!({"mission_id": mission, "task_id": task});
-    }
+    overlay_remote_row(&mut row, remote, job);
+    row["label"] = json!(remote_label(job));
     row
 }
 
-/// Replace a stale local row's terminal state with the active remote job's
-/// reality, keeping its canonical session id (the deep link the Home card
-/// opens must find this same fleet row).
+/// Preserve the board's selected execution and its status. A standalone
+/// lease has the same evidence contract even without a managed session.
 fn overlay_remote_row(row: &mut Value, remote: &Value, job: &Value) {
-    let state = text(remote, "state").unwrap_or("leased");
     let since = int(remote, "since_ms");
+    if row["live"] != true {
+        row["engine"] = remote["engine"].clone();
+        row["activity"]["last_event_at_ms"] = json!(since);
+        if remote["state"] == "queued" {
+            row["status"] = json!({"kind":"queued", "since_ms":since});
+        } else {
+            row["live"] = json!(true);
+            row["execution_id"] =
+                json!(format!("exec_{}", text(job, "job_id").unwrap_or_default()));
+            row["started_at_ms"] = json!(since);
+            row["ended_at_ms"] = Value::Null;
+            row["judgement"] = Value::Null;
+            row["activity"] =
+                json!({"turn_open":true, "turn_at_ms":since, "last_event_at_ms":since});
+            if let Some(vouch) = job.get("vouch") {
+                row["vouch"] = vouch.clone();
+                row["authority"] = vouch["authority"].clone();
+                row["authority"]["driver"] = vouch["driver"].clone();
+                row["as_of_ms"] = job["as_of_ms"].clone();
+            } else {
+                // Legacy fixtures predate explicit grant evidence.
+                row["watched"] = json!(true);
+            }
+            super::super::agent_status::apply_status(row);
+        }
+    }
     let label = match text(remote, "task_title") {
         Some(title) if !title.trim().is_empty() => format!(
             "{} · {title}",
@@ -465,21 +469,12 @@ fn overlay_remote_row(row: &mut Value, remote: &Value, job: &Value) {
         _ => remote_label(job),
     };
     if let Some(object) = row.as_object_mut() {
-        object.insert("live".to_string(), json!(true));
-        object.insert("status".to_string(), remote_status(state, since));
         object.insert("remote".to_string(), remote.clone());
         object.insert("label".to_string(), json!(label));
         object.insert("task_title".to_string(), remote["task_title"].clone());
         object.insert("mission_name".to_string(), remote["mission_name"].clone());
-        if object.get("engine").is_none_or(Value::is_null) {
-            object.insert("engine".to_string(), remote["engine"].clone());
-        }
         if text(remote, "resident_name").is_some() {
             object.insert("resident_name".to_string(), remote["resident_name"].clone());
-        }
-        // The activity clock drives "last seen"/elapsed words.
-        if let Some(activity) = object.get_mut("activity").and_then(Value::as_object_mut) {
-            activity.insert("last_event_at_ms".to_string(), json!(since));
         }
         if let (Some(mission), Some(task)) = (int(job, "mission_id"), int(job, "task_id")) {
             object.insert(
@@ -487,15 +482,6 @@ fn overlay_remote_row(row: &mut Value, remote: &Value, job: &Value) {
                 json!({"mission_id": mission, "task_id": task}),
             );
         }
-    }
-}
-
-/// The closed status a remote job projects: `working` while leased,
-/// `queued` while it waits for a node.
-fn remote_status(state: &str, since_ms: Option<i64>) -> Value {
-    match state {
-        "queued" => json!({"kind": "queued", "since_ms": since_ms}),
-        _ => json!({"kind": "working", "since_ms": since_ms}),
     }
 }
 
@@ -1451,6 +1437,8 @@ pub(in crate::serve) struct HomeAgentSummary {
     pub(in crate::serve) agent_id: String,
     pub(in crate::serve) role: AgentRole,
     pub(in crate::serve) bucket: AgentLiveBucket,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::serve) authority: Option<Value>,
     /// Since when it is in its bucket.
     pub(in crate::serve) since_ms: Option<i64>,
     /// The open task it holds.
@@ -1524,6 +1512,7 @@ pub(in crate::serve) fn agents(rows: &[Value], context: &Context) -> AgentsSumma
                 doing: doing(row, task.as_ref()),
                 role,
                 bucket,
+                authority: row.get("authority").filter(|v| v.is_object()).cloned(),
                 since_ms: int(&row["status"], "since_ms"),
                 task,
                 label: text(row, "label").map(str::to_string),

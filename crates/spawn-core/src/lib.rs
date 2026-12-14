@@ -11,6 +11,7 @@
 pub mod admission;
 pub mod agent_events;
 pub mod agent_queue;
+pub mod authority;
 pub mod automation;
 #[allow(rustdoc::private_intra_doc_links)]
 pub mod bridge;

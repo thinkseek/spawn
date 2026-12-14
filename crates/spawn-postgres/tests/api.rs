@@ -6575,3 +6575,61 @@ fn an_append_and_its_effects_commit_together() {
         vec![Some("atom-1"), Some("atom-2")]
     );
 }
+
+#[test]
+fn terminal_audit_is_log_only_until_a_managed_execution_starts() {
+    let (store, schema) = store("term_audit");
+    let mut client = admin(&schema);
+    client
+        .batch_execute(
+            r#"select spawn_append_trusted('agent_term_n252', 'session_term_n252', 'exec_job',
+            'observer', 'audit-obs', '{"name":"agent.observed","detail":{}}');
+           select spawn_append_trusted('agent_term_n252', 'session_term_n252', null,
+            'gateway', 'audit-queue', '{"name":"agent.queue_updated","detail":{"action":"enqueued"}}');
+           select spawn_session_fold('session_term_n252');"#,
+        )
+        .expect("append observed/queue_updated and refold the audit stream");
+    let counts = client
+        .query_one(
+            "select (select count(*) from spawn_events where session_id = 'session_term_n252'),
+                (select count(*) from spawn_session_state)",
+            &[],
+        )
+        .unwrap();
+    assert_eq!((counts.get::<_, i64>(0), counts.get::<_, i64>(1)), (2, 0));
+    client
+        .batch_execute(
+            "insert into spawn_session_state(session_id, agent_id, last_session_seq, last_event_id,
+            last_event_at_ms, event_count) values ('session_term_n252','agent_term_n252',2,2,1,2)",
+        )
+        .expect("pre-upgrade ghost");
+    store.migrate().expect("upgrade");
+    assert_eq!(
+        client
+            .query_one("select count(*) from agent_status", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    assert_eq!(store.fleet_board().unwrap(), json!([]));
+    assert_eq!(store.fleet_json().unwrap(), json!([]));
+    assert_eq!(store.fleet_health().unwrap()["agents_total"], 0);
+    client
+        .batch_execute(
+            r#"select spawn_append_trusted('agent_term_n252', 'session_term_n252', 'exec_real',
+            'bridge', 'start', '{"name":"execution.started","detail":{"engine":"codex"}}');"#,
+        )
+        .expect("managed start");
+    let execution = ExecutionId::new("exec_real").unwrap();
+    let (_lock, _) = store.recover_worker("orb").unwrap();
+    store.record_engine_check("orb", &[execution]).unwrap();
+    let board = reader_store(&schema).fleet_board().unwrap();
+    let row = &board[0];
+    assert_eq!(row["activity"]["event_count"], 3);
+    assert_eq!(row["watched"], true);
+    assert_eq!(row["authority"]["driver"], "herdr_local");
+    assert_eq!(row["authority"]["node_id"], "orb");
+    let vouch: spawn_core::authority::ExecutionVouch =
+        serde_json::from_value(row["vouch"].clone()).unwrap();
+    assert!(vouch.authority.holder.is_valid());
+}

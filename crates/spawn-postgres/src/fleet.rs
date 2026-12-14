@@ -24,11 +24,8 @@ from (
     s.engine,
     s.live,
     s.execution_id,
-    -- A Bridge vouches for its engine now (`spawn_watched`),
-    -- read in this statement: an execution row and a Bridge's check are of
-    -- one moment.
-    case when s.live then spawn_watched(s.session_id, s.execution_id) else false end
-      as watched,
+    s.watched, s.vouch, s.as_of_ms, s.terminal, s.remote_job_id,
+    (s.vouch -> 'authority') || jsonb_build_object('driver', s.vouch -> 'driver') as authority,
     s.started_at_ms,
     s.ended_at_ms,
     -- What the latest execution was launched with (issue #79): the
@@ -80,13 +77,14 @@ from (
     -- Since the judgement after the latest one of another state. That one
     -- is found newest first (spawn_events_observation_time), so a session
     -- reads its current run of judgements, not every judgement it has.
+    case when s.remote_job_id is not null then s.started_at_ms else
     (select min(j.recorded_at_ms) from agent_judgements j
       where j.session_id = s.session_id
         and j.recorded_at_ms > coalesce((
               select k.recorded_at_ms from agent_judgements k
                where k.session_id = s.session_id and k.state is distinct from s.state
                order by k.recorded_at_ms desc limit 1), 0)
-    ) as state_since_ms,
+    ) end as state_since_ms,
     -- The same predicate as `attention` above: a cleared idle supervisor has no clock.
     case when (case when s.agent_id = 'agent_supervisor'
                          and not coalesce(s.live, false)
@@ -132,7 +130,9 @@ from (
       -- The session's latest record that is no judgement, and when: one
       -- record, so a judgement moves neither.
       'last_event_name', le.event_name,
-      'last_event_at_ms', le.recorded_at_ms,
+      'last_event_at_ms', case when s.remote_job_id is not null
+                               then greatest(le.recorded_at_ms, (s.vouch ->> 'vouched_at_ms')::bigint, s.started_at_ms)
+                               else le.recorded_at_ms end,
       -- The live execution's latest screen reading (`screen.observed`):
       -- its state (`permission`, `ready`, `busy`, ...), where and when.
       'screen_state', sc.state,
@@ -145,18 +145,18 @@ from (
       -- live execution; `turn_at_ms` is when it was recorded. Whatever the
       -- execution recorded after its turn ended (a checkpoint, a screen
       -- read, a notification) does not reopen it.
-      'turn_open', case when s.live then coalesce(t.event_name = 'message.received', false) end,
-      'turn_at_ms', t.recorded_at_ms,
+      'turn_open', case when s.remote_job_id is not null then true when s.live then coalesce(t.event_name = 'message.received', false) end,
+      'turn_at_ms', case when s.remote_job_id is not null then s.started_at_ms else t.recorded_at_ms end,
       -- Where that record is in the session: a judgement that rests on it
       -- or a later fact is one of this turn.
       'turn_seq', t.session_seq,
-      'event_count', p.event_count,
+      'event_count', coalesce(p.event_count, 0),
       'tool_calls', (select count(*) from spawn_events e
                       where e.session_id = s.session_id and e.event_name = 'tool.started'),
       'executions', (select count(*) from agent_executions x where x.session_id = s.session_id)
     ) as activity
-  from agent_status s
-  join spawn_session_state p using (session_id)
+  from spawn_agent_runtime s
+  left join spawn_session_state p on p.session_id = s.session_id and s.remote_job_id is null
   -- The live execution's latest turn record, newest first along
   -- (session_id, session_seq): a waiting session's is near its end.
   left join lateral (
@@ -251,7 +251,7 @@ select jsonb_build_object(
   'last_hour', jsonb_build_object(
     'judgements', (select count(*) from hour),
     'by_judge', (select coalesce(jsonb_object_agg(judge, n), '{}'::jsonb)
-                   from (select observation ->> 'judge' as judge, count(*) as n
+                   from (select coalesce(observation ->> 'judge', 'unknown') as judge, count(*) as n
                            from hour group by 1) t),
     'judge_unavailable', (select count(*) from hour
                            where observation ->> 'reason' = 'JUDGE_UNAVAILABLE'),
@@ -387,9 +387,7 @@ from (
     s.agent_id,
     s.live,
     s.execution_id,
-    -- A Bridge vouches for its engine now, as the fleet board reads it.
-    case when s.live then spawn_watched(s.session_id, s.execution_id) else false end
-      as watched,
+    s.watched,
     ec.cause as end_cause,
     p.observation - 'evidence' as observation,
     p.observation_event_id,
@@ -414,7 +412,7 @@ from (
           and c.succeeded = true and c.created_at_ms > spawn_now_ms() - 86400000)
     ) as last_liveness_recovery_ms,
     coalesce(mo.model, 'default') as model,
-    mo.engine as engine,
+    s.engine,
     case when mo.engine <> 'claude' then mo.launch_model end as model_label,
     (select coalesce(jsonb_agg(jsonb_build_object(
               'id', c.id,
@@ -563,8 +561,8 @@ from (
     lost_before_ready!("h"),
     r")
       order by x.started_at_ms desc, x.execution_id desc limit 1) else null end as failed_resume
-  from agent_status s
-  join spawn_session_state p using (session_id)
+  from spawn_agent_runtime s
+  left join spawn_session_state p on p.session_id = s.session_id and s.remote_job_id is null
   -- Four of the facts are one row per session or per agent over the log,
   -- read once for the whole fleet rather than once per session: the
   -- session's latest evidence, the latest event of its running execution
@@ -579,7 +577,7 @@ from (
     select distinct on (x.session_id) x.session_id, x.cause
       from agent_executions x
      order by x.session_id, x.started_at_ms desc, x.execution_id desc) ec
-    on ec.session_id = s.session_id
+    on ec.session_id = s.session_id and s.remote_job_id is null
   left join (
     select e.session_id, max(e.session_seq) as evidence_seq
       from spawn_events e
@@ -611,7 +609,7 @@ from (
            e.kind -> 'detail' -> 'launch' ->> 'model' as launch_model
       from spawn_events e
      where e.event_name = 'execution.started'
-     order by e.session_id, e.session_seq desc) mo on mo.session_id = s.session_id
+     order by e.session_id, e.session_seq desc) mo on mo.session_id = s.session_id and s.remote_job_id is null
   -- The live sessions' open background jobs, grouped once: the view is two
   -- reads of the log per job start, so it is evaluated for the fleet, not
   -- for each session.

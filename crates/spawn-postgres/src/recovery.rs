@@ -33,8 +33,8 @@ const RECENT_MS: i64 = 1_800_000;
 pub(crate) const RECOVERY_SESSIONS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
          'session_id', s.session_id, 'agent_id', s.agent_id) order by s.session_id), '[]'::jsonb)
-from agent_status s
-where (s.agent_id like 'agent\_worker\_%' or s.agent_id like 'agent\_resident\_%'
+from spawn_agent_runtime s
+where s.remote_job_id is null and (s.agent_id like 'agent\_worker\_%' or s.agent_id like 'agent\_resident\_%'
        or s.session_id = 'session_supervisor')
   and (
     s.live
@@ -110,9 +110,8 @@ select exists (
 ///   handoff names as the branch's head.
 pub(crate) const RECOVERY_FACTS: &str = r"
 with x as (
-  select * from agent_executions e
+  select e.* from agent_executions e join agent_status s using (session_id, execution_id)
    where e.session_id = $1
-   order by e.started_at_ms desc, e.execution_id desc limit 1
 ), turns as (
   select coalesce(jsonb_agg(jsonb_build_object(
             'event_id', e.id,
@@ -271,10 +270,8 @@ pub(crate) const RECOVERED: &str = "
 select exists (
   select 1
     from spawn_events r
-    join (select x.execution_id from agent_executions x
-           where x.session_id = $1
-           order by x.started_at_ms desc, x.execution_id desc limit 1) last
-      on last.execution_id = r.kind -> 'detail' -> 'record' ->> 'execution_id'
+    join agent_status last
+      on last.session_id = $1 and last.execution_id = r.kind -> 'detail' -> 'record' ->> 'execution_id'
    where r.session_id = 'session_control' and r.event_name = 'control.recorded'
      and r.kind -> 'detail' -> 'record' ->> 'type' = 'execution.interrupted'
      and r.kind -> 'detail' -> 'record' ->> 'session_id' = $1)";

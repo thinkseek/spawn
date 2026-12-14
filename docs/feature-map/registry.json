@@ -678,6 +678,7 @@
         "crates/spawn-core/Cargo.toml",
         "crates/spawn-core/src/agent_events.rs",
         "crates/spawn-core/src/agent_queue.rs",
+        "crates/spawn-core/src/authority.rs",
         "crates/spawn-core/src/bridge/abandoned.rs",
         "crates/spawn-core/src/bridge/active.rs",
         "crates/spawn-core/src/bridge/advancing.rs",

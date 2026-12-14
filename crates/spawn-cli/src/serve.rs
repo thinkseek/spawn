@@ -4171,6 +4171,20 @@ fn validate_agent_action(action: &TuiAction) -> Result<(), (u16, String)> {
     }
 }
 
+/// Terminal discovery owns visibility. Enrich only the managed terminals
+/// already visible to this caller, preserving discovery when storage is down.
+pub(crate) fn agent_list_payload(terminals: &[spawn_core::tui::DiscoveredTerminal]) -> Value {
+    let mut payload = json!({"agents": terminals, "count": terminals.len()});
+    if !terminals.is_empty()
+        && let Ok(Some(store)) = open_optional_store()
+        && let Ok(mut board) = store.fleet_board()
+    {
+        agent_status::with_status(&mut board);
+        agent_status::attach_runtime(&mut payload["agents"], &board);
+    }
+    payload
+}
+
 pub(in crate::serve) fn agent_list_answer_with_bridge(
     query: &str,
     access: &AuthPrincipal,
@@ -4190,7 +4204,7 @@ pub(in crate::serve) fn agent_list_answer_with_bridge(
         let terminals = local_res?;
         return Ok(answers::answer(
             "/api/agents",
-            Ok(json!({ "agents": terminals, "count": terminals.len() })),
+            Ok(agent_list_payload(&terminals)),
             BAD_REQUEST,
         ));
     };
@@ -4217,7 +4231,7 @@ pub(in crate::serve) fn agent_list_answer_with_bridge(
     };
     Ok(answers::answer(
         "/api/agents",
-        Ok(json!({ "agents": terminals, "count": terminals.len() })),
+        Ok(agent_list_payload(&terminals)),
         BAD_REQUEST,
     ))
 }
@@ -8870,14 +8884,8 @@ fn fleet(freshness: Freshness) -> Result<Value, String> {
     let mut agents = store.fleet_board().map_err(err)?;
     labels::label_fleet(&mut agents, &context);
     agent_status::with_status(&mut agents);
-    // Drop synthetic `agent_term_*`/`session_term_*` remote-terminal
-    // projections that never started: they are terminal projections, not
-    // agents, and must not pollute the Fleet list. Real prefixed rows with
-    // an execution survive (their status is not ended/never_started).
     agent_status::filter_synthetic_ghosts(&mut agents);
-    // Merge active remote agent jobs (leased/queued) into the board: a
-    // resident running on a node has a stale local ended/never-started row
-    // that the job overlays, and a remote-only worker is appended (#748).
+    // Add queue entries and node/task labels to the selected executions.
     let remote_agents = store.home_remote_agents().map_err(err)?;
     if let Some(rows) = agents.as_array_mut() {
         home::merge_remote_agents(rows, &remote_agents);
