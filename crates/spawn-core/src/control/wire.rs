@@ -1,5 +1,4 @@
 //! Wire scalars the payloads share: the grade rank ([`GradeWire`]) and the
-//! serde readers for optional fields.
 
 use std::fmt;
 
@@ -8,7 +7,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 /// Wire grade rank (`l1`..`l3`) carried on task assignments, reroutes, and
-/// grading records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GradeWire {
@@ -37,7 +35,6 @@ impl GradeWire {
         self as i16
     }
 
-    /// Parse either `"l1".."l3"` or historical numeric `"1".."3"`.
     fn parse_wire(raw: &str) -> Option<Self> {
         match raw {
             "l1" | "1" => Some(Self::L1),
@@ -87,9 +84,6 @@ where
     }
 }
 
-/// A field that is present reads as `Some`, `null` included (`Some(Value::Null)`);
-/// only an absent one (through `#[serde(default)]`) is `None`. A round trip
-/// writes `"field": null` back.
 pub(super) fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
 where
     D: Deserializer<'de>,
@@ -97,9 +91,6 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
-/// Deserialize an optional list of `i64` IDs accepting either JSON integers
-/// (`[1, 2]`, e.g. from `spawn_integrator_record`) or base-10 integer strings
-/// (`["1", "2"]`, e.g. from `spawn_source_moved` via `jsonb_array_elements_text`).
 pub(super) fn deserialize_opt_vec_i64<'de, D>(deserializer: D) -> Result<Option<Vec<i64>>, D::Error>
 where
     D: Deserializer<'de>,

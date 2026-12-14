@@ -1,35 +1,12 @@
-//! A compacted supervisor is re-grounded at its next idle prompt
-//! (docs/fleet-architecture.md §3, the supervisor).
-//!
-//! When the engine compacts the supervisor's context (Claude Code's
-//! `compact_boundary`, recorded `session.compacted`), what it held of the
-//! fleet is now a summary of a summary. Mirroring the charter retype rule
-//! ([`super::charter`]), the dispatcher types the bounded coordinator view
-//! ([`crate::coord_view`]) in at the supervisor's next idle prompt, once per
-//! compaction: one input keyed `dispatch-context-after-<event>`, `<event>`
-//! the compaction's record, tagged `context <digest>` with the view it
-//! types, so a restarted loop submits the same key and the session's
-//! records say which view it holds.
-//!
-//! An attempt refused before anything was typed told it nothing: it is sent
-//! again under `<key>-retry-<n>` at a later idle prompt, [`ATTEMPTS`] times
-//! in all, then left (the next handoff gives the view anyway). A charter
-//! input due in the same pass goes first: the view waits for the pass after.
-
-use spawn_core::command::CommandAction;
+//! Re-ground a compacted supervisor at its next idle prompt with the coordinator view.
 
 use super::charter::{ATTEMPTS, series};
-use super::{DIGEST_OPENING, Facts, Order, Plan, digest, worker};
+use super::{DIGEST_OPENING, Facts, Plan, digest, worker};
 use crate::coord_view::CoordinatorView;
-use crate::supervise::{SUPERVISOR_AGENT, SUPERVISOR_SESSION};
+use crate::supervise::SUPERVISOR_SESSION;
 
-/// Idempotency-key prefix of every coordinator-view input.
 const KEY_PREFIX: &str = "dispatch-context-after-";
 
-/// The key under which the supervisor is next given the view, when its
-/// native session compacted since the last view that reached it (or may
-/// have) and it sits idle; none otherwise, or once [`ATTEMPTS`] attempts
-/// at this compaction typed nothing.
 pub(super) fn due(supervisor: &Facts) -> Option<String> {
     let records = supervisor.charter.as_ref()?;
     let compacted = records.compacted?;
@@ -40,68 +17,52 @@ pub(super) fn due(supervisor: &Facts) -> Option<String> {
     let tries: Vec<_> = records
         .contexts
         .iter()
-        .filter(|input| series(&input.key) == key)
+        .filter(|i| series(&i.key) == key)
         .collect();
     if tries
         .iter()
-        .any(|input| worker::reached_with(input.succeeded, input.error.as_deref()))
+        .any(|i| worker::reached_with(i.succeeded, i.error.as_deref()))
     {
         return None;
     }
     match tries.len() {
         0 => Some(key),
-        attempts if attempts < ATTEMPTS => Some(format!("{key}-retry-{attempts}")),
+        n if n < ATTEMPTS => Some(format!("{key}-retry-{n}")),
         _ => None,
     }
 }
 
-/// The text typed in: a line that says the context was compacted and what
-/// replaces it, then the view. It opens like a digest, so nothing reads it
-/// as a person's answer.
 pub(crate) fn text(view: &CoordinatorView) -> String {
     format!(
         "{DIGEST_OPENING} your session's context was compacted. Re-ground on this coordinator \
-view ({}), rebuilt from the log: it replaces what you held of the fleet's state.\n\n{}",
+         view ({}), rebuilt from the log: it replaces what you held of the fleet's state.\n\n{}",
         view.tag(),
         view.text
     )
 }
 
-/// Give the idle supervisor the coordinator view `view` reads, when its
-/// native session compacted since the last one it holds ([`due`]): the
-/// input takes this pass's turn at its prompt, and a digest due now waits.
-/// A charter input already planned keeps the turn. Returns a log line when
-/// the view could not be read (nothing is typed then).
 pub(super) fn give(
     plan: &mut Plan,
     rows: &[Facts],
     view: impl FnOnce() -> Result<CoordinatorView, String>,
 ) -> Option<String> {
-    let supervisor = rows
+    let supervisor = rows.iter().find(|f| f.session_id == SUPERVISOR_SESSION)?;
+    if plan
+        .orders
         .iter()
-        .find(|facts| facts.session_id == SUPERVISOR_SESSION)?;
-    if plan.orders.iter().any(|order| {
-        order.session_id == SUPERVISOR_SESSION && order.key.starts_with("dispatch-charter-")
-    }) {
+        .any(|o| o.session_id == SUPERVISOR_SESSION && o.key.starts_with("dispatch-charter-"))
+    {
         return None;
     }
     let key = due(supervisor)?;
     let view = match view() {
-        Ok(view) => view,
+        Ok(v) => v,
         Err(error) => return Some(format!("dispatch: {key}: {error}; tried again next pass")),
     };
     plan.orders
         .retain(|other| other.session_id != SUPERVISOR_SESSION);
-    plan.orders.push(Order {
-        agent_id: SUPERVISOR_AGENT.to_string(),
-        session_id: SUPERVISOR_SESSION.to_string(),
-        key,
-        action: CommandAction::Input {
-            text: text(&view),
-            tags: vec![view.tag()],
-        },
-        task: None,
-    });
+    plan.orders
+        .push(digest::supervisor_order(key, text(&view), vec![view.tag()]));
     None
 }
 

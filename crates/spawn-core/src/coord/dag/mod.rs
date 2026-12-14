@@ -1,11 +1,4 @@
-//! Frozen root types and Layer 1/Layer 2 domain cores of a coordination DAG:
-//! topology validation, lease conflict algebra, node lifecycle ledger, wave
-//! planning, critical-path analysis, impacted-subgraph slicing, causal folding,
-//! wire schemas, and deterministic event/rollup digests.
-//!
-//! Pure values only. Callers read trees and the control log and hand this
-//! module strings and digests; nothing here touches a filesystem, a clock, a
-//! network or another spawn crate.
+//! Frozen root types and Layer 1/Layer 2 domain cores of a coordination DAG.
 
 pub mod critical_path;
 pub mod lease_audit;

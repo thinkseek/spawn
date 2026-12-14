@@ -1,118 +1,66 @@
-//! Moving main: whether main moved under a judging, the landing's
-//! candidate, message and merged tree, the landing commit, landing a
-//! task's work and a held landing, and reading main for a landing. Moved
-//! here from integrate.rs unchanged (S3 of the split). integrate.rs
-//! re-exports what it and its test modules use, so every name resolves
-//! inside `integrate` as it did.
+//! Landing candidate creation, D6 main advancement, hold handling, and handoff stripping.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
 
-use super::{Mission, Task, git, inputs, record, record_id, source_head, stop_worker};
-use crate::sources;
+use super::{
+    Judge, Mission, Task, git_has_commit, git_in, git_is_ancestor, git_merge_tree, inputs,
+    push_lease, record, record_id, source_head, stop_worker,
+};
+use crate::sources::{self, StrErr as _};
 
-/// The main of `source` now, when it is no longer `main` (the base a gate
-/// judged): one `ls-remote`, as the landing reads it ([`source_head`]).
-/// `None` when main is still `main`. The read's error when it fails: then
-/// the verdict is recorded as it was found, as before this check, with the
-/// error as its `main_read` (main was never checked). A source that cannot
-/// be read leaves no task unrecorded, and is no reason to judge again.
+pub(super) const SUMMARY_CHARS: usize = 3000;
+pub(super) const TITLE_CHARS: usize = 100;
+pub(super) const LANDING_IDENTITY: (&str, &str) = ("spawn-integrate", "integrate@localhost");
+pub(super) const UNBOUND_ACCEPTANCE: &str = "the accepted verdict is not bound to this mission's \
+     D6 project (one from before the binding, #363), and D6's main advances only through a bound \
+     one: judged again, nothing pushed";
+pub(super) const DROPPED_CANDIDATE: &str =
+    "the candidate was dropped by the history rewrite (the commit map names it dropped)";
+pub(crate) const SOLVED_ON_BASE: &str = "scenario already passes on the base";
+
 pub(super) fn main_moved(source: &str, main: &str) -> Result<Option<String>, String> {
     crate::gate::validate_revision("base", main)?;
     let (_, now) = source_head(source)?;
     Ok((now != main).then_some(now))
 }
 
-/// The `stale` record of a gate whose base `main` is no longer main (`now`):
-/// what it `found` (the verdict it would have been) and that verdict's
-/// reason, never counted. Supply PA's mission 6 (2026-11-09): a gate started
-/// on ab21a25, main moved to 513a34e at 09:00:35, and at 09:20:54 its host
-/// fault was capped as the third abort in a row and halted the mission.
 pub(super) fn stale_on_main_move(main: &str, now: &str, found: &str, reason: &str) -> Value {
     let said = if reason.is_empty() {
         String::new()
     } else {
         format!(" ({})", crate::text_util::one_line(reason, 300))
     };
-    json!({"type": "task.gated", "verdict": "stale", "base": main, "main_now": now,
-    "found": found,
-    "reason": format!(
-        "main moved from {} to {} while the gate ran: its {found}{said} is no verdict on \
-         the new main; judged again",
-        short_commit(main),
-        short_commit(now)
-    )})
+    json!({
+        "type": "task.gated", "verdict": "stale", "base": main, "main_now": now, "found": found,
+        "reason": format!(
+            "main moved from {} to {} while the gate ran: its {found}{said} is no verdict on \
+             the new main; judged again",
+            short_commit(main), short_commit(now)
+        ),
+    })
 }
 
-/// A commit's first 12 characters, as the integrator's messages name them.
 pub(super) fn short_commit(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
-/// The commit that lands `branch` (the agent's pushed head, in the mirror)
-/// on `main`, with `message` ([`landing_message`]), or `None` when the two
-/// conflict. Always one new merge commit: first parent `main` (the base the
-/// gate judges against), second parent `branch`, so main's first-parent line
-/// is one commit per landing and every checkpoint stays reachable through
-/// the second parents. Its tree is the branch's when main is in it, and the
-/// merge of both by main's merge rules otherwise. Never the branch head
-/// itself, so a head that names a large-file manifest lands without it.
-/// Only objects are written, never a ref: the agent's `refs/heads/<agent>`
-/// stays the Bridge's, and `spawn/<agent>` catches up with a landing through
-/// the Bridge's next merge of main, which its pusher pushes like any
-/// checkpoint. Everything is read and written under one hold of the mirror
-/// while it is a mirror of its own ([`sources::hold_safe_mirror`]): a
-/// mirror that is not one (a link at its path, or in it, or borrowed
-/// objects) is an error before git runs, and nothing is written through it.
 pub(super) fn landing_candidate(
     mirror_path: &str,
     main: &str,
     branch: &str,
     message: &str,
 ) -> Result<Option<String>, String> {
-    let hold =
-        sources::hold_safe_mirror(Path::new(mirror_path)).map_err(|error| error.to_string())?;
-    let main_is_in = git(&[
-        "--git-dir",
-        mirror_path,
-        "merge-base",
-        "--is-ancestor",
-        main,
-        branch,
-    ])
-    .is_ok();
-    let tree = if main_is_in {
-        git(&[
-            "--git-dir",
-            mirror_path,
-            "rev-parse",
-            &format!("{branch}^{{tree}}"),
-        ])?
+    let _hold = sources::hold_safe_mirror(Path::new(mirror_path)).se()?;
+    let tree = if git_is_ancestor(mirror_path, main, branch) {
+        git_in(mirror_path, &["rev-parse", &format!("{branch}^{{tree}}")])?
     } else {
-        // Main moved since the worker started: land the merge of both, by
-        // main's merge rules (a bare repository reads no in-tree
-        // .gitattributes otherwise), as main is merged into agents' branches.
-        let output = sources::controller_git()
-            .args([
-                "--git-dir",
-                mirror_path,
-                &format!("--attr-source={main}"),
-                "merge-tree",
-                "--write-tree",
-                main,
-                branch,
-            ])
-            .output()
-            .map_err(|error| format!("run git merge-tree: {error}"))?;
-        let Some(tree) = merged_tree(
-            output.status.code(),
-            &String::from_utf8_lossy(&output.stdout),
-            &String::from_utf8_lossy(&output.stderr),
-        )?
-        else {
+        let Some(tree) = git_merge_tree(mirror_path, main, branch)? else {
             return Ok(None);
         };
         tree
@@ -122,26 +70,13 @@ pub(super) fn landing_candidate(
         message,
         &change_trailers(mirror_path, main, branch, message),
     );
-    commit_landing_held(
-        &hold,
+    commit_landing(
         mirror_path,
         &[&tree, "-p", main, "-p", branch, "-m", &message],
     )
     .map(Some)
 }
 
-/// The `Spawn-Change` trailer lines of the landing of `branch` on `main`
-/// whose message is `message` (decision D1): one `change_id` per source
-/// Change the landing includes. A landing includes its task's `edit`
-/// Change when its branch brings in at least one `spawn checkpoint`
-/// commit: the indexer records each such checkpoint under the landing's
-/// `Spawn-Task` (docs/provenance.md). The domain is `git:<source>`, the
-/// source as the mission names it, which the mirror was cloned from
-/// (`remote.origin.url`, as [`sources::ensure_mirror`] gave it to git):
-/// [`landing_message`] is given no source, so the lines are added here,
-/// where the message becomes the commit. None for a message without a
-/// `Spawn-Task`, a mirror with no origin, or a git that fails: a trailer is
-/// never a reason not to land.
 pub(super) fn change_trailers(
     mirror_path: &str,
     main: &str,
@@ -151,32 +86,21 @@ pub(super) fn change_trailers(
     let Some(task) = crate::provenance::index::trailers(message).task else {
         return Vec::new();
     };
-    let Ok(source) = git(&[
-        "--git-dir",
-        mirror_path,
-        "config",
-        "--get",
-        "remote.origin.url",
-    ]) else {
+    let Ok(source) = git_in(mirror_path, &["config", "--get", "remote.origin.url"]) else {
         return Vec::new();
     };
     if source.is_empty() {
         return Vec::new();
     }
-    let Ok(subjects) = git(&[
-        "--git-dir",
+    let Ok(subjects) = git_in(
         mirror_path,
-        "log",
-        "--format=%s",
-        branch,
-        &format!("^{main}"),
-        "--",
-    ]) else {
+        &["log", "--format=%s", branch, &format!("^{main}"), "--"],
+    ) else {
         return Vec::new();
     };
     if subjects
         .lines()
-        .any(|subject| crate::provenance::index::checkpoint_execution(subject).is_some())
+        .any(|s| crate::provenance::index::checkpoint_execution(s).is_some())
     {
         vec![crate::provenance::source_change(&source, task)]
     } else {
@@ -184,9 +108,6 @@ pub(super) fn change_trailers(
     }
 }
 
-/// `message` (a [`landing_message`], its trailers last) with one
-/// `Spawn-Change: <change_id>` line for each of `changes` after its last
-/// trailer, so the last trailer line is a `Spawn-Change` (D1).
 pub(crate) fn with_change_trailers(message: &str, changes: &[String]) -> String {
     if changes.is_empty() {
         return message.to_string();
@@ -199,39 +120,25 @@ pub(crate) fn with_change_trailers(message: &str, changes: &[String]) -> String 
     message
 }
 
-/// Characters of a report's summary a landing's message holds at most.
-pub(super) const SUMMARY_CHARS: usize = 3000;
-
-/// Characters of a brief's first line a landing's first line holds at most.
-pub(super) const TITLE_CHARS: usize = 100;
-
-/// The message of `task`'s landing of `head`: what landed, from the record
-/// alone (never a workspace). The first line holds the objective's title
-/// (the brief's first line, `Objective <id>: <title>`) and names the
-/// objective and the task, or, for a task without an objective, the brief's
-/// first non-empty line and the task. After a blank line, the report's
-/// `## What changed` section (the whole report when it has none), bounded,
-/// with every line that could read as a `Spawn-` trailer indented. Last, the
-/// integrator's own trailers. The `Spawn-Change` lines, which need the
-/// source, follow them as the last trailer lines: [`landing_candidate`]
-/// adds them ([`change_trailers`], [`with_change_trailers`]).
 pub(crate) fn landing_message(task: &Task, head: &str) -> String {
     let first = task
         .brief
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|l| !l.is_empty())
         .unwrap_or_default();
     let mut subject = match task.objective {
-        Some(objective) => {
-            let title = first
-                .strip_prefix(&format!("Objective {objective}:"))
-                .map_or(first, str::trim);
-            let title = cut(title, TITLE_CHARS);
+        Some(obj) => {
+            let title = cut(
+                first
+                    .strip_prefix(&format!("Objective {obj}:"))
+                    .map_or(first, str::trim),
+                TITLE_CHARS,
+            );
             if title.is_empty() {
-                format!("Land objective {objective}, task {}", task.id)
+                format!("Land objective {obj}, task {}", task.id)
             } else {
-                format!("{title} (objective {objective}, task {})", task.id)
+                format!("{title} (objective {obj}, task {})", task.id)
             }
         }
         None if first.is_empty() => format!("Land task {}", task.id),
@@ -240,8 +147,7 @@ pub(crate) fn landing_message(task: &Task, head: &str) -> String {
     if subject.to_ascii_lowercase().starts_with("spawn checkpoint") {
         subject = format!("Land {subject}");
     }
-    let mut message = subject;
-    message.push_str("\n\n");
+    let mut message = format!("{subject}\n\n");
     let summary = report_summary(task.report.as_deref().unwrap_or_default());
     if summary.is_empty() {
         message.push_str("The task's report is empty.");
@@ -254,35 +160,32 @@ pub(crate) fn landing_message(task: &Task, head: &str) -> String {
             message.push('\n');
         }
     }
-    let message = message.trim_end().to_string();
+    let message = message.trim_end();
     let mut trailers = format!("Spawn-Task: {}\n", task.id);
-    if let Some(objective) = task.objective {
-        let _ = writeln!(trailers, "Spawn-Objective: {objective}");
+    if let Some(obj) = task.objective {
+        let _ = writeln!(trailers, "Spawn-Objective: {obj}");
     }
     let _ = writeln!(trailers, "Spawn-Head: {head}");
     format!("{message}\n\n{trailers}")
 }
 
-/// What a landing's message quotes of `report`: its `## What changed`
-/// section, or the whole report when it has none (or an empty one),
-/// trimmed and cut to [`SUMMARY_CHARS`].
 fn report_summary(report: &str) -> String {
     fn heading(line: &str) -> Option<&str> {
-        let level = line.bytes().take_while(|&byte| byte == b'#').count();
+        let level = line.bytes().take_while(|&b| b == b'#').count();
         (1..=2)
             .contains(&level)
             .then(|| line[level..].trim().trim_end_matches(':').trim())
     }
     let mut lines = report.lines();
-    let mut section = None;
-    if lines.any(|line| heading(line).is_some_and(|text| text.eq_ignore_ascii_case("what changed")))
-    {
-        let body: Vec<&str> = lines.take_while(|line| heading(line).is_none()).collect();
-        let body = body.join("\n");
-        if !body.trim().is_empty() {
-            section = Some(body);
-        }
-    }
+    let section = lines
+        .any(|l| heading(l).is_some_and(|t| t.eq_ignore_ascii_case("what changed")))
+        .then(|| {
+            lines
+                .take_while(|l| heading(l).is_none())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|s| !s.trim().is_empty());
     let text = section.as_deref().unwrap_or(report).trim();
     let summary = cut(text, SUMMARY_CHARS);
     if summary.len() < text.len() {
@@ -292,20 +195,12 @@ fn report_summary(report: &str) -> String {
     }
 }
 
-/// `text` cut to at most `limit` characters, on a character boundary.
 pub(super) fn cut(text: &str, limit: usize) -> &str {
     text.char_indices()
         .nth(limit)
         .map_or(text, |(at, _)| text[..at].trim_end())
 }
 
-/// What `git merge-tree --write-tree` said, from its exit code (`None`: no
-/// code, killed by a signal) and output: `Ok(Some(tree))` for a clean merge,
-/// `Ok(None)` for a conflict (exit 1, the only code git gives one), and any
-/// other failure an error with git's own message. A git that cannot run the
-/// merge (an unknown option, a crash) says nothing about the work: it must
-/// reach the operator, never send the worker after conflicts that do not
-/// exist.
 pub(super) fn merged_tree(
     code: Option<i32>,
     stdout: &str,
@@ -319,7 +214,7 @@ pub(super) fn merged_tree(
         failure => {
             let how = failure.map_or_else(
                 || "was killed by a signal".to_string(),
-                |code| format!("exited {code}"),
+                |c| format!("exited {c}"),
             );
             let detail = stderr.trim();
             if detail
@@ -341,28 +236,6 @@ pub(super) fn merged_tree(
     }
 }
 
-/// Name and email of the author and committer of every landing commit.
-pub(super) const LANDING_IDENTITY: (&str, &str) = ("spawn-integrate", "integrate@localhost");
-
-/// [`commit_landing`] in a mirror its caller holds (`_hold`,
-/// [`sources::hold_safe_mirror`]): the landing's merge ([`landing_candidate`]).
-fn commit_landing_held(
-    _hold: &sources::MirrorHold,
-    mirror_path: &str,
-    arguments: &[&str],
-) -> Result<String, String> {
-    commit_landing(mirror_path, arguments)
-}
-
-/// `git commit-tree <arguments>` in the repository `mirror_path`, authored
-/// and committed as [`LANDING_IDENTITY`] and unsigned: a landing never
-/// depends on the host's git configuration (no identity in `~/.gitconfig`,
-/// another one there or in the environment, `commit.gpgSign`). The identity
-/// goes in the environment, which git takes over any configuration. It
-/// takes no hold: a mirror's landing is written under its caller's
-/// ([`commit_landing_held`]); the owner's merge is written in the owner's
-/// source itself (`owner_merge`), which is no mirror of this root's and may
-/// borrow its objects.
 pub(crate) fn commit_landing(mirror_path: &str, arguments: &[&str]) -> Result<String, String> {
     let (name, email) = LANDING_IDENTITY;
     let output = sources::controller_git()
@@ -383,92 +256,55 @@ pub(crate) fn commit_landing(mirror_path: &str, arguments: &[&str]) -> Result<St
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// What [`place_candidate`] found.
-enum CandidatePlace {
-    /// The mirror holds the commit (or D6 did, and the border put it there).
-    Present,
-    /// Neither the mirror nor D6 knows the commit; the mission that looked.
-    Absent { project: String },
-}
-
-/// Put the landing candidate's objects into the mirror, saying whether it
-/// is there at all. A candidate the git side made ([`landing_candidate`])
-/// is there already; a D6-native one (`Judge::d6_landing_candidate`) is
-/// recorded in the ledger and CAS only, and is materialized by the border.
-/// A row D6 recorded whose `spawn-commit-v2` object is gone fails here,
-/// naming the project, the mission's reference, the Git OID and the
-/// missing digest (`D6Workspace::try_resolve_snapshot`): it is never
-/// substituted by a canonical id it does not have.
 fn place_candidate(
-    store: &std::sync::Arc<PostgresStore>,
+    store: &Arc<PostgresStore>,
     root: &Path,
     mirror: &Path,
     candidate: &str,
-) -> Result<CandidatePlace, String> {
-    // Read and written under one hold of the mirror while it is a mirror
-    // of its own ([`sources::hold_safe_mirror`]): nothing is materialized
-    // through a link at its path.
-    let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
-    let mirror_path = mirror.to_string_lossy().to_string();
-    if git(&[
-        "--git-dir",
-        &mirror_path,
-        "cat-file",
-        "-e",
-        &format!("{candidate}^{{commit}}"),
-    ])
-    .is_ok()
-    {
-        return Ok(CandidatePlace::Present);
+) -> Result<Option<String>, String> {
+    let _hold = sources::hold_safe_mirror(mirror).se()?;
+    if git_has_commit(&mirror.to_string_lossy(), candidate) {
+        return Ok(None);
     }
     let workspace = sources::open_workspace_store_readonly(mirror, root, store)?;
     let d6 = workspace.d6_workspace();
-    let Some(snap) = d6.try_resolve_snapshot(candidate).map_err(|error| {
+    let Some(snap) = d6.try_resolve_snapshot(candidate).map_err(|e| {
         format!(
-            "landing candidate {candidate} of mission {}: {error}",
+            "landing candidate {candidate} of mission {}: {e}",
             d6.project_name()
         )
     })?
     else {
-        return Ok(CandidatePlace::Absent {
-            project: d6.project_name().to_string(),
-        });
+        return Ok(Some(d6.project_name().to_string()));
     };
     spawn_host::GitBorderAdapter::new()
         .materialize_snapshot(d6.store(), Some(d6.ledger().as_ref()), mirror, &snap.id)
-        .map_err(|error| {
+        .map_err(|e| {
             format!(
-                "materialize landing candidate {candidate} of mission {} in {}: {error}",
+                "materialize landing candidate {candidate} of mission {} in {}: {e}",
                 d6.project_name(),
                 mirror.display()
             )
         })?;
-    Ok(CandidatePlace::Present)
+    Ok(None)
 }
 
-/// Put the landing candidate's objects into the mirror before the push
-/// reads it, where the candidate must exist on one side or the other.
 pub(super) fn materialize_candidate(
-    store: &std::sync::Arc<PostgresStore>,
+    store: &Arc<PostgresStore>,
     root: &Path,
     mirror: &Path,
     candidate: &str,
 ) -> Result<(), String> {
     match place_candidate(store, root, mirror, candidate)? {
-        CandidatePlace::Present => Ok(()),
-        CandidatePlace::Absent { project } => Err(format!(
+        None => Ok(()),
+        Some(project) => Err(format!(
             "landing candidate {candidate} of mission {project} is in neither the source nor D6"
         )),
     }
 }
 
-/// Put the landing candidate into the mirror for the ancestry check: a
-/// D6-native candidate is materialized from CAS; a candidate only the
-/// source has is fetched once and then materialized. Failing loudly when
-/// neither can, instead of treating the missing commit as "unknown" and
-/// skipping the check.
 fn materialize_before_ancestry(
-    store: &std::sync::Arc<PostgresStore>,
+    store: &Arc<PostgresStore>,
     root: &Path,
     mirror: &Path,
     source: &str,
@@ -477,43 +313,13 @@ fn materialize_before_ancestry(
     match materialize_candidate(store, root, mirror, candidate) {
         Ok(()) => Ok(()),
         Err(first) => {
-            sources::refresh(mirror, source).map_err(|error| format!("{first}; {error}"))?;
+            sources::refresh(mirror, source).map_err(|e| format!("{first}; {e}"))?;
             materialize_candidate(store, root, mirror, candidate)
-                .map_err(|error| format!("{first}; after refresh: {error}"))
+                .map_err(|e| format!("{first}; after refresh: {e}"))
         }
     }
 }
 
-/// Advance the mission's D6 `main` to a landed candidate (the gate's ref,
-/// moved through the accepted landing path). Idempotent: a main already at
-/// the candidate, or already containing it, is left alone; a task id on a
-/// mission whose candidate is not the project's fails the SQL authorization.
-/// A failure here keeps the task `landing`: it is never recorded landed
-/// while D6's main is behind the source's, and the next pass retries.
-fn advance_d6_main(
-    store: &std::sync::Arc<PostgresStore>,
-    root: &Path,
-    mirror: &Path,
-    task: &Task,
-    candidate: &str,
-) -> Result<(), String> {
-    land_d6_main(store, root, mirror, task, candidate).map_err(|error| {
-        format!(
-            "task {}: D6 main was not advanced to {candidate}: {error}",
-            task.id
-        )
-    })
-}
-
-/// The snapshot at `oid` in this D6 project's ledger, importing `mirror`
-/// when the row is absent: the gate may have judged a source main D6 had not
-/// imported yet, and the landing pushed, so the mirror holds the candidate
-/// as main and the base as its ancestor. An import never moves an existing
-/// D6 main. `what` names the absent row in the error when an import leaves
-/// it absent; a row that exists is never imported over. The import reads
-/// the mirror under a hold of it while it is a mirror of its own
-/// ([`sources::hold_safe_mirror`]): nothing is imported into D6 from a
-/// repository a link at its path leads to.
 pub(super) fn ensure_landed_snapshot(
     d6: &spawn_host::D6Workspace<spawn_host::DynRefLedger>,
     mirror: &Path,
@@ -521,29 +327,15 @@ pub(super) fn ensure_landed_snapshot(
     reason: &str,
     what: &str,
 ) -> Result<spawn_host::LedgerSnapshot, String> {
-    let find = || {
-        d6.ledger()
-            .get_snapshot_by_oid(oid)
-            .map_err(|error| error.to_string())
-    };
+    let find = || d6.ledger().get_snapshot_by_oid(oid).se();
     if let Some(snap) = find()? {
         return Ok(snap);
     }
-    let hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
-    spawn_host::GitBorderAdapter::new()
-        .import_bare_repo(
-            d6.store(),
-            d6.ledger().as_ref(),
-            d6.project_name(),
-            mirror,
-            reason,
-        )
-        .map_err(|error| {
-            format!(
-                "import {what} into D6 project {}: {error}",
-                d6.project_name()
-            )
-        })?;
+    let hold = sources::hold_safe_mirror(mirror).se()?;
+    Judge::import_bare_d6(d6, mirror, reason).ctx(format_args!(
+        "import {what} into D6 project {}",
+        d6.project_name()
+    ))?;
     drop(hold);
     find()?.ok_or_else(|| {
         format!(
@@ -554,7 +346,7 @@ pub(super) fn ensure_landed_snapshot(
 }
 
 fn land_d6_main(
-    store: &std::sync::Arc<PostgresStore>,
+    store: &Arc<PostgresStore>,
     root: &Path,
     mirror: &Path,
     task: &Task,
@@ -563,17 +355,12 @@ fn land_d6_main(
     let workspace = sources::open_workspace_store_readonly(mirror, root, store)?;
     let d6 = workspace.d6_workspace();
     let oid = spawn_cas::GitOid::parse_hex(candidate)
-        .map_err(|error| format!("landing candidate {candidate}: {error}"))?;
-    let refs = d6
-        .ledger()
-        .list_refs(Some(d6.project_name()))
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| format!("landing candidate {candidate}: {e}"))?;
+    let refs = d6.ledger().list_refs(Some(d6.project_name())).se()?;
     let Some(main) = refs
         .iter()
-        .find(|row| row.name == "main" && row.kind == spawn_host::D6RefKind::Main)
+        .find(|r| r.name == "main" && r.kind == spawn_host::D6RefKind::Main)
     else {
-        // A git-only project: the candidate is not a D6 snapshot, and the
-        // project owns no D6 main to advance.
         return Ok(());
     };
     let expected = main.snapshot.clone();
@@ -584,7 +371,10 @@ fn land_d6_main(
         "landing candidate",
         &format!("the landed candidate {candidate}"),
     )?;
-    if main_holds(d6.ledger().as_ref(), &candidate_snap.id, &expected)? {
+    if candidate_snap.id == expected
+        || (!Judge::d6_is_ancestor(d6, &expected, &candidate_snap.id)?
+            && Judge::d6_is_ancestor(d6, &candidate_snap.id, &expected)?)
+    {
         return Ok(());
     }
     let task_base = task
@@ -592,7 +382,7 @@ fn land_d6_main(
         .as_deref()
         .ok_or_else(|| format!("landing task {} has no base to land", task.id))?;
     let base_oid = spawn_cas::GitOid::parse_hex(task_base)
-        .map_err(|error| format!("landing base {task_base}: {error}"))?;
+        .map_err(|e| format!("landing base {task_base}: {e}"))?;
     ensure_landed_snapshot(
         d6,
         mirror,
@@ -600,10 +390,7 @@ fn land_d6_main(
         "landing base",
         &format!("the landed task {} base {task_base}", task.id),
     )?;
-    let _journal_lock = d6
-        .store()
-        .lock_refs_journal()
-        .map_err(|error| error.to_string())?;
+    let _journal_lock = d6.store().lock_refs_journal().se()?;
     let seq = d6
         .ledger()
         .land_main_ref(
@@ -614,7 +401,7 @@ fn land_d6_main(
             Some(task.id),
             "d6:land",
         )
-        .map_err(|error| error.to_string())?;
+        .se()?;
     d6.store()
         .cas()
         .append_ref_journal(&spawn_cas::JournalEntry {
@@ -627,85 +414,32 @@ fn land_d6_main(
             git_oid: oid,
             at_ms: super::now_ms(),
         })
-        .map_err(|error| error.to_string())?;
-    Ok(())
+        .se()
 }
 
-/// Whether D6 `main` already holds `candidate`: it is main, or one of main's
-/// recorded ancestors. An accepted landing's candidate descends from main
-/// (its base, or a main behind it), and the walk back from the candidate
-/// finds main within the task's own commits: then main cannot hold it, and
-/// the walk back from main, which reads the whole history one ledger row at
-/// a time (2026-12-01: ~5,600 reads, about 17 minutes over the remote
-/// database, at every landing), is never made.
-fn main_holds(
-    ledger: &dyn spawn_host::RefLedger,
-    candidate: &spawn_cas::Digest,
-    main: &spawn_cas::Digest,
-) -> Result<bool, String> {
-    if candidate == main {
-        return Ok(true);
-    }
-    if d6_reaches(ledger, main, candidate)? {
-        return Ok(false);
-    }
-    d6_reaches(ledger, candidate, main)
-}
-
-/// Whether `target` is `tip` or one of its recorded ancestors (ledger rows
-/// only: a missing row is not a path).
-fn d6_reaches(
-    ledger: &dyn spawn_host::RefLedger,
-    target: &spawn_cas::Digest,
-    tip: &spawn_cas::Digest,
-) -> Result<bool, String> {
-    use std::collections::{HashSet, VecDeque};
-    if target == tip {
-        return Ok(true);
-    }
-    let mut seen = HashSet::new();
-    let mut queue = VecDeque::new();
-    seen.insert(tip.clone());
-    queue.push_back(tip.clone());
-    while let Some(id) = queue.pop_front() {
-        if &id == target {
-            return Ok(true);
-        }
-        if let Some(row) = ledger
-            .get_snapshot(&id)
-            .map_err(|error| error.to_string())?
-        {
-            for parent in row.parents {
-                if seen.insert(parent.clone()) {
-                    queue.push_back(parent);
-                }
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Refuses to move `refs/heads/main` for any contracted task whose full chain
-/// fails cryptographic verification (`spawn_core::coord::verify_chain`) or
-/// lacks a configured `SPAWN_TRUST_ANCHORS_FILE`. Uncontracted tasks pass through.
 fn verify_contracted_landing(
-    store: &std::sync::Arc<PostgresStore>,
+    store: &Arc<PostgresStore>,
     root: &Path,
     mirror: &Path,
     task_id: i64,
     candidate: &str,
 ) -> Result<(), String> {
-    if store
-        .task_contract_held(task_id)
-        .map_err(|error| error.to_string())?
-        .is_none()
-    {
+    if store.task_contract_held(task_id).se()?.is_none() {
         return Ok(());
     }
     let trust = crate::coord_cli::configured_trust_policy()?.ok_or_else(|| {
         format!("cannot land contracted task #{task_id}: SPAWN_TRUST_ANCHORS_FILE is not set")
     })?;
-    let cas_dir = resolve_landing_cas_dir(store, root, mirror)?;
+    let cas_dir = if let Ok(ws) = sources::open_workspace_store_readonly(mirror, root, store) {
+        ws.d6_workspace().store().cas().root().to_path_buf()
+    } else {
+        let candidate_dir = crate::config::D6RuntimeConfig::from_env()?.effective_cas_dir(root);
+        if candidate_dir.join(spawn_cas::CAS_MARKER).is_file() {
+            candidate_dir
+        } else {
+            crate::coord_store::cas::ContextCas::locate(None)?
+        }
+    };
     let (bundle, receipt) = crate::coord_cli::verify_task_chain(
         store,
         Some(&cas_dir),
@@ -713,41 +447,11 @@ fn verify_contracted_landing(
         Some(candidate),
         &trust,
     )?;
-    crate::coord_cli::persist_verified_chain_bundle(store, task_id, &bundle, &receipt)?;
-    Ok(())
+    crate::coord_cli::persist_verified_chain_bundle(store, task_id, &bundle, &receipt)
 }
 
-fn resolve_landing_cas_dir(
-    store: &std::sync::Arc<PostgresStore>,
-    root: &Path,
-    mirror: &Path,
-) -> Result<std::path::PathBuf, String> {
-    if let Ok(workspace) = sources::open_workspace_store_readonly(mirror, root, store) {
-        return Ok(workspace.d6_workspace().store().cas().root().to_path_buf());
-    }
-    let cfg = crate::config::D6RuntimeConfig::from_env()?;
-    let candidate = cfg.effective_cas_dir(root);
-    if candidate.join(spawn_cas::CAS_MARKER).is_file() {
-        return Ok(candidate);
-    }
-    crate::coord_store::cas::ContextCas::locate(None)
-}
-
-/// Why the landing of `task` must not push `candidate` onto main at `base`
-/// this pass, read from the mission's D6 `main` before git's main moves
-/// (#363). `Err` when D6's main is off the candidate's line (the source was
-/// re-anchored on a rewritten history, and D6 still names the old tip): no
-/// advance from it can reach the candidate, so nothing is pushed, and the
-/// task stays `landing`, the error naming the project, D6's main and the
-/// base, until D6's main is put back on the source's line. Any failure to
-/// read D6 is an error too: nothing is pushed on a guess. `Some` (the
-/// `stale` reason) when D6's main must move and the task's acceptance is not
-/// bound to this project ([`UNBOUND_ACCEPTANCE`]): the advance would be
-/// refused after the push, so the task is judged again instead. `None` when
-/// the project has no D6 main (git only), when D6's main holds the candidate
-/// already, or when the candidate descends from it under a bound acceptance.
 fn d6_blocks(
-    store: &std::sync::Arc<PostgresStore>,
+    store: &Arc<PostgresStore>,
     root: &Path,
     mirror: &Path,
     task: &Task,
@@ -755,30 +459,16 @@ fn d6_blocks(
 ) -> Result<Option<String>, String> {
     let workspace = sources::open_workspace_store_readonly(mirror, root, store)?;
     let d6 = workspace.d6_workspace();
-    let Some(main) = d6.main_snapshot().map_err(|error| error.to_string())? else {
+    let Some(main) = d6.main_snapshot().se()? else {
         return Ok(None);
     };
     let main = main.git_oid.to_hex();
     let mirror_path = mirror.to_string_lossy();
-    // In the mirror, which holds the candidate and all its history here: a
-    // D6 main it lacks is no ancestor of the candidate. Read only while it
-    // is a mirror of its own, held ([`sources::hold_safe_mirror`]).
-    let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
-    let is_ancestor = |older: &str, newer: &str| {
-        git(&[
-            "--git-dir",
-            &mirror_path,
-            "merge-base",
-            "--is-ancestor",
-            older,
-            newer,
-        ])
-        .is_ok()
-    };
-    if main == candidate || is_ancestor(candidate, main.as_str()) {
+    let _hold = sources::hold_safe_mirror(mirror).se()?;
+    if main == candidate || git_is_ancestor(&mirror_path, candidate, &main) {
         return Ok(None);
     }
-    if !is_ancestor(main.as_str(), candidate) {
+    if !git_is_ancestor(&mirror_path, &main, candidate) {
         return Err(format!(
             "task {}: D6 project {}'s main {main} is an ancestor of neither the source's base \
              {base} nor the candidate {candidate}: the source's main left D6's main's line, so \
@@ -787,120 +477,106 @@ fn d6_blocks(
             d6.project_name()
         ));
     }
-    let bound = store
-        .task_landing_bound(d6.project_name(), task.id)
-        .map_err(|error| error.to_string())?;
+    let bound = store.task_landing_bound(d6.project_name(), task.id).se()?;
     Ok((!bound).then(|| UNBOUND_ACCEPTANCE.to_string()))
 }
 
-/// Why an acceptance is judged again before its push ([`d6_blocks`]): its
-/// verdict is not bound to the mission's D6 project (one recorded before
-/// the binding, #363, or naming another project), and D6's main advances
-/// only through a bound one.
-pub(super) const UNBOUND_ACCEPTANCE: &str = "the accepted verdict is not bound to this mission's \
-     D6 project (one from before the binding, #363), and D6's main advances only through a bound \
-     one: judged again, nothing pushed";
-
-/// What [`land`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Landing {
-    /// Recorded `task.landed`: the push moved main, or the candidate was
-    /// already under it.
     Landed,
-    /// Main moved past the task's base without it (or it had none), or the
-    /// candidate must not be pushed ([`foreign`], [`d6_blocks`]): gated
-    /// `stale`, judged again.
     Stale,
-    /// No longer landing (its mission was dropped).
     Gone,
-    /// Its source is held (the hold's event id): nothing was pushed, and the
-    /// task waits behind the hold, `task.held` recorded once per hold.
     Held(i64),
 }
 
-/// Move the source's default branch from the task's base to its candidate,
-/// only if it is still at the base, and record the landing. A branch that
-/// moved meanwhile sends the task back to be judged again, unless the
-/// candidate is already in its history: a push of an earlier pass that was
-/// never recorded (the integrator stopped in between), with main moved on
-/// top of it since. That landing happened, and is recorded so.
-///
-/// The owner's hold on the source is read from the store under the landing
-/// lock, before any push, never from memory: on a held source nothing is
-/// pushed. A candidate already under main landed before the hold and is
-/// recorded `task.landed`; any other records `task.held` (once per task and
-/// hold) and stays `landing`. So a hold never splits a push from its record.
-///
-/// Nothing is pushed that D6's main could not follow ([`d6_blocks`]), so the
-/// D6 advance after a push is never refused by its project or its line.
+fn finish_landing(
+    store: &Arc<PostgresStore>,
+    root: &Path,
+    mirror: &Path,
+    source: &str,
+    task: &Task,
+    (base, candidate): (&str, &str),
+    (chain_verified, record_provenance): (bool, bool),
+) -> Result<Landing, String> {
+    if !chain_verified {
+        verify_contracted_landing(store, root, mirror, task.id, candidate)?;
+    }
+    land_d6_main(store, root, mirror, task, candidate).map_err(|e| {
+        format!(
+            "task {}: D6 main was not advanced to {candidate}: {e}",
+            task.id
+        )
+    })?;
+    let event = record_id(
+        store,
+        &json!({"type": "task.landed", "id": task.id, "from": base, "to": candidate}),
+    )?;
+    if record_provenance {
+        println!("integrate: task {} landed {candidate} on {source}", task.id);
+    }
+    for line in crate::drift::main_moved(store, source, (base, candidate), event, Some(task.id)) {
+        println!("integrate: {line}");
+    }
+    if record_provenance {
+        crate::provenance::record_land_logged(store, mirror, source, task.id, candidate);
+    }
+    Ok(Landing::Landed)
+}
+
 pub(super) fn land(
-    store: &std::sync::Arc<PostgresStore>,
+    store: &Arc<PostgresStore>,
     root: &Path,
     mirror: &Path,
     source: &str,
     task: &Task,
 ) -> Result<Landing, String> {
     let (Some(base), Some(candidate)) = (task.base.as_deref(), task.candidate.as_deref()) else {
-        let mut stale = json!({"type": "task.gated", "id": task.id, "verdict": "stale",
-                               "revision": task.revisions,
-                               "inputs": inputs::known(task.base.as_deref(), task.candidate.as_deref())});
-        // A candidate the commit map names dropped is read as none
-        // (objective 173): said so, never pushed.
-        if task.base.is_some() && store.commit_map_size().map_err(|error| error.to_string())? > 0 {
+        let mut stale = json!({
+            "type": "task.gated", "id": task.id, "verdict": "stale", "revision": task.revisions,
+            "inputs": inputs::known(task.base.as_deref(), task.candidate.as_deref()),
+        });
+        if task.base.is_some() && store.commit_map_size().se()? > 0 {
             stale["reason"] = json!(DROPPED_CANDIDATE);
         }
         return record(store, &stale).map(|()| Landing::Stale);
     };
-    // Held until the landing is recorded: dropping the mission waits for it,
-    // and so does an owner's hold (an owner's landing takes the lock on a
-    // connection of its own).
-    let Some(_lock) = store
-        .landing_hold(task.id)
-        .map_err(|error| error.to_string())?
-    else {
+    let Some(_lock) = store.landing_hold(task.id).se()? else {
         println!(
             "integrate: task {} is no longer landing (its mission was dropped)",
             task.id
         );
         return Ok(Landing::Gone);
     };
-    // The owner's hold, read now, under the lock: no push on a held source.
-    if let Some(hold) = store
-        .active_hold(source)
-        .map_err(|error| error.to_string())?
-    {
+    if let Some(hold) = store.active_hold(source).se()? {
         return land_held(store, root, mirror, source, task, (base, candidate), hold);
     }
-    // The ancestry check reads both commits: put a candidate that only D6
-    // has into the mirror first (a cache miss must not read as "unknown"
-    // and skip the check), fetching a candidate only the source has.
     materialize_before_ancestry(store, root, mirror, source, candidate)?;
-    // A candidate off its base's line is never pushed (objective 173): after
-    // a history rewrite the base reads as its new commit, and a candidate
-    // merged on the old history would bring it back onto main.
     if let Some(reason) = foreign(mirror, source, base, candidate)? {
         println!("integrate: task {}: {reason}; judging again", task.id);
-        return judged_again(store, task, (base, candidate), Some(reason.as_str()));
+        return judged_again(store, task, (base, candidate), Some(&reason));
     }
-    let mirror_path = mirror.to_string_lossy().to_string();
+    let mirror_path = mirror.to_string_lossy();
     let (branch, before) = source_head(source)?;
     let (pushed, chain_verified) = if before == base {
         if let Some(reason) = d6_blocks(store, root, mirror, task, (base, candidate))? {
             println!("integrate: task {}: {reason}; judging again", task.id);
-            return judged_again(store, task, (base, candidate), Some(reason.as_str()));
+            return judged_again(store, task, (base, candidate), Some(&reason));
         }
         verify_contracted_landing(store, root, mirror, task.id, candidate)?;
-        (
-            push_candidate_lease(mirror, source, &branch, base, candidate)?,
-            true,
-        )
+        let _hold = sources::hold_safe_mirror(mirror).se()?;
+        let ok = push_lease(&mirror_path, source, &branch, base, candidate).is_ok();
+        (ok, true)
     } else {
         (false, false)
     };
     let (_, now) = source_head(source)?;
     if !pushed && now != candidate {
         sources::refresh(mirror, source)?;
-        if !candidate_is_ancestor(mirror, candidate, &now)? {
+        let under = {
+            let _hold = sources::hold_safe_mirror(mirror).se()?;
+            git_is_ancestor(&mirror_path, candidate, &now)
+        };
+        if !under {
             println!(
                 "integrate: task {}: {branch} moved to {now}; judging again",
                 task.id
@@ -912,105 +588,35 @@ pub(super) fn land(
             task.id
         );
     } else if let Ok(_hold) = sources::hold_safe_mirror(mirror) {
-        let _ = git(&[
-            "--git-dir",
-            &mirror_path,
-            "update-ref",
-            "refs/heads/main",
-            candidate,
-        ]);
+        let _ = git_in(&mirror_path, &["update-ref", "refs/heads/main", candidate]);
     }
-    if !chain_verified {
-        verify_contracted_landing(store, root, mirror, task.id, candidate)?;
-    }
-    advance_d6_main(store, root, mirror, task, candidate)?;
-    let event = record_id(
+    finish_landing(
         store,
-        &json!({"type": "task.landed", "id": task.id, "from": base, "to": candidate}),
-    )?;
-    println!("integrate: task {} landed {candidate} on {source}", task.id);
-    drift_after(store, source, task, (base, candidate), event);
-    crate::provenance::record_land_logged(store, mirror, source, task.id, candidate);
-    Ok(Landing::Landed)
-}
-
-fn push_candidate_lease(
-    mirror: &Path,
-    source: &str,
-    branch: &str,
-    base: &str,
-    candidate: &str,
-) -> Result<bool, String> {
-    let mirror_path = mirror.to_string_lossy();
-    let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
-    Ok(git(&[
-        "--git-dir",
-        &mirror_path,
-        "push",
-        "--quiet",
-        &format!("--force-with-lease={branch}:{base}"),
-        "--",
+        root,
+        mirror,
         source,
-        &format!("{candidate}:{branch}"),
-    ])
-    .is_ok())
+        task,
+        (base, candidate),
+        (chain_verified, true),
+    )
 }
 
-fn candidate_is_ancestor(mirror: &Path, candidate: &str, tip: &str) -> Result<bool, String> {
-    let mirror_path = mirror.to_string_lossy();
-    let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
-    Ok(git(&[
-        "--git-dir",
-        &mirror_path,
-        "merge-base",
-        "--is-ancestor",
-        candidate,
-        tip,
-    ])
-    .is_ok())
-}
-
-/// Record `task` judged again (`stale`) on its `(base, candidate)`, with the
-/// `reason` when one is known: nothing was pushed by this pass.
 fn judged_again(
     store: &PostgresStore,
     task: &Task,
     (base, candidate): (&str, &str),
     reason: Option<&str>,
 ) -> Result<Landing, String> {
-    let mut stale = json!({"type": "task.gated", "id": task.id, "verdict": "stale",
-                           "revision": task.revisions,
-                           "inputs": inputs::known(Some(base), Some(candidate))});
+    let mut stale = json!({
+        "type": "task.gated", "id": task.id, "verdict": "stale", "revision": task.revisions,
+        "inputs": inputs::known(Some(base), Some(candidate)),
+    });
     if let Some(reason) = reason {
         stale["reason"] = json!(reason);
     }
     record(store, &stale).map(|()| Landing::Stale)
 }
 
-/// What the landing of `task` (main `from` -> `to`, recorded as `event`)
-/// means for the other open contracted tasks on `source` ([`crate::drift`]),
-/// judged while the caller still holds the landing hold, so the `to` a
-/// drift names is the recorded landing's. It never fails or delays the
-/// landing: what goes wrong is said.
-fn drift_after(store: &PostgresStore, source: &str, task: &Task, moved: (&str, &str), event: i64) {
-    for line in crate::drift::main_moved(store, source, moved, event, Some(task.id)) {
-        println!("integrate: {line}");
-    }
-}
-
-/// Why a stale landing's candidate is none: the history rewrite dropped it
-/// (objective 173).
-pub(super) const DROPPED_CANDIDATE: &str =
-    "the candidate was dropped by the history rewrite (the commit map names it dropped)";
-
-/// Why `candidate` must not be pushed onto main at `base`, if it must not
-/// (objective 173): a landing's candidate is a merge whose first parent is
-/// its base, so it descends from it, unless the base is read through the
-/// commit map of a history rewrite and the candidate was merged on the old
-/// history. A base or candidate the mirror does not hold is fetched once; a
-/// base still unknown is named so, and a candidate still unknown says
-/// nothing here (its push fails as before). A fetch that fails decides
-/// nothing (an error).
 pub(super) fn foreign(
     mirror: &Path,
     source: &str,
@@ -1018,55 +624,29 @@ pub(super) fn foreign(
     candidate: &str,
 ) -> Result<Option<String>, String> {
     let mirror_path = mirror.to_string_lossy();
-    let known = |commit: &str| {
-        git(&[
-            "--git-dir",
-            &mirror_path,
-            "cat-file",
-            "-e",
-            &format!("{commit}^{{commit}}"),
-        ])
-        .is_ok()
-    };
-    // Read only while the mirror is one of its own, held
-    // ([`sources::hold_safe_mirror`]); the fetch takes a hold of its own,
-    // so this one ends before it, and is taken again after.
-    let hold_mirror = || sources::hold_safe_mirror(mirror).map_err(|error| error.to_string());
+    let hold_mirror = || sources::hold_safe_mirror(mirror).se();
     let mut held = hold_mirror()?;
-    if !known(base) || !known(candidate) {
+    if !git_has_commit(&mirror_path, base) || !git_has_commit(&mirror_path, candidate) {
         drop(held);
         sources::refresh(mirror, source)?;
         held = hold_mirror()?;
-        if !known(base) {
+        if !git_has_commit(&mirror_path, base) {
             return Ok(Some(format!(
                 "the base {base} is an unknown commit (in neither the commit map nor the source)"
             )));
         }
-        if !known(candidate) {
+        if !git_has_commit(&mirror_path, candidate) {
             return Ok(None);
         }
     }
-    let descends = git(&[
-        "--git-dir",
-        &mirror_path,
-        "merge-base",
-        "--is-ancestor",
-        base,
-        candidate,
-    ])
-    .is_ok();
+    let descends = git_is_ancestor(&mirror_path, base, candidate);
     drop(held);
     Ok((!descends)
         .then(|| format!("the candidate {candidate} does not descend from its base {base}")))
 }
 
-/// [`land`] on a source the owner holds (`hold`, read under the landing
-/// lock the caller holds): nothing is pushed. A candidate already in the
-/// source's main landed before the hold, and is recorded `task.landed`; any
-/// other waits behind the hold, `task.held` recorded once per task and hold.
-/// A fetch that fails shows nothing under main: the task waits.
 fn land_held(
-    store: &std::sync::Arc<PostgresStore>,
+    store: &Arc<PostgresStore>,
     root: &Path,
     mirror: &Path,
     source: &str,
@@ -1075,35 +655,13 @@ fn land_held(
     hold: i64,
 ) -> Result<Landing, String> {
     let (branch, now) = source_head(source)?;
-    // The mirror follows the source first, even when main is the candidate:
-    // a push whose process stopped before it moved the mirror leaves the
-    // mirror's main behind, and the D6 advance imports the candidate from
-    // the mirror (P1-3). A fetch that fails leaves the mirror as it was;
-    // the advance then says what it lacks, and the next pass retries.
     let _ = sources::refresh(mirror, source);
-    // A recovery pass may find the candidate only in D6 (its mirror refs
-    // gone, the source not moved): put it in the mirror before the
-    // ancestry check, or the check reads a cache miss as "not under main".
-    // A candidate only the source's worker branch has (a push the mirror
-    // has not fetched) is not a failure here: it is not under main, and
-    // waits behind the hold like any other. A row D6 recorded whose object
-    // is gone still fails, naming it.
     if now != candidate {
         let _ = place_candidate(store, root, mirror, candidate)?;
     }
-    // Read under a hold of the mirror of its own, after the fetch and the
-    // placement, which each held it.
     let under_main = now == candidate || {
-        let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
-        git(&[
-            "--git-dir",
-            &mirror.to_string_lossy(),
-            "merge-base",
-            "--is-ancestor",
-            candidate,
-            &now,
-        ])
-        .is_ok()
+        let _hold = sources::hold_safe_mirror(mirror).se()?;
+        git_is_ancestor(&mirror.to_string_lossy(), candidate, &now)
     };
     if under_main {
         println!(
@@ -1111,20 +669,17 @@ fn land_held(
              hold {hold}",
             task.id
         );
-        verify_contracted_landing(store, root, mirror, task.id, candidate)?;
-        advance_d6_main(store, root, mirror, task, candidate)?;
-        let event = record_id(
+        return finish_landing(
             store,
-            &json!({"type": "task.landed", "id": task.id, "from": base, "to": candidate}),
-        )?;
-        drift_after(store, source, task, (base, candidate), event);
-        return Ok(Landing::Landed);
+            root,
+            mirror,
+            source,
+            task,
+            (base, candidate),
+            (false, false),
+        );
     }
-    if store
-        .task_held(task.id, hold, source)
-        .map_err(|error| error.to_string())?
-        .is_some()
-    {
+    if store.task_held(task.id, hold, source).se()?.is_some() {
         println!(
             "integrate: task {} waits behind the owner's hold {hold} on {source}: nothing lands \
              there until a record ends it",
@@ -1134,25 +689,12 @@ fn land_held(
     Ok(Landing::Held(hold))
 }
 
-/// What a mission's step reads of its source's main.
 pub(super) enum Reading {
-    /// Main, from a fetch that succeeded, where the last landing left it (or
-    /// the mission has no baseline yet): the mission may be judged against it.
     Judge(String),
-    /// No reading this pass: the fetch failed, or main is not at the
-    /// baseline while an owner's landing on the source is pending.
     Nothing,
-    /// Main moved with no record that explains it: the mission was halted.
     Halted,
 }
 
-/// Fetch `source`'s main into `mirror` and check it against `mission`'s
-/// baseline. A fetch that failed leaves the mirror's last copy of main,
-/// which is no reading of the source's main: no halt, no verdict by it. A
-/// main not at the baseline halts the mission, unless an owner's landing on
-/// the source is pending (`pending`): it may have moved main before its record
-/// (an integrator stopped in between), so main says nothing until it is
-/// applied or refused, and nothing is judged against it.
 pub(super) fn read_main(
     store: &PostgresStore,
     mission: &Mission,
@@ -1160,8 +702,6 @@ pub(super) fn read_main(
     mirror: &Path,
     pending: &std::collections::HashMap<String, i64>,
 ) -> Result<Reading, String> {
-    // Read under the fetch's own hold of the mirror ([`sources::refresh_ref`]):
-    // no publication swaps it between the fetch and this read of main.
     let main = match sources::refresh_ref(mirror, source, "refs/heads/main") {
         Ok(main) => main,
         Err(error) => {
@@ -1169,11 +709,7 @@ pub(super) fn read_main(
             return Ok(Reading::Nothing);
         }
     };
-    let Some(baseline) = mission
-        .baseline
-        .as_deref()
-        .filter(|baseline| *baseline != main)
-    else {
+    let Some(baseline) = mission.baseline.as_deref().filter(|b| *b != main) else {
         return Ok(Reading::Judge(main));
     };
     if let Some(request) = pending.get(source) {
@@ -1184,11 +720,6 @@ pub(super) fn read_main(
         );
         return Ok(Reading::Nothing);
     }
-    // The owner holds the source: the hold says the owner is moving its
-    // main, so a main away from the baseline is what the hold is for, not
-    // something no record explains. Nothing is judged against it until the
-    // hold ends (and `spawn mission moved` takes the new main as the
-    // baseline).
     if let Some(hold) = mission.hold {
         println!(
             "integrate: mission {}: the source's main is {main}, its baseline {baseline}; no \
@@ -1197,43 +728,18 @@ pub(super) fn read_main(
         );
         return Ok(Reading::Nothing);
     }
-    halt_moved(store, mission, source, baseline, &main)?;
+    let reason = format!("the source's main is {main}, but the last landing left {baseline}");
+    record(
+        store,
+        &json!({
+            "type": "mission.halted", "id": mission.id, "reason": reason,
+            "cause": "main_moved", "source": source, "from": baseline, "to": main,
+        }),
+    )?;
+    println!("integrate: mission {} HALTED: {reason}", mission.id);
     Ok(Reading::Halted)
 }
 
-/// Halt `mission` because its source's main moved with no record that
-/// explains it: the record names the source and both commits, so `spawn
-/// mission moved` can tell this halt from any other and clear it when the
-/// owner records the move (`spawn_source_moved`).
-fn halt_moved(
-    store: &PostgresStore,
-    mission: &Mission,
-    source: &str,
-    from: &str,
-    to: &str,
-) -> Result<(), String> {
-    let reason = format!("the source's main is {to}, but the last landing left {from}");
-    record(
-        store,
-        &json!({"type": "mission.halted", "id": mission.id, "reason": reason,
-                "cause": "main_moved", "source": source, "from": from, "to": to}),
-    )?;
-    println!("integrate: mission {} HALTED: {reason}", mission.id);
-    Ok(())
-}
-
-/// The gate's verdict when the objective's scenario passes at the base
-/// commit (`scripts/rsi/gate.sh`'s base check, before any candidate build).
-pub(crate) const SOLVED_ON_BASE: &str = "scenario already passes on the base";
-
-/// Record that `mission`'s objective is solved on the base and end `task`
-/// with it: the gate found its scenario passing at `base`, so no work of
-/// the task could change anything (mission 4's task 182, objective 34, whose
-/// owner batch had landed the behaviour first). The objective is a landing
-/// for the assignment rule (`OBJECTIVE_LANDINGS` reads the record), and the
-/// task is cancelled on that record — no rejection, no failed attempt, no
-/// halt (`spawn_integrator_record` accepts this cancel and no other without
-/// a yield).
 pub(super) fn solved_on_base(
     store: &PostgresStore,
     mission: &Mission,
@@ -1246,15 +752,14 @@ pub(super) fn solved_on_base(
         .objective
         .ok_or("an objective task without its objective")?;
     let scenario = scenario
-        .map(|path| path.display().to_string())
+        .map(|p| p.display().to_string())
         .unwrap_or_default();
     let solved = store
-        .integrator_record(&json!({"type": "objective.solved", "id": mission.id,
-                                   "objective": objective, "task": task.id,
-                                   "scenario": scenario, "base": base, "log": log}))
-        .map_err(|error| error.to_string())?;
-    // The Stop first, as for a yield: if the cancel then fails, the next
-    // pass finds the task again and records both again.
+        .integrator_record(&json!({
+            "type": "objective.solved", "id": mission.id, "objective": objective,
+            "task": task.id, "scenario": scenario, "base": base, "log": log,
+        }))
+        .se()?;
     stop_worker(store, task, "integrate-solved")?;
     let reason = format!(
         "objective {objective} is solved on the base: {scenario} passes at {base}, so task \
@@ -1262,22 +767,14 @@ pub(super) fn solved_on_base(
         task.id
     );
     store
-        .integrator_record(
-            &json!({"type": "task.cancelled", "id": task.id, "solved": solved,
-                                   "reason": reason}),
-        )
-        .map_err(|error| error.to_string())?;
+        .integrator_record(&json!({
+            "type": "task.cancelled", "id": task.id, "solved": solved, "reason": reason,
+        }))
+        .se()?;
     println!("integrate: mission {}: {reason}", mission.id);
     Ok(())
 }
 
-/// Why a mission on `source` can never land, if it cannot: agents' branches
-/// reach only a directory on this host (the pusher's one destination since
-/// the cross-host cut), so a gate on a URL would wait for a push nobody
-/// makes, `stale` on every pass. `spawn_mission_configure` refuses such a
-/// gate; one configured before that is halted, so a human sees it. A local
-/// path that is missing now is not this: its fetch fails, and the pass
-/// skips the mission.
 pub(super) fn unlandable(source: &str) -> Option<String> {
     (!source.starts_with('/')).then(|| {
         format!(
@@ -1287,10 +784,6 @@ pub(super) fn unlandable(source: &str) -> Option<String> {
     })
 }
 
-/// Another mission's task landing on `mission`'s source, if one is:
-/// `(mission, task)`. Its push may have moved main before its record. A task
-/// waiting behind the active hold on the source is not one
-/// ([`Mission::in_flight`]).
 pub(super) fn landing_elsewhere(missions: &[Mission], mission: &Mission) -> Option<(i64, i64)> {
     missions
         .iter()
@@ -1298,10 +791,9 @@ pub(super) fn landing_elsewhere(missions: &[Mission], mission: &Mission) -> Opti
         .find_map(|other| other.in_flight().map(|task| (other.id, task.id)))
 }
 
-static STRIP_INDEX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STRIP_INDEX_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// RAII temporary directory holding a disposable `GIT_INDEX_FILE`.
-struct TempIndexDir(std::path::PathBuf);
+struct TempIndexDir(PathBuf);
 
 impl Drop for TempIndexDir {
     fn drop(&mut self) {
@@ -1310,26 +802,17 @@ impl Drop for TempIndexDir {
 }
 
 fn create_temp_index_dir() -> Result<TempIndexDir, String> {
-    use std::os::unix::fs::DirBuilderExt as _;
-
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.subsec_nanos());
-    let seq = STRIP_INDEX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        .map_or(0, |d| d.subsec_nanos());
+    let seq = STRIP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
         "spawn-strip-handoff-{}-{nanos:x}-{seq}",
         std::process::id()
     ));
-    let mut builder = std::fs::DirBuilder::new();
-    builder.mode(0o700);
-    builder
-        .create(&path)
-        .map_err(|error| format!("create temp index dir {}: {error}", path.display()))?;
+    super::retained::create_dir_0700(&path)?;
     let guard = TempIndexDir(path);
-    let wt = guard.0.join("wt");
-    builder
-        .create(&wt)
-        .map_err(|error| format!("create temp work-tree dir {}: {error}", wt.display()))?;
+    super::retained::create_dir_0700(&guard.0.join("wt"))?;
     Ok(guard)
 }
 
@@ -1338,21 +821,16 @@ fn run_git_with_index(
     index_file: &Path,
     args: &[&str],
 ) -> Result<String, String> {
+    let cmd = args.first().copied().unwrap_or_default();
     let output = sources::controller_git()
         .args(["--git-dir", mirror_path])
         .args(args)
         .env("GIT_INDEX_FILE", index_file)
         .output()
-        .map_err(|error| {
-            format!(
-                "run git {}: {error}",
-                args.first().copied().unwrap_or_default()
-            )
-        })?;
+        .map_err(|e| format!("run git {cmd}: {e}"))?;
     if !output.status.success() {
         return Err(format!(
-            "git {}: {}",
-            args.first().copied().unwrap_or_default(),
+            "git {cmd}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
@@ -1364,12 +842,10 @@ fn parse_ls_tree_entry(line: &str) -> Result<(&str, &str, &str), String> {
         .split_once('\t')
         .ok_or_else(|| format!("unexpected git ls-tree output {line:?}"))?;
     let mut parts = meta.split_whitespace();
-    let (Some(mode), Some(kind), Some(oid), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(format!("malformed git ls-tree metadata {meta:?}"));
-    };
-    Ok((mode, kind, oid))
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(mode), Some(kind), Some(oid), None) => Ok((mode, kind, oid)),
+        _ => Err(format!("malformed git ls-tree metadata {meta:?}")),
+    }
 }
 
 fn remove_git_index_path(
@@ -1381,74 +857,49 @@ fn remove_git_index_path(
     path: &str,
 ) -> Result<(), String> {
     let wt = empty_wt.to_string_lossy();
+    let mut args = vec![
+        "--work-tree",
+        wt.as_ref(),
+        "update-index",
+        "--force-remove",
+        "--",
+    ];
+    let nested;
     if entry_line.trim_start().starts_with("040000 ") {
-        let nested = git(&[
-            "--git-dir",
+        nested = git_in(
             mirror_path,
-            "ls-tree",
-            "-r",
-            "--name-only",
-            tree,
-            "--",
-            path,
-        ])?;
+            &["ls-tree", "-r", "--name-only", tree, "--", path],
+        )?;
         let names: Vec<&str> = nested
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        if !names.is_empty() {
-            let mut args = Vec::with_capacity(names.len() + 5);
-            args.extend([
-                "--work-tree",
-                wt.as_ref(),
-                "update-index",
-                "--force-remove",
-                "--",
-            ]);
-            args.extend(names);
-            run_git_with_index(mirror_path, index_file, &args)?;
+        if names.is_empty() {
+            return Ok(());
         }
-        return Ok(());
+        args.extend(names);
+    } else {
+        args.push(path);
     }
-    run_git_with_index(
-        mirror_path,
-        index_file,
-        &[
-            "--work-tree",
-            wt.as_ref(),
-            "update-index",
-            "--force-remove",
-            "--",
-            path,
-        ],
-    )?;
-    Ok(())
+    run_git_with_index(mirror_path, index_file, &args).map(|_| ())
 }
 
-/// Strip or restore `.spawn/handoff.json` in git landing `tree` so it matches `main`.
-///
-/// Uses a disposable `GIT_INDEX_FILE` inside an RAII temp directory and never
-/// touches any working tree or mirror index.
 fn strip_handoff_from_git_tree(
     mirror_path: &str,
     main: &str,
     tree: &str,
 ) -> Result<String, String> {
     let handoff = spawn_core::coord::handoff::HANDOFF_PATH;
-    let tree_entry = git(&["--git-dir", mirror_path, "ls-tree", tree, "--", handoff])?;
-    let main_entry = git(&["--git-dir", mirror_path, "ls-tree", main, "--", handoff])?;
-    let tree_trimmed = tree_entry.trim();
-    let main_trimmed = main_entry.trim();
+    let tree_entry = git_in(mirror_path, &["ls-tree", tree, "--", handoff])?;
+    let main_entry = git_in(mirror_path, &["ls-tree", main, "--", handoff])?;
+    let (tree_trimmed, main_trimmed) = (tree_entry.trim(), main_entry.trim());
     if tree_trimmed == main_trimmed {
         return Ok(tree.to_string());
     }
-
     let temp_dir = create_temp_index_dir()?;
-    let empty_wt = temp_dir.0.join("wt");
-    let index_file = temp_dir.0.join("index");
+    let (empty_wt, index_file) = (temp_dir.0.join("wt"), temp_dir.0.join("index"));
     run_git_with_index(mirror_path, &index_file, &["read-tree", tree])?;
-
     if main_trimmed.is_empty() {
         remove_git_index_path(
             mirror_path,
@@ -1489,7 +940,6 @@ fn strip_handoff_from_git_tree(
             )?;
         }
     }
-
     run_git_with_index(mirror_path, &index_file, &["write-tree"])
 }
 
@@ -1500,20 +950,16 @@ fn read_spawn_dir(
     let Some(entry) = root
         .entries
         .iter()
-        .find(|entry| entry.name == b".spawn" && entry.kind == spawn_cas::TreeEntryKind::Dir)
+        .find(|e| e.name == b".spawn" && e.kind == spawn_cas::TreeEntryKind::Dir)
     else {
         return Ok(None);
     };
     store
         .read_tree_cached(&spawn_cas::Digest::from_raw_sha256(entry.id))
         .map(Some)
-        .map_err(|error| format!("read D6 .spawn tree: {error}"))
+        .map_err(|e| format!("read D6 .spawn tree: {e}"))
 }
 
-/// Strip or restore `.spawn/handoff.json` in D6 `candidate_tree` so it matches `main_tree`.
-///
-/// Preserves sibling entries inside `.spawn/` in sorted [`spawn_cas::TreeEntry`]
-/// order and omits `.spawn/` from the root tree when it becomes empty.
 pub(super) fn strip_handoff_from_d6_tree(
     store: &spawn_host::CasMerkleStore,
     main_tree: &spawn_cas::Digest,
@@ -1524,56 +970,46 @@ pub(super) fn strip_handoff_from_d6_tree(
     }
     let main_root = store
         .read_tree_cached(main_tree)
-        .map_err(|error| format!("read D6 main tree: {error}"))?;
+        .map_err(|e| format!("read D6 main tree: {e}"))?;
     let mut cand_root = store
         .read_tree_cached(candidate_tree)
-        .map_err(|error| format!("read D6 candidate tree: {error}"))?;
+        .map_err(|e| format!("read D6 candidate tree: {e}"))?;
+    let find_handoff = |tree: &Option<spawn_cas::Tree>| {
+        tree.as_ref().and_then(|t| {
+            t.entries
+                .iter()
+                .find(|e| e.name == b"handoff.json")
+                .cloned()
+        })
+    };
     let main_spawn = read_spawn_dir(store, &main_root)?;
     let cand_spawn = read_spawn_dir(store, &cand_root)?;
-    let main_handoff = main_spawn
-        .as_ref()
-        .and_then(|tree| {
-            tree.entries
-                .iter()
-                .find(|entry| entry.name == b"handoff.json")
-        })
-        .cloned();
-    let cand_handoff = cand_spawn
-        .as_ref()
-        .and_then(|tree| {
-            tree.entries
-                .iter()
-                .find(|entry| entry.name == b"handoff.json")
-        })
-        .cloned();
-    if main_handoff == cand_handoff {
+    let main_handoff = find_handoff(&main_spawn);
+    if main_handoff == find_handoff(&cand_spawn) {
         return Ok(candidate_tree.clone());
     }
-
-    let mut spawn_entries = cand_spawn.map_or_else(Vec::new, |tree| tree.entries);
-    spawn_entries.retain(|entry| entry.name != b"handoff.json");
+    let mut spawn_entries = cand_spawn.map_or_else(Vec::new, |t| t.entries);
+    spawn_entries.retain(|e| e.name != b"handoff.json");
     if let Some(entry) = main_handoff {
         spawn_entries.push(entry);
     }
-
-    cand_root.entries.retain(|entry| entry.name != b".spawn");
+    cand_root.entries.retain(|e| e.name != b".spawn");
     if !spawn_entries.is_empty() {
         let new_spawn = spawn_cas::Tree::from_entries(spawn_entries)
-            .map_err(|error| format!("build D6 .spawn tree: {error}"))?;
+            .map_err(|e| format!("build D6 .spawn tree: {e}"))?;
         let new_spawn_digest = store
             .put_tree_cached(&new_spawn)
-            .map_err(|error| format!("write D6 .spawn tree: {error}"))?;
+            .map_err(|e| format!("write D6 .spawn tree: {e}"))?;
         cand_root.entries.push(spawn_cas::TreeEntry::dir(
             b".spawn".to_vec(),
             &new_spawn_digest,
         ));
     }
-
     let new_root = spawn_cas::Tree::from_entries(cand_root.entries)
-        .map_err(|error| format!("build D6 landing root tree: {error}"))?;
+        .map_err(|e| format!("build D6 landing root tree: {e}"))?;
     store
         .put_tree_cached(&new_root)
-        .map_err(|error| format!("write D6 landing root tree: {error}"))
+        .map_err(|e| format!("write D6 landing root tree: {e}"))
 }
 
 #[cfg(test)]

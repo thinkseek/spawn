@@ -1,27 +1,16 @@
 //! Background jobs in a Claude Code transcript: the tool results that start
-//! or stop one, and the engine's `<task-notification>` that ends one.
 
 use serde_json::Value;
 
 use super::normalized::{Normalized, block_type, keyed, whole_text};
 use crate::event::{BackgroundJobKind, EventKind, JobEnd};
 
-/// Opens every notification the engine gives the agent about a background
-/// job (and the line that carries it must start with it).
 const NOTIFICATION: &str = "<task-notification>";
 
-/// The longest job id kept; the engine's are 9 characters (an Agent's 17).
 pub(super) const MAX_JOB_ID: usize = 64;
 
-/// How a background Agent's notification ends its summary when the agent
-/// only paused: it stopped with background work of its own still running,
-/// may resume on its own, and notifies again under the same id. That is no
-/// end of the job.
 const AGENT_PAUSED: &str = "is waiting on its own background work";
 
-/// A job id as the engine writes it (`b8w03og7k`): letters, digits, `_` and
-/// `-`, not starting with `_` (the engine's own markers, such as
-/// `__orphan_summary__:shell`, are no job). Anything else is no id.
 fn job_id(text: &str) -> Option<&str> {
     let id = text.trim();
     (!id.is_empty()
@@ -33,8 +22,6 @@ fn job_id(text: &str) -> Option<&str> {
     .then_some(id)
 }
 
-/// The leading id-like run of `text` (`b8w03og7k. Output is…` gives
-/// `b8w03og7k`).
 fn leading_id(text: &str) -> Option<&str> {
     let end = text
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
@@ -42,9 +29,6 @@ fn leading_id(text: &str) -> Option<&str> {
     job_id(&text[..end])
 }
 
-/// A start of job `id`, keyed by the tool call whose result started it
-/// (`by`, its `tool_use_id`): a background Agent resumed under its id runs
-/// again, and that run's start is a record of its own.
 fn job_started(id: &str, kind: BackgroundJobKind, by: &str) -> Normalized {
     keyed(
         EventKind::JobStarted {
@@ -55,8 +39,6 @@ fn job_started(id: &str, kind: BackgroundJobKind, by: &str) -> Normalized {
     )
 }
 
-/// An end of job `id`, keyed by `what` ended it: the notification
-/// ([`notification_key`]) or the `TaskStop` call.
 fn job_ended(id: &str, how: JobEnd, what: &str) -> Normalized {
     keyed(
         EventKind::JobEnded {
@@ -67,11 +49,6 @@ fn job_ended(id: &str, how: JobEnd, what: &str) -> Normalized {
     )
 }
 
-/// The key of the end a notification records: a digest of the whole
-/// notification (FNV-1a, the same across builds and hosts). A copy of one
-/// notification (mid-turn and as a prompt, byte for byte the same) records
-/// one end; a later run of the same Agent ends with another notification
-/// (its own result and usage), so with an end of its own.
 fn notification_key(body: &str) -> String {
     let digest = body.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
@@ -79,9 +56,6 @@ fn notification_key(body: &str) -> String {
     format!("ended:{digest:016x}")
 }
 
-/// Whether a notification's `<summary>` says a background Agent only paused
-/// ([`AGENT_PAUSED`]). The agent's description is quoted in the summary, so
-/// only the summary's end is read.
 fn agent_paused(body: &str) -> bool {
     element(body, "summary").is_some_and(|summary| {
         let summary = summary.trim();
@@ -89,15 +63,6 @@ fn agent_paused(body: &str) -> bool {
     })
 }
 
-/// The jobs a `<task-notification>` (or several) says ended. Its head (up
-/// to its `<summary>` or `<event>`, which quote the job's own output and
-/// may hold anything) names the jobs (`<task-id>`, one or more) and, when
-/// the job ended, how (`<status>`). With no status it is a Monitor's event,
-/// which ends nothing, unless the event is the Monitor's expiry
-/// (`[Monitor expired after …]`). A background Agent that only paused
-/// ([`agent_paused`]) ends nothing either, whatever its status. The text
-/// must open with the notification: a prompt that quotes one is no
-/// notification.
 pub(super) fn job_ends(text: &str) -> Vec<Normalized> {
     let mut ended = Vec::new();
     if !text.trim_start().starts_with(NOTIFICATION) {
@@ -131,12 +96,10 @@ pub(super) fn job_ends(text: &str) -> Vec<Normalized> {
     ended
 }
 
-/// The text of the first `<name>…</name>` in `text`.
 fn element<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     elements(text, name).next()
 }
 
-/// The text of every `<name>…</name>` in `text`, in order.
 fn elements<'a>(text: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
     let open = format!("<{name}>");
     let close = format!("</{name}>");
@@ -150,21 +113,6 @@ fn elements<'a>(text: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
     })
 }
 
-/// The job one tool result (of the call `by`) started or stopped, if any.
-///
-/// The engine keeps a structured copy of a tool's result on the line
-/// (`toolUseResult`), which only a tool writes: a background Bash names
-/// its `backgroundTaskId` (also one moved to the background), a Monitor
-/// its `taskId` with its `timeoutMs`, a background Agent its `agentId`
-/// (`isAsync`, `status` `async_launched`; or a Skill forked to run in the
-/// background, `status` `forked`, `background`), a `SendMessage` that resumed a
-/// finished Agent its `resumedAgentId` (`success`), and a `TaskStop` that
-/// succeeded the `task_id` it stopped ("Successfully stopped task: …"). A
-/// failed stop stops nothing: the job's own notification ends it. A message
-/// only queued for a running Agent starts nothing. The result's text (what
-/// the model reads) is the fallback only for a line with no structured
-/// copy, and only where it opens with the engine's own words: a command's
-/// output that quotes them is no job.
 fn tool_job(structured: Option<&Value>, text: &str, by: &str) -> Option<Normalized> {
     if let Some(result) = structured.filter(|result| result.is_object()) {
         let field = |name: &str| result.get(name).and_then(Value::as_str).and_then(job_id);
@@ -198,8 +146,6 @@ fn tool_job(structured: Option<&Value>, text: &str, by: &str) -> Option<Normaliz
             .flatten()
             .map(|id| job_ended(id, JobEnd::Stopped, &format!("stopped:{by}")));
     }
-    // A line without the structured copy: the engine's words, at the start
-    // of the result (after the notes it may put first).
     let text = text
         .trim_start()
         .lines()
@@ -229,9 +175,6 @@ fn tool_job(structured: Option<&Value>, text: &str, by: &str) -> Option<Normaliz
     None
 }
 
-/// The jobs a user line's tool results started or stopped. The structured
-/// copy (`toolUseResult`) belongs to the line's one result: a line with
-/// several results is read from their texts.
 pub(super) fn tool_jobs(value: &Value, blocks: &[Value]) -> Vec<Normalized> {
     let results: Vec<&Value> = blocks
         .iter()

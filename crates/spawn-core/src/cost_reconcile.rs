@@ -1,10 +1,4 @@
 //! Model attestation verification and sanitized provider bill parsing for
-//! cost reconciliation (GitHub #733).
-//!
-//! `attested_model` is populated only from a verified provider receipt,
-//! cryptographic signature, or reconciled provider bill; unverified claims or
-//! relay rewrites leave it absent (`None` / `NULL`). Bill lines from CSV or
-//! JSON API exports are validated and redacted before entering PostgreSQL.
 
 use std::collections::BTreeMap;
 
@@ -26,19 +20,13 @@ pub enum AttestationKind {
     Bill {},
 }
 
-impl AttestationKind {
-    /// Wire and SQL representation.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Receipt {} => "receipt",
-            Self::Signature {} => "signature",
-            Self::Bill {} => "bill",
-        }
-    }
-}
+impl_str_enum!(AttestationKind, braced_as_str {
+    Receipt => "receipt",
+    Signature => "signature",
+    Bill => "bill",
+});
 
 /// Reversible derived allocation strategy for spreading a reconciled bill
-/// across executions in `/api/cost` without mutating `spawn_cost_messages`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "basis", rename_all = "snake_case")]
 pub enum AllocationBasis {
@@ -50,32 +38,12 @@ pub enum AllocationBasis {
     None {},
 }
 
-impl Default for AllocationBasis {
-    fn default() -> Self {
-        Self::EstimatedUsd {}
-    }
-}
-
-impl AllocationBasis {
-    /// Wire and query-parameter representation.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::EstimatedUsd {} => "estimated_usd",
-            Self::Tokens {} => "tokens",
-            Self::None {} => "none",
-        }
-    }
-
-    /// Parse a query parameter or CLI value.
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "estimated_usd" => Some(Self::EstimatedUsd {}),
-            "tokens" => Some(Self::Tokens {}),
-            "none" => Some(Self::None {}),
-            _ => None,
-        }
-    }
-}
+impl_default_variant!(AllocationBasis => EstimatedUsd);
+impl_str_enum!(AllocationBasis, braced_parse {
+    EstimatedUsd => "estimated_usd",
+    Tokens => "tokens",
+    None => "none",
+});
 
 /// Errors returned by attestation verification or bill import parsing.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -108,10 +76,6 @@ pub struct SignedProviderReceipt {
 }
 
 /// Proof-carrying token produced exclusively by [`verify_provider_receipt`].
-///
-/// Only a `VerifiedAttestation` can write `spawn_cost_messages.attested_model`
-/// through `PostgresStore::cost_attest_verified`, guaranteeing unverified or
-/// missing provider proofs stay `NULL`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAttestation {
     usage_source: String,
@@ -156,9 +120,6 @@ pub fn sign_provider_receipt(receipt: &SignedProviderReceipt, secret_key: &[u8])
 }
 
 /// Verify a signed provider receipt against a trusted key.
-///
-/// Rejects missing keys, blank fields, `AttestationKind::Bill {}` (which must
-/// come from `spawn_cost_bill_import`), and invalid or tampered signatures.
 pub fn verify_provider_receipt(
     receipt: &SignedProviderReceipt,
     secret_key: &[u8],
@@ -280,7 +241,6 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// One sanitized provider bill line ready for idempotent import into
-/// `spawn_cost_bills`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BillLine {
     /// Billing source identifier (for example `anthropic-api`, `openai-csv`).
@@ -325,11 +285,6 @@ fn default_line_key() -> String {
 }
 
 /// Parse and validate sanitized bill lines from a provider CSV export.
-///
-/// Required columns: `source`, `document_id`, `currency`, `period_start_ms`,
-/// `period_end_ms`, `amount`. Optional columns: `line_key`, `ingested_at_ms`,
-/// `fx_rate_to_usd`, `model`, `usage_source`, `message_id`, `execution_id`,
-/// `account`.
 pub fn parse_bill_csv(
     csv: &str,
     default_ingested_at_ms: i64,
@@ -411,10 +366,6 @@ pub fn parse_bill_csv(
 }
 
 /// Parse and validate sanitized bill lines from a provider JSON API payload.
-///
-/// Accepts either a JSON array of [`BillLine`] objects or a single document
-/// object `{source, document_id, currency, period_start_ms, period_end_ms,
-/// ingested_at_ms?, fx_rate_to_usd?, lines: [...]}`.
 pub fn parse_bill_json(
     raw: &str,
     default_ingested_at_ms: i64,
@@ -563,11 +514,15 @@ pub fn sanitize_bill_line(mut line: BillLine) -> Result<BillLine, ReconcileError
             "period_end_ms must be greater than period_start_ms".into(),
         ));
     }
-    line.model = line.model.and_then(|v| non_empty_redacted(&v));
-    line.usage_source = line.usage_source.and_then(|v| non_empty_redacted(&v));
-    line.message_id = line.message_id.and_then(|v| non_empty_redacted(&v));
-    line.execution_id = line.execution_id.and_then(|v| non_empty_redacted(&v));
-    line.account = line.account.and_then(|v| non_empty_redacted(&v));
+    for field in [
+        &mut line.model,
+        &mut line.usage_source,
+        &mut line.message_id,
+        &mut line.execution_id,
+        &mut line.account,
+    ] {
+        *field = field.as_deref().and_then(non_empty_redacted);
+    }
     Ok(line)
 }
 
@@ -645,7 +600,6 @@ fn doc_decimal(doc: &serde_json::Map<String, serde_json::Value>, key: &str) -> O
     })
 }
 
-/// Minimal RFC-4180 CSV parser handling quoted fields and escaped quotes (`""`).
 fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, ReconcileError> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
@@ -669,17 +623,11 @@ fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, ReconcileError> {
         }
         match ch {
             '"' if cell.is_empty() => in_quotes = true,
-            ',' => {
-                row.push(std::mem::take(&mut cell));
-            }
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
+            ',' => row.push(std::mem::take(&mut cell)),
+            '\r' | '\n' => {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                row.push(std::mem::take(&mut cell));
-                rows.push(std::mem::take(&mut row));
-            }
-            '\n' => {
                 row.push(std::mem::take(&mut cell));
                 rows.push(std::mem::take(&mut row));
             }

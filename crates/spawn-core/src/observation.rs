@@ -8,9 +8,6 @@ use thiserror::Error;
 use crate::event::SessionSeq;
 
 /// Meaning of the facts of a session. This is not process liveness.
-///
-/// Closed `SCREAMING_SNAKE_CASE` wire enum: `"WORKING"`, `"WAITING"`,
-/// `"BLOCKED"`, `"COMPLETED"`, `"UNKNOWN"`. Any other wire string is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SemanticState {
@@ -54,10 +51,6 @@ impl SemanticState {
 }
 
 /// Structured reason attached to a judgement.
-///
-/// Closed `SCREAMING_SNAKE_CASE` wire enum: `"WAITING_FOR_USER_PERMISSION"`,
-/// `"WAITING_FOR_USER_INPUT"`, `"WAITING_FOR_BACKGROUND_JOB"`,
-/// `"JUDGE_UNAVAILABLE"`. Any other wire string is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum WaitReason {
@@ -66,33 +59,20 @@ pub enum WaitReason {
     /// The engine waits for the next prompt.
     WaitingForUserInput,
     /// The turn stopped at the prompt while a background job the agent
-    /// started still runs (a `job.started` of the running execution with no
-    /// `job.ended`): the engine wakes it when the job reports. Its state is
-    /// WORKING, settled by the rules.
     WaitingForBackgroundJob,
     /// The judge failed or timed out; the agent may still be alive.
     JudgeUnavailable,
 }
 
 /// Why the rules could not decide a state from the facts alone.
-///
-/// Only an ambiguous case reaches the model judge. Each kind limits the
-/// states the judge may choose: the facts already rule the others out.
-///
-/// Closed `snake_case` wire enum: `"turn_stopped_idle"`, `"quiet_live"`,
-/// `"engine_error"`, `"exited_on_its_own"`, `"lost"`. Any other wire string is
-/// rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ambiguity {
     /// The turn stopped at an idle prompt: finished, asking a human, or
-    /// waiting for the next prompt.
     TurnStoppedIdle,
-    /// The execution runs with no open tool and no event for a while:
-    /// thinking, waiting, or hung.
+    /// The execution runs with no open tool and no event for a while.
     QuietLive,
     /// The latest turn failed or the engine printed an error: recovering or
-    /// stuck.
     EngineError,
     /// The engine exited on its own: done, or failed.
     ExitedOnItsOwn,
@@ -168,13 +148,6 @@ impl From<Confidence> for f64 {
 }
 
 /// One judgement, stored as an `observation.recorded` event.
-///
-/// Wire invariant: `state`, `reason`, `based_on_seq`, `confidence`, and `judge`
-/// are always serialized; every optional enrichment field (`ambiguity`,
-/// `rules_state`, `probabilities`, `needs_human`, `stuck`, `latency_ms` in
-/// milliseconds, `evidence`, `attention_reason`, `human_question`,
-/// `fingerprint`) is omitted when `None`, and `attention` is omitted when
-/// `false`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Observation {
     /// Judged state.
@@ -186,8 +159,6 @@ pub struct Observation {
     /// Judge confidence.
     pub confidence: Confidence,
     /// Who decided: `rules`, the model judge's name (`jev`), or `none` when
-    /// no model judge is configured. The log also holds names of judges
-    /// since removed (`heuristic`); they read like any other.
     pub judge: String,
     /// Why the rules could not decide. `None` when the rules decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,34 +179,24 @@ pub struct Observation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
     /// The observation layer's flag that a person or a higher tier should
-    /// look. Acting on it is the control layer's decision, not this one's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub attention: bool,
     /// The input the model judge saw, for audit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<serde_json::Value>,
     /// Why `attention` is set, in one word: `permission`, `blocked`,
-    /// `unknown`, `needs_human`, `stuck`, `risky`, `disagreement`,
-    /// `low_confidence`, `judge_unavailable`, `failing_exit`,
-    /// `human_question`, or `end_stalled` (a final checkpoint that keeps
-    /// failing over a workspace that stays mounted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_reason: Option<String>,
     /// The question for a person the agent's screen ends with (a line that
-    /// starts with `HUMAN:` after the last input). A rule over evidence: it
-    /// asks for attention whatever the model says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_question: Option<String>,
     /// Stable digest of that input. A restarted Observer does not ask the
-    /// model again about evidence it already judged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
 }
 
 impl Observation {
     /// Whether the rules settled this judgement as a worker at its prompt
-    /// waiting on a background job of its own
-    /// ([`WaitReason::WaitingForBackgroundJob`]): working, not idle.
     pub fn waits_on_own_job(&self) -> bool {
         self.reason == Some(WaitReason::WaitingForBackgroundJob)
     }

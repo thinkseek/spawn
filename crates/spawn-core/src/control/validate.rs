@@ -103,9 +103,6 @@ pub(super) fn validate_control_record_strict(
         }
         ControlRecord::FollowUpTold(r) => {
             reject_extra(kind, &r.extra)?;
-            // The SQL writer and the table CHECK both require a positive
-            // command id; the strict parser must reject the zero sentinel too
-            // so a `follow_up.told` event can never carry a fabricated command.
             if r.command_id.0 == 0 {
                 return Err(invariant_err(kind, "`command_id` must be > 0"));
             }
@@ -160,8 +157,6 @@ fn validate_integrator_started(
     Ok(())
 }
 
-/// Normalize legacy string-encoded integers/booleans into JSON primitives for
-/// [`ControlRecord::from_value_compat`].
 pub(super) fn normalize_legacy_json(value: &Value) -> Value {
     const INT_FIELDS: &[&str] = &[
         "id",

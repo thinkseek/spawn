@@ -1,10 +1,7 @@
 //! The ids an agy transcript names: a backgrounded command's task, a
-//! subagent, a system message's sender, and how a message body is found.
 
 use super::jobs::MAX_JOB_ID;
 
-/// What one agy transcript line opens a job with: the `task id:` a
-/// backgrounded command's step names (`<conversation>/task-<n>`).
 pub(super) fn agy_task_id(text: &str) -> Option<&str> {
     let at = text.find("task id: ")? + "task id: ".len();
     let id = text[at..].split_whitespace().next()?;
@@ -15,8 +12,6 @@ pub(super) fn agy_task_id(text: &str) -> Option<&str> {
     })
 }
 
-/// An agy job or subagent id: letters, digits, `-`, `_` and `/`, at most
-/// [`MAX_JOB_ID`] + 64 characters (a conversation id and a task number).
 pub(super) fn agy_job_id(id: &str) -> Option<&str> {
     (!id.is_empty()
         && id.len() <= MAX_JOB_ID + 64
@@ -26,8 +21,6 @@ pub(super) fn agy_job_id(id: &str) -> Option<&str> {
     .then_some(id)
 }
 
-/// The message body inside a `SYSTEM_MESSAGE` (`content=…` after `sender=…`,
-/// stripping outer `<SYSTEM_MESSAGE>` tags when present).
 pub(super) fn agy_message_body(text: &str) -> &str {
     let mut body = text.trim();
     if let Some(rest) = body.strip_prefix("<SYSTEM_MESSAGE>") {
@@ -49,8 +42,6 @@ fn is_agy_id_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/')
 }
 
-/// Whether `text` contains `id` on identifier token boundaries (so `task-2`
-/// never matches `task-20`).
 pub(super) fn agy_contains_id(text: &str, id: &str) -> bool {
     if id.is_empty() {
         return false;
@@ -76,16 +67,11 @@ pub(super) fn agy_contains_id(text: &str, id: &str) -> bool {
     false
 }
 
-/// The sender a `SYSTEM_MESSAGE` names (`sender=<id>`): a job or a subagent
-/// that reported back. A system message with none (a reminder of the
-/// engine's own) ends nothing.
 pub(super) fn agy_sender(text: &str) -> Option<&str> {
     let at = text.find("sender=")? + "sender=".len();
     agy_job_id(text[at..].split_whitespace().next()?)
 }
 
-/// The subagent a step created: `Created the following subagent:` and the
-/// JSON after it, whose `conversationId` names it.
 pub(super) fn agy_subagent(text: &str) -> Option<String> {
     let at = text.find("Created the following subagent:")?;
     let rest = &text[at..];

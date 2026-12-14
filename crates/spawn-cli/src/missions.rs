@@ -1,14 +1,9 @@
-//! `spawn mission`, `spawn task` and `spawn resident`: the mission layer's
-//! commands (docs/fleet-architecture.md §3.2).
-//!
-//! Humans run them with the owner's login, the supervisor with its own; the
-//! SQL functions behind them decide who may do what (only a human approves a
-//! resident). Every command prints JSON.
-//!
-//! `spawn mission configure` changes only the settings it is given (objective
-//! 027): the database merges them into the mission's row under the append
-//! lock and records the whole result; a setting is cleared only by its own
-//! `--no-<setting>` switch.
+//! `spawn mission`, `spawn task`, and `spawn resident` CLI commands.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use spawn_core::event::ModelProfile;
@@ -17,12 +12,11 @@ use spawn_core::grading::{
     classify_difficulty, route_preset_at, route_with_reprobe,
 };
 use spawn_core::mission::WorkspaceKind;
-use spawn_postgres::Assignment;
+use spawn_core::port::StoreError;
+use spawn_postgres::{Assignment, PostgresStore};
 
 use crate::{Flags, open_store};
 
-/// The usage of `spawn mission`, `spawn task` and `spawn resident`, the only
-/// copy: main's help shows each command its own lines of it.
 pub(crate) const USAGE: &str = "usage:
   spawn mission add --text <mission> [--kind code|media|factory|general] [--source <git repo path or URL>] [<settings>]
   spawn mission configure --id N [<settings>] [<clearing switches>]   (owner only)
@@ -237,20 +231,49 @@ pub(crate) const USAGE: &str = "usage:
   spawn resident approve --name <name>
   spawn resident retire --name <name>";
 
-/// The bound of an owner's hold: `SPAWN_SOURCE_HOLD_SECS`, 3 h by default
-/// (longer than the slowest owner gate, 80 minutes, plus a deploy, and than
-/// the gate's default wall clock, 120 minutes).
 const HOLD_SECS_DEFAULT: i32 = 10_800;
-
-/// The longest bound a hold may have: a day.
 const HOLD_SECS_MAX: i32 = 86_400;
-
-/// The longest reason a hold may give.
 const HOLD_REASON_CHARS: usize = 500;
 
-/// A hold's bound in seconds from `SPAWN_SOURCE_HOLD_SECS` (unset or empty:
-/// the default): a whole number from 1 to [`HOLD_SECS_MAX`]. Any other value
-/// is refused, naming the variable, never replaced by the default.
+const SETTING_FLAGS: [(&str, &str, Option<&str>); 12] = [
+    ("gate", "gate", None),
+    ("accept", "accept", None),
+    ("minutes", "budget", Some("minutes")),
+    ("tool-calls", "budget", Some("tool_calls")),
+    ("daily-usd", "budget", Some("daily_usd")),
+    ("backlog", "objectives", Some("backlog")),
+    ("resident", "objectives", Some("resident")),
+    ("workers", "objectives", Some("workers")),
+    ("features", "objectives", Some("features")),
+    ("model", "objectives", Some("model")),
+    ("placement", "objectives", Some("placement")),
+    ("node-labels", "node_labels", None),
+];
+
+const CLEARING: [(&str, &str, Option<&str>); 11] = [
+    ("no-gate", "gate", None),
+    ("no-budget", "budget", None),
+    ("no-minutes", "budget", Some("minutes")),
+    ("no-tool-calls", "budget", Some("tool_calls")),
+    ("no-daily-usd", "budget", Some("daily_usd")),
+    ("no-objectives", "objectives", None),
+    ("no-workers", "objectives", Some("workers")),
+    ("no-features", "objectives", Some("features")),
+    ("no-model", "objectives", Some("model")),
+    ("no-placement", "objectives", Some("placement")),
+    ("no-node-labels", "node_labels", None),
+];
+
+trait StrErr<T> {
+    fn se(self) -> Result<T, String>;
+}
+
+impl<T, E: std::fmt::Display> StrErr<T> for Result<T, E> {
+    fn se(self) -> Result<T, String> {
+        self.map_err(|e| e.to_string())
+    }
+}
+
 fn hold_bound(text: Option<&str>) -> Result<i32, String> {
     let Some(text) = text else {
         return Ok(HOLD_SECS_DEFAULT);
@@ -266,10 +289,7 @@ fn hold_bound(text: Option<&str>) -> Result<i32, String> {
         })
 }
 
-/// `spawn mission landing --source <source> [--deployed <commit>]`: what
-/// deploy/on-landing.sh decides on (#54; [`spawn_postgres::PostgresStore::main_landing`]),
-/// with the source's main read now.
-fn landing(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+fn landing(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     let source = text(flags, "source")?;
     crate::sources::MissionSource::parse(&source)?;
     let deployed = flags.get("deployed");
@@ -281,7 +301,7 @@ fn landing(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value
     let (_, main) = crate::sources::source_head(&source)?;
     let mut read = store
         .main_landing(&source, &main, deployed.as_deref())
-        .map_err(|error| error.to_string())?;
+        .se()?;
     if let Some(object) = read.as_object_mut() {
         object.insert("source".to_string(), json!(source));
         object.insert("main".to_string(), json!(main));
@@ -289,10 +309,7 @@ fn landing(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value
     Ok(read)
 }
 
-/// `spawn mission deployed --head <commit> --ok true|false --by landing|owner
-/// [--reason <text>]`: how a deploy ended, one `deploy.finished` (the store
-/// checks its shape; `spawn_deploy_record`). Prints `{event}`.
-fn deployed(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+fn deployed(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     let head = text(flags, "head")?;
     if !is_commit(&head) {
         return Err(format!("--head is a full commit id, not '{head}'"));
@@ -310,25 +327,21 @@ fn deployed(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Valu
         .get("reason")
         .unwrap_or_default()
         .chars()
-        .take(500)
+        .take(HOLD_REASON_CHARS)
         .collect();
     let event = store
-        .deploy_record(
-            &json!({"type": "deploy.finished", "ok": ok, "head": head, "by": by,
-                               "reason": reason}),
-        )
-        .map_err(|error| error.to_string())?;
+        .deploy_record(&json!({
+            "type": "deploy.finished", "ok": ok, "head": head, "by": by, "reason": reason
+        }))
+        .se()?;
     Ok(json!({ "event": event }))
 }
 
-/// A full commit id: 40 lowercase hex digits.
 fn is_commit(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// `spawn mission hold --source <source> [--reason <text>]`, its bound from
-/// `SPAWN_SOURCE_HOLD_SECS` ([`hold_bound`]): the hold as printed.
-fn hold(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+fn hold(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     let source = text(flags, "source")?;
     let bound = hold_bound(crate::config::env_value("SPAWN_SOURCE_HOLD_SECS").as_deref())?;
     let reason = flags.get("reason");
@@ -340,39 +353,19 @@ fn hold(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, S
             reason.chars().count()
         ));
     }
-    hold_source(store, &source, bound, reason.as_deref())
-}
-
-/// Hold landings on `source` for `bound` seconds (`spawn mission hold`):
-/// under the integrator's landing lock, so a landing whose push has begun
-/// records its outcome first, the main read here is the one it left, and no
-/// landing starts before the hold is recorded. The hold as printed:
-/// `{hold, source, main, expires_ms, renews}`.
-pub(crate) fn hold_source(
-    store: &spawn_postgres::PostgresStore,
-    source: &str,
-    bound: i32,
-    reason: Option<&str>,
-) -> Result<Value, String> {
-    let lock = store
-        .source_hold_lock(source)
-        .map_err(|error| error.to_string())?;
-    let (_, main) = crate::sources::source_head(source)?;
+    let lock = store.source_hold_lock(&source).se()?;
+    let (_, main) = crate::sources::source_head(&source)?;
     let held = store
-        .source_hold(source, &main, bound, reason)
-        .map_err(|error| error.to_string())?;
+        .source_hold(&source, &main, bound, reason.as_deref())
+        .se()?;
     drop(lock);
     Ok(held)
 }
 
-/// Shell-quote one argument with single quotes. Embedded quotes close the
-/// quoted word, add an escaped quote, and open it again (`'` -> `'\''`).
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// A stage without gate environment bindings: what an operator needs, never
-/// an environment dump.
 fn stage_view(stage: &Value) -> Value {
     json!({
         "stage": stage["stage"],
@@ -395,12 +388,10 @@ fn gate_view(gate: &Value) -> Value {
     })
 }
 
-/// Operator diagnostics for a delivered task: filesystem report status plus
-/// report-blocker facts when the caller's database login permits reading them.
 fn delivered_task_diagnostics(
     task: &Value,
     task_id: i64,
-    root: &std::path::Path,
+    root: &Path,
     found: Option<&crate::deliver::TaskRow>,
     facts: Option<&crate::dispatch::Facts>,
     dispatcher_available: bool,
@@ -415,9 +406,8 @@ fn delivered_task_diagnostics(
         crate::deliver::TaskRow::delivery_key,
     );
     let workspace = root.join(task["agent_id"].as_str().unwrap_or_default());
-    let report = workspace.join(crate::deliver::REPORT);
     let report_fs = json!({
-        "path": report,
+        "path": workspace.join(crate::deliver::REPORT),
         "status": crate::deliver::report_status(&workspace, &key).as_str(),
     });
     if !dispatcher_available {
@@ -432,29 +422,20 @@ fn delivered_task_diagnostics(
             "observation_current": false,
         });
     }
-    let blocker = facts.map_or(
-        Some("no session facts"),
-        crate::dispatch::Facts::report_blocker,
-    );
     json!({
-        "report_blocker": blocker,
+        "report_blocker": facts.map_or(Some("no session facts"), crate::dispatch::Facts::report_blocker),
         "report": report_fs,
-        "turn_ended": facts.map(|facts| facts.turn_ended),
-        "turn_seq": facts.and_then(|facts| facts.turn_seq),
-        "checkpoint": facts.and_then(|facts| facts.checkpoint.as_deref()),
-        "observation": facts.and_then(|facts| facts.observation.as_ref())
-            .map(|observation| observation.state.key()),
-        "observation_current": facts
-            .is_some_and(|facts| facts.current_observation().is_some()),
+        "turn_ended": facts.map(|f| f.turn_ended),
+        "turn_seq": facts.and_then(|f| f.turn_seq),
+        "checkpoint": facts.and_then(|f| f.checkpoint.as_deref()),
+        "observation": facts.and_then(|f| f.observation.as_ref()).map(|o| o.state.key()),
+        "observation_current": facts.is_some_and(|f| f.current_observation().is_some()),
     })
 }
 
-/// One task and the diagnostics appropriate to its state. Every lookup is a
-/// read: in particular a delivered task's report is inspected, never moved,
-/// and no missing workspace path is made.
 fn mission_task_view(
     task: &Value,
-    root: &std::path::Path,
+    root: &Path,
     dispatcher: Option<(&[crate::dispatch::Facts], &crate::deliver::Work)>,
     last_gates: Option<&Value>,
     now_ms: i64,
@@ -468,20 +449,14 @@ fn mission_task_view(
         .map(stage_view)
         .collect();
     let mut view = json!({
-        "id": task["id"],
-        "kind": task["kind"],
-        "agent_id": task["agent_id"],
-        "session_id": task["session_id"],
-        "status": state,
-        "revisions": task["revisions"],
-        "candidate": task["candidate"],
-        "objective": task["objective"],
-        "stages": stages,
+        "id": task["id"], "kind": task["kind"], "agent_id": task["agent_id"],
+        "session_id": task["session_id"], "status": state, "revisions": task["revisions"],
+        "candidate": task["candidate"], "objective": task["objective"], "stages": stages,
     });
-    let found = dispatcher.and_then(|(_, work)| work.tasks.iter().find(|row| row.id == task_id));
+    let found = dispatcher.and_then(|(_, work)| work.tasks.iter().find(|r| r.id == task_id));
     let facts = dispatcher.and_then(|(rows, _)| {
         rows.iter()
-            .find(|facts| Some(facts.session_id.as_str()) == task["session_id"].as_str())
+            .find(|f| Some(f.session_id.as_str()) == task["session_id"].as_str())
     });
     let diagnostics = match state {
         "assigned" | "revise" => match dispatcher {
@@ -503,48 +478,38 @@ fn mission_task_view(
             let latest_landing = stages
                 .iter()
                 .rev()
-                .find(|stage| stage["stage"] == "landed")
+                .find(|s| s["stage"] == "landed")
                 .cloned();
             let latest_gate = match last_gates {
                 Some(gates) => gate_view(gates.get(task_id.to_string()).unwrap_or(&Value::Null)),
                 None => stages
                     .iter()
                     .rev()
-                    .find(|stage| stage["stage"] == "gated")
+                    .find(|s| s["stage"] == "gated")
                     .cloned()
                     .unwrap_or(Value::Null),
             };
             let mut diag = json!({
                 "latest_gate": latest_gate,
-                "landing": {
-                    "candidate": task["candidate"],
-                    "latest": latest_landing,
-                },
+                "landing": { "candidate": task["candidate"], "latest": latest_landing },
             });
-            if last_gates.is_none()
-                && let Some(object) = diag.as_object_mut()
-            {
-                object.insert(
-                    "gate_details_unavailable".to_string(),
-                    json!("restricted login"),
-                );
+            if last_gates.is_none() {
+                diag["gate_details_unavailable"] = json!("restricted login");
             }
             Some(diag)
         }
         _ => None,
     };
-    if let (Some(diagnostics), Some(object)) = (diagnostics, view.as_object_mut()) {
-        object.insert("diagnostics".to_string(), diagnostics);
+    if let Some(diagnostics) = diagnostics {
+        view["diagnostics"] = diagnostics;
     }
     view
 }
 
-/// The read-only operator projection. `runner` is resolved by the caller from
-/// `SPAWN_GATE`; this function never reads the process environment.
 fn mission_view(
     mission: &Value,
-    root: &std::path::Path,
-    runner: &std::path::Path,
+    root: &Path,
+    runner: &Path,
     dispatcher: Option<(&[crate::dispatch::Facts], &crate::deliver::Work)>,
     last_gates: Option<&Value>,
     now_ms: i64,
@@ -554,22 +519,21 @@ fn mission_view(
         .as_array()
         .and_then(|sources| sources.first())
         .and_then(Value::as_str);
-    let mirror = crate::sources::mirror_path(root, resolved).map_err(|error| error.to_string())?;
+    let mirror = crate::sources::mirror_path(root, resolved).se()?;
     let scenarios = mission["gate"].as_str();
     let backlog = mission["objectives"]["backlog"].as_str();
     let landing_kind = match resolved {
         None => "scratch",
-        Some(source) if source.starts_with('/') && !source.contains("://") => "host-path",
+        Some(s) if s.starts_with('/') && !s.contains("://") => "host-path",
         Some(_) => "remote",
     };
     let tasks: Vec<Value> = mission["tasks"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|task| mission_task_view(task, root, dispatcher, last_gates, now_ms))
+        .map(|t| mission_task_view(t, root, dispatcher, last_gates, now_ms))
         .collect();
     let quoted_mirror = shell_quote(&mirror.to_string_lossy());
-    let quoted_runner = shell_quote(&runner.to_string_lossy());
     let (workspace_kind, _) =
         WorkspaceKind::parse_mission_text(mission["text"].as_str().unwrap_or_default());
     let profile = workspace_kind.profile();
@@ -578,90 +542,77 @@ fn mission_view(
         format!("git --git-dir {quoted_mirror} log -1 --oneline refs/heads/main"),
     ];
     if profile.expects_code_gate || scenarios.is_some() {
+        let quoted_runner = shell_quote(&runner.to_string_lossy());
         checks.push(format!(
             "test -f {quoted_runner} && test -r {quoted_runner}"
         ));
     }
     if let Some(source) = resolved {
+        let q = shell_quote(source);
         checks.push(format!(
-            "git ls-remote --symref -- {} HEAD refs/heads/main",
-            shell_quote(source)
+            "git ls-remote --symref -- {q} HEAD refs/heads/main"
         ));
-        checks.push(format!(
-            "spawn mission landing --source {}",
-            shell_quote(source)
-        ));
+        checks.push(format!("spawn mission landing --source {q}"));
     }
-    if let Some(directory) = scenarios {
-        checks.push(format!("test -d {}", shell_quote(directory)));
+    for dir in [scenarios, backlog].into_iter().flatten() {
+        checks.push(format!("test -d {}", shell_quote(dir)));
     }
-    if let Some(directory) = backlog {
-        checks.push(format!("test -d {}", shell_quote(directory)));
-    }
-    checks.extend(tasks.iter().filter_map(|task| {
-        let open = matches!(
-            task["status"].as_str(),
-            Some("assigned" | "revise" | "delivered" | "reported" | "accepted" | "landing")
-        );
-        open.then(|| {
-            format!(
-                "spawn task stages --id {}",
-                task["id"].as_i64().unwrap_or(0)
-            )
-        })
-    }));
+    checks.extend(
+        tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t["status"].as_str(),
+                    Some("assigned" | "revise" | "delivered" | "reported" | "accepted" | "landing")
+                )
+            })
+            .map(|t| format!("spawn task stages --id {}", t["id"].as_i64().unwrap_or(0))),
+    );
     Ok(json!({
         "mission": mission["id"],
         "state": mission["state"],
-        "workspace": {
-            "kind": workspace_kind.as_str(),
-            "summary": profile.summary,
-        },
-        "source": {"configured": configured, "resolved": resolved},
+        "workspace": { "kind": workspace_kind.as_str(), "summary": profile.summary },
+        "source": { "configured": configured, "resolved": resolved },
         "workspace_root": root,
-        "mirror": {"path": mirror, "exists": mirror.exists()},
-        // The integrator pushes to the source itself, never to this mirror.
-        "landing_repo": {"target": resolved, "kind": landing_kind},
+        "mirror": { "path": mirror, "exists": mirror.exists() },
+        "landing_repo": { "target": resolved, "kind": landing_kind },
         "gate": {
             "scenarios_dir": scenarios,
-            "exists": scenarios.is_some_and(|path| std::path::Path::new(path).is_dir()),
+            "exists": scenarios.is_some_and(|p| Path::new(p).is_dir()),
             "runner": runner,
             "expects_code_gate": profile.expects_code_gate,
             "hint": profile.gate_hint,
         },
         "backlog": {
             "directory": backlog,
-            "exists": backlog.is_some_and(|path| std::path::Path::new(path).is_dir()),
+            "exists": backlog.is_some_and(|p| Path::new(p).is_dir()),
         },
         "tasks": tasks,
         "checks": checks,
     }))
 }
 
-/// `spawn mission show --id N [--root <dir>]`: the source and filesystem an
-/// operator actually needs to inspect, plus the dispatcher's own per-task
-/// blockers. Direct id lookup keeps missions beyond `mission list`'s window
-/// visible. No mirror is ensured and no filesystem object is created.
-fn show(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+fn show(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     use spawn_core::time::{Clock, SystemClock};
     let id = id(flags, "id")?;
     let root = crate::config::workspace_root(flags)
         .ok_or_else(|| "--root or SPAWN_WORKSPACE_ROOT is required".to_string())?;
     let runner = std::path::absolute(crate::env_or("SPAWN_GATE", "scripts/rsi/gate.sh"))
-        .map_err(|error| format!("SPAWN_GATE: {error}"))?;
+        .map_err(|e| format!("SPAWN_GATE: {e}"))?;
     let mission = store
         .mission_by_id(id)
-        .map_err(|error| error.to_string())?
+        .se()?
         .ok_or_else(|| format!("mission #{id} not found"))?;
     let dispatcher = crate::dispatch::load_if_permitted(store, crate::deliver::Waits::default())?;
     let last_gates = match store.last_gates() {
         Ok(gates) => Some(gates),
-        Err(spawn_core::port::StoreError::Rejected(_)) => None,
+        Err(StoreError::Rejected(_)) => None,
         Err(error) => return Err(error.to_string()),
     };
+    let root_path = Path::new(&root);
     let mut view = mission_view(
         &mission,
-        std::path::Path::new(&root),
+        root_path,
         &runner,
         dispatcher
             .as_ref()
@@ -669,8 +620,7 @@ fn show(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, S
         last_gates.as_ref(),
         Clock::now(&SystemClock).0,
     )?;
-    // Read, never written: no root made, no probe tried (a read command).
-    view["workspace_backend"] = crate::config::WorkspaceSettings::peek(std::path::Path::new(&root));
+    view["workspace_backend"] = crate::config::WorkspaceSettings::peek(root_path);
     if let Ok(audit) = store.dispatch_audit_list(Some(id), None, 20) {
         view["dispatch_admission_audit"] = json!(audit);
     }
@@ -685,9 +635,7 @@ fn print(value: &Value) {
 }
 
 fn id(flags: &Flags, name: &str) -> Result<i64, String> {
-    let text = flags
-        .get(name)
-        .ok_or_else(|| format!("--{name} is required\n{USAGE}"))?;
+    let text = text(flags, name)?;
     text.parse()
         .map_err(|_| format!("--{name} must be a number, not {text}"))
 }
@@ -698,23 +646,19 @@ fn text(flags: &Flags, name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("--{name} is required\n{USAGE}"))
 }
 
-/// Resolve `--<value_flag> <text|->` or `--<file_flag> <path>`, refusing
-/// conflicting flags and empty or whitespace-only text.
 fn resolve_text_or_file(
     flags: &Flags,
     value_flag: &str,
     file_flag: &str,
     stdin: &mut impl std::io::BufRead,
 ) -> Result<String, String> {
-    let inline = flags.get(value_flag);
-    let path = flags.get(file_flag);
-    match (inline, path) {
+    match (flags.get(value_flag), flags.get(file_flag)) {
         (Some(_), Some(_)) => Err(format!(
             "use either --{value_flag} or --{file_flag}, not both\n{USAGE}"
         )),
         (None, Some(path)) => {
             let content = std::fs::read_to_string(&path)
-                .map_err(|error| format!("read --{file_flag} {path}: {error}"))?;
+                .map_err(|e| format!("read --{file_flag} {path}: {e}"))?;
             if content.trim().is_empty() {
                 return Err(format!("{value_flag} file {path} is empty"));
             }
@@ -724,25 +668,22 @@ fn resolve_text_or_file(
             let mut content = String::new();
             stdin
                 .read_to_string(&mut content)
-                .map_err(|error| format!("read --{value_flag} - from stdin: {error}"))?;
+                .map_err(|e| format!("read --{value_flag} - from stdin: {e}"))?;
             if content.trim().is_empty() {
                 return Err(format!("--{value_flag} - read empty input from stdin"));
             }
             Ok(content)
         }
-        (Some(text), None) => {
-            if text.trim().is_empty() {
-                return Err(format!("--{value_flag} must not be empty"));
-            }
-            Ok(text)
+        (Some(text), None) if text.trim().is_empty() => {
+            Err(format!("--{value_flag} must not be empty"))
         }
+        (Some(text), None) => Ok(text),
         (None, None) => Err(format!(
             "--{value_flag} <text|-> or --{file_flag} <path> is required\n{USAGE}"
         )),
     }
 }
 
-/// Optional variant of [`resolve_text_or_file`] for flags like `--reason`.
 fn resolve_optional_text_or_file(
     flags: &Flags,
     value_flag: &str,
@@ -755,8 +696,6 @@ fn resolve_optional_text_or_file(
     resolve_text_or_file(flags, value_flag, file_flag, stdin).map(Some)
 }
 
-/// The `--revision` of the report a review judged, if named: without it,
-/// the report as it is now.
 fn revision(flags: &Flags) -> Result<Option<i32>, String> {
     flags
         .get("revision")
@@ -767,28 +706,32 @@ fn revision(flags: &Flags) -> Result<Option<i32>, String> {
         .transpose()
 }
 
-/// The `--model` profile a task runs on, `default` when unset.
+fn parse_model_opt(flags: &Flags) -> Result<Option<ModelProfile>, String> {
+    flags
+        .get("model")
+        .map(|text| {
+            ModelProfile::parse(&text)
+                .ok_or_else(|| format!("--model is default or cheap, not {text}\n{USAGE}"))
+        })
+        .transpose()
+}
+
 fn model(flags: &Flags) -> Result<ModelProfile, String> {
-    let Some(text) = flags.get("model") else {
-        return Ok(ModelProfile::Default);
-    };
-    ModelProfile::parse(&text)
-        .ok_or_else(|| format!("--model is default or cheap, not {text}\n{USAGE}"))
+    Ok(parse_model_opt(flags)?.unwrap_or(ModelProfile::Default))
 }
 
 fn direct_engine(flags: &Flags) -> Result<Option<String>, String> {
     let Some(raw) = flags.get("engine") else {
         return Ok(None);
     };
-    let trimmed = raw.trim();
     let known = spawn_core::driver::drivers()
         .iter()
-        .map(|driver| driver.id())
+        .map(|d| d.id())
         .collect::<Vec<_>>()
         .join(", ");
-    let known_driver = spawn_core::driver::driver(trimmed)
+    let driver = spawn_core::driver::driver(raw.trim())
         .ok_or_else(|| format!("--engine must be a registered engine ({known}), not {raw:?}"))?;
-    Ok(Some(known_driver.id().to_string()))
+    Ok(Some(driver.id().to_string()))
 }
 
 fn direct_model_label(flags: &Flags, engine: Option<&str>) -> Result<Option<String>, String> {
@@ -801,25 +744,19 @@ fn direct_model_label(flags: &Flags, engine: Option<&str>) -> Result<Option<Stri
             "--model-label {raw:?} is not a valid engine model label"
         ));
     }
-    if engine == Some(spawn_core::driver::DEFAULT) {
-        return Err("claude uses --model default|cheap and takes no --model-label".to_string());
+    match engine {
+        Some(e) if e == spawn_core::driver::DEFAULT => {
+            Err("claude uses --model default|cheap and takes no --model-label".to_string())
+        }
+        None => Err("--model-label requires --engine (e.g. --engine agy)".to_string()),
+        Some(_) => Ok(Some(trimmed.to_string())),
     }
-    if engine.is_none() {
-        return Err("--model-label requires --engine (e.g. --engine agy)".to_string());
-    }
-    Ok(Some(trimmed.to_string()))
 }
 
-/// How `spawn task assign` places a task (docs/agent-grading.md,
-/// "Assigning").
 enum Placement {
-    /// As before agent grading: on `--model` (`default` unless given).
-    /// `fallback`: why an unflagged ephemeral assignment did not route
-    /// through a catalog that holds presets.
-    Model { fallback: Option<String> },
-    /// Through the grading catalog; with the difficulty classifier's
-    /// decision when the assigner named neither a difficulty nor a preset,
-    /// and the resource-routing explanation when `--policy` was given.
+    Model {
+        fallback: Option<String>,
+    },
     Routed(
         RoutingDecision,
         Option<DifficultyClassification>,
@@ -827,25 +764,16 @@ enum Placement {
     ),
 }
 
-/// `spawn task assign`: through the grading catalog when [`placement`]
-/// says so, else exactly as before agent grading. Prints the task and its
-/// model (routed: its difficulty, preset and the preset's grade; fallen
-/// back: why, as `routing_fallback`, also said on stderr).
-pub(crate) fn assign(
-    store: &spawn_postgres::PostgresStore,
-    flags: &Flags,
-) -> Result<Value, String> {
+pub(crate) fn assign(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     let stdin = std::io::stdin();
     let mut lock = stdin.lock();
     assign_with_reader(store, flags, &mut lock)
 }
 
-/// [`assign`], the task written by `place` (`spawn task assign
-/// --contract-file`: in one transaction with its contract).
 pub(crate) fn assign_placing(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     flags: &Flags,
-    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, spawn_core::port::StoreError>,
+    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, StoreError>,
 ) -> Result<Value, String> {
     let stdin = std::io::stdin();
     let mut lock = stdin.lock();
@@ -859,7 +787,7 @@ pub(crate) fn assign_placing(
 }
 
 pub(crate) fn assign_with_reader(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     flags: &Flags,
     reader: &mut impl std::io::BufRead,
 ) -> Result<Value, String> {
@@ -867,7 +795,7 @@ pub(crate) fn assign_with_reader(
 }
 
 pub(crate) fn assign_with_options(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     flags: &Flags,
     reader: &mut impl std::io::BufRead,
     reprobe_interval_ms: i64,
@@ -881,18 +809,12 @@ pub(crate) fn assign_with_options(
     )
 }
 
-/// [`assign_with_options`], the task written by `place`, run where
-/// `--placement` says (`local` or `remote`, over its mission's
-/// `objectives.placement`; the store refuses a resident or, for `remote`, a
-/// mission without a source). The supervisor may place its task on a node:
-/// the integrator dispatches it with the owner's credentials, and nothing of
-/// the integrator's settings is read here.
 fn assign_placed(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     flags: &Flags,
     reader: &mut impl std::io::BufRead,
     reprobe_interval_ms: i64,
-    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, spawn_core::port::StoreError>,
+    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, StoreError>,
 ) -> Result<Value, String> {
     let placement = flags.get("placement");
     let mut answer = assign_routed(
@@ -913,16 +835,13 @@ fn assign_placed(
     Ok(answer)
 }
 
-/// [`assign_placed`] past its placement: the task routed and written by
-/// `place`.
 fn assign_routed(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     flags: &Flags,
     reader: &mut impl std::io::BufRead,
     reprobe_interval_ms: i64,
-    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, spawn_core::port::StoreError>,
+    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, StoreError>,
 ) -> Result<Value, String> {
-    let err = |error: spawn_core::port::StoreError| error.to_string();
     let brief = resolve_text_or_file(flags, "brief", "brief-file", reader)?;
     let target = || -> Result<(i64, String, String), String> {
         Ok((
@@ -934,9 +853,9 @@ fn assign_routed(
     let direct_engine = direct_engine(flags)?;
     let direct_label = direct_model_label(flags, direct_engine.as_deref())?;
     if direct_engine.is_some() || direct_label.is_some() {
-        if flags.get("difficulty").is_some()
-            || flags.get("preset").is_some()
-            || flags.get("policy").is_some()
+        if ["difficulty", "preset", "policy"]
+            .into_iter()
+            .any(|k| flags.get(k).is_some())
         {
             return Err(
                 "--engine / --model-label bypasses the grading catalog: do not combine with \
@@ -953,7 +872,7 @@ fn assign_routed(
             model_label: direct_label.as_deref(),
             ..Assignment::new(mission, &kind, &worker, &brief, model.as_str())
         })
-        .map_err(err)?;
+        .se()?;
         let mut answer = json!({ "task": task, "model": model.as_str() });
         if let Some(engine) = direct_engine {
             answer["engine"] = json!(engine);
@@ -965,9 +884,7 @@ fn assign_routed(
     }
     let (decision, classified, explanation) =
         match placement(store, flags, &brief, reprobe_interval_ms)? {
-            Placement::Routed(decision, classified, explanation) => {
-                (decision, classified, explanation)
-            }
+            Placement::Routed(d, c, e) => (d, c, e),
             Placement::Model { fallback } => {
                 let model = model(flags)?;
                 let (mission, kind, worker) = target()?;
@@ -976,7 +893,7 @@ fn assign_routed(
                     pin: flags.switch("pin"),
                     ..Assignment::new(mission, &kind, &worker, &brief, model.as_str())
                 })
-                .map_err(err)?;
+                .se()?;
                 let mut answer = json!({ "task": task, "model": model.as_str() });
                 if let Some(why) = fallback {
                     eprintln!("spawn: agent grading: task {task}: {why}");
@@ -987,7 +904,7 @@ fn assign_routed(
         };
     let classification = classified
         .as_ref()
-        .map(|classified| crate::grading::classification_record(classified, &decision));
+        .map(|c| crate::grading::classification_record(c, &decision));
     let (mission, kind, worker) = target()?;
     let task = place(&Assignment {
         again: flags.switch("again"),
@@ -1003,7 +920,7 @@ fn assign_routed(
             decision.model_profile.as_str(),
         )
     })
-    .map_err(err)?;
+    .se()?;
     let answer = routed_assign_answer(
         task,
         &decision,
@@ -1031,17 +948,17 @@ fn routed_assign_answer(
         "preset_id": decision.preset_id,
         "preset_grade": decision.preset_grade
     });
-    if let Some(engine_label) = &decision.engine_label {
-        answer["engine_label"] = json!(engine_label);
+    if let Some(val) = &decision.engine_label {
+        answer["engine_label"] = json!(val);
     }
-    if let Some(model_label) = &decision.model_label {
-        answer["model_label"] = json!(model_label);
+    if let Some(val) = &decision.model_label {
+        answer["model_label"] = json!(val);
     }
-    if let Some(profile) = &decision.execution_profile {
-        answer["execution_profile"] = json!(profile);
+    if let Some(val) = &decision.execution_profile {
+        answer["execution_profile"] = json!(val);
     }
-    if let (Some(classified), Some(record)) = (classified, classification)
-        && classified.has_signal()
+    if let (Some(c), Some(record)) = (classified, classification)
+        && c.has_signal()
     {
         answer["classification"] = record;
     }
@@ -1055,25 +972,8 @@ fn routed_assign_answer(
     answer
 }
 
-/// Where `spawn task assign` places a task (docs/agent-grading.md,
-/// "Assigning"):
-///
-/// - `--model`: on it, as before; refused with `--difficulty` or
-///   `--preset`.
-/// - `--difficulty` or `--preset`: through the catalog, strictly: a catalog
-///   that cannot take the task is an error.
-/// - neither, `--kind resident`: on `--model default`, as before, so the
-///   catalog never moves a resident between model profiles task by task.
-/// - neither, an ephemeral task: its difficulty classified from its brief
-///   ([`classify_difficulty`]) and routed through the catalog at it when
-///   some routable preset is graded for it, else at `l2` when some is
-///   graded `l2` or above, with the anti-starvation re-probe
-///   ([`route_with_reprobe`]); otherwise on `--model default`, as before,
-///   and when the catalog holds presets, saying why. An unflagged
-///   assignment (the supervisor's) is never stopped by what the catalog
-///   holds.
 fn placement(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     flags: &Flags,
     brief: &str,
     reprobe_interval_ms: i64,
@@ -1107,8 +1007,8 @@ fn placement(
         return Ok(Placement::Model { fallback: None });
     }
     if let Some(policy) = policy {
-        let (target_difficulty, classified) = if let Some(explicit_diff) = difficulty {
-            (explicit_diff, None)
+        let (target_difficulty, classified) = if let Some(d) = difficulty {
+            (d, None)
         } else {
             let c = classify_difficulty(brief);
             (c.difficulty, Some(c))
@@ -1131,7 +1031,7 @@ fn placement(
         return Ok(Placement::Model { fallback: None });
     }
     if explicit {
-        let catalog = store.grading_catalog().map_err(|error| error.to_string())?;
+        let catalog = store.grading_catalog().se()?;
         return route_preset_at(
             difficulty.unwrap_or_default(),
             0,
@@ -1140,41 +1040,23 @@ fn placement(
             crate::grading::now_ms(),
         )
         .map(|decision| Placement::Routed(decision, None, None))
-        .map_err(|error| format!("agent grading: {error}"));
+        .map_err(|e| format!("agent grading: {e}"));
     }
     Ok(
         match route_unflagged_with_reprobe(store, brief, "--model default", reprobe_interval_ms)? {
-            CatalogRoute::Routed(decision, classified) => {
-                Placement::Routed(decision, Some(classified), None)
-            }
+            CatalogRoute::Routed(d, c) => Placement::Routed(d, Some(c), None),
             CatalogRoute::Unrouted { fallback } => Placement::Model { fallback },
         },
     )
 }
 
-/// Where agent grading places a task its assigner named neither a
-/// difficulty nor a preset for ([`route_unflagged`]).
 pub(crate) enum CatalogRoute {
-    /// Through the catalog, with the classifier's decision on its text.
     Routed(RoutingDecision, DifficultyClassification),
-    /// Not through the catalog, as before agent grading. `fallback`: why,
-    /// when the catalog holds presets (none when it is empty: nothing to
-    /// say).
     Unrouted { fallback: Option<String> },
 }
 
-/// The route of an unflagged task (`spawn task assign` without
-/// `--difficulty`, `--preset` or `--model` for an ephemeral worker, and
-/// every objective the integrator assigns, `crate::objectives`), the one
-/// rule for both: its difficulty classified from `text`
-/// ([`classify_difficulty`]) and routed through the catalog at it when
-/// some routable preset is graded for it, else at `l2` when some is graded
-/// `l2` or above, with the anti-starvation re-probe
-/// ([`route_with_reprobe`]); otherwise unrouted, on `unrouted_as` (what the
-/// fallback reason names it), and when the catalog holds presets, saying
-/// why. An empty catalog is never an error.
 pub(crate) fn route_unflagged(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     text: &str,
     unrouted_as: &str,
 ) -> Result<CatalogRoute, String> {
@@ -1187,12 +1069,12 @@ pub(crate) fn route_unflagged(
 }
 
 fn route_unflagged_with_reprobe(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     text: &str,
     unrouted_as: &str,
     reprobe_interval_ms: i64,
 ) -> Result<CatalogRoute, String> {
-    let catalog = store.grading_catalog().map_err(|error| error.to_string())?;
+    let catalog = store.grading_catalog().se()?;
     if catalog.is_empty() {
         return Ok(CatalogRoute::Unrouted { fallback: None });
     }
@@ -1219,9 +1101,7 @@ fn route_unflagged_with_reprobe(
             fallback: Some(reason),
         });
     };
-    let activity = store
-        .grading_activity()
-        .map_err(|error| error.to_string())?;
+    let activity = store.grading_activity().se()?;
     route_with_reprobe(
         target,
         &catalog,
@@ -1230,20 +1110,16 @@ fn route_unflagged_with_reprobe(
         reprobe_interval_ms,
     )
     .map(|decision| CatalogRoute::Routed(decision, classified))
-    .map_err(|error| format!("agent grading: {error}"))
+    .map_err(|e| format!("agent grading: {e}"))
 }
 
-/// What a routed assignment says of its route on stderr (`subject`: `task
-/// 7`, ...): the classifier's rationale when it found a signal, and a
-/// re-probe when it is one. Shared by `spawn task assign` and the
-/// integrator's objective assignment.
 pub(crate) fn route_notes(
     subject: &str,
     decision: &RoutingDecision,
     classified: Option<&DifficultyClassification>,
 ) -> Vec<String> {
     let mut notes = Vec::new();
-    if let Some(classified) = classified.filter(|classified| classified.has_signal()) {
+    if let Some(classified) = classified.filter(|c| c.has_signal()) {
         notes.push(format!("{subject}: classified {}", classified.rationale()));
     }
     if decision.reprobe {
@@ -1255,39 +1131,29 @@ pub(crate) fn route_notes(
     notes
 }
 
-/// `spawn task accept`: attribute the reviewer, attach a cryptographic Ed25519
-/// attestation when `--signing-key` / `SPAWN_REVIEW_SIGNING_KEY_FILE` is provided,
-/// and bind the acceptance to the task's latest sealed handoff digest.
-fn accept(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+fn accept(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     let task = id(flags, "id")?;
     let rev = revision(flags)?;
-    let by = flags
-        .get("by")
-        .or_else(|| crate::config::env_value("USER"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let key_path = flags
-        .get("signing-key")
-        .or_else(|| crate::config::env_value("SPAWN_REVIEW_SIGNING_KEY_FILE"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let cas_dir = flags.get("cas-dir");
-    if let Some(key_path) = key_path {
+    let opt_env = |flag: &str, env: &str| {
+        flags
+            .get(flag)
+            .or_else(|| crate::config::env_value(env))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let by = opt_env("by", "USER");
+    if let Some(key_path) = opt_env("signing-key", "SPAWN_REVIEW_SIGNING_KEY_FILE") {
         let reviewer = by.ok_or("--by NAME is required when USER is unset")?;
         return accept_signed(
             store,
             task,
             rev,
             &reviewer,
-            std::path::Path::new(&key_path),
-            cas_dir.as_deref(),
+            Path::new(&key_path),
+            flags.get("cas-dir").as_deref(),
         );
     }
-    if store
-        .task_contract_held(task)
-        .map_err(|error| error.to_string())?
-        .is_some()
-    {
+    if store.task_contract_held(task).se()?.is_some() {
         return Err(format!(
             "contracted task {task} requires --signing-key or SPAWN_REVIEW_SIGNING_KEY_FILE"
         ));
@@ -1311,67 +1177,11 @@ fn accept(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value,
                         attestation_signature: None,
                     },
                 )
-                .map_err(|error| error.to_string())?;
+                .se()?;
         }
-        None => store
-            .task_review(task, true, "", rev)
-            .map_err(|error| error.to_string())?,
+        None => store.task_review(task, true, "", rev).se()?,
     }
     Ok(json!({ "task": task, "accepted": true }))
-}
-
-fn encode_review_statement_bytes(
-    ctx: &spawn_postgres::TaskSigningContext,
-    reviewer: &str,
-    evidence_digest: spawn_core::coord::Sha256,
-    merkle_changes: &[spawn_core::coord::MerkleFileChange],
-    use_dual_review: bool,
-) -> Result<Vec<u8>, String> {
-    use spawn_core::coord::{
-        AttestationKind, AttestationStatement, BaseRef, ResultMerge, ReviewAttestationStatement,
-        Text, attestation_statement_bytes, merkle_changes_digest,
-        review_attestation_statement_bytes,
-    };
-
-    let producer = Text::new(&ctx.producer)
-        .map_err(|error| format!("producer identity {:?}: {error}", ctx.producer))?;
-    let reviewer_text =
-        Text::new(reviewer).map_err(|error| format!("reviewer identity {reviewer:?}: {error}"))?;
-    let handoff_ref = BaseRef {
-        commit: ctx.handoff.commit.clone(),
-        snapshot: ctx.handoff_snapshot,
-    };
-    if use_dual_review {
-        let statement = ReviewAttestationStatement {
-            contract: ctx.held.digest,
-            handoff: ctx.handoff_digest,
-            producer,
-            handoff_ref,
-            acceptance: ctx.held.contract.acceptance.clone(),
-            reviewer: reviewer_text,
-            evidence_digest,
-        };
-        return review_attestation_statement_bytes(&statement).map_err(|error| error.to_string());
-    }
-    let result_merge = if ctx.handoff_base == ctx.held.contract.base {
-        ResultMerge::Direct {}
-    } else {
-        ResultMerge::Rebased {
-            judged_base: ctx.handoff_base.clone(),
-        }
-    };
-    let statement = AttestationStatement {
-        contract: ctx.held.digest,
-        handoff: ctx.handoff_digest,
-        producer,
-        result: handoff_ref,
-        result_merge,
-        acceptance: ctx.held.contract.acceptance.clone(),
-        merkle_changes_digest: merkle_changes_digest(merkle_changes),
-        signer: reviewer_text,
-        kind: AttestationKind::Review { evidence_digest },
-    };
-    attestation_statement_bytes(&statement).map_err(|error| error.to_string())
 }
 
 fn sign_review_attestation(
@@ -1381,7 +1191,11 @@ fn sign_review_attestation(
     key: &spawn_node_proto::SigningKey,
     cas_dir: Option<&str>,
 ) -> Result<(String, String), String> {
-    use spawn_core::coord::Acceptance;
+    use spawn_core::coord::{
+        Acceptance, AttestationKind, AttestationStatement, BaseRef, ResultMerge,
+        ReviewAttestationStatement, Text, attestation_statement_bytes, merkle_changes_digest,
+        review_attestation_statement_bytes,
+    };
 
     if reviewer.trim().eq_ignore_ascii_case(ctx.producer.trim()) {
         return Err(format!(
@@ -1389,23 +1203,19 @@ fn sign_review_attestation(
             ctx.producer
         ));
     }
-    let has_review = ctx
-        .held
-        .contract
-        .acceptance
+    let acceptance = &ctx.held.contract.acceptance;
+    if !acceptance
         .iter()
-        .any(|item| matches!(item, Acceptance::Review {}));
-    if !has_review {
+        .any(|i| matches!(i, Acceptance::Review {}))
+    {
         return Err(format!(
             "task {task} contract has no Review acceptance criterion"
         ));
     }
-    let has_machine = ctx
-        .held
-        .contract
-        .acceptance
-        .iter()
-        .any(|item| !matches!(item, Acceptance::Review {}));
+    let use_dual = ctx.has_mission_gate
+        || acceptance
+            .iter()
+            .any(|i| !matches!(i, Acceptance::Review {}));
     let cas_root = crate::coord_store::cas::ContextCas::locate(cas_dir)?;
     let cas = crate::coord_store::keys::open_existing_d6_cas(&cas_root)?;
     let merkle_changes = crate::coord_store::keys::compute_d6_merkle_changes(
@@ -1413,10 +1223,7 @@ fn sign_review_attestation(
         &ctx.handoff_base_tree,
         &ctx.handoff_tree,
     )?;
-    let merkle_paths: std::collections::BTreeSet<spawn_core::coord::RepoPath> = merkle_changes
-        .iter()
-        .map(|change| change.path().clone())
-        .collect();
+    let merkle_paths: BTreeSet<_> = merkle_changes.iter().map(|c| c.path().clone()).collect();
     if merkle_paths != ctx.handoff.touched {
         return Err(format!(
             "task {task} D6 Merkle diff paths do not match sealed handoff.touched"
@@ -1424,32 +1231,58 @@ fn sign_review_attestation(
     }
     let handoff_str = ctx.handoff_digest.to_string();
     let pre_sig = json!({
-        "type": "task.reviewed",
-        "id": task,
-        "accepted": true,
-        "note": "",
-        "revision": ctx.revisions,
-        "by": reviewer,
-        "handoff_digest": handoff_str,
+        "type": "task.reviewed", "id": task, "accepted": true, "note": "",
+        "revision": ctx.revisions, "by": reviewer, "handoff_digest": handoff_str,
     });
-    let evidence_digest = spawn_postgres::evidence_record_digest("task.reviewed", &pre_sig)
-        .map_err(|error| error.to_string())?;
-    let msg = encode_review_statement_bytes(
-        ctx,
-        reviewer,
-        evidence_digest,
-        &merkle_changes,
-        has_machine || ctx.has_mission_gate,
-    )?;
+    let evidence_digest = spawn_postgres::evidence_record_digest("task.reviewed", &pre_sig).se()?;
+    let producer = Text::new(&ctx.producer)
+        .map_err(|e| format!("producer identity {:?}: {e}", ctx.producer))?;
+    let reviewer_text =
+        Text::new(reviewer).map_err(|e| format!("reviewer identity {reviewer:?}: {e}"))?;
+    let handoff_ref = BaseRef {
+        commit: ctx.handoff.commit.clone(),
+        snapshot: ctx.handoff_snapshot,
+    };
+    let msg = if use_dual {
+        review_attestation_statement_bytes(&ReviewAttestationStatement {
+            contract: ctx.held.digest,
+            handoff: ctx.handoff_digest,
+            producer,
+            handoff_ref,
+            acceptance: acceptance.clone(),
+            reviewer: reviewer_text,
+            evidence_digest,
+        })
+    } else {
+        let result_merge = if ctx.handoff_base == ctx.held.contract.base {
+            ResultMerge::Direct {}
+        } else {
+            ResultMerge::Rebased {
+                judged_base: ctx.handoff_base.clone(),
+            }
+        };
+        attestation_statement_bytes(&AttestationStatement {
+            contract: ctx.held.digest,
+            handoff: ctx.handoff_digest,
+            producer,
+            result: handoff_ref,
+            result_merge,
+            acceptance: acceptance.clone(),
+            merkle_changes_digest: merkle_changes_digest(&merkle_changes),
+            signer: reviewer_text,
+            kind: AttestationKind::Review { evidence_digest },
+        })
+    }
+    .se()?;
     Ok((handoff_str, key.sign_b64u(&msg)))
 }
 
 fn accept_signed(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     task: i64,
     rev: Option<i32>,
     reviewer: &str,
-    key_path: &std::path::Path,
+    key_path: &Path,
     cas_dir: Option<&str>,
 ) -> Result<Value, String> {
     if reviewer.trim().is_empty() {
@@ -1458,7 +1291,7 @@ fn accept_signed(
     let key = crate::coord_store::keys::load_signing_key(key_path)?;
     let ctx = store
         .task_signing_context(task)
-        .map_err(|error| error.to_string())?
+        .se()?
         .ok_or_else(|| format!("task {task} has no contract or sealed handoff to sign"))?;
     if rev.is_some_and(|given| given != ctx.revisions) {
         return Err(format!(
@@ -1480,21 +1313,15 @@ fn accept_signed(
                 attestation_signature: Some(&sig),
             },
         )
-        .map_err(|error| error.to_string())?;
+        .se()?;
     Ok(json!({ "task": task, "accepted": true, "by": reviewer }))
 }
 
-/// `spawn task reject`: send the task back, rerouting its rework when it
-/// steps up past its preset ([`rework_reroute`]) in the same statement.
-pub(crate) fn reject(
-    store: &spawn_postgres::PostgresStore,
-    flags: &Flags,
-) -> Result<Value, String> {
-    let err = |error: spawn_core::port::StoreError| error.to_string();
+pub(crate) fn reject(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     let task = id(flags, "id")?;
     let note = text(flags, "note")?;
-    let revision = revision(flags)?;
-    let reroute = rework_reroute(store, task)?;
+    let rev = revision(flags)?;
+    let reroute = quality_reroute(store, task, &["reported"])?;
     if let Some(ReworkReroute {
         route: Ok(decision),
         revision: next,
@@ -1505,16 +1332,14 @@ pub(crate) fn reject(
             .task_reject_rerouted(
                 task,
                 &note,
-                revision,
+                rev,
                 &decision.preset_id,
                 *next,
                 decision.routed_difficulty,
             )
-            .map_err(err)?;
+            .se()?;
         let mut answer = json!({ "task": task, "sent_back": true, "rerouted": rerouted });
         if decision.model_profile.as_str() == model {
-            // Phase 1 runs a worker on its ModelProfile alone: the record
-            // moves the task's preset, and the worker runs as before.
             eprintln!(
                 "spawn: agent grading: task {task} rerouted to preset {} on the same model \
                  profile ({model}): its worker runs as before",
@@ -1524,12 +1349,8 @@ pub(crate) fn reject(
         }
         return Ok(answer);
     }
-    store
-        .task_review(task, false, &note, revision)
-        .map_err(err)?;
+    store.task_review(task, false, &note, rev).se()?;
     let mut answer = json!({ "task": task, "sent_back": true });
-    // Sent back all the same: the reviewer decided that. The catalog's
-    // failure to take the rework is said.
     if let Some(ReworkReroute {
         route: Err(error), ..
     }) = reroute
@@ -1539,39 +1360,18 @@ pub(crate) fn reject(
     Ok(answer)
 }
 
-/// A rework reroute for `spawn task reject` (and a gate's `rejected`,
-/// crate::grading `gate_reroute`): where the task's next revision goes (or
-/// why nowhere), the revision it is at once sent back, and the model
-/// profile it runs on now.
 pub(crate) struct ReworkReroute {
     pub(crate) route: Result<RoutingDecision, RoutingError>,
     pub(crate) revision: i32,
     pub(crate) model: String,
 }
 
-/// The rework reroute of a reported task routed through the catalog
-/// (docs/agent-grading.md): routed at its difficulty stepped up for its
-/// quality rejections, this one counted. None when its preset still takes
-/// that (routable and graded for it), or the task is not routed or not
-/// reported (the review itself refuses that).
-fn rework_reroute(
-    store: &spawn_postgres::PostgresStore,
-    task: i64,
-) -> Result<Option<ReworkReroute>, String> {
-    quality_reroute(store, task, &["reported"])
-}
-
-/// [`rework_reroute`] for a task about to be sent back for its quality
-/// from any of `states` (a review: `reported`; a gate's `rejected`:
-/// `reported`, or `accepted` in a mission a review accepts before its
-/// gate). The same transactional rule either way: the caller records the
-/// send-back and the reroute in one statement.
 pub(crate) fn quality_reroute(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     task: i64,
     states: &[&str],
 ) -> Result<Option<ReworkReroute>, String> {
-    let Some(routed) = store.routed_task(task).map_err(|error| error.to_string())? else {
+    let Some(routed) = store.routed_task(task).se()? else {
         return Ok(None);
     };
     let Some(current) = routed.preset_id.as_deref() else {
@@ -1581,7 +1381,7 @@ pub(crate) fn quality_reroute(
         return Ok(None);
     }
     let rejections = u32::try_from(routed.quality_rejections.saturating_add(1)).unwrap_or(1);
-    let catalog = store.grading_catalog().map_err(|error| error.to_string())?;
+    let catalog = store.grading_catalog().se()?;
     let now_ms = crate::grading::now_ms();
     if preset_holds(current, routed.difficulty, rejections, &catalog, now_ms) {
         return Ok(None);
@@ -1593,28 +1393,18 @@ pub(crate) fn quality_reroute(
     }))
 }
 
-/// Where the continuation of `task` (an objective's budget overrun,
-/// `crate::objectives`) runs when `task` was routed through the catalog:
-/// on `task`'s own preset while it still takes `task`'s rework (routable
-/// and graded for its difficulty stepped up for its quality rejections),
-/// else on the minimum-sufficient preset at that stepped-up difficulty, so
-/// a continuation never falls back below where its rework had stepped up.
-/// `spawn_objective_assign` carries `task`'s difficulty, first preset and
-/// quality rejections with it. None when `task` was not routed (or does
-/// not exist): the continuation is routed afresh; Some(Err) when no preset
-/// takes it.
 pub(crate) fn continuation_route(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     task: i64,
 ) -> Result<Option<Result<RoutingDecision, RoutingError>>, String> {
-    let Some(routed) = store.routed_task(task).map_err(|error| error.to_string())? else {
+    let Some(routed) = store.routed_task(task).se()? else {
         return Ok(None);
     };
     let Some(current) = routed.preset_id.as_deref() else {
         return Ok(None);
     };
     let rejections = u32::try_from(routed.quality_rejections).unwrap_or(0);
-    let catalog = store.grading_catalog().map_err(|error| error.to_string())?;
+    let catalog = store.grading_catalog().se()?;
     let now_ms = crate::grading::now_ms();
     Ok(Some(
         route_preset_at(
@@ -1628,8 +1418,6 @@ pub(crate) fn continuation_route(
     ))
 }
 
-/// Whether the preset `current` still takes a task of `difficulty` after
-/// `quality_rejections`: routable and graded for the stepped-up difficulty.
 fn preset_holds(
     current: &str,
     difficulty: TaskDifficulty,
@@ -1638,55 +1426,54 @@ fn preset_holds(
     now_ms: i64,
 ) -> bool {
     let required = difficulty.for_rework(quality_rejections).required_grade();
-    catalog.iter().any(|preset| {
-        preset.preset_id == current
-            && !preset.is_cooling_at(now_ms)
-            && preset
-                .routing_grade()
-                .is_some_and(|grade| grade >= required)
+    catalog.iter().any(|p| {
+        p.preset_id == current
+            && !p.is_cooling_at(now_ms)
+            && p.routing_grade().is_some_and(|g| g >= required)
     })
 }
 
-fn split(rest: &[String]) -> Result<(&str, Flags), String> {
+fn split_with(
+    rest: &[String],
+    switches_for: impl FnOnce(&str) -> &'static [&'static str],
+) -> Result<(&str, Flags), String> {
     let Some((verb, rest)) = rest.split_first() else {
         return Err(USAGE.to_string());
     };
-    Ok((verb.as_str(), Flags::parse(rest)?))
-}
-
-/// As [`split`], with `configure`'s clearing switches (`--no-gate`, ...),
-/// which take no value; every other verb and flag needs one as before.
-fn split_mission(rest: &[String]) -> Result<(&str, Flags), String> {
-    let Some((verb, rest)) = rest.split_first() else {
-        return Err(USAGE.to_string());
-    };
-    let switches: &[&str] = if verb == "configure" {
-        &CLEARING.map(|(switch, _, _)| switch)
-    } else if verb == "push" {
-        &["gated", "urgent"]
-    } else if verb == "list" {
-        &["json", "table"]
-    } else if verb == "episodes" {
-        &["strict", "verify-parity", "json"]
-    } else if verb == "show" {
-        &["json"]
-    } else {
-        &[]
-    };
+    let switches = switches_for(verb.as_str());
     Ok((verb.as_str(), Flags::parse_with_switches(rest, switches)?))
 }
 
-/// As [`split`], with `assign`'s `--again` (objective 212) and `--pin`
-/// (objective 239), which take no value.
-/// `spawn task remote` (AR-5C: the task's agent on a node, decision D1):
-/// its arguments are checked before the store is opened, so a flag it
-/// does not take, or a missing `--root`, is refused with no database.
+fn split_mission(rest: &[String]) -> Result<(&str, Flags), String> {
+    const CLEARING_SWITCHES: [&str; 11] = [
+        "no-gate",
+        "no-budget",
+        "no-minutes",
+        "no-tool-calls",
+        "no-daily-usd",
+        "no-objectives",
+        "no-workers",
+        "no-features",
+        "no-model",
+        "no-placement",
+        "no-node-labels",
+    ];
+    split_with(rest, |verb| match verb {
+        "configure" => &CLEARING_SWITCHES,
+        "push" => &["gated", "urgent"],
+        "list" => &["json", "table"],
+        "episodes" => &["strict", "verify-parity", "json"],
+        "show" => &["json"],
+        _ => &[],
+    })
+}
+
 fn task_remote_cmd(rest: &[String]) -> Result<i32, String> {
     let flags = Flags::parse(rest)?;
     let lookup = crate::config::env_value;
     let remote = crate::agent_jobs::Remote::parse(&flags, &lookup)?;
     let root = crate::config::workspace_root(&flags)
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .ok_or("--root or SPAWN_WORKSPACE_ROOT is required: the mirrors are under it")?;
     let store = open_store()?;
     print(&crate::agent_jobs::dispatch(
@@ -1699,53 +1486,46 @@ fn task_remote_cmd(rest: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn split_task(rest: &[String]) -> Result<(&str, Flags), String> {
-    let Some((verb, rest)) = rest.split_first() else {
-        return Err(USAGE.to_string());
-    };
-    let switches: &[&str] = if verb == "assign" {
-        &["again", "pin"]
-    } else {
-        &[]
-    };
-    Ok((verb.as_str(), Flags::parse_with_switches(rest, switches)?))
-}
-
-/// `text`, an absolute path or resolved against the working directory,
-/// checked to be a directory on this host: [`directory`]'s and
-/// [`backlog_flag`]'s check of an absolute value.
 fn absolute_directory(name: &str, text: &str) -> Result<String, String> {
-    let path = std::path::absolute(text).map_err(|error| format!("--{name}: {error}"))?;
+    let path = std::path::absolute(text).map_err(|e| format!("--{name}: {e}"))?;
     if !path.is_dir() {
         return Err(format!("--{name} {} is not a directory", path.display()));
     }
     Ok(path.display().to_string())
 }
 
-/// An absolute path for a directory flag, resolved against the working
-/// directory.
 fn directory(flags: &Flags, name: &str) -> Result<Option<String>, String> {
-    let Some(text) = flags.get(name) else {
-        return Ok(None);
-    };
-    absolute_directory(name, &text).map(Some)
+    flags
+        .get(name)
+        .map(|text| absolute_directory(name, &text))
+        .transpose()
 }
 
-/// `--backlog`: an absolute directory on this host (as [`directory`]), or a
-/// directory of the mission's source (`docs/feature-map/backlog/langlogic`),
-/// checked and normalized without a slash at either end by
-/// [`crate::objectives::mirror_directory`] and not required on this host.
 fn backlog_flag(flags: &Flags) -> Result<Option<String>, String> {
     let Some(text) = flags.get("backlog") else {
         return Ok(None);
     };
-    if std::path::Path::new(&text).is_absolute() {
+    if Path::new(&text).is_absolute() {
         return absolute_directory("backlog", &text).map(Some);
     }
     crate::objectives::mirror_directory(&text).map(Some)
 }
 
-/// A mission's landing settings (docs/fleet-architecture.md §10.3-10.4).
+fn parse_setting_i64(flags: &Flags, name: &str, show_bad: bool) -> Result<Option<i64>, String> {
+    flags
+        .get(name)
+        .map(|text| {
+            text.parse().map_err(|_| {
+                if show_bad {
+                    format!("--{name} must be a number, not {text}")
+                } else {
+                    format!("--{name} must be a number")
+                }
+            })
+        })
+        .transpose()
+}
+
 #[derive(Debug)]
 struct Settings {
     gate: Option<String>,
@@ -1753,71 +1533,47 @@ struct Settings {
     budget: Option<Value>,
     objectives: Option<Value>,
     node_labels: Vec<String>,
-    /// Whether any setting flag was given: `mission add` applies the
-    /// settings it is given, and records nothing when it is given none.
     given: bool,
 }
 
 impl Settings {
     fn from(flags: &Flags) -> Result<Self, String> {
-        let number = |name: &str| -> Result<Option<i64>, String> {
-            flags
-                .get(name)
-                .map(|text| {
-                    text.parse()
-                        .map_err(|_| format!("--{name} must be a number"))
-                })
-                .transpose()
-        };
         let mut budget = serde_json::Map::new();
-        if let Some(minutes) = number("minutes")? {
-            budget.insert("minutes".to_string(), json!(minutes));
-        }
-        if let Some(calls) = number("tool-calls")? {
-            budget.insert("tool_calls".to_string(), json!(calls));
+        for (flag, key) in [("minutes", "minutes"), ("tool-calls", "tool_calls")] {
+            if let Some(val) = parse_setting_i64(flags, flag, false)? {
+                budget.insert(key.to_string(), json!(val));
+            }
         }
         if let Some(usd) = dollars(flags)? {
             budget.insert("daily_usd".to_string(), json!(usd));
         }
-        let workers = number("workers")?;
+        let workers = parse_setting_i64(flags, "workers", false)?;
         let features = features_file(flags, "features", 0)?;
-        let model = flags
-            .get("model")
-            .map(|text| {
-                ModelProfile::parse(&text)
-                    .ok_or_else(|| format!("--model is default or cheap, not {text}\n{USAGE}"))
-            })
-            .transpose()?;
+        let model = parse_model_opt(flags)?;
         let placement = placement_flag(flags)?;
         let gate = directory(flags, "gate")?;
         let objectives = match (backlog_flag(flags)?, flags.get("resident")) {
             (Some(backlog), Some(resident)) => {
-                // `spawn_mission_configure` refuses objectives without a
-                // gate, and objectives without a gate never land: refuse it
-                // here, where `mission add` can say so instead of dropping
-                // the settings the command line named.
                 if gate.is_none() {
                     return Err(format!(
                         "add with --backlog, --resident, --workers, --features or --model needs \
                          --gate: an objective lands only through a gate\n{USAGE}"
                     ));
                 }
-                let mut objectives = json!({"backlog": backlog, "resident": resident});
-                // Absent means 1, the default: a mission configured without
-                // it stores exactly what it did before.
-                if let (Some(workers), Some(map)) = (workers, objectives.as_object_mut()) {
-                    map.insert("workers".to_string(), json!(workers));
+                let mut obj = json!({"backlog": backlog, "resident": resident});
+                if let Some(w) = workers {
+                    obj["workers"] = json!(w);
                 }
-                if let (Some(features), Some(map)) = (features, objectives.as_object_mut()) {
-                    map.insert("features".to_string(), json!(features));
+                if let Some(f) = features {
+                    obj["features"] = json!(f);
                 }
-                if let (Some(model), Some(map)) = (model, objectives.as_object_mut()) {
-                    map.insert("model".to_string(), json!(model.as_str()));
+                if let Some(m) = model {
+                    obj["model"] = json!(m.as_str());
                 }
-                if let (Some(placement), Some(map)) = (placement, objectives.as_object_mut()) {
-                    map.insert("placement".to_string(), json!(placement));
+                if let Some(p) = placement {
+                    obj["placement"] = json!(p);
                 }
-                Some(objectives)
+                Some(obj)
             }
             (None, None)
                 if workers.is_none()
@@ -1835,22 +1591,9 @@ impl Settings {
             }
             _ => return Err(format!("--backlog and --resident go together\n{USAGE}")),
         };
-        let given = [
-            "gate",
-            "accept",
-            "minutes",
-            "tool-calls",
-            "daily-usd",
-            "backlog",
-            "resident",
-            "workers",
-            "features",
-            "model",
-            "placement",
-            "node-labels",
-        ]
-        .iter()
-        .any(|name| flags.get(name).is_some());
+        let given = SETTING_FLAGS
+            .iter()
+            .any(|(name, _, _)| flags.get(name).is_some());
         Ok(Self {
             gate,
             accept: flags.get("accept").unwrap_or_else(|| "review".to_string()),
@@ -1862,22 +1605,20 @@ impl Settings {
     }
 }
 
-/// `--node-labels`: the comma-separated labels a node must advertise to run
-/// the mission's jobs, canonical (sorted, distinct), checked as
-/// `spawn_valid_node_labels` checks them.
 fn node_labels(flags: &Flags) -> Result<Option<Vec<String>>, String> {
     let Some(text) = flags.get("node-labels") else {
         return Ok(None);
     };
-    let mut labels = std::collections::BTreeSet::new();
+    let mut labels = BTreeSet::new();
     for label in text.split(',').map(str::trim) {
-        let valid = label.len() <= 64
-            && label.bytes().enumerate().all(|(at, byte)| {
-                byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || (at > 0 && matches!(byte, b'.' | b'_' | b':' | b'-'))
+        let valid = !label.is_empty()
+            && label.len() <= 64
+            && label.bytes().enumerate().all(|(at, b)| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || (at > 0 && matches!(b, b'.' | b'_' | b':' | b'-'))
             });
-        if label.is_empty() || !valid {
+        if !valid {
             return Err(format!(
                 "--node-labels: {label:?} is not a node label \
                  (^[a-z0-9][a-z0-9._:-]{{0,63}}$)\n{USAGE}"
@@ -1894,18 +1635,14 @@ fn node_labels(flags: &Flags) -> Result<Option<Vec<String>>, String> {
     Ok(Some(labels.into_iter().collect()))
 }
 
-/// `--daily-usd`: an amount of US dollars above zero, a plain decimal
-/// (`0.50`, `12`).
 fn dollars(flags: &Flags) -> Result<Option<f64>, String> {
     let Some(text) = flags.get("daily-usd") else {
         return Ok(None);
     };
     let decimal = !text.is_empty()
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-        && text.bytes().filter(|byte| *byte == b'.').count() <= 1
-        && text.bytes().any(|byte| byte.is_ascii_digit());
+        && text.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && text.bytes().filter(|b| *b == b'.').count() <= 1
+        && text.bytes().any(|b| b.is_ascii_digit());
     match text.parse::<f64>() {
         Ok(usd) if decimal && usd.is_finite() && usd > 0.0 => Ok(Some(usd)),
         _ => Err(format!(
@@ -1914,7 +1651,6 @@ fn dollars(flags: &Flags) -> Result<Option<f64>, String> {
     }
 }
 
-/// `--placement`: `local` or `remote`, where an objective mission's workers run.
 fn placement_flag(flags: &Flags) -> Result<Option<String>, String> {
     match flags.get("placement") {
         Some(text) if text != "local" && text != "remote" => Err(format!(
@@ -1924,76 +1660,28 @@ fn placement_flag(flags: &Flags) -> Result<Option<String>, String> {
     }
 }
 
-/// A mission's feature map: an absolute path to a JSON file, resolved
-/// against the working directory and checked now, so a typo or an invalid
-/// map is refused when it is configured rather than silently ignored by the
-/// page. `mission_id` is 0 when the mission has no id yet (`mission add`):
-/// the map may still name its own mission's objectives.
 fn features_file(flags: &Flags, name: &str, mission_id: i64) -> Result<Option<String>, String> {
     let Some(text) = flags.get(name) else {
         return Ok(None);
     };
-    let path = std::path::absolute(&text).map_err(|error| format!("--{name}: {error}"))?;
+    let path = std::path::absolute(&text).map_err(|e| format!("--{name}: {e}"))?;
     if !path.is_file() {
         return Err(format!("--{name} {} is not a file", path.display()));
     }
     crate::serve::feature_map::validate_file(&path, mission_id)
-        .map_err(|error| format!("--{name} {}: {error}", path.display()))?;
+        .map_err(|e| format!("--{name} {}: {e}", path.display()))?;
     Ok(Some(path.display().to_string()))
 }
 
-/// `configure`'s clearing switches (they take no value), and the setting
-/// (and key in it) each clears.
-const CLEARING: [(&str, &str, Option<&str>); 11] = [
-    ("no-gate", "gate", None),
-    ("no-budget", "budget", None),
-    ("no-minutes", "budget", Some("minutes")),
-    ("no-tool-calls", "budget", Some("tool_calls")),
-    ("no-daily-usd", "budget", Some("daily_usd")),
-    ("no-objectives", "objectives", None),
-    ("no-workers", "objectives", Some("workers")),
-    ("no-features", "objectives", Some("features")),
-    ("no-model", "objectives", Some("model")),
-    ("no-placement", "objectives", Some("placement")),
-    ("no-node-labels", "node_labels", None),
-];
-
-/// The change `spawn mission configure` asks for (objective 027): only the
-/// settings its flags name, for `spawn_mission_reconfigure` to merge into
-/// the mission's own under the append lock; each `--no-<setting>` switch
-/// sets its setting to null, which clears it. A setting both given and
-/// cleared, or a flag configure does not know, is refused. No flag at all is
-/// an empty change, which changes and records nothing.
 fn change(flags: &Flags) -> Result<Value, String> {
-    const KNOWN: [&str; 13] = [
-        "id",
-        "gate",
-        "accept",
-        "minutes",
-        "tool-calls",
-        "daily-usd",
-        "backlog",
-        "resident",
-        "workers",
-        "features",
-        "model",
-        "placement",
-        "node-labels",
-    ];
-    if let Some(unknown) = flags.names().find(|name| !KNOWN.contains(name)) {
+    if let Some(unknown) = flags
+        .names()
+        .find(|n| *n != "id" && !SETTING_FLAGS.iter().any(|(f, _, _)| f == n))
+    {
         return Err(format!(
             "spawn mission configure has no --{unknown}\n{USAGE}"
         ));
     }
-    let number = |name: &str| -> Result<Option<i64>, String> {
-        flags
-            .get(name)
-            .map(|text| {
-                text.parse()
-                    .map_err(|_| format!("--{name} must be a number, not {text}"))
-            })
-            .transpose()
-    };
     let mut change = serde_json::Map::new();
     let mut part = |setting: &str, key: Option<&str>, value: Value| match key {
         None => {
@@ -2009,78 +1697,49 @@ fn change(flags: &Flags) -> Result<Value, String> {
             }
         }
     };
-    if let Some(gate) = directory(flags, "gate")? {
-        part("gate", None, json!(gate));
+    if let Some(v) = directory(flags, "gate")? {
+        part("gate", None, json!(v));
     }
-    if let Some(accept) = flags.get("accept") {
-        part("accept", None, json!(accept));
+    if let Some(v) = flags.get("accept") {
+        part("accept", None, json!(v));
     }
-    if let Some(minutes) = number("minutes")? {
-        part("budget", Some("minutes"), json!(minutes));
+    if let Some(v) = parse_setting_i64(flags, "minutes", true)? {
+        part("budget", Some("minutes"), json!(v));
     }
-    if let Some(calls) = number("tool-calls")? {
-        part("budget", Some("tool_calls"), json!(calls));
+    if let Some(v) = parse_setting_i64(flags, "tool-calls", true)? {
+        part("budget", Some("tool_calls"), json!(v));
     }
-    if let Some(usd) = dollars(flags)? {
-        part("budget", Some("daily_usd"), json!(usd));
+    if let Some(v) = dollars(flags)? {
+        part("budget", Some("daily_usd"), json!(v));
     }
-    if let Some(backlog) = backlog_flag(flags)? {
-        part("objectives", Some("backlog"), json!(backlog));
+    if let Some(v) = backlog_flag(flags)? {
+        part("objectives", Some("backlog"), json!(v));
     }
-    if let Some(resident) = flags.get("resident") {
-        part("objectives", Some("resident"), json!(resident));
+    if let Some(v) = flags.get("resident") {
+        part("objectives", Some("resident"), json!(v));
     }
-    if let Some(workers) = number("workers")? {
-        part("objectives", Some("workers"), json!(workers));
+    if let Some(v) = parse_setting_i64(flags, "workers", true)? {
+        part("objectives", Some("workers"), json!(v));
     }
-    let mission = flags
-        .get("id")
-        .and_then(|id| id.parse::<i64>().ok())
-        .unwrap_or(0);
-    if let Some(features) = features_file(flags, "features", mission)? {
-        part("objectives", Some("features"), json!(features));
+    let mission = flags.get("id").and_then(|s| s.parse().ok()).unwrap_or(0);
+    if let Some(v) = features_file(flags, "features", mission)? {
+        part("objectives", Some("features"), json!(v));
     }
-    if let Some(text) = flags.get("model") {
-        let parsed = ModelProfile::parse(&text)
-            .ok_or_else(|| format!("--model is default or cheap, not {text}\n{USAGE}"))?;
-        part("objectives", Some("model"), json!(parsed.as_str()));
+    if let Some(v) = parse_model_opt(flags)? {
+        part("objectives", Some("model"), json!(v.as_str()));
     }
-    if let Some(placement) = placement_flag(flags)? {
-        part("objectives", Some("placement"), json!(placement));
+    if let Some(v) = placement_flag(flags)? {
+        part("objectives", Some("placement"), json!(v));
     }
-    if let Some(labels) = node_labels(flags)? {
-        part("node_labels", None, json!(labels));
+    if let Some(v) = node_labels(flags)? {
+        part("node_labels", None, json!(v));
     }
-    apply_clearing_switches(flags, &mut part)?;
-    Ok(Value::Object(change))
-}
-
-fn apply_clearing_switches(
-    flags: &Flags,
-    part: &mut impl FnMut(&str, Option<&str>, Value),
-) -> Result<(), String> {
-    let written = [
-        ("gate", "gate", None),
-        ("accept", "accept", None),
-        ("minutes", "budget", Some("minutes")),
-        ("tool-calls", "budget", Some("tool_calls")),
-        ("daily-usd", "budget", Some("daily_usd")),
-        ("backlog", "objectives", Some("backlog")),
-        ("resident", "objectives", Some("resident")),
-        ("workers", "objectives", Some("workers")),
-        ("features", "objectives", Some("features")),
-        ("model", "objectives", Some("model")),
-        ("placement", "objectives", Some("placement")),
-        ("node-labels", "node_labels", None),
-    ];
     for (switch, setting, key) in CLEARING {
         if !flags.switch(switch) {
             continue;
         }
-        if let Some((flag, _, _)) = written.iter().find(|(flag, written_setting, written_key)| {
-            flags.get(flag).is_some()
-                && *written_setting == setting
-                && (key.is_none() || *written_key == key)
+        if let Some((flag, _, _)) = SETTING_FLAGS.iter().find(|(flag, s, k)| {
+            flags.get(flag).is_some() && *s == setting && (key.is_none() || *k == key)
         }) {
             return Err(format!(
                 "--{switch} and --{flag} set the same setting: give one\n{USAGE}"
@@ -2088,78 +1747,44 @@ fn apply_clearing_switches(
         }
         part(setting, key, Value::Null);
     }
-    Ok(())
+    Ok(Value::Object(change))
 }
 
-/// `spawn mission ...`
-/// `spawn mission objectives [--mission N]`: every objective mission's
-/// backlog, the owner-judged objectives apart from the fleet's open ones.
-fn list_objectives(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+fn list_objectives(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     let only = flags
         .get("mission")
-        .map(|text| {
-            text.parse::<i64>()
+        .map(|t| {
+            t.parse::<i64>()
                 .map_err(|_| "--mission takes a mission id".to_string())
         })
         .transpose()?;
     let rows: Vec<Value> = crate::serve::objective_missions(store)?
         .into_iter()
-        .filter(|mission| only.is_none_or(|id| mission["id"].as_i64() == Some(id)))
-        .map(|mission| objectives_row(&mission))
+        .filter(|m| only.is_none_or(|id| m["id"].as_i64() == Some(id)))
+        .map(|m| {
+            let rows = m["objectives"].as_array().cloned().unwrap_or_default();
+            let pick = |status: &str| -> Vec<Value> {
+                rows.iter()
+                    .filter(|r| r["status"] == status)
+                    .map(|r| json!({"id": r["id"], "title": r["title"]}))
+                    .collect()
+            };
+            let count = |status: &str| rows.iter().filter(|r| r["status"] == status).count();
+            json!({
+                "mission": m["id"],
+                "backlog": m["backlog"],
+                "backlog_error": m["backlog_error"],
+                "owner_judged": pick("owner"),
+                "open": pick("open"),
+                "solved": count("solved"),
+                "met": count("met"),
+                "next_objective": m["next_objective"],
+            })
+        })
         .collect();
     Ok(json!(rows))
 }
 
-/// One mission's backlog split by who judges it: the owner's objectives
-/// (`status` "owner": the fleet never assigns them) and the fleet's open
-/// ones; solved and met are counts.
-fn objectives_row(mission: &Value) -> Value {
-    let rows = mission["objectives"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let pick = |status: &str| -> Vec<Value> {
-        rows.iter()
-            .filter(|row| row["status"] == status)
-            .map(|row| json!({"id": row["id"], "title": row["title"]}))
-            .collect()
-    };
-    let count = |status: &str| rows.iter().filter(|row| row["status"] == status).count();
-    json!({
-        "mission": mission["id"],
-        "backlog": mission["backlog"],
-        "backlog_error": mission["backlog_error"],
-        "owner_judged": pick("owner"),
-        "open": pick("open"),
-        "solved": count("solved"),
-        "met": count("met"),
-        "next_objective": mission["next_objective"],
-    })
-}
-
-/// Read the mission board (`store.mission_board(limit)`), which projects
-/// task grading metadata (`difficulty`, `routed_difficulty`, `preset_id`,
-/// `first_preset_id`, `tier_role`, `quality_rejections`, and
-/// `rework_step_up`) natively in SQL.
-pub(crate) fn list_board(
-    store: &spawn_postgres::PostgresStore,
-    limit: i64,
-) -> Result<Value, String> {
-    store
-        .mission_board(limit)
-        .map_err(|error| error.to_string())
-}
-
-fn mission_summary_line(mission: &Value) -> &str {
-    mission["text"]
-        .as_str()
-        .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
-        .unwrap_or("(untitled)")
-}
-
-/// Human-readable `spawn mission list --table` view showing missions,
-/// tasks, the model each ran on (`served_model`, else its profile), grading
-/// (`difficulty`, `tier_role`, `preset_id`) and rework step-up history.
 fn format_mission_board_table(board: &Value) -> String {
     let missions = board["missions"].as_array().map_or(&[][..], Vec::as_slice);
     if missions.is_empty() {
@@ -2174,10 +1799,11 @@ fn format_mission_board_table(board: &Value) -> String {
             .as_i64()
             .map_or_else(|| "?".to_string(), |id| id.to_string());
         let state = mission["state"].as_str().unwrap_or("-");
-        lines.push(format!(
-            "Mission #{mission_id} [{state}] {}",
-            mission_summary_line(mission)
-        ));
+        let summary = mission["text"]
+            .as_str()
+            .and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty()))
+            .unwrap_or("(untitled)");
+        lines.push(format!("Mission #{mission_id} [{state}] {summary}"));
         let tasks = mission["tasks"].as_array().map_or(&[][..], Vec::as_slice);
         if tasks.is_empty() {
             lines.push("  (no tasks)".to_string());
@@ -2191,42 +1817,37 @@ fn format_mission_board_table(board: &Value) -> String {
             let task_id = task["id"]
                 .as_i64()
                 .map_or_else(|| "T?".to_string(), |id| format!("T{id}"));
-            let t_state = task["state"].as_str().unwrap_or("-");
+            let s = |k: &str| task[k].as_str().unwrap_or("-");
             let model = task["served_model"]
                 .as_str()
                 .or_else(|| task["model"].as_str())
                 .unwrap_or("-");
-            let diff = task["difficulty"].as_str().unwrap_or("-");
-            let tier = task["tier_role"].as_str().unwrap_or("-");
-            let preset = task["preset_id"].as_str().unwrap_or("-");
             let rework = task["rework_step_up"].as_object().map(|step| {
-                let from_d = step
-                    .get("from_difficulty")
-                    .and_then(Value::as_str)
-                    .unwrap_or("-");
-                let to_d = step
-                    .get("routed_difficulty")
-                    .and_then(Value::as_str)
-                    .unwrap_or("-");
+                let g = |k: &str| step.get(k).and_then(Value::as_str).unwrap_or("-");
                 let rej = step
                     .get("quality_rejections")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                let from_p = step
-                    .get("first_preset_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("-");
-                let to_p = step.get("preset_id").and_then(Value::as_str).unwrap_or("-");
-                format!("step-up {from_d}->{to_d}, {rej} rej, {from_p}->{to_p}")
+                format!(
+                    "step-up {}->{}, {rej} rej, {}->{}",
+                    g("from_difficulty"),
+                    g("routed_difficulty"),
+                    g("first_preset_id"),
+                    g("preset_id")
+                )
             });
             let detail = match (rework, task["agent_id"].as_str()) {
-                (Some(rw), Some(agent)) if !agent.is_empty() => format!("{rw} ({agent})"),
+                (Some(rw), Some(a)) if !a.is_empty() => format!("{rw} ({a})"),
                 (Some(rw), _) => rw,
-                (None, Some(agent)) if !agent.is_empty() => agent.to_string(),
+                (None, Some(a)) if !a.is_empty() => a.to_string(),
                 _ => "-".to_string(),
             };
             lines.push(format!(
-                "  {task_id:<6} {t_state:<10} {model:<7} {diff:<4} {tier:<18} {preset:<24} {detail}"
+                "  {task_id:<6} {:<10} {model:<7} {:<4} {:<18} {:<24} {detail}",
+                s("state"),
+                s("difficulty"),
+                s("tier_role"),
+                s("preset_id")
             ));
         }
     }
@@ -2236,19 +1857,17 @@ fn format_mission_board_table(board: &Value) -> String {
 pub(crate) fn mission(rest: &[String]) -> Result<i32, String> {
     let (verb, flags) = split_mission(rest)?;
     let store = open_store()?;
-    let err = |error: spawn_core::port::StoreError| error.to_string();
     match verb {
         "add" => print(&json!({ "mission": add(&store, &flags)? })),
         "configure" => {
             let mission = id(&flags, "id")?;
             let change = change(&flags)?;
-            let settings = store.mission_reconfigure(mission, &change).map_err(err)?;
-            print(&settings);
+            print(&store.mission_reconfigure(mission, &change).se()?);
         }
         "pause" => print(&pause(&store, &flags)?),
         "resume" => {
             let mission = id(&flags, "id")?;
-            store.mission_resume(mission).map_err(err)?;
+            store.mission_resume(mission).se()?;
             print(&json!({ "mission": mission, "resumed": true }));
         }
         "push" => return push(&store, &flags),
@@ -2257,10 +1876,7 @@ pub(crate) fn mission(rest: &[String]) -> Result<i32, String> {
         "landing" => print(&landing(&store, &flags)?),
         "deployed" => print(&deployed(&store, &flags)?),
         "hold" => print(&hold(&store, &flags)?),
-        "release" => {
-            let source = text(&flags, "source")?;
-            print(&store.source_release(&source).map_err(err)?);
-        }
+        "release" => print(&store.source_release(&text(&flags, "source")?).se()?),
         "objectives" => print(&list_objectives(&store, &flags)?),
         "episodes" => return episodes_cmd(&store, &flags),
         "show" => print(&show(&store, &flags)?),
@@ -2270,9 +1886,9 @@ pub(crate) fn mission(rest: &[String]) -> Result<i32, String> {
             }
             let limit = flags
                 .get("limit")
-                .and_then(|text| text.parse().ok())
+                .and_then(|t| t.parse().ok())
                 .unwrap_or(20);
-            let board = list_board(&store, limit)?;
+            let board = store.mission_board(limit).se()?;
             if flags.switch("table") {
                 println!("{}", format_mission_board_table(&board));
             } else {
@@ -2287,22 +1903,12 @@ pub(crate) fn mission(rest: &[String]) -> Result<i32, String> {
                     &text(&flags, "state")?,
                     &flags.get("summary").unwrap_or_default(),
                 )
-                .map_err(err)?;
+                .se()?;
             print(&json!({ "mission": mission, "closed": true }));
         }
         _ => return Err(USAGE.to_string()),
     }
     Ok(0)
-}
-
-fn parse_optional_mission_id(flags: &Flags) -> Result<Option<i64>, String> {
-    flags
-        .get("mission")
-        .map(|raw| {
-            raw.parse::<i64>()
-                .map_err(|_| format!("--mission must be a number, not {raw}"))
-        })
-        .transpose()
 }
 
 fn build_episodes_cli_payload(
@@ -2319,12 +1925,10 @@ fn build_episodes_cli_payload(
         "summary": summary,
         "warnings": summary["warnings"].as_u64().unwrap_or(0),
     });
-    if let Some((parity_ok, drifts)) = parity
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("parity_ok".to_string(), json!(parity_ok));
-        obj.insert("drift_count".to_string(), json!(drifts.len()));
-        obj.insert("drifts".to_string(), json!(drifts));
+    if let Some((parity_ok, drifts)) = parity {
+        payload["parity_ok"] = json!(parity_ok);
+        payload["drift_count"] = json!(drifts.len());
+        payload["drifts"] = json!(drifts);
     }
     payload
 }
@@ -2334,25 +1938,24 @@ fn format_episodes_text(
     summary: &Value,
     parity: Option<(bool, &[Value])>,
 ) -> String {
+    let n = |k: &str| summary[k].as_u64().unwrap_or(0);
     let mut lines = vec![format!(
         "episodes: total={} landed={} accepted={} in_flight={} rejected={} cancelled={} aborted={} over_budget={} rework={} reroutes={} reviews={} gates={} warnings={}",
-        summary["total"].as_u64().unwrap_or(0),
-        summary["landed"].as_u64().unwrap_or(0),
-        summary["accepted"].as_u64().unwrap_or(0),
-        summary["in_flight"].as_u64().unwrap_or(0),
-        summary["rejected"].as_u64().unwrap_or(0),
-        summary["cancelled"].as_u64().unwrap_or(0),
-        summary["aborted"].as_u64().unwrap_or(0),
-        summary["over_budget"].as_u64().unwrap_or(0),
-        summary["total_rework"].as_u64().unwrap_or(0),
-        summary["total_reroutes"].as_u64().unwrap_or(0),
-        summary["review_sync_points"].as_u64().unwrap_or(0),
-        summary["gate_verdicts"].as_u64().unwrap_or(0),
-        summary["warnings"].as_u64().unwrap_or(0),
+        n("total"),
+        n("landed"),
+        n("accepted"),
+        n("in_flight"),
+        n("rejected"),
+        n("cancelled"),
+        n("aborted"),
+        n("over_budget"),
+        n("total_rework"),
+        n("total_reroutes"),
+        n("review_sync_points"),
+        n("gate_verdicts"),
+        n("warnings"),
     )];
-
     for ep in episodes {
-        let preset = ep.preset_id.as_deref().unwrap_or("-");
         lines.push(format!(
             "  task=#{} mission=#{} state={} outcome={:?} diff={} preset={} rework={} rej={} reroutes={} reviews={} gates={}",
             ep.task_id,
@@ -2360,7 +1963,7 @@ fn format_episodes_text(
             ep.state.as_str(),
             ep.outcome,
             ep.difficulty.as_str(),
-            preset,
+            ep.preset_id.as_deref().unwrap_or("-"),
             ep.rework,
             ep.quality_rejections,
             ep.reroutes,
@@ -2368,7 +1971,6 @@ fn format_episodes_text(
             ep.gate_verdicts.len(),
         ));
     }
-
     if let Some((parity_ok, drifts)) = parity {
         if parity_ok {
             lines.push(format!(
@@ -2389,81 +1991,52 @@ fn format_episodes_text(
             }
         }
     }
-
     lines.join("\n")
 }
 
-/// `spawn mission episodes [--mission N] [--strict] [--verify-parity] [--json]`
-fn episodes_cmd(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<i32, String> {
-    let mission_id = parse_optional_mission_id(flags)?;
-    let strict = flags.switch("strict");
-    let verify_parity = flags.switch("verify-parity");
-    let as_json = flags.switch("json");
-    let err = |error: spawn_core::port::StoreError| error.to_string();
-
-    if verify_parity {
-        let (episodes, summary, parity_ok, drifts) = store
-            .episode_parity_report(mission_id, strict)
-            .map_err(err)?;
-        if as_json {
-            let payload = build_episodes_cli_payload(
-                mission_id,
-                strict,
-                &episodes,
-                &summary,
-                Some((parity_ok, &drifts)),
-            );
-            print(&payload);
-        } else {
-            println!(
-                "{}",
-                format_episodes_text(&episodes, &summary, Some((parity_ok, &drifts)))
-            );
-        }
-        return Ok(i32::from(!parity_ok));
-    }
-
-    // From the replay checkpoint kept in the context store, when there is
-    // one: only the records after it are read (the parity check above
-    // always folds the whole stream).
-    let (episodes, summary) = match crate::coord_store::cas::ContextCas::locate(None)
-        .and_then(|dir| crate::coord_store::cas::ContextCas::open(&dir))
-    {
-        Ok(cas) => {
-            let (episodes, summary, _) = store
-                .replay_episodes_cached(mission_id, strict, &cas)
-                .map_err(err)?;
-            (episodes, summary)
-        }
-        Err(_) => store.replay_episodes(mission_id, strict).map_err(err)?,
-    };
-    if as_json {
-        let payload = build_episodes_cli_payload(mission_id, strict, &episodes, &summary, None);
-        print(&payload);
+fn episodes_cmd(store: &PostgresStore, flags: &Flags) -> Result<i32, String> {
+    let mission_id = parse_setting_i64(flags, "mission", true)?;
+    let (strict, verify_parity, as_json) = (
+        flags.switch("strict"),
+        flags.switch("verify-parity"),
+        flags.switch("json"),
+    );
+    let (episodes, summary, parity) = if verify_parity {
+        let (ep, sum, ok, drifts) = store.episode_parity_report(mission_id, strict).se()?;
+        (ep, sum, Some((ok, drifts)))
     } else {
-        println!("{}", format_episodes_text(&episodes, &summary, None));
+        let (ep, sum) = match crate::coord_store::cas::ContextCas::locate(None)
+            .and_then(|dir| crate::coord_store::cas::ContextCas::open(&dir))
+        {
+            Ok(cas) => {
+                let (ep, sum, _) = store
+                    .replay_episodes_cached(mission_id, strict, &cas)
+                    .se()?;
+                (ep, sum)
+            }
+            Err(_) => store.replay_episodes(mission_id, strict).se()?,
+        };
+        (ep, sum, None)
+    };
+    let parity_ref = parity.as_ref().map(|(ok, d)| (*ok, d.as_slice()));
+    if as_json {
+        print(&build_episodes_cli_payload(
+            mission_id, strict, &episodes, &summary, parity_ref,
+        ));
+    } else {
+        println!("{}", format_episodes_text(&episodes, &summary, parity_ref));
     }
-    Ok(0)
+    Ok(parity.map_or(0, |(ok, _)| i32::from(!ok)))
 }
 
-fn parse_workspace_kind(flags: &Flags) -> Result<WorkspaceKind, String> {
-    match flags.get("kind") {
+fn add(store: &PostgresStore, flags: &Flags) -> Result<i64, String> {
+    let kind = match flags.get("kind") {
         Some(raw) => raw
             .trim()
             .parse::<WorkspaceKind>()
-            .map_err(|error| format!("--kind {error}")),
-        None => Ok(WorkspaceKind::Code),
-    }
-}
-
-/// `spawn mission add`: the mission, then every setting the command line
-/// gave it. A setting is never dropped: `Settings::from` refuses objectives
-/// without a gate (they could never land), and `given` is true for any
-/// other setting so `--accept` or a budget is stored too.
-fn add(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<i64, String> {
-    // Checked here for a clear error; spawn_mission_add holds the same rule
-    // for every caller.
-    let kind = parse_workspace_kind(flags)?;
+            .map_err(|e| format!("--kind {e}"))?,
+        None => WorkspaceKind::Code,
+    };
     let raw_text = text(flags, "text")?;
     let body = WorkspaceKind::strip_workspace_tags(&raw_text);
     if body.trim().is_empty() {
@@ -2478,13 +2051,11 @@ fn add(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<i64, Stri
         refuse_source_with_unresolved_head(source)?;
     }
     let settings = Settings::from(flags)?;
-    // spawn_mission_configure refuses it too, but only once the mission
-    // exists.
     if settings.gate.is_some()
         && sources
             .get(0)
             .and_then(Value::as_str)
-            .is_some_and(|source| !source.starts_with('/'))
+            .is_some_and(|s| !s.starts_with('/'))
     {
         return Err(
             "a gate lands only on a source that is a directory on this host; agents' \
@@ -2504,19 +2075,9 @@ fn add(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<i64, Stri
     } else {
         store.mission_add(&stored_text, &sources, "human")
     }
-    .map_err(|error| error.to_string())
+    .se()
 }
 
-/// Refuses a local source (an absolute path) whose `HEAD` names no commit
-/// while it holds branches: a bare repository made with another default
-/// branch (`HEAD` at `refs/heads/master`, only `main` pushed). Every task
-/// would later fail on "`<source>` has no HEAD" ([`crate::sources::source_head`]),
-/// so `mission add` says it once, with the repair. A source that holds no
-/// branch yet (nothing pushed) is accepted: it is a new project's, and so is
-/// one git cannot read here, or a remote one, as before. The error names
-/// the branch HEAD points at (`ls-remote` does not show an unborn HEAD, so
-/// it is read with `symbolic-ref`) and a repair, `git -C <source>
-/// symbolic-ref HEAD <branch>`, that works on a bare and a non-bare source.
 fn refuse_source_with_unresolved_head(source: &str) -> Result<(), String> {
     if !source.starts_with('/') {
         return Ok(());
@@ -2524,13 +2085,8 @@ fn refuse_source_with_unresolved_head(source: &str) -> Result<(), String> {
     let Ok(listing) = crate::sources::git(&["ls-remote", "--symref", "--", source]) else {
         return Ok(());
     };
-    let mut head_resolves = false;
-    let mut head_names = None;
-    let mut branches = Vec::new();
-    for line in listing.lines() {
-        let Some((left, name)) = line.split_once('\t') else {
-            continue;
-        };
+    let (mut head_resolves, mut head_names, mut branches) = (false, None, Vec::new());
+    for (left, name) in listing.lines().filter_map(|l| l.split_once('\t')) {
         if let Some(target) = left.strip_prefix("ref: ") {
             if name == "HEAD" {
                 head_names = Some(target.to_string());
@@ -2544,17 +2100,17 @@ fn refuse_source_with_unresolved_head(source: &str) -> Result<(), String> {
     if head_resolves || branches.is_empty() {
         return Ok(());
     }
-    let suggested = if branches.iter().any(|branch| branch == "refs/heads/main") {
-        "refs/heads/main".to_string()
+    let suggested = if branches.iter().any(|b| b == "refs/heads/main") {
+        "refs/heads/main"
     } else {
-        branches[0].clone()
+        &branches[0]
     };
     let head_names = head_names.or_else(|| {
         crate::sources::git(&["-C", source, "symbolic-ref", "--quiet", "HEAD"])
             .ok()
-            .filter(|target| !target.is_empty())
+            .filter(|t| !t.is_empty())
     });
-    let names = head_names.map_or_else(String::new, |target| format!(" ({target})"));
+    let names = head_names.map_or_else(String::new, |t| format!(" ({t})"));
     Err(format!(
         "{source}: its HEAD{names} names no commit, though it has branches \
          ({}), so no task could start from it; point HEAD at an existing branch: \
@@ -2563,25 +2119,16 @@ fn refuse_source_with_unresolved_head(source: &str) -> Result<(), String> {
     ))
 }
 
-/// `spawn mission moved --source <dir> --from <commit> --to <commit>`: a
-/// deploy's record of main moved forward (`source.moved`). `--from` and
-/// `--to` are each read through the commit map (objective 178): a deploy
-/// recorded before a history rewrite names the old id. The new ids are
-/// compared and recorded; a dropped or unknown one is refused with its
-/// sentence, never as "does not descend".
-fn moved(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
-    let err = |error: spawn_core::port::StoreError| error.to_string();
+fn moved(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     let source = text(flags, "source")?;
     crate::sources::MissionSource::parse(&source)?;
     let read = |name: &str| -> Result<String, String> {
         let recorded = text(flags, name)?;
-        crate::commit_now::commit_now(store, std::path::Path::new(&source), &recorded)
-            .map_err(err)?
+        crate::commit_now::commit_now(store, Path::new(&source), &recorded)
+            .se()?
             .id_or_why(&format!("--{name}"), &recorded)
     };
-    let from = read("from")?;
-    let to = read("to")?;
-    // Forward only: a main that dropped landed work is a halt, not a deploy.
+    let (from, to) = (read("from")?, read("to")?);
     let forward = crate::sources::controller_git()
         .args([
             "--git-dir",
@@ -2592,80 +2139,55 @@ fn moved(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, 
             &to,
         ])
         .status()
-        .map_err(|error| format!("git: {error}"))?;
+        .map_err(|e| format!("git: {e}"))?;
     if !forward.success() {
         return Err(format!("{to} does not descend from {from} in {source}"));
     }
-    let missions = store.source_moved(&source, &from, &to).map_err(err)?;
+    let missions = store.source_moved(&source, &from, &to).se()?;
     Ok(json!({ "source": source, "to": to, "missions": missions }))
 }
 
-/// `spawn mission pause --id N [--reason <text>]` (objective 099): the
-/// owner's hold on a mission, `mission.paused`; the store refuses anyone but
-/// the owner, a closed mission and one already paused, recording nothing.
-fn pause(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+fn pause(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     let mission = id(flags, "id")?;
     let reason = flags.get("reason");
     if reason
         .as_deref()
-        .is_some_and(|text| text.chars().count() > HOLD_REASON_CHARS)
+        .is_some_and(|t| t.chars().count() > HOLD_REASON_CHARS)
     {
         return Err(format!(
             "--reason is at most {HOLD_REASON_CHARS} characters"
         ));
     }
-    let event = store
-        .mission_pause(mission, reason.as_deref())
-        .map_err(|error| error.to_string())?;
-    Ok(json!({
-        "mission": mission,
-        "paused": {"event_id": event, "reason": reason},
-    }))
+    let event = store.mission_pause(mission, reason.as_deref()).se()?;
+    Ok(json!({ "mission": mission, "paused": { "event_id": event, "reason": reason } }))
 }
 
-/// `spawn mission pushes`: the source's owner landing requests, newest
-/// first, with their states ([`spawn_postgres::PostgresStore::source_pushes`]).
-fn pushes(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+fn pushes(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     let source = text(flags, "source")?;
     crate::sources::MissionSource::parse(&source)?;
-    let commit = pushes_commit(flags)?;
-    let limit = pushes_limit(flags)?;
-    store
-        .source_pushes(&source, commit.as_deref(), limit)
-        .map_err(|error| error.to_string())
-}
-
-/// `spawn mission pushes --commit`: a hash or a prefix of one (hex), or none.
-fn pushes_commit(flags: &Flags) -> Result<Option<String>, String> {
-    let Some(commit) = flags.get("commit") else {
-        return Ok(None);
+    let commit = flags
+        .get("commit")
+        .map(|c| {
+            if c.is_empty() || c.len() > 64 || !c.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                Err(format!(
+                    "--commit is a commit hash or a prefix of one, not {c:?}"
+                ))
+            } else {
+                Ok(c.to_ascii_lowercase())
+            }
+        })
+        .transpose()?;
+    let limit = match flags.get("limit") {
+        None => 20,
+        Some(text) => match text.parse::<i64>() {
+            Ok(limit) if (1..=1000).contains(&limit) => limit,
+            _ => return Err(format!("--limit is 1 to 1000, not {text}")),
+        },
     };
-    if commit.is_empty() || commit.len() > 64 || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!(
-            "--commit is a commit hash or a prefix of one, not {commit:?}"
-        ));
-    }
-    Ok(Some(commit.to_ascii_lowercase()))
+    store.source_pushes(&source, commit.as_deref(), limit).se()
 }
 
-/// `spawn mission pushes --limit`: 1 to 1000, default 20.
-fn pushes_limit(flags: &Flags) -> Result<i64, String> {
-    let Some(text) = flags.get("limit") else {
-        return Ok(20);
-    };
-    match text.parse::<i64>() {
-        Ok(limit) if (1..=1000).contains(&limit) => Ok(limit),
-        _ => Err(format!("--limit is 1 to 1000, not {text}")),
-    }
-}
-
-/// `spawn mission push`: put the owner's commit in the source at
-/// `refs/spawn-owner/<hash>` and record the request the integrator applies
-/// (docs/fleet-architecture.md §10.3, "The owner's landings"). Exit 0, or,
-/// with `--wait`, 0 when applied, 1 when refused, 3 when still pending.
-/// `--withdraw <request>` withdraws a pending request instead
-/// ([`crate::integrate::owner::withdraw`]).
-fn push(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<i32, String> {
+fn push(store: &PostgresStore, flags: &Flags) -> Result<i32, String> {
     if let Some(request) = withdrawn(flags)? {
         let outcome = crate::integrate::owner::withdraw(store, request)?;
         print(&json!({ "request": request, "state": "refused", "outcome": outcome }));
@@ -2690,21 +2212,19 @@ fn push(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<i32, Str
     let repo = match directory(flags, "repo")? {
         Some(repo) => repo,
         None => std::env::current_dir()
-            .map_err(|error| format!("the current directory: {error}"))?
+            .map_err(|e| format!("the current directory: {e}"))?
             .display()
             .to_string(),
     };
     let how = spawn_postgres::PushRequest {
         gated: flags.switch("gated"),
         urgent: flags.switch("urgent"),
-        reason: flags
-            .get("reason")
-            .filter(|reason| !reason.trim().is_empty()),
+        reason: flags.get("reason").filter(|r| !r.trim().is_empty()),
     };
     let (commit, reference) = put_in_source(&source, &repo, &wanted)?;
     let request = store
         .source_push_request(&source, &commit, &reference, &how)
-        .map_err(|error| error.to_string())?;
+        .se()?;
     let mut answer = json!({ "request": request, "source": source, "commit": commit });
     let Some(seconds) = wait else {
         print(&answer);
@@ -2712,9 +2232,7 @@ fn push(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<i32, Str
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
     let outcome = loop {
-        let outcome = store
-            .source_push_outcome(request)
-            .map_err(|error| error.to_string())?;
+        let outcome = store.source_push_outcome(request).se()?;
         if outcome.is_some() || std::time::Instant::now() >= deadline {
             break outcome;
         }
@@ -2722,7 +2240,7 @@ fn push(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<i32, Str
     };
     let (state, code) = match outcome
         .as_ref()
-        .and_then(|record| record.get("type"))
+        .and_then(|r| r.get("type"))
         .and_then(Value::as_str)
     {
         Some("source.moved") => ("applied", 0),
@@ -2735,9 +2253,6 @@ fn push(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<i32, Str
     Ok(code)
 }
 
-/// `spawn mission push --withdraw <request>`: the request to withdraw, or
-/// none for a push. It goes alone: with any flag of a push it is refused,
-/// so nobody believes a withdrawal also pushed, waited or gave a reason.
 fn withdrawn(flags: &Flags) -> Result<Option<i64>, String> {
     if flags.get("withdraw").is_none() {
         return Ok(None);
@@ -2763,9 +2278,6 @@ fn withdrawn(flags: &Flags) -> Result<Option<i64>, String> {
     id(flags, "withdraw").map(Some)
 }
 
-/// Resolve `wanted` in the owner's repository `repo` (else in the source,
-/// which may have it already) and put it in `source` at
-/// `refs/spawn-owner/<hash>`, without touching any branch: `(hash, ref)`.
 fn put_in_source(source: &str, repo: &str, wanted: &str) -> Result<(String, String), String> {
     use crate::integrate::owner::{full_hash, owner_ref};
     use crate::sources::controller_git;
@@ -2798,7 +2310,7 @@ fn put_in_source(source: &str, repo: &str, wanted: &str) -> Result<(String, Stri
                 &format!("{commit}:{reference}"),
             ])
             .output()
-            .map_err(|error| format!("run git push: {error}"))?;
+            .map_err(|e| format!("run git push: {e}"))?;
         if !pushed.status.success() {
             return Err(format!(
                 "git push of {commit} to {source} ({reference}): {}",
@@ -2813,12 +2325,11 @@ fn put_in_source(source: &str, repo: &str, wanted: &str) -> Result<(String, Stri
         ));
     };
     let reference = owner_ref(&commit);
-    crate::sources::git(&["--git-dir", source, "update-ref", &reference, &commit])
-        .map_err(|error| error.to_string())?;
+    crate::sources::git(&["--git-dir", source, "update-ref", &reference, &commit]).se()?;
     Ok((commit, reference))
 }
 
-fn abort_landing(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+fn abort_landing(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     for name in flags.names() {
         if !matches!(name, "id" | "reason") {
             return Err(format!("unknown flag --{name}\n{USAGE}"));
@@ -2826,17 +2337,32 @@ fn abort_landing(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result
     }
     let task = id(flags, "id")?;
     let reason = flags.get("reason");
-    store
-        .task_abort_landing(task, reason.as_deref())
-        .map_err(|error| error.to_string())?;
-    Ok(json!({
-        "task": task,
-        "aborted_landing": true,
-        "reason": reason,
-    }))
+    store.task_abort_landing(task, reason.as_deref()).se()?;
+    Ok(json!({ "task": task, "aborted_landing": true, "reason": reason }))
 }
 
-/// `spawn task ...`
+fn task_restart(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
+    let task = id(flags, "id")?;
+    let answer = store
+        .task_restart(task, flags.get("reason").as_deref())
+        .se()?;
+    if answer
+        .get("redispatch")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let root = crate::config::workspace_root(flags)
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                "--root or SPAWN_WORKSPACE_ROOT is required to re-dispatch the dead remote task"
+                    .to_string()
+            })?;
+        crate::agent_jobs::redispatch_dead_restart(store, &root, &answer, &crate::config::env_value)
+    } else {
+        Ok(answer)
+    }
+}
+
 pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
     if let Some((verb, tail)) = rest.split_first() {
         match verb.as_str() {
@@ -2849,12 +2375,15 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             _ => {}
         }
     }
-    let (verb, flags) = split_task(rest)?;
+    let (verb, flags) = split_with(rest, |v| {
+        if v == "assign" {
+            &["again", "pin"]
+        } else {
+            &[]
+        }
+    })?;
     let store = open_store()?;
-    let err = |error: spawn_core::port::StoreError| error.to_string();
     match verb {
-        // A task assigned with its contract (`--contract-file` or `--feature`):
-        // its first revision is recorded in the same transaction, or neither is.
         "assign" => {
             match crate::coord_cli::ContractFile::from_assign_flags_with_store(&store, &flags)? {
                 None => print(&assign(&store, &flags)?),
@@ -2871,104 +2400,69 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
         "reject" => print(&reject(&store, &flags)?),
         "cancel" => {
             let task = id(&flags, "id")?;
-            store.task_cancel(task).map_err(err)?;
+            store.task_cancel(task).se()?;
             print(&json!({ "task": task, "cancelled": true }));
         }
         "abort-landing" => print(&abort_landing(&store, &flags)?),
-        // A task the integrator's load-sensitive bound parked
-        // (sync/design-load-sensitive-bound.md): a person releases it, by
-        // name and with a reason, and its next gate judges it again (owner
-        // only: the store takes `task.released` from the integrator's role).
         "release" => {
             let task = id(&flags, "id")?;
             let by = flags
                 .get("by")
                 .or_else(|| crate::config::env_value("USER"))
-                .filter(|by| !by.trim().is_empty())
+                .filter(|b| !b.trim().is_empty())
                 .ok_or("--by NAME is required when USER is unset")?;
-            let reason = text(&flags, "reason")?;
-            print(&store.task_release(task, &by, &reason).map_err(err)?);
+            print(
+                &store
+                    .task_release(task, &by, &text(&flags, "reason")?)
+                    .se()?,
+            );
         }
-        "restart" => {
-            let task = id(&flags, "id")?;
-            let reason = flags.get("reason");
-            let answer = store.task_restart(task, reason.as_deref()).map_err(err)?;
-            if answer
-                .get("redispatch")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                // The task's latest remote agent job is dead-lettered: the
-                // ledger recorded the redispatch reset and folded the task
-                // back to assigned/revise. Build and queue a fresh remote job
-                // now through the same fenced path as `spawn task remote`, so
-                // the `task_stalled` advice `spawn task restart --id N` works
-                // for remote tasks instead of the SQLSTATE 55000 refusal.
-                let root = crate::config::workspace_root(&flags)
-                    .map(std::path::PathBuf::from)
-                    .ok_or_else(|| {
-                        "--root or SPAWN_WORKSPACE_ROOT is required to re-dispatch the dead \
-                         remote task"
-                            .to_string()
-                    })?;
-                let redelivered = crate::agent_jobs::redispatch_dead_restart(
-                    &store,
-                    &root,
-                    &answer,
-                    &crate::config::env_value,
-                )?;
-                print(&redelivered);
-            } else {
-                print(&answer);
-            }
-        }
+        "restart" => print(&task_restart(&store, &flags)?),
         "reassign" => {
             let task = id(&flags, "id")?;
             let stdin = std::io::stdin();
             let mut lock = stdin.lock();
             let reason = resolve_optional_text_or_file(&flags, "reason", "reason-file", &mut lock)?;
-            print(&store.task_reassign(task, reason.as_deref()).map_err(err)?);
+            print(&store.task_reassign(task, reason.as_deref()).se()?);
         }
-        // Work stealing (objective 239): the owner's move, by `human`.
         "steal" => {
             let task = id(&flags, "id")?;
-            let reason = flags.get("reason");
             let moved = store
-                .task_steal(task, &text(&flags, "to")?, "human", reason.as_deref())
-                .map_err(|error| format!("task steal: {}", refusal(&error)))?;
+                .task_steal(
+                    task,
+                    &text(&flags, "to")?,
+                    "human",
+                    flags.get("reason").as_deref(),
+                )
+                .map_err(|e| format!("task steal: {}", refusal(&e)))?;
             print(&moved);
         }
-        "stages" => print(&store.task_stages(id(&flags, "id")?).map_err(err)?),
+        "stages" => print(&store.task_stages(id(&flags, "id")?).se()?),
         _ => return Err(USAGE.to_string()),
     }
     Ok(0)
 }
 
-/// The store's own words of a refusal: its message, without the driver's
-/// wrapping or the SQLSTATE after it.
-fn refusal(error: &spawn_core::port::StoreError) -> String {
-    use spawn_core::port::StoreError;
+fn refusal(error: &StoreError) -> String {
     let text = match error {
-        StoreError::Backend(text) | StoreError::Rejected(text) => text.trim_end(),
+        StoreError::Backend(t) | StoreError::Rejected(t) => t.trim_end(),
         other => return other.to_string(),
     };
     match text.rsplit_once(" (") {
-        Some((message, code))
+        Some((msg, code))
             if code.len() == 6
                 && code.ends_with(')')
                 && code[..5].bytes().all(|b| b.is_ascii_alphanumeric()) =>
         {
-            message.to_string()
+            msg.to_string()
         }
         _ => text.to_string(),
     }
 }
 
-/// `spawn resident ...`
 pub(crate) fn resident(rest: &[String]) -> Result<i32, String> {
-    let (verb, flags) = split(rest)?;
+    let (verb, flags) = split_with(rest, |_| &[])?;
     let store = open_store()?;
-    let err = |error: spawn_core::port::StoreError| error.to_string();
     let name = text(&flags, "name")?;
     match verb {
         "propose" => store
@@ -2977,9 +2471,9 @@ pub(crate) fn resident(rest: &[String]) -> Result<i32, String> {
                 &text(&flags, "charter")?,
                 flags.get("pool").as_deref(),
             )
-            .map_err(err)?,
-        "approve" => store.resident_approve(&name).map_err(err)?,
-        "retire" => store.resident_retire(&name).map_err(err)?,
+            .se()?,
+        "approve" => store.resident_approve(&name).se()?,
+        "retire" => store.resident_retire(&name).se()?,
         _ => return Err(USAGE.to_string()),
     }
     print(&json!({ "resident": name, verb: true }));
@@ -3037,17 +2531,12 @@ struct ReviewCommit {
 
 #[derive(Debug, PartialEq, Eq)]
 enum TaskRepo {
-    LocalGit {
-        git_dir: std::path::PathBuf,
-        bare: bool,
-    },
-    D6Ledger {
-        project: String,
-    },
+    LocalGit { git_dir: PathBuf, bare: bool },
+    D6Ledger { project: String },
 }
 
 impl TaskRepo {
-    fn local_git_dir(&self) -> Option<&std::path::Path> {
+    fn local_git_dir(&self) -> Option<&Path> {
         match self {
             Self::LocalGit { git_dir, .. } => Some(git_dir.as_path()),
             Self::D6Ledger { .. } => None,
@@ -3069,17 +2558,16 @@ struct TaskRepoContext {
     brief: String,
     candidate: Option<String>,
     repo: TaskRepo,
-    root: Option<std::path::PathBuf>,
+    root: Option<PathBuf>,
     source: Option<String>,
 }
 
 impl TaskRepoContext {
     fn is_landable(&self) -> bool {
-        let allowed_source = self.source.is_none()
-            || self
-                .source
-                .as_deref()
-                .is_some_and(|path| path.starts_with('/') && !path.contains("://"));
+        let allowed_source = self
+            .source
+            .as_deref()
+            .is_none_or(|p| p.starts_with('/') && !p.contains("://"));
         match &self.repo {
             TaskRepo::LocalGit { bare, .. } => *bare && allowed_source,
             TaskRepo::D6Ledger { .. } => allowed_source,
@@ -3088,7 +2576,7 @@ impl TaskRepoContext {
 }
 
 pub(crate) struct TempDirGuard {
-    pub(crate) path: std::path::PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 impl TempDirGuard {
@@ -3097,7 +2585,7 @@ impl TempDirGuard {
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&path)
-            .map_err(|error| format!("create temporary directory {}: {error}", path.display()))?;
+            .map_err(|e| format!("create temporary directory {}: {e}", path.display()))?;
         Ok(Self { path })
     }
 }
@@ -3109,22 +2597,19 @@ impl Drop for TempDirGuard {
 }
 
 fn parse_positive_task_id(raw: &str, flag_hint: &str) -> Result<i64, String> {
-    match raw.parse::<i64>() {
-        Ok(value) if value > 0 => Ok(value),
-        _ => Err(format!("{flag_hint} must be a positive number, not {raw}")),
-    }
+    raw.parse::<i64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| format!("{flag_hint} must be a positive number, not {raw}"))
 }
 
 fn parse_task_review_common(
     rest: &[String],
     synopsis: &str,
     allowed_switches: &[&str],
-) -> Result<(i64, Option<String>, std::collections::BTreeSet<String>), String> {
-    let mut positional_id: Option<i64> = None;
-    let mut flag_id: Option<i64> = None;
-    let mut root: Option<String> = None;
-    let mut switches = std::collections::BTreeSet::new();
-
+) -> Result<(i64, Option<String>, BTreeSet<String>), String> {
+    let (mut positional_id, mut flag_id, mut root, mut switches) =
+        (None, None, None, BTreeSet::new());
     let mut iter = rest.iter();
     while let Some(word) = iter.next() {
         match word.as_str() {
@@ -3162,20 +2647,19 @@ fn parse_task_review_common(
             }
         }
     }
-
     let task_id = match (positional_id, flag_id) {
         (Some(_), Some(_)) => {
             return Err(format!("give <id> once (positional or --id)\n{synopsis}"));
         }
-        (Some(value), None) | (None, Some(value)) => value,
+        (Some(v), None) | (None, Some(v)) => v,
         (None, None) => return Err(format!("task <id> is required\n{synopsis}")),
     };
     Ok((task_id, root, switches))
 }
 
 fn parse_task_commits_args(rest: &[String]) -> Result<TaskCommitsArgs, String> {
-    let synopsis = "usage: spawn task commits <id> [--json]";
-    let (task_id, root, switches) = parse_task_review_common(rest, synopsis, &["json"])?;
+    let (task_id, root, switches) =
+        parse_task_review_common(rest, "usage: spawn task commits <id> [--json]", &["json"])?;
     Ok(TaskCommitsArgs {
         task_id,
         json: switches.contains("json"),
@@ -3184,8 +2668,8 @@ fn parse_task_commits_args(rest: &[String]) -> Result<TaskCommitsArgs, String> {
 }
 
 fn parse_task_diff_args(rest: &[String]) -> Result<TaskDiffArgs, String> {
-    let synopsis = "usage: spawn task diff <id> [--stat]";
-    let (task_id, root, switches) = parse_task_review_common(rest, synopsis, &["stat"])?;
+    let (task_id, root, switches) =
+        parse_task_review_common(rest, "usage: spawn task diff <id> [--stat]", &["stat"])?;
     Ok(TaskDiffArgs {
         task_id,
         stat: switches.contains("stat"),
@@ -3197,34 +2681,32 @@ fn parse_task_land_args(rest: &[String]) -> Result<TaskLandArgs, String> {
     let synopsis = "usage: spawn task land <id> [--ff-only | --squash] [--dry-run] [--json]";
     let (task_id, root, switches) =
         parse_task_review_common(rest, synopsis, &["ff-only", "squash", "dry-run", "json"])?;
-    let ff_only = switches.contains("ff-only");
-    let squash = switches.contains("squash");
+    let (ff_only, squash) = (switches.contains("ff-only"), switches.contains("squash"));
     if ff_only && squash {
         return Err(format!(
             "use either --ff-only or --squash, not both\n{synopsis}"
         ));
     }
-    let mode = if squash {
-        LandMode::Squash
-    } else {
-        LandMode::FfOnly
-    };
     Ok(TaskLandArgs {
         task_id,
-        mode,
+        mode: if squash {
+            LandMode::Squash
+        } else {
+            LandMode::FfOnly
+        },
         dry_run: switches.contains("dry-run"),
         json: switches.contains("json"),
         root,
     })
 }
 
-fn run_git_raw(git_dir: &std::path::Path, args: &[&str], context: &str) -> Result<String, String> {
+fn run_git_raw(git_dir: &Path, args: &[&str], context: &str) -> Result<String, String> {
     let output = crate::sources::controller_git()
         .arg("--git-dir")
         .arg(git_dir)
         .args(args)
         .output()
-        .map_err(|error| format!("run git {context}: {error}"))?;
+        .map_err(|e| format!("run git {context}: {e}"))?;
     if !output.status.success() {
         return Err(format!(
             "git {context} in {}: {}",
@@ -3236,16 +2718,19 @@ fn run_git_raw(git_dir: &std::path::Path, args: &[&str], context: &str) -> Resul
 }
 
 fn run_work_git(
-    work_dir: &std::path::Path,
+    work_dir: &Path,
     args: &[&str],
+    envs: &[(&str, &str)],
     context: &str,
 ) -> Result<String, String> {
-    let output = crate::sources::controller_git()
-        .arg("-C")
-        .arg(work_dir)
-        .args(args)
+    let mut cmd = crate::sources::controller_git();
+    cmd.arg("-C").arg(work_dir).args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd
         .output()
-        .map_err(|error| format!("run git {context}: {error}"))?;
+        .map_err(|e| format!("run git {context}: {e}"))?;
     if !output.status.success() {
         return Err(format!(
             "git {context}: {}",
@@ -3255,107 +2740,94 @@ fn run_work_git(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn verify_bare_repo(path: &std::path::Path) -> Result<bool, String> {
-    let out = run_git_raw(
+fn verify_bare_repo(path: &Path) -> Result<bool, String> {
+    Ok(run_git_raw(
         path,
         &["rev-parse", "--is-bare-repository"],
         "rev-parse --is-bare-repository",
-    )?;
-    Ok(out.trim() == "true")
+    )?
+    .trim()
+        == "true")
 }
 
-fn resolve_local_source_repo(
-    source_path: &std::path::Path,
-) -> Result<(std::path::PathBuf, bool), String> {
-    if !source_path.exists() {
-        return Err(format!(
-            "mission repository {} does not exist",
-            source_path.display()
-        ));
-    }
-    let git_dir = if source_path.join("HEAD").is_file() && source_path.join("objects").is_dir() {
-        source_path.to_path_buf()
-    } else if source_path.join(".git").exists() {
-        source_path.join(".git")
-    } else {
-        source_path.to_path_buf()
-    };
-    let is_bare = verify_bare_repo(&git_dir)?;
-    Ok((git_dir, is_bare))
+fn try_d6_ledger(store: &PostgresStore, candidates: &[String]) -> Result<Option<TaskRepo>, String> {
+    Ok(load_d6_project_refs(store, candidates)?.map(|(project, _)| TaskRepo::D6Ledger { project }))
 }
 
 fn load_task_repo(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     task_id: i64,
     root_override: Option<&str>,
 ) -> Result<TaskRepoContext, String> {
-    let err = |error: spawn_core::port::StoreError| error.to_string();
     let task = store
         .objective_task(task_id)
-        .map_err(err)?
+        .se()?
         .ok_or_else(|| format!("task #{task_id} not found"))?;
     let mission_id = task["mission_id"]
         .as_i64()
         .ok_or_else(|| format!("task #{task_id} has no mission_id"))?;
-    let agent_id = task["agent_id"].as_str().unwrap_or_default().to_string();
-    let brief = task["brief"].as_str().unwrap_or_default().to_string();
-    let candidate = task["candidate"].as_str().map(str::to_string);
     let mission = store
         .mission_by_id(mission_id)
-        .map_err(err)?
+        .se()?
         .ok_or_else(|| format!("mission #{mission_id} for task #{task_id} not found"))?;
     let source = mission["sources"]
         .as_array()
-        .and_then(|sources| sources.first())
+        .and_then(|s| s.first())
         .and_then(Value::as_str);
     let resolved_root = root_override
-        .map(std::path::PathBuf::from)
-        .or_else(|| crate::config::env_value("SPAWN_WORKSPACE_ROOT").map(std::path::PathBuf::from));
-
+        .map(PathBuf::from)
+        .or_else(|| crate::config::env_value("SPAWN_WORKSPACE_ROOT").map(PathBuf::from));
     let repo = match source {
         Some(path) if path.starts_with('/') && !path.contains("://") => {
-            match resolve_local_source_repo(std::path::Path::new(path)) {
-                Ok((git_dir, bare)) => TaskRepo::LocalGit { git_dir, bare },
+            let probe = Path::new(path);
+            let local = if probe.exists() {
+                let git_dir = if probe.join("HEAD").is_file() && probe.join("objects").is_dir() {
+                    probe.to_path_buf()
+                } else if probe.join(".git").exists() {
+                    probe.join(".git")
+                } else {
+                    probe.to_path_buf()
+                };
+                verify_bare_repo(&git_dir).map(|bare| TaskRepo::LocalGit { git_dir, bare })
+            } else {
+                Err(format!(
+                    "mission repository {} does not exist",
+                    probe.display()
+                ))
+            };
+            match local {
+                Ok(repo) => repo,
                 Err(local_err) => {
-                    let probe = std::path::Path::new(path);
                     let candidates =
                         d6_project_candidates(Some(path), Some(probe), resolved_root.as_deref());
-                    if let Some((project, _)) = load_d6_project_refs(store, &candidates)? {
-                        TaskRepo::D6Ledger { project }
-                    } else {
-                        return Err(local_err);
-                    }
+                    try_d6_ledger(store, &candidates)?.ok_or(local_err)?
                 }
             }
         }
         other_source => {
             if let Some(root_path) = resolved_root.as_deref() {
-                let mirror = crate::sources::mirror_path(root_path, other_source)
-                    .map_err(|error| error.to_string())?;
+                let mirror = crate::sources::mirror_path(root_path, other_source).se()?;
                 if mirror.exists() {
-                    let bare = verify_bare_repo(&mirror)?;
                     TaskRepo::LocalGit {
+                        bare: verify_bare_repo(&mirror)?,
                         git_dir: mirror,
-                        bare,
                     }
                 } else {
                     let candidates =
                         d6_project_candidates(other_source, Some(&mirror), Some(root_path));
-                    if let Some((project, _)) = load_d6_project_refs(store, &candidates)? {
-                        TaskRepo::D6Ledger { project }
-                    } else {
-                        return Err(format!(
+                    try_d6_ledger(store, &candidates)?.ok_or_else(|| {
+                        format!(
                             "mission bare repository {} does not exist",
                             mirror.display()
-                        ));
-                    }
+                        )
+                    })?
                 }
             } else {
                 let candidates = d6_project_candidates(other_source, None, None);
                 if !candidates.is_empty()
-                    && let Some((project, _)) = load_d6_project_refs(store, &candidates)?
+                    && let Some(repo) = try_d6_ledger(store, &candidates)?
                 {
-                    TaskRepo::D6Ledger { project }
+                    repo
                 } else {
                     return Err(format!(
                         "mission #{mission_id} has no local source directory; pass --root <dir> or set SPAWN_WORKSPACE_ROOT"
@@ -3364,21 +2836,16 @@ fn load_task_repo(
             }
         }
     };
-
     Ok(TaskRepoContext {
         task_id,
         mission_id,
-        agent_id,
-        brief,
-        candidate,
+        agent_id: task["agent_id"].as_str().unwrap_or_default().to_string(),
+        brief: task["brief"].as_str().unwrap_or_default().to_string(),
+        candidate: task["candidate"].as_str().map(str::to_string),
         repo,
         root: resolved_root,
         source: source.map(str::to_string),
     })
-}
-
-fn candidate_task_refs(task_id: i64, agent_id: &str) -> Vec<String> {
-    spawn_host::workspace_rules::candidate_task_refs(task_id, agent_id)
 }
 
 #[derive(Debug, Clone)]
@@ -3392,12 +2859,12 @@ struct ResolvedTaskRefs {
 }
 
 fn push_unique_project(candidates: &mut Vec<String>, value: &str) {
-    if !value.is_empty() && !candidates.iter().any(|existing| existing == value) {
+    if !value.is_empty() && !candidates.iter().any(|e| e == value) {
         candidates.push(value.to_string());
     }
 }
 
-fn push_path_candidates(candidates: &mut Vec<String>, path: &std::path::Path) {
+fn push_path_candidates(candidates: &mut Vec<String>, path: &Path) {
     push_unique_project(candidates, &path.to_string_lossy());
     if let Ok(canonical) = std::fs::canonicalize(path) {
         push_unique_project(candidates, &canonical.to_string_lossy());
@@ -3406,8 +2873,8 @@ fn push_path_candidates(candidates: &mut Vec<String>, path: &std::path::Path) {
 
 fn d6_project_candidates(
     source: Option<&str>,
-    git_dir: Option<&std::path::Path>,
-    root: Option<&std::path::Path>,
+    git_dir: Option<&Path>,
+    root: Option<&Path>,
 ) -> Vec<String> {
     let mut candidates = Vec::new();
     if let Some(dir) = git_dir {
@@ -3415,18 +2882,13 @@ fn d6_project_candidates(
     }
     if let Some(src) = source {
         push_unique_project(&mut candidates, src);
-        let trimmed = src.trim_end_matches('/');
-        push_unique_project(&mut candidates, trimmed);
+        push_unique_project(&mut candidates, src.trim_end_matches('/'));
         if src.starts_with('/') && !src.contains("://") {
-            push_path_candidates(&mut candidates, std::path::Path::new(src));
+            push_path_candidates(&mut candidates, Path::new(src));
         }
-        if let Some(root_dir) = root
-            && let Ok(mirror) = crate::sources::mirror_path(root_dir, Some(src))
-        {
-            push_path_candidates(&mut candidates, &mirror);
-        }
-    } else if let Some(root_dir) = root
-        && let Ok(mirror) = crate::sources::mirror_path(root_dir, None)
+    }
+    if let Some(root_dir) = root
+        && let Ok(mirror) = crate::sources::mirror_path(root_dir, source)
     {
         push_path_candidates(&mut candidates, &mirror);
     }
@@ -3434,13 +2896,13 @@ fn d6_project_candidates(
 }
 
 fn load_d6_project_refs(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     candidates: &[String],
 ) -> Result<Option<(String, Vec<spawn_postgres::RefRow>)>, String> {
     for project in candidates {
         let rows = store
             .list_refs(Some(project))
-            .map_err(|error| format!("list D6 refs for {project}: {error}"))?;
+            .map_err(|e| format!("list D6 refs for {project}: {e}"))?;
         if !rows.is_empty() {
             return Ok(Some((project.clone(), rows)));
         }
@@ -3449,12 +2911,12 @@ fn load_d6_project_refs(
 }
 
 fn resolve_snapshot_target(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     row: &spawn_postgres::RefRow,
 ) -> Result<(String, spawn_cas::Digest), String> {
     let snapshot = store
         .get_snapshot(&row.snapshot)
-        .map_err(|error| format!("read D6 snapshot {}: {error}", row.snapshot))?
+        .map_err(|e| format!("read D6 snapshot {}: {e}", row.snapshot))?
         .ok_or_else(|| {
             format!(
                 "D6 ref '{}' points to missing snapshot {}",
@@ -3468,12 +2930,12 @@ fn resolve_snapshot_target(
         ));
     }
     let digest = spawn_cas::Digest::parse(&row.snapshot)
-        .map_err(|error| format!("invalid D6 snapshot digest {}: {error}", row.snapshot))?;
+        .map_err(|e| format!("invalid D6 snapshot digest {}: {e}", row.snapshot))?;
     Ok((snapshot.git_oid, digest))
 }
 
 fn resolve_main_from_d6_ledger(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     project: &str,
     rows: &[spawn_postgres::RefRow],
 ) -> Result<(String, spawn_cas::Digest), String> {
@@ -3488,40 +2950,27 @@ fn resolve_main_from_d6_ledger(
     resolve_snapshot_target(store, main_row)
 }
 
-fn match_d6_ref<'a>(
-    rows: &'a [spawn_postgres::RefRow],
-    aliases: &[&str],
-) -> Option<&'a spawn_postgres::RefRow> {
-    for alias in aliases {
-        if let Some(row) = rows
-            .iter()
-            .find(|row| !matches!(row.kind, spawn_postgres::RefKind::Wip) && row.name == *alias)
-        {
-            return Some(row);
-        }
-    }
-    None
-}
-
 fn resolve_preserved_ref_from_d6_ledger(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     rows: &[spawn_postgres::RefRow],
     task_id: i64,
     agent_id: &str,
 ) -> Result<Option<(String, String, spawn_cas::Digest)>, String> {
-    let candidates = candidate_task_refs(task_id, agent_id);
-    for display_ref in candidates {
-        let short_ref = display_ref.strip_prefix("refs/").unwrap_or(&display_ref);
+    let find_alias = |aliases: &[&str]| {
+        aliases.iter().find_map(|alias| {
+            rows.iter()
+                .find(|r| !matches!(r.kind, spawn_postgres::RefKind::Wip) && r.name == *alias)
+        })
+    };
+    for display_ref in spawn_host::workspace_rules::candidate_task_refs(task_id, agent_id) {
         let row = if let Some(branch_name) =
             display_ref.strip_prefix(spawn_host::workspace_rules::SPAWN_BRANCH_REF_PREFIX)
         {
             let short_branch = format!("spawn/{branch_name}");
-            match_d6_ref(
-                rows,
-                &[display_ref.as_str(), short_branch.as_str(), branch_name],
-            )
+            find_alias(&[display_ref.as_str(), short_branch.as_str(), branch_name])
         } else {
-            match_d6_ref(rows, &[display_ref.as_str(), short_ref])
+            let short_ref = display_ref.strip_prefix("refs/").unwrap_or(&display_ref);
+            find_alias(&[display_ref.as_str(), short_ref])
         };
         if let Some(row) = row {
             let (git_oid, digest) = resolve_snapshot_target(store, row)?;
@@ -3532,112 +2981,101 @@ fn resolve_preserved_ref_from_d6_ledger(
 }
 
 fn lookup_snapshot_digest_by_oid(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     git_oid: &str,
 ) -> Result<Option<spawn_cas::Digest>, String> {
     let Some(row) = store
         .get_snapshot_by_oid(git_oid)
-        .map_err(|error| format!("lookup D6 snapshot for commit {git_oid}: {error}"))?
+        .map_err(|e| format!("lookup D6 snapshot for commit {git_oid}: {e}"))?
     else {
         return Ok(None);
     };
     spawn_cas::Digest::parse(&row.id)
         .map(Some)
-        .map_err(|error| format!("invalid D6 snapshot digest {}: {error}", row.id))
+        .map_err(|e| format!("invalid D6 snapshot digest {}: {e}", row.id))
 }
 
-fn lookup_task_repo_d6_refs(
-    store: &spawn_postgres::PostgresStore,
-    ctx: &TaskRepoContext,
-) -> Result<Option<(String, Vec<spawn_postgres::RefRow>)>, String> {
-    match &ctx.repo {
-        TaskRepo::D6Ledger { project } => {
-            let rows = store
-                .list_refs(Some(project))
-                .map_err(|error| format!("list D6 refs for {project}: {error}"))?;
-            Ok((!rows.is_empty()).then(|| (project.clone(), rows)))
-        }
-        TaskRepo::LocalGit { git_dir, .. } => {
-            let candidates = d6_project_candidates(
-                ctx.source.as_deref(),
-                Some(git_dir.as_path()),
-                ctx.root.as_deref(),
-            );
-            load_d6_project_refs(store, &candidates)
-        }
+fn require_snapshot_digest(
+    store: &PostgresStore,
+    cached: Option<&spawn_cas::Digest>,
+    sha: &str,
+    missing_msg: impl FnOnce() -> String,
+) -> Result<spawn_cas::Digest, String> {
+    match cached {
+        Some(d) => Ok(d.clone()),
+        None => lookup_snapshot_digest_by_oid(store, sha)?.ok_or_else(missing_msg),
     }
 }
 
 fn resolve_task_refs(
-    store: &spawn_postgres::PostgresStore,
+    store: &PostgresStore,
     ctx: &TaskRepoContext,
 ) -> Result<ResolvedTaskRefs, String> {
-    let d6_project_refs = lookup_task_repo_d6_refs(store, ctx)?;
+    let d6_refs = match &ctx.repo {
+        TaskRepo::D6Ledger { project } => {
+            let rows = store
+                .list_refs(Some(project))
+                .map_err(|e| format!("list D6 refs for {project}: {e}"))?;
+            (!rows.is_empty()).then(|| (project.clone(), rows))
+        }
+        TaskRepo::LocalGit { git_dir, .. } => {
+            let candidates =
+                d6_project_candidates(ctx.source.as_deref(), Some(git_dir), ctx.root.as_deref());
+            load_d6_project_refs(store, &candidates)?
+        }
+    };
     let local_git_dir = ctx.repo.local_git_dir();
-    let d6_project = d6_project_refs
+    if d6_refs.is_none() && local_git_dir.is_none() {
+        return Err(format!(
+            "no D6 ledger refs or local repository found for task #{}",
+            ctx.task_id
+        ));
+    }
+    let d6_project = d6_refs
         .as_ref()
-        .map(|(project, _)| project.clone())
+        .map(|(p, _)| p.clone())
         .or_else(|| match &ctx.repo {
             TaskRepo::D6Ledger { project } => Some(project.clone()),
             TaskRepo::LocalGit { .. } => None,
         });
-
-    let (base_sha, base_snapshot) = match (&d6_project_refs, local_git_dir) {
+    let resolve_main_local = |dir: &Path| {
+        rev_parse_commit(dir, "refs/heads/main")?.ok_or_else(|| {
+            format!(
+                "refs/heads/main not found in mission repository {}",
+                dir.display()
+            )
+        })
+    };
+    let (base_sha, base_snapshot) = match (&d6_refs, local_git_dir) {
         (Some((project, rows)), None) => {
-            let (oid, digest) = resolve_main_from_d6_ledger(store, project, rows)?;
-            (oid, Some(digest))
+            let (oid, d) = resolve_main_from_d6_ledger(store, project, rows)?;
+            (oid, Some(d))
         }
         (Some((project, rows)), Some(dir)) => {
             match resolve_main_from_d6_ledger(store, project, rows) {
-                Ok((oid, digest)) => (oid, Some(digest)),
-                Err(_) => (resolve_main_sha(dir)?, None),
+                Ok((oid, d)) => (oid, Some(d)),
+                Err(_) => (resolve_main_local(dir)?, None),
             }
         }
-        (None, Some(dir)) => (resolve_main_sha(dir)?, None),
-        (None, None) => {
-            return Err(format!(
-                "no D6 ledger refs or local repository found for task #{}",
-                ctx.task_id
-            ));
-        }
+        (None, Some(dir)) => (resolve_main_local(dir)?, None),
+        (None, None) => unreachable!(),
     };
-
-    let (resolved_ref, head_sha, head_snapshot) = match (&d6_project_refs, local_git_dir) {
-        (Some((_, rows)), None) => {
-            if let Some((r, oid, digest)) =
-                resolve_preserved_ref_from_d6_ledger(store, rows, ctx.task_id, &ctx.agent_id)?
-            {
-                (r, oid, Some(digest))
-            } else {
-                let checked = candidate_task_refs(ctx.task_id, &ctx.agent_id).join(", ");
-                return Err(format!(
-                    "no preserved commits found in D6 ledger for task #{} (checked: {checked})",
-                    ctx.task_id
-                ));
-            }
-        }
-        (Some((_, rows)), Some(dir)) => {
-            if let Some((r, oid, digest)) =
-                resolve_preserved_ref_from_d6_ledger(store, rows, ctx.task_id, &ctx.agent_id)?
-            {
-                (r, oid, Some(digest))
-            } else {
-                let (r, oid) = resolve_preserved_ref(dir, ctx.task_id, &ctx.agent_id)?;
-                (r, oid, None)
-            }
-        }
-        (None, Some(dir)) => {
-            let (r, oid) = resolve_preserved_ref(dir, ctx.task_id, &ctx.agent_id)?;
-            (r, oid, None)
-        }
-        (None, None) => {
-            return Err(format!(
-                "no D6 ledger refs or local repository found for task #{}",
-                ctx.task_id
-            ));
-        }
+    let (resolved_ref, head_sha, head_snapshot) = if let Some((_, rows)) = &d6_refs
+        && let Some((r, oid, d)) =
+            resolve_preserved_ref_from_d6_ledger(store, rows, ctx.task_id, &ctx.agent_id)?
+    {
+        (r, oid, Some(d))
+    } else if let Some(dir) = local_git_dir {
+        let (r, oid) = resolve_preserved_ref(dir, ctx.task_id, &ctx.agent_id)?;
+        (r, oid, None)
+    } else {
+        let checked =
+            spawn_host::workspace_rules::candidate_task_refs(ctx.task_id, &ctx.agent_id).join(", ");
+        return Err(format!(
+            "no preserved commits found in D6 ledger for task #{} (checked: {checked})",
+            ctx.task_id
+        ));
     };
-
     Ok(ResolvedTaskRefs {
         base_sha,
         resolved_ref,
@@ -3650,8 +3088,8 @@ fn resolve_task_refs(
 
 fn resolve_d6_cas_dir(
     ctx: &TaskRepoContext,
-    cas_dir_override: Option<&std::path::Path>,
-) -> Result<std::path::PathBuf, String> {
+    cas_dir_override: Option<&Path>,
+) -> Result<PathBuf, String> {
     if let Some(dir) = cas_dir_override {
         return Ok(dir.to_path_buf());
     }
@@ -3667,55 +3105,60 @@ fn resolve_d6_cas_dir(
     })
 }
 
-fn materialize_review_repo(
-    store: &std::sync::Arc<spawn_postgres::PostgresStore>,
+fn open_d6_cas(
     ctx: &TaskRepoContext,
-    resolved: &ResolvedTaskRefs,
-    cas_dir_override: Option<&std::path::Path>,
-) -> Result<(Option<TempDirGuard>, std::path::PathBuf), String> {
-    if let Some(git_dir) = ctx.repo.local_git_dir()
-        && rev_parse_commit(git_dir, &resolved.base_sha)?
-            .as_deref()
-            .is_some_and(|oid| oid == resolved.base_sha)
-        && rev_parse_commit(git_dir, &resolved.head_sha)?
-            .as_deref()
-            .is_some_and(|oid| oid == resolved.head_sha)
-    {
-        return Ok((None, git_dir.to_path_buf()));
-    }
-
-    let base_snap = match resolved.base_snapshot.clone() {
-        Some(digest) => Some(digest),
-        None => lookup_snapshot_digest_by_oid(store, &resolved.base_sha)?,
-    }
-    .ok_or_else(|| {
-        format!(
-            "D6 base commit {} for task #{} has no snapshot record for border export",
-            resolved.base_sha, ctx.task_id
-        )
-    })?;
-    let head_snap = match resolved.head_snapshot.clone() {
-        Some(digest) => Some(digest),
-        None => lookup_snapshot_digest_by_oid(store, &resolved.head_sha)?,
-    }
-    .ok_or_else(|| {
-        format!(
-            "D6 task commit {} for task #{} has no snapshot record for border export",
-            resolved.head_sha, ctx.task_id
-        )
-    })?;
-
+    cas_dir_override: Option<&Path>,
+    verb: &str,
+) -> Result<(PathBuf, spawn_host::CasMerkleStore), String> {
     let cas_dir = resolve_d6_cas_dir(ctx, cas_dir_override)?;
     if !cas_dir.is_dir() || !cas_dir.join(spawn_cas::CAS_MARKER).is_file() {
         return Err(format!(
-            "D6 CAS store missing or uninitialized at {} while materializing task #{}",
+            "D6 CAS store missing or uninitialized at {} while {verb} task #{}",
             cas_dir.display(),
             ctx.task_id
         ));
     }
     let cas = spawn_host::CasMerkleStore::open(&cas_dir)
-        .map_err(|error| format!("open D6 CAS store at {}: {error}", cas_dir.display()))?;
-    let ledger = crate::sources::PostgresRefLedger::new(std::sync::Arc::clone(store));
+        .map_err(|e| format!("open D6 CAS store at {}: {e}", cas_dir.display()))?;
+    Ok((cas_dir, cas))
+}
+
+fn materialize_review_repo(
+    store: &Arc<PostgresStore>,
+    ctx: &TaskRepoContext,
+    resolved: &ResolvedTaskRefs,
+    cas_dir_override: Option<&Path>,
+) -> Result<(Option<TempDirGuard>, PathBuf), String> {
+    if let Some(git_dir) = ctx.repo.local_git_dir()
+        && rev_parse_commit(git_dir, &resolved.base_sha)?.as_deref() == Some(&resolved.base_sha)
+        && rev_parse_commit(git_dir, &resolved.head_sha)?.as_deref() == Some(&resolved.head_sha)
+    {
+        return Ok((None, git_dir.to_path_buf()));
+    }
+    let base_snap = require_snapshot_digest(
+        store,
+        resolved.base_snapshot.as_ref(),
+        &resolved.base_sha,
+        || {
+            format!(
+                "D6 base commit {} for task #{} has no snapshot record for border export",
+                resolved.base_sha, ctx.task_id
+            )
+        },
+    )?;
+    let head_snap = require_snapshot_digest(
+        store,
+        resolved.head_snapshot.as_ref(),
+        &resolved.head_sha,
+        || {
+            format!(
+                "D6 task commit {} for task #{} has no snapshot record for border export",
+                resolved.head_sha, ctx.task_id
+            )
+        },
+    )?;
+    let (_, cas) = open_d6_cas(ctx, cas_dir_override, "materializing")?;
+    let ledger = crate::sources::PostgresRefLedger::new(Arc::clone(store));
     let guard = TempDirGuard::create("spawn-task-d6")?;
     let bare_dir = guard.path.join("repo.git");
     let mut targets = vec![spawn_host::BorderRefTarget {
@@ -3730,17 +3173,16 @@ fn materialize_review_repo(
     }
     spawn_host::GitBorderAdapter::new()
         .export_refs(&cas, Some(&ledger), &bare_dir, &targets)
-        .map_err(|error| {
+        .map_err(|e| {
             format!(
-                "export D6 commits for task #{} via Git border adapter: {error}",
+                "export D6 commits for task #{} via Git border adapter: {e}",
                 ctx.task_id
             )
         })?;
     Ok((Some(guard), bare_dir))
 }
 
-fn rev_parse_commit(git_dir: &std::path::Path, rev: &str) -> Result<Option<String>, String> {
-    let target = format!("{rev}^{{commit}}");
+fn rev_parse_commit(git_dir: &Path, rev: &str) -> Result<Option<String>, String> {
     let output = crate::sources::controller_git()
         .arg("--git-dir")
         .arg(git_dir)
@@ -3749,10 +3191,10 @@ fn rev_parse_commit(git_dir: &std::path::Path, rev: &str) -> Result<Option<Strin
             "--verify",
             "--quiet",
             "--end-of-options",
-            &target,
+            &format!("{rev}^{{commit}}"),
         ])
         .output()
-        .map_err(|error| format!("run git rev-parse: {error}"))?;
+        .map_err(|e| format!("run git rev-parse: {e}"))?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -3760,21 +3202,12 @@ fn rev_parse_commit(git_dir: &std::path::Path, rev: &str) -> Result<Option<Strin
     Ok(is_commit(&sha).then_some(sha))
 }
 
-fn resolve_main_sha(git_dir: &std::path::Path) -> Result<String, String> {
-    rev_parse_commit(git_dir, "refs/heads/main")?.ok_or_else(|| {
-        format!(
-            "refs/heads/main not found in mission repository {}",
-            git_dir.display()
-        )
-    })
-}
-
 fn resolve_preserved_ref(
-    git_dir: &std::path::Path,
+    git_dir: &Path,
     task_id: i64,
     agent_id: &str,
 ) -> Result<(String, String), String> {
-    let candidates = candidate_task_refs(task_id, agent_id);
+    let candidates = spawn_host::workspace_rules::candidate_task_refs(task_id, agent_id);
     for reference in &candidates {
         if let Some(sha) = rev_parse_commit(git_dir, reference)? {
             return Ok((reference.clone(), sha));
@@ -3797,7 +3230,7 @@ fn is_checkpoint_subject(subject: &str) -> bool {
 }
 
 fn list_commits_ahead(
-    git_dir: &std::path::Path,
+    git_dir: &Path,
     base_sha: &str,
     head_sha: &str,
 ) -> Result<Vec<ReviewCommit>, String> {
@@ -3819,13 +3252,15 @@ fn list_commits_ahead(
         if trimmed.is_empty() {
             continue;
         }
-        let mut fields = trimmed.splitn(6, '\x1f');
-        let sha = fields.next().unwrap_or_default().to_string();
-        let short_sha = fields.next().unwrap_or_default().to_string();
-        let author_name = fields.next().unwrap_or_default().to_string();
-        let author_email = fields.next().unwrap_or_default().to_string();
-        let authored_at = fields.next().unwrap_or_default().to_string();
-        let subject = fields.next().unwrap_or_default().to_string();
+        let mut f = trimmed.splitn(6, '\x1f');
+        let next =
+            |iter: &mut std::str::SplitN<'_, char>| iter.next().unwrap_or_default().to_string();
+        let sha = next(&mut f);
+        let short_sha = next(&mut f);
+        let author_name = next(&mut f);
+        let author_email = next(&mut f);
+        let authored_at = next(&mut f);
+        let subject = next(&mut f);
         let is_checkpoint = is_checkpoint_subject(&subject);
         commits.push(ReviewCommit {
             sha,
@@ -3842,26 +3277,21 @@ fn list_commits_ahead(
 
 fn commit_counts(commits: &[ReviewCommit]) -> (usize, usize, usize) {
     let total = commits.len();
-    let checkpoints = commits.iter().filter(|commit| commit.is_checkpoint).count();
-    let authors = total.saturating_sub(checkpoints);
-    (total, authors, checkpoints)
+    let checkpoints = commits.iter().filter(|c| c.is_checkpoint).count();
+    (total, total.saturating_sub(checkpoints), checkpoints)
 }
 
 fn short_sha_prefix(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
-fn is_ancestor(
-    git_dir: &std::path::Path,
-    ancestor: &str,
-    descendant: &str,
-) -> Result<bool, String> {
+fn is_ancestor(git_dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
     let status = crate::sources::controller_git()
         .arg("--git-dir")
         .arg(git_dir)
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .status()
-        .map_err(|error| format!("run git merge-base: {error}"))?;
+        .map_err(|e| format!("run git merge-base: {e}"))?;
     match status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -3869,134 +3299,109 @@ fn is_ancestor(
     }
 }
 
-fn commits_json_payload(
-    ctx: &TaskRepoContext,
-    resolved_ref: &str,
-    base_sha: &str,
-    head_sha: &str,
-    commits: &[ReviewCommit],
-) -> Value {
-    let (total, authors, checkpoints) = commit_counts(commits);
-    let rows: Vec<Value> = commits
-        .iter()
-        .map(|commit| {
-            json!({
-                "sha": commit.sha,
-                "short_sha": commit.short_sha,
-                "kind": if commit.is_checkpoint { "checkpoint" } else { "author" },
-                "is_checkpoint": commit.is_checkpoint,
-                "author_name": commit.author_name,
-                "author_email": commit.author_email,
-                "authored_at": commit.authored_at,
-                "subject": commit.subject,
-            })
-        })
-        .collect();
-    json!({
-        "schema_version": 1,
-        "task_id": ctx.task_id,
-        "mission_id": ctx.mission_id,
-        "agent_id": if ctx.agent_id.is_empty() { Value::Null } else { json!(ctx.agent_id) },
-        "resolved_ref": resolved_ref,
-        "base_ref": "refs/heads/main",
-        "base_sha": base_sha,
-        "head_sha": head_sha,
-        "commit_count": total,
-        "author_commit_count": authors,
-        "checkpoint_commit_count": checkpoints,
-        "commits": rows,
-    })
-}
-
-fn format_task_commits_table(
+fn load_review_repo(
     task_id: i64,
-    resolved_ref: &str,
-    base_sha: &str,
-    head_sha: &str,
-    commits: &[ReviewCommit],
-) -> String {
-    use std::fmt::Write as _;
-
-    let (total, authors, checkpoints) = commit_counts(commits);
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "TASK #{task_id}  ref={resolved_ref}  base={}..{}  commits: {total} ({authors} author, {checkpoints} checkpoint)",
-        short_sha_prefix(base_sha),
-        short_sha_prefix(head_sha)
-    );
-    if commits.is_empty() {
-        out.push_str("  (no commits ahead of refs/heads/main)\n");
-        return out;
-    }
-    let _ = writeln!(
-        out,
-        "  {:<12} {:<11} {:<22} SUBJECT",
-        "SHA", "KIND", "AUTHOR"
-    );
-    for commit in commits {
-        let kind = if commit.is_checkpoint {
-            "checkpoint"
-        } else {
-            "author"
-        };
-        let _ = writeln!(
-            out,
-            "  {:<12} {:<11} {:<22} {}",
-            short_sha_prefix(&commit.sha),
-            kind,
-            commit.author_name,
-            commit.subject
-        );
-    }
-    out
+    root: Option<&str>,
+) -> Result<
+    (
+        TaskRepoContext,
+        ResolvedTaskRefs,
+        Option<TempDirGuard>,
+        PathBuf,
+    ),
+    String,
+> {
+    let store = Arc::new(open_store()?);
+    let ctx = load_task_repo(&store, task_id, root)?;
+    let resolved = resolve_task_refs(&store, &ctx)?;
+    let (guard, review_dir) = materialize_review_repo(&store, &ctx, &resolved, None)?;
+    Ok((ctx, resolved, guard, review_dir))
 }
 
 fn task_commits_cmd(rest: &[String]) -> Result<i32, String> {
     let args = parse_task_commits_args(rest)?;
-    let store = std::sync::Arc::new(open_store()?);
-    let ctx = load_task_repo(&store, args.task_id, args.root.as_deref())?;
-    let resolved = resolve_task_refs(&store, &ctx)?;
-    let (_guard, review_dir) = materialize_review_repo(&store, &ctx, &resolved, None)?;
+    let (ctx, resolved, _guard, review_dir) = load_review_repo(args.task_id, args.root.as_deref())?;
     let commits = list_commits_ahead(&review_dir, &resolved.base_sha, &resolved.head_sha)?;
+    let (total, authors, checkpoints) = commit_counts(&commits);
     if args.json {
-        print(&commits_json_payload(
-            &ctx,
-            &resolved.resolved_ref,
-            &resolved.base_sha,
-            &resolved.head_sha,
-            &commits,
-        ));
+        let rows: Vec<Value> = commits
+            .iter()
+            .map(|c| {
+                json!({
+                    "sha": c.sha,
+                    "short_sha": c.short_sha,
+                    "kind": if c.is_checkpoint { "checkpoint" } else { "author" },
+                    "is_checkpoint": c.is_checkpoint,
+                    "author_name": c.author_name,
+                    "author_email": c.author_email,
+                    "authored_at": c.authored_at,
+                    "subject": c.subject,
+                })
+            })
+            .collect();
+        print(&json!({
+            "schema_version": 1,
+            "task_id": ctx.task_id,
+            "mission_id": ctx.mission_id,
+            "agent_id": if ctx.agent_id.is_empty() { Value::Null } else { json!(ctx.agent_id) },
+            "resolved_ref": resolved.resolved_ref,
+            "base_ref": "refs/heads/main",
+            "base_sha": resolved.base_sha,
+            "head_sha": resolved.head_sha,
+            "commit_count": total,
+            "author_commit_count": authors,
+            "checkpoint_commit_count": checkpoints,
+            "commits": rows,
+        }));
     } else {
-        print!(
-            "{}",
-            format_task_commits_table(
-                ctx.task_id,
-                &resolved.resolved_ref,
-                &resolved.base_sha,
-                &resolved.head_sha,
-                &commits,
-            )
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "TASK #{}  ref={}  base={}..{}  commits: {total} ({authors} author, {checkpoints} checkpoint)",
+            ctx.task_id,
+            resolved.resolved_ref,
+            short_sha_prefix(&resolved.base_sha),
+            short_sha_prefix(&resolved.head_sha)
         );
+        if commits.is_empty() {
+            out.push_str("  (no commits ahead of refs/heads/main)\n");
+        } else {
+            let _ = writeln!(
+                out,
+                "  {:<12} {:<11} {:<22} SUBJECT",
+                "SHA", "KIND", "AUTHOR"
+            );
+            for c in &commits {
+                let kind = if c.is_checkpoint {
+                    "checkpoint"
+                } else {
+                    "author"
+                };
+                let _ = writeln!(
+                    out,
+                    "  {:<12} {:<11} {:<22} {}",
+                    short_sha_prefix(&c.sha),
+                    kind,
+                    c.author_name,
+                    c.subject
+                );
+            }
+        }
+        print!("{out}");
     }
     Ok(0)
 }
 
 fn task_diff_cmd(rest: &[String]) -> Result<i32, String> {
     let args = parse_task_diff_args(rest)?;
-    let store = std::sync::Arc::new(open_store()?);
-    let ctx = load_task_repo(&store, args.task_id, args.root.as_deref())?;
-    let resolved = resolve_task_refs(&store, &ctx)?;
-    let (_guard, review_dir) = materialize_review_repo(&store, &ctx, &resolved, None)?;
+    let (_, resolved, _guard, review_dir) = load_review_repo(args.task_id, args.root.as_deref())?;
     let range = format!("{}...{}", resolved.base_sha, resolved.head_sha);
     let mut git_args = vec!["diff", "--no-ext-diff"];
     if args.stat {
         git_args.push("--stat");
     }
-    git_args.push(&range);
-    git_args.push("--");
-    let diff = run_git_raw(&review_dir, &git_args, "diff")?;
-    print!("{diff}");
+    git_args.extend([range.as_str(), "--"]);
+    print!("{}", run_git_raw(&review_dir, &git_args, "diff")?);
     Ok(0)
 }
 
@@ -4006,16 +3411,14 @@ fn build_clean_squash_message(
     head_sha: &str,
     commits: &[ReviewCommit],
 ) -> String {
-    use std::fmt::Write as _;
-
     let author_commits: Vec<&ReviewCommit> = commits
         .iter()
-        .filter(|commit| !commit.is_checkpoint && !commit.subject.trim().is_empty())
+        .filter(|c| !c.is_checkpoint && !c.subject.trim().is_empty())
         .collect();
     let brief_title = brief
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty() && !is_checkpoint_subject(line));
+        .find(|l| !l.is_empty() && !is_checkpoint_subject(l));
     let subject = if author_commits.len() == 1 {
         author_commits[0].subject.trim().to_string()
     } else if let Some(title) = brief_title {
@@ -4025,56 +3428,30 @@ fn build_clean_squash_message(
     } else {
         format!("Land task #{task_id}")
     };
-
     let mut msg = format!("{subject}\n\n");
     if author_commits.len() > 1 {
-        for commit in &author_commits {
-            let _ = writeln!(
-                msg,
-                "- {} {}",
-                short_sha_prefix(&commit.sha),
-                commit.subject.trim()
-            );
+        for c in &author_commits {
+            let _ = writeln!(msg, "- {} {}", short_sha_prefix(&c.sha), c.subject.trim());
         }
         msg.push('\n');
     }
-    let _ = writeln!(msg, "Spawn-Task: {task_id}");
-    let _ = write!(msg, "Spawn-Head: {head_sha}");
+    let _ = write!(msg, "Spawn-Task: {task_id}\nSpawn-Head: {head_sha}");
     msg
 }
 
-fn squash_author_identity(commits: &[ReviewCommit]) -> (&str, &str) {
-    let mut unique: Vec<(&str, &str)> = commits
-        .iter()
-        .filter(|commit| {
-            !commit.is_checkpoint
-                && !commit.author_name.is_empty()
-                && !commit.author_email.is_empty()
-        })
-        .map(|commit| (commit.author_name.as_str(), commit.author_email.as_str()))
-        .collect();
-    unique.sort_unstable();
-    unique.dedup();
-    if unique.len() == 1 {
-        unique[0]
-    } else {
-        ("spawn", "spawn@localhost")
-    }
-}
-
 fn prepare_squash_worktree(
-    repo_git_dir: &std::path::Path,
+    repo_git_dir: &Path,
     base_sha: &str,
     head_sha: &str,
     task_id: i64,
-) -> Result<(TempDirGuard, std::path::PathBuf, String), String> {
+) -> Result<(TempDirGuard, PathBuf, String), String> {
     let guard = TempDirGuard::create("spawn-task-land")?;
     let work = guard.path.join("work");
     let init = crate::sources::controller_git()
         .args(["init", "--quiet"])
         .arg(&work)
         .output()
-        .map_err(|error| format!("run git init: {error}"))?;
+        .map_err(|e| format!("run git init: {e}"))?;
     if !init.status.success() {
         return Err(format!(
             "git init: {}",
@@ -4082,13 +3459,12 @@ fn prepare_squash_worktree(
         ));
     }
     let canonical_objects = std::fs::canonicalize(repo_git_dir.join("objects"))
-        .map_err(|error| format!("canonicalize repo objects: {error}"))?;
+        .map_err(|e| format!("canonicalize repo objects: {e}"))?;
     std::fs::write(
         work.join(".git/objects/info/alternates"),
         format!("{}\n", canonical_objects.display()),
     )
-    .map_err(|error| format!("write git alternates: {error}"))?;
-
+    .map_err(|e| format!("write git alternates: {e}"))?;
     run_work_git(
         &work,
         &[
@@ -4100,12 +3476,18 @@ fn prepare_squash_worktree(
             "land",
             base_sha,
         ],
+        &[],
         "checkout base commit",
     )?;
-    let merge = crate::sources::controller_git()
-        .arg("-C")
-        .arg(&work)
-        .args([
+    let identity = [
+        ("GIT_AUTHOR_NAME", "spawn"),
+        ("GIT_AUTHOR_EMAIL", "spawn@localhost"),
+        ("GIT_COMMITTER_NAME", "spawn"),
+        ("GIT_COMMITTER_EMAIL", "spawn@localhost"),
+    ];
+    if let Err(merge_err) = run_work_git(
+        &work,
+        &[
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
@@ -4114,22 +3496,19 @@ fn prepare_squash_worktree(
             "--squash",
             "--no-commit",
             head_sha,
-        ])
-        .env("GIT_AUTHOR_NAME", "spawn")
-        .env("GIT_AUTHOR_EMAIL", "spawn@localhost")
-        .env("GIT_COMMITTER_NAME", "spawn")
-        .env("GIT_COMMITTER_EMAIL", "spawn@localhost")
-        .output()
-        .map_err(|error| format!("run git merge --squash: {error}"))?;
-    if !merge.status.success() {
+        ],
+        &identity,
+        "merge --squash",
+    ) {
         let conflicts = run_work_git(
             &work,
             &["diff", "--name-only", "--diff-filter=U"],
+            &[],
             "list conflicts",
         )
         .unwrap_or_default();
         let detail = if conflicts.trim().is_empty() {
-            String::from_utf8_lossy(&merge.stderr).trim().to_string()
+            merge_err
         } else {
             format!(
                 "conflicting files: {}",
@@ -4140,8 +3519,7 @@ fn prepare_squash_worktree(
             "cannot squash-land task #{task_id}: merge conflict against refs/heads/main ({detail})"
         ));
     }
-
-    let tree_oid = run_work_git(&work, &["write-tree"], "write-tree")?;
+    let tree_oid = run_work_git(&work, &["write-tree"], &[], "write-tree")?;
     let base_tree = run_git_raw(
         repo_git_dir,
         &["rev-parse", &format!("{base_sha}^{{tree}}")],
@@ -4157,19 +3535,29 @@ fn prepare_squash_worktree(
 
 fn commit_squash_and_update_main(
     ctx: &TaskRepoContext,
-    git_dir: &std::path::Path,
+    git_dir: &Path,
     base_sha: &str,
     head_sha: &str,
     commits: &[ReviewCommit],
-    work: &std::path::Path,
+    work: &Path,
     tree_oid: &str,
 ) -> Result<String, String> {
     let message = build_clean_squash_message(ctx.task_id, &ctx.brief, head_sha, commits);
-    let (author_name, author_email) = squash_author_identity(commits);
-    let commit_out = crate::sources::controller_git()
-        .arg("-C")
-        .arg(work)
-        .args([
+    let mut unique: Vec<(&str, &str)> = commits
+        .iter()
+        .filter(|c| !c.is_checkpoint && !c.author_name.is_empty() && !c.author_email.is_empty())
+        .map(|c| (c.author_name.as_str(), c.author_email.as_str()))
+        .collect();
+    unique.sort_unstable();
+    unique.dedup();
+    let (author_name, author_email) = if unique.len() == 1 {
+        unique[0]
+    } else {
+        ("spawn", "spawn@localhost")
+    };
+    let new_commit = run_work_git(
+        work,
+        &[
             "commit-tree",
             "--no-gpg-sign",
             tree_oid,
@@ -4177,25 +3565,19 @@ fn commit_squash_and_update_main(
             base_sha,
             "-m",
             &message,
-        ])
-        .env("GIT_AUTHOR_NAME", author_name)
-        .env("GIT_AUTHOR_EMAIL", author_email)
-        .env("GIT_COMMITTER_NAME", "spawn")
-        .env("GIT_COMMITTER_EMAIL", "spawn@localhost")
-        .output()
-        .map_err(|error| format!("run git commit-tree: {error}"))?;
-    if !commit_out.status.success() {
-        return Err(format!(
-            "git commit-tree: {}",
-            String::from_utf8_lossy(&commit_out.stderr).trim()
-        ));
-    }
-    let new_commit = String::from_utf8_lossy(&commit_out.stdout)
-        .trim()
-        .to_string();
+        ],
+        &[
+            ("GIT_AUTHOR_NAME", author_name),
+            ("GIT_AUTHOR_EMAIL", author_email),
+            ("GIT_COMMITTER_NAME", "spawn"),
+            ("GIT_COMMITTER_EMAIL", "spawn@localhost"),
+        ],
+        "commit-tree",
+    )?;
     run_work_git(
         work,
         &["update-ref", "refs/heads/squash-land", &new_commit],
+        &[],
         "update temp ref",
     )?;
     let work_str = work.to_string_lossy().to_string();
@@ -4218,37 +3600,8 @@ fn commit_squash_and_update_main(
     Ok(new_commit)
 }
 
-fn task_land_payload(
-    ctx: &TaskRepoContext,
-    resolved_ref: &str,
-    base_sha: &str,
-    head_sha: &str,
-    new_main_sha: Option<&str>,
-    args: &TaskLandArgs,
-    commits: &[ReviewCommit],
-) -> Value {
-    let (total, authors, checkpoints) = commit_counts(commits);
-    json!({
-        "schema_version": 1,
-        "task_id": ctx.task_id,
-        "mission_id": ctx.mission_id,
-        "resolved_ref": resolved_ref,
-        "base_ref": "refs/heads/main",
-        "base_sha": base_sha,
-        "head_sha": head_sha,
-        "new_main_sha": new_main_sha,
-        "mode": args.mode.as_str(),
-        "dry_run": args.dry_run,
-        "landed": !args.dry_run,
-        "can_land": true,
-        "commit_count": total,
-        "author_commit_count": authors,
-        "checkpoint_commit_count": checkpoints,
-    })
-}
-
 enum LandTarget<'a> {
-    LocalGit(&'a std::path::Path),
+    LocalGit(&'a Path),
     D6Ledger {
         project: String,
         base_snapshot: spawn_cas::Digest,
@@ -4256,12 +3609,12 @@ enum LandTarget<'a> {
     },
 }
 
-fn resolve_land_target<'a>(
-    store: &spawn_postgres::PostgresStore,
+fn bound_land_target<'a>(
+    store: &PostgresStore,
     ctx: &'a TaskRepoContext,
     resolved: &ResolvedTaskRefs,
 ) -> Result<LandTarget<'a>, String> {
-    if resolved.base_snapshot.is_some()
+    let target = if resolved.base_snapshot.is_some()
         || resolved.head_snapshot.is_some()
         || resolved.d6_project.is_some()
         || ctx.repo.local_git_dir().is_none()
@@ -4273,58 +3626,47 @@ fn resolve_land_target<'a>(
                 ctx.repo.describe()
             )
         })?;
-        let base_snapshot = match resolved.base_snapshot.clone() {
-            Some(digest) => digest,
-            None => lookup_snapshot_digest_by_oid(store, &resolved.base_sha)?.ok_or_else(|| {
+        let base_snapshot = require_snapshot_digest(
+            store,
+            resolved.base_snapshot.as_ref(),
+            &resolved.base_sha,
+            || {
                 format!(
                     "cannot land task #{}: base commit {} has no D6 snapshot",
                     ctx.task_id, resolved.base_sha
                 )
-            })?,
-        };
-        let head_snapshot = match resolved.head_snapshot.clone() {
-            Some(digest) => digest,
-            None => lookup_snapshot_digest_by_oid(store, &resolved.head_sha)?.ok_or_else(|| {
+            },
+        )?;
+        let head_snapshot = require_snapshot_digest(
+            store,
+            resolved.head_snapshot.as_ref(),
+            &resolved.head_sha,
+            || {
                 format!(
                     "cannot land task #{}: head commit {} has no D6 snapshot",
                     ctx.task_id, resolved.head_sha
                 )
-            })?,
-        };
-        return Ok(LandTarget::D6Ledger {
+            },
+        )?;
+        LandTarget::D6Ledger {
             project,
             base_snapshot,
             head_snapshot,
-        });
-    }
-    let git_dir = ctx.repo.local_git_dir().ok_or_else(|| {
-        format!(
-            "cannot land task #{}: {} has no local repository",
-            ctx.task_id,
-            ctx.repo.describe()
-        )
-    })?;
-    Ok(LandTarget::LocalGit(git_dir))
-}
-
-/// [`resolve_land_target`], refusing a D6 target before anything lands
-/// unless an accepted gate verdict binds the task to its project
-/// (`spawn_task_landing_bound`, what `spawn_ref_land_main` requires): D6's
-/// main stays gate-only, so a reviewed (`accept=review`) task is told the two
-/// ways forward instead of each mode's low-level refusal.
-fn bound_land_target<'a>(
-    store: &spawn_postgres::PostgresStore,
-    ctx: &'a TaskRepoContext,
-    resolved: &ResolvedTaskRefs,
-) -> Result<LandTarget<'a>, String> {
-    let target = resolve_land_target(store, ctx, resolved)?;
+        }
+    } else {
+        let git_dir = ctx.repo.local_git_dir().ok_or_else(|| {
+            format!(
+                "cannot land task #{}: {} has no local repository",
+                ctx.task_id,
+                ctx.repo.describe()
+            )
+        })?;
+        LandTarget::LocalGit(git_dir)
+    };
     let LandTarget::D6Ledger { project, .. } = &target else {
         return Ok(target);
     };
-    if store
-        .task_landing_bound(project, ctx.task_id)
-        .map_err(|error| error.to_string())?
-    {
+    if store.task_landing_bound(project, ctx.task_id).se()? {
         return Ok(target);
     }
     let push = ctx.source.as_deref().map_or_else(String::new, |source| {
@@ -4345,32 +3687,20 @@ fn bound_land_target<'a>(
 }
 
 fn open_d6_workspace_for_land(
-    store: &std::sync::Arc<spawn_postgres::PostgresStore>,
+    store: &Arc<PostgresStore>,
     ctx: &TaskRepoContext,
     project: &str,
-    cas_dir_override: Option<&std::path::Path>,
+    cas_dir_override: Option<&Path>,
 ) -> Result<
     (
-        std::sync::Arc<spawn_host::CasMerkleStore>,
+        Arc<spawn_host::CasMerkleStore>,
         spawn_host::d6_workspace::D6Workspace<crate::sources::PostgresRefLedger>,
     ),
     String,
 > {
-    let cas_dir = resolve_d6_cas_dir(ctx, cas_dir_override)?;
-    if !cas_dir.is_dir() || !cas_dir.join(spawn_cas::CAS_MARKER).is_file() {
-        return Err(format!(
-            "D6 CAS store missing or uninitialized at {} while landing task #{}",
-            cas_dir.display(),
-            ctx.task_id
-        ));
-    }
-    let cas = std::sync::Arc::new(
-        spawn_host::CasMerkleStore::open(&cas_dir)
-            .map_err(|error| format!("open D6 CAS store at {}: {error}", cas_dir.display()))?,
-    );
-    let ledger = std::sync::Arc::new(crate::sources::PostgresRefLedger::new(
-        std::sync::Arc::clone(store),
-    ));
+    let (cas_dir, cas) = open_d6_cas(ctx, cas_dir_override, "landing")?;
+    let cas = Arc::new(cas);
+    let ledger = Arc::new(crate::sources::PostgresRefLedger::new(Arc::clone(store)));
     let ws_root = ctx
         .root
         .as_deref()
@@ -4378,41 +3708,20 @@ fn open_d6_workspace_for_land(
     let d6 = spawn_host::d6_workspace::D6Workspace::new(
         project,
         ws_root,
-        std::sync::Arc::clone(&cas),
+        Arc::clone(&cas),
         ledger,
         crate::config::workspace_max_file_bytes(),
     );
     Ok((cas, d6))
 }
 
-fn land_d6_ff_only(
-    store: &std::sync::Arc<spawn_postgres::PostgresStore>,
-    ctx: &TaskRepoContext,
-    project: &str,
-    base_snapshot: &spawn_cas::Digest,
-    head_snapshot: &spawn_cas::Digest,
-    head_sha: &str,
-    cas_dir_override: Option<&std::path::Path>,
-) -> Result<String, String> {
-    let (_cas, d6) = open_d6_workspace_for_land(store, ctx, project, cas_dir_override)?;
-    let reason = format!("task #{} land (ff-only)", ctx.task_id);
-    d6.land_main_snapshot(
-        Some(base_snapshot),
-        head_snapshot,
-        Some(ctx.task_id),
-        &reason,
-    )
-    .map_err(|error| format!("cannot land task #{} in D6 ledger: {error}", ctx.task_id))?;
-    Ok(head_sha.to_string())
-}
-
 fn land_d6_squash(
-    store: &std::sync::Arc<spawn_postgres::PostgresStore>,
+    store: &Arc<PostgresStore>,
     ctx: &TaskRepoContext,
     project: &str,
     base_snapshot: &spawn_cas::Digest,
     tree_oid: &str,
-    cas_dir_override: Option<&std::path::Path>,
+    cas_dir_override: Option<&Path>,
 ) -> Result<String, String> {
     let (cas, d6) = open_d6_workspace_for_land(store, ctx, project, cas_dir_override)?;
     let cand_oid = ctx.candidate.as_deref().ok_or_else(|| {
@@ -4430,10 +3739,10 @@ fn land_d6_squash(
     let cand_snap = cas
         .cas()
         .read_merkle_snapshot(&cand_digest)
-        .map_err(|error| format!("read D6 candidate snapshot {cand_digest}: {error}"))?;
+        .map_err(|e| format!("read D6 candidate snapshot {cand_digest}: {e}"))?;
     let cand_tree_oid = cas
         .project_tree_oid(&cand_snap.tree)
-        .map_err(|error| format!("project candidate tree {cand_digest}: {error}"))?;
+        .map_err(|e| format!("project candidate tree {cand_digest}: {e}"))?;
     if cand_snap.parents.as_slice() != [base_snapshot.clone()] {
         return Err(format!(
             "cannot land task #{} in D6 ledger (--squash): candidate {cand_oid} parents {:?} do not match expected base snapshot {base_snapshot}",
@@ -4453,21 +3762,17 @@ fn land_d6_squash(
         Some(ctx.task_id),
         &format!("task #{} land (squash)", ctx.task_id),
     )
-    .map_err(|error| format!("cannot land task #{} in D6 ledger: {error}", ctx.task_id))?;
+    .map_err(|e| format!("cannot land task #{} in D6 ledger: {e}", ctx.task_id))?;
     Ok(cand_oid.to_string())
 }
 
 fn verify_contracted_task_land(
-    store: &std::sync::Arc<spawn_postgres::PostgresStore>,
+    store: &Arc<PostgresStore>,
     ctx: &TaskRepoContext,
-    cas_dir_override: Option<&std::path::Path>,
+    cas_dir_override: Option<&Path>,
     head_sha: &str,
 ) -> Result<(), String> {
-    if store
-        .task_contract_held(ctx.task_id)
-        .map_err(|error| error.to_string())?
-        .is_none()
-    {
+    if store.task_contract_held(ctx.task_id).se()?.is_none() {
         return Ok(());
     }
     let trust = crate::coord_cli::configured_trust_policy()?.ok_or_else(|| {
@@ -4485,14 +3790,13 @@ fn verify_contracted_task_land(
         Some(head_sha),
         &trust,
     )?;
-    crate::coord_cli::persist_verified_chain_bundle(store, ctx.task_id, &bundle, &receipt)?;
-    Ok(())
+    crate::coord_cli::persist_verified_chain_bundle(store, ctx.task_id, &bundle, &receipt)
 }
 
 fn execute_task_land(
-    store: &std::sync::Arc<spawn_postgres::PostgresStore>,
+    store: &Arc<PostgresStore>,
     args: &TaskLandArgs,
-    cas_dir_override: Option<&std::path::Path>,
+    cas_dir_override: Option<&Path>,
 ) -> Result<(), String> {
     let ctx = load_task_repo(store, args.task_id, args.root.as_deref())?;
     if !ctx.is_landable() {
@@ -4504,68 +3808,72 @@ fn execute_task_land(
     }
     let resolved = resolve_task_refs(store, &ctx)?;
     let (_guard, review_dir) = materialize_review_repo(store, &ctx, &resolved, cas_dir_override)?;
-    let base_sha = resolved.base_sha.clone();
-    let resolved_ref = resolved.resolved_ref.clone();
-    let head_sha = resolved.head_sha.clone();
-    if head_sha == base_sha || is_ancestor(&review_dir, &head_sha, &base_sha)? {
+    let (base_sha, resolved_ref, head_sha) = (
+        resolved.base_sha.as_str(),
+        resolved.resolved_ref.as_str(),
+        resolved.head_sha.as_str(),
+    );
+    if head_sha == base_sha || is_ancestor(&review_dir, head_sha, base_sha)? {
         return Err(format!(
-            "nothing to land for task #{}: {} ({}) is already in refs/heads/main ({})",
+            "nothing to land for task #{}: {resolved_ref} ({}) is already in refs/heads/main ({})",
             ctx.task_id,
-            resolved_ref,
-            short_sha_prefix(&head_sha),
-            short_sha_prefix(&base_sha)
+            short_sha_prefix(head_sha),
+            short_sha_prefix(base_sha)
         ));
     }
-    let commits = list_commits_ahead(&review_dir, &base_sha, &head_sha)?;
-    verify_contracted_task_land(store, &ctx, cas_dir_override, &head_sha)?;
-
+    let commits = list_commits_ahead(&review_dir, base_sha, head_sha)?;
+    verify_contracted_task_land(store, &ctx, cas_dir_override, head_sha)?;
     let new_main_sha: Option<String> = match args.mode {
         LandMode::FfOnly => {
-            if !is_ancestor(&review_dir, &base_sha, &head_sha)? {
+            if !is_ancestor(&review_dir, base_sha, head_sha)? {
                 return Err(format!(
-                    "cannot fast-forward refs/heads/main ({}) to {} ({}): branch has diverged; use --squash",
-                    short_sha_prefix(&base_sha),
-                    resolved_ref,
-                    short_sha_prefix(&head_sha)
+                    "cannot fast-forward refs/heads/main ({}) to {resolved_ref} ({}): branch has diverged; use --squash",
+                    short_sha_prefix(base_sha),
+                    short_sha_prefix(head_sha)
                 ));
             }
             if args.dry_run {
-                Some(head_sha.clone())
+                Some(head_sha.to_string())
             } else {
                 match bound_land_target(store, &ctx, &resolved)? {
                     LandTarget::LocalGit(git_dir) => {
                         run_git_raw(
                             git_dir,
-                            &["update-ref", "refs/heads/main", &head_sha, &base_sha],
+                            &["update-ref", "refs/heads/main", head_sha, base_sha],
                             "update-ref refs/heads/main",
                         )?;
-                        Some(head_sha.clone())
+                        Some(head_sha.to_string())
                     }
                     LandTarget::D6Ledger {
                         project,
                         base_snapshot,
                         head_snapshot,
-                    } => Some(land_d6_ff_only(
-                        store,
-                        &ctx,
-                        &project,
-                        &base_snapshot,
-                        &head_snapshot,
-                        &head_sha,
-                        cas_dir_override,
-                    )?),
+                    } => {
+                        let (_, d6) =
+                            open_d6_workspace_for_land(store, &ctx, &project, cas_dir_override)?;
+                        d6.land_main_snapshot(
+                            Some(&base_snapshot),
+                            &head_snapshot,
+                            Some(ctx.task_id),
+                            &format!("task #{} land (ff-only)", ctx.task_id),
+                        )
+                        .map_err(|e| {
+                            format!("cannot land task #{} in D6 ledger: {e}", ctx.task_id)
+                        })?;
+                        Some(head_sha.to_string())
+                    }
                 }
             }
         }
         LandMode::Squash => {
             let (_squash_guard, work, tree_oid) =
-                prepare_squash_worktree(&review_dir, &base_sha, &head_sha, ctx.task_id)?;
+                prepare_squash_worktree(&review_dir, base_sha, head_sha, ctx.task_id)?;
             if args.dry_run {
                 None
             } else {
                 match bound_land_target(store, &ctx, &resolved)? {
                     LandTarget::LocalGit(git_dir) => Some(commit_squash_and_update_main(
-                        &ctx, git_dir, &base_sha, &head_sha, &commits, &work, &tree_oid,
+                        &ctx, git_dir, base_sha, head_sha, &commits, &work, &tree_oid,
                     )?),
                     LandTarget::D6Ledger {
                         project,
@@ -4583,38 +3891,41 @@ fn execute_task_land(
             }
         }
     };
-
-    print_task_land_result(
-        &ctx,
-        &resolved_ref,
-        &base_sha,
-        &head_sha,
-        new_main_sha.as_deref(),
-        args,
-        &commits,
-    );
+    print_task_land_result(&ctx, &resolved, new_main_sha.as_deref(), args, &commits);
     Ok(())
 }
 
 fn print_task_land_result(
     ctx: &TaskRepoContext,
-    resolved_ref: &str,
-    base_sha: &str,
-    head_sha: &str,
+    resolved: &ResolvedTaskRefs,
     new_main_sha: Option<&str>,
     args: &TaskLandArgs,
     commits: &[ReviewCommit],
 ) {
+    let (base_sha, resolved_ref, head_sha) = (
+        resolved.base_sha.as_str(),
+        resolved.resolved_ref.as_str(),
+        resolved.head_sha.as_str(),
+    );
     if args.json {
-        print(&task_land_payload(
-            ctx,
-            resolved_ref,
-            base_sha,
-            head_sha,
-            new_main_sha,
-            args,
-            commits,
-        ));
+        let (total, authors, checkpoints) = commit_counts(commits);
+        print(&json!({
+            "schema_version": 1,
+            "task_id": ctx.task_id,
+            "mission_id": ctx.mission_id,
+            "resolved_ref": resolved_ref,
+            "base_ref": "refs/heads/main",
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "new_main_sha": new_main_sha,
+            "mode": args.mode.as_str(),
+            "dry_run": args.dry_run,
+            "landed": !args.dry_run,
+            "can_land": true,
+            "commit_count": total,
+            "author_commit_count": authors,
+            "checkpoint_commit_count": checkpoints,
+        }));
     } else if args.dry_run {
         println!(
             "task #{} dry-run OK (mode={} base={} head={} ref={resolved_ref})",
@@ -4635,7 +3946,7 @@ fn print_task_land_result(
 
 fn task_land_cmd(rest: &[String]) -> Result<i32, String> {
     let args = parse_task_land_args(rest)?;
-    let store = std::sync::Arc::new(open_store()?);
+    let store = Arc::new(open_store()?);
     execute_task_land(&store, &args, None)?;
     Ok(0)
 }

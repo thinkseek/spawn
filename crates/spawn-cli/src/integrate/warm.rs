@@ -1,52 +1,4 @@
-//! The landing-time base warm: after a task lands (`task.landed`) or the
-//! owner moves main (`source.moved`), one `gate.sh --base-only` on the new
-//! main, in the background, so the next gate on that main finds its base
-//! results in the base cache instead of judging the base again
-//! (docs/fleet-architecture.md §10.2, "Base only").
-//!
-//! A warm is never on a landing's path. [`Warms::want`] only notes the
-//! commit, and the pass that follows starts it ([`Warms::poll`]) and never
-//! waits for it. Its exit status decides nothing and is recorded nowhere
-//! but in its log and one line of the integrator's output. It runs the
-//! same gate script the integrator's gates run, so it takes the host's
-//! scenario budget the same way, and gate.sh makes a `--base-only` run a
-//! low-priority claimant with one job: at most one host scenario slot that
-//! no gate is waiting for, and one compiler job.
-//!
-//! One warm at a time, and one wanted per source, kept until it runs. A
-//! warm is abandoned only when its own source's main has moved past it (its
-//! process group gets TERM, then KILL after [`ABANDON_GRACE`]); the entries
-//! it finished stay valid for the commit they name, and the new commit gets
-//! its own warm. A landing on another source never cuts a warm off: that
-//! source's warm waits, kept, until the running one ends, and the wanted
-//! ones start in the order they were wanted (cc-astra A33: a Flake Doctor
-//! landing abandoned a still-current Spawn warm as "main moved on"). A
-//! commit warmed once is not warmed again by the same integrator.
-//!
-//! It cannot outlive the integrator unaccounted for:
-//! - the gate runs under `setpriv --pdeathsig TERM`, started from the
-//!   integrator's main thread (the parent-death signal follows the parent
-//!   *thread*). An integrator that dies by any means TERMs its warm, whose
-//!   trap stops its children and removes its scratch;
-//! - it stays in the integrator's process tree and cgroup (its own process
-//!   group, never a new session), so stopping the integrator's unit stops
-//!   it too;
-//! - its pid, start time, commit, source and scenarios are in
-//!   [`PID_FILE`]. A starting integrator ([`Warms::take_over`]) stops the
-//!   warm that file names only when the process is this user's, started at
-//!   the recorded time (a pid used again never matches), and runs
-//!   `gate.sh --base-only` of the recorded commit. Anything else signals
-//!   nothing.
-//!
-//! A restart cuts the warm in flight off (the parent-death signal, or the
-//! take-over). The next integrator finishes the work: the warm its pid file
-//! names, gone or stopped, is kept as lost ([`Taken::Again`]), and at its
-//! first passes, once the pass has applied its halts, it wants the base of
-//! that warm's source's main as it is then, with that warm's scenarios
-//! ([`Warms::want_lost`]): the lost commit when main has not moved, main's
-//! new commit when it has, and nothing when every mission on the source is
-//! halted. It is wanted like any warm: no unit, no detached process. A pid
-//! file that names no source (an older integrator's) warms nothing again.
+//! Background `gate.sh --base-only` warming after each landing, with pid-file takeover.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
@@ -54,17 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How long an abandoned warm has after TERM before its group is killed.
 pub(super) const ABANDON_GRACE: Duration = Duration::from_secs(10);
-
-/// The warm's pid file, in the warm directory.
 pub(super) const PID_FILE: &str = "warm.pid";
-
-/// How many days a warm's log is kept.
 const LOG_DAYS: u64 = 7;
+const LOST_TRIES: u32 = 3;
 
-/// A commit to warm: the source, its new main, and the scenarios directory
-/// the gates of its missions judge with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Want {
     pub(super) source: String,
@@ -72,7 +18,6 @@ pub(super) struct Want {
     pub(super) scenarios: PathBuf,
 }
 
-/// The warm in flight.
 struct Warm {
     want: Want,
     child: Child,
@@ -80,27 +25,16 @@ struct Warm {
     log: PathBuf,
 }
 
-/// The integrator's warms: the gate and its environment, where the logs
-/// and the pid file go, the commit wanted, the warm running and the last
-/// one finished.
 pub(super) struct Warms {
     gate: PathBuf,
     env: Vec<(String, String)>,
     dir: PathBuf,
-    /// At most one per source, in the order they were first wanted.
     wanted: Vec<Want>,
     running: Option<Warm>,
-    /// The last warm finished, per source.
     done: Vec<Want>,
     lost: Option<Lost>,
 }
 
-/// How many passes may fail to read a lost warm's source's main before it
-/// is given up.
-const LOST_TRIES: u32 = 3;
-
-/// A warm a predecessor's restart cut off, to warm again for its source's
-/// main as it is when a pass wants it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Lost {
     pub(super) source: String,
@@ -109,18 +43,11 @@ pub(super) struct Lost {
     tries: u32,
 }
 
-/// What [`Warms::take_over`] found.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Taken {
-    /// No pid file.
     Nothing,
-    /// A pid file that is not a warm's: nothing stopped, nothing warmed.
     NotAWarm,
-    /// A warm's pid file that names no source (an older integrator's):
-    /// whatever it was, nothing warms it again.
     NoSource { commit: String },
-    /// A warm a restart cut off (gone, or stopped by the take-over): its
-    /// source's main is warmed again ([`Warms::want_lost`]).
     Again { lost: Lost, stopped: bool },
 }
 
@@ -137,17 +64,10 @@ impl Warms {
         }
     }
 
-    /// The lost warm's source, while one waits to be warmed again.
     pub(super) fn lost_source(&self) -> Option<&str> {
-        self.lost.as_ref().map(|lost| lost.source.as_str())
+        self.lost.as_ref().map(|l| l.source.as_str())
     }
 
-    /// At a pass, after it applied its halts: want the warm a restart cut
-    /// off again, for its source's main as it is now (`main` reads it).
-    /// `live`: whether the source has a mission that is not halted; when
-    /// not, it is warmed for no gate, and nothing is wanted. It waits while
-    /// another warm is wanted or running (one at a time; that one is of a
-    /// main this integrator saw land).
     pub(super) fn want_lost(&mut self, live: bool, main: &dyn Fn(&str) -> Result<String, String>) {
         let Some(lost) = self.lost.clone() else {
             return;
@@ -167,16 +87,15 @@ impl Warms {
         match main(&lost.source) {
             Ok(commit) => {
                 self.lost = None;
+                let suffix = if commit == lost.commit {
+                    ""
+                } else {
+                    " (main has moved since)"
+                };
                 println!(
                     "integrate: the base warm of {} a previous integrator started was cut off: \
-                     warming {}'s main {commit}{}",
-                    lost.commit,
-                    lost.source,
-                    if commit == lost.commit {
-                        ""
-                    } else {
-                        " (main has moved since)"
-                    }
+                     warming {}'s main {commit}{suffix}",
+                    lost.commit, lost.source
                 );
                 self.want(Want {
                     source: lost.source,
@@ -201,33 +120,22 @@ impl Warms {
         }
     }
 
-    /// Main of `want.source` is now `want.commit`: warm it at a later
-    /// [`Self::poll`]. A later want of the same source replaces an earlier
-    /// one not yet started (in its place); another source's is kept.
     pub(super) fn want(&mut self, want: Want) {
-        match self
-            .wanted
-            .iter_mut()
-            .find(|wanted| wanted.source == want.source)
-        {
-            Some(wanted) => *wanted = want,
-            None => self.wanted.push(want),
+        if let Some(slot) = self.wanted.iter_mut().find(|w| w.source == want.source) {
+            *slot = want;
+        } else {
+            self.wanted.push(want);
         }
     }
 
-    /// Once per pass, on the main thread: say how a warm that ended went,
-    /// abandon one its own source's main has moved past, and, with none
-    /// running, start the first wanted one whose mirror has the commit
-    /// (`mirror` answers, refreshing it when it may; None: not this pass).
-    /// A want of another source than the running warm's waits for it.
     pub(super) fn poll(&mut self, mirror: &dyn Fn(&Want) -> Option<PathBuf>) {
         self.reap();
         let (done, running) = (&self.done, self.running.as_ref());
         self.wanted
-            .retain(|want| !done.contains(want) && running.is_none_or(|warm| warm.want != *want));
+            .retain(|w| !done.contains(w) && running.is_none_or(|r| r.want != *w));
         if let Some(warm) = &self.running {
             let source = warm.want.source.clone();
-            if !self.wanted.iter().any(|want| want.source == source) {
+            if !self.wanted.iter().any(|w| w.source == source) {
                 return;
             }
             self.abandon(&format!("{source}'s main moved on"));
@@ -236,7 +144,7 @@ impl Warms {
             .wanted
             .iter()
             .enumerate()
-            .find_map(|(at, want)| mirror(want).map(|repo| (at, repo)))
+            .find_map(|(at, w)| mirror(w).map(|r| (at, r)))
         else {
             return;
         };
@@ -252,16 +160,13 @@ impl Warms {
                 );
                 self.running = Some(warm);
             }
-            Err(error) => {
-                eprintln!(
-                    "integrate: base warm of {} on {}: not started: {error}",
-                    want.commit, want.source
-                );
-            }
+            Err(error) => eprintln!(
+                "integrate: base warm of {} on {}: not started: {error}",
+                want.commit, want.source
+            ),
         }
     }
 
-    /// The warm that ended, said once.
     fn reap(&mut self) {
         let Some(warm) = self.running.as_mut() else {
             return;
@@ -276,7 +181,7 @@ impl Warms {
                     warm.log.display()
                 );
                 if let Some(warm) = self.running.take() {
-                    self.done.retain(|done| done.source != warm.want.source);
+                    self.done.retain(|d| d.source != warm.want.source);
                     self.done.push(warm.want);
                 }
                 let _ = std::fs::remove_file(self.dir.join(PID_FILE));
@@ -291,7 +196,6 @@ impl Warms {
         }
     }
 
-    /// Stop the warm in flight: TERM to its group, KILL after the grace.
     pub(super) fn abandon(&mut self, why: &str) {
         let Some(mut warm) = self.running.take() else {
             return;
@@ -299,10 +203,6 @@ impl Warms {
         let group = warm.child.id();
         signal_group(group, "TERM");
         let deadline = Instant::now() + ABANDON_GRACE;
-        // Waited for without reaping it: an exited leader stays a zombie
-        // until `wait`, and while it does its pid, the group's id, cannot be
-        // given to another process, so the KILL below reaches this group's
-        // leftovers (the gate's own children) and nothing else.
         while !exited_unreaped(group) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -331,9 +231,9 @@ impl Warms {
             .try_clone()
             .map_err(|error| format!("{}: {error}", log.display()))?;
         let mut command = if setpriv_available() {
-            let mut command = Command::new("setpriv");
-            command.args(["--pdeathsig", "TERM", "sh"]);
-            command
+            let mut c = Command::new("setpriv");
+            c.args(["--pdeathsig", "TERM", "sh"]);
+            c
         } else {
             Command::new("sh")
         };
@@ -344,7 +244,7 @@ impl Warms {
             .arg(&want.commit)
             .arg(&want.scenarios)
             .env_clear()
-            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
@@ -356,8 +256,9 @@ impl Warms {
         let pid = child.id();
         match start_ticks(pid) {
             Some(ticks) => {
-                let record = record(pid, ticks, want);
-                if let Err(error) = std::fs::write(self.dir.join(PID_FILE), record) {
+                if let Err(error) =
+                    std::fs::write(self.dir.join(PID_FILE), record(pid, ticks, want))
+                {
                     eprintln!(
                         "integrate: base warm of {}: {}: {error}; a crash of this integrator \
                          leaves it to its parent-death signal",
@@ -379,10 +280,6 @@ impl Warms {
         })
     }
 
-    /// At startup: stop the warm a predecessor left, when [`PID_FILE`]
-    /// names one that is still that warm (see the module's docs), and
-    /// remove the file in any case. A warm it names with its source, gone
-    /// or stopped here, is kept to be warmed again ([`Self::want_lost`]).
     pub(super) fn take_over(&mut self) -> Taken {
         let path = self.dir.join(PID_FILE);
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -399,9 +296,6 @@ impl Warms {
         let stopped = match left.still_running(&self.gate) {
             Ok(()) => {
                 signal_group(left.pid, "TERM");
-                // As abandon does: KILL after the grace, but only while the
-                // pid is still that warm (it is not this process's child, so
-                // nothing keeps its pid from being reused once it is gone).
                 let deadline = Instant::now() + ABANDON_GRACE;
                 let mut alive = true;
                 while Instant::now() < deadline {
@@ -414,16 +308,15 @@ impl Warms {
                 if alive && left.still_running(&self.gate).is_ok() {
                     signal_group(left.pid, "KILL");
                 }
+                let killed = if alive {
+                    " (killed: it outlived TERM)"
+                } else {
+                    ""
+                };
                 println!(
                     "integrate: stopped the base warm of {} (pid {}) a previous integrator \
-                     started{}",
-                    left.commit,
-                    left.pid,
-                    if alive {
-                        " (killed: it outlived TERM)"
-                    } else {
-                        ""
-                    }
+                     started{killed}",
+                    left.commit, left.pid
                 );
                 true
             }
@@ -461,27 +354,22 @@ impl Warms {
         Taken::Again { lost, stopped }
     }
 
-    /// The warm in flight, for tests.
     #[cfg(test)]
     pub(super) fn running_pid(&self) -> Option<u32> {
-        self.running.as_ref().map(|warm| warm.child.id())
+        self.running.as_ref().map(|w| w.child.id())
     }
 }
 
-/// The pid file's text for the warm of `want`, `pid` started at `ticks`.
-/// A source or scenarios a line cannot hold is left out: that warm is not
-/// warmed again after a restart.
 fn record(pid: u32, ticks: u64, want: &Want) -> String {
-    let record = format!("pid {pid}\nstart {ticks}\ncommit {}\n", want.commit);
+    let base = format!("pid {pid}\nstart {ticks}\ncommit {}\n", want.commit);
     let scenarios = want.scenarios.to_str().unwrap_or_default();
-    let one_line = |text: &str| !text.is_empty() && !text.contains('\n') && text.trim() == text;
-    if one_line(&want.source) && one_line(scenarios) {
-        return format!("{record}source {}\nscenarios {scenarios}\n", want.source);
+    let ok = |s: &str| !s.is_empty() && !s.contains('\n') && s.trim() == s;
+    if ok(&want.source) && ok(scenarios) {
+        return format!("{base}source {}\nscenarios {scenarios}\n", want.source);
     }
-    record
+    base
 }
 
-/// What a pid file says.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Left {
     pid: u32,
@@ -495,18 +383,17 @@ impl Left {
     pub(super) fn parse(text: &str) -> Option<Self> {
         let field = |name: &str| {
             text.lines()
-                .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
                 .map(str::trim)
         };
-        let pid = field("pid")?.parse().ok().filter(|pid| *pid > 1)?;
+        let pid = field("pid")?.parse().ok().filter(|p| *p > 1)?;
         let start = field("start")?.parse().ok()?;
         let commit = field("commit")?;
-        let source = field("source").filter(|source| !source.is_empty());
-        let scenarios = field("scenarios").filter(|scenarios| !scenarios.is_empty());
-        let (source, scenarios) = match (source, scenarios) {
-            (Some(source), Some(scenarios)) => {
-                (Some(source.to_string()), Some(PathBuf::from(scenarios)))
-            }
+        let (source, scenarios) = match (
+            field("source").filter(|s| !s.is_empty()),
+            field("scenarios").filter(|s| !s.is_empty()),
+        ) {
+            (Some(s), Some(sc)) => (Some(s.to_string()), Some(PathBuf::from(sc))),
             _ => (None, None),
         };
         (!commit.is_empty() && commit.chars().all(|c| c.is_ascii_hexdigit())).then(|| Self {
@@ -518,16 +405,13 @@ impl Left {
         })
     }
 
-    /// Ok when `pid` is still the warm the file names: this user's, started
-    /// at the recorded time, running `sh <gate> --base-only <repo>
-    /// <commit> …`. The reason otherwise.
     pub(super) fn still_running(&self, gate: &Path) -> Result<(), String> {
         let proc_dir = PathBuf::from(format!("/proc/{}", self.pid));
         let owner = std::fs::metadata(&proc_dir)
             .map_err(|_| "no such process".to_string())?
             .uid();
         let me = std::fs::metadata("/proc/self")
-            .map_err(|error| error.to_string())?
+            .map_err(|e| e.to_string())?
             .uid();
         if owner != me {
             return Err(format!("pid {} is another user's", self.pid));
@@ -535,14 +419,13 @@ impl Left {
         if start_ticks(self.pid) != Some(self.start) {
             return Err(format!("pid {} is another process now", self.pid));
         }
-        let cmdline = std::fs::read(proc_dir.join("cmdline")).map_err(|error| error.to_string())?;
-        let words: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
-        let named = |word: &&[u8]| -> bool {
-            std::str::from_utf8(word).is_ok_and(|word| {
-                Path::new(word).file_name() == gate.file_name() && word.ends_with("gate.sh")
+        let cmdline = std::fs::read(proc_dir.join("cmdline")).map_err(|e| e.to_string())?;
+        let words: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+        let Some(at) = words.iter().position(|w| {
+            std::str::from_utf8(w).is_ok_and(|s| {
+                Path::new(s).file_name() == gate.file_name() && s.ends_with("gate.sh")
             })
-        };
-        let Some(at) = words.iter().position(named) else {
+        }) else {
             return Err(format!("pid {} runs no gate.sh", self.pid));
         };
         let rest = &words[at + 1..];
@@ -556,30 +439,25 @@ impl Left {
     }
 }
 
-/// The process's start time in clock ticks since boot: field 22 of
-/// `/proc/<pid>/stat`, read after the command name, which may hold spaces
-/// and parentheses.
 pub(super) fn start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat_start_ticks(&stat)
+    stat_start_ticks(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
 pub(super) fn stat_start_ticks(stat: &str) -> Option<u64> {
-    let after = &stat[stat.rfind(')')? + 1..];
-    // Fields from 3 (the state) on; the start time is the 22nd.
-    after.split_whitespace().nth(22 - 3)?.parse().ok()
+    stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(22 - 3)?
+        .parse()
+        .ok()
 }
 
-/// Whether our child `pid` has exited and waits to be reaped (a zombie),
-/// read from `/proc/<pid>/stat` without reaping it. Unreadable counts as
-/// exited: a child not yet reaped always has the file.
 pub(super) fn exited_unreaped(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return true;
     };
     stat.rfind(')')
         .and_then(|end| stat[end + 1..].split_whitespace().next())
-        .is_none_or(|state| state == "Z" || state == "X")
+        .is_none_or(|s| s == "Z" || s == "X")
 }
 
 pub(super) fn signal_group(group: u32, signal: &str) {
@@ -596,10 +474,9 @@ pub(super) fn setpriv_available() -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .is_ok_and(|s| s.success())
 }
 
-/// Remove warm logs older than `days`.
 fn clean_logs(dir: &Path, days: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -607,16 +484,14 @@ fn clean_logs(dir: &Path, days: u64) {
     let limit = Duration::from_secs(days * 24 * 3600);
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().is_none_or(|extension| extension != "log") {
-            continue;
-        }
-        let old = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age > limit);
-        if old {
+        if path.extension().is_some_and(|e| e == "log")
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > limit)
+        {
             let _ = std::fs::remove_file(path);
         }
     }

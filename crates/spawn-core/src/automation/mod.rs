@@ -1,17 +1,4 @@
 //! Authorized schedules, event triggers, and long-running goals (Issue #740).
-//!
-//! Pure domain types and decision rules shared by storage (`spawn-postgres`),
-//! runtime execution (`spawn-cli`), HTTP API, and Web console:
-//! - Cron/interval scheduling with IANA timezones, DST transitions, and misfire
-//!   handling (`Skip` vs `CatchUpOnce`).
-//! - Deterministic deduplication keys for `(schedule_id, slot)` and
-//!   `(source, event_id)`.
-//! - Long-running goal guardrails (progress checks, max rounds, spend caps,
-//!   wall-clock limits).
-//! - Project boundary re-checking on every trigger and strict separation
-//!   between paid-usage authorization and outbound-action authorization.
-//! - Exactly-once outbound delivery state machine (draft != publish; verify
-//!   unknown outcomes before retrying, never double-send).
 
 pub mod schedule;
 pub mod tz;
@@ -166,15 +153,12 @@ impl PaidUsageAuth {
 }
 
 /// Outbound delivery authorization (strictly separate from paid-usage authorization).
-///
-/// Producing a deliverable draft NEVER implies publish authorization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OutboundAuth {
     /// Draft deliverables only; external publishing is strictly forbidden.
     DraftOnly {},
     /// Explicit publish authorization scoped to channel, allowlisted recipients,
-    /// grant identifier, and optional expiry.
     PublishAuthorized {
         /// Authorized outbound channel (e.g. `webhook`, `email`, `github_comment`).
         channel: String,
@@ -227,7 +211,6 @@ pub enum DeliveryTarget {
         location: String,
     },
     /// Outbound channel target (always creates a draft unless `OutboundAuth::PublishAuthorized`
-    /// explicitly authorizes the channel and recipient).
     OutboundChannel {
         /// Channel name (e.g. `email`, `slack`, `github_issue`, `sandbox_sink`).
         channel: String,
@@ -320,18 +303,13 @@ pub enum StopReason {
     ProjectBoundaryChanged {},
 }
 
-impl StopReason {
-    /// Concise machine/human label for logs and UI.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::MaxRoundsReached {} => "max_rounds_reached",
-            Self::SpendCapReached {} => "spend_cap_reached",
-            Self::WallClockLimitReached {} => "wall_clock_limit_reached",
-            Self::GoalSatisfied {} => "goal_satisfied",
-            Self::ProjectBoundaryChanged {} => "project_boundary_changed",
-        }
-    }
-}
+impl_str_enum!(StopReason, braced_as_str {
+    MaxRoundsReached => "max_rounds_reached",
+    SpendCapReached => "spend_cap_reached",
+    WallClockLimitReached => "wall_clock_limit_reached",
+    GoalSatisfied => "goal_satisfied",
+    ProjectBoundaryChanged => "project_boundary_changed",
+});
 
 /// Lifecycle state of an individual automation run's outbound delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,8 +335,7 @@ pub enum OutboundState {
         /// Draft deliverable reference being published.
         draft_ref: String,
     },
-    /// Send was attempted but the outcome is unknown (timeout/crash):
-    /// MUST verify before retrying; blind retry is forbidden.
+    /// Send was attempted but the outcome is unknown (timeout/crash).
     OutcomeUnknown {
         /// Stable idempotency key of the uncertain send.
         idempotency_key: String,
@@ -525,30 +502,29 @@ pub enum RunStatus {
     Blocked,
 }
 
-impl RunStatus {
-    /// SQL status string.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-            Self::Blocked => "blocked",
-        }
-    }
+impl_str_enum!(RunStatus, as_str {
+    Queued => "queued",
+    Running => "running",
+    Completed => "completed",
+    Failed => "failed",
+    Cancelled => "cancelled",
+    Blocked => "blocked",
+});
 
+impl RunStatus {
     /// Parse from SQL string.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
-            "queued" => Ok(Self::Queued),
-            "running" => Ok(Self::Running),
-            "completed" => Ok(Self::Completed),
-            "failed" => Ok(Self::Failed),
-            "cancelled" => Ok(Self::Cancelled),
-            "blocked" => Ok(Self::Blocked),
-            other => Err(format!("unknown automation run status '{other}'")),
-        }
+        [
+            Self::Queued,
+            Self::Running,
+            Self::Completed,
+            Self::Failed,
+            Self::Cancelled,
+            Self::Blocked,
+        ]
+        .into_iter()
+        .find(|s| s.as_str() == raw)
+        .ok_or_else(|| format!("unknown automation run status '{raw}'"))
     }
 }
 
@@ -575,7 +551,6 @@ pub struct DecisionNeededItem {
     /// Optional run identifier.
     pub run_id: Option<i64>,
     /// Concise category (`draft_awaiting_publish`, `outbound_outcome_unknown`,
-    /// `boundary_changed`, `stop_limit_reached`, `auth_revoked`).
     pub category: String,
     /// Human-readable explanation of what needs a decision.
     pub summary: String,
@@ -657,9 +632,6 @@ pub fn long_run_dedup_key(automation_id: i64, round: u32) -> String {
 }
 
 /// Re-check project boundary and paid-usage authorization before EVERY trigger.
-///
-/// Note: Outbound publish authorization is deliberately NOT checked here and
-/// NEVER grants paid-usage permission.
 pub fn evaluate_boundary_and_paid_auth(
     state: &AutomationState,
     boundary: &ProjectBoundarySnapshot,
@@ -668,74 +640,67 @@ pub fn evaluate_boundary_and_paid_auth(
     billing: UsageBillingMode,
     now_ms: i64,
 ) -> BoundaryVerdict {
+    let deny = |code: &str, reason: String| BoundaryVerdict::Denied {
+        code: code.to_string(),
+        reason,
+    };
     if !matches!(state, AutomationState::Active {}) {
-        return BoundaryVerdict::Denied {
-            code: "automation_not_active".to_string(),
-            reason: format!("automation state is {}", state.as_str()),
-        };
+        return deny(
+            "automation_not_active",
+            format!("automation state is {}", state.as_str()),
+        );
     }
     if boundary.mission_state != "open" && boundary.mission_state != "active" {
-        return BoundaryVerdict::Denied {
-            code: "mission_closed".to_string(),
-            reason: format!("mission state is {}", boundary.mission_state),
-        };
+        return deny(
+            "mission_closed",
+            format!("mission state is {}", boundary.mission_state),
+        );
     }
     match boundary.mission_availability {
         MissionAvailability::Runnable => {}
         MissionAvailability::Paused => {
-            return BoundaryVerdict::Denied {
-                code: "mission_paused".to_string(),
-                reason: "parent mission is paused".to_string(),
-            };
+            return deny("mission_paused", "parent mission is paused".into());
         }
         MissionAvailability::Halted => {
-            return BoundaryVerdict::Denied {
-                code: "mission_halted".to_string(),
-                reason: "parent mission is halted".to_string(),
-            };
+            return deny("mission_halted", "parent mission is halted".into());
         }
     }
     if boundary.expected_boundary != boundary.live_boundary {
-        return BoundaryVerdict::Denied {
-            code: "project_boundary_changed".to_string(),
-            reason: format!(
+        return deny(
+            "project_boundary_changed",
+            format!(
                 "project boundary drifted from '{}' to '{}'",
                 boundary.expected_boundary, boundary.live_boundary
             ),
-        };
+        );
     }
     match billing {
         UsageBillingMode::Subscription => BoundaryVerdict::Allowed {},
         UsageBillingMode::Paid {
             estimated_usd_micros,
         } => match paid_auth {
-            PaidUsageAuth::SubscriptionOnly {} => BoundaryVerdict::Denied {
-                code: "paid_usage_not_authorized".to_string(),
-                reason:
-                    "automation is restricted to subscription_only; paid usage is not authorized"
-                        .to_string(),
-            },
+            PaidUsageAuth::SubscriptionOnly {} => deny(
+                "paid_usage_not_authorized",
+                "automation is restricted to subscription_only; paid usage is not authorized"
+                    .into(),
+            ),
             PaidUsageAuth::Authorized {
                 max_usd_micros,
                 expires_at_ms,
                 ..
             } => {
-                if let Some(exp) = expires_at_ms
-                    && now_ms >= *exp
-                {
-                    return BoundaryVerdict::Denied {
-                        code: "paid_auth_expired".to_string(),
-                        reason: "paid usage authorization has expired".to_string(),
-                    };
+                if expires_at_ms.is_some_and(|exp| now_ms >= exp) {
+                    return deny(
+                        "paid_auth_expired",
+                        "paid usage authorization has expired".into(),
+                    );
                 }
                 let projected = spent_usd_micros.saturating_add(estimated_usd_micros.max(0));
                 if projected > *max_usd_micros {
-                    return BoundaryVerdict::Denied {
-                        code: "paid_cap_exceeded".to_string(),
-                        reason: format!(
-                            "projected paid spend {projected} exceeds cap {max_usd_micros}"
-                        ),
-                    };
+                    return deny(
+                        "paid_cap_exceeded",
+                        format!("projected paid spend {projected} exceeds cap {max_usd_micros}"),
+                    );
                 }
                 BoundaryVerdict::Allowed {}
             }
@@ -764,15 +729,6 @@ pub fn evaluate_long_run_guardrails(
 }
 
 /// Decide the next safe outbound delivery step.
-///
-/// Hard invariants enforced:
-/// 1. `OutboundAuth::DraftOnly {}` NEVER publishes, even when a draft exists or
-///    paid usage is authorized.
-/// 2. `OutboundState::OutcomeUnknown` NEVER blindly retries; it demands
-///    verification first, transitioning to `VerifiedPublished` if confirmed
-///    delivered, retrying with the same `idempotency_key` ONLY if confirmed not
-///    delivered, and escalating for human decision if still unknown.
-/// 3. `OutboundState::VerifiedPublished` NEVER double-sends.
 pub fn decide_outbound_step(
     outbound_auth: &OutboundAuth,
     target: &DeliveryTarget,

@@ -1,7 +1,4 @@
 //! The task contract (`task.contracted`): what a task starts from, what it
-//! is for, which paths it may change, what every candidate must keep and how
-//! it is accepted. It replaces a prose brief's implicit scope with a typed
-//! one; a change is a new revision, never an edit in place.
 
 use std::collections::BTreeSet;
 
@@ -14,7 +11,6 @@ use super::wire::Canonical;
 use crate::id::CommitId;
 
 /// Signed parent-split provenance binding a child contract to its parent contract
-/// and allocated fission budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContractSplitRef {
@@ -29,7 +25,6 @@ pub struct ContractSplitRef {
 }
 
 /// A task's contract. Written by the owner or the supervisor when the task
-/// is assigned, by the dispatcher when the task inherits or extends one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskContract {
@@ -40,7 +35,6 @@ pub struct TaskContract {
     /// The task's mission.
     pub mission: i64,
     /// The source (repository) the task works on. Leases are checked per
-    /// source: two missions on one source can collide.
     pub source: Text<200>,
     /// What the task starts from.
     pub base: BaseRef,
@@ -64,7 +58,6 @@ pub struct TaskContract {
 impl Canonical for TaskContract {}
 
 /// The commit a task starts from, pinned when the task is assigned rather
-/// than discovered at gate time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BaseRef {
@@ -85,7 +78,6 @@ pub struct ContextRef {
 }
 
 /// What every candidate of the task must keep, checked on paths before any
-/// gate runs where it can be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Invariant {
@@ -129,9 +121,6 @@ pub enum Acceptance {
 
 impl Acceptance {
     /// The gate script file names that can give this acceptance's evidence,
-    /// the canonical one first: `<name>.sh` for a scenario, `check-<name>.sh`
-    /// (or `<name>.sh`) for a check, `check-tests.sh` for a test; none for a
-    /// review, which no gate script gives.
     #[must_use]
     pub fn gate_scripts(&self) -> Vec<String> {
         let stem = |name: &Text<200>| {

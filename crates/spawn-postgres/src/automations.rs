@@ -1,5 +1,4 @@
 //! PostgreSQL persistence for authorized schedules, event triggers, and
-//! long-running goals (`sql/automations.sql`, Issue #740).
 
 use postgres::Row;
 use serde::{Deserialize, Serialize};
@@ -12,7 +11,7 @@ use spawn_core::automation::{
 use spawn_core::port::StoreError;
 use spawn_core::redact::redact;
 
-use crate::row::corrupt;
+use crate::row::{self, corrupt};
 use crate::{PostgresStore, backend};
 
 fn masked_strings(value: &Value) -> Value {
@@ -250,36 +249,76 @@ const SELECT_RUNS: &str = "select id, automation_id, mission_id, task_id, trigge
     order by started_at_ms asc, id asc \
     limit $3";
 
+fn lock_mission_tx(tx: &mut postgres::Transaction<'_>, mission_id: i64) -> Result<(), StoreError> {
+    tx.execute(
+        "select pg_advisory_xact_lock(1399957402, spawn_mission_lock_key($1))",
+        &[&mission_id],
+    )
+    .map_err(|e| backend(&e))?;
+    Ok(())
+}
+
 impl PostgresStore {
-    /// Execute a checked `spawn_human_automation(op, payload)` mutation (works as
-    /// `spawn_human` or owner; redacts free-text fields before SQL).
-    pub fn human_automation(&self, op: &str, payload: &Value) -> Result<Value, StoreError> {
-        let safe_payload = masked_strings(payload);
+    fn in_automation_tx<T>(
+        &self,
+        run: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<Option<T>, StoreError>,
+        on_abort: impl FnOnce() -> T,
+    ) -> Result<T, StoreError> {
         let mut client = self.lock();
-        let row = client
-            .query_one(
-                "select spawn_human_automation($1, $2)",
-                &[&op, &safe_payload],
-            )
-            .map_err(|error| backend(&error))?;
-        row.try_get::<_, Value>(0).map_err(corrupt)
+        let mut tx = client.transaction().map_err(|e| backend(&e))?;
+        tx.batch_execute("select spawn_lock_migrate_shared()")
+            .map_err(|e| backend(&e))?;
+        match run(&mut tx)? {
+            Some(val) => {
+                tx.commit().map_err(|e| backend(&e))?;
+                Ok(val)
+            }
+            None => Ok(on_abort()),
+        }
     }
 
-    /// The partial unique index allows at most one in-flight run per automation.
-    /// Typed parameters avoid a separate prepare round trip even on first use.
+    fn lock_auto_mission(
+        tx: &mut postgres::Transaction<'_>,
+        automation_id: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        let Some(row) = tx
+            .query_opt(
+                "select mission_id from spawn_automations where id = $1",
+                &[&automation_id],
+            )
+            .map_err(|e| backend(&e))?
+        else {
+            return Ok(None);
+        };
+        let mission_id: i64 = row::get(&row, 0)?;
+        lock_mission_tx(tx, mission_id)?;
+        Ok(Some(mission_id))
+    }
+
+    /// Execute a checked `spawn_human_automation(op, payload)` mutation.
+    pub fn human_automation(&self, op: &str, payload: &Value) -> Result<Value, StoreError> {
+        let safe_payload = masked_strings(payload);
+        row::get(
+            &self.query_one(
+                "select spawn_human_automation($1, $2)",
+                &[&op, &safe_payload],
+            )?,
+            0,
+        )
+    }
+
+    /// One-statement scheduler tick snapshot of automations and in-flight runs.
     pub fn automation_tick(&self) -> Result<AutomationTick, StoreError> {
         let sql = format!(
-            "select a.*, to_jsonb(r) as run, k.state as task_state
-               from ({SELECT_AUTOMATIONS}) a
-               left join spawn_automation_runs r on r.automation_id = a.id
-                and r.status in ('queued', 'running')
-               left join mission_tasks k on k.id = r.task_id
-              order by a.id"
+            "select a.*, to_jsonb(r) as run, k.state as task_state \
+               from ({SELECT_AUTOMATIONS}) a \
+               left join spawn_automation_runs r on r.automation_id = a.id and r.status in ('queued', 'running') \
+               left join mission_tasks k on k.id = r.task_id order by a.id"
         );
         let rows = self
             .lock()
             .query_typed(&sql, &[(&None::<i64>, postgres::types::Type::INT8)])
-            .map_err(|error| backend(&error))?;
+            .map_err(|e| backend(&e))?;
         let mut tick = AutomationTick::default();
         for row in &rows {
             let auto = decode_automation_row(row)?;
@@ -305,11 +344,7 @@ impl PostgresStore {
         &self,
         mission_id: Option<i64>,
     ) -> Result<Vec<AutomationRecord>, StoreError> {
-        let mut client = self.lock();
-        let rows = client
-            .query(SELECT_AUTOMATIONS, &[&mission_id])
-            .map_err(|error| backend(&error))?;
-        rows.iter().map(decode_automation_row).collect()
+        self.query_vec(SELECT_AUTOMATIONS, &[&mission_id], decode_automation_row)
     }
 
     /// List automation runs in chronological order, optionally filtered.
@@ -320,131 +355,101 @@ impl PostgresStore {
         limit: i64,
     ) -> Result<Vec<AutomationRunRecord>, StoreError> {
         let bounded = limit.clamp(1, 2000);
-        let mut client = self.lock();
-        let rows = client
-            .query(SELECT_RUNS, &[&automation_id, &mission_id, &bounded])
-            .map_err(|error| backend(&error))?;
-        rows.iter().map(decode_run_row).collect()
+        self.query_vec(
+            SELECT_RUNS,
+            &[&automation_id, &mission_id, &bounded],
+            decode_run_row,
+        )
     }
 
-    /// Read the earliest `next_due_ms` across active automations for wake-on-record.
+    /// Earliest `next_due_ms` across active automations.
     pub fn automation_next_due_ms(&self) -> Result<Option<i64>, StoreError> {
-        let mut client = self.lock();
-        let row = client
-            .query_one(
-                "select min(next_due_ms) from spawn_automations \
-                  where state = 'active' and next_due_ms is not null",
+        row::get(
+            &self.query_one(
+                "select min(next_due_ms) from spawn_automations where state = 'active' and next_due_ms is not null",
                 &[],
-            )
-            .map_err(|error| backend(&error))?;
-        row.try_get(0).map_err(corrupt)
+            )?,
+            0,
+        )
     }
 
-    /// Read live project boundary and availability of `mission_id`.
+    /// Live project boundary and availability of `mission_id`.
     pub fn mission_boundary_snapshot(
         &self,
         mission_id: i64,
         expected_boundary: &str,
     ) -> Result<Option<ProjectBoundarySnapshot>, StoreError> {
-        let mut client = self.lock();
-        let Some(row) = client
-            .query_opt(
-                "select state, pause_event is not null, halted is not null, \
-                        spawn_mission_project_boundary(id) \
-                   from mission_missions where id = $1",
-                &[&mission_id],
-            )
-            .map_err(|error| backend(&error))?
+        let Some(row) = self.query_opt(
+            "select state, pause_event is not null, halted is not null, spawn_mission_project_boundary(id) \
+               from mission_missions where id = $1",
+            &[&mission_id],
+        )?
         else {
             return Ok(None);
         };
-        let mission_state: String = row.try_get(0).map_err(corrupt)?;
-        let paused: bool = row.try_get(1).map_err(corrupt)?;
-        let halted: bool = row.try_get(2).map_err(corrupt)?;
-        let live_boundary: String = row.try_get(3).map_err(corrupt)?;
-        let mission_availability = if paused {
-            MissionAvailability::Paused
-        } else if halted {
-            MissionAvailability::Halted
-        } else {
-            MissionAvailability::Runnable
-        };
+        let paused: bool = row::get(&row, 1)?;
+        let halted: bool = row::get(&row, 2)?;
         Ok(Some(ProjectBoundarySnapshot {
             expected_boundary: expected_boundary.to_string(),
-            live_boundary,
-            mission_state,
-            mission_availability,
+            live_boundary: row::get(&row, 3)?,
+            mission_state: row::get(&row, 0)?,
+            mission_availability: if paused {
+                MissionAvailability::Paused
+            } else if halted {
+                MissionAvailability::Halted
+            } else {
+                MissionAvailability::Runnable
+            },
         }))
     }
 
-    /// Atomically admit one automation run under `L0 shared -> L2 mission lock ->
-    /// spawn_automations FOR UPDATE`, guaranteeing deduplication and zero ghost tasks.
+    /// Atomically admit one automation run under `L0 -> L2 -> FOR UPDATE`.
     pub fn admit_automation_run(
         &self,
         req: &AdmitRunRequest,
     ) -> Result<AdmitRunOutcome, StoreError> {
         let mut client = self.lock();
-        let mut tx = client.transaction().map_err(|error| backend(&error))?;
+        let mut tx = client.transaction().map_err(|e| backend(&e))?;
         tx.batch_execute("select spawn_lock_migrate_shared()")
-            .map_err(|error| backend(&error))?;
-
-        let Some(meta) = tx
-            .query_opt(
-                "select mission_id from spawn_automations where id = $1",
-                &[&req.automation_id],
-            )
-            .map_err(|error| backend(&error))?
-        else {
+            .map_err(|e| backend(&e))?;
+        let Some(mission_id) = Self::lock_auto_mission(&mut tx, req.automation_id)? else {
             return Ok(AdmitRunOutcome::StaleOrInactive {
                 state: "missing".to_string(),
                 generation: 0,
             });
         };
-        let mission_id: i64 = meta.try_get(0).map_err(corrupt)?;
-        tx.execute(
-            "select pg_advisory_xact_lock(1399957402, spawn_mission_lock_key($1))",
-            &[&mission_id],
-        )
-        .map_err(|error| backend(&error))?;
-
         let row = tx
             .query_one(
-                "select state, generation, auth_epoch, trigger_kind \
-                   from spawn_automations where id = $1 for update",
+                "select state, generation, auth_epoch, trigger_kind from spawn_automations where id = $1 for update",
                 &[&req.automation_id],
             )
-            .map_err(|error| backend(&error))?;
-        let state: String = row.try_get(0).map_err(corrupt)?;
-        let generation: i64 = row.try_get(1).map_err(corrupt)?;
-        let auth_epoch: i64 = row.try_get(2).map_err(corrupt)?;
-        let trigger_kind: String = row.try_get(3).map_err(corrupt)?;
-
+            .map_err(|e| backend(&e))?;
+        let (state, generation, auth_epoch, trigger_kind): (String, i64, i64, String) = (
+            row::get(&row, 0)?,
+            row::get(&row, 1)?,
+            row::get(&row, 2)?,
+            row::get(&row, 3)?,
+        );
         if state != "active"
             || generation != req.expected_generation
             || auth_epoch != req.expected_auth_epoch
         {
             return Ok(AdmitRunOutcome::StaleOrInactive { state, generation });
         }
-
-        if let Some(existing) = find_duplicate_run(&mut tx, req)? {
-            return Ok(AdmitRunOutcome::Duplicate {
-                existing_run_id: existing,
-            });
+        if let Some(existing_run_id) = find_duplicate_run(&mut tx, req)? {
+            return Ok(AdmitRunOutcome::Duplicate { existing_run_id });
         }
-
         if let Some(inflight) = tx
             .query_opt(
-                "select id from spawn_automation_runs \
-                  where automation_id = $1 and status in ('queued', 'running') limit 1",
+                "select id from spawn_automation_runs where automation_id = $1 and status in ('queued', 'running') limit 1",
                 &[&req.automation_id],
             )
-            .map_err(|error| backend(&error))?
+            .map_err(|e| backend(&e))?
         {
             return Ok(AdmitRunOutcome::AlreadyInFlight {
-                run_id: inflight.try_get(0).map_err(corrupt)?,
+                run_id: row::get(&inflight, 0)?,
             });
         }
-
         let (run_id, task_id) = insert_admitted_run(
             &mut tx,
             req,
@@ -453,7 +458,7 @@ impl PostgresStore {
             auth_epoch,
             &trigger_kind,
         )?;
-        tx.commit().map_err(|error| backend(&error))?;
+        tx.commit().map_err(|e| backend(&e))?;
         Ok(AdmitRunOutcome::Admitted { run_id, task_id })
     }
 
@@ -466,48 +471,24 @@ impl PostgresStore {
         next_due_ms: Option<i64>,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        let mut client = self.lock();
-        let mut tx = client.transaction().map_err(|error| backend(&error))?;
-        tx.batch_execute("select spawn_lock_migrate_shared()")
-            .map_err(|error| backend(&error))?;
-        let Some(row) = tx
-            .query_opt(
-                "select mission_id from spawn_automations where id = $1",
-                &[&automation_id],
-            )
-            .map_err(|error| backend(&error))?
-        else {
-            return Ok(false);
-        };
-        let mission_id: i64 = row.try_get(0).map_err(corrupt)?;
-        tx.execute(
-            "select pg_advisory_xact_lock(1399957402, spawn_mission_lock_key($1))",
-            &[&mission_id],
+        self.in_automation_tx(
+            |tx| {
+                if Self::lock_auto_mission(tx, automation_id)?.is_none() {
+                    return Ok(None);
+                }
+                let changed = tx
+                    .execute(
+                        "update spawn_automations set last_slot_ms = greatest(coalesce(last_slot_ms, $2), $2), next_due_ms = $3, updated_at_ms = $4 where id = $1 and state = 'active' and generation = $5",
+                        &[&automation_id, &last_slot_ms, &next_due_ms, &now_ms, &expected_generation],
+                    )
+                    .map_err(|e| backend(&e))?;
+                Ok(Some(changed == 1))
+            },
+            || false,
         )
-        .map_err(|error| backend(&error))?;
-        let changed = tx
-            .execute(
-                "update spawn_automations \
-                    set last_slot_ms = greatest(coalesce(last_slot_ms, $2), $2), \
-                        next_due_ms = $3, \
-                        updated_at_ms = $4 \
-                  where id = $1 and state = 'active' and generation = $5",
-                &[
-                    &automation_id,
-                    &last_slot_ms,
-                    &next_due_ms,
-                    &now_ms,
-                    &expected_generation,
-                ],
-            )
-            .map_err(|error| backend(&error))?;
-        tx.commit().map_err(|error| backend(&error))?;
-        Ok(changed == 1)
     }
 
-    /// Stop an active automation due to a guardrail limit (`max_rounds`,
-    /// `spend_cap`, `wall_clock`, or `project_boundary_changed`), cancelling
-    /// any in-flight run/task cleanly.
+    /// Stop an active automation due to a guardrail limit, cancelling in-flight runs.
     pub fn stop_automation_guardrail(
         &self,
         automation_id: i64,
@@ -516,120 +497,74 @@ impl PostgresStore {
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         let safe_reason = redact(reason);
-        let mut client = self.lock();
-        let mut tx = client.transaction().map_err(|error| backend(&error))?;
-        tx.batch_execute("select spawn_lock_migrate_shared()")
-            .map_err(|error| backend(&error))?;
-        let Some(row) = tx
-            .query_opt(
-                "select mission_id from spawn_automations where id = $1",
-                &[&automation_id],
-            )
-            .map_err(|error| backend(&error))?
-        else {
-            return Ok(false);
-        };
-        let mission_id: i64 = row.try_get(0).map_err(corrupt)?;
-        tx.execute(
-            "select pg_advisory_xact_lock(1399957402, spawn_mission_lock_key($1))",
-            &[&mission_id],
+        self.in_automation_tx(
+            |tx| {
+                if Self::lock_auto_mission(tx, automation_id)?.is_none() {
+                    return Ok(None);
+                }
+                let changed = tx
+                    .execute(
+                        "update spawn_automations set state = 'stopped', state_reason = $2, generation = generation + 1, next_due_ms = null, updated_at_ms = $3 where id = $1 and state = 'active' and generation = $4",
+                        &[&automation_id, &safe_reason, &now_ms, &expected_generation],
+                    )
+                    .map_err(|e| backend(&e))?;
+                if changed == 0 {
+                    return Ok(None);
+                }
+                cancel_inflight_runs(tx, automation_id, &safe_reason, now_ms)?;
+                Ok(Some(true))
+            },
+            || false,
         )
-        .map_err(|error| backend(&error))?;
-        let changed = tx
-            .execute(
-                "update spawn_automations \
-                    set state = 'stopped', \
-                        state_reason = $2, \
-                        generation = generation + 1, \
-                        next_due_ms = null, \
-                        updated_at_ms = $3 \
-                  where id = $1 and state = 'active' and generation = $4",
-                &[&automation_id, &safe_reason, &now_ms, &expected_generation],
-            )
-            .map_err(|error| backend(&error))?;
-        if changed == 0 {
-            return Ok(false);
-        }
-        cancel_inflight_runs(&mut tx, automation_id, &safe_reason, now_ms)?;
-        tx.commit().map_err(|error| backend(&error))?;
-        Ok(true)
     }
 
     /// Finalize an automation run, updating spend/rounds and outbound state.
     pub fn complete_automation_run(&self, req: &CompleteRunRequest) -> Result<(), StoreError> {
-        let mut client = self.lock();
-        let mut tx = client.transaction().map_err(|error| backend(&error))?;
-        tx.batch_execute("select spawn_lock_migrate_shared()")
-            .map_err(|error| backend(&error))?;
-        let row = tx
-            .query_one(
-                "select automation_id, mission_id, status \
-                   from spawn_automation_runs where id = $1",
-                &[&req.run_id],
-            )
-            .map_err(|error| backend(&error))?;
-        let automation_id: i64 = row.try_get(0).map_err(corrupt)?;
-        let mission_id: i64 = row.try_get(1).map_err(corrupt)?;
-        tx.execute(
-            "select pg_advisory_xact_lock(1399957402, spawn_mission_lock_key($1))",
-            &[&mission_id],
+        self.in_automation_tx(
+            |tx| {
+                let row = tx
+                    .query_one(
+                        "select automation_id, mission_id from spawn_automation_runs where id = $1",
+                        &[&req.run_id],
+                    )
+                    .map_err(|e| backend(&e))?;
+                let (automation_id, mission_id): (i64, i64) = (row::get(&row, 0)?, row::get(&row, 1)?);
+                lock_mission_tx(tx, mission_id)?;
+                let status: String = row::get(
+                    &tx.query_one(
+                        "select status from spawn_automation_runs where id = $1 for update",
+                        &[&req.run_id],
+                    )
+                    .map_err(|e| backend(&e))?,
+                    0,
+                )?;
+                if !matches!(status.as_str(), "queued" | "running") {
+                    return Ok(None);
+                }
+                let outbound_json = serde_json::to_value(&req.outbound_state).map_err(corrupt)?;
+                let (safe_ref, safe_decision) = (
+                    req.deliverable_ref.as_deref().map(redact),
+                    req.decision_needed.as_deref().map(redact),
+                );
+                let cost = req.cost_usd_micros.max(0);
+                tx.execute(
+                    "update spawn_automation_runs set status = $2, cost_usd_micros = $3, deliverable_ref = $4, outbound_state = $5, decision_needed = $6, finished_at_ms = $7 where id = $1",
+                    &[&req.run_id, &req.status.as_str(), &cost, &safe_ref, &outbound_json, &safe_decision, &req.finished_at_ms],
+                )
+                .map_err(|e| backend(&e))?;
+                let round_inc: i32 = i32::from(req.status == RunStatus::Completed);
+                tx.execute(
+                    "update spawn_automations set rounds_completed = rounds_completed + $2, spent_usd_micros = spent_usd_micros + $3, updated_at_ms = $4 where id = $1",
+                    &[&automation_id, &round_inc, &cost, &req.finished_at_ms],
+                )
+                .map_err(|e| backend(&e))?;
+                Ok(Some(()))
+            },
+            || (),
         )
-        .map_err(|error| backend(&error))?;
-
-        let locked = tx
-            .query_one(
-                "select status from spawn_automation_runs where id = $1 for update",
-                &[&req.run_id],
-            )
-            .map_err(|error| backend(&error))?;
-        let current_status: String = locked.try_get(0).map_err(corrupt)?;
-        if !matches!(current_status.as_str(), "queued" | "running") {
-            return Ok(());
-        }
-
-        let outbound_json = serde_json::to_value(&req.outbound_state).map_err(corrupt)?;
-        let safe_ref = req.deliverable_ref.as_deref().map(redact);
-        let safe_decision = req.decision_needed.as_deref().map(redact);
-        let cost = req.cost_usd_micros.max(0);
-
-        tx.execute(
-            "update spawn_automation_runs \
-                set status = $2, \
-                    cost_usd_micros = $3, \
-                    deliverable_ref = $4, \
-                    outbound_state = $5, \
-                    decision_needed = $6, \
-                    finished_at_ms = $7 \
-              where id = $1",
-            &[
-                &req.run_id,
-                &req.status.as_str(),
-                &cost,
-                &safe_ref,
-                &outbound_json,
-                &safe_decision,
-                &req.finished_at_ms,
-            ],
-        )
-        .map_err(|error| backend(&error))?;
-
-        let round_inc: i32 = i32::from(req.status == RunStatus::Completed);
-        tx.execute(
-            "update spawn_automations \
-                set rounds_completed = rounds_completed + $2, \
-                    spent_usd_micros = spent_usd_micros + $3, \
-                    updated_at_ms = $4 \
-              where id = $1",
-            &[&automation_id, &round_inc, &cost, &req.finished_at_ms],
-        )
-        .map_err(|error| backend(&error))?;
-
-        tx.commit().map_err(|error| backend(&error))?;
-        Ok(())
     }
 
-    /// Update a run's `outbound_state` and optional `decision_needed` only if
-    /// the automation's `auth_epoch` has not changed since the caller checked.
+    /// Update a run's `outbound_state` and optional `decision_needed` fenced on `auth_epoch`.
     pub fn update_run_outbound_state(
         &self,
         run_id: i64,
@@ -637,54 +572,44 @@ impl PostgresStore {
         outbound_state: &OutboundState,
         decision_needed: Option<&str>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.lock();
-        let mut tx = client.transaction().map_err(|error| backend(&error))?;
-        tx.batch_execute("select spawn_lock_migrate_shared()")
-            .map_err(|error| backend(&error))?;
-        let Some(row) = tx
-            .query_opt(
-                "select automation_id, mission_id from spawn_automation_runs where id = $1",
-                &[&run_id],
-            )
-            .map_err(|error| backend(&error))?
-        else {
-            return Ok(false);
-        };
-        let automation_id: i64 = row.try_get(0).map_err(corrupt)?;
-        let mission_id: i64 = row.try_get(1).map_err(corrupt)?;
-        tx.execute(
-            "select pg_advisory_xact_lock(1399957402, spawn_mission_lock_key($1))",
-            &[&mission_id],
+        self.in_automation_tx(
+            |tx| {
+                let Some(row) = tx
+                    .query_opt(
+                        "select automation_id, mission_id from spawn_automation_runs where id = $1",
+                        &[&run_id],
+                    )
+                    .map_err(|e| backend(&e))?
+                else {
+                    return Ok(None);
+                };
+                let (automation_id, mission_id): (i64, i64) = (row::get(&row, 0)?, row::get(&row, 1)?);
+                lock_mission_tx(tx, mission_id)?;
+                let epoch: i64 = row::get(
+                    &tx.query_one(
+                        "select auth_epoch from spawn_automations where id = $1 for update",
+                        &[&automation_id],
+                    )
+                    .map_err(|e| backend(&e))?,
+                    0,
+                )?;
+                if epoch != expected_auth_epoch {
+                    return Ok(None);
+                }
+                let outbound_json = serde_json::to_value(outbound_state).map_err(corrupt)?;
+                let safe_decision = decision_needed.map(redact);
+                tx.execute(
+                    "update spawn_automation_runs set outbound_state = $2, decision_needed = $3 where id = $1",
+                    &[&run_id, &outbound_json, &safe_decision],
+                )
+                .map_err(|e| backend(&e))?;
+                Ok(Some(true))
+            },
+            || false,
         )
-        .map_err(|error| backend(&error))?;
-
-        let epoch: i64 = tx
-            .query_one(
-                "select auth_epoch from spawn_automations where id = $1 for update",
-                &[&automation_id],
-            )
-            .map_err(|error| backend(&error))?
-            .try_get(0)
-            .map_err(corrupt)?;
-        if epoch != expected_auth_epoch {
-            return Ok(false);
-        }
-
-        let outbound_json = serde_json::to_value(outbound_state).map_err(corrupt)?;
-        let safe_decision = decision_needed.map(redact);
-        tx.execute(
-            "update spawn_automation_runs \
-                set outbound_state = $2, \
-                    decision_needed = $3 \
-              where id = $1",
-            &[&run_id, &outbound_json, &safe_decision],
-        )
-        .map_err(|error| backend(&error))?;
-        tx.commit().map_err(|error| backend(&error))?;
-        Ok(true)
     }
 
-    /// Build chronological [`TimelineRunEntry`] records joined with automation names.
+    /// Chronological [`TimelineRunEntry`] records joined with automation names.
     pub fn list_automation_timeline(
         &self,
         automation_id: Option<i64>,
@@ -692,75 +617,47 @@ impl PostgresStore {
         limit: i64,
     ) -> Result<Vec<TimelineRunEntry>, StoreError> {
         let bounded = limit.clamp(1, 2000);
-        let mut client = self.lock();
-        let rows = client
-            .query(
-                "select r.id, r.automation_id, a.name, r.mission_id, r.task_id, \
-                        r.trigger_kind, r.dedup_key, r.slot_label, r.status, \
-                        r.cost_usd_micros, r.billing, r.deliverable_ref, \
-                        r.outbound_state, r.decision_needed, r.started_at_ms, r.finished_at_ms \
-                   from spawn_automation_runs r \
-                   join spawn_automations a on a.id = r.automation_id \
-                  where ($1::bigint is null or r.automation_id = $1) \
-                    and ($2::bigint is null or r.mission_id = $2) \
-                  order by r.started_at_ms asc, r.id asc \
-                  limit $3",
-                &[&automation_id, &mission_id, &bounded],
-            )
-            .map_err(|error| backend(&error))?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let status_raw: String = row.try_get(8).map_err(corrupt)?;
-            let outbound_val: Value = row.try_get(12).map_err(corrupt)?;
-            out.push(TimelineRunEntry {
-                run_id: row.try_get(0).map_err(corrupt)?,
-                automation_id: row.try_get(1).map_err(corrupt)?,
-                automation_name: row.try_get(2).map_err(corrupt)?,
-                mission_id: row.try_get(3).map_err(corrupt)?,
-                task_id: row.try_get(4).map_err(corrupt)?,
-                trigger_kind: row.try_get(5).map_err(corrupt)?,
-                dedup_key: row.try_get(6).map_err(corrupt)?,
-                slot_label: row.try_get(7).map_err(corrupt)?,
-                status: RunStatus::parse(&status_raw).map_err(corrupt)?,
-                cost_usd_micros: row.try_get(9).map_err(corrupt)?,
-                billing: row.try_get(10).map_err(corrupt)?,
-                deliverable_ref: row.try_get(11).map_err(corrupt)?,
-                outbound_state: serde_json::from_value(outbound_val).map_err(corrupt)?,
-                decision_needed: row.try_get(13).map_err(corrupt)?,
-                started_at_ms: row.try_get(14).map_err(corrupt)?,
-                finished_at_ms: row.try_get(15).map_err(corrupt)?,
-            });
-        }
-        Ok(out)
+        self.query_vec(
+            "select r.id, r.automation_id, a.name, r.mission_id, r.task_id, r.trigger_kind, r.dedup_key, r.slot_label, r.status, r.cost_usd_micros, r.billing, r.deliverable_ref, r.outbound_state, r.decision_needed, r.started_at_ms, r.finished_at_ms \
+               from spawn_automation_runs r join spawn_automations a on a.id = r.automation_id \
+              where ($1::bigint is null or r.automation_id = $1) and ($2::bigint is null or r.mission_id = $2) \
+              order by r.started_at_ms asc, r.id asc limit $3",
+            &[&automation_id, &mission_id, &bounded],
+            |row| {
+                let status_raw: String = row::get(row, 8)?;
+                Ok(TimelineRunEntry {
+                    run_id: row::get(row, 0)?,
+                    automation_id: row::get(row, 1)?,
+                    automation_name: row::get(row, 2)?,
+                    mission_id: row::get(row, 3)?,
+                    task_id: row::get(row, 4)?,
+                    trigger_kind: row::get(row, 5)?,
+                    dedup_key: row::get(row, 6)?,
+                    slot_label: row::get(row, 7)?,
+                    status: RunStatus::parse(&status_raw).map_err(corrupt)?,
+                    cost_usd_micros: row::get(row, 9)?,
+                    billing: row::get(row, 10)?,
+                    deliverable_ref: row::get(row, 11)?,
+                    outbound_state: row::json(row, 12)?,
+                    decision_needed: row::get(row, 13)?,
+                    started_at_ms: row::get(row, 14)?,
+                    finished_at_ms: row::get(row, 15)?,
+                })
+            },
+        )
     }
 
-    /// Reconcile linked task terminal states (`accepted`, `landed`, `reported`,
-    /// `cancelled`) back into running `spawn_automation_runs`.
+    /// Running automation runs paired with linked mission task states.
     pub fn running_runs_with_task_state(
         &self,
     ) -> Result<Vec<(AutomationRunRecord, Option<String>)>, StoreError> {
-        let mut client = self.lock();
-        let rows = client
-            .query(
-                "select r.id, r.automation_id, r.mission_id, r.task_id, r.trigger_kind, \
-                        r.dedup_key, r.slot_label, r.event_source, r.event_id, r.generation, \
-                        r.auth_epoch, r.status, r.block_reason, r.cost_usd_micros, r.billing, \
-                        r.deliverable_ref, r.outbound_state, r.decision_needed, \
-                        r.started_at_ms, r.finished_at_ms, k.state \
-                   from spawn_automation_runs r \
-                   left join mission_tasks k on k.id = r.task_id \
-                  where r.status in ('queued', 'running') \
-                  order by r.id asc",
-                &[],
-            )
-            .map_err(|error| backend(&error))?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let run = decode_run_row(row)?;
-            let task_state: Option<String> = row.try_get(20).map_err(corrupt)?;
-            out.push((run, task_state));
-        }
-        Ok(out)
+        self.query_vec(
+            "select r.id, r.automation_id, r.mission_id, r.task_id, r.trigger_kind, r.dedup_key, r.slot_label, r.event_source, r.event_id, r.generation, r.auth_epoch, r.status, r.block_reason, r.cost_usd_micros, r.billing, r.deliverable_ref, r.outbound_state, r.decision_needed, r.started_at_ms, r.finished_at_ms, k.state \
+               from spawn_automation_runs r left join mission_tasks k on k.id = r.task_id \
+              where r.status in ('queued', 'running') order by r.id asc",
+            &[],
+            |row| Ok((decode_run_row(row)?, row::get(row, 20)?)),
+        )
     }
 }
 
@@ -937,46 +834,39 @@ fn cancel_inflight_runs(
 }
 
 fn decode_automation_row(row: &Row) -> Result<AutomationRecord, StoreError> {
-    let trigger_val: Value = row.try_get(6).map_err(corrupt)?;
-    let misfire_raw: String = row.try_get(8).map_err(corrupt)?;
-    let delivery_val: Value = row.try_get(9).map_err(corrupt)?;
-    let paid_val: Value = row.try_get(10).map_err(corrupt)?;
-    let outbound_val: Value = row.try_get(11).map_err(corrupt)?;
-    let limits_val: Option<Value> = row.try_get(12).map_err(corrupt)?;
-    let state_raw: String = row.try_get(13).map_err(corrupt)?;
-    let state_reason: Option<String> = row.try_get(14).map_err(corrupt)?;
-    let rounds_i32: i32 = row.try_get(17).map_err(corrupt)?;
-    let rounds_completed = u32::try_from(rounds_i32).map_err(corrupt)?;
-
-    let state = decode_state(&state_raw, state_reason.unwrap_or_default())?;
+    let misfire_raw: String = row::get(row, 8)?;
+    let limits_val: Option<Value> = row::get(row, 12)?;
+    let state_raw: String = row::get(row, 13)?;
+    let state_reason: Option<String> = row::get(row, 14)?;
+    let rounds_completed = u32::try_from(row::get::<i32>(row, 17)?).map_err(corrupt)?;
     let long_run_limits = match limits_val {
         Some(v) if !v.is_null() => Some(serde_json::from_value(v).map_err(corrupt)?),
         _ => None,
     };
     Ok(AutomationRecord {
-        id: row.try_get(0).map_err(corrupt)?,
-        mission_id: row.try_get(1).map_err(corrupt)?,
-        project_boundary: row.try_get(2).map_err(corrupt)?,
-        name: row.try_get(3).map_err(corrupt)?,
-        brief: row.try_get(4).map_err(corrupt)?,
-        trigger_spec: serde_json::from_value(trigger_val).map_err(corrupt)?,
-        timezone: row.try_get(7).map_err(corrupt)?,
+        id: row::get(row, 0)?,
+        mission_id: row::get(row, 1)?,
+        project_boundary: row::get(row, 2)?,
+        name: row::get(row, 3)?,
+        brief: row::get(row, 4)?,
+        trigger_spec: row::json(row, 6)?,
+        timezone: row::get(row, 7)?,
         misfire_policy: MisfirePolicy::parse(&misfire_raw).map_err(corrupt)?,
-        delivery_target: serde_json::from_value(delivery_val).map_err(corrupt)?,
-        paid_auth: serde_json::from_value(paid_val).map_err(corrupt)?,
-        outbound_auth: serde_json::from_value(outbound_val).map_err(corrupt)?,
+        delivery_target: row::json(row, 9)?,
+        paid_auth: row::json(row, 10)?,
+        outbound_auth: row::json(row, 11)?,
         long_run_limits,
-        state,
-        generation: row.try_get(15).map_err(corrupt)?,
-        auth_epoch: row.try_get(16).map_err(corrupt)?,
+        state: decode_state(&state_raw, state_reason.unwrap_or_default())?,
+        generation: row::get(row, 15)?,
+        auth_epoch: row::get(row, 16)?,
         rounds_completed,
-        spent_usd_micros: row.try_get(18).map_err(corrupt)?,
-        started_at_ms: row.try_get(19).map_err(corrupt)?,
-        last_slot_ms: row.try_get(20).map_err(corrupt)?,
-        next_due_ms: row.try_get(21).map_err(corrupt)?,
-        created_by: row.try_get(22).map_err(corrupt)?,
-        created_at_ms: row.try_get(23).map_err(corrupt)?,
-        updated_at_ms: row.try_get(24).map_err(corrupt)?,
+        spent_usd_micros: row::get(row, 18)?,
+        started_at_ms: row::get(row, 19)?,
+        last_slot_ms: row::get(row, 20)?,
+        next_due_ms: row::get(row, 21)?,
+        created_by: row::get(row, 22)?,
+        created_at_ms: row::get(row, 23)?,
+        updated_at_ms: row::get(row, 24)?,
     })
 }
 
@@ -985,16 +875,15 @@ fn decode_state(raw: &str, reason: String) -> Result<AutomationState, StoreError
         "active" => Ok(AutomationState::Active {}),
         "paused" => Ok(AutomationState::Paused { reason }),
         "completed" => Ok(AutomationState::Completed { reason }),
-        "stopped" => {
-            let stop_reason = match reason.as_str() {
+        "stopped" => Ok(AutomationState::Stopped {
+            stop_reason: match reason.as_str() {
                 "max_rounds_reached" => StopReason::MaxRoundsReached {},
                 "spend_cap_reached" => StopReason::SpendCapReached {},
                 "wall_clock_limit_reached" => StopReason::WallClockLimitReached {},
                 "project_boundary_changed" => StopReason::ProjectBoundaryChanged {},
                 _ => StopReason::GoalSatisfied {},
-            };
-            Ok(AutomationState::Stopped { stop_reason })
-        }
+            },
+        }),
         "cancelled" => Ok(AutomationState::Cancelled { reason }),
         "auth_revoked" => Ok(AutomationState::AuthRevoked { reason }),
         other => Err(corrupt(format!("unknown automation state '{other}'"))),
@@ -1002,28 +891,27 @@ fn decode_state(raw: &str, reason: String) -> Result<AutomationState, StoreError
 }
 
 fn decode_run_row(row: &Row) -> Result<AutomationRunRecord, StoreError> {
-    let status_raw: String = row.try_get(11).map_err(corrupt)?;
-    let outbound_val: Value = row.try_get(16).map_err(corrupt)?;
+    let status_raw: String = row::get(row, 11)?;
     Ok(AutomationRunRecord {
-        id: row.try_get(0).map_err(corrupt)?,
-        automation_id: row.try_get(1).map_err(corrupt)?,
-        mission_id: row.try_get(2).map_err(corrupt)?,
-        task_id: row.try_get(3).map_err(corrupt)?,
-        trigger_kind: row.try_get(4).map_err(corrupt)?,
-        dedup_key: row.try_get(5).map_err(corrupt)?,
-        slot_label: row.try_get(6).map_err(corrupt)?,
-        event_source: row.try_get(7).map_err(corrupt)?,
-        event_id: row.try_get(8).map_err(corrupt)?,
-        generation: row.try_get(9).map_err(corrupt)?,
-        auth_epoch: row.try_get(10).map_err(corrupt)?,
+        id: row::get(row, 0)?,
+        automation_id: row::get(row, 1)?,
+        mission_id: row::get(row, 2)?,
+        task_id: row::get(row, 3)?,
+        trigger_kind: row::get(row, 4)?,
+        dedup_key: row::get(row, 5)?,
+        slot_label: row::get(row, 6)?,
+        event_source: row::get(row, 7)?,
+        event_id: row::get(row, 8)?,
+        generation: row::get(row, 9)?,
+        auth_epoch: row::get(row, 10)?,
         status: RunStatus::parse(&status_raw).map_err(corrupt)?,
-        block_reason: row.try_get(12).map_err(corrupt)?,
-        cost_usd_micros: row.try_get(13).map_err(corrupt)?,
-        billing: row.try_get(14).map_err(corrupt)?,
-        deliverable_ref: row.try_get(15).map_err(corrupt)?,
-        outbound_state: serde_json::from_value(outbound_val).map_err(corrupt)?,
-        decision_needed: row.try_get(17).map_err(corrupt)?,
-        started_at_ms: row.try_get(18).map_err(corrupt)?,
-        finished_at_ms: row.try_get(19).map_err(corrupt)?,
+        block_reason: row::get(row, 12)?,
+        cost_usd_micros: row::get(row, 13)?,
+        billing: row::get(row, 14)?,
+        deliverable_ref: row::get(row, 15)?,
+        outbound_state: row::json(row, 16)?,
+        decision_needed: row::get(row, 17)?,
+        started_at_ms: row::get(row, 18)?,
+        finished_at_ms: row::get(row, 19)?,
     })
 }

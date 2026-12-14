@@ -1,9 +1,4 @@
 //! Mission-layer vocabulary shared by the store and the CLI.
-//!
-//! The SQL check constraint on `mission_tasks.state` (spawn-postgres
-//! `sql/schema.sql`) is the source of truth; [`TaskState`] mirrors it so Rust
-//! code matches on variants instead of bare strings. spawn-postgres pins the
-//! two against each other in a test.
 
 use std::fmt;
 use std::str::FromStr;
@@ -87,9 +82,6 @@ impl FromStr for TaskState {
 const WORKSPACE_PREFIX: &str = "[workspace:";
 
 /// Profile of the mission's workspace domain (`code`, `media`, `factory`, `general`).
-///
-/// Defaults to [`WorkspaceKind::Code`] so existing Git/code missions preserve
-/// identical persistence, gate checks, and JSON output without schema migration.
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
@@ -175,7 +167,6 @@ impl WorkspaceKind {
         let trimmed = text.trim_start();
         let after_prefix = trimmed.strip_prefix(WORKSPACE_PREFIX)?;
         let (raw_kind, rest) = after_prefix.split_once(']')?;
-        // Require empty suffix or whitespace after `]` so `[workspace:media]foo` is not misread as a tag.
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
             return None;
         }
@@ -184,8 +175,6 @@ impl WorkspaceKind {
     }
 
     /// Strip all consecutive leading `[workspace:<kind>]` tags and intervening
-    /// leading whitespace from `text`. Leaves text without a leading workspace
-    /// tag untouched.
     #[must_use]
     pub fn strip_workspace_tags(text: &str) -> &str {
         let mut rest = text;
@@ -196,8 +185,6 @@ impl WorkspaceKind {
     }
 
     /// Format mission `text` carrying this workspace kind without requiring
-    /// database schema changes. Any leading `[workspace:<kind>]` tags are
-    /// stripped first; [`WorkspaceKind::Code`] stores the untagged body.
     #[must_use]
     pub fn encode_mission_text(self, text: &str) -> String {
         let body = Self::strip_workspace_tags(text);
@@ -214,9 +201,6 @@ impl WorkspaceKind {
     }
 
     /// Extract the [`WorkspaceKind`] and underlying mission body from stored
-    /// mission text, defaulting to [`WorkspaceKind::Code`] when untagged.
-    /// Any additional spoofed leading `[workspace:<kind>]` tags after the
-    /// outermost tag are also stripped from the returned body.
     #[must_use]
     pub fn parse_mission_text(text: &str) -> (Self, &str) {
         if let Some((kind, rest)) = Self::strip_leading_tag(text) {

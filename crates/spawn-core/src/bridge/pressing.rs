@@ -12,23 +12,11 @@ use crate::screen::ScreenState;
 use crate::tui::{KeyChord, KeyChordSequence};
 
 impl Bridge {
-    /// A key command: its key pressed in the running engine's pane, at
-    /// once and in any pane state, at most once. Unlike an input it never
-    /// waits: Esc interrupts a busy turn, and the arrows, Enter, Y and N
-    /// answer a dialog, the very states in which text waits. So it may
-    /// overtake an input sent before it that still waits. Handling is
-    /// serial, and an input's typing (stage, paste, Enter) is one call
-    /// ([`Self::type_once`]), so a key lands before or after it, never
-    /// between its paste and its Enter. The intent is recorded before the
-    /// key goes (`pressing`) and the send after (`pressed`): a retried key
-    /// whose `pressing` has no `pressed` is not sent again.
     pub(super) fn press(
         &mut self,
         claimed: &Claimed,
         key: NamedKey,
     ) -> Result<Outcome, StoreError> {
-        // Pressed already (the Bridge's audited startup answer, or a press
-        // before a restart): done, whatever runs now.
         if self.recorded_steps(claimed).press == Press::Pressed {
             return Ok(Outcome::Succeeded);
         }
@@ -110,15 +98,6 @@ impl Bridge {
         }
     }
 
-    /// Whether a resolver's key may still go (design section 8, PR 3
-    /// pitfall 2: a person and the resolver may both answer one dialog):
-    /// the pane, read now, still shows a dialog to the engine's driver
-    /// (`Permission`, or its startup trust dialog), and no other command of
-    /// the session was recorded `pressed` or `typed` since this one was
-    /// accepted. A pane that cannot be read is no dialog.
-    ///
-    /// Returns [`DueAnswer::Due`] carrying `Some(guard)` for selection-observable
-    /// `StyledVt` snapshots (or `None` on plain fallback), or [`DueAnswer::Gone`].
     fn answer_still_due(&self, claimed: &Claimed, active: &Active) -> DueAnswer {
         let Ok(captured) = self.capture_screen(active) else {
             return DueAnswer::Gone;
@@ -131,7 +110,6 @@ impl Bridge {
         let moved = match (accepted, view.and_then(|view| view.last_effect)) {
             (Some(accepted), Some(effect)) => effect > *accepted,
             (Some(_), None) => false,
-            // Not seen accepted: whether anything went since cannot be told.
             (None, _) => true,
         };
         if shows && !moved {
@@ -141,45 +119,21 @@ impl Bridge {
         }
     }
 
-    /// Text into the engine's input box, at most once, ending with the
-    /// command's marker ([`crate::message`], recorded `message.typed`): the
-    /// text is staged first (no key goes), the intent recorded before the keys go and the
-    /// completion after, so a retried command or a restarted Bridge can tell
-    /// whether it was typed. A staging refused is [`Untyped::Refused`] with
-    /// nothing recorded: nothing was typed, and that is what the log says.
-    /// What the workspace store has to tell and no prompt carried yet goes
-    /// before it, and is marked told in the store once the typing is recorded.
     pub(super) fn type_once(
         &self,
         claimed: &Claimed,
         active: &Active,
         text: &str,
     ) -> Result<Result<(), Untyped>, StoreError> {
-        // What the workspace store has to tell the agent goes first. It is
-        // the store's record, not this process's memory, so a restart
-        // between the checkpoint and this prompt loses none of it.
         let notices = self.workspaces.notices(&active.workspace);
         let text = if notices.is_empty() {
             text.to_string()
         } else {
             format!("{}\n\n{text}", notices.join("\n\n"))
         };
-        // The message's id, at the end of the whole text: the transcript
-        // line that holds it is the message taken ([`crate::message`]). On
-        // the line of a one-line text, whatever the pane reads: in a pane
-        // that reads lines, a marker on a line of its own would make one
-        // input four submissions at the paste (the text, a blank line, the
-        // marker, the answer line), and an engine that acts on the first
-        // line could exit
-        // before the Enter that follows the paste (003, rev-e's
-        // analysis-003-flake.md).
         let one_line = !text.contains('\n');
         let text = crate::message::marked(&text, claimed.command_id, one_line);
         let typed = {
-            // A merge of main into the workspace waits while this types,
-            // and once it gets the workspace it finds the `typed` step
-            // recorded: no merge writes the workspace under the turn this
-            // starts ([`WorkspaceStore::merge_base_when`]).
             let _held = self.workspaces.hold(&active.workspace);
             if let Err(error) =
                 self.terminals
@@ -187,9 +141,6 @@ impl Bridge {
             {
                 return Ok(Err(Untyped::Refused(error)));
             }
-            // The text about to be typed carries the marker: the record that
-            // tells this command's message from one an older Spawn typed
-            // without it, which no `message.taken` can ever name.
             self.append(
                 &claimed.agent_id,
                 &claimed.session_id,
@@ -219,16 +170,12 @@ impl Bridge {
             }
             typed
         };
-        // After the hold: telling the store takes the branch's lock too.
         if typed.is_ok() && !notices.is_empty() {
             self.workspaces.notices_told(&active.workspace, &notices);
         }
         Ok(typed.map_err(Untyped::Unknown))
     }
 
-    /// Whether `has-session` says the terminal is gone. A host call that
-    /// failed on a terminal that is still there, or that cannot be told
-    /// (the check failed too), is a transient failure, not a lost terminal.
     pub(super) fn terminal_gone(&self, active: &Active) -> bool {
         matches!(
             self.terminals

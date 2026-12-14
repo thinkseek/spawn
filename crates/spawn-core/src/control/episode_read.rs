@@ -13,6 +13,10 @@ use super::episode_views::{
 use super::error::{ControlRecordError, invariant_err};
 use super::kind::ControlRecordKind;
 
+fn ep_err(msg: impl Into<String>) -> ControlRecordError {
+    invariant_err(EPISODE_KIND, msg)
+}
+
 impl TaskEpisode {
     /// Alias for [`Self::rework`] matching SQL `mission_tasks.revisions`.
     #[must_use]
@@ -38,16 +42,13 @@ impl TaskEpisode {
                     .map(|of| EpisodePredecessor::Continuation { of }),
             ),
         ];
-        let mut set = named
-            .iter()
-            .filter_map(|(field, pred)| pred.map(|p| (field, p)));
+        let mut set = named.iter().filter_map(|(f, p)| p.map(|p| (f, p)));
         match (set.next(), set.next()) {
             (None, _) => Ok(None),
             (Some((_, pred)), None) => Ok(Some(pred)),
-            (Some((first, _)), Some((second, _))) => Err(invariant_err(
-                EPISODE_KIND,
-                format!("`{first}` and `{second}` name two predecessors"),
-            )),
+            (Some((first, _)), Some((second, _))) => Err(ep_err(format!(
+                "`{first}` and `{second}` name two predecessors"
+            ))),
         }
     }
 
@@ -56,10 +57,7 @@ impl TaskEpisode {
         match (self.objective, self.scenario.as_deref()) {
             (Some(index), scenario) => Ok(Some(EpisodeObjective { index, scenario })),
             (None, None) => Ok(None),
-            (None, Some(_)) => Err(invariant_err(
-                EPISODE_KIND,
-                "`scenario` without `objective`",
-            )),
+            (None, Some(_)) => Err(ep_err("`scenario` without `objective`")),
         }
     }
 
@@ -71,23 +69,14 @@ impl TaskEpisode {
             self.reroutes,
         ) {
             (None, None, 0) => Ok(EpisodeRouting::Unrouted),
-            (None, None, 1..) => Err(invariant_err(
-                EPISODE_KIND,
-                "`reroutes` without a routed `preset_id`",
-            )),
+            (None, None, 1..) => Err(ep_err("`reroutes` without a routed `preset_id`")),
             (Some(current), Some(first), reroutes) => Ok(EpisodeRouting::Routed {
                 current,
                 first,
                 reroutes,
             }),
-            (Some(_), None, _) => Err(invariant_err(
-                EPISODE_KIND,
-                "`preset_id` without `first_preset_id`",
-            )),
-            (None, Some(_), _) => Err(invariant_err(
-                EPISODE_KIND,
-                "`first_preset_id` without `preset_id`",
-            )),
+            (Some(_), None, _) => Err(ep_err("`preset_id` without `first_preset_id`")),
+            (None, Some(_), _) => Err(ep_err("`first_preset_id` without `preset_id`")),
         }
     }
 
@@ -95,23 +84,18 @@ impl TaskEpisode {
     pub fn lifecycle(&self) -> Result<EpisodeLifecycle<'_>, ControlRecordError> {
         if self.outcome == EpisodeOutcome::InFlight {
             let Some(in_flight) = InFlightState::from_task_state(self.state) else {
-                return Err(invariant_err(
-                    EPISODE_KIND,
-                    format!(
-                        "in-flight outcome cannot carry terminal state `{}`",
-                        self.state.as_str()
-                    ),
-                ));
+                return Err(ep_err(format!(
+                    "in-flight outcome cannot carry terminal state `{}`",
+                    self.state.as_str()
+                )));
             };
             if self.closed_seq.is_some() || self.closed_at_ms.is_some() {
-                return Err(invariant_err(
-                    EPISODE_KIND,
+                return Err(ep_err(
                     "in-flight episode cannot carry `closed_seq` or `closed_at_ms`",
                 ));
             }
             if self.terminal_by.is_some() || self.terminal_reason.is_some() {
-                return Err(invariant_err(
-                    EPISODE_KIND,
+                return Err(ep_err(
                     "in-flight episode cannot carry `terminal_by` or `terminal_reason`",
                 ));
             }
@@ -120,93 +104,60 @@ impl TaskEpisode {
 
         let closed_at = match (self.closed_seq, self.closed_at_ms) {
             (Some(seq), Some(at_ms)) => EpisodeClosedAt { seq, at_ms },
-            (Some(_), None) => {
-                return Err(invariant_err(
-                    EPISODE_KIND,
-                    "`closed_seq` without `closed_at_ms`",
-                ));
-            }
-            (None, Some(_)) => {
-                return Err(invariant_err(
-                    EPISODE_KIND,
-                    "`closed_at_ms` without `closed_seq`",
-                ));
-            }
+            (Some(_), None) => return Err(ep_err("`closed_seq` without `closed_at_ms`")),
+            (None, Some(_)) => return Err(ep_err("`closed_at_ms` without `closed_seq`")),
             (None, None) => {
-                return Err(invariant_err(
-                    EPISODE_KIND,
-                    format!(
-                        "closed outcome `{:?}` requires `closed_seq` and `closed_at_ms`",
-                        self.outcome
-                    ),
-                ));
+                return Err(ep_err(format!(
+                    "closed outcome `{:?}` requires `closed_seq` and `closed_at_ms`",
+                    self.outcome
+                )));
             }
         };
-
-        let closure = self.closure()?;
-        Ok(EpisodeLifecycle::Closed { closed_at, closure })
+        Ok(EpisodeLifecycle::Closed {
+            closed_at,
+            closure: self.closure()?,
+        })
     }
 
     fn closure(&self) -> Result<EpisodeClosure<'_>, ControlRecordError> {
         let by = self.terminal_by.as_deref();
         let reason = self.terminal_reason.as_deref();
         match (self.outcome, self.state) {
-            (EpisodeOutcome::Landed, TaskState::Landed) => {
-                if by.is_some() || reason.is_some() {
-                    return Err(invariant_err(
-                        EPISODE_KIND,
-                        "`landed` episode cannot carry `terminal_by` or `terminal_reason`",
-                    ));
-                }
+            (EpisodeOutcome::Landed, TaskState::Landed) if by.is_none() && reason.is_none() => {
                 Ok(EpisodeClosure::Landed)
             }
-            (EpisodeOutcome::Accepted, TaskState::Accepted) => {
-                if by.is_some() || reason.is_some() {
-                    return Err(invariant_err(
-                        EPISODE_KIND,
-                        "`accepted` episode cannot carry `terminal_by` or `terminal_reason`",
-                    ));
-                }
+            (EpisodeOutcome::Landed, TaskState::Landed) => Err(ep_err(
+                "`landed` episode cannot carry `terminal_by` or `terminal_reason`",
+            )),
+            (EpisodeOutcome::Accepted, TaskState::Accepted) if by.is_none() && reason.is_none() => {
                 Ok(EpisodeClosure::Accepted)
             }
+            (EpisodeOutcome::Accepted, TaskState::Accepted) => Err(ep_err(
+                "`accepted` episode cannot carry `terminal_by` or `terminal_reason`",
+            )),
             (EpisodeOutcome::Rejected, TaskState::Cancelled) => {
                 Ok(EpisodeClosure::Rejected { by, reason })
             }
-            (EpisodeOutcome::Aborted, TaskState::Cancelled) => {
-                if by.is_some() {
-                    return Err(invariant_err(
-                        EPISODE_KIND,
-                        "`aborted` episode cannot carry `terminal_by`",
-                    ));
-                }
+            (EpisodeOutcome::Aborted, TaskState::Cancelled) if by.is_none() => {
                 Ok(EpisodeClosure::Aborted { reason })
             }
-            (EpisodeOutcome::OverBudget, TaskState::Cancelled) => {
-                if by.is_some() {
-                    return Err(invariant_err(
-                        EPISODE_KIND,
-                        "`over_budget` episode cannot carry `terminal_by`",
-                    ));
-                }
-                let Some(reason) = reason else {
-                    return Err(invariant_err(
-                        EPISODE_KIND,
-                        "`over_budget` episode requires `terminal_reason`",
-                    ));
-                };
-                Ok(EpisodeClosure::OverBudget { reason })
+            (EpisodeOutcome::Aborted, TaskState::Cancelled) => {
+                Err(ep_err("`aborted` episode cannot carry `terminal_by`"))
             }
+            (EpisodeOutcome::OverBudget, TaskState::Cancelled) if by.is_some() => {
+                Err(ep_err("`over_budget` episode cannot carry `terminal_by`"))
+            }
+            (EpisodeOutcome::OverBudget, TaskState::Cancelled) => reason
+                .map(|reason| EpisodeClosure::OverBudget { reason })
+                .ok_or_else(|| ep_err("`over_budget` episode requires `terminal_reason`")),
             (EpisodeOutcome::Cancelled, TaskState::Cancelled) => {
                 Ok(EpisodeClosure::Cancelled { by, reason })
             }
-            _ => Err(invariant_err(
-                EPISODE_KIND,
-                format!(
-                    "outcome `{:?}` disagrees with state `{}`",
-                    self.outcome,
-                    self.state.as_str()
-                ),
-            )),
+            _ => Err(ep_err(format!(
+                "outcome `{:?}` disagrees with state `{}`",
+                self.outcome,
+                self.state.as_str()
+            ))),
         }
     }
 
@@ -215,15 +166,8 @@ impl TaskEpisode {
         match (self.deliveries, self.last_command_id, self.delivered_at_ms) {
             (0, None, None) => Ok(EpisodeDelivery::Pending),
             (0, Some(command_id), None) => Ok(EpisodeDelivery::LegacyCommandOnly { command_id }),
-            (0, _, Some(_)) => Err(invariant_err(
-                EPISODE_KIND,
-                "`delivered_at_ms` with zero `deliveries`",
-            )),
-            (1.., _, None) => Err(invariant_err(
-                EPISODE_KIND,
-                "`deliveries` without `delivered_at_ms`",
-            )),
-            // A delivery to a node names its job instead of a command.
+            (0, _, Some(_)) => Err(ep_err("`delivered_at_ms` with zero `deliveries`")),
+            (1.., _, None) => Err(ep_err("`deliveries` without `delivered_at_ms`")),
             (count @ 1.., None, Some(_))
                 if self.last_remote_job.is_none()
                     && (count > 1
@@ -232,15 +176,13 @@ impl TaskEpisode {
                             .iter()
                             .any(|s| s.kind == ControlRecordKind::TaskDelivered)) =>
             {
-                Err(invariant_err(
-                    EPISODE_KIND,
+                Err(ep_err(
                     "`task.delivered` without `last_command_id` or `last_remote_job`",
                 ))
             }
-            (_, Some(_), _) if self.last_remote_job.is_some() => Err(invariant_err(
-                EPISODE_KIND,
-                "`last_command_id` and `last_remote_job` both set",
-            )),
+            (_, Some(_), _) if self.last_remote_job.is_some() => {
+                Err(ep_err("`last_command_id` and `last_remote_job` both set"))
+            }
             (count @ 1.., command_id, Some(at_ms)) => Ok(EpisodeDelivery::Delivered {
                 command_id,
                 at_ms,
@@ -257,23 +199,14 @@ impl TaskEpisode {
             self.last_report_commit.as_deref(),
         ) {
             (0, None, None) => Ok(EpisodeReport::None),
-            (0, Some(_), _) => Err(invariant_err(
-                EPISODE_KIND,
-                "`last_report` with zero `reports`",
-            )),
-            (0, None, Some(_)) => Err(invariant_err(
-                EPISODE_KIND,
-                "`last_report_commit` without `last_report`",
-            )),
+            (0, Some(_), _) => Err(ep_err("`last_report` with zero `reports`")),
+            (0, None, Some(_)) => Err(ep_err("`last_report_commit` without `last_report`")),
             (count @ 1.., Some(text), commit) => Ok(EpisodeReport::Submitted {
                 text,
                 commit,
                 count,
             }),
-            (1.., None, _) => Err(invariant_err(
-                EPISODE_KIND,
-                "`reports` without `last_report`",
-            )),
+            (1.., None, _) => Err(ep_err("`reports` without `last_report`")),
         }
     }
 
@@ -283,22 +216,13 @@ impl TaskEpisode {
         let candidate = self.candidate.as_deref();
         let metric = self.metric.as_deref();
         match (self.gate_verdicts.last(), self.last_gate_verdict) {
-            (None, Some(_)) => Err(invariant_err(
-                EPISODE_KIND,
-                "`last_gate_verdict` without `gate_verdicts`",
-            )),
-            (Some(_), None) => Err(invariant_err(
-                EPISODE_KIND,
-                "`gate_verdicts` without `last_gate_verdict`",
-            )),
-            (Some(last), Some(verdict)) if last.verdict != verdict => Err(invariant_err(
-                EPISODE_KIND,
-                format!(
-                    "`last_gate_verdict` (`{}`) disagrees with last gate checkpoint (`{}`)",
-                    verdict.as_str(),
-                    last.verdict.as_str()
-                ),
-            )),
+            (None, Some(_)) => Err(ep_err("`last_gate_verdict` without `gate_verdicts`")),
+            (Some(_), None) => Err(ep_err("`gate_verdicts` without `last_gate_verdict`")),
+            (Some(last), Some(verdict)) if last.verdict != verdict => Err(ep_err(format!(
+                "`last_gate_verdict` (`{}`) disagrees with last gate checkpoint (`{}`)",
+                verdict.as_str(),
+                last.verdict.as_str()
+            ))),
             (Some(last), Some(_)) => Ok(EpisodeGate::Judged {
                 last,
                 base,
@@ -306,22 +230,18 @@ impl TaskEpisode {
                 metric,
                 count: self.gate_verdicts.len(),
             }),
-            (None, None) => {
-                if base.is_none() && candidate.is_none() && metric.is_none() {
-                    Ok(EpisodeGate::Ungated)
-                } else {
-                    Ok(EpisodeGate::LegacySnapshot {
-                        base,
-                        candidate,
-                        metric,
-                    })
-                }
+            (None, None) if base.is_none() && candidate.is_none() && metric.is_none() => {
+                Ok(EpisodeGate::Ungated)
             }
+            (None, None) => Ok(EpisodeGate::LegacySnapshot {
+                base,
+                candidate,
+                metric,
+            }),
         }
     }
 
-    /// Validate and read all coupled optional groups of the episode as one
-    /// closed-set [`TaskEpisodeView`].
+    /// Validate and read all coupled optional groups of the episode as one view.
     pub fn view(&self) -> Result<TaskEpisodeView<'_>, ControlRecordError> {
         Ok(TaskEpisodeView {
             predecessor: self.predecessor()?,

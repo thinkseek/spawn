@@ -1,9 +1,4 @@
 //! Strict JSON shapes of one coordination DAG's verify and wave-plan wires.
-//!
-//! Every input struct refuses unknown fields, so a later schema cannot smuggle
-//! state into a record this version already accepted. Nothing here reads a
-//! filesystem, a clock, an environment or another crate: callers hand in the
-//! plan, the event log and the folded outcomes, and take a response back.
 
 #![warn(missing_docs)]
 
@@ -29,7 +24,6 @@ pub struct DagVerifyRequest {
 }
 
 /// One node's phase as a verify response reports it: a status name and the
-/// attempts recorded against it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeStatusView {
@@ -60,9 +54,6 @@ pub struct DagVerifyOkResponse {
 
 impl DagVerifyOkResponse {
     /// A passing verify response for `plan_id`.
-    ///
-    /// `verified_nodes` counts outcomes whose status name is `verified`. Each
-    /// outcome becomes a [`NodeStatusView`] under its node id.
     pub fn from_outcomes(
         plan_id: &str,
         processed_events: usize,
@@ -120,7 +111,6 @@ pub struct WavePlanOkResponse {
 
 impl WavePlanOkResponse {
     /// A passing wave-plan response. `ok` is set and the schema version is
-    /// [`DAG_SCHEMA_VERSION`]; every other field moves out of `schedule`.
     pub fn from_schedule(schedule: WaveSchedule) -> Self {
         Self {
             ok: true,
@@ -139,7 +129,6 @@ impl WavePlanOkResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DagErrorResponse {
     /// Always `false`: a pass is a [`DagVerifyOkResponse`] or a
-    /// [`WavePlanOkResponse`], never this struct.
     pub ok: bool,
     /// [`DagError::wire_code`] of the refusal.
     pub error_code: String,
@@ -149,7 +138,6 @@ pub struct DagErrorResponse {
 
 impl DagErrorResponse {
     /// A failing response. `ok` is `false`, `error_code` is `err`'s wire code
-    /// and `message` is its display text.
     pub fn from_error(err: &DagError) -> Self {
         Self {
             ok: false,

@@ -1,5 +1,4 @@
 //! The state of a start between its mount and its prompt
-//! ([`PreparedStart`], [`PromptProgress`]) and the trust dialog's answers.
 
 use super::config::ModelRelay;
 use super::input_rules::trust_answer_key;
@@ -11,30 +10,19 @@ use crate::port::{KeyGuard, KeySendError};
 use crate::screen::ScreenState;
 use crate::tui::TuiSnapshot;
 
-/// The start settings chosen before its mount began. They are kept while
-/// the command waits so its one `execution.started` has one launch summary.
 #[derive(Clone)]
 pub(super) struct PreparedStart {
-    /// The engine's driver.
     pub(super) driver: &'static dyn AgentDriver,
-    /// The model relay the engine goes through: the one that was reachable
-    /// when the start was prepared, else none.
     pub(super) relay: Option<ModelRelay>,
-    /// The engine's configuration directory ([`Bridge::claude_config_dir`](super::state::Bridge::claude_config_dir)).
     pub(super) config_dir: Option<String>,
     pub(super) launch: LaunchSummary,
     pub(super) model: ModelProfile,
-    /// The model label the engine is launched with: the start's
-    /// `model_label`, else the host's for that engine; none for Claude Code.
     pub(super) model_label: Option<String>,
     pub(super) fork: Option<Fork>,
 }
 
-/// Maximum retries when a startup trust dialog's optimistic [`ScreenGuard`]
-/// drifts between capture and confirmation (`guard_mismatch` / `unobservable_selection`).
 pub(super) const MAX_TRUST_GUARD_RETRIES: usize = 3;
 
-/// One engine prompt's progress, retained between non-blocking attempts.
 pub(super) struct PromptProgress {
     pub(super) attempts: usize,
     pub(super) answered_trust: bool,

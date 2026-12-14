@@ -1,40 +1,4 @@
-//! Workspaces for missions, not repositories.
-//!
-//! The Bridge asks for a workspace by branch, which is the agent id. This
-//! store looks up the agent's mission and materializes the workspace from
-//! that mission's source: a git repository (path or URL), mirrored once
-//! into `<root>/.sources/`, or an empty scratch repository when the mission
-//! names none. Agents no mission owns (the supervisor, the RSI agent, ad hoc
-//! workers) use the default repository.
-//!
-//! A mirror follows its source: before a new agent's branch is created,
-//! `main` is fetched again, so a worker starts from the source as it is now
-//! (a merge that landed since is in), and before a merge of `main` at most
-//! every [`REFRESH_EVERY`] (docs/storage.md, "Main at a start or resume" and
-//! "Main into a workspace").
-//!
-//! Every checkpoint's branch is published, in the background
-//! ([`crate::push`]), to the source's `spawn/<agent>` when the source is a
-//! directory on this host ([`receives_branches`]); the integrator lands what
-//! was published there, never a mounted workspace. Every store of a process
-//! pushes through the process's one pusher per source
-//! ([`crate::push::shared`]). Its queue is in memory: a process that ends
-//! cleanly pushes what waits ([`Drop`] of the store the Bridge runs on), a
-//! new one queues again the branch of every agent with an open task
-//! ([`MissionWorkspaces::republish`]; a source that is away then is queued
-//! too and retried until it is back), and the integrator pushes again a
-//! branch whose recorded checkpoint the source still lacks
-//! ([`push_recorded`]), so a push lost with a killed process is made after
-//! the restart. A one-shot store (a merge of main, a set-aside;
-//! [`MissionWorkspaces::one_shot`]) publishes what it changed itself
-//! ([`publish`]) and leaves the rest of the queue alone. A branch lives on
-//! this host: nothing is taken from the source but `main`.
-//!
-//! A source is git run as the owner, so it is checked before git sees it
-//! ([`MissionSource`]: an absolute path, `https://` or `ssh://`), and every
-//! git the controller runs allows only those transports
-//! ([`controller_git`]), whatever the host's git or its configuration
-//! would allow.
+//! Workspaces routed per mission source, D6 PG ref ledger adapters, and safe mirror border I/O.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -56,80 +20,129 @@ use spawn_host::{
 };
 use spawn_postgres::{PostgresStore, RefKind, SnapshotRow};
 
-use crate::push::{Pushed, Pusher, pushed_ref};
+use crate::push::{Pushed, pushed_ref};
 
 mod pinned;
 
-/// Least time between two refreshes of one mirror's `main` at turn ends.
-pub(crate) const REFRESH_EVERY: Duration = Duration::from_secs(30);
+const REFRESH_EVERY: Duration = Duration::from_secs(30);
+const ALLOWED_PROTOCOLS: &str = "file:https:ssh";
+const GIT_BORDER_TIMEOUT: Duration = Duration::from_mins(1);
+const MAIN_REF: &str = "refs/heads/main";
+const LOCK_RETRY: Duration = Duration::from_millis(10);
+const TAKE_BACK_MARK: Duration = Duration::from_mins(2);
+const NAMED_SCHEMES: &[&str] = &["https", "ssh", "http", "git", "ftp", "file"];
 
-/// Builds a store for one bare repository: every store of a process is
-/// the one backend `SPAWN_WORKSPACE_BACKEND` chose for the root
-/// ([`crate::config::WorkspaceSettings`]).
 pub(crate) type Factory = Arc<dyn Fn(&Path) -> LocalWorkspaceStore + Send + Sync>;
 
-/// Workspace store that routes every agent to its mission's source.
 pub(crate) struct MissionWorkspaces {
     default: Arc<LocalWorkspaceStore>,
     root: PathBuf,
     store: Arc<PostgresStore>,
     factory: Factory,
     mirrors: Mutex<HashMap<String, Routed>>,
-    /// When each mirror's `main` was last fetched.
     refreshed: Mutex<HashMap<PathBuf, Instant>>,
-    /// A store for one change ([`Self::one_shot`]): it queues no push and
-    /// flushes nothing when dropped; its caller publishes what it changed.
     one_shot: bool,
 }
 
-/// One agent's store and, for a mission with a source, where its mirror
-/// lives and what it mirrors.
 #[derive(Clone)]
 struct Routed {
     store: Arc<LocalWorkspaceStore>,
     mirror: Option<(PathBuf, String)>,
 }
 
+pub(crate) trait StrErr<T> {
+    fn se(self) -> Result<T, String>;
+    fn ctx(self, what: impl std::fmt::Display) -> Result<T, String>;
+}
+
+impl<T, E: std::fmt::Display> StrErr<T> for Result<T, E> {
+    fn se(self) -> Result<T, String> {
+        self.map_err(|e| e.to_string())
+    }
+    fn ctx(self, what: impl std::fmt::Display) -> Result<T, String> {
+        self.map_err(|e| format!("{what}: {e}"))
+    }
+}
+
+pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn unavailable(text: String) -> WorkspaceError {
     WorkspaceError::Unavailable(text)
 }
 
-/// Transports the controller's git may use: local paths, https and ssh.
-/// `ext::` (a command), `fd::` and anything a later git adds are refused by
-/// git itself, before any helper runs.
-pub(crate) const ALLOWED_PROTOCOLS: &str = "file:https:ssh";
-
-// Test-only override for the `git` executable every controller-side call
-// spawns. A thread-local keeps the seam race-free across the parallel test
-// binary (only the test thread that installs it is affected) and avoids
-// mutating the process `PATH` (the binary crate forbids `unsafe_code`, and
-// edition 2024 makes `std::env::set_var` unsafe). Production builds never
-// read it and always run the host `git`.
-#[cfg(test)]
-thread_local! {
-    static TEST_GIT_BIN: std::cell::RefCell<Option<std::path::PathBuf>> =
-        const { std::cell::RefCell::new(None) };
+fn led_err(error: impl std::fmt::Display) -> D6StoreError {
+    D6StoreError::Ledger(error.to_string())
 }
 
-/// Install (or clear with `None`) the test-only `git` executable override for
-/// the current thread. Used by probe-vs-lock ordering tests that place a
-/// logging fake git at a known path.
+fn git_dir(repo: &Path, args: &[&str], bound: Option<Duration>) -> Result<String, WorkspaceError> {
+    let dir = repo.to_string_lossy();
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.extend(["--git-dir", dir.as_ref()]);
+    full.extend_from_slice(args);
+    source_git(&full, bound)
+}
+
+pub(crate) fn git_in(dir: &str, args: &[&str]) -> Result<String, String> {
+    git_dir(Path::new(dir), args, None).se()
+}
+
+pub(crate) fn git_has_commit(dir: &str, rev: &str) -> bool {
+    git_in(dir, &["cat-file", "-e", &format!("{rev}^{{commit}}")]).is_ok()
+}
+
+pub(crate) fn git_is_ancestor(dir: &str, ancestor: &str, commit: &str) -> bool {
+    git_in(dir, &["merge-base", "--is-ancestor", ancestor, commit]).is_ok()
+}
+
+pub(crate) fn git_out(
+    dir: &Path,
+    args: &[&str],
+    ctx: &str,
+) -> Result<std::process::Output, String> {
+    controller_git()
+        .arg("--git-dir")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ctx(ctx)
+}
+
+pub(crate) fn git_bytes(dir: &Path, args: &[&str], ctx: &str) -> Result<Vec<u8>, String> {
+    let out = git_out(dir, args, ctx)?;
+    if !out.status.success() {
+        return Err(format!(
+            "{ctx}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+pub(crate) fn is_lower_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn is_full_hash(text: &str) -> bool {
+    is_lower_hex(text, 40) || is_lower_hex(text, 64)
+}
+
 #[cfg(test)]
-pub(crate) fn set_test_git_bin(bin: Option<std::path::PathBuf>) {
+thread_local! {
+    static TEST_GIT_BIN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_git_bin(bin: Option<PathBuf>) {
     TEST_GIT_BIN.with(|cell| *cell.borrow_mut() = bin);
 }
 
-/// `git`, as every controller-side call runs it: in the C locale
-/// ([`spawn_host::git_command`]), so what it answers reads the same on a
-/// host whose locale is translated; only [`ALLOWED_PROTOCOLS`], whatever
-/// the installed git defaults to or the host's configuration allows
-/// (`GIT_ALLOW_PROTOCOL` overrides `protocol.*.allow`); and no standard
-/// input.
 pub(crate) fn controller_git() -> Command {
     #[cfg(test)]
     let program = TEST_GIT_BIN
         .with(|cell| cell.borrow().clone())
-        .unwrap_or_else(|| std::path::PathBuf::from("git"));
+        .unwrap_or_else(|| PathBuf::from("git"));
     #[cfg(not(test))]
     let program = "git";
     let mut command = spawn_host::git_command(program);
@@ -140,29 +153,12 @@ pub(crate) fn controller_git() -> Command {
     command
 }
 
-/// A mission's source as git may be given it: an absolute path, an
-/// `https://` or `ssh://` URL, or ssh's `user@host:path`. Nothing that names
-/// another transport (`ext::`, `fd::`, `file://`), nothing relative, nothing
-/// that begins like an option; no whitespace or control character in a URL.
-/// `spawn_source_allowed` in the schema is the same rule of shape, where a
-/// mission is added.
-///
-/// Objective 171 adds two rules of Spawn's own, before the shape: an
-/// `https://` or `ssh://` URL whose port is not digits from 1 to 65535 is
-/// refused ([`port_is_digits`]; no git can fetch it, and a password written
-/// where the port goes would otherwise be stored), and so is one carrying
-/// credentials (any userinfo in an `https://` URL, a password in an
-/// `ssh://` one: [`carries_credentials`]). No refusal repeats a URL-shaped
-/// text: each says a fixed explanation and what the text is
-/// ([`described`]); only an absolute path with no `:` and no `@` is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MissionSource(String);
 
 impl MissionSource {
-    /// Longest source accepted.
     const MAX_LEN: usize = 4096;
 
-    /// `text` as a source, or why it is not one.
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
         let refused = || {
             format!(
@@ -177,14 +173,20 @@ impl MissionSource {
                 text.len()
             ));
         }
-        if let Some(authority) = authority(text) {
+        if let Some(authority) = text
+            .strip_prefix("https://")
+            .or_else(|| text.strip_prefix("ssh://"))
+            .map(|r| r.split_once('/').map_or(r, |(a, _)| a))
+        {
             if !port_is_digits(authority) {
                 return Err(format!(
                     "a source URL's port is digits from 1 to 65535, after the host: not {}",
                     described(text)
                 ));
             }
-            if carries_credentials(text, authority) {
+            if let Some((userinfo, _)) = authority.rsplit_once('@')
+                && (text.starts_with("https://") || userinfo.contains(':'))
+            {
                 return Err(format!(
                     "a source URL carries credentials (its userinfo, before the host's @): give \
                      git its credentials through a credential helper or an ssh key, not in the \
@@ -230,78 +232,33 @@ impl MissionSource {
         }
     }
 
-    /// The source as git is given it.
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// The authority of an `https://` or `ssh://` URL (exactly those letters):
-/// what follows the scheme up to the first `/`, or the end. `None` for any
-/// other text.
-fn authority(text: &str) -> Option<&str> {
-    let rest = text
-        .strip_prefix("https://")
-        .or_else(|| text.strip_prefix("ssh://"))?;
-    Some(
-        rest.split_once('/')
-            .map_or(rest, |(authority, _)| authority),
-    )
-}
-
-/// Whether an authority's port, if it names one, is digits from 1 to 65535.
-/// The host follows the userinfo (up to the last `@`); a bracketed host
-/// (`[2001:db8::1]`) ends at its `]`, any other at its first `:`, and the
-/// port is everything after that colon: `user:<secret>:443` names the port
-/// "<secret>:443", refused, and so does `user:<secret>` (a password where
-/// the port goes, the host forgotten). An empty port is refused too.
 pub(crate) fn port_is_digits(authority: &str) -> bool {
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let port = if let Some(bracketed) = host.strip_prefix('[') {
-        match bracketed.split_once(']') {
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let port = if let Some(b) = host.strip_prefix('[') {
+        match b.split_once(']') {
             Some((_, "")) => return true,
             Some((_, after)) => match after.strip_prefix(':') {
-                Some(port) => port,
+                Some(p) => p,
                 None => return false,
             },
             None => return false,
         }
+    } else if let Some((_, p)) = host.split_once(':') {
+        p
     } else {
-        match host.split_once(':') {
-            Some((_, port)) => port,
-            None => return true,
-        }
+        return true;
     };
     !port.is_empty()
         && port.len() <= 5
         && port.bytes().all(|b| b.is_ascii_digit())
-        && port
-            .parse::<u32>()
-            .is_ok_and(|port| (1..=65535).contains(&port))
+        && port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p))
 }
 
-/// Whether an `https://` or `ssh://` URL carries credentials in its
-/// `authority`: any userinfo in an https URL (`user:password@`, or a token
-/// as the user), a password in an ssh one (`user:password@`). An ssh user
-/// alone (`ssh://git@host/…`) is no credential.
-fn carries_credentials(text: &str, authority: &str) -> bool {
-    let Some((userinfo, _)) = authority.rsplit_once('@') else {
-        return false;
-    };
-    text.starts_with("https://") || userinfo.contains(':')
-}
-
-/// The schemes a refusal names; any other reads as "another scheme".
-const NAMED_SCHEMES: &[&str] = &["https", "ssh", "http", "git", "ftp", "file"];
-
-/// What a refused source is, never what it says (cc-astra A83): an
-/// absolute path with no `:` and no `@` is shown (escaped); any other text
-/// is described by its scheme from [`NAMED_SCHEMES`] (in lower case),
-/// "another scheme" or "no scheme", and its length, so no shape of
-/// credential (a token as the user, a password where the port goes, under
-/// any scheme) is ever repeated.
 pub(crate) fn described(text: &str) -> String {
     if text.starts_with('/') && !text.contains(':') && !text.contains('@') {
         return format!("{text:?}");
@@ -322,75 +279,35 @@ pub(crate) fn described(text: &str) -> String {
     format!("{what} of {} bytes (not shown)", text.len())
 }
 
-/// Unified hard bound for every controller git border that goes through
-/// [`git`] (local mirror reads such as `rev-parse`/`log`/`diff`/`show`, and
-/// the occasional `ls-remote`). Past it the child's whole process group —
-/// git and every helper it started (a transport helper, `upload-pack`, a
-/// hook) — is killed and reaped by the shared bounded runner
-/// ([`crate::push::git_bounded`], #381), so a hung git or a detached helper
-/// can never freeze the controller tick. Network dispatch borders use the
-/// shorter [`crate::push::REMOTE_RETURN_PROBE_TIMEOUT`] / push timeouts;
-/// this generous bound covers large-mirror local reads.
-pub(crate) const GIT_BORDER_TIMEOUT: Duration = Duration::from_mins(1);
-
-/// Run git and return its trimmed stdout, or the failure as an error. Every
-/// call is hard-timeout bounded with process-group kill (#381), through the
-/// same runner the push/fetch/clone borders use; the scrubbed
-/// [`controller_git`] environment (C locale, allowed protocols, no stdin) is
-/// built inside that runner.
 pub(crate) fn git(arguments: &[&str]) -> Result<String, WorkspaceError> {
-    crate::push::git_bounded(arguments, GIT_BORDER_TIMEOUT)
-        .map_err(|error| unavailable(error.to_string()))
+    crate::push::git_bounded(arguments, GIT_BORDER_TIMEOUT).map_err(|e| unavailable(e.to_string()))
 }
 
-/// The source's branch (`refs/heads/main`, the one rule every path uses)
-/// and its commit, as `git ls-remote` sees it. Never remote `HEAD`: its
-/// default may name another branch. `ls-remote` matches its pattern against
-/// every ref's tail, so `refs/heads/main` also lists
-/// `refs/heads/archive/refs/heads/main`, which sorts first: only the line
-/// whose ref column is exactly `refs/heads/main` is main (R4 P1-3).
 pub(crate) fn source_head(source: &str) -> Result<(String, String), String> {
-    const MAIN: &str = "refs/heads/main";
     let source = MissionSource::parse(source)?;
-    let listing = git(&["ls-remote", "--heads", "--", source.as_str(), MAIN])
-        .map_err(|error| error.to_string())?;
+    let listing = git(&["ls-remote", "--heads", "--", source.as_str(), MAIN_REF]).se()?;
     let commit = listing
         .lines()
         .find_map(|line| {
             line.split_once('\t')
-                .and_then(|(oid, name)| (name == MAIN && !oid.is_empty()).then_some(oid))
+                .and_then(|(oid, name)| (name == MAIN_REF && !oid.is_empty()).then_some(oid))
         })
-        .ok_or_else(|| format!("{} has no {MAIN}", source.as_str()))?;
-    Ok((MAIN.to_string(), commit.to_string()))
+        .ok_or_else(|| format!("{} has no {MAIN_REF}", source.as_str()))?;
+    Ok((MAIN_REF.to_string(), commit.to_string()))
 }
 
-/// Run a source-facing git command (an `ls-remote` or `fetch` that reaches
-/// the configured source) through the bounded process runner with
-/// `timeout`, mapping a timeout or failure to the same [`WorkspaceError`]
-/// shape as [`git`]. Local mirror commands (`update-ref`, `rev-parse`,
-/// `log`) stay on the unbounded [`git`].
-fn source_git_bounded(arguments: &[&str], timeout: Duration) -> Result<String, WorkspaceError> {
-    crate::push::git_bounded(arguments, timeout).map_err(|error| {
-        unavailable(format!(
-            "git {}: {error}",
-            arguments.first().copied().unwrap_or_default()
-        ))
-    })
-}
-
-/// Run a source-facing git command, bounded when `bound` is `Some` and
-/// unbounded otherwise (the historical call path).
 fn source_git(arguments: &[&str], bound: Option<Duration>) -> Result<String, WorkspaceError> {
     match bound {
-        Some(timeout) => source_git_bounded(arguments, timeout),
+        Some(timeout) => crate::push::git_bounded(arguments, timeout).map_err(|error| {
+            unavailable(format!(
+                "git {}: {error}",
+                arguments.first().copied().unwrap_or_default()
+            ))
+        }),
         None => git(arguments),
     }
 }
 
-/// [`git`] as a test runs its own (a seed's `init`, `add` and `commit`, a
-/// look at a ref): [`spawn_host::test_git_command`], which no setting of
-/// the host's git configuration reaches, so a host that signs every commit
-/// cannot hang a test. What Spawn itself runs stays on [`git`].
 #[cfg(test)]
 pub(crate) fn test_git(arguments: &[&str]) -> Result<String, WorkspaceError> {
     let output = spawn_host::test_git_command()
@@ -407,7 +324,6 @@ pub(crate) fn test_git(arguments: &[&str]) -> Result<String, WorkspaceError> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// FNV-1a: a stable short hash for names and keys.
 pub(crate) fn fnv(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.bytes() {
@@ -417,7 +333,6 @@ pub(crate) fn fnv(text: &str) -> u64 {
     hash
 }
 
-/// Directory name of a source's mirror: readable, and unique by a hash.
 fn mirror_name(source: &str) -> String {
     let hash = fnv(source);
     let tail: String = source
@@ -436,9 +351,6 @@ fn mirror_name(source: &str) -> String {
     )
 }
 
-/// The path [`ensure_mirror`] uses, without touching the filesystem. The
-/// validated source's stored spelling, not a canonicalized path, keys the
-/// mirror name so a read-only operator view resolves exactly the same mirror.
 pub(crate) fn mirror_path(root: &Path, source: Option<&str>) -> Result<PathBuf, WorkspaceError> {
     let directory = root.join(".sources");
     match source {
@@ -450,7 +362,6 @@ pub(crate) fn mirror_path(root: &Path, source: Option<&str>) -> Result<PathBuf, 
     }
 }
 
-/// Adapter implementing [`spawn_host::RefLedger`] directly over a shared [`PostgresStore`].
 pub(crate) struct PostgresRefLedger {
     store: Arc<PostgresStore>,
 }
@@ -461,8 +372,6 @@ impl PostgresRefLedger {
     }
 }
 
-/// Borrowed [`spawn_host::RefLedger`] adapter over `&PostgresStore` for short-lived
-/// read/pin helpers that receive `&PostgresStore` directly.
 pub(crate) struct BorrowedPgRefLedger<'a>(&'a PostgresStore);
 
 impl<'a> BorrowedPgRefLedger<'a> {
@@ -471,425 +380,6 @@ impl<'a> BorrowedPgRefLedger<'a> {
     }
 }
 
-impl RefLedger for BorrowedPgRefLedger<'_> {
-    fn record_snapshot(
-        &self,
-        id: &Digest,
-        git_oid: &GitOid,
-        tree: &Digest,
-        parents: &[Digest],
-        project: &str,
-        created_at_ms: i64,
-    ) -> Result<Digest, D6StoreError> {
-        pg_record_snapshot(self.0, id, git_oid, tree, parents, project, created_at_ms)
-    }
-
-    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
-        pg_record_snapshots(self.0, rows)
-    }
-
-    fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
-        self.0
-            .get_snapshot(&id.to_string())
-            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
-            .map(snapshot_row_to_ledger)
-            .transpose()
-    }
-
-    fn get_snapshot_by_oid(
-        &self,
-        git_oid: &GitOid,
-    ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
-        self.0
-            .get_snapshot_by_oid(&git_oid.to_hex())
-            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
-            .map(snapshot_row_to_ledger)
-            .transpose()
-    }
-
-    fn recorded_snapshots(
-        &self,
-        git_oids: &[GitOid],
-    ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
-        pg_recorded_snapshots(self.0, git_oids)
-    }
-
-    fn snapshots_by_ids(
-        &self,
-        ids: &[Digest],
-    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        pg_snapshots_by_ids(self.0, ids)
-    }
-
-    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
-        pg_snapshot_reaches(self.0, roots, target)
-    }
-
-    fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
-        pg_reachable_snapshots(self.0, roots)
-    }
-
-    fn reachable_snapshot_rows(
-        &self,
-        roots: &[Digest],
-    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        pg_reachable_snapshot_rows(self.0, roots)
-    }
-
-    fn cas_ref(
-        &self,
-        project: &str,
-        name: &str,
-        kind: D6RefKind,
-        expected: Option<&Digest>,
-        new_snapshot: &Digest,
-        reason: &str,
-    ) -> Result<u64, D6StoreError> {
-        pg_cas_ref(self.0, project, name, kind, expected, new_snapshot, reason)
-    }
-
-    fn land_main_ref(
-        &self,
-        project: &str,
-        name: &str,
-        expected_base: Option<&Digest>,
-        new_snapshot: &Digest,
-        task_id: Option<i64>,
-        reason: &str,
-    ) -> Result<u64, D6StoreError> {
-        pg_land_main_ref(
-            self.0,
-            project,
-            name,
-            expected_base,
-            new_snapshot,
-            task_id,
-            reason,
-        )
-    }
-
-    fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
-        pg_list_refs(self.0, project)
-    }
-
-    fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
-        pg_list_projects(self.0)
-    }
-
-    fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
-        // PR#399 R3 F2a: classified snapshot/tree/blob roots from the five
-        // remote-checkpoint digest columns.
-        self.0
-            .list_remote_checkpoint_gc_roots_typed()
-            .map_err(|e| D6StoreError::Ledger(e.to_string()))
-    }
-
-    fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
-        pg_retire_project_refs(self.0, project, reason)
-    }
-}
-
-/// Derive the workspace root when `cas_dir` follows `<ws_root>/.d6/cas`.
-fn workspace_root_for_cas(cas_dir: &Path) -> Option<PathBuf> {
-    if cas_dir.file_name() != Some(OsStr::new("cas")) {
-        return None;
-    }
-    let d6_dir = cas_dir.parent()?;
-    if d6_dir.file_name() != Some(OsStr::new(".d6")) {
-        return None;
-    }
-    d6_dir
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-}
-
-/// Locate a local bare repo, local checkout `.git`, or safe mirror holding `oid_hex`.
-fn locate_main_commit_repo(
-    source: &str,
-    oid_hex: &str,
-    mirror: Option<&Path>,
-    border: &spawn_host::GitBorderAdapter,
-) -> Result<Option<(PathBuf, Option<MirrorHold>)>, String> {
-    if on_this_host(source) {
-        let src_path = Path::new(source);
-        if border.is_importable_bare_repo(src_path)
-            && ref_commit(src_path, oid_hex).as_deref() == Some(oid_hex)
-        {
-            return Ok(Some((src_path.to_path_buf(), None)));
-        }
-        let dot_git = src_path.join(".git");
-        if std::fs::symlink_metadata(&dot_git)
-            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
-            && border.is_importable_bare_repo(&dot_git)
-            && ref_commit(&dot_git, oid_hex).as_deref() == Some(oid_hex)
-        {
-            return Ok(Some((dot_git, None)));
-        }
-    }
-    if let Some(mirror) = mirror
-        && std::fs::symlink_metadata(mirror).is_ok()
-    {
-        let hold = hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
-        if border.is_importable_bare_repo(mirror)
-            && ref_commit(mirror, oid_hex).as_deref() == Some(oid_hex)
-        {
-            return Ok(Some((mirror.to_path_buf(), Some(hold))));
-        }
-    }
-    Ok(None)
-}
-
-/// Bootstrap D6 `main` for `project` when none exists yet; leave an existing `main` untouched.
-fn bootstrap_project_main_if_absent(
-    cas: &CasMerkleStore,
-    ledger: &BorrowedPgRefLedger<'_>,
-    project: &str,
-    oid: GitOid,
-    snap: &SnapshotRow,
-) -> Result<(), String> {
-    let has_main = || -> Result<bool, String> {
-        let refs = ledger
-            .list_refs(Some(project))
-            .map_err(|error| format!("list D6 refs for {project}: {error}"))?;
-        Ok(refs
-            .iter()
-            .any(|row| row.name == "main" && row.kind == D6RefKind::Main))
-    };
-    if has_main()? {
-        return Ok(());
-    }
-    let snap_digest = Digest::parse(&snap.id)
-        .map_err(|error| format!("parse hydrated D6 snapshot digest {}: {error}", snap.id))?;
-    let _journal_lock = cas
-        .lock_refs_journal()
-        .map_err(|error| format!("lock D6 refs journal for {project}: {error}"))?;
-    if has_main()? {
-        return Ok(());
-    }
-    match ledger.land_main_ref(
-        project,
-        "main",
-        None,
-        &snap_digest,
-        None,
-        "hydrate source main",
-    ) {
-        Ok(seq) => cas
-            .cas()
-            .append_ref_journal(&JournalEntry {
-                seq,
-                project: project.to_string(),
-                name: "main".to_string(),
-                kind: D6RefKind::Main.as_str().to_string(),
-                old_snapshot: None,
-                new_snapshot: snap_digest,
-                git_oid: oid,
-                at_ms: snap.created_at_ms,
-            })
-            .map_err(|error| format!("append refs.journal for {project}'s main ref: {error}")),
-        Err(D6StoreError::Ledger(_)) if has_main()? => Ok(()),
-        Err(error) => Err(format!(
-            "bootstrap D6 main ref for {project} at {}: {error}",
-            oid.to_hex()
-        )),
-    }
-}
-
-/// Look up `main_oid` in `spawn_snapshots`, hydrating it into CAS and PG from
-/// `source`'s local repository or mirror when an initialized D6 CAS is given.
-pub(crate) fn hydrate_source_main_snapshot(
-    store: &PostgresStore,
-    cas_dir: Option<&Path>,
-    source: &str,
-    main_oid: &str,
-) -> Result<Option<SnapshotRow>, String> {
-    if let Some(snapshot) = store.get_snapshot_by_oid(main_oid).map_err(|error| {
-        format!("look up the D6 snapshot of {source}'s main {main_oid}: {error}")
-    })? {
-        return Ok(Some(snapshot));
-    }
-    let Some(cas_dir) = cas_dir.filter(|dir| dir.join(spawn_cas::CAS_MARKER).is_file()) else {
-        return Ok(None);
-    };
-    let Ok(oid) = GitOid::parse_hex(main_oid) else {
-        return Ok(None);
-    };
-    let oid_hex = oid.to_hex();
-    let ws_root = workspace_root_for_cas(cas_dir).or_else(crate::config::workspace_root_dir);
-    let mirror = ws_root
-        .as_deref()
-        .and_then(|root| mirror_path(root, Some(source)).ok());
-    let project = mirror.as_ref().map_or_else(
-        || source.to_string(),
-        |path| path.to_string_lossy().into_owned(),
-    );
-    let border = spawn_host::GitBorderAdapter::new();
-    let Some((import_repo, _hold)) =
-        locate_main_commit_repo(source, &oid_hex, mirror.as_deref(), &border)?
-    else {
-        return Ok(None);
-    };
-    let cas = CasMerkleStore::open(cas_dir)
-        .map_err(|error| format!("open D6 CAS store at {}: {error}", cas_dir.display()))?;
-    crate::storage::ensure_store_gc_fence_bound(&cas, store)?;
-    let ledger = BorrowedPgRefLedger::new(store);
-    border
-        .import_bare_commit(
-            &cas,
-            &ledger,
-            &project,
-            &import_repo,
-            oid,
-            "refs/heads/main",
-        )
-        .map_err(|error| format!("hydrate D6 snapshot for {source}'s main {main_oid}: {error}"))?;
-    let hydrated = store.get_snapshot_by_oid(&oid_hex).map_err(|error| {
-        format!("look up the hydrated D6 snapshot of {source}'s main {main_oid}: {error}")
-    })?;
-    if let Some(ref snap) = hydrated
-        && ref_commit(&import_repo, "refs/heads/main").as_deref() == Some(oid_hex.as_str())
-    {
-        bootstrap_project_main_if_absent(&cas, &ledger, &project, oid, snap)?;
-    }
-    Ok(hydrated)
-}
-
-/// Hydrate `commit_oid` from a bare `mirror` into the D6 CAS store and PG
-/// snapshot ledger under `reaching_ref` (diagnostics only), without touching
-/// or bootstrapping any D6 `main` ref. No-op when `commit_oid` already has a
-/// snapshot row or when `root` has no initialized D6 CAS store.
-pub(crate) fn hydrate_mirror_commit_snapshot(
-    store: &PostgresStore,
-    root: &Path,
-    mirror: &Path,
-    commit_oid: &str,
-    reaching_ref: &str,
-    deadline: Instant,
-) -> Result<(), String> {
-    if store
-        .get_snapshot_by_oid(commit_oid)
-        .map_err(|error| format!("look up D6 snapshot of {commit_oid}: {error}"))?
-        .is_some()
-    {
-        return Ok(());
-    }
-    let cas_dir = crate::config::D6RuntimeConfig::from_env()?.effective_cas_dir(root);
-    if !cas_dir.join(spawn_cas::CAS_MARKER).is_file() {
-        return Ok(());
-    }
-    let oid = GitOid::parse_hex(commit_oid)
-        .map_err(|error| format!("parse commit oid {commit_oid}: {error}"))?;
-    let _hold = hold_safe_mirror_within(mirror, deadline).map_err(|error| error.to_string())?;
-    let cas = CasMerkleStore::open(&cas_dir)
-        .map_err(|error| format!("open D6 CAS store at {}: {error}", cas_dir.display()))?;
-    crate::storage::ensure_store_gc_fence_bound(&cas, store)?;
-    let ledger = BorrowedPgRefLedger::new(store);
-    let project = mirror.to_string_lossy().into_owned();
-    spawn_host::GitBorderAdapter::new()
-        .import_bare_commit(&cas, &ledger, &project, mirror, oid, reaching_ref)
-        .map_err(|error| {
-            format!(
-                "import commit {commit_oid} from {}: {error}",
-                mirror.display()
-            )
-        })?;
-    Ok(())
-}
-
-/// Resolve workspace backend settings for `root` without claiming the root on disk
-/// or caching into [`WorkspaceSettings::from_env`]'s process-global `OnceLock`.
-/// Validates `SPAWN_WORKSPACE_BACKEND` and refuses retired markers/directories fail-closed.
-pub(crate) fn workspace_settings_readonly(
-    root: &Path,
-) -> Result<crate::config::WorkspaceSettings, String> {
-    let raw_backend = crate::config::env_value("SPAWN_WORKSPACE_BACKEND");
-    let configured = crate::config::workspace_backend(raw_backend.as_deref())?;
-    let d6 = crate::config::D6RuntimeConfig::from_env()?;
-    let max_file_bytes = crate::config::workspace_max_file_bytes();
-
-    Ok(crate::config::WorkspaceSettings::resolve(
-        configured,
-        root,
-        &crate::config::Probes::host(),
-        max_file_bytes,
-    )?
-    .with_d6(d6))
-}
-
-/// Open a D6 [`LocalWorkspaceStore`] bound to `pg` using explicit `settings`.
-pub(crate) fn open_store_readonly_with_settings(
-    settings: &crate::config::WorkspaceSettings,
-    repo: &Path,
-    root: &Path,
-    pg: &Arc<PostgresStore>,
-) -> Result<LocalWorkspaceStore, String> {
-    settings.store_with_pg(repo, root, Arc::clone(pg))
-}
-
-/// Open a read-only backend-aware [`LocalWorkspaceStore`] resolved from environment + root marker.
-pub(crate) fn open_workspace_store_readonly(
-    repo: &Path,
-    root: &Path,
-    pg: &Arc<PostgresStore>,
-) -> Result<LocalWorkspaceStore, String> {
-    let settings = workspace_settings_readonly(root)?;
-    open_store_readonly_with_settings(&settings, repo, root, pg)
-}
-
-/// Construct a short-lived [`D6Workspace`] bound to a borrowed `&PostgresStore` ledger.
-pub(crate) fn open_d6_workspace_borrowed<'a>(
-    repo: &Path,
-    root: &Path,
-    d6_cfg: &crate::config::D6RuntimeConfig,
-    max_file_bytes: u64,
-    pg: &'a PostgresStore,
-) -> Result<D6Workspace<BorrowedPgRefLedger<'a>>, String> {
-    let cas_dir = d6_cfg.effective_cas_dir(root);
-    let cas = Arc::new(
-        CasMerkleStore::open(&cas_dir)
-            .map_err(|error| format!("open D6 CAS store at {}: {error}", cas_dir.display()))?,
-    );
-    crate::storage::ensure_store_gc_fence_bound(&cas, pg)?;
-    let ledger = Arc::new(BorrowedPgRefLedger::new(pg));
-    let mut store = D6Workspace::new(
-        repo.to_string_lossy().into_owned(),
-        root,
-        cas,
-        ledger,
-        max_file_bytes,
-    );
-    if let Some(policy) = d6_cfg.l1_policy() {
-        store = store.with_l1_policy(policy);
-    }
-    Ok(store)
-}
-
-/// Read non-marker conflict `<root>/.main-copies/<agent>` directly under `root` in tests.
-#[cfg(test)]
-pub(crate) fn read_main_copies_at(root: &Path, agent: &str) -> Option<(String, Vec<String>)> {
-    use spawn_host::tree_path::TreePath;
-    let canonical = spawn_host::canonical_root(root);
-    let bytes = std::fs::read(canonical.join(".main-copies").join(agent)).ok()?;
-    let mut fields = bytes.split(|&b| b == b'\0');
-    if fields.next()? != b"main-copies" {
-        return None;
-    }
-    let main_bytes = fields.next()?;
-    let main = std::str::from_utf8(main_bytes).ok()?.to_string();
-    if Digest::parse(&main).is_err() {
-        return None;
-    }
-    // Trailing NUL yields one empty final slice in `.split(...)`.
-    let files = fields
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| TreePath::from_bytes(entry).shown())
-        .collect();
-    Some((main, files))
-}
-
-/// Lazy [`RefLedger`] wrapper used by standalone `WorkspaceSettings::store` calls before a shared
-/// [`PostgresStore`] is injected (resolves via `SPAWN_DATABASE_URL` on first ledger operation).
 pub(crate) struct LazyPgRefLedger {
     store: Mutex<Option<Arc<PostgresStore>>>,
     cas: Option<Arc<CasMerkleStore>>,
@@ -908,10 +398,7 @@ impl LazyPgRefLedger {
         op: impl FnOnce(&PostgresStore) -> Result<T, D6StoreError>,
     ) -> Result<T, D6StoreError> {
         let store = {
-            let mut guard = self
-                .store
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = lock_unpoison(&self.store);
             if let Some(existing) = &*guard {
                 Arc::clone(existing)
             } else {
@@ -946,9 +433,7 @@ fn from_pg_kind(kind: RefKind) -> D6RefKind {
     }
 }
 
-fn snapshot_row_to_ledger(
-    row: spawn_postgres::SnapshotRow,
-) -> Result<LedgerSnapshot, D6StoreError> {
+fn snapshot_row_to_ledger(row: SnapshotRow) -> Result<LedgerSnapshot, D6StoreError> {
     let parents = row
         .parents
         .iter()
@@ -964,197 +449,21 @@ fn snapshot_row_to_ledger(
     })
 }
 
-/// [`RefLedger::recorded_snapshots`] over PostgreSQL: one query for every OID.
-fn pg_recorded_snapshots(
-    pg: &PostgresStore,
-    git_oids: &[GitOid],
-) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
-    let oids: Vec<String> = git_oids.iter().map(GitOid::to_hex).collect();
-    pg.snapshots_by_oids(&oids)
-        .map_err(|e| D6StoreError::Ledger(e.to_string()))?
-        .into_iter()
-        .map(|row| {
-            let oid = GitOid::parse_hex(&row.git_oid)?;
-            Ok((oid, snapshot_row_to_ledger(row)?))
-        })
-        .collect()
+fn digest_strings(digests: &[Digest]) -> Vec<String> {
+    digests.iter().map(Digest::to_string).collect()
 }
 
-/// [`RefLedger::snapshots_by_ids`] over PostgreSQL: one `id = ANY(...)` query.
-fn pg_snapshots_by_ids(
-    pg: &PostgresStore,
-    ids: &[Digest],
-) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-    let ids: Vec<String> = ids.iter().map(Digest::to_string).collect();
-    pg.snapshots_by_ids(&ids)
-        .map_err(|e| D6StoreError::Ledger(e.to_string()))?
-        .into_iter()
-        .map(|row| Ok((Digest::parse(&row.id)?, snapshot_row_to_ledger(row)?)))
-        .collect()
-}
-
-/// [`RefLedger::snapshot_reaches`] over PostgreSQL: one recursive CTE.
-fn pg_snapshot_reaches(
-    pg: &PostgresStore,
-    roots: &[Digest],
-    target: &Digest,
-) -> Result<bool, D6StoreError> {
-    let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
-    pg.snapshot_reaches(&roots, &target.to_string())
-        .map_err(|e| D6StoreError::Ledger(e.to_string()))
-}
-
-/// [`RefLedger::reachable_snapshots`] over PostgreSQL: one recursive CTE.
-fn pg_reachable_snapshots(
-    pg: &PostgresStore,
-    roots: &[Digest],
-) -> Result<HashSet<Digest>, D6StoreError> {
-    let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
-    pg.reachable_snapshots(&roots)
-        .map_err(|e| D6StoreError::Ledger(e.to_string()))?
-        .into_iter()
-        .map(|id| Digest::parse(&id).map_err(|e| D6StoreError::Ledger(e.to_string())))
-        .collect()
-}
-
-/// [`RefLedger::reachable_snapshot_rows`] over PostgreSQL: one recursive CTE
-/// joined back to the snapshot table.
-fn pg_reachable_snapshot_rows(
-    pg: &PostgresStore,
-    roots: &[Digest],
-) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-    let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
-    pg.reachable_snapshot_rows(&roots)
-        .map_err(|e| D6StoreError::Ledger(e.to_string()))?
-        .into_iter()
-        .map(|row| Ok((Digest::parse(&row.id)?, snapshot_row_to_ledger(row)?)))
-        .collect()
-}
-
-/// [`RefLedger::record_snapshots`] over PostgreSQL: one statement per 1,000
-/// rows, so an import's whole history costs a few round trips, not one per
-/// commit.
-fn pg_record_snapshots(
-    pg: &PostgresStore,
-    rows: &[SnapshotRecord],
-) -> Result<Vec<Digest>, D6StoreError> {
-    let rows: Vec<spawn_postgres::SnapshotRecordRow> = rows
-        .iter()
-        .map(|row| spawn_postgres::SnapshotRecordRow {
-            id: row.id.to_string(),
-            git_oid: row.git_oid.to_hex(),
-            tree: row.tree.to_string(),
-            parents: row.parents.iter().map(Digest::to_string).collect(),
-            project: row.project.clone(),
-            created_at_ms: row.created_at_ms,
-        })
-        .collect();
-    pg.record_snapshots(&rows)
-        .map_err(|error| D6StoreError::Ledger(error.to_string()))?
-        .iter()
-        .map(|id| Digest::parse(id).map_err(D6StoreError::from))
-        .collect()
-}
-
-fn pg_record_snapshot(
-    pg: &PostgresStore,
-    id: &Digest,
-    git_oid: &GitOid,
-    tree: &Digest,
-    parents: &[Digest],
-    project: &str,
-    created_at_ms: i64,
-) -> Result<Digest, D6StoreError> {
-    let parent_strs: Vec<String> = parents.iter().map(Digest::to_string).collect();
-    let out = pg
-        .record_snapshot(
-            &id.to_string(),
-            &git_oid.to_hex(),
-            &tree.to_string(),
-            &parent_strs,
-            project,
-            created_at_ms,
-        )
-        .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
-    Ok(Digest::parse(&out)?)
-}
-
-fn pg_cas_ref(
-    pg: &PostgresStore,
-    project: &str,
-    name: &str,
-    kind: D6RefKind,
-    expected: Option<&Digest>,
-    new_snapshot: &Digest,
-    reason: &str,
-) -> Result<u64, D6StoreError> {
-    let exp_str = expected.map(Digest::to_string);
-    let new_str = new_snapshot.to_string();
-    let seq = pg
-        .cas_ref(
-            project,
-            name,
-            to_pg_kind(kind),
-            exp_str.as_deref(),
-            &new_str,
-            reason,
-        )
-        .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
-    u64::try_from(seq).map_err(|_| D6StoreError::Ledger(format!("negative ref seq: {seq}")))
-}
-
-fn pg_land_main_ref(
-    pg: &PostgresStore,
-    project: &str,
-    name: &str,
-    expected_base: Option<&Digest>,
-    new_snapshot: &Digest,
-    task_id: Option<i64>,
-    reason: &str,
-) -> Result<u64, D6StoreError> {
-    let exp_str = expected_base.map(Digest::to_string);
-    let new_str = new_snapshot.to_string();
-    let seq = pg
-        .land_main_ref(project, name, exp_str.as_deref(), &new_str, task_id, reason)
-        .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
-    u64::try_from(seq).map_err(|_| D6StoreError::Ledger(format!("negative ref seq: {seq}")))
-}
-
-fn pg_list_refs(pg: &PostgresStore, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
-    let rows = pg
-        .list_refs(project)
-        .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+fn rows_by_digest(rows: Vec<SnapshotRow>) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
     rows.into_iter()
-        .map(|row| {
-            Ok(LedgerRef {
-                project: row.project,
-                name: row.name,
-                kind: from_pg_kind(row.kind),
-                snapshot: Digest::parse(&row.snapshot)?,
-                updated_at_ms: row.updated_at_ms,
-            })
-        })
+        .map(|row| Ok((Digest::parse(&row.id)?, snapshot_row_to_ledger(row)?)))
         .collect()
 }
 
-fn pg_list_projects(pg: &PostgresStore) -> Result<Vec<String>, D6StoreError> {
-    pg.list_d6_projects()
-        .map_err(|error| D6StoreError::Ledger(error.to_string()))
+fn checked_seq(seq: i64) -> Result<u64, D6StoreError> {
+    u64::try_from(seq).map_err(|_| D6StoreError::Ledger(format!("negative ref seq: {seq}")))
 }
 
-fn pg_retire_project_refs(
-    pg: &PostgresStore,
-    project: &str,
-    reason: &str,
-) -> Result<usize, D6StoreError> {
-    let retired = pg
-        .retire_project_refs(project, reason)
-        .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
-    usize::try_from(retired)
-        .map_err(|_| D6StoreError::Ledger(format!("negative retired ref count: {retired}")))
-}
-
-impl RefLedger for PostgresRefLedger {
+impl RefLedger for BorrowedPgRefLedger<'_> {
     fn record_snapshot(
         &self,
         id: &Digest,
@@ -1164,25 +473,44 @@ impl RefLedger for PostgresRefLedger {
         project: &str,
         created_at_ms: i64,
     ) -> Result<Digest, D6StoreError> {
-        pg_record_snapshot(
-            &self.store,
-            id,
-            git_oid,
-            tree,
-            parents,
-            project,
-            created_at_ms,
-        )
+        let out = self
+            .0
+            .record_snapshot(
+                &id.to_string(),
+                &git_oid.to_hex(),
+                &tree.to_string(),
+                &digest_strings(parents),
+                project,
+                created_at_ms,
+            )
+            .map_err(led_err)?;
+        Ok(Digest::parse(&out)?)
     }
 
     fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
-        pg_record_snapshots(&self.store, rows)
+        let pg_rows: Vec<spawn_postgres::SnapshotRecordRow> = rows
+            .iter()
+            .map(|r| spawn_postgres::SnapshotRecordRow {
+                id: r.id.to_string(),
+                git_oid: r.git_oid.to_hex(),
+                tree: r.tree.to_string(),
+                parents: digest_strings(&r.parents),
+                project: r.project.clone(),
+                created_at_ms: r.created_at_ms,
+            })
+            .collect();
+        self.0
+            .record_snapshots(&pg_rows)
+            .map_err(led_err)?
+            .iter()
+            .map(|id| Digest::parse(id).map_err(D6StoreError::from))
+            .collect()
     }
 
     fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
-        self.store
+        self.0
             .get_snapshot(&id.to_string())
-            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .map_err(led_err)?
             .map(snapshot_row_to_ledger)
             .transpose()
     }
@@ -1191,9 +519,9 @@ impl RefLedger for PostgresRefLedger {
         &self,
         git_oid: &GitOid,
     ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
-        self.store
+        self.0
             .get_snapshot_by_oid(&git_oid.to_hex())
-            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .map_err(led_err)?
             .map(snapshot_row_to_ledger)
             .transpose()
     }
@@ -1202,29 +530,55 @@ impl RefLedger for PostgresRefLedger {
         &self,
         git_oids: &[GitOid],
     ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
-        pg_recorded_snapshots(&self.store, git_oids)
+        let oids: Vec<String> = git_oids.iter().map(GitOid::to_hex).collect();
+        self.0
+            .snapshots_by_oids(&oids)
+            .map_err(led_err)?
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    GitOid::parse_hex(&row.git_oid)?,
+                    snapshot_row_to_ledger(row)?,
+                ))
+            })
+            .collect()
     }
 
     fn snapshots_by_ids(
         &self,
         ids: &[Digest],
     ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        pg_snapshots_by_ids(&self.store, ids)
+        rows_by_digest(
+            self.0
+                .snapshots_by_ids(&digest_strings(ids))
+                .map_err(led_err)?,
+        )
     }
 
     fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
-        pg_snapshot_reaches(&self.store, roots, target)
+        self.0
+            .snapshot_reaches(&digest_strings(roots), &target.to_string())
+            .map_err(led_err)
     }
 
     fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
-        pg_reachable_snapshots(&self.store, roots)
+        self.0
+            .reachable_snapshots(&digest_strings(roots))
+            .map_err(led_err)?
+            .into_iter()
+            .map(|id| Digest::parse(&id).map_err(led_err))
+            .collect()
     }
 
     fn reachable_snapshot_rows(
         &self,
         roots: &[Digest],
     ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        pg_reachable_snapshot_rows(&self.store, roots)
+        rows_by_digest(
+            self.0
+                .reachable_snapshot_rows(&digest_strings(roots))
+                .map_err(led_err)?,
+        )
     }
 
     fn cas_ref(
@@ -1236,14 +590,18 @@ impl RefLedger for PostgresRefLedger {
         new_snapshot: &Digest,
         reason: &str,
     ) -> Result<u64, D6StoreError> {
-        pg_cas_ref(
-            &self.store,
-            project,
-            name,
-            kind,
-            expected,
-            new_snapshot,
-            reason,
+        let exp = expected.map(Digest::to_string);
+        checked_seq(
+            self.0
+                .cas_ref(
+                    project,
+                    name,
+                    to_pg_kind(kind),
+                    exp.as_deref(),
+                    &new_snapshot.to_string(),
+                    reason,
+                )
+                .map_err(led_err)?,
         )
     }
 
@@ -1256,179 +614,351 @@ impl RefLedger for PostgresRefLedger {
         task_id: Option<i64>,
         reason: &str,
     ) -> Result<u64, D6StoreError> {
-        pg_land_main_ref(
-            &self.store,
-            project,
-            name,
-            expected_base,
-            new_snapshot,
-            task_id,
-            reason,
+        let exp = expected_base.map(Digest::to_string);
+        checked_seq(
+            self.0
+                .land_main_ref(
+                    project,
+                    name,
+                    exp.as_deref(),
+                    &new_snapshot.to_string(),
+                    task_id,
+                    reason,
+                )
+                .map_err(led_err)?,
         )
     }
 
     fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
-        pg_list_refs(&self.store, project)
+        self.0
+            .list_refs(project)
+            .map_err(led_err)?
+            .into_iter()
+            .map(|row| {
+                Ok(LedgerRef {
+                    project: row.project,
+                    name: row.name,
+                    kind: from_pg_kind(row.kind),
+                    snapshot: Digest::parse(&row.snapshot)?,
+                    updated_at_ms: row.updated_at_ms,
+                })
+            })
+            .collect()
     }
 
     fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
-        pg_list_projects(&self.store)
+        self.0.list_d6_projects().map_err(led_err)
     }
 
     fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
-        // PR#399 R2 P1 #2: remote checkpoint digest columns are GC roots in
-        // addition to the `remote-ckpt/<job>` wip refs written by the
-        // checkpoint transaction.
-        let strings = self
-            .store
+        self.0
             .list_remote_checkpoint_gc_roots()
-            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
-        strings
+            .map_err(led_err)?
             .into_iter()
             .map(|text| Digest::parse(&text).map_err(|e| D6StoreError::InvalidInput(e.to_string())))
             .collect()
     }
 
     fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
-        // PR#399 R3 F2a: the PG method classifies columns 0/2 as snapshots,
-        // column 1 as trees and columns 3/4 as standalone blobs.
-        self.store
+        self.0
             .list_remote_checkpoint_gc_roots_typed()
-            .map_err(|e| D6StoreError::Ledger(e.to_string()))
+            .map_err(led_err)
     }
 
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
-        pg_retire_project_refs(&self.store, project, reason)
+        let retired = self
+            .0
+            .retire_project_refs(project, reason)
+            .map_err(led_err)?;
+        usize::try_from(retired)
+            .map_err(|_| D6StoreError::Ledger(format!("negative retired ref count: {retired}")))
     }
 }
 
-impl RefLedger for LazyPgRefLedger {
-    fn record_snapshot(
-        &self,
-        id: &Digest,
-        git_oid: &GitOid,
-        tree: &Digest,
-        parents: &[Digest],
-        project: &str,
-        created_at_ms: i64,
-    ) -> Result<Digest, D6StoreError> {
-        self.with_store(|pg| {
-            pg_record_snapshot(pg, id, git_oid, tree, parents, project, created_at_ms)
-        })
-    }
+macro_rules! delegate_pg_ref_ledger {
+    ($ty:ty, |$self:ident, $op:ident| $run:expr) => {
+        impl RefLedger for $ty {
+            delegate_pg_ref_ledger!(@m $self, $op, $run;
+                fn record_snapshot(id: &Digest, git_oid: &GitOid, tree: &Digest, parents: &[Digest], project: &str, created_at_ms: i64) -> Result<Digest, D6StoreError>;
+                fn record_snapshots(rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError>;
+                fn get_snapshot(id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError>;
+                fn get_snapshot_by_oid(git_oid: &GitOid) -> Result<Option<LedgerSnapshot>, D6StoreError>;
+                fn recorded_snapshots(git_oids: &[GitOid]) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError>;
+                fn snapshots_by_ids(ids: &[Digest]) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError>;
+                fn snapshot_reaches(roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError>;
+                fn reachable_snapshots(roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError>;
+                fn reachable_snapshot_rows(roots: &[Digest]) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError>;
+                fn cas_ref(project: &str, name: &str, kind: D6RefKind, expected: Option<&Digest>, new_snapshot: &Digest, reason: &str) -> Result<u64, D6StoreError>;
+                fn land_main_ref(project: &str, name: &str, expected_base: Option<&Digest>, new_snapshot: &Digest, task_id: Option<i64>, reason: &str) -> Result<u64, D6StoreError>;
+                fn list_refs(project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError>;
+                fn list_projects() -> Result<Vec<String>, D6StoreError>;
+                fn list_extra_gc_roots() -> Result<Vec<Digest>, D6StoreError>;
+                fn list_extra_gc_roots_typed() -> Result<ExtraGcRoots, D6StoreError>;
+                fn retire_project_refs(project: &str, reason: &str) -> Result<usize, D6StoreError>;
+            );
+        }
+    };
+    (@m $self:ident, $op:ident, $run:expr; $(fn $name:ident($($arg:ident: $aty:ty),*) -> $ret:ty;)*) => {
+        $(fn $name(&$self, $($arg: $aty),*) -> $ret {
+            let $op = |pg: &PostgresStore| BorrowedPgRefLedger(pg).$name($($arg),*);
+            $run
+        })*
+    };
+}
 
-    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
-        self.with_store(|pg| pg_record_snapshots(pg, rows))
-    }
+delegate_pg_ref_ledger!(PostgresRefLedger, |self, op| op(&self.store));
+delegate_pg_ref_ledger!(LazyPgRefLedger, |self, op| self.with_store(op));
 
-    fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
-        self.with_store(|pg| {
-            pg.get_snapshot(&id.to_string())
-                .map_err(|e| D6StoreError::Ledger(e.to_string()))?
-                .map(snapshot_row_to_ledger)
-                .transpose()
-        })
-    }
+fn open_cas_checked(cas_dir: &Path, pg: &PostgresStore) -> Result<CasMerkleStore, String> {
+    let cas = CasMerkleStore::open(cas_dir)
+        .ctx(format_args!("open D6 CAS store at {}", cas_dir.display()))?;
+    crate::storage::ensure_store_gc_fence_bound(&cas, pg)?;
+    Ok(cas)
+}
 
-    fn get_snapshot_by_oid(
-        &self,
-        git_oid: &GitOid,
-    ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
-        self.with_store(|pg| {
-            pg.get_snapshot_by_oid(&git_oid.to_hex())
-                .map_err(|e| D6StoreError::Ledger(e.to_string()))?
-                .map(snapshot_row_to_ledger)
-                .transpose()
-        })
+fn locate_main_commit_repo(
+    source: &str,
+    oid_hex: &str,
+    mirror: Option<&Path>,
+    border: &spawn_host::GitBorderAdapter,
+) -> Result<Option<(PathBuf, Option<MirrorHold>)>, String> {
+    let has_oid = |dir: &Path| {
+        border.is_importable_bare_repo(dir) && ref_commit(dir, oid_hex).as_deref() == Some(oid_hex)
+    };
+    if on_this_host(source) {
+        let src = Path::new(source);
+        if has_oid(src) {
+            return Ok(Some((src.to_path_buf(), None)));
+        }
+        let dot_git = src.join(".git");
+        if std::fs::symlink_metadata(&dot_git)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            && has_oid(&dot_git)
+        {
+            return Ok(Some((dot_git, None)));
+        }
     }
-
-    fn recorded_snapshots(
-        &self,
-        git_oids: &[GitOid],
-    ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
-        self.with_store(|pg| pg_recorded_snapshots(pg, git_oids))
+    if let Some(mirror) = mirror
+        && std::fs::symlink_metadata(mirror).is_ok()
+    {
+        let hold = hold_safe_mirror(mirror).se()?;
+        if has_oid(mirror) {
+            return Ok(Some((mirror.to_path_buf(), Some(hold))));
+        }
     }
+    Ok(None)
+}
 
-    fn snapshots_by_ids(
-        &self,
-        ids: &[Digest],
-    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        self.with_store(|pg| pg_snapshots_by_ids(pg, ids))
+fn bootstrap_project_main_if_absent(
+    cas: &CasMerkleStore,
+    ledger: &BorrowedPgRefLedger<'_>,
+    project: &str,
+    oid: GitOid,
+    snap: &SnapshotRow,
+) -> Result<(), String> {
+    let has_main = || -> Result<bool, String> {
+        let refs = ledger
+            .list_refs(Some(project))
+            .map_err(|e| format!("list D6 refs for {project}: {e}"))?;
+        Ok(refs
+            .iter()
+            .any(|row| row.name == "main" && row.kind == D6RefKind::Main))
+    };
+    if has_main()? {
+        return Ok(());
     }
-
-    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
-        self.with_store(|pg| pg_snapshot_reaches(pg, roots, target))
+    let snap_digest = Digest::parse(&snap.id)
+        .map_err(|e| format!("parse hydrated D6 snapshot digest {}: {e}", snap.id))?;
+    let _journal_lock = cas
+        .lock_refs_journal()
+        .map_err(|e| format!("lock D6 refs journal for {project}: {e}"))?;
+    if has_main()? {
+        return Ok(());
     }
-
-    fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
-        self.with_store(|pg| pg_reachable_snapshots(pg, roots))
-    }
-
-    fn reachable_snapshot_rows(
-        &self,
-        roots: &[Digest],
-    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        self.with_store(|pg| pg_reachable_snapshot_rows(pg, roots))
-    }
-
-    fn cas_ref(
-        &self,
-        project: &str,
-        name: &str,
-        kind: D6RefKind,
-        expected: Option<&Digest>,
-        new_snapshot: &Digest,
-        reason: &str,
-    ) -> Result<u64, D6StoreError> {
-        self.with_store(|pg| pg_cas_ref(pg, project, name, kind, expected, new_snapshot, reason))
-    }
-
-    fn land_main_ref(
-        &self,
-        project: &str,
-        name: &str,
-        expected_base: Option<&Digest>,
-        new_snapshot: &Digest,
-        task_id: Option<i64>,
-        reason: &str,
-    ) -> Result<u64, D6StoreError> {
-        self.with_store(|pg| {
-            pg_land_main_ref(
-                pg,
-                project,
-                name,
-                expected_base,
-                new_snapshot,
-                task_id,
-                reason,
-            )
-        })
-    }
-
-    fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
-        self.with_store(|pg| pg_list_refs(pg, project))
-    }
-
-    fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
-        self.with_store(pg_list_projects)
-    }
-
-    fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
-        self.with_store(|pg| {
-            pg.list_remote_checkpoint_gc_roots_typed()
-                .map_err(|e| D6StoreError::Ledger(e.to_string()))
-        })
-    }
-
-    fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
-        self.with_store(|pg| pg_retire_project_refs(pg, project, reason))
+    match ledger.land_main_ref(
+        project,
+        "main",
+        None,
+        &snap_digest,
+        None,
+        "hydrate source main",
+    ) {
+        Ok(seq) => cas
+            .cas()
+            .append_ref_journal(&JournalEntry {
+                seq,
+                project: project.to_string(),
+                name: "main".to_string(),
+                kind: D6RefKind::Main.as_str().to_string(),
+                old_snapshot: None,
+                new_snapshot: snap_digest,
+                git_oid: oid,
+                at_ms: snap.created_at_ms,
+            })
+            .map_err(|e| format!("append refs.journal for {project}'s main ref: {e}")),
+        Err(D6StoreError::Ledger(_)) if has_main()? => Ok(()),
+        Err(e) => Err(format!(
+            "bootstrap D6 main ref for {project} at {}: {e}",
+            oid.to_hex()
+        )),
     }
 }
 
-fn rebuild_d6_workspace_with_ledger(
-    existing: &D6Workspace<DynRefLedger>,
-    ledger: DynRefLedger,
-) -> D6Workspace<DynRefLedger> {
+pub(crate) fn hydrate_source_main_snapshot(
+    store: &PostgresStore,
+    cas_dir: Option<&Path>,
+    source: &str,
+    main_oid: &str,
+) -> Result<Option<SnapshotRow>, String> {
+    if let Some(snapshot) = store
+        .get_snapshot_by_oid(main_oid)
+        .map_err(|e| format!("look up the D6 snapshot of {source}'s main {main_oid}: {e}"))?
+    {
+        return Ok(Some(snapshot));
+    }
+    let Some(cas_dir) = cas_dir.filter(|dir| dir.join(spawn_cas::CAS_MARKER).is_file()) else {
+        return Ok(None);
+    };
+    let Ok(oid) = GitOid::parse_hex(main_oid) else {
+        return Ok(None);
+    };
+    let oid_hex = oid.to_hex();
+    let ws_root = (cas_dir.file_name() == Some(OsStr::new("cas")))
+        .then(|| cas_dir.parent())
+        .flatten()
+        .filter(|d| d.file_name() == Some(OsStr::new(".d6")))
+        .and_then(|d| d.parent().filter(|p| !p.as_os_str().is_empty()))
+        .map(Path::to_path_buf)
+        .or_else(crate::config::workspace_root_dir);
+    let mirror = ws_root
+        .as_deref()
+        .and_then(|root| mirror_path(root, Some(source)).ok());
+    let project = mirror
+        .as_ref()
+        .map_or_else(|| source.to_string(), |p| p.to_string_lossy().into_owned());
+    let border = spawn_host::GitBorderAdapter::new();
+    let Some((import_repo, _hold)) =
+        locate_main_commit_repo(source, &oid_hex, mirror.as_deref(), &border)?
+    else {
+        return Ok(None);
+    };
+    let cas = open_cas_checked(cas_dir, store)?;
+    let ledger = BorrowedPgRefLedger::new(store);
+    border
+        .import_bare_commit(&cas, &ledger, &project, &import_repo, oid, MAIN_REF)
+        .map_err(|e| format!("hydrate D6 snapshot for {source}'s main {main_oid}: {e}"))?;
+    let hydrated = store.get_snapshot_by_oid(&oid_hex).map_err(|e| {
+        format!("look up the hydrated D6 snapshot of {source}'s main {main_oid}: {e}")
+    })?;
+    if let Some(ref snap) = hydrated
+        && ref_commit(&import_repo, MAIN_REF).as_deref() == Some(oid_hex.as_str())
+    {
+        bootstrap_project_main_if_absent(&cas, &ledger, &project, oid, snap)?;
+    }
+    Ok(hydrated)
+}
+
+pub(crate) fn hydrate_mirror_commit_snapshot(
+    store: &PostgresStore,
+    root: &Path,
+    mirror: &Path,
+    commit_oid: &str,
+    reaching_ref: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    if store
+        .get_snapshot_by_oid(commit_oid)
+        .map_err(|e| format!("look up D6 snapshot of {commit_oid}: {e}"))?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let cas_dir = crate::config::D6RuntimeConfig::from_env()?.effective_cas_dir(root);
+    if !cas_dir.join(spawn_cas::CAS_MARKER).is_file() {
+        return Ok(());
+    }
+    let oid =
+        GitOid::parse_hex(commit_oid).map_err(|e| format!("parse commit oid {commit_oid}: {e}"))?;
+    let _hold = hold_safe_mirror_within(mirror, deadline).map_err(|e| e.to_string())?;
+    let cas = open_cas_checked(&cas_dir, store)?;
+    let ledger = BorrowedPgRefLedger::new(store);
+    let project = mirror.to_string_lossy().into_owned();
+    spawn_host::GitBorderAdapter::new()
+        .import_bare_commit(&cas, &ledger, &project, mirror, oid, reaching_ref)
+        .map_err(|e| format!("import commit {commit_oid} from {}: {e}", mirror.display()))?;
+    Ok(())
+}
+
+pub(crate) fn workspace_settings_readonly(
+    root: &Path,
+) -> Result<crate::config::WorkspaceSettings, String> {
+    let raw_backend = crate::config::env_value("SPAWN_WORKSPACE_BACKEND");
+    let configured = crate::config::workspace_backend(raw_backend.as_deref())?;
+    let d6 = crate::config::D6RuntimeConfig::from_env()?;
+    let max_file_bytes = crate::config::workspace_max_file_bytes();
+    Ok(crate::config::WorkspaceSettings::resolve(
+        configured,
+        root,
+        &crate::config::Probes::host(),
+        max_file_bytes,
+    )?
+    .with_d6(d6))
+}
+
+pub(crate) fn open_workspace_store_readonly(
+    repo: &Path,
+    root: &Path,
+    pg: &Arc<PostgresStore>,
+) -> Result<LocalWorkspaceStore, String> {
+    workspace_settings_readonly(root)?.store_with_pg(repo, root, Arc::clone(pg))
+}
+
+fn open_d6_workspace_borrowed<'a>(
+    repo: &Path,
+    root: &Path,
+    d6_cfg: &crate::config::D6RuntimeConfig,
+    max_file_bytes: u64,
+    pg: &'a PostgresStore,
+) -> Result<D6Workspace<BorrowedPgRefLedger<'a>>, String> {
+    let cas = Arc::new(open_cas_checked(&d6_cfg.effective_cas_dir(root), pg)?);
+    let mut store = D6Workspace::new(
+        repo.to_string_lossy().into_owned(),
+        root,
+        cas,
+        Arc::new(BorrowedPgRefLedger::new(pg)),
+        max_file_bytes,
+    );
+    if let Some(policy) = d6_cfg.l1_policy() {
+        store = store.with_l1_policy(policy);
+    }
+    Ok(store)
+}
+
+#[cfg(test)]
+pub(crate) fn read_main_copies_at(root: &Path, agent: &str) -> Option<(String, Vec<String>)> {
+    use spawn_host::tree_path::TreePath;
+    let bytes = std::fs::read(
+        spawn_host::canonical_root(root)
+            .join(".main-copies")
+            .join(agent),
+    )
+    .ok()?;
+    let mut fields = bytes.split(|&b| b == b'\0');
+    if fields.next()? != b"main-copies" {
+        return None;
+    }
+    let main = std::str::from_utf8(fields.next()?).ok()?.to_string();
+    Digest::parse(&main).ok()?;
+    let files = fields
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| TreePath::from_bytes(entry).shown())
+        .collect();
+    Some((main, files))
+}
+
+fn rebind_d6_store(local: &LocalWorkspaceStore, pg: &Arc<PostgresStore>) -> LocalWorkspaceStore {
+    let existing = local.d6_workspace();
+    let ledger: DynRefLedger = Arc::new(PostgresRefLedger::new(Arc::clone(pg)));
     let mut rebuilt = D6Workspace::new(
         existing.project_name().to_string(),
         existing.root(),
@@ -1440,15 +970,40 @@ fn rebuild_d6_workspace_with_ledger(
     if let Some(policy) = existing.l1_policy() {
         rebuilt = rebuilt.with_l1_policy(policy.clone());
     }
-    rebuilt
+    LocalWorkspaceStore::from(rebuilt)
 }
 
-fn rebind_d6_store(local: &LocalWorkspaceStore, pg: &Arc<PostgresStore>) -> LocalWorkspaceStore {
-    let ledger: DynRefLedger = Arc::new(PostgresRefLedger::new(Arc::clone(pg)));
-    LocalWorkspaceStore::from(rebuild_d6_workspace_with_ledger(
-        local.d6_workspace(),
-        ledger,
-    ))
+fn import_bare_into_d6(
+    d6: &D6Workspace<DynRefLedger>,
+    repo: &Path,
+    reason: &str,
+    label: impl std::fmt::Display,
+) -> Result<(), WorkspaceError> {
+    spawn_host::GitBorderAdapter::new()
+        .import_bare_repo(
+            d6.store(),
+            d6.ledger().as_ref(),
+            d6.project_name(),
+            repo,
+            reason,
+        )
+        .map(|_| ())
+        .map_err(|e| unavailable(format!("{label}: {e}")))
+}
+
+fn d6_branch_head(
+    d6: &D6Workspace<DynRefLedger>,
+    agent: &str,
+) -> Result<Option<LedgerSnapshot>, WorkspaceError> {
+    d6.branch_snapshot(agent)
+        .map_err(|e| unavailable(format!("read {agent} in D6: {e}")))
+}
+
+fn is_unrelated_to_main(repo: &Path, commit: &str) -> bool {
+    matches!(
+        crate::agent_jobs::commit_lineage(&repo.to_string_lossy(), commit, MAIN_REF),
+        Ok(crate::agent_jobs::CommitLineage::Unrelated {})
+    )
 }
 
 impl MissionWorkspaces {
@@ -1480,11 +1035,9 @@ impl MissionWorkspaces {
     }
 
     pub(crate) fn main_copies(&self, agent: &str) -> Option<(String, Vec<String>)> {
-        let routed = self.route(agent).ok()?;
-        routed.store.main_copies(agent)
+        self.route(agent).ok()?.store.main_copies(agent)
     }
 
-    /// Inspect `agent`'s head snapshot as a clean merge of `main` in D6.
     pub(crate) fn d6_head_clean_merge(&self, agent: &str) -> Option<(String, Vec<String>)> {
         self.routed_store(agent)
             .ok()?
@@ -1492,25 +1045,18 @@ impl MissionWorkspaces {
             .head_clean_merge(agent)
     }
 
-    /// Whether `prior_commit` introduces any tree changes relative to its merge base with `main`
-    /// in the D6 backend routed for `agent`.
     pub(crate) fn d6_prior_has_work(
         &self,
         agent: &str,
         prior_commit: &str,
     ) -> Result<bool, String> {
-        let routed = self.routed_store(agent).map_err(|e| e.to_string())?;
-        routed
+        self.routed_store(agent)
+            .se()?
             .d6_workspace()
             .prior_has_work(prior_commit)
-            .map_err(|e| e.to_string())
+            .se()
     }
 
-    /// A store for one change inside a process that goes on (a merge of
-    /// main, a set-aside): it queues no push of its own, so nothing is
-    /// published before its caller recorded the change; the caller then
-    /// publishes it ([`publish`], through the process's pusher for the
-    /// source), and dropping the store pushes nothing.
     pub(crate) fn one_shot(
         default: &LocalWorkspaceStore,
         root: &Path,
@@ -1522,10 +1068,13 @@ impl MissionWorkspaces {
         one_shot
     }
 
-    /// [`WorkspaceStore::set_aside`] through the routed store, only while
-    /// `ready` says the agent is idle, asked under the branch's lock
-    /// ([`LocalWorkspaceStore::set_aside_when`], the same rule in every
-    /// backend).
+    fn publish_or_retry(&self, routed: &Routed, repo: &Path, source: &str, agent: &str) {
+        if let Err(error) = self.publish_branch(routed, repo, source, agent) {
+            eprintln!("sources: {error}");
+            Self::retry_export_in_background(&self.root, routed, repo, source, agent);
+        }
+    }
+
     pub(crate) fn set_aside_when(
         &self,
         branch: &BranchName,
@@ -1535,48 +1084,40 @@ impl MissionWorkspaces {
     ) -> Result<SetAside, WorkspaceError> {
         let routed = self.route(branch.as_str())?;
         let set_aside = routed.store.set_aside_when(branch, start, message, ready)?;
-        // The set-aside is recorded; its publication is not part of the
-        // answer. A source that is absent now is a "retry later" (its
-        // pusher is told by `host_directory`, never given a silent None),
-        // and one that cannot be cloned is retried from the D6 head.
-        if let (SetAside::Created { .. }, Some((repo, source))) = (&set_aside, &routed.mirror)
-            && let Err(error) = self.publish_branch(&routed, repo, source, branch.as_str())
-        {
-            eprintln!("sources: {error}");
-            Self::retry_export_in_background(&self.root, &routed, repo, source, branch.as_str());
+        if let (SetAside::Created { .. }, Some((repo, source))) = (&set_aside, &routed.mirror) {
+            self.publish_or_retry(&routed, repo, source, branch.as_str());
         }
         Ok(set_aside)
     }
 
-    /// Queue a push of an agent's branch, to a source that receives them
-    /// (a one-shot store's caller publishes instead).
     fn mark(&self, mirror: &Path, source: &str, agent: &str) {
         if !self.one_shot && host_directory(source) {
             crate::push::shared(source).mark(mirror, source, agent);
         }
     }
 
-    /// Publish again every branch of an agent with an open task: the
-    /// pusher's queue lives in this process's memory, so a push that was
-    /// queued or backing off when the last process died is otherwise never
-    /// made, and the integrator judges the task `stale` on every pass. Run
-    /// once, when the Bridge is built; returns how many were queued.
     pub(crate) fn republish(&self) -> Result<usize, String> {
         let agents = self
             .store
             .publishing_agents()
-            .map_err(|error| format!("agents to publish: {error}"))?;
-        Ok(republish(&self.root, &agents, crate::push::shared))
+            .map_err(|e| format!("agents to publish: {e}"))?;
+        let mut queued = 0;
+        for (agent, source) in &agents {
+            let Some(source) = source.as_deref().filter(|s| host_directory(s)) else {
+                continue;
+            };
+            let mirror = self.root.join(".sources").join(mirror_name(source));
+            if MirrorHold::safe(&mirror).is_some_and(|_hold| has_branch(&mirror, agent)) {
+                crate::push::shared(source).mark(&mirror, source, agent);
+                queued += 1;
+            }
+        }
+        Ok(queued)
     }
 
-    /// Fetch a mirror's `main` from its source, unless that happened less
-    /// than [`REFRESH_EVERY`] ago and `force` is false.
     fn refresh_main(&self, mirror: &Path, source: &str, force: bool) {
         {
-            let mut refreshed = self
-                .refreshed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut refreshed = lock_unpoison(&self.refreshed);
             let now = Instant::now();
             if !force
                 && refreshed
@@ -1587,18 +1128,16 @@ impl MissionWorkspaces {
             }
             refreshed.insert(mirror.to_path_buf(), now);
         }
-        // A workspace still starts from the last copy of main.
         if let Err(error) = refresh(mirror, source) {
             eprintln!("sources: {error}");
         }
     }
 
-    /// The store for one agent's workspace.
     fn route(&self, agent: &str) -> Result<Routed, WorkspaceError> {
         let source = self
             .store
             .agent_source(agent)
-            .map_err(|error| unavailable(format!("mission source of {agent}: {error}")))?;
+            .map_err(|e| unavailable(format!("mission source of {agent}: {e}")))?;
         let Some(source) = source else {
             return Ok(Routed {
                 store: self.default.clone(),
@@ -1606,58 +1145,19 @@ impl MissionWorkspaces {
             });
         };
         let key = source.clone().unwrap_or_default();
-        let mut mirrors = self
-            .mirrors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mirrors = lock_unpoison(&self.mirrors);
         if let Some(routed) = mirrors.get(&key) {
             return Ok(routed.clone());
         }
-        // The mirror is the project's Git border, but it is lazy: routing
-        // only names its path. `ensure_branch` clones/refreshes it when D6
-        // needs history it does not have, so a merge or a fork D6 can serve
-        // never depends on the source being reachable. A mission without a
-        // source works in a scratch project and never touches `.sources`.
-        let (repo, mirror) = match &source {
-            Some(source) => {
-                let repo = mirror_path(&self.root, Some(source))?;
-                (repo.clone(), Some((repo, source.clone())))
-            }
-            None => (mirror_path(&self.root, None)?, None),
-        };
+        let repo = mirror_path(&self.root, source.as_deref())?;
         let routed = Routed {
             store: Arc::new((self.factory)(&repo)),
-            mirror,
+            mirror: source.map(|s| (repo, s)),
         };
         mirrors.insert(key, routed.clone());
         Ok(routed)
     }
 
-    /// Record in D6 the mission mirror's commits this root lacks, and return
-    /// the source's `main` commit as the mirror holds it now.
-    ///
-    /// On a fresh root this imports the source's whole history (the log
-    /// skipped only commits the ledger records *and* this root's CAS has);
-    /// it bootstraps D6 `main` from the source's when the project has none.
-    /// An existing D6 `main` is the gate's ref and is never moved here: a
-    /// worker forks from the source's main commit itself.
-    fn import_source(
-        routed: &Routed,
-        repo: &Path,
-        source: &str,
-    ) -> Result<Option<String>, WorkspaceError> {
-        // Read only while it is a mirror of its own, held so no
-        // publication swaps it meanwhile ([`MirrorHold::safe`]).
-        let Some(hold) = MirrorHold::safe(repo) else {
-            return Err(unavailable(format!(
-                "the mission mirror {} is not a mirror of its own: not imported",
-                repo.display()
-            )));
-        };
-        Self::import_source_held(&hold, routed, repo, source)
-    }
-
-    /// [`Self::import_source`] from a mirror its caller holds (`_hold`).
     fn import_source_held(
         _hold: &MirrorHold,
         routed: &Routed,
@@ -1665,66 +1165,18 @@ impl MissionWorkspaces {
         source: &str,
     ) -> Result<Option<String>, WorkspaceError> {
         let d6 = routed.store.d6_workspace();
-        spawn_host::GitBorderAdapter::new()
-            .import_bare_repo(
-                d6.store(),
-                d6.ledger().as_ref(),
-                d6.project_name(),
-                repo,
-                "mission source",
-            )
-            .map_err(|error| {
-                unavailable(format!(
-                    "import the mission source {source} into D6 project {}: {error}",
-                    d6.project_name()
-                ))
-            })?;
-        Ok(ref_commit(repo, "refs/heads/main"))
+        import_bare_into_d6(
+            d6,
+            repo,
+            "mission source",
+            format_args!(
+                "import the mission source {source} into D6 project {}",
+                d6.project_name()
+            ),
+        )?;
+        Ok(ref_commit(repo, MAIN_REF))
     }
 
-    /// Bootstrap a mirror-less store from the bare Git repository its D6
-    /// project names.
-    ///
-    /// The CLI's default store is built with `project = --repo` /
-    /// `SPAWN_GIT_REPO` (the operator's seed repository), but unlike a
-    /// mission source it has no mirror clone and no [`MissionWorkspaces::import_source`]
-    /// step. Without this hydration the D6 base is the empty seed tree and
-    /// the first agent branch mounts an empty workspace: the j05 `bb030`
-    /// scenario failed at `assert_file "$SPAWN_WORKSPACE_ROOT/agent_ws/README.md"`
-    /// while every tick counter and the command state looked green.
-    ///
-    /// This is the same idempotent border import the mission path uses: it
-    /// hydrates CAS and the ledger and lands D6 `main` from the repository's
-    /// `refs/heads/main` only when the project has no main yet (the caller
-    /// gates on [`MissionWorkspaces::d6_has_main`]). A project that is not
-    /// a readable bare repository (a pure-D6 scratch project such as
-    /// `.sources/scratch.git`) is left on the empty-base behaviour.
-    fn bootstrap_named_project_repo(store: &LocalWorkspaceStore) -> Result<(), WorkspaceError> {
-        let d6 = store.d6_workspace();
-        let project = d6.project_name();
-        let repo = Path::new(project);
-        let border = spawn_host::GitBorderAdapter::new();
-        if !border.is_importable_bare_repo(repo) {
-            return Ok(());
-        }
-        border
-            .import_bare_repo(
-                d6.store(),
-                d6.ledger().as_ref(),
-                project,
-                repo,
-                "default repository",
-            )
-            .map_err(|error| {
-                unavailable(format!(
-                    "import the default repository {} into D6 project {project}: {error}",
-                    repo.display()
-                ))
-            })?;
-        Ok(())
-    }
-
-    /// Whether the routed project already has a D6 `main` to start from.
     fn d6_has_main(routed: &Routed) -> bool {
         routed
             .store
@@ -1735,38 +1187,22 @@ impl MissionWorkspaces {
             .is_some()
     }
 
-    /// Make sure the mission mirror exists before anything writes into it:
-    /// routing only names its path ([`Self::route`]), so the border is
-    /// cloned here, when an export first needs it. A source that cannot be
-    /// reached fails this, and the caller says so and retries later; it
-    /// never turns into an empty bare repository git would accept writes
-    /// into. A directory there that is no mirror (no `refs/heads/main`) is
-    /// not taken for one ([`mirror_ready`]): it is cloned over.
-    fn ensure_border(root: &Path, repo: &Path, source: &str) -> Result<(), WorkspaceError> {
-        if mirror_ready(repo) {
-            return Ok(());
-        }
-        ensure_mirror(root, Some(source))?;
-        Ok(())
-    }
-
-    /// [`Self::ensure_border`], a missing mirror's clone bounded by
-    /// `timeout` ([`ensure_mirror_within`]).
-    fn ensure_border_within(
+    fn ensure_border(
         root: &Path,
         repo: &Path,
         source: &str,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<(), WorkspaceError> {
         if mirror_ready(repo) {
             return Ok(());
         }
-        ensure_mirror_within(root, Some(source), timeout)?;
+        match timeout {
+            Some(t) => ensure_mirror_within(root, Some(source), t)?,
+            None => ensure_mirror(root, Some(source))?,
+        };
         Ok(())
     }
 
-    /// Write `agent`'s D6 checkpoint into the mission mirror as
-    /// `refs/heads/<agent>`, where the pusher reads it.
     fn export_branch(
         routed: &Routed,
         repo: &Path,
@@ -1781,15 +1217,14 @@ impl MissionWorkspaces {
             )));
         };
         let d6 = routed.store.d6_workspace();
-        let Some(snap) = d6.branch_snapshot(agent).map_err(|error| {
-            unavailable(format!("read {agent} of mission {source} in D6: {error}"))
-        })?
+        let Some(snap) = d6
+            .branch_snapshot(agent)
+            .map_err(|e| unavailable(format!("read {agent} of mission {source} in D6: {e}")))?
         else {
             return Ok(());
         };
         let git_ref = format!("refs/heads/{agent}");
-        let head = snap.git_oid.to_hex();
-        if ref_commit(repo, &git_ref).as_deref() == Some(head.as_str()) {
+        if ref_commit(repo, &git_ref).as_deref() == Some(snap.git_oid.to_hex().as_str()) {
             return Ok(());
         }
         spawn_host::GitBorderAdapter::new()
@@ -1802,17 +1237,15 @@ impl MissionWorkspaces {
                     snapshot: snap.id,
                 }],
             )
-            .map_err(|error| {
+            .map_err(|e| {
                 unavailable(format!(
-                    "export {git_ref} of mission {source} to its mirror {}: {error}",
+                    "export {git_ref} of mission {source} to its mirror {}: {e}",
                     repo.display()
                 ))
             })?;
         Ok(())
     }
 
-    /// Export `agent`'s D6 checkpoint and queue its push: the source sees
-    /// it as `spawn/<agent>`.
     fn publish_branch(
         &self,
         routed: &Routed,
@@ -1820,18 +1253,12 @@ impl MissionWorkspaces {
         source: &str,
         agent: &str,
     ) -> Result<(), WorkspaceError> {
-        Self::ensure_border(&self.root, repo, source)?;
+        Self::ensure_border(&self.root, repo, source, None)?;
         Self::export_branch(routed, repo, source, agent)?;
         self.mark(repo, source, agent);
         Ok(())
     }
 
-    /// Export `agent`'s D6 head again, a few times, after a checkpoint's
-    /// export failed: the commit is already durable, and the mirror must
-    /// catch up from the D6 head rather than from a stale copy. A few
-    /// attempts cover a transient ref lock; after them the next checkpoint
-    /// (which exports its own head) is the retry. A mirror a failed clone
-    /// never made is cloned on the first attempt that reaches its source.
     fn retry_export_in_background(
         root: &Path,
         routed: &Routed,
@@ -1852,8 +1279,8 @@ impl MissionWorkspaces {
             .spawn(move || {
                 let agent = retry_agent;
                 for attempt in 0..5u32 {
-                    std::thread::sleep(std::time::Duration::from_secs(1 << attempt.min(4)));
-                    let exported = Self::ensure_border(&root, &repo, &source)
+                    std::thread::sleep(Duration::from_secs(1 << attempt.min(4)));
+                    let exported = Self::ensure_border(&root, &repo, &source, None)
                         .and_then(|()| Self::export_branch(&routed, &repo, &source, &agent));
                     match exported {
                         Ok(()) => {
@@ -1873,44 +1300,15 @@ impl MissionWorkspaces {
             });
         match spawned {
             Ok(handle) => {
-                // In tests the handle is registered so a scratch guard can
-                // join this actor before removing the root it recreates. In
-                // production the handle is dropped and the retry stays
-                // detached exactly as before.
                 #[cfg(test)]
                 crate::sources::test_scratch::register_retry(&registry_root, handle);
                 #[cfg(not(test))]
                 drop(handle);
             }
-            Err(error) => {
-                eprintln!("sources: no export retry thread for {agent}: {error}");
-            }
+            Err(error) => eprintln!("sources: no export retry thread for {agent}: {error}"),
         }
     }
 
-    /// Bring `agent`'s branch here up to the source's `spawn/<agent>` when
-    /// that holds work collected elsewhere (AR-5C: a node's return, pushed
-    /// there by the collection) the branch here lacks, before local work is
-    /// admitted onto it: a checkpoint made on the older head would fork it,
-    /// and its push be refused as a rewrite. The source's branch is read
-    /// into the mirror at `refs/heads/spawn/<agent>` (as a clone holds it)
-    /// within [`crate::push::REMOTE_RETURN_PROBE_TIMEOUT`]; when the branch
-    /// here already holds it (at it or past it, read in the mirror), or the
-    /// source has none, nothing changes. Otherwise the commit is imported
-    /// into D6 and the branch fast-forwarded to it, the mounted `workspace`
-    /// with it ([`spawn_host::D6Workspace::fast_forward_branch`]: refused
-    /// while `ready` refuses, or while the workspace holds changes no
-    /// checkpoint took; an error when the branch here has diverged), or,
-    /// for an agent with no branch here yet, the branch made at it; then
-    /// exported to the mirror. Whether the branch moved.
-    ///
-    /// `returned`, the commit of the agent's newest work returned from a
-    /// node and recorded here
-    /// (`PostgresStore::agent_remote_return_head`), must be held by the
-    /// branch here afterwards (at it or past it, in D6 or in the mirror):
-    /// an error when it is not (the return went to another source, or the
-    /// source lost it), or when the agent has no source to take it from,
-    /// so local work is never admitted onto a branch without it.
     pub(crate) fn reconcile_published(
         &self,
         agent: &str,
@@ -1922,8 +1320,7 @@ impl MissionWorkspaces {
         let Some((repo, source)) = routed.mirror.clone() else {
             return match returned {
                 Some(commit) => Err(unavailable(format!(
-                    "{agent} has work returned from a node ({commit}) but no source to take it \
-                     from"
+                    "{agent} has work returned from a node ({commit}) but no source to take it from"
                 ))),
                 None => Ok(false),
             };
@@ -1931,28 +1328,16 @@ impl MissionWorkspaces {
         let moved = self.take_published(&routed, agent, workspace, ready, returned)?;
         if let Some(commit) = returned {
             let d6 = routed.store.d6_workspace();
-            let here = d6
-                .branch_snapshot(agent)
-                .map_err(|error| unavailable(format!("read {agent} in D6: {error}")))?
-                .map(|head| head.git_oid.to_hex());
+            let here = d6_branch_head(d6, agent)?.map(|h| h.git_oid.to_hex());
             let holds = d6.branch_reaches(agent, commit)?
                 || here.as_deref().is_some_and(|here| {
                     here == commit
                         || MirrorHold::safe(&repo)
                             .is_some_and(|_hold| mirror_is_ancestor(&repo, commit, here))
                 });
-            let unrelated_history = !holds
-                && MirrorHold::safe(&repo).is_some_and(|_hold| {
-                    matches!(
-                        crate::agent_jobs::commit_lineage(
-                            &repo.to_string_lossy(),
-                            commit,
-                            "refs/heads/main"
-                        ),
-                        Ok(crate::agent_jobs::CommitLineage::Unrelated {})
-                    )
-                });
-            if !holds && !unrelated_history {
+            if !holds
+                && !MirrorHold::safe(&repo).is_some_and(|_hold| is_unrelated_to_main(&repo, commit))
+            {
                 return Err(unavailable(format!(
                     "{agent}'s branch here lacks its work returned from a node ({commit}): not \
                      published to {source}, or lost there"
@@ -1962,12 +1347,6 @@ impl MissionWorkspaces {
         Ok(moved)
     }
 
-    /// [`Self::reconcile_published`]'s move: `agent`'s branch here brought
-    /// up to the source's `spawn/<agent>` through the mission mirror. A
-    /// source branch that does not hold the agent's recorded return
-    /// (`returned`: it was removed and made again without it) is refused
-    /// before anything here moves: neither D6 nor the mounted workspace is
-    /// taken to it.
     fn take_published(
         &self,
         routed: &Routed,
@@ -1981,22 +1360,13 @@ impl MissionWorkspaces {
         };
         let (repo, source) = (repo.as_path(), source.as_str());
         let timeout = crate::push::REMOTE_RETURN_PROBE_TIMEOUT;
-        Self::ensure_border_within(&self.root, repo, source, timeout)?;
+        Self::ensure_border(&self.root, repo, source, Some(timeout))?;
         let d6 = routed.store.d6_workspace();
-        // Read, and imported from, under one hold of the mirror, while it
-        // is a mirror of its own: no publication swaps it between the
-        // fetch and the import. The hold ends before the branch moves and
-        // its export takes a hold of its own. Its lock is waited for within
-        // the read's bound ([`hold_safe_mirror_within`]): a publication
-        // holding it longer leaves the reconciliation to a later pass.
         let hold = hold_safe_mirror_within(repo, Instant::now() + timeout)?;
         let Some(published) = fetch_published(repo, source, agent)? else {
             return Ok(false);
         };
-        let head = d6
-            .branch_snapshot(agent)
-            .map_err(|error| unavailable(format!("read {agent} in D6: {error}")))?;
-        if let Some(head) = &head {
+        if let Some(head) = d6_branch_head(d6, agent)? {
             let here = head.git_oid.to_hex();
             if here == published || mirror_is_ancestor(repo, &published, &here) {
                 return Ok(false);
@@ -2005,14 +1375,7 @@ impl MissionWorkspaces {
         if let Some(commit) = returned
             && published != commit
             && !mirror_is_ancestor(repo, commit, &published)
-            && !matches!(
-                crate::agent_jobs::commit_lineage(
-                    &repo.to_string_lossy(),
-                    commit,
-                    "refs/heads/main"
-                ),
-                Ok(crate::agent_jobs::CommitLineage::Unrelated {})
-            )
+            && !is_unrelated_to_main(repo, commit)
         {
             return Err(unavailable(format!(
                 "{source}'s spawn/{agent} at {published} lacks {agent}'s work returned from a \
@@ -2023,23 +1386,16 @@ impl MissionWorkspaces {
             Self::import_source_held(&hold, routed, repo, source)?;
         }
         drop(hold);
-        // The import may have made the branch here, from the mirror's own
-        // (older) copy of it: it is read again, and a branch there is
-        // brought up to the source's like any (none moves if it is level).
         let fast_forward = || d6.fast_forward_branch(agent, &published, workspace, ready);
-        let there = d6
-            .branch_snapshot(agent)
-            .map_err(|error| unavailable(format!("read {agent} in D6: {error}")))?;
-        let moved = if there.is_some() {
+        let moved = if d6_branch_head(d6, agent)?.is_some() {
             fast_forward()?
         } else {
-            let branch = BranchName::new(agent).map_err(|error| unavailable(error.to_string()))?;
+            let branch = BranchName::new(agent).map_err(|e| unavailable(e.to_string()))?;
             match routed
                 .store
                 .ensure_branch(&branch, Some(published.as_str()))?
             {
                 Branch::Created(_) => true,
-                // Made meanwhile, wherever: taken up like any branch here.
                 Branch::Existing => fast_forward()?,
             }
         };
@@ -2049,14 +1405,12 @@ impl MissionWorkspaces {
         Ok(moved)
     }
 
-    /// Publish a one-shot change ([`Self::one_shot`]) now: its caller
-    /// recorded the change, and a one-shot store queues no push of its own.
     pub(crate) fn publish_agent(&self, agent: &str) -> Result<Option<Pushed>, WorkspaceError> {
         let routed = self.route(agent)?;
         let Some((repo, source)) = routed.mirror.clone() else {
             return Ok(None);
         };
-        let exported = Self::ensure_border(&self.root, &repo, &source)
+        let exported = Self::ensure_border(&self.root, &repo, &source, None)
             .and_then(|()| Self::export_branch(&routed, &repo, &source, agent));
         if let Err(error) = exported {
             Self::retry_export_in_background(&self.root, &routed, &repo, &source, agent);
@@ -2071,92 +1425,52 @@ impl MissionWorkspaces {
     }
 }
 
-/// The mirror of a mission's source under `<root>/.sources/`, cloned on
-/// first use; an empty scratch repository when the mission has none.
 pub(crate) fn ensure_mirror(root: &Path, source: Option<&str>) -> Result<PathBuf, WorkspaceError> {
-    let Some(source) = source else {
-        return scratch_mirror(root);
-    };
-    mission_mirror(root, source).map_err(WorkspaceError::from)
-}
-
-/// The scratch repository of a root whose mission has no source
-/// (`<root>/.sources/scratch.git`), an empty bare repository made on first
-/// use as a mission's mirror is: in a staging directory beside `.sources`
-/// ([`Staged`]), published into it under the mirror's lock
-/// ([`publish_mirror`]). One there laid out as a repository of its own is
-/// kept; a `.sources` that is a link or a file is refused.
-fn scratch_mirror(root: &Path) -> Result<PathBuf, WorkspaceError> {
-    let mirror = mirror_path(root, None)?;
-    if mirror_layout_safe(&mirror) {
-        return Ok(mirror);
+    match source {
+        None => {
+            let mirror = mirror_path(root, None)?;
+            if !mirror_layout_safe(&mirror) {
+                let staged = Staged::new(root, &mirror)?;
+                git(&["init", "--quiet", "--bare", &staged.path.to_string_lossy()])?;
+                publish_mirror(&staged, root, &mirror, None, || true)?;
+            }
+            Ok(mirror)
+        }
+        Some(source) => mission_mirror(root, source).map_err(WorkspaceError::from),
     }
-    let staged = Staged::new(root, &mirror)?;
-    git(&["init", "--quiet", "--bare", &staged.path.to_string_lossy()])?;
-    publish_mirror(&staged, root, &mirror, None, || true)?;
-    Ok(mirror)
 }
 
-/// [`ensure_mirror`] whose clone of a missing mirror is bounded by `timeout`
-/// ([`mission_mirror_within`]): what a collection and a reconciliation of
-/// work returned from a node (AR-5C) use, so a source that does not answer
-/// never stalls them; a mirror already there is used as it is.
 pub(crate) fn ensure_mirror_within(
     root: &Path,
     source: Option<&str>,
     timeout: Duration,
 ) -> Result<PathBuf, WorkspaceError> {
-    let Some(source) = source else {
-        return ensure_mirror(root, None);
-    };
-    mission_mirror_within(root, source, Some(timeout)).map_err(WorkspaceError::from)
+    match source {
+        None => ensure_mirror(root, None),
+        Some(source) => {
+            mission_mirror_within(root, source, Some(timeout)).map_err(WorkspaceError::from)
+        }
+    }
 }
 
-/// [`ensure_mirror`] of a mission's `source`, telling a source that answered
-/// without `refs/heads/main` ([`MainUnread::NoMain`]) from any other
-/// failure: a fork refuses the first by name whatever D6 holds, and may
-/// start from D6's main only on the second (P2-4).
 pub(crate) fn mission_mirror(root: &Path, source: &str) -> Result<PathBuf, MainUnread> {
     mission_mirror_within(root, source, None)
 }
 
-/// [`mission_mirror`], bounded by `timeout` when one is given: the clone
-/// ([`crate::push::git_bounded`]: past it git and everything it started
-/// are killed and reaped, and the clone fails as any clone does) and the
-/// wait for the mirror's lock to publish it ([`lock_exclusive_within`])
-/// share that one bound.
-///
-/// A mirror is used once it is a repository holding `refs/heads/main`.
-/// Otherwise the source is cloned into a staging directory of this call's
-/// own under the root, beside `.sources` and never in it ([`Staged`]),
-/// checked there, and renamed into place ([`publish_mirror`]): a reader
-/// never sees a partial mirror, two callers cloning the same missing
-/// mirror at once never remove or write into each other's work (the one
-/// whose rename loses uses the winner's mirror), and git never writes
-/// through a `.sources` replaced meanwhile. A `.sources` that is a link or
-/// a file is refused before anything is cloned. A clone that fails, or a
-/// source without `refs/heads/main`, removes only its own staging
-/// directory.
 fn mission_mirror_within(
     root: &Path,
     source: &str,
     timeout: Option<Duration>,
 ) -> Result<PathBuf, MainUnread> {
-    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let deadline = timeout.map(|t| Instant::now() + t);
     let mirror = mirror_path(root, Some(source)).map_err(MainUnread::Failed)?;
-    // A source is handed to git only once it is one ([`MissionSource`]):
-    // a source stored before the check is refused here, not run.
-    let source =
-        MissionSource::parse(source).map_err(|error| MainUnread::Failed(unavailable(error)))?;
+    let source = MissionSource::parse(source).map_err(|e| MainUnread::Failed(unavailable(e)))?;
     let source = source.as_str();
     if mirror_ready(&mirror) {
         return Ok(mirror);
     }
     let staged = Staged::new(root, &mirror).map_err(MainUnread::Failed)?;
     let target = staged.path.to_string_lossy().to_string();
-    // A clone of its own (`--no-local`): a source on this host is read as
-    // any other, so the mirror never borrows its objects (no
-    // `objects/info/alternates` copied, no hard links into it).
     let clone = [
         "clone",
         "--quiet",
@@ -2166,26 +1480,18 @@ fn mission_mirror_within(
         source,
         target.as_str(),
     ];
-    let cloned = if let Some(deadline) = deadline {
-        let left = deadline.saturating_duration_since(Instant::now());
-        crate::push::git_bounded(&clone, left)
-            .map(|_| ())
-            .map_err(|unanswered| unavailable(unanswered.to_string()))
-    } else {
-        git(&clone).map(|_| ())
+    let cloned = match deadline {
+        Some(deadline) => {
+            crate::push::git_bounded(&clone, deadline.saturating_duration_since(Instant::now()))
+                .map(|_| ())
+                .map_err(|e| unavailable(e.to_string()))
+        }
+        None => git(&clone).map(|_| ()),
     };
     cloned.map_err(MainUnread::Failed)?;
-    // The mission's branch is its source's `refs/heads/main`, in the clone
-    // as on the source (D6). A source that has none is refused here, and
-    // nothing falls back to its `HEAD`, which is only whichever branch
-    // someone last checked out. The refused clone is never published, so
-    // every later read clones and refuses again rather than writing into a
-    // repository that lacks the mission's branch.
-    if ref_commit(&staged.path, "refs/heads/main").is_none() {
+    if ref_commit(&staged.path, MAIN_REF).is_none() {
         return Err(MainUnread::NoMain(source.to_string()));
     }
-    // Nothing is published that is not laid out as a mirror of its own: a
-    // mirror never ready would be cloned over, again and again.
     if !pinned::mirror_layout_safe_at(&staged.root, staged.name.as_str()) {
         return Err(MainUnread::Failed(unavailable(format!(
             "the clone of {source} is not a repository of its own (a link in it, or borrowed \
@@ -2193,35 +1499,22 @@ fn mission_mirror_within(
         ))));
     }
     publish_mirror(&staged, root, &mirror, deadline, || {
-        ref_commit(&mirror, "refs/heads/main").is_some()
+        ref_commit(&mirror, MAIN_REF).is_some()
     })
     .map_err(MainUnread::Failed)?;
     Ok(mirror)
 }
 
-/// A staging directory of this call's own directly under a root (as its
-/// links resolve, held open: [`pinned::open_canonical_root_dir`]), never
-/// in its `.sources` (`.sources-clone-<mirror's name>.<pid>.<n>`), which a
-/// clone or an init fills before [`publish_mirror`] renames it into
-/// place. Whatever is left of it when dropped is removed through the
-/// root's descriptor ([`pinned::remove_entry_at`]).
 struct Staged {
-    /// The root, held open.
     root: OwnedFd,
-    /// The staging directory's name in the root.
     name: String,
-    /// Its path, for git.
     path: PathBuf,
 }
 
 impl Staged {
-    /// A fresh staging directory for `mirror` under `root` (made when
-    /// missing). A `.sources` there that is no directory of its own (a
-    /// link, wherever it leads, or a file) is refused first: nothing is
-    /// cloned for a place a link holds.
     fn new(root: &Path, mirror: &Path) -> Result<Self, WorkspaceError> {
         let (canonical, root_fd) = pinned::open_canonical_root_dir(root, true)
-            .map_err(|error| unavailable(format!("open the root {}: {error}", root.display())))?;
+            .map_err(|e| unavailable(format!("open the root {}: {e}", root.display())))?;
         if let Err(error) = pinned::open_sources_dir_at(&root_fd, false)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -2231,7 +1524,7 @@ impl Staged {
         let name = fresh_name(&format!(".sources-clone-{mirror_name}"));
         let path = canonical.join(&name);
         rustix::fs::mkdirat(&root_fd, name.as_str(), Mode::from_raw_mode(0o755))
-            .map_err(|error| unavailable(format!("make {}: {error}", path.display())))?;
+            .map_err(|e| unavailable(format!("make {}: {e}", path.display())))?;
         Ok(Self {
             root: root_fd,
             name,
@@ -2246,8 +1539,6 @@ impl Drop for Staged {
     }
 }
 
-/// Why the `.sources` of the root `canonical` was not taken: it is a link
-/// or a file, or it could not be read (`error`).
 fn sources_refused(canonical: &Path, error: &std::io::Error) -> WorkspaceError {
     unavailable(format!(
         "{} is not a directory of its own (a link, or a file): no mirror is made or published \
@@ -2256,18 +1547,6 @@ fn sources_refused(canonical: &Path, error: &std::io::Error) -> WorkspaceError {
     ))
 }
 
-/// Publish the checked `staged` directory as `mirror`, under an exclusive
-/// hold of `mirror`'s own lock ([`mirror_lock_path`], opened never through
-/// a link, [`spawn_host::open_lock_nofollow`]), waited for until
-/// `deadline` when one is given ([`lock_exclusive_within`]), so no two
-/// callers publish, or swap out, that mirror at once, and none does while
-/// a reader holds it ([`MirrorHold`]); another source's mirror is never
-/// waited on. The clone itself ran before, unlocked. Under the lock the
-/// root's `.sources` is made when missing and opened, never through a link
-/// ([`pinned::open_sources_dir_at`]), and every move after acts through
-/// that descriptor ([`publish_pinned`]): a `.sources` that is a link is
-/// refused, and one replaced meanwhile is never written through. What was
-/// moved aside is removed once the lock is released, through it too.
 fn publish_mirror(
     staged: &Staged,
     root: &Path,
@@ -2276,16 +1555,15 @@ fn publish_mirror(
     keeps: impl FnOnce() -> bool,
 ) -> Result<(), WorkspaceError> {
     let lock_path = mirror_lock_path(root, mirror);
-    let unlocked =
-        |error: std::io::Error| unavailable(format!("lock {}: {error}", lock_path.display()));
+    let unlocked = |e: std::io::Error| unavailable(format!("lock {}: {e}", lock_path.display()));
     let lock = spawn_host::open_lock_nofollow(&lock_path).map_err(unlocked)?;
-    let locked = match deadline {
-        Some(deadline) => lock_exclusive_within(&lock, deadline),
+    match deadline {
+        Some(deadline) => lock_within(deadline, || lock.try_lock()),
         None => lock.lock(),
-    };
-    locked.map_err(unlocked)?;
+    }
+    .map_err(unlocked)?;
     let sources = pinned::open_sources_dir_at(&staged.root, true)
-        .map_err(|error| sources_refused(&spawn_host::canonical_root(root), &error))?;
+        .map_err(|e| sources_refused(&spawn_host::canonical_root(root), &e))?;
     let name = mirror.file_name().unwrap_or_default();
     let published = publish_pinned(staged, &sources, name, keeps);
     drop(lock);
@@ -2295,20 +1573,10 @@ fn publish_mirror(
     published.map(|_| ())
 }
 
-/// [`publish_mirror`]'s moves, through descriptors alone: the root's
-/// (`staged.root`) and its `.sources`' (`sources`, opened once). A mirror
-/// `name` there laid out as one of its own
-/// ([`pinned::mirror_layout_safe_at`]), in the `.sources` the root still
-/// names ([`pinned::is_sources_of`]), and holding what `keeps` asks of it,
-/// is kept (`staged` is removed when dropped). Anything else there (no
-/// `refs/heads/main`: a directory a crash or an earlier version left, or a
-/// link) is moved aside, never followed, and the staged directory renamed
-/// in: the name it was moved aside to, for its removal. A rename that
-/// fails puts back what was there.
 fn publish_pinned(
     staged: &Staged,
     sources: &OwnedFd,
-    name: &std::ffi::OsStr,
+    name: &OsStr,
     keeps: impl FnOnce() -> bool,
 ) -> Result<Option<String>, WorkspaceError> {
     let shown = name.to_string_lossy();
@@ -2321,9 +1589,8 @@ fn publish_pinned(
     let broken = fresh_name(&format!(".{shown}.broken"));
     let there = rustix::fs::statat(sources, name, AtFlags::SYMLINK_NOFOLLOW).is_ok();
     if there {
-        rustix::fs::renameat(sources, name, sources, broken.as_str()).map_err(|error| {
-            unavailable(format!("move aside the mirror .sources/{shown}: {error}"))
-        })?;
+        rustix::fs::renameat(sources, name, sources, broken.as_str())
+            .map_err(|e| unavailable(format!("move aside the mirror .sources/{shown}: {e}")))?;
     }
     if let Err(error) = rustix::fs::renameat(&staged.root, staged.name.as_str(), sources, name) {
         let restored = if there {
@@ -2341,33 +1608,15 @@ fn publish_pinned(
     Ok(there.then_some(broken))
 }
 
-/// Whether `mirror` is a repository holding `refs/heads/main`, as a mirror
-/// published by [`mission_mirror_within`] is: laid out as one
-/// ([`mirror_layout_safe`]), and the branch.
 fn mirror_ready(mirror: &Path) -> bool {
-    mirror_layout_safe(mirror) && ref_commit(mirror, "refs/heads/main").is_some()
+    mirror_layout_safe(mirror) && ref_commit(mirror, MAIN_REF).is_some()
 }
 
-/// Whether `mirror` is laid out as a bare repository of its own, read
-/// through descriptors and never through a link
-/// ([`pinned::mirror_layout_safe_at`]): a directory holding a `HEAD` file
-/// and `objects` and `refs` directories, no `objects/info/alternates`
-/// (objects borrowed from elsewhere), and no link anywhere in it. A mirror
-/// in a root's `.sources` is read through that root (as its links resolve)
-/// and its `.sources` opened never through a link
-/// ([`pinned::open_sources_dir_at`]), so a `.sources` that is a link
-/// refuses every mirror under it; a repository anywhere else, through the
-/// directory it is in. Git run on a mirror laid out so reads and writes
-/// only it, never a repository elsewhere a link leads to (no mirror of
-/// this root's).
 fn mirror_layout_safe(mirror: &Path) -> bool {
     let (Some(parent), Some(name)) = (mirror.parent(), mirror.file_name()) else {
         return false;
     };
-    if parent
-        .file_name()
-        .is_some_and(|directory| directory == pinned::SOURCES)
-    {
+    if parent.file_name().is_some_and(|dir| dir == pinned::SOURCES) {
         let Some(root) = parent.parent() else {
             return false;
         };
@@ -2391,48 +1640,33 @@ fn mirror_layout_safe(mirror: &Path) -> bool {
     .is_ok_and(|directory| pinned::mirror_layout_safe_at(&directory, name))
 }
 
-/// The lock of the mirror `mirror` under `root`'s `.sources`:
-/// `<root>/.sources-<mirror's name>.lock`, one per mirror, beside the
-/// directory (never in it, so a clone over the mirror keeps it), in the
-/// root as its links resolve ([`spawn_host::canonical_root`]): every
-/// spelling of one root (through a link to it, or with `..` in it) names
-/// the one lock.
 fn mirror_lock_path(root: &Path, mirror: &Path) -> PathBuf {
     let name = mirror.file_name().unwrap_or_default().to_string_lossy();
     spawn_host::canonical_root(root).join(format!(".sources-{name}.lock"))
 }
 
-/// [`mirror_lock_path`] of `mirror` when it is in a root's `.sources`;
-/// `None` for a repository anywhere else (no mirror this root publishes).
-pub(crate) fn mirror_lock_for(mirror: &Path) -> Option<PathBuf> {
+fn mirror_lock_for(mirror: &Path) -> Option<PathBuf> {
     let directory = mirror.parent()?;
-    if directory.file_name()? != ".sources" {
-        return None;
-    }
-    Some(mirror_lock_path(directory.parent()?, mirror))
+    (directory.file_name()? == ".sources")
+        .then(|| {
+            directory
+                .parent()
+                .map(|root| mirror_lock_path(root, mirror))
+        })
+        .flatten()
 }
 
-/// A shared hold of a mirror's lock ([`mirror_lock_for`]): while it is
-/// held, no publication swaps the mirror out ([`publish_mirror`]), so what
-/// is checked of it is what git then reads and writes. One hold covers
-/// every read and write its holder makes: nothing taking a hold of its own
-/// (a push, a refresh, a publication) runs while one is held, and a helper
-/// run under one is given it (`_held`, `&MirrorHold`).
 pub(crate) struct MirrorHold {
-    /// The lock file, held shared; none for a repository outside a root's
-    /// `.sources`.
     _lock: Option<std::fs::File>,
 }
 
 impl MirrorHold {
-    /// Hold `mirror`'s lock shared, waiting for it until `deadline` when
-    /// one is given ([`lock_shared_within`]), as long as it takes otherwise.
     fn shared(mirror: &Path, deadline: Option<Instant>) -> std::io::Result<Self> {
         let lock = mirror_lock_for(mirror)
             .map(|path| -> std::io::Result<std::fs::File> {
                 let lock = spawn_host::open_lock_nofollow(&path)?;
                 match deadline {
-                    Some(deadline) => lock_shared_within(&lock, deadline)?,
+                    Some(deadline) => lock_within(deadline, || lock.try_lock_shared())?,
                     None => lock.lock_shared()?,
                 }
                 Ok(lock)
@@ -2441,25 +1675,15 @@ impl MirrorHold {
         Ok(Self { _lock: lock })
     }
 
-    /// [`hold_safe_mirror`], `None` for its error.
     fn safe(mirror: &Path) -> Option<Self> {
         hold_safe_mirror(mirror).ok()
     }
 }
 
-/// A hold of `mirror` ([`MirrorHold`]) once it is laid out as a mirror of
-/// its own under the hold ([`mirror_layout_safe`]): its lock held shared
-/// when it is in a root's `.sources` ([`mirror_lock_for`]), and only the
-/// check for a bare repository anywhere else. An error when the lock
-/// cannot be taken (never waived) or the mirror is not one of its own:
-/// nothing is to be read from or run on it.
 pub(crate) fn hold_safe_mirror(mirror: &Path) -> Result<MirrorHold, WorkspaceError> {
     hold_safe(mirror, None)
 }
 
-/// [`hold_safe_mirror`], its lock waited for until `deadline` at most
-/// ([`lock_shared_within`]): a publication holding it past then is an
-/// error, which the caller tries again later, never a wait past its bound.
 pub(crate) fn hold_safe_mirror_within(
     mirror: &Path,
     deadline: Instant,
@@ -2467,10 +1691,9 @@ pub(crate) fn hold_safe_mirror_within(
     hold_safe(mirror, Some(deadline))
 }
 
-/// [`hold_safe_mirror`], bounded by `deadline` when one is given.
 fn hold_safe(mirror: &Path, deadline: Option<Instant>) -> Result<MirrorHold, WorkspaceError> {
     let hold = MirrorHold::shared(mirror, deadline)
-        .map_err(|error| unavailable(format!("hold the mirror {}: {error}", mirror.display())))?;
+        .map_err(|e| unavailable(format!("hold the mirror {}: {e}", mirror.display())))?;
     if !mirror_layout_safe(mirror) {
         return Err(unavailable(format!(
             "{} is not a mirror of its own (a link, in it or at its .sources, borrowed objects, \
@@ -2481,26 +1704,6 @@ fn hold_safe(mirror: &Path, deadline: Option<Instant>) -> Result<MirrorHold, Wor
     Ok(hold)
 }
 
-/// How long a lock wait bounded by a deadline ([`lock_shared_within`],
-/// [`lock_exclusive_within`]) sleeps between two tries.
-const LOCK_RETRY: Duration = Duration::from_millis(10);
-
-/// Lock `file` shared, tried again until `deadline`
-/// ([`std::fs::File::try_lock_shared`]): [`std::io::ErrorKind::TimedOut`]
-/// once it passes with the lock still held exclusively elsewhere.
-fn lock_shared_within(file: &std::fs::File, deadline: Instant) -> std::io::Result<()> {
-    lock_within(deadline, || file.try_lock_shared())
-}
-
-/// Lock `file` exclusively, tried again until `deadline`
-/// ([`std::fs::File::try_lock`]): [`std::io::ErrorKind::TimedOut`] once it
-/// passes with the lock still held elsewhere.
-fn lock_exclusive_within(file: &std::fs::File, deadline: Instant) -> std::io::Result<()> {
-    lock_within(deadline, || file.try_lock())
-}
-
-/// `try_lock` until it takes the lock, sleeping [`LOCK_RETRY`] (at most
-/// what is left) between tries, or until `deadline` passes.
 fn lock_within(
     deadline: Instant,
     try_lock: impl Fn() -> Result<(), std::fs::TryLockError>,
@@ -2522,8 +1725,6 @@ fn lock_within(
     }
 }
 
-/// A fresh name of this call's own: `stem`, the process's id and a count
-/// (`<stem>.<pid>.<n>`).
 fn fresh_name(stem: &str) -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     format!(
@@ -2533,16 +1734,9 @@ fn fresh_name(stem: &str) -> String {
     )
 }
 
-/// Why a mission's mirror could not follow its source's `refs/heads/main`
-/// ([`mission_mirror`], [`refresh`]).
 #[derive(Debug)]
 pub(crate) enum MainUnread {
-    /// The source answered, and has no `refs/heads/main` (the source, as
-    /// named): a refusal by name ([`no_source_main`]), never a reason to
-    /// start from the mirror's last copy of main or from D6's.
     NoMain(String),
-    /// Anything else (an unreachable source, a broken mirror), in the
-    /// failing call's words: the mirror's `main` is then only the last copy.
     Failed(WorkspaceError),
 }
 
@@ -2550,7 +1744,6 @@ impl std::fmt::Display for MainUnread {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoMain(source) => write!(f, "{}", no_source_main(source)),
-            // The call's own words, as a failed refresh always said them.
             Self::Failed(WorkspaceError::Unavailable(text)) => f.write_str(text),
             Self::Failed(refused) => write!(f, "{refused}"),
         }
@@ -2572,24 +1765,14 @@ impl From<MainUnread> for String {
     }
 }
 
-/// Whether `source` lists `refs/heads/main` itself, or an error when it
-/// cannot be read. `ls-remote` matches a pattern against every ref's tail,
-/// so `refs/heads/main` also lists `refs/heads/archive/refs/heads/main`:
-/// only a line whose ref column is exactly `refs/heads/main` is main
-/// (P2-4).
 fn lists_main(source: &str, bound: Option<Duration>) -> Result<bool, WorkspaceError> {
-    let listed = source_git(
-        &["ls-remote", "--heads", "--", source, "refs/heads/main"],
-        bound,
-    )?;
+    let listed = source_git(&["ls-remote", "--heads", "--", source, MAIN_REF], bound)?;
     Ok(listed.lines().any(|line| {
         line.split_once('\t')
-            .is_some_and(|(_, name)| name == "refs/heads/main")
+            .is_some_and(|(_, name)| name == MAIN_REF)
     }))
 }
 
-/// The refusal of a source that has no `refs/heads/main` (D6): a mission's
-/// branch is its source's main, never its `HEAD`.
 fn no_source_main(source: &str) -> WorkspaceError {
     unavailable(format!(
         "the source {source} has no refs/heads/main: a mission's branch is its source's main, \
@@ -2597,66 +1780,10 @@ fn no_source_main(source: &str) -> WorkspaceError {
     ))
 }
 
-/// Queue a push of each `(agent, source)` branch that this host's mirror
-/// of a source receiving branches holds, on `pusher_of(source)`. A branch
-/// the source already has is pushed as a no-op; one it lacks, or has
-/// behind, is published. A source that is not there now ([`host_directory`])
-/// is queued too: this runs once, so a source left out here would stay
-/// without its branches until the next restart, and the pusher retries a
-/// failed push, at most every five minutes, until the source is back.
-/// Returns how many were queued.
-fn republish(
-    root: &Path,
-    agents: &[(String, Option<String>)],
-    pusher_of: impl Fn(&str) -> Arc<Pusher>,
-) -> usize {
-    let mut queued = 0;
-    for (agent, source) in agents {
-        let Some(source) = source.as_deref().filter(|source| host_directory(source)) else {
-            continue;
-        };
-        let mirror = root.join(".sources").join(mirror_name(source));
-        if MirrorHold::safe(&mirror).is_some_and(|_hold| has_branch(&mirror, agent)) {
-            pusher_of(source).mark(&mirror, source, agent);
-            queued += 1;
-        }
-    }
-    queued
-}
-
-/// Push `agent`'s branch from `mirror` to `source` now, through the
-/// process's pusher for `source` ([`Pusher::push_now`]): what a one-shot
-/// store changed (a set-aside, a merge of main) is published before its
-/// caller goes on. A source that is a local path but not there now still
-/// counts ([`host_directory`]): its push fails at once and the pusher
-/// queues it, retrying until the source is back. `None`: `source` is not a
-/// local target that ever receives branches (a remote URL).
 pub(crate) fn publish(mirror: &Path, source: &str, agent: &str) -> Option<Pushed> {
-    publish_with(&crate::push::shared(source), mirror, source, agent)
+    host_directory(source).then(|| crate::push::shared(source).push_now(mirror, source, agent))
 }
 
-/// [`publish`] on `pusher`.
-pub(crate) fn publish_with(
-    pusher: &Pusher,
-    mirror: &Path,
-    source: &str,
-    agent: &str,
-) -> Option<Pushed> {
-    host_directory(source).then(|| pusher.push_now(mirror, source, agent))
-}
-
-/// Push `agent`'s branch from this host's mirror again when its head is
-/// `recorded`, the agent's latest recorded checkpoint, which the source
-/// lacks: a push queued in a process that died before it was made (a merge
-/// of main's, whose record is in the log) would otherwise leave the
-/// integrator judging the task `stale` on every pass, forever (issue #8). A
-/// head past the record is not pushed: its own record is due, and its push
-/// with it. `None`: nothing was pushed (another head, no branch, a source
-/// that receives none, a mirror that is not one of its own).
-///
-/// The head is read, and `recorded` itself pushed (never the branch's
-/// name, which may move meanwhile), without force, under one hold of the
-/// mirror ([`MirrorHold::safe`], [`crate::push::push_commit_held`]).
 pub(crate) fn push_recorded(
     mirror: &Path,
     source: &str,
@@ -2668,49 +1795,21 @@ pub(crate) fn push_recorded(
     }
     let hold = MirrorHold::safe(mirror)?;
     let head = ref_commit(mirror, &format!("refs/heads/{agent}"))?;
-    if head != recorded {
-        return None;
-    }
-    Some(crate::push::push_commit_held(
-        &hold, mirror, source, &head, agent,
-    ))
+    (head == recorded).then(|| crate::push::push_commit_held(&hold, mirror, source, &head, agent))
 }
 
-/// Bring a mirror's `main` up to its source's `refs/heads/main`. The source
-/// branch is explicit everywhere (fork, merge, landing, refresh): remote
-/// `HEAD` is a default that may name another branch, and following it put a
-/// topic branch where main was. A source that cannot be reached leaves the
-/// mirror as it was, and says so: the mirror's `main` is then only the last
-/// copy, not the source's main. A workspace may start from it; the
-/// integrator may not judge or halt by it. A source that answered without
-/// `refs/heads/main` is [`MainUnread::NoMain`], told apart here, once: a
-/// second probe could find the source gone and lose it (P2-4). Something
-/// at `mirror` that is not laid out as a mirror of its own (a link, or one
-/// inside it, or borrowed objects: [`mirror_layout_safe`]) is refused
-/// before git runs, so nothing is fetched into a repository a link leads
-/// to. The check and the fetch run under a shared hold of the mirror's
-/// lock ([`MirrorHold`]), so no publication swaps it between them; a lock
-/// that cannot be taken fails the refresh before git runs.
 pub(crate) fn refresh(mirror: &Path, source: &str) -> Result<(), MainUnread> {
-    refresh_and(mirror, source, |_| Ok(()), None)
+    refresh_and(mirror, source, || Ok(()), None)
 }
 
-/// [`refresh`] with every source-facing git call bounded by `timeout`
-/// (the controller's dispatch path): a hung or unreachable source must not
-/// freeze `Integrator::pass` or starve the redispatch backoff.
 pub(crate) fn refresh_bounded(
     mirror: &Path,
     source: &str,
     timeout: Duration,
 ) -> Result<(), MainUnread> {
-    refresh_and(mirror, source, |_| Ok(()), Some(timeout))
+    refresh_and(mirror, source, || Ok(()), Some(timeout))
 }
 
-/// [`refresh`], then the commit `git_ref` names in the mirror, read under
-/// the same hold of it as the fetch: no publication swaps the mirror
-/// between the fetch and the read, so the commit is the one fetched (a
-/// mission's main, which may halt it). A refresh that failed reads
-/// nothing.
 pub(crate) fn refresh_ref(
     mirror: &Path,
     source: &str,
@@ -2719,29 +1818,23 @@ pub(crate) fn refresh_ref(
     refresh_and(
         mirror,
         source,
-        |path| git(&["--git-dir", path, "rev-parse", git_ref]).map_err(MainUnread::Failed),
+        || git_dir(mirror, &["rev-parse", git_ref], None).map_err(MainUnread::Failed),
         None,
     )
     .map_err(WorkspaceError::from)
 }
 
-/// [`refresh`], then `read` (given the mirror's path) under the same hold.
-/// `bound` bounds the source fetch and the no-main probe; local reads in
-/// `read` stay unbounded.
 fn refresh_and<T>(
     mirror: &Path,
     source: &str,
-    read: impl FnOnce(&str) -> Result<T, MainUnread>,
+    read: impl FnOnce() -> Result<T, MainUnread>,
     bound: Option<Duration>,
 ) -> Result<T, MainUnread> {
     let path = mirror.to_string_lossy();
-    MissionSource::parse(source).map_err(|error| {
-        MainUnread::Failed(unavailable(format!("not refreshing {path}: {error}")))
-    })?;
-    let _hold = MirrorHold::shared(mirror, None).map_err(|error| {
-        MainUnread::Failed(unavailable(format!(
-            "not refreshing {path}: its lock: {error}"
-        )))
+    MissionSource::parse(source)
+        .map_err(|e| MainUnread::Failed(unavailable(format!("not refreshing {path}: {e}"))))?;
+    let _hold = MirrorHold::shared(mirror, None).map_err(|e| {
+        MainUnread::Failed(unavailable(format!("not refreshing {path}: its lock: {e}")))
     })?;
     if std::fs::symlink_metadata(mirror).is_ok() && !mirror_layout_safe(mirror) {
         return Err(MainUnread::Failed(unavailable(format!(
@@ -2749,10 +1842,9 @@ fn refresh_and<T>(
              objects or refs of its own)"
         ))));
     }
-    if let Err(error) = source_git(
+    if let Err(error) = git_dir(
+        mirror,
         &[
-            "--git-dir",
-            &path,
             "fetch",
             "--quiet",
             "--",
@@ -2761,9 +1853,6 @@ fn refresh_and<T>(
         ],
         bound,
     ) {
-        // A source that has no `refs/heads/main` is refused by name, as at
-        // the clone; anything else (an unreachable source, a broken mirror)
-        // keeps git's own words.
         if matches!(lists_main(source, bound), Ok(false)) {
             return Err(MainUnread::NoMain(source.to_string()));
         }
@@ -2771,117 +1860,82 @@ fn refresh_and<T>(
             "could not refresh {path} from {source}: {error}"
         ))));
     }
-    read(&path)
+    read()
 }
 
-/// The commit a ref of a bare repository points at, if it exists.
 pub(crate) fn ref_commit(repo: &Path, reference: &str) -> Option<String> {
-    git(&[
-        "--git-dir",
-        &repo.to_string_lossy(),
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        &format!("{reference}^{{commit}}"),
-    ])
+    git_dir(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{reference}^{{commit}}"),
+        ],
+        None,
+    )
     .ok()
 }
 
-/// The text of `path` at `main` of the bare repository `mirror`, read
-/// through the controller's git (never a checkout on this host): `None`
-/// when main holds no file there. `path` is relative to the repository's
-/// root, as a mission's mirror-backed backlog and registry name theirs.
-/// The mirror is held and checked first ([`hold_safe_mirror`]: laid out as
-/// a mirror of its own, no link, no borrowed objects), and the blob read is
-/// the one object the single listing of main named, never main looked up
-/// again.
 pub(crate) fn main_blob(mirror: &Path, path: &str) -> Result<Option<String>, String> {
-    let _hold = hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
-    let repo = mirror.to_string_lossy();
-    let Some((_, oid)) = main_listed_blobs(&repo, path)?
+    let _hold = hold_safe_mirror(mirror).se()?;
+    let Some((_, oid)) = main_listed_blobs(mirror, path)?
         .into_iter()
         .find(|(named, _)| named == path)
     else {
         return Ok(None);
     };
-    blob_text(&repo, &oid).map(Some)
+    git_dir(mirror, &["cat-file", "blob", &oid], None)
+        .se()
+        .map(Some)
 }
 
-/// Every file directly in `directory` at `main` of the bare repository
-/// `mirror` whose name ends with `suffix`, as `(path, text)` by path, read
-/// through the controller's git, under one hold of the checked mirror
-/// ([`main_blob`]), each blob by the object id main's one listing named. A
-/// directory main does not hold has none.
 pub(crate) fn main_blobs(
     mirror: &Path,
     directory: &str,
     suffix: &str,
 ) -> Result<Vec<(String, String)>, String> {
-    let _hold = hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
-    let repo = mirror.to_string_lossy();
+    let _hold = hold_safe_mirror(mirror).se()?;
     let inside = format!("{}/", directory.trim_end_matches('/'));
-    let mut blobs: Vec<(String, String)> = main_listed_blobs(&repo, &inside)?
+    let mut blobs: Vec<(String, String)> = main_listed_blobs(mirror, &inside)?
         .into_iter()
         .filter(|(path, _)| path.ends_with(suffix))
         .collect();
     blobs.sort_unstable();
     blobs
         .into_iter()
-        .map(|(path, oid)| blob_text(&repo, &oid).map(|text| (path, text)))
+        .map(|(path, oid)| {
+            git_dir(mirror, &["cat-file", "blob", &oid], None)
+                .se()
+                .map(|t| (path, t))
+        })
         .collect()
 }
 
-/// The blobs `git ls-tree -z` lists at main for `spec` in `repo`, as
-/// `(path, object id)`: trees and submodules are left out, and an entry
-/// whose object id is not hexadecimal is refused.
-fn main_listed_blobs(repo: &str, spec: &str) -> Result<Vec<(String, String)>, String> {
-    let listed = git(&["--git-dir", repo, "ls-tree", "-z", MAIN_REF, spec])
-        .map_err(|error| error.to_string())?;
+fn main_listed_blobs(mirror: &Path, spec: &str) -> Result<Vec<(String, String)>, String> {
+    let listed = git_dir(mirror, &["ls-tree", "-z", MAIN_REF, spec], None).se()?;
     let mut blobs = Vec::new();
-    for (meta, path) in listed
-        .split('\0')
-        .filter_map(|entry| entry.split_once('\t'))
-    {
+    for (meta, path) in listed.split('\0').filter_map(|e| e.split_once('\t')) {
         let mut fields = meta.split_whitespace();
         if fields.nth(1) != Some("blob") {
             continue;
         }
         let oid = fields.next().unwrap_or_default();
-        if oid.is_empty() || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(format!("main of {repo} lists {path} with no object id"));
+        if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "main of {} lists {path} with no object id",
+                mirror.display()
+            ));
         }
         blobs.push((path.to_string(), oid.to_string()));
     }
     Ok(blobs)
 }
 
-/// The text of blob `oid` of `repo`.
-fn blob_text(repo: &str, oid: &str) -> Result<String, String> {
-    git(&["--git-dir", repo, "cat-file", "blob", oid]).map_err(|error| error.to_string())
-}
-
-/// The branch a mirror-backed read takes its files from.
-const MAIN_REF: &str = "refs/heads/main";
-
-/// Whether a bare repository already has a branch.
 fn has_branch(repo: &Path, branch: &str) -> bool {
     ref_commit(repo, &format!("refs/heads/{branch}")).is_some()
 }
 
-/// Whether agents' branches are published to `source` (`spawn/<agent>`,
-/// for the integrator to land): only a directory on this host. A remote may
-/// be public, and every agent commit would leave the host.
-pub(crate) fn receives_branches(source: &str) -> bool {
-    let path = Path::new(source);
-    !source.contains("://") && path.is_absolute() && path.is_dir()
-}
-
-/// The commit the source's `spawn/<agent>` names, read into the mirror
-/// `repo` at `refs/heads/spawn/<agent>` (where a clone of the source holds
-/// it) within [`crate::push::REMOTE_RETURN_PROBE_TIMEOUT`] per read (a
-/// fetch that timed out is not followed by an `ls-remote`; both read
-/// through the mirror): `None` when the source has no such branch (none of
-/// its refs is exactly it); an error when it could not be read.
 fn fetch_published(
     repo: &Path,
     source: &str,
@@ -2892,7 +1946,7 @@ fn fetch_published(
     let path = repo.to_string_lossy().to_string();
     let timeout = crate::push::REMOTE_RETURN_PROBE_TIMEOUT;
     let wanted = format!("+{branch}:{branch}");
-    let fetched = crate::push::git_bounded(
+    if let Err(error) = crate::push::git_bounded(
         &[
             "--git-dir",
             &path,
@@ -2904,15 +1958,13 @@ fn fetch_published(
             &wanted,
         ],
         timeout,
-    );
-    if let Err(error) = fetched {
+    ) {
         let unread = || {
             unavailable(format!(
                 "read spawn/{agent} of {}: {error}",
                 source.as_str()
             ))
         };
-        // A source that did not answer the fetch is not asked again.
         if matches!(error, crate::push::Unanswered::TimedOut(_)) {
             return Err(unread());
         }
@@ -2931,15 +1983,13 @@ fn fetch_published(
         .map_err(|listing| unavailable(format!("{}; {listing}", unread())))?;
         let named = listed
             .lines()
-            .filter_map(|line| line.split_once('\t'))
+            .filter_map(|l| l.split_once('\t'))
             .any(|(_, name)| name.trim_end() == branch);
         return if named { Err(unread()) } else { Ok(None) };
     }
     Ok(ref_commit(repo, &branch))
 }
 
-/// Whether `ancestor` is an ancestor of `of` (or it) in the mirror `repo`:
-/// `false` when git says no or cannot tell (a commit the mirror lacks).
 fn mirror_is_ancestor(repo: &Path, ancestor: &str, of: &str) -> bool {
     controller_git()
         .arg("--git-dir")
@@ -2948,71 +1998,29 @@ fn mirror_is_ancestor(repo: &Path, ancestor: &str, of: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .is_ok_and(|s| s.success())
 }
 
-/// Whether `source` is the kind that receives branches, there now or not:
-/// a path on this host that is a directory or, for now, nothing (a volume
-/// not mounted, a directory being moved). Its branches are still owed: a
-/// push queued for it fails and is retried with the pusher's growing pause
-/// until the source is back ([`crate::push`]).
 fn host_directory(source: &str) -> bool {
     let path = Path::new(source);
     !source.contains("://") && path.is_absolute() && (path.is_dir() || !path.exists())
 }
 
-/// How long a take-back that failed to read its source marks the source
-/// unreadable for `source_away` ([`source_readable`]): a failing take-back
-/// is tried every pass, so the mark stays while it fails.
-const TAKE_BACK_MARK: Duration = Duration::from_mins(2);
-
-/// When a take-back from what was published last failed, by source
-/// (objective 205 R5): what `source_away` reads beside `ls-remote`, which
-/// lists a ref the source cannot send. Cleared by a take-back that gets
-/// through or reads nothing published.
 static TAKE_BACK_FAILED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 
-fn take_back_failed(source: &str, failed: bool) {
-    let mut marks = TAKE_BACK_FAILED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let marks = marks.get_or_insert_with(HashMap::new);
-    if failed {
-        marks.insert(source.to_string(), Instant::now());
-    } else {
-        marks.remove(source);
-    }
-}
-
-/// Whether a take-back from `source` failed in the last [`TAKE_BACK_MARK`].
-fn take_back_failing(source: &str) -> bool {
-    TAKE_BACK_FAILED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .and_then(|marks| marks.get(source))
-        .is_some_and(|at| at.elapsed() < TAKE_BACK_MARK)
-}
-
-/// Whether a mission source on this host is there for its agents' branches
-/// (`source_away`, objective 205 R5): a directory, one git can read (`git
-/// ls-remote --heads`), and no take-back from it failed in the last
-/// [`TAKE_BACK_MARK`]. An empty directory, a plain one, or a source whose
-/// published ref cannot be fetched is away: a branch gone from its mirror
-/// cannot be taken back from it, and its checkpoint waits.
 pub(crate) fn source_readable(source: &str) -> bool {
     Path::new(source).is_dir()
         && git(&["ls-remote", "--heads", "--", source]).is_ok()
-        && !take_back_failing(source)
+        && lock_unpoison(&TAKE_BACK_FAILED)
+            .as_ref()
+            .and_then(|marks| marks.get(source))
+            .is_none_or(|at| at.elapsed() >= TAKE_BACK_MARK)
 }
 
-/// Whether `source` is a path on this host, there now or not: the kind
-/// whose mirror's branches are published to it.
 fn on_this_host(source: &str) -> bool {
     !source.contains("://") && Path::new(source).is_absolute()
 }
 
-/// The text of a workspace error, without its kind.
 fn error_text(error: &WorkspaceError) -> String {
     match error {
         WorkspaceError::Unavailable(text) => text.clone(),
@@ -3020,18 +2028,6 @@ fn error_text(error: &WorkspaceError) -> String {
     }
 }
 
-/// Take `agent`'s branch, gone from `mirror`, back from what this host
-/// published to `source` (objective 205): the source's `spawn/<agent>`,
-/// listed with `ls-remote`, fetched into a private ref
-/// (`refs/spawn-restore/<agent>`, removed after) and made the branch only
-/// while the branch is still absent (`update-ref` with the empty old value),
-/// so an existing branch is never moved. `Some`: the head taken back.
-/// `None`: the source was read and holds nothing published, or the branch
-/// is there now (made meanwhile, or a ref that names no commit: the store's
-/// own rule refuses it). A source that cannot be read (`ls-remote` fails,
-/// the fetch fails, the ref is missing after it) is an error: publishing a
-/// branch that does not descend from what was pushed is worse than a
-/// delayed checkpoint (R5).
 pub(crate) fn restore_published(
     mirror: &Path,
     source: &str,
@@ -3040,30 +2036,20 @@ pub(crate) fn restore_published(
     let source = MissionSource::parse(source).map_err(unavailable)?;
     let source = source.as_str();
     let remote = pushed_ref(agent);
-    let path = mirror.to_string_lossy().to_string();
-    // Taken back into only while it is a mirror of its own, held so no
-    // publication swaps it meanwhile ([`MirrorHold::safe`]).
     let Some(_hold) = MirrorHold::safe(mirror) else {
         return Err(unavailable(format!(
             "the mirror {} is not a mirror of its own: not taken back into",
             mirror.display()
         )));
     };
-    // A fixed first line for each step, git's own lines after it: git's
-    // processes write their errors in no set order, and a failing commit is
-    // logged by its first line (`spawn_core::bridge::failure_key`).
     let step = |what: String| {
-        move |error: WorkspaceError| unavailable(format!("{what} failed:\n{}", error_text(&error)))
+        move |e: WorkspaceError| unavailable(format!("{what} failed:\n{}", error_text(&e)))
     };
-    let listed = git(&[
-        "--git-dir",
-        &path,
-        "ls-remote",
-        "--refs",
-        "--",
-        source,
-        &remote,
-    ])
+    let listed = git_dir(
+        mirror,
+        &["ls-remote", "--refs", "--", source, &remote],
+        None,
+    )
     .map_err(step(format!("listing {remote} in {source}")))?;
     if !listed
         .lines()
@@ -3073,56 +2059,45 @@ pub(crate) fn restore_published(
     }
     let private = format!("refs/spawn-restore/{agent}");
     let branch = format!("refs/heads/{agent}");
-    let restored = git(&[
-        "--git-dir",
-        &path,
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--",
-        source,
-        &format!("{remote}:{private}"),
-    ])
+    let restored = git_dir(
+        mirror,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--",
+            source,
+            &format!("{remote}:{private}"),
+        ],
+        None,
+    )
     .map_err(step(format!("fetching {remote} from {source}")))
     .and_then(|_| {
         ref_commit(mirror, &private).ok_or_else(|| {
             unavailable(format!(
-                "{source}'s {remote} is not in {path} after the fetch"
+                "{source}'s {remote} is not in {} after the fetch",
+                mirror.display()
             ))
         })
     })
     .and_then(
-        |head| match git(&["--git-dir", &path, "update-ref", &branch, &head, ""]) {
+        |head| match git_dir(mirror, &["update-ref", &branch, &head, ""], None) {
             Ok(_) => Ok(Some(head)),
-            Err(error) => {
-                let there = git(&[
-                    "--git-dir",
-                    &path,
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &branch,
-                ]);
-                if there.is_ok() { Ok(None) } else { Err(error) }
+            Err(_)
+                if git_dir(mirror, &["rev-parse", "--verify", "--quiet", &branch], None)
+                    .is_ok() =>
+            {
+                Ok(None)
             }
+            Err(error) => Err(error),
         },
     );
     if !is_protected_task_ref(&private) {
-        let _ = git(&["--git-dir", &path, "update-ref", "-d", &private]);
+        let _ = git_dir(mirror, &["update-ref", "-d", &private], None);
     }
     restored
 }
 
-/// What `routed`'s store does for [`MissionWorkspaces::commit`], with no
-/// database: the commit, asked under the branch's lock to take a gone
-/// branch back from what this host published (R6: whether the branch is
-/// there is read under the lock, never before it). For a mission's mirror
-/// whose source is a path on this host, the take-back first checks the
-/// source is a directory, then [`restore_published`]; an error of either is
-/// the commit's ("take <agent> back from what was published: ..."), the
-/// branch is not made, the checkpoint stays due, and the source reads as
-/// away ([`source_readable`]). The store's result is then read as a
-/// take-back's ([`taken_back`]).
 fn commit_routed(
     routed: &Routed,
     workspace: &WorkspaceId,
@@ -3142,30 +2117,30 @@ fn commit_routed(
         } else {
             Err(unavailable("the source is not a directory now".to_string()))
         };
-        take_back_failed(source, restored.is_err());
-        let head = restored.map_err(|error| {
+        {
+            let mut guard = lock_unpoison(&TAKE_BACK_FAILED);
+            let marks = guard.get_or_insert_with(HashMap::new);
+            if restored.is_err() {
+                marks.insert(source.clone(), Instant::now());
+            } else {
+                marks.remove(source);
+            }
+        }
+        let head = restored.map_err(|e| {
             unavailable(format!(
                 "take {agent} back from what was published: {}",
-                error_text(&error)
+                error_text(&e)
             ))
         })?;
         if head.is_some() {
-            let d6 = routed.store.d6_workspace();
-            spawn_host::GitBorderAdapter::new()
-                .import_bare_repo(
-                    d6.store(),
-                    d6.ledger().as_ref(),
-                    d6.project_name(),
-                    repo,
-                    "take-back",
-                )
-                .map_err(|error| {
-                    unavailable(format!("import restored {agent} into D6: {error}"))
-                })?;
+            import_bare_into_d6(
+                routed.store.d6_workspace(),
+                repo,
+                "take-back",
+                format_args!("import restored {agent} into D6"),
+            )?;
         }
-        *taken
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = head;
+        *lock_unpoison(&taken) = head;
         Ok(())
     };
     #[cfg(test)]
@@ -3173,21 +2148,13 @@ fn commit_routed(
     let commit = routed
         .store
         .commit_or_take_back(workspace, message, &take_back)?;
-    let taken = taken
+    let Some(head) = taken
         .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    taken_back(commit, taken)
-}
-
-/// The store's commit after a take-back that made the branch at `taken`
-/// (R3): a new commit is [`Commit::Recreated`] on the published head;
-/// nothing new is `Recreated` at the published head itself (commit and
-/// parent the same). No take-back: the store's result as it is.
-fn taken_back(commit: Commit, taken: Option<String>) -> Result<Commit, WorkspaceError> {
-    let Some(head) = taken else {
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    else {
         return Ok(commit);
     };
-    let head = CommitId::new(head).map_err(|error| unavailable(error.to_string()))?;
+    let head = CommitId::new(head).map_err(|e| unavailable(e.to_string()))?;
     Ok(match commit {
         Commit::Created(commit) => Commit::Recreated {
             commit,
@@ -3201,10 +2168,6 @@ fn taken_back(commit: Commit, taken: Option<String>) -> Result<Commit, Workspace
     })
 }
 
-/// The source's `spawn/<agent>` (what this host's pusher published), fetched
-/// into the mirror as `tracking` for the integrator, or `None` when the
-/// source has none (a `tracking` left from an earlier fetch is then
-/// removed). An unreachable source is an error.
 pub(crate) fn fetch_pushed_into(
     mirror: &Path,
     source: &str,
@@ -3214,9 +2177,6 @@ pub(crate) fn fetch_pushed_into(
     fetch_pushed_into_with(mirror, source, agent, tracking, None)
 }
 
-/// [`fetch_pushed_into`] with the source `ls-remote` and fetch bounded by
-/// `timeout` (the controller dispatch path), so a hung source cannot freeze
-/// the dispatch pass.
 pub(crate) fn fetch_pushed_into_bounded(
     mirror: &Path,
     source: &str,
@@ -3237,25 +2197,15 @@ fn fetch_pushed_into_with(
     let source = MissionSource::parse(source).map_err(unavailable)?;
     let source = source.as_str();
     let remote = pushed_ref(agent);
-    let path = mirror.to_string_lossy().to_string();
-    // Fetched into only while it is a mirror of its own, held so no
-    // publication swaps it meanwhile ([`MirrorHold::safe`]).
     let Some(_hold) = MirrorHold::safe(mirror) else {
         return Err(unavailable(format!(
             "the mirror {} is not a mirror of its own: not fetched into",
             mirror.display()
         )));
     };
-    let listed = source_git(
-        &[
-            "--git-dir",
-            &path,
-            "ls-remote",
-            "--refs",
-            "--",
-            source,
-            &remote,
-        ],
+    let listed = git_dir(
+        mirror,
+        &["ls-remote", "--refs", "--", source, &remote],
         bound,
     )?;
     if !listed
@@ -3266,14 +2216,13 @@ fn fetch_pushed_into_with(
             && !tracking.starts_with("refs/spawn/workers/")
             && ref_commit(mirror, tracking).is_some()
         {
-            let _ = git(&["--git-dir", &path, "update-ref", "-d", tracking]);
+            let _ = git_dir(mirror, &["update-ref", "-d", tracking], None);
         }
         return Ok(None);
     }
-    source_git(
+    git_dir(
+        mirror,
         &[
-            "--git-dir",
-            &path,
             "fetch",
             "--quiet",
             "--",
@@ -3285,7 +2234,6 @@ fn fetch_pushed_into_with(
     Ok(ref_commit(mirror, tracking))
 }
 
-/// Whether `ref_name` is a protected per-task durable ref (`refs/spawn/tasks/<id>/*`).
 pub(crate) fn is_protected_task_ref(ref_name: &str) -> bool {
     ref_name.starts_with("refs/spawn/tasks/")
 }
@@ -3302,45 +2250,29 @@ impl WorkspaceStore for MissionWorkspaces {
     ) -> Result<Branch, WorkspaceError> {
         let routed = self.route(branch.as_str())?;
         let Some((repo, source)) = routed.mirror.clone() else {
-            // Mirror-less routes are the default store built over
-            // `SPAWN_GIT_REPO` (and a source-less mission's scratch store).
-            // The default repository is the D6 project itself and has no
-            // mirror import of its own: hydrate it once, when this project
-            // has no D6 main, so the branch forks the repository's real base
-            // tree rather than the empty seed (j05 bb030).
             if !Self::d6_has_main(&routed) {
-                Self::bootstrap_named_project_repo(&routed.store)?;
+                let d6 = routed.store.d6_workspace();
+                let repo = Path::new(d6.project_name());
+                if spawn_host::GitBorderAdapter::new().is_importable_bare_repo(repo) {
+                    import_bare_into_d6(
+                        d6,
+                        repo,
+                        "default repository",
+                        format_args!(
+                            "import the default repository {} into D6 project {}",
+                            repo.display(),
+                            d6.project_name()
+                        ),
+                    )?;
+                }
             }
             return routed.store.ensure_branch(branch, from);
         };
-        // A branch the mirror already has is an existing D6 branch too:
-        // nothing about it changes here, and its checkpoint pushes are the
-        // ones that matter (a lost push is re-published just below, and
-        // re-queued at a restart: `republish`). Only a branch born now needs
-        // the source's history imported, so the all-ref import no longer
-        // runs on every mount and start of every existing worker.
-        // Read only while the mirror is one of its own, held so no
-        // publication swaps it meanwhile ([`MirrorHold::safe`]): a link, or
-        // a broken mirror, is no word on the branch, and the fork below
-        // clones it over ([`mission_mirror`]). The hold ends before that.
         let existing =
             MirrorHold::safe(&repo).is_some_and(|_hold| has_branch(&repo, branch.as_str()));
-        // D6 knows a source's history only once it is imported: the mirror
-        // is the border, and a new branch starts from the main the source
-        // has now, even when D6's gate-owned `main` is behind it. The
-        // mirror is cloned/refreshed only here, for a branch born now; an
-        // unreachable source never fails a fork D6 can serve, and the
-        // failure is said because the source's newest commits were not
-        // available to it.
         let source_main = if existing {
             None
         } else {
-            // A source that answered without `refs/heads/main` is refused by
-            // name, at the clone and at the refresh alike, whatever D6 holds
-            // (P2-4): neither the mirror's last main nor D6's is the
-            // source's, and a fork from either would hide that the source
-            // lost its branch. Any other failure keeps D5's "retry later":
-            // an unreachable source never fails a fork D6 can serve.
             match mission_mirror(&self.root, &source) {
                 Ok(repo) => {
                     match refresh(&repo, &source) {
@@ -3348,11 +2280,13 @@ impl WorkspaceStore for MissionWorkspaces {
                         Err(unread @ MainUnread::NoMain(_)) => return Err(unread.into()),
                         Err(unread) => eprintln!("sources: {unread}"),
                     }
-                    // A history this root cannot import (a published
-                    // checkpoint whose CAS envelope the root lacks) fails
-                    // the fork here, by name: D6 must never answer a branch
-                    // whose mount would then fail (P1-2).
-                    Self::import_source(&routed, &repo, &source)?
+                    let Some(hold) = MirrorHold::safe(&repo) else {
+                        return Err(unavailable(format!(
+                            "the mission mirror {} is not a mirror of its own: not imported",
+                            repo.display()
+                        )));
+                    };
+                    Self::import_source_held(&hold, &routed, &repo, &source)?
                 }
                 Err(MainUnread::Failed(error)) if Self::d6_has_main(&routed) => {
                     eprintln!("sources: {error}; starting from D6's main");
@@ -3361,16 +2295,10 @@ impl WorkspaceStore for MissionWorkspaces {
                 Err(unread) => return Err(unread.into()),
             }
         };
-        let from = from.or(source_main.as_deref());
-        let made = routed.store.ensure_branch(branch, from)?;
-        // A new branch publishes its fork point; an existing one is pushed
-        // again (a lost push is also re-queued at a restart: `republish`).
-        // Publication never fails the branch: it is durable in D6, and a
-        // missing source is retried from the D6 head.
-        if let Err(error) = self.publish_branch(&routed, &repo, &source, branch.as_str()) {
-            eprintln!("sources: {error}");
-            Self::retry_export_in_background(&self.root, &routed, &repo, &source, branch.as_str());
-        }
+        let made = routed
+            .store
+            .ensure_branch(branch, from.or(source_main.as_deref()))?;
+        self.publish_or_retry(&routed, &repo, &source, branch.as_str());
         Ok(made)
     }
 
@@ -3378,47 +2306,23 @@ impl WorkspaceStore for MissionWorkspaces {
         self.mount_when(branch, &|| Ok(()))
     }
 
-    /// The routed store's mount.
     fn mount_when(
         &self,
         branch: &BranchName,
         ready: &dyn Fn() -> Result<(), String>,
     ) -> Result<WorkspaceId, WorkspaceError> {
-        let routed = self.route(branch.as_str())?;
-        let workspace = routed.store.mount_when(branch, ready)?;
-        Ok(workspace)
+        self.route(branch.as_str())?.store.mount_when(branch, ready)
     }
 
-    /// Every mission's store keeps its workspaces under the one root, so
-    /// the default store names any of them; nothing is routed.
     fn canonical(&self, workspace: &WorkspaceId) -> WorkspaceId {
         self.default.canonical(workspace)
     }
 
-    /// The routed store's commit ([`commit_routed`]: a branch gone from a
-    /// mission's mirror is taken back from what this host published first).
-    /// A new commit is published, and so is a branch made again (objective
-    /// 205): on main or with no parent, a source that still holds an older
-    /// `spawn/<agent>` refuses its push as a rewrite, which the pusher
-    /// reports and never forces.
     fn commit(&self, workspace: &WorkspaceId, message: &str) -> Result<Commit, WorkspaceError> {
         let routed = self.route(workspace.sandbox())?;
         let commit = commit_routed(&routed, workspace, message)?;
-        // The D6 checkpoint is durable now: the commit stands even when
-        // its export to the mirror (a locked ref, a full disk) fails. The
-        // failure is said and retried from the D6 head in the background;
-        // every later checkpoint exports its own head anyway.
-        if let Some((repo, source)) = &routed.mirror
-            && let Err(error) = self.publish_branch(&routed, repo, source, workspace.sandbox())
-        {
-            eprintln!("sources: {error}");
-            Self::retry_export_in_background(
-                &self.root,
-                &routed,
-                repo,
-                source,
-                workspace.sandbox(),
-            );
+        if let Some((repo, source)) = &routed.mirror {
+            self.publish_or_retry(&routed, repo, source, workspace.sandbox());
         }
         Ok(commit)
     }
@@ -3427,7 +2331,6 @@ impl WorkspaceStore for MissionWorkspaces {
         self.unmount_when(workspace, &|| Ok(()))
     }
 
-    /// The routed store's unmount.
     fn unmount_when(
         &self,
         workspace: &WorkspaceId,
@@ -3436,18 +2339,15 @@ impl WorkspaceStore for MissionWorkspaces {
         let routed = self.route(workspace.sandbox())?;
         routed.store.unmount_when(workspace, ready)?;
         if let Some((repo, source)) = &routed.mirror
-            && receives_branches(source)
+            && on_this_host(source)
+            && Path::new(source).is_dir()
         {
-            // The mirror is read only while it is one of its own, held so
-            // no publication swaps it meanwhile ([`MirrorHold::safe`]); a
-            // link or a broken mirror is never pushed from, and the export
-            // retry clones it over. The hold ends with the reads: the push
-            // ([`crate::push::push_ref`]) and the publication each take a
-            // hold of their own.
             let worker_ref = spawn_host::workspace_rules::worker_head_ref(workspace.sandbox());
             let held = MirrorHold::safe(repo).map(|_hold| {
-                let worker = ref_commit(repo, &worker_ref).is_some();
-                (worker, has_branch(repo, workspace.sandbox()))
+                (
+                    ref_commit(repo, &worker_ref).is_some(),
+                    has_branch(repo, workspace.sandbox()),
+                )
             });
             if held.is_some_and(|(worker, _)| worker) {
                 match crate::push::push_ref(repo, source, &worker_ref, &worker_ref) {
@@ -3457,36 +2357,22 @@ impl WorkspaceStore for MissionWorkspaces {
                     }
                 }
             }
-            // The unmount stands whatever the publication does: the D6
-            // head is durable, and an export that cannot land (a locked
-            // mirror ref, an unreachable source, a mirror to clone over)
-            // is said and retried from that head rather than failing the
-            // unmount.
-            let published = match held.map(|(_, branch)| branch) {
-                Some(true) => self.publish_branch(&routed, repo, source, workspace.sandbox()),
-                Some(false) => Ok(()),
-                // A mirror never cloned has nothing to publish from, as
-                // before; anything else there is cloned over by the retry.
-                None => {
-                    if std::fs::symlink_metadata(repo).is_ok() {
-                        Err(unavailable(format!(
-                            "the mission mirror {} is not a mirror of its own: not read",
-                            repo.display()
-                        )))
-                    } else {
-                        Ok(())
-                    }
+            match held.map(|(_, branch)| branch) {
+                Some(true) => self.publish_or_retry(&routed, repo, source, workspace.sandbox()),
+                None if std::fs::symlink_metadata(repo).is_ok() => {
+                    eprintln!(
+                        "sources: the mission mirror {} is not a mirror of its own: not read",
+                        repo.display()
+                    );
+                    Self::retry_export_in_background(
+                        &self.root,
+                        &routed,
+                        repo,
+                        source,
+                        workspace.sandbox(),
+                    );
                 }
-            };
-            if let Err(error) = published {
-                eprintln!("sources: {error}");
-                Self::retry_export_in_background(
-                    &self.root,
-                    &routed,
-                    repo,
-                    source,
-                    workspace.sandbox(),
-                );
+                Some(false) | None => {}
             }
         }
         Ok(())
@@ -3503,9 +2389,6 @@ impl WorkspaceStore for MissionWorkspaces {
         self.merge_base_when(workspace, &|| Ok(()))
     }
 
-    /// Main is fetched first, then the routed store asks `ready` under the
-    /// branch's lock: the slow fetch is never between the question and the
-    /// merge.
     fn merge_base_when(
         &self,
         workspace: &WorkspaceId,
@@ -3516,17 +2399,8 @@ impl WorkspaceStore for MissionWorkspaces {
             self.refresh_main(repo, source, false);
         }
         let merged = routed.store.merge_base_when(workspace, ready)?;
-        if let (BaseMerge::Merged { .. }, Some((repo, source))) = (&merged, &routed.mirror)
-            && let Err(error) = self.publish_branch(&routed, repo, source, workspace.sandbox())
-        {
-            eprintln!("sources: {error}");
-            Self::retry_export_in_background(
-                &self.root,
-                &routed,
-                repo,
-                source,
-                workspace.sandbox(),
-            );
+        if let (BaseMerge::Merged { .. }, Some((repo, source))) = (&merged, &routed.mirror) {
+            self.publish_or_retry(&routed, repo, source, workspace.sandbox());
         }
         Ok(merged)
     }
@@ -3566,20 +2440,13 @@ impl WorkspaceStore for MissionWorkspaces {
             self.refresh_main(repo, source, false);
         }
         let merged = routed.store.merge_main_clean(branch)?;
-        // The merge is durable in D6: publication never fails it. An
-        // unreachable source or a missing mirror is said and retried from
-        // the D6 head.
-        if let (BaseMerge::Merged { .. }, Some((repo, source))) = (&merged, &routed.mirror)
-            && let Err(error) = self.publish_branch(&routed, repo, source, branch.as_str())
-        {
-            eprintln!("sources: {error}");
-            Self::retry_export_in_background(&self.root, &routed, repo, source, branch.as_str());
+        if let (BaseMerge::Merged { .. }, Some((repo, source))) = (&merged, &routed.mirror) {
+            self.publish_or_retry(&routed, repo, source, branch.as_str());
         }
         Ok(merged)
     }
 }
 
-/// Resolves the D6 project path key (and optional mission source) that backs `agent_id`.
 fn resolve_task_repo(
     store: &PostgresStore,
     default_repo: Option<&Path>,
@@ -3588,47 +2455,16 @@ fn resolve_task_repo(
 ) -> Result<Option<(PathBuf, Option<String>)>, String> {
     match store
         .agent_source(agent_id)
-        .map_err(|error| format!("mission source of {agent_id}: {error}"))?
+        .map_err(|e| format!("mission source of {agent_id}: {e}"))?
     {
-        Some(source) => {
-            let repo = mirror_path(root, source.as_deref()).map_err(|error| error.to_string())?;
-            Ok(Some((repo, source)))
-        }
+        Some(source) => Ok(Some((
+            mirror_path(root, source.as_deref()).map_err(|e| e.to_string())?,
+            source,
+        ))),
         None => Ok(default_repo.map(|repo| (repo.to_path_buf(), None))),
     }
 }
 
-fn d6_pin_worker_head<L: RefLedger + Send + Sync>(
-    d6: &D6Workspace<L>,
-    agent_id: &str,
-    target_refs: &[&str],
-) -> Result<Option<String>, String> {
-    d6.pin_worker_head(agent_id, None, target_refs)
-        .map(|commit| commit.map(|id| id.as_str().to_string()))
-        .map_err(|error| error.to_string())
-}
-
-pub(crate) fn task_worker_head_pinned_with_settings(
-    store: &PostgresStore,
-    _settings: &crate::config::WorkspaceSettings,
-    default_repo: Option<&Path>,
-    root: &Path,
-    agent_id: &str,
-    task_id: i64,
-    stage: &str,
-) -> bool {
-    let Ok(Some((repo, _))) = resolve_task_repo(store, default_repo, root, agent_id) else {
-        return false;
-    };
-    let task_ref = spawn_host::workspace_rules::task_head_ref(task_id, stage);
-    let project = repo.to_string_lossy();
-    store
-        .list_refs(Some(project.as_ref()))
-        .is_ok_and(|refs| refs.into_iter().any(|r| r.name == task_ref))
-}
-
-/// Returns whether `refs/spawn/tasks/<task_id>/<stage>` is already pinned in the
-/// store backing `agent_id`.
 pub(crate) fn task_worker_head_pinned(
     store: &PostgresStore,
     default_repo: Option<&Path>,
@@ -3637,39 +2473,18 @@ pub(crate) fn task_worker_head_pinned(
     task_id: i64,
     stage: &str,
 ) -> bool {
-    let Ok(settings) = workspace_settings_readonly(root) else {
+    if workspace_settings_readonly(root).is_err() {
+        return false;
+    }
+    let Ok(Some((repo, _))) = resolve_task_repo(store, default_repo, root, agent_id) else {
         return false;
     };
-    task_worker_head_pinned_with_settings(
-        store,
-        &settings,
-        default_repo,
-        root,
-        agent_id,
-        task_id,
-        stage,
-    )
-}
-
-pub(crate) fn persist_task_worker_commits_with_settings(
-    store: &PostgresStore,
-    settings: &crate::config::WorkspaceSettings,
-    default_repo: Option<&Path>,
-    root: &Path,
-    agent_id: &str,
-    task_id: i64,
-    stage: &str,
-) -> Result<Option<String>, String> {
-    let Some((repo, _source)) = resolve_task_repo(store, default_repo, root, agent_id)? else {
-        return Ok(None);
-    };
     let task_ref = spawn_host::workspace_rules::task_head_ref(task_id, stage);
-    let d6 = open_d6_workspace_borrowed(&repo, root, &settings.d6, settings.max_file_bytes, store)?;
-    d6_pin_worker_head(&d6, agent_id, &[&task_ref])
-        .map_err(|error| format!("pin {task_ref}: {error}"))
+    store
+        .list_refs(Some(repo.to_string_lossy().as_ref()))
+        .is_ok_and(|refs| refs.into_iter().any(|r| r.name == task_ref))
 }
 
-/// Current head commit of `agent`'s branch in the D6 backend.
 pub(crate) fn agent_branch_head_with_settings(
     store: &PostgresStore,
     settings: &crate::config::WorkspaceSettings,
@@ -3680,22 +2495,18 @@ pub(crate) fn agent_branch_head_with_settings(
         return None;
     };
     let branch = BranchName::new(agent).ok()?;
-    let cas_dir = settings.d6.effective_cas_dir(root);
-    if !cas_dir.exists() {
+    if !settings.d6.effective_cas_dir(root).exists() {
         return None;
     }
     let mirror = mirror_path(root, Some(&source)).ok()?;
-    let d6 =
-        open_d6_workspace_borrowed(&mirror, root, &settings.d6, settings.max_file_bytes, store)
-            .ok()?;
-    d6.branch_head(&branch)
+    open_d6_workspace_borrowed(&mirror, root, &settings.d6, settings.max_file_bytes, store)
+        .ok()?
+        .branch_head(&branch)
         .ok()
         .flatten()
         .map(|commit| commit.as_str().to_string())
 }
 
-/// Persists worker-authored commits for `task_id` (`stage`: `"head"` or
-/// `"accepted"`) into the agent's workspace backend (and mission source if configured).
 pub(crate) fn persist_task_worker_commits(
     store: &PostgresStore,
     default_repo: Option<&Path>,
@@ -3705,20 +2516,17 @@ pub(crate) fn persist_task_worker_commits(
     stage: &str,
 ) -> Result<Option<String>, String> {
     let settings = workspace_settings_readonly(root)?;
-    persist_task_worker_commits_with_settings(
-        store,
-        &settings,
-        default_repo,
-        root,
-        agent_id,
-        task_id,
-        stage,
-    )
+    let Some((repo, _)) = resolve_task_repo(store, default_repo, root, agent_id)? else {
+        return Ok(None);
+    };
+    let task_ref = spawn_host::workspace_rules::task_head_ref(task_id, stage);
+    let d6 = open_d6_workspace_borrowed(&repo, root, &settings.d6, settings.max_file_bytes, store)?;
+    d6.pin_worker_head(agent_id, None, &[&task_ref])
+        .map(|commit| commit.map(|id| id.as_str().to_string()))
+        .map_err(|e| format!("pin {task_ref}: {e}"))
 }
 
 impl Drop for MissionWorkspaces {
-    /// A process that ends (`spawn tick`, `spawn loop` after SIGTERM) pushes
-    /// what is still waiting, its one-shot stores' failed pushes included.
     fn drop(&mut self) {
         if !self.one_shot {
             crate::push::flush_shared();

@@ -1,5 +1,4 @@
 //! Launching an engine (in its filesystem view or not) and typing its
-//! prompt.
 
 use super::active::Active;
 use super::config::{ENGINE_UNAVAILABLE, EngineViewPolicy};
@@ -67,13 +66,6 @@ impl Bridge {
         }
     }
 
-    /// The terminal launch of `active`'s engine: the runner (`spawn run`)
-    /// of the engine's program, with the environment of the host, the
-    /// session and the engine. An engine with no deny rules of its own
-    /// ([`crate::driver::Guard::Sandbox`]) runs inside the host's
-    /// filesystem view ([`BridgeConfig::engine_view`](super::config::BridgeConfig::engine_view)): the launch's
-    /// program is the view's (`bwrap`), and the runner is what it runs.
-    /// Why the view cannot be made is the error, and nothing starts.
     pub(super) fn launch(
         &self,
         claimed: &Claimed,
@@ -113,7 +105,6 @@ impl Bridge {
                 environment.push((name.clone(), value.clone()));
             }
         }
-        // What the engine needs of its own (none for Claude Code).
         for (name, value) in plan.environment {
             environment.retain(|(known, _)| *known != name);
             environment.push((name, value));
@@ -127,13 +118,8 @@ impl Bridge {
             "SPAWN_EXECUTION_ID".to_string(),
             active.execution_id.to_string(),
         ));
-        // The runner writes the exit status where the Bridge reads it: the
-        // pane needs no login of its own.
         let exit_file_path = exit_file(active);
         environment.push(("SPAWN_EXIT_FILE".to_string(), exit_file_path.clone()));
-        // Where the agent's answers to its messages go (`spawn ack`): its
-        // workspace, which the loop reads, whatever directory its shell is
-        // in. No login either.
         environment.push((
             "SPAWN_WORKSPACE".to_string(),
             active.workspace.path().to_string(),
@@ -173,15 +159,6 @@ impl Bridge {
         })
     }
 
-    /// Advance the wait for the engine's input box by one capture, then type
-    /// `prompt` if it is ready. Progress is retained between claims; no
-    /// `waiting` step is written, so this Start or Resume still blocks later
-    /// commands on its session.
-    ///
-    /// The Bridge exported the workspace itself, for a fresh session and a
-    /// resume alike, so it answers the engine's trust dialog in both: trust
-    /// lives in the engine's own config (`~/.claude.json`), which can forget
-    /// a workspace its session ran in while the transcript survives.
     pub(super) fn type_prompt(
         &mut self,
         claimed: &Claimed,
@@ -196,10 +173,6 @@ impl Bridge {
             if progress.attempts >= self.config.ready_attempts {
                 return Ok(self.prompt_retry(&progress));
             }
-            // The trust dialog comes before the engine starts up, so answering
-            // it restarts the budget instead of spending it. A failed capture,
-            // or staging refused before any key went, spends one attempt: only
-            // a terminal that is gone ends the wait early.
             progress.attempts += 1;
             let (pane, guard) = match self.capture_screen(active) {
                 Ok(captured) => {
@@ -217,22 +190,15 @@ impl Bridge {
                     return Ok(self.prompt_retry(&progress));
                 }
             };
-            // The engine says it will not run what it was started on (agy's
-            // unknown model): the start fails now, never waits on it.
             if let Some(why) = active.driver.start_refusal(&pane) {
                 return Ok(Handled::Finished(Outcome::Failed(why)));
             }
             let reading = active.driver.read_screen(&pane);
             progress.prompt_seen |= reading.state != ScreenState::Unknown;
-            // The Bridge exported this directory itself, so it trusts it,
-            // whether the session is fresh or resumed. Answer once (a second
-            // answer would land in the input box), and only the dialog itself:
-            // on two equal reads, before any prompt.
             if !self.config.auto_trust
                 && !progress.prompt_seen
                 && active.driver.startup_answer(&pane).is_some()
             {
-                // SPAWN_AUTO_APPROVE=off: nothing answers it but a person.
                 progress.transient = Some(TRUST_OFF.to_string());
                 return Ok(self.prompt_retry(&progress));
             }
@@ -277,8 +243,6 @@ impl Bridge {
                 Ok(waiting)
             }
             Err(error) => {
-                // A lost lease can reclaim the command. Keep the screen
-                // progress, especially the trust answer already sent.
                 self.prompting.insert(claimed.command_id, progress);
                 Err(error)
             }

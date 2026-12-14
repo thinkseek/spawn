@@ -1,5 +1,4 @@
 //! Mounts in flight and abandoned ([`PendingMount`], [`AbandonedMount`]),
-//! and whether the log still wants a mount or still allows an unmount.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -10,17 +9,12 @@ use crate::event::{CommandStep, EventKind, GlobalPosition, NewEvent, Source};
 use crate::id::{AgentId, BranchName, CommandId, ExecutionId, SessionId, WorkspaceId};
 use crate::port::{EventLog, UNMOUNT_IN_USE, WorkspaceError, WorkspaceStore};
 
-/// A workspace mount running off the Bridge thread. The worker only mounts;
-/// its result is joined and recorded by the Bridge thread.
 pub(super) struct PendingMount {
     pub(super) agent_id: AgentId,
     pub(super) session_id: SessionId,
     pub(super) branch: BranchName,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) handle: std::thread::JoinHandle<Result<WorkspaceId, WorkspaceError>>,
-    /// Another Bridge finished the command or took over the mount. Join and
-    /// release this worker's unrecorded result as soon as it finishes, freeing
-    /// its bounded slot.
     pub(super) cancelled: bool,
 }
 
@@ -31,25 +25,15 @@ impl PendingMount {
     }
 }
 
-/// An unrecorded workspace from a cancelled or dropped mount worker whose
-/// unmount failed. Retained for retry on later passes and persisted via
-/// `CommandStep::Mounted` when the command has no mounted record yet so a
-/// restart's [`Bridge::release_orphan_mounts`](super::state::Bridge::release_orphan_mounts) can recover it.
 pub(super) struct AbandonedMount {
     pub(super) agent_id: AgentId,
     pub(super) session_id: SessionId,
     pub(super) command_id: CommandId,
     pub(super) workspace: WorkspaceId,
-    /// True once `self.workspaces.unmount(&workspace)` succeeded, so a later
-    /// retry only needs to append `{command_id}:mount_released`.
     pub(super) unmounted: bool,
-    /// Mount generation (`1` for the first mount, `2+` for remounts) when this
-    /// Bridge inserted `mounted` for this workspace, so a later retry records
-    /// the matching `mount_released`.
     pub(super) recorded_generation: Option<u32>,
 }
 
-/// How often an unfinished mount is polled.
 pub(super) const MOUNT_POLL_RETRY: Duration = Duration::from_millis(25);
 
 pub(super) enum MountProgress {
@@ -58,10 +42,6 @@ pub(super) enum MountProgress {
     Failed(String),
 }
 
-/// Read log events appended after `after` and check whether a background mount
-/// for `(agent_id, command_id)` is still wanted (neither locally cancelled,
-/// finished, nor superseded by another Bridge's recorded mount or open
-/// execution on that agent's branch).
 pub(super) fn mount_still_wanted(
     log: &Arc<dyn EventLog>,
     cancel: &AtomicBool,
@@ -147,11 +127,6 @@ fn fold_mount_liveness(
     }
 }
 
-/// Re-check the event log under the store's branch lock before unmounting an
-/// abandoned workspace: refuses with [`UNMOUNT_IN_USE`] if a newer mount or
-/// execution for the same canonical workspace appeared after `after`, and
-/// fails closed (returning [`WorkspaceError::Unavailable`]) if the log cannot
-/// be read.
 pub(super) fn unmount_still_safe(
     log: &Arc<dyn EventLog>,
     workspaces: &Arc<dyn WorkspaceStore>,

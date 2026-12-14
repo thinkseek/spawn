@@ -1,10 +1,4 @@
 //! Pure data model, validation and wire codecs for `spawn-node` v1.
-//!
-//! These types carry no transport or cryptographic-signing dependencies (`ring`,
-//! `rustls`, `base64`), so `spawn-core` and control-plane callers such as
-//! `spawn-cli`'s `integrate` pipeline can parse, inspect and validate grants,
-//! specs, results, refusals and targets without pulling TLS or key libraries
-//! into their dependency closure.
 
 pub mod agent;
 pub mod agent_events;
@@ -83,7 +77,6 @@ impl Limit {
 }
 
 /// Why the protocol refused some bytes. [`Error::refusal`] gives the
-/// answer the gateway sends for it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// Field was not valid unpadded base64url.
@@ -134,7 +127,6 @@ pub enum Error {
     #[error("grant env names {0}, which the node sets itself")]
     ForbiddenEnv(String),
     /// An agent grant's `env` named a variable outside
-    /// [`grant::AGENT_GRANT_ENV`], or a database credential.
     #[error("agent grant env names {0}, which is not in AGENT_GRANT_ENV")]
     AgentEnv(String),
     /// Content digest string did not match `sha256:<64 lowercase hex>`.

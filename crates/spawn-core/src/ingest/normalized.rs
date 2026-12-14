@@ -1,20 +1,14 @@
 //! The event an engine line gives ([`Normalized`]) and the text helpers
-//! every reader shares: a content value's text, a block's type, a keyed
-//! event.
 
 use serde_json::Value;
 
 use crate::event::EventKind;
 
-/// Maximum characters kept from engine error text.
 const MAX_ERROR_CHARS: usize = 2000;
 
 /// Maximum characters kept in a completed tool's redacted output preview.
 pub const MAX_OUTPUT_PREVIEW_CHARS: usize = 2000;
 
-/// Maximum characters fed into redaction before cutting to
-/// [`MAX_OUTPUT_PREVIEW_CHARS`] so large outputs stay bounded while secrets
-/// spanning the preview boundary are still redacted whole.
 const MAX_REDACT_WINDOW_CHARS: usize = MAX_OUTPUT_PREVIEW_CHARS * 4;
 
 /// Normalized engine event.
@@ -30,8 +24,6 @@ fn truncate(text: &str) -> String {
     text.chars().take(MAX_ERROR_CHARS).collect()
 }
 
-/// Truncate `text` to at most `max_chars` characters, appending `'…'` when
-/// shortened (either from the end or because the input was already cut).
 fn cut_chars(text: &str, max_chars: usize, already_cut: bool) -> String {
     if let Some((nth_byte, _)) = text.char_indices().nth(max_chars) {
         let end = text
@@ -58,8 +50,6 @@ fn cut_chars(text: &str, max_chars: usize, already_cut: bool) -> String {
     }
 }
 
-/// Build a bounded, redacted preview of tool output text. Returns `None` if
-/// empty after trimming whitespace.
 pub(crate) fn output_preview_str(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -77,7 +67,6 @@ pub(crate) fn output_preview_str(text: &str) -> Option<String> {
     Some(cut_chars(redacted, MAX_OUTPUT_PREVIEW_CHARS, source_cut))
 }
 
-/// Extract a bounded, redacted preview from a JSON tool output value.
 pub(crate) fn output_preview_of(value: &Value) -> Option<String> {
     match value {
         Value::Null => None,
@@ -121,8 +110,6 @@ pub(super) fn keyed(kind: EventKind, key: String) -> Normalized {
     }
 }
 
-/// The whole text of a content value: a string, or its text blocks joined.
-/// Not truncated, unlike [`text_of`]: what it is searched for may come late.
 pub(super) fn whole_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),

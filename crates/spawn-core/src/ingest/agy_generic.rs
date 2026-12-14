@@ -1,5 +1,4 @@
 //! An agy `GENERIC` step: a call's result, a cancel's resolution, and the
-//! background work it starts or ends.
 
 use serde_json::Value;
 
@@ -10,63 +9,78 @@ use super::agy_tracked::{agy_close_tracked_id, agy_explicit_named_ends, agy_trac
 use super::normalized::{Normalized, keyed, output_preview_str};
 use crate::event::{BackgroundJobKind, EventKind, JobEnd};
 
-/// An agy `GENERIC` step ([`agy_line`](super::agy::agy_line)): the result of the oldest call
-/// waiting for one, cancel/kill resolution, newly started background work,
-/// and terminal closures naming tracked jobs or subagents.
+fn close_tracked(
+    native: &str,
+    step: u64,
+    ids: impl IntoIterator<Item = (String, JobEnd)>,
+    cursor: &mut crate::driver::LineCursor,
+    events: &mut Vec<Normalized>,
+) {
+    events.extend(
+        ids.into_iter()
+            .filter_map(|(id, how)| agy_close_tracked_id(native, step, &id, how, cursor)),
+    );
+}
+
+fn push_started(
+    events: &mut Vec<Normalized>,
+    native: &str,
+    step: u64,
+    id: String,
+    kind: BackgroundJobKind,
+    closed: &mut std::collections::BTreeSet<String>,
+) {
+    closed.remove(&id);
+    let key = format!("{native}:{step}:job:{id}:started");
+    events.push(keyed(EventKind::JobStarted { job_id: id, kind }, key));
+}
+
 pub(super) fn agy_generic(
     value: &Value,
     step: u64,
     cursor: &mut crate::driver::LineCursor,
 ) -> Vec<Normalized> {
     let native = cursor.native.clone();
-    let key = |rest: &str| format!("{native}:{step}:{rest}");
-    let status = value.get("status").and_then(Value::as_str);
-    let error = value
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let content = value
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let str_field = |k: &str| value.get(k).and_then(Value::as_str);
+    let status = str_field("status");
+    let (error, content) = (
+        str_field("error").unwrap_or_default(),
+        str_field("content").unwrap_or_default(),
+    );
     let mut events = Vec::new();
-    let mut cancel_intent = None;
-    if !cursor.pending_tools.is_empty() {
-        let (made, index) = cursor.pending_tools.remove(0);
-        let output_preview = output_preview_str(content).or_else(|| output_preview_str(error));
-        events.push(agy_completed(&native, made, index, output_preview));
-        cancel_intent = cursor.pending_cancels.remove(&(made, index));
-    }
+    let cancel_intent = (!cursor.pending_tools.is_empty())
+        .then(|| {
+            let (made, index) = cursor.pending_tools.remove(0);
+            let preview = output_preview_str(content).or_else(|| output_preview_str(error));
+            events.push(agy_completed(&native, made, index, preview));
+            cursor.pending_cancels.remove(&(made, index))
+        })
+        .flatten();
     if let Some(intent) = cancel_intent {
-        let succeeded = matches!(status, Some("DONE" | "COMPLETED"))
+        if matches!(status, Some("DONE" | "COMPLETED"))
             && error.trim().is_empty()
-            && !agy_generic_body_indicates_failure(content);
-        if succeeded {
+            && !agy_generic_body_indicates_failure(content)
+        {
             match intent {
                 crate::driver::PendingCancel::Task { job_id, how } => {
-                    if let Some(ev) = agy_close_tracked_id(&native, step, &job_id, how, cursor) {
-                        events.push(ev);
-                    }
+                    close_tracked(&native, step, [(job_id, how)], cursor, &mut events);
                 }
                 crate::driver::PendingCancel::Subagents { ids, how } => {
-                    for id in ids {
-                        if let Some(ev) = agy_close_tracked_id(&native, step, &id, how, cursor) {
-                            events.push(ev);
-                        }
-                    }
+                    close_tracked(
+                        &native,
+                        step,
+                        ids.into_iter().map(|i| (i, how)),
+                        cursor,
+                        &mut events,
+                    );
                 }
                 crate::driver::PendingCancel::AllSubagents { how } => {
                     let all = std::mem::take(&mut cursor.open_subagents);
                     cursor.closed_jobs.extend(all.iter().cloned());
-                    for id in all {
-                        events.push(keyed(
-                            EventKind::JobEnded {
-                                job_id: id.clone(),
-                                how,
-                            },
-                            format!("{native}:{step}:job:{id}:ended"),
-                        ));
-                    }
+                    events.extend(all.into_iter().map(|id| {
+                        let key = format!("{native}:{step}:job:{id}:ended");
+                        keyed(EventKind::JobEnded { job_id: id, how }, key)
+                    }));
                 }
             }
         }
@@ -76,14 +90,14 @@ pub(super) fn agy_generic(
         && let Some(id) = agy_task_id(content)
         && cursor.open_jobs.insert(id.to_string())
     {
-        cursor.closed_jobs.remove(id);
-        events.push(keyed(
-            EventKind::JobStarted {
-                job_id: id.to_string(),
-                kind: BackgroundJobKind::Bash,
-            },
-            key(&format!("job:{id}:started")),
-        ));
+        push_started(
+            &mut events,
+            &native,
+            step,
+            id.to_string(),
+            BackgroundJobKind::Bash,
+            &mut cursor.closed_jobs,
+        );
     }
     if !matches!(
         status,
@@ -92,14 +106,14 @@ pub(super) fn agy_generic(
         && let Some(id) = agy_subagent(content)
         && cursor.open_subagents.insert(id.clone())
     {
-        cursor.closed_jobs.remove(&id);
-        events.push(keyed(
-            EventKind::JobStarted {
-                job_id: id.clone(),
-                kind: BackgroundJobKind::Agent,
-            },
-            key(&format!("job:{id}:started")),
-        ));
+        push_started(
+            &mut events,
+            &native,
+            step,
+            id,
+            BackgroundJobKind::Agent,
+            &mut cursor.closed_jobs,
+        );
     }
     if cursor.work_open() {
         agy_generic_close_tracked(content, error, status, &native, step, cursor, &mut events);
@@ -130,12 +144,10 @@ fn agy_generic_close_tracked(
         } else {
             format!("{content}\n{error}")
         };
-        for id in agy_tracked_ids_in(&haystack, cursor) {
-            if let Some(ev) = agy_close_tracked_id(native, step, &id, how, cursor) {
-                events.push(ev);
-            }
-        }
-        return;
+        let ids = agy_tracked_ids_in(&haystack, cursor)
+            .into_iter()
+            .map(|id| (id, how));
+        return close_tracked(native, step, ids, cursor, events);
     }
     if !matches!(status, Some("ERROR" | "FAILED" | "DONE" | "COMPLETED")) {
         return;
@@ -145,12 +157,6 @@ fn agy_generic_close_tracked(
             .strip_prefix("status:")
             .map(|rest| rest.trim().to_string())
     }) {
-        if matches!(
-            reported.as_str(),
-            "running" | "pending" | "queued" | "active" | "working"
-        ) {
-            return;
-        }
         let how = match reported.as_str() {
             "killed" => Some(JobEnd::Killed),
             "cancelled" | "canceled" | "stopped" => Some(JobEnd::Stopped),
@@ -160,11 +166,10 @@ fn agy_generic_close_tracked(
             _ => None,
         };
         if let Some(how) = how {
-            for id in agy_tracked_ids_in(content, cursor) {
-                if let Some(ev) = agy_close_tracked_id(native, step, &id, how, cursor) {
-                    events.push(ev);
-                }
-            }
+            let ids = agy_tracked_ids_in(content, cursor)
+                .into_iter()
+                .map(|id| (id, how));
+            close_tracked(native, step, ids, cursor, events);
         }
         return;
     }
@@ -176,9 +181,6 @@ fn agy_generic_close_tracked(
     {
         return;
     }
-    for (id, how) in agy_explicit_named_ends(content, error, status, cursor) {
-        if let Some(ev) = agy_close_tracked_id(native, step, &id, how, cursor) {
-            events.push(ev);
-        }
-    }
+    let ends = agy_explicit_named_ends(content, error, status, cursor);
+    close_tracked(native, step, ends, cursor, events);
 }

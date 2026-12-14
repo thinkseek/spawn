@@ -1,8 +1,4 @@
 //! Pure in-memory check that a [`DagPlan`] is one rooted DAG of its declared
-//! layers, inside its budget, with a deterministic topological order.
-//!
-//! No filesystem, clock, network or process: the plan arrives already parsed,
-//! and every refusal is a [`DagError`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,7 +8,6 @@ use super::types::{
 };
 
 /// Every node this one must follow: its parent, if it has one, and every entry
-/// of `depends_on`.
 pub fn node_dependencies(node: &NodeSpec) -> BTreeSet<String> {
     let mut dependencies = BTreeSet::new();
     if let Some(parent) = &node.parent {
@@ -45,7 +40,6 @@ fn index_nodes(plan: &DagPlan) -> Result<BTreeMap<&str, &NodeSpec>, DagError> {
     Ok(by_id)
 }
 
-/// The one root: no parent, layer 0, a contract root, on the plan's base.
 fn check_root<'a>(
     plan: &'a DagPlan,
     by_id: &BTreeMap<&str, &'a NodeSpec>,
@@ -72,7 +66,6 @@ fn check_root<'a>(
     Ok(*root)
 }
 
-/// Parent edge, layer and depth of one non-root node.
 fn check_child(
     plan: &DagPlan,
     node: &NodeSpec,
@@ -106,7 +99,6 @@ fn check_child(
     Ok(())
 }
 
-/// No parent has more direct children than `max_fanout`.
 fn check_fanout(plan: &DagPlan) -> Result<(), DagError> {
     let mut children: BTreeMap<&str, usize> = BTreeMap::new();
     for node in &plan.nodes {
@@ -126,7 +118,6 @@ fn check_fanout(plan: &DagPlan) -> Result<(), DagError> {
     Ok(())
 }
 
-/// Every `depends_on` names another node of this plan.
 fn check_dependencies(node: &NodeSpec, by_id: &BTreeMap<&str, &NodeSpec>) -> Result<(), DagError> {
     for dependency in &node.depends_on {
         if dependency == &node.id {
@@ -143,7 +134,6 @@ fn check_dependencies(node: &NodeSpec, by_id: &BTreeMap<&str, &NodeSpec>) -> Res
     Ok(())
 }
 
-/// Edges a node blocks on: its parent, then each dependency, both pointing at it.
 fn incoming(node: &NodeSpec, by_id: &BTreeMap<&str, &NodeSpec>) -> BTreeSet<String> {
     let mut edges = BTreeSet::new();
     if let Some(parent) = &node.parent
@@ -159,7 +149,6 @@ fn incoming(node: &NodeSpec, by_id: &BTreeMap<&str, &NodeSpec>) -> BTreeSet<Stri
     edges
 }
 
-/// Kahn over parent and dependency edges, ties broken by ascending node id.
 fn topological_order(
     plan: &DagPlan,
     by_id: &BTreeMap<&str, &NodeSpec>,
@@ -206,9 +195,6 @@ fn topological_order(
 }
 
 /// Whether `plan` is one rooted DAG of its declared layers, inside its budget.
-///
-/// On success the node ids are in a topological order of parent and dependency
-/// edges together, ties broken by ascending id.
 pub fn validate_plan_topology(plan: &DagPlan) -> Result<Vec<String>, DagError> {
     if plan.schema_version != DAG_SCHEMA_VERSION {
         return Err(DagError::InvalidInput {

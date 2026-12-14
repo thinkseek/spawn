@@ -1,40 +1,4 @@
 //! Stateless, IO-free verification of a coordination chain (`verify-chain`).
-//!
-//! A [`ChainBundle`] holds an anchor snapshot, a non-empty sequence of
-//! [`ChainLink`]s, and any parent contracts, [`SplitEdge`]s, and protected-path
-//! lists that produced them. [`verify_chain`] checks the whole bundle against an
-//! out-of-bundle [`TrustPolicy`] and Ed25519 signature verifier in one
-//! deterministic pass without reading environment variables, files, or a
-//! database:
-//!
-//! - link-to-link causal continuity (`links[0].judged_base() == anchor` and
-//!   `links[k + 1].judged_base() == links[k].result`);
-//! - handoff & D6 merge binding (`Outcome::Done {}`, `handoff.task ==
-//!   contract.task`, `handoff.contract == contract.digest()`, and either
-//!   [`ResultMerge::Direct`] with `result.commit == handoff.commit` or a gate-
-//!   verified [`ResultMerge::Merged`] binding `base.snapshot` and
-//!   `handoff.snapshot` to `result_parents`);
-//! - Merkle diff, scope, protected-path, and fail-closed source completeness
-//!   (`contract.leases` non-empty, `merkle_changes == handoff.touched`, every
-//!   changed file within leases and outside `protected_paths`/`protected_lists`,
-//!   and every non-doc `Added`/`Modified` file accompanied by its digest-
-//!   matched UTF-8 snapshot);
-//! - independent Ed25519 verification (`Unverified {}` refused, strict ASCII
-//!   printable principal identities, canonical identity and producer-key
-//!   self-verification refused, signer trusted in out-of-bundle [`TrustPolicy`],
-//!   valid Ed25519 signature over canonical [`AttestationStatement`], machine
-//!   `Acceptance` requires `Gate`);
-//! - canonical proof and bundle digest integrity (`compute_proof_digest` binds
-//!   contract, handoff, result, result_merge, producer, attestation,
-//!   merkle_changes, and sources; `chain_digest` binds anchor, proofs, parents,
-//!   splits, protected paths, and protected lists);
-//! - global split graph integrity and monotonicity (`1..=MAX_CHILDREN_PER_SPLIT`
-//!   children, unique parent edges, single-parent tree with zero cycles,
-//!   graph-derived `parent_depth + 1 <= MAX_FISSION_DEPTH`, checked integer
-//!   budget conservation, lease containment, direct sibling path non-overlap,
-//!   and `child.invariants ⊇ parent.invariants`);
-//! - fail-closed `ADR-013` static hygiene (`SPAWN_*_TEST*` env tokens forbidden
-//!   in non-test production sources, including decoded Rust string escapes).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -52,7 +16,6 @@ use super::text::{NonEmpty, Text};
 use super::wire::Canonical;
 use crate::id::CommitId;
 
-/// Domain prefix for hashing serialized [`MerkleFileChange`] slices.
 const MERKLE_CHANGES_DOMAIN: &[u8] = b"spawn-merkle-changes-v1\n";
 
 /// Role of a principal identity attached to a [`ChainLink`].
@@ -94,7 +57,6 @@ pub enum ChainAttestation {
         signature: Text<128>,
     },
     /// Verified by both an independent machine gate and an independent human/model reviewer
-    /// (for contracts combining machine criteria and `Acceptance::Review {}`).
     GateAndReview {
         /// Trusted machine gate verifier identity (`canonical_principal` must differ from `producer`).
         verifier: Text<200>,
@@ -258,7 +220,6 @@ pub fn attestation_statement_bytes(
 }
 
 /// Canonical statement signed by an independent reviewer over a worker handoff
-/// for [`ChainAttestation::GateAndReview`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewAttestationStatement {
@@ -340,23 +301,20 @@ impl TrustPolicy {
             .filter(|_| self.is_trusted_verifier_digest(identity, digest))
     }
 
-    fn lookup_key<'a>(map: &'a BTreeMap<String, [u8; 32]>, identity: &str) -> Option<&'a [u8; 32]> {
+    fn lookup_canonical<'a, T>(map: &'a BTreeMap<String, T>, identity: &str) -> Option<&'a T> {
         let canonical = canonical_principal(identity);
         map.get(&canonical).or_else(|| {
             map.iter()
-                .find_map(|(k, pk)| (canonical_principal(k) == canonical).then_some(pk))
+                .find_map(|(k, v)| (canonical_principal(k) == canonical).then_some(v))
         })
     }
 
+    fn lookup_key<'a>(map: &'a BTreeMap<String, [u8; 32]>, identity: &str) -> Option<&'a [u8; 32]> {
+        Self::lookup_canonical(map, identity)
+    }
+
     fn is_trusted_verifier_digest(&self, identity: &str, verifier_digest: &Sha256) -> bool {
-        let canonical = canonical_principal(identity);
-        self.gate_verifier_digests
-            .get(&canonical)
-            .or_else(|| {
-                self.gate_verifier_digests.iter().find_map(|(k, digests)| {
-                    (canonical_principal(k) == canonical).then_some(digests)
-                })
-            })
+        Self::lookup_canonical(&self.gate_verifier_digests, identity)
             .is_some_and(|digests| digests.contains(verifier_digest))
     }
 }
@@ -931,8 +889,6 @@ struct ChainDigestPreimage {
 impl Canonical for ChainDigestPreimage {}
 
 /// Compute the deterministic `spawn-context-v1` proof digest binding a link's
-/// `contract`, `handoff`, `result`, `result_merge`, `producer`, `attestation`,
-/// `merkle_changes`, and `sources`.
 pub fn compute_proof_digest(input: &ProofInputs<'_>) -> Result<Sha256, CoordError> {
     let sources = input
         .sources
@@ -956,7 +912,6 @@ pub fn compute_proof_digest(input: &ProofInputs<'_>) -> Result<Sha256, CoordErro
 }
 
 /// Verify every invariant of `bundle` against out-of-bundle `trust` anchors
-/// and Ed25519 signature predicate `verify_ed25519` without reading files, DB, or env.
 pub fn verify_chain<F>(
     bundle: &ChainBundle,
     trust: &TrustPolicy,
@@ -1065,21 +1020,10 @@ fn record_head_snapshot(
     seen_heads: &mut BTreeMap<String, Sha256>,
     violations: &mut Vec<ChainViolation>,
 ) {
-    match seen_heads.get(base.commit.as_str()) {
-        Some(&first_snapshot) if first_snapshot != base.snapshot => {
-            violations.push(ChainViolation::SnapshotEquivocation {
-                index,
-                role: role.to_owned(),
-                commit: base.commit.clone(),
-                first_snapshot,
-                second_snapshot: base.snapshot,
-            });
-        }
-        Some(_) => {}
-        None => {
-            seen_heads.insert(base.commit.as_str().to_owned(), base.snapshot);
-        }
-    }
+    check_head_snapshot(index, role, base, seen_heads, violations);
+    seen_heads
+        .entry(base.commit.as_str().to_owned())
+        .or_insert(base.snapshot);
 }
 
 fn record_link_heads(
@@ -1219,9 +1163,12 @@ fn verify_link_continuity(
 }
 
 fn verify_merge_binding(index: usize, link: &ChainLink, violations: &mut Vec<ChainViolation>) {
-    let invalid = |reason: String| ChainViolation::InvalidMergeBinding { index, reason };
+    let invalid = |reason: &str| ChainViolation::InvalidMergeBinding {
+        index,
+        reason: reason.to_string(),
+    };
     match &link.result_merge {
-        ResultMerge::Direct {} => {
+        ResultMerge::Direct {} | ResultMerge::Rebased { .. } => {
             if link.handoff.commit != link.result.commit {
                 violations.push(ChainViolation::ResultCommitMismatch {
                     index,
@@ -1229,19 +1176,11 @@ fn verify_merge_binding(index: usize, link: &ChainLink, violations: &mut Vec<Cha
                     result_commit: link.result.commit.clone(),
                 });
             }
-        }
-        ResultMerge::Rebased { judged_base } => {
-            if link.handoff.commit != link.result.commit {
-                violations.push(ChainViolation::ResultCommitMismatch {
-                    index,
-                    handoff_commit: link.handoff.commit.clone(),
-                    result_commit: link.result.commit.clone(),
-                });
-            }
-            if judged_base == &link.contract.base {
+            if let ResultMerge::Rebased { judged_base } = &link.result_merge
+                && judged_base == &link.contract.base
+            {
                 violations.push(invalid(
-                    "rebased result binding requires judged_base distinct from contract.base"
-                        .to_string(),
+                    "rebased result binding requires judged_base distinct from contract.base",
                 ));
             }
         }
@@ -1251,31 +1190,31 @@ fn verify_merge_binding(index: usize, link: &ChainLink, violations: &mut Vec<Cha
                 ChainAttestation::Gate { .. } | ChainAttestation::GateAndReview { .. }
             ) {
                 violations.push(invalid(
-                    "merge candidate binding is valid only on a Gate attestation".to_string(),
+                    "merge candidate binding is valid only on a Gate attestation",
                 ));
             }
             if link.handoff.commit == link.result.commit {
                 violations.push(invalid(
-                    "merged result binding must differ from handoff commit".to_string(),
+                    "merged result binding must differ from handoff commit",
                 ));
             }
             if binding.base_snapshot != link.contract.base.snapshot {
                 violations.push(invalid(
-                    "merge binding base_snapshot differs from contract.base.snapshot".to_string(),
+                    "merge binding base_snapshot differs from contract.base.snapshot",
                 ));
             }
             if binding.handoff_commit != link.handoff.commit {
                 violations.push(invalid(
-                    "merge binding handoff_commit differs from handoff.commit".to_string(),
+                    "merge binding handoff_commit differs from handoff.commit",
                 ));
             }
-            let has_base = binding
+            if !binding
                 .result_parents
-                .contains(&binding.judged_base.snapshot);
-            let has_handoff = binding.result_parents.contains(&binding.handoff_snapshot);
-            if !has_base || !has_handoff {
+                .contains(&binding.judged_base.snapshot)
+                || !binding.result_parents.contains(&binding.handoff_snapshot)
+            {
                 violations.push(invalid(
-                    "merge binding result_parents must include both judged_base.snapshot and handoff_snapshot".to_string(),
+                    "merge binding result_parents must include both judged_base.snapshot and handoff_snapshot",
                 ));
             }
         }
@@ -1371,21 +1310,22 @@ fn verify_merkle_and_protected<'a>(
             violations,
         );
     }
-    for touched in &link.handoff.touched {
-        if !by_path.contains_key(touched) {
-            violations.push(ChainViolation::MerkleDiffMismatch {
-                index,
-                path: touched.clone(),
-            });
-        }
-    }
-    for path in by_path.keys() {
-        if !link.handoff.touched.contains(*path) {
-            violations.push(ChainViolation::MerkleDiffMismatch {
-                index,
-                path: (*path).clone(),
-            });
-        }
+    for path in link
+        .handoff
+        .touched
+        .iter()
+        .filter(|p| !by_path.contains_key(*p))
+        .chain(
+            by_path
+                .keys()
+                .copied()
+                .filter(|p| !link.handoff.touched.contains(*p)),
+        )
+    {
+        violations.push(ChainViolation::MerkleDiffMismatch {
+            index,
+            path: path.clone(),
+        });
     }
     by_path
 }
@@ -1589,198 +1529,130 @@ fn canonical_principal(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-struct SignedAttestationCheck<'a> {
+struct AttestationCtx<'a, F> {
+    index: usize,
     link: &'a ChainLink,
-    role: PrincipalRole,
-    signer: &'a Text<200>,
-    signature: &'a Text<128>,
-    kind: AttestationKind,
-    contract_digest: Option<Sha256>,
-    handoff_digest: Option<Sha256>,
+    digests: Option<(Sha256, Sha256)>,
+    trust: &'a TrustPolicy,
+    verify_ed25519: &'a F,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_gate_portion<F>(
-    index: usize,
-    link: &ChainLink,
-    verifier: &Text<200>,
-    verifier_digest: &Sha256,
-    evidence_digest: &Sha256,
-    signature: &Text<128>,
-    contract_digest: Option<Sha256>,
-    handoff_digest: Option<Sha256>,
-    trust: &TrustPolicy,
-    verify_ed25519: &F,
-    violations: &mut Vec<ChainViolation>,
-) where
-    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
-{
-    if !trust.is_trusted_verifier_digest(verifier.as_str(), verifier_digest) {
-        violations.push(ChainViolation::UntrustedVerifierDigest {
-            index,
-            verifier: verifier.clone(),
-            verifier_digest: *verifier_digest,
-        });
+impl<F: Fn(&[u8; 32], &[u8], &[u8]) -> bool> AttestationCtx<'_, F> {
+    fn verify_signed(
+        &self,
+        role: PrincipalRole,
+        signer: &Text<200>,
+        signature: &Text<128>,
+        violations: &mut Vec<ChainViolation>,
+        cap_msg: &str,
+        encode: impl FnOnce(Sha256, Sha256) -> Result<Vec<u8>, CoordError>,
+    ) {
+        let Some((signer_pk, sig_bytes)) = verify_signer_and_decode_sig(
+            self.index,
+            &self.link.producer,
+            role,
+            signer,
+            signature,
+            self.trust,
+            violations,
+        ) else {
+            return;
+        };
+        let Some((contract, handoff)) = self.digests else {
+            return;
+        };
+        let Ok(message) = encode(contract, handoff) else {
+            violations.push(ChainViolation::ProofEncoding {
+                index: self.index,
+                reason: cap_msg.to_string(),
+            });
+            return;
+        };
+        if !(self.verify_ed25519)(signer_pk, &message, &sig_bytes) {
+            violations.push(ChainViolation::InvalidAttestationSignature {
+                index: self.index,
+                role,
+                identity: signer.clone(),
+            });
+        }
     }
-    let check = SignedAttestationCheck {
-        link,
-        role: PrincipalRole::Verifier,
-        signer: verifier,
-        signature,
-        kind: AttestationKind::Gate {
-            verifier_digest: *verifier_digest,
-            evidence_digest: *evidence_digest,
-        },
-        contract_digest,
-        handoff_digest,
-    };
-    verify_signed_statement(index, &check, trust, verify_ed25519, violations);
-}
 
-fn handoff_ref_for_link(link: &ChainLink) -> BaseRef {
-    match &link.result_merge {
-        ResultMerge::Merged(binding) => BaseRef {
-            commit: binding.handoff_commit.clone(),
-            snapshot: binding.handoff_snapshot,
-        },
-        ResultMerge::Direct {} | ResultMerge::Rebased { .. } => link.result.clone(),
+    fn verify_statement(
+        &self,
+        role: PrincipalRole,
+        signer: &Text<200>,
+        signature: &Text<128>,
+        kind: AttestationKind,
+        violations: &mut Vec<ChainViolation>,
+    ) {
+        if let AttestationKind::Gate {
+            verifier_digest, ..
+        } = &kind
+            && !self
+                .trust
+                .is_trusted_verifier_digest(signer.as_str(), verifier_digest)
+        {
+            violations.push(ChainViolation::UntrustedVerifierDigest {
+                index: self.index,
+                verifier: signer.clone(),
+                verifier_digest: *verifier_digest,
+            });
+        }
+        self.verify_signed(
+            role,
+            signer,
+            signature,
+            violations,
+            "attestation statement exceeds canonical cap",
+            |contract, handoff| {
+                attestation_statement_bytes(&AttestationStatement {
+                    contract,
+                    handoff,
+                    producer: self.link.producer.clone(),
+                    result: self.link.result.clone(),
+                    result_merge: self.link.result_merge.clone(),
+                    acceptance: self.link.contract.acceptance.clone(),
+                    merkle_changes_digest: merkle_changes_digest(&self.link.merkle_changes),
+                    signer: signer.clone(),
+                    kind,
+                })
+            },
+        );
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn verify_signed_review_statement<F>(
-    index: usize,
-    link: &ChainLink,
-    reviewer: &Text<200>,
-    evidence_digest: Sha256,
-    signature: &Text<128>,
-    contract_digest: Option<Sha256>,
-    handoff_digest: Option<Sha256>,
-    trust: &TrustPolicy,
-    verify_ed25519: &F,
-    violations: &mut Vec<ChainViolation>,
-) where
-    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
-{
-    let Some((signer_pk, sig_bytes)) = verify_signer_and_decode_sig(
-        index,
-        &link.producer,
-        PrincipalRole::Reviewer,
-        reviewer,
-        signature,
-        trust,
-        violations,
-    ) else {
-        return;
-    };
-    let (Some(contract), Some(handoff)) = (contract_digest, handoff_digest) else {
-        return;
-    };
-    let statement = ReviewAttestationStatement {
-        contract,
-        handoff,
-        producer: link.producer.clone(),
-        handoff_ref: handoff_ref_for_link(link),
-        acceptance: link.contract.acceptance.clone(),
-        reviewer: reviewer.clone(),
-        evidence_digest,
-    };
-    let Ok(message) = review_attestation_statement_bytes(&statement) else {
-        violations.push(ChainViolation::ProofEncoding {
-            index,
-            reason: "review attestation statement exceeds canonical cap".to_string(),
-        });
-        return;
-    };
-    if !verify_ed25519(signer_pk, &message, &sig_bytes) {
-        violations.push(ChainViolation::InvalidAttestationSignature {
-            index,
-            role: PrincipalRole::Reviewer,
-            identity: reviewer.clone(),
-        });
+    fn verify_review_handoff(
+        &self,
+        reviewer: &Text<200>,
+        evidence_digest: Sha256,
+        signature: &Text<128>,
+        violations: &mut Vec<ChainViolation>,
+    ) {
+        let handoff_ref = match &self.link.result_merge {
+            ResultMerge::Merged(binding) => BaseRef {
+                commit: binding.handoff_commit.clone(),
+                snapshot: binding.handoff_snapshot,
+            },
+            ResultMerge::Direct {} | ResultMerge::Rebased { .. } => self.link.result.clone(),
+        };
+        self.verify_signed(
+            PrincipalRole::Reviewer,
+            reviewer,
+            signature,
+            violations,
+            "review attestation statement exceeds canonical cap",
+            |contract, handoff| {
+                review_attestation_statement_bytes(&ReviewAttestationStatement {
+                    contract,
+                    handoff,
+                    producer: self.link.producer.clone(),
+                    handoff_ref,
+                    acceptance: self.link.contract.acceptance.clone(),
+                    reviewer: reviewer.clone(),
+                    evidence_digest,
+                })
+            },
+        );
     }
-}
-
-struct ReviewAttestationCheck<'a> {
-    link: &'a ChainLink,
-    signer: &'a Text<200>,
-    evidence_digest: Sha256,
-    signature: &'a Text<128>,
-    contract_digest: Option<Sha256>,
-    handoff_digest: Option<Sha256>,
-}
-
-fn verify_review_portion<F>(
-    index: usize,
-    review: &ReviewAttestationCheck<'_>,
-    trust: &TrustPolicy,
-    verify_ed25519: &F,
-    violations: &mut Vec<ChainViolation>,
-) where
-    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
-{
-    let check = SignedAttestationCheck {
-        link: review.link,
-        role: PrincipalRole::Reviewer,
-        signer: review.signer,
-        signature: review.signature,
-        kind: AttestationKind::Review {
-            evidence_digest: review.evidence_digest,
-        },
-        contract_digest: review.contract_digest,
-        handoff_digest: review.handoff_digest,
-    };
-    verify_signed_statement(index, &check, trust, verify_ed25519, violations);
-}
-
-fn verify_gate_and_review_portion<F>(
-    index: usize,
-    link: &ChainLink,
-    contract_digest: Option<Sha256>,
-    handoff_digest: Option<Sha256>,
-    trust: &TrustPolicy,
-    verify_ed25519: &F,
-    violations: &mut Vec<ChainViolation>,
-) where
-    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
-{
-    let ChainAttestation::GateAndReview {
-        verifier,
-        verifier_digest,
-        gate_evidence_digest,
-        gate_signature,
-        reviewer,
-        review_evidence_digest,
-        review_signature,
-    } = &link.attestation
-    else {
-        return;
-    };
-    verify_gate_portion(
-        index,
-        link,
-        verifier,
-        verifier_digest,
-        gate_evidence_digest,
-        gate_signature,
-        contract_digest,
-        handoff_digest,
-        trust,
-        verify_ed25519,
-        violations,
-    );
-    verify_signed_review_statement(
-        index,
-        link,
-        reviewer,
-        *review_evidence_digest,
-        review_signature,
-        contract_digest,
-        handoff_digest,
-        trust,
-        verify_ed25519,
-        violations,
-    );
 }
 
 fn verify_attestation<F>(
@@ -1811,6 +1683,13 @@ fn verify_attestation<F>(
         .acceptance
         .iter()
         .any(|item| matches!(item, Acceptance::Review {}));
+    let ctx = AttestationCtx {
+        index,
+        link,
+        digests: contract_digest.zip(handoff_digest),
+        trust,
+        verify_ed25519,
+    };
     match &link.attestation {
         ChainAttestation::Unverified {} => {
             violations.push(ChainViolation::MissingIndependentVerification { index });
@@ -1824,17 +1703,14 @@ fn verify_attestation<F>(
             if has_review {
                 violations.push(ChainViolation::ReviewAcceptanceNotReviewed { index });
             }
-            verify_gate_portion(
-                index,
-                link,
+            ctx.verify_statement(
+                PrincipalRole::Verifier,
                 verifier,
-                verifier_digest,
-                evidence_digest,
                 signature,
-                contract_digest,
-                handoff_digest,
-                trust,
-                verify_ed25519,
+                AttestationKind::Gate {
+                    verifier_digest: *verifier_digest,
+                    evidence_digest: *evidence_digest,
+                },
                 violations,
             );
         }
@@ -1846,24 +1722,39 @@ fn verify_attestation<F>(
             if has_machine {
                 violations.push(ChainViolation::MachineAcceptanceNotGated { index });
             }
-            let review = ReviewAttestationCheck {
-                link,
-                signer: reviewer,
-                evidence_digest: *evidence_digest,
+            ctx.verify_statement(
+                PrincipalRole::Reviewer,
+                reviewer,
                 signature,
-                contract_digest,
-                handoff_digest,
-            };
-            verify_review_portion(index, &review, trust, verify_ed25519, violations);
+                AttestationKind::Review {
+                    evidence_digest: *evidence_digest,
+                },
+                violations,
+            );
         }
-        ChainAttestation::GateAndReview { .. } => {
-            verify_gate_and_review_portion(
-                index,
-                link,
-                contract_digest,
-                handoff_digest,
-                trust,
-                verify_ed25519,
+        ChainAttestation::GateAndReview {
+            verifier,
+            verifier_digest,
+            gate_evidence_digest,
+            gate_signature,
+            reviewer,
+            review_evidence_digest,
+            review_signature,
+        } => {
+            ctx.verify_statement(
+                PrincipalRole::Verifier,
+                verifier,
+                gate_signature,
+                AttestationKind::Gate {
+                    verifier_digest: *verifier_digest,
+                    evidence_digest: *gate_evidence_digest,
+                },
+                violations,
+            );
+            ctx.verify_review_handoff(
+                reviewer,
+                *review_evidence_digest,
+                review_signature,
                 violations,
             );
         }
@@ -1923,56 +1814,6 @@ fn verify_signer_and_decode_sig<'a>(
         return None;
     };
     Some((signer_pk, sig_bytes))
-}
-
-fn verify_signed_statement<F>(
-    index: usize,
-    check: &SignedAttestationCheck<'_>,
-    trust: &TrustPolicy,
-    verify_ed25519: &F,
-    violations: &mut Vec<ChainViolation>,
-) where
-    F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
-{
-    let Some((signer_pk, sig_bytes)) = verify_signer_and_decode_sig(
-        index,
-        &check.link.producer,
-        check.role,
-        check.signer,
-        check.signature,
-        trust,
-        violations,
-    ) else {
-        return;
-    };
-    let (Some(contract), Some(handoff)) = (check.contract_digest, check.handoff_digest) else {
-        return;
-    };
-    let statement = AttestationStatement {
-        contract,
-        handoff,
-        producer: check.link.producer.clone(),
-        result: check.link.result.clone(),
-        result_merge: check.link.result_merge.clone(),
-        acceptance: check.link.contract.acceptance.clone(),
-        merkle_changes_digest: merkle_changes_digest(&check.link.merkle_changes),
-        signer: check.signer.clone(),
-        kind: check.kind.clone(),
-    };
-    let Ok(message) = attestation_statement_bytes(&statement) else {
-        violations.push(ChainViolation::ProofEncoding {
-            index,
-            reason: "attestation statement exceeds canonical cap".to_string(),
-        });
-        return;
-    };
-    if !verify_ed25519(signer_pk, &message, &sig_bytes) {
-        violations.push(ChainViolation::InvalidAttestationSignature {
-            index,
-            role: check.role,
-            identity: check.signer.clone(),
-        });
-    }
 }
 
 fn b64u_val(b: u8) -> Option<u8> {
@@ -2041,20 +1882,16 @@ fn verify_contract_split_refs(
         let Some(split_ref) = &contract.split_from else {
             continue;
         };
-        let Some(edge) = split_by_parent.get(&split_ref.parent_contract) else {
+        let Some(edge) = split_by_parent
+            .get(&split_ref.parent_contract)
+            .filter(|edge| edge.children.contains(&contract_digest))
+        else {
             violations.push(ChainViolation::MissingSplitProof {
                 contract: contract_digest,
                 parent_contract: split_ref.parent_contract,
             });
             continue;
         };
-        if !edge.children.contains(&contract_digest) {
-            violations.push(ChainViolation::MissingSplitProof {
-                contract: contract_digest,
-                parent_contract: split_ref.parent_contract,
-            });
-            continue;
-        }
         if !contract_matches_split_edge(contract_digest, split_ref, edge)
             && mismatch_reported.insert((split_ref.parent_contract, contract_digest))
         {
@@ -2397,17 +2234,6 @@ fn leases_overlap_conflict(left: &TaskContract, right: &TaskContract) -> bool {
 }
 
 /// Scan `content` of `path` for any `SPAWN_*_TEST*` environment token in
-/// non-test production code (`ADR-013`).
-///
-/// Structural test directories outside `src/` (such as integration `tests/`,
-/// `testdata/`, `test/`, and `rsi/scenarios/`), non-`.rs` test directories,
-/// JS/TS/shell test files (`*.test.ts*`, `*.spec.ts`, `test-*.sh`),
-/// non-executable documentation files (`.md`, `.markdown`, `.txt`, `.rst`,
-/// `.adoc`), `#![cfg(test)]` / `#[cfg(test)]` Rust items, and lexically valid
-/// comments per file extension are ignored; `.rs` files under `src/` (even
-/// under `src/tests/` or `*_tests.rs`) are never path-exempt without
-/// `#![cfg(test)]`/`#[cfg(test)]`, decoded Rust string escapes are scanned
-/// strictly, and unclosed comments or unclosed/malformed strings fail closed.
 pub fn find_test_env_in_production(path: &RepoPath, content: &str) -> Option<String> {
     if is_test_only_path(path) || is_documentation_path(path) {
         return None;
@@ -2443,14 +2269,11 @@ fn is_test_only_path(path: &RepoPath) -> bool {
 }
 
 /// Whether `path` is a non-executable documentation path exempt from production
-/// `touched_production_sources` snapshot requirements in [`verify_chain`].
 pub fn is_documentation_path(path: &RepoPath) -> bool {
     crate::path_role::classify_path(path.as_str()).is_documentation()
 }
 
 /// Whether `path` is a known non-UTF-8 binary asset exempt from UTF-8
-/// `touched_production_sources` snapshots (still hash-verified in Merkle diffs
-/// and scope-checked against contract leases).
 pub fn is_pure_binary_asset(path: &RepoPath) -> bool {
     crate::path_role::classify_path(path.as_str()).is_binary_asset()
 }
@@ -2554,27 +2377,22 @@ fn decode_rs_escape(
     after_slash: usize,
     flavor: RsStrFlavor,
 ) -> Result<(Option<char>, usize), ()> {
-    let Some(&esc) = bytes.get(after_slash) else {
-        return Err(());
-    };
+    let esc = *bytes.get(after_slash).ok_or(())?;
     match esc {
-        b'\\' => Ok((Some('\\'), after_slash + 1)),
-        b'"' => Ok((Some('"'), after_slash + 1)),
-        b'\'' => Ok((Some('\''), after_slash + 1)),
+        b'\\' | b'"' | b'\'' => Ok((Some(char::from(esc)), after_slash + 1)),
         b'n' => Ok((Some('\n'), after_slash + 1)),
         b'r' => Ok((Some('\r'), after_slash + 1)),
         b't' => Ok((Some('\t'), after_slash + 1)),
         b'0' => Ok((Some('\0'), after_slash + 1)),
         b'\n' | b'\r' => {
-            let mut idx = after_slash;
-            if bytes[idx] == b'\r' {
-                if bytes.get(idx + 1) != Some(&b'\n') {
+            let mut idx = if esc == b'\r' {
+                if bytes.get(after_slash + 1) != Some(&b'\n') {
                     return Err(());
                 }
-                idx += 2;
+                after_slash + 2
             } else {
-                idx += 1;
-            }
+                after_slash + 1
+            };
             while matches!(bytes.get(idx), Some(b' ' | b'\t' | b'\n' | b'\r')) {
                 idx += 1;
             }
@@ -2595,12 +2413,14 @@ fn decode_rs_escape(
             if !flavor.allow_high_hex && val > 0x7f {
                 return Err(());
             }
-            let ch = if val <= 0x7f {
-                char::from(val)
-            } else {
-                '\u{FFFD}'
-            };
-            Ok((Some(ch), after_slash + 3))
+            Ok((
+                Some(if val <= 0x7f {
+                    char::from(val)
+                } else {
+                    '\u{FFFD}'
+                }),
+                after_slash + 3,
+            ))
         }
         b'u' => {
             let (ch, next) = decode_rs_unicode_escape(bytes, after_slash + 1, flavor)?;
@@ -2759,17 +2579,31 @@ fn try_lex_rs_quoted_string(
     Some((flavor, false, bytes.len()))
 }
 
+fn scan_rs_ident_end(src: &str, start: usize) -> Option<usize> {
+    let first = src.get(start..)?.chars().next()?;
+    if !first.is_alphabetic() && first != '_' {
+        return None;
+    }
+    let mut end = start + first.len_utf8();
+    for c in src[end..].chars() {
+        if c.is_alphanumeric() || c == '_' {
+            end += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(end)
+}
+
 fn try_lex_rs_char_or_lifetime(
     src: &str,
     bytes: &[u8],
     start: usize,
 ) -> Option<(RsTokenKind, usize)> {
-    let (is_byte, q) = if bytes[start] == b'b' && bytes.get(start + 1) == Some(&b'\'') {
-        (true, start + 1)
-    } else if bytes[start] == b'\'' {
-        (false, start)
-    } else {
-        return None;
+    let (is_byte, q) = match (bytes[start], bytes.get(start + 1)) {
+        (b'b', Some(&b'\'')) => (true, start + 1),
+        (b'\'', _) => (false, start),
+        _ => return None,
     };
     let after = q + 1;
     if after >= bytes.len() {
@@ -2794,47 +2628,18 @@ fn try_lex_rs_char_or_lifetime(
             return Some((RsTokenKind::CharLit, next + 1));
         }
     }
-    if !is_byte {
-        let ch = src[after..].chars().next()?;
-        if ch.is_alphabetic() || ch == '_' {
-            let mut end = after + ch.len_utf8();
-            for c in src[end..].chars() {
-                if c.is_alphanumeric() || c == '_' {
-                    end += c.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            return Some((RsTokenKind::Other, end));
-        }
-    }
-    None
+    (!is_byte)
+        .then(|| scan_rs_ident_end(src, after).map(|end| (RsTokenKind::Other, end)))
+        .flatten()
 }
 
 fn try_lex_rs_ident(src: &str, bytes: &[u8], start: usize) -> Option<(RsTokenKind, usize)> {
-    let (is_raw, ident_start) = if bytes[start..].starts_with(b"r#") {
-        (true, start + 2)
+    let (kind, ident_start) = if bytes[start..].starts_with(b"r#") {
+        (RsTokenKind::RawIdent, start + 2)
     } else {
-        (false, start)
+        (RsTokenKind::Ident, start)
     };
-    let first = src.get(ident_start..)?.chars().next()?;
-    if !first.is_alphabetic() && first != '_' {
-        return None;
-    }
-    let mut end = ident_start + first.len_utf8();
-    for ch in src[end..].chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            end += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    let kind = if is_raw {
-        RsTokenKind::RawIdent
-    } else {
-        RsTokenKind::Ident
-    };
-    Some((kind, end))
+    scan_rs_ident_end(src, ident_start).map(|end| (kind, end))
 }
 
 fn lex_rs_punct(b: u8, start: usize) -> (RsTokenKind, usize) {
@@ -2858,68 +2663,78 @@ fn tokenize_rust(src: &str) -> Vec<RsToken> {
     let bytes = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
-
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
-        } else if bytes[i..].starts_with(b"//") {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if bytes[i..].starts_with(b"/*") {
+            continue;
+        }
+        if bytes[i..].starts_with(b"//") {
+            i = skip_to_newline(bytes, i);
+            continue;
+        }
+        let (kind, end) = if bytes[i..].starts_with(b"/*") {
             if let Some(end) = skip_rs_block_comment(bytes, i + 2) {
                 i = end;
-            } else {
-                out.push(RsToken {
-                    kind: RsTokenKind::UnclosedComment,
-                    start: i,
-                    end: bytes.len(),
-                });
-                i = bytes.len();
+                continue;
             }
+            (RsTokenKind::UnclosedComment, bytes.len())
         } else if let Some(end) = try_lex_rs_raw_string(bytes, i) {
-            out.push(RsToken {
-                kind: RsTokenKind::RawStringLit,
-                start: i,
-                end,
-            });
-            i = end;
+            (RsTokenKind::RawStringLit, end)
         } else if let Some((flavor, closed, end)) = try_lex_rs_quoted_string(src, bytes, i) {
-            out.push(RsToken {
-                kind: RsTokenKind::QuotedString { flavor, closed },
-                start: i,
-                end,
-            });
-            i = end;
-        } else if let Some((kind, end)) =
+            (RsTokenKind::QuotedString { flavor, closed }, end)
+        } else if let Some(tok) =
             try_lex_rs_char_or_lifetime(src, bytes, i).or_else(|| try_lex_rs_ident(src, bytes, i))
         {
-            out.push(RsToken {
-                kind,
-                start: i,
-                end,
-            });
-            i = end;
+            tok
         } else if !b.is_ascii() {
-            let len = src[i..].chars().next().map_or(1, char::len_utf8);
-            out.push(RsToken {
-                kind: RsTokenKind::Other,
-                start: i,
-                end: i + len,
-            });
-            i += len;
+            (
+                RsTokenKind::Other,
+                i + src[i..].chars().next().map_or(1, char::len_utf8),
+            )
         } else {
-            let (kind, end) = lex_rs_punct(b, i);
-            out.push(RsToken {
-                kind,
-                start: i,
-                end,
-            });
-            i = end;
-        }
+            lex_rs_punct(b, i)
+        };
+        out.push(RsToken {
+            kind,
+            start: i,
+            end,
+        });
+        i = end;
     }
     out
+}
+
+fn skip_to_newline(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && bytes[idx] != b'\n' {
+        idx += 1;
+    }
+    idx
+}
+
+fn strip_slash_comment(
+    content: &str,
+    bytes: &[u8],
+    idx: usize,
+    out: &mut String,
+    last_kept: &mut usize,
+) -> Option<usize> {
+    if bytes[idx..].starts_with(b"//") {
+        out.push_str(&content[*last_kept..idx]);
+        let next = skip_to_newline(bytes, idx);
+        *last_kept = next;
+        Some(next)
+    } else if bytes[idx..].starts_with(b"/*")
+        && let Some(rel_end) = content[idx + 2..].find("*/")
+    {
+        out.push_str(&content[*last_kept..idx]);
+        out.push(' ');
+        let next = idx + 4 + rel_end;
+        *last_kept = next;
+        Some(next)
+    } else {
+        None
+    }
 }
 
 fn matching_rs_close(tokens: &[RsToken], open_idx: usize) -> Option<usize> {
@@ -3150,39 +2965,21 @@ impl ShellState {
             self.escaped = false;
             return true;
         }
-        match self.quote {
-            ShellQuote::Single { ansi_c } => {
-                if ansi_c && b == b'\\' {
-                    self.escaped = true;
-                } else if b == b'\'' {
-                    self.quote = ShellQuote::None;
-                }
-                true
-            }
-            ShellQuote::Double => {
-                if b == b'\\' {
-                    self.escaped = true;
-                } else if b == b'"' {
-                    self.quote = ShellQuote::None;
-                }
-                true
-            }
-            ShellQuote::Backtick => {
-                if b == b'\\' {
-                    self.escaped = true;
-                } else if b == b'`' {
-                    self.quote = ShellQuote::None;
-                }
-                true
-            }
+        let (close, esc) = match self.quote {
+            ShellQuote::Single { ansi_c } => (b'\'', ansi_c),
+            ShellQuote::Double => (b'"', true),
+            ShellQuote::Backtick => (b'`', true),
             ShellQuote::None => {
-                if b == b'\\' {
-                    self.escaped = true;
-                    return true;
-                }
-                false
+                self.escaped = b == b'\\';
+                return self.escaped;
             }
+        };
+        if esc && b == b'\\' {
+            self.escaped = true;
+        } else if b == close {
+            self.quote = ShellQuote::None;
         }
+        true
     }
 }
 
@@ -3396,20 +3193,22 @@ impl JsLexerState {
         }
     }
 
+    fn set_state(&mut self, regex: bool, next: usize) -> usize {
+        self.regex_allowed = regex;
+        self.last_ident_is_control = false;
+        next
+    }
+
     fn step_code_token(&mut self, content: &str, bytes: &[u8], idx: usize) -> usize {
         match bytes[idx] {
             b'+' | b'-' if bytes[idx..].starts_with(b"++") || bytes[idx..].starts_with(b"--") => {
-                self.regex_allowed = false;
-                self.last_ident_is_control = false;
-                idx + 2
+                self.set_state(false, idx + 2)
             }
             b'{' => {
                 if !self.js_stack.is_empty() {
                     self.js_stack.push(JsCtx::Brace);
                 }
-                self.regex_allowed = true;
-                self.last_ident_is_control = false;
-                idx + 1
+                self.set_state(true, idx + 1)
             }
             b'}' => {
                 if matches!(
@@ -3418,36 +3217,24 @@ impl JsLexerState {
                 ) {
                     self.js_stack.pop();
                 }
-                self.regex_allowed = true;
-                self.last_ident_is_control = false;
-                idx + 1
+                self.set_state(true, idx + 1)
             }
             b'(' => {
-                self.paren_stack.push(if self.last_ident_is_control {
+                let kind = if self.last_ident_is_control {
                     JsParen::Control
                 } else {
                     JsParen::Expr
-                });
-                self.regex_allowed = true;
-                self.last_ident_is_control = false;
-                idx + 1
+                };
+                self.paren_stack.push(kind);
+                self.set_state(true, idx + 1)
             }
             b')' => {
-                self.regex_allowed = self.paren_stack.pop() == Some(JsParen::Control);
-                self.last_ident_is_control = false;
-                idx + 1
+                let ctrl = self.paren_stack.pop() == Some(JsParen::Control);
+                self.set_state(ctrl, idx + 1)
             }
-            b'\n' => {
-                self.regex_allowed = true;
-                self.last_ident_is_control = false;
-                idx + 1
-            }
+            b'\n' => self.set_state(true, idx + 1),
             b' ' | b'\t' | b'\r' => idx + 1,
-            b']' | b'0'..=b'9' => {
-                self.regex_allowed = false;
-                self.last_ident_is_control = false;
-                idx + 1
-            }
+            b']' | b'0'..=b'9' => self.set_state(false, idx + 1),
             b if b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') => {
                 let end = lex_js_ident(bytes, idx);
                 let ident = &content[idx..end];
@@ -3455,27 +3242,22 @@ impl JsLexerState {
                 self.regex_allowed = js_ident_allows_regex(ident);
                 end
             }
-            b => {
-                if b.is_ascii() {
-                    self.regex_allowed = true;
-                    self.last_ident_is_control = false;
-                }
-                idx + 1
-            }
+            b if b.is_ascii() => self.set_state(true, idx + 1),
+            _ => idx + 1,
         }
     }
 }
 
-fn skip_js_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+fn skip_quoted(bytes: &[u8], start: usize, quote: u8, escape: bool, stop_nl: bool) -> usize {
     let mut i = start + 1;
     let mut escaped = false;
     while i < bytes.len() {
         let b = bytes[i];
         if escaped {
             escaped = false;
-        } else if b == b'\\' {
+        } else if escape && b == b'\\' {
             escaped = true;
-        } else if b == quote {
+        } else if b == quote || (stop_nl && b == b'\n') {
             return i + 1;
         }
         i += 1;
@@ -3564,7 +3346,7 @@ fn strip_js_comments(content: &str) -> String {
         }
         match bytes[idx] {
             b'"' | b'\'' => {
-                idx = skip_js_quoted(bytes, idx, bytes[idx]);
+                idx = skip_quoted(bytes, idx, bytes[idx], true, false);
                 state.regex_allowed = false;
                 state.last_ident_is_control = false;
             }
@@ -3573,20 +3355,10 @@ fn strip_js_comments(content: &str) -> String {
                 state.last_ident_is_control = false;
                 idx += 1;
             }
-            b'/' if bytes[idx..].starts_with(b"//") => {
-                out.push_str(&content[last_kept..idx]);
-                while idx < bytes.len() && bytes[idx] != b'\n' {
-                    idx += 1;
-                }
-                last_kept = idx;
-            }
-            b'/' if bytes[idx..].starts_with(b"/*")
-                && let Some(rel_end) = content[idx + 2..].find("*/") =>
+            b'/' if let Some(next) =
+                strip_slash_comment(content, bytes, idx, &mut out, &mut last_kept) =>
             {
-                out.push_str(&content[last_kept..idx]);
-                out.push(' ');
-                idx = idx + 2 + rel_end + 2;
-                last_kept = idx;
+                idx = next;
             }
             b'/' if state.regex_allowed => {
                 if let Some(end) = try_lex_js_regex(bytes, idx) {
@@ -3609,47 +3381,18 @@ fn strip_js_comments(content: &str) -> String {
 fn strip_go_comments(content: &str) -> String {
     let bytes = content.as_bytes();
     let mut out = String::with_capacity(content.len());
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    let mut last_kept = 0usize;
-    let mut idx = 0usize;
-
+    let (mut last_kept, mut idx) = (0usize, 0usize);
     while idx < bytes.len() {
         let b = bytes[idx];
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' && q != b'`' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-            }
-            idx += 1;
-            continue;
-        }
         if matches!(b, b'"' | b'\'' | b'`') {
-            quote = Some(b);
-            idx += 1;
-            continue;
-        }
-        if bytes[idx..].starts_with(b"//") {
-            out.push_str(&content[last_kept..idx]);
-            while idx < bytes.len() && bytes[idx] != b'\n' {
-                idx += 1;
-            }
-            last_kept = idx;
-            continue;
-        }
-        if bytes[idx..].starts_with(b"/*")
-            && let Some(rel_end) = content[idx + 2..].find("*/")
+            idx = skip_quoted(bytes, idx, b, b != b'`', false);
+        } else if let Some(next) =
+            strip_slash_comment(content, bytes, idx, &mut out, &mut last_kept)
         {
-            out.push_str(&content[last_kept..idx]);
-            out.push(' ');
-            idx = idx + 2 + rel_end + 2;
-            last_kept = idx;
-            continue;
+            idx = next;
+        } else {
+            idx += 1;
         }
-        idx += 1;
     }
     out.push_str(&content[last_kept..]);
     out
@@ -3658,54 +3401,26 @@ fn strip_go_comments(content: &str) -> String {
 fn strip_python_comments(content: &str) -> String {
     let bytes = content.as_bytes();
     let mut out = String::with_capacity(content.len());
-    let mut triple: Option<&[u8; 3]> = None;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    let mut last_kept = 0usize;
-    let mut idx = 0usize;
-
+    let (mut last_kept, mut idx) = (0usize, 0usize);
     while idx < bytes.len() {
-        let b = bytes[idx];
-        if escaped {
-            escaped = false;
-            idx += 1;
-            continue;
-        }
-        if let Some(delim) = triple {
-            if b == b'\\' {
-                escaped = true;
-                idx += 1;
-            } else if bytes[idx..].starts_with(delim) {
-                triple = None;
-                idx += 3;
-            } else {
-                idx += 1;
-            }
-            continue;
-        }
-        if let Some(q) = quote {
-            if b == b'\\' {
-                escaped = true;
-            } else if b == q || b == b'\n' {
-                quote = None;
-            }
-            idx += 1;
-            continue;
-        }
-        if bytes[idx..].starts_with(b"\"\"\"") {
-            triple = Some(b"\"\"\"");
+        if bytes[idx..].starts_with(b"\"\"\"") || bytes[idx..].starts_with(b"'''") {
+            let delim = &bytes[idx..idx + 3];
             idx += 3;
-        } else if bytes[idx..].starts_with(b"'''") {
-            triple = Some(b"'''");
-            idx += 3;
-        } else if matches!(b, b'"' | b'\'') {
-            quote = Some(b);
-            idx += 1;
-        } else if b == b'#' {
+            while idx < bytes.len() {
+                if bytes[idx] == b'\\' {
+                    idx = (idx + 2).min(bytes.len());
+                } else if bytes[idx..].starts_with(delim) {
+                    idx += 3;
+                    break;
+                } else {
+                    idx += 1;
+                }
+            }
+        } else if matches!(bytes[idx], b'"' | b'\'') {
+            idx = skip_quoted(bytes, idx, bytes[idx], true, true);
+        } else if bytes[idx] == b'#' {
             out.push_str(&content[last_kept..idx]);
-            while idx < bytes.len() && bytes[idx] != b'\n' {
-                idx += 1;
-            }
+            idx = skip_to_newline(bytes, idx);
             last_kept = idx;
         } else {
             idx += 1;

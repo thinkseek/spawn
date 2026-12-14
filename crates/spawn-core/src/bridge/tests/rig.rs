@@ -1,6 +1,5 @@
 #![cfg(test)]
 //! Drivers for the protected trust-guard contract: a resumable start
-//! submission, outcome lookup, and clock-free work loop.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,8 +73,6 @@ pub(super) fn command_outcome(store: &Arc<MemoryStore>, id: CommandId) -> Option
         })
 }
 
-/// Drive released claims with no wall-clock sleep. The memory clock is
-/// deliberately bypassed by this test-only queue helper.
 pub(super) fn drive_work(
     bridge: &mut Bridge,
     store: &Arc<MemoryStore>,

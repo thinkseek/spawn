@@ -1,5 +1,4 @@
 //! The Bridge's settings ([`BridgeConfig`]), the model relay an engine is
-//! started behind ([`ModelRelay`]) and the engine-view policy.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,46 +8,27 @@ use crate::event::ModelProfile;
 use crate::port::{BridgeShard, EngineView, FileWatch, ShardCoveragePolicy};
 
 /// Final checkpoints an ending execution tries on consecutive ticks before
-/// its end counts as stalled: the terminal is killed, the workspace stays
-/// mounted, `execution.end_stalled` asks for attention, and the checkpoint is
-/// retried every [`END_RETRY_MS`]. A workspace is unmounted only after its
-/// final checkpoint commits, or on a `discard` command.
 pub const END_ATTEMPTS: u32 = 20;
 
 /// How often a stalled end retries its final checkpoint, by the Bridge's
-/// clock.
 pub const END_RETRY_MS: i64 = 30_000;
 
-/// Backstop captures one pass takes at most (see [`BridgeConfig::screen_refresh`]):
-/// the screens that fell due are read over the next passes, so a fleet does
-/// not spend one pass capturing every pane and holding the next command.
+/// Backstop captures one pass takes at most (see [`BridgeConfig::screen_refresh`]).
 pub const BACKSTOPS_PER_PASS: usize = 8;
 
 /// How often a Bridge records its engine check
-/// ([`CommandQueue::record_engine_check`](crate::port::CommandQueue::record_engine_check))
-/// when the engines it saw running did not change: on its first pass after
-/// it takes its name and on every change, then once per this interval. A
-/// reader trusts the record for four times as long (spawn-postgres
-/// `spawn_watched`, 2 minutes).
 pub const ENGINE_CHECK_RECORD_MS: i64 = 30_000;
 
 /// The loopback relay engines reach their models through
-/// (`scripts/model-relay.py`), and the models each profile names. The relay
-/// routes `deepseek-*` models to DeepSeek with its own key and everything
-/// else to Claude Code's gateway with the engine's own credentials, so
-/// Spawn holds neither.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelRelay {
     /// Base URL of the relay, `http://127.0.0.1:<port>`.
     pub url: String,
     /// The cheap profile's main model, also in its sonnet, opus and
-    /// subagent slots.
     pub cheap_model: String,
     /// The small, fast model (the haiku slot) of every profile.
     pub small_model: String,
     /// The default profile's main model (`SPAWN_DEFAULT_MODEL`), and the
-    /// sonnet, opus and subagent slots' unless they name their own. Unset
-    /// keeps Claude Code's own main model (issue #79).
     pub default_model: Option<String>,
     /// The default profile's sonnet slot (`SPAWN_SONNET_MODEL`).
     pub sonnet_model: Option<String>,
@@ -60,7 +40,6 @@ pub struct ModelRelay {
 
 impl ModelRelay {
     /// The main model `profile` pins through this relay; `None` keeps
-    /// Claude Code's own.
     pub fn main_model(&self, profile: ModelProfile) -> Option<&str> {
         match profile {
             ModelProfile::Cheap => Some(&self.cheap_model),
@@ -69,7 +48,6 @@ impl ModelRelay {
     }
 
     /// Whether the relay accepts connections now. Checked at every start,
-    /// so a relay that comes back is used again without a restart.
     pub fn reachable(&self) -> bool {
         let address = self
             .url
@@ -93,10 +71,8 @@ pub struct BridgeConfig {
     /// Claude Code executable.
     pub claude_program: String,
     /// Extra environment for the engine process, for example the database
-    /// URL that the hook and the runner need.
     pub environment: Vec<(String, String)>,
     /// Environment that replaces entries of `environment` for one session,
-    /// for example a different database login for the supervisor.
     pub session_environment: Vec<(String, Vec<(String, String)>)>,
     /// Worker name recorded in the lease.
     pub worker: String,
@@ -109,62 +85,26 @@ pub struct BridgeConfig {
     /// Delay between ready attempts, and between input attempts.
     pub ready_interval: Duration,
     /// Attempts of an input whose terminal call failed (a capture, or the
-    /// staging of its text) while the terminal is still there. A pane that
-    /// reads as not ready refuses an input of Spawn's own loops at once
-    /// ([`PANE_NOT_READY`](super::input_rules::PANE_NOT_READY)); any other input waits ([`waits`](super::input_rules::waits)).
     pub input_attempts: usize,
     /// How soon an input that waits for its turn is claimed again: its lease
-    /// is released for this long ([`CommandQueue::release`](crate::port::CommandQueue::release)), so a busy pane
-    /// is read about this often until it takes the input.
     pub input_wait_retry: Duration,
     /// Where Claude Code writes session transcripts (its `projects`
-    /// directory), as the terminal host sees it.
     pub claude_projects: String,
     /// A busy screen is recorded again this often while it stays busy, so
-    /// the Observer keeps a current fact for a long turn. It is also the
-    /// backstop of a screen that changes with nothing in the transcript (a
-    /// dialog, a crash to a shell): every live pane is captured at least
-    /// this often.
     pub screen_refresh: Duration,
     /// How long a live execution's transcript must hold still before its
-    /// pane is read for what the transcript cannot say: the prompt is back.
-    /// A turn's end is read from the transcript as soon as the file changes;
-    /// this is how long after the last line the screen is compared with what
-    /// was recorded. Shorter is readier sooner and costs more captures.
     pub screen_quiet: Duration,
     /// The model relay, when Claude Code engines go through one.
     pub model_relay: Option<ModelRelay>,
     /// Where engines other than Claude Code live, by driver id
-    /// ([`BridgeConfig::engine_home`]). Claude Code's home is always
-    /// `claude_program` and `claude_projects`, whatever this holds. An
-    /// engine with no home here is not enabled on this host
-    /// (`SPAWN_ENGINES`): a start naming it is refused.
     pub engines: Vec<(String, EngineHome)>,
     /// The watch on the files the engines write (transcripts and exit
-    /// statuses), when the host has one. `None` reads every live execution's
-    /// files on every pass, as Spawn did before watches: correct, and the
-    /// cost grows with the fleet.
     pub watch: Option<Arc<dyn FileWatch>>,
     /// Environment decided again at every engine launch, after
-    /// `environment` and before `session_environment`: the fleet's test
-    /// database, given only once it is known not to be the gates' server or
-    /// the live one.
     pub launch_environment: Option<Arc<dyn LaunchEnvironment>>,
     /// Whether the first [`Bridge::recover`](super::state::Bridge::recover) takes ownership of `worker` and
-    /// makes its previous process's unfinished leases claimable at once
-    /// ([`CommandQueue::recover_worker`](crate::port::CommandQueue::recover_worker)). The resident `spawn loop` does; a
-    /// one-shot `spawn tick` does not, so it neither holds the worker nor
-    /// expires a lease a live holder (a loop, or a claim made without the
-    /// ownership protocol) still has: those wait out their TTL, as before.
     pub recover_worker_leases: bool,
     /// Whether the Bridge answers an engine's startup trust dialog itself
-    /// (audited, as `key` commands of [`RESOLVE_PRINCIPAL`](super::input_rules::RESOLVE_PRINCIPAL)). `true` by
-    /// default; `false` under `SPAWN_AUTO_APPROVE=off`, where nothing is
-    /// answered automatically: a start that shows the dialog waits, until
-    /// its readiness limit, for someone to answer it in the engine's
-    /// terminal itself (a key sent through Spawn queues behind the start);
-    /// if nobody does, the start fails naming the dialog and the switch
-    /// ([`TRUST_OFF`](super::input_rules::TRUST_OFF)).
     pub auto_trust: bool,
     /// Maximum workspace mounts allowed to run concurrently (`SPAWN_MAX_CONCURRENT_MOUNTS`).
     pub max_concurrent_mounts: usize,
@@ -173,27 +113,14 @@ pub struct BridgeConfig {
     /// Maximum idle backstop screen captures per pass (`SPAWN_BACKSTOPS_PER_PASS`).
     pub backstops_per_pass: usize,
     /// Maximum session directories inspected when fallback-binding a reported session
-    /// (`SPAWN_LIST_DIRS_LIMIT`).
     pub session_scan_limit: usize,
     /// Horizontal shard assignment (`SPAWN_BRIDGE_SHARD`, e.g. `"0/4"`).
-    /// Defaults to [`BridgeShard::All`], preserving single-Bridge behavior.
     pub shard: BridgeShard,
     /// Fail-closed policy for missing shard workers when `shard` partitions
-    /// work across multiple workers (`total > 1`). Defaults to
-    /// [`ShardCoveragePolicy::AllowIncomplete`] for unit tests that drive a
-    /// partial [`BridgeConfig`] directly; CLI production builds enforce
-    /// [`ShardCoveragePolicy::RequireComplete`] unless explicitly opted out.
     pub shard_coverage_policy: ShardCoveragePolicy,
     /// Whether an engine with no deny rules of its own
-    /// ([`crate::driver::Guard::Sandbox`]) runs inside a filesystem view
-    /// (decision C2, N6; `SPAWN_ENGINE_VIEW`). Required by default, and
-    /// with no view: such an engine is refused (`engine_unavailable`)
-    /// until the host hands one over. Claude Code runs in one only when
-    /// `claude_sandbox` (`SPAWN_CLAUDE_SANDBOX=1`) is set.
     pub engine_view: EngineViewPolicy,
     /// Opt-in filesystem view (`BwrapView` / `ContainerView`) wrapping for
-    /// Claude Code (`SPAWN_CLAUDE_SANDBOX`). Default `false` so Claude Code's
-    /// built-in deny rules stay self-contained unless explicitly sandboxed.
     pub claude_sandbox: bool,
     /// Maximum release interval for an input waiting on a busy pane (#109).
     pub input_wait_max_retry: Duration,
@@ -204,19 +131,14 @@ pub struct BridgeConfig {
 }
 
 /// The prefix of the reason a start of an engine this host cannot run
-/// safely is refused with: the delivery's escalation names the same.
 pub const ENGINE_UNAVAILABLE: &str = "engine_unavailable";
 
 /// Whether a [`crate::driver::Guard::Sandbox`] engine runs inside a
-/// filesystem view ([`BridgeConfig::engine_view`]).
 #[derive(Debug, Clone)]
 pub enum EngineViewPolicy {
     /// Only inside this view (`SPAWN_ENGINE_VIEW=required`, the default);
-    /// the error says why this host has none, and such an engine does not
-    /// start.
     Required(Result<Arc<dyn EngineView>, String>),
-    /// Without one (`SPAWN_ENGINE_VIEW=off`, the owner's explicit choice):
-    /// the engine sees whatever its uid sees, as before N6.
+    /// Without one (`SPAWN_ENGINE_VIEW=off`, the owner's explicit choice).
     Off,
 }
 
@@ -228,11 +150,8 @@ impl EngineViewPolicy {
 }
 
 /// Environment an engine gets only when it is safe at its launch (see
-/// [`BridgeConfig::launch_environment`]). Asked at every launch, so what
-/// was withheld at one is given at a later one once it checks out.
 pub trait LaunchEnvironment: Send + Sync + std::fmt::Debug {
     /// The variables to add now; none when they are withheld (the
-    /// implementation says why where the owner reads it).
     fn environment(&self) -> Vec<(String, String)>;
 }
 
@@ -275,7 +194,6 @@ impl BridgeConfig {
     }
 
     /// Bounded exponential backoff delay before retrying an input waiting on a
-    /// busy pane (#109).
     pub fn input_wait_backoff(&self, attempt: u32) -> Duration {
         let factor = 1_u32 << attempt.saturating_sub(1).min(6);
         let cap = self.input_wait_max_retry.max(self.input_wait_retry);
@@ -283,8 +201,6 @@ impl BridgeConfig {
     }
 
     /// Where the engine of driver `id` lives: Claude Code's from
-    /// `claude_program` and `claude_projects`, another's from `engines`;
-    /// `None` for an engine with no home here.
     pub fn engine_home(&self, id: &str) -> Option<EngineHome> {
         if id == crate::driver::DEFAULT {
             return Some(EngineHome {
@@ -301,7 +217,6 @@ impl BridgeConfig {
             .map(|(_, home)| home.clone())
     }
 
-    /// The home of `driver`, else Claude Code's.
     pub(super) fn home_of(&self, driver: &dyn AgentDriver) -> EngineHome {
         self.engine_home(driver.id()).unwrap_or_else(|| EngineHome {
             program: self.claude_program.clone(),
@@ -313,8 +228,6 @@ impl BridgeConfig {
     }
 }
 
-/// The number of workspace copies that may run at once.
 pub(super) const MAX_CONCURRENT_MOUNTS: usize = 16;
 
-/// Bounded parallelism when committing turn checkpoints across sessions.
 const MAX_CONCURRENT_CHECKPOINTS: usize = 16;

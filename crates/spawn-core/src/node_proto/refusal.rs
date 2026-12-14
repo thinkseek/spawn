@@ -28,7 +28,6 @@ pub enum Refusal {
     /// 503 `busy`: PostgreSQL unreachable.
     Unavailable,
     /// 409: a checkpoint idempotency key was reused with metadata that
-    /// drifts from the committed submission (PR#399 R3 F6).
     IdempotencyConflict,
 }
 
@@ -112,7 +111,6 @@ impl Refusal {
     }
 
     /// The refusal of a status and `error`; `None` for a pair v1 does not
-    /// have.
     pub fn from_wire(status: u16, error: &str) -> Option<Self> {
         Self::ALL
             .into_iter()

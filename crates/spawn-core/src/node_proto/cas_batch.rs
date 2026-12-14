@@ -1,33 +1,13 @@
 //! `spawn-cas-batch-v1` (wire magic `SCB1`) binary batch framing shared by
-//! the spawn-node client (Track 2A) and the spawn-node gateway (Track 2B),
-//! byte-for-byte.
-//!
-//! Both routes share the 8-byte magic [`CAS_BATCH_MAGIC`]
-//! (`"SCB1\x00\x00\x00\x01"`) followed by a big-endian `u32` entry count:
-//!
-//! * `POST /node/v1/cas/batch-get` carries a signed strict-JSON
-//!   [`CasBatchGetRequest`] (cap [`CAS_BATCH_GET_MAX_BODY`]) and answers with
-//!   the binary [`CasBatchGetRecord`] stream encoded incrementally by
-//!   [`BatchGetEncoder`] (or, equivalently, [`encode_batch_get_response`]);
-//! * `PUT /node/v1/cas/batch-put?job_id=…&lease_epoch=…` carries the binary
-//!   [`CasBatchPutEntry`] stream decoded by [`decode_batch_put`] (body cap
-//!   [`CAS_BATCH_MAX_BODY`]) and answers signed JSON.
-//!
-//! This module is pure data and framing (no IO, no signing, no disk): the
-//! gateway's handlers own authorization, CAS verification, staging and
-//! accounting. The constants and tag numbers are the cross-repo contract;
-//! do not renumber them without the spawn-node Track 2A side.
 
 use serde::{Deserialize, Serialize};
 
-use super::cas_sync::{CAS_MAX_OBJECT_BYTES, CasObjectKind, check_sha256_digest};
+use super::cas_sync::{CAS_MAX_OBJECT_BYTES, CasObjectKind, check_sha256_digest, parse_limited};
 use super::codec::{MAX_SAFE, unhex};
-use super::json;
 use super::target::is_job_id;
 use super::{Error, Limit, VERSION};
 
 /// The 8-byte SCB1 magic: ASCII `SCB1` followed by the protocol bytes
-/// `00 00 00 01` (major version 1 in the last four bytes).
 pub const CAS_BATCH_MAGIC: &[u8; 8] = b"SCB1\x00\x00\x00\x01";
 
 /// Maximum entries in one batch, for both routes (`1..=256`).
@@ -37,25 +17,16 @@ pub const CAS_BATCH_MAX_OBJECTS: usize = 256;
 pub const CAS_BATCH_MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum total `batch-put` body: the 16 MiB payload cap plus 64 KiB of
-/// framing headroom (magic/count and the 37-byte per-entry headers total
-/// under 10 KiB at 256 entries). This is [`Limit::CasBatch`].
 pub const CAS_BATCH_MAX_BODY: usize = CAS_BATCH_MAX_PAYLOAD_BYTES + 64 * 1024;
 
 /// Maximum `batch-get` JSON request body (256 KiB). This is
-/// [`Limit::CasBatchGet`].
 pub const CAS_BATCH_GET_MAX_BODY: usize = 256 * 1024;
 
 /// `batch-get` record status `0`: the digest is outside the lease grant,
-/// missing, or corrupt on disk. Encoded with `payload_len = 0`; the gateway
-/// deliberately cannot distinguish this from a genuinely absent object
-/// (PR#399 no-presence-oracle).
 pub const CAS_BATCH_STATUS_NOT_FOUND: u8 = 0;
 /// `batch-get` record status `1`: the verified whole object (or the raw
-/// chunk-index bytes fallback) follows.
 pub const CAS_BATCH_STATUS_FOUND: u8 = 1;
 /// `batch-get` record status `2`: the 16 MiB total response payload cap was
-/// reached at this record; it and every later digest are encoded empty and
-/// the client resumes the batch from this position.
 pub const CAS_BATCH_STATUS_TRUNCATED_RETRY: u8 = 2;
 
 /// `batch-put` kind tag `1`: [`CasObjectKind::Blob`].
@@ -63,7 +34,6 @@ pub const CAS_BATCH_KIND_BLOB: u8 = 1;
 /// `batch-put` kind tag `2`: [`CasObjectKind::Chunk`].
 pub const CAS_BATCH_KIND_CHUNK: u8 = 2;
 /// `batch-put` kind tag `3`: [`CasObjectKind::ChunkIndex`] (tag order is
-/// the SCB1 contract, not the snake-case query-kind order).
 pub const CAS_BATCH_KIND_CHUNK_INDEX: u8 = 3;
 /// `batch-put` kind tag `4`: [`CasObjectKind::Tree`].
 pub const CAS_BATCH_KIND_TREE: u8 = 4;
@@ -85,7 +55,6 @@ pub const fn cas_batch_kind_tag(kind: CasObjectKind) -> u8 {
 }
 
 /// Maps an SCB1 `batch-put` kind tag (`1..=6`) to the logical kind; `None`
-/// for any other byte (a framing `400 bad_request`).
 pub const fn cas_batch_kind_from_tag(tag: u8) -> Option<CasObjectKind> {
     match tag {
         CAS_BATCH_KIND_BLOB => Some(CasObjectKind::Blob),
@@ -98,9 +67,6 @@ pub const fn cas_batch_kind_from_tag(tag: u8) -> Option<CasObjectKind> {
     }
 }
 
-/// Encodes a length for an SCB1 `u32 BE` field. Every length the encoders
-/// write is contract-bounded (counts `1..=256`, payloads at most 16 MiB), so
-/// the conversion cannot truncate.
 fn len_be_u32(value: usize) -> [u8; 4] {
     u32::try_from(value)
         .expect("SCB1 counts and payload lengths are bounded below u32::MAX")
@@ -108,12 +74,6 @@ fn len_be_u32(value: usize) -> [u8; 4] {
 }
 
 /// The signed strict-JSON request body of `POST /node/v1/cas/batch-get`.
-///
-/// `v` is REQUIRED and must equal [`VERSION`] (`1`). This is byte-for-byte
-/// parity with the spawn-node Track 2A Go request
-/// (`proto/cas_batch.go` `CASBatchGetRequest.V uint64`, no `omitempty`,
-/// `Validate()` rejecting every value other than the contract version): an
-/// omitted `"v"` is a strict-JSON rejection, never a default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CasBatchGetRequest {
     /// Protocol version; required and must equal [`VERSION`] (`1`).
@@ -123,28 +83,18 @@ pub struct CasBatchGetRequest {
     /// Monotonic lease epoch (`>= 1`).
     pub lease_epoch: u64,
     /// Canonical `sha256:<64 lowercase hex>` digests, `1..=`
-    /// [`CAS_BATCH_MAX_OBJECTS`], in request order; the binary response
-    /// preserves this order and count.
     pub digests: Vec<String>,
 }
 
 impl CasBatchGetRequest {
     /// Parses strict JSON within [`Limit::CasBatchGet`] and validates every
-    /// semantic invariant.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() > Limit::CasBatchGet.bytes() {
-            return Err(Error::TooLarge {
-                limit: Limit::CasBatchGet,
-                size: bytes.len(),
-            });
-        }
-        let parsed: Self = json::parse(bytes)?;
+        let parsed: Self = parse_limited(bytes, Limit::CasBatchGet)?;
         parsed.validate()?;
         Ok(parsed)
     }
 
     /// Validates the required version, job id, lease epoch and the digest
-    /// list (count and canonical `sha256:` grammar).
     pub fn validate(&self) -> Result<(), Error> {
         if self.v != VERSION {
             return Err(Error::Body("cas_batch_get version mismatch"));
@@ -199,76 +149,74 @@ pub struct CasBatchPutRequest {
     pub entries: Vec<CasBatchPutEntry>,
 }
 
-/// Decodes and fully validates an SCB1 `batch-put` body.
-///
-/// Every framing rule is checked before the caller takes any reservation or
-/// mutates disk: the 8-byte magic, count `1..=256`, valid kind tags
-/// `1..=6`, per-entry `payload_len <= CAS_MAX_OBJECT_BYTES`, the payload sum
-/// `<= CAS_BATCH_MAX_PAYLOAD_BYTES`, and exact consumption with no trailing
-/// bytes. Payload self-hash and wire-decode validation
-/// (`decode_cas_put_payload` on the gateway) is a separate per-entry pass
-/// the handler runs for every entry before processing any of them.
-///
-/// Malformed framing is [`Error::Target`] or [`Error::Body`]; the gateway
-/// maps both to a signed `400 bad_request`.
-pub fn decode_batch_put(body: &[u8]) -> Result<CasBatchPutRequest, Error> {
-    if body.len() < CAS_BATCH_MAGIC.len() + 4
-        || &body[..CAS_BATCH_MAGIC.len()] != CAS_BATCH_MAGIC.as_slice()
-    {
+fn decode_scb1<T>(
+    body: &[u8],
+    check_count: impl FnOnce(usize) -> Result<(), Error>,
+    mut on_entry: impl FnMut([u8; 32], u8, &[u8]) -> Result<T, Error>,
+) -> Result<Vec<T>, Error> {
+    if body.len() < 12 || &body[..8] != CAS_BATCH_MAGIC.as_slice() {
         return Err(Error::Target);
     }
     let count = u32::from_be_bytes(body[8..12].try_into().map_err(|_| Error::Target)?) as usize;
-    if !(1..=CAS_BATCH_MAX_OBJECTS).contains(&count) {
-        return Err(Error::Body("cas_batch_put count must be 1..=256"));
-    }
+    check_count(count)?;
     let mut cursor = 12usize;
-    let mut entries = Vec::with_capacity(count);
-    let mut payload_sum = 0usize;
+    let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        // Fixed head: 32 raw digest bytes + 1 kind tag + 4 length bytes.
         if cursor + 37 > body.len() {
             return Err(Error::Target);
         }
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&body[cursor..cursor + 32]);
-        cursor += 32;
-        let tag = body[cursor];
-        cursor += 1;
-        let kind = cas_batch_kind_from_tag(tag).ok_or(Error::Target)?;
+        let byte = body[cursor + 32];
         let len = u32::from_be_bytes(
-            body[cursor..cursor + 4]
+            body[cursor + 33..cursor + 37]
                 .try_into()
                 .map_err(|_| Error::Target)?,
         ) as usize;
-        cursor += 4;
-        if len > CAS_MAX_OBJECT_BYTES {
-            return Err(Error::Body("cas_batch_put entry payload over 4 MiB"));
-        }
-        payload_sum = payload_sum
-            .checked_add(len)
-            .ok_or(Error::Body("cas_batch_put payload length overflow"))?;
-        if payload_sum > CAS_BATCH_MAX_PAYLOAD_BYTES {
-            return Err(Error::Body("cas_batch_put payload sum over 16 MiB"));
-        }
+        cursor += 37;
         if cursor + len > body.len() {
             return Err(Error::Target);
         }
-        let payload = body[cursor..cursor + len].to_vec();
+        let entry = on_entry(digest, byte, &body[cursor..cursor + len])?;
         cursor += len;
-        entries.push(CasBatchPutEntry {
-            digest,
-            kind,
-            payload,
-        });
+        out.push(entry);
     }
-    if cursor != body.len() {
-        return Err(Error::Target);
-    }
+    (cursor == body.len()).then_some(out).ok_or(Error::Target)
+}
+
+/// Decodes and fully validates an SCB1 `batch-put` body.
+pub fn decode_batch_put(body: &[u8]) -> Result<CasBatchPutRequest, Error> {
+    let mut payload_sum = 0usize;
+    let entries = decode_scb1(
+        body,
+        |count| {
+            (1..=CAS_BATCH_MAX_OBJECTS)
+                .contains(&count)
+                .then_some(())
+                .ok_or(Error::Body("cas_batch_put count must be 1..=256"))
+        },
+        |digest, tag, payload| {
+            let kind = cas_batch_kind_from_tag(tag).ok_or(Error::Target)?;
+            if payload.len() > CAS_MAX_OBJECT_BYTES {
+                return Err(Error::Body("cas_batch_put entry payload over 4 MiB"));
+            }
+            payload_sum = payload_sum
+                .checked_add(payload.len())
+                .ok_or(Error::Body("cas_batch_put payload length overflow"))?;
+            if payload_sum > CAS_BATCH_MAX_PAYLOAD_BYTES {
+                return Err(Error::Body("cas_batch_put payload sum over 16 MiB"));
+            }
+            Ok(CasBatchPutEntry {
+                digest,
+                kind,
+                payload: payload.to_vec(),
+            })
+        },
+    )?;
     Ok(CasBatchPutRequest { entries })
 }
 
 /// Encodes a `batch-put` body from validated entries (tests and Rust
-/// clients use this; the gateway only decodes).
 pub fn encode_batch_put(entries: &[CasBatchPutEntry]) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + entries.len() * 37);
     out.extend_from_slice(CAS_BATCH_MAGIC);
@@ -288,7 +236,6 @@ pub struct CasBatchGetRecord {
     /// The record's raw digest, echoing the request digest at this position.
     pub digest: [u8; 32],
     /// Status byte: one of [`CAS_BATCH_STATUS_NOT_FOUND`],
-    /// [`CAS_BATCH_STATUS_FOUND`], [`CAS_BATCH_STATUS_TRUNCATED_RETRY`].
     pub status: u8,
     /// The payload for a [`CAS_BATCH_STATUS_FOUND`] record; empty otherwise.
     pub payload: Vec<u8>,
@@ -314,7 +261,6 @@ impl CasBatchGetRecord {
     }
 
     /// A `truncated_retry` record: the response cap was reached here; the
-    /// client resumes from this digest position.
     pub fn truncated_retry(digest: [u8; 32]) -> Self {
         Self {
             digest,
@@ -330,21 +276,6 @@ impl CasBatchGetRecord {
 }
 
 /// Incremental single-buffer `batch-get` response encoder.
-///
-/// The gateway streams each record straight into ONE output buffer as it
-/// reads the object from disk, so a full 16 MiB response costs one copy of
-/// the payload bytes instead of the previous two (an owned
-/// `Vec<CasBatchGetRecord>` holding every payload, then a second
-/// concatenated body). [`BatchGetEncoder::new`] writes the 8-byte
-/// [`CAS_BATCH_MAGIC`] and the big-endian `u32` record count up front; each
-/// `push_*` appends exactly one `digest(32) | status(1) | len(u32 BE) |
-/// payload` record; [`BatchGetEncoder::finish`] returns the frame.
-///
-/// The output is byte-for-byte identical to [`encode_batch_get_response`]
-/// (which is implemented on top of this encoder). The caller owns the
-/// [`CAS_BATCH_MAX_PAYLOAD_BYTES`] cap and the status choice; the encoder
-/// enforces that exactly `count` records are pushed, because a short or
-/// long frame would desynchronise the client decoder.
 #[derive(Debug)]
 pub struct BatchGetEncoder {
     out: Vec<u8>,
@@ -353,21 +284,14 @@ pub struct BatchGetEncoder {
 }
 
 impl BatchGetEncoder {
-    /// Encoded size of one record head: 32 digest bytes, 1 status byte and
-    /// the 4-byte `u32 BE` payload length.
     const RECORD_HEAD: usize = 32 + 1 + 4;
 
     /// Starts a response that will carry exactly `count` records (the
-    /// request digest count, `1..=`[`CAS_BATCH_MAX_OBJECTS`] on the wire).
-    /// Pre-sizes the buffer for the header plus every record head; found
-    /// payloads grow it as they are appended.
     pub fn new(count: usize) -> Self {
         Self::with_payload_capacity(count, 0)
     }
 
     /// Like [`BatchGetEncoder::new`] but additionally reserves
-    /// `payload_bytes` for record payloads (used when the total is already
-    /// known, as in [`encode_batch_get_response`]).
     pub fn with_payload_capacity(count: usize, payload_bytes: usize) -> Self {
         let mut out = Vec::with_capacity(
             CAS_BATCH_MAGIC.len() + 4 + count * Self::RECORD_HEAD + payload_bytes,
@@ -381,8 +305,6 @@ impl BatchGetEncoder {
         }
     }
 
-    /// Appends one record with an arbitrary status. Private so every public
-    /// path goes through a named status constructor.
     fn push(&mut self, digest: &[u8; 32], status: u8, payload: &[u8]) {
         assert!(
             self.written < self.declared,
@@ -398,19 +320,16 @@ impl BatchGetEncoder {
     }
 
     /// Appends a [`CAS_BATCH_STATUS_FOUND`] record carrying `payload` (the
-    /// verified object or raw chunk-index bytes), copied once into the frame.
     pub fn push_found(&mut self, digest: &[u8; 32], payload: &[u8]) {
         self.push(digest, CAS_BATCH_STATUS_FOUND, payload);
     }
 
     /// Appends an empty [`CAS_BATCH_STATUS_NOT_FOUND`] record (unauthorized,
-    /// missing or corrupt: deliberately indistinguishable).
     pub fn push_not_found(&mut self, digest: &[u8; 32]) {
         self.push(digest, CAS_BATCH_STATUS_NOT_FOUND, &[]);
     }
 
     /// Appends an empty [`CAS_BATCH_STATUS_TRUNCATED_RETRY`] record (the
-    /// response payload cap was reached at or before this position).
     pub fn push_truncated_retry(&mut self, digest: &[u8; 32]) {
         self.push(digest, CAS_BATCH_STATUS_TRUNCATED_RETRY, &[]);
     }
@@ -431,12 +350,6 @@ impl BatchGetEncoder {
     }
 
     /// Returns the complete SCB1 frame.
-    ///
-    /// # Panics
-    ///
-    /// Panics if fewer records were pushed than the count declared in
-    /// [`BatchGetEncoder::new`]; emitting such a frame would violate the
-    /// wire contract.
     pub fn finish(self) -> Vec<u8> {
         assert_eq!(
             self.written, self.declared,
@@ -447,8 +360,6 @@ impl BatchGetEncoder {
 }
 
 /// Encodes the `batch-get` response: magic + `u32 BE count` + one record
-/// per request digest in strict request order. Implemented through
-/// [`BatchGetEncoder`] so both paths share one framing implementation.
 pub fn encode_batch_get_response(records: &[CasBatchGetRecord]) -> Vec<u8> {
     let payload_bytes = records.iter().map(|record| record.payload.len()).sum();
     let mut encoder = BatchGetEncoder::with_payload_capacity(records.len(), payload_bytes);
@@ -459,56 +370,31 @@ pub fn encode_batch_get_response(records: &[CasBatchGetRecord]) -> Vec<u8> {
 }
 
 /// Decodes a `batch-get` response (client parity and tests), validating the
-/// magic, count and exact framing.
 pub fn decode_batch_get_response(body: &[u8]) -> Result<Vec<CasBatchGetRecord>, Error> {
-    if body.len() < 12 || &body[..8] != CAS_BATCH_MAGIC.as_slice() {
-        return Err(Error::Target);
-    }
-    let count = u32::from_be_bytes(body[8..12].try_into().map_err(|_| Error::Target)?) as usize;
-    if count > CAS_BATCH_MAX_OBJECTS {
-        return Err(Error::Target);
-    }
-    let mut cursor = 12usize;
-    let mut records = Vec::with_capacity(count);
-    for _ in 0..count {
-        if cursor + 37 > body.len() {
-            return Err(Error::Target);
-        }
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&body[cursor..cursor + 32]);
-        cursor += 32;
-        let status = body[cursor];
-        cursor += 1;
-        let len = u32::from_be_bytes(
-            body[cursor..cursor + 4]
-                .try_into()
-                .map_err(|_| Error::Target)?,
-        ) as usize;
-        cursor += 4;
-        if cursor + len > body.len() {
-            return Err(Error::Target);
-        }
-        let payload = body[cursor..cursor + len].to_vec();
-        cursor += len;
-        if !matches!(
-            status,
-            CAS_BATCH_STATUS_NOT_FOUND | CAS_BATCH_STATUS_FOUND | CAS_BATCH_STATUS_TRUNCATED_RETRY
-        ) {
-            return Err(Error::Target);
-        }
-        if status != CAS_BATCH_STATUS_FOUND && !payload.is_empty() {
-            return Err(Error::Target);
-        }
-        records.push(CasBatchGetRecord {
-            digest,
-            status,
-            payload,
-        });
-    }
-    if cursor != body.len() {
-        return Err(Error::Target);
-    }
-    Ok(records)
+    decode_scb1(
+        body,
+        |count| {
+            (count <= CAS_BATCH_MAX_OBJECTS)
+                .then_some(())
+                .ok_or(Error::Target)
+        },
+        |digest, status, payload| {
+            if !matches!(
+                status,
+                CAS_BATCH_STATUS_NOT_FOUND
+                    | CAS_BATCH_STATUS_FOUND
+                    | CAS_BATCH_STATUS_TRUNCATED_RETRY
+            ) || (status != CAS_BATCH_STATUS_FOUND && !payload.is_empty())
+            {
+                return Err(Error::Target);
+            }
+            Ok(CasBatchGetRecord {
+                digest,
+                status,
+                payload: payload.to_vec(),
+            })
+        },
+    )
 }
 
 /// The signed JSON success body of `PUT /node/v1/cas/batch-put`.

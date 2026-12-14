@@ -10,10 +10,6 @@ use crate::id::{AgentId, CommandId, SessionId, WorkspaceId};
 use crate::port::{UNMOUNT_IN_USE, WorkspaceError};
 
 impl Bridge {
-    /// Whether `workspace` (after canonicalization) currently backs a live
-    /// execution or an unfinished, unreleased, unstarted command's recorded
-    /// mount. `ignore_recorded_for` skips only this Bridge's own failed
-    /// abandoned-mount record during `retry_abandoned_mounts`.
     fn workspace_in_use(
         &self,
         workspace: &WorkspaceId,
@@ -36,11 +32,6 @@ impl Bridge {
         })
     }
 
-    /// Unmount an unrecorded mount from a cancelled or dropped worker unless
-    /// the canonical workspace backs a live execution or a peer's recorded
-    /// mount. If the log could not be caught up or unmounting fails, retain it
-    /// for later retry and (when caught up) persist `CommandStep::Mounted` for
-    /// restart recovery.
     pub(super) fn release_abandoned_mount(
         &mut self,
         agent_id: AgentId,
@@ -89,10 +80,6 @@ impl Bridge {
         }
     }
 
-    /// Retry unmounting abandoned workspaces retained after transient failures,
-    /// and retry recording `MountReleased` if an earlier unmount succeeded but
-    /// appending `MountReleased` failed. Retains entries until both complete,
-    /// skipping any workspace now owned by a live execution or peer mount.
     pub(super) fn retry_abandoned_mounts(&mut self, caught_up: bool) {
         for mut abandoned in std::mem::take(&mut self.abandoned_mounts) {
             if !abandoned.unmounted {
@@ -144,10 +131,6 @@ impl Bridge {
         }
     }
 
-    /// Persist `CommandStep::Mounted` for an abandoned mount that could not yet
-    /// be unmounted. Returns `Some(generation)` only when this Bridge inserted
-    /// the record for `command_id` (not when an unreleased `mounted` step is
-    /// already active or a peer Bridge recorded its own).
     pub(super) fn persist_abandoned_mount(
         &self,
         agent_id: &AgentId,

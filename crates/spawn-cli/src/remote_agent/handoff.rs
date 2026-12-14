@@ -1,5 +1,4 @@
-//! Checkpoint corruption-fallback selection and authorized cross-model handoff
-//! validation for `spawn remote-agent recover` (`#736`).
+//! Checkpoint corruption-fallback selection and authorized cross-model handoff validation.
 
 use std::path::Path;
 
@@ -7,7 +6,7 @@ use serde_json::{Value, json};
 use spawn_cas::Store;
 use spawn_core::node_proto::handoff::{
     CrossModelHandoff, DataBoundary, DataClassification, HandoffAttribution, HandoffEvidence,
-    HandoffProgress, NativeResumeEligibility, NativeSessionCompatInput,
+    HandoffProgress, NativeResumeEligibility, NativeSessionCompatInput, TargetExecutionAuth,
     evaluate_native_session_compat, json_string_array, resolve_authorized_models,
     validate_cross_model_handoff,
 };
@@ -16,7 +15,6 @@ use spawn_host::{
 };
 use spawn_postgres::{NodeV1, PostgresStore, RemoteCheckpointRow, RemoteJob};
 
-/// Selected confirmed checkpoint along with any corruption-fallback metadata.
 #[derive(Debug, Clone)]
 pub(super) struct SelectedCheckpoint {
     pub(super) row: RemoteCheckpointRow,
@@ -24,7 +22,6 @@ pub(super) struct SelectedCheckpoint {
     pub(super) skipped_damaged: Vec<DamagedCheckpoint>,
 }
 
-/// Convert a PostgreSQL confirmed checkpoint row into a CAS verification candidate.
 pub(super) fn row_to_candidate(row: &RemoteCheckpointRow) -> CheckpointCandidate {
     CheckpointCandidate {
         turn_seq: u64::try_from(row.turn_seq).ok(),
@@ -37,12 +34,6 @@ pub(super) fn row_to_candidate(row: &RemoteCheckpointRow) -> CheckpointCandidate
     }
 }
 
-/// Select the target confirmed checkpoint for `old_job_id`.
-///
-/// When `cas_dir` is supplied, every candidate checkpoint is verified by SHA-256
-/// against the CAS store in newest-to-oldest order; if the newest checkpoint is
-/// damaged or missing objects, safely falls back to the previous valid
-/// checkpoint and records the skipped entries.
 pub(super) fn select_recoverable_checkpoint(
     store: &PostgresStore,
     old_job_id: &str,
@@ -51,14 +42,13 @@ pub(super) fn select_recoverable_checkpoint(
 ) -> Result<Option<SelectedCheckpoint>, String> {
     let mut rows = store
         .remote_job_checkpoints(old_job_id)
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     if let Some(turn) = requested_turn {
-        rows.retain(|row| u64::try_from(row.turn_seq).ok() == Some(turn));
+        rows.retain(|r| u64::try_from(r.turn_seq).ok() == Some(turn));
     }
     if rows.is_empty() {
         return Ok(None);
     }
-
     let Some(cas_root) = cas_dir else {
         return Ok(Some(SelectedCheckpoint {
             row: rows.remove(0),
@@ -66,11 +56,9 @@ pub(super) fn select_recoverable_checkpoint(
             skipped_damaged: Vec::new(),
         }));
     };
-
-    let cas = Store::open(cas_root)
-        .map_err(|error| format!("open CAS root {}: {error}", cas_root.display()))?;
-    let candidates: Vec<CheckpointCandidate> = rows.iter().map(row_to_candidate).collect();
-
+    let cas =
+        Store::open(cas_root).map_err(|e| format!("open CAS root {}: {e}", cas_root.display()))?;
+    let candidates: Vec<_> = rows.iter().map(row_to_candidate).collect();
     let (chosen, fallback_used, skipped_damaged) = match select_valid_checkpoint(&cas, &candidates)
     {
         CheckpointSelection::LatestValid { candidate, .. } => (candidate, false, Vec::new()),
@@ -92,7 +80,7 @@ pub(super) fn select_recoverable_checkpoint(
             r.snapshot_digest == chosen.snapshot_digest
                 && u64::try_from(r.turn_seq).ok() == chosen.turn_seq
         })
-        .ok_or_else(|| "selected checkpoint vanished from candidate list".to_string())?;
+        .ok_or("selected checkpoint vanished from candidate list")?;
     Ok(Some(SelectedCheckpoint {
         row,
         fallback_used,
@@ -100,8 +88,6 @@ pub(super) fn select_recoverable_checkpoint(
     }))
 }
 
-/// Build and strictly validate a portable [`CrossModelHandoff`] envelope for
-/// recovering `old_job` onto `destination` with `(target_engine, target_model)`.
 pub(super) fn build_and_validate_handoff(
     old_job: &RemoteJob,
     ckpt: &RemoteCheckpointRow,
@@ -110,41 +96,29 @@ pub(super) fn build_and_validate_handoff(
     target_model: &str,
 ) -> Result<CrossModelHandoff, String> {
     let inputs = old_job.spec.get("inputs").unwrap_or(&Value::Null);
-    let source_engine = inputs
-        .get("engine")
-        .and_then(Value::as_str)
-        .unwrap_or("claude");
-    let source_model = inputs
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
-    let project = inputs
-        .get("workspace")
-        .and_then(|ws| ws.get("repo"))
-        .and_then(Value::as_str)
+    let source_engine = inputs["engine"].as_str().unwrap_or("claude");
+    let source_model = inputs["model"].as_str().unwrap_or("default");
+    let project = inputs["workspace"]["repo"]
+        .as_str()
         .unwrap_or("default")
         .to_string();
-    let goal = inputs
-        .get("prompt")
-        .and_then(Value::as_str)
+    let goal = inputs["prompt"]
+        .as_str()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| ckpt.summary.as_deref().filter(|s| !s.trim().is_empty()))
         .unwrap_or("Continue verified task from confirmed workspace checkpoint")
         .to_string();
-
     let required_labels = json_string_array(old_job.requires.get("labels"));
     let mut constraints: Vec<String> = required_labels
         .iter()
-        .map(|label| format!("required_label:{label}"))
+        .map(|l| format!("required_label:{l}"))
         .collect();
     if let Some(base) = old_job.base_commit.as_deref() {
         constraints.push(format!("base_commit:{base}"));
     }
-
-    let target_node_id = destination.node_id.as_deref().unwrap_or_default();
     let native_session = evaluate_native_session_compat(&NativeSessionCompatInput {
         source_node_id: &ckpt.node_id,
-        target_node_id,
+        target_node_id: destination.node_id.as_deref().unwrap_or_default(),
         source_engine,
         target_engine,
         source_model,
@@ -158,20 +132,17 @@ pub(super) fn build_and_validate_handoff(
         },
         native_session_id: ckpt.native_session_id.as_deref(),
     });
-
-    let evidence = build_handoff_evidence(ckpt);
-    let progress = build_handoff_progress(ckpt);
-    let boundary = DataBoundary {
-        cell_id: old_job.cell_id.clone(),
-        project: project.clone(),
-        classification: DataClassification::Internal {},
-        required_labels: required_labels.clone(),
-    };
+    let (progress, evidence) = ckpt_progress_and_evidence(ckpt);
     let handoff = CrossModelHandoff {
         version: 1,
         goal,
         constraints,
-        data_boundary: boundary,
+        data_boundary: DataBoundary {
+            cell_id: old_job.cell_id.clone(),
+            project: project.clone(),
+            classification: DataClassification::Internal {},
+            required_labels: required_labels.clone(),
+        },
         progress,
         evidence,
         native_session,
@@ -191,23 +162,20 @@ pub(super) fn build_and_validate_handoff(
             target_model: target_model.to_string(),
         },
     };
-
     let target_auth = build_target_auth(
         destination,
-        source_engine,
-        source_model,
-        target_engine,
-        target_model,
+        (source_engine, source_model, target_engine, target_model),
         project,
         required_labels,
     );
-
     validate_cross_model_handoff(&handoff, &target_auth)
-        .map_err(|refusal| format!("cross-model handoff refused: {refusal}"))?;
+        .map_err(|r| format!("cross-model handoff refused: {r}"))?;
     Ok(handoff)
 }
 
-fn build_handoff_evidence(ckpt: &RemoteCheckpointRow) -> Vec<HandoffEvidence> {
+fn ckpt_progress_and_evidence(
+    ckpt: &RemoteCheckpointRow,
+) -> (HandoffProgress, Vec<HandoffEvidence>) {
     let mut evidence = vec![HandoffEvidence::Check {
         name: "checkpoint_digest_confirmed".to_string(),
         passed: true,
@@ -222,11 +190,7 @@ fn build_handoff_evidence(ckpt: &RemoteCheckpointRow) -> Vec<HandoffEvidence> {
             digest: ctx.to_string(),
         });
     }
-    evidence
-}
-
-fn build_handoff_progress(ckpt: &RemoteCheckpointRow) -> HandoffProgress {
-    HandoffProgress {
+    let progress = HandoffProgress {
         checkpoint_turn_seq: u64::try_from(ckpt.turn_seq).unwrap_or(1),
         checkpoint_lease_epoch: u64::try_from(ckpt.lease_epoch).unwrap_or(1),
         snapshot_digest: ckpt.snapshot_digest.clone(),
@@ -238,49 +202,41 @@ fn build_handoff_progress(ckpt: &RemoteCheckpointRow) -> HandoffProgress {
             .unwrap_or_else(|| format!("Confirmed checkpoint turn {}", ckpt.turn_seq)),
         completed_items: Vec::new(),
         pending_items: Vec::new(),
-    }
+    };
+    (progress, evidence)
 }
 
 fn build_target_auth(
     destination: &NodeV1,
-    source_engine: &str,
-    source_model: &str,
-    target_engine: &str,
-    target_model: &str,
+    (source_engine, source_model, target_engine, target_model): (&str, &str, &str, &str),
     project: String,
     required_labels: Vec<String>,
-) -> spawn_core::node_proto::handoff::TargetExecutionAuth {
+) -> TargetExecutionAuth {
     let dest_spec = destination.spec.as_ref().unwrap_or(&Value::Null);
-    let advertised_models = json_string_array(
-        dest_spec
-            .get("engine_models")
-            .and_then(|em| em.get(target_engine)),
-    );
-    let authorized_models = resolve_authorized_models(
-        advertised_models,
-        source_engine,
-        source_model,
-        target_engine,
-        target_model,
-    );
-    let node_labels = json_string_array(dest_spec.get("labels"));
-
-    spawn_core::node_proto::handoff::TargetExecutionAuth {
+    TargetExecutionAuth {
         engine: target_engine.to_string(),
         model: target_model.to_string(),
-        authorized_models,
+        authorized_models: resolve_authorized_models(
+            json_string_array(
+                dest_spec
+                    .get("engine_models")
+                    .and_then(|em| em.get(target_engine)),
+            ),
+            source_engine,
+            source_model,
+            target_engine,
+            target_model,
+        ),
         boundary: DataBoundary {
             cell_id: destination.cell_id.clone(),
             project,
             classification: DataClassification::Internal {},
             required_labels,
         },
-        node_labels,
+        node_labels: json_string_array(dest_spec.get("labels")),
     }
 }
 
-/// Apply validated cross-model overrides and selected checkpoint coordinates to
-/// a recovery spec JSON payload prior to `spawn_remote_job_recover`.
 pub(super) fn attach_checkpoint_and_handoff(
     rec_spec: &mut Value,
     selected: &SelectedCheckpoint,

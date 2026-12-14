@@ -31,8 +31,6 @@ impl Bridge {
             ..
         } = *begin;
         let finished = |outcome| Ok(Handled::Finished(outcome));
-        // Another Bridge may have started the session since this tick read
-        // the log; the log refuses a second start either way.
         self.catch_up()?;
         if let Some(handled) = self.started_before(claimed, prompt) {
             return handled;
@@ -54,8 +52,6 @@ impl Bridge {
         if let Some(why) = self.no_agent_host(claimed, driver, &workspace) {
             return finished(self.give_up_mount(claimed, &workspace, why));
         }
-        // A resumed session's transcript holds the earlier executions' lines:
-        // this execution's are the ones after its length now.
         let transcript_from = match native
             .map(|native| self.resumed_transcript(claimed, (driver, &workspace), native, report))
             .transpose()
@@ -65,8 +61,6 @@ impl Bridge {
         };
         let (native, transcript_from) = resumable(claimed, driver, native, transcript_from, report);
         self.link_parent_session(claimed, parent, &workspace)?;
-        // The host's preparation of the mounted workspace (a contracted
-        // task's context) comes before anything is launched in it.
         if let Some(hook) = &self.start_hook
             && let Err(why) = hook.before_launch(claimed, std::path::Path::new(workspace.path()))
         {
@@ -92,8 +86,6 @@ impl Bridge {
             prepared.driver,
             &active,
         );
-        // The event goes first: a crash after it leaves a recorded execution
-        // whose missing terminal the next tick ends as lost.
         let recorded = self.append(
             &claimed.agent_id,
             &claimed.session_id,
@@ -117,9 +109,6 @@ impl Bridge {
                     .refused_start(claimed, &active.workspace, why)
                     .map(Handled::Finished);
             }
-            // Whether it reached the log is unknown: the mount goes either
-            // way. A recorded execution without its terminal or workspace
-            // ends as lost on the next tick.
             Err(error) => {
                 self.give_up_mount(claimed, &active.workspace, error.to_string());
                 return Err(error);
@@ -129,11 +118,6 @@ impl Bridge {
         self.launch_and_prompt(claimed, &active, native, &prepared, prompt, report)
     }
 
-    /// Before a `fresh` start (not a resume) of an engine that names its
-    /// own session, list the conversations already below its home: none of
-    /// them is the execution's ([`Self::bind_reported`]). Listed before the
-    /// launch and handed to the view's execution when its record is folded
-    /// ([`Active::preexisting_natives`]).
     fn list_preexisting(
         &mut self,
         fresh: bool,
@@ -162,17 +146,11 @@ impl Bridge {
         }
     }
 
-    /// Whether launches of `driver` must be wrapped in [`BridgeConfig::engine_view`](super::config::BridgeConfig::engine_view):
-    /// true for `Guard::Sandbox` engines (`agy`) and for Claude Code when
-    /// `BridgeConfig::claude_sandbox` is enabled (`SPAWN_CLAUDE_SANDBOX=1`).
     pub(super) fn uses_engine_view(&self, driver: &dyn AgentDriver) -> bool {
         driver.traits().guard == crate::driver::Guard::Sandbox
             || (driver.id() == crate::driver::DEFAULT && self.config.claude_sandbox)
     }
 
-    /// Workspace ID rewritten to [`EngineView::canonical_workspace`](crate::port::EngineView::canonical_workspace) when active
-    /// for `driver`, matching the working directory the sandboxed engine hashes
-    /// for session transcripts (`ClaudeDriver::transcript_path`).
     pub(super) fn effective_transcript_workspace(
         &self,
         driver: &dyn AgentDriver,
@@ -188,12 +166,6 @@ impl Bridge {
         workspace.clone()
     }
 
-    /// Why `driver`'s engine cannot start on this host for want of a
-    /// filesystem view: it has no deny rules of its own
-    /// ([`crate::driver::Guard::Sandbox`]), the host requires a view for
-    /// it ([`BridgeConfig::engine_view`](super::config::BridgeConfig::engine_view)) and has none. Checked before
-    /// anything is mounted; the view of the launch itself is made at the
-    /// launch ([`Self::launch`]).
     fn no_engine_view(&self, driver: &dyn AgentDriver) -> Option<String> {
         if !self.uses_engine_view(driver) {
             return None;
@@ -208,10 +180,6 @@ impl Bridge {
         }
     }
 
-    /// Why `driver`'s engine cannot run on this terminal host: an engine
-    /// other than Claude Code is followed through the host's own agent
-    /// readings (its session, its state), which a host with none (tmux)
-    /// cannot give.
     fn no_agent_host(
         &self,
         claimed: &Claimed,
@@ -255,8 +223,6 @@ impl Bridge {
         Outcome::Failed(why)
     }
 
-    /// Choose and retain everything a start decided before its mount. On a
-    /// later claim the same model, fork, settings and launch summary are used.
     fn prepare_start(
         &mut self,
         claimed: &Claimed,
@@ -274,10 +240,6 @@ impl Bridge {
             driver,
             ..
         } = *begin;
-        // Only the engines this host enables (`SPAWN_ENGINES`) start, and
-        // one other than Claude Code only with its model named, by the
-        // start (`model_label`) or the host (`SPAWN_<ENGINE>_MODEL`): an
-        // engine left to pick its own may pick its costliest.
         let mut label = None;
         if driver.id() != crate::driver::DEFAULT {
             match self.config.engine_home(driver.id()) {
@@ -312,9 +274,6 @@ impl Bridge {
             Ok(settings) => settings,
             Err(why) => return Ok(Err(why)),
         };
-        // An engine told its model at launch runs on no relay of Claude
-        // Code's: its launch summary is the model it runs, which a resume
-        // of the session reads back (`SessionView::model_label`).
         if label.is_some() {
             launch = LaunchSummary {
                 model: label.clone(),
@@ -340,14 +299,6 @@ impl Bridge {
     }
 }
 
-/// What a resume resumes: `native` and its transcript's length, or nothing
-/// when the Bridge named that session for an engine that never wrote its
-/// transcript (one stopped at a first-run screen before its first prompt,
-/// say). A resume of such a session exits at once, and so would every retry:
-/// its engine starts afresh under a native session of its own, as a start's
-/// does, and the prompt is typed all the same. An engine that names its own
-/// sessions ([`SessionBinding::Reported`]) used the one it reported, which
-/// is resumed whatever the Bridge finds on disk.
 fn resumable<'a>(
     claimed: &Claimed,
     driver: &dyn AgentDriver,

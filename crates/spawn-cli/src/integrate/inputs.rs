@@ -1,24 +1,11 @@
-//! What a gate run judged and where (objective 035's `inputs` and `env`):
-//! the exact base and candidate it was given, the controller commit whose
-//! scenarios judged, the digest of the scenario set, the task's own
-//! scenario; the host, the toolchain the run printed and the runner. A
-//! verdict binds them, so two verdicts are compared only when they judged
-//! the same immutable inputs (a remote node's verdict and the primary's,
-//! [`super::remote`]).
-//!
-//! Everything is read just before the run it describes is started, never
-//! remembered from an earlier read: a controller deployed between two gates
-//! of one integrator is seen by the second.
+//! Gate run `inputs` and `env` binding (read fresh before each run).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-/// The prefix of the gate's toolchain line (scripts/rsi/gate.sh prints it
-/// during its setup, before any build).
 const TOOLCHAIN_LINE: &str = "| base cache: toolchain ";
 
-/// The names of the `inputs` fields, in the record's order.
 pub(super) const FIELDS: [&str; 5] = [
     "base",
     "candidate",
@@ -27,73 +14,53 @@ pub(super) const FIELDS: [&str; 5] = [
     "scenario",
 ];
 
-/// The controller of a mission's gate directory: the directory two levels
-/// above it.
-pub(super) fn controller_of(scenarios: &Path) -> Option<std::path::PathBuf> {
+pub(super) fn controller_of(scenarios: &Path) -> Option<PathBuf> {
     Some(scenarios.parent()?.parent()?.to_path_buf())
 }
 
-/// The first line of `<controller>/.controller` when it is 40 hex digits;
-/// None when the file is missing, unreadable or says anything else.
 pub(super) fn controller_commit(controller: &Path) -> Option<String> {
     let text = std::fs::read_to_string(controller.join(".controller")).ok()?;
     let first = text.lines().next()?.trim();
     (first.len() == 40 && first.chars().all(|c| c.is_ascii_hexdigit())).then(|| first.to_string())
 }
 
-/// The scenario set's digest: the sha256 of the lines `<sha256 of the
-/// file>  <path>\n` (sha256sum's format) of every regular file under `dir`
-/// (symbolic links are not followed), paths relative to it, sorted
-/// bytewise. None when the directory cannot be read whole. This is
-/// spawn-node v1's `tree_sha256_v1`, shared with the node so that a remote
-/// gate's `inputs` compare equal to a local one's.
 pub(super) fn scenarios_sha256(dir: &Path) -> Option<String> {
     spawn_cas::scenarios_sha256(dir)
 }
 
-/// The text after `| base cache: toolchain ` on the first such line of a
-/// gate's output (a stderr line marked `! ` counts too); None when the run
-/// printed none (a gate that ended before its setup).
 pub(super) fn toolchain_of(log: &str) -> Option<String> {
     log.lines().find_map(|line| {
-        let line = line.strip_prefix("! ").unwrap_or(line);
-        line.strip_prefix(TOOLCHAIN_LINE)
+        line.strip_prefix("! ")
+            .unwrap_or(line)
+            .strip_prefix(TOOLCHAIN_LINE)
             .map(|rest| rest.trim_end().to_string())
     })
 }
 
-/// This host's name, as `uname -n` gives it.
 pub(super) fn host_name() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
-/// The `inputs` of a gate run given `base` and `candidate` with the gate
-/// directory `scenarios` and the task's `scenario` (its file name), read
-/// now.
 pub(super) fn read(
     base: &str,
     candidate: &str,
     scenarios: &Path,
     scenario: Option<&Path>,
 ) -> Value {
-    let controller = controller_of(scenarios).and_then(|dir| controller_commit(&dir));
     json!({
         "base": base,
         "candidate": candidate,
-        "controller": controller,
+        "controller": controller_of(scenarios).and_then(|dir| controller_commit(&dir)),
         "scenarios_sha256": scenarios_sha256(scenarios),
         "scenario": scenario
             .and_then(Path::file_name)
-            .map(|name| name.to_string_lossy().to_string()),
+            .map(|name| name.to_string_lossy().into_owned()),
     })
 }
 
-/// The `inputs` of a record no gate ran for (`stale`, a conflict found
-/// before the gate, a `no_room` from the integrator's own room check): what
-/// is known, `base` and the candidate when there is one, the rest null.
 pub(super) fn known(base: Option<&str>, candidate: Option<&str>) -> Value {
     json!({
         "base": base,
@@ -104,7 +71,6 @@ pub(super) fn known(base: Option<&str>, candidate: Option<&str>) -> Value {
     })
 }
 
-/// The `env` of a gate run on this host whose output is `log`.
 pub(super) fn env_here(log: Option<&str>) -> Value {
     json!({
         "host": host_name(),
@@ -113,12 +79,10 @@ pub(super) fn env_here(log: Option<&str>) -> Value {
     })
 }
 
-/// SHA-256 hex digest of a gate script file on disk, if readable.
 pub(super) fn gate_script_sha256(gate_script: &Path) -> Option<String> {
     crate::feature_landings::sha256_file_hex(gate_script).ok()
 }
 
-/// Attach `gate_script_sha256` to a gate `env` object when available.
 pub(super) fn with_gate_script_sha256(env: &mut Value, digest: Option<&str>) {
     if let (Some(hex), Some(obj)) = (digest, env.as_object_mut()) {
         obj.entry("gate_script_sha256".to_string())
@@ -126,8 +90,6 @@ pub(super) fn with_gate_script_sha256(env: &mut Value, digest: Option<&str>) {
     }
 }
 
-/// The names of the `inputs` fields whose values differ between `one` and
-/// `other` (a field absent from one counts as null).
 pub(super) fn unequal(one: &Value, other: &Value) -> Vec<&'static str> {
     FIELDS
         .into_iter()

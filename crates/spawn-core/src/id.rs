@@ -1,10 +1,4 @@
 //! Identifier and label newtypes.
-//!
-//! Spawn-owned identifiers carry a fixed prefix and use only `[A-Za-z0-9_-]`,
-//! so they are safe as tmux session names, git branch names and
-//! environment values. Opaque labels wrap values owned by other systems and
-//! only reject empty, oversized or control-character input. Deserialization
-//! runs the same validation as construction.
 
 use std::fmt;
 
@@ -24,7 +18,6 @@ pub enum InvalidLabel {
     #[error("label contains a control character")]
     Control,
     /// A Spawn identifier lacks its prefix, has an empty body or uses a
-    /// character outside `[A-Za-z0-9_-]`.
     #[error("identifier must be `{0}` followed by [A-Za-z0-9_-]+")]
     Format(&'static str),
 }
@@ -53,7 +46,6 @@ fn validate(raw: &str, prefix: &'static str) -> Result<(), InvalidLabel> {
     }
 }
 
-/// Check the `<workspace>:<path>` shape a workspace identifier requires.
 fn check_workspace(raw: &str) -> Result<(), InvalidLabel> {
     let Some((sandbox, path)) = raw.split_once(':') else {
         return Err(InvalidLabel::Format("<sandbox>:<path>"));
@@ -171,9 +163,6 @@ impl fmt::Display for CommandId {
 
 impl ExecutionId {
     /// Execution created by one command.
-    ///
-    /// The identifier is a pure function of the command, so a command that is
-    /// retried after a lost lease maps to the same execution.
     pub fn for_command(command: CommandId) -> Self {
         Self(format!("exec_{}", command.0))
     }

@@ -1,8 +1,4 @@
 //! Pure, IO-free IANA timezone, TZif v2/v3, and POSIX TZ rule resolution.
-//!
-//! Supports UTC, fixed offsets (`+08:00`, `-05:00`), common IANA zones with
-//! built-in POSIX DST rules, and arbitrary IANA zones via caller-supplied
-//! TZif v2/v3 bytes (for example from `/usr/share/zoneinfo/<name>`).
 
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +6,6 @@ use serde::{Deserialize, Serialize};
 pub const MS_PER_SEC: i64 = 1_000;
 /// Milliseconds per minute.
 pub const MS_PER_MIN: i64 = 60_000;
-/// Seconds per day.
 const SECS_PER_DAY: i64 = 86_400;
 
 /// Civil date and time components in a local timezone or UTC.
@@ -113,8 +108,6 @@ struct PosixTz {
     dst: Option<(i32, PosixRuleDate, PosixRuleDate)>,
 }
 
-/// Built-in POSIX TZ strings for common IANA timezones (used when TZif bytes are
-/// not supplied or in pure unit tests).
 const BUILTIN_ZONES: &[(&str, &str)] = &[
     ("UTC", "UTC0"),
     ("Etc/UTC", "UTC0"),
@@ -140,7 +133,6 @@ const BUILTIN_ZONES: &[(&str, &str)] = &[
 
 impl TimeZoneSpec {
     /// Resolve a timezone by IANA name, fixed offset (`+08:00`, `-05:00`), or
-    /// optional TZif v2/v3 file bytes.
     pub fn resolve(name: &str, tzif_bytes: Option<&[u8]>) -> Result<Self, String> {
         let trimmed = name.trim();
         validate_timezone_name(trimmed)?;
@@ -226,7 +218,6 @@ impl TimeZoneSpec {
     }
 
     /// Resolve a local wall-clock date/time into UTC epoch milliseconds,
-    /// explicitly classifying DST spring-forward gaps and fall-back overlaps.
     pub fn resolve_local(&self, local: CivilDateTime) -> LocalResolution {
         let local_secs = epoch_secs_from_civil(local);
         let probes = [
@@ -251,7 +242,6 @@ impl TimeZoneSpec {
                 second_epoch_ms: second * MS_PER_SEC,
             },
             [] => {
-                // Spring-forward gap: find the exact transition instant where local time resumes.
                 let mut lo = local_secs - 86_400;
                 let mut hi = local_secs + 86_400;
                 while lo < hi {
@@ -391,7 +381,6 @@ fn skip_posix_abbr(s: &str) -> &str {
 fn parse_posix_offset_after_abbr(s: &str) -> Result<(i32, &str), String> {
     let rest = skip_posix_abbr(s);
     let (west_secs, tail) = parse_posix_signed_hms(rest)?;
-    // POSIX TZ offsets are west-positive; convert to east-positive UTC offset.
     Ok((-west_secs, tail))
 }
 
@@ -467,30 +456,27 @@ struct ParsedTzif {
     footer: Option<PosixTz>,
 }
 
+fn parse_tzif_header(hdr: &[u8]) -> [usize; 6] {
+    [0, 4, 8, 12, 16, 20].map(|off| read_be_u32(hdr, off) as usize)
+}
+
 fn parse_tzif_v2(bytes: &[u8]) -> Result<ParsedTzif, String> {
     if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
         return Err("invalid TZif magic".to_string());
     }
-    let version = bytes[4];
-    if !matches!(version, b'2' | b'3' | b'4') {
-        return Err(format!("unsupported TZif version byte: {version}"));
+    if !matches!(bytes[4], b'2' | b'3' | b'4') {
+        return Err(format!("unsupported TZif version byte: {}", bytes[4]));
     }
-    let v1_len = tzif_body_len(&bytes[20..44], 4)?;
-    let v2_off = 44 + v1_len;
+    let v2_off = 44 + tzif_body_len(&bytes[20..44], 4)?;
     if bytes.len() < v2_off + 44 || &bytes[v2_off..v2_off + 4] != b"TZif" {
         return Err("missing TZif v2 header".to_string());
     }
-    let hdr = &bytes[v2_off + 20..v2_off + 44];
-    let isut = read_be_u32(hdr, 0) as usize;
-    let isstd = read_be_u32(hdr, 4) as usize;
-    let leap = read_be_u32(hdr, 8) as usize;
-    let timecnt = read_be_u32(hdr, 12) as usize;
-    let typecnt = read_be_u32(hdr, 16) as usize;
-    let charcnt = read_be_u32(hdr, 20) as usize;
+    let [isut, isstd, leap, timecnt, typecnt, charcnt] =
+        parse_tzif_header(&bytes[v2_off + 20..v2_off + 44]);
     if typecnt == 0 {
         return Err("TZif v2 has zero local time types".to_string());
     }
-    let mut pos = v2_off + 44;
+    let pos = v2_off + 44;
     let times_end = pos + timecnt * 8;
     let idx_end = times_end + timecnt;
     let types_end = idx_end + typecnt * 6;
@@ -498,38 +484,27 @@ fn parse_tzif_v2(bytes: &[u8]) -> Result<ParsedTzif, String> {
     if bytes.len() < body_end {
         return Err("truncated TZif v2 payload".to_string());
     }
-    let mut times = Vec::with_capacity(timecnt);
-    for i in 0..timecnt {
-        let start = pos + i * 8;
-        let t = i64::from_be_bytes(bytes[start..start + 8].try_into().unwrap_or([0; 8]));
-        times.push(t);
-    }
-    pos = times_end;
-    let type_indices = &bytes[pos..idx_end];
-    pos = idx_end;
-    let mut offsets = Vec::with_capacity(typecnt);
-    for i in 0..typecnt {
-        let start = pos + i * 6;
-        let off = i32::from_be_bytes(bytes[start..start + 4].try_into().unwrap_or([0; 4]));
-        offsets.push(off);
-    }
+    let offsets: Vec<i32> = (0..typecnt)
+        .map(|i| {
+            let s = idx_end + i * 6;
+            i32::from_be_bytes(bytes[s..s + 4].try_into().unwrap_or([0; 4]))
+        })
+        .collect();
     let mut transitions = Vec::with_capacity(timecnt);
-    for (i, &t) in times.iter().enumerate() {
-        let ty = usize::from(type_indices[i]);
+    for i in 0..timecnt {
+        let s = pos + i * 8;
+        let t = i64::from_be_bytes(bytes[s..s + 8].try_into().unwrap_or([0; 8]));
         let off = *offsets
-            .get(ty)
+            .get(usize::from(bytes[times_end + i]))
             .ok_or_else(|| "TZif type index OOB".to_string())?;
         transitions.push((t, off));
     }
-    let footer = if body_end < bytes.len() {
-        let tail = std::str::from_utf8(&bytes[body_end..]).ok().map(str::trim);
-        match tail {
-            Some(rule) if !rule.is_empty() => parse_posix_tz(rule).ok(),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let footer = bytes
+        .get(body_end..)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(str::trim)
+        .filter(|rule| !rule.is_empty())
+        .and_then(|rule| parse_posix_tz(rule).ok());
     Ok(ParsedTzif {
         transitions,
         initial_offset: offsets[0],
@@ -538,12 +513,7 @@ fn parse_tzif_v2(bytes: &[u8]) -> Result<ParsedTzif, String> {
 }
 
 fn tzif_body_len(hdr: &[u8], time_bytes: usize) -> Result<usize, String> {
-    let isut = read_be_u32(hdr, 0) as usize;
-    let isstd = read_be_u32(hdr, 4) as usize;
-    let leap = read_be_u32(hdr, 8) as usize;
-    let timecnt = read_be_u32(hdr, 12) as usize;
-    let typecnt = read_be_u32(hdr, 16) as usize;
-    let charcnt = read_be_u32(hdr, 20) as usize;
+    let [isut, isstd, leap, timecnt, typecnt, charcnt] = parse_tzif_header(hdr);
     timecnt
         .checked_mul(time_bytes + 1)
         .and_then(|v| v.checked_add(typecnt * 6))
@@ -559,13 +529,7 @@ fn read_be_u32(buf: &[u8], off: usize) -> u32 {
 
 /// Days since 1970-01-01 (Howard Hinnant's civil calendar algorithm).
 pub fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
-    let y = i64::from(year) - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    crate::time::days_from_civil(i64::from(year), i64::from(month), i64::from(day))
 }
 
 /// Civil `(year, month, day)` from days since 1970-01-01.

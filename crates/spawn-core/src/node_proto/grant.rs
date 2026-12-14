@@ -1,10 +1,8 @@
 //! Pure data model for job grants (`spawn-node-grant-v1`).
-//!
-//! Cryptographic signing and opening (`SignedGrant` / `open_grant`) remain
-//! in `spawn-node-proto` so `spawn-core` stays free of `ring` and `base64`.
 
 use serde::{Deserialize, Serialize};
 
+use super::cas_sync::check_sha256_digest as check_digest_syntax;
 use super::codec::{is_lower_hex, sha256_hex};
 use super::json::{self, OrderedMap};
 use super::spec::Holds;
@@ -15,7 +13,6 @@ use super::{Error, VERSION};
 pub const GRANT_PREFIX: &str = "spawn-node-grant-v1";
 
 /// Variables a grant's `env` may not name: the node sets them itself, and
-/// it never receives a database URL.
 pub const NODE_OWNED_ENV: [&str; 8] = [
     "PATH",
     "HOME",
@@ -32,19 +29,7 @@ pub fn grant_signing_input(grant: &[u8]) -> Vec<u8> {
     format!("{GRANT_PREFIX}\n{}\n", sha256_hex(grant)).into_bytes()
 }
 
-/// Validates `sha256:<64 lowercase hex>` digest syntax without requiring
-/// `spawn-cas` inside `spawn-core`.
-fn check_digest_syntax(text: &str) -> Result<(), Error> {
-    let hex = text.strip_prefix("sha256:").ok_or(Error::Digest)?;
-    if !is_lower_hex(hex, 64) {
-        return Err(Error::Digest);
-    }
-    Ok(())
-}
-
 /// Variables a `JobKind::Agent` grant's `env` may name, and no others
-/// (Go `spawn-node` `proto.AllowedAgentGrantEnv` at `94e5bc16`). A name
-/// outside this list makes the node refuse the grant.
 pub const AGENT_GRANT_ENV: [&str; 11] = [
     "LANG",
     "TERM",
@@ -60,10 +45,6 @@ pub const AGENT_GRANT_ENV: [&str; 11] = [
 ];
 
 /// What a job is. The wire tags are the Go node's `proto.JobKind*`
-/// constants. A node older than `spawn-node@94e5bc16` refuses a grant
-/// whose kind it does not know (`grant: kind "agent"`) and never takes the
-/// lease, so the control plane grants `agent` only to a node that
-/// advertises agent support (`node_proto::agent::eligible`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
@@ -74,15 +55,10 @@ pub enum JobKind {
     /// De-batch job.
     DeBatch,
     /// An agent session the node runs through `spawn-hc`
-    /// ([`AgentInputs`]).
     Agent,
 }
 
 /// A grant's `inputs`: a gate's commits, or an agent's session. Which one a
-/// grant carries is fixed by its [`JobKind`]: written untagged, and read by
-/// the kind beside it ([`GrantInputs::of_kind`]), never by trying one
-/// shape and then the other (an agent's inputs that also name a gate's
-/// members are still an agent's).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum GrantInputs {
@@ -94,7 +70,6 @@ pub enum GrantInputs {
 
 impl GrantInputs {
     /// `value` read as the inputs of a job of `kind`: an agent's for
-    /// [`JobKind::Agent`], a gate's for any other kind.
     pub fn of_kind(kind: JobKind, value: serde_json::Value) -> Result<Self, serde_json::Error> {
         Ok(match kind {
             JobKind::Agent => Self::Agent(serde_json::from_value(value)?),
@@ -118,8 +93,6 @@ pub enum PromptMode {
 }
 
 /// The repository and commit an agent session works on (AR-5C, decision
-/// D3): the node clones `base` from its mirror of `repo` (`git clone
-/// --shared`) into the job's own tmpfs, and returns its commits on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentWorkspace {
     /// Repository slug, as a gate's `inputs.repo` names it.
@@ -129,8 +102,7 @@ pub struct AgentWorkspace {
 }
 
 impl AgentWorkspace {
-    /// A slug `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` with no `..` (as Go's
-    /// `workspaceRepoRE` and its `..` check) and a full commit id.
+    /// A slug `^A-Za-z0-9{0,63}$` with no `..` (as Go's
     pub fn validate(&self) -> Result<(), Error> {
         let repo = self.repo.as_bytes();
         if repo.is_empty()
@@ -151,15 +123,11 @@ impl AgentWorkspace {
 }
 
 /// The inputs of an agent job (Go `proto.AgentGrantInputs`, field for
-/// field; agent runtime 2, AR-5C). Every field but `engine` is written only
-/// when set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInputs {
     /// Engine name, `^[a-z0-9][a-z0-9_-]{0,31}$` (`claude`, `codex`, ...).
     pub engine: String,
     /// Node-local terminal name; the node picks one from the job id when
-    /// absent. The control plane sends the job id: the ledger ties the
-    /// terminal's events to the job's execution by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
     /// The repository and commit the session works on.
@@ -175,7 +143,6 @@ pub struct AgentInputs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt: Option<String>,
     /// Native session to continue: non-empty when `prompt_mode` is
-    /// `resume`, absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_native_session_id: Option<String>,
     /// Model the engine is started with.
@@ -188,42 +155,27 @@ pub struct AgentInputs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub herdr_session: Option<String>,
     /// The digest (`sha256:<64 lowercase hex>`) of the job's context pack
-    /// (Go `AgentGrantInputs.ContextDigest`, Track 2B): the one
-    /// [`ArtifactRole::ContextPack`] artifact of the grant, a plain ustar
-    /// archive the node unpacks under the workspace's `.spawn/context/`
-    /// before the session starts. Absent when the job carries no context,
-    /// and then the grant carries no pack ([`Grant::validate`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_digest: Option<String>,
     /// An unattended session's native-session capture/restore (spawn-node
-    /// `NativeResumeSpec`, the node capability
-    /// [`NATIVE_RESUME_CLAUDE`]): only a `oneshot` job with a workspace and
-    /// no `resume_native_session_id` carries one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_resume: Option<Box<NativeResumeSpec>>,
 }
 
 /// The node capability (`spec.versions`) an unattended native-session job
-/// needs, and the version of it this control plane speaks.
 pub const NATIVE_RESUME_CLAUDE: &str = "native-resume-claude";
 /// The version of [`NATIVE_RESUME_CLAUDE`] this control plane speaks.
 pub const NATIVE_RESUME_VERSION: &str = "1";
 
 /// An unattended session's native-session capture/restore (Go
-/// `proto.NativeResumeSpec`): `scope` alone starts a fresh session and asks
-/// the node to hand back a session candidate on a clean exit; a session id
-/// with its transcript digest and the job that captured it restores the
-/// node's own cached session, and the node refuses any mismatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeResumeSpec {
     /// The stable topic the session belongs to
-    /// (`^[A-Za-z0-9._:/-]{1,128}$`).
     pub scope: String,
     /// The session to restore: present with its transcript digest, or absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// The digest (`sha256:<64 lowercase hex>`) of the session's transcript,
-    /// which the node's cache is keyed by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_sha256: Option<String>,
     /// The job that captured the session.
@@ -235,7 +187,6 @@ pub struct NativeResumeSpec {
 }
 
 impl NativeResumeSpec {
-    /// The checks the node makes (Go `NativeResumeSpec.Validate`).
     fn validate(&self) -> Result<(), Error> {
         let scope_char = |c: char| c.is_ascii_alphanumeric() || "._:/-".contains(c);
         if self.scope.is_empty() || self.scope.len() > 128 || !self.scope.chars().all(scope_char) {
@@ -277,12 +228,9 @@ impl NativeResumeSpec {
 }
 
 /// The largest context pack a grant carries (Go `spawn-node`'s bound on a
-/// `context_pack` artifact): 64 MiB.
 pub const CONTEXT_PACK_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The engines that run without an operator: an unattended oneshot job on a
-/// jailed node. A model is configuration (a model-relay route on the
-/// engine), never an engine id.
 pub const UNATTENDED_ENGINES: [&str; 3] = ["claude", "codex", "agy"];
 
 /// An agent's L0 charge (tmpfs, MiB) in a grant's `cost`.
@@ -303,9 +251,6 @@ pub fn is_engine(name: &str) -> bool {
 
 impl AgentInputs {
     /// The checks the Go node makes (`ParseAgentGrantInputs`), and one it
-    /// leaves to the engine: a resumed session names its native session (a
-    /// non-empty one), and any other session names none, not even an empty
-    /// one (the member is absent).
     pub fn validate(&self) -> Result<(), Error> {
         if !is_engine(&self.engine) {
             return Err(Error::Grant("agent engine"));
@@ -326,15 +271,11 @@ impl AgentInputs {
         }
         if let Some(digest) = self.context_digest.as_deref() {
             check_digest_syntax(digest).map_err(|_| Error::Grant("agent context_digest"))?;
-            // Go `ParseAgentGrantInputs`: the pack is unpacked under the
-            // workspace's `.spawn/context/`; without one there is nowhere.
             if self.workspace.is_none() {
                 return Err(Error::Grant("agent context_digest without workspace"));
             }
         }
         if let Some(native) = &self.native_resume {
-            // Go `ParseAgentGrantInputs`: `native_resume` needs a seeded
-            // workspace and a `oneshot` session of its own.
             if self.prompt_mode != Some(PromptMode::Oneshot)
                 || self.resume_native_session_id.is_some()
                 || self.workspace.is_none()
@@ -352,9 +293,6 @@ impl AgentInputs {
     }
 }
 
-/// True when `name` is a database credential the node must never receive
-/// (Go `CheckGrantEnvForKind`): any `*DATABASE_URL*`, `PGPASSWORD`,
-/// `PGPASSFILE`, in any case.
 fn names_database(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     upper.contains("DATABASE_URL") || upper == "PGPASSWORD" || upper == "PGPASSFILE"
@@ -388,14 +326,10 @@ pub enum ArtifactRole {
     /// Controller pack.
     ControllerPack,
     /// An agent's context pack (`context_pack`): its contract, bundle,
-    /// sealed records and portable memory, the one artifact whose digest
-    /// the agent's inputs name as `context_digest`.
     ContextPack,
 }
 
 /// One artifact to fetch: a gateway path (`/node/v1/…`, with the envelope)
-/// or an absolute `https://` URL (without it); believed only if the bytes
-/// hash to `digest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactUrl {
     /// Purpose of the artifact.
@@ -416,8 +350,6 @@ impl ArtifactUrl {
 }
 
 /// A grant's JSON. Fields after `expires_ms` are absent from a minimal
-/// grant and are not written when `None`. Read through the private
-/// `GrantWire` representation, so its `inputs` are read by its `kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "GrantWire")]
 pub struct Grant {
@@ -456,8 +388,6 @@ pub struct Grant {
     pub artifact_urls: Option<Vec<ArtifactUrl>>,
 }
 
-/// A [`Grant`] as read, its `inputs` still JSON: [`Grant`]'s fields, with
-/// the same defaults.
 #[derive(Deserialize)]
 struct GrantWire {
     v: u64,
@@ -486,10 +416,6 @@ impl TryFrom<GrantWire> for Grant {
     type Error = serde_json::Error;
 
     fn try_from(wire: GrantWire) -> Result<Self, Self::Error> {
-        // Read by the kind. Inputs that are not that kind's but read as the
-        // other kind's are kept so (that grant [`Grant::validate`] refuses:
-        // `agent inputs` or `inputs`); inputs that are neither (a
-        // `prompt_mode` no agent has, say) are the kind's own error.
         let inputs = match wire.inputs {
             None => None,
             Some(value) => match GrantInputs::of_kind(wire.kind, value.clone()) {
@@ -578,12 +504,6 @@ impl Grant {
         self.check_context_pack()
     }
 
-    /// A context pack and the digest an agent's inputs name come together
-    /// (Go `spawn-node` Track 2B): an agent grant whose inputs name a
-    /// `context_digest` carries exactly one [`ArtifactRole::ContextPack`]
-    /// artifact, of that digest and of 1 to [`CONTEXT_PACK_MAX_BYTES`]
-    /// bytes; a grant that carries one is an agent's whose inputs name it,
-    /// and never carries two. A grant with neither is as it always was.
     fn check_context_pack(&self) -> Result<(), Error> {
         if self.artifact_urls.iter().flatten().any(|artifact| {
             artifact.role == ArtifactRole::ContextPack
@@ -607,10 +527,6 @@ impl Grant {
         }
     }
 
-    /// Agent runtime 2 (a grant with a `workspace`) as Go's
-    /// `startRuntime2` admits it: never both tiers charged; a `oneshot`
-    /// session is unattended, so its engine is one of
-    /// [`UNATTENDED_ENGINES`] and it charges exactly one tier.
     fn check_runtime2_charge(&self, inputs: &AgentInputs) -> Result<(), Error> {
         let charge = |key: &str| {
             self.cost

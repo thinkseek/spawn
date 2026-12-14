@@ -1,5 +1,4 @@
 //! A tool call's key input in a few words ([`tool_summary`]), and whether
-//! that summary is the whole input.
 
 use serde_json::Value;
 
@@ -9,8 +8,6 @@ use super::plain::{COMMAND_WORDS, MORE, plain_host, plain_path, plain_word, plai
 /// The longest summary a `tool.started` keeps.
 pub const TOOL_SUMMARY_CHARS: usize = 160;
 
-/// `text` shortened to [`TOOL_SUMMARY_CHARS`] characters, an ellipsis
-/// marking a cut.
 fn summary_cut(text: &str) -> String {
     if text.chars().count() <= TOOL_SUMMARY_CHARS {
         return text.to_string();
@@ -20,7 +17,6 @@ fn summary_cut(text: &str) -> String {
     cut
 }
 
-/// A string field of a tool call's input, trimmed and not empty.
 fn input_text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input
         .get(key)
@@ -29,18 +25,15 @@ fn input_text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|text| !text.is_empty())
 }
 
-/// First trimmed, non-empty string field among `keys`.
 fn first_input_text<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| input_text(input, key))
 }
 
-/// First `u64` field among `keys`.
 fn first_input_u64(input: &Value, keys: &[&str]) -> Option<u64> {
     keys.iter()
         .find_map(|key| input.get(key).and_then(Value::as_u64))
 }
 
-/// Sanitize a free-text tool summary label using leading plain words + redaction.
 pub(super) fn sanitize_words_summary(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -51,8 +44,6 @@ pub(super) fn sanitize_words_summary(text: &str) -> Option<String> {
 }
 
 fn web_fetch_host(url: &str) -> Option<String> {
-    // The redactor first, while the scheme is there: a password
-    // holding `/` or `@` then cannot pass for the host.
     let redacted = crate::redact::redact(url);
     let url = redacted.as_str();
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
@@ -120,37 +111,11 @@ fn first_string_or_array_item<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a
 }
 
 /// A tool call's key input in a few words, read from its `input` by tool,
-/// held to words that cannot be a credential (`plain_word`): the store
-/// must never keep a secret, and a list of secret shapes is never complete.
-///
-/// - Bash: the leading words of its first command, after its set-up
-///   (`cd <dir> &&`, `NAME=value;`), at most `COMMAND_WORDS`, stopping at the
-///   first flag, the first word holding `@ : = ' " ` $ \`, the first long
-///   mix of letters and digits, and the command's end (`&&`, `|`, `;`):
-///   `cargo test -p spawn-cli` keeps `cargo test …`. A variable the set-up
-///   gave a program's path reads as that program (`$B` after
-///   `B=/…/bin/spawn` is `spawn`).
-/// - Edit, MultiEdit, Write, NotebookEdit, Read: the file's path up to its
-///   first segment that is not a plain word (a Read with its line range).
-/// - Grep: its pattern, when every word of it is plain, and where; Glob:
-///   its pattern and where, bounded like a path.
-/// - Task: its description's first words; WebSearch: its query's; both
-///   bounded like a command.
-/// - WebFetch: the URL's host alone, never its path (a bot's token, a
-///   webhook's secret).
-/// - TodoWrite: the count of its items.
-///
-/// None for any other tool or an input without the field. The redactor
-/// still runs on what is kept, then the cut to [`TOOL_SUMMARY_CHARS`], and
-/// the event's redaction runs again when it is stored.
 pub fn tool_summary(tool: &str, input: Option<&Value>) -> Option<String> {
     let (text, _) = summary_text(tool, input?)?;
     Some(summary_cut(&crate::redact::redact(&text)))
 }
 
-/// The input fields a tool's summary says in full: a call whose input has
-/// no other field is all in its summary. Bash's `description` and
-/// `timeout` do not change what runs.
 fn whole_fields(tool: &str, input: &Value) -> bool {
     let allowed: &[&str] = match tool {
         "Bash" => &["command", "description", "timeout"],
@@ -168,11 +133,6 @@ fn whole_fields(tool: &str, input: &Value) -> bool {
         .is_some_and(|fields| fields.keys().all(|key| allowed.contains(&key.as_str())))
 }
 
-/// Is a tool call's summary its whole input? Only when the summary leaves
-/// no field out (`whole_fields`), no word of it was left out (a command's
-/// set-up included), and neither the redactor nor the cut changed it: then
-/// two calls with the same summary are the same call. Edit, Write, Task,
-/// WebFetch and TodoWrite summaries never are.
 pub(super) fn tool_summary_whole(tool: &str, input: Option<&Value>) -> bool {
     let Some(input) = input else { return false };
     let Some((text, complete)) = summary_text(tool, input) else {
@@ -222,8 +182,6 @@ fn find_by_name_summary(input: &Value) -> Option<(String, bool)> {
     }
 }
 
-/// A tool call's summary before redaction and the cut, and whether it is
-/// all of what it reads (no word or segment left out).
 fn summary_text(tool: &str, input: &Value) -> Option<(String, bool)> {
     let summary = match tool {
         "Bash" => command_summary(input_text(input, "command")?),

@@ -1,18 +1,4 @@
 //! Agent Runtime multi-source event fusion, content-based session schema
-//! sniffing, and multi-format JSONL parsing (`Wave-AR AR-4A`).
-//!
-//! Pure domain layer (no IO, no clocks, `#![forbid(unsafe_code)]`):
-//! - Closed sum/product ADTs for agent engines, session formats, discovery
-//!   provenance, event origins, fidelity, canonical deduplication keys, and
-//!   fused event payloads;
-//! - Content-based schema sniffer identifying Claude Code, Codex nested rollout
-//!   JSONL, Antigravity CLI (`agy`) `transcript_full.jsonl`, OpenCode, and generic
-//!   JSONL sessions while rejecting unrelated JSON/config files;
-//! - Multi-format parsers with automatic credential redaction
-//!   ([`crate::redact::redact`]) and bounded summaries (`<= 300` chars);
-//! - Union + deduplication + phase correlation + progressive fidelity upgrade
-//!   (`ScreenOnly` -> `SessionEnriched`) across `HerdrPty`, `NativeSession`, and
-//!   `SpawnControl`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,7 +63,6 @@ impl AgentEngine {
     }
 
     /// Construct a [`Self::Generic`] variant if `name` is a clean safe token
-    /// (`1..=64` ASCII alphanumerics, `-`, `_`, `.`).
     #[must_use]
     pub fn generic(name: &str) -> Option<Self> {
         let trimmed = name.trim();
@@ -138,7 +123,6 @@ pub enum DiscoveryConfidence {
 }
 
 /// Metadata linking a discovered [`DiscoveredTerminal`](crate::tui::DiscoveredTerminal)
-/// to its native agent session log on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionAttachment {
     /// Canonical filesystem path of the discovered session log.
@@ -333,7 +317,6 @@ pub enum FusedEventKind {
         /// Prompt cache write tokens.
         cache_write_tokens: u64,
         /// True when this record reports a cumulative session-total snapshot
-        /// (such as Claude `cost-state.modelUsage`) rather than a single step/message delta.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cumulative: bool,
     },
@@ -400,7 +383,6 @@ pub struct FusedAgentEvent {
 }
 
 /// Silence threshold (`5 minutes`) past which a busy agent with no active child command
-/// and no recent events is classified as [`AgentHealth::Stalled`].
 pub const STALL_THRESHOLD_MS: i64 = 300_000;
 
 /// Closed enumeration of telemetry sources contributing to agent observability.
@@ -552,7 +534,6 @@ pub struct UsageTotals {
 }
 
 /// Closed health classification derived from live PTY state, `/proc` activity,
-/// session discovery outcome, and fused event stream signals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "health", rename_all = "snake_case")]
 pub enum AgentHealth {
@@ -585,7 +566,6 @@ pub enum AgentHealth {
 }
 
 /// Rolled-up structured observability summary computed across full fused events
-/// and host `/proc` telemetry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentObservabilitySummary {
     /// Derived health verdict.
@@ -644,7 +624,6 @@ pub struct SummaryInput<'a> {
 }
 
 /// Complete fused event report returned by `HerdrGlobalClient::events_scoped`,
-/// `HerdrGlobalClient::events_scoped_since`, `spawn agent events`, and `GET /api/agents/<addr>/events`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FusedEventsReport {
     /// Resolved Herdr terminal address.
@@ -690,7 +669,6 @@ pub struct SniffedSessionMeta {
 }
 
 /// Collapse whitespace, redact secrets via [`redact`], and bound length to
-/// [`MAX_SUMMARY_CHARS`] Unicode scalar values.
 #[must_use]
 pub fn clean_summary(raw: &str) -> String {
     let redacted = redact(raw);
@@ -735,10 +713,7 @@ fn timestamp_ms_from_value(val: &Value) -> Option<i64> {
 }
 
 fn fnv1a_hex(text: &str) -> String {
-    let digest = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("{digest:016x}")
+    format!("{:016x}", crate::server_error::fnv1a64(text))
 }
 
 fn classify_json_line(obj: &Value) -> Option<SniffedSessionMeta> {
@@ -839,9 +814,6 @@ fn classify_json_line(obj: &Value) -> Option<SniffedSessionMeta> {
 }
 
 /// Inspect head lines from a candidate session file and determine its
-/// [`SessionFileFormat`] + extracted session ID / `cwd` / start timestamp.
-///
-/// Rejects non-session JSON objects (such as `package.json` or settings files).
 #[must_use]
 pub fn sniff_session_metadata(head_lines: &[&str]) -> Option<SniffedSessionMeta> {
     let mut best: Option<SniffedSessionMeta> = None;
@@ -894,22 +866,104 @@ fn stable_line_fallback(prefix: &str, ts: Option<i64>, raw_line: &str) -> String
     }
 }
 
-fn make_session_event(
-    canonical_key: &CanonicalEventKey,
-    timestamp_ms: Option<i64>,
-    kind: FusedEventKind,
-    session_id: Option<String>,
-    terminal_address: Option<&str>,
-) -> FusedAgentEvent {
-    FusedAgentEvent {
-        canonical_key: canonical_key.canonical_string(),
-        timestamp_ms,
-        fidelity: EventFidelity::SessionEnriched,
-        origins: BTreeSet::from([EventOrigin::NativeSession]),
-        kind,
-        session_id,
-        terminal_address: terminal_address.map(str::to_string),
+struct LineEventCtx<'a> {
+    ts: Option<i64>,
+    line_key: &'a str,
+    sid: Option<String>,
+    addr: Option<&'a str>,
+}
+
+impl LineEventCtx<'_> {
+    fn push_key(
+        &self,
+        out: &mut Vec<FusedAgentEvent>,
+        key: &CanonicalEventKey,
+        ts: Option<i64>,
+        kind: FusedEventKind,
+    ) {
+        out.push(FusedAgentEvent {
+            canonical_key: key.canonical_string(),
+            timestamp_ms: ts,
+            fidelity: EventFidelity::SessionEnriched,
+            origins: BTreeSet::from([EventOrigin::NativeSession]),
+            kind,
+            session_id: self.sid.clone(),
+            terminal_address: self.addr.map(str::to_string),
+        });
     }
+
+    fn push_rec(&self, out: &mut Vec<FusedAgentEvent>, source_id: String, kind: FusedEventKind) {
+        self.push_rec_at(out, self.ts, source_id, kind);
+    }
+
+    fn push_rec_at(
+        &self,
+        out: &mut Vec<FusedAgentEvent>,
+        ts: Option<i64>,
+        source_id: String,
+        kind: FusedEventKind,
+    ) {
+        self.push_key(
+            out,
+            &CanonicalEventKey::NativeRecord { source_id },
+            ts,
+            kind,
+        );
+    }
+
+    fn push_tool(
+        &self,
+        out: &mut Vec<FusedAgentEvent>,
+        ts: Option<i64>,
+        phase: ToolPhase,
+        fallback: String,
+        kind: FusedEventKind,
+    ) {
+        let tool_id = match &kind {
+            FusedEventKind::ToolStarted { tool_call_id, .. }
+            | FusedEventKind::ToolCompleted { tool_call_id, .. } => tool_call_id.as_deref(),
+            _ => None,
+        };
+        let key = tool_id.map_or(
+            CanonicalEventKey::NativeRecord {
+                source_id: fallback,
+            },
+            |id| CanonicalEventKey::ToolCall {
+                id: id.to_string(),
+                phase,
+            },
+        );
+        self.push_key(out, &key, ts, kind);
+    }
+
+    fn push_usage(
+        &self,
+        out: &mut Vec<FusedAgentEvent>,
+        source_id: String,
+        model: Option<String>,
+        tokens: (u64, u64, u64, u64),
+        cumulative: bool,
+    ) {
+        let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) = tokens;
+        if tokens != (0, 0, 0, 0) {
+            self.push_rec(
+                out,
+                source_id,
+                FusedEventKind::UsageRecorded {
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    cumulative,
+                },
+            );
+        }
+    }
+}
+
+fn u64_field(val: &Value, key: &str) -> u64 {
+    val.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
 fn parse_claude_line(
@@ -923,22 +977,20 @@ fn parse_claude_line(
     let sid = non_empty_str(obj.get("sessionId")).or_else(|| fallback_sid.map(str::to_string));
     let base_key = non_empty_str(obj.get("uuid"))
         .unwrap_or_else(|| stable_line_fallback("claude", ts, raw_line));
+    let ctx = LineEventCtx {
+        ts,
+        line_key: &base_key,
+        sid,
+        addr,
+    };
 
     match obj.get("type").and_then(Value::as_str) {
-        Some("user") => parse_claude_user(obj, ts, &base_key, sid, addr, &mut out),
-        Some("assistant") => parse_claude_assistant(obj, ts, &base_key, sid, addr, &mut out),
-        Some("system") => parse_claude_system(obj, ts, &base_key, sid, addr, &mut out),
+        Some("user") => parse_claude_user(obj, &ctx, &mut out),
+        Some("assistant") => parse_claude_assistant(obj, &ctx, &mut out),
+        Some("system") => parse_claude_system(obj, &ctx, &mut out),
         Some("cost-state") => {
             if let Some(usage) = parse_claude_cost_usage(obj) {
-                out.push(make_session_event(
-                    &CanonicalEventKey::NativeRecord {
-                        source_id: "claude:cost-state".to_string(),
-                    },
-                    ts,
-                    usage,
-                    sid,
-                    addr,
-                ));
+                ctx.push_rec(&mut out, "claude:cost-state".to_string(), usage);
             }
         }
         _ => {}
@@ -946,14 +998,7 @@ fn parse_claude_line(
     out
 }
 
-fn parse_claude_system(
-    obj: &Value,
-    ts: Option<i64>,
-    base_key: &str,
-    sid: Option<String>,
-    addr: Option<&str>,
-    out: &mut Vec<FusedAgentEvent>,
-) {
+fn parse_claude_system(obj: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
     let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) else {
         return;
     };
@@ -981,15 +1026,11 @@ fn parse_claude_system(
     };
     let message = clean_summary(&format!("{status_part}{retry_part}{raw_msg}"));
     if !message.is_empty() {
-        out.push(make_session_event(
-            &CanonicalEventKey::NativeRecord {
-                source_id: format!("{base_key}:sys_err"),
-            },
-            ts,
+        ctx.push_rec(
+            out,
+            format!("{}:sys_err", ctx.line_key),
             FusedEventKind::ErrorObserved { message },
-            sid,
-            addr,
-        ));
+        );
     }
 }
 
@@ -1008,29 +1049,18 @@ fn extract_text_content(val: Option<&Value>) -> String {
     }
 }
 
-fn parse_claude_user(
-    obj: &Value,
-    ts: Option<i64>,
-    base_key: &str,
-    sid: Option<String>,
-    addr: Option<&str>,
-    out: &mut Vec<FusedAgentEvent>,
-) {
+fn parse_claude_user(obj: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
     let Some(content) = obj.pointer("/message/content") else {
         return;
     };
     if let Value::String(text) = content {
         let summary = clean_summary(text);
         if !summary.is_empty() {
-            out.push(make_session_event(
-                &CanonicalEventKey::NativeRecord {
-                    source_id: base_key.to_string(),
-                },
-                ts,
+            ctx.push_rec(
+                out,
+                ctx.line_key.to_string(),
                 FusedEventKind::UserInput { summary },
-                sid,
-                addr,
-            ));
+            );
         }
         return;
     }
@@ -1044,12 +1074,11 @@ fn parse_claude_user(
                 if let Some(id) = non_empty_str(block.get("tool_use_id")) {
                     let is_err = block.get("is_error").and_then(Value::as_bool) == Some(true);
                     let summary = extract_text_content(block.get("content"));
-                    out.push(make_session_event(
-                        &CanonicalEventKey::ToolCall {
-                            id: id.clone(),
-                            phase: ToolPhase::Completed,
-                        },
-                        ts,
+                    ctx.push_tool(
+                        out,
+                        ctx.ts,
+                        ToolPhase::Completed,
+                        String::new(),
                         FusedEventKind::ToolCompleted {
                             tool_call_id: Some(id),
                             tool_name: String::new(),
@@ -1057,9 +1086,7 @@ fn parse_claude_user(
                             duration_ms: None,
                             summary,
                         },
-                        sid.clone(),
-                        addr,
-                    ));
+                    );
                 }
             }
             Some("text") | None => {
@@ -1072,249 +1099,132 @@ fn parse_claude_user(
     }
     let combined = clean_summary(&text_parts.join(" "));
     if !combined.is_empty() {
-        out.push(make_session_event(
-            &CanonicalEventKey::NativeRecord {
-                source_id: format!("{base_key}:user"),
-            },
-            ts,
+        ctx.push_rec(
+            out,
+            format!("{}:user", ctx.line_key),
             FusedEventKind::UserInput { summary: combined },
-            sid,
-            addr,
-        ));
+        );
     }
 }
 
-struct LineEventCtx<'a> {
-    ts: Option<i64>,
-    line_key: &'a str,
-    sid: Option<String>,
-    addr: Option<&'a str>,
-}
-
-fn parse_claude_assistant(
-    obj: &Value,
-    ts: Option<i64>,
-    base_key: &str,
-    sid: Option<String>,
-    addr: Option<&str>,
-    out: &mut Vec<FusedAgentEvent>,
-) {
+fn parse_claude_assistant(obj: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
     let model = non_empty_str(
         obj.pointer("/message/model")
             .or_else(|| obj.get("requestedModel")),
     );
     let message_id = non_empty_str(obj.pointer("/message/id"));
     let thinking_ms = obj.get("thinkingDurationMs").and_then(Value::as_u64);
-    let ctx = LineEventCtx {
-        ts,
-        line_key: base_key,
-        sid,
-        addr,
-    };
     if let Some(blocks) = obj.pointer("/message/content").and_then(Value::as_array) {
+        let block_summary = |b: &Value, key: &str| {
+            clean_summary(b.get(key).and_then(Value::as_str).unwrap_or_default())
+        };
         for (idx, block) in blocks.iter().enumerate() {
-            parse_claude_assistant_block(block, idx, thinking_ms, &ctx, out);
+            match block.get("type").and_then(Value::as_str) {
+                Some("thinking") => {
+                    let summary = block_summary(block, "thinking");
+                    if !summary.is_empty() {
+                        ctx.push_rec(
+                            out,
+                            format!("{}:think:{idx}", ctx.line_key),
+                            FusedEventKind::Thinking {
+                                summary,
+                                duration_ms: thinking_ms,
+                            },
+                        );
+                    }
+                }
+                Some("text") => {
+                    let summary = block_summary(block, "text");
+                    if !summary.is_empty() {
+                        ctx.push_rec(
+                            out,
+                            format!("{}:text:{idx}", ctx.line_key),
+                            FusedEventKind::AssistantMessage { summary },
+                        );
+                    }
+                }
+                Some("tool_use") => {
+                    let tool_name =
+                        non_empty_str(block.get("name")).unwrap_or_else(|| "tool".into());
+                    let tool_call_id = non_empty_str(block.get("id"));
+                    let summary = block
+                        .get("input")
+                        .map(|v| clean_summary(&v.to_string()))
+                        .unwrap_or_default();
+                    ctx.push_tool(
+                        out,
+                        ctx.ts,
+                        ToolPhase::Started,
+                        format!("{}:tool:{idx}", ctx.line_key),
+                        FusedEventKind::ToolStarted {
+                            tool_call_id,
+                            tool_name,
+                            summary,
+                        },
+                    );
+                }
+                _ => {}
+            }
         }
     }
     if let Some(usage) = obj.pointer("/message/usage") {
-        parse_claude_assistant_usage(usage, message_id.as_deref(), model, &ctx, out);
+        let source_id = message_id.as_deref().map_or_else(
+            || format!("{}:usage", ctx.line_key),
+            |mid| format!("claude:msg:{mid}:usage"),
+        );
+        ctx.push_usage(
+            out,
+            source_id,
+            model,
+            (
+                u64_field(usage, "input_tokens"),
+                u64_field(usage, "output_tokens"),
+                u64_field(usage, "cache_read_input_tokens"),
+                u64_field(usage, "cache_creation_input_tokens"),
+            ),
+            false,
+        );
     }
     if let Some(reason @ ("end_turn" | "max_tokens")) =
         obj.pointer("/message/stop_reason").and_then(Value::as_str)
     {
         let stop_source = message_id.as_deref().map_or_else(
-            || format!("{base_key}:stop"),
+            || format!("{}:stop", ctx.line_key),
             |mid| format!("claude:msg:{mid}:stop"),
         );
-        out.push(make_session_event(
-            &CanonicalEventKey::NativeRecord {
-                source_id: stop_source,
-            },
-            ts,
+        ctx.push_rec(
+            out,
+            stop_source,
             FusedEventKind::TurnCompleted {
                 turn_id: message_id,
                 duration_ms: thinking_ms,
                 error: (reason == "max_tokens").then(|| "max_tokens".to_string()),
             },
-            ctx.sid,
-            addr,
-        ));
-    }
-}
-
-fn parse_claude_assistant_block(
-    block: &Value,
-    idx: usize,
-    thinking_ms: Option<u64>,
-    ctx: &LineEventCtx<'_>,
-    out: &mut Vec<FusedAgentEvent>,
-) {
-    match block.get("type").and_then(Value::as_str) {
-        Some("thinking") => {
-            let summary = clean_summary(
-                block
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            );
-            if !summary.is_empty() {
-                out.push(make_session_event(
-                    &CanonicalEventKey::NativeRecord {
-                        source_id: format!("{}:think:{idx}", ctx.line_key),
-                    },
-                    ctx.ts,
-                    FusedEventKind::Thinking {
-                        summary,
-                        duration_ms: thinking_ms,
-                    },
-                    ctx.sid.clone(),
-                    ctx.addr,
-                ));
-            }
-        }
-        Some("text") => {
-            let summary = clean_summary(
-                block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            );
-            if !summary.is_empty() {
-                out.push(make_session_event(
-                    &CanonicalEventKey::NativeRecord {
-                        source_id: format!("{}:text:{idx}", ctx.line_key),
-                    },
-                    ctx.ts,
-                    FusedEventKind::AssistantMessage { summary },
-                    ctx.sid.clone(),
-                    ctx.addr,
-                ));
-            }
-        }
-        Some("tool_use") => {
-            let tool_name = non_empty_str(block.get("name")).unwrap_or_else(|| "tool".into());
-            let tool_id = non_empty_str(block.get("id"));
-            let input_preview = block
-                .get("input")
-                .map(|v| clean_summary(&v.to_string()))
-                .unwrap_or_default();
-            let key = tool_id.as_ref().map_or_else(
-                || CanonicalEventKey::NativeRecord {
-                    source_id: format!("{}:tool:{idx}", ctx.line_key),
-                },
-                |id| CanonicalEventKey::ToolCall {
-                    id: id.clone(),
-                    phase: ToolPhase::Started,
-                },
-            );
-            out.push(make_session_event(
-                &key,
-                ctx.ts,
-                FusedEventKind::ToolStarted {
-                    tool_call_id: tool_id,
-                    tool_name,
-                    summary: input_preview,
-                },
-                ctx.sid.clone(),
-                ctx.addr,
-            ));
-        }
-        _ => {}
-    }
-}
-
-fn parse_claude_assistant_usage(
-    usage: &Value,
-    message_id: Option<&str>,
-    model: Option<String>,
-    ctx: &LineEventCtx<'_>,
-    out: &mut Vec<FusedAgentEvent>,
-) {
-    let input = usage
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = usage
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_read = usage
-        .get("cache_read_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_write = usage
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if (input, output, cache_read, cache_write) != (0, 0, 0, 0) {
-        let source_id = message_id.map_or_else(
-            || format!("{}:usage", ctx.line_key),
-            |mid| format!("claude:msg:{mid}:usage"),
         );
-        out.push(make_session_event(
-            &CanonicalEventKey::NativeRecord { source_id },
-            ctx.ts,
-            FusedEventKind::UsageRecorded {
-                model,
-                input_tokens: input,
-                output_tokens: output,
-                cache_read_tokens: cache_read,
-                cache_write_tokens: cache_write,
-                cumulative: false,
-            },
-            ctx.sid.clone(),
-            ctx.addr,
-        ));
     }
 }
 
 fn parse_claude_cost_usage(obj: &Value) -> Option<FusedEventKind> {
     let models = obj.get("modelUsage")?.as_object()?;
-    let mut input = 0_u64;
-    let mut output = 0_u64;
-    let mut cache_read = 0_u64;
-    let mut cache_write = 0_u64;
+    let (mut input, mut output, mut cache_read, mut cache_write) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut first_model = None;
     for (name, stats) in models {
-        if first_model.is_none() {
-            first_model = Some(name.clone());
-        }
-        input = input.saturating_add(
-            stats
-                .get("inputTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        );
-        output = output.saturating_add(
-            stats
-                .get("outputTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        );
-        cache_read = cache_read.saturating_add(
-            stats
-                .get("cacheReadInputTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        );
-        cache_write = cache_write.saturating_add(
-            stats
-                .get("cacheCreationInputTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        );
+        first_model.get_or_insert_with(|| name.clone());
+        input = input.saturating_add(u64_field(stats, "inputTokens"));
+        output = output.saturating_add(u64_field(stats, "outputTokens"));
+        cache_read = cache_read.saturating_add(u64_field(stats, "cacheReadInputTokens"));
+        cache_write = cache_write.saturating_add(u64_field(stats, "cacheCreationInputTokens"));
     }
-    if (input, output, cache_read, cache_write) == (0, 0, 0, 0) {
-        return None;
-    }
-    Some(FusedEventKind::UsageRecorded {
-        model: first_model,
-        input_tokens: input,
-        output_tokens: output,
-        cache_read_tokens: cache_read,
-        cache_write_tokens: cache_write,
-        cumulative: true,
-    })
+    ((input, output, cache_read, cache_write) != (0, 0, 0, 0)).then_some(
+        FusedEventKind::UsageRecorded {
+            model: first_model,
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            cumulative: true,
+        },
+    )
 }
 
 fn parse_codex_rollout_line(
@@ -1325,8 +1235,10 @@ fn parse_codex_rollout_line(
 ) -> Vec<FusedAgentEvent> {
     let mut out = Vec::new();
     let ts = timestamp_ms_from_value(obj);
-    let payload = obj.get("payload");
-    let sid = non_empty_str(payload.and_then(|p| p.get("session_id").or_else(|| p.get("id"))))
+    let Some(p) = obj.get("payload") else {
+        return out;
+    };
+    let sid = non_empty_str(p.get("session_id").or_else(|| p.get("id")))
         .or_else(|| fallback_sid.map(str::to_string));
     let line_id = obj.get("ordinal").and_then(Value::as_u64).map_or_else(
         || stable_line_fallback("codex", ts, raw_line),
@@ -1335,63 +1247,37 @@ fn parse_codex_rollout_line(
     let ctx = LineEventCtx {
         ts,
         line_key: &line_id,
-        sid: sid.clone(),
+        sid,
         addr,
     };
 
     match obj.get("type").and_then(Value::as_str) {
-        Some("session_meta") => {
-            if let Some(p) = payload {
-                out.push(make_session_event(
-                    &CanonicalEventKey::NativeRecord {
-                        source_id: format!("{line_id}:meta"),
-                    },
-                    ts,
-                    FusedEventKind::SessionMeta {
-                        engine: Some("codex".to_string()),
-                        cli_version: non_empty_str(p.get("cli_version")),
-                        cwd: non_empty_str(
-                            p.get("cwd")
-                                .or_else(|| p.pointer("/runtime_workspace_roots/0")),
-                        ),
-                        model: non_empty_str(p.get("model_provider")),
-                    },
-                    sid,
-                    addr,
-                ));
-            }
+        Some(tag @ ("session_meta" | "turn_context")) => {
+            let (suffix, cli_version, model) = if tag == "session_meta" {
+                (
+                    "meta",
+                    non_empty_str(p.get("cli_version")),
+                    non_empty_str(p.get("model_provider")),
+                )
+            } else {
+                ("ctx", None, non_empty_str(p.get("model")))
+            };
+            ctx.push_rec(
+                &mut out,
+                format!("{line_id}:{suffix}"),
+                FusedEventKind::SessionMeta {
+                    engine: Some("codex".to_string()),
+                    cli_version,
+                    cwd: non_empty_str(
+                        p.get("cwd")
+                            .or_else(|| p.pointer("/runtime_workspace_roots/0")),
+                    ),
+                    model,
+                },
+            );
         }
-        Some("turn_context") => {
-            if let Some(p) = payload {
-                out.push(make_session_event(
-                    &CanonicalEventKey::NativeRecord {
-                        source_id: format!("{line_id}:ctx"),
-                    },
-                    ts,
-                    FusedEventKind::SessionMeta {
-                        engine: Some("codex".to_string()),
-                        cli_version: None,
-                        cwd: non_empty_str(
-                            p.get("cwd")
-                                .or_else(|| p.pointer("/runtime_workspace_roots/0")),
-                        ),
-                        model: non_empty_str(p.get("model")),
-                    },
-                    sid,
-                    addr,
-                ));
-            }
-        }
-        Some("event_msg") => {
-            if let Some(p) = payload {
-                parse_codex_event_msg(p, &ctx, &mut out);
-            }
-        }
-        Some("response_item") => {
-            if let Some(p) = payload {
-                parse_codex_response_item(p, &ctx, &mut out);
-            }
-        }
+        Some("event_msg") => parse_codex_event_msg(p, &ctx, &mut out),
+        Some("response_item") => parse_codex_response_item(p, &ctx, &mut out),
         _ => {}
     }
     out
@@ -1404,46 +1290,37 @@ fn extract_codex_error_text(val: Option<&Value>) -> Option<String> {
             .or_else(|| err.get("codex_error_info"))
             .or(Some(err)),
     )
-    .or_else(|| Some(err.to_string()))?;
+    .unwrap_or_else(|| err.to_string());
     let cleaned = clean_summary(&raw);
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn parse_codex_event_msg(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
-    let sub = p.get("type").and_then(Value::as_str);
     let turn_id = non_empty_str(p.get("turn_id").or_else(|| p.get("root_turn_id")));
-    match sub {
-        Some("task_started") => out.push(make_session_event(
-            &CanonicalEventKey::NativeRecord {
-                source_id: format!(
-                    "codex:turn_start:{}",
-                    turn_id.as_deref().unwrap_or(ctx.line_key)
-                ),
-            },
-            ctx.ts.or_else(|| timestamp_ms_from_value(p)),
+    let ts = ctx.ts.or_else(|| timestamp_ms_from_value(p));
+    match p.get("type").and_then(Value::as_str) {
+        Some("task_started") => ctx.push_rec_at(
+            out,
+            ts,
+            format!(
+                "codex:turn_start:{}",
+                turn_id.as_deref().unwrap_or(ctx.line_key)
+            ),
             FusedEventKind::TurnStarted { turn_id },
-            ctx.sid.clone(),
-            ctx.addr,
-        )),
-        Some("task_complete" | "turn_complete") => {
-            let err = extract_codex_error_text(p.get("error"));
-            out.push(make_session_event(
-                &CanonicalEventKey::NativeRecord {
-                    source_id: format!(
-                        "codex:turn_end:{}",
-                        turn_id.as_deref().unwrap_or(ctx.line_key)
-                    ),
-                },
-                ctx.ts.or_else(|| timestamp_ms_from_value(p)),
-                FusedEventKind::TurnCompleted {
-                    turn_id,
-                    duration_ms: p.get("duration_ms").and_then(Value::as_u64),
-                    error: err,
-                },
-                ctx.sid.clone(),
-                ctx.addr,
-            ));
-        }
+        ),
+        Some("task_complete" | "turn_complete") => ctx.push_rec_at(
+            out,
+            ts,
+            format!(
+                "codex:turn_end:{}",
+                turn_id.as_deref().unwrap_or(ctx.line_key)
+            ),
+            FusedEventKind::TurnCompleted {
+                turn_id,
+                duration_ms: p.get("duration_ms").and_then(Value::as_u64),
+                error: extract_codex_error_text(p.get("error")),
+            },
+        ),
         Some("user_message") => {
             let summary = clean_summary(
                 p.get("message")
@@ -1452,66 +1329,43 @@ fn parse_codex_event_msg(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedA
                     .unwrap_or_default(),
             );
             if !summary.is_empty() {
-                out.push(make_session_event(
-                    &CanonicalEventKey::NativeRecord {
-                        source_id: format!("{}:user", ctx.line_key),
-                    },
-                    ctx.ts,
+                ctx.push_rec(
+                    out,
+                    format!("{}:user", ctx.line_key),
                     FusedEventKind::UserInput { summary },
-                    ctx.sid.clone(),
-                    ctx.addr,
-                ));
+                );
             }
         }
-        Some("token_count") => parse_codex_token_count(p, ctx, out),
+        Some("token_count") => {
+            if let Some(u) = p
+                .pointer("/info/last_token_usage")
+                .or_else(|| p.get("last_token_usage"))
+            {
+                ctx.push_usage(
+                    out,
+                    format!("{}:tokens", ctx.line_key),
+                    non_empty_str(p.get("model")),
+                    (
+                        u64_field(u, "input_tokens"),
+                        u64_field(u, "output_tokens"),
+                        u64_field(u, "cached_input_tokens"),
+                        0,
+                    ),
+                    false,
+                );
+            }
+        }
         Some("error" | "stream_error") => {
-            let msg = extract_codex_error_text(p.get("message").or_else(|| p.get("error")))
+            let message = extract_codex_error_text(p.get("message").or_else(|| p.get("error")))
                 .unwrap_or_else(|| "codex error".to_string());
-            out.push(make_session_event(
-                &CanonicalEventKey::NativeRecord {
-                    source_id: format!("{}:err", ctx.line_key),
-                },
-                ctx.ts,
-                FusedEventKind::ErrorObserved { message: msg },
-                ctx.sid.clone(),
-                ctx.addr,
-            ));
+            ctx.push_rec(
+                out,
+                format!("{}:err", ctx.line_key),
+                FusedEventKind::ErrorObserved { message },
+            );
         }
         Some("item_completed") => parse_codex_item_completed(p, ctx, out),
         _ => {}
-    }
-}
-
-fn parse_codex_token_count(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
-    let Some(u) = p
-        .pointer("/info/last_token_usage")
-        .or_else(|| p.get("last_token_usage"))
-    else {
-        return;
-    };
-    let input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let cached = u
-        .get("cached_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if (input, output, cached) != (0, 0, 0) {
-        out.push(make_session_event(
-            &CanonicalEventKey::NativeRecord {
-                source_id: format!("{}:tokens", ctx.line_key),
-            },
-            ctx.ts,
-            FusedEventKind::UsageRecorded {
-                model: non_empty_str(p.get("model")),
-                input_tokens: input,
-                output_tokens: output,
-                cache_read_tokens: cached,
-                cache_write_tokens: 0,
-                cumulative: false,
-            },
-            ctx.sid.clone(),
-            ctx.addr,
-        ));
     }
 }
 
@@ -1523,14 +1377,12 @@ fn parse_codex_item_completed(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<F
         return;
     };
     let item_ts = p.get("completed_at_ms").and_then(Value::as_i64).or(ctx.ts);
-    let started_ms = p.get("started_at_ms").and_then(Value::as_i64);
-    let duration_ms =
-        item.get("duration_ms")
-            .and_then(Value::as_u64)
-            .or_else(|| match (started_ms, item_ts) {
-                (Some(s), Some(e)) => u64::try_from(e.saturating_sub(s)).ok(),
-                _ => None,
-            });
+    let duration_ms = item.get("duration_ms").and_then(Value::as_u64).or_else(|| {
+        p.get("started_at_ms")
+            .and_then(Value::as_i64)
+            .zip(item_ts)
+            .and_then(|(s, e)| u64::try_from(e.saturating_sub(s)).ok())
+    });
     let item_id = non_empty_str(item.get("id"));
     match kind {
         "agent_message" | "assistant_message" => {
@@ -1546,30 +1398,24 @@ fn parse_codex_item_completed(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<F
                 from_content
             };
             if !summary.is_empty() {
-                out.push(make_session_event(
-                    &CanonicalEventKey::NativeRecord {
-                        source_id: item_id.unwrap_or_else(|| format!("{}:item", ctx.line_key)),
-                    },
+                ctx.push_rec_at(
+                    out,
                     item_ts,
+                    item_id.unwrap_or_else(|| format!("{}:item", ctx.line_key)),
                     FusedEventKind::AssistantMessage { summary },
-                    ctx.sid.clone(),
-                    ctx.addr,
-                ));
+                );
             }
         }
         "error" => {
             let message =
                 extract_codex_error_text(item.get("message").or_else(|| item.get("text")))
                     .unwrap_or_else(|| "codex item error".to_string());
-            out.push(make_session_event(
-                &CanonicalEventKey::NativeRecord {
-                    source_id: item_id.unwrap_or_else(|| format!("{}:item_err", ctx.line_key)),
-                },
+            ctx.push_rec_at(
+                out,
                 item_ts,
+                item_id.unwrap_or_else(|| format!("{}:item_err", ctx.line_key)),
                 FusedEventKind::ErrorObserved { message },
-                ctx.sid.clone(),
-                ctx.addr,
-            ));
+            );
         }
         "command_execution" | "file_change" | "apply_patch" | "mcp_tool_call" | "web_search" => {
             let tool_name = match kind {
@@ -1579,10 +1425,13 @@ fn parse_codex_item_completed(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<F
                 _ => non_empty_str(item.get("tool").or_else(|| item.get("name")))
                     .unwrap_or_else(|| "mcp".to_string()),
             };
-            let status = item.get("status").and_then(Value::as_str);
-            let exit_code = item.get("exit_code").and_then(Value::as_i64);
             let err = item.get("error").filter(|v| !v.is_null());
-            let ok = status != Some("failed") && exit_code.is_none_or(|c| c == 0) && err.is_none();
+            let ok = item.get("status").and_then(Value::as_str) != Some("failed")
+                && item
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|c| c == 0)
+                && err.is_none();
             let raw_summary = non_empty_str(
                 err.and_then(|e| e.get("message").or(Some(e)))
                     .or_else(|| item.get("aggregated_output"))
@@ -1591,18 +1440,11 @@ fn parse_codex_item_completed(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<F
                     .or_else(|| item.get("query")),
             )
             .unwrap_or_else(|| kind.to_string());
-            let key = item_id.as_ref().map_or_else(
-                || CanonicalEventKey::NativeRecord {
-                    source_id: format!("{}:item_tool", ctx.line_key),
-                },
-                |id| CanonicalEventKey::ToolCall {
-                    id: id.clone(),
-                    phase: ToolPhase::Completed,
-                },
-            );
-            out.push(make_session_event(
-                &key,
+            ctx.push_tool(
+                out,
                 item_ts,
+                ToolPhase::Completed,
+                format!("{}:item_tool", ctx.line_key),
                 FusedEventKind::ToolCompleted {
                     tool_call_id: item_id,
                     tool_name,
@@ -1610,9 +1452,7 @@ fn parse_codex_item_completed(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<F
                     duration_ms,
                     summary: clean_summary(&raw_summary),
                 },
-                ctx.sid.clone(),
-                ctx.addr,
-            ));
+            );
         }
         _ => {}
     }
@@ -1626,20 +1466,17 @@ fn parse_codex_response_item(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<Fu
             if summary.is_empty() {
                 return;
             }
-            let key = non_empty_str(p.get("id"))
-                .unwrap_or_else(|| format!("{}:msg:{role}", ctx.line_key));
             let kind = match role {
                 "user" => FusedEventKind::UserInput { summary },
                 "assistant" => FusedEventKind::AssistantMessage { summary },
                 _ => return,
             };
-            out.push(make_session_event(
-                &CanonicalEventKey::NativeRecord { source_id: key },
-                ctx.ts,
+            ctx.push_rec(
+                out,
+                non_empty_str(p.get("id"))
+                    .unwrap_or_else(|| format!("{}:msg:{role}", ctx.line_key)),
                 kind,
-                ctx.sid.clone(),
-                ctx.addr,
-            ));
+            );
         }
         Some("reasoning") => {
             let summary = clean_summary(
@@ -1650,100 +1487,65 @@ fn parse_codex_response_item(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<Fu
                     .as_str(),
             );
             if !summary.is_empty() {
-                out.push(make_session_event(
-                    &CanonicalEventKey::NativeRecord {
-                        source_id: non_empty_str(p.get("id"))
-                            .unwrap_or_else(|| format!("{}:reason", ctx.line_key)),
-                    },
-                    ctx.ts,
+                ctx.push_rec(
+                    out,
+                    non_empty_str(p.get("id"))
+                        .unwrap_or_else(|| format!("{}:reason", ctx.line_key)),
                     FusedEventKind::Thinking {
                         summary,
                         duration_ms: None,
                     },
-                    ctx.sid.clone(),
-                    ctx.addr,
-                ));
+                );
             }
         }
         Some(tag @ ("function_call" | "custom_tool_call" | "local_shell_call")) => {
-            parse_codex_tool_call(p, tag, ctx, out);
+            let call_id = non_empty_str(p.get("call_id").or_else(|| p.get("id")));
+            let tool_name = if tag == "local_shell_call" {
+                "Bash".to_string()
+            } else {
+                non_empty_str(p.get("name")).unwrap_or_else(|| "tool".to_string())
+            };
+            let summary = p
+                .get("arguments")
+                .or_else(|| p.get("input"))
+                .or_else(|| p.get("action"))
+                .map(|v| clean_summary(&v.to_string()))
+                .unwrap_or_default();
+            ctx.push_tool(
+                out,
+                ctx.ts,
+                ToolPhase::Started,
+                format!("{}:call", ctx.line_key),
+                FusedEventKind::ToolStarted {
+                    tool_call_id: call_id,
+                    tool_name,
+                    summary,
+                },
+            );
         }
         Some("function_call_output" | "custom_tool_call_output") => {
-            parse_codex_tool_output(p, ctx, out);
+            let call_id = non_empty_str(p.get("call_id").or_else(|| p.get("id")));
+            let summary = p
+                .get("output")
+                .map(|v| clean_summary(&v.to_string()))
+                .unwrap_or_default();
+            let ok = p.get("is_error").and_then(Value::as_bool) != Some(true);
+            ctx.push_tool(
+                out,
+                ctx.ts,
+                ToolPhase::Completed,
+                format!("{}:out", ctx.line_key),
+                FusedEventKind::ToolCompleted {
+                    tool_call_id: call_id,
+                    tool_name: String::new(),
+                    ok,
+                    duration_ms: p.get("duration_ms").and_then(Value::as_u64),
+                    summary,
+                },
+            );
         }
         _ => {}
     }
-}
-
-fn parse_codex_tool_call(
-    p: &Value,
-    tag: &str,
-    ctx: &LineEventCtx<'_>,
-    out: &mut Vec<FusedAgentEvent>,
-) {
-    let call_id = non_empty_str(p.get("call_id").or_else(|| p.get("id")));
-    let name = if tag == "local_shell_call" {
-        "Bash".to_string()
-    } else {
-        non_empty_str(p.get("name")).unwrap_or_else(|| "tool".to_string())
-    };
-    let args = p
-        .get("arguments")
-        .or_else(|| p.get("input"))
-        .or_else(|| p.get("action"))
-        .map(|v| clean_summary(&v.to_string()))
-        .unwrap_or_default();
-    let key = call_id.as_ref().map_or_else(
-        || CanonicalEventKey::NativeRecord {
-            source_id: format!("{}:call", ctx.line_key),
-        },
-        |id| CanonicalEventKey::ToolCall {
-            id: id.clone(),
-            phase: ToolPhase::Started,
-        },
-    );
-    out.push(make_session_event(
-        &key,
-        ctx.ts,
-        FusedEventKind::ToolStarted {
-            tool_call_id: call_id,
-            tool_name: name,
-            summary: args,
-        },
-        ctx.sid.clone(),
-        ctx.addr,
-    ));
-}
-
-fn parse_codex_tool_output(p: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
-    let call_id = non_empty_str(p.get("call_id").or_else(|| p.get("id")));
-    let summary = p
-        .get("output")
-        .map(|v| clean_summary(&v.to_string()))
-        .unwrap_or_default();
-    let ok = p.get("is_error").and_then(Value::as_bool) != Some(true);
-    let key = call_id.as_ref().map_or_else(
-        || CanonicalEventKey::NativeRecord {
-            source_id: format!("{}:out", ctx.line_key),
-        },
-        |id| CanonicalEventKey::ToolCall {
-            id: id.clone(),
-            phase: ToolPhase::Completed,
-        },
-    );
-    out.push(make_session_event(
-        &key,
-        ctx.ts,
-        FusedEventKind::ToolCompleted {
-            tool_call_id: call_id,
-            tool_name: String::new(),
-            ok,
-            duration_ms: p.get("duration_ms").and_then(Value::as_u64),
-            summary,
-        },
-        ctx.sid.clone(),
-        ctx.addr,
-    ));
 }
 
 fn parse_agy_line(
@@ -1774,48 +1576,55 @@ fn parse_agy_line(
                     .unwrap_or_default(),
             );
             if !summary.is_empty() {
-                out.push(make_session_event(
-                    &CanonicalEventKey::NativeRecord {
-                        source_id: base_key.clone(),
-                    },
-                    ctx.ts,
+                ctx.push_rec(
+                    &mut out,
+                    base_key.clone(),
                     FusedEventKind::UserInput { summary },
-                    ctx.sid,
-                    ctx.addr,
-                ));
+                );
             }
         }
         Some("PLANNER_RESPONSE") => parse_agy_planner_response(obj, &ctx, &mut out),
-        Some("GENERIC") => parse_agy_generic(obj, &ctx, &mut out),
-        Some("CHECKPOINT") => {
-            let input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let output = obj
-                .get("output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let cached = obj
-                .get("cache_read_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if (input, output, cached) != (0, 0, 0) {
-                out.push(make_session_event(
-                    &CanonicalEventKey::NativeRecord {
-                        source_id: format!("{base_key}:checkpoint"),
-                    },
-                    ctx.ts,
-                    FusedEventKind::UsageRecorded {
-                        model: non_empty_str(obj.get("model")),
-                        input_tokens: input,
-                        output_tokens: output,
-                        cache_read_tokens: cached,
-                        cache_write_tokens: 0,
-                        cumulative: false,
-                    },
-                    ctx.sid,
-                    ctx.addr,
-                ));
+        Some("GENERIC") => {
+            let summary = clean_summary(
+                obj.get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            );
+            if !summary.is_empty() {
+                let status = obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_uppercase();
+                let source = non_empty_str(obj.get("source")).unwrap_or_else(|| "step".to_string());
+                let kind = if status.contains("ERR") || status.contains("FAIL") {
+                    FusedEventKind::ErrorObserved { message: summary }
+                } else if source == "MODEL" {
+                    FusedEventKind::AssistantMessage { summary }
+                } else {
+                    FusedEventKind::ToolCompleted {
+                        tool_call_id: None,
+                        tool_name: source,
+                        ok: true,
+                        duration_ms: None,
+                        summary,
+                    }
+                };
+                ctx.push_rec(&mut out, format!("{base_key}:generic"), kind);
             }
         }
+        Some("CHECKPOINT") => ctx.push_usage(
+            &mut out,
+            format!("{base_key}:checkpoint"),
+            non_empty_str(obj.get("model")),
+            (
+                u64_field(obj, "input_tokens"),
+                u64_field(obj, "output_tokens"),
+                u64_field(obj, "cache_read_tokens"),
+                0,
+            ),
+            false,
+        ),
         Some("SYSTEM_MESSAGE") => {
             let status = obj
                 .get("status")
@@ -1829,15 +1638,11 @@ fn parse_agy_line(
                         .unwrap_or_default(),
                 );
                 if !message.is_empty() {
-                    out.push(make_session_event(
-                        &CanonicalEventKey::NativeRecord {
-                            source_id: format!("{base_key}:sys"),
-                        },
-                        ctx.ts,
+                    ctx.push_rec(
+                        &mut out,
+                        format!("{base_key}:sys"),
                         FusedEventKind::ErrorObserved { message },
-                        ctx.sid,
-                        ctx.addr,
-                    ));
+                    );
                 }
             }
         }
@@ -1846,62 +1651,18 @@ fn parse_agy_line(
     out
 }
 
-fn parse_agy_generic(obj: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
-    let summary = clean_summary(
-        obj.get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-    );
-    if summary.is_empty() {
-        return;
-    }
-    let status = obj
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    let source = non_empty_str(obj.get("source")).unwrap_or_else(|| "step".to_string());
-    let kind = if status.contains("ERR") || status.contains("FAIL") {
-        FusedEventKind::ErrorObserved { message: summary }
-    } else if source == "MODEL" {
-        FusedEventKind::AssistantMessage { summary }
-    } else {
-        FusedEventKind::ToolCompleted {
-            tool_call_id: None,
-            tool_name: source,
-            ok: true,
-            duration_ms: None,
-            summary,
-        }
-    };
-    out.push(make_session_event(
-        &CanonicalEventKey::NativeRecord {
-            source_id: format!("{}:generic", ctx.line_key),
-        },
-        ctx.ts,
-        kind,
-        ctx.sid.clone(),
-        ctx.addr,
-    ));
-}
-
 fn parse_agy_planner_response(obj: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec<FusedAgentEvent>) {
-    let model = non_empty_str(obj.get("model"));
     if let Some(thinking) = obj.get("thinking").and_then(Value::as_str) {
         let summary = clean_summary(thinking);
         if !summary.is_empty() {
-            out.push(make_session_event(
-                &CanonicalEventKey::NativeRecord {
-                    source_id: format!("{}:think", ctx.line_key),
-                },
-                ctx.ts,
+            ctx.push_rec(
+                out,
+                format!("{}:think", ctx.line_key),
                 FusedEventKind::Thinking {
                     summary,
                     duration_ms: None,
                 },
-                ctx.sid.clone(),
-                ctx.addr,
-            ));
+            );
         }
     }
     if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
@@ -1912,55 +1673,31 @@ fn parse_agy_planner_response(obj: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec
                 .get("args")
                 .map(|v| clean_summary(&v.to_string()))
                 .unwrap_or_default();
-            let key = tool_id.as_ref().map_or_else(
-                || CanonicalEventKey::NativeRecord {
-                    source_id: format!("{}:tool:{idx}", ctx.line_key),
-                },
-                |id| CanonicalEventKey::ToolCall {
-                    id: id.clone(),
-                    phase: ToolPhase::Started,
-                },
-            );
-            out.push(make_session_event(
-                &key,
+            ctx.push_tool(
+                out,
                 ctx.ts,
+                ToolPhase::Started,
+                format!("{}:tool:{idx}", ctx.line_key),
                 FusedEventKind::ToolStarted {
                     tool_call_id: tool_id,
                     tool_name,
                     summary,
                 },
-                ctx.sid.clone(),
-                ctx.addr,
-            ));
+            );
         }
     }
-    let input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let output = obj
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cached = obj
-        .get("cache_read_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if (input, output, cached) != (0, 0, 0) {
-        out.push(make_session_event(
-            &CanonicalEventKey::NativeRecord {
-                source_id: format!("{}:usage", ctx.line_key),
-            },
-            ctx.ts,
-            FusedEventKind::UsageRecorded {
-                model,
-                input_tokens: input,
-                output_tokens: output,
-                cache_read_tokens: cached,
-                cache_write_tokens: 0,
-                cumulative: false,
-            },
-            ctx.sid.clone(),
-            ctx.addr,
-        ));
-    }
+    ctx.push_usage(
+        out,
+        format!("{}:usage", ctx.line_key),
+        non_empty_str(obj.get("model")),
+        (
+            u64_field(obj, "input_tokens"),
+            u64_field(obj, "output_tokens"),
+            u64_field(obj, "cache_read_tokens"),
+            0,
+        ),
+        false,
+    );
 }
 
 fn parse_generic_line(
@@ -1979,6 +1716,13 @@ fn parse_generic_line(
     .or_else(|| fallback_sid.map(str::to_string));
     let key = non_empty_str(obj.get("id").or_else(|| obj.get("uuid")))
         .unwrap_or_else(|| stable_line_fallback("gen", ts, raw_line));
+    let ctx = LineEventCtx {
+        ts,
+        line_key: &key,
+        sid,
+        addr,
+    };
+    let mut out = Vec::new();
 
     if let Some(tool) = non_empty_str(
         obj.get("tool")
@@ -1991,9 +1735,9 @@ fn parse_generic_line(
                 .or_else(|| obj.pointer("/part/state/input"))
                 .map_or_else(String::new, Value::to_string),
         );
-        return vec![make_session_event(
-            &CanonicalEventKey::NativeRecord { source_id: key },
-            ts,
+        ctx.push_rec(
+            &mut out,
+            key.clone(),
             FusedEventKind::ToolStarted {
                 tool_call_id: non_empty_str(
                     obj.get("call_id").or_else(|| obj.pointer("/part/callID")),
@@ -2001,9 +1745,8 @@ fn parse_generic_line(
                 tool_name: tool,
                 summary,
             },
-            sid,
-            addr,
-        )];
+        );
+        return out;
     }
 
     let role = non_empty_str(obj.get("role")).unwrap_or_default();
@@ -2013,25 +1756,18 @@ fn parse_generic_line(
             .or_else(|| obj.get("text"))
             .or_else(|| obj.pointer("/part/text")),
     );
-    if msg.is_empty() {
-        return Vec::new();
+    if !msg.is_empty() {
+        let kind = if role == "user" {
+            FusedEventKind::UserInput { summary: msg }
+        } else {
+            FusedEventKind::AssistantMessage { summary: msg }
+        };
+        ctx.push_rec(&mut out, key.clone(), kind);
     }
-    let kind = if role == "user" {
-        FusedEventKind::UserInput { summary: msg }
-    } else {
-        FusedEventKind::AssistantMessage { summary: msg }
-    };
-    vec![make_session_event(
-        &CanonicalEventKey::NativeRecord { source_id: key },
-        ts,
-        kind,
-        sid,
-        addr,
-    )]
+    out
 }
 
 /// Parse bounded JSONL lines of a known [`SessionFileFormat`] into normalized,
-/// credential-redacted [`FusedAgentEvent`] values.
 #[must_use]
 pub fn parse_session_lines(
     format: SessionFileFormat,
@@ -2118,8 +1854,6 @@ fn dedup_usage_records(events: Vec<FusedAgentEvent>) -> Vec<FusedAgentEvent> {
     out
 }
 
-/// Fill missing `tool_name` on [`FusedEventKind::ToolCompleted`] events from
-/// any matching [`FusedEventKind::ToolStarted`] sharing the same `tool_call_id`.
 fn correlate_tool_names(events: &mut [FusedAgentEvent]) {
     let mut names = BTreeMap::new();
     for ev in events.iter() {
@@ -2147,9 +1881,6 @@ fn correlate_tool_names(events: &mut [FusedAgentEvent]) {
     }
 }
 
-/// Merge a new [`FusedAgentEvent`] into an existing deduplicated entry,
-/// forming the union of origins, upgrading fidelity when native evidence meets
-/// PTY/control signals, and keeping the richer structured payload.
 fn merge_event(existing: &mut FusedAgentEvent, incoming: FusedAgentEvent) {
     existing.origins.extend(incoming.origins);
     if existing.origins.contains(&EventOrigin::NativeSession) {
@@ -2177,8 +1908,6 @@ fn merge_event(existing: &mut FusedAgentEvent, incoming: FusedAgentEvent) {
 }
 
 /// Return `true` when `ev` originates from a timestamped durable session or
-/// control-plane record and may anchor incremental `after_key` cursors
-/// (never transient PTY screens or timestamp-less snapshots such as Claude `cost-state`).
 #[must_use]
 pub fn is_cursor_anchor_event(ev: &FusedAgentEvent) -> bool {
     ev.timestamp_ms.is_some()
@@ -2187,8 +1916,6 @@ pub fn is_cursor_anchor_event(ev: &FusedAgentEvent) -> bool {
 }
 
 /// Fuse live `HerdrPty`, `NativeSession`, and `SpawnControl` streams via union,
-/// deduplication on `canonical_key`, chronological ordering, and tool name correlation,
-/// returning the complete fused event timeline prior to cursor/limit slicing.
 #[must_use]
 pub fn fuse_all_agent_events(
     herdr_events: Vec<FusedAgentEvent>,
@@ -2226,11 +1953,6 @@ pub fn fuse_all_agent_events(
 }
 
 /// Slice a chronological fused event list strictly after `after_key` and keep at
-/// most `limit` newest events, returning `(events, latest_key, truncated, cursor_reset)`.
-///
-/// The `latest_key` cursor is anchored strictly to timestamped durable session/control
-/// events so neither transient screen updates nor timestamp-less records (such as Claude
-/// `cost-state`) hide newly appended records or trigger spurious `cursor_reset` replays.
 #[must_use]
 pub fn slice_events_after_key(
     events: Vec<FusedAgentEvent>,
@@ -2492,7 +2214,6 @@ fn derive_agent_health(input: &SummaryInput<'_>, acc: &SummaryAccum) -> AgentHea
 }
 
 /// Compute structured [`AgentObservabilitySummary`] across the full fused event
-/// stream and live OS `/proc` telemetry without mutating or performing IO.
 #[must_use]
 pub fn summarize_agent_observability(input: &SummaryInput<'_>) -> AgentObservabilitySummary {
     let mut acc = SummaryAccum::default();

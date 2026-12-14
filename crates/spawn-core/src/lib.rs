@@ -1,13 +1,114 @@
 //! Spawn domain: types, ports, event normalization, Agent Bridge and
-//! Observer logic. The domain modules are IO-free; `server_error` is the
-//! one best-effort local JSONL spool for redacted server HTTP errors and
-//! caught panics shared by `spawn serve` and `spawn-node-gateway`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-// `bridge.rs` carries 5 pre-existing private intra-doc links and is locked by
-// concurrent PRs (#126/#150); clean up inside `bridge.rs` after those merge.
+macro_rules! impl_str_enum {
+    ($name:ident, all { $($var:ident => $str:literal),+ $(,)? }) => {
+        impl $name {
+            /// All variants in declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$var,)+];
+            /// Canonical string representation.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var => $str,)+ }
+            }
+            /// Parse from the canonical string representation.
+            #[must_use]
+            pub fn parse(raw: &str) -> Option<Self> {
+                match raw { $($str => Some(Self::$var),)+ _ => None }
+            }
+        }
+    };
+    ($name:ident, parse { $($var:ident => $str:literal),+ $(,)? }) => {
+        impl $name {
+            /// Canonical string representation.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var => $str,)+ }
+            }
+            /// Parse from the canonical string representation.
+            #[must_use]
+            pub fn parse(raw: &str) -> Option<Self> {
+                match raw { $($str => Some(Self::$var),)+ _ => None }
+            }
+        }
+    };
+    ($name:ident, as_str { $($var:ident => $str:literal),+ $(,)? }) => {
+        impl $name {
+            /// Canonical string representation.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var => $str,)+ }
+            }
+        }
+    };
+    ($name:ident, braced_as_str { $($var:ident => $str:literal),+ $(,)? }) => {
+        impl $name {
+            /// Canonical string representation.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var {} => $str,)+ }
+            }
+        }
+    };
+    ($name:ident, braced_parse { $($var:ident => $str:literal),+ $(,)? }) => {
+        impl $name {
+            /// Canonical string representation.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var {} => $str,)+ }
+            }
+            /// Parse from the canonical string representation.
+            #[must_use]
+            pub fn parse(raw: &str) -> Option<Self> {
+                match raw { $($str => Some(Self::$var {}),)+ _ => None }
+            }
+        }
+    };
+    ($name:ident, braced_parse_ci { $($var:ident => $str:literal),+ $(,)? }) => {
+        impl $name {
+            /// Canonical string representation.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var {} => $str,)+ }
+            }
+            /// Parse from a case-insensitive trimmed string representation.
+            #[must_use]
+            pub fn parse(raw: &str) -> Option<Self> {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    $($str => Some(Self::$var {}),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+macro_rules! impl_display_as_str {
+    ($($name:ty),+ $(,)?) => {
+        $(
+            impl ::std::fmt::Display for $name {
+                fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                    f.write_str(self.as_str())
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! impl_default_variant {
+    ($($ty:ty => $var:ident),+ $(,)?) => {
+        $(
+            impl Default for $ty {
+                fn default() -> Self {
+                    Self::$var {}
+                }
+            }
+        )+
+    };
+}
+
 pub mod admission;
 pub mod agent_events;
 pub mod agent_queue;

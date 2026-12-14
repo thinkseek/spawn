@@ -1,5 +1,4 @@
 //! A task's replayed episode ([`TaskEpisode`]) and its closed view
-//! ([`TaskEpisodeView`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -14,8 +13,6 @@ use super::vocab::{GateVerdict, TaskKind};
 use super::wire::GradeWire;
 
 /// Consolidated closed-set view over a [`TaskEpisode`]'s 19 coupled `Option`
-/// fields; its 4 independent optional scalars (`created_by`, `engine`,
-/// `model_label`, `review_note`) have no cross-field coupling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskEpisodeView<'a> {
     /// Preceding task lineage (`reissue_of`, `reassign_of`, `continues`).
@@ -35,12 +32,6 @@ pub struct TaskEpisodeView<'a> {
 }
 
 /// Deterministic projection of a single task's lifecycle from `control.recorded`.
-///
-/// External JSON wire serialization and SQL-parity scalar fields remain flat on
-/// the struct so UI, CLI, and store readers stay byte-identical; use
-/// [`Self::view`] (or its constituent view methods) to read the 19 coupled
-/// `Option` fields through closed-set ADTs. The remaining four optional scalars
-/// (`created_by`, `engine`, `model_label`, `review_note`) vary independently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskEpisode {
     /// Task identifier.
@@ -87,7 +78,6 @@ pub struct TaskEpisode {
     /// High-level terminal or in-flight episode outcome.
     pub outcome: EpisodeOutcome,
     /// Total revision loops (`mission_tasks.revisions`): quality rejections
-    /// plus merge conflicts / incompatible heads.
     pub rework: u32,
     /// Quality-only sends-back (`mission_tasks.quality_rejections`).
     pub quality_rejections: u32,
@@ -105,8 +95,6 @@ pub struct TaskEpisode {
     /// Most recent delivered command identifier.
     pub last_command_id: Option<i64>,
     /// The agent job of the most recent delivery, when it went to a node
-    /// (AR-5C); exactly one of this and `last_command_id` after a
-    /// `task.delivered`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_remote_job: Option<String>,
     /// Latest submitted completion report text.

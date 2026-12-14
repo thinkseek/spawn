@@ -1,6 +1,4 @@
 //! `spawn-feature-baseline-v1`: a gate's signed record of which registry checks
-//! passed on a commit. Not [`Canonical`](super::Canonical): its bytes start with
-//! [`BASELINE_MAGIC`], so its signatures never verify as chain attestations.
 
 use serde::{Deserialize, Serialize};
 
@@ -55,9 +53,6 @@ pub struct BaselineAttestationStatement {
     /// The signing gate verifier identity.
     pub signer: Text<200>,
     /// Verifier-authored UTC epoch milliseconds when this baseline was signed.
-    /// Optional on the wire only so legacy v1 attestations still decode
-    /// canonically (and fail closed under TTL enforcement); `feature_verify`
-    /// always signs a positive timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issued_at_ms: Option<i64>,
     /// Results, strictly sorted by `id`.
@@ -77,7 +72,6 @@ pub fn is_commit_sha(commit: &str) -> bool {
 
 impl BaselineAttestationStatement {
     /// The signed bytes, [`BASELINE_MAGIC`] then compact JSON; refused for a
-    /// commit not 40 lowercase hex digits and empty, unsorted or repeated ids.
     pub fn encode(&self) -> Result<Vec<u8>, CoordError> {
         let what = "baseline attestation";
         let invalid = |reason| CoordError::Invalid { what, reason };
@@ -114,7 +108,6 @@ impl BaselineAttestationStatement {
     }
 
     /// As `verify_chain` verifies a gate: a trusted signer key, an approved
-    /// `verifier_digest`, and its base64url signature over [`Self::encode`].
     pub fn verify_trusted<F>(&self, signature: &str, trust: &TrustPolicy, verify: F) -> bool
     where
         F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,

@@ -1,5 +1,4 @@
 //! Closed-ADT recovery planner and deterministic fleet placement ranking
-//! (`RemoteRecoveryPlan`, `rank_nodes_for_agent`, `plan_recovery`).
 
 use std::cmp::Reverse;
 
@@ -45,7 +44,6 @@ pub struct RemoteCheckpointState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostHealth {
     /// Host is active and beating; `terminal_alive` distinguishes hot cgroup re-adoption
-    /// from same-host process restart.
     Online {
         /// True if `spawn-hc` still holds the live PTY child in its cgroup.
         terminal_alive: bool,
@@ -184,7 +182,6 @@ pub enum RemoteRecoveryPlan {
 }
 
 /// Filters and deterministically ranks eligible healthy nodes for an agent job
-/// or cross-host failover.
 pub fn rank_nodes_for_agent(
     nodes: &[NodeCandidate],
     engine: &str,
@@ -232,7 +229,6 @@ pub fn rank_nodes_for_agent(
 }
 
 /// Computes the deterministic closed recovery plan from origin host health,
-/// latest durable checkpoint, and current fleet candidates.
 pub fn plan_recovery(
     origin_node_id: &str,
     origin_health: HostHealth,
@@ -269,15 +265,6 @@ pub fn plan_recovery(
         };
     }
 
-    // R4-2: `SameHostNativeResume` carries `prompt_mode = "resume"` plus the
-    // engine-native session id. The runtime-2 ledger predicate
-    // `spawn_remote_agent_job_problem` (schema.sql) strictly requires every
-    // UNATTENDED job to be `prompt_mode = 'oneshot'` with a null
-    // `resume_native_session_id`, so an unattended recovery must never take
-    // this arm: it falls through to deterministic
-    // `CrossHostCheckpointFailover`, which starts a fresh oneshot job from
-    // the durable checkpoint. Only an attended job — the operator watches
-    // and controls the origin node — may resume its native session in place.
     if matches!(attendance, Attendance::Attended { .. })
         && matches!(
             origin_health,

@@ -13,10 +13,6 @@ use crate::port::{Runner, ServerSeen, StoreError, TerminalError};
 use crate::screen::{ScreenState, TAIL_LINES};
 
 impl Bridge {
-    /// Whether this pass looks at the execution: reads the runner's exit
-    /// status, asks whether its runner still runs, and captures its pane.
-    /// An execution with nothing in flight, no pending end or checkpoint and
-    /// a quiet transcript is left alone between backstops.
     pub(super) fn looked_at(&self, session: &SessionId, active: &Active) -> bool {
         self.config.watch.is_none()
             || active.reported_end.is_some()
@@ -29,18 +25,11 @@ impl Bridge {
             || self.due_to_read(active)
             || self.in_flight(session)
             || !matches!(self.screen_wanted(session, active), Wanted::Nothing)
-            // A terminal killed from outside, or one hosting no runner of
-            // ours, is asked about on every pass: its end is due now, and
-            // the fleet's answer already holds it.
-            || self
-                .runners
-                .as_ref()
-                .is_some_and(|runners| !matches!(runners.get(&active.terminal()), Some(Runner::Running)))
+            || self.runners.as_ref().is_some_and(|runners| {
+                !matches!(runners.get(&active.terminal()), Some(Runner::Running))
+            })
     }
 
-    /// The liveness of every live execution's terminal in one call, when the
-    /// fleet's files are watched ([`Self::advance`]); `None` when they are
-    /// not, so each execution asks its own terminal as it is advanced.
     pub(super) fn fleet_runners(&self) -> Option<HashMap<TerminalName, Runner>> {
         self.config.watch.as_ref()?;
         let terminals: Vec<(TerminalName, WorkspaceId)> = self
@@ -53,9 +42,6 @@ impl Bridge {
         if terminals.is_empty() {
             return Some(HashMap::new());
         }
-        // A failing terminal server says nothing about any execution: it is
-        // asked per terminal as it is advanced, as before, and the pass
-        // vouches for no engine.
         if let Ok(states) = self.terminals.runners(&terminals) {
             Some(states.into_iter().collect())
         } else {
@@ -64,9 +50,6 @@ impl Bridge {
         }
     }
 
-    /// One terminal's runner, asked of the host. A failure marks this pass
-    /// as one that did not see every engine
-    /// ([`lookup_failed`](Self::lookup_failed)).
     pub(super) fn ask_runner(
         &self,
         terminal: &TerminalName,
@@ -79,31 +62,23 @@ impl Bridge {
         answer
     }
 
-    /// Whether a command of this session is claimed and unfinished: the
-    /// Bridge holds it waiting for its turn.
     fn in_flight(&self, session: &SessionId) -> bool {
         self.held
             .values()
             .any(|claimed| &claimed.session_id == session)
     }
 
-    /// Whether an execution is waiting on its start or resume prompt, so
-    /// [`Self::follow_screen`] leaves the pane to `type_prompt` until the
-    /// initial prompt is typed.
     fn prompting_execution(&self, execution: &ExecutionId) -> bool {
         self.prompting
             .keys()
             .any(|id| ExecutionId::for_command(*id) == *execution)
     }
 
-    /// Why this pass wants the pane read, if it does.
     fn screen_wanted(&self, session: &SessionId, active: &Active) -> Wanted {
         if self.prompting_execution(&active.execution_id) {
             return Wanted::Nothing;
         }
         let follow = &active.follow;
-        // No watch: read on every pass, as before watches. A command in
-        // flight reads it too: its next move waits on what the pane says.
         if self.config.watch.is_none() || follow.watch.is_polling() || self.in_flight(session) {
             return Wanted::Now;
         }
@@ -111,11 +86,6 @@ impl Bridge {
             return Wanted::Now;
         }
         let now = self.clock.now().0;
-        // A turn ended in the transcript and the screen has not shown it
-        // over yet: the engine paints the prompt a moment later, and a
-        // reading that turns to the prompt decides a delivery. Read on
-        // until it does, within the bound the backstop would take — a
-        // screen that never settles costs no more than before watches.
         if let Some(ended) = follow.settling {
             let bound = i64::try_from(self.config.screen_refresh.as_millis()).unwrap_or(i64::MAX);
             if now.saturating_sub(ended) < bound {
@@ -123,9 +93,6 @@ impl Bridge {
             }
         }
         if let Some(grown) = follow.unread_since {
-            // The transcript grew: wait until it has held still long enough
-            // for the screen to say what the transcript cannot (the prompt
-            // is back), then read it until two readings agree.
             let quiet = i64::try_from(self.config.screen_quiet.as_millis()).unwrap_or(i64::MAX);
             return if now.saturating_sub(grown) >= quiet {
                 Wanted::Now
@@ -133,13 +100,9 @@ impl Bridge {
                 Wanted::Nothing
             };
         }
-        // The first look at an execution is not a backstop: nothing is
-        // known about its screen yet.
         let Some(last) = follow.last_capture else {
             return Wanted::Now;
         };
-        // The backstop: a screen that changes with nothing in the
-        // transcript (a dialog, a crash to a shell).
         let refresh = i64::try_from(self.config.screen_refresh.as_millis()).unwrap_or(i64::MAX);
         if now.saturating_sub(last) >= refresh {
             Wanted::Backstop
@@ -148,10 +111,6 @@ impl Bridge {
         }
     }
 
-    /// Whether the pane is captured on this pass: a change or a command in
-    /// flight is read at once, a backstop only within the passes' budget, so
-    /// a fleet whose screens fall due together does not spend one pass
-    /// capturing them all.
     fn capture_due(&self, session: &SessionId, active: &Active) -> bool {
         match self.screen_wanted(session, active) {
             Wanted::Now => true,
@@ -165,8 +124,6 @@ impl Bridge {
         }
     }
 
-    /// The engine's version, read from the execution's transcript: the
-    /// native session is recorded again with it, once per execution.
     pub(super) fn record_version(
         &self,
         agent_id: &AgentId,
@@ -192,8 +149,6 @@ impl Bridge {
         )
     }
 
-    /// Captures a structured [`TuiSnapshot`](crate::tui::TuiSnapshot) when supported by the host, falling back
-    /// to plain [`TerminalHost::capture_tail`](crate::port::TerminalHost::capture_tail) for hosts without snapshot support.
     pub(super) fn capture_screen(&self, active: &Active) -> Result<CapturedScreen, TerminalError> {
         let terminal = active.terminal();
         if let Some(snapshot) = self
@@ -214,8 +169,6 @@ impl Bridge {
         })
     }
 
-    /// Read the pane and record its state when it changes, or again after
-    /// [`BridgeConfig::screen_refresh`](super::config::BridgeConfig::screen_refresh) while a turn keeps it busy.
     pub(super) fn follow_screen(
         &self,
         agent_id: &AgentId,
@@ -226,8 +179,6 @@ impl Bridge {
             return Ok(());
         }
         let Ok(captured) = self.capture_screen(active) else {
-            // A pane that cannot be read says nothing: the reading is due
-            // again on the next pass, never read as a state (§14).
             active.follow.capture_retry = super::follow::CaptureRetry::from_retry(
                 self.config.watch.is_some() && !active.follow.watch.is_polling(),
             );
@@ -237,12 +188,6 @@ impl Bridge {
         active.follow.last_capture = Some(now);
         active.follow.unread_since = None;
         let mut reading = active.driver.read_screen(&captured.pane);
-        // The host's own reading of the agent, when it has one (Herdr): a
-        // second witness. Without one (tmux, in memory) nothing below
-        // changes. Claude Code's screens under Herdr (its screen-reader
-        // layout) are not captured yet against Herdr's claude manifest
-        // (design §9.2): until they are, Claude Code goes by its own
-        // readings alone, on any host, and the host is not even asked.
         let (witness, from_stream) = if active.driver.id() == crate::driver::DEFAULT {
             (None, false)
         } else if let Some(stream) = self
@@ -270,10 +215,7 @@ impl Bridge {
                     agreed = true;
                 }
                 Merged::Own => {}
-                // The engine may have exited: its exit status is read on
-                // the next pass, and the screen goes by its own readings.
                 Merged::Gone => active.follow.watch.mark_dirty(),
-                // Another agent in the engine's pane: nothing is known.
                 Merged::Foreign => {
                     active.follow.seen = None;
                     active.follow.capture_retry = super::follow::CaptureRetry::NextPass;
@@ -281,8 +223,6 @@ impl Bridge {
                 }
             }
         }
-        // A reading that accepts input is the screen showing the turn over:
-        // what a turn's end in the transcript was waiting for.
         if reading.state.accepts_input() {
             active.follow.settling = None;
         }
@@ -297,17 +237,11 @@ impl Bridge {
                         >= i64::try_from(self.config.screen_refresh.as_millis()).unwrap_or(i64::MAX)
             }
         };
-        // Unknown is never a fact, and one reading is not one either: what
-        // the log cannot say now is read again next pass.
         let record = due && confirmed && reading.state != ScreenState::Unknown;
         active.follow.capture_retry = super::follow::CaptureRetry::from_retry(due && !record);
         if !record {
             return Ok(());
         }
-        // Keyed by the host's reading when there is one, so a reading
-        // recorded once (by a Bridge before a restart too) is recorded once;
-        // a busy screen recorded again after `screen_refresh` is the same
-        // reading, and goes unkeyed so it is never taken for a repeat.
         let changed = active
             .follow
             .screen

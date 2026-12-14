@@ -1,33 +1,14 @@
 //! The mask (objective 117; sync/design-secret-injection.md 3.4 and 5.A;
-//! moved here from spawn-cli by objective 175, the marker the caller's):
-//! known values replaced by `[<marker>:NAME]` in every form a program prints
-//! them. `spawn mask` and `spawn mask-hook` use it with the marker `SECRET`;
-//! the transcript archive with `REDACTED`
-//! ([`crate::transcripts::ARCHIVE_MARKER`]).
-//!
-//! Each value is masked plain, JSON-escaped, URL-encoded (upper- and
-//! lower-case hex: also the password of a `user:password@` URL), as base64
-//! at each of the three alignments in the standard and URL-safe alphabets
-//! (the characters that do not depend on the neighbouring bytes), and as hex
-//! in both cases. A form under 6 bytes is not used; at one place the
-//! longest form wins, and every form that starts inside a match and runs
-//! past its end joins it, until none does: the union is one
-//! `[<marker>:NAME]`, named by the form that matched first. A value
-//! transformed another way (base64 wrapped across lines as MIME does,
-//! reversed, split, encrypted) is not caught (design section 4).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 
-/// The shortest form that is masked.
 const SHORTEST_FORM: usize = 6;
 
-/// How much a streaming read takes at once.
 const READ_BYTES: usize = 64 * 1024;
 
 /// Every form of every value, longest first under each first byte, and the
-/// marker a match is replaced by. No `Debug`: it holds the values.
 pub struct Mask {
     /// `(form, name)`.
     forms: Vec<(Vec<u8>, String)>,
@@ -38,8 +19,6 @@ pub struct Mask {
     marker: String,
 }
 
-/// `value` JSON-escaped: `"`, `\` and control characters, and either every
-/// non-ASCII character as `\uXXXX` or none.
 fn json_escaped(value: &str, ascii: bool) -> String {
     let mut out = String::new();
     for c in value.chars() {
@@ -63,7 +42,6 @@ fn json_escaped(value: &str, ascii: bool) -> String {
     out
 }
 
-/// `value` URL-encoded: every byte but `A-Za-z0-9-._~` as `%XX`.
 fn url_encoded(value: &[u8], upper: bool) -> String {
     let mut out = String::new();
     for byte in value {
@@ -78,7 +56,6 @@ fn url_encoded(value: &[u8], upper: bool) -> String {
     out
 }
 
-/// `bytes` in base64 without padding, in `alphabet`.
 fn base64(bytes: &[u8], alphabet: &[u8; 64]) -> Vec<u8> {
     let mut out = Vec::new();
     for chunk in bytes.chunks(3) {
@@ -98,8 +75,6 @@ fn base64(bytes: &[u8], alphabet: &[u8; 64]) -> Vec<u8> {
 const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// The base64 characters of `value` that do not depend on its neighbours,
-/// when it starts `shift` bytes into a group of three.
 fn base64_interior(value: &[u8], shift: usize, alphabet: &[u8; 64]) -> Vec<u8> {
     let mut padded = vec![0_u8; shift];
     padded.extend_from_slice(value);
@@ -144,7 +119,6 @@ pub fn forms(value: &[u8]) -> Vec<Vec<u8>> {
 
 impl Mask {
     /// The mask of `values`: each value's forms, named; a match is replaced
-    /// by `[<marker>:NAME]`.
     pub fn new(values: &[(String, Vec<u8>)], marker: &str) -> Self {
         let mut named: BTreeMap<Vec<u8>, String> = BTreeMap::new();
         for (name, value) in values {
@@ -167,7 +141,6 @@ impl Mask {
         }
     }
 
-    /// The longest form at `data[at..]`: its length and name.
     fn at(&self, data: &[u8], at: usize) -> Option<(usize, &str)> {
         let rest = &data[at..];
         self.by_first[usize::from(rest[0])]
@@ -177,10 +150,6 @@ impl Mask {
             .map(|(form, name)| (form.len(), name.as_str()))
     }
 
-    /// The end of the span that starts with a match at `data[start..first]`:
-    /// every form that starts inside the span and runs past its end extends
-    /// it. `None` when that cannot be decided yet: a place inside the span
-    /// has less than the longest form after it and the input has not ended.
     fn span_end(&self, data: &[u8], start: usize, first: usize, end: bool) -> Option<usize> {
         let mut span_end = first;
         let mut j = start + 1;
@@ -197,8 +166,6 @@ impl Mask {
     }
 
     /// Mask `data` into `out`, as far as it can decide: all of it at the
-    /// end, else up to where a form could still run past what is there.
-    /// Returns how many bytes it took.
     pub fn step(&self, data: &[u8], end: bool, out: &mut Vec<u8>) -> usize {
         let mut at = 0;
         while at < data.len() {
@@ -232,13 +199,6 @@ impl Mask {
     }
 
     /// `input` to `output` through the mask, as it streams: the last bytes
-    /// of each read (as many as the longest form, less one, or a whole span
-    /// still being joined) held for the next, so a value split across reads
-    /// is caught and the output does not depend on where the input is cut.
-    ///
-    /// # Errors
-    ///
-    /// A read or a write that failed.
     pub fn stream(&self, input: &mut impl Read, output: &mut impl Write) -> std::io::Result<()> {
         let mut held: Vec<u8> = Vec::new();
         let mut buffer = vec![0_u8; READ_BYTES];

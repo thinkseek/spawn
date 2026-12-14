@@ -1,11 +1,4 @@
 //! Handoffs: what a worker says it did, and what the dispatcher records.
-//!
-//! The worker writes a [`HandoffDraft`]; only the dispatcher-sealed
-//! [`HandoffPacket`] can be recorded. Sealing fills the commit from the
-//! checkpoint read with the turn's end, reads every artifact and evidence
-//! blob digest from that commit's tree and computes `touched` by Merkle
-//! diff, so nothing on record rests on the worker's word. A packet's
-//! [`Outcome`] is closed: there is no "in progress" handoff.
 
 use std::collections::BTreeSet;
 
@@ -51,7 +44,6 @@ pub struct DraftFact {
 }
 
 /// A handoff as recorded on `task.reported`: the draft, sealed against the
-/// commit the turn ended on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandoffPacket {
@@ -88,7 +80,6 @@ pub struct Artifact {
 }
 
 /// A sealed claim. Facts are records of their own: bundles and drift
-/// records name them by digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fact {
@@ -188,11 +179,6 @@ pub enum EvidenceRef {
 }
 
 /// Evidence as sealed, bound to what it was read from: a cited file carries
-/// the blob digest the dispatcher read from the packet's commit, and a test
-/// or check names the commit it ran on (the packet's). A [`Fact`] is a
-/// record of its own that bundles name by digest, apart from its packet, so
-/// the evidence itself has to say what it verified: the same test passing
-/// on two commits is two facts, with two digests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Evidence {

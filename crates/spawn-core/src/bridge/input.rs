@@ -13,13 +13,6 @@ use crate::port::StoreError;
 use crate::screen::ScreenState;
 
 impl Bridge {
-    /// An input typed into the running engine, at most once ([`Self::type_once`]),
-    /// on a ready pane, after every earlier input of the session that waits,
-    /// and only once the input typed last was answered
-    /// ([`SessionView::answered`](super::view::SessionView::answered)). When it cannot be typed yet, an input of
-    /// Spawn's own loops is refused at once ([`PANE_NOT_READY`]: they retry
-    /// on their own schedule) and any other waits for its turn
-    /// ([`Self::not_yet`]).
     pub(super) fn input(&mut self, claimed: &Claimed, text: &str) -> Result<Handled, StoreError> {
         const RECOVERY_COOLDOWN_MS: i64 = 120_000;
         let finished = |outcome| Ok(Handled::Finished(outcome));
@@ -28,7 +21,6 @@ impl Bridge {
             .get(&claimed.session_id)
             .and_then(|view| view.inputs.waiting.get(&claimed.command_id).cloned());
         let Some(active) = self.running(&claimed.session_id) else {
-            // One that waited outlived its execution: it is never typed.
             if let Some(waited_on) = waited {
                 return finished(Outcome::Failed(
                     self.ended_untyped(&claimed.session_id, waited_on.as_ref()),
@@ -39,7 +31,6 @@ impl Bridge {
                 claimed.session_id
             )));
         };
-        // Nor in a later execution: a resume does not revive it.
         if let Some(Some(waited_on)) = &waited
             && *waited_on != active.execution_id
         {
@@ -47,7 +38,6 @@ impl Bridge {
                 self.ended_untyped(&claimed.session_id, Some(waited_on)),
             ));
         }
-        // A retried input is never typed twice.
         match self.typing_of(claimed, &active.execution_id) {
             Typing::Due => {}
             Typing::Done => return finished(Outcome::Succeeded),
@@ -83,7 +73,6 @@ impl Bridge {
             .follow
             .screen
             .map_or(ScreenState::Unknown, |(state, _)| state);
-        // Behind an earlier input that waits, or a typing not answered yet.
         let held = self.sessions.get(&claimed.session_id).and_then(|view| {
             if let Some(earlier) = view.inputs.waiting.range(..claimed.command_id).next() {
                 return Some(format!("{}, sent before it, waits for its turn", earlier.0));
@@ -104,8 +93,6 @@ impl Bridge {
         )
     }
 
-    /// Read the pane and type `text` if it is ready, else leave the input to
-    /// [`Self::not_yet`]. `waited`: the input was recorded waiting before.
     fn type_when_ready(
         &mut self,
         claimed: &Claimed,
@@ -116,10 +103,6 @@ impl Bridge {
         continue_nudge: bool,
     ) -> Result<Handled, StoreError> {
         let finished = |outcome| Ok(Handled::Finished(outcome));
-        // A failed capture or a staging refused, on a terminal still there,
-        // spends one attempt; out of attempts, the input is not ready, which
-        // typed nothing. Only a terminal that is gone fails one that cannot
-        // wait; one that waits is failed by the execution's end, with why.
         let mut attempt = 0;
         loop {
             if attempt > 0 {
@@ -149,8 +132,6 @@ impl Bridge {
                 }
             };
             let reading = active.driver.read_screen(&pane);
-            // A waiting input's busy readings are not recorded again each
-            // time it is tried: they are no new fact.
             if reading.state.accepts_input() || !waited {
                 self.append(
                     &claimed.agent_id,
@@ -167,9 +148,6 @@ impl Bridge {
             if !reading.state.accepts_input() {
                 return self.not_yet(claimed, active, reading.state, None, continue_nudge);
             }
-            // The host's preparation of the workspace (a contracted
-            // delivery's context, checked against the contract now) comes
-            // right before the text is typed; a refusal types nothing.
             if let Some(hook) = &self.start_hook
                 && let Err(why) =
                     hook.before_input(claimed, std::path::Path::new(active.workspace.path()))
@@ -204,11 +182,6 @@ impl Bridge {
         }
     }
 
-    /// An input that cannot be typed yet (the pane shows `state`, or `why`):
-    /// one of Spawn's own loops is refused at once, `pane state <state> does
-    /// not accept input`, having typed nothing; duplicate non-human `continue`
-    /// nudges coalesce and aged waits expire cleanly; otherwise recorded as
-    /// waiting (`command.step` `waiting`) with bounded exponential backoff.
     fn not_yet(
         &self,
         claimed: &Claimed,
@@ -266,8 +239,6 @@ impl Bridge {
         })
     }
 
-    /// Why an input that waited on `execution` was never typed: the
-    /// session was stopped, or its execution ended otherwise, first.
     fn ended_untyped(&self, session: &SessionId, execution: Option<&ExecutionId>) -> String {
         let cause = execution.and_then(|execution| {
             self.sessions
@@ -277,12 +248,6 @@ impl Bridge {
         untyped_because(cause)
     }
 
-    /// Fail every input of `session` this Bridge left waiting, now that its
-    /// execution has ended (`cause`): none of them was typed. One claimed by
-    /// someone else since is failed when it is claimed next. A command of
-    /// another kind left waiting for the end's kill (a stop, a start or a
-    /// resume: [`Settled::Pending`](super::state::Settled::Pending)) is not failed: claimed again, it meets
-    /// the session as the end left it (a stop then succeeds).
     pub(super) fn fail_waiting(
         &mut self,
         session: &SessionId,

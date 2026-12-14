@@ -1,49 +1,25 @@
-//! The gate's log of an owner judging that ended with no verdict (P26).
-//!
-//! A judging's directory, which holds the gate's stdout and stderr, is
-//! removed when its thread ends ([`super::judging`]). A verdict keeps its
-//! log on its record, but an owner judging with no verdict records no
-//! outcome, so without this its log went with the directory: the host's
-//! fault, a base that disagreed with itself, a scenario the host cannot
-//! judge, an abort (a harness exit 2). Here it is kept as
-//! `<root>/no-verdict-logs/<ms>-request-<request>-<judging>.log`: everything
-//! the gate printed (stdout, then stderr marked `! `, as
-//! [`crate::gate::GateFailure`] holds it), cut to its last [`LOG_BYTES`].
-//! The directory keeps the newest [`KEEP`] files and removes the older ones
-//! each time it writes one, so it stays at most `KEEP` × `LOG_BYTES` (about
-//! 128 MB). The path goes in the journal's no-verdict line and on the
-//! request's `source.push_no_verdict` record.
-//!
-//! Every judging's gates, whatever the outcome (lead-mac, 2026-11-11: the
-//! per-scenario lines at the end of a gate's stdout are the measurement's
-//! source): when a gate's private directory in a judging's directory is
-//! dropped, its `stdout`, `stderr`, `verdict` and `status` are copied first
-//! to `<root>/gate-logs/<judging>/<gate directory>/` (each cut to its last
-//! [`LOG_BYTES`]; [`keep_gate`]). `<root>/gate-logs` keeps the newest
-//! [`GATE_KEEP`] judgings and at most [`GATE_TOTAL_BYTES`] in all, those
-//! whose gate was kept longest ago removed first (by the time a gate was
-//! last kept in each, not by the judging's start: a long judging that ends
-//! last is the newest), never the one just kept. A judging's
-//! outcome records name the directory (`gate_logs`, [`super::judging`]'s
-//! `named`) once a gate of it has been kept.
+//! Retained gate logs under `<root>/no-verdict-logs/` and `<root>/gate-logs/`.
 
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-/// The directory under the integrator's root that holds the kept logs.
 pub(crate) const DIRECTORY: &str = "no-verdict-logs";
-
-/// How many logs the directory keeps: the newest, by name (each starts with
-/// its time in ms, zero-padded).
 pub(crate) const KEEP: usize = 32;
-
-/// The most of one log kept: its end, where the gate says why it stopped.
 pub(crate) const LOG_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const GATE_LOGS: &str = "gate-logs";
+pub(crate) const GATE_KEEP: usize = 200;
+pub(crate) const GATE_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const GATE_FILES: [&str; 4] = ["stdout", "stderr", "verdict", "status"];
 
-/// Keep `log` as `<root>/no-verdict-logs/<now ms>-request-<request>-<judging>.log`
-/// (0600, in a 0700 directory, written whole: a temporary file renamed over
-/// it), then remove all but the newest `keep` `.log` files there. Returns the
-/// kept file's path.
+pub(super) fn create_dir_0700(path: &Path) -> Result<(), String> {
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(format!("create {}: {error}", path.display())),
+    }
+}
+
 pub(crate) fn keep(
     root: &Path,
     request: i64,
@@ -51,13 +27,8 @@ pub(crate) fn keep(
     log: &str,
     keep: usize,
 ) -> Result<PathBuf, String> {
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
     let directory = root.join(DIRECTORY);
-    match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(format!("create {}: {error}", directory.display())),
-    }
+    create_dir_0700(&directory)?;
     let name = format!(
         "{:013}-request-{request}-{}.log",
         super::now_ms(),
@@ -83,57 +54,34 @@ pub(crate) fn keep(
     Ok(path)
 }
 
-/// Remove all but the newest `keep` `.log` files in `directory` (by name),
-/// and any temporary file a stopped writer left.
 fn prune(directory: &Path, keep: usize) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
-    let mut logs: Vec<String> = Vec::new();
+    let mut logs = Vec::new();
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let extension = Path::new(&name)
-            .extension()
-            .map(|extension| extension.to_string_lossy().to_string());
-        if name.starts_with('.') && extension.as_deref() == Some("tmp") {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ext = Path::new(&name).extension().and_then(|e| e.to_str());
+        if name.starts_with('.') && ext == Some("tmp") {
             let old = entry
                 .metadata()
-                .and_then(|meta| meta.modified())
+                .and_then(|m| m.modified())
                 .ok()
                 .and_then(|at| at.elapsed().ok())
                 .is_some_and(|age| age.as_secs() > 3600);
             if old {
                 let _ = std::fs::remove_file(entry.path());
             }
-        } else if !name.starts_with('.') && extension.as_deref() == Some("log") {
+        } else if !name.starts_with('.') && ext == Some("log") {
             logs.push(name);
         }
     }
     logs.sort_unstable();
-    let over = logs.len().saturating_sub(keep);
-    for name in &logs[..over] {
+    for name in &logs[..logs.len().saturating_sub(keep)] {
         let _ = std::fs::remove_file(directory.join(name));
     }
 }
 
-/// The directory under the integrator's root that holds every judging's
-/// gate files.
-pub(crate) const GATE_LOGS: &str = "gate-logs";
-
-/// How many judgings' gate files `gate-logs` keeps: about a day and a half of
-/// a busy fleet's gates.
-pub(crate) const GATE_KEEP: usize = 200;
-
-/// The most `gate-logs` holds in all; the oldest judgings go first past it.
-pub(crate) const GATE_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-
-/// The files of a gate's private directory that are kept.
-const GATE_FILES: [&str; 4] = ["stdout", "stderr", "verdict", "status"];
-
-/// Copy the gate files of `gate` (a gate's private directory) to
-/// `<root>/gate-logs/<judging>/<gate's name>/`, each cut to its last
-/// [`LOG_BYTES`] (0600, directories 0700), then prune `gate-logs` to `keep`
-/// judgings and `total` bytes. Returns the judging's directory there.
 pub(crate) fn keep_gate(
     root: &Path,
     judging: &str,
@@ -141,7 +89,6 @@ pub(crate) fn keep_gate(
     keep: usize,
     total: u64,
 ) -> Result<PathBuf, String> {
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
     let logs = root.join(GATE_LOGS);
     let judging_dir = logs.join(judging);
     let name = gate
@@ -149,11 +96,7 @@ pub(crate) fn keep_gate(
         .ok_or_else(|| format!("{} names no gate", gate.display()))?;
     let into = judging_dir.join(name);
     for directory in [&logs, &judging_dir, &into] {
-        match std::fs::DirBuilder::new().mode(0o700).create(directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(format!("create {}: {error}", directory.display())),
-        }
+        create_dir_0700(directory)?;
     }
     for file in GATE_FILES {
         let Ok(bytes) = read_tail(&gate.join(file), LOG_BYTES) else {
@@ -170,37 +113,33 @@ pub(crate) fn keep_gate(
             .and_then(|mut out| out.write_all(tail(&text, LOG_BYTES).as_bytes()))
             .map_err(|error| format!("write {}: {error}", path.display()))?;
     }
-    // The time this judging's gate was kept: its directory's, which the
-    // pruning orders by (a gate directory made in it set it already; a
-    // second gate of the same name would not).
     let _ = std::fs::File::open(&judging_dir)
         .and_then(|dir| dir.set_modified(std::time::SystemTime::now()));
     prune_gates(&logs, judging, keep, total);
     Ok(judging_dir)
 }
 
-/// Remove judgings' directories in `logs` past `keep`, and then past `total`
-/// bytes in all: the one whose gate was kept longest ago first (its
-/// directory's modification time, then its name), never `current`, the one
-/// just kept.
 fn prune_gates(logs: &Path, current: &str, keep: usize, total: u64) {
     let Ok(entries) = std::fs::read_dir(logs) else {
         return;
     };
-    let mut judgings: Vec<(std::time::SystemTime, String, u64)> = entries
+    let mut judgings: Vec<_> = entries
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let at = entry
+        .filter(|e| e.file_type().is_ok_and(|k| k.is_dir()))
+        .map(|e| {
+            let at = e
                 .metadata()
-                .and_then(|meta| meta.modified())
+                .and_then(|m| m.modified())
                 .unwrap_or(std::time::UNIX_EPOCH);
-            (at, name, size(&entry.path()))
+            (
+                at,
+                e.file_name().to_string_lossy().into_owned(),
+                size(&e.path()),
+            )
         })
         .collect();
     judgings.sort_unstable();
-    let mut held: u64 = judgings.iter().map(|(_, _, bytes)| bytes).sum();
+    let mut held: u64 = judgings.iter().map(|(_, _, b)| b).sum();
     let mut left = judgings.len();
     for (_, name, bytes) in &judgings {
         if left <= keep && held <= total {
@@ -215,10 +154,7 @@ fn prune_gates(logs: &Path, current: &str, keep: usize, total: u64) {
     }
 }
 
-/// The last `limit` bytes of the file at `path` (all of it when shorter),
-/// read from there: never the whole of a large file.
-fn read_tail(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read as _, Seek as _};
+pub(super) fn read_tail(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut file = std::fs::File::open(path)?;
     let length = file.metadata()?.len();
     let limit = u64::try_from(limit).unwrap_or(u64::MAX);
@@ -230,22 +166,20 @@ fn read_tail(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The bytes of the files under `path`.
 fn size(path: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else {
-        return std::fs::metadata(path).map_or(0, |meta| meta.len());
+        return std::fs::metadata(path).map_or(0, |m| m.len());
     };
     entries
         .flatten()
-        .map(|entry| match entry.file_type() {
-            Ok(kind) if kind.is_dir() => size(&entry.path()),
-            _ => entry.metadata().map_or(0, |meta| meta.len()),
+        .map(|e| match e.file_type() {
+            Ok(kind) if kind.is_dir() => size(&e.path()),
+            _ => e.metadata().map_or(0, |m| m.len()),
         })
         .sum()
 }
 
-/// The last `limit` bytes of `text`, at a character boundary.
-fn tail(text: &str, limit: usize) -> &str {
+pub(super) fn tail(text: &str, limit: usize) -> &str {
     if text.len() <= limit {
         return text;
     }

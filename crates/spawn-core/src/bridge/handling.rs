@@ -18,24 +18,13 @@ impl Bridge {
     ) -> Result<Handled, StoreError> {
         let action = match claimed.action() {
             Ok(action) => action,
-            // The parse error names what is wrong (a key outside the set
-            // names the key).
             Err(error) => {
                 return Ok(Handled::Finished(Outcome::Failed(format!(
                     "stored action is not valid: {error}"
                 ))));
             }
         };
-        // What a command appends comes after the session's waiting commit
-        // records. While the log refuses them the command is not handled
-        // (the error ends the tick; the lease brings the command back).
         self.record_unrecorded_commit(&claimed.session_id)?;
-        // An end whose kill still waits off the loop (Self::kill): every
-        // command but a stop or a discard waits for it, claimed again after
-        // `input_wait_retry`, and meets the session as the end leaves it:
-        // an input is never typed into a terminal being killed (it fails
-        // once the end is done, as every waiting input does), and a start or
-        // a resume goes on once nothing runs.
         if !matches!(action, CommandAction::Stop {} | CommandAction::Discard {})
             && self
                 .running(&claimed.session_id)
@@ -45,8 +34,6 @@ impl Bridge {
                 retry: self.config.input_wait_retry,
             });
         }
-        // An execution the log holds open that nothing runs any more is
-        // ended first, so the command meets the session as it is.
         let settled = match &action {
             CommandAction::Start { .. }
             | CommandAction::Resume { .. }
@@ -74,7 +61,6 @@ impl Bridge {
                     "{what}; a key needs a running engine: resume the session"
                 ))));
             }
-            // A start or resume goes on, on a session that runs nothing.
             (_, Some(Settled::Ended(what))) => report.warnings.push(what),
         }
         match action {
@@ -84,8 +70,6 @@ impl Bridge {
                 parent_session_id,
                 from,
                 model,
-                // The control layer's record of the charter it gave: nothing
-                // the Bridge does depends on it.
                 charter: _,
                 model_label,
             } => self.start(
@@ -115,13 +99,6 @@ impl Bridge {
         self.sessions.get(session)?.active.clone()
     }
 
-    /// The session's open execution: the Bridge's view's, or, when that
-    /// runs none, the log's ([`EventLog::open_execution`](crate::port::EventLog::open_execution)), taken back into
-    /// the view as its `execution.started` has it, with a warning. The view
-    /// follows the log, but one that missed a record would otherwise answer
-    /// "runs no execution" while the log refuses every start until an end
-    /// that nothing would write. Taking the record back adopts no engine:
-    /// what runs it is checked next ([`Self::settle`], the stop's end).
     pub(super) fn open(
         &mut self,
         claimed: &Claimed,
@@ -145,9 +122,6 @@ impl Bridge {
         Ok(Some(active))
     }
 
-    /// The open execution the log answered with (`record`, an
-    /// `execution.started`), put into the session's view as the fold would
-    /// have: the view follows the log again.
     pub(super) fn track_from_log(
         &mut self,
         session: &SessionId,
@@ -163,24 +137,6 @@ impl Bridge {
         Some(active)
     }
 
-    /// Before a start, a resume or an input acts on its session: the
-    /// session's open execution (the log's, which the Bridge's view
-    /// follows) is checked against what runs. One that no runner of the
-    /// Bridge's own runs any more (its terminal gone, or there and hosting
-    /// no runner: a dead pane, a shell restored after a restart) is ended
-    /// now, through the end every execution takes (final checkpoint,
-    /// terminal killed, unmount, `execution.ended`), as `exited` when its
-    /// runner left an exit status and as `lost` with what the host saw
-    /// otherwise. Without this the command would fail on an execution that
-    /// will never answer: a start or resume refused because the session
-    /// "already runs" one, an input refused at a pane that hosts no engine,
-    /// until a later tick ended it, or forever while the terminal stays.
-    ///
-    /// Nothing to settle (`None`): no open execution, a running one, an end
-    /// already under way (the normal path finishes it), the command's own
-    /// execution (a retried start goes on from it), or a host that cannot
-    /// tell. The engine in an untracked terminal is never adopted: it is
-    /// ended, and the terminal killed.
     pub(super) fn settle(
         &mut self,
         claimed: &Claimed,
@@ -220,8 +176,6 @@ impl Bridge {
         self.catch_up()?;
         tick.notes.append(&mut report.notes);
         if ended {
-            // The command being handled is finished by the tick, with its
-            // own outcome; every other input waiting on the execution fails.
             self.held.remove(&claimed.command_id);
             self.fail_waiting(&claimed.session_id, Some(cause))?;
             tick.warnings.append(&mut report.warnings);
@@ -232,7 +186,6 @@ impl Bridge {
                 cause_name(cause)
             ))));
         }
-        // Its end stays due: each tick tries it again, as a stop's.
         let pending = active.follow.killing.is_some();
         if let Some(held) = self
             .sessions
@@ -248,7 +201,6 @@ impl Bridge {
             held.follow.evidence = active.follow.evidence;
         }
         if pending {
-            // Its kill still waits for the engine's processes: no failure.
             tick.warnings.append(&mut report.warnings);
             return Ok(Some(Settled::Pending));
         }

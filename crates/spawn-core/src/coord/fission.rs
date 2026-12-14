@@ -1,11 +1,4 @@
 //! Pure admission rules for splitting one resident task into subtasks.
-//!
-//! A split is proposed as `.spawn/split.json`; this module never reads that
-//! file or the database. Callers parse the proposal and fold the parent's
-//! lineage, leases, live siblings and daily budget into [`FissionContext`].
-//! Admission is deliberately deterministic and fail-closed: any malformed
-//! input, uncovered lease, collision or non-finite budget value refuses the
-//! whole split.
 
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +22,6 @@ pub const SPLIT_TITLE_CAP: usize = 200;
 pub const SPLIT_BRIEF_CAP: usize = 4096;
 
 /// The lineages a task can have. A root has no parent task or split round;
-/// those facts exist only once a task is a subtask.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Lineage {
@@ -78,7 +70,6 @@ pub struct SplitProposal {
     /// Estimated cost of executing all proposed children, in USD.
     pub estimated_cost_usd: f64,
     /// The proposed subtasks. Parsing requires at least one child; admission
-    /// enforces the 1–4 child cap.
     pub children: Vec<SubTaskProposal>,
 }
 
@@ -98,7 +89,6 @@ pub struct SubTaskProposal {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SplitError {
     /// Malformed JSON, an unknown field, a wrong type, or an invalid bounded
-    /// string or repository path.
     #[error("split proposal JSON refused: {0}")]
     Parse(String),
     /// `children` was empty.
@@ -116,7 +106,6 @@ pub enum SplitError {
 }
 
 /// The folded facts admission reads. The caller is responsible for taking a
-/// consistent snapshot; this type owns no handles and performs no IO.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FissionContext {
     /// The splitting task's lineage.
@@ -160,7 +149,6 @@ pub enum BudgetField {
 }
 
 /// Why a split was refused. Each variant identifies the failing invariant and
-/// carries enough indexes and leases to produce a precise operator message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SplitRejection {
     /// Invariant 1: the parent carries an unresolved-conflict trailer line.
@@ -203,7 +191,6 @@ pub enum SplitRejection {
         lease: FileLockLease,
     },
     /// Invariant 6: leases belonging to two different proposed children
-    /// conflict. Two leases of one child are intentionally not compared.
     CrossChildLeaseConflict {
         /// Lower zero-based child index.
         left_child: usize,
@@ -215,7 +202,6 @@ pub enum SplitRejection {
         right_lease: FileLockLease,
     },
     /// Invariant 6: a proposed child lease conflicts with an existing live
-    /// sibling lease.
     ActiveSiblingLeaseConflict {
         /// Zero-based proposed child index.
         child: usize,
@@ -235,14 +221,6 @@ pub enum SplitRejection {
         field: BudgetField,
     },
     /// Invariant 7: the daily budget is not a positive finite amount. The
-    /// sign/finite pass above already rejects NaN/infinity as
-    /// [`SplitRejection::NonFiniteBudget`] and every negative value,
-    /// including negative zero `-0.0` (`f64::is_sign_negative`), as
-    /// [`SplitRejection::NegativeBudget`]; this arm therefore fires for
-    /// positive zero `+0.0` (and any non-negative value `<= 0.0` that
-    /// survives that pass). A smallest positive subnormal
-    /// (`f64::from_bits(1)`) is strictly greater than `0.0` and is a valid
-    /// (if tiny) budget.
     DailyBudgetNotPositive {
         /// The supplied daily budget.
         budget_usd: f64,
@@ -261,10 +239,6 @@ pub enum SplitRejection {
 }
 
 /// Parse strict `.spawn/split.json` bytes. The input is a UTF-8 Rust string;
-/// serde rejects malformed JSON and every unknown field. Semantic checks here
-/// cover empty children, empty child lease lists and the estimated-cost
-/// boundary. The four-child cap remains an admission invariant so callers
-/// can distinguish an oversized but otherwise parseable proposal.
 pub fn parse_split_json(raw: &str) -> Result<SplitProposal, SplitError> {
     let proposal: SplitProposal =
         serde_json::from_str(raw).map_err(|error| SplitError::Parse(error.to_string()))?;
@@ -284,11 +258,6 @@ pub fn parse_split_json(raw: &str) -> Result<SplitProposal, SplitError> {
 }
 
 /// Whether `child` is fully contained by `parent` and its mode is no stronger.
-///
-/// A directory parent covers files and nested directories. A file parent
-/// covers only the same file and can never cover a directory child, even when
-/// both roots have the same [`RepoPath`](super::path::RepoPath). An exclusive
-/// child needs an exclusive parent; shared children fit either parent mode.
 pub fn lease_subset_of(child: &FileLockLease, parent: &FileLockLease) -> bool {
     let path_covered = parent.path.covers(child.path.root())
         && !matches!(
@@ -300,8 +269,6 @@ pub fn lease_subset_of(child: &FileLockLease, parent: &FileLockLease) -> bool {
 }
 
 /// Admit a split if all seven safety invariants hold, in their listed order.
-/// No state is changed and no IDs are allocated; the returned value is an
-/// owned admission receipt for the caller's persistence step.
 pub fn admit_split(
     ctx: &FissionContext,
     proposal: &SplitProposal,
@@ -416,9 +383,6 @@ pub fn admit_split(
     })
 }
 
-/// Exact comparison `(spend + estimate) > budget` for finite non-negative
-/// IEEE-754 `f64` values via Knuth's TwoSum error-free transformation so
-/// an exact overage that rounds down to `budget` cannot pass admission.
 fn exact_sum_exceeds(spend: f64, estimate: f64, budget: f64) -> bool {
     if spend > budget || estimate > budget {
         return true;

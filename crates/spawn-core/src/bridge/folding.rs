@@ -52,11 +52,6 @@ impl Bridge {
             .sessions
             .entry(event.session_id.clone())
             .or_insert_with(|| SessionView::from_event(event));
-        // Every Claude transcript event the log already holds is a key the
-        // follow replay must treat as seen: a restarted Bridge reads the
-        // transcript from offset 0 and would otherwise append each recorded
-        // event again (the log dedupes by key, but the serial append round
-        // trips over a WAN can take minutes) and re-run its turn checkpoints.
         if event.source == Source::Claude
             && let Some(key) = event.source_event_id.as_deref()
         {
@@ -81,12 +76,8 @@ impl Bridge {
                 view.model = *model;
                 view.engine.clone_from(engine);
                 view.model_label = launched_label(engine, launch.as_ref());
-                // As the store names it now: a record from before the root
-                // was resolved names the same directory.
                 let workspace = self.workspaces.canonical(workspace);
                 if let Some(mut active) = Active::started(record, workspace) {
-                    // What a fresh start of this Bridge's own listed before
-                    // its launch; a restart has no such list.
                     active.preexisting_natives = self
                         .preexisting
                         .remove(&active.execution_id)
@@ -94,8 +85,6 @@ impl Bridge {
                     view.active = Some(active);
                 }
             }
-            // After a restart, the last recorded screen. The Bridge's own
-            // readings keep its own clock, which the refresh is timed by.
             EventKind::ScreenObserved { state, .. } if current => {
                 if let Some(active) = view.active.as_mut() {
                     fold_screen(active, *state, record);
@@ -110,8 +99,6 @@ impl Bridge {
                     ended(watch, archives, view, &event.session_id, &active);
                 }
             }
-            // An exit report of an old runner (engine-sourced; runners now
-            // write SPAWN_EXIT_FILE): only old logs hold one.
             EventKind::ExecutionEnded {
                 cause,
                 exit_code,
@@ -122,13 +109,11 @@ impl Bridge {
                     active.reported_end = Some((*cause, *exit_code, *signal));
                 }
             }
-            // A recovered end goes straight to the unmount.
             EventKind::ExecutionUnmounting {} if current => {
                 if let Some(active) = view.active.as_mut() {
                     active.unmounting = true;
                 }
             }
-            // A stalled end stays due after a restart, slow from the start.
             EventKind::ExecutionEndStalled {
                 cause, exit_code, ..
             } if current => {
@@ -149,19 +134,44 @@ impl Bridge {
                     active.follow.recorded_binding();
                 }
             }
-            // A merge of main is no checkpoint of the agent's work: one
-            // still due stays due. Nor is a commit of an earlier execution.
-            // Checkpoints are the current execution's own: an event of an
-            // earlier one that reaches the log late (or one with no
-            // execution) asks for none.
             _ if current => fold_checkpoint_state(view, &event.kind),
             _ => {}
         }
     }
 
-    // One pass's per-session watch/read/parse/precommit orchestration; the
-    // arms are the existing read and commit paths, kept in one loop.
-    #[allow(clippy::too_many_lines)]
+    fn precommit_workspaces(
+        &self,
+        commit_jobs: &[(SessionId, WorkspaceId, String)],
+    ) -> super::prefetch::PrecommittedMap {
+        if commit_jobs.len() < 2 {
+            return HashMap::new();
+        }
+        let workers = commit_jobs
+            .len()
+            .min(self.config.max_concurrent_checkpoints.max(1));
+        let workspaces = &self.workspaces;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results = std::sync::Mutex::new(HashMap::with_capacity(commit_jobs.len()));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some((session, workspace, message)) =
+                        commit_jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let outcome = workspaces.commit(workspace, message);
+                        results
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(session.clone(), outcome);
+                    }
+                });
+            }
+        });
+        results
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(super) fn prefetch_and_precommit(
         &self,
         running: &mut [RunningSession],
@@ -212,10 +222,6 @@ impl Bridge {
                             bytes,
                         )
                     {
-                        // A turn end whose event key the log already folded
-                        // (the restart replay from offset 0) must not trigger
-                        // a wasteful workspace precommit: its checkpoint was
-                        // recorded by the Bridge that first ingested it.
                         let seen = self
                             .sessions
                             .get(&item.session)
@@ -237,48 +243,17 @@ impl Bridge {
                 ));
             }
         }
-        let precommitted = if commit_jobs.len() >= 2 {
-            let workers = commit_jobs
-                .len()
-                .min(self.config.max_concurrent_checkpoints.max(1));
-            let workspaces = &self.workspaces;
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let results = std::sync::Mutex::new(HashMap::with_capacity(commit_jobs.len()));
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        loop {
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            let Some((session, workspace, message)) = commit_jobs.get(idx) else {
-                                break;
-                            };
-                            let outcome = workspaces.commit(workspace, message);
-                            results
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert(session.clone(), outcome);
-                        }
-                    });
-                }
-            });
-            results
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        } else {
-            HashMap::new()
-        };
         PrefetchedPass {
             registered,
             reads,
             parsed,
-            precommitted,
+            precommitted: self.precommit_workspaces(&commit_jobs),
         }
     }
 
     pub(super) fn act(&mut self, report: &mut TickReport) -> Result<(), StoreError> {
         self.backstops.store(0, std::sync::atomic::Ordering::SeqCst);
         self.pass_started = self.clock.now().0;
-        // Sessions with no running execution have no `advance` to do it.
         self.flush_unrecorded(report)?;
         let mut running: Vec<RunningSession> = self
             .sessions
@@ -311,13 +286,9 @@ impl Bridge {
             })
             .collect();
         let advanced = self.advance_running(running, &mut prefetched, report);
-        // Whether the pass went through or stopped early, no precommit's
-        // record is dropped with the map.
         self.keep_unconsumed_precommits(std::mem::take(&mut prefetched.precommitted), owners);
         let ended_now = advanced?;
         if !ended_now.is_empty() {
-            // What waited for a turn of an execution that ended is never
-            // typed: failed now, with how the execution ended.
             self.catch_up()?;
             for (session, execution) in ended_now {
                 let cause = self

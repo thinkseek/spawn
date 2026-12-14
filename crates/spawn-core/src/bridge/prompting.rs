@@ -14,8 +14,6 @@ use crate::port::{Runner, ServerSeen, StoreError};
 use crate::transcripts;
 
 impl Bridge {
-    /// The engine of a recorded execution started in its terminal, then its
-    /// prompt typed (an engine that never got its prompt is abandoned).
     pub(super) fn launch_and_prompt(
         &mut self,
         claimed: &Claimed,
@@ -66,17 +64,6 @@ impl Bridge {
         self.prompt_engine(claimed, active, prompt)
     }
 
-    /// Record the terminal server the execution's terminal just started on
-    /// (`execution.terminal_started`): the server that runs it, told by its
-    /// identity, which the recovery compares with the one that answers when
-    /// the execution ends. Read after the start, which may be what started
-    /// the server. A host that cannot tell its server records nothing; a
-    /// server gone already, or a record that failed for a reason the store
-    /// answered, is warned once, naming the execution: the recovery then
-    /// reads the server's start against the execution's record. A database
-    /// that cannot be reached is not a warn-and-continue: the error propagates
-    /// so the pass ends and the loop reconnects and retries the record
-    /// ([`crate::port::is_unreachable`], #360).
     pub(super) fn record_terminal_server(
         &self,
         claimed: &Claimed,
@@ -113,9 +100,6 @@ impl Bridge {
         Ok(())
     }
 
-    /// Advance a started engine's prompt by at most one capture, answering
-    /// its trust dialog first when it shows ([`Self::prompt_step`]). An
-    /// engine that never got its prompt must not look alive: it is abandoned.
     pub(super) fn prompt_engine(
         &mut self,
         claimed: &Claimed,
@@ -136,9 +120,6 @@ impl Bridge {
         }
     }
 
-    /// Before a resume of `native`: its transcript is where the engine
-    /// reads it, put back from the archive when it went missing or lost its
-    /// head, or why the resume cannot go on ([`transcripts::restore`]).
     pub(super) fn ready_transcript(
         &self,
         claimed: &Claimed,

@@ -1,12 +1,4 @@
 //! Decisions and context bundles: the shared, verified knowledge a worker
-//! is handed instead of rediscovering it.
-//!
-//! A [`DecisionRecord`] (`decision.recorded`) makes a supervisor's or the
-//! owner's decision a record a handoff can rebuild, not a transcript line.
-//! A [`ContextBundle`] is a projection: a pure function of the control log
-//! up to `through_event` and immutable D6 trees, so anyone can check its
-//! digest by folding it again. Bundles name their items by digest, so a
-//! worker that holds one bundle needs only the items the next one adds.
 
 use std::collections::BTreeSet;
 
@@ -80,7 +72,6 @@ pub struct ContextBundle {
     /// The digests of the decisions in force (none superseded).
     pub decisions: BTreeSet<Sha256>,
     /// The leases other open tasks of the mission hold, so each worker knows
-    /// who else edits a shared path.
     pub siblings: BTreeSet<Sibling>,
 }
 

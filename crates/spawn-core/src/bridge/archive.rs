@@ -15,19 +15,6 @@ use crate::transcripts;
 use crate::transcripts::ArchiveProgress;
 
 impl Bridge {
-    /// Keeping a running transcript's archive across passes.
-    ///
-    /// Copy what the engine appended to its transcript into the archive,
-    /// if there is one, and record where the archive stands
-    /// ([`ArchiveProgress`]). A copy is made when the transcript was read
-    /// growing on this pass, a copy failed before, or the execution is
-    /// ending (`live` false); otherwise nothing was added and the
-    /// transcript is only known unchanged until this pass. A failure is
-    /// warned when it changes, and the copy is made again next pass; the
-    /// record then says from when the archive lacks lines. A database the
-    /// store cannot reach propagates ([`crate::port::is_unreachable`], #360):
-    /// the pass ends and the loop reconnects rather than recording archive
-    /// state against a dead log.
     pub(super) fn keep_archive(
         &self,
         agent_id: &AgentId,
@@ -82,7 +69,6 @@ impl Bridge {
             }
             state.error = error;
         } else {
-            // Nothing was added: read empty, or the watch told of no write.
             let known = self.pass_started.saturating_sub(ARCHIVE_SLACK_MS);
             state.known_ms = Some(state.known_ms.map_or(known, |was| was.max(known)));
         }
@@ -132,13 +118,6 @@ impl Bridge {
         Ok(())
     }
 
-    /// One copy of the transcript at `path` into the archive: on success the
-    /// archive's length and nothing behind, known until the read; on
-    /// failure the time of the first line the archive lacks, if the
-    /// transcript can be read. A transcript gone while the archive lacks
-    /// lines of it (`behind_ms` set) keeps `behind_ms`: nothing is behind
-    /// only once every line was copied, never because the file went
-    /// (objective 179 R3). What the pass did.
     pub(super) fn copy_transcript(
         &self,
         archive: &dyn TranscriptArchive,
@@ -152,7 +131,6 @@ impl Bridge {
         let known = |known_ms: &mut Option<i64>| {
             *known_ms = Some(known_ms.map_or(read_at, |was| was.max(read_at)));
         };
-        // The mask first: without it nothing is copied (objective 175).
         let copied = match self.archive_mask.as_deref() {
             None => transcripts::archive_to(
                 self.terminals.as_ref(),
@@ -200,10 +178,6 @@ impl Bridge {
                 Pass::Copied(moved)
             }
             Err(error) => {
-                // The first line it lacks stays the first while nothing more
-                // is archived: read once, once it reads a time. "No time that
-                // reads" (`i64::MIN`, which holds every window open) is read
-                // again each pass: the line may have been half written (S33).
                 if behind_ms.is_none_or(|at| at == i64::MIN) {
                     match transcripts::first_line_ms(
                         self.terminals.as_ref(),
@@ -225,27 +199,6 @@ impl Bridge {
         }
     }
 
-    /// Record a change of one transcript's archive state (objective 179),
-    /// after each pass that tried a copy, on the session's own stream:
-    /// - `archive.failed {native, reason}` when the pass failed for a reason
-    ///   other than the one recorded last (cut to [`ARCHIVE_REASON_MAX`](crate::event::ARCHIVE_REASON_MAX));
-    ///   a first [`transcripts::MASK_CHANGED`] records nothing (a rotation
-    ///   between the mask and the read is copied next pass), a second in a
-    ///   row does;
-    /// - `archive.resumed {native, copied}` at the first pass that copied
-    ///   after a recorded failure;
-    /// - for a transcript gone with lines the archive lacks ([`Pass::Gone`]),
-    ///   never a resume: a recorded failure, or one still waiting, stands;
-    ///   with neither, the loss is recorded once ([`ARCHIVE_GONE`](super::archive_state::ARCHIVE_GONE));
-    /// - nothing while the state is what the log holds.
-    ///
-    /// A change gets its key (`archive:<native>:<ms>:<n>`) when it is first
-    /// tried and keeps it until the log takes it: a failed append is warned
-    /// and tried again next pass under the same key, so a log that took it
-    /// and lost its answer stores it once; a newer change replaces it. What
-    /// the log holds is also read back as it is folded
-    /// ([`Self::fold_archive_event`]), so a restarted Bridge neither says a
-    /// failure again nor leaves one ended while it was down unended.
     pub(super) fn record_archive_pass(
         &self,
         agent_id: &AgentId,
@@ -282,7 +235,6 @@ impl Bridge {
                         native: native.to_string(),
                         copied: *copied,
                     },
-                    // Only a copy wants the state resumed.
                     (None, _) => return Ok(()),
                 };
                 entry.pending = Some(PendingArchiveEvent {
@@ -306,9 +258,6 @@ impl Bridge {
                     entry.pending = None;
                 }
                 Err(error) => {
-                    // A lost database ends the pass: the pending archive event
-                    // stays under its key and is retried after reconnect, so it
-                    // is neither warned away nor folded as recorded (#360).
                     if crate::port::is_unreachable(&error.to_string()) {
                         return Err(error);
                     }

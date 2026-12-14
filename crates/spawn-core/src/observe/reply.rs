@@ -1,9 +1,4 @@
 //! The model's latest reply, read from its transcript by role.
-//!
-//! A question for a person (`HUMAN:`) is the model's own words. On the
-//! screen a tool's output, or a file the model printed, looks the same as
-//! its prose; in the transcript every line names its role, so only the
-//! assistant's text blocks count.
 
 use serde_json::Value;
 
@@ -12,15 +7,9 @@ use crate::ingest::claude_line;
 use crate::port::READ_LIMIT;
 
 /// Characters of the reply kept: the end of a long reply is where its
-/// question is. The attention projection redacts the whole latest turn
-/// first and only then caps the redacted text with [`tail_chars`] at this
-/// same bound, so a credential split by the cut cannot survive as a
-/// recognizable fragment.
 pub const REPLY_CHARS: usize = 16 * 1024;
 
 /// The last `max` characters of `text` when it is longer (the end of a
-/// reply is where its question is), otherwise the whole text. The cut is
-/// at a Unicode character boundary.
 pub fn tail_chars(text: &str, max: usize) -> String {
     let count = text.chars().count();
     if count > max {
@@ -40,8 +29,6 @@ pub enum ReplyPart {
 }
 
 /// What a Claude Code transcript line adds to the model's latest reply: a
-/// prompt (a user line that starts a turn) or the text blocks of an
-/// assistant line. Sub-agent lines and API errors give nothing.
 pub fn claude_reply(line: &str) -> Option<ReplyPart> {
     let value = serde_json::from_str::<Value>(line).ok()?;
     if value.get("isSidechain").and_then(Value::as_bool) == Some(true) {
@@ -66,7 +53,6 @@ pub fn claude_reply(line: &str) -> Option<ReplyPart> {
 }
 
 /// The model's reply since the last prompt, followed through a transcript
-/// read piece by piece from where the last read ended.
 #[derive(Debug, Default, Clone)]
 pub struct Reply {
     offset: u64,
@@ -80,12 +66,8 @@ impl Reply {
     }
 
     /// Take `bytes` read from [`Self::offset`]. Only whole lines are taken;
-    /// a line being written waits for the next read. Returns whether
-    /// anything was taken.
     pub fn feed(&mut self, bytes: &[u8]) -> bool {
         let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
-            // A full read without a newline is one line over the limit: skip
-            // it rather than stall on it.
             if bytes.len() >= READ_LIMIT {
                 self.offset += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 return true;

@@ -1,5 +1,4 @@
 //! The replay's state per mission, resident and task, and the closure rules
-//! it applies.
 
 use std::collections::BTreeMap;
 
@@ -47,16 +46,9 @@ pub(super) enum ResidentTrackState {
 }
 
 /// The replay's fold of the control stream so far: each mission's and
-/// resident's state as the closure rules read it, and each task's episode.
-/// Built by [`ReplayState::apply`] record by record (what
-/// [`replay_task_episodes`](super::replay_task_episodes) does from empty),
-/// it can be saved after any record ([`ReplayState::checkpoint`]) and
-/// continued from there ([`ReplayState::resume`]) with the same result as
-/// folding the whole stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplayState {
-    /// The highest record seq folded; 0 before any.
     pub(super) through_seq: i64,
     pub(super) missions: BTreeMap<i64, MissionMeta>,
     pub(super) residents: BTreeMap<String, ResidentTrackState>,
@@ -93,7 +85,6 @@ pub(super) fn close_episode(
     ep.closed_at_ms.get_or_insert(at_ms);
 }
 
-/// Closure rule matching SQL `spawn_task_may_continue` (`schema.sql`).
 pub(super) const fn task_may_continue(
     state: TaskState,
     mission: MissionMeta,

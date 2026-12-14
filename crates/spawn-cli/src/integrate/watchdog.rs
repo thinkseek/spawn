@@ -1,31 +1,17 @@
-//! Zero-stuck / Idle-is-Healthy watchdog invariants.
-//!
-//! An empty controller is healthy, not stuck. Consequently the idle guard is
-//! evaluated *before* progress, lease or recovery bookkeeping: a snapshot
-//! with no runnable and no active work is [`WatchdogVerdict::HealthyIdle`],
-//! even if stale rows or old attempt counters are still present.
-//!
-//! Actual stalled leases and tasks are acted on in a fixed order (leases by
-//! id, then tasks by numeric id), with a per-item recovery cap. Only an item
-//! that has used its final allowed recovery becomes a dead-letter alert.
+//! Zero-stuck / Idle-is-Healthy watchdog evaluation.
 
 use std::fmt;
 
-/// Default number of automatic recovery attempts for one stalled item.
 pub(crate) const DEFAULT_RECOVERY_LIMIT: u32 = 3;
 
-/// One expired lease that may be recoverable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StalledLease {
-    /// Stable lease identifier, used for deterministic ordering.
     pub lease_id: String,
-    /// Automatic recovery attempts already performed.
     pub attempts: u32,
 }
 
 #[cfg(test)]
 impl StalledLease {
-    /// Create a stalled-lease observation.
     pub(crate) fn new(lease_id: impl Into<String>, attempts: u32) -> Self {
         Self {
             lease_id: lease_id.into(),
@@ -34,41 +20,29 @@ impl StalledLease {
     }
 }
 
-/// One task whose execution has stalled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StalledTask {
-    /// The task id.
     pub task_id: i64,
-    /// Automatic recovery attempts already performed.
     pub attempts: u32,
 }
 
 #[cfg(test)]
 impl StalledTask {
-    /// Create a stalled-task observation.
     pub(crate) fn new(task_id: i64, attempts: u32) -> Self {
         Self { task_id, attempts }
     }
 }
 
-/// The controller state one watchdog pass evaluates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WatchdogSnapshot {
-    /// Tasks waiting to be dispatched.
     pub runnable: usize,
-    /// Tasks currently assigned, running or otherwise active (including a
-    /// task that is also reported in [`Self::stalled_tasks`]).
     pub active: usize,
-    /// Leases past their expiry/heartbeat bound.
     pub stalled_leases: Vec<StalledLease>,
-    /// Tasks whose execution has exceeded the stall threshold.
     pub stalled_tasks: Vec<StalledTask>,
-    /// Maximum automatic recovery attempts for each stalled item.
     pub recovery_limit: u32,
 }
 
 impl WatchdogSnapshot {
-    /// A snapshot with only the runnable/active counts set.
     pub(crate) fn new(runnable: usize, active: usize) -> Self {
         Self {
             runnable,
@@ -77,34 +51,28 @@ impl WatchdogSnapshot {
         }
     }
 
-    /// Set the per-item recovery cap.
     #[cfg(test)]
     pub(crate) fn with_recovery_limit(mut self, limit: u32) -> Self {
         self.recovery_limit = limit;
         self
     }
 
-    /// Add one stalled lease.
     #[cfg(test)]
     pub(crate) fn with_stalled_lease(mut self, lease: StalledLease) -> Self {
         self.stalled_leases.push(lease);
         self
     }
 
-    /// Add one stalled task.
     #[cfg(test)]
     pub(crate) fn with_stalled_task(mut self, task: StalledTask) -> Self {
         self.stalled_tasks.push(task);
         self
     }
 
-    /// Whether there is no runnable and no active work. This predicate alone
-    /// controls the idle-is-healthy short circuit.
     pub(crate) fn is_zero_work(&self) -> bool {
         self.runnable == 0 && self.active == 0
     }
 
-    /// Evaluate this snapshot.
     pub(crate) fn verdict(&self) -> WatchdogVerdict {
         evaluate(self)
     }
@@ -122,23 +90,10 @@ impl Default for WatchdogSnapshot {
     }
 }
 
-/// The bounded next action for a recoverable stall.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RecoveryAction {
-    /// Reclaim/requeue an expired lease before restarting its work.
-    ReclaimLease {
-        /// The lease to reclaim.
-        lease_id: String,
-        /// The 1-based attempt this action performs.
-        attempt: u32,
-    },
-    /// Restart a stalled task's delivered execution.
-    RestartTask {
-        /// The task to restart.
-        task_id: i64,
-        /// The 1-based attempt this action performs.
-        attempt: u32,
-    },
+    ReclaimLease { lease_id: String, attempt: u32 },
+    RestartTask { task_id: i64, attempt: u32 },
 }
 
 impl fmt::Display for RecoveryAction {
@@ -154,106 +109,82 @@ impl fmt::Display for RecoveryAction {
     }
 }
 
-/// The watchdog's closed set of outcomes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WatchdogVerdict {
-    /// No runnable or active work exists; no stuck alert or recovery is due.
     HealthyIdle,
-    /// Work exists and no stalled item requires recovery. Recent progress is
-    /// recorded for observability, but absence of a stall report inside the
-    /// grace period is not itself a stuck condition.
     ActiveProgress,
-    /// One stalled item still has recovery attempts left.
-    RecoverableStall {
-        /// The deterministic next recovery action.
-        action: RecoveryAction,
-    },
-    /// A stalled item exhausted its bounded automatic recovery.
-    DeadLetterAlert {
-        /// Human-readable dead-letter reason, including the bounded counts.
-        reason: String,
-    },
+    RecoverableStall { action: RecoveryAction },
+    DeadLetterAlert { reason: String },
 }
 
 #[cfg(test)]
 impl WatchdogVerdict {
-    /// Whether this is the dead-letter escalation state.
     pub(crate) fn is_dead_letter(&self) -> bool {
         matches!(self, Self::DeadLetterAlert { .. })
     }
 }
 
-/// Evaluate a watchdog snapshot with idle precedence and deterministic stall
-/// ordering. This free function is the pure seam used by alerts and Phase 3A.
 pub(crate) fn evaluate(snapshot: &WatchdogSnapshot) -> WatchdogVerdict {
-    // Issue: zero-stuck. Do this before inspecting progress, stale leases or
-    // attempts so none of them can turn an empty controller into an alert.
     if snapshot.is_zero_work() {
         return WatchdogVerdict::HealthyIdle;
     }
+    let limit = snapshot.recovery_limit;
+    let mut leases: Vec<_> = snapshot.stalled_leases.iter().collect();
+    leases.sort_by(|l, r| l.lease_id.cmp(&r.lease_id));
+    let mut tasks: Vec<_> = snapshot.stalled_tasks.iter().collect();
+    tasks.sort_by_key(|t| t.task_id);
 
-    let mut leases = snapshot.stalled_leases.iter().collect::<Vec<_>>();
-    leases.sort_by(|left, right| left.lease_id.cmp(&right.lease_id));
-    if let Some(lease) = leases
-        .iter()
-        .copied()
-        .find(|lease| lease.attempts < snapshot.recovery_limit)
-    {
-        return recover_lease(lease, snapshot.recovery_limit);
+    let recover_lease = |l: &StalledLease| {
+        recover_item(
+            l.attempts,
+            limit,
+            || format!("lease {}", l.lease_id),
+            |attempt| RecoveryAction::ReclaimLease {
+                lease_id: l.lease_id.clone(),
+                attempt,
+            },
+        )
+    };
+    let recover_task = |t: &StalledTask| {
+        recover_item(
+            t.attempts,
+            limit,
+            || format!("task {}", t.task_id),
+            |attempt| RecoveryAction::RestartTask {
+                task_id: t.task_id,
+                attempt,
+            },
+        )
+    };
+    if let Some(l) = leases.iter().copied().find(|l| l.attempts < limit) {
+        return recover_lease(l);
     }
-
-    let mut tasks = snapshot.stalled_tasks.iter().collect::<Vec<_>>();
-    tasks.sort_by_key(|task| task.task_id);
-    if let Some(task) = tasks
-        .iter()
-        .copied()
-        .find(|task| task.attempts < snapshot.recovery_limit)
-    {
-        return recover_task(task, snapshot.recovery_limit);
+    if let Some(t) = tasks.iter().copied().find(|t| t.attempts < limit) {
+        return recover_task(t);
     }
-
-    if let Some(lease) = leases.first() {
-        return recover_lease(lease, snapshot.recovery_limit);
+    if let Some(l) = leases.first() {
+        return recover_lease(l);
     }
-
-    if let Some(task) = tasks.first() {
-        return recover_task(task, snapshot.recovery_limit);
+    if let Some(t) = tasks.first() {
+        return recover_task(t);
     }
-
     WatchdogVerdict::ActiveProgress
 }
 
-fn recover_lease(lease: &StalledLease, limit: u32) -> WatchdogVerdict {
-    if lease.attempts >= limit {
-        return WatchdogVerdict::DeadLetterAlert {
-            reason: format!(
-                "stalled lease {} exhausted {limit} recovery attempt(s)",
-                lease.lease_id
-            ),
-        };
-    }
-    WatchdogVerdict::RecoverableStall {
-        action: RecoveryAction::ReclaimLease {
-            lease_id: lease.lease_id.clone(),
-            attempt: lease.attempts.saturating_add(1),
-        },
-    }
-}
-
-fn recover_task(task: &StalledTask, limit: u32) -> WatchdogVerdict {
-    if task.attempts >= limit {
-        return WatchdogVerdict::DeadLetterAlert {
-            reason: format!(
-                "stalled task {} exhausted {limit} recovery attempt(s)",
-                task.task_id
-            ),
-        };
-    }
-    WatchdogVerdict::RecoverableStall {
-        action: RecoveryAction::RestartTask {
-            task_id: task.task_id,
-            attempt: task.attempts.saturating_add(1),
-        },
+fn recover_item(
+    attempts: u32,
+    limit: u32,
+    label: impl FnOnce() -> String,
+    action: impl FnOnce(u32) -> RecoveryAction,
+) -> WatchdogVerdict {
+    if attempts >= limit {
+        WatchdogVerdict::DeadLetterAlert {
+            reason: format!("stalled {} exhausted {limit} recovery attempt(s)", label()),
+        }
+    } else {
+        WatchdogVerdict::RecoverableStall {
+            action: action(attempts.saturating_add(1)),
+        }
     }
 }
 
