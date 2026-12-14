@@ -564,58 +564,85 @@ macro_rules! active_holds {
     };
 }
 
-macro_rules! mission_tasks_json {
-    () => {
-        r"coalesce((select jsonb_agg(jsonb_build_object(
-                 'id', k.id, 'kind', k.kind, 'agent_id', k.agent_id,
-                 'session_id', k.session_id, 'brief', left(k.brief, 600),
-                 'state', k.state, 'revisions', k.revisions,
-                 'review_note', k.review_note, 'report', k.report,
-                 'candidate', k.candidate, 'objective', k.objective, 'metric', k.metric,
-                 'model', k.model, 'stages', spawn_task_stages(k.id),
-                 'held_by', k.held_by,
-                 'parked', case when k.gate_parked_pushed is not null then
-                     jsonb_build_object('pushed', k.gate_parked_pushed,
-                                        'scenarios', k.gate_load_sensitive_scenarios) end,
-                 'difficulty', case k.difficulty when 1 then 'l1' when 2 then 'l2' when 3 then 'l3' end,
-                 'routed_difficulty', case g.routed_rank when 1 then 'l1' when 2 then 'l2' when 3 then 'l3' end,
-                 'preset_id', k.preset_id,
-                 'first_preset_id', k.first_preset_id,
-                 'quality_rejections', k.quality_rejections,
-                 'tier_role', case g.tier_rank when 1 then 'mechanical-offload' when 2 then 'mainline' when 3 then 'top-decision' end,
-                 'engine_label', coalesce(nullif(gp.engine_label, ''), nullif(k.engine, '')),
-                 'model_label', coalesce(nullif(gp.model_label, ''), nullif(k.model_label, '')),
-                 'execution_profile', gp.execution_profile,
-                 'rework_step_up', case when k.quality_rejections > 0
-                                          or k.first_preset_id is distinct from k.preset_id
-                                          or g.routed_rank <> k.difficulty then
-                     jsonb_build_object(
-                         'quality_rejections', k.quality_rejections,
-                         'from_difficulty', case k.difficulty when 1 then 'l1' when 2 then 'l2' when 3 then 'l3' end,
-                         'routed_difficulty', case g.routed_rank when 1 then 'l1' when 2 then 'l2' when 3 then 'l3' end,
-                         'stepped_up', g.routed_rank <> k.difficulty,
-                         'first_preset_id', k.first_preset_id,
-                         'preset_id', k.preset_id) end,
-                 'created_by', k.created_by, 'created_at_ms', k.created_at_ms,
-                 'updated_at_ms', k.updated_at_ms) || spawn_task_models(k.id) order by k.id)
-               from mission_tasks k
-               left join grading_presets gp on gp.preset_id = k.preset_id
-               cross join lateral (
-                 select r.routed_rank,
-                        coalesce(
-                          case when gp.state in ('active', 'demoted')
-                               then coalesce(gp.locked_grade, gp.calibrated_grade) end,
-                          r.routed_rank) as tier_rank
-                   from (select case when k.difficulty = 1 and k.quality_rejections >= 3 then 3
-                                     when k.difficulty = 1 and k.quality_rejections >= 1 then 2
-                                     when k.difficulty = 2 and k.quality_rejections >= 2 then 3
-                                     else k.difficulty end as routed_rank) r
-               ) g
-              where k.mission_id = m.id), '[]'::jsonb)"
+macro_rules! mission_tasks_ctes {
+    ($missions_cte:expr) => {
+        concat!(
+            "with board_missions as materialized (",
+            $missions_cte,
+            r"), board_tasks as materialized (
+  select k.* from mission_tasks k
+   where k.mission_id in (select id from board_missions)
+), task_stages as materialized (
+  select s.task_id,
+         coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
+           'stage', substr(s.event_type, 6), 'verdict', s.verdict, 'at_ms', s.recorded_at_ms,
+           'took_ms', s.recorded_at_ms - s.previous_ms))
+           || s.binding order by s.session_seq), '[]'::jsonb) as stages
+    from (select task_id, event_type, verdict, binding, recorded_at_ms, session_seq,
+                 lag(recorded_at_ms) over (partition by task_id order by session_seq) as previous_ms
+            from mission_task_stage_facts
+           where task_id in (select id from board_tasks)) s
+   group by s.task_id
+), task_models as materialized (
+  select task_id, models
+    from spawn_task_models_bulk(coalesce((select array_agg(id) from board_tasks), '{}'::bigint[]))
+), tasks_by_mission as materialized (
+  select k.mission_id,
+         coalesce(jsonb_agg(jsonb_build_object(
+           'id', k.id, 'kind', k.kind, 'agent_id', k.agent_id,
+           'session_id', k.session_id, 'brief', left(k.brief, 600),
+           'state', k.state, 'revisions', k.revisions,
+           'review_note', k.review_note, 'report', k.report,
+           'candidate', k.candidate, 'objective', k.objective, 'metric', k.metric,
+           'model', k.model, 'stages', coalesce(ts.stages, '[]'::jsonb),
+           'held_by', k.held_by,
+           'parked', case when k.gate_parked_pushed is not null then
+               jsonb_build_object('pushed', k.gate_parked_pushed,
+                                  'scenarios', k.gate_load_sensitive_scenarios) end,
+           'difficulty', case k.difficulty when 1 then 'l1' when 2 then 'l2' when 3 then 'l3' end,
+           'routed_difficulty', case g.routed_rank when 1 then 'l1' when 2 then 'l2' when 3 then 'l3' end,
+           'preset_id', k.preset_id,
+           'first_preset_id', k.first_preset_id,
+           'quality_rejections', k.quality_rejections,
+           'tier_role', case g.tier_rank when 1 then 'mechanical-offload' when 2 then 'mainline' when 3 then 'top-decision' end,
+           'engine_label', coalesce(nullif(gp.engine_label, ''), nullif(k.engine, '')),
+           'model_label', coalesce(nullif(gp.model_label, ''), nullif(k.model_label, '')),
+           'execution_profile', gp.execution_profile,
+           'rework_step_up', case when k.quality_rejections > 0
+                                    or k.first_preset_id is distinct from k.preset_id
+                                    or g.routed_rank <> k.difficulty then
+               jsonb_build_object(
+                   'quality_rejections', k.quality_rejections,
+                   'from_difficulty', case k.difficulty when 1 then 'l1' when 2 then 'l2' when 3 then 'l3' end,
+                   'routed_difficulty', case g.routed_rank when 1 then 'l1' when 2 then 'l2' when 3 then 'l3' end,
+                   'stepped_up', g.routed_rank <> k.difficulty,
+                   'first_preset_id', k.first_preset_id,
+                   'preset_id', k.preset_id) end,
+           'created_by', k.created_by, 'created_at_ms', k.created_at_ms,
+           'updated_at_ms', k.updated_at_ms) || coalesce(tm.models, '{}'::jsonb) order by k.id), '[]'::jsonb) as tasks
+    from board_tasks k
+    left join task_stages ts on ts.task_id = k.id
+    left join task_models tm on tm.task_id = k.id
+    left join grading_presets gp on gp.preset_id = k.preset_id
+    cross join lateral (
+      select r.routed_rank,
+             coalesce(
+               case when gp.state in ('active', 'demoted')
+                    then coalesce(gp.locked_grade, gp.calibrated_grade) end,
+               r.routed_rank) as tier_rank
+        from (select case when k.difficulty = 1 and k.quality_rejections >= 3 then 3
+                          when k.difficulty = 1 and k.quality_rejections >= 1 then 2
+                          when k.difficulty = 2 and k.quality_rejections >= 2 then 3
+                          else k.difficulty end as routed_rank) r
+    ) g
+   group by k.mission_id
+)"
+        )
     };
 }
 
 pub(crate) const MISSION_BOARD: &str = concat!(
+    mission_tasks_ctes!("select * from mission_missions order by id desc limit $1"),
     r"
 select jsonb_build_object(
   'holds', ",
@@ -637,11 +664,10 @@ select jsonb_build_object(
                from mission_retired_objectives o where o.mission_id = m.id), '[]'::jsonb)
                as retired,
              m.created_at_ms, m.updated_at_ms,
-             ",
-    mission_tasks_json!(),
-    r" as tasks
-        from mission_missions m
-       order by m.id desc limit $1) x), '[]'::jsonb),
+             coalesce(tm.tasks, '[]'::jsonb) as tasks
+        from board_missions m
+        left join tasks_by_mission tm on tm.mission_id = m.id
+       order by m.id desc) x), '[]'::jsonb),
   'residents', coalesce((select jsonb_agg(row_to_json(r) order by r.name) from (
       select name, agent_id, session_id, charter, state, proposed_by, approved_by,
              created_at_ms, updated_at_ms from mission_residents) r), '[]'::jsonb)
@@ -649,6 +675,7 @@ select jsonb_build_object(
 );
 
 pub(crate) const MISSION_BY_ID: &str = concat!(
+    mission_tasks_ctes!("select * from mission_missions where id = $1"),
     r"
 select row_to_json(x) from (
       select m.id, m.text, m.origin, m.sources, m.state, m.summary,
@@ -666,11 +693,9 @@ select row_to_json(x) from (
                from mission_retired_objectives o where o.mission_id = m.id), '[]'::jsonb)
                as retired,
              m.created_at_ms, m.updated_at_ms,
-             ",
-    mission_tasks_json!(),
-    r" as tasks
-        from mission_missions m
-       where m.id = $1
+             coalesce(tm.tasks, '[]'::jsonb) as tasks
+        from board_missions m
+        left join tasks_by_mission tm on tm.mission_id = m.id
 ) x"
 );
 
@@ -1259,8 +1284,8 @@ macro_rules! mission_task_chain {
                          from spawn_events e
                         where e.session_id = 'session_control'
                           and e.event_name = 'control.recorded'
-                          and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed'
                           and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+                          and (e.kind -> 'detail' -> 'record' ->> 'type') || '' = 'task.landed'
                      ) end,
                      'chain', case when exists (select 1 from coord_contracts c where c.task = k.id) then (
                        select jsonb_build_object(
@@ -1289,8 +1314,8 @@ macro_rules! mission_task_chain {
                             cross join lateral (select e.kind -> 'detail' -> 'record' as rec) x
                             where e.session_id = 'session_control'
                               and e.event_name = 'control.recorded'
-                              and rec ->> 'type' = 'task.reported'
                               and rec ->> 'id' = k.id::text
+                              and (rec ->> 'type') || '' = 'task.reported'
                               and rec -> 'handoff' ->> 'contract' = ch.contract_digest
                             order by e.session_seq desc limit 1) rp on true
                          left join lateral (

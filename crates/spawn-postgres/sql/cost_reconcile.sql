@@ -39,60 +39,70 @@ end $$;
 -- Single source of truth for mismatch detection; never infers a vendor.
 create or replace function spawn_cost_model_mismatch(p_req text, p_rep text, p_att text)
 returns boolean language sql immutable as $$
-    with norm as (
-        select
-            u.ord,
-            s.c as raw_c,
-            case s.c
-                when 'gemini-pro-orchestrator-neon' then 'gemini-4-neon'
-                when 'gemini-pro-orchestrator' then 'gemini-4-carbon'
-                when 'gemini-pro-orchestrator-argon' then 'gemini-4-argon'
-                else s.c
-            end as canonical
-        from unnest(array[p_req, p_rep, p_att]) with ordinality as u(raw, ord)
-        cross join lateral (
-            select nullif(
-                regexp_replace(
-                    regexp_replace(
+    select case
+        when (p_req is null and p_att is null)
+          or (p_rep is null and p_att is null)
+          or (p_req is null and p_rep is null)
+          or (p_req = p_rep and (p_att is null or p_att = p_rep))
+          or (p_req is null and p_rep = p_att)
+        then false
+        else (
+            with norm as (
+                select
+                    u.ord,
+                    s.c as raw_c,
+                    case s.c
+                        when 'gemini-pro-orchestrator-neon' then 'gemini-4-neon'
+                        when 'gemini-pro-orchestrator' then 'gemini-4-carbon'
+                        when 'gemini-pro-orchestrator-argon' then 'gemini-4-argon'
+                        else s.c
+                    end as canonical
+                from unnest(array[p_req, p_rep, p_att]) with ordinality as u(raw, ord)
+                cross join lateral (
+                    select nullif(
                         regexp_replace(
-                            lower(btrim(
-                                regexp_replace(coalesce(u.raw, ''), '^\s+|\s+$', '', 'g'),
-                                E' \t\r\n\x0b\x0c' || chr(160) || chr(12288)
-                            )),
+                            regexp_replace(
+                                regexp_replace(
+                                    lower(btrim(
+                                        regexp_replace(coalesce(u.raw, ''), '^\s+|\s+$', '', 'g'),
+                                        E' \t\r\n\x0b\x0c' || chr(160) || chr(12288)
+                                    )),
+                                    '-(low|medium|high|xhigh|max)$', ''
+                                ),
+                                '-[0-9]{6,8}$', ''
+                            ),
                             '-(low|medium|high|xhigh|max)$', ''
                         ),
-                        '-[0-9]{6,8}$', ''
-                    ),
-                    '-(low|medium|high|xhigh|max)$', ''
-                ),
-                ''
-            ) as c
-        ) s
-        where s.c is not null
-    )
-    select case
-        when exists (
-            select 1 from norm
-            where ord = 1
-              and raw_c in (
-                  'gemini-pro-orchestrator-neon',
-                  'gemini-pro-orchestrator',
-                  'gemini-pro-orchestrator-argon'
-              )
-        ) then
-            exists (
-                select 1 from norm
-                where ord > 1
-                  and canonical not in (
-                      'gemini-4-neon',
-                      'gemini-4-carbon',
-                      'gemini-4-hydrogen',
-                      'gemini-4-argon'
-                  )
+                        ''
+                    ) as c
+                ) s
+                where s.c is not null
             )
-            or (select count(distinct canonical) > 1 from norm where ord > 1)
-        else
-            (select count(distinct canonical) > 1 from norm)
+            select case
+                when exists (
+                    select 1 from norm
+                    where ord = 1
+                      and raw_c in (
+                          'gemini-pro-orchestrator-neon',
+                          'gemini-pro-orchestrator',
+                          'gemini-pro-orchestrator-argon'
+                      )
+                ) then
+                    exists (
+                        select 1 from norm
+                        where ord > 1
+                          and canonical not in (
+                              'gemini-4-neon',
+                              'gemini-4-carbon',
+                              'gemini-4-hydrogen',
+                              'gemini-4-argon'
+                          )
+                    )
+                    or (select count(distinct canonical) > 1 from norm where ord > 1)
+                else
+                    (select count(distinct canonical) > 1 from norm)
+            end
+        )
     end
 $$;
 
@@ -473,10 +483,71 @@ returns jsonb language sql stable security definer as $$
          where c.task_id = p_task
          order by c.at_ms desc, c.event_id desc limit 1) m on true
       left join lateral (
-        select e.kind from mission_tasks k
-          join spawn_events e on e.session_id = k.session_id
-         where k.id = p_task and e.event_name = 'execution.started'
+        select e.kind from spawn_events e
+         where e.session_id = (select k.session_id from mission_tasks k where k.id = p_task)
+           and e.event_name = 'execution.started'
          order by e.id desc limit 1) s on true
+$$;
+
+create or replace function spawn_task_models_bulk(p_tasks bigint[])
+returns table (task_id bigint, models jsonb)
+language sql stable security definer as $$
+    with wanted as materialized (
+        select k.id as task_id, k.session_id
+          from mission_tasks k
+         where k.id = any(p_tasks)
+    ), sessions as materialized (
+        select distinct session_id from wanted where session_id is not null
+    ), latest_start as materialized (
+        select s.session_id, e.kind
+          from sessions s
+          join lateral (
+            select e.kind from spawn_events e
+             where e.session_id = s.session_id
+               and e.event_name = 'execution.started'
+             order by e.id desc limit 1
+          ) e on true
+    ), rows as materialized (
+        select w.task_id,
+               m.model,
+               coalesce(m.requested_model, s.kind -> 'detail' -> 'launch' ->> 'model') as req_model,
+               m.attested_model,
+               m.attestation_kind,
+               m.usage_source,
+               s.kind -> 'detail' ->> 'engine' as launch_engine,
+               s.kind -> 'detail' -> 'launch' ->> 'model' as launch_model
+          from wanted w
+          left join lateral (
+            select c.model, c.requested_model, c.attested_model,
+                   c.attestation_kind, c.usage_source
+              from spawn_cost_messages c
+             where c.task_id = w.task_id
+             order by c.at_ms desc, c.event_id desc limit 1
+          ) m on true
+          left join latest_start s on s.session_id = w.session_id
+    ), distinct_triples as materialized (
+        select distinct req_model, model, attested_model from rows
+    ), triples as materialized (
+        select req_model, model, attested_model,
+               spawn_cost_model_mismatch(req_model, model, attested_model) as mismatch
+          from distinct_triples
+    )
+    select r.task_id,
+           jsonb_build_object(
+               'served_model', coalesce(r.attested_model, r.model),
+               'reported_model', r.model,
+               'requested_model', r.req_model,
+               'attested_model', r.attested_model,
+               'attestation_kind', r.attestation_kind,
+               'usage_source', r.usage_source,
+               'model_mismatch', t.mismatch,
+               'launch_engine', r.launch_engine,
+               'launch_model', r.launch_model) as models
+      from rows r
+      join triples t
+        on t.req_model is not distinct from r.req_model
+       and t.model is not distinct from r.model
+       and t.attested_model is not distinct from r.attested_model
 $$;
 
 -- Sanitized provider billing documents and FX rates for reconciliation (#733).
@@ -521,7 +592,8 @@ begin
         'spawn_cost_record(jsonb)',
         'spawn_cost_archive_record(jsonb, jsonb)',
         'spawn_cost_session_record(jsonb, jsonb, jsonb)',
-        'spawn_task_models(bigint)'
+        'spawn_task_models(bigint)',
+        'spawn_task_models_bulk(bigint[])'
     ] loop
         execute format('alter function %s set search_path = %I, pg_temp', v_fn, current_schema());
         execute format('revoke execute on function %s from public', v_fn);
@@ -537,7 +609,8 @@ begin
             'spawn_cost_record(jsonb)',
             'spawn_cost_archive_record(jsonb, jsonb)',
             'spawn_cost_session_record(jsonb, jsonb, jsonb)',
-            'spawn_task_models(bigint)'
+            'spawn_task_models(bigint)',
+            'spawn_task_models_bulk(bigint[])'
         ] loop
             execute format('revoke all on function %s from %I', v_fn, spawn_login_role(v_login));
         end loop;
@@ -546,11 +619,13 @@ begin
     end loop;
     execute format(
         'grant execute on function spawn_cost_model_mismatch(text, text, text), '
-        'spawn_cost_task_conflict(bigint), spawn_task_models(bigint) to %I',
+        'spawn_cost_task_conflict(bigint), spawn_task_models(bigint), '
+        'spawn_task_models_bulk(bigint[]) to %I',
         spawn_login_role('spawn_reader')
     );
     execute format(
-        'grant execute on function spawn_cost_task_conflict(bigint), spawn_task_models(bigint) to %I',
+        'grant execute on function spawn_cost_task_conflict(bigint), '
+        'spawn_task_models(bigint), spawn_task_models_bulk(bigint[]) to %I',
         spawn_login_role('spawn_supervisor')
     );
     execute format(

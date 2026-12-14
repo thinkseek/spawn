@@ -1,0 +1,27 @@
+[Unit]
+Description=Spawn control-plane loop: dispatch + recovery + alerts + cost + housekeeping (no local Bridge)
+After=postgresql.service
+Wants=postgresql.service
+
+[Service]
+WorkingDirectory=%h/.local/share/spawn-rsi
+EnvironmentFile=%h/.local/share/spawn-rsi/spawn.env
+Environment=PATH=%h/.cargo/bin:%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
+Environment=SPAWN_PROGRAM=%h/.local/share/spawn-rsi/bin/spawn
+Environment=SPAWN_LOCAL_BRIDGE=0
+Environment=SPAWN_ALERT_DISK_LOW_GB=40 SPAWN_ALERT_DISK_OK_GB=45
+UnsetEnvironment=SPAWN_GATE_SANDBOX SPAWN_ARCHIVE_LOCATIONS_TOOL SPAWN_CONTROL_PLANE
+ExecStartPre=%h/.local/share/spawn-rsi/bin/spawn init-db
+ExecStart=%h/.local/share/spawn-rsi/bin/spawn loop --no-local-bridge
+KillMode=process
+TimeoutStopSec=120
+Restart=always
+RestartSec=5
+RestartSteps=5
+RestartMaxDelaySec=60
+# 78/243 = Keep LoadCredential file missing or invalid (Wave K4): do not retry-loop.
+RestartPreventExitStatus=78 243
+
+[Install]
+WantedBy=default.target

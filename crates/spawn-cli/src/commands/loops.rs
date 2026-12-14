@@ -153,19 +153,47 @@ pub(crate) const TICK_USAGE: &str = "usage: spawn tick [--repo <bare repo>] [--r
                                      (one Bridge and Observer pass; --repo or SPAWN_GIT_REPO,\n       \
                                      --root or SPAWN_WORKSPACE_ROOT)";
 
+/// Closed role contract for split control-plane (`gcp-edge`) and local-bridge
+/// (`orb`) deployments: never a Cartesian pair of booleans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LocalBridgeMode {
-    Enabled {},
-    Disabled {},
+enum LoopRole {
+    /// Both local Bridge/Observer and control-plane dispatch/housekeeping.
+    Combined {},
+    /// Control plane only (`--no-local-bridge` / `SPAWN_LOCAL_BRIDGE=0`): no
+    /// local Bridge, Observer, terminal host, or worker-shard lock.
+    ControlPlaneOnly {},
+    /// Local Bridge/Observer only (`--bridge-only` / `SPAWN_CONTROL_PLANE=0`):
+    /// owns local Herdr terminals and bridge shard, skips dispatch/recovery/
+    /// alerts/cost/housekeeping so a remote control-plane loop owns them.
+    BridgeOnly {},
 }
 
-impl LocalBridgeMode {
-    fn parse(flags: &Flags, setting: Option<&str>) -> Self {
-        if flags.switch("no-local-bridge") || setting == Some("0") {
-            Self::Disabled {}
-        } else {
-            Self::Enabled {}
+impl LoopRole {
+    fn parse(
+        flags: &Flags,
+        local_bridge: Option<&str>,
+        control_plane: Option<&str>,
+    ) -> Result<Self, String> {
+        let no_bridge = flags.switch("no-local-bridge") || local_bridge == Some("0");
+        let bridge_only = flags.switch("bridge-only") || control_plane == Some("0");
+        match (no_bridge, bridge_only) {
+            (true, true) => Err(
+                "cannot combine --no-local-bridge / SPAWN_LOCAL_BRIDGE=0 with \
+                 --bridge-only / SPAWN_CONTROL_PLANE=0"
+                    .into(),
+            ),
+            (true, false) => Ok(Self::ControlPlaneOnly {}),
+            (false, true) => Ok(Self::BridgeOnly {}),
+            (false, false) => Ok(Self::Combined {}),
         }
+    }
+
+    const fn has_local_bridge(self) -> bool {
+        !matches!(self, Self::ControlPlaneOnly {})
+    }
+
+    const fn has_control_plane(self) -> bool {
+        !matches!(self, Self::BridgeOnly {})
     }
 }
 
@@ -193,20 +221,14 @@ enum LocalHost {
 }
 
 impl LocalHost {
-    fn open(flags: &Flags, mode: LocalBridgeMode) -> Result<Self, String> {
-        match mode {
-            LocalBridgeMode::Enabled {} => Ok(Self::Local {
+    fn open(flags: &Flags, role: LoopRole) -> Result<Self, String> {
+        if role.has_local_bridge() {
+            Ok(Self::Local {
                 runtime: Box::new(runtime(flags)?),
                 terminals: crate::config::terminal_host()?,
-            }),
-            LocalBridgeMode::Disabled {} => Ok(Self::ControlPlane {}),
-        }
-    }
-
-    const fn mode(&self) -> LocalBridgeMode {
-        match self {
-            Self::ControlPlane {} => LocalBridgeMode::Disabled {},
-            Self::Local { .. } => LocalBridgeMode::Enabled {},
+            })
+        } else {
+            Ok(Self::ControlPlane {})
         }
     }
 
@@ -330,11 +352,12 @@ mod remote {
 }
 
 /// The usage of `spawn loop`, the only copy (main's help reads it).
-pub(crate) const LOOP_USAGE: &str = "usage: spawn loop [--no-local-bridge] [--repo <bare repo>] [--root <workspace root>] [--judge-url <url>]\n      \
-                                     (--no-local-bridge or SPAWN_LOCAL_BRIDGE=0: control plane only, no local terminals)\n       \
-                                     (the fleet until SIGTERM, SIGINT, or main-PID SIGUSR1 epoch drain: Bridge, Observer,\n       \
-                                     dispatcher and, with SPAWN_SUPERVISOR=1, the supervisor's liveness rule;\n       \
-                                     send SIGUSR1 only to $MAINPID / --kill-whom=main, never --kill-whom=all)";
+pub(crate) const LOOP_USAGE: &str = "usage: spawn loop [--no-local-bridge | --bridge-only] [--repo <bare repo>] [--root <workspace root>] [--judge-url <url>]\n      \
+                                     (--no-local-bridge or SPAWN_LOCAL_BRIDGE=0: control plane only, no local terminals;\n       \
+                                      --bridge-only or SPAWN_CONTROL_PLANE=0: local Bridge + Observer only, no dispatch/housekeeping;\n       \
+                                      the fleet until SIGTERM, SIGINT, or main-PID SIGUSR1 epoch drain: Bridge, Observer,\n       \
+                                      dispatcher and, with SPAWN_SUPERVISOR=1, the supervisor's liveness rule;\n       \
+                                      send SIGUSR1 only to $MAINPID / --kill-whom=main, never --kill-whom=all)";
 
 pub(crate) fn tick(flags: &Flags) -> Result<i32, String> {
     let crate::runtime::Runtime {
@@ -554,38 +577,52 @@ impl Schedule {
     #[cfg(test)]
     fn new() -> Self {
         Self::for_fleet(
-            LocalBridgeMode::Enabled {},
+            LoopRole::Combined {},
             LoopDispatch::Enabled,
             LoopSupervision::Supervised,
         )
     }
 
-    /// Initialize only the steps active for this fleet's mode so disabled steps
+    /// Initialize only the steps active for this fleet's role so disabled steps
     /// never pin `earliest()` to `Some(0)` and busy-spin `Fleet::wait`.
     fn for_fleet(
-        mode: LocalBridgeMode,
+        role: LoopRole,
         dispatch_mode: LoopDispatch,
         supervision: LoopSupervision,
     ) -> Self {
-        let local = || match mode {
-            LocalBridgeMode::Enabled {} => Step::new(),
-            LocalBridgeMode::Disabled {} => Step::default(),
+        let local = || {
+            if role.has_local_bridge() {
+                Step::new()
+            } else {
+                Step::default()
+            }
         };
-        let dispatch = || match dispatch_mode {
-            LoopDispatch::Enabled => Step::new(),
-            LoopDispatch::Disabled => Step::default(),
+        let control = || {
+            if role.has_control_plane() {
+                Step::new()
+            } else {
+                Step::default()
+            }
         };
-        let alive = match supervision {
-            LoopSupervision::Supervised => Step::new(),
-            LoopSupervision::Unsupervised => Step::default(),
+        let dispatch = || {
+            if role.has_control_plane() && dispatch_mode == LoopDispatch::Enabled {
+                Step::new()
+            } else {
+                Step::default()
+            }
+        };
+        let alive = if role.has_control_plane() && supervision == LoopSupervision::Supervised {
+            Step::new()
+        } else {
+            Step::default()
         };
         Self {
             bridge: local(),
             observer: local(),
-            recovery: Step::new(),
+            recovery: control(),
             dispatch: dispatch(),
             automations: dispatch(),
-            residents: Step::new(),
+            residents: control(),
             alive,
         }
     }
@@ -747,8 +784,12 @@ impl Pace {
 /// database could not be reached is [`Pace`]d, never counted: the engines
 /// run on untouched, and the loop outlives the outage.
 pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
-    // A recovery setting out of its range runs nothing.
-    let local_mode = LocalBridgeMode::parse(flags, env_value("SPAWN_LOCAL_BRIDGE").as_deref());
+    // A conflicting role or out-of-range recovery setting runs nothing.
+    let role = LoopRole::parse(
+        flags,
+        env_value("SPAWN_LOCAL_BRIDGE").as_deref(),
+        env_value("SPAWN_CONTROL_PLANE").as_deref(),
+    )?;
     let config = crate::recover::Config::from_env()?;
     let stopping = stop_on_signal()?;
     let (bounds, mut warnings) = dispatch::Bounds::from_env();
@@ -770,25 +811,28 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
     }
     let root = workspace_root(flags).map(std::path::PathBuf::from);
     // Price the rows the fleet's newer model names left unpriced, once at
-    // start. Non-fatal: an unreachable database is retried by the cost
-    // step's normal fold, and a backfill error never blocks startup.
-    match open_store() {
-        Ok(store) => match cost::backfill_unpriced(&store, &prices) {
-            Ok(Some(line)) => eprintln!("spawn loop: {line}"),
-            Ok(None) => {}
-            Err(error) => eprintln!("spawn loop warning: {error}"),
-        },
-        Err(error) => eprintln!("spawn loop warning: cost backfill skipped: {error}"),
+    // start on the control plane. Non-fatal: an unreachable database is
+    // retried by the cost step's normal fold, and a backfill error never
+    // blocks startup.
+    if role.has_control_plane() {
+        match open_store() {
+            Ok(store) => match cost::backfill_unpriced(&store, &prices) {
+                Ok(Some(line)) => eprintln!("spawn loop: {line}"),
+                Ok(None) => {}
+                Err(error) => eprintln!("spawn loop warning: {error}"),
+            },
+            Err(error) => eprintln!("spawn loop warning: cost backfill skipped: {error}"),
+        }
     }
-    if matches!(local_mode, LocalBridgeMode::Enabled {}) {
+    if role.has_local_bridge() {
         LocalHost::start_local_services(root.as_deref(), &prices)?;
     }
     let monitor = disk::Monitor::new(root.as_deref());
-    // The housekeeping, beside the passes: nothing it waits for holds up
-    // the Bridge. Started once the fleet is built, so that it is dropped
-    // (stopped and drained: [`Running`]) before the fleet is, on a stop or
-    // an error alike.
-    let housekeeping = Housekeeping {
+    // The housekeeping, beside the passes (control-plane roles only): nothing
+    // it waits for holds up the Bridge. Started once the fleet is built, so
+    // that it is dropped (stopped and drained: [`Running`]) before the fleet
+    // is, on a stop or an error alike.
+    let housekeeping = role.has_control_plane().then(|| Housekeeping {
         storage: crate::storage::Sampler::new(root.as_deref()),
         storage_bytes: crate::storage_bytes::Sampler::default(),
         core_lines,
@@ -799,8 +843,8 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         cost: Step::new(),
         alerts: Step::new(),
         interval: loop_interval(),
-    };
-    let host = LocalHost::open(flags, local_mode)?;
+    });
+    let host = LocalHost::open(flags, role)?;
     let supervision = if supervised() {
         LoopSupervision::Supervised
     } else {
@@ -812,7 +856,8 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         LoopDispatch::Disabled
     };
     let mut fleet = Fleet {
-        schedule: Schedule::for_fleet(host.mode(), dispatch_mode, supervision),
+        schedule: Schedule::for_fleet(role, dispatch_mode, supervision),
+        role,
         host,
         sessions: Sessions::Open,
         store: None,
@@ -837,7 +882,7 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         dead_letter_mark: None,
         resolver: crate::resolve::Resolver::new(approve),
     };
-    let mut housekeeping = housekeeping.start()?;
+    let mut housekeeping = housekeeping.map(Housekeeping::start).transpose()?;
     loop {
         fleet.pass()?;
         if fleet.wait(&stopping) {
@@ -845,7 +890,9 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
             // thread drained), then the fleet's own pending pushes.
             // A thread still in a call is said and left: the drop below
             // waits for it no more.
-            let _ = housekeeping.stop_within(DRAIN);
+            if let Some(running) = &mut housekeeping {
+                let _ = running.stop_within(DRAIN);
+            }
             eprintln!("spawn loop: stopping; pending pushes are made first");
             return Ok(0);
         }
@@ -894,6 +941,8 @@ enum LoopDispatch {
 /// The loop between passes: the Bridge, the Observer and the reads over the
 /// store, and the marks that say what each has acted on.
 struct Fleet {
+    /// Whether this loop owns control-plane steps, local bridge steps, or both.
+    role: LoopRole,
     /// Local Bridge/Observer/terminals when running with a local execution host,
     /// or `ControlPlane {}` under `--no-local-bridge` / `SPAWN_LOCAL_BRIDGE=0`.
     host: LocalHost,
@@ -1222,6 +1271,9 @@ impl Fleet {
                 .unwrap_or_else(|error| vec![format!("disk: {error}")]),
         );
         laps.lap("disk");
+        if !self.role.has_control_plane() {
+            return;
+        }
         self.run_periodic_maintenance(open, dispatch_watermark, lines, laps);
         // The recovery first of the rules that revive an agent: it records
         // every interruption once, with its cause and its evidence, and
@@ -2030,17 +2082,24 @@ mod tests {
         let (bounds, _) = super::dispatch::Bounds::from_env();
         let (waits, _) = crate::deliver::Waits::from_env();
         let (approve, _) = crate::resolve::Mode::from_env();
-        let host = match runtime.into() {
-            Some(runtime) => super::LocalHost::Local {
-                runtime: Box::new(runtime),
-                terminals: test_terminal_host(),
-            },
-            None => super::LocalHost::ControlPlane {},
+        let (role, host) = match runtime.into() {
+            Some(runtime) => (
+                super::LoopRole::Combined {},
+                super::LocalHost::Local {
+                    runtime: Box::new(runtime),
+                    terminals: test_terminal_host(),
+                },
+            ),
+            None => (
+                super::LoopRole::ControlPlaneOnly {},
+                super::LocalHost::ControlPlane {},
+            ),
         };
         let supervision = super::LoopSupervision::Unsupervised;
         let dispatch_mode = super::LoopDispatch::Disabled;
         super::Fleet {
-            schedule: Schedule::for_fleet(host.mode(), dispatch_mode, supervision),
+            schedule: Schedule::for_fleet(role, dispatch_mode, supervision),
+            role,
             host,
             sessions: super::Sessions::Open,
             store: None,
@@ -2242,15 +2301,49 @@ mod tests {
     }
 
     #[test]
-    fn local_bridge_is_opt_out() {
+    fn loop_role_parses_flags_env_and_rejects_conflict() {
         use super::Flags;
-        use super::LocalBridgeMode::{self, Disabled, Enabled};
-        let flags = Flags::default();
-        assert_eq!(LocalBridgeMode::parse(&flags, None), Enabled {});
-        assert_eq!(LocalBridgeMode::parse(&flags, Some("0")), Disabled {});
-        let flags = Flags::parse_with_switches(&["--no-local-bridge".into()], &["no-local-bridge"])
-            .unwrap();
-        assert_eq!(LocalBridgeMode::parse(&flags, Some("1")), Disabled {});
+        use super::LoopRole::{self, BridgeOnly, Combined, ControlPlaneOnly};
+        let empty = Flags::default();
+        assert_eq!(LoopRole::parse(&empty, None, None).unwrap(), Combined {});
+        assert_eq!(
+            LoopRole::parse(&empty, Some("0"), None).unwrap(),
+            ControlPlaneOnly {}
+        );
+        assert_eq!(
+            LoopRole::parse(&empty, None, Some("0")).unwrap(),
+            BridgeOnly {}
+        );
+        assert!(LoopRole::parse(&empty, Some("0"), Some("0")).is_err());
+
+        let no_bridge = Flags::parse_with_switches(
+            &["--no-local-bridge".into()],
+            &["no-local-bridge", "bridge-only"],
+        )
+        .unwrap();
+        assert_eq!(
+            LoopRole::parse(&no_bridge, Some("1"), None).unwrap(),
+            ControlPlaneOnly {}
+        );
+        assert!(LoopRole::parse(&no_bridge, None, Some("0")).is_err());
+
+        let bridge_only = Flags::parse_with_switches(
+            &["--bridge-only".into()],
+            &["no-local-bridge", "bridge-only"],
+        )
+        .unwrap();
+        assert_eq!(
+            LoopRole::parse(&bridge_only, None, Some("1")).unwrap(),
+            BridgeOnly {}
+        );
+        assert!(LoopRole::parse(&bridge_only, Some("0"), None).is_err());
+
+        let both = Flags::parse_with_switches(
+            &["--no-local-bridge".into(), "--bridge-only".into()],
+            &["no-local-bridge", "bridge-only"],
+        )
+        .unwrap();
+        assert!(LoopRole::parse(&both, None, None).is_err());
     }
 
     #[test]
@@ -2261,8 +2354,7 @@ mod tests {
         fleet.store = Some(Arc::new(schema.store()));
         fleet.dispatch_mode = super::LoopDispatch::Enabled;
         fleet.supervision = super::LoopSupervision::Supervised;
-        fleet.schedule =
-            Schedule::for_fleet(fleet.host.mode(), fleet.dispatch_mode, fleet.supervision);
+        fleet.schedule = Schedule::for_fleet(fleet.role, fleet.dispatch_mode, fleet.supervision);
         fleet.pass().unwrap();
         assert!(fleet.store.is_some() && !fleet.host.is_local());
         let schedule = &fleet.schedule;
@@ -2287,6 +2379,90 @@ mod tests {
         fleet.pass().unwrap();
         assert_eq!(fleet.schedule.bridge.mark(), None);
         assert_eq!(fleet.schedule.observer.mark(), None);
+    }
+
+    #[test]
+    fn control_plane_and_bridge_only_coexist_without_lock_or_step_overlap() {
+        let schema = spawn_postgres::testing::TestSchema::new("loop_split_roles");
+        let cp_store = Arc::new(schema.store());
+        let bridge_store = Arc::new(schema.store());
+        let bridge_runtime_store = Arc::new(schema.store());
+        let memory = Arc::new(MemoryStore::new("spawn", Arc::new(SystemClock)));
+        let bridge = Bridge::new(
+            bridge_runtime_store.clone(),
+            bridge_runtime_store.clone(),
+            memory.clone(),
+            memory,
+            BridgeConfig::new("spawn-loop-bridge-only"),
+        );
+        let observer = spawn_core::observe::Observer::new(bridge_runtime_store.clone());
+        let runtime = crate::runtime::Runtime::recovered(bridge, observer, bridge_runtime_store)
+            .expect("bridge runtime");
+
+        let mut cp_fleet = fleet_over(None, std::path::Path::new("/tmp"));
+        cp_fleet.workspace_root = None;
+        cp_fleet.store = Some(Arc::clone(&cp_store));
+        cp_fleet.dispatch_mode = super::LoopDispatch::Enabled;
+        cp_fleet.supervision = super::LoopSupervision::Supervised;
+        cp_fleet.schedule =
+            Schedule::for_fleet(cp_fleet.role, cp_fleet.dispatch_mode, cp_fleet.supervision);
+
+        let mut bridge_fleet = fleet_over(runtime, std::path::Path::new("/tmp"));
+        bridge_fleet.role = super::LoopRole::BridgeOnly {};
+        bridge_fleet.store = Some(Arc::clone(&bridge_store));
+        bridge_fleet.dispatch_mode = super::LoopDispatch::Enabled;
+        bridge_fleet.supervision = super::LoopSupervision::Supervised;
+        bridge_fleet.schedule = Schedule::for_fleet(
+            bridge_fleet.role,
+            bridge_fleet.dispatch_mode,
+            bridge_fleet.supervision,
+        );
+
+        // Run both roles concurrently against the same PG schema across
+        // multiple passes to prove zero advisory-lock / bridge-shard conflict
+        // and strict responsibility partitioning.
+        let (cp_fleet, bridge_fleet) = std::thread::scope(|scope| {
+            let cp = scope.spawn(move || {
+                for _ in 0..3 {
+                    cp_fleet.pass().expect("control-plane pass");
+                }
+                cp_fleet
+            });
+            let br = scope.spawn(move || {
+                for _ in 0..3 {
+                    bridge_fleet.pass().expect("bridge-only pass");
+                }
+                bridge_fleet
+            });
+            (cp.join().unwrap(), br.join().unwrap())
+        });
+
+        // ControlPlaneOnly runs control-plane steps and never bridge/observer.
+        assert_eq!(cp_fleet.schedule.bridge.mark(), None);
+        assert_eq!(cp_fleet.schedule.observer.mark(), None);
+        assert!(cp_fleet.schedule.recovery.mark().is_some());
+        assert!(cp_fleet.schedule.dispatch.mark().is_some());
+        assert!(cp_fleet.schedule.automations.mark().is_some());
+        assert!(cp_fleet.schedule.residents.mark().is_some());
+        assert!(cp_fleet.schedule.alive.mark().is_some());
+        assert!(cp_fleet.node_undegrade_at.is_some());
+        assert!(cp_fleet.dead_letter_mark.is_some());
+
+        // BridgeOnly runs bridge + observer and never control-plane steps.
+        assert!(bridge_fleet.schedule.bridge.mark().is_some());
+        assert!(bridge_fleet.schedule.observer.mark().is_some());
+        assert_eq!(bridge_fleet.schedule.recovery.mark(), None);
+        assert_eq!(bridge_fleet.schedule.dispatch.mark(), None);
+        assert_eq!(bridge_fleet.schedule.automations.mark(), None);
+        assert_eq!(bridge_fleet.schedule.residents.mark(), None);
+        assert_eq!(bridge_fleet.schedule.alive.mark(), None);
+        assert_eq!(bridge_fleet.node_undegrade_at, None);
+        assert_eq!(bridge_fleet.dead_letter_mark, None);
+        assert_eq!(
+            bridge_fleet.schedule.earliest(),
+            None,
+            "disabled control-plane steps must not pin earliest() to Some(0)"
+        );
     }
 
     #[test]

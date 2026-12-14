@@ -61,7 +61,7 @@ mkdir "$servers/.d$hex_tail.Ab12Cd" "$servers/.e$hex_tail.Ef34Gh"; stale "$serve
 
 run() {
     env HOME="$work/home" SPAWN_ENV_FILE="$work/home/no-spawn.env" SPAWN_FLEET_TEST_DATABASE_URL= \
-        SPAWN_TEST_DATABASE_URL= SPAWN_DATABASE_URL= TMPDIR="$tmp" SPAWN_BACKUP_DIR="$backups" XDG_CACHE_HOME="$work/.cache" "$@" \
+        SPAWN_TEST_DATABASE_URL= SPAWN_DATABASE_URL= SPAWN_WORKSPACE_ROOT= TMPDIR="$tmp" SPAWN_BACKUP_DIR="$backups" XDG_CACHE_HOME="$work/.cache" "$@" \
         sh "$maintenance" >"$work/out" 2>&1
 }
 listing() { (cd "$1" && ls -A | LC_ALL=C sort | tr '\n' ' '); }
@@ -105,10 +105,52 @@ expect "bad keep count fails deleting nothing" "$st:$(listing "$backups" | grep 
 standin=$work/standin; mkdir -p "$standin"
 cp "$maintenance" "$(dirname "$maintenance")/disk.sh" "$standin/"
 printf '#!/bin/sh\necho "stand-in $*"\nexit "${STANDIN_STATUS:-0}"\n' >"$standin/vacuum-catalogs.sh"
-standin_run() { env HOME="$work/home" TMPDIR="$tmp" SPAWN_BACKUP_DIR="$backups" XDG_CACHE_HOME="$work/.cache" "$@" sh "$standin/maintenance.sh" >"$work/out" 2>&1; }
+standin_run() { env HOME="$work/home" SPAWN_WORKSPACE_ROOT= TMPDIR="$tmp" SPAWN_BACKUP_DIR="$backups" XDG_CACHE_HOME="$work/.cache" "$@" sh "$standin/maintenance.sh" >"$work/out" 2>&1; }
 st=0; standin_run SPAWN_MAINTENANCE_DRY_RUN=1 STANDIN_STATUS=3 || st=$?
 expect "catalog backoff (3) ok for both URLs" "$st:$(grep '^stand-in ' "$work/out" | tr '\n' ' ')" "0:stand-in --url-var SPAWN_FLEET_TEST_DATABASE_URL stand-in --url-var SPAWN_TEST_DATABASE_URL "
 st=0; standin_run SPAWN_MAINTENANCE_DRY_RUN=1 STANDIN_STATUS=2 || st=$?
 expect "catalog refusal (2) fails & names var" "$st:$(grep -c 'catalogs: the step failed or was refused for SPAWN_TEST_DATABASE_URL' "$work/out")" "1:1"
+
+# 5. Stale workspace archives & idle worker TTL cleanup
+ws_base=$work/data
+ws_root=$ws_base/ws
+mkdir -p "$ws_root/agent_worker_old/ro" "$ws_root/agent_worker_recent_file" \
+    "$ws_root/agent_worker_held" "$ws_root/agent_worker_fresh" \
+    "$ws_root/agent_resident_ops" "$ws_root/agent_supervisor" "$ws_root/.transcripts" \
+    "$ws_base/ws-archive-20261205/sub" "$ws_base/ws-archive-fresh" \
+    "$ws_base/archive/ws-20261201" "$ws_base/archive/ws-fresh"
+echo x >"$ws_root/agent_worker_old/ro/file"
+chmod a-w "$ws_root/agent_worker_old/ro"
+echo fresh >"$ws_root/agent_worker_recent_file/touch.txt"
+echo lock >"$ws_root/agent_worker_held/lock"
+ln -s "$elsewhere" "$ws_root/agent_worker_link"
+stale "$ws_root/agent_worker_old/ro/file" "$ws_root/agent_worker_old/ro" "$ws_root/agent_worker_old" \
+    "$ws_root/agent_worker_recent_file" "$ws_root/agent_worker_held/lock" "$ws_root/agent_worker_held" \
+    "$ws_root/agent_resident_ops" "$ws_root/agent_supervisor" "$ws_root/.transcripts" \
+    "$ws_root/agent_worker_link" "$ws_base/ws-archive-20261205/sub" "$ws_base/ws-archive-20261205" \
+    "$ws_base/archive/ws-20261201"
+( exec 3<"$ws_root/agent_worker_held/lock" && exec sleep 600 ) & ws_holder=$!
+holders="$holders $ws_holder"
+sleep 0.2
+
+bw=$(listing "$ws_root"); bp=$(listing "$ws_base"); ba=$(listing "$ws_base/archive")
+st=0; run SPAWN_WORKSPACE_ROOT="$ws_root" SPAWN_MAINTENANCE_DRY_RUN=1 || st=$?
+expect "workspace dry run finds 3 stale dirs & deletes nothing" \
+    "$st:$(grep -c '^maintenance: workspaces: would remove ' "$work/out"):$(listing "$ws_root")|$(listing "$ws_base")|$(listing "$ws_base/archive")" \
+    "0:3:$bw|$bp|$ba"
+
+st=0; run SPAWN_WORKSPACE_ROOT="$ws_root" SPAWN_MAINTENANCE_WORKSPACE_AGE_DAYS=bad || st=$?
+expect "bad workspace age fails deleting nothing" "$st:$(listing "$ws_root")" "1:$bw"
+
+st=0; run SPAWN_WORKSPACE_ROOT="$ws_root" || st=$?
+expect "workspace real run prunes only stale archives + idle worker" \
+    "$st:$(listing "$ws_root")|$(listing "$ws_base")|$(listing "$ws_base/archive")|$(listing "$elsewhere")" \
+    "0:.transcripts agent_resident_ops agent_supervisor agent_worker_fresh agent_worker_held agent_worker_link agent_worker_recent_file |archive ws ws-archive-fresh |ws-fresh |keep "
+expect "workspace held notice logged" "$(grep -c "workspaces: kept $ws_root/agent_worker_held" "$work/out")" "1"
+
+kill "$ws_holder" 2>/dev/null || true; wait "$ws_holder" 2>/dev/null || true; holders=""
+st=0; run SPAWN_WORKSPACE_ROOT="$ws_root" || st=$?
+expect "released worker dir pruned on next run" "$st:$(listing "$ws_root")" \
+    "0:.transcripts agent_resident_ops agent_supervisor agent_worker_fresh agent_worker_link agent_worker_recent_file "
 
 echo "maintenance: all cases pass"

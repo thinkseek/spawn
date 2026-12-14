@@ -159,9 +159,37 @@ create unique index if not exists spawn_events_control_judging_outcome
                           else kind #>> '{detail,record,type}' end))
     where session_id = 'session_control' and kind #>> '{detail,record,judging}' is not null;
 
--- An agent's latest checkpoint, read by the integrator before it judges.
+-- An agent's latest checkpoint or execution start, read by the integrator and
+-- archive cost placement: partial to the two event kinds queried by agent_id so
+-- high-rate worker telemetry stays out of the B-tree.
+do $$ begin
+    if exists (
+        select 1 from pg_index ix
+        join pg_class i on i.oid = ix.indexrelid
+        join pg_namespace n on n.oid = i.relnamespace
+       where n.nspname = current_schema()
+         and i.relname = 'spawn_events_agent_name'
+         and ix.indpred is null
+    ) then
+        drop index spawn_events_agent_name;
+    end if;
+end $$;
 create index if not exists spawn_events_agent_name
-    on spawn_events (agent_id, event_name, id);
+    on spawn_events (agent_id, event_name, id)
+    where event_name in ('artifact.committed', 'execution.started');
+
+-- Latest execution start per session ordered by recorded_at_ms (spawn_agent_runtime).
+create index if not exists spawn_events_session_started_time
+    on spawn_events (session_id, recorded_at_ms desc, execution_id desc)
+    where event_name = 'execution.started';
+
+-- Serve watermark's non-telemetry session frontier (watermark.rs SERVE_WATERMARK):
+-- guarantees an O(1) backward scan even during bursts of high-rate worker events.
+create index if not exists spawn_events_serve_session_watermark
+    on spawn_events (id desc)
+    where event_name not in ('agent.observed', 'model.usage', 'model.call',
+                             'tool.started', 'tool.completed', 'assistant.text',
+                             'thinking.text');
 
 -- The dashboard's reads (`spawn serve`; docs/view-architecture.md §8 has
 -- the plans). A session's judgements by time: when its current state began
@@ -196,9 +224,14 @@ create index if not exists spawn_events_session_execution_name
     on spawn_events (session_id, execution_id, event_name, id)
     where execution_id is not null;
 
-create index if not exists spawn_events_execution_started
-    on spawn_events (execution_id, id desc)
-    where event_name = 'execution.started' and execution_id is not null;
+-- Execution-scoped lifecycle lookups (cost coverage, cost reconciliation,
+-- execution start lookups): replaces both spawn_events_execution_started and
+-- spawn_events_coverage_execution with one partial index.
+drop index if exists spawn_events_execution_started;
+create index if not exists spawn_events_execution_lifecycle
+    on spawn_events (execution_id, event_name, id)
+    where execution_id is not null
+      and event_name in ('agent.observed', 'model.usage', 'execution.started', 'execution.ended');
 
 -- Fast job start -> job end correlation for `agent_open_jobs`.
 create index if not exists spawn_events_job_done
@@ -3230,6 +3263,11 @@ create table if not exists spawn_alerts (
 );
 
 create index if not exists spawn_alerts_time on spawn_alerts (fired_at_ms);
+create index if not exists spawn_alerts_open on spawn_alerts (kind, fired_at_ms, key)
+    where state = 'open';
+create index if not exists spawn_alerts_kind on spawn_alerts (kind, fired_at_ms, key);
+create index if not exists spawn_alerts_cleared_time on spawn_alerts (cleared_at_ms)
+    where cleared_at_ms is not null;
 
 -- The owner's judgement of an alert (objective 092, `spawn alert judge`):
 -- `right` (a real need, objective 148), `false`, `stale` or `duplicate`,
@@ -3295,7 +3333,9 @@ create index if not exists spawn_cost_messages_event on spawn_cost_messages (eve
 create index if not exists spawn_cost_messages_task on spawn_cost_messages (task_id, at_ms)
     where task_id is not null;
 create index if not exists spawn_cost_messages_execution on spawn_cost_messages (execution_id, at_ms);
-create index if not exists spawn_events_coverage_execution on spawn_events (execution_id) where event_name in ('agent.observed', 'model.usage') and execution_id is not null;
+create index if not exists spawn_cost_messages_unpriced on spawn_cost_messages (model)
+    where usd is null and rates is null;
+drop index if exists spawn_events_coverage_execution;
 
 -- One message's cost at `p_rates` (`{input, output, cache_write, cache_read}`,
 -- US dollars per million tokens): each count times its rate over a million,
@@ -3394,6 +3434,8 @@ create table if not exists spawn_cost_session_messages (
 );
 
 create index if not exists spawn_cost_session_messages_time on spawn_cost_session_messages (at_ms);
+create index if not exists spawn_cost_session_messages_unpriced
+    on spawn_cost_session_messages (model) where usd is null and rates is null;
 
 -- Each transcript file the sessions' count read, and how far: `file` is
 -- `<project>/<session>.jsonl`, `offset_bytes` the end of its last whole
@@ -11293,6 +11335,12 @@ create index if not exists spawn_remote_jobs_held
     on spawn_remote_jobs (node_id) where state in ('leased', 'result_pending');
 create index if not exists spawn_remote_jobs_judging
     on spawn_remote_jobs (judging_id) where judging_id is not null;
+create index if not exists spawn_remote_jobs_agent_finished
+    on spawn_remote_jobs (finished_at_ms)
+    where kind = 'agent' and finished_at_ms is not null;
+create index if not exists spawn_remote_jobs_task
+    on spawn_remote_jobs (task_id, enqueued_at_ms desc)
+    where task_id is not null;
 -- R2-5 (PR#400): one recovery successor per old job. A repeated
 -- `spawn_remote_job_recover` whose response was lost finds the canonical
 -- successor by this key and returns its id instead of inserting a second

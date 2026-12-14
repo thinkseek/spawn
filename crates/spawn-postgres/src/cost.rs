@@ -67,7 +67,9 @@ macro_rules! job_outcome_sql {
 
 const WINDOW: &str = concat!(
     "with m as materialized ( \
-       select c.*, ",
+       select c.execution_id, c.agent_id, c.mission_id, c.task_id, c.model, \
+              c.at_ms, c.message_id, c.usd, c.input_tokens, c.output_tokens, \
+              c.cache_write_tokens, c.cache_read_tokens, ",
     total_tokens_sql!(),
     " as total \
          from spawn_cost_messages c \
@@ -75,35 +77,45 @@ const WINDOW: &str = concat!(
           and ($3::bigint is null or c.mission_id = $3::bigint) \
      ), ",
     landings_cte_sql!(),
-    ", \
-     by_execution_model as ( \
-       select execution_id, model, sum(usd) as usd, ",
-    tokens_sum_sql!(),
-    " as tokens, \
+    ", by_execution_model as materialized ( \
+       select execution_id, model, max(agent_id) as agent_id, sum(usd) as usd, \
+              sum(input_tokens) as input_tokens, sum(output_tokens) as output_tokens, \
+              sum(cache_write_tokens) as cache_write_tokens, sum(cache_read_tokens) as cache_read_tokens, \
               coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens \
          from m group by execution_id, model \
      ), execution_models as ( \
        select execution_id, \
-              jsonb_agg(jsonb_build_object('model', model, 'usd', usd, 'tokens', tokens, \
+              jsonb_agg(jsonb_build_object('model', model, 'usd', usd, \
+                                           'tokens', jsonb_build_object('input', input_tokens, 'output', output_tokens, \
+                                                                        'cache_write', cache_write_tokens, 'cache_read', cache_read_tokens), \
                                            'unpriced_tokens', unpriced_tokens) \
                         order by usd desc nulls last, model) as models \
          from by_execution_model group by execution_id \
+     ), latest_exec_task as ( \
+       select distinct on (execution_id) execution_id, task_id \
+         from m where task_id is not null \
+        order by execution_id, at_ms desc, message_id \
+     ), totals as materialized ( \
+       select coalesce(sum(usd), 0) as usd, coalesce(sum(input_tokens), 0) as input_tokens, \
+              coalesce(sum(output_tokens), 0) as output_tokens, coalesce(sum(cache_write_tokens), 0) as cache_write_tokens, \
+              coalesce(sum(cache_read_tokens), 0) as cache_read_tokens, coalesce(sum(unpriced_tokens), 0) as unpriced_tokens \
+         from by_execution_model \
+     ), total_landed as materialized ( \
+       select coalesce(sum(landed), 0) as landed from landings \
      ) \
      select jsonb_build_object( \
-       'total', ",
-    total_json_sql!(),
-    ", \
+       'total', (select jsonb_build_object('usd', usd, 'tokens', jsonb_build_object('input', input_tokens, \
+                   'output', output_tokens, 'cache_write', cache_write_tokens, 'cache_read', cache_read_tokens), \
+                   'unpriced_tokens', unpriced_tokens) from totals), \
        'models', coalesce((select jsonb_agg(jsonb_build_object( \
                      'model', model, 'usd', usd, 'tokens', tokens, 'unpriced_tokens', unpriced_tokens) \
                      order by usd desc nulls last, model) \
                    from (select model, sum(usd) as usd, ",
     tokens_sum_sql!(),
-    " as tokens, \
-                                coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens \
-                           from m group by model) g), '[]'::jsonb), \
-       ",
-    landed_fields_sql!(),
-    ", \
+    " as tokens, coalesce(sum(unpriced_tokens), 0) as unpriced_tokens \
+                           from by_execution_model group by model) g), '[]'::jsonb), \
+       'landed', (select landed from total_landed), \
+       'usd_per_landing', (select t.usd / nullif(l.landed, 0) from totals t, total_landed l), \
        'missions', coalesce((select jsonb_agg(jsonb_build_object( \
                      'mission', g.mission_id, 'usd', g.usd, 'tokens', g.tokens, \
                      'unpriced_tokens', g.unpriced_tokens, 'landed', coalesce(l.landed, 0), \
@@ -111,40 +123,34 @@ const WINDOW: &str = concat!(
                      order by g.usd desc, g.unpriced_tokens desc, g.mission_id) \
                    from (select mission_id, coalesce(sum(usd), 0) as usd, ",
     tokens_sum_sql!(),
-    " as tokens, \
-                                coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens \
+    " as tokens, coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens \
                            from m where mission_id is not null group by mission_id) g \
                    left join landings l on l.mission_id = g.mission_id), '[]'::jsonb), \
        'tasks', coalesce((select jsonb_agg(jsonb_build_object( \
                      'task', task_id, 'mission', mission_id, 'usd', usd, 'tokens', tokens, \
                      'unpriced_tokens', unpriced_tokens) \
                      order by usd desc, unpriced_tokens desc, task_id) \
-                   from (select task_id, max(mission_id) as mission_id, coalesce(sum(usd), 0) as usd, \
-                                ",
+                   from (select task_id, max(mission_id) as mission_id, coalesce(sum(usd), 0) as usd, ",
     tokens_sum_sql!(),
-    " as tokens, \
-                                coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens \
+    " as tokens, coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens \
                            from m where task_id is not null group by task_id) g), '[]'::jsonb), \
        'agents', coalesce((select jsonb_agg(jsonb_build_object( \
                      'agent', agent_id, 'usd', usd, 'tokens', tokens, 'unpriced_tokens', unpriced_tokens) \
                      order by usd desc, unpriced_tokens desc, agent_id) \
                    from (select agent_id, coalesce(sum(usd), 0) as usd, ",
     tokens_sum_sql!(),
-    " as tokens, \
-                                coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens \
+    " as tokens, coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens \
                            from m group by agent_id) g), '[]'::jsonb), \
        'executions', coalesce((select jsonb_agg(jsonb_build_object( \
-                     'execution', g.execution_id, 'agent', g.agent_id, 'task', g.task_id, \
+                     'execution', g.execution_id, 'agent', g.agent_id, 'task', lt.task_id, \
                      'usd', g.usd, 'tokens', g.tokens, 'unpriced_tokens', g.unpriced_tokens, \
                      'models', coalesce(e.models, '[]'::jsonb)) \
                      order by g.usd desc, g.unpriced_tokens desc, g.execution_id) \
-                   from (select execution_id, max(agent_id) as agent_id, \
-                                (array_agg(task_id order by at_ms desc, message_id))[1] as task_id, \
-                                coalesce(sum(usd), 0) as usd, ",
+                   from (select execution_id, max(agent_id) as agent_id, coalesce(sum(usd), 0) as usd, ",
     tokens_sum_sql!(),
-    " as tokens, \
-                                coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens \
-                           from m group by execution_id) g \
+    " as tokens, coalesce(sum(unpriced_tokens), 0) as unpriced_tokens \
+                           from by_execution_model group by execution_id) g \
+                   left join latest_exec_task lt on lt.execution_id = g.execution_id \
                    left join execution_models e on e.execution_id = g.execution_id), '[]'::jsonb), \
        'counted_since_ms', (select min(at_ms) from spawn_cost_messages))"
 );
@@ -179,15 +185,32 @@ const COVERAGE: &str = concat!(
          from spawn_remote_jobs j left join spawn_node_state n on n.node_id = j.node_id \
         where j.kind = 'agent' and j.finished_at_ms >= $1 and j.finished_at_ms < $2 \
           and ($4::bigint is null or j.mission_id = $4::bigint) \
-     ), usage as materialized ( \
-       select c.execution_id, count(*) as messages, count(*) filter (where c.usd is null) as unpriced_messages, \
+     ), usage_by_model as materialized ( \
+       select c.execution_id, c.model, count(*) as messages, count(*) filter (where c.usd is null) as unpriced_messages, \
               coalesce(sum(c.usd), 0) as usd, coalesce(sum(c.input_tokens), 0) as input_tokens, \
               coalesce(sum(c.output_tokens), 0) as output_tokens, \
               coalesce(sum(c.cache_write_tokens), 0) as cache_write_tokens, \
               coalesce(sum(c.cache_read_tokens), 0) as cache_read_tokens, \
-              coalesce(sum((c.input_tokens + c.output_tokens + c.cache_write_tokens + c.cache_read_tokens)::numeric) filter (where c.usd is null), 0) as unpriced_tokens, \
-              coalesce(jsonb_agg(distinct c.model order by c.model), '[]'::jsonb) as reported_models \
-         from spawn_cost_messages c where c.execution_id in (select execution from jobs) group by c.execution_id \
+              coalesce(sum((c.input_tokens + c.output_tokens + c.cache_write_tokens + c.cache_read_tokens)::numeric) filter (where c.usd is null), 0) as unpriced_tokens \
+         from spawn_cost_messages c where c.execution_id in (select execution from jobs) group by c.execution_id, c.model \
+     ), distinct_pairs as materialized ( \
+       select distinct g.requested_model, u.model from jobs g join usage_by_model u on u.execution_id = g.execution where g.requested_model is not null \
+     ), pair_mismatch as materialized ( \
+       select requested_model, model, spawn_cost_model_mismatch(requested_model, model, null) as mismatch from distinct_pairs \
+     ), exec_mismatch as ( \
+       select g.execution, bool_or(pm.mismatch) as mismatch \
+         from jobs g join usage_by_model u on u.execution_id = g.execution \
+         join pair_mismatch pm on pm.requested_model = g.requested_model and pm.model = u.model \
+        where g.requested_model is not null group by g.execution \
+     ), usage as materialized ( \
+       select u.execution_id, sum(u.messages)::bigint as messages, sum(u.unpriced_messages)::bigint as unpriced_messages, \
+              coalesce(sum(u.usd), 0) as usd, coalesce(sum(u.input_tokens), 0)::bigint as input_tokens, \
+              coalesce(sum(u.output_tokens), 0)::bigint as output_tokens, \
+              coalesce(sum(u.cache_write_tokens), 0)::bigint as cache_write_tokens, \
+              coalesce(sum(u.cache_read_tokens), 0)::bigint as cache_read_tokens, \
+              coalesce(sum(u.unpriced_tokens), 0) as unpriced_tokens, \
+              coalesce(jsonb_agg(u.model order by u.model), '[]'::jsonb) as reported_models \
+         from usage_by_model u group by u.execution_id \
      ), observed as materialized ( \
        select e.execution_id, \
               bool_or(e.event_name = 'model.usage' or (e.event_name = 'agent.observed' and e.kind -> 'detail' ->> 'fidelity' = 'session_enriched')) as source_reading \
@@ -204,42 +227,48 @@ const COVERAGE: &str = concat!(
                    when o.execution_id is null then 'no_execution' \
                    when not coalesce(o.source_reading, false) then 'unsupported' \
                    when g.outcome in ('failed', 'cancelled', 'fallback_local') then 'failed' \
-                   else 'unknown' end as reason \
-         from jobs g left join usage u on u.execution_id = g.execution left join observed o on o.execution_id = g.execution \
-     ), classified as ( \
+                   else 'unknown' end as reason, em.mismatch as exec_mismatch_flag \
+         from jobs g left join usage u on u.execution_id = g.execution \
+         left join observed o on o.execution_id = g.execution left join exec_mismatch em on em.execution = g.execution \
+     ), classified as materialized ( \
        select r.*, \
               case when r.messages > 0 and r.unpriced_messages = 0 then 'collected' \
                    when r.messages > 0 then 'collected_unpriced' \
                    when r.reason = 'failed' then 'collection_failed' \
                    else 'not_provided' end as coverage, \
-              case when r.requested_model is null then null \
-                   else exists (select 1 from jsonb_array_elements_text(r.reported_models) as m \
-                                 where spawn_cost_model_mismatch(r.requested_model, m, null)) end as model_mismatch \
+              case when r.requested_model is null then null else coalesce(r.exec_mismatch_flag, false) end as model_mismatch \
          from rows r \
+     ), counts as ( \
+       select count(*) as total, \
+              count(*) filter (where coverage = 'collected') as collected, \
+              count(*) filter (where coverage = 'collected_unpriced') as collected_unpriced, \
+              count(*) filter (where coverage = 'not_provided') as not_provided, \
+              count(*) filter (where coverage = 'collection_failed') as collection_failed, \
+              count(*) filter (where messages > 0) as with_usage, \
+              count(*) filter (where messages = 0) as missing, \
+              count(*) filter (where unpriced_messages > 0) as unpriced, \
+              count(*) filter (where model_mismatch) as model_mismatch, \
+              count(*) filter (where attempts > 1) as retried, \
+              count(*) filter (where reason = 'unsupported') as r_unsupported, \
+              count(*) filter (where reason = 'unknown') as r_unknown, \
+              count(*) filter (where reason = 'no_execution') as r_no_execution, \
+              count(*) filter (where reason = 'failed') as r_failed, \
+              count(*) filter (where outcome = 'completed') as o_completed, \
+              count(*) filter (where outcome = 'failed') as o_failed, \
+              count(*) filter (where outcome = 'cancelled') as o_cancelled, \
+              count(*) filter (where outcome = 'fallback_local') as o_fallback_local \
+         from classified \
      ) \
      select jsonb_build_object( \
-       'total', (select count(*) from classified), \
-       'collected', (select count(*) from classified where coverage = 'collected'), \
-       'collected_unpriced', (select count(*) from classified where coverage = 'collected_unpriced'), \
-       'not_provided', (select count(*) from classified where coverage = 'not_provided'), \
-       'collection_failed', (select count(*) from classified where coverage = 'collection_failed'), \
-       'with_usage', (select count(*) from classified where messages > 0), \
-       'missing', (select count(*) from classified where messages = 0), \
-       'unpriced', (select count(*) from classified where unpriced_messages > 0), \
-       'model_mismatch', (select count(*) from classified where model_mismatch), \
-       'retried', (select count(*) from classified where attempts > 1), \
-       'reasons', jsonb_build_object( \
-           'unsupported', (select count(*) from classified where reason = 'unsupported'), \
-           'unknown', (select count(*) from classified where reason = 'unknown'), \
-           'no_execution', (select count(*) from classified where reason = 'no_execution'), \
-           'failed', (select count(*) from classified where reason = 'failed')), \
-       'outcomes', jsonb_build_object( \
-           'completed', (select count(*) from classified where outcome = 'completed'), \
-           'failed', (select count(*) from classified where outcome = 'failed'), \
-           'cancelled', (select count(*) from classified where outcome = 'cancelled'), \
-           'fallback_local', (select count(*) from classified where outcome = 'fallback_local')), \
-       'listed', (select count(*) from (select 1 from classified limit $3) l), \
-       'truncated', (select count(*) from classified) > $3, \
+       'total', s.total, 'collected', s.collected, 'collected_unpriced', s.collected_unpriced, \
+       'not_provided', s.not_provided, 'collection_failed', s.collection_failed, \
+       'with_usage', s.with_usage, 'missing', s.missing, 'unpriced', s.unpriced, \
+       'model_mismatch', s.model_mismatch, 'retried', s.retried, \
+       'reasons', jsonb_build_object('unsupported', s.r_unsupported, 'unknown', s.r_unknown, \
+           'no_execution', s.r_no_execution, 'failed', s.r_failed), \
+       'outcomes', jsonb_build_object('completed', s.o_completed, 'failed', s.o_failed, \
+           'cancelled', s.o_cancelled, 'fallback_local', s.o_fallback_local), \
+       'listed', least(s.total, greatest($3::bigint, 0)), 'truncated', s.total > $3::bigint, \
        'executions', coalesce((select jsonb_agg(jsonb_build_object( \
              'execution', c.execution, 'job', c.job, 'node', c.node, 'node_version', c.node_version, \
              'engine', c.engine, 'requested_model', c.requested_model, 'reported_models', c.reported_models, \
@@ -252,7 +281,7 @@ const COVERAGE: &str = concat!(
              'unpriced_tokens', c.unpriced_tokens, \
              'estimate_usd', case when c.messages > 0 then coalesce(c.usd, 0) end) \
              order by c.ended_at_ms desc, c.execution desc) \
-           from (select * from classified order by ended_at_ms desc, execution desc limit $3) c), '[]'::jsonb))"
+           from (select * from classified order by ended_at_ms desc, execution desc limit $3) c), '[]'::jsonb)) from counts s"
 );
 
 const COVERAGE_ROWS: i64 = 500;
@@ -330,7 +359,10 @@ const RECONCILIATION: &str = concat!(
        select coalesce($3::bigint, (select coalesce(max(id), 0) from spawn_events)) as event_id, \
               coalesce($4::bigint, (extract(epoch from clock_timestamp()) * 1000)::bigint) as as_of_ms \
      ), msgs as materialized ( \
-       select c.*, ",
+       select c.execution_id, c.agent_id, c.task_id, c.mission_id, c.at_ms, c.message_id, \
+              c.usage_source, c.model, c.requested_model, c.attested_model, \
+              c.attestation_kind, c.attestation_ref, c.usd, \
+              c.input_tokens, c.output_tokens, c.cache_write_tokens, c.cache_read_tokens, ",
     total_tokens_sql!(),
     " as total_tokens \
          from spawn_cost_messages c \
@@ -357,6 +389,20 @@ const RECONCILIATION: &str = concat!(
                    and coalesce(j.finished_at_ms, j.enqueued_at_ms) < $2::bigint)) \
           and ($4::bigint is null or j.enqueued_at_ms <= $4::bigint) \
           and ($8::bigint is null or j.mission_id = $8::bigint) \
+     ), distinct_triples as materialized ( \
+       select distinct requested_model, model, attested_model from msgs \
+     ), msg_triples as materialized ( \
+       select requested_model, model, attested_model, \
+              spawn_cost_model_mismatch(requested_model, model, attested_model) as mismatch \
+         from distinct_triples \
+     ), exec_mismatch as ( \
+       select c.execution_id, bool_or(t.mismatch) as msg_mismatch \
+         from (select distinct execution_id, requested_model, model, attested_model from msgs) c \
+         join msg_triples t \
+           on t.requested_model is not distinct from c.requested_model \
+          and t.model is not distinct from c.model \
+          and t.attested_model is not distinct from c.attested_model \
+        group by c.execution_id \
      ), exec_msgs as materialized ( \
        select c.execution_id, max(c.agent_id) as agent_id, \
               (array_agg(c.task_id order by c.at_ms desc, c.message_id) filter (where c.task_id is not null))[1] as task_id, \
@@ -373,22 +419,16 @@ const RECONCILIATION: &str = concat!(
               (array_agg(c.attested_model order by c.at_ms desc, c.message_id) filter (where c.attested_model is not null))[1] as attested_model, \
               (array_agg(c.attestation_kind order by c.at_ms desc, c.message_id) filter (where c.attested_model is not null))[1] as attestation_kind, \
               (array_agg(c.attestation_ref order by c.at_ms desc, c.message_id) filter (where c.attested_model is not null))[1] as attestation_ref, \
-              bool_or(spawn_cost_model_mismatch(c.requested_model, c.model, c.attested_model)) as msg_mismatch, \
+              coalesce(max(em.msg_mismatch::int), 0) = 1 as msg_mismatch, \
               coalesce(jsonb_agg(distinct c.usage_source order by c.usage_source), '[]'::jsonb) as usage_sources, \
               min(c.at_ms) as earliest_at_ms, max(c.at_ms) as latest_at_ms \
-         from msgs c group by c.execution_id \
+         from msgs c left join exec_mismatch em on em.execution_id = c.execution_id group by c.execution_id \
      ), all_execs as materialized ( \
        select execution_id from exec_msgs union select execution_id from jobs \
-     ), ev as materialized ( \
+     ), ev_core as ( \
        select e.execution_id, max(e.agent_id) as agent_id, min(e.recorded_at_ms) as first_event_at_ms, \
               bool_or(e.event_name in ('agent.observed', 'model.usage')) as has_obs, \
               bool_or(e.event_name = 'model.usage' or (e.event_name = 'agent.observed' and e.kind -> 'detail' ->> 'fidelity' = 'session_enriched')) as source_reading, \
-              (array_agg(nullif(btrim(e.kind -> 'detail' -> 'metadata' ->> 'reported_model'), '') order by e.id desc) \
-               filter (where e.event_name = 'agent.observed' and e.kind -> 'detail' ->> 'event_kind' = 'usage_report' \
-                         and nullif(btrim(e.kind -> 'detail' -> 'metadata' ->> 'reported_model'), '') is not null))[1] as report_reported_model, \
-              (array_agg(nullif(btrim(e.kind -> 'detail' -> 'metadata' ->> 'reason'), '') order by e.id desc) \
-               filter (where e.event_name = 'agent.observed' and e.kind -> 'detail' ->> 'event_kind' = 'usage_report' \
-                         and nullif(btrim(e.kind -> 'detail' -> 'metadata' ->> 'reason'), '') is not null))[1] as report_reason, \
               bool_or((e.event_name = 'execution.ended' \
                        and (e.kind -> 'detail' ->> 'cause' = 'lost' \
                             or coalesce(e.kind -> 'detail' ->> 'evidence', '') ~* '(timeout|timed_out|uncertain)')) \
@@ -398,7 +438,27 @@ const RECONCILIATION: &str = concat!(
                                or coalesce(e.kind -> 'detail' -> 'metadata' ->> 'fault', '') in ('request_timeout')))) as event_timeout \
          from spawn_events e \
         where e.execution_id in (select execution_id from all_execs) \
+          and e.event_name in ('agent.observed', 'model.usage', 'execution.started', 'execution.ended') \
           and ($3::bigint is null or e.id <= $3::bigint) group by e.execution_id \
+     ), ev_reports_raw as materialized ( \
+       select e.execution_id, e.id, \
+              nullif(btrim(e.kind -> 'detail' -> 'metadata' ->> 'reported_model'), '') as reported_model, \
+              nullif(btrim(e.kind -> 'detail' -> 'metadata' ->> 'reason'), '') as reason \
+         from spawn_events e \
+        where e.execution_id in (select execution_id from all_execs) \
+          and e.event_name = 'agent.observed' and e.kind -> 'detail' ->> 'event_kind' = 'usage_report' \
+          and ($3::bigint is null or e.id <= $3::bigint) \
+     ), ev_reported_model as ( \
+       select distinct on (execution_id) execution_id, reported_model as report_reported_model \
+         from ev_reports_raw where reported_model is not null order by execution_id, id desc \
+     ), ev_report_reason as ( \
+       select distinct on (execution_id) execution_id, reason as report_reason \
+         from ev_reports_raw where reason is not null order by execution_id, id desc \
+     ), ev as materialized ( \
+       select c.execution_id, c.agent_id, c.first_event_at_ms, c.has_obs, c.source_reading, \
+              rm.report_reported_model, rr.report_reason, c.event_timeout \
+         from ev_core c left join ev_reported_model rm on rm.execution_id = c.execution_id \
+         left join ev_report_reason rr on rr.execution_id = c.execution_id \
      ), bills_raw as materialized ( \
        select b.*, \
               case when b.currency = 'USD' then 1::numeric \

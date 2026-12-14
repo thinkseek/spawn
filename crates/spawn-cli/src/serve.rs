@@ -9270,11 +9270,12 @@ fn retain_active_alerts(value: &mut Value) {
 fn alerts(query: &str) -> Result<Value, String> {
     let store = open_store()?;
     let since = alerts_since(query)?;
-    let mut rows = crate::alerts::window(&store, since.as_deref())?;
     if flag_param(query, "active") {
+        let mut rows = crate::alerts::active_window(&store, since.as_deref())?;
         retain_active_alerts(&mut rows);
+        return Ok(rows);
     }
-    Ok(rows)
+    crate::alerts::window(&store, since.as_deref())
 }
 
 /// `/api/alerts`' span: `?since=`, or its alias `?window=` (both at once,

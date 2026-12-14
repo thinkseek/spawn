@@ -685,7 +685,7 @@ const HUMAN_FUNCTIONS: [&str; 12] = [
 ];
 
 /// The functions granted to a database's reader login (schema.sql).
-const READER_FUNCTIONS: [&str; 17] = [
+const READER_FUNCTIONS: [&str; 18] = [
     "spawn_command_message(bigint,text,jsonb,text,boolean,bigint,bigint,bigint,bigint,bigint) \
     EXECUTE",
     "spawn_commit_now(text) EXECUTE",
@@ -709,6 +709,7 @@ const READER_FUNCTIONS: [&str; 17] = [
     "spawn_task_may_reassign(bigint) EXECUTE",
     // The board shows what a task ran on (its served and launch models).
     "spawn_task_models(bigint) EXECUTE",
+    "spawn_task_models_bulk(bigint[]) EXECUTE",
     // The board names the job a delivered task waits on now: the end of
     // that delivery's recovery chain.
     "spawn_task_remote_job(bigint) EXECUTE",
@@ -754,7 +755,7 @@ fn relations_shown_to_the_reader(client: &mut Client) -> Vec<String> {
 }
 
 /// The functions granted to a database's supervisor login (schema.sql).
-const SUPERVISOR_FUNCTIONS: [&str; 22] = [
+const SUPERVISOR_FUNCTIONS: [&str; 23] = [
     "spawn_commit_now(text) EXECUTE",
     "spawn_commit_now_rows(text) EXECUTE",
     "spawn_cost_task_conflict(bigint) EXECUTE",
@@ -772,6 +773,7 @@ const SUPERVISOR_FUNCTIONS: [&str; 22] = [
     "spawn_task_contract(text) EXECUTE",
     "spawn_task_degrade(bigint,text,text,bigint,text) EXECUTE",
     "spawn_task_models(bigint) EXECUTE",
+    "spawn_task_models_bulk(bigint[]) EXECUTE",
     "spawn_task_reassign(bigint,text) EXECUTE",
     "spawn_task_reroute(bigint,text,integer,integer) EXECUTE",
     "spawn_task_restart(bigint,text) EXECUTE",

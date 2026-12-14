@@ -40,6 +40,19 @@ pub(crate) fn window(store: &PostgresStore, since: Option<&str>) -> Result<Value
     Ok(rows)
 }
 
+/// Active-only slice of [`window`] for `/api/alerts?active=1` and `/api/home`:
+/// fetches open alerts and notices in window (skipping cleared history in SQL)
+/// and runs the same notice fold.
+pub(crate) fn active_window(store: &PostgresStore, since: Option<&str>) -> Result<Value, String> {
+    let span = window_ms(since)?;
+    let now = store.now_ms().map_err(|error| error.to_string())?;
+    let mut rows = store
+        .active_alerts(now.saturating_sub(span))
+        .map_err(|error| error.to_string())?;
+    notices::fold(&mut rows);
+    Ok(rows)
+}
+
 /// `spawn alerts --once` in text (objective 166), in the window's order:
 /// each open and cleared alert's [`line`], and of the notices each
 /// subject's newest only ([`notices::current`]), with " · N earlier" after
