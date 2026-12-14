@@ -436,7 +436,7 @@ pub(crate) const ALERTS: &str = "select coalesce(jsonb_agg(jsonb_build_object( \
     'cleared_evidence', a.cleared_evidence, 'text', a.text, 'verdict', a.verdict, 'judged_at_ms', a.judged_at_ms, \
     'outcome', case when a.verdict is not null then a.verdict when a.state = 'cleared' then 'cleared' end, \
     'scored_at_ms', (select s.scored_at_ms from spawn_alert_scores s where s.key = a.key)) order by a.fired_at_ms, a.key), '[]'::jsonb) \
-    from spawn_alerts a where a.state = 'open' or a.fired_at_ms >= $1 or $1 <= 0 or a.cleared_at_ms >= $1";
+    from spawn_alerts a where a.state = 'open' or a.fired_at_ms >= $1::bigint or $1::bigint <= 0::bigint or a.cleared_at_ms >= $1::bigint";
 
 pub(crate) const ACTIVE_ALERTS: &str = "select coalesce(jsonb_agg(jsonb_build_object( \
     'key', a.key, 'kind', a.kind, 'subject', a.subject, 'state', a.state, \
@@ -445,7 +445,7 @@ pub(crate) const ACTIVE_ALERTS: &str = "select coalesce(jsonb_agg(jsonb_build_ob
     'cleared_evidence', a.cleared_evidence, 'text', a.text, 'verdict', a.verdict, 'judged_at_ms', a.judged_at_ms, \
     'outcome', case when a.verdict is not null then a.verdict when a.state = 'cleared' then 'cleared' end, \
     'scored_at_ms', (select s.scored_at_ms from spawn_alert_scores s where s.key = a.key)) order by a.fired_at_ms, a.key), '[]'::jsonb) \
-    from spawn_alerts a where a.state = 'open' or (a.state <> 'cleared' and ($1 <= 0 or a.fired_at_ms >= $1))";
+    from spawn_alerts a where a.state = 'open' or (a.state <> 'cleared' and ($1::bigint <= 0::bigint or a.fired_at_ms >= $1::bigint))";
 
 pub(crate) const NEEDS_JUDGED: &str = "select jsonb_build_object( \
     'fired', count(*), 'judged', count(a.verdict), 'right', count(*) filter (where a.verdict = 'right')) \
