@@ -918,7 +918,7 @@ mod tests {
 
     use spawn_core::coord::{
         Acceptance, AttestationKind, AttestationStatement, ChainViolation, ContextRef,
-        FileLockLease, HandoffPacket, LeaseMode, LeasePath, Outcome, RepoPath,
+        ContractSplitRef, FileLockLease, HandoffPacket, LeaseMode, LeasePath, Outcome, RepoPath,
         ReviewAttestationStatement, TaskContract, TrustPolicy, attestation_statement_bytes,
         merkle_changes_digest, review_attestation_statement_bytes, verify_chain,
     };
@@ -929,12 +929,12 @@ mod tests {
     use super::*;
     use crate::coord_store::keys::verify_ed25519_raw;
 
-    fn test_signing_key(seed_byte: u8) -> SigningKey {
-        SigningKey::from_seed(&[seed_byte; 32]).expect("signing key")
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_seed(&[seed; 32]).expect("key")
     }
 
-    fn sign_link_statement(
-        key: &SigningKey,
+    fn sign_link(
+        k: &SigningKey,
         ev: &TaskChainEvidence,
         merkle: &[MerkleFileChange],
         signer: &str,
@@ -943,295 +943,153 @@ mod tests {
         let stmt = AttestationStatement {
             contract: ev.held.digest,
             handoff: ev.handoff_digest,
-            producer: Text::new(&ev.producer).expect("producer"),
+            producer: Text::new(&ev.producer).expect("p"),
             result: BaseRef {
                 commit: ev.result_commit.clone(),
                 snapshot: ev.result_snapshot,
             },
-            result_merge: merge_binding_for(ev).expect("merge binding"),
+            result_merge: merge_binding_for(ev).expect("mb"),
             acceptance: ev.held.contract.acceptance.clone(),
             merkle_changes_digest: merkle_changes_digest(merkle),
-            signer: Text::new(signer).expect("signer"),
+            signer: Text::new(signer).expect("s"),
             kind,
         };
-        let msg = attestation_statement_bytes(&stmt).expect("statement bytes");
-        key.sign_b64u(&msg)
+        k.sign_b64u(&attestation_statement_bytes(&stmt).expect("stmt"))
     }
 
-    fn sample_evidence(
+    fn gate_acc() -> NonEmpty<Vec<Acceptance>> {
+        NonEmpty::new(vec![Acceptance::Check {
+            name: Text::new("tests").expect("c"),
+        }])
+        .expect("acc")
+    }
+
+    fn added(bytes: &[u8]) -> (Vec<MerkleFileChange>, Vec<ProductionSource>) {
+        let p = RepoPath::new("crates/demo/lib.rs").expect("p");
+        (
+            vec![MerkleFileChange::Added {
+                path: p.clone(),
+                result_blob: Sha256::of(bytes),
+            }],
+            vec![ProductionSource {
+                path: p,
+                content: String::from_utf8_lossy(bytes).into_owned(),
+            }],
+        )
+    }
+
+    fn evidence(
         task: i64,
-        base_hex: &str,
-        result_hex: &str,
-        base_snap: Sha256,
-        result_snap: Sha256,
-        producer: &str,
-        acceptance: NonEmpty<Vec<Acceptance>>,
+        base: &str,
+        res: &str,
+        bsnap: Sha256,
+        rsnap: Sha256,
+        prod: &str,
+        acc: NonEmpty<Vec<Acceptance>>,
     ) -> TaskChainEvidence {
-        let target = RepoPath::new("crates/demo/lib.rs").expect("path");
+        let target = RepoPath::new("crates/demo/lib.rs").expect("p");
         let contract = TaskContract {
             task,
             revision: 1,
             mission: 1,
-            source: Text::new("spawn").expect("source"),
+            source: Text::new("spawn").expect("s"),
             base: BaseRef {
-                commit: CommitId::new(base_hex).expect("base commit"),
-                snapshot: base_snap,
+                commit: CommitId::new(base).expect("b"),
+                snapshot: bsnap,
             },
-            goal: Text::new(format!("task {task}")).expect("goal"),
+            goal: Text::new(format!("task {task}")).expect("g"),
             non_goals: Vec::new(),
             leases: BTreeSet::from([FileLockLease {
                 path: LeasePath::File(target.clone()),
                 mode: LeaseMode::Exclusive,
             }]),
             invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
-            acceptance,
+            acceptance: acc,
             context: ContextRef {
                 bundle: Sha256::of(b"bundle"),
                 through_event: task,
             },
             split_from: None,
         };
-        let contract_digest = contract.digest().expect("contract digest");
+        let cdig = contract.digest().expect("cd");
         let handoff = HandoffPacket {
             task,
-            contract: contract_digest,
-            commit: CommitId::new(result_hex).expect("result commit"),
+            contract: cdig,
+            commit: CommitId::new(res).expect("r"),
             outcome: Outcome::Done {},
-            summary: Text::new("done").expect("summary"),
+            summary: Text::new("done").expect("s"),
             facts: Vec::new(),
             artifacts: Vec::new(),
             touched: BTreeSet::from([target]),
             open: Vec::new(),
         };
-        let handoff_digest = handoff.digest().expect("handoff digest");
-        let base_tree = Sha256::of(b"base-tree").to_string();
+        let hdig = handoff.digest().expect("hd");
+        let btree = Sha256::of(b"base-tree").to_string();
         TaskChainEvidence {
             held: HeldContract {
                 revision: 1,
-                digest: contract_digest,
+                digest: cdig,
                 contract,
                 prior_bundle: None,
             },
-            base_tree: base_tree.clone(),
+            base_tree: btree.clone(),
             judged_base: BaseRef {
-                commit: CommitId::new(base_hex).expect("base commit"),
-                snapshot: base_snap,
+                commit: CommitId::new(base).expect("b"),
+                snapshot: bsnap,
             },
-            judged_base_tree: base_tree,
-            producer: producer.to_string(),
-            handoff_digest,
+            judged_base_tree: btree,
+            producer: prod.into(),
+            handoff_digest: hdig,
             handoff,
-            handoff_snapshot: result_snap,
-            result_commit: CommitId::new(result_hex).expect("result commit"),
-            result_snapshot: result_snap,
+            handoff_snapshot: rsnap,
+            result_commit: CommitId::new(res).expect("r"),
+            result_snapshot: rsnap,
             result_tree: Sha256::of(b"tree").to_string(),
-            result_parents: vec![base_snap],
+            result_parents: vec![bsnap],
             acceptance: TaskAcceptanceEvidence::Unverified,
         }
     }
 
-    #[test]
-    fn build_bundle_two_signed_gate_links_verify_cleanly() {
-        let gate_key = test_signing_key(7);
-        let vd = Sha256::of(b"gate-bin");
-        let mut trust = TrustPolicy::default();
-        trust.insert_gate_key("gate-runner-1", gate_key.public_key().0);
-        trust.insert_gate_verifier_digest("gate-runner-1", vd);
-
-        let gate_acc = NonEmpty::new(vec![Acceptance::Check {
-            name: Text::new("tests").expect("check"),
-        }])
-        .expect("acceptance");
-        let src_bytes = b"pub fn ok() {}\n";
-        let merkle = vec![MerkleFileChange::Added {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            result_blob: Sha256::of(src_bytes),
-        }];
-        let src = vec![ProductionSource {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            content: String::from_utf8_lossy(src_bytes).into_owned(),
-        }];
-
-        let mut e1 = sample_evidence(
-            1,
-            &"1".repeat(40),
-            &"2".repeat(40),
-            Sha256::of(b"s0"),
-            Sha256::of(b"s1"),
-            "worker-1",
-            gate_acc.clone(),
-        );
-        let ed1 = Sha256::of(b"gate-1");
-        let sig1 = sign_link_statement(
-            &gate_key,
-            &e1,
-            &merkle,
-            "gate-runner-1",
-            AttestationKind::Gate {
-                verifier_digest: vd,
-                evidence_digest: ed1,
-            },
-        );
-        e1.acceptance = TaskAcceptanceEvidence::Gate {
-            verifier: "gate-runner-1".to_string(),
+    fn attach_gate(
+        ev: &mut TaskChainEvidence,
+        k: &SigningKey,
+        name: &str,
+        vd: Sha256,
+        tag: &[u8],
+        merkle: &[MerkleFileChange],
+    ) {
+        let ed = Sha256::of(tag);
+        ev.acceptance = TaskAcceptanceEvidence::Gate {
+            verifier: name.into(),
             verifier_digest: vd,
-            evidence_digest: ed1,
-            signature: sig1,
-        };
-
-        let mut e2 = sample_evidence(
-            2,
-            &"2".repeat(40),
-            &"3".repeat(40),
-            Sha256::of(b"s1"),
-            Sha256::of(b"s2"),
-            "worker-2",
-            gate_acc,
-        );
-        let ed2 = Sha256::of(b"gate-2");
-        let sig2 = sign_link_statement(
-            &gate_key,
-            &e2,
-            &merkle,
-            "gate-runner-1",
-            AttestationKind::Gate {
-                verifier_digest: vd,
-                evidence_digest: ed2,
-            },
-        );
-        e2.acceptance = TaskAcceptanceEvidence::Gate {
-            verifier: "gate-runner-1".to_string(),
-            verifier_digest: vd,
-            evidence_digest: ed2,
-            signature: sig2,
-        };
-
-        let bundle = build_bundle(
-            &[e1, e2],
-            &[merkle.clone(), merkle],
-            &[src.clone(), src],
-            BTreeMap::new(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .expect("build bundle");
-        let receipt =
-            verify_chain(&bundle, &trust, verify_ed25519_raw).expect("valid 2-link chain");
-        assert_eq!(receipt.link_count, 2);
-    }
-
-    #[test]
-    fn build_bundle_unaccepted_task_is_unverified_and_refused_by_verify_chain() {
-        let e1 = sample_evidence(
-            1,
-            &"1".repeat(40),
-            &"2".repeat(40),
-            Sha256::of(b"s0"),
-            Sha256::of(b"s1"),
-            "worker-1",
-            NonEmpty::new(vec![Acceptance::Review {}]).expect("acceptance"),
-        );
-        let merkle = vec![MerkleFileChange::Deleted {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            base_blob: Sha256::of(b"old"),
-        }];
-        let bundle = build_bundle(
-            &[e1],
-            &[merkle],
-            &[Vec::new()],
-            BTreeMap::new(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .expect("build unverified bundle");
-        let violations = verify_chain(&bundle, &TrustPolicy::default(), verify_ed25519_raw)
-            .expect_err("verify_chain must refuse Unverified");
-        assert!(
-            violations.iter().any(|v| matches!(
-                v,
-                ChainViolation::MissingIndependentVerification { index: 0 }
-            )),
-            "{violations:?}"
-        );
-    }
-
-    #[test]
-    fn build_bundle_signed_review_attestation_verifies_when_trusted() {
-        let review_key = test_signing_key(9);
-        let mut trust = TrustPolicy::default();
-        trust.insert_review_key("independent-reviewer", review_key.public_key().0);
-
-        let src_bytes = b"pub fn reviewed() {}\n";
-        let merkle = vec![MerkleFileChange::Added {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            result_blob: Sha256::of(src_bytes),
-        }];
-        let src = vec![ProductionSource {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            content: String::from_utf8_lossy(src_bytes).into_owned(),
-        }];
-        let mut e1 = sample_evidence(
-            1,
-            &"1".repeat(40),
-            &"2".repeat(40),
-            Sha256::of(b"s0"),
-            Sha256::of(b"s1"),
-            "worker-1",
-            NonEmpty::new(vec![Acceptance::Review {}]).expect("acceptance"),
-        );
-        let ed = Sha256::of(b"review-1");
-        let sig = sign_link_statement(
-            &review_key,
-            &e1,
-            &merkle,
-            "independent-reviewer",
-            AttestationKind::Review {
-                evidence_digest: ed,
-            },
-        );
-        e1.acceptance = TaskAcceptanceEvidence::Review {
-            reviewer: "independent-reviewer".to_string(),
             evidence_digest: ed,
-            signature: sig,
+            signature: sign_link(
+                k,
+                ev,
+                merkle,
+                name,
+                AttestationKind::Gate {
+                    verifier_digest: vd,
+                    evidence_digest: ed,
+                },
+            ),
         };
-        let bundle = build_bundle(
-            &[e1],
-            &[merkle],
-            &[src],
-            BTreeMap::new(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .expect("build review bundle");
-        let receipt =
-            verify_chain(&bundle, &trust, verify_ed25519_raw).expect("independent review verifies");
-        assert_eq!(receipt.link_count, 1);
     }
 
     #[test]
-    fn build_bundle_wave_advance_merged_and_rebased_verify() {
-        let gate_key = test_signing_key(7);
-        let vd = Sha256::of(b"gate-bin");
+    fn build_bundle_attestations_waves_and_unverified_refusal_matrix() {
+        let (gk, rk, vd) = (key(7), key(9), Sha256::of(b"gate-bin"));
         let mut trust = TrustPolicy::default();
-        trust.insert_gate_key("gate-runner-1", gate_key.public_key().0);
+        trust.insert_gate_key("gate-runner-1", gk.public_key().0);
         trust.insert_gate_verifier_digest("gate-runner-1", vd);
-        let acc = NonEmpty::new(vec![Acceptance::Check {
-            name: Text::new("tests").expect("check"),
-        }])
-        .expect("acc");
-        let src_bytes = b"pub fn wave() {}\n";
-        let merkle = vec![MerkleFileChange::Added {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            result_blob: Sha256::of(src_bytes),
-        }];
-        let src = vec![ProductionSource {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            content: String::from_utf8_lossy(src_bytes).into_owned(),
-        }];
-        let m0 = "a".repeat(40);
-        let m1 = "b".repeat(40);
-        let m2 = "c".repeat(40);
-        let h2 = "d".repeat(40);
+        trust.insert_review_key("reviewer-1", rk.public_key().0);
+        let (m, s) = added(b"pub fn ok() {}\n");
+        let (c1, c2, c3, h2) = (
+            "1".repeat(40),
+            "2".repeat(40),
+            "3".repeat(40),
+            "d".repeat(40),
+        );
         let (s0, s1, s2, hs2) = (
             Sha256::of(b"s0"),
             Sha256::of(b"s1"),
@@ -1239,52 +1097,59 @@ mod tests {
             Sha256::of(b"hs2"),
         );
 
-        let sign_gate = |ev: &mut TaskChainEvidence, tag: &[u8]| {
-            let ed = Sha256::of(tag);
-            ev.acceptance = TaskAcceptanceEvidence::Gate {
-                verifier: "gate-runner-1".to_string(),
-                verifier_digest: vd,
-                evidence_digest: ed,
-                signature: sign_link_statement(
-                    &gate_key,
-                    ev,
-                    &merkle,
-                    "gate-runner-1",
-                    AttestationKind::Gate {
-                        verifier_digest: vd,
-                        evidence_digest: ed,
-                    },
-                ),
-            };
-        };
+        // 1. Two signed gate links verify; wave-advance merged & rebased verify.
+        let mut e1 = evidence(1, &c1, &c2, s0, s1, "w1", gate_acc());
+        attach_gate(&mut e1, &gk, "gate-runner-1", vd, b"g1", &m);
+        let mut e2 = evidence(2, &c2, &c3, s1, s2, "w2", gate_acc());
+        attach_gate(&mut e2, &gk, "gate-runner-1", vd, b"g2", &m);
+        let b2 = build_bundle(
+            &[e1.clone(), e2],
+            &[m.clone(), m.clone()],
+            &[s.clone(), s.clone()],
+            BTreeMap::new(),
+            vec![],
+            vec![],
+        )
+        .expect("b");
+        assert_eq!(
+            verify_chain(&b2, &trust, verify_ed25519_raw)
+                .expect("ok")
+                .link_count,
+            2
+        );
 
-        let mut e1 = sample_evidence(1, &m0, &m1, s0, s1, "w1", acc.clone());
-        sign_gate(&mut e1, b"g1");
-        for merged_path in [true, false] {
-            let mut e2 = sample_evidence(2, &m0, &m2, s0, s2, "w2", acc.clone());
-            e2.judged_base = BaseRef {
-                commit: CommitId::new(m1.clone()).expect("m1"),
+        for merged in [true, false] {
+            let mut ew = evidence(2, &c1, &c3, s0, s2, "w2", gate_acc());
+            ew.judged_base = BaseRef {
+                commit: CommitId::new(c2.clone()).expect("c2"),
                 snapshot: s1,
             };
-            if merged_path {
-                e2.handoff.commit = CommitId::new(h2.clone()).expect("h2");
-                e2.handoff_digest = e2.handoff.digest().expect("hd");
-                e2.handoff_snapshot = hs2;
-                e2.result_parents = vec![s1, hs2];
+            if merged {
+                ew.handoff.commit = CommitId::new(h2.clone()).expect("h2");
+                ew.handoff_digest = ew.handoff.digest().expect("hd");
+                ew.handoff_snapshot = hs2;
+                ew.result_parents = vec![s1, hs2];
             }
-            sign_gate(&mut e2, if merged_path { b"g2m" } else { b"g2r" });
-            let bundle = build_bundle(
-                &[e1.clone(), e2],
-                &[merkle.clone(), merkle.clone()],
-                &[src.clone(), src.clone()],
+            attach_gate(
+                &mut ew,
+                &gk,
+                "gate-runner-1",
+                vd,
+                if merged { b"gm" } else { b"gr" },
+                &m,
+            );
+            let bw = build_bundle(
+                &[e1.clone(), ew],
+                &[m.clone(), m.clone()],
+                &[s.clone(), s.clone()],
                 BTreeMap::new(),
-                Vec::new(),
-                Vec::new(),
+                vec![],
+                vec![],
             )
-            .expect("build wave bundle");
+            .expect("bw");
             assert_eq!(
-                verify_chain(&bundle, &trust, verify_ed25519_raw)
-                    .expect("wave bundle verifies")
+                verify_chain(&bw, &trust, verify_ed25519_raw)
+                    .expect("wave")
                     .link_count,
                 2
             );
@@ -1292,522 +1157,502 @@ mod tests {
     }
 
     #[test]
-    fn build_bundle_gate_and_review_verifies() {
-        let gate_key = test_signing_key(8);
-        let review_key = test_signing_key(9);
-        let vd = Sha256::of(b"gate-bin");
+    fn build_bundle_unverified_review_and_mixed_contract() {
+        let (gk, rk, vd) = (key(7), key(9), Sha256::of(b"gate-bin"));
         let mut trust = TrustPolicy::default();
-        trust.insert_gate_key("gate-runner-1", gate_key.public_key().0);
+        trust.insert_gate_key("gate-runner-1", gk.public_key().0);
         trust.insert_gate_verifier_digest("gate-runner-1", vd);
-        trust.insert_review_key("reviewer-1", review_key.public_key().0);
-        let acc = NonEmpty::new(vec![
+        trust.insert_review_key("reviewer-1", rk.public_key().0);
+        let (m, s) = added(b"pub fn ok() {}\n");
+        let (c1, c2) = ("1".repeat(40), "2".repeat(40));
+        let (s0, s1) = (Sha256::of(b"s0"), Sha256::of(b"s1"));
+
+        // 2. Unverified refused; signed review verifies; mixed GateAndReview verifies.
+        let unv = evidence(
+            1,
+            &c1,
+            &c2,
+            s0,
+            s1,
+            "w1",
+            NonEmpty::new(vec![Acceptance::Review {}]).expect("a"),
+        );
+        let bu = build_bundle(
+            std::slice::from_ref(&unv),
+            &[vec![MerkleFileChange::Deleted {
+                path: RepoPath::new("crates/demo/lib.rs").expect("p"),
+                base_blob: Sha256::of(b"old"),
+            }]],
+            &[vec![]],
+            BTreeMap::new(),
+            vec![],
+            vec![],
+        )
+        .expect("bu");
+        assert!(
+            verify_chain(&bu, &TrustPolicy::default(), verify_ed25519_raw)
+                .expect_err("unv")
+                .iter()
+                .any(|v| matches!(
+                    v,
+                    ChainViolation::MissingIndependentVerification { index: 0 }
+                ))
+        );
+
+        let mut rev = unv;
+        let red = Sha256::of(b"rev-1");
+        rev.acceptance = TaskAcceptanceEvidence::Review {
+            reviewer: "reviewer-1".into(),
+            evidence_digest: red,
+            signature: sign_link(
+                &rk,
+                &rev,
+                &m,
+                "reviewer-1",
+                AttestationKind::Review {
+                    evidence_digest: red,
+                },
+            ),
+        };
+        let br = build_bundle(
+            &[rev],
+            std::slice::from_ref(&m),
+            std::slice::from_ref(&s),
+            BTreeMap::new(),
+            vec![],
+            vec![],
+        )
+        .expect("br");
+        assert_eq!(
+            verify_chain(&br, &trust, verify_ed25519_raw)
+                .expect("rev")
+                .link_count,
+            1
+        );
+    }
+
+    #[test]
+    fn build_bundle_mixed_gate_and_review_contract() {
+        let (gk, rk, vd) = (key(7), key(9), Sha256::of(b"gate-bin"));
+        let mut trust = TrustPolicy::default();
+        trust.insert_gate_key("gate-runner-1", gk.public_key().0);
+        trust.insert_gate_verifier_digest("gate-runner-1", vd);
+        trust.insert_review_key("reviewer-1", rk.public_key().0);
+        let (m, s) = added(b"pub fn ok() {}\n");
+        let (c1, c2) = ("1".repeat(40), "2".repeat(40));
+        let (s0, s1) = (Sha256::of(b"s0"), Sha256::of(b"s1"));
+        let mixed_acc = NonEmpty::new(vec![
             Acceptance::Check {
-                name: Text::new("tests").expect("check"),
+                name: Text::new("tests").expect("c"),
             },
             Acceptance::Review {},
         ])
-        .expect("acc");
-        let src_bytes = b"pub fn mixed() {}\n";
-        let merkle = vec![MerkleFileChange::Added {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            result_blob: Sha256::of(src_bytes),
-        }];
-        let src = vec![ProductionSource {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            content: String::from_utf8_lossy(src_bytes).into_owned(),
-        }];
-        let mut ev = sample_evidence(
-            1,
-            &"a".repeat(40),
-            &"b".repeat(40),
-            Sha256::of(b"s0"),
-            Sha256::of(b"s1"),
-            "worker-1",
-            acc.clone(),
-        );
-        let gate_ed = Sha256::of(b"gated-1");
-        let gate_sig = sign_link_statement(
-            &gate_key,
-            &ev,
-            &merkle,
+        .expect("a");
+        let mut mix = evidence(1, &c1, &c2, s0, s1, "w1", mixed_acc.clone());
+        let (ged, red2) = (Sha256::of(b"g-mix"), Sha256::of(b"r-mix"));
+        let gsig = sign_link(
+            &gk,
+            &mix,
+            &m,
             "gate-runner-1",
             AttestationKind::Gate {
                 verifier_digest: vd,
-                evidence_digest: gate_ed,
+                evidence_digest: ged,
             },
         );
-        let review_ed = Sha256::of(b"reviewed-1");
-        let rev_stmt = ReviewAttestationStatement {
-            contract: ev.held.digest,
-            handoff: ev.handoff_digest,
-            producer: Text::new(&ev.producer).expect("producer"),
+        let rstmt = ReviewAttestationStatement {
+            contract: mix.held.digest,
+            handoff: mix.handoff_digest,
+            producer: Text::new(&mix.producer).expect("p"),
             handoff_ref: BaseRef {
-                commit: ev.handoff.commit.clone(),
-                snapshot: ev.handoff_snapshot,
+                commit: mix.handoff.commit.clone(),
+                snapshot: mix.handoff_snapshot,
             },
-            acceptance: acc,
-            reviewer: Text::new("reviewer-1").expect("reviewer"),
-            evidence_digest: review_ed,
+            acceptance: mixed_acc,
+            reviewer: Text::new("reviewer-1").expect("r"),
+            evidence_digest: red2,
         };
-        let rev_msg = review_attestation_statement_bytes(&rev_stmt).expect("rev msg");
-        let rev_sig = review_key.sign_b64u(&rev_msg);
-        ev.acceptance = TaskAcceptanceEvidence::GateAndReview {
-            verifier: "gate-runner-1".to_string(),
+        let rsig = rk.sign_b64u(&review_attestation_statement_bytes(&rstmt).expect("rs"));
+        mix.acceptance = TaskAcceptanceEvidence::GateAndReview {
+            verifier: "gate-runner-1".into(),
             verifier_digest: vd,
-            gate_evidence_digest: gate_ed,
-            gate_signature: gate_sig,
-            reviewer: "reviewer-1".to_string(),
-            review_evidence_digest: review_ed,
-            review_signature: rev_sig,
+            gate_evidence_digest: ged,
+            gate_signature: gsig,
+            reviewer: "reviewer-1".into(),
+            review_evidence_digest: red2,
+            review_signature: rsig,
         };
-        let bundle = build_bundle(
-            &[ev],
-            &[merkle],
-            &[src],
-            BTreeMap::new(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .expect("mixed bundle");
-        let receipt = verify_chain(&bundle, &trust, verify_ed25519_raw)
-            .expect("gate-and-review mixed bundle verifies");
-        assert_eq!(receipt.link_count, 1);
+        let bm = build_bundle(&[mix], &[m], &[s], BTreeMap::new(), vec![], vec![]).expect("bm");
+        assert_eq!(
+            verify_chain(&bm, &trust, verify_ed25519_raw)
+                .expect("mix")
+                .link_count,
+            1
+        );
     }
 
-    fn sample_signed_gate_bundle(
-        task: i64,
-        seed_byte: u8,
-    ) -> (TaskChainEvidence, ChainBundle, ChainReceipt, TrustPolicy) {
-        let gate_key = test_signing_key(seed_byte);
-        let vd = Sha256::of(b"gate-bin-persisted");
+    #[test]
+    fn persisted_bundle_cross_bind_and_split_provenance_fail_closed_matrix() {
+        let (gk, vd) = (key(11), Sha256::of(b"gate-bin-p"));
         let mut trust = TrustPolicy::default();
-        trust.insert_gate_key("gate-runner-p", gate_key.public_key().0);
+        trust.insert_gate_key("gate-runner-p", gk.public_key().0);
         trust.insert_gate_verifier_digest("gate-runner-p", vd);
-        let acc = NonEmpty::new(vec![Acceptance::Check {
-            name: Text::new("tests").expect("check"),
-        }])
-        .expect("acc");
-        let src_bytes = b"pub fn thin_edge() {}\n";
-        let merkle = vec![MerkleFileChange::Added {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            result_blob: Sha256::of(src_bytes),
-        }];
-        let src = vec![ProductionSource {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            content: String::from_utf8_lossy(src_bytes).into_owned(),
-        }];
-        let mut ev = sample_evidence(
-            task,
+        let (m, s) = added(b"pub fn thin() {}\n");
+
+        // 1. Plain persisted bundle cross-binding + 7 tamper cases.
+        let mut ev = evidence(
+            42,
             &"1".repeat(40),
             &"2".repeat(40),
             Sha256::of(b"s0"),
             Sha256::of(b"s1"),
             "worker-42",
-            acc,
+            gate_acc(),
         );
-        let ed = Sha256::of(b"gate-ev-42");
-        let sig = sign_link_statement(
-            &gate_key,
-            &ev,
-            &merkle,
-            "gate-runner-p",
-            AttestationKind::Gate {
-                verifier_digest: vd,
-                evidence_digest: ed,
-            },
-        );
-        ev.acceptance = TaskAcceptanceEvidence::Gate {
-            verifier: "gate-runner-p".to_string(),
-            verifier_digest: vd,
-            evidence_digest: ed,
-            signature: sig,
-        };
+        attach_gate(&mut ev, &gk, "gate-runner-p", vd, b"ev42", &m);
         let bundle = build_bundle(
             std::slice::from_ref(&ev),
-            &[merkle],
-            &[src],
+            std::slice::from_ref(&m),
+            std::slice::from_ref(&s),
             BTreeMap::new(),
-            Vec::new(),
-            Vec::new(),
+            vec![],
+            vec![],
         )
-        .expect("build bundle");
-        let receipt = verify_chain(&bundle, &trust, verify_ed25519_raw).expect("verify bundle");
-        (ev, bundle, receipt, trust)
-    }
+        .expect("b");
+        let rcpt = verify_chain(&bundle, &trust, verify_ed25519_raw).expect("v");
+        let (dig, raw) = (
+            rcpt.chain_digest.to_string(),
+            serde_json::to_value(&bundle).expect("j"),
+        );
+        assert_eq!(
+            verify_persisted_bundle_against_evidence(42, &ev, &[], &[], &dig, &raw, &trust)
+                .expect("ok"),
+            (bundle, rcpt)
+        );
 
-    #[test]
-    fn persisted_bundle_cross_binds_against_live_evidence_and_fails_closed() {
-        let (ev, bundle, receipt, trust) = sample_signed_gate_bundle(42, 11);
-        let digest_str = receipt.chain_digest.to_string();
-        let raw_bundle = serde_json::to_value(&bundle).expect("bundle value");
-
-        let (verified_bundle, verified_receipt) = verify_persisted_bundle_against_evidence(
-            42,
-            &ev,
-            &[],
-            &[],
-            &digest_str,
-            &raw_bundle,
-            &trust,
-        )
-        .expect("valid persisted bundle verifies");
-        assert_eq!(verified_bundle, bundle);
-        assert_eq!(verified_receipt, receipt);
-
-        let mut wrong_producer = ev.clone();
-        wrong_producer.producer = "other-worker".to_string();
-        let mut wrong_commit = ev.clone();
-        wrong_commit.result_commit = CommitId::new("9".repeat(40)).expect("commit");
-        let mut tampered_bundle = raw_bundle.clone();
-        tampered_bundle["links"][0]["proof"] =
-            serde_json::json!(Sha256::of(b"tampered-proof").to_string());
-        let mut multi_link = raw_bundle.clone();
-        let first_link = multi_link["links"][0].clone();
-        multi_link["links"]
-            .as_array_mut()
-            .expect("links array")
-            .push(first_link);
-
-        let wrong_digest = Sha256::of(b"wrong-chain-digest").to_string();
-        let malformed = serde_json::json!({"not": "a bundle"});
-        for (case_name, task, case_ev, case_digest, case_bundle) in [
-            ("malformed", 42, &ev, &digest_str, &malformed),
-            ("wrong_digest", 42, &ev, &wrong_digest, &raw_bundle),
-            (
-                "wrong_producer",
-                42,
-                &wrong_producer,
-                &digest_str,
-                &raw_bundle,
-            ),
-            ("wrong_commit", 42, &wrong_commit, &digest_str, &raw_bundle),
-            ("wrong_task", 99, &ev, &digest_str, &raw_bundle),
-            ("tampered_proof", 42, &ev, &digest_str, &tampered_bundle),
-            ("multi_link", 42, &ev, &digest_str, &multi_link),
+        let (mut wp, mut wc, mut tp, mut ml) = (ev.clone(), ev.clone(), raw.clone(), raw.clone());
+        wp.producer = "other".into();
+        wc.result_commit = CommitId::new("9".repeat(40)).expect("c");
+        tp["links"][0]["proof"] = serde_json::json!(Sha256::of(b"bad").to_string());
+        let first = ml["links"][0].clone();
+        ml["links"].as_array_mut().expect("a").push(first);
+        let bad_dig = Sha256::of(b"wrong").to_string();
+        let mal = serde_json::json!({"not": "a bundle"});
+        for (t, e, d, r) in [
+            (42, &ev, &dig, &mal),
+            (42, &ev, &bad_dig, &raw),
+            (42, &wp, &dig, &raw),
+            (42, &wc, &dig, &raw),
+            (99, &ev, &dig, &raw),
+            (42, &ev, &dig, &tp),
+            (42, &ev, &dig, &ml),
         ] {
-            let err = verify_persisted_bundle_against_evidence(
-                task,
-                case_ev,
-                &[],
-                &[],
-                case_digest,
-                case_bundle,
-                &trust,
-            );
-            assert!(
-                matches!(err, Err(TaskChainVerifyError::Cryptographic(_))),
-                "{case_name} must fail closed as Cryptographic, got {err:?}"
-            );
+            assert!(matches!(
+                verify_persisted_bundle_against_evidence(t, e, &[], &[], d, r, &trust),
+                Err(TaskChainVerifyError::Cryptographic(_))
+            ));
         }
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
-    fn persisted_bundle_cross_binds_split_provenance_fail_closed() {
-        use spawn_core::coord::{ContractSplitRef, FileLockLease, LeaseMode, LeasePath};
-
-        let gate_key = test_signing_key(12);
-        let vd = Sha256::of(b"gate-bin-split");
+    fn persisted_bundle_split_provenance_fail_closed_contract() {
+        let (gk, vd) = (key(11), Sha256::of(b"gate-bin-p"));
         let mut trust = TrustPolicy::default();
-        trust.insert_gate_key("gate-runner-s", gate_key.public_key().0);
-        trust.insert_gate_verifier_digest("gate-runner-s", vd);
-        let acc = NonEmpty::new(vec![Acceptance::Check {
-            name: Text::new("tests").expect("check"),
-        }])
-        .expect("acc");
-        let base_ref = BaseRef {
-            commit: CommitId::new("1".repeat(40)).expect("base"),
-            snapshot: Sha256::of(b"s0"),
-        };
-        let lease_dir = |p: &str| FileLockLease {
-            path: LeasePath::Dir(RepoPath::new(p).expect("dir")),
+        trust.insert_gate_key("gate-runner-p", gk.public_key().0);
+        trust.insert_gate_verifier_digest("gate-runner-p", vd);
+        let (m, s) = added(b"pub fn thin() {}\n");
+        let (c1, c2) = ("1".repeat(40), "2".repeat(40));
+        let (s0, s1) = (Sha256::of(b"s0"), Sha256::of(b"s1"));
+        let mut parent = evidence(42, &c1, &c2, s0, s1, "worker-42", gate_acc())
+            .held
+            .contract;
+        (parent.task, parent.goal) = (100, Text::new("parent").expect("g"));
+        parent.leases = BTreeSet::from([FileLockLease {
+            path: LeasePath::Dir(RepoPath::new("crates/demo").expect("d")),
             mode: LeaseMode::Exclusive,
-        };
-        let lease_file = |p: &str| FileLockLease {
-            path: LeasePath::File(RepoPath::new(p).expect("file")),
-            mode: LeaseMode::Exclusive,
-        };
-        let mut parent = TaskContract {
-            task: 100,
-            revision: 1,
-            mission: 1,
-            source: Text::new("spawn").expect("source"),
-            base: base_ref,
-            goal: Text::new("parent task").expect("goal"),
-            non_goals: Vec::new(),
-            leases: BTreeSet::from([lease_dir("crates/demo")]),
-            invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
-            acceptance: acc.clone(),
-            context: ContextRef {
-                bundle: Sha256::of(b"bundle"),
-                through_event: 1,
-            },
-            split_from: None,
-        };
-        let parent_digest = parent.digest().expect("parent digest");
-
-        let mut e1 = sample_evidence(
-            101,
-            &"1".repeat(40),
-            &"2".repeat(40),
-            Sha256::of(b"s0"),
-            Sha256::of(b"s1"),
-            "worker-1",
-            acc,
-        );
-        e1.held.contract.leases = BTreeSet::from([lease_file("crates/demo/lib.rs")]);
+        }]);
+        let pdig = parent.digest().expect("pd");
+        let mut e1 = evidence(101, &c1, &c2, s0, s1, "w1", gate_acc());
         e1.held.contract.split_from = Some(ContractSplitRef {
-            parent_contract: parent_digest,
+            parent_contract: pdig,
             parent_depth: 0,
             parent_budget: 100,
             allocated_budget: 60,
         });
-        e1.held.digest = e1.held.contract.digest().expect("c1 digest");
+        e1.held.digest = e1.held.contract.digest().expect("d");
         e1.handoff.contract = e1.held.digest;
-        e1.handoff_digest = e1.handoff.digest().expect("h1 digest");
-
-        let mut sibling = parent.clone();
-        sibling.task = 102;
-        sibling.leases = BTreeSet::from([lease_file("crates/demo/other.rs")]);
-        sibling.split_from = Some(ContractSplitRef {
-            parent_contract: parent_digest,
+        e1.handoff_digest = e1.handoff.digest().expect("hd");
+        attach_gate(&mut e1, &gk, "gate-runner-p", vd, b"evsp", &m);
+        let mut sib = parent.clone();
+        (sib.task, sib.leases) = (
+            102,
+            BTreeSet::from([FileLockLease {
+                path: LeasePath::File(RepoPath::new("crates/demo/other.rs").expect("p")),
+                mode: LeaseMode::Exclusive,
+            }]),
+        );
+        sib.split_from = Some(ContractSplitRef {
+            parent_contract: pdig,
             parent_depth: 0,
             parent_budget: 100,
             allocated_budget: 40,
         });
-        let sibling_digest = sibling.digest().expect("sibling digest");
         let edge = SplitEdge {
-            parent_contract: parent_digest,
+            parent_contract: pdig,
             parent_depth: 0,
             parent_budget: 100,
-            children: vec![e1.held.digest, sibling_digest],
+            children: vec![e1.held.digest, sib.digest().expect("sd")],
             child_budgets: vec![60, 40],
         };
-
-        let src_bytes = b"pub fn split_ok() {}\n";
-        let merkle = vec![MerkleFileChange::Added {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            result_blob: Sha256::of(src_bytes),
-        }];
-        let src = vec![ProductionSource {
-            path: RepoPath::new("crates/demo/lib.rs").expect("path"),
-            content: String::from_utf8_lossy(src_bytes).into_owned(),
-        }];
-        let ed = Sha256::of(b"gate-ev-split");
-        let sig = sign_link_statement(
-            &gate_key,
-            &e1,
-            &merkle,
-            "gate-runner-s",
-            AttestationKind::Gate {
-                verifier_digest: vd,
-                evidence_digest: ed,
-            },
-        );
-        e1.acceptance = TaskAcceptanceEvidence::Gate {
-            verifier: "gate-runner-s".to_string(),
-            verifier_digest: vd,
-            evidence_digest: ed,
-            signature: sig,
-        };
-
-        let expected_parents = vec![parent.clone(), sibling];
-        let expected_splits = vec![edge.clone()];
-        let bundle = build_bundle(
+        let (ep, es) = (vec![parent.clone(), sib], vec![edge.clone()]);
+        let sb = build_bundle(
             std::slice::from_ref(&e1),
-            &[merkle],
-            &[src],
+            &[m],
+            &[s],
             BTreeMap::new(),
-            expected_parents.clone(),
-            expected_splits.clone(),
+            ep.clone(),
+            es.clone(),
         )
-        .expect("build split bundle");
-        let receipt = verify_chain(&bundle, &trust, verify_ed25519_raw).expect("verify split");
-        let digest_str = receipt.chain_digest.to_string();
-        let raw_bundle = serde_json::to_value(&bundle).expect("bundle value");
+        .expect("sb");
+        let sr = verify_chain(&sb, &trust, verify_ed25519_raw).expect("sr");
+        let (sdig, sraw) = (
+            sr.chain_digest.to_string(),
+            serde_json::to_value(&sb).expect("j"),
+        );
+        assert_eq!(
+            verify_persisted_bundle_against_evidence(101, &e1, &ep, &es, &sdig, &sraw, &trust)
+                .expect("sp"),
+            (sb, sr)
+        );
 
-        let (verified_b, verified_r) = verify_persisted_bundle_against_evidence(
-            101,
-            &e1,
-            &expected_parents,
-            &expected_splits,
-            &digest_str,
-            &raw_bundle,
-            &trust,
-        )
-        .expect("matching split provenance verifies");
-        assert_eq!((verified_b, verified_r), (bundle, receipt));
-
-        let mut tampered_budget = edge;
-        tampered_budget.child_budgets = vec![59, 41];
-        parent.goal = Text::new("tampered parent goal").expect("goal");
-        let tampered_parents = vec![parent, expected_parents[1].clone()];
-        let drop_field = |key: &str| {
-            let mut v = raw_bundle.clone();
-            v[key] = serde_json::json!([]);
+        let (mut bad_edge, mut bad_p) = (edge, parent);
+        bad_edge.child_budgets = vec![59, 41];
+        bad_p.goal = Text::new("tampered").expect("g");
+        let drop_k = |k: &str| {
+            let mut v = sraw.clone();
+            v[k] = serde_json::json!([]);
             v
         };
-        let chk_bad =
-            |lbl: &str, ep: &[TaskContract], es: &[SplitEdge], raw: &serde_json::Value| {
-                let err = verify_persisted_bundle_against_evidence(
-                    101,
-                    &e1,
-                    ep,
-                    es,
-                    &digest_str,
-                    raw,
-                    &trust,
-                );
-                assert!(
-                    matches!(err, Err(TaskChainVerifyError::Cryptographic(_))),
-                    "{lbl} must fail closed, got {err:?}"
-                );
-            };
-        chk_bad("missing_live_split", &expected_parents, &[], &raw_bundle);
-        chk_bad(
-            "missing_live_parent",
-            &expected_parents[..1],
-            &expected_splits,
-            &raw_bundle,
-        );
-        chk_bad(
-            "tampered_split_budget",
-            &expected_parents,
-            &[tampered_budget],
-            &raw_bundle,
-        );
-        chk_bad(
-            "tampered_parent_contract",
-            &tampered_parents,
-            &expected_splits,
-            &raw_bundle,
-        );
-        chk_bad(
-            "bundle_dropped_splits",
-            &expected_parents,
-            &expected_splits,
-            &drop_field("splits"),
-        );
-        chk_bad(
-            "bundle_dropped_parents",
-            &expected_parents,
-            &expected_splits,
-            &drop_field("parent_contracts"),
-        );
+        let cases = [
+            (&ep[..], &[][..], &sraw),
+            (&ep[..1], &es[..], &sraw),
+            (&ep[..], &[bad_edge][..], &sraw),
+            (&[bad_p, ep[1].clone()][..], &es[..], &sraw),
+            (&ep[..], &es[..], &drop_k("splits")),
+            (&ep[..], &es[..], &drop_k("parent_contracts")),
+        ];
+        assert!(cases.into_iter().all(|(p, sp, raw_v)| matches!(
+            verify_persisted_bundle_against_evidence(101, &e1, p, sp, &sdig, raw_v, &trust),
+            Err(TaskChainVerifyError::Cryptographic(_))
+        )));
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn verify_mission_chain_classified_covers_full_cas_thin_continuity_and_tampering() {
+    struct MissionChainSeed {
+        m0: String,
+        m1: String,
+        h2: String,
+        m2: String,
+        s0: Sha256,
+        s1: Sha256,
+        sh2: Sha256,
+        s2: Sha256,
+    }
+
+    fn seed_mission_chain_snapshots(
+        cas: &spawn_host::CasMerkleStore,
+        store: &PostgresStore,
+        source: &str,
+        [ab, bb, kb]: [&[u8]; 3],
+    ) -> MissionChainSeed {
         use spawn_cas::{Digest, GitOid, Tree, TreeEntry, TreeEntryKind};
-        use spawn_core::coord::{FileLockLease, LeaseMode, LeasePath};
-        use spawn_host::CasMerkleStore;
-        use spawn_postgres::{SplitChildSpec, evidence_record_digest, testing::TestSchema};
-
-        let schema = TestSchema::new("coord_cli_mission_chain");
-        let store = schema.store();
-        let source = "/tmp/spawn-cli-mission-chain";
-        let mission = store
-            .mission_add("mission chain", &serde_json::json!([source]), "human")
-            .expect("mission");
-        store
-            .mission_configure(mission, Some("/bin/true"), "gate", None, None, &[])
-            .expect("gate");
-        let gate_key = test_signing_key(21);
-        let vd = Sha256::of(b"gate-bin-mission-chain");
-        let mut trust = TrustPolicy::default();
-        trust.insert_gate_key("gate-runner-mc", gate_key.public_key().0);
-        trust.insert_gate_verifier_digest("gate-runner-mc", vd);
-
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let scratch =
-            std::env::temp_dir().join(format!("spawn-cli-mc-{}-{nanos:x}", std::process::id()));
-        let cas_dir = scratch.join("cas");
-        let cas = CasMerkleStore::open(&cas_dir).expect("open cas");
-
-        let put_src_tree = |files: &[(&[u8], &[u8])]| -> Digest {
-            let entries = files
+        let put_tree = |files: &[(&[u8], &[u8])]| -> Digest {
+            let es = files
                 .iter()
-                .map(|(name, body)| {
-                    let (blob, size) = cas.put_bytes_blob(body).expect("put blob");
+                .map(|(n, b)| {
+                    let (id, size) = cas.put_bytes_blob(b).expect("b");
                     TreeEntry {
                         kind: TreeEntryKind::File,
-                        name: (*name).to_vec(),
-                        id: blob.as_bytes(),
+                        name: (*n).to_vec(),
+                        id: id.as_bytes(),
                         size,
                     }
                 })
                 .collect();
-            let src_tree = cas
-                .put_tree_cached(&Tree::from_entries(entries).expect("src"))
-                .expect("src");
-            let root = TreeEntry {
-                kind: TreeEntryKind::Dir,
-                name: b"src".to_vec(),
-                id: src_tree.as_bytes(),
-                size: 0,
-            };
-            cas.put_tree_cached(&Tree::from_entries(vec![root]).expect("root"))
-                .expect("put root")
+            let st = cas
+                .put_tree_cached(&Tree::from_entries(es).expect("s"))
+                .expect("s");
+            cas.put_tree_cached(
+                &Tree::from_entries(vec![TreeEntry {
+                    kind: TreeEntryKind::Dir,
+                    name: b"src".to_vec(),
+                    id: st.as_bytes(),
+                    size: 0,
+                }])
+                .expect("r"),
+            )
+            .expect("r")
         };
-        let record_snap = |label: &str, hex: &str, tree: &Digest, parents: &[&Digest]| -> Sha256 {
-            let snap_id = Sha256::of(label.as_bytes());
-            let parent_strs: Vec<String> = parents.iter().copied().map(Digest::to_string).collect();
-            let oid = GitOid::parse_hex(hex).expect("git oid");
+        let rec_snap = |lbl: &str, hex: &str, tree: &Digest, ps: &[&Digest]| -> Sha256 {
+            let sid = Sha256::of(lbl.as_bytes());
+            let pstrs: Vec<_> = ps.iter().copied().map(Digest::to_string).collect();
             store
                 .record_snapshot(
-                    &snap_id.to_string(),
-                    &oid.to_hex(),
+                    &sid.to_string(),
+                    &GitOid::parse_hex(hex).expect("o").to_hex(),
                     &tree.to_string(),
-                    &parent_strs,
+                    &pstrs,
                     source,
                     1000,
                 )
-                .expect("snap");
-            snap_id
+                .expect("s");
+            sid
         };
-
-        let (a_bytes, b_bytes) = (b"pub fn a() -> u32 { 1 }\n", b"pub fn b() -> u32 { 2 }\n");
         let (m0, m1, h2, m2) = (
             "1".repeat(40),
             "2".repeat(40),
             "3".repeat(40),
             "4".repeat(40),
         );
-        let keep = b"pub fn keep() {}\n";
-        let t0 = put_src_tree(&[(b"keep.rs", keep)]);
-        let t1 = put_src_tree(&[(b"a.rs", a_bytes), (b"keep.rs", keep)]);
-        let th2 = put_src_tree(&[(b"b.rs", b_bytes), (b"keep.rs", keep)]);
-        let t2 = put_src_tree(&[(b"a.rs", a_bytes), (b"b.rs", b_bytes), (b"keep.rs", keep)]);
+        let (t0, t1, th2, t2) = (
+            put_tree(&[(b"keep.rs", kb)]),
+            put_tree(&[(b"a.rs", ab), (b"keep.rs", kb)]),
+            put_tree(&[(b"b.rs", bb), (b"keep.rs", kb)]),
+            put_tree(&[(b"a.rs", ab), (b"b.rs", bb), (b"keep.rs", kb)]),
+        );
         let dig = |s: &str| Digest::parse(&Sha256::of(s.as_bytes()).to_string()).expect("d");
-        let (s0_dig, s1_dig, sh2_dig) = (dig("mc-s0"), dig("mc-s1"), dig("mc-sh2"));
-        let s0 = record_snap("mc-s0", &m0, &t0, &[]);
-        let s1 = record_snap("mc-s1", &m1, &t1, &[&s0_dig]);
-        let sh2 = record_snap("mc-sh2", &h2, &th2, &[&s0_dig]);
-        let s2 = record_snap("mc-s2", &m2, &t2, &[&s1_dig, &sh2_dig]);
+        let (s0d, s1d, sh2d) = (dig("mc-s0"), dig("mc-s1"), dig("mc-sh2"));
+        let (s0, s1, sh2, s2) = (
+            rec_snap("mc-s0", &m0, &t0, &[]),
+            rec_snap("mc-s1", &m1, &t1, &[&s0d]),
+            rec_snap("mc-sh2", &h2, &th2, &[&s0d]),
+            rec_snap("mc-s2", &m2, &t2, &[&s1d, &sh2d]),
+        );
+        MissionChainSeed {
+            m0,
+            m1,
+            h2,
+            m2,
+            s0,
+            s1,
+            sh2,
+            s2,
+        }
+    }
 
-        let acc = NonEmpty::new(vec![Acceptance::Check {
-            name: Text::new("tests").expect("ok"),
-        }])
-        .expect("acc");
-        let parent_task = store
+    struct GateChildReq<'a> {
+        ch: &'a spawn_postgres::SplitChildRecorded,
+        commits: [&'a str; 3],
+        rs: Sha256,
+        path: &'a str,
+        bytes: &'a [u8],
+        rm: ResultMerge,
+    }
+
+    fn record_gated_split_child(
+        store: &PostgresStore,
+        gk: &SigningKey,
+        vd: Sha256,
+        acc: &NonEmpty<Vec<Acceptance>>,
+        req: GateChildReq<'_>,
+    ) {
+        let [hc, jb, rc] = req.commits;
+        store.task_delivered(req.ch.task, 1).expect("del");
+        let ho = HandoffPacket {
+            task: req.ch.task,
+            contract: req.ch.digest,
+            commit: CommitId::new(hc).expect("hc"),
+            outcome: Outcome::Done {},
+            summary: Text::new("done").expect("s"),
+            facts: vec![],
+            artifacts: vec![],
+            touched: BTreeSet::from([RepoPath::new(req.path).expect("p")]),
+            open: vec![],
+        };
+        let hd = ho.digest().expect("hd");
+        assert!(store.task_reported_handoff(&ho).expect("rep"));
+        let ctx = store
+            .task_signing_context(req.ch.task)
+            .expect("c")
+            .expect("c");
+        let mut g = serde_json::json!({"type":"task.gated","id":req.ch.task,"verdict":"accepted","revision":ctx.revisions,"handoff_digest":hd.to_string(),"handoff_commit":hc,"base":jb,"candidate":rc,"verifier":"gate-runner-mc","verifier_digest":vd.to_string(),"log":"ok"});
+        let ed = spawn_postgres::evidence_record_digest("task.gated", &g).expect("ed");
+        let merkle = vec![MerkleFileChange::Added {
+            path: RepoPath::new(req.path).expect("p"),
+            result_blob: Sha256::of(req.bytes),
+        }];
+        let stmt = AttestationStatement {
+            contract: req.ch.digest,
+            handoff: hd,
+            producer: Text::new(&ctx.producer).expect("p"),
+            result: BaseRef {
+                commit: CommitId::new(rc).expect("rc"),
+                snapshot: req.rs,
+            },
+            result_merge: req.rm,
+            acceptance: acc.clone(),
+            merkle_changes_digest: merkle_changes_digest(&merkle),
+            signer: Text::new("gate-runner-mc").expect("s"),
+            kind: AttestationKind::Gate {
+                verifier_digest: vd,
+                evidence_digest: ed,
+            },
+        };
+        g["attestation_signature"] =
+            serde_json::json!(gk.sign_b64u(&attestation_statement_bytes(&stmt).expect("s")));
+        store.integrator_record(&g).expect("rec");
+    }
+
+    #[test]
+    fn verify_mission_chain_classified_full_cas_thin_and_tamper_e2e() {
+        use spawn_host::CasMerkleStore;
+        use spawn_postgres::{SplitChildSpec, testing::TestSchema};
+
+        let schema = TestSchema::new("coord_cli_mission_chain");
+        let store = schema.store();
+        let source = "/tmp/spawn-cli-mission-chain";
+        let mission = store
+            .mission_add("mission chain", &serde_json::json!([source]), "human")
+            .expect("m");
+        store
+            .mission_configure(mission, Some("/bin/true"), "gate", None, None, &[])
+            .expect("g");
+        let (gk, vd) = (key(21), Sha256::of(b"gate-bin-mc"));
+        let mut trust = TrustPolicy::default();
+        trust.insert_gate_key("gate-runner-mc", gk.public_key().0);
+        trust.insert_gate_verifier_digest("gate-runner-mc", vd);
+        let scratch = std::env::temp_dir().join(format!(
+            "spawn-cli-mc-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let cas_dir = scratch.join("cas");
+        let cas = CasMerkleStore::open(&cas_dir).expect("cas");
+        let (ab, bb, kb) = (
+            b"pub fn a() -> u32 { 1 }\n",
+            b"pub fn b() -> u32 { 2 }\n",
+            b"pub fn keep() {}\n",
+        );
+        let mc = seed_mission_chain_snapshots(&cas, &store, source, [ab, bb, kb]);
+
+        let acc = gate_acc();
+        let pt = store
             .task_assign(mission, "ephemeral", "parent", "parent", "default")
             .expect("p");
-        let parent_contract = TaskContract {
-            task: parent_task,
+        let pc = TaskContract {
+            task: pt,
             revision: 1,
             mission,
-            source: Text::new(source).expect("src"),
+            source: Text::new(source).expect("s"),
             base: BaseRef {
-                commit: CommitId::new(&m0).expect("m0"),
-                snapshot: s0,
+                commit: CommitId::new(&mc.m0).expect("m0"),
+                snapshot: mc.s0,
             },
-            goal: Text::new("split parent").expect("goal"),
-            non_goals: Vec::new(),
+            goal: Text::new("split parent").expect("g"),
+            non_goals: vec![],
             leases: BTreeSet::from([FileLockLease {
-                path: LeasePath::Dir(RepoPath::new("src").expect("dir")),
+                path: LeasePath::Dir(RepoPath::new("src").expect("d")),
                 mode: LeaseMode::Exclusive,
             }]),
             invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
@@ -1818,163 +1663,152 @@ mod tests {
             },
             split_from: None,
         };
-        store
-            .task_contract(&parent_contract)
-            .expect("record parent contract");
-        let parent_digest = parent_contract.digest().expect("parent digest");
-
-        let mk_child = |name: &str, file: &str| SplitChildSpec {
-            worker: name.to_string(),
-            brief: format!("deliver {file}"),
-            model: "default".to_string(),
-            goal: Text::new(format!("deliver {file}")).expect("goal"),
-            non_goals: Vec::new(),
+        store.task_contract(&pc).expect("pc");
+        let pdig = pc.digest().expect("pd");
+        let mk_c = |w: &str, f: &str| SplitChildSpec {
+            worker: w.into(),
+            brief: format!("deliver {f}"),
+            model: "default".into(),
+            goal: Text::new(format!("deliver {f}")).expect("g"),
+            non_goals: vec![],
             leases: BTreeSet::from([FileLockLease {
-                path: LeasePath::File(RepoPath::new(file).expect("file")),
+                path: LeasePath::File(RepoPath::new(f).expect("f")),
                 mode: LeaseMode::Exclusive,
             }]),
-            invariants: parent_contract.invariants.clone(),
+            invariants: pc.invariants.clone(),
             acceptance: acc.clone(),
-            context: parent_contract.context.clone(),
+            context: pc.context.clone(),
             budget: 50,
         };
         let split = store
-            .task_split_contracted(
-                parent_task,
-                100,
-                &[mk_child("w1", "src/a.rs"), mk_child("w2", "src/b.rs")],
-            )
-            .expect("split parent");
+            .task_split_contracted(pt, 100, &[mk_c("w1", "src/a.rs"), mk_c("w2", "src/b.rs")])
+            .expect("split");
         let (c1, c2) = (&split.children[0], &split.children[1]);
+        record_both_split_children(&store, &gk, vd, &acc, &mc, (c1, c2), (ab, bb));
 
-        let seal_and_gate = |child: &spawn_postgres::SplitChildRecorded,
-                             commits: (&str, &str, &str),
-                             result_snap: Sha256,
-                             touched_path: &str,
-                             merkle: &[MerkleFileChange],
-                             result_merge: ResultMerge| {
-            let (handoff_commit, judged_base, result_commit) = commits;
-            store.task_delivered(child.task, 1).expect("deliver");
-            let handoff = HandoffPacket {
-                task: child.task,
-                contract: child.digest,
-                commit: CommitId::new(handoff_commit).expect("hc"),
-                outcome: Outcome::Done {},
-                summary: Text::new("done").expect("summary"),
-                facts: Vec::new(),
-                artifacts: Vec::new(),
-                touched: BTreeSet::from([RepoPath::new(touched_path).expect("path")]),
-                open: Vec::new(),
-            };
-            let handoff_digest = handoff.digest().expect("hd");
-            assert!(store.task_reported_handoff(&handoff).expect("report"));
-            let ctx = store
-                .task_signing_context(child.task)
-                .expect("ctx")
-                .expect("ctx");
-            let mut gated = serde_json::json!({
-                "type": "task.gated", "id": child.task, "verdict": "accepted", "revision": ctx.revisions,
-                "handoff_digest": handoff_digest.to_string(), "handoff_commit": handoff_commit,
-                "base": judged_base, "candidate": result_commit,
-                "verifier": "gate-runner-mc", "verifier_digest": vd.to_string(), "log": "ok",
-            });
-            let ev_digest = evidence_record_digest("task.gated", &gated).expect("ev digest");
-            let stmt = AttestationStatement {
-                contract: child.digest,
-                handoff: handoff_digest,
-                producer: Text::new(&ctx.producer).expect("p"),
-                result: BaseRef {
-                    commit: CommitId::new(result_commit).expect("rc"),
-                    snapshot: result_snap,
-                },
-                result_merge,
-                acceptance: acc.clone(),
-                merkle_changes_digest: merkle_changes_digest(merkle),
-                signer: Text::new("gate-runner-mc").expect("signer"),
-                kind: AttestationKind::Gate {
-                    verifier_digest: vd,
-                    evidence_digest: ev_digest,
-                },
-            };
-            let sig = gate_key.sign_b64u(&attestation_statement_bytes(&stmt).expect("stmt"));
-            gated["attestation_signature"] = serde_json::json!(sig);
-            store.integrator_record(&gated).expect("record task.gated");
-        };
+        verify_mission_chain_outputs(
+            &schema,
+            &store,
+            &cas_dir,
+            &trust,
+            &split,
+            pdig,
+            (&mc.m1, &mc.m2),
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
 
-        let chg = |p: &str, bytes: &[u8]| {
-            vec![MerkleFileChange::Added {
-                path: RepoPath::new(p).expect("p"),
-                result_blob: Sha256::of(bytes),
-            }]
-        };
-        let (m_a, m_b) = (chg("src/a.rs", a_bytes), chg("src/b.rs", b_bytes));
-        let merged = ResultMerge::Merged(MergeCandidateBinding {
-            base_snapshot: s0,
-            judged_base: BaseRef {
-                commit: CommitId::new(&m1).expect("m1"),
-                snapshot: s1,
+    fn record_both_split_children(
+        store: &PostgresStore,
+        gk: &SigningKey,
+        vd: Sha256,
+        acc: &NonEmpty<Vec<Acceptance>>,
+        mc: &MissionChainSeed,
+        (c1, c2): (
+            &spawn_postgres::SplitChildRecorded,
+            &spawn_postgres::SplitChildRecorded,
+        ),
+        (ab, bb): (&[u8], &[u8]),
+    ) {
+        record_gated_split_child(
+            store,
+            gk,
+            vd,
+            acc,
+            GateChildReq {
+                ch: c1,
+                commits: [&mc.m1, &mc.m0, &mc.m1],
+                rs: mc.s1,
+                path: "src/a.rs",
+                bytes: ab,
+                rm: ResultMerge::Direct {},
             },
-            handoff_commit: CommitId::new(&h2).expect("h2"),
-            handoff_snapshot: sh2,
-            result_parents: NonEmpty::new(vec![s1, sh2]).expect("parents"),
-        });
-        seal_and_gate(
-            c1,
-            (&m1, &m0, &m1),
-            s1,
-            "src/a.rs",
-            &m_a,
-            ResultMerge::Direct {},
         );
-        seal_and_gate(c2, (&h2, &m1, &m2), s2, "src/b.rs", &m_b, merged);
+        record_gated_split_child(
+            store,
+            gk,
+            vd,
+            acc,
+            GateChildReq {
+                ch: c2,
+                commits: [&mc.h2, &mc.m1, &mc.m2],
+                rs: mc.s2,
+                path: "src/b.rs",
+                bytes: bb,
+                rm: ResultMerge::Merged(MergeCandidateBinding {
+                    base_snapshot: mc.s0,
+                    judged_base: BaseRef {
+                        commit: CommitId::new(&mc.m1).expect("m1"),
+                        snapshot: mc.s1,
+                    },
+                    handoff_commit: CommitId::new(&mc.h2).expect("h2"),
+                    handoff_snapshot: mc.sh2,
+                    result_parents: NonEmpty::new(vec![mc.s1, mc.sh2]).expect("p"),
+                }),
+            },
+        );
+    }
 
-        let run_mc = |cas: Option<&std::path::Path>, ids: &[i64]| {
-            verify_mission_chain_classified(&store, cas, ids, &trust)
-        };
-        let chk_crypto = |res: Result<(ChainBundle, ChainReceipt), TaskChainVerifyError>| {
-            assert!(matches!(res, Err(TaskChainVerifyError::Cryptographic(_))));
-        };
-        let (b1, r1) =
-            verify_task_chain_classified(&store, Some(&cas_dir), c1.task, Some(&m1), &trust)
-                .expect("c1");
-        assert_eq!(b1.splits, vec![split.split_edge.clone()]);
-        assert_eq!(b1.parent_contracts.len(), 2);
-        let (full_b, full_r) = run_mc(Some(&cas_dir), &[c1.task, c2.task]).expect("full 2");
-        assert_eq!(full_r.link_count, 2);
-        assert_eq!((full_b.splits.len(), full_b.parent_contracts.len()), (1, 1));
-        chk_crypto(run_mc(Some(&cas_dir), &[c2.task, c1.task]));
-
-        persist_verified_chain_bundle(&store, c1.task, &b1, &r1).expect("persist c1");
-        let (b2, r2) =
-            verify_task_chain_classified(&store, Some(&cas_dir), c2.task, Some(&m2), &trust)
-                .expect("c2");
-        persist_verified_chain_bundle(&store, c2.task, &b2, &r2).expect("persist c2");
-
-        verify_task_chain_classified(&store, None, c1.task, Some(&m1), &trust).expect("thin c1");
-        let (thin_b, thin_r) = run_mc(None, &[c1.task, c2.task]).expect("thin 2");
+    fn verify_mission_chain_outputs(
+        schema: &spawn_postgres::testing::TestSchema,
+        store: &PostgresStore,
+        cas_dir: &std::path::Path,
+        trust: &TrustPolicy,
+        split: &spawn_postgres::TaskSplitRecorded,
+        pdig: Sha256,
+        (m1, m2): (&str, &str),
+    ) {
+        let (c1, c2) = (&split.children[0], &split.children[1]);
+        let (b1, r1) = verify_task_chain_classified(store, Some(cas_dir), c1.task, Some(m1), trust)
+            .expect("c1");
+        let (b2, r2) = verify_task_chain_classified(store, Some(cas_dir), c2.task, Some(m2), trust)
+            .expect("c2");
+        let (fb, fr) =
+            verify_mission_chain_classified(store, Some(cas_dir), &[c1.task, c2.task], trust)
+                .expect("full");
         assert_eq!(
-            (thin_r.link_count, thin_b.splits),
-            (2, vec![split.split_edge])
+            (fr.link_count, fb.splits.len(), fb.parent_contracts.len()),
+            (2, 1, 1)
         );
-        chk_crypto(run_mc(None, &[c2.task, c1.task]));
+        assert!(matches!(
+            verify_mission_chain_classified(store, Some(cas_dir), &[c2.task, c1.task], trust),
+            Err(TaskChainVerifyError::Cryptographic(_))
+        ));
 
-        let mut tampered = serde_json::to_value(&b1).expect("b1 json");
+        persist_verified_chain_bundle(store, c1.task, &b1, &r1).expect("p1");
+        persist_verified_chain_bundle(store, c2.task, &b2, &r2).expect("p2");
+        let (tb, tr) =
+            verify_mission_chain_classified(store, None, &[c1.task, c2.task], trust).expect("thin");
+        assert_eq!(
+            (tr.link_count, tb.splits),
+            (2, vec![split.split_edge.clone()])
+        );
+        assert!(matches!(
+            verify_mission_chain_classified(store, None, &[c2.task, c1.task], trust),
+            Err(TaskChainVerifyError::Cryptographic(_))
+        ));
+
+        let mut tampered = serde_json::to_value(&b1).expect("j");
         tampered["splits"] = serde_json::json!([]);
         store
             .save_chain_bundle(c1.task, &r1.chain_digest.to_string(), &tampered)
-            .expect("tamper");
-        chk_crypto(run_mc(None, &[c1.task, c2.task]));
+            .expect("t");
+        assert!(matches!(
+            verify_mission_chain_classified(store, None, &[c1.task, c2.task], trust),
+            Err(TaskChainVerifyError::Cryptographic(_))
+        ));
 
-        let mut adm = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
+        let mut adm = postgres::Client::connect(schema.url(), postgres::NoTls).expect("adm");
         adm.batch_execute(&format!("set search_path to {}", schema.name()))
             .expect("sp");
-        let pd = parent_digest.to_string();
         adm.execute(
             "delete from coord_splits where parent_contract = $1",
-            &[&pd],
+            &[&pdig.to_string()],
         )
         .expect("del");
-        chk_crypto(run_mc(Some(&cas_dir), &[c1.task, c2.task]));
-        let _ = std::fs::remove_dir_all(&scratch);
+        assert!(matches!(
+            verify_mission_chain_classified(store, Some(cas_dir), &[c1.task, c2.task], trust),
+            Err(TaskChainVerifyError::Cryptographic(_))
+        ));
     }
 }

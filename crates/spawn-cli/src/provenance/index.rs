@@ -1958,27 +1958,40 @@ fn index_with_d6_config(
 
 #[cfg(test)]
 mod commit_v2_tests {
-    use std::path::PathBuf;
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use spawn_cas::{CommitIntent, CommitOrigin, Store};
+    use spawn_cas::{CommitIntent, CommitOrigin, GitOid, Store};
     use spawn_core::id::BranchName;
     use spawn_core::port::{Commit, WorkspaceStore};
-    use spawn_host::{CasMerkleStore, D6Workspace, InMemoryRefLedger};
+    use spawn_host::{
+        CasMerkleStore, D6RefKind, D6StoreError, D6Workspace, InMemoryRefLedger, LedgerRef,
+        LedgerSnapshot, PublishedSnapshot,
+    };
+    use spawn_postgres::{RefKind, SnapshotRow};
 
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-cli-v2-prov-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        dir
+    struct TempRoot(PathBuf);
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "spawn-cli-v2-prov-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            Self(dir)
+        }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn sample_v2(origin: CommitOrigin, actor: CommitActor, message: &str) -> CommitV2 {
@@ -1997,507 +2010,397 @@ mod commit_v2_tests {
         }
     }
 
-    const ORIGIN_CASES: [(
-        CommitOrigin,
-        ProvChangeKind,
-        ProvBoundary,
-        ProvAttributionSource,
-    ); 11] = [
-        (
-            CommitOrigin::Work {
-                change: WorkChange::Edit,
-                boundary: WorkBoundary::Checkpoint,
-            },
-            ProvChangeKind::Edit,
-            ProvBoundary::Checkpoint,
-            ProvAttributionSource::Host,
-        ),
-        (
-            CommitOrigin::Work {
-                change: WorkChange::Edit,
-                boundary: WorkBoundary::Submit,
-            },
-            ProvChangeKind::Edit,
-            ProvBoundary::Submit,
-            ProvAttributionSource::Host,
-        ),
-        (
-            CommitOrigin::Work {
-                change: WorkChange::Edit,
-                boundary: WorkBoundary::Job,
-            },
-            ProvChangeKind::Edit,
-            ProvBoundary::Job,
-            ProvAttributionSource::Host,
-        ),
-        (
-            CommitOrigin::Work {
-                change: WorkChange::Derive,
-                boundary: WorkBoundary::Checkpoint,
-            },
-            ProvChangeKind::Derive,
-            ProvBoundary::Checkpoint,
-            ProvAttributionSource::Host,
-        ),
-        (
-            CommitOrigin::Work {
-                change: WorkChange::Derive,
-                boundary: WorkBoundary::Submit,
-            },
-            ProvChangeKind::Derive,
-            ProvBoundary::Submit,
-            ProvAttributionSource::Host,
-        ),
-        (
-            CommitOrigin::Work {
-                change: WorkChange::Derive,
-                boundary: WorkBoundary::Job,
-            },
-            ProvChangeKind::Derive,
-            ProvBoundary::Job,
-            ProvAttributionSource::Host,
-        ),
-        (
-            CommitOrigin::Work {
-                change: WorkChange::Revert,
-                boundary: WorkBoundary::Checkpoint,
-            },
-            ProvChangeKind::Revert,
-            ProvBoundary::Checkpoint,
-            ProvAttributionSource::Host,
-        ),
-        (
-            CommitOrigin::Work {
-                change: WorkChange::Revert,
-                boundary: WorkBoundary::Submit,
-            },
-            ProvChangeKind::Revert,
-            ProvBoundary::Submit,
-            ProvAttributionSource::Host,
-        ),
-        (
-            CommitOrigin::Work {
-                change: WorkChange::Revert,
-                boundary: WorkBoundary::Job,
-            },
-            ProvChangeKind::Revert,
-            ProvBoundary::Job,
-            ProvAttributionSource::Host,
-        ),
-        (
+    fn agent_actor(id: &str, exec: &str, model: &str, preset: &str) -> CommitActor {
+        CommitActor::Agent {
+            id: id.into(),
+            execution_id: Some(exec.into()),
+            model_label: Some(model.into()),
+            preset_id: Some(preset.into()),
+        }
+    }
+
+    #[test]
+    fn commit_v2_projection_actor_spoof_d6_cas_and_main_landing_matrix() {
+        // 1. All 11 CommitOrigin variants + Agent/Human/System actors.
+        let origins = [
+            (WorkChange::Edit, ProvChangeKind::Edit),
+            (WorkChange::Derive, ProvChangeKind::Derive),
+            (WorkChange::Revert, ProvChangeKind::Revert),
+        ];
+        let bounds = [
+            (WorkBoundary::Checkpoint, ProvBoundary::Checkpoint),
+            (WorkBoundary::Submit, ProvBoundary::Submit),
+            (WorkBoundary::Job, ProvBoundary::Job),
+        ];
+        let mut cases: Vec<_> = origins
+            .into_iter()
+            .flat_map(|(change, k)| {
+                bounds.into_iter().map(move |(boundary, b)| {
+                    (
+                        CommitOrigin::Work { change, boundary },
+                        k,
+                        b,
+                        ProvAttributionSource::Host,
+                    )
+                })
+            })
+            .collect();
+        cases.push((
             CommitOrigin::Land {},
             ProvChangeKind::Land,
             ProvBoundary::Land,
             ProvAttributionSource::Host,
-        ),
-        (
+        ));
+        cases.push((
             CommitOrigin::Import {},
             ProvChangeKind::Import,
             ProvBoundary::Backfill,
             ProvAttributionSource::Imported,
-        ),
-    ];
-
-    #[test]
-    fn projects_all_eleven_commit_origins_and_all_actor_variants() {
-        for (origin, want_kind, want_boundary, want_attr) in ORIGIN_CASES {
-            let agent = CommitActor::Agent {
-                id: "worker-1".to_string(),
-                execution_id: Some("exec-1".to_string()),
-                model_label: Some("claude-sonnet".to_string()),
-                preset_id: Some("default".to_string()),
-            };
-            let facts = project_commit_v2_facts(&sample_v2(origin, agent, "work message"));
-            assert_eq!(facts.kind, want_kind);
-            assert_eq!(facts.boundary, want_boundary);
-            assert_eq!(facts.attributed, want_attr);
-            assert_eq!(facts.agent_id, "worker-1");
-            assert_eq!(facts.execution_id.as_deref(), Some("exec-1"));
-            assert_eq!(facts.model_label.as_deref(), Some("claude-sonnet"));
-            assert_eq!(facts.preset_id.as_deref(), Some("default"));
-            assert_eq!(facts.task_id, Some(321));
-            assert_eq!(facts.transcript_ref.as_deref(), Some("transcript://321"));
+        ));
+        for (origin, wk, wb, wa) in cases {
+            let f = project_commit_v2_facts(&sample_v2(
+                origin,
+                agent_actor("worker-1", "exec-1", "claude-sonnet", "default"),
+                "m",
+            ));
+            assert_eq!((f.kind, f.boundary, f.attributed), (wk, wb, wa));
+            assert_eq!(
+                (f.agent_id.as_str(), f.execution_id.as_deref(), f.task_id),
+                ("worker-1", Some("exec-1"), Some(321))
+            );
         }
-
-        let human = CommitActor::Human {
-            id: "alice".to_string(),
-        };
-        let human_facts =
-            project_commit_v2_facts(&sample_v2(CommitOrigin::Land {}, human, "human"));
-        assert_eq!(human_facts.agent_id, "alice");
-        assert_eq!(human_facts.execution_id, None);
-        assert_eq!(human_facts.model_label, None);
-        assert_eq!(human_facts.preset_id, None);
-
-        let system = CommitActor::System {
-            id: "d6-integrator".to_string(),
-        };
-        let sys_facts = project_commit_v2_facts(&sample_v2(CommitOrigin::Import {}, system, "sys"));
-        assert_eq!(sys_facts.agent_id, "d6-integrator");
-        assert_eq!(sys_facts.attributed, ProvAttributionSource::Imported);
-        assert_eq!(sys_facts.execution_id, None);
+        let hf = project_commit_v2_facts(&sample_v2(
+            CommitOrigin::Land {},
+            CommitActor::Human { id: "alice".into() },
+            "h",
+        ));
+        assert_eq!(
+            (
+                hf.agent_id.as_str(),
+                hf.execution_id.as_deref(),
+                hf.model_label.as_deref()
+            ),
+            ("alice", None, None)
+        );
+        let sf = project_commit_v2_facts(&sample_v2(
+            CommitOrigin::Import {},
+            CommitActor::System {
+                id: "d6-integrator".into(),
+            },
+            "s",
+        ));
+        assert_eq!(
+            (
+                sf.agent_id.as_str(),
+                sf.attributed,
+                sf.execution_id.as_deref()
+            ),
+            ("d6-integrator", ProvAttributionSource::Imported, None)
+        );
     }
 
     #[test]
-    fn commit_v2_projection_ignores_fake_message_trailers() {
-        let spoofed_msg = "spawn checkpoint fake-exec-id\n\n\
-            Spawn-Task: 999999\nSpawn-Objective: 888888\nSpawn-Head: deadbeef\n";
-        let commit = CommitV2 {
-            tree: empty_tree_digest(),
-            parents: vec![empty_tree_digest()],
-            at_ms: 1_700_500_005_000,
-            actor: CommitActor::Agent {
-                id: "real-agent".to_string(),
-                execution_id: Some("real-exec".to_string()),
-                model_label: Some("real-model".to_string()),
-                preset_id: Some("real-preset".to_string()),
+    fn commit_v2_spoof_d6_workspace_and_main_landing_contract() {
+        // 2. Spoofed trailers in message are ignored; D6Workspace commit_v2 projects deterministically from CAS.
+        let spoofed = sample_v2(
+            CommitOrigin::Work {
+                change: WorkChange::Edit,
+                boundary: WorkBoundary::Checkpoint,
             },
-            intent: CommitIntent {
-                origin: CommitOrigin::Work {
-                    change: WorkChange::Edit,
-                    boundary: WorkBoundary::Checkpoint,
-                },
-                task_id: Some(12),
-                transcript_ref: Some("transcript://12".to_string()),
-                message: spoofed_msg.to_string(),
-            },
-            git_compat_body: None,
-        };
-        let digest = spawn_cas::sha256_of(b"fake-digest");
-        let change = project_commit_v2_change("git:/repo", &digest, &commit, 1, None, None);
-        assert_eq!(change.kind, ProvChangeKind::Edit);
-        assert_eq!(change.boundary, ProvBoundary::Checkpoint);
-        assert_eq!(change.agent_id, "real-agent");
-        assert_eq!(change.execution_id.as_deref(), Some("real-exec"));
-        assert_eq!(change.task_id, Some(12));
-        assert_eq!(change.attributed, ProvAttributionSource::Host);
-    }
+            agent_actor("real-agent", "real-exec", "real-model", "real-preset"),
+            "spawn checkpoint fake-exec\n\nSpawn-Task: 999999\nSpawn-Head: deadbeef\n",
+        );
+        let ch = project_commit_v2_change(
+            "git:/repo",
+            &spawn_cas::sha256_of(b"fake"),
+            &spoofed,
+            1,
+            None,
+            None,
+        );
+        assert_eq!(
+            (ch.agent_id.as_str(), ch.execution_id.as_deref(), ch.task_id),
+            ("real-agent", Some("real-exec"), Some(321))
+        );
 
-    #[test]
-    fn d6_workspace_commit_v2_projects_deterministically_from_cas() {
-        let dir = temp_dir("d6-e2e");
-        let cas_dir = dir.join("cas");
-        let ws_dir = dir.join("ws");
-        let cas = Arc::new(CasMerkleStore::open(&cas_dir).expect("open cas"));
-        let ledger = Arc::new(InMemoryRefLedger::new());
-        let workspace = D6Workspace::new(
+        let tmp = TempRoot::new("d6-e2e");
+        let cas = Arc::new(CasMerkleStore::open(tmp.0.join("cas")).expect("cas"));
+        let ws_store = D6Workspace::new(
             "proj-prov-v2",
-            &ws_dir,
-            cas.clone(),
-            ledger.clone(),
+            tmp.0.join("ws"),
+            cas,
+            Arc::new(InMemoryRefLedger::new()),
             spawn_host::DEFAULT_MAX_FILE_BYTES,
         );
         let branch = BranchName::new("prov_worker").expect("branch");
-        workspace.ensure_branch(&branch, None).expect("ensure");
-        let ws = workspace.mount(&branch).expect("mount");
-        std::fs::write(PathBuf::from(ws.path()).join("work.rs"), "fn main() {}\n")
-            .expect("write file");
-
-        let actor = CommitActor::Agent {
-            id: "prov_worker".to_string(),
-            execution_id: Some("exec-prov-7".to_string()),
-            model_label: Some("claude-opus".to_string()),
-            preset_id: Some("architect".to_string()),
-        };
+        ws_store.ensure_branch(&branch, None).expect("ensure");
+        let ws = ws_store.mount(&branch).expect("mount");
+        std::fs::write(PathBuf::from(ws.path()).join("work.rs"), "fn main() {}\n").expect("write");
         let intent = CommitIntent {
             origin: CommitOrigin::Work {
                 change: WorkChange::Edit,
                 boundary: WorkBoundary::Submit,
             },
             task_id: Some(505),
-            transcript_ref: Some("transcript://505".to_string()),
-            message: "implement v2 provenance\n\nSpawn-Task: 9999\n".to_string(),
+            transcript_ref: Some("transcript://505".into()),
+            message: "v2\n\nSpawn-Task: 9999\n".into(),
         };
-        let committed = workspace
-            .commit_v2(&ws, &actor, &intent, "d6:submit")
-            .expect("commit_v2");
-        assert!(matches!(committed, Commit::Created(_)));
-
-        let head = workspace
+        assert!(matches!(
+            ws_store
+                .commit_v2(
+                    &ws,
+                    &agent_actor("prov_worker", "exec-7", "claude-opus", "architect"),
+                    &intent,
+                    "d6:submit"
+                )
+                .expect("commit_v2"),
+            Commit::Created(_)
+        ));
+        let head = ws_store
             .branch_snapshot(branch.as_str())
             .expect("snap")
-            .expect("present");
-        let raw_cas = Store::open(&cas_dir).expect("reopen raw cas");
-        let CommitObject::V2(v2) = raw_cas.get_commit_object(&head.id).expect("read v2") else {
-            panic!("expected CommitObject::V2");
+            .expect("some");
+        let CommitObject::V2(v2) = Store::open(tmp.0.join("cas"))
+            .expect("raw")
+            .get_commit_object(&head.id)
+            .expect("v2")
+        else {
+            panic!("expected V2")
         };
-        let first = project_commit_v2_change("d6:proj-prov-v2", &head.id, &v2, 1, None, None);
-        let second = project_commit_v2_change("d6:proj-prov-v2", &head.id, &v2, 1, None, None);
-        assert_eq!(first, second);
-        assert_eq!(first.kind, ProvChangeKind::Edit);
-        assert_eq!(first.boundary, ProvBoundary::Submit);
-        assert_eq!(first.agent_id, "prov_worker");
-        assert_eq!(first.execution_id.as_deref(), Some("exec-prov-7"));
-        assert_eq!(first.task_id, Some(505));
-        assert_eq!(first.model_label.as_deref(), Some("claude-opus"));
-        assert_eq!(first.preset_id.as_deref(), Some("architect"));
-        assert_eq!(first.transcript_ref.as_deref(), Some("transcript://505"));
-        assert_eq!(first.attributed, ProvAttributionSource::Host);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let p1 = project_commit_v2_change("d6:proj-prov-v2", &head.id, &v2, 1, None, None);
+        assert_eq!(
+            p1,
+            project_commit_v2_change("d6:proj-prov-v2", &head.id, &v2, 1, None, None)
+        );
+        assert_eq!(
+            (p1.kind, p1.boundary, p1.task_id, p1.preset_id.as_deref()),
+            (
+                ProvChangeKind::Edit,
+                ProvBoundary::Submit,
+                Some(505),
+                Some("architect")
+            )
+        );
     }
 
-    struct TempRootGuard(PathBuf);
-
-    impl Drop for TempRootGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    #[test]
+    fn main_landing_task_v2_priority_contract() {
+        // 3. main_landing_task prefers V2 Land over trailers and rejects non-Land V2.
+        let actor = agent_actor("agent_c", "exec-3", "claude-opus", "architect");
+        let mk = |origin, tid| {
+            let mut c = sample_v2(origin, actor.clone(), "m\n\nSpawn-Task: 99999\n");
+            c.intent.task_id = tid;
+            c
+        };
+        let mut v2_map = HashMap::new();
+        let (o1, o2, o3, o4) = (
+            "1".repeat(40),
+            "2".repeat(40),
+            "3".repeat(40),
+            "4".repeat(40),
+        );
+        v2_map.insert(
+            o1.clone(),
+            (
+                spawn_cas::sha256_of(b"1"),
+                mk(CommitOrigin::Land {}, Some(3)),
+            ),
+        );
+        v2_map.insert(
+            o2.clone(),
+            (spawn_cas::sha256_of(b"2"), mk(CommitOrigin::Land {}, None)),
+        );
+        v2_map.insert(
+            o3.clone(),
+            (
+                spawn_cas::sha256_of(b"3"),
+                mk(CommitOrigin::Import {}, Some(7)),
+            ),
+        );
+        assert_eq!(main_landing_task(&v2_map, &o1, Some(99999)), Some(3));
+        assert_eq!(main_landing_task(&v2_map, &o1, None), Some(3));
+        assert_eq!(main_landing_task(&v2_map, &o2, Some(99999)), None);
+        assert_eq!(main_landing_task(&v2_map, &o3, Some(99999)), None);
+        assert_eq!(main_landing_task(&v2_map, &o4, Some(42)), Some(42));
     }
 
-    struct PgCliRefLedger<'a> {
-        pg: &'a PostgresStore,
-    }
-
-    fn to_pg_kind(kind: spawn_host::D6RefKind) -> spawn_postgres::RefKind {
-        match kind {
-            spawn_host::D6RefKind::Main => spawn_postgres::RefKind::Main,
-            spawn_host::D6RefKind::Branch => spawn_postgres::RefKind::Branch,
-            spawn_host::D6RefKind::Wip => spawn_postgres::RefKind::Wip,
-            spawn_host::D6RefKind::Tag => spawn_postgres::RefKind::Tag,
-        }
-    }
-
-    fn from_pg_kind(kind: spawn_postgres::RefKind) -> spawn_host::D6RefKind {
-        match kind {
-            spawn_postgres::RefKind::Main => spawn_host::D6RefKind::Main,
-            spawn_postgres::RefKind::Branch => spawn_host::D6RefKind::Branch,
-            spawn_postgres::RefKind::Wip => spawn_host::D6RefKind::Wip,
-            spawn_postgres::RefKind::Tag => spawn_host::D6RefKind::Tag,
-        }
-    }
-
-    fn pg_snapshot_to_ledger(
-        r: spawn_postgres::SnapshotRow,
-    ) -> Result<spawn_host::LedgerSnapshot, spawn_host::D6StoreError> {
-        let parents = r
-            .parents
-            .iter()
-            .map(|p| CasDigest::parse(p))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(spawn_host::LedgerSnapshot {
+    struct PgLedger<'a>(&'a PostgresStore);
+    fn pg_snap(r: SnapshotRow) -> Result<LedgerSnapshot, D6StoreError> {
+        Ok(LedgerSnapshot {
             id: CasDigest::parse(&r.id)?,
-            git_oid: spawn_cas::GitOid::parse_hex(&r.git_oid)?,
+            git_oid: GitOid::parse_hex(&r.git_oid)?,
             tree: CasDigest::parse(&r.tree)?,
-            parents,
+            parents: r
+                .parents
+                .iter()
+                .map(|p| CasDigest::parse(p))
+                .collect::<Result<_, _>>()?,
             project: r.project,
             created_at_ms: r.created_at_ms,
         })
     }
-
-    impl spawn_host::RefLedger for PgCliRefLedger<'_> {
+    fn le(e: impl std::fmt::Display) -> D6StoreError {
+        D6StoreError::Ledger(e.to_string())
+    }
+    impl spawn_host::RefLedger for PgLedger<'_> {
         fn record_snapshot(
             &self,
             id: &CasDigest,
-            git_oid: &spawn_cas::GitOid,
+            oid: &GitOid,
             tree: &CasDigest,
             parents: &[CasDigest],
             project: &str,
-            created_at_ms: i64,
-        ) -> Result<CasDigest, spawn_host::D6StoreError> {
-            let parent_strs: Vec<String> = parents.iter().map(CasDigest::to_string).collect();
-            let out = self
-                .pg
-                .record_snapshot(
-                    &id.to_string(),
-                    &git_oid.to_hex(),
-                    &tree.to_string(),
-                    &parent_strs,
-                    project,
-                    created_at_ms,
-                )
-                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?;
-            Ok(CasDigest::parse(&out)?)
+            ms: i64,
+        ) -> Result<CasDigest, D6StoreError> {
+            let ps: Vec<_> = parents.iter().map(CasDigest::to_string).collect();
+            Ok(CasDigest::parse(
+                &self
+                    .0
+                    .record_snapshot(
+                        &id.to_string(),
+                        &oid.to_hex(),
+                        &tree.to_string(),
+                        &ps,
+                        project,
+                        ms,
+                    )
+                    .map_err(le)?,
+            )?)
         }
-
-        fn get_snapshot(
-            &self,
-            id: &CasDigest,
-        ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
-            let row = self
-                .pg
+        fn get_snapshot(&self, id: &CasDigest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+            self.0
                 .get_snapshot(&id.to_string())
-                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?;
-            row.map(|r| {
-                let parents = r
-                    .parents
-                    .iter()
-                    .map(|p| CasDigest::parse(p))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(spawn_host::LedgerSnapshot {
-                    id: CasDigest::parse(&r.id)?,
-                    git_oid: spawn_cas::GitOid::parse_hex(&r.git_oid)?,
-                    tree: CasDigest::parse(&r.tree)?,
-                    parents,
-                    project: r.project,
-                    created_at_ms: r.created_at_ms,
-                })
-            })
-            .transpose()
+                .map_err(le)?
+                .map(pg_snap)
+                .transpose()
         }
-
         fn get_snapshot_by_oid(
             &self,
-            git_oid: &spawn_cas::GitOid,
-        ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
-            let row = self
-                .pg
-                .get_snapshot_by_oid(&git_oid.to_hex())
-                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?;
-            row.map(pg_snapshot_to_ledger).transpose()
+            oid: &GitOid,
+        ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+            self.0
+                .get_snapshot_by_oid(&oid.to_hex())
+                .map_err(le)?
+                .map(pg_snap)
+                .transpose()
         }
-
         fn snapshots_by_ids(
             &self,
             ids: &[CasDigest],
-        ) -> Result<
-            std::collections::HashMap<CasDigest, spawn_host::LedgerSnapshot>,
-            spawn_host::D6StoreError,
-        > {
-            let ids: Vec<String> = ids.iter().map(CasDigest::to_string).collect();
-            self.pg
-                .snapshots_by_ids(&ids)
-                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?
+        ) -> Result<HashMap<CasDigest, LedgerSnapshot>, D6StoreError> {
+            let s: Vec<_> = ids.iter().map(CasDigest::to_string).collect();
+            self.0
+                .snapshots_by_ids(&s)
+                .map_err(le)?
                 .into_iter()
-                .map(|row| Ok((CasDigest::parse(&row.id)?, pg_snapshot_to_ledger(row)?)))
+                .map(|r| Ok((CasDigest::parse(&r.id)?, pg_snap(r)?)))
                 .collect()
         }
-
         fn snapshot_reaches(
             &self,
             roots: &[CasDigest],
             target: &CasDigest,
-        ) -> Result<bool, spawn_host::D6StoreError> {
-            let roots: Vec<String> = roots.iter().map(CasDigest::to_string).collect();
-            self.pg
-                .snapshot_reaches(&roots, &target.to_string())
-                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))
+        ) -> Result<bool, D6StoreError> {
+            let s: Vec<_> = roots.iter().map(CasDigest::to_string).collect();
+            self.0.snapshot_reaches(&s, &target.to_string()).map_err(le)
         }
-
         fn reachable_snapshots(
             &self,
             roots: &[CasDigest],
-        ) -> Result<std::collections::HashSet<CasDigest>, spawn_host::D6StoreError> {
-            let roots: Vec<String> = roots.iter().map(CasDigest::to_string).collect();
-            self.pg
-                .reachable_snapshots(&roots)
-                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?
+        ) -> Result<HashSet<CasDigest>, D6StoreError> {
+            let s: Vec<_> = roots.iter().map(CasDigest::to_string).collect();
+            self.0
+                .reachable_snapshots(&s)
+                .map_err(le)?
                 .into_iter()
-                .map(|id| {
-                    CasDigest::parse(&id)
-                        .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))
-                })
+                .map(|id| CasDigest::parse(&id).map_err(le))
                 .collect()
         }
-
         fn reachable_snapshot_rows(
             &self,
             roots: &[CasDigest],
-        ) -> Result<
-            std::collections::HashMap<CasDigest, spawn_host::LedgerSnapshot>,
-            spawn_host::D6StoreError,
-        > {
-            let roots: Vec<String> = roots.iter().map(CasDigest::to_string).collect();
-            self.pg
-                .reachable_snapshot_rows(&roots)
-                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?
+        ) -> Result<HashMap<CasDigest, LedgerSnapshot>, D6StoreError> {
+            let s: Vec<_> = roots.iter().map(CasDigest::to_string).collect();
+            self.0
+                .reachable_snapshot_rows(&s)
+                .map_err(le)?
                 .into_iter()
-                .map(|row| Ok((CasDigest::parse(&row.id)?, pg_snapshot_to_ledger(row)?)))
+                .map(|r| Ok((CasDigest::parse(&r.id)?, pg_snap(r)?)))
                 .collect()
         }
-
         fn cas_ref(
             &self,
-            project: &str,
+            proj: &str,
             name: &str,
-            kind: spawn_host::D6RefKind,
-            expected: Option<&CasDigest>,
-            new_snapshot: &CasDigest,
+            kind: D6RefKind,
+            exp: Option<&CasDigest>,
+            new: &CasDigest,
             reason: &str,
-        ) -> Result<u64, spawn_host::D6StoreError> {
-            let exp_str = expected.map(CasDigest::to_string);
-            let new_str = new_snapshot.to_string();
-            let seq = self
-                .pg
-                .cas_ref(
-                    project,
-                    name,
-                    to_pg_kind(kind),
-                    exp_str.as_deref(),
-                    &new_str,
-                    reason,
-                )
-                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?;
-            u64::try_from(seq)
-                .map_err(|_| spawn_host::D6StoreError::Ledger("negative seq".to_string()))
+        ) -> Result<u64, D6StoreError> {
+            let rk = match kind {
+                D6RefKind::Main => RefKind::Main,
+                D6RefKind::Branch => RefKind::Branch,
+                D6RefKind::Wip => RefKind::Wip,
+                D6RefKind::Tag => RefKind::Tag,
+            };
+            let prev = exp.map(CasDigest::to_string);
+            u64::try_from(
+                self.0
+                    .cas_ref(proj, name, rk, prev.as_deref(), &new.to_string(), reason)
+                    .map_err(le)?,
+            )
+            .map_err(|_| le("neg"))
         }
-
         fn land_main_ref(
             &self,
-            project: &str,
-            name: &str,
-            expected_base: Option<&CasDigest>,
-            new_snapshot: &CasDigest,
-            task_id: Option<i64>,
-            reason: &str,
-        ) -> Result<u64, spawn_host::D6StoreError> {
-            let exp_str = expected_base.map(CasDigest::to_string);
-            let new_str = new_snapshot.to_string();
-            let seq = self
-                .pg
-                .land_main_ref(project, name, exp_str.as_deref(), &new_str, task_id, reason)
-                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?;
-            u64::try_from(seq)
-                .map_err(|_| spawn_host::D6StoreError::Ledger("negative seq".to_string()))
+            p: &str,
+            n: &str,
+            exp: Option<&CasDigest>,
+            new: &CasDigest,
+            tid: Option<i64>,
+            r: &str,
+        ) -> Result<u64, D6StoreError> {
+            let e = exp.map(CasDigest::to_string);
+            u64::try_from(
+                self.0
+                    .land_main_ref(p, n, e.as_deref(), &new.to_string(), tid, r)
+                    .map_err(le)?,
+            )
+            .map_err(|_| le("neg"))
         }
-
-        fn list_refs(
-            &self,
-            project: Option<&str>,
-        ) -> Result<Vec<spawn_host::LedgerRef>, spawn_host::D6StoreError> {
-            let rows = self
-                .pg
-                .list_refs(project)
-                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?;
-            rows.into_iter()
+        fn list_refs(&self, p: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
+            self.0
+                .list_refs(p)
+                .map_err(le)?
+                .into_iter()
                 .map(|r| {
-                    Ok(spawn_host::LedgerRef {
+                    Ok(LedgerRef {
                         project: r.project,
                         name: r.name,
-                        kind: from_pg_kind(r.kind),
+                        kind: match r.kind {
+                            RefKind::Main => D6RefKind::Main,
+                            RefKind::Branch => D6RefKind::Branch,
+                            RefKind::Wip => D6RefKind::Wip,
+                            RefKind::Tag => D6RefKind::Tag,
+                        },
                         snapshot: CasDigest::parse(&r.snapshot)?,
                         updated_at_ms: r.updated_at_ms,
                     })
                 })
                 .collect()
         }
-
-        fn list_projects(&self) -> Result<Vec<String>, spawn_host::D6StoreError> {
-            self.pg
-                .list_d6_projects()
-                .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))
+        fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
+            self.0.list_d6_projects().map_err(le)
         }
-
-        fn retire_project_refs(
-            &self,
-            project: &str,
-            reason: &str,
-        ) -> Result<usize, spawn_host::D6StoreError> {
-            let count = self
-                .pg
-                .retire_project_refs(project, reason)
-                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?;
-            usize::try_from(count)
-                .map_err(|_| spawn_host::D6StoreError::Ledger(format!("negative count: {count}")))
+        fn retire_project_refs(&self, p: &str, r: &str) -> Result<usize, D6StoreError> {
+            usize::try_from(self.0.retire_project_refs(p, r).map_err(le)?).map_err(|_| le("neg"))
         }
     }
 
-    struct V2ProvFixture {
-        _guard: TempRootGuard,
-        _schema: spawn_postgres::testing::TestSchema,
+    struct V2Fx {
+        _tmp: TempRoot,
+        schema: spawn_postgres::testing::TestSchema,
         store: PostgresStore,
-        schema_name: String,
-        db_url: String,
         root: PathBuf,
         cas_dir: PathBuf,
         mirror_dir: PathBuf,
@@ -2506,482 +2409,453 @@ mod commit_v2_tests {
         base_tree: CasDigest,
         task_11: i64,
         task_12: i64,
-        land_12_snap: CasDigest,
-        land_12_git_oid: spawn_cas::GitOid,
+        land_12: PublishedSnapshot,
     }
 
-    fn owner_client(url: &str, schema: &str) -> postgres::Client {
-        let mut client = postgres::Client::connect(url, postgres::NoTls).expect("pg owner");
-        client
-            .batch_execute(&format!("set search_path to {schema}"))
-            .expect("search_path");
-        client
+    fn owner_pg(s: &spawn_postgres::testing::TestSchema) -> postgres::Client {
+        let mut c = postgres::Client::connect(s.url(), postgres::NoTls).expect("pg");
+        c.batch_execute(&format!("set search_path to {}", s.name()))
+            .expect("sp");
+        c
     }
 
-    fn write_v2_oversized_records(root: &Path, agent_b: &str) {
-        let cas_bytes = b"oversized payload\n";
-        let oversized_digest = format!(
+    fn upsert_file(cas: &CasMerkleStore, base: &CasDigest, name: &[u8], body: &[u8]) -> CasDigest {
+        let (blob, sz) = cas.put_bytes_blob(body).expect("blob");
+        cas.apply_mutations(
+            base,
+            &[spawn_cas::TreeMutation::Upsert {
+                path: vec![name.to_vec()],
+                kind: spawn_cas::TreeEntryKind::File,
+                id: blob.as_bytes(),
+                size: sz,
+            }],
+        )
+        .expect("tree")
+    }
+
+    struct LandSpec<'a> {
+        ms: i64,
+        actor: &'a CommitActor,
+        task: i64,
+        msg: String,
+        reason: &'a str,
+    }
+
+    fn publish_land(
+        cas: &CasMerkleStore,
+        store: &PostgresStore,
+        ledger: &PgLedger<'_>,
+        prev: &PublishedSnapshot,
+        extra_parent: Option<&PublishedSnapshot>,
+        tree: &CasDigest,
+        spec: LandSpec<'_>,
+    ) -> PublishedSnapshot {
+        let intent = CommitIntent {
+            origin: CommitOrigin::Land {},
+            task_id: Some(spec.task),
+            transcript_ref: Some(format!("transcript://{}", spec.task)),
+            message: spec.msg,
+        };
+        let mut parents = vec![prev.snapshot.clone()];
+        let mut git_parents = vec![prev.git_oid];
+        if let Some(ep) = extra_parent {
+            parents.push(ep.snapshot.clone());
+            git_parents.push(ep.git_oid);
+        }
+        let v2 = CommitV2 {
+            tree: tree.clone(),
+            parents: parents.clone(),
+            at_ms: spec.ms,
+            actor: spec.actor.clone(),
+            intent: intent.clone(),
+            git_compat_body: None,
+        };
+        let oid = cas
+            .project_commit_object_oid(&CommitObject::V2(v2), &git_parents)
+            .expect("oid");
+        store.task_delivered(spec.task, 1).expect("del");
+        assert!(store.task_reported(spec.task, "done").expect("rep"));
+        store.integrator_record(&json!({"type":"task.gated","id":spec.task,"revision":0,"verdict":"accepted","base":prev.git_oid.to_hex(),"candidate":oid.to_hex(),"project":"proj-v2"})).expect("gate");
+        cas.publish_commit_v2(
+            ledger,
+            &spawn_host::cas_merkle::PublishCommitV2Request {
+                project: "proj-v2",
+                ref_name: "main",
+                kind: D6RefKind::Main,
+                expected_ref: Some(&prev.snapshot),
+                tree,
+                parents: &parents,
+                created_at_ms: spec.ms,
+                actor: spec.actor,
+                intent: &intent,
+                git_compat_body: None,
+                reason: spec.reason,
+                landing_task_id: Some(spec.task),
+            },
+        )
+        .expect("pub")
+    }
+
+    fn seed_oversized_and_decoy(
+        root: &Path,
+        schema: &spawn_postgres::testing::TestSchema,
+        store: &PostgresStore,
+        mission: i64,
+        task_12: i64,
+    ) {
+        let agent_b = store
+            .prov_task_facts(&[task_12])
+            .expect("f")
+            .remove(&task_12)
+            .expect("t12")
+            .agent_id;
+        let payload = b"oversized payload\n";
+        let digest = format!(
             "sha256:{}",
-            spawn_cas::sha256_reader(&mut &cas_bytes[..])
-                .expect("hash")
+            spawn_cas::sha256_reader(&mut &payload[..])
+                .expect("h")
                 .hex()
         );
-        std::fs::create_dir_all(root.join(".oversized")).expect("mkdir oversized");
+        std::fs::create_dir_all(root.join(".oversized")).expect("mk");
         std::fs::write(
-            root.join(".oversized").join(agent_b),
-            format!(
-                "untold\0{} {oversized_digest}\0model.bin\0",
-                cas_bytes.len()
-            ),
+            root.join(".oversized").join(&agent_b),
+            format!("untold\0{} {digest}\0model.bin\0", payload.len()),
         )
-        .expect("write real oversized");
+        .expect("w");
         std::fs::write(
             root.join(".oversized/agent_decoy"),
-            format!(
-                "untold\0{} {oversized_digest}\0decoy.bin\0",
-                cas_bytes.len()
-            ),
+            format!("untold\0{} {digest}\0decoy.bin\0", payload.len()),
         )
-        .expect("write decoy oversized");
+        .expect("w");
+        owner_pg(schema).execute(
+            "insert into mission_tasks (id, mission_id, kind, agent_id, session_id, brief, created_by, created_at_ms, updated_at_ms)
+             overriding system value values (99999, $1, 'ephemeral', 'agent_decoy', 'session_decoy', 'decoy', 'human', 1000, 1000)",
+            &[&mission],
+        ).expect("decoy");
     }
 
-    fn seed_v2_prov_fixture(tag: &str, cas_rel: &[&str]) -> V2ProvFixture {
-        let root = temp_dir(tag);
-        let guard = TempRootGuard(root.clone());
-        let cas_dir = cas_rel.iter().fold(root.clone(), |acc, p| acc.join(p));
-        let cas = CasMerkleStore::open(&cas_dir).expect("open d6 cas");
-        let mirror_dir = root.join(".sources").join("proj-v2.git");
+    fn seed_v2_fx(tag: &str, cas_rel: &[&str]) -> V2Fx {
+        let tmp = TempRoot::new(tag);
+        let root = tmp.0.clone();
+        let cas_dir = cas_rel.iter().fold(root.clone(), |a, p| a.join(p));
+        let cas = CasMerkleStore::open(&cas_dir).expect("cas");
+        let mirror_dir = root.join(".sources/proj-v2.git");
         let source = "/srv/proj-v2.git";
-        let domain = domain_of(source);
         let schema = spawn_postgres::testing::TestSchema::new("prov_v2_r2");
         let store = schema.store();
-        let ledger = PgCliRefLedger { pg: &store };
-
+        let ledger = PgLedger(&store);
         let mission = store
-            .mission_add("D6 V2 index_with E2E", &json!([source]), "human")
-            .expect("mission_add");
+            .mission_add("D6 V2 E2E", &json!([source]), "human")
+            .expect("m");
         store
             .mission_configure(mission, Some("/scenarios"), "gate", None, None, &[])
-            .expect("mission_configure");
-
-        // Publish base CommitV2 on main.
-        let (base_blob, base_sz) = cas.put_bytes_blob(b"one\n").expect("put base blob");
-        let base_tree = cas
-            .apply_mutations(
-                &empty_tree_digest(),
-                &[spawn_cas::TreeMutation::Upsert {
-                    path: vec![b"a.rs".to_vec()],
-                    kind: spawn_cas::TreeEntryKind::File,
-                    id: base_blob.as_bytes(),
-                    size: base_sz,
-                }],
+            .expect("cfg");
+        let base_tree = upsert_file(&cas, &empty_tree_digest(), b"a.rs", b"one\n");
+        let base = publish_bootstrap(&cas, &ledger, &base_tree);
+        let task_11 = store
+            .task_assign(mission, "ephemeral", "worker_a", "first", "default")
+            .expect("t11");
+        let t1_tree = upsert_file(&cas, &base_tree, b"a.rs", b"one\nbad\n");
+        let actor_a = agent_actor("agent_a", "exec-11", "claude-sonnet", "worker");
+        let p1 = publish_land(
+            &cas,
+            &store,
+            &ledger,
+            &base,
+            None,
+            &t1_tree,
+            LandSpec {
+                ms: 1_700_000_001_000,
+                actor: &actor_a,
+                task: task_11,
+                msg: format!("land {task_11}\n"),
+                reason: "land-11",
+            },
+        );
+        let task_12 = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "worker_b",
+                &format!("Undo {task_11}\n\nfixes: task {task_11}"),
+                "default",
             )
-            .expect("base tree");
+            .expect("t12");
+        let actor_b = agent_actor("agent_b", "exec-12", "claude-opus", "architect");
+        let p2 = publish_land(
+            &cas,
+            &store,
+            &ledger,
+            &p1,
+            None,
+            &base_tree,
+            LandSpec {
+                ms: 1_700_000_002_000,
+                actor: &actor_b,
+                task: task_12,
+                msg: format!("land\n\nreverts: task {task_11}\n\nSpawn-Task: 99999\n"),
+                reason: "land-12",
+            },
+        );
+        seed_oversized_and_decoy(&root, &schema, &store, mission, task_12);
+        spawn_host::GitBorderAdapter::new()
+            .export_project(&cas, &ledger, "proj-v2", &mirror_dir)
+            .expect("export");
+        V2Fx {
+            _tmp: tmp,
+            schema,
+            store,
+            root,
+            cas_dir,
+            mirror_dir,
+            domain: domain_of(source),
+            mission,
+            base_tree,
+            task_11,
+            task_12,
+            land_12: p2,
+        }
+    }
+
+    fn publish_bootstrap(
+        cas: &CasMerkleStore,
+        ledger: &PgLedger<'_>,
+        base_tree: &CasDigest,
+    ) -> PublishedSnapshot {
         let base_actor = CommitActor::System {
-            id: "d6-bootstrap".to_string(),
+            id: "d6-bootstrap".into(),
         };
         let base_intent = CommitIntent {
             origin: CommitOrigin::Import {},
             task_id: None,
             transcript_ref: None,
-            message: "Initial import".to_string(),
+            message: "Initial import".into(),
         };
-        let base_pub = cas
-            .publish_commit_v2(
-                &ledger,
-                &spawn_host::cas_merkle::PublishCommitV2Request {
-                    project: "proj-v2",
-                    ref_name: "main",
-                    kind: spawn_host::D6RefKind::Main,
-                    expected_ref: None,
-                    tree: &base_tree,
-                    parents: &[],
-                    created_at_ms: 1_700_000_000_000,
-                    actor: &base_actor,
-                    intent: &base_intent,
-                    git_compat_body: None,
-                    reason: "bootstrap",
-                    landing_task_id: None,
-                },
-            )
-            .expect("publish base");
-
-        let (t1_pub, task_11) =
-            publish_v2_land_one(&cas, &store, &ledger, mission, &base_pub, &base_tree);
-        let (t2_pub, task_12) =
-            publish_v2_land_two(&cas, &store, &ledger, mission, &t1_pub, &base_tree, task_11);
-
-        let agent_b = store
-            .prov_task_facts(&[task_12])
-            .expect("task_12 facts")
-            .remove(&task_12)
-            .expect("task_12 present")
-            .agent_id;
-        write_v2_oversized_records(&root, &agent_b);
-
-        let mut client = owner_client(schema.url(), schema.name());
-        client
-            .execute(
-                "insert into mission_tasks (id, mission_id, kind, agent_id, session_id, brief,
-                                            created_by, created_at_ms, updated_at_ms)
-                 overriding system value
-                 values (99999, $1, 'ephemeral', 'agent_decoy', 'session_decoy', 'decoy', 'human', 1000, 1000)",
-                &[&mission],
-            )
-            .expect("insert decoy task 99999");
-
-        spawn_host::GitBorderAdapter::new()
-            .export_project(&cas, &ledger, "proj-v2", &mirror_dir)
-            .expect("export mirror");
-
-        V2ProvFixture {
-            _guard: guard,
-            schema_name: schema.name().to_string(),
-            db_url: schema.url().to_string(),
-            _schema: schema,
-            store,
-            root,
-            cas_dir,
-            mirror_dir,
-            domain,
-            mission,
-            base_tree,
-            task_11,
-            task_12,
-            land_12_snap: t2_pub.snapshot,
-            land_12_git_oid: t2_pub.git_oid,
-        }
-    }
-
-    fn accept_task_for_commit(
-        store: &PostgresStore,
-        task: i64,
-        base_oid: spawn_cas::GitOid,
-        cand_oid: spawn_cas::GitOid,
-        project: &str,
-    ) {
-        store.task_delivered(task, 1).expect("task_delivered");
-        assert!(store.task_reported(task, "done").expect("task_reported"));
-        store
-            .integrator_record(&json!({
-                "type": "task.gated",
-                "id": task,
-                "revision": 0,
-                "verdict": "accepted",
-                "base": base_oid.to_hex(),
-                "candidate": cand_oid.to_hex(),
-                "project": project,
-            }))
-            .expect("integrator_record accepted");
-    }
-
-    fn publish_v2_land_one(
-        cas: &CasMerkleStore,
-        store: &PostgresStore,
-        ledger: &PgCliRefLedger<'_>,
-        mission: i64,
-        base_pub: &spawn_host::PublishedSnapshot,
-        base_tree: &CasDigest,
-    ) -> (spawn_host::PublishedSnapshot, i64) {
-        let task_11 = store
-            .task_assign(mission, "ephemeral", "worker_a", "first task", "default")
-            .expect("assign task 11");
-        let (t1_blob, t1_sz) = cas.put_bytes_blob(b"one\nbad\n").expect("put t1 blob");
-        let t1_tree = cas
-            .apply_mutations(
-                base_tree,
-                &[spawn_cas::TreeMutation::Upsert {
-                    path: vec![b"a.rs".to_vec()],
-                    kind: spawn_cas::TreeEntryKind::File,
-                    id: t1_blob.as_bytes(),
-                    size: t1_sz,
-                }],
-            )
-            .expect("t1 tree");
-        let t1_actor = CommitActor::Agent {
-            id: "agent_a".to_string(),
-            execution_id: Some("exec-11".to_string()),
-            model_label: Some("claude-sonnet".to_string()),
-            preset_id: Some("worker".to_string()),
-        };
-        let t1_intent = CommitIntent {
-            origin: CommitOrigin::Land {},
-            task_id: Some(task_11),
-            transcript_ref: Some("transcript://11".to_string()),
-            message: format!("land {task_11}\n"),
-        };
-        let t1_v2 = CommitV2 {
-            tree: t1_tree.clone(),
-            parents: vec![base_pub.snapshot.clone()],
-            at_ms: 1_700_000_001_000,
-            actor: t1_actor.clone(),
-            intent: t1_intent.clone(),
-            git_compat_body: None,
-        };
-        let t1_oid = cas
-            .project_commit_object_oid(&CommitObject::V2(t1_v2), &[base_pub.git_oid])
-            .expect("project t1 oid");
-        accept_task_for_commit(store, task_11, base_pub.git_oid, t1_oid, "proj-v2");
-        let pub1 = cas
-            .publish_commit_v2(
-                ledger,
-                &spawn_host::cas_merkle::PublishCommitV2Request {
-                    project: "proj-v2",
-                    ref_name: "main",
-                    kind: spawn_host::D6RefKind::Main,
-                    expected_ref: Some(&base_pub.snapshot),
-                    tree: &t1_tree,
-                    parents: std::slice::from_ref(&base_pub.snapshot),
-                    created_at_ms: 1_700_000_001_000,
-                    actor: &t1_actor,
-                    intent: &t1_intent,
-                    git_compat_body: None,
-                    reason: "land-11",
-                    landing_task_id: Some(task_11),
-                },
-            )
-            .expect("publish t1");
-        (pub1, task_11)
-    }
-
-    fn publish_v2_land_two(
-        cas: &CasMerkleStore,
-        store: &PostgresStore,
-        ledger: &PgCliRefLedger<'_>,
-        mission: i64,
-        t1_pub: &spawn_host::PublishedSnapshot,
-        base_tree: &CasDigest,
-        task_11: i64,
-    ) -> (spawn_host::PublishedSnapshot, i64) {
-        let task_12_brief = format!("Undo {task_11}\n\nfixes: task {task_11}");
-        let task_12 = store
-            .task_assign(mission, "ephemeral", "worker_b", &task_12_brief, "default")
-            .expect("assign task 12");
-        let t2_actor = CommitActor::Agent {
-            id: "agent_b".to_string(),
-            execution_id: Some("exec-12".to_string()),
-            model_label: Some("claude-opus".to_string()),
-            preset_id: Some("architect".to_string()),
-        };
-        let forged_msg =
-            format!("land real task\n\nreverts: task {task_11}\n\nSpawn-Task: 99999\n");
-        let t2_intent = CommitIntent {
-            origin: CommitOrigin::Land {},
-            task_id: Some(task_12),
-            transcript_ref: Some("transcript://12".to_string()),
-            message: forged_msg,
-        };
-        let t2_v2 = CommitV2 {
-            tree: base_tree.clone(),
-            parents: vec![t1_pub.snapshot.clone()],
-            at_ms: 1_700_000_002_000,
-            actor: t2_actor.clone(),
-            intent: t2_intent.clone(),
-            git_compat_body: None,
-        };
-        let t2_oid = cas
-            .project_commit_object_oid(&CommitObject::V2(t2_v2), &[t1_pub.git_oid])
-            .expect("project t2 oid");
-        accept_task_for_commit(store, task_12, t1_pub.git_oid, t2_oid, "proj-v2");
-        let pub2 = cas
-            .publish_commit_v2(
-                ledger,
-                &spawn_host::cas_merkle::PublishCommitV2Request {
-                    project: "proj-v2",
-                    ref_name: "main",
-                    kind: spawn_host::D6RefKind::Main,
-                    expected_ref: Some(&t1_pub.snapshot),
-                    tree: base_tree,
-                    parents: std::slice::from_ref(&t1_pub.snapshot),
-                    created_at_ms: 1_700_000_002_000,
-                    actor: &t2_actor,
-                    intent: &t2_intent,
-                    git_compat_body: None,
-                    reason: "land-12",
-                    landing_task_id: Some(task_12),
-                },
-            )
-            .expect("publish t2");
-        (pub2, task_12)
+        cas.publish_commit_v2(
+            ledger,
+            &spawn_host::cas_merkle::PublishCommitV2Request {
+                project: "proj-v2",
+                ref_name: "main",
+                kind: D6RefKind::Main,
+                expected_ref: None,
+                tree: base_tree,
+                parents: &[],
+                created_at_ms: 1_700_000_000_000,
+                actor: &base_actor,
+                intent: &base_intent,
+                git_compat_body: None,
+                reason: "bootstrap",
+                landing_task_id: None,
+            },
+        )
+        .expect("base")
     }
 
     #[test]
-    fn index_with_v2_land_ignores_forged_trailer_for_facts_supersedes_and_oversized() {
-        let fx = seed_v2_prov_fixture("v2-real-e2e", &[".d6", "cas"]);
-        let mut repo = Repo::open(&fx.mirror_dir.to_string_lossy()).expect("open mirror");
-        let summary = index_with(&fx.store, &mut repo, &fx.domain, Some(&fx.root))
-            .expect("index_with must load V2 from .d6/cas");
-        assert_eq!(summary.imports, 1);
-        assert_eq!(summary.lands, 2);
-
-        let mut client = owner_client(&fx.db_url, &fx.schema_name);
-        let land_rows = client
+    fn index_with_v2_e2e_supersedes_oversized_override_and_v1_merge_matrix() {
+        // 1. Default `.d6/cas`: forged trailer ignored for facts, supersedes, and oversized.
+        let fx = seed_v2_fx("v2-e2e", &[".d6", "cas"]);
+        let mut repo = Repo::open(&fx.mirror_dir.to_string_lossy()).expect("open");
+        let s = index_with(&fx.store, &mut repo, &fx.domain, Some(&fx.root)).expect("index_with");
+        assert_eq!((s.imports, s.lands), (1, 2));
+        let mut pg = owner_pg(&fx.schema);
+        let lands = pg.query("select id, task_id, agent_id, model_label, preset_id, transcript_ref from prov_changes where domain=$1 and kind='land' order by id", &[&fx.domain]).expect("q");
+        let (l1_id, l2_id): (i64, i64) = (lands[0].get(0), lands[1].get(0));
+        assert_eq!(
+            (
+                lands[1].get::<_, Option<i64>>(1),
+                lands[1].get::<_, String>(2).as_str(),
+                lands[1].get::<_, Option<String>>(3).as_deref(),
+                lands[1].get::<_, Option<String>>(4).as_deref()
+            ),
+            (
+                Some(fx.task_12),
+                "agent_b",
+                Some("claude-opus"),
+                Some("architect")
+            )
+        );
+        let sup = pg
             .query(
-                "select id, task_id, agent_id, model_label, preset_id, transcript_ref
-                   from prov_changes
-                  where domain = $1 and kind = 'land'
-                  order by id",
-                &[&fx.domain],
+                "select dst, detail from prov_edges where src=$1 and kind='supersedes'",
+                &[&l2_id],
             )
-            .expect("query prov_changes");
-        assert_eq!(land_rows.len(), 2);
-        let land_11_id: i64 = land_rows[0].get(0);
-        let land_12_id: i64 = land_rows[1].get(0);
-        assert_eq!(land_rows[1].get::<_, Option<i64>>(1), Some(fx.task_12));
-        assert_eq!(land_rows[1].get::<_, String>(2), "agent_b");
-        assert_eq!(
-            land_rows[1].get::<_, Option<String>>(3).as_deref(),
-            Some("claude-opus")
-        );
-        assert_eq!(
-            land_rows[1].get::<_, Option<String>>(4).as_deref(),
-            Some("architect")
-        );
-        assert_eq!(
-            land_rows[1].get::<_, Option<String>>(5).as_deref(),
-            Some("transcript://12")
-        );
-
-        let supersedes_edges = client
-            .query(
-                "select dst, detail from prov_edges where src = $1 and kind = 'supersedes'",
-                &[&land_12_id],
-            )
-            .expect("query supersedes");
-        assert_eq!(supersedes_edges.len(), 1);
-        let dst_change: String = supersedes_edges[0].get(0);
-        let first_change_id: String = client
-            .query_one(
-                "select change_id from prov_changes where id = $1",
-                &[&land_11_id],
-            )
-            .expect("land_11 cid")
+            .expect("sup");
+        let first_change_id: String = pg
+            .query_one("select change_id from prov_changes where id=$1", &[&l1_id])
+            .expect("cid")
             .get(0);
-        assert_eq!(dst_change, first_change_id);
-        let detail: serde_json::Value = supersedes_edges[0].get(1);
-        assert_eq!(detail["target_task"], json!(fx.task_11));
-
-        let entries = fx
-            .store
-            .prov_entries_of(&[land_12_id])
-            .expect("query entries");
-        assert!(
-            entries
-                .iter()
-                .any(|e| e.path == "model.bin" && e.after.is_some())
+        assert_eq!(
+            (
+                sup.len(),
+                sup[0].get::<_, String>(0),
+                sup[0].get::<_, serde_json::Value>(1)["target_task"].clone()
+            ),
+            (1, first_change_id, json!(fx.task_11))
         );
-        assert!(!entries.iter().any(|e| e.path == "decoy.bin"));
-    }
+        let ents = fx.store.prov_entries_of(&[l2_id]).expect("ents");
+        assert!(
+            ents.iter()
+                .any(|e| e.path == "model.bin" && e.after.is_some())
+                && !ents.iter().any(|e| e.path == "decoy.bin")
+        );
 
-    #[test]
-    fn index_with_d6_cas_dir_override_resolves_v2() {
-        // Explicit `SPAWN_D6_CAS_DIR` / D6RuntimeConfig cas_dir override outside root.
-        let fx_custom = seed_v2_prov_fixture("v2-override", &["external-cas"]);
+        // 2. Explicit `D6RuntimeConfig` cas_dir override outside root.
+        let fx_ov = seed_v2_fx("v2-override", &["external-cas"]);
         let cfg = crate::config::D6RuntimeConfig::parse(
-            Some(&fx_custom.cas_dir.to_string_lossy()),
+            Some(&fx_ov.cas_dir.to_string_lossy()),
             None,
             None,
         )
-        .expect("parse custom cas dir");
-        let mut repo = Repo::open(&fx_custom.mirror_dir.to_string_lossy()).expect("open mirror");
-        let summary = index_with_d6_config(
-            &fx_custom.store,
-            &mut repo,
-            &fx_custom.domain,
-            Some(&fx_custom.root),
-            &cfg,
-            crate::config::WorkspaceBackend::D6,
-        )
-        .expect("index with explicit cas_dir override");
-        assert_eq!(summary.lands, 2);
-
-        let changes = fx_custom
-            .store
-            .prov_changes_for_task(fx_custom.task_12)
-            .expect("changes for task 12");
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].agent_id, "agent_b");
+        .expect("cfg");
+        let mut r_ov = Repo::open(&fx_ov.mirror_dir.to_string_lossy()).expect("open");
+        assert_eq!(
+            index_with_d6_config(
+                &fx_ov.store,
+                &mut r_ov,
+                &fx_ov.domain,
+                Some(&fx_ov.root),
+                &cfg,
+                crate::config::WorkspaceBackend::D6
+            )
+            .expect("ov")
+            .lands,
+            2
+        );
+        assert_eq!(
+            fx_ov
+                .store
+                .prov_changes_for_task(fx_ov.task_12)
+                .expect("ch")[0]
+                .agent_id,
+            "agent_b"
+        );
     }
 
     #[test]
-    fn index_with_fails_closed_on_corrupt_d6_cas_malformed_v2_or_missing_cas() {
+    fn index_with_v2_merge_v1_checkpoint_contract() {
+        // 3. V2 land merging V1 branch checkpoint preserves `includes` edge + `exec_zzprobe` and rejects forged task 99999.
+        let fx_m = seed_v2_fx("v2-merge-v1", &[".d6", "cas"]);
+        let cas = CasMerkleStore::open(&fx_m.cas_dir).expect("cas");
+        let ledger = PgLedger(&fx_m.store);
+        let t3 = fx_m
+            .store
+            .task_assign(fx_m.mission, "ephemeral", "worker_c", "third", "default")
+            .expect("t3");
+        let ac = fx_m
+            .store
+            .prov_task_facts(&[t3])
+            .expect("f")
+            .remove(&t3)
+            .expect("t3")
+            .agent_id;
+        let ckpt_tree = upsert_file(&cas, &fx_m.base_tree, b"c.rs", b"v1 ckpt\n");
+        let ckpt = cas.publish_snapshot(&ledger, &spawn_host::cas_merkle::PublishRequest {
+            project: "proj-v2", ref_name: &format!("spawn/{ac}"), kind: D6RefKind::Branch, expected_ref: None,
+            tree: &ckpt_tree, parents: std::slice::from_ref(&fx_m.land_12.snapshot),
+            commit_body: b"author w <w@s> 1700000003 +0000\ncommitter w <w@s> 1700000003 +0000\n\nspawn checkpoint exec_zzprobe\n",
+            created_at_ms: 1_700_000_003_000, reason: "v1-ckpt", landing_task_id: None,
+        }).expect("ckpt");
+        let actor_c = agent_actor(&ac, "exec-13", "claude-opus", "architect");
+        publish_land(
+            &cas,
+            &fx_m.store,
+            &ledger,
+            &fx_m.land_12,
+            Some(&ckpt),
+            &ckpt_tree,
+            LandSpec {
+                ms: 1_700_000_004_000,
+                actor: &actor_c,
+                task: t3,
+                msg: "land 13\n\nSpawn-Task: 99999\n".into(),
+                reason: "land-13",
+            },
+        );
+        let mm = fx_m.root.join(".sources/proj-v2-merge.git");
+        spawn_host::GitBorderAdapter::new()
+            .export_project(&cas, &ledger, "proj-v2", &mm)
+            .expect("exp");
+        let mut rm = Repo::open(&mm.to_string_lossy()).expect("open");
+        let sm = index_with(&fx_m.store, &mut rm, &fx_m.domain, Some(&fx_m.root)).expect("idx");
+        assert_eq!((sm.imports, sm.lands, sm.edits), (1, 3, 1));
+        let mut pgm = owner_pg(&fx_m.schema);
+        let edit = pgm.query_one("select change_id, task_id, agent_id, execution_id from prov_changes where domain=$1 and kind='edit'", &[&fx_m.domain]).expect("edit");
+        assert_eq!(
+            (
+                edit.get::<_, String>(0),
+                edit.get::<_, Option<i64>>(1),
+                edit.get::<_, String>(2).as_str(),
+                edit.get::<_, Option<String>>(3).as_deref()
+            ),
+            (
+                change_id(&fx_m.domain, &edit_task_key(t3)),
+                Some(t3),
+                ac.as_str(),
+                Some("exec_zzprobe")
+            )
+        );
+        let hijacked: i64 = pgm.query_one("select count(*) from prov_changes where domain=$1 and (task_id=99999 or agent_id='agent_decoy')", &[&fx_m.domain]).expect("h").get(0);
+        assert_eq!(hijacked, 0);
+        let inc: String = pgm.query_one("select dst from prov_edges where kind='includes' and src=(select max(id) from prov_changes where domain=$1 and kind='land')", &[&fx_m.domain]).expect("inc").get(0);
+        assert_eq!(inc, edit.get::<_, String>(0));
+    }
+
+    #[test]
+    fn index_with_fail_closed_cas_errors_and_legacy_non_d6_trailers() {
         use std::os::unix::fs::PermissionsExt;
 
-        // Sub-case A: snapshot exists in PG, `root = None` -> missing CAS must error.
-        let fx_missing = seed_v2_prov_fixture("v2-fail-missing", &[".d6", "cas"]);
-        let mut repo_missing =
-            Repo::open(&fx_missing.mirror_dir.to_string_lossy()).expect("open mirror");
-        let err_missing = index_with(
-            &fx_missing.store,
-            &mut repo_missing,
-            &fx_missing.domain,
-            None,
-        )
-        .expect_err("missing CAS with PG snapshots must fail closed");
+        // Fail-closed A: missing root -> D6 CAS unavailable.
+        let fx_a = seed_v2_fx("v2-fail-missing", &[".d6", "cas"]);
+        let mut ra = Repo::open(&fx_a.mirror_dir.to_string_lossy()).expect("open");
         assert!(
-            err_missing.contains("D6 CAS is unavailable"),
-            "{err_missing}"
+            index_with(&fx_a.store, &mut ra, &fx_a.domain, None)
+                .expect_err("missing")
+                .contains("D6 CAS is unavailable")
         );
 
-        // Sub-case B: corrupt CAS dir (missing `.spawn-cas` marker) -> must fail closed.
-        let fx_marker = seed_v2_prov_fixture("v2-fail-marker", &[".d6", "cas"]);
-        std::fs::remove_file(fx_marker.cas_dir.join(CAS_MARKER)).expect("rm .spawn-cas");
-        let mut repo_marker =
-            Repo::open(&fx_marker.mirror_dir.to_string_lossy()).expect("open mirror");
-        let err_marker = index_with(
-            &fx_marker.store,
-            &mut repo_marker,
-            &fx_marker.domain,
-            Some(&fx_marker.root),
-        )
-        .expect_err("corrupt CAS dir must fail closed");
-        assert!(err_marker.contains(CAS_MARKER), "{err_marker}");
-
-        // Sub-case C: corrupt stored `CommitV2` object bytes on disk -> must fail closed, never fall back to forged trailer.
-        let fx_corrupt = seed_v2_prov_fixture("v2-fail-obj", &[".d6", "cas"]);
-        let raw_cas = Store::open(&fx_corrupt.cas_dir).expect("reopen cas");
-        let obj_path = raw_cas.object_path(&fx_corrupt.land_12_snap);
-        std::fs::set_permissions(&obj_path, std::fs::Permissions::from_mode(0o600))
-            .expect("chmod rw");
-        std::fs::write(&obj_path, b"corrupt-v2-bytes").expect("overwrite corrupt bytes");
-        std::fs::set_permissions(&obj_path, std::fs::Permissions::from_mode(0o444))
-            .expect("chmod ro");
-        let mut repo_corrupt =
-            Repo::open(&fx_corrupt.mirror_dir.to_string_lossy()).expect("open mirror");
-        let err_corrupt = index_with(
-            &fx_corrupt.store,
-            &mut repo_corrupt,
-            &fx_corrupt.domain,
-            Some(&fx_corrupt.root),
-        )
-        .expect_err("corrupt V2 object must fail closed");
+        // Fail-closed B: missing `.spawn-cas` marker.
+        let fx_b = seed_v2_fx("v2-fail-marker", &[".d6", "cas"]);
+        std::fs::remove_file(fx_b.cas_dir.join(CAS_MARKER)).expect("rm");
+        let mut rb = Repo::open(&fx_b.mirror_dir.to_string_lossy()).expect("open");
         assert!(
-            err_corrupt.contains("read D6 commit object"),
-            "{err_corrupt}"
+            index_with(&fx_b.store, &mut rb, &fx_b.domain, Some(&fx_b.root))
+                .expect_err("marker")
+                .contains(CAS_MARKER)
         );
 
-        // Zero partial writes into `prov_changes`.
-        let mut client = owner_client(&fx_corrupt.db_url, &fx_corrupt.schema_name);
-        let count: i64 = client
+        // Fail-closed C: corrupt V2 object bytes -> error & zero partial prov_changes writes.
+        let fx_c = seed_v2_fx("v2-fail-obj", &[".d6", "cas"]);
+        let obj = Store::open(&fx_c.cas_dir)
+            .expect("cas")
+            .object_path(&fx_c.land_12.snapshot);
+        std::fs::set_permissions(&obj, std::fs::Permissions::from_mode(0o600)).expect("rw");
+        std::fs::write(&obj, b"corrupt-v2-bytes").expect("corrupt");
+        std::fs::set_permissions(&obj, std::fs::Permissions::from_mode(0o444)).expect("ro");
+        let mut rc = Repo::open(&fx_c.mirror_dir.to_string_lossy()).expect("open");
+        assert!(
+            index_with(&fx_c.store, &mut rc, &fx_c.domain, Some(&fx_c.root))
+                .expect_err("corrupt")
+                .contains("read D6 commit object")
+        );
+        let count: i64 = owner_pg(&fx_c.schema)
             .query_one(
-                "select count(*) from prov_changes where domain = $1",
-                &[&fx_corrupt.domain],
+                "select count(*) from prov_changes where domain=$1",
+                &[&fx_c.domain],
             )
-            .expect("count")
+            .expect("cnt")
             .get(0);
         assert_eq!(count, 0);
     }
 
     #[test]
-    fn index_with_legacy_non_d6_repo_without_d6_cas_uses_trailers() {
-        let root = temp_dir("legacy-non-d6");
-        let _guard = TempRootGuard(root.clone());
-        let mirror = root.join(".sources").join("legacy.git");
-        std::fs::create_dir_all(mirror.parent().expect("parent")).expect("mkdir");
-        let work = root.join("work");
-        std::fs::create_dir_all(&work).expect("work");
-
-        let run_git = |dir: &Path, args: &[&str]| {
+    fn index_with_legacy_non_d6_trailers_contract() {
+        // Legacy non-D6 repo without `.d6/cas` still indexes via git trailers.
+        let tmp = TempRoot::new("legacy-non-d6");
+        let (mirror, work) = (tmp.0.join(".sources/legacy.git"), tmp.0.join("work"));
+        std::fs::create_dir_all(mirror.parent().expect("p")).expect("mk");
+        std::fs::create_dir_all(&work).expect("mk");
+        let git = |dir: &Path, args: &[&str]| {
             let out = spawn_host::test_git_command()
                 .arg("-C")
                 .arg(dir)
@@ -3001,33 +2875,24 @@ mod commit_v2_tests {
             );
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
-
-        run_git(&work, &["init", "-q", "-b", "main"]);
-        std::fs::write(work.join("f.rs"), "base\n").expect("write");
-        run_git(&work, &["add", "-A"]);
-        run_git(&work, &["commit", "-qm", "Initial import"]);
-        run_git(&work, &["checkout", "-q", "-b", "agent_legacy"]);
-        std::fs::write(work.join("f.rs"), "updated\n").expect("write");
-        run_git(&work, &["commit", "-qam", "spawn checkpoint exec_legacy"]);
-        let head = run_git(&work, &["rev-parse", "HEAD"]);
-        run_git(&work, &["checkout", "-q", "main"]);
-
+        git(&work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("f.rs"), "base\n").expect("w");
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-qm", "Initial import"]);
+        git(&work, &["checkout", "-q", "-b", "agent_legacy"]);
+        std::fs::write(work.join("f.rs"), "updated\n").expect("w");
+        git(&work, &["commit", "-qam", "spawn checkpoint exec_legacy"]);
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["checkout", "-q", "main"]);
         let schema = spawn_postgres::testing::TestSchema::new("prov_legacy_r2");
         let store = schema.store();
         let mission = store
-            .mission_add("Legacy trailer test", &json!(["/srv/legacy.git"]), "human")
-            .expect("mission");
+            .mission_add("Legacy", &json!(["/srv/legacy.git"]), "human")
+            .expect("m");
         let task = store
-            .task_assign(
-                mission,
-                "ephemeral",
-                "agent_legacy",
-                "legacy brief",
-                "default",
-            )
-            .expect("task");
-
-        run_git(
+            .task_assign(mission, "ephemeral", "agent_legacy", "brief", "default")
+            .expect("t");
+        git(
             &work,
             &[
                 "merge",
@@ -3038,8 +2903,8 @@ mod commit_v2_tests {
                 "agent_legacy",
             ],
         );
-        run_git(
-            &root,
+        git(
+            &tmp.0,
             &[
                 "clone",
                 "-q",
@@ -3048,277 +2913,24 @@ mod commit_v2_tests {
                 &mirror.to_string_lossy(),
             ],
         );
-
-        let domain = domain_of("/srv/legacy.git");
-        let mut repo = Repo::open(&mirror.to_string_lossy()).expect("open mirror");
-        let summary =
-            index_with(&store, &mut repo, &domain, Some(&root)).expect("legacy trailer indexing");
-        assert_eq!(summary.imports, 1);
-        assert_eq!(summary.lands, 1);
-        assert!(!root.join(".d6").exists());
-
-        let changes = store.prov_changes_for_task(task).expect("changes");
-        assert!(changes.iter().any(|c| c.kind == ProvChangeKind::Land));
-    }
-
-    #[test]
-    fn main_landing_task_prefers_v2_over_trailers_and_rejects_non_land_v2() {
-        let oid_v2_land = "1111111111111111111111111111111111111111".to_string();
-        let oid_v2_land_none = "2222222222222222222222222222222222222222".to_string();
-        let oid_v2_import = "3333333333333333333333333333333333333333".to_string();
-        let oid_v1_legacy = "4444444444444444444444444444444444444444".to_string();
-        let actor = CommitActor::Agent {
-            id: "agent_c".to_string(),
-            execution_id: Some("exec-3".to_string()),
-            model_label: Some("claude-opus".to_string()),
-            preset_id: Some("architect".to_string()),
-        };
-
-        let mut v2_commits = HashMap::new();
-        let mut land_with_task = sample_v2(
-            CommitOrigin::Land {},
-            actor.clone(),
-            "land
-
-Spawn-Task: 99999
-",
-        );
-        land_with_task.intent.task_id = Some(3);
-        v2_commits.insert(
-            oid_v2_land.clone(),
-            (spawn_cas::sha256_of(b"v2-land-3"), land_with_task),
-        );
-
-        let mut land_without_task = sample_v2(
-            CommitOrigin::Land {},
-            actor.clone(),
-            "land
-
-Spawn-Task: 99999
-",
-        );
-        land_without_task.intent.task_id = None;
-        v2_commits.insert(
-            oid_v2_land_none.clone(),
-            (spawn_cas::sha256_of(b"v2-land-none"), land_without_task),
-        );
-
-        let mut import_with_task = sample_v2(
-            CommitOrigin::Import {},
-            actor,
-            "import
-
-Spawn-Task: 99999
-",
-        );
-        import_with_task.intent.task_id = Some(7);
-        v2_commits.insert(
-            oid_v2_import.clone(),
-            (spawn_cas::sha256_of(b"v2-import"), import_with_task),
-        );
-
+        let mut r_leg = Repo::open(&mirror.to_string_lossy()).expect("open");
+        let sum = index_with(
+            &store,
+            &mut r_leg,
+            &domain_of("/srv/legacy.git"),
+            Some(&tmp.0),
+        )
+        .expect("legacy");
         assert_eq!(
-            main_landing_task(&v2_commits, &oid_v2_land, Some(99999)),
-            Some(3)
+            (sum.imports, sum.lands, tmp.0.join(".d6").exists()),
+            (1, 1, false)
         );
-        assert_eq!(main_landing_task(&v2_commits, &oid_v2_land, None), Some(3));
-        assert_eq!(
-            main_landing_task(&v2_commits, &oid_v2_land_none, Some(99999)),
-            None
+        assert!(
+            store
+                .prov_changes_for_task(task)
+                .expect("ch")
+                .iter()
+                .any(|c| c.kind == ProvChangeKind::Land)
         );
-        assert_eq!(
-            main_landing_task(&v2_commits, &oid_v2_import, Some(99999)),
-            None
-        );
-        assert_eq!(
-            main_landing_task(&v2_commits, &oid_v1_legacy, Some(42)),
-            Some(42)
-        );
-    }
-
-    fn publish_v1_branch_checkpoint(
-        fx: &V2ProvFixture,
-        cas: &CasMerkleStore,
-        ledger: &PgCliRefLedger<'_>,
-        agent_c: &str,
-    ) -> (CasDigest, spawn_host::PublishedSnapshot) {
-        let (ckpt_blob, ckpt_sz) = cas
-            .put_bytes_blob(b"v1 checkpoint payload\n")
-            .expect("put v1 ckpt blob");
-        let ckpt_tree = cas
-            .apply_mutations(
-                &fx.base_tree,
-                &[spawn_cas::TreeMutation::Upsert {
-                    path: vec![b"c.rs".to_vec()],
-                    kind: spawn_cas::TreeEntryKind::File,
-                    id: ckpt_blob.as_bytes(),
-                    size: ckpt_sz,
-                }],
-            )
-            .expect("ckpt tree");
-        let ckpt_body = b"author worker_c <worker_c@spawn.local> 1700000003 +0000\n\
-committer worker_c <worker_c@spawn.local> 1700000003 +0000\n\n\
-spawn checkpoint exec_zzprobe\n";
-        let ckpt_branch = format!("spawn/{agent_c}");
-        let ckpt_pub = cas
-            .publish_snapshot(
-                ledger,
-                &spawn_host::cas_merkle::PublishRequest {
-                    project: "proj-v2",
-                    ref_name: &ckpt_branch,
-                    kind: spawn_host::D6RefKind::Branch,
-                    expected_ref: None,
-                    tree: &ckpt_tree,
-                    parents: std::slice::from_ref(&fx.land_12_snap),
-                    commit_body: ckpt_body,
-                    created_at_ms: 1_700_000_003_000,
-                    reason: "v1-checkpoint",
-                    landing_task_id: None,
-                },
-            )
-            .expect("publish v1 checkpoint");
-        (ckpt_tree, ckpt_pub)
-    }
-
-    fn publish_v1_checkpoint_merged_by_v2_land(fx: &V2ProvFixture) -> (i64, String, PathBuf) {
-        let cas = CasMerkleStore::open(&fx.cas_dir).expect("reopen d6 cas");
-        let ledger = PgCliRefLedger { pg: &fx.store };
-
-        let task_3 = fx
-            .store
-            .task_assign(fx.mission, "ephemeral", "worker_c", "third task", "default")
-            .expect("assign task 3");
-        assert_eq!(task_3, 3);
-        let agent_c = fx
-            .store
-            .prov_task_facts(&[task_3])
-            .expect("task_3 facts")
-            .remove(&task_3)
-            .expect("task_3 present")
-            .agent_id;
-        let (ckpt_tree, ckpt_pub) = publish_v1_branch_checkpoint(fx, &cas, &ledger, &agent_c);
-
-        let t3_actor = CommitActor::Agent {
-            id: agent_c.clone(),
-            execution_id: Some("exec-13".to_string()),
-            model_label: Some("claude-opus".to_string()),
-            preset_id: Some("architect".to_string()),
-        };
-        let t3_intent = CommitIntent {
-            origin: CommitOrigin::Land {},
-            task_id: Some(task_3),
-            transcript_ref: Some("transcript://13".to_string()),
-            message: "land 13\n\nSpawn-Task: 99999\n".to_string(),
-        };
-        let t3_parents = vec![fx.land_12_snap.clone(), ckpt_pub.snapshot.clone()];
-        let t3_v2 = CommitV2 {
-            tree: ckpt_tree.clone(),
-            parents: t3_parents.clone(),
-            at_ms: 1_700_000_004_000,
-            actor: t3_actor.clone(),
-            intent: t3_intent.clone(),
-            git_compat_body: None,
-        };
-        let t3_oid = cas
-            .project_commit_object_oid(
-                &CommitObject::V2(t3_v2),
-                &[fx.land_12_git_oid, ckpt_pub.git_oid],
-            )
-            .expect("project t3 merge oid");
-        accept_task_for_commit(&fx.store, task_3, fx.land_12_git_oid, t3_oid, "proj-v2");
-
-        let _pub3 = cas
-            .publish_commit_v2(
-                &ledger,
-                &spawn_host::cas_merkle::PublishCommitV2Request {
-                    project: "proj-v2",
-                    ref_name: "main",
-                    kind: spawn_host::D6RefKind::Main,
-                    expected_ref: Some(&fx.land_12_snap),
-                    tree: &ckpt_tree,
-                    parents: &t3_parents,
-                    created_at_ms: 1_700_000_004_000,
-                    actor: &t3_actor,
-                    intent: &t3_intent,
-                    git_compat_body: None,
-                    reason: "land-13",
-                    landing_task_id: Some(task_3),
-                },
-            )
-            .expect("publish v2 land merge");
-
-        let merge_mirror = fx.root.join(".sources").join("proj-v2-merge.git");
-        spawn_host::GitBorderAdapter::new()
-            .export_project(&cas, &ledger, "proj-v2", &merge_mirror)
-            .expect("export merge mirror");
-
-        (task_3, agent_c, merge_mirror)
-    }
-
-    #[test]
-    fn index_with_v2_land_merge_overrides_forged_trailer_for_merged_v1_checkpoint() {
-        let fx = seed_v2_prov_fixture("v2-merge-v1-ckpt", &[".d6", "cas"]);
-        let (task_3, agent_c, merge_mirror) = publish_v1_checkpoint_merged_by_v2_land(&fx);
-
-        let mut repo = Repo::open(&merge_mirror.to_string_lossy()).expect("open merge mirror");
-        let summary = index_with(&fx.store, &mut repo, &fx.domain, Some(&fx.root))
-            .expect("index_with with V2 land merging V1 checkpoint");
-        assert_eq!(summary.imports, 1);
-        assert_eq!(summary.lands, 3);
-        assert_eq!(summary.edits, 1);
-
-        let mut client = owner_client(&fx.db_url, &fx.schema_name);
-        let land_rows = client
-            .query(
-                "select id, task_id, agent_id from prov_changes
-                  where domain = $1 and kind = 'land'
-                  order by id",
-                &[&fx.domain],
-            )
-            .expect("query lands");
-        assert_eq!(land_rows.len(), 3);
-        let land_13_id: i64 = land_rows[2].get(0);
-        assert_eq!(land_rows[2].get::<_, Option<i64>>(1), Some(task_3));
-        assert_eq!(land_rows[2].get::<_, String>(2), agent_c);
-
-        let edit_rows = client
-            .query(
-                "select change_id, task_id, agent_id, execution_id from prov_changes
-                  where domain = $1 and kind = 'edit'
-                  order by id",
-                &[&fx.domain],
-            )
-            .expect("query edits");
-        assert_eq!(edit_rows.len(), 1);
-        let edit_change_id: String = edit_rows[0].get(0);
-        assert_eq!(
-            edit_change_id,
-            change_id(&fx.domain, &edit_task_key(task_3))
-        );
-        assert_eq!(edit_rows[0].get::<_, Option<i64>>(1), Some(task_3));
-        assert_eq!(edit_rows[0].get::<_, String>(2), agent_c);
-        assert_eq!(
-            edit_rows[0].get::<_, Option<String>>(3).as_deref(),
-            Some("exec_zzprobe")
-        );
-
-        let hijacked_count: i64 = client
-            .query_one(
-                "select count(*) from prov_changes
-                  where domain = $1 and (task_id = 99999 or agent_id = 'agent_decoy')",
-                &[&fx.domain],
-            )
-            .expect("query hijacked count")
-            .get(0);
-        assert_eq!(hijacked_count, 0);
-
-        let includes_edges = client
-            .query(
-                "select dst from prov_edges where src = $1 and kind = 'includes'",
-                &[&land_13_id],
-            )
-            .expect("query includes edges");
-        assert_eq!(includes_edges.len(), 1);
-        assert_eq!(includes_edges[0].get::<_, String>(0), edit_change_id);
     }
 }

@@ -2,16 +2,12 @@
 //! workspace store ([`LocalWorkspaceStore`] wrapping [`D6Workspace`]),
 //! descriptor-safe reflink primitives, the local transcript archive, and the
 //! filesystem view (`bwrap`) an engine without deny rules runs in.
-//!
-//! The Herdr and git adapters wrap external binaries (`spawn-hc`, `git`) and
-//! apply uniform locale and error handling (`git` runs in the C locale via
-//! [`git_command`]).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 use spawn_core::id::{TerminalName, WorkspaceId};
-use spawn_core::port::{KeyGuard, KeySendError, TerminalError};
+use spawn_core::port::TerminalError;
 
 pub mod agent_files;
 pub mod archive_mask;
@@ -66,10 +62,7 @@ pub use checkpoint_policy::{
 };
 pub use container::{BwrapCapability, ContainerEnv, detect_container, probe_bwrap};
 pub use d6_bundle::{BundleDrillReport, LocalOnlyLargeFile, verify_bundle_snapshot_roundtrip};
-pub use d6_layer0::{
-    ExistingDestPolicy, Layer0Options, audit_export_attributes, materialize_layer0,
-    materialize_workspace_from_tree,
-};
+pub use d6_layer0::{ExistingDestPolicy, Layer0Options, materialize_layer0};
 pub use d6_workspace::D6Workspace;
 pub use engine_view::{
     BwrapView, ContainerView, ExtraMount, HomeIsolation, HostInheritMode, ViewConfig,
@@ -81,9 +74,8 @@ pub use git_process::test_git_command;
 pub use herdr_core::{DEFAULT_SESSION, HerdrCoreHost, HerdrPool, MAX_SHARDS};
 pub use herdr_global::{HerdrDiscoveryEnv, HerdrGlobalClient};
 pub use merkle_merge::{
-    ConflictKind, ConflictLabels, MergeBaseError, MergeDriver, MergeOptions, MergeShadowOutcome,
-    MergeSnapshotSpec, ShadowOracleSummary, build_merge_snapshot, classify_shadow_merge,
-    merge_snapshots, merge_text_3way, merge_trees, predict_conflicts, validate_single_merge_base,
+    ConflictKind, ConflictLabels, MergeBaseError, MergeDriver, MergeOptions, merge_snapshots,
+    merge_text_3way, merge_trees, predict_conflicts,
 };
 pub use process::{current_uid, open_lock_nofollow, undumpable};
 pub use reflink::{CloneKind, clone_or_copy, reflink_file, reflink_supported};
@@ -112,8 +104,7 @@ pub enum LocalTerminalHost {
 }
 
 impl LocalTerminalHost {
-    /// The same host, reading, restoring and replacing every file below
-    /// `projects` through it.
+    /// The same host, reading, restoring and replacing every file below `projects` through it.
     #[must_use]
     pub fn with_files_beneath(self, projects: beneath::Beneath) -> Self {
         match self {
@@ -131,52 +122,8 @@ impl LocalTerminalHost {
 }
 
 impl spawn_core::port::TerminalHost for LocalTerminalHost {
-    fn start(&self, launch: &spawn_core::port::Launch) -> Result<(), TerminalError> {
-        self.inner().start(launch)
-    }
-
-    fn stage_text(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        text: &str,
-    ) -> Result<(), TerminalError> {
-        self.inner().stage_text(terminal, workspace, text)
-    }
-
-    fn submit_staged(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<(), TerminalError> {
-        self.inner().submit_staged(terminal, workspace)
-    }
-
-    fn submit_text(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        text: &str,
-    ) -> Result<(), TerminalError> {
-        self.inner().submit_text(terminal, workspace, text)
-    }
-
-    fn send_keys(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        keys: &[&str],
-    ) -> Result<(), TerminalError> {
-        self.inner().send_keys(terminal, workspace, keys)
-    }
-
-    fn is_alive(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<bool, TerminalError> {
-        self.inner().is_alive(terminal, workspace)
-    }
+    terminal_support::delegate_terminal_host_terminal_ops!(|self, _t| self.inner());
+    terminal_support::delegate_terminal_host_file_ops!(|self| self.inner());
 
     fn server_alive(&self) -> bool {
         self.inner().server_alive()
@@ -186,14 +133,6 @@ impl spawn_core::port::TerminalHost for LocalTerminalHost {
         self.inner().server()
     }
 
-    fn runner(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<spawn_core::port::Runner, TerminalError> {
-        self.inner().runner(terminal, workspace)
-    }
-
     fn runners(
         &self,
         terminals: &[(TerminalName, WorkspaceId)],
@@ -201,101 +140,8 @@ impl spawn_core::port::TerminalHost for LocalTerminalHost {
         self.inner().runners(terminals)
     }
 
-    fn capture_tail(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        lines: usize,
-    ) -> Result<String, TerminalError> {
-        self.inner().capture_tail(terminal, workspace, lines)
-    }
-
-    fn capture_snapshot(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<Option<spawn_core::tui::TuiSnapshot>, TerminalError> {
-        self.inner().capture_snapshot(terminal, workspace)
-    }
-
-    fn send_key_chords(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        keys: &spawn_core::tui::KeyChordSequence,
-        expected_guard: Option<KeyGuard>,
-    ) -> Result<(), KeySendError> {
-        self.inner()
-            .send_key_chords(terminal, workspace, keys, expected_guard)
-    }
-
-    fn read_from(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-        offset: u64,
-    ) -> Result<Option<Vec<u8>>, TerminalError> {
-        self.inner().read_from(workspace, path, offset)
-    }
-
-    fn file_length(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-    ) -> Result<Option<u64>, TerminalError> {
-        self.inner().file_length(workspace, path)
-    }
-
-    fn list_dirs(&self, workspace: &WorkspaceId, dir: &str) -> Result<Vec<String>, TerminalError> {
-        self.inner().list_dirs(workspace, dir)
-    }
-
-    fn list_dirs_up_to(
-        &self,
-        workspace: &WorkspaceId,
-        dir: &str,
-        limit: usize,
-    ) -> Result<Vec<String>, TerminalError> {
-        self.inner().list_dirs_up_to(workspace, dir, limit)
-    }
-
-    fn write_new(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-        bytes: &[u8],
-    ) -> Result<bool, TerminalError> {
-        self.inner().write_new(workspace, path, bytes)
-    }
-
-    fn replace_grown(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-        bytes: &[u8],
-        current: &[u8],
-    ) -> Result<bool, TerminalError> {
-        self.inner().replace_grown(workspace, path, bytes, current)
-    }
-
-    fn terminate(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<(), TerminalError> {
-        self.inner().terminate(terminal, workspace)
-    }
-
     fn terminate_waits(&self) -> bool {
         self.inner().terminate_waits()
-    }
-
-    fn agent(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<Option<spawn_core::port::AgentReading>, TerminalError> {
-        self.inner().agent(terminal, workspace)
     }
 
     fn agent_changes(&self) -> Vec<TerminalName> {

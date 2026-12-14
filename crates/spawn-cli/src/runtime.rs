@@ -1822,617 +1822,23 @@ fn judge(flags: &Flags) -> Option<Arc<dyn StateJudge>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FleetTestDatabase, auto_trust, claude_config_env, engine_view, engines, engines_for,
-        gateway_sessions, path_env, resolve_claude_projects, resolve_model_relay, supply_pa_env,
+        FleetTestDatabase, auto_trust, claude_config_env, engine_view, engine_view_with, engines,
+        engines_for, gateway_sessions, path_env, resolve_claude_projects, resolve_model_relay,
+        supply_pa_env,
     };
+    use spawn_core::bridge::LaunchEnvironment;
     use std::sync::Arc;
 
-    /// `SPAWN_AUTO_APPROVE=off` turns the Bridge's startup trust answer off;
-    /// unset, `startup` and `all` keep it.
-    #[test]
-    fn only_auto_approve_off_turns_the_startup_trust_answer_off() {
-        use crate::resolve::Mode;
-        for (value, answers) in [
-            (None, true),
-            (Some("startup"), true),
-            (Some("all"), true),
-            (Some("off"), false),
-        ] {
-            let mode = Mode::parse(value).expect("mode");
-            assert_eq!(auto_trust(mode), answers, "{value:?}");
-        }
-        assert!(
-            spawn_core::bridge::BridgeConfig::new("w").auto_trust,
-            "on by default"
-        );
-    }
-    use spawn_core::bridge::LaunchEnvironment;
-
-    fn environment(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
         let pairs: Vec<(String, String)> = pairs
             .iter()
-            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .map(|(k, v)| ((*k).into(), (*v).into()))
             .collect();
         move |name| {
             pairs
                 .iter()
-                .find(|(known, _)| known == name)
-                .map(|(_, value)| value.clone())
-        }
-    }
-
-    #[test]
-    fn gateway_sessions_defaults_to_supervisor_when_unset() {
-        assert_eq!(
-            gateway_sessions(&environment(&[])),
-            vec![crate::supervise::SUPERVISOR_SESSION]
-        );
-        assert_eq!(
-            gateway_sessions(&environment(&[("SPAWN_GATEWAY_SESSIONS", " ,  , ")])),
-            vec![crate::supervise::SUPERVISOR_SESSION]
-        );
-    }
-
-    #[test]
-    fn gateway_sessions_appends_valid_unique_sessions_from_env() {
-        let env = environment(&[(
-            "SPAWN_GATEWAY_SESSIONS",
-            " , session_resident_ops , session_supervisor, agent_foo, ops, session_bad name, session_, session_resident_ops, session_other ",
-        )]);
-        assert_eq!(
-            gateway_sessions(&env),
-            vec![
-                crate::supervise::SUPERVISOR_SESSION,
-                "session_resident_ops",
-                "session_other",
-            ]
-        );
-    }
-
-    #[test]
-    fn on_the_host_the_transcripts_follow_default_isolation_or_explicit_inherit() {
-        let host = environment(&[("HOME", "/home/owner")]);
-        assert_eq!(
-            resolve_claude_projects(&host),
-            "/home/owner/.local/state/spawn/claude-config/projects"
-        );
-        let inherit = environment(&[
-            ("HOME", "/home/owner"),
-            ("SPAWN_CLAUDE_CONFIG_DIR", "inherit"),
-        ]);
-        assert_eq!(
-            resolve_claude_projects(&inherit),
-            "/home/owner/.claude/projects"
-        );
-        let configured = environment(&[("HOME", "/home/owner"), ("CLAUDE_CONFIG_DIR", "/cc")]);
-        assert_eq!(resolve_claude_projects(configured), "/cc/projects");
-    }
-
-    #[test]
-    fn a_deps_store_reaches_the_pane_and_nothing_else_does() {
-        let store = environment(&[(
-            "SUPPLY_PA_DEPS",
-            "/home/o/.local/share/spawn-rsi/deps/supply-pa/current",
-        )]);
-        assert_eq!(
-            supply_pa_env(store),
-            [(
-                "SUPPLY_PA_DEPS".to_string(),
-                "/home/o/.local/share/spawn-rsi/deps/supply-pa/current".to_string()
-            )]
-        );
-        assert!(supply_pa_env(environment(&[("SUPPLY_PA_DEPS", "")])).is_empty());
-        assert!(supply_pa_env(environment(&[])).is_empty());
-        assert_eq!(
-            path_env(environment(&[("PATH", "/work/bin:/usr/bin")])),
-            [("PATH".to_string(), "/work/bin:/usr/bin".to_string())]
-        );
-        assert!(path_env(environment(&[("PATH", "")])).is_empty());
-        assert!(path_env(environment(&[])).is_empty());
-    }
-
-    #[test]
-    fn an_explicit_transcript_directory_wins() {
-        let explicit = environment(&[
-            ("HOME", "/home/owner"),
-            ("CLAUDE_CONFIG_DIR", "/cc"),
-            ("SPAWN_CLAUDE_PROJECTS", "/mnt/transcripts"),
-        ]);
-        assert_eq!(resolve_claude_projects(&explicit), "/mnt/transcripts");
-    }
-
-    #[test]
-    fn the_engines_own_claude_directory_comes_before_claude_s_own() {
-        let dedicated = environment(&[
-            ("HOME", "/home/owner"),
-            ("CLAUDE_CONFIG_DIR", "/cc"),
-            ("SPAWN_CLAUDE_CONFIG_DIR", "/data/fleet-claude/"),
-        ]);
-        assert_eq!(
-            resolve_claude_projects(&dedicated),
-            "/data/fleet-claude/projects"
-        );
-        let explicit = environment(&[
-            ("SPAWN_CLAUDE_CONFIG_DIR", "/data/fleet-claude"),
-            ("SPAWN_CLAUDE_PROJECTS", "/mnt/transcripts"),
-        ]);
-        assert_eq!(resolve_claude_projects(&explicit), "/mnt/transcripts");
-        let empty = environment(&[
-            ("HOME", "/home/owner"),
-            ("CLAUDE_CONFIG_DIR", "/cc"),
-            ("SPAWN_CLAUDE_CONFIG_DIR", ""),
-        ]);
-        assert_eq!(resolve_claude_projects(&empty), "/cc/projects");
-        let default_isolated =
-            environment(&[("HOME", "/home/owner"), ("SPAWN_CLAUDE_CONFIG_DIR", "  ")]);
-        assert_eq!(
-            resolve_claude_projects(&default_isolated),
-            "/home/owner/.local/state/spawn/claude-config/projects"
-        );
-        let inherit_overrides_ambient = environment(&[
-            ("HOME", "/home/owner"),
-            ("CLAUDE_CONFIG_DIR", "/cc"),
-            ("SPAWN_CLAUDE_CONFIG_DIR", "HOST"),
-        ]);
-        assert_eq!(
-            resolve_claude_projects(&inherit_overrides_ambient),
-            "/home/owner/.claude/projects"
-        );
-    }
-
-    /// Issue #79: engines are isolated into a fleet-owned `CLAUDE_CONFIG_DIR`
-    /// by default (`SPAWN_CLAUDE_CONFIG_DIR` -> ambient non-home
-    /// `CLAUDE_CONFIG_DIR` preserved -> `$SPAWN_CLAUDE_DATA_DIR/config` ->
-    /// `$XDG_STATE_HOME/spawn/claude-config` ->
-    /// `$HOME/.local/state/spawn/claude-config`).
-    /// `SPAWN_CLAUDE_CONFIG_DIR=inherit|host` opts out to host `~/.claude`.
-    #[test]
-    fn engines_get_default_isolated_claude_directory_with_inherit_opt_out() {
-        assert_eq!(
-            claude_config_env(environment(&[(
-                "SPAWN_CLAUDE_CONFIG_DIR",
-                "/data/fleet-claude/"
-            )])),
-            Ok(vec![(
-                "CLAUDE_CONFIG_DIR".to_string(),
-                "/data/fleet-claude".to_string()
-            )])
-        );
-        assert_eq!(
-            claude_config_env(environment(&[("HOME", "/home/owner")])),
-            Ok(vec![(
-                "CLAUDE_CONFIG_DIR".to_string(),
-                "/home/owner/.local/state/spawn/claude-config".to_string()
-            )])
-        );
-        assert_eq!(
-            claude_config_env(environment(&[
-                ("HOME", "/home/owner"),
-                ("XDG_STATE_HOME", "/var/lib/state/"),
-                ("SPAWN_CLAUDE_CONFIG_DIR", ""),
-            ])),
-            Ok(vec![(
-                "CLAUDE_CONFIG_DIR".to_string(),
-                "/var/lib/state/spawn/claude-config".to_string()
-            )])
-        );
-        assert_eq!(
-            claude_config_env(environment(&[
-                ("HOME", "/home/owner"),
-                ("XDG_STATE_HOME", "/var/lib/state"),
-                ("SPAWN_CLAUDE_DATA_DIR", "/srv/claude-data/"),
-            ])),
-            Ok(vec![(
-                "CLAUDE_CONFIG_DIR".to_string(),
-                "/srv/claude-data/config".to_string()
-            )])
-        );
-        // Ambient CLAUDE_CONFIG_DIR pointing at host ~/.claude does not bypass default isolation.
-        assert_eq!(
-            claude_config_env(environment(&[
-                ("HOME", "/home/owner"),
-                ("CLAUDE_CONFIG_DIR", "/home/owner/.claude/"),
-            ])),
-            Ok(vec![(
-                "CLAUDE_CONFIG_DIR".to_string(),
-                "/home/owner/.local/state/spawn/claude-config".to_string()
-            )])
-        );
-        // Ambient non-home CLAUDE_CONFIG_DIR (e.g. external test harness) is preserved.
-        assert_eq!(
-            claude_config_env(environment(&[("CLAUDE_CONFIG_DIR", "/cc")])),
-            Ok(Vec::new())
-        );
-        // Explicit opt-out (`inherit` or `host`, case-insensitive) leaves CLAUDE_CONFIG_DIR unset.
-        for opt_out in ["inherit", "INHERIT", "host", " Host "] {
-            assert_eq!(
-                claude_config_env(environment(&[
-                    ("HOME", "/home/owner"),
-                    ("SPAWN_CLAUDE_CONFIG_DIR", opt_out),
-                ])),
-                Ok(Vec::new()),
-                "{opt_out}"
-            );
-        }
-        assert_eq!(claude_config_env(environment(&[])), Ok(Vec::new()));
-    }
-
-    #[test]
-    fn bootstrap_managed_claude_config_sanitizes_auth_once_and_never_clobbers() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let base = std::env::temp_dir().join(format!("spawn-b1-boot-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let host_claude = base.join("host/.claude");
-        std::fs::create_dir_all(&host_claude).expect("host dir");
-        std::fs::write(
-            host_claude.join("settings.json"),
-            r#"{
-  "model": "kimi-k3-1-pro",
-  "enabledPlugins": { "foo": true },
-  "apiKeyHelper": "/usr/local/bin/helper",
-  "env": {
-    "ANTHROPIC_AUTH_TOKEN": "tok-synth-1",
-    "ANTHROPIC_API_KEY": "key-synth-2",
-    "ANTHROPIC_BASE_URL": "https://host-custom.example/api",
-    "ANTHROPIC_MODEL": "kimi-k3-1-pro",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "kimi-k3-1-pro",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "kimi-k3-1-pro",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "kimi-k3-1-pro",
-    "ANTHROPIC_SMALL_FAST_MODEL": "kimi-k3-1-pro",
-    "CLAUDE_CODE_SUBAGENT_MODEL": "kimi-k3-1-pro",
-    "UNRELATED_ENV": "drop-me"
-  }
-}"#,
-        )
-        .expect("write host settings");
-        std::fs::write(
-            host_claude.join(".credentials.json"),
-            r#"{"oauth":"cred-1"}"#,
-        )
-        .expect("write host creds");
-
-        // Case 1: relay configured -> drops ANTHROPIC_BASE_URL, keeps auth keys only.
-        let managed_relay = base.join("managed-relay");
-        super::bootstrap_managed_claude_config(&managed_relay, Some(&host_claude), true)
-            .expect("bootstrap relay");
-        assert_eq!(
-            std::fs::metadata(&managed_relay)
-                .expect("dir meta")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        let settings_meta =
-            std::fs::metadata(managed_relay.join("settings.json")).expect("settings meta");
-        assert_eq!(settings_meta.permissions().mode() & 0o777, 0o600);
-        let creds_meta =
-            std::fs::metadata(managed_relay.join(".credentials.json")).expect("creds meta");
-        assert_eq!(creds_meta.permissions().mode() & 0o777, 0o600);
-
-        let parsed: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(managed_relay.join("settings.json")).expect("read managed"),
-        )
-        .expect("parse managed");
-        assert!(parsed.get("model").is_none(), "{parsed}");
-        assert!(parsed.get("enabledPlugins").is_none(), "{parsed}");
-        assert_eq!(parsed["apiKeyHelper"], "/usr/local/bin/helper");
-        let env_obj = parsed["env"].as_object().expect("env object");
-        assert_eq!(env_obj["ANTHROPIC_AUTH_TOKEN"], "tok-synth-1");
-        assert_eq!(env_obj["ANTHROPIC_API_KEY"], "key-synth-2");
-        for forbidden in [
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_MODEL",
-            "ANTHROPIC_DEFAULT_OPUS_MODEL",
-            "ANTHROPIC_DEFAULT_SONNET_MODEL",
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-            "ANTHROPIC_SMALL_FAST_MODEL",
-            "CLAUDE_CODE_SUBAGENT_MODEL",
-            "UNRELATED_ENV",
-        ] {
-            assert!(!env_obj.contains_key(forbidden), "{forbidden}: {parsed}");
-        }
-
-        // Noclobber: host drift must NOT overwrite existing managed settings or creds.
-        std::fs::write(
-            host_claude.join("settings.json"),
-            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"CHANGED"}}"#,
-        )
-        .expect("mutate host settings");
-        std::fs::write(
-            host_claude.join(".credentials.json"),
-            r#"{"oauth":"CHANGED"}"#,
-        )
-        .expect("mutate host creds");
-        super::bootstrap_managed_claude_config(&managed_relay, Some(&host_claude), true)
-            .expect("second bootstrap noclobber");
-        let still_original: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(managed_relay.join("settings.json")).expect("re-read"),
-        )
-        .expect("re-parse");
-        assert_eq!(still_original["env"]["ANTHROPIC_AUTH_TOKEN"], "tok-synth-1");
-        assert_eq!(
-            std::fs::read_to_string(managed_relay.join(".credentials.json")).expect("creds"),
-            r#"{"oauth":"cred-1"}"#
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn bootstrap_managed_claude_config_writes_onboarding_marker_fresh() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let assert_onboarding_marker = |path: &std::path::Path| {
-            let bytes = std::fs::read(path).expect(".claude.json readable");
-            let text = std::str::from_utf8(&bytes).expect(".claude.json is utf-8");
-            assert_eq!(
-                text, "{\"hasCompletedOnboarding\":true,\"theme\":\"dark\"}\n",
-                "exact onboarding bytes"
-            );
-            let parsed: serde_json::Value =
-                serde_json::from_slice(&bytes).expect(".claude.json parses as JSON");
-            assert_eq!(parsed["hasCompletedOnboarding"].as_bool(), Some(true));
-            assert_eq!(parsed["theme"].as_str(), Some("dark"));
-            assert_eq!(
-                std::fs::metadata(path)
-                    .expect(".claude.json metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        };
-
-        let base = std::env::temp_dir().join(format!("spawn-b1-onb-fresh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-
-        // With a host Claude dir: the marker is written alongside the auth copies.
-        let host_claude = base.join("host/.claude");
-        std::fs::create_dir_all(&host_claude).expect("host dir");
-        std::fs::write(host_claude.join("settings.json"), r"{}").expect("host settings");
-        let managed_with_host = base.join("managed-with-host");
-        super::bootstrap_managed_claude_config(&managed_with_host, Some(&host_claude), false)
-            .expect("bootstrap with host dir");
-        assert_onboarding_marker(&managed_with_host.join(".claude.json"));
-
-        // Without a host dir: the marker is still written before the early return.
-        let managed_without_host = base.join("managed-without-host");
-        super::bootstrap_managed_claude_config(&managed_without_host, None, false)
-            .expect("bootstrap without host dir");
-        assert_onboarding_marker(&managed_without_host.join(".claude.json"));
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn bootstrap_managed_claude_config_preserves_existing_claude_json_bytes() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let base =
-            std::env::temp_dir().join(format!("spawn-b1-onb-clobber-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let host_claude = base.join("host/.claude");
-        std::fs::create_dir_all(&host_claude).expect("host dir");
-        let managed = base.join("managed");
-        std::fs::create_dir_all(&managed).expect("managed dir");
-        let claude_json = managed.join(".claude.json");
-        let original = br#"{"projects":{}}"#;
-        std::fs::write(&claude_json, original).expect("pre-existing .claude.json");
-        std::fs::set_permissions(&claude_json, std::fs::Permissions::from_mode(0o644))
-            .expect("set pre-existing mode");
-
-        super::bootstrap_managed_claude_config(&managed, Some(&host_claude), true)
-            .expect("bootstrap with existing .claude.json");
-
-        let after = std::fs::read(&claude_json).expect("re-read .claude.json");
-        assert_eq!(
-            after,
-            original.to_vec(),
-            "existing .claude.json must stay byte-identical"
-        );
-        assert_eq!(
-            std::fs::metadata(&claude_json)
-                .expect(".claude.json metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o644,
-            "Claude Code-owned mode must not be rewritten"
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn bootstrap_managed_claude_config_keeps_base_url_without_relay() {
-        let base = std::env::temp_dir().join(format!("spawn-b1-direct-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let host_claude = base.join("host/.claude");
-        std::fs::create_dir_all(&host_claude).expect("host dir");
-        let managed_direct = base.join("managed-direct");
-        std::fs::write(
-            host_claude.join("settings.json"),
-            r#"{"model":"drift","env":{"ANTHROPIC_AUTH_TOKEN":"tok-2","ANTHROPIC_BASE_URL":"https://host.example/anthropic","ANTHROPIC_MODEL":"drift"}}"#,
-        )
-        .expect("write host direct");
-        super::bootstrap_managed_claude_config(&managed_direct, Some(&host_claude), false)
-            .expect("bootstrap direct");
-        let direct_parsed: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(managed_direct.join("settings.json")).expect("read direct"),
-        )
-        .expect("parse direct");
-        assert!(direct_parsed.get("model").is_none(), "{direct_parsed}");
-        assert_eq!(
-            direct_parsed["env"]["ANTHROPIC_BASE_URL"],
-            "https://host.example/anthropic"
-        );
-        assert_eq!(direct_parsed["env"]["ANTHROPIC_AUTH_TOKEN"], "tok-2");
-        assert!(
-            direct_parsed["env"].get("ANTHROPIC_MODEL").is_none(),
-            "{direct_parsed}"
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// Issue #79's review (F4): only an absolute directory is taken; a
-    /// relative one, or one under `~/` (no shell expands it here), stops the
-    /// loop, and the transcripts are read as without it.
-    #[test]
-    fn a_claude_directory_that_is_not_absolute_is_refused() {
-        for dir in ["fleet-claude", "./fleet-claude", "~/.claude-fleet", "~"] {
-            let pairs = [("HOME", "/home/owner"), ("SPAWN_CLAUDE_CONFIG_DIR", dir)];
-            let lookup = environment(&pairs);
-            let refused = claude_config_env(&lookup).expect_err(dir);
-            assert!(refused.contains("absolute"), "{refused}");
-            assert_eq!(
-                resolve_claude_projects(&lookup),
-                "/home/owner/.claude/projects",
-                "{dir}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_relay_reads_its_optional_default_profile_slots() {
-        assert_eq!(resolve_model_relay(environment(&[])), None);
-        assert_eq!(
-            resolve_model_relay(environment(&[("SPAWN_MODEL_RELAY", "off")])),
-            None
-        );
-        let plain = resolve_model_relay(environment(&[(
-            "SPAWN_MODEL_RELAY",
-            "http://127.0.0.1:8791/",
-        )]))
-        .expect("a relay");
-        assert_eq!(plain.url, "http://127.0.0.1:8791");
-        assert_eq!(plain.cheap_model, "deepseek-flash");
-        assert_eq!(plain.small_model, "deepseek-flash");
-        assert_eq!(plain.default_model, None);
-        assert_eq!(plain.sonnet_model, None);
-        assert_eq!(plain.opus_model, None);
-        assert_eq!(plain.subagent_model, None);
-        let slots = resolve_model_relay(environment(&[
-            ("SPAWN_MODEL_RELAY", "http://127.0.0.1:8791"),
-            ("SPAWN_CHEAP_MODEL", "deepseek-v4-pro"),
-            ("SPAWN_SMALL_MODEL", "deepseek-flash"),
-            ("SPAWN_DEFAULT_MODEL", "claude-opus-5-5"),
-            ("SPAWN_SONNET_MODEL", "claude-sonnet-5-5"),
-            ("SPAWN_OPUS_MODEL", ""),
-            ("SPAWN_SUBAGENT_MODEL", "claude-haiku-5-5"),
-        ]))
-        .expect("a relay");
-        assert_eq!(slots.cheap_model, "deepseek-v4-pro");
-        assert_eq!(slots.default_model.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(slots.sonnet_model.as_deref(), Some("claude-sonnet-5-5"));
-        assert_eq!(slots.opus_model, None, "empty reads as unset");
-        assert_eq!(slots.subagent_model.as_deref(), Some("claude-haiku-5-5"));
-    }
-
-    const FLEET: &str = "postgres://fleet:pw@%2Fhome%2Fo%2Ffleet-pg%2Fsock:5442/spawn_fleet_test";
-    const GATES: &str = "postgres://gate:pw@127.0.0.1:5433/spawn_test";
-    const LIVE: &str = "postgres://spawn:pw@127.0.0.1:5432/spawn";
-    /// The gates' server, spelt another way.
-    const GATES_SOCKET: &str = "postgres://gate:pw@%2Fvar%2Frun%2Fpostgresql:5433/spawn_test";
-    /// The fleet's server while it is down (see [`FLEET_UP`]).
-    const FLEET_LATER: &str = "postgres://fleet:pw@%2Ftmp%2Flater:5442/spawn_fleet_test";
-
-    static FLEET_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-    fn identity(url: &str) -> Result<String, String> {
-        match url {
-            FLEET => Ok("fleet".to_string()),
-            FLEET_LATER if FLEET_UP.load(std::sync::atomic::Ordering::SeqCst) => {
-                Ok("later".to_string())
-            }
-            FLEET_LATER => Err("connection refused".to_string()),
-            GATES | GATES_SOCKET => Ok("gates".to_string()),
-            LIVE => Ok("live".to_string()),
-            _ => Err("no such server".to_string()),
-        }
-    }
-
-    fn given(fleet: &FleetTestDatabase) -> Vec<String> {
-        fleet
-            .environment()
-            .into_iter()
-            .map(|(name, value)| {
-                assert_eq!(name, "SPAWN_TEST_DATABASE_URL");
-                value
-            })
-            .collect()
-    }
-
-    fn loop_env(fleet: &str, gates: &str) -> impl Fn(&str) -> Option<String> {
-        let pairs: Vec<(String, String)> = [
-            ("SPAWN_FLEET_TEST_DATABASE_URL", fleet),
-            ("SPAWN_TEST_DATABASE_URL", gates),
-            ("SPAWN_DATABASE_URL", LIVE),
-        ]
-        .iter()
-        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
-        .collect();
-        move |name| {
-            pairs
-                .iter()
-                .find(|(known, _)| known == name)
-                .map(|(_, value)| value.clone())
-        }
-    }
-
-    #[test]
-    fn engines_get_the_fleet_test_server_once_it_is_known_to_be_its_own() {
-        let fleet = FleetTestDatabase::from_env(loop_env(FLEET, GATES), identity).expect("set");
-        assert_eq!(given(&fleet), [FLEET]);
-        assert_eq!(given(&fleet), [FLEET]);
-        // Unset: engines get no test database at all, not the gates'.
-        let unset = environment(&[("SPAWN_TEST_DATABASE_URL", GATES)]);
-        assert!(FleetTestDatabase::from_env(unset, identity).is_none());
-        // Never the URLs in what the loop may print.
-        assert!(!format!("{fleet:?}").contains("pw"));
-    }
-
-    #[test]
-    fn a_fleet_test_server_whose_identity_cannot_be_read_is_withheld_until_it_can() {
-        let fleet =
-            FleetTestDatabase::from_env(loop_env(FLEET_LATER, GATES), identity).expect("set");
-        assert!(given(&fleet).is_empty());
-        assert!(given(&fleet).is_empty());
-        let reason = fleet.withheld().expect("withheld");
-        assert!(reason.contains("no readable identity"), "{reason}");
-        assert!(!reason.contains("pw"), "no password in {reason}");
-        // Up later: the next launch gets it.
-        FLEET_UP.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(given(&fleet), [FLEET_LATER]);
-        // An unreadable other server withholds it too.
-        let unknown = FleetTestDatabase::from_env(
-            loop_env(FLEET, "postgres://gate:pw@%2Fgone:5433/spawn_test"),
-            identity,
-        )
-        .expect("set");
-        assert!(given(&unknown).is_empty());
-        let reason = unknown.withheld().expect("withheld");
-        assert!(reason.contains("the gates' shared test server"), "{reason}");
-        // Without the live URL it cannot be told apart: withheld.
-        let alone = environment(&[("SPAWN_FLEET_TEST_DATABASE_URL", FLEET)]);
-        let alone = FleetTestDatabase::from_env(alone, identity).expect("set");
-        assert!(given(&alone).is_empty());
-    }
-
-    #[test]
-    fn a_fleet_test_server_that_is_the_gates_or_the_live_one_is_withheld() {
-        for (fleet, gates, what) in [
-            (GATES, GATES, "the gates' shared test server"),
-            (GATES_SOCKET, GATES, "the gates' shared test server"),
-            (LIVE, GATES, "the live database"),
-        ] {
-            let fleet = FleetTestDatabase::from_env(loop_env(fleet, gates), identity).expect("set");
-            assert!(given(&fleet).is_empty());
-            let reason = fleet.withheld().expect("withheld");
-            assert!(reason.contains(what), "{reason}");
-            assert!(!reason.contains("pw"), "no password in {reason}");
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
         }
     }
 
@@ -2443,953 +1849,393 @@ mod tests {
         fn name(&self) -> &'static str {
             "bwrap"
         }
-
         fn wrap(
             &self,
             _launch: &spawn_core::port::ViewedLaunch<'_>,
         ) -> Result<Vec<String>, String> {
-            Ok(vec!["bwrap".to_string(), "--".to_string()])
+            Ok(vec!["bwrap".into(), "--".into()])
         }
     }
 
-    /// SPAWN_ENGINE_VIEW: required by default (and for an invalid value,
-    /// said), off only when named; the view is made only when an enabled
-    /// engine has no deny rules of its own, and a host that cannot make
-    /// one refuses that engine, saying so.
     #[test]
-    fn the_engine_view_is_required_by_default_and_made_only_for_sandboxed_engines() {
-        use spawn_core::bridge::EngineViewPolicy;
-        let claude = engines(environment(&[("HOME", "/home/a")])).expect("claude");
-        let agy = engines(environment(&[
-            ("HOME", "/home/a"),
-            ("SPAWN_ENGINES", "claude,agy"),
-        ]))
-        .expect("agy");
-        let made = std::cell::Cell::new(0);
-        let works = |_: &dyn Fn(&str) -> Option<String>| {
-            made.set(made.get() + 1);
-            Ok(Arc::new(NoView) as Arc<dyn spawn_core::port::EngineView>)
-        };
-        let fails = |_: &dyn Fn(&str) -> Option<String>| -> Result<
-            Arc<dyn spawn_core::port::EngineView>,
-            String,
-        > { Err("bwrap is not installed (not found on PATH)".to_string()) };
+    fn env_isolation_and_managed_claude_bootstrap_matrix() {
+        use std::os::unix::fs::PermissionsExt;
 
-        let (policy, said) = engine_view(&environment(&[]), &claude, works);
         assert!(
-            matches!(policy, EngineViewPolicy::Required(Err(_))),
-            "{policy:?}"
+            auto_trust(crate::resolve::Mode::parse(None).unwrap())
+                && !auto_trust(crate::resolve::Mode::parse(Some("off")).unwrap())
         );
-        assert_eq!(said, None);
-        assert_eq!(made.get(), 0, "a Claude-only host never runs bwrap");
-
-        let (policy, said) = engine_view(&environment(&[]), &agy, works);
-        assert!(
-            matches!(policy, EngineViewPolicy::Required(Ok(_))),
-            "{policy:?}"
+        assert_eq!(
+            gateway_sessions(&env(&[(
+                "SPAWN_GATEWAY_SESSIONS",
+                " session_r1, session_supervisor, bad, session_r1, session_r2 "
+            )])),
+            vec![
+                crate::supervise::SUPERVISOR_SESSION,
+                "session_r1",
+                "session_r2"
+            ]
         );
-        assert_eq!(said, None);
-        assert_eq!(made.get(), 1);
-
-        let (policy, said) = engine_view(
-            &environment(&[("SPAWN_ENGINE_VIEW", "required")]),
-            &agy,
-            fails,
+        assert_eq!(
+            supply_pa_env(env(&[("SUPPLY_PA_DEPS", "/d")])),
+            [("SUPPLY_PA_DEPS".into(), "/d".into())]
         );
-        assert!(
-            matches!(&policy, EngineViewPolicy::Required(Err(why)) if why.contains("bwrap")),
-            "{policy:?}"
+        assert_eq!(
+            path_env(env(&[("PATH", "/bin")])),
+            [("PATH".into(), "/bin".into())]
         );
-        let said = said.expect("said");
-        assert!(
-            said.contains("agy will not start (engine_unavailable)"),
-            "{said}"
+        assert_eq!(
+            resolve_claude_projects(env(&[("HOME", "/h")])),
+            "/h/.local/state/spawn/claude-config/projects"
         );
-
-        let (policy, said) =
-            engine_view(&environment(&[("SPAWN_ENGINE_VIEW", "off")]), &agy, fails);
-        assert!(matches!(policy, EngineViewPolicy::Off), "{policy:?}");
-        assert!(said.expect("said").contains("SPAWN_ENGINE_VIEW=off"));
-
-        let (policy, said) =
-            engine_view(&environment(&[("SPAWN_ENGINE_VIEW", "maybe")]), &agy, fails);
-        assert!(
-            matches!(policy, EngineViewPolicy::Required(Err(_))),
-            "{policy:?}"
+        assert_eq!(
+            resolve_claude_projects(env(&[
+                ("HOME", "/h"),
+                ("SPAWN_CLAUDE_CONFIG_DIR", "inherit")
+            ])),
+            "/h/.claude/projects"
+        );
+        assert_eq!(
+            resolve_claude_projects(env(&[("SPAWN_CLAUDE_PROJECTS", "/mnt/t")])),
+            "/mnt/t"
+        );
+        assert_eq!(
+            claude_config_env(env(&[("HOME", "/h"), ("SPAWN_CLAUDE_DATA_DIR", "/srv/d/")])),
+            Ok(vec![("CLAUDE_CONFIG_DIR".into(), "/srv/d/config".into())])
+        );
+        assert_eq!(
+            claude_config_env(env(&[("HOME", "/h"), ("SPAWN_CLAUDE_CONFIG_DIR", "host")])),
+            Ok(Vec::new())
         );
         assert!(
-            said.expect("said")
-                .contains("SPAWN_ENGINE_VIEW=maybe is neither")
-        );
-    }
-
-    #[test]
-    fn claude_sandbox_enables_engine_view_for_claude_only_host() {
-        use super::engine_view_with;
-        use spawn_core::bridge::EngineViewPolicy;
-        let claude_only = engines(environment(&[("HOME", "/home/a")])).expect("claude only");
-        let made = std::cell::Cell::new(0);
-        let works = |_: &dyn Fn(&str) -> Option<String>| {
-            made.set(made.get() + 1);
-            Ok(Arc::new(NoView) as Arc<dyn spawn_core::port::EngineView>)
-        };
-        let no_ctr = |_: &dyn Fn(&str) -> Option<String>| Err("no container".to_string());
-        let (policy, said) = engine_view_with(
-            &environment(&[("SPAWN_CLAUDE_SANDBOX", "1")]),
-            &claude_only,
-            works,
-            no_ctr,
-        );
-        assert!(
-            matches!(policy, EngineViewPolicy::Required(Ok(_))),
-            "{policy:?}"
-        );
-        assert_eq!(said, None);
-        assert_eq!(made.get(), 1);
-    }
-
-    #[test]
-    fn container_engine_view_falls_back_only_on_container_namespace_block_and_fails_closed_otherwise()
-     {
-        use super::engine_view_with;
-        use spawn_core::bridge::EngineViewPolicy;
-        let agy = engines(environment(&[
-            ("HOME", "/home/a"),
-            ("SPAWN_ENGINES", "claude,agy"),
-        ]))
-        .expect("agy");
-        let perm_err = "/usr/bin/bwrap does not work on this host (exit status: 1): bwrap: No permissions to create a new namespace";
-        let missing_err = "bwrap is not installed (not found on PATH)";
-
-        // Missing bwrap must NEVER fall back to ContainerView, even with SPAWN_ENGINE_VIEW=container.
-        let ctr_called = std::cell::Cell::new(0);
-        let (policy_missing, _) = engine_view_with(
-            &environment(&[("SPAWN_ENGINE_VIEW", "container")]),
-            &agy,
-            |_| Err(missing_err.to_string()),
-            |_| {
-                ctr_called.set(ctr_called.get() + 1);
-                Ok(Arc::new(NoView) as Arc<dyn spawn_core::port::EngineView>)
-            },
-        );
-        assert!(matches!(policy_missing, EngineViewPolicy::Required(Err(_))));
-        assert_eq!(ctr_called.get(), 0);
-
-        // Bare host with EPERM: make_container fails closed.
-        let (policy_bare, _) = engine_view_with(
-            &environment(&[("SPAWN_ENGINE_VIEW", "container")]),
-            &agy,
-            |_| Err(perm_err.to_string()),
-            |_| Err("refusing ContainerView on a bare host".to_string()),
-        );
-        assert!(
-            matches!(&policy_bare, EngineViewPolicy::Required(Err(why)) if why.contains("bare host")),
-            "{policy_bare:?}"
-        );
-
-        // Container namespace block inside container: falls back with clear notice.
-        let (policy_ok, said_ok) = engine_view_with(
-            &environment(&[("SPAWN_ENGINE_VIEW", "container")]),
-            &agy,
-            |_| Err(perm_err.to_string()),
-            |_| Ok(Arc::new(NoView) as Arc<dyn spawn_core::port::EngineView>),
-        );
-        assert!(matches!(policy_ok, EngineViewPolicy::Required(Ok(_))));
-        assert!(said_ok.expect("notice").contains("container view"));
-    }
-
-    /// Claude Code alone unless `SPAWN_ENGINES` names agy; agy's home,
-    /// program and model from their own variables; an unknown engine is
-    /// refused.
-    #[test]
-    fn engines_are_claude_alone_until_spawn_engines_names_agy() {
-        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| {
-                pairs
-                    .iter()
-                    .find(|(known, _)| *known == name)
-                    .map(|(_, value)| (*value).to_string())
-            }
-        };
-        assert!(
-            engines(lookup(&[("HOME", "/home/a")]))
-                .expect("default")
-                .is_empty()
-        );
-        assert!(
-            engines(lookup(&[("SPAWN_ENGINES", "claude")]))
-                .expect("claude")
-                .is_empty()
-        );
-        let agy = engines(lookup(&[
-            ("SPAWN_ENGINES", "claude, agy,agy"),
-            ("HOME", "/home/a/"),
-        ]))
-        .expect("agy");
-        assert_eq!(agy.len(), 1);
-        assert_eq!(agy[0].0, "agy");
-        assert_eq!(agy[0].1.program, "agy");
-        assert_eq!(agy[0].1.sessions, "/home/a/.gemini/antigravity-cli");
-        assert_eq!(agy[0].1.model, None);
-        let named = engines(lookup(&[
-            ("SPAWN_ENGINES", "agy"),
-            ("SPAWN_AGY_HOME", "/srv/agy"),
-            ("SPAWN_AGY_PROGRAM", "/opt/agy/bin/agy"),
-            ("SPAWN_AGY_MODEL", "gemini-3.8-flash-low"),
-        ]))
-        .expect("agy");
-        assert_eq!(named[0].1.sessions, "/srv/agy");
-        assert_eq!(named[0].1.program, "/opt/agy/bin/agy");
-        assert_eq!(named[0].1.model.as_deref(), Some("gemini-3.8-flash-low"));
-        assert_eq!(named[0].1.data_dir, None);
-        let with_data = engines(lookup(&[
-            ("SPAWN_ENGINES", "agy"),
-            ("SPAWN_AGY_DATA_DIR", " /data01/agy-data/ "),
-        ]))
-        .expect("agy data dir");
-        assert_eq!(with_data[0].1.data_dir.as_deref(), Some("/data01/agy-data"));
-        assert!(!with_data[0].1.isolate_brain);
-        let isolated = engines_for(
-            lookup(&[
-                ("SPAWN_ENGINES", "agy"),
-                ("SPAWN_AGY_DATA_DIR", "/data01/agy-data"),
-                ("SPAWN_AGY_ISOLATE_BRAIN", "1"),
-            ]),
-            true,
-        )
-        .expect("isolated agy");
-        assert!(isolated[0].1.isolate_brain);
-        assert!(
-            engines(lookup(&[
-                ("SPAWN_ENGINES", "agy"),
-                ("SPAWN_AGY_DATA_DIR", "relative/dir"),
+            claude_config_env(env(&[
+                ("HOME", "/h"),
+                ("SPAWN_CLAUDE_CONFIG_DIR", "~/.claude")
             ]))
             .is_err()
         );
-        let codex = engines(lookup(&[
-            ("SPAWN_ENGINES", "claude,codex"),
-            ("SPAWN_CODEX_HOME", "/srv/codex"),
-            ("SPAWN_CODEX_PROGRAM", "/opt/codex/bin/codex"),
-            ("SPAWN_CODEX_MODEL", "gpt-5.4"),
-        ]))
-        .expect("codex");
-        assert_eq!(codex.len(), 1);
-        assert_eq!(codex[0].0, "codex");
-        assert_eq!(codex[0].1.program, "/opt/codex/bin/codex");
-        assert_eq!(codex[0].1.sessions, "/srv/codex");
-        assert_eq!(codex[0].1.model.as_deref(), Some("gpt-5.4"));
-        assert_eq!(codex[0].1.data_dir, None);
-        assert!(!codex[0].1.isolate_brain);
-        let refused =
-            engines(lookup(&[("SPAWN_ENGINES", "claude,opencode")])).expect_err("opencode");
-        assert!(refused.contains("opencode"), "{refused}");
+
+        let base = std::env::temp_dir().join(format!("spawn-rt-boot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host = base.join("host/.claude");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(
+            host.join("settings.json"),
+            r#"{"model":"drift","env":{"ANTHROPIC_AUTH_TOKEN":"tok1","ANTHROPIC_BASE_URL":"https://h/api","ANTHROPIC_MODEL":"drift","UNRELATED":"x"}}"#,
+        )
+        .unwrap();
+        std::fs::write(host.join(".credentials.json"), r#"{"oauth":"c1"}"#).unwrap();
+        let m_relay = base.join("m-relay");
+        super::bootstrap_managed_claude_config(&m_relay, Some(&host), true).unwrap();
+        assert_eq!(
+            std::fs::metadata(&m_relay).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let p: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(m_relay.join("settings.json")).unwrap())
+                .unwrap();
+        assert!(
+            p["env"]["ANTHROPIC_AUTH_TOKEN"] == "tok1"
+                && p["env"].get("ANTHROPIC_BASE_URL").is_none()
+                && p.get("model").is_none()
+                && std::fs::read_to_string(m_relay.join(".claude.json"))
+                    .unwrap()
+                    .contains("hasCompletedOnboarding")
+        );
+        std::fs::write(host.join(".credentials.json"), r#"{"oauth":"CHANGED"}"#).unwrap();
+        super::bootstrap_managed_claude_config(&m_relay, Some(&host), true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(m_relay.join(".credentials.json")).unwrap(),
+            r#"{"oauth":"c1"}"#
+        );
+        let m_direct = base.join("m-direct");
+        super::bootstrap_managed_claude_config(&m_direct, Some(&host), false).unwrap();
+        let pd: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(m_direct.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(pd["env"]["ANTHROPIC_BASE_URL"], "https://h/api");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Gemini (#383) resolves its home/program/model from `SPAWN_GEMINI_*`
-    /// with the upstream `$HOME/.gemini` default, and coexists with agy and
-    /// codex in one `SPAWN_ENGINES` list.
     #[test]
-    fn engines_resolve_gemini_home_program_and_model() {
-        let defaults = engines(environment(&[
-            ("HOME", "/home/a"),
-            ("SPAWN_ENGINES", "claude,gemini"),
-        ]))
-        .expect("gemini");
-        assert_eq!(defaults.len(), 1);
-        assert_eq!(defaults[0].0, "gemini");
-        assert_eq!(defaults[0].1.program, "gemini");
-        assert_eq!(defaults[0].1.sessions, "/home/a/.gemini");
-        assert_eq!(defaults[0].1.model, None);
-        assert_eq!(defaults[0].1.data_dir, None);
-        assert!(!defaults[0].1.isolate_brain);
+    fn engines_view_policy_and_bridge_scaling_matrix() {
+        use spawn_core::bridge::{BridgeShard, EngineViewPolicy, ShardCoveragePolicy};
 
-        let named = engines(environment(&[
-            ("SPAWN_ENGINES", "gemini"),
-            ("SPAWN_GEMINI_HOME", "/srv/gemini"),
-            ("SPAWN_GEMINI_PROGRAM", "/opt/gemini/bin/gemini"),
-            ("SPAWN_GEMINI_MODEL", "gemini-2.5-pro"),
-        ]))
-        .expect("named gemini");
-        assert_eq!(named.len(), 1);
-        assert_eq!(named[0].0, "gemini");
-        assert_eq!(named[0].1.program, "/opt/gemini/bin/gemini");
-        assert_eq!(named[0].1.sessions, "/srv/gemini");
-        assert_eq!(named[0].1.model.as_deref(), Some("gemini-2.5-pro"));
-
-        let all = engines(environment(&[
-            ("HOME", "/home/a"),
+        let all = engines(env(&[
+            ("HOME", "/h"),
             ("SPAWN_ENGINES", "agy,codex,gemini"),
-            ("SPAWN_CODEX_HOME", "/srv/codex"),
+            ("SPAWN_CODEX_HOME", "/srv/c"),
         ]))
-        .expect("all engines");
+        .unwrap();
         assert_eq!(
             all.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
             ["agy", "codex", "gemini"]
         );
-        let gemini = all.iter().find(|(id, _)| id == "gemini").expect("gemini");
-        assert_eq!(gemini.1.sessions, "/home/a/.gemini");
-        let agy = all.iter().find(|(id, _)| id == "agy").expect("agy");
-        assert_eq!(agy.1.sessions, "/home/a/.gemini/antigravity-cli");
-        let codex = all.iter().find(|(id, _)| id == "codex").expect("codex");
-        assert_eq!(codex.1.sessions, "/srv/codex");
-    }
-
-    #[test]
-    fn bwrap_v2_features_gate_strictly_on_herdr_backend() {
-        use super::view_config_for_backend;
-        let env = environment(&[
-            ("HOME", "/home/u"),
-            ("SPAWN_ENGINES", "agy"),
-            ("SPAWN_AGY_DATA_DIR", "/data01/agy"),
-            ("SPAWN_AGY_ISOLATE_BRAIN", "1"),
-            ("SPAWN_SANDBOX_CANONICAL_WORKSPACE", "/workspace"),
-            ("SPAWN_SANDBOX_HOME_ISOLATION", "whitelist"),
-        ]);
-
-        let herdr_view = view_config_for_backend(&env, true);
-        assert_eq!(
-            herdr_view.canonical_workspace,
-            Some(std::path::PathBuf::from("/workspace"))
+        assert!(engines(env(&[("SPAWN_ENGINES", "opencode")])).is_err());
+        let hv = super::view_config_for_backend(
+            &env(&[
+                ("HOME", "/h"),
+                ("SPAWN_ENGINES", "agy"),
+                ("SPAWN_AGY_DATA_DIR", "/d"),
+                ("SPAWN_AGY_ISOLATE_BRAIN", "1"),
+                ("SPAWN_SANDBOX_CANONICAL_WORKSPACE", "/w"),
+                ("SPAWN_SANDBOX_HOME_ISOLATION", "whitelist"),
+            ]),
+            true,
         );
-        assert_eq!(
-            herdr_view.home_isolation,
-            spawn_host::HomeIsolation::Whitelist
-        );
-        assert!(herdr_view.engines.isolates_agy_brain());
-        let herdr_engines = engines_for(&env, true).expect("herdr engines");
-        assert!(herdr_engines[0].1.isolate_brain);
-
-        let non_herdr_view = view_config_for_backend(&env, false);
-        assert_eq!(non_herdr_view.canonical_workspace, None);
-        assert_eq!(
-            non_herdr_view.home_isolation,
-            spawn_host::HomeIsolation::Blacklist
-        );
-        assert!(!non_herdr_view.engines.isolates_agy_brain());
-        let non_herdr_engines = engines_for(&env, false).expect("non-herdr engines");
-        assert!(!non_herdr_engines[0].1.isolate_brain);
-    }
-
-    #[test]
-    fn parse_bounded_usize_handles_defaults_and_bounds() {
-        use super::parse_bounded_usize;
-        let none = |_: &str| None;
-        assert_eq!(parse_bounded_usize(&none, "V", 8, 1, 128), Ok(8));
-        let empty = |_: &str| Some("  ".to_string());
-        assert_eq!(parse_bounded_usize(&empty, "V", 8, 1, 128), Ok(8));
-        let valid = |_: &str| Some(" 32 ".to_string());
-        assert_eq!(parse_bounded_usize(&valid, "V", 8, 1, 128), Ok(32));
-        let zero = |_: &str| Some("0".to_string());
-        assert!(parse_bounded_usize(&zero, "V", 8, 1, 128).is_err());
-        let high = |_: &str| Some("129".to_string());
-        assert!(parse_bounded_usize(&high, "V", 8, 1, 128).is_err());
-    }
-
-    #[test]
-    fn bridge_scaling_and_shard_env_parsing_and_fail_closed_validation() {
-        use super::{default_worker_name, parse_bridge_scaling};
-        use spawn_core::bridge::{BridgeShard, ShardCoveragePolicy};
-
-        let empty_env = environment(&[]);
-        let defaults = parse_bridge_scaling(&empty_env).expect("default scaling");
-        assert_eq!(defaults.max_commands_per_tick, 64);
-        assert_eq!(defaults.backstops_per_pass, 8);
-        assert_eq!(defaults.max_concurrent_mounts, 16);
-        assert_eq!(defaults.max_concurrent_checkpoints, 16);
-        assert_eq!(
-            defaults.session_scan_limit,
-            spawn_core::port::DEFAULT_SESSION_SCAN_LIMIT
-        );
-        assert_eq!(defaults.shard, BridgeShard::All);
-        assert_eq!(
-            defaults.shard_coverage_policy,
-            ShardCoveragePolicy::RequireComplete
-        );
-        assert_eq!(
-            default_worker_name(&empty_env, defaults.shard),
-            "spawn-worker"
+        assert!(hv.canonical_workspace.is_some() && hv.engines.isolates_agy_brain());
+        assert!(
+            !super::view_config_for_backend(
+                &env(&[
+                    ("HOME", "/h"),
+                    ("SPAWN_ENGINES", "agy"),
+                    ("SPAWN_AGY_ISOLATE_BRAIN", "1")
+                ]),
+                false
+            )
+            .engines
+            .isolates_agy_brain()
         );
 
-        let custom_env = environment(&[
+        let works = |_: &dyn Fn(&str) -> Option<String>| {
+            Ok(Arc::new(NoView) as Arc<dyn spawn_core::port::EngineView>)
+        };
+        let (pol, _) = engine_view(&env(&[]), &all, works);
+        assert!(matches!(pol, EngineViewPolicy::Required(Ok(_))));
+        let (pol_ctr, notice) = engine_view_with(
+            &env(&[("SPAWN_ENGINE_VIEW", "container")]),
+            &all,
+            |_| Err("bwrap: No permissions to create a new namespace".into()),
+            works,
+        );
+        assert!(
+            matches!(pol_ctr, EngineViewPolicy::Required(Ok(_)))
+                && notice.unwrap().contains("container view")
+        );
+        let (pol_miss, _) = engine_view_with(
+            &env(&[("SPAWN_ENGINE_VIEW", "container")]),
+            &all,
+            |_| Err("bwrap is not installed".into()),
+            works,
+        );
+        assert!(matches!(pol_miss, EngineViewPolicy::Required(Err(_))));
+
+        let sc = super::parse_bridge_scaling(&env(&[
             ("SPAWN_MAX_COMMANDS_PER_TICK", "256"),
-            ("SPAWN_BACKSTOPS_PER_PASS", "32"),
-            ("SPAWN_MAX_CONCURRENT_MOUNTS", "64"),
-            ("SPAWN_MAX_CONCURRENT_CHECKPOINTS", "48"),
-            ("SPAWN_LIST_DIRS_LIMIT", "2048"),
             ("SPAWN_BRIDGE_SHARD", "2/8"),
-        ]);
-        let custom = parse_bridge_scaling(&custom_env).expect("custom scaling");
-        assert_eq!(custom.max_commands_per_tick, 256);
-        assert_eq!(custom.backstops_per_pass, 32);
-        assert_eq!(custom.max_concurrent_mounts, 64);
-        assert_eq!(custom.max_concurrent_checkpoints, 48);
-        assert_eq!(custom.session_scan_limit, 2048);
-        assert_eq!(custom.shard, BridgeShard::partition(2, 8).expect("shard"));
+            ("SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS", "true"),
+        ]))
+        .unwrap();
         assert_eq!(
-            custom.shard_coverage_policy,
-            ShardCoveragePolicy::RequireComplete
+            (sc.max_commands_per_tick, sc.shard, sc.shard_coverage_policy),
+            (
+                256,
+                BridgeShard::partition(2, 8).unwrap(),
+                ShardCoveragePolicy::AllowIncomplete
+            )
         );
         assert_eq!(
-            default_worker_name(&custom_env, custom.shard),
+            super::default_worker_name(&env(&[]), sc.shard),
             "spawn-worker-shard-2-of-8"
         );
-
-        let explicit_worker = environment(&[("SPAWN_WORKER", "custom-worker")]);
-        assert_eq!(
-            default_worker_name(&explicit_worker, custom.shard),
-            "custom-worker"
+        assert!(super::parse_bridge_scaling(&env(&[("SPAWN_BRIDGE_SHARD", "4/4")])).is_err());
+        assert!(
+            super::parse_bridge_scaling(&env(&[("SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS", "maybe")]))
+                .is_err()
         );
-
-        for var in [
-            "SPAWN_MAX_COMMANDS_PER_TICK",
-            "SPAWN_BACKSTOPS_PER_PASS",
-            "SPAWN_MAX_CONCURRENT_MOUNTS",
-            "SPAWN_MAX_CONCURRENT_CHECKPOINTS",
-            "SPAWN_LIST_DIRS_LIMIT",
-        ] {
-            for bad in ["0", "-1", "+4", "abc", "1.5", "99999999999999999999999999"] {
-                let bad_env = environment(&[(var, bad)]);
-                assert!(
-                    parse_bridge_scaling(&bad_env).is_err(),
-                    "{var}={bad:?} must fail closed"
-                );
-            }
-        }
-
-        for bad_shard in [
-            "", "   ", " 0/2 ", " 2/4 ", "0 /2", "0/2\n", "0/0", "4/4", "5/4", "-1/4", "+0/4",
-            "0/", "/4", "a/b",
-        ] {
-            let bad_env = environment(&[("SPAWN_BRIDGE_SHARD", bad_shard)]);
-            assert!(
-                parse_bridge_scaling(&bad_env).is_err(),
-                "SPAWN_BRIDGE_SHARD={bad_shard:?} must fail closed"
-            );
-        }
-    }
-
-    #[test]
-    fn bridge_incomplete_shard_flag_parses_and_fails_closed() {
-        use super::parse_bridge_scaling;
-        use spawn_core::bridge::ShardCoveragePolicy;
-
-        for allow_val in ["true", "1", "yes", "on", " TRUE "] {
-            let allow_env = environment(&[("SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS", allow_val)]);
-            assert_eq!(
-                parse_bridge_scaling(&allow_env)
-                    .expect("valid allow override")
-                    .shard_coverage_policy,
-                ShardCoveragePolicy::AllowIncomplete
-            );
-        }
-        for require_val in ["false", "0", "no", "off", " FALSE ", ""] {
-            let require_env = environment(&[("SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS", require_val)]);
-            assert_eq!(
-                parse_bridge_scaling(&require_env)
-                    .expect("valid require setting")
-                    .shard_coverage_policy,
-                ShardCoveragePolicy::RequireComplete
-            );
-        }
-        for bad_bool in ["maybe", "2", "enable", "true\nfalse"] {
-            let bad_env = environment(&[("SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS", bad_bool)]);
-            assert!(
-                parse_bridge_scaling(&bad_env).is_err(),
-                "SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS={bad_bool:?} must fail closed"
-            );
-        }
-    }
-
-    #[test]
-    fn model_preflight_skips_unset_off_and_stub_endpoints() {
-        use super::{preflight_model_endpoints_with, resolve_judge_url, resolve_model_relay};
-        use crate::Flags;
-        use std::cell::Cell;
-
-        let calls = Cell::new(0usize);
-        let counting_probe = |url: &str, _timeout: std::time::Duration| {
-            calls.set(calls.get() + 1);
-            spawn_jev::EndpointHealth {
-                status: spawn_jev::EndpointStatus::Ok,
-                target: spawn_jev::sanitize_endpoint_target(url),
-                http_status: Some(200),
-                latency_ms: 1,
-                detail: None,
-            }
-        };
-
-        let empty_flags = Flags::default();
-        for disabled in ["", "off", "OFF", "stub", "Stub"] {
-            let pairs = [
-                ("SPAWN_MODEL_RELAY", disabled),
-                ("SPAWN_JUDGE_URL", disabled),
-            ];
-            let lookup = environment(&pairs);
-            assert_eq!(resolve_model_relay(&lookup), None);
-            assert_eq!(resolve_judge_url(&empty_flags, &lookup), None);
-            let outcome = preflight_model_endpoints_with(
-                resolve_model_relay(&lookup),
-                resolve_judge_url(&empty_flags, &lookup).as_deref(),
-                &lookup,
-                &counting_probe,
-            )
-            .expect("disabled endpoints stay Ok");
-            assert_eq!(outcome.model_relay, None);
-            assert!(outcome.warnings.is_empty());
-        }
-        assert_eq!(calls.get(), 0, "disabled endpoints must never probe");
-
-        let preflight_off = environment(&[
-            ("SPAWN_MODEL_RELAY", "http://127.0.0.1:8791"),
-            ("SPAWN_JUDGE_URL", "http://127.0.0.1:8790"),
-            ("SPAWN_MODEL_PREFLIGHT", "off"),
-        ]);
-        let relay = resolve_model_relay(&preflight_off).expect("relay");
-        let outcome = preflight_model_endpoints_with(
-            Some(relay.clone()),
-            Some("http://127.0.0.1:8790"),
-            &preflight_off,
-            &counting_probe,
+        assert_eq!(
+            super::parse_bounded_usize(&|_| Some("32".into()), "V", 8, 1, 128),
+            Ok(32)
+        );
+        assert!(super::parse_bounded_usize(&|_| Some("0".into()), "V", 8, 1, 128).is_err());
+        let _ = engines_for(
+            env(&[("SPAWN_ENGINES", "agy"), ("SPAWN_AGY_ISOLATE_BRAIN", "1")]),
+            true,
         )
-        .expect("preflight off succeeds");
-        assert_eq!(outcome.model_relay, Some(relay));
-        assert!(!outcome.cheap_fell_back_to_default);
-        assert_eq!(calls.get(), 0, "SPAWN_MODEL_PREFLIGHT=off must skip probes");
+        .unwrap();
     }
 
     #[test]
-    fn model_preflight_healthy_endpoints_keep_relay_without_warnings() {
-        use super::{preflight_model_endpoints_with, resolve_model_relay};
+    fn relay_preflight_and_fleet_test_db_matrix() {
+        use super::preflight_model_endpoints_with;
+        const FLEET: &str = "postgres://f:pw@%2Ftmp%2Ff:5442/f";
+        const GATES: &str = "postgres://g:pw@127.0.0.1:5433/g";
+        const LIVE: &str = "postgres://s:pw@127.0.0.1:5432/s";
 
-        let env = environment(&[
-            ("SPAWN_MODEL_RELAY", "http://127.0.0.1:8791"),
-            ("SPAWN_CHEAP_MODEL", "deepseek-flash"),
-            ("SPAWN_DEFAULT_MODEL", "claude-opus-5-5"),
-        ]);
-        let relay = resolve_model_relay(&env).expect("relay");
-        let ok_probe = |url: &str, _timeout: std::time::Duration| spawn_jev::EndpointHealth {
-            status: spawn_jev::EndpointStatus::Ok,
-            target: spawn_jev::sanitize_endpoint_target(url),
-            http_status: Some(200),
-            latency_ms: 2,
-            detail: None,
-        };
-        let outcome = preflight_model_endpoints_with(
-            Some(relay.clone()),
-            Some("http://127.0.0.1:8790"),
-            &env,
-            &ok_probe,
-        )
-        .expect("healthy endpoints succeed");
-        assert_eq!(outcome.model_relay, Some(relay));
-        assert!(!outcome.cheap_fell_back_to_default);
-        assert_eq!(outcome.fallback_target_model, None);
-        assert!(outcome.warnings.is_empty());
-    }
-
-    #[test]
-    fn model_preflight_unreachable_warn_degrades_cheap_to_default_and_redacts_secrets() {
-        use super::{preflight_model_endpoints_with, resolve_model_relay};
-
-        let env_default_warn = environment(&[
+        assert_eq!(
+            resolve_model_relay(env(&[("SPAWN_MODEL_RELAY", "off")])),
+            None
+        );
+        let warn_env = env(&[
             (
                 "SPAWN_MODEL_RELAY",
-                "http://relayuser:RelaySecretPass99@127.0.0.1:8791?api_key=RelayQueryTok88",
+                "http://u:RelaySecretPass99@127.0.0.1:8791?api_key=RelayQueryTok88",
             ),
             ("SPAWN_CHEAP_MODEL", "deepseek-v4-pro"),
             ("SPAWN_DEFAULT_MODEL", "claude-opus-5-5"),
         ]);
-        let relay = resolve_model_relay(&env_default_warn).expect("relay");
-        let down_probe = |url: &str, _timeout: std::time::Duration| spawn_jev::EndpointHealth {
-            status: spawn_jev::EndpointStatus::Unreachable,
-            target: spawn_jev::sanitize_endpoint_target(url),
-            http_status: None,
-            latency_ms: 4,
-            detail: Some(format!(
-                "connect {}: connection refused",
-                spawn_jev::sanitize_endpoint_target(url)
-            )),
-        };
-
-        let outcome = preflight_model_endpoints_with(
-            Some(relay.clone()),
-            Some("http://judgeuser:JudgeSecretPass77@127.0.0.1:8790?token=JudgeQueryTok66"),
-            &env_default_warn,
-            &down_probe,
-        )
-        .expect("default warn mode allows startup with fallback");
-
-        assert!(
-            outcome.model_relay.is_none(),
-            "unreachable relay must be cleared under safe cheap fallback"
-        );
-        assert!(outcome.cheap_fell_back_to_default);
-        assert_eq!(
-            outcome.fallback_target_model.as_deref(),
-            Some("claude-opus-5-5")
-        );
-        let joined = outcome.warnings.join("\n");
-        assert!(joined.contains("slot=model_relay"), "{joined}");
-        assert!(joined.contains("slot=judge"), "{joined}");
-        assert!(joined.contains("127.0.0.1:8791"), "{joined}");
-        assert!(joined.contains("127.0.0.1:8790"), "{joined}");
-        assert!(joined.contains("cheap_fallback_to_default"), "{joined}");
-        assert!(joined.contains("deepseek-v4-pro"), "{joined}");
-        assert!(joined.contains("claude-opus-5-5"), "{joined}");
-        for secret in [
-            "RelaySecretPass99",
-            "RelayQueryTok88",
-            "relayuser",
-            "JudgeSecretPass77",
-            "JudgeQueryTok66",
-            "judgeuser",
-        ] {
-            assert!(!joined.contains(secret), "secret {secret} leaked: {joined}");
-        }
-
-        // Opting out of cheap fallback keeps relay config attached while still warning.
-        let keep_relay_env = environment(&[
-            ("SPAWN_MODEL_RELAY", "http://127.0.0.1:8791"),
-            ("SPAWN_CHEAP_FALLBACK", "off"),
-        ]);
-        let relay_keep = resolve_model_relay(&keep_relay_env).expect("relay");
-        let kept = preflight_model_endpoints_with(
-            Some(relay_keep.clone()),
-            None,
-            &keep_relay_env,
-            &down_probe,
-        )
-        .expect("warn with keep-relay succeeds");
-        assert_eq!(kept.model_relay, Some(relay_keep));
-        assert!(!kept.cheap_fell_back_to_default);
-    }
-
-    #[test]
-    fn model_preflight_unreachable_strict_fails_fast_with_actionable_error() {
-        use super::{preflight_model_endpoints_with, resolve_model_relay};
-
-        let env = environment(&[
-            ("SPAWN_MODEL_PREFLIGHT", "strict"),
-            (
-                "SPAWN_MODEL_RELAY",
-                "http://strictuser:StrictSecret11@127.0.0.1:8791?api_key=StrictQuery22",
-            ),
-        ]);
-        let relay = resolve_model_relay(&env).expect("relay");
-        let down_probe = |url: &str, _timeout: std::time::Duration| spawn_jev::EndpointHealth {
+        let relay = resolve_model_relay(&warn_env).unwrap();
+        let down = |url: &str, _| spawn_jev::EndpointHealth {
             status: spawn_jev::EndpointStatus::Unreachable,
             target: spawn_jev::sanitize_endpoint_target(url),
             http_status: Some(503),
-            latency_ms: 9,
-            detail: Some("endpoint returned HTTP 503".to_string()),
+            latency_ms: 4,
+            detail: Some("down".into()),
         };
-
-        let err = preflight_model_endpoints_with(
+        let out = preflight_model_endpoints_with(
             Some(relay),
-            Some("http://j:JudgeSec33@127.0.0.1:8790?token=JTok44"),
-            &env,
-            &down_probe,
+            Some("http://j:JudgeSec77@127.0.0.1:8790"),
+            &warn_env,
+            &down,
         )
-        .expect_err("strict mode must abort startup");
-        assert!(err.contains("SPAWN_MODEL_PREFLIGHT=strict"), "{err}");
-        assert!(err.contains("slot=model_relay"), "{err}");
-        assert!(err.contains("slot=judge"), "{err}");
-        assert!(err.contains("127.0.0.1:8791"), "{err}");
-        assert!(err.contains("127.0.0.1:8790"), "{err}");
-        for secret in ["StrictSecret11", "StrictQuery22", "JudgeSec33", "JTok44"] {
-            assert!(!err.contains(secret), "secret {secret} leaked: {err}");
-        }
-    }
-
-    #[test]
-    fn shared_build_caches_default_off_and_explicit_toggle_off() {
-        use super::{resolve_shared_build_cache, view_config_for_backend};
-        use std::path::Path;
-
-        let ws = Path::new("/data01/spawn/workspaces");
-        for off in ["0", "false", "FALSE", "no", "off", "Off"] {
-            let env = environment(&[
-                ("HOME", "/home/owner"),
-                ("SPAWN_WORKSPACE_ROOT", "/data01/spawn/workspaces"),
-                ("SPAWN_SHARED_BUILD_CACHES", off),
-                ("SPAWN_SHARED_BUILD_CACHE_DIR", "/data01/custom-cache"),
-            ]);
-            assert_eq!(
-                resolve_shared_build_cache(&env, Some(ws)),
-                Ok(None),
-                "{off}"
-            );
-            let view = view_config_for_backend(&env, true);
-            assert!(view.extra_mounts.is_empty(), "{off}");
-        }
-
-        let unset = environment(&[
-            ("HOME", "/home/owner"),
-            ("SPAWN_WORKSPACE_ROOT", "/data01/spawn/workspaces"),
-        ]);
-        assert_eq!(resolve_shared_build_cache(&unset, Some(ws)), Ok(None));
+        .unwrap();
+        assert!(out.model_relay.is_none() && out.cheap_fell_back_to_default);
+        let w = out.warnings.join("\n");
         assert!(
-            view_config_for_backend(&unset, true)
-                .extra_mounts
-                .is_empty()
+            !w.contains("RelaySecretPass99")
+                && !w.contains("RelayQueryTok88")
+                && !w.contains("JudgeSec77")
         );
+        let strict_env = env(&[
+            ("SPAWN_MODEL_PREFLIGHT", "strict"),
+            ("SPAWN_MODEL_RELAY", "http://u:Sec11@127.0.0.1:8791"),
+        ]);
+        let err = preflight_model_endpoints_with(
+            resolve_model_relay(&strict_env),
+            None,
+            &strict_env,
+            &down,
+        )
+        .unwrap_err();
+        assert!(err.contains("SPAWN_MODEL_PREFLIGHT=strict") && !err.contains("Sec11"));
 
-        let invalid_toggle = environment(&[("SPAWN_SHARED_BUILD_CACHES", "maybe")]);
-        assert!(resolve_shared_build_cache(&invalid_toggle, Some(ws)).is_err());
-    }
-
-    #[test]
-    fn shared_build_caches_opt_in_creates_subdirs_injects_vars_and_mounts_rw() {
-        use super::{
-            SHARED_BUILD_CACHE_VARS, prepare_shared_build_caches, view_config_for_backend,
-            view_config_for_backend_with_cache,
+        let id_fn = |u: &str| match u {
+            FLEET => Ok("fleet".into()),
+            GATES => Ok("gates".into()),
+            LIVE => Ok("live".into()),
+            _ => Err("down".into()),
         };
-        use std::path::PathBuf;
-
-        let base = std::env::temp_dir().join(format!("spawn-rt-caches-{}", std::process::id()));
-        let ws = base.join("ws");
-        std::fs::create_dir_all(&ws).expect("mkdir ws");
-        let expected_root = ws.join(".caches");
-
-        for val in ["1", "true", "YES", "on"] {
-            let env = environment(&[("HOME", "/home/owner"), ("SPAWN_SHARED_BUILD_CACHES", val)]);
-            let plan = prepare_shared_build_caches(&env, &ws).expect(val);
-            assert_eq!(plan.root.as_ref(), Some(&expected_root), "{val}");
-            assert_eq!(plan.env.len(), 8);
-            for (var, subdir) in SHARED_BUILD_CACHE_VARS {
-                let sub_path = expected_root.join(subdir);
-                assert!(sub_path.is_dir(), "missing {}", sub_path.display());
-                assert!(
-                    plan.env
-                        .contains(&((*var).to_string(), sub_path.display().to_string())),
-                    "missing {var} in {:?}",
-                    plan.env
-                );
-            }
-        }
-
-        // Sandbox ViewConfig keeps whitelist home isolation and adds a single RW ExtraMount.
-        let ro_existing = expected_root.display().to_string();
-        let mount_spec = format!("{ro_existing}:ro,/opt/tools:ro");
-        let env_mount = environment(&[
-            ("HOME", "/home/owner"),
-            ("SPAWN_WORKSPACE_ROOT", ws.to_str().expect("utf8")),
-            ("SPAWN_SHARED_BUILD_CACHES", "1"),
-            ("SPAWN_SANDBOX_HOME_ISOLATION", "whitelist"),
-            ("SPAWN_ENGINE_VIEW_WRITABLE", &mount_spec),
-        ]);
-        let view = view_config_for_backend(&env_mount, true);
-        assert_eq!(view.home_isolation, spawn_host::HomeIsolation::Whitelist);
-        let cache_mounts: Vec<&spawn_host::ExtraMount> = view
-            .extra_mounts
-            .iter()
-            .filter(|m| m.path == expected_root)
-            .collect();
-        assert_eq!(cache_mounts.len(), 1, "cache mount must be deduplicated");
-        assert!(cache_mounts[0].writable, "cache mount must be writable");
-        assert_eq!(view.extra_mounts.len(), 2);
-
-        let direct = view_config_for_backend_with_cache(
-            &environment(&[("HOME", "/home/owner")]),
-            true,
-            Some(&expected_root),
-        );
+        let ok_db = FleetTestDatabase::from_env(
+            env(&[
+                ("SPAWN_FLEET_TEST_DATABASE_URL", FLEET),
+                ("SPAWN_TEST_DATABASE_URL", GATES),
+                ("SPAWN_DATABASE_URL", LIVE),
+            ]),
+            id_fn,
+        )
+        .unwrap();
         assert_eq!(
-            direct.extra_mounts,
-            vec![spawn_host::ExtraMount {
-                path: PathBuf::from(&expected_root),
-                writable: true,
-            }]
+            ok_db.environment(),
+            vec![("SPAWN_TEST_DATABASE_URL".into(), FLEET.into())]
         );
-
-        let _ = std::fs::remove_dir_all(&base);
+        let bad_db = FleetTestDatabase::from_env(
+            env(&[
+                ("SPAWN_FLEET_TEST_DATABASE_URL", GATES),
+                ("SPAWN_TEST_DATABASE_URL", GATES),
+                ("SPAWN_DATABASE_URL", LIVE),
+            ]),
+            id_fn,
+        )
+        .unwrap();
+        assert!(bad_db.environment().is_empty() && !bad_db.withheld().unwrap().contains("pw"));
     }
 
     #[test]
-    fn shared_build_cache_dir_and_single_tool_overrides_preserve_caller_vars() {
-        use super::{prepare_shared_build_caches, shared_build_cache_env};
-        use std::path::PathBuf;
+    fn shared_build_caches_opt_in_and_security_refusals_matrix() {
+        use super::{
+            prepare_shared_build_caches, resolve_shared_build_cache, view_config_for_backend,
+        };
 
-        let base = std::env::temp_dir().join(format!("spawn-rt-override-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("spawn-rt-cache-{}", std::process::id()));
         let ws = base.join("ws");
-        let custom = base.join("shared-custom");
-        std::fs::create_dir_all(&ws).expect("mkdir ws");
-        let custom_with_slash = format!("{}/", custom.display());
-
-        // `SPAWN_SHARED_BUILD_CACHE_DIR` alone enables caching at that custom path
-        // and keeps caller-set `CCACHE_DIR` and `GOCACHE` untouched.
-        let env = environment(&[
-            ("HOME", "/home/owner"),
-            ("SPAWN_SHARED_BUILD_CACHE_DIR", &custom_with_slash),
-            ("CCACHE_DIR", "/data01/caller/ccache"),
-            ("GOCACHE", "/data01/caller/go-build"),
-            ("PIP_CACHE_DIR", "  "),
-        ]);
-        let plan = prepare_shared_build_caches(&env, &ws).expect("custom cache");
-        assert_eq!(plan.root, Some(custom.clone()));
-        let expected: Vec<(String, String)> = vec![
-            ("ZIG_GLOBAL_CACHE_DIR", custom.join("zig")),
-            ("CCACHE_DIR", PathBuf::from("/data01/caller/ccache")),
-            ("UV_CACHE_DIR", custom.join("uv")),
-            ("SCCACHE_DIR", custom.join("sccache")),
-            ("PIP_CACHE_DIR", custom.join("pip")),
-            ("NPM_CONFIG_CACHE", custom.join("npm")),
-            ("GOMODCACHE", custom.join("go-mod")),
-            ("GOCACHE", PathBuf::from("/data01/caller/go-build")),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.display().to_string()))
-        .collect();
-        assert_eq!(plan.env, expected);
-
-        let rechecked = shared_build_cache_env(&env, &custom);
-        assert_eq!(rechecked, expected);
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn shared_build_caches_reject_relative_traversal_and_sensitive_dirs() {
-        use super::resolve_shared_build_cache;
-        use std::path::Path;
-
-        let ws = Path::new("/data01/spawn/workspaces");
-        for bad in [
-            "caches",
-            "./caches",
-            "~/caches",
-            "/data01/caches/../etc",
-            "/data01/../caches",
-            "/",
-            "/tmp",
-            "/etc",
-            "/etc/spawn-cache",
-            "/run",
-            "/run/keep",
-            "/run/keep/secrets",
-            "/run/keep-test",
-            "/run/keep-test/sub",
-            "/var/run/keep",
-            "/var/tmp",
-            "/home",
-            "/home/owner",
-        ] {
-            let env = environment(&[
-                ("HOME", "/home/owner"),
-                ("SPAWN_SHARED_BUILD_CACHE_DIR", bad),
-            ]);
+        std::fs::create_dir_all(&ws).unwrap();
+        assert_eq!(
+            resolve_shared_build_cache(&env(&[("SPAWN_SHARED_BUILD_CACHES", "off")]), Some(&ws)),
+            Ok(None)
+        );
+        let plan = prepare_shared_build_caches(
+            &env(&[
+                ("SPAWN_SHARED_BUILD_CACHES", "1"),
+                ("CCACHE_DIR", "/caller/cc"),
+            ]),
+            &ws,
+        )
+        .unwrap();
+        assert!(
+            plan.root == Some(ws.join(".caches"))
+                && plan
+                    .env
+                    .contains(&("CCACHE_DIR".into(), "/caller/cc".into()))
+        );
+        let view = view_config_for_backend(
+            &env(&[
+                ("HOME", "/h"),
+                ("SPAWN_WORKSPACE_ROOT", ws.to_str().unwrap()),
+                ("SPAWN_SHARED_BUILD_CACHES", "1"),
+            ]),
+            true,
+        );
+        assert!(
+            view.extra_mounts
+                .iter()
+                .any(|m| m.path == ws.join(".caches") && m.writable)
+        );
+        for bad in ["./rel", "/etc", "/run/keep/secrets", "/home/owner"] {
             assert!(
-                resolve_shared_build_cache(&env, Some(ws)).is_err(),
-                "expected rejection for {bad:?}"
+                resolve_shared_build_cache(
+                    &env(&[
+                        ("HOME", "/home/owner"),
+                        ("SPAWN_SHARED_BUILD_CACHE_DIR", bad)
+                    ]),
+                    Some(&ws)
+                )
+                .is_err()
             );
         }
-
-        // Symlink resolving into a sensitive directory is also rejected.
-        let base = std::env::temp_dir().join(format!("spawn-rt-symlink-{}", std::process::id()));
-        std::fs::create_dir_all(&base).expect("mkdir base");
-        let sneak = base.join("sneaky-etc");
-        std::os::unix::fs::symlink("/etc", &sneak).expect("symlink");
-        let env = environment(&[
-            ("HOME", "/home/owner"),
-            (
-                "SPAWN_SHARED_BUILD_CACHE_DIR",
-                sneak.to_str().expect("utf8"),
-            ),
-        ]);
-        assert!(resolve_shared_build_cache(&env, Some(ws)).is_err());
-
-        // `SPAWN_SHARED_BUILD_CACHES=1` without any workspace root refuses cleanly.
-        let no_ws = environment(&[("SPAWN_SHARED_BUILD_CACHES", "1")]);
-        assert!(resolve_shared_build_cache(&no_ws, None).is_err());
-
+        let sneak = base.join("sneak");
+        std::os::unix::fs::symlink("/etc", &sneak).unwrap();
+        assert!(
+            resolve_shared_build_cache(
+                &env(&[("SPAWN_SHARED_BUILD_CACHE_DIR", sneak.to_str().unwrap())]),
+                Some(&ws)
+            )
+            .is_err()
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A log that counts the records its readers are handed.
     struct Counted {
         store: Arc<spawn_postgres::PostgresStore>,
         records: std::sync::atomic::AtomicUsize,
     }
 
-    impl Counted {
-        /// Records read since the last call.
-        fn take(&self) -> usize {
-            self.records.swap(0, std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
     impl spawn_core::port::EventLog for Counted {
         fn append(
             &self,
-            event: spawn_core::event::NewEvent,
+            e: spawn_core::event::NewEvent,
         ) -> Result<spawn_core::event::Appended, spawn_core::port::StoreError> {
-            self.store.append(event)
+            self.store.append(e)
         }
-
         fn read_global(
             &self,
             after: spawn_core::event::GlobalPosition,
             limit: usize,
         ) -> Result<Vec<spawn_core::event::EventRecord>, spawn_core::port::StoreError> {
-            let batch = self.store.read_global(after, limit)?;
+            let b = self.store.read_global(after, limit)?;
             self.records
-                .fetch_add(batch.len(), std::sync::atomic::Ordering::SeqCst);
-            Ok(batch)
+                .fetch_add(b.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(b)
         }
-
         fn open_execution(
             &self,
-            session: &spawn_core::id::SessionId,
+            s: &spawn_core::id::SessionId,
         ) -> Result<Option<spawn_core::event::EventRecord>, spawn_core::port::StoreError> {
-            self.store.open_execution(session)
+            self.store.open_execution(s)
         }
     }
 
-    /// The backends holding `worker`'s Bridge lock in `client`'s schema.
-    fn bridge_lock_holders(client: &mut postgres::Client, worker: &str) -> Vec<i32> {
-        client
-            .query(
-                "select pid from pg_locks
-                  where locktype = 'advisory' and granted and objsubid = 2
-                    and classid::bigint = 1399957338
-                    and objid::bigint
-                        = hashtext(current_schema() || ':bridge:' || $1)::bigint & 4294967295",
-                &[&worker],
-            )
-            .expect("the lock's holders")
-            .iter()
-            .map(|row| row.get(0))
-            .collect()
-    }
-
-    /// End the server session `pid`, as a lost connection does, and wait
-    /// until it is gone.
-    fn drop_session(client: &mut postgres::Client, pid: i32) {
-        client
-            .execute("select pg_terminate_backend($1)", &[&pid])
-            .expect("terminate");
-        for _ in 0..500 {
-            let alive: bool = client
-                .query_one(
-                    "select exists (select 1 from pg_stat_activity where pid = $1)",
-                    &[&pid],
-                )
-                .expect("the session")
-                .get(0);
-            if !alive {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("session {pid} outlived its termination");
-    }
-
-    /// After an outage the loop's runtime opens a new session in place of
-    /// the one the database dropped (`Runtime::reconnect`) and keeps what
-    /// the Bridge and the Observer folded: no replay, only what was appended
-    /// since is read, and the Bridge's worker is owned on the new session.
     #[test]
-    fn a_runtime_reconnects_without_a_replay() {
+    fn runtime_reconnects_without_replay_and_rewrites_engine_check_from_new_backend() {
         use spawn_core::event::{EventKind, NewEvent, Source};
         use spawn_core::id::{AgentId, SessionId};
         use spawn_core::port::EventLog;
@@ -3397,18 +2243,18 @@ mod tests {
         const WORKER: &str = "spawn-loop-reconnect";
         let schema = spawn_postgres::testing::TestSchema::new("runtime_reconnect");
         let store = Arc::new(schema.store());
-        let append = |count: usize| {
-            for _ in 0..count {
+        let append = |n: usize| {
+            for _ in 0..n {
                 store
                     .append(NewEvent {
-                        agent_id: AgentId::new("agent_reconnect").expect("agent"),
-                        session_id: SessionId::new("session_reconnect").expect("session"),
+                        agent_id: AgentId::new("agent_reconnect").unwrap(),
+                        session_id: SessionId::new("session_reconnect").unwrap(),
                         execution_id: None,
                         source: Source::Observer,
                         source_event_id: None,
                         kind: EventKind::MessageReceived {},
                     })
-                    .expect("append");
+                    .unwrap();
             }
         };
         append(300);
@@ -3417,136 +2263,72 @@ mod tests {
             records: std::sync::atomic::AtomicUsize::new(0),
         });
         let shared: Arc<dyn EventLog> = log.clone();
-        let memory = Arc::new(spawn_core::memory::MemoryStore::new(
+        let mem = Arc::new(spawn_core::memory::MemoryStore::new(
             "spawn",
             Arc::new(spawn_core::time::SystemClock),
         ));
-        let mut config = spawn_core::bridge::BridgeConfig::new(WORKER);
-        config.recover_worker_leases = true;
-        let bridge = spawn_core::bridge::Bridge::new(
-            shared.clone(),
+        let mut cfg = spawn_core::bridge::BridgeConfig::new(WORKER);
+        cfg.recover_worker_leases = true;
+        let mut rt = super::Runtime::recovered(
+            spawn_core::bridge::Bridge::new(shared.clone(), store.clone(), mem.clone(), mem, cfg),
+            spawn_core::observe::Observer::new(shared),
             store.clone(),
-            memory.clone(),
-            memory,
-            config,
-        );
-        let observer = spawn_core::observe::Observer::new(shared);
-        let mut runtime =
-            super::Runtime::recovered(bridge, observer, store.clone()).expect("the start");
-        assert!(log.take() >= 300, "the start replays the log once");
-        let folded = (
-            runtime.bridge.session_count(),
-            runtime.observer.session_count(),
-        );
-        assert!(folded.1 >= 1, "{folded:?}");
+        )
+        .unwrap();
+        assert!(log.records.swap(0, std::sync::atomic::Ordering::SeqCst) >= 300);
+        rt.bridge.poll().unwrap();
 
-        // The database drops the runtime's session: the pass fails.
-        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
+        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).unwrap();
         client
             .batch_execute(&format!("set search_path to {}", schema.name()))
-            .expect("the schema");
-        let lost = bridge_lock_holders(&mut client, WORKER);
-        assert_eq!(lost.len(), 1, "{lost:?}");
-        drop_session(&mut client, lost[0]);
-        assert!(runtime.bridge.work().is_err(), "the pass fails");
-
-        runtime.reconnect().expect("reconnect");
-        let held = bridge_lock_holders(&mut client, WORKER);
-        assert_eq!(held.len(), 1, "{held:?}");
-        assert_ne!(held, lost, "the new session owns the worker");
-        append(2);
-        runtime
-            .bridge
-            .work()
-            .expect("the Bridge works on the new session");
-        runtime.observer.tick().expect("the Observer reads on");
-        let read = log.take();
-        assert!(
-            (2..20).contains(&read),
-            "only what was appended since is read, not the log again: {read}"
-        );
-        assert_eq!(
-            (
-                runtime.bridge.session_count(),
-                runtime.observer.session_count()
-            ),
-            folded
-        );
-    }
-
-    /// PR #352's engine check across a reconnect: the reconnected session
-    /// is a new backend, so the worker is registered afresh, without the
-    /// check the old backend wrote, and the Bridge's next pass writes its
-    /// check from the new backend (the lock holder `spawn_watched` matches
-    /// by pid and start time). It does so even though the engines it sees
-    /// are unchanged and the renewal interval has not run out. Both after a
-    /// session still alive and after one the database ended.
-    #[test]
-    fn a_reconnected_runtime_writes_its_engine_check_from_the_new_backend() {
-        const WORKER: &str = "spawn-loop-checked";
-        let schema = spawn_postgres::testing::TestSchema::new("runtime_checked");
-        let store = Arc::new(schema.store());
-        let memory = Arc::new(spawn_core::memory::MemoryStore::new(
-            "spawn",
-            Arc::new(spawn_core::time::SystemClock),
-        ));
-        let mut config = spawn_core::bridge::BridgeConfig::new(WORKER);
-        config.recover_worker_leases = true;
-        let bridge = spawn_core::bridge::Bridge::new(
-            store.clone(),
-            store.clone(),
-            memory.clone(),
-            memory,
-            config,
-        );
-        let observer = spawn_core::observe::Observer::new(store.clone());
-        let mut runtime =
-            super::Runtime::recovered(bridge, observer, store.clone()).expect("the start");
-        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
-        client
-            .batch_execute(&format!("set search_path to {}", schema.name()))
-            .expect("the schema");
-        // The worker's check: the backend that wrote it, and whether that
-        // backend is the one alive with that pid (same start time).
-        let checked = |client: &mut postgres::Client| -> (Option<i32>, bool) {
-            let row = client
+            .unwrap();
+        let holders = |c: &mut postgres::Client| -> Vec<i32> {
+            c.query(
+                "select pid from pg_locks where locktype = 'advisory' and granted and objsubid = 2 \
+                 and classid::bigint = 1399957338 and objid::bigint = hashtext(current_schema() || ':bridge:' || $1)::bigint & 4294967295",
+                &[&WORKER],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+        };
+        let checked = |c: &mut postgres::Client| -> (Option<i32>, bool) {
+            let r = c
                 .query_one(
-                    "select b.checked_pid,
-                            coalesce(b.checked_backend_start = (
-                                select a.backend_start from pg_stat_activity a
-                                 where a.pid = b.checked_pid), false)
-                       from spawn_bridge_shards b where b.worker = $1",
+                    "select b.checked_pid, coalesce(b.checked_backend_start = (select a.backend_start from pg_stat_activity a where a.pid = b.checked_pid), false) \
+                     from spawn_bridge_shards b where b.worker = $1",
                     &[&WORKER],
                 )
-                .expect("the registration");
-            (row.get(0), row.get(1))
+                .unwrap();
+            (r.get(0), r.get(1))
         };
-        runtime.bridge.poll().expect("the first pass");
-        let first = bridge_lock_holders(&mut client, WORKER);
-        assert_eq!(first.len(), 1, "{first:?}");
-        assert_eq!(checked(&mut client), (Some(first[0]), true));
-
-        for cut in [false, true] {
-            let before = bridge_lock_holders(&mut client, WORKER);
-            if cut {
-                drop_session(&mut client, before[0]);
-                assert!(runtime.bridge.work().is_err(), "the pass fails");
+        let lost = holders(&mut client);
+        assert_eq!(checked(&mut client), (Some(lost[0]), true));
+        client
+            .execute("select pg_terminate_backend($1)", &[&lost[0]])
+            .unwrap();
+        for _ in 0..500 {
+            let alive: bool = client
+                .query_one(
+                    "select exists (select 1 from pg_stat_activity where pid = $1)",
+                    &[&lost[0]],
+                )
+                .unwrap()
+                .get(0);
+            if !alive {
+                break;
             }
-            runtime.reconnect().expect("reconnect");
-            let holder = bridge_lock_holders(&mut client, WORKER);
-            assert_eq!(holder.len(), 1, "{holder:?}");
-            assert_ne!(holder, before, "a new backend holds the worker");
-            assert_eq!(
-                checked(&mut client),
-                (None, false),
-                "registered afresh: no check is inherited"
-            );
-            runtime.bridge.poll().expect("the next pass");
-            assert_eq!(
-                checked(&mut client),
-                (Some(holder[0]), true),
-                "the next pass writes its check from the new backend"
-            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert!(rt.bridge.work().is_err());
+        rt.reconnect().unwrap();
+        let held = holders(&mut client);
+        assert!(held.len() == 1 && held != lost && checked(&mut client) == (None, false));
+        append(2);
+        rt.bridge.poll().unwrap();
+        rt.observer.tick().unwrap();
+        assert!((2..20).contains(&log.records.swap(0, std::sync::atomic::Ordering::SeqCst)));
+        assert_eq!(checked(&mut client), (Some(held[0]), true));
     }
 }

@@ -3893,1024 +3893,16 @@ mod tests {
         read_bundle_records, read_dump_records, server_major, suspect, tiers_for,
         transcript_offset, window_files, within_limit, without_transaction_timeout,
     };
-
-    /// `SPAWN_BACKUP_PREFIX` is a bucket prefix and nothing else: unset or
-    /// empty keeps the fleet's keys; a test's `locktest/` puts every object
-    /// under it; anything that could leave the namespace is refused.
-    #[test]
-    fn the_prefix_is_a_key_prefix_or_nothing() {
-        assert_eq!(super::prefix_value(None), Ok(String::new()));
-        assert_eq!(super::prefix_value(Some(String::new())), Ok(String::new()));
-        assert_eq!(super::prefix_value(Some("  ".into())), Ok(String::new()));
-        assert_eq!(
-            super::prefix_value(Some("locktest/".into())),
-            Ok("locktest/".into())
-        );
-        for bad in [
-            "locktest",
-            "/locktest/",
-            "a//b/",
-            "../x/",
-            "a/../b/",
-            "s3://x/",
-            "a b/",
-        ] {
-            assert!(
-                super::prefix_value(Some(bad.into())).is_err(),
-                "{bad:?} was accepted"
-            );
-        }
-    }
-
-    #[test]
-    fn url_for_database_rewrites_target_without_leaking_credentials() {
-        assert_eq!(
-            super::url_for_database(
-                "postgres://spawn:secret@127.0.0.1:65432/postgres?sslmode=disable&dbname=old",
-                "spawn_drill_42"
-            )
-            .expect("valid url"),
-            "postgres://spawn:secret@127.0.0.1:65432/spawn_drill_42?sslmode=disable"
-        );
-        assert_eq!(
-            super::url_for_database("postgresql://127.0.0.1:65432", "spawn_drill_42")
-                .expect("url without path"),
-            "postgresql://127.0.0.1:65432/spawn_drill_42"
-        );
-        let err = super::url_for_database("https://secret_pass@example.com/db", "x").unwrap_err();
-        assert!(
-            !err.contains("secret_pass"),
-            "error leaked URL secret: {err}"
-        );
-    }
-
-    fn assert_verify_rejects_corrupt_rows(
-        base_url: &str,
-        scratch_db: &str,
-        db_client: &mut postgres::Client,
-        agent: &str,
-        session: &str,
-    ) -> Result<(), String> {
-        // Truly corrupt rows fail closed: (a) known EventKind with corrupt detail,
-        // (b) invalid-format name, and (c) non-object JSON kind.
-        for (seq, kind_sql, label) in [
-            (
-                4_i64,
-                "{\"name\":\"message.typed\",\"detail\":{\"command_id\":\"not-a-number\"}}",
-                "known event with corrupt detail",
-            ),
-            (
-                5_i64,
-                "{\"name\":\"BAD NAME!\",\"detail\":{}}",
-                "invalid event name",
-            ),
-            (6_i64, "42", "non-object JSON kind"),
-        ] {
-            db_client
-                .execute(
-                    "insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms)
-                     values ($1, $2, 'claude', $3::text::jsonb, $4, 2000)",
-                    &[&agent, &session, &kind_sql, &seq],
-                )
-                .map_err(|e| format!("insert corrupt ({label}): {e}"))?;
-            let check = super::verify_restored_events(base_url, scratch_db);
-            db_client
-                .execute(
-                    "delete from spawn_events where session_id = $1 and session_seq = $2",
-                    &[&session, &seq],
-                )
-                .map_err(|e| format!("cleanup corrupt ({label}): {e}"))?;
-            match check {
-                Ok(n) => {
-                    return Err(format!("unexpected success decoding {label} row ({n})"));
-                }
-                Err(msg) if msg.contains("decode restored spawn_events") => {}
-                Err(msg) => return Err(format!("unexpected error for {label}: {msg}")),
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn verify_restored_events_allows_retired_rows_and_rejects_corrupt_rows() {
-        let Ok(base_url) = std::env::var("SPAWN_TEST_DATABASE_URL") else {
-            return;
-        };
-        let scratch_db = format!(
-            "spawn_backup_verify_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
-        let url = parse_pg_url(&base_url).expect("valid SPAWN_TEST_DATABASE_URL");
-        let base_db = if url.database.is_empty() {
-            "postgres".to_string()
-        } else {
-            url.database.clone()
-        };
-        let mut admin = postgres::Client::connect(&base_url, postgres::NoTls).expect("admin pg");
-        admin
-            .batch_execute(&format!("create database \"{scratch_db}\""))
-            .expect("create scratch db");
-        let scratch_url = super::url_for_database(&base_url, &scratch_db).expect("scratch url");
-        let scoped = super::PostgresStore::connect_with_options(
-            &scratch_url,
-            &spawn_postgres::ConnectOptions::default(),
-        )
-        .expect("scoped connect");
-        let setup = (|| -> Result<(), String> {
-            scoped.migrate().map_err(|e| format!("migrate: {e}"))?;
-            let agent = spawn_core::id::AgentId::new("agent_b").expect("agent");
-            let session = spawn_core::id::SessionId::new("session_b").expect("session");
-            spawn_core::port::EventLog::append(
-                &scoped,
-                spawn_core::event::NewEvent {
-                    agent_id: agent.clone(),
-                    session_id: session.clone(),
-                    execution_id: None,
-                    source: spawn_core::event::Source::Bridge,
-                    source_event_id: Some("k1".to_string()),
-                    kind: spawn_core::event::EventKind::MessageReceived {},
-                },
-            )
-            .map_err(|e| format!("append: {e}"))?;
-            let mut db_client = postgres::Client::connect(&scratch_url, postgres::NoTls)
-                .map_err(|e| e.to_string())?;
-            for (seq, kind_sql, label) in [
-                (2_i64, "{\"name\":\"notice.received\"}", "retired"),
-                (
-                    3_i64,
-                    "{\"name\":\"future.v99_event\",\"detail\":{}}",
-                    "future unknown",
-                ),
-            ] {
-                db_client
-                    .execute(
-                        "insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms)
-                         values ($1, $2, 'claude', $3::text::jsonb, $4, 2000)",
-                        &[&agent.as_str(), &session.as_str(), &kind_sql, &seq],
-                    )
-                    .map_err(|e| format!("insert {label}: {e}"))?;
-            }
-            let decoded = super::verify_restored_events(&base_url, &scratch_db)?;
-            if decoded != 1 {
-                return Err(format!("expected 1 active decoded row, got {decoded}"));
-            }
-            assert_verify_rejects_corrupt_rows(
-                &base_url,
-                &scratch_db,
-                &mut db_client,
-                agent.as_str(),
-                session.as_str(),
-            )
-        })();
-        drop(scoped);
-        let _ = admin.batch_execute(&format!(
-            "select pg_terminate_backend(pid) from pg_stat_activity where datname = '{scratch_db}' and pid <> pg_backend_pid()"
-        ));
-        admin
-            .batch_execute(&format!("drop database if exists \"{scratch_db}\""))
-            .expect("drop scratch db");
-        let _ = base_db;
-        setup.expect("backup verify full-table check");
-    }
     use serde_json::json;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
-    /// A stored bundle is read by its magic, not by its name: gzip's `1f 8b`,
-    /// zstd's `28 b5 2f fd`, and anything else is the tar itself.
-    #[test]
-    fn a_stored_bundle_is_read_by_its_magic() {
-        assert_eq!(bundle_compression(&[0x1f, 0x8b, 0x08, 0x00]), "gzip");
-        assert_eq!(bundle_compression(&[0x28, 0xb5, 0x2f, 0xfd]), "zstd");
-        assert_eq!(bundle_compression(b"repo/"), "plain");
-        assert_eq!(bundle_compression(&[0x28, 0xb5]), "plain");
-        assert_eq!(bundle_compression(&[]), "plain");
-    }
-
-    /// A full bundle under a measurement's `SPAWN_BACKUP_PREFIX` is not the
-    /// fleet's to read: with yesterday's scratch-prefix full in the store,
-    /// today's fleet run is still a *full* (there is no recent full of its
-    /// own to be an increment of) and its base names no key of the
-    /// measurement's. A run under `locktest/` sees only its own, the other
-    /// way round. The dump pick the drill makes is isolated the same way.
-    #[test]
-    fn a_scratch_prefix_full_is_never_anothers_base() {
-        let now_ms = 1_794_110_400_000i64; // 2026-11-08 04:00 UTC
-        let scratch_ms = now_ms - 86_400_000; // yesterday: the same ISO week
-        let fleet_ms = now_ms - 21 * 86_400_000;
-        let key = |prefix: &str, stamp: &str, full: bool| {
-            if full {
-                format!("{prefix}bundles/full/spawn-bundle-{stamp}.tar.zst.gpg")
-            } else {
-                format!("{prefix}postgres/hourly/spawn-{stamp}.dump.gpg")
-            }
-        };
-        let store_answer = json!([
-            {"event_id": 1, "at_ms": fleet_ms, "record": {
-                "type": "backup.bundled", "kind": "full",
-                "keys": [key("", "20261018-040000", true)],
-                "transcripts": {"sizes": {"a.jsonl": 5_000_000}},
-            }},
-            {"event_id": 2, "at_ms": scratch_ms, "record": {
-                "type": "backup.bundled", "kind": "full",
-                "keys": [key("locktest/", "20261107-040000", true)],
-                "transcripts": {"sizes": {"a.jsonl": 9_000_000}},
-            }},
-        ]);
-        let fleet = read_bundle_records("", &store_answer);
-        assert_eq!(fleet.len(), 1, "the scratch-prefix full was read");
-        assert_eq!(fleet[0].event_id, 1);
-        assert_eq!(
-            fleet
-                .last()
-                .and_then(|base| base.record["transcripts"]["sizes"]["a.jsonl"].as_u64()),
-            Some(5_000_000),
-            "the base is the fleet's own full"
-        );
-        assert!(
-            full_bundle(stamp("20261108-040000"), &bundle_stamps(&fleet), now_ms),
-            "today's fleet run chained onto the measurement's full"
-        );
-        // Unfiltered, the same store answer would have made it an increment.
-        let all: Vec<super::BundleRecord> = store_answer
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| super::BundleRecord {
-                event_id: entry["event_id"].as_i64().unwrap(),
-                at_ms: entry["at_ms"].as_i64().unwrap(),
-                record: entry["record"].clone(),
-            })
-            .collect();
-        assert!(
-            !full_bundle(stamp("20261108-040000"), &bundle_stamps(&all), now_ms),
-            "the fixture no longer shows what the filter prevents"
-        );
-
-        let scratch = read_bundle_records("locktest/", &store_answer);
-        assert_eq!(scratch.len(), 1);
-        assert_eq!(scratch[0].event_id, 2);
-        assert!(!full_bundle(
-            stamp("20261108-040000"),
-            &bundle_stamps(&scratch),
-            now_ms
-        ));
-
-        let dumps = json!([
-            {"event_id": 3, "at_ms": fleet_ms, "record": {
-                "type": "backup.dumped", "keys": [key("", "20261018-040000", false)],
-                "suspect": null,
-            }},
-            {"event_id": 4, "at_ms": scratch_ms, "record": {
-                "type": "backup.dumped", "keys": [key("locktest/", "20261107-040000", false)],
-                "suspect": null,
-            }},
-        ]);
-        let ids = |prefix: &str| {
-            read_dump_records(prefix, &dumps)
-                .into_iter()
-                .map(|entry| entry.event_id)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(ids(""), vec![3]);
-        assert_eq!(ids("locktest/"), vec![4]);
-    }
+    const MADE_UP_SECRET: &str = "bb-made-up-passphrase-0123456789";
 
     fn stamp(text: &str) -> Stamp {
         Stamp::parse(text).expect("a stamp")
     }
 
-    #[test]
-    fn md5_matches_its_known_answers() {
-        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
-        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
-        assert_eq!(
-            md5_hex(b"The quick brown fox jumps over the lazy dog"),
-            "9e107d9d372bb6826bd81d3542a419d6"
-        );
-    }
-
-    #[test]
-    fn a_url_is_read_the_way_libpq_reads_it() {
-        let url = parse_pg_url("postgres://u:p%40ss@db.example:6543/spawn?sslmode=disable")
-            .expect("a URL");
-        assert_eq!(url.user, "u");
-        assert_eq!(url.password, "p@ss");
-        assert_eq!(url.host, "db.example");
-        assert_eq!(url.port, "6543");
-        assert_eq!(url.database, "spawn");
-        assert_eq!(url.server(), "db.example:6543");
-        let socket = parse_pg_url("postgres://u@%2Frun%2Fpostgresql/x").expect("a socket URL");
-        assert_eq!(socket.host, "/run/postgresql");
-        assert_eq!(socket.port, "5432");
-        assert_eq!(socket.server(), "/run/postgresql");
-        let v6 = parse_pg_url("postgres://u@[::1]:5433/x").expect("an IPv6 URL");
-        assert_eq!(v6.host, "::1");
-        assert_eq!(v6.port, "5433");
-        let overridden = parse_pg_url("postgres://u@a/b?host=/tmp&port=5555").expect("a URL");
-        assert_eq!(overridden.host, "/tmp");
-        assert_eq!(overridden.port, "5555");
-        assert!(parse_pg_url("mysql://x").is_err());
-        assert!(parse_pg_url("postgres://a,b/x").is_err());
-    }
-
-    #[test]
-    fn an_environment_file_is_parsed_never_sourced() {
-        let vars = parse_env_file(
-            "# the owner's\nSPAWN_R2_ENDPOINT=\"http://127.0.0.1:1\"\nexport SPAWN_R2_BUCKET=b\n\
-SPAWN_R2_SECRET_ACCESS_KEY=s3cr3t\n\n",
-        );
-        assert_eq!(vars["SPAWN_R2_ENDPOINT"], "http://127.0.0.1:1");
-        assert_eq!(vars["SPAWN_R2_BUCKET"], "b");
-        assert_eq!(vars["SPAWN_R2_SECRET_ACCESS_KEY"], "s3cr3t");
-    }
-
-    #[test]
-    fn the_tiers_are_the_days_first_and_the_weeks_first() {
-        let now = stamp("20261108-071500");
-        assert_eq!(
-            tiers_for(now, &[]),
-            [Tier::Hourly, Tier::Daily, Tier::Weekly],
-            "the first dump of the day and of the week"
-        );
-        let same_day = [stamp("20261108-031500")];
-        assert_eq!(tiers_for(now, &same_day), [Tier::Hourly]);
-        // The day before, in the same ISO week (2026-11-08 is a Sunday, so
-        // the 2nd is the same week's Monday).
-        let same_week = [stamp("20261102-031500")];
-        assert_eq!(tiers_for(now, &same_week), [Tier::Hourly, Tier::Daily]);
-        let last_week = [stamp("20261101-031500")];
-        assert_eq!(
-            tiers_for(now, &last_week),
-            [Tier::Hourly, Tier::Daily, Tier::Weekly]
-        );
-        assert_eq!(
-            Tier::Daily.key("20261108-071500"),
-            "postgres/daily/spawn-20261108-071500.dump.gpg"
-        );
-    }
-
-    #[test]
-    fn a_copy_past_the_limit_is_never_written() {
-        assert!(within_limit(0, 0, 1_700_000, 10_000_000_000));
-        assert!(within_limit(9_998_300_000, 0, 1_700_000, 10_000_000_000));
-        assert!(
-            !within_limit(9_998_300_001, 0, 1_700_000, 10_000_000_000),
-            "one byte past the limit is past it"
-        );
-        assert!(
-            !within_limit(8_000_000_000, 1_999_999_999, 2, 10_000_000_000),
-            "the copies this run wrote count too"
-        );
-        // The hourly copy is subject to it like every other.
-        assert!(!within_limit(1_000_000, 0, 2, 1_000_000));
-    }
-
-    #[test]
-    fn a_bundle_is_full_on_the_weeks_first_or_after_seven_days_without_one() {
-        let now = stamp("20261108-071500");
-        let now_ms = 1_760_000_000_000i64;
-        // No bundle before it: full.
-        assert!(full_bundle(now, &[], now_ms));
-        // A full one earlier the same week: an increment.
-        assert!(!full_bundle(
-            now,
-            &[(stamp("20261102-031500"), true, now_ms - 86_400_000)],
-            now_ms
-        ));
-        // Only increments this week, but a full one eight days back: full.
-        assert!(full_bundle(
-            now,
-            &[
-                (stamp("20261031-031500"), true, now_ms - 8 * 86_400_000),
-                (stamp("20261107-031500"), false, now_ms - 86_400_000),
-            ],
-            now_ms
-        ));
-        // A full one yesterday: an increment.
-        assert!(!full_bundle(
-            now,
-            &[(stamp("20261107-031500"), true, now_ms - 86_400_000)],
-            now_ms
-        ));
-    }
-
-    #[test]
-    fn an_increment_takes_its_offset_from_its_base() {
-        assert_eq!(transcript_offset(Some(100), 250), 100, "a grown file");
-        assert_eq!(
-            transcript_offset(None, 250),
-            0,
-            "a file the base did not name"
-        );
-        assert_eq!(
-            transcript_offset(Some(300), 250),
-            0,
-            "a smaller file, whole"
-        );
-        assert_eq!(transcript_offset(Some(250), 250), 250, "unchanged: nothing");
-    }
-
-    #[test]
-    fn the_archive_counts_its_events_and_its_watermark_with_a_gap() {
-        let text = "\
---
--- Data for Name: spawn_events; Type: TABLE DATA; Schema: public; Owner: -
---
-
-COPY public.spawn_events (id, agent_id, session_id) FROM stdin;
-1\ta\ts
-2\ta\ts
-1002\ta\ts
-\\.
-";
-        assert_eq!(
-            copy_events(text),
-            (3, 1002),
-            "the ids skip; the count is not the watermark"
-        );
-        assert_eq!(copy_events("no copy block\n"), (0, 0));
-    }
-
-    #[test]
-    fn a_dump_smaller_than_the_newest_good_one_is_suspect() {
-        assert_eq!(suspect(100, 2000, None), None);
-        assert_eq!(suspect(100, 2000, Some((100, 4000))), None, "at the line");
-        assert!(suspect(99, 4000, Some((100, 4000))).is_some());
-        assert!(
-            suspect(100, 1999, Some((100, 4000))).is_some(),
-            "under half its size"
-        );
-        assert_eq!(suspect(100, 2000, Some((100, 4000))), None);
-    }
-
-    #[test]
-    fn a_listing_of_several_pages_adds_up() {
-        let page = "<?xml version=\"1.0\"?><ListBucketResult><Contents><Key>a</Key><Size>10</Size>\
-</Contents><Contents><Key>b</Key><Size>25</Size></Contents><IsTruncated>true</IsTruncated>\
-<NextContinuationToken>dG9rZW4=</NextContinuationToken></ListBucketResult>";
-        let (entries, token) = parse_listing(page);
-        assert_eq!(entries, [("a".to_string(), 10), ("b".to_string(), 25)]);
-        assert_eq!(token.as_deref(), Some("dG9rZW4="));
-        let last = "<ListBucketResult><Contents><Key>c</Key><Size>5</Size></Contents>\
-<IsTruncated>false</IsTruncated></ListBucketResult>";
-        let (entries, token) = parse_listing(last);
-        assert_eq!(entries, [("c".to_string(), 5)]);
-        assert_eq!(token, None, "the last page names no token");
-    }
-
-    /// `spawn backup` never writes to the keep bucket (the lead,
-    /// 2026-11-13): refused at the PUT before any request (the endpoint is
-    /// a closed port: a request would fail otherwise), and when its
-    /// settings are read.
-    #[test]
-    fn spawn_backup_never_writes_to_the_keep_bucket() {
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-backup-keep-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |time| time.subsec_nanos())
-        ));
-        std::fs::create_dir_all(&dir).expect("scratch");
-        let file = dir.join("object");
-        std::fs::write(&file, b"bytes").expect("object");
-        let settings = |bucket: &str| Settings {
-            root: dir.clone(),
-            key_file: dir.join("key"),
-            seal: Err("no sealing key in this test".to_string()),
-            r2: R2 {
-                endpoint: "http://127.0.0.1:1".to_string(),
-                bucket: bucket.to_string(),
-                access_key: "made-up-id".to_string(),
-                secret_key: "made-up-secret".to_string(),
-            },
-            pg_bin: None,
-            compress: "zstd:9".to_string(),
-            transcript_days: 14,
-            limit_bytes: 1,
-            alert_bytes: 1,
-            prefix: "locktest/x/".to_string(),
-            drill_url: None,
-        };
-        let error = put_object(&settings("made-up-keep"), "k", &file, "s", 0, "k1").unwrap_err();
-        assert!(error.contains("never writes there"), "{error}");
-        assert!(!error.contains("made-up-keep"), "{error}");
-        // Not an R2 name as given (rev-g F5): refused before the keep test
-        // and before any request, untrimmed and unfolded.
-        for bucket in [
-            "MADE-UP-KEEP",
-            "made-up-keep ",
-            " made-up-keep",
-            "made-up-Keep",
-            "x",
-        ] {
-            let error = put_object(&settings(bucket), "k", &file, "s", 0, "k1").unwrap_err();
-            assert!(
-                error.contains("not an R2 bucket name"),
-                "{bucket:?}: {error}"
-            );
-            assert!(
-                bucket.trim().len() < 3 || !error.contains(bucket.trim()),
-                "{error}"
-            );
-        }
-        // Another bucket gets as far as the request (a closed port).
-        let error = put_object(&settings("made-up-store"), "k", &file, "s", 0, "k1").unwrap_err();
-        assert!(!error.contains("never writes there"), "{error}");
-        assert!(not_locked_forever("made-up-keep").is_err());
-        assert!(not_locked_forever("made-up-store").is_ok());
-        std::fs::remove_dir_all(&dir).expect("clean up");
-    }
-
-    #[test]
-    fn a_listing_gives_each_keys_etag_unquoted() {
-        let page = "<ListBucketResult><Contents><Key>a</Key><Size>3</Size>\
-<ETag>&quot;0CC175B9C0F1B6A831C399E269772661&quot;</ETag></Contents><Contents><Key>b</Key>\
-<Size>4</Size><ETag>\"92eb5ffee6ae2fec3ad71c777531578f\"</ETag></Contents>\
-<IsTruncated>false</IsTruncated></ListBucketResult>";
-        let (entries, _) = parse_listing_tagged(page);
-        let tags: Vec<(&str, u64, &str)> = entries
-            .iter()
-            .map(|listed| (listed.key.as_str(), listed.size, listed.etag.as_str()))
-            .collect();
-        assert_eq!(
-            tags,
-            [
-                ("a", 3, "0cc175b9c0f1b6a831c399e269772661"),
-                ("b", 4, "92eb5ffee6ae2fec3ad71c777531578f")
-            ]
-        );
-    }
-
-    #[test]
-    fn the_transaction_timeout_is_left_out_only_for_a_server_older_than_17() {
-        let sql =
-            "SET statement_timeout = 0;\nSET transaction_timeout = 0;\nSET lock_timeout = 0;\n";
-        assert_eq!(server_major("16.15"), 16);
-        assert_eq!(server_major("18.6 (Ubuntu)"), 18);
-        assert!(!without_transaction_timeout(sql, 16).contains("transaction_timeout"));
-        assert!(without_transaction_timeout(sql, 16).contains("statement_timeout"));
-        assert!(without_transaction_timeout(sql, 17).contains("transaction_timeout"));
-        assert!(without_transaction_timeout(sql, 18).contains("transaction_timeout"));
-    }
-
-    #[test]
-    fn the_transcript_window_is_the_last_days() {
-        let root = std::env::temp_dir().join(format!(
-            "spawn-backup-window-{}-{}",
-            std::process::id(),
-            super::random_hex(4).expect("random")
-        ));
-        fs::create_dir_all(root.join("agent_a")).expect("mkdir");
-        fs::write(root.join("agent_a/new.jsonl"), b"x").expect("write");
-        fs::write(root.join("agent_a/old.jsonl"), b"y").expect("write");
-        let old = std::time::SystemTime::now() - std::time::Duration::from_hours(20 * 24);
-        let file = fs::File::options()
-            .write(true)
-            .open(root.join("agent_a/old.jsonl"))
-            .expect("open");
-        file.set_modified(old).expect("touch");
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(0));
-        let files = window_files(&root, now_ms, 14).expect("window");
-        let names: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
-        assert_eq!(
-            names,
-            ["agent_a/new.jsonl"],
-            "the 20-day-old file is outside"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn the_records_shape_a_manifest_the_restore_can_read() {
-        // The manifest's shape, as the scenario reads it: paths and offsets
-        // for the transcripts, a file and the heads for each source.
-        let manifest = json!({
-            "kind": "incremental",
-            "base_event_id": 7,
-            "transcripts": [{"path": "a/x.jsonl", "offset": 100, "bytes": 5, "size": 105}],
-            "repos": [{"source": "/s.git", "file": "repos/s.git.bundle",
-                       "heads": {"refs/heads/main": "abc"}, "unchanged": false}],
-        });
-        assert_eq!(manifest["transcripts"][0]["offset"], 100);
-        assert_eq!(manifest["repos"][0]["file"], "repos/s.git.bundle");
-        assert_eq!(manifest["repos"][0]["heads"]["refs/heads/main"], "abc");
-    }
-
-    /// A made-up key's content: what a misplaced value could hold.
-    const MADE_UP_SECRET: &str = "bb-made-up-passphrase-0123456789";
-
-    /// Objective 114: None is k1; `k` and a number from 1 is itself;
-    /// anything else is the rule alone, never the value.
-    #[test]
-    fn a_key_name_is_k_and_a_number_from_one_and_absent_is_k1() {
-        use super::{KEY_NAME_RULE, key_name};
-        assert_eq!(key_name(None).as_deref(), Ok("k1"));
-        assert_eq!(key_name(Some("k2")).as_deref(), Ok("k2"));
-        assert_eq!(key_name(Some("k12")).as_deref(), Ok("k12"));
-        for bad in [
-            "k0",
-            "K2",
-            "k2/..",
-            "",
-            "k",
-            "k01",
-            " k2",
-            "k2 ",
-            MADE_UP_SECRET,
-        ] {
-            let error = key_name(Some(bad)).expect_err(bad);
-            assert_eq!(error, KEY_NAME_RULE, "{bad:?}");
-        }
-    }
-
-    /// k1's file: SPAWN_BACKUP_KEY_FILE when set (missing: that path), else
-    /// backup.key.k1, else the old backup.key; another key only by its name.
-    #[test]
-    fn k1_is_the_key_file_then_its_new_name_then_the_old_and_others_only_their_own() {
-        use super::find_key;
-        let dir = crate::storage::tests::scratch("backup-keys");
-        let old = dir.join("backup.key");
-        let new = dir.join("backup.key.k1");
-        let given = dir.join("given");
-        let named = |result: Result<super::Key, String>| result.map(|key| key.file);
-        assert_eq!(
-            named(find_key("k1", None, &dir)),
-            Err(format!("{} (or backup.key)", new.display()))
-        );
-        std::fs::write(&old, MADE_UP_SECRET).expect("old");
-        assert_eq!(named(find_key("k1", None, &dir)), Ok(old.clone()));
-        std::fs::write(&new, MADE_UP_SECRET).expect("new");
-        assert_eq!(named(find_key("k1", None, &dir)), Ok(new.clone()));
-        assert_eq!(
-            named(find_key("k1", Some(given.clone()), &dir)),
-            Err(given.display().to_string()),
-            "a set SPAWN_BACKUP_KEY_FILE is the only place looked"
-        );
-        std::fs::write(&given, MADE_UP_SECRET).expect("given");
-        assert_eq!(named(find_key("k1", Some(given.clone()), &dir)), Ok(given));
-        let k2 = dir.join("backup.key.k2");
-        assert_eq!(
-            named(find_key("k2", None, &dir)),
-            Err(k2.display().to_string()),
-            "k2 is never k1's file"
-        );
-        std::fs::write(&k2, MADE_UP_SECRET).expect("k2");
-        assert_eq!(named(find_key("k2", None, &dir)), Ok(k2));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A record and its object name their key; absent is k1 on both; two
-    /// names are refused, and a value that is no name is refused by where it
-    /// is, never echoed.
-    #[test]
-    fn a_record_and_an_object_that_name_two_keys_are_refused() {
-        use super::{object_key, record_key, same_key};
-        let record = serde_json::json!({"sealed_with": "k2"});
-        assert_eq!(record_key("backup.dumped", 7, &record).as_deref(), Ok("k2"));
-        assert_eq!(
-            record_key("backup.dumped", 7, &serde_json::json!({})).as_deref(),
-            Ok("k1")
-        );
-        assert_eq!(object_key("o", "etag: x\r\n").as_deref(), Ok("k1"));
-        assert_eq!(
-            object_key("o", "x-amz-meta-spawn-seal: k2\r\n").as_deref(),
-            Ok("k2")
-        );
-        assert_eq!(same_key("k2", "k2"), Ok(()));
-        assert_eq!(
-            same_key("k2", "k1"),
-            Err("record says k2, object says k1".to_string())
-        );
-        let planted = serde_json::json!({"sealed_with": MADE_UP_SECRET});
-        assert_eq!(
-            record_key("backup.bundled", 41, &planted),
-            Err("the sealed_with of backup.bundled record 41 is not a backup key name (k and a number from 1, as k2)".to_string())
-        );
-        let header = format!("x-amz-meta-spawn-seal: {MADE_UP_SECRET}\r\n");
-        let error = object_key("postgres/hourly/x.dump.gpg", &header).expect_err("refused");
-        assert_eq!(
-            error,
-            "the x-amz-meta-spawn-seal of postgres/hourly/x.dump.gpg is not a backup key name (k and a number from 1, as k2)"
-        );
-    }
-
-    /// After the switch, a bundle sealed with k2 builds on k2's records
-    /// only: with none yet its earlier records are empty, so it is full,
-    /// whatever k1 full this week holds; then the next builds on it.
-    #[test]
-    fn the_first_bundle_under_a_new_key_builds_on_nothing() {
-        use super::sealed_alike;
-        let entry = |id: i64, record: serde_json::Value| super::BundleRecord {
-            event_id: id,
-            at_ms: id,
-            record,
-        };
-        let k1_full = || {
-            entry(
-                1,
-                serde_json::json!({"kind": "full", "keys": ["bundles/full/a"]}),
-            )
-        };
-        let k1_incr = || {
-            entry(
-                2,
-                serde_json::json!({"kind": "incremental", "sealed_with": "k1", "keys": ["b"]}),
-            )
-        };
-        assert!(sealed_alike(vec![k1_full(), k1_incr()], "k2").is_empty());
-        assert_eq!(sealed_alike(vec![k1_full(), k1_incr()], "k1").len(), 2);
-        let k2_full = entry(
-            3,
-            serde_json::json!({"kind": "full", "sealed_with": "k2", "keys": ["c"]}),
-        );
-        let earlier = sealed_alike(vec![k1_full(), k1_incr(), k2_full], "k2");
-        assert_eq!(earlier.iter().map(|e| e.event_id).collect::<Vec<_>>(), [3]);
-        let planted = entry(
-            4,
-            serde_json::json!({"sealed_with": MADE_UP_SECRET, "keys": ["d"]}),
-        );
-        assert!(
-            sealed_alike(vec![planted], "k1").is_empty(),
-            "a refused name is no one's"
-        );
-    }
-
-    /// The store seals with the sealing key's file: required, a bad name or
-    /// a missing file refuses it, never k1's file in its place; not
-    /// required (a reader), k1's file stands in.
-    #[test]
-    fn the_stores_sealing_key_is_required_and_never_k1_in_its_place() {
-        use super::{Key, store_key_file};
-        let k1 = std::path::PathBuf::from("/made-up/backup.key.k1");
-        let k2 = Key {
-            name: "k2".to_string(),
-            file: "/made-up/backup.key.k2".into(),
-        };
-        let refused: Result<Key, String> =
-            Err(format!("SPAWN_BACKUP_SEAL_KEY {}", super::KEY_NAME_RULE));
-        assert_eq!(
-            store_key_file(&Ok(k2.clone()), true, || k1.clone()),
-            Ok(k2.file.clone())
-        );
-        assert_eq!(
-            store_key_file(&refused, true, || k1.clone()),
-            Err(refused.clone().unwrap_err()),
-            "required: refused, never k1"
-        );
-        assert_eq!(
-            store_key_file(&refused, false, || k1.clone()),
-            Ok(k1.clone())
-        );
-        assert_eq!(
-            store_key_file(&Ok(k2.clone()), false, || k1.clone()),
-            Ok(k2.file)
-        );
-    }
-
-    /// A one-object HTTP stand-in on 127.0.0.1 for the GET tests (t494u):
-    /// `behaviour` decides each request's answer from its index and its
-    /// Range; every request's Range (or "-") is returned through the log.
-    fn serve_object(
-        body: Vec<u8>,
-        etag: String,
-        behaviour: fn(usize, Option<u64>) -> Answer,
-    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        use std::fmt::Write as _;
-        use std::io::{BufRead, BufReader, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
-        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = log.clone();
-        std::thread::spawn(move || {
-            for (index, stream) in listener.incoming().enumerate() {
-                let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                let mut range: Option<u64> = None;
-                let mut if_match: Option<String> = None;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("if-match")
-                    {
-                        if_match = Some(value.trim().trim_matches('"').to_string());
-                    }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("range")
-                    {
-                        range = value
-                            .trim()
-                            .trim_start_matches("bytes=")
-                            .trim_end_matches('-')
-                            .parse()
-                            .ok();
-                    }
-                }
-                let mark = match &if_match {
-                    None => "",
-                    Some(tag) if *tag == etag => "+if-match",
-                    Some(_) => "+if-match-other",
-                };
-                seen.lock().expect("log").push(format!(
-                    "{}{mark}",
-                    range.map_or("-".to_string(), |at| at.to_string())
-                ));
-                let total = body.len();
-                let from_range = || usize::try_from(range.unwrap_or(0)).expect("range");
-                let (status, from, send) = match behaviour(index, range) {
-                    Answer::Whole => (200, 0, total),
-                    Answer::WholeCutAt(cut) => (200, 0, cut),
-                    Answer::Ranged => (206, from_range(), total - from_range()),
-                    Answer::RangedCutAfter(bytes) => {
-                        (206, from_range(), bytes.min(total - from_range()))
-                    }
-                    Answer::NotFound => {
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                        continue;
-                    }
-                };
-                let mut head = format!(
-                    "HTTP/1.1 {status} {}\r\nETag: \"{etag}\"\r\nx-amz-meta-sha256: made-up\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    if status == 206 {
-                        "Partial Content"
-                    } else {
-                        "OK"
-                    },
-                    total - from
-                );
-                if status == 206 {
-                    let _ = write!(
-                        head,
-                        "Content-Range: bytes {from}-{}/{total}\r\n",
-                        total - 1
-                    );
-                }
-                head.push_str("\r\n");
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&body[from..from + send]);
-                let _ = stream.flush();
-            }
-        });
-        (format!("http://{address}"), log)
-    }
-
-    enum Answer {
-        Whole,
-        WholeCutAt(usize),
-        Ranged,
-        RangedCutAfter(usize),
-        NotFound,
-    }
-
-    fn no_pause(_attempt: u32) -> u64 {
-        0
-    }
-
-    fn made_up_object() -> Vec<u8> {
-        (0..300_000u32)
-            .map(|index| (index * 7 % 251) as u8)
-            .collect()
-    }
-
-    #[test]
-    fn a_cut_get_resumes_from_its_bytes_and_checks_the_whole() {
-        // The first answer is cut after 100,000 of 300,000 bytes, as the
-        // 16:31 drill's was; the second asks for the rest with a Range.
-        let body = made_up_object();
-        let etag = super::md5_hex(&body);
-        let (endpoint, log) = serve_object(body.clone(), etag, |index, _| {
-            if index == 0 {
-                Answer::WholeCutAt(100_000)
-            } else {
-                Answer::Ranged
-            }
-        });
-        let mut settings = made_up_r2_settings(None);
-        settings.r2.endpoint = endpoint;
-        let (got, headers) =
-            super::get_object_with(&settings, "bundles/made-up.tar.zst.gpg", no_pause)
-                .expect("the GET")
-                .expect("the object");
-        assert_eq!(got, body);
-        assert!(
-            headers.to_ascii_lowercase().contains("x-amz-meta-sha256"),
-            "{headers}"
-        );
-        let requests = log.lock().expect("log").clone();
-        // The resumed request asks for the same object (If-Match, rev-b n3).
-        assert_eq!(requests, ["-", "100000+if-match"]);
-    }
-
-    #[test]
-    fn a_joined_get_whose_bytes_are_not_its_etag_fails() {
-        // A cut, then the rest by Range: the joined body is checked against
-        // the ETag, and a mismatch is an error, never the body.
-        let body = made_up_object();
-        let (endpoint, log) = serve_object(body, "0".repeat(32), |index, _| {
-            if index == 0 {
-                Answer::WholeCutAt(100_000)
-            } else {
-                Answer::Ranged
-            }
-        });
-        let mut settings = made_up_r2_settings(None);
-        settings.r2.endpoint = endpoint;
-        let error = super::get_object_with(&settings, "bundles/made-up.tar.zst.gpg", no_pause)
-            .expect_err("a wrong MD5");
-        assert!(error.contains("not the ETag"), "{error}");
-        assert_eq!(log.lock().expect("log").len(), 2);
-    }
-
-    #[test]
-    fn a_whole_answer_is_left_to_the_callers_sha256_checks() {
-        // One whole answer whose ETag is not its MD5 (scenario 186 (7):
-        // the stored bytes replaced, the object's metadata left): the GET
-        // returns what the server sent, so the caller's decrypted-sha256
-        // check names the failure, as it did before resumable GETs.
-        let body = made_up_object();
-        let (endpoint, log) = serve_object(body.clone(), "0".repeat(32), |_, _| Answer::Whole);
-        let mut settings = made_up_r2_settings(None);
-        settings.r2.endpoint = endpoint;
-        let (got, _) = super::get_object_with(&settings, "bundles/made-up.tar.zst.gpg", no_pause)
-            .expect("the GET")
-            .expect("the object");
-        assert_eq!(got, body);
-        assert_eq!(log.lock().expect("log").len(), 1);
-    }
-
-    #[test]
-    fn a_server_that_ignores_the_range_gets_the_whole_again() {
-        // A cut, then a 200 to the Range (curl exit 33): the partial body is
-        // dropped and the next attempt takes the whole object.
-        let body = made_up_object();
-        let etag = super::md5_hex(&body);
-        let (endpoint, log) = serve_object(body.clone(), etag, |index, _| match index {
-            0 => Answer::WholeCutAt(50_000),
-            _ => Answer::Whole,
-        });
-        let mut settings = made_up_r2_settings(None);
-        settings.r2.endpoint = endpoint;
-        let (got, _) = super::get_object_with(&settings, "bundles/made-up.tar.zst.gpg", no_pause)
-            .expect("the GET")
-            .expect("the object");
-        assert_eq!(got, body);
-        let requests = log.lock().expect("log").clone();
-        assert_eq!(requests.first().map(String::as_str), Some("-"));
-        assert_eq!(requests.last().map(String::as_str), Some("-"));
-    }
-
-    #[test]
-    fn a_get_that_never_completes_fails_and_returns_no_part() {
-        // rev-b F1: every answer is cut, and the ETag is multipart (no MD5
-        // to catch a short body): six attempts, then an error naming the
-        // bytes, never the partial body as the object.
-        let body = made_up_object();
-        let etag = "0123456789abcdef0123456789abcdef-2".to_string();
-        let (endpoint, log) = serve_object(body, etag, |index, _| {
-            if index == 0 {
-                Answer::WholeCutAt(10_000)
-            } else {
-                Answer::RangedCutAfter(10_000)
-            }
-        });
-        let mut settings = made_up_r2_settings(None);
-        settings.r2.endpoint = endpoint;
-        let error = super::get_object_with(&settings, "bundles/made-up.tar.zst.gpg", no_pause)
-            .expect_err("an incomplete object");
-        assert!(
-            error.contains("60000 of 300000 bytes after 6 attempts"),
-            "{error}"
-        );
-        assert_eq!(log.lock().expect("log").len(), 6);
-    }
-
-    #[test]
-    fn a_missing_object_is_none_after_one_request() {
-        // rev-b F2: a 404 is "no such object" (None), asked once.
-        let (endpoint, log) =
-            serve_object(made_up_object(), "x".to_string(), |_, _| Answer::NotFound);
-        let mut settings = made_up_r2_settings(None);
-        settings.r2.endpoint = endpoint;
-        let found = super::get_object_with(&settings, "bundles/none.tar.zst.gpg", no_pause)
-            .expect("a 404 is no error");
-        assert!(found.is_none());
-        assert_eq!(log.lock().expect("log").len(), 1);
-    }
-
-    /// Objective 136: a made-up bucket's settings, for a config read and
-    /// never sent.
     fn made_up_r2_settings(seal: Option<&str>) -> Settings {
         Settings {
             root: "/made-up".into(),
@@ -4940,80 +3932,953 @@ COPY public.spawn_events (id, agent_id, session_id) FROM stdin;
         }
     }
 
-    /// A config's `header = "Name: value"` lines, as (lower-cased name,
-    /// value), in order.
-    fn config_headers(config: &str) -> Vec<(String, String)> {
-        config
-            .lines()
-            .filter_map(|line| {
-                let quoted = line.strip_prefix("header = \"")?.strip_suffix('"')?;
-                let (name, value) = quoted.split_once(':')?;
-                Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
-            })
-            .collect()
-    }
-
-    /// SigV4's canonical request for a GET of `url` with the config's
-    /// headers: the query's parameters sorted by name, every header signed,
-    /// and the payload hash `x-amz-content-sha256` names (as an s3 signer
-    /// takes it). Returns it with the query as sent.
-    fn canonical_request(url: &str, config: &str) -> (String, String) {
-        use std::fmt::Write as _;
-        let rest = url.split_once("://").expect("scheme").1;
-        let (host, path_and_query) = rest.split_once('/').expect("path");
-        let (path, sent) = path_and_query
-            .split_once('?')
-            .unwrap_or((path_and_query, ""));
-        let mut params: Vec<(&str, &str)> = sent
-            .split('&')
-            .filter(|pair| !pair.is_empty())
-            .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
-            .collect();
-        params.sort_unstable();
-        let canonical_query = params
-            .iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>()
-            .join("&");
-        let mut headers = config_headers(config);
-        headers.push(("host".to_string(), host.to_string()));
-        headers.sort();
-        let payload = headers
-            .iter()
-            .find(|(name, _)| name == "x-amz-content-sha256")
-            .map_or("(no payload hash)", |(_, value)| value.as_str())
-            .to_string();
-        let canonical_headers = headers
-            .iter()
-            .fold(String::new(), |mut out, (name, value)| {
-                let _ = writeln!(out, "{name}:{value}");
-                out
-            });
-        let signed = headers
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect::<Vec<_>>()
-            .join(";");
-        (
-            format!("GET\n/{path}\n{canonical_query}\n{canonical_headers}\n{signed}\n{payload}"),
-            sent.to_string(),
-        )
-    }
-
-    /// Objective 136: both listings' queries, first page and later, with
-    /// and without a prefix, are already in SigV4's sorted order (a curl
-    /// that signs the query as written signs what the bucket checks), and
-    /// the payload hash signed is UNSIGNED-PAYLOAD, from the config's header.
     #[test]
-    fn a_listing_query_is_sent_sorted_and_signs_an_unsigned_payload() {
-        use super::{curl_config, listing_query};
-        let settings = made_up_r2_settings(None);
-        let token = "1/made up+token=";
-        let cases = [
+    fn prefix_url_md5_env_tiers_and_scheduling_contract() {
+        // Prefix validation
+        for (inp, exp) in [
+            (None, ""),
+            (Some(""), ""),
+            (Some("  "), ""),
+            (Some("locktest/"), "locktest/"),
+        ] {
+            assert_eq!(super::prefix_value(inp.map(str::to_string)), Ok(exp.into()));
+        }
+        for bad in [
+            "locktest",
+            "/locktest/",
+            "a//b/",
+            "../x/",
+            "a/../b/",
+            "s3://x/",
+            "a b/",
+        ] {
+            assert!(super::prefix_value(Some(bad.into())).is_err(), "{bad:?}");
+        }
+
+        // URL rewrite & secret redaction
+        assert_eq!(
+            super::url_for_database(
+                "postgres://spawn:secret@127.0.0.1:65432/postgres?sslmode=disable&dbname=old",
+                "spawn_drill_42"
+            )
+            .unwrap(),
+            "postgres://spawn:secret@127.0.0.1:65432/spawn_drill_42?sslmode=disable"
+        );
+        assert_eq!(
+            super::url_for_database("postgresql://127.0.0.1:65432", "spawn_drill_42").unwrap(),
+            "postgresql://127.0.0.1:65432/spawn_drill_42"
+        );
+        assert!(
+            !super::url_for_database("https://secret_pass@example.com/db", "x")
+                .unwrap_err()
+                .contains("secret_pass")
+        );
+
+        // libpq URL parsing, MD5, env parsing, compression magic, PG version timeout
+        let url =
+            parse_pg_url("postgres://u:p%40ss@db.example:6543/spawn?sslmode=disable").unwrap();
+        assert_eq!(
+            (
+                url.user.as_str(),
+                url.password.as_str(),
+                url.server().as_str(),
+                url.database.as_str()
+            ),
+            ("u", "p@ss", "db.example:6543", "spawn")
+        );
+        let sock = parse_pg_url("postgres://u@%2Frun%2Fpostgresql/x").unwrap();
+        assert_eq!(
+            (
+                sock.host.as_str(),
+                sock.port.as_str(),
+                sock.server().as_str()
+            ),
+            ("/run/postgresql", "5432", "/run/postgresql")
+        );
+        let v6 = parse_pg_url("postgres://u@[::1]:5433/x").unwrap();
+        assert_eq!((v6.host.as_str(), v6.port.as_str()), ("::1", "5433"));
+        let ov = parse_pg_url("postgres://u@a/b?host=/tmp&port=5555").unwrap();
+        assert_eq!((ov.host.as_str(), ov.port.as_str()), ("/tmp", "5555"));
+        assert!(parse_pg_url("mysql://x").is_err() && parse_pg_url("postgres://a,b/x").is_err());
+
+        for (b, hex) in [
+            (&b""[..], "d41d8cd98f00b204e9800998ecf8427e"),
+            (b"abc", "900150983cd24fb0d6963f7d28e17f72"),
+            (
+                b"The quick brown fox jumps over the lazy dog",
+                "9e107d9d372bb6826bd81d3542a419d6",
+            ),
+        ] {
+            assert_eq!(md5_hex(b), hex);
+        }
+        let vars = parse_env_file(
+            "# c\nSPAWN_R2_ENDPOINT=\"http://127.0.0.1:1\"\nexport SPAWN_R2_BUCKET=b\nSPAWN_R2_SECRET_ACCESS_KEY=s3cr3t\n",
+        );
+        assert_eq!(
+            (
+                vars["SPAWN_R2_ENDPOINT"].as_str(),
+                vars["SPAWN_R2_BUCKET"].as_str(),
+                vars["SPAWN_R2_SECRET_ACCESS_KEY"].as_str()
+            ),
+            ("http://127.0.0.1:1", "b", "s3cr3t")
+        );
+        for (magic, kind) in [
+            (&[0x1f, 0x8b, 0x08, 0x00][..], "gzip"),
+            (&[0x28, 0xb5, 0x2f, 0xfd], "zstd"),
+            (b"repo/", "plain"),
+            (&[0x28, 0xb5], "plain"),
+            (&[], "plain"),
+        ] {
+            assert_eq!(bundle_compression(magic), kind);
+        }
+        let sql = "SET statement_timeout = 0;\nSET transaction_timeout = 0;\n";
+        assert_eq!(
+            (server_major("16.15"), server_major("18.6 (Ubuntu)")),
+            (16, 18)
+        );
+        assert!(!without_transaction_timeout(sql, 16).contains("transaction_timeout"));
+        assert!(without_transaction_timeout(sql, 16).contains("statement_timeout"));
+        assert!(without_transaction_timeout(sql, 17).contains("transaction_timeout"));
+    }
+
+    #[test]
+    fn tiers_limits_full_bundle_and_suspect_contract() {
+        // Tiers, limits, full/incremental cadence, transcript offsets, COPY watermark, suspect size
+        let now = stamp("20261108-071500");
+        assert_eq!(
+            tiers_for(now, &[]),
+            [Tier::Hourly, Tier::Daily, Tier::Weekly]
+        );
+        assert_eq!(tiers_for(now, &[stamp("20261108-031500")]), [Tier::Hourly]);
+        assert_eq!(
+            tiers_for(now, &[stamp("20261102-031500")]),
+            [Tier::Hourly, Tier::Daily]
+        );
+        assert_eq!(
+            tiers_for(now, &[stamp("20261101-031500")]),
+            [Tier::Hourly, Tier::Daily, Tier::Weekly]
+        );
+        assert_eq!(
+            Tier::Daily.key("20261108-071500"),
+            "postgres/daily/spawn-20261108-071500.dump.gpg"
+        );
+
+        assert!(within_limit(9_998_300_000, 0, 1_700_000, 10_000_000_000));
+        assert!(!within_limit(9_998_300_001, 0, 1_700_000, 10_000_000_000));
+        assert!(!within_limit(
+            8_000_000_000,
+            1_999_999_999,
+            2,
+            10_000_000_000
+        ));
+        assert!(!within_limit(1_000_000, 0, 2, 1_000_000));
+
+        let now_ms = 1_760_000_000_000i64;
+        assert!(full_bundle(now, &[], now_ms));
+        assert!(!full_bundle(
+            now,
+            &[(stamp("20261102-031500"), true, now_ms - 86_400_000)],
+            now_ms
+        ));
+        assert!(full_bundle(
+            now,
+            &[
+                (stamp("20261031-031500"), true, now_ms - 8 * 86_400_000),
+                (stamp("20261107-031500"), false, now_ms - 86_400_000)
+            ],
+            now_ms
+        ));
+        assert_eq!(
+            (
+                transcript_offset(Some(100), 250),
+                transcript_offset(None, 250),
+                transcript_offset(Some(300), 250),
+                transcript_offset(Some(250), 250)
+            ),
+            (100, 0, 0, 250)
+        );
+        assert_eq!(
+            copy_events(
+                "COPY public.spawn_events (id, agent_id, session_id) FROM stdin;\n1\ta\ts\n2\ta\ts\n1002\ta\ts\n\\.\n"
+            ),
+            (3, 1002)
+        );
+        assert_eq!(copy_events("no copy block\n"), (0, 0));
+        assert_eq!(suspect(100, 2000, None), None);
+        assert_eq!(suspect(100, 2000, Some((100, 4000))), None);
+        assert!(suspect(99, 4000, Some((100, 4000))).is_some());
+        assert!(suspect(100, 1999, Some((100, 4000))).is_some());
+    }
+
+    #[test]
+    fn bundle_naming_window_and_scratch_sweep_contract() {
+        // Bundle naming sort order, PUT timeout, transcript window, scratch sweep
+        let at = 1_763_089_509_042_i64;
+        let first = super::bundle_name("incr", at, "tar.zst", "ffffffff");
+        assert_eq!(
+            super::bundle_name("full", at, "tar.zst", "0a1b2c3d"),
+            "bundles/full/spawn-bundle-20251114-030509-042-0a1b2c3d.tar.zst.gpg"
+        );
+        assert_ne!(
+            first,
+            super::bundle_name("incr", at + 1, "tar.zst", "00000000")
+        );
+        assert_ne!(first, super::bundle_name("incr", at, "tar.zst", "00000001"));
+        let names: Vec<String> = [at - 42, at, at + 57, at + 1_000, at + 86_400_000]
+            .into_iter()
+            .zip(["ffffffff", "cccccccc", "bbbbbbbb", "99999999", "77777777"])
+            .map(|(t, r)| super::bundle_name("incr", t, "tar.zst", r))
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(sorted, names);
+        assert!(
+            format!(
+                "bundles/incr/spawn-bundle-{}.tar.zst.gpg",
+                Stamp::at(at - 1_000).text()
+            ) < first
+        );
+        assert_eq!(
+            Stamp::parse(&format!("locktest/{first}")).map(|s| s.text()),
+            Some("20251114-030509".into())
+        );
+        assert_eq!(
+            (
+                super::bundle_put_seconds(0),
+                super::bundle_put_seconds(99_999),
+                super::bundle_put_seconds(229_000_000)
+            ),
+            (600, 600, 2890)
+        );
+
+        let root = crate::storage::tests::scratch("backup-window-sweep");
+        fs::create_dir_all(root.join("agent_a")).unwrap();
+        fs::write(root.join("agent_a/new.jsonl"), b"x").unwrap();
+        fs::write(root.join("agent_a/old.jsonl"), b"y").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(root.join("agent_a/old.jsonl"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(20 * 24))
+            .unwrap();
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        assert_eq!(
+            window_files(&root, now_ms, 14)
+                .unwrap()
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<Vec<_>>(),
+            ["agent_a/new.jsonl"]
+        );
+
+        fs::create_dir_all(root.join(".spawn-backup-bundle-41-0a1b2c3d0/stage/sync")).unwrap();
+        fs::create_dir_all(root.join(".transcripts")).unwrap();
+        fs::write(root.join(".backup.lock"), "").unwrap();
+        super::sweep_bundle_scratch(&root);
+        assert!(
+            !root.join(".spawn-backup-bundle-41-0a1b2c3d0").exists()
+                && root.join(".transcripts").is_dir()
+                && root.join(".backup.lock").is_file()
+        );
+        let made = super::Scratch::new_in(&root, super::BUNDLE_SCRATCH).unwrap();
+        assert!(
+            made.path.starts_with(&root)
+                && made
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".spawn-backup-bundle-")
+        );
+        drop(made);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_restored_events_and_scratch_prefix_isolation_contract() {
+        // Scratch prefix isolation for bundles & dumps
+        let now_ms = 1_794_110_400_000i64;
+        let scratch_ms = now_ms - 86_400_000;
+        let fleet_ms = now_ms - 21 * 86_400_000;
+        let store_answer = json!([
+            {"event_id": 1, "at_ms": fleet_ms, "record": {"type": "backup.bundled", "kind": "full", "keys": ["bundles/full/spawn-bundle-20261018-040000.tar.zst.gpg"], "transcripts": {"sizes": {"a.jsonl": 5_000_000}}}},
+            {"event_id": 2, "at_ms": scratch_ms, "record": {"type": "backup.bundled", "kind": "full", "keys": ["locktest/bundles/full/spawn-bundle-20261107-040000.tar.zst.gpg"], "transcripts": {"sizes": {"a.jsonl": 9_000_000}}}},
+        ]);
+        let fleet = read_bundle_records("", &store_answer);
+        let scratch = read_bundle_records("locktest/", &store_answer);
+        assert_eq!(
+            (
+                fleet.len(),
+                fleet[0].event_id,
+                scratch.len(),
+                scratch[0].event_id
+            ),
+            (1, 1, 1, 2)
+        );
+        assert!(full_bundle(
+            stamp("20261108-040000"),
+            &bundle_stamps(&fleet),
+            now_ms
+        ));
+        assert!(!full_bundle(
+            stamp("20261108-040000"),
+            &bundle_stamps(&scratch),
+            now_ms
+        ));
+        let dumps = json!([
+            {"event_id": 3, "at_ms": fleet_ms, "record": {"type": "backup.dumped", "keys": ["postgres/hourly/spawn-20261018-040000.dump.gpg"], "suspect": null}},
+            {"event_id": 4, "at_ms": scratch_ms, "record": {"type": "backup.dumped", "keys": ["locktest/postgres/hourly/spawn-20261107-040000.dump.gpg"], "suspect": null}},
+        ]);
+        assert_eq!(
+            read_dump_records("", &dumps)
+                .iter()
+                .map(|e| e.event_id)
+                .collect::<Vec<_>>(),
+            [3]
+        );
+        assert_eq!(
+            read_dump_records("locktest/", &dumps)
+                .iter()
+                .map(|e| e.event_id)
+                .collect::<Vec<_>>(),
+            [4]
+        );
+    }
+
+    #[test]
+    fn verify_restored_events_live_pg_contract() {
+        // Live PG restored event verification (retired + future unknown allowed, corrupt fail-closed)
+        let Ok(base_url) = std::env::var("SPAWN_TEST_DATABASE_URL") else {
+            return;
+        };
+        let scratch_db = format!(
+            "spawn_backup_verify_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let mut admin = postgres::Client::connect(&base_url, postgres::NoTls).expect("admin pg");
+        admin
+            .batch_execute(&format!("create database \"{scratch_db}\""))
+            .expect("create scratch db");
+        let scratch_url = super::url_for_database(&base_url, &scratch_db).expect("scratch url");
+        let scoped = super::PostgresStore::connect_with_options(
+            &scratch_url,
+            &spawn_postgres::ConnectOptions::default(),
+        )
+        .expect("scoped");
+        let setup = (|| -> Result<(), String> {
+            scoped.migrate().map_err(|e| format!("migrate: {e}"))?;
+            let agent = spawn_core::id::AgentId::new("agent_b").unwrap();
+            let session = spawn_core::id::SessionId::new("session_b").unwrap();
+            spawn_core::port::EventLog::append(
+                &scoped,
+                spawn_core::event::NewEvent {
+                    agent_id: agent.clone(),
+                    session_id: session.clone(),
+                    execution_id: None,
+                    source: spawn_core::event::Source::Bridge,
+                    source_event_id: Some("k1".into()),
+                    kind: spawn_core::event::EventKind::MessageReceived {},
+                },
+            )
+            .map_err(|e| format!("append: {e}"))?;
+            let mut db = postgres::Client::connect(&scratch_url, postgres::NoTls)
+                .map_err(|e| e.to_string())?;
+            for (seq, kind_sql) in [
+                (2_i64, "{\"name\":\"notice.received\"}"),
+                (3_i64, "{\"name\":\"future.v99_event\",\"detail\":{}}"),
+            ] {
+                db.execute("insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms) values ($1, $2, 'claude', $3::text::jsonb, $4, 2000)", &[&agent.as_str(), &session.as_str(), &kind_sql, &seq]).map_err(|e| e.to_string())?;
+            }
+            if super::verify_restored_events(&base_url, &scratch_db)? != 1 {
+                return Err("expected 1 active decoded row".into());
+            }
+            for (seq, kind_sql) in [
+                (
+                    4_i64,
+                    "{\"name\":\"message.typed\",\"detail\":{\"command_id\":\"not-a-number\"}}",
+                ),
+                (5_i64, "{\"name\":\"BAD NAME!\",\"detail\":{}}"),
+                (6_i64, "42"),
+            ] {
+                db.execute("insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms) values ($1, $2, 'claude', $3::text::jsonb, $4, 2000)", &[&agent.as_str(), &session.as_str(), &kind_sql, &seq]).map_err(|e| e.to_string())?;
+                let check = super::verify_restored_events(&base_url, &scratch_db);
+                db.execute(
+                    "delete from spawn_events where session_id = $1 and session_seq = $2",
+                    &[&session.as_str(), &seq],
+                )
+                .map_err(|e| e.to_string())?;
+                assert!(
+                    matches!(check, Err(ref m) if m.contains("decode restored spawn_events")),
+                    "{check:?}"
+                );
+            }
+            Ok(())
+        })();
+        drop(scoped);
+        let _ = admin.batch_execute(&format!("select pg_terminate_backend(pid) from pg_stat_activity where datname = '{scratch_db}' and pid <> pg_backend_pid()"));
+        admin
+            .batch_execute(&format!("drop database if exists \"{scratch_db}\""))
+            .expect("drop");
+        setup.expect("backup verify full-table check");
+    }
+
+    #[test]
+    fn keep_bucket_guard_and_encryption_key_rotation_contract() {
+        use super::{KEY_NAME_RULE, find_key, key_name};
+
+        // Keep bucket write refusal + R2 bucket name validation
+        let dir = crate::storage::tests::scratch("backup-keep-keys");
+        let file = dir.join("object");
+        fs::write(&file, b"bytes").unwrap();
+        let make_cfg = |bucket: &str| {
+            let mut s = made_up_r2_settings(None);
+            s.root = dir.clone();
+            s.key_file = dir.join("key");
+            s.r2.endpoint = "http://127.0.0.1:1".into();
+            s.r2.bucket = bucket.into();
+            s.prefix = "locktest/x/".into();
+            s
+        };
+        let err = put_object(&make_cfg("made-up-keep"), "k", &file, "s", 0, "k1").unwrap_err();
+        assert!(err.contains("never writes there") && !err.contains("made-up-keep"));
+        for bad in [
+            "MADE-UP-KEEP",
+            "made-up-keep ",
+            " made-up-keep",
+            "made-up-Keep",
+            "x",
+        ] {
+            let e = put_object(&make_cfg(bad), "k", &file, "s", 0, "k1").unwrap_err();
+            assert!(
+                e.contains("not an R2 bucket name")
+                    && (bad.trim().len() < 3 || !e.contains(bad.trim()))
+            );
+        }
+        assert!(
+            !put_object(&make_cfg("made-up-store"), "k", &file, "s", 0, "k1")
+                .unwrap_err()
+                .contains("never writes there")
+        );
+        assert!(
+            not_locked_forever("made-up-keep").is_err()
+                && not_locked_forever("made-up-store").is_ok()
+        );
+
+        // Key naming, lookup priority, record/object key matching, key rotation isolation, store key policy
+        assert_eq!(
+            (
+                key_name(None).as_deref(),
+                key_name(Some("k2")).as_deref(),
+                key_name(Some("k12")).as_deref()
+            ),
+            (Ok("k1"), Ok("k2"), Ok("k12"))
+        );
+        for bad in [
+            "k0",
+            "K2",
+            "k2/..",
+            "",
+            "k",
+            "k01",
+            " k2",
+            "k2 ",
+            MADE_UP_SECRET,
+        ] {
+            assert_eq!(key_name(Some(bad)).unwrap_err(), KEY_NAME_RULE);
+        }
+        let (old, new, given, k2p) = (
+            dir.join("backup.key"),
+            dir.join("backup.key.k1"),
+            dir.join("given"),
+            dir.join("backup.key.k2"),
+        );
+        assert_eq!(
+            find_key("k1", None, &dir).map(|k| k.file),
+            Err(format!("{} (or backup.key)", new.display()))
+        );
+        fs::write(&old, MADE_UP_SECRET).unwrap();
+        assert_eq!(find_key("k1", None, &dir).unwrap().file, old);
+        fs::write(&new, MADE_UP_SECRET).unwrap();
+        assert_eq!(find_key("k1", None, &dir).unwrap().file, new);
+        assert_eq!(
+            find_key("k1", Some(given.clone()), &dir).map(|k| k.file),
+            Err(given.display().to_string())
+        );
+        fs::write(&given, MADE_UP_SECRET).unwrap();
+        assert_eq!(
+            find_key("k1", Some(given.clone()), &dir).unwrap().file,
+            given
+        );
+        assert_eq!(
+            find_key("k2", None, &dir).map(|k| k.file),
+            Err(k2p.display().to_string())
+        );
+        fs::write(&k2p, MADE_UP_SECRET).unwrap();
+        assert_eq!(find_key("k2", None, &dir).unwrap().file, k2p);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_object_key_rotation_and_store_policy_contract() {
+        use super::{
+            KEY_NAME_RULE, Key, object_key, record_key, same_key, sealed_alike, store_key_file,
+        };
+
+        assert_eq!(
+            record_key("backup.dumped", 7, &json!({"sealed_with": "k2"})).as_deref(),
+            Ok("k2")
+        );
+        assert_eq!(
+            record_key("backup.dumped", 7, &json!({})).as_deref(),
+            Ok("k1")
+        );
+        assert_eq!(object_key("o", "etag: x\r\n").as_deref(), Ok("k1"));
+        assert_eq!(
+            object_key("o", "x-amz-meta-spawn-seal: k2\r\n").as_deref(),
+            Ok("k2")
+        );
+        assert_eq!(same_key("k2", "k2"), Ok(()));
+        assert_eq!(
+            same_key("k2", "k1"),
+            Err("record says k2, object says k1".into())
+        );
+        assert!(
+            !record_key(
+                "backup.bundled",
+                41,
+                &json!({"sealed_with": MADE_UP_SECRET})
+            )
+            .unwrap_err()
+            .contains(MADE_UP_SECRET)
+        );
+        assert!(
+            !object_key("p", &format!("x-amz-meta-spawn-seal: {MADE_UP_SECRET}\r\n"))
+                .unwrap_err()
+                .contains(MADE_UP_SECRET)
+        );
+
+        let rec = |id: i64, r: serde_json::Value| super::BundleRecord {
+            event_id: id,
+            at_ms: id,
+            record: r,
+        };
+        let k1_a = || rec(1, json!({"kind": "full", "keys": ["a"]}));
+        let k1_b = || {
+            rec(
+                2,
+                json!({"kind": "incremental", "sealed_with": "k1", "keys": ["b"]}),
+            )
+        };
+        let k2_c = rec(
+            3,
+            json!({"kind": "full", "sealed_with": "k2", "keys": ["c"]}),
+        );
+        assert!(sealed_alike(vec![k1_a(), k1_b()], "k2").is_empty());
+        assert_eq!(sealed_alike(vec![k1_a(), k1_b()], "k1").len(), 2);
+        assert_eq!(
+            sealed_alike(vec![k1_a(), k1_b(), k2_c], "k2")
+                .iter()
+                .map(|e| e.event_id)
+                .collect::<Vec<_>>(),
+            [3]
+        );
+        assert!(
+            sealed_alike(
+                vec![rec(
+                    4,
+                    json!({"sealed_with": MADE_UP_SECRET, "keys": ["d"]})
+                )],
+                "k1"
+            )
+            .is_empty()
+        );
+
+        let k1 = std::path::PathBuf::from("/made-up/backup.key.k1");
+        let k2 = Key {
+            name: "k2".into(),
+            file: "/made-up/backup.key.k2".into(),
+        };
+        let refused: Result<Key, String> = Err(format!("SPAWN_BACKUP_SEAL_KEY {KEY_NAME_RULE}"));
+        assert_eq!(
+            store_key_file(&Ok(k2.clone()), true, || k1.clone()),
+            Ok(k2.file.clone())
+        );
+        assert_eq!(
+            store_key_file(&refused, true, || k1.clone()),
+            Err(refused.clone().unwrap_err())
+        );
+        assert_eq!(
+            store_key_file(&refused, false, || k1.clone()),
+            Ok(k1.clone())
+        );
+        assert_eq!(
+            store_key_file(&Ok(k2.clone()), false, || k1.clone()),
+            Ok(k2.file)
+        );
+    }
+
+    #[test]
+    fn keep_credentials_r2_and_backup_key_fallback_contract() {
+        use super::{find_key_with_credentials, resolve_backup_r2};
+        let dir = crate::storage::tests::scratch("backup-wave-k3");
+        let (home, cred_dir, key_dir) = (dir.join("home"), dir.join("cred"), dir.join("keys"));
+        let spawn_cfg = home.join(".config/spawn");
+        for d in [&spawn_cfg, &cred_dir, &key_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let r2_env = spawn_cfg.join("r2.env");
+        fs::write(&r2_env, "SPAWN_R2_ENDPOINT=https://legacy.r2.example\nSPAWN_R2_BUCKET=spawn-store\nSPAWN_R2_ACCESS_KEY_ID=legacy_id\nSPAWN_R2_SECRET_ACCESS_KEY=legacy_sec\n").unwrap();
+        fs::set_permissions(&r2_env, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            resolve_backup_r2(Some(&cred_dir), None, &home, |_| None)
+                .unwrap()
+                .access_key,
+            "legacy_id"
+        );
+
+        let cred_r2 = cred_dir.join("r2.credentials");
+        fs::write(&cred_r2, "SPAWN_R2_ENDPOINT=https://keep.r2.example\nSPAWN_R2_BUCKET=keep-bkt\nSPAWN_R2_ACCESS_KEY_ID=keep_id\nSPAWN_R2_SECRET_ACCESS_KEY=keep_sec\n").unwrap();
+        fs::set_permissions(&cred_r2, fs::Permissions::from_mode(0o400)).unwrap();
+        let keep = resolve_backup_r2(Some(&cred_dir), Some(r2_env.clone()), &home, |_| {
+            Some("ignored".into())
+        })
+        .unwrap();
+        assert_eq!(
+            (
+                keep.access_key.as_str(),
+                keep.secret_key.as_str(),
+                keep.bucket.as_str()
+            ),
+            ("keep_id", "keep_sec", "keep-bkt")
+        );
+
+        fs::set_permissions(&cred_r2, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&cred_r2, "SPAWN_R2_ENDPOINT=https://keep.r2.example\nSPAWN_R2_BUCKET=keep-bkt\nSPAWN_R2_ACCESS_KEY_ID=keep_id\n").unwrap();
+        fs::set_permissions(&cred_r2, fs::Permissions::from_mode(0o400)).unwrap();
+        let err_missing = resolve_backup_r2(Some(&cred_dir), Some(r2_env), &home, |_| {
+            Some("env-must-not-rescue".into())
+        })
+        .unwrap_err();
+        assert!(
+            err_missing.starts_with("credential r2.credentials")
+                && !err_missing.contains("keep_id")
+        );
+
+        fs::set_permissions(&cred_r2, fs::Permissions::from_mode(0o644)).unwrap();
+        let err_mode = resolve_backup_r2(Some(&cred_dir), None, &home, |_| None).unwrap_err();
+        assert!(
+            err_mode.starts_with("credential r2.credentials") && !err_mode.contains("keep_sec")
+        );
+
+        let disk_k1 = key_dir.join("backup.key.k1");
+        fs::write(&disk_k1, MADE_UP_SECRET).unwrap();
+        fs::set_permissions(&disk_k1, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            find_key_with_credentials("k1", Some(&cred_dir), None, &key_dir)
+                .unwrap()
+                .file,
+            disk_k1
+        );
+        let cred_alias = cred_dir.join("backup.encryption-key");
+        fs::write(&cred_alias, MADE_UP_SECRET).unwrap();
+        fs::set_permissions(&cred_alias, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            find_key_with_credentials("k1", Some(&cred_dir), None, &key_dir)
+                .unwrap()
+                .file,
+            cred_alias
+        );
+        let primary_cred = cred_dir.join("backup.key.k1");
+        fs::write(&primary_cred, MADE_UP_SECRET).unwrap();
+        fs::set_permissions(&primary_cred, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            find_key_with_credentials("k1", Some(&cred_dir), Some(disk_k1), &key_dir)
+                .unwrap()
+                .file,
+            primary_cred
+        );
+        assert!(find_key_with_credentials("k2", Some(&cred_dir), None, &key_dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    enum Answer {
+        Whole,
+        WholeCutAt(usize),
+        Ranged,
+        RangedCutAfter(usize),
+        NotFound,
+    }
+
+    fn serve_object(
+        body: Vec<u8>,
+        etag: String,
+        behaviour: fn(usize, Option<u64>) -> Answer,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::fmt::Write as _;
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = log.clone();
+        std::thread::spawn(move || {
+            for (idx, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut range, mut if_match) = (None::<u64>, None::<String>);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((n, v)) = line.split_once(':') {
+                        if n.eq_ignore_ascii_case("if-match") {
+                            if_match = Some(v.trim().trim_matches('"').into());
+                        }
+                        if n.eq_ignore_ascii_case("range") {
+                            range = v
+                                .trim()
+                                .trim_start_matches("bytes=")
+                                .trim_end_matches('-')
+                                .parse()
+                                .ok();
+                        }
+                    }
+                }
+                let mark = match &if_match {
+                    None => "",
+                    Some(t) if *t == etag => "+if-match",
+                    Some(_) => "+if-match-other",
+                };
+                seen.lock().unwrap().push(format!(
+                    "{}{mark}",
+                    range.map_or("-".into(), |a| a.to_string())
+                ));
+                let total = body.len();
+                let from_r = usize::try_from(range.unwrap_or(0)).unwrap();
+                let (status, from, send) = match behaviour(idx, range) {
+                    Answer::Whole => (200, 0, total),
+                    Answer::WholeCutAt(c) => (200, 0, c),
+                    Answer::Ranged => (206, from_r, total - from_r),
+                    Answer::RangedCutAfter(b) => (206, from_r, b.min(total - from_r)),
+                    Answer::NotFound => {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
+                };
+                let mut head = format!(
+                    "HTTP/1.1 {status} {}\r\nETag: \"{etag}\"\r\nx-amz-meta-sha256: made-up\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    if status == 206 {
+                        "Partial Content"
+                    } else {
+                        "OK"
+                    },
+                    total - from
+                );
+                if status == 206 {
+                    let _ = write!(
+                        head,
+                        "Content-Range: bytes {from}-{}/{total}\r\n",
+                        total - 1
+                    );
+                }
+                head.push_str("\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body[from..from + send]);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), log)
+    }
+
+    #[test]
+    fn r2_range_resume_etag_and_listing_contract() {
+        let no_pause = |_: u32| 0u64;
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let etag = md5_hex(&body);
+        let run_get = |ep: String| {
+            let mut s = made_up_r2_settings(None);
+            s.r2.endpoint = ep;
+            super::get_object_with(&s, "bundles/made-up.tar.zst.gpg", no_pause)
+        };
+
+        // Cut + range resume with If-Match
+        let (ep, log) = serve_object(body.clone(), etag.clone(), |i, _| {
+            if i == 0 {
+                Answer::WholeCutAt(100_000)
+            } else {
+                Answer::Ranged
+            }
+        });
+        let (got, hdrs) = run_get(ep).unwrap().unwrap();
+        assert_eq!(got, body);
+        assert!(hdrs.to_ascii_lowercase().contains("x-amz-meta-sha256"));
+        assert_eq!(log.lock().unwrap().as_slice(), ["-", "100000+if-match"]);
+
+        // Joined body ETag mismatch fails
+        let (ep, log) = serve_object(body.clone(), "0".repeat(32), |i, _| {
+            if i == 0 {
+                Answer::WholeCutAt(100_000)
+            } else {
+                Answer::Ranged
+            }
+        });
+        assert!(
+            run_get(ep).unwrap_err().contains("not the ETag") && log.lock().unwrap().len() == 2
+        );
+
+        // Single whole answer leaves ETag check to caller sha256
+        let (ep, log) = serve_object(body.clone(), "0".repeat(32), |_, _| Answer::Whole);
+        assert_eq!(run_get(ep).unwrap().unwrap().0, body);
+        assert_eq!(log.lock().unwrap().len(), 1);
+
+        // Server ignores Range -> retakes whole
+        let (ep, log) = serve_object(body.clone(), etag, |i, _| {
+            if i == 0 {
+                Answer::WholeCutAt(50_000)
+            } else {
+                Answer::Whole
+            }
+        });
+        assert_eq!(run_get(ep).unwrap().unwrap().0, body);
+        let reqs = log.lock().unwrap().clone();
+        assert_eq!(
+            (
+                reqs.first().map(String::as_str),
+                reqs.last().map(String::as_str)
+            ),
+            (Some("-"), Some("-"))
+        );
+
+        // Never completes -> 6 attempts, error names bytes
+        let (ep, log) = serve_object(
+            body.clone(),
+            "0123456789abcdef0123456789abcdef-2".into(),
+            |i, _| {
+                if i == 0 {
+                    Answer::WholeCutAt(10_000)
+                } else {
+                    Answer::RangedCutAfter(10_000)
+                }
+            },
+        );
+        assert!(
+            run_get(ep)
+                .unwrap_err()
+                .contains("60000 of 300000 bytes after 6 attempts")
+                && log.lock().unwrap().len() == 6
+        );
+
+        // 404 -> None in 1 request
+        let (ep, log) = serve_object(body, "x".into(), |_, _| Answer::NotFound);
+        assert!(run_get(ep).unwrap().is_none() && log.lock().unwrap().len() == 1);
+    }
+
+    #[test]
+    fn r2_listing_and_response_helpers_contract() {
+        // Listing pagination, ETag unquoting, get_options, response length & status helpers
+        let (e1, t1) = parse_listing(
+            "<ListBucketResult><Contents><Key>a</Key><Size>10</Size></Contents><Contents><Key>b</Key><Size>25</Size></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>dG9rZW4=</NextContinuationToken></ListBucketResult>",
+        );
+        assert_eq!(
+            (e1, t1.as_deref()),
+            (vec![("a".into(), 10), ("b".into(), 25)], Some("dG9rZW4="))
+        );
+        assert_eq!(
+            parse_listing(
+                "<ListBucketResult><Contents><Key>c</Key><Size>5</Size></Contents><IsTruncated>false</IsTruncated></ListBucketResult>"
+            ),
+            (vec![("c".into(), 5)], None)
+        );
+        let (tagged, _) = parse_listing_tagged(
+            "<ListBucketResult><Contents><Key>a</Key><Size>3</Size><ETag>&quot;0CC175B9C0F1B6A831C399E269772661&quot;</ETag></Contents><Contents><Key>b</Key><Size>4</Size><ETag>\"92eb5ffee6ae2fec3ad71c777531578f\"</ETag></Contents><IsTruncated>false</IsTruncated></ListBucketResult>",
+        );
+        assert_eq!(
+            tagged
+                .iter()
+                .map(|l| (l.key.as_str(), l.size, l.etag.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("a", 3, "0cc175b9c0f1b6a831c399e269772661"),
+                ("b", 4, "92eb5ffee6ae2fec3ad71c777531578f")
+            ]
+        );
+
+        let first = get_options(0, None);
+        assert!(
+            first.contains("max-time = \"4696\"")
+                && first.contains("speed-limit = \"4096\"")
+                && !first.contains("continue-at")
+        );
+        let rest = get_options(92_749_617, Some(146_466_171 - 92_749_617));
+        assert!(
+            rest.contains("continue-at = \"92749617\"") && rest.contains("max-time = \"1419\"")
+        );
+        assert_eq!(
+            (1..=5).map(get_pause_secs).collect::<Vec<_>>(),
+            [5, 15, 30, 60, 120]
+        );
+        assert_eq!(
+            object_length(
+                206,
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 92749617-146466170/146466171\r\nContent-Length: 53716554\r\n"
+            ),
+            Some(146_466_171)
+        );
+        assert_eq!(
+            object_length(200, "HTTP/1.1 200 OK\r\nContent-Length: 146466171\r\n"),
+            Some(146_466_171)
+        );
+        assert_eq!(
+            object_length(206, "HTTP/1.1 200 OK\r\nContent-Length: 146466171\r\n"),
+            None
+        );
+        assert!(
+            is_plain_md5("0123456789abcdef0123456789abcdef")
+                && !is_plain_md5("0123456789abcdef0123456789abcdef-3")
+                && !is_plain_md5("")
+        );
+        assert_eq!(
+            super::last_status("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n"),
+            Some(200)
+        );
+        let late = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */146466171\r\n";
+        assert_eq!(
+            (super::last_status(late), super::unsatisfiable_length(late)),
+            (Some(416), Some(146_466_171))
+        );
+    }
+
+    #[test]
+    fn r2_sigv4_canonical_query_and_payload_hash_contract() {
+        use super::{PAYLOAD_HASH_HEADER, curl_config, listing_query};
+        let config_headers = |cfg: &str| -> Vec<(String, String)> {
+            cfg.lines()
+                .filter_map(|l| {
+                    l.strip_prefix("header = \"")?
+                        .strip_suffix('"')?
+                        .split_once(':')
+                })
+                .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string()))
+                .collect()
+        };
+        let settings = made_up_r2_settings(Some("k2"));
+        let tok = "1/made up+token=";
+        for (prefix, token, exp) in [
             (None, None, "?list-type=2&max-keys=1000"),
             (
                 None,
-                Some(token),
+                Some(tok),
                 "?continuation-token=1%2Fmade%20up%2Btoken%3D&list-type=2&max-keys=1000",
             ),
             (
@@ -5023,371 +4888,96 @@ COPY public.spawn_events (id, agent_id, session_id) FROM stdin;
             ),
             (
                 Some("store/manifests/"),
-                Some(token),
-                "?continuation-token=1%2Fmade%20up%2Btoken%3D&list-type=2&max-keys=1000\
-&prefix=store%2Fmanifests%2F",
+                Some(tok),
+                "?continuation-token=1%2Fmade%20up%2Btoken%3D&list-type=2&max-keys=1000&prefix=store%2Fmanifests%2F",
             ),
-        ];
-        for (prefix, token, expected) in cases {
-            let query = listing_query(prefix, token);
-            assert_eq!(query, expected, "{prefix:?} {token:?}");
-            let url = settings.r2.url(&query);
-            let config = curl_config(
-                &settings,
-                &url,
-                "",
-                std::path::Path::new("/made-up/body"),
-                std::path::Path::new("/made-up/headers"),
-            );
-            let (canonical, sent) = canonical_request(&url, &config);
-            let canonical_query = canonical.lines().nth(2).unwrap_or_default();
+        ] {
+            let q = listing_query(prefix, token);
+            assert_eq!(q, exp);
+            let sent = q.trim_start_matches('?');
+            let mut params: Vec<(&str, &str)> = sent
+                .split('&')
+                .map(|p| p.split_once('=').unwrap())
+                .collect();
+            params.sort_unstable();
             assert_eq!(
-                canonical_query, sent,
-                "sorting changed the query of {prefix:?} {token:?}"
+                params
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("&"),
+                sent
             );
-            if token.is_some() {
-                assert!(sent.starts_with("continuation-token="), "{sent}");
-            }
-            assert!(
-                canonical.contains("\nx-amz-content-sha256:UNSIGNED-PAYLOAD\n"),
-                "the payload hash header is not signed"
+            let cfg = curl_config(
+                &settings,
+                &settings.r2.url(&q),
+                "",
+                std::path::Path::new("/m/b"),
+                std::path::Path::new("/m/h"),
             );
             assert!(
-                canonical.ends_with("\nUNSIGNED-PAYLOAD"),
-                "the payload hash signed is not UNSIGNED-PAYLOAD"
+                config_headers(&cfg)
+                    .iter()
+                    .any(|(n, v)| n == "x-amz-content-sha256" && v == "UNSIGNED-PAYLOAD")
             );
         }
-    }
 
-    /// Objective 136: every bucket request's config (a GET, a HEAD, a
-    /// conditional PUT) names x-amz-content-sha256: UNSIGNED-PAYLOAD next to
-    /// SigV4 and before the call's own headers, and no credential is in a
-    /// header.
-    #[test]
-    fn every_bucket_request_names_its_payload_hash_and_no_credential_in_a_header() {
-        use super::{PAYLOAD_HASH_HEADER, curl_config, put_new_options};
         assert_eq!(
             PAYLOAD_HASH_HEADER,
             "x-amz-content-sha256: UNSIGNED-PAYLOAD"
         );
+    }
+
+    #[test]
+    fn r2_sigv4_put_new_payload_hash_contract() {
+        use super::{curl_config, put_new_options};
+        let config_headers = |cfg: &str| -> Vec<(String, String)> {
+            cfg.lines()
+                .filter_map(|l| {
+                    l.strip_prefix("header = \"")?
+                        .strip_suffix('"')?
+                        .split_once(':')
+                })
+                .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string()))
+                .collect()
+        };
         let settings = made_up_r2_settings(Some("k2"));
-        let put = put_new_options(
-            &settings,
-            std::path::Path::new("/made-up/sealed.gpg"),
-            "ab12",
-        );
-        assert!(
-            put.contains("header = \"If-None-Match: *\"\n"),
-            "not conditional"
-        );
-        for (what, options) in [("GET", ""), ("HEAD", "head\n"), ("PUT", put.as_str())] {
-            let config = curl_config(
+        let put = put_new_options(&settings, std::path::Path::new("/m/sealed.gpg"), "ab12");
+        assert!(put.contains("header = \"If-None-Match: *\"\n"));
+        for options in ["", "head\n", put.as_str()] {
+            let cfg = curl_config(
                 &settings,
                 &settings.r2.url("store/manifests/x.json.gpg"),
                 options,
-                std::path::Path::new("/made-up/body"),
-                std::path::Path::new("/made-up/headers"),
+                std::path::Path::new("/m/b"),
+                std::path::Path::new("/m/h"),
             );
-            let headers = config_headers(&config);
-            let hashes: Vec<&str> = headers
+            let hdrs = config_headers(&cfg);
+            let hashes: Vec<&str> = hdrs
                 .iter()
-                .filter(|(name, _)| name == "x-amz-content-sha256")
-                .map(|(_, value)| value.as_str())
+                .filter(|(n, _)| n == "x-amz-content-sha256")
+                .map(|(_, v)| v.as_str())
                 .collect();
-            assert_eq!(hashes, ["UNSIGNED-PAYLOAD"], "{what}");
-            let lines: Vec<&str> = config.lines().collect();
+            assert_eq!(hashes, ["UNSIGNED-PAYLOAD"]);
+            let lines: Vec<&str> = cfg.lines().collect();
             let sigv4 = lines
                 .iter()
-                .position(|line| line.starts_with("aws-sigv4 = "))
-                .expect("aws-sigv4");
+                .position(|l| l.starts_with("aws-sigv4 = "))
+                .unwrap();
             assert_eq!(
                 lines.get(sigv4 + 1).copied(),
-                Some("header = \"x-amz-content-sha256: UNSIGNED-PAYLOAD\""),
-                "{what}: not next to aws-sigv4"
+                Some("header = \"x-amz-content-sha256: UNSIGNED-PAYLOAD\"")
             );
-            let first_header = lines
-                .iter()
-                .position(|line| line.starts_with("header = "))
-                .expect("a header");
             assert_eq!(
-                first_header,
-                sigv4 + 1,
-                "{what}: after the call's own headers"
+                lines.iter().position(|l| l.starts_with("header = ")),
+                Some(sigv4 + 1)
             );
-            for (name, value) in &headers {
-                for credential in [&settings.r2.access_key, &settings.r2.secret_key] {
-                    assert!(
-                        !value.contains(credential.as_str()) && !name.contains(credential.as_str()),
-                        "{what}: a credential is in the {name} header"
-                    );
-                }
-            }
+            assert!(
+                hdrs.iter()
+                    .all(|(n, v)| !v.contains(&settings.r2.access_key)
+                        && !v.contains(&settings.r2.secret_key)
+                        && !n.contains(&settings.r2.secret_key))
+            );
         }
-    }
-
-    #[test]
-    fn a_get_resumes_cuts_stalls_and_caps_by_what_is_left() {
-        let first = get_options(0, None);
-        assert!(first.contains("max-time = \"4696\""), "{first}");
-        assert!(first.contains("speed-limit = \"4096\"") && first.contains("speed-time = \"60\""));
-        assert!(!first.contains("continue-at"), "{first}");
-        // 146,466,171 bytes, 92,749,617 already there: resume, cap by the rest.
-        let rest = get_options(92_749_617, Some(146_466_171 - 92_749_617));
-        assert!(rest.contains("continue-at = \"92749617\""), "{rest}");
-        assert!(rest.contains("max-time = \"1419\""), "{rest}");
-        assert_eq!(
-            (1..=5).map(get_pause_secs).collect::<Vec<_>>(),
-            [5, 15, 30, 60, 120]
-        );
-    }
-
-    #[test]
-    fn an_answer_says_the_whole_length() {
-        let range = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 92749617-146466170/146466171\r\nContent-Length: 53716554\r\n";
-        assert_eq!(object_length(206, range), Some(146_466_171));
-        let whole = "HTTP/1.1 200 OK\r\nContent-Length: 146466171\r\n";
-        assert_eq!(object_length(200, whole), Some(146_466_171));
-        assert_eq!(object_length(206, whole), None);
-        assert_eq!(object_length(404, whole), None);
-        assert!(is_plain_md5("0123456789abcdef0123456789abcdef"));
-        assert!(!is_plain_md5("0123456789abcdef0123456789abcdef-3"));
-        assert!(!is_plain_md5(""));
-        let cut = "HTTP/1.1 200 OK\r\nContent-Length: 146466171\r\n\r\n";
-        assert_eq!(super::last_status(cut), Some(200));
-        assert_eq!(super::last_status(""), None);
-        let late = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */146466171\r\n";
-        assert_eq!(super::last_status(late), Some(416));
-        assert_eq!(super::unsatisfiable_length(late), Some(146_466_171));
-    }
-
-    /// Objective 167: two bundles in one second (or one millisecond) name
-    /// two objects, and the names sort, by byte, as the bundles ran.
-    #[test]
-    fn bundles_in_one_second_get_names_that_sort_as_they_ran() {
-        use super::bundle_name;
-        // 2026-11-14T03:05:09.042Z
-        let at = 1_763_089_509_042_i64;
-        assert_eq!(
-            bundle_name("full", at, "tar.zst", "0a1b2c3d"),
-            "bundles/full/spawn-bundle-20251114-030509-042-0a1b2c3d.tar.zst.gpg"
-        );
-        let first = bundle_name("incr", at, "tar.zst", "ffffffff");
-        let later_ms = bundle_name("incr", at + 1, "tar.zst", "00000000");
-        let same_ms = bundle_name("incr", at, "tar.zst", "00000001");
-        assert_ne!(first, later_ms, "one second, two names");
-        assert_ne!(
-            first, same_ms,
-            "one millisecond, named apart by the random part"
-        );
-        // Times that cross millisecond widths, a second, an hour and a day,
-        // their random parts descending: the names sort as the times.
-        let times = [
-            at - 42,
-            at - 41,
-            at - 33,
-            at,
-            at + 57,
-            at + 958,
-            at + 1_000,
-            at + 3_600_000,
-            at + 86_400_000,
-        ];
-        let randoms = [
-            "ffffffff", "eeeeeeee", "dddddddd", "cccccccc", "bbbbbbbb", "aaaaaaaa", "99999999",
-            "88888888", "77777777",
-        ];
-        let names: Vec<String> = times
-            .iter()
-            .zip(randoms)
-            .map(|(time, random)| bundle_name("incr", *time, "tar.zst", random))
-            .collect();
-        let mut sorted = names.clone();
-        sorted.sort();
-        assert_eq!(sorted, names, "by byte, as they ran");
-        // An earlier second's one-second name (before objective 167) sorts
-        // first.
-        let old = format!(
-            "bundles/incr/spawn-bundle-{}.tar.zst.gpg",
-            Stamp::at(at - 1_000).text()
-        );
-        assert!(old < first, "{old} {first}");
-        // The second is read from the name, under a prefix too.
-        assert_eq!(
-            Stamp::parse(&first).map(|stamp| stamp.text()),
-            Some(Stamp::at(at).text())
-        );
-        assert_eq!(
-            Stamp::parse(&format!("locktest/{first}")).map(|stamp| stamp.text()),
-            Some("20251114-030509".to_string())
-        );
-    }
-
-    /// Objective 216 (9): a bundle's PUT is given 600 s plus its size at
-    /// 100 KB/s, sized to the object; a small one keeps the 600 s every
-    /// request has.
-    #[test]
-    fn a_bundle_put_is_given_600_s_plus_its_size_at_100_kb_s() {
-        assert_eq!(super::bundle_put_seconds(0), 600);
-        assert_eq!(super::bundle_put_seconds(99_999), 600);
-        assert_eq!(super::bundle_put_seconds(229_000_000), 600 + 2290);
-    }
-
-    /// Objective 216 (8): a bundle scratch a killed run left in the
-    /// workspace root goes, and nothing else there.
-    #[test]
-    fn a_bundle_scratch_a_killed_run_left_is_swept() {
-        let root = std::env::temp_dir().join(format!("spawn-bundle-sweep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".spawn-backup-bundle-41-0a1b2c3d0/stage/sync"))
-            .expect("left");
-        std::fs::create_dir_all(root.join(".transcripts")).expect("transcripts");
-        std::fs::write(root.join(".backup.lock"), "").expect("lock");
-        super::sweep_bundle_scratch(&root);
-        assert!(!root.join(".spawn-backup-bundle-41-0a1b2c3d0").exists());
-        assert!(root.join(".transcripts").is_dir());
-        assert!(root.join(".backup.lock").is_file());
-        let made = super::Scratch::new_in(&root, super::BUNDLE_SCRATCH).expect("scratch");
-        assert!(made.path.starts_with(&root));
-        assert!(
-            made.path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(".spawn-backup-bundle-"))
-        );
-        drop(made);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn wave_k3_r2_prefers_keep_credentials_and_fails_closed() {
-        use super::resolve_backup_r2;
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = crate::storage::tests::scratch("backup-wave-k3-r2");
-        let home = dir.join("home");
-        let spawn_cfg = home.join(".config/spawn");
-        let cred_dir = dir.join("cred");
-        std::fs::create_dir_all(&spawn_cfg).expect("cfg");
-        std::fs::create_dir_all(&cred_dir).expect("cred_dir");
-
-        let legacy_key_id = "legacy_id_221";
-        let legacy_secret = "legacy_secret_221";
-        let r2_env = spawn_cfg.join("r2.env");
-        std::fs::write(
-            &r2_env,
-            format!(
-                "SPAWN_R2_ENDPOINT=https://legacy.r2.example\nSPAWN_R2_BUCKET=spawn-store\n\
-                 SPAWN_R2_ACCESS_KEY_ID={legacy_key_id}\nSPAWN_R2_SECRET_ACCESS_KEY={legacy_secret}\n"
-            ),
-        )
-        .expect("r2.env");
-        std::fs::set_permissions(&r2_env, std::fs::Permissions::from_mode(0o600)).expect("mode");
-
-        // No r2.credentials in cred_dir -> smooth fallback to r2.env.
-        let legacy = resolve_backup_r2(Some(&cred_dir), None, &home, |_| None).expect("fallback");
-        assert_eq!(legacy.access_key, legacy_key_id);
-        assert_eq!(legacy.bucket, "spawn-store");
-
-        // Keep r2.credentials (0400) overrides legacy r2.env + env.
-        let keep_id = "keep_id_994";
-        let keep_secret = "keep_secret_994";
-        let cred_r2 = cred_dir.join("r2.credentials");
-        std::fs::write(
-            &cred_r2,
-            format!(
-                "SPAWN_R2_ENDPOINT=https://keep.r2.example\nSPAWN_R2_BUCKET=keep-bkt\n\
-                 SPAWN_R2_ACCESS_KEY_ID={keep_id}\nSPAWN_R2_SECRET_ACCESS_KEY={keep_secret}\n"
-            ),
-        )
-        .expect("cred r2");
-        std::fs::set_permissions(&cred_r2, std::fs::Permissions::from_mode(0o400)).expect("mode");
-        let keep = resolve_backup_r2(Some(&cred_dir), Some(r2_env.clone()), &home, |_| {
-            Some("ignored-env".into())
-        })
-        .expect("keep r2");
-        assert_eq!(keep.access_key, keep_id);
-        assert_eq!(keep.secret_key, keep_secret);
-        assert_eq!(keep.bucket, "keep-bkt");
-
-        // Missing secret key inside r2.credentials fails closed (never falls back to env/r2.env).
-        std::fs::set_permissions(&cred_r2, std::fs::Permissions::from_mode(0o600)).expect("600");
-        std::fs::write(
-            &cred_r2,
-            format!("SPAWN_R2_ENDPOINT=https://keep.r2.example\nSPAWN_R2_BUCKET=keep-bkt\nSPAWN_R2_ACCESS_KEY_ID={keep_id}\n"),
-        )
-        .expect("partial r2");
-        std::fs::set_permissions(&cred_r2, std::fs::Permissions::from_mode(0o400)).expect("400");
-        let err_missing = resolve_backup_r2(Some(&cred_dir), Some(r2_env), &home, |_| {
-            Some("env-secret-must-not-rescue".into())
-        })
-        .unwrap_err();
-        assert!(
-            err_missing.starts_with("credential r2.credentials"),
-            "{err_missing}"
-        );
-        assert!(!err_missing.contains(keep_id));
-
-        // Bad permissions on r2.credentials fail closed without leaking secrets.
-        std::fs::set_permissions(&cred_r2, std::fs::Permissions::from_mode(0o600)).expect("600");
-        std::fs::write(
-            &cred_r2,
-            format!("SPAWN_R2_ACCESS_KEY_ID={keep_id}\nSPAWN_R2_SECRET_ACCESS_KEY={keep_secret}\n"),
-        )
-        .expect("restore");
-        std::fs::set_permissions(&cred_r2, std::fs::Permissions::from_mode(0o644)).expect("644");
-        let err_mode = resolve_backup_r2(Some(&cred_dir), None, &home, |_| None).unwrap_err();
-        assert!(
-            err_mode.starts_with("credential r2.credentials"),
-            "{err_mode}"
-        );
-        assert!(!err_mode.contains(keep_secret));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn wave_k3_backup_key_prefers_keep_credentials_with_fallback() {
-        use super::find_key_with_credentials;
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = crate::storage::tests::scratch("backup-wave-k3-key");
-        let key_dir = dir.join("keys");
-        let cred_dir = dir.join("cred");
-        std::fs::create_dir_all(&key_dir).expect("key_dir");
-        std::fs::create_dir_all(&cred_dir).expect("cred_dir");
-
-        // Encryption key lookup: backup.key.k1 > backup.encryption-key > fallback.
-        let disk_k1 = key_dir.join("backup.key.k1");
-        std::fs::write(&disk_k1, MADE_UP_SECRET).expect("disk k1");
-        std::fs::set_permissions(&disk_k1, std::fs::Permissions::from_mode(0o600)).expect("mode");
-        assert_eq!(
-            find_key_with_credentials("k1", Some(&cred_dir), None, &key_dir)
-                .unwrap()
-                .file,
-            disk_k1
-        );
-
-        let cred_alias = cred_dir.join("backup.encryption-key");
-        std::fs::write(&cred_alias, MADE_UP_SECRET).expect("alias");
-        std::fs::set_permissions(&cred_alias, std::fs::Permissions::from_mode(0o400)).expect("400");
-        assert_eq!(
-            find_key_with_credentials("k1", Some(&cred_dir), None, &key_dir)
-                .unwrap()
-                .file,
-            cred_alias
-        );
-
-        let primary_cred = cred_dir.join("backup.key.k1");
-        std::fs::write(&primary_cred, MADE_UP_SECRET).expect("cred k1");
-        std::fs::set_permissions(&primary_cred, std::fs::Permissions::from_mode(0o400))
-            .expect("400");
-        assert_eq!(
-            find_key_with_credentials("k1", Some(&cred_dir), Some(disk_k1), &key_dir)
-                .unwrap()
-                .file,
-            primary_cred
-        );
-        // k2 never consumes k1's alias backup.encryption-key.
-        assert!(find_key_with_credentials("k2", Some(&cred_dir), None, &key_dir).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

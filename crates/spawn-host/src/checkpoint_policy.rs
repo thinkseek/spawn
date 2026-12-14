@@ -1,10 +1,10 @@
-//! Pre-commit verifiable workspace checkpoint capture, credential/cache/build
-//! exclusion, per-file digest verification, safe corruption fallback,
-//! non-destructive fork/rollback, and isolated restore drills (`#736`).
+//! Pre-commit verifiable workspace checkpoint capture, credential/cache/build exclusion,
+//! per-file digest verification, safe corruption fallback, non-destructive fork/rollback,
+//! and isolated restore drills.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -19,22 +19,15 @@ use spawn_core::redact::redact;
 
 use crate::cas_merkle::{
     BUILD_OUTPUT, CasMerkleStore, D6RefKind, D6StoreError, PublishCommitV2Request,
-    PublishedSnapshot, RefLedger, TrackedSetPolicy,
+    PublishedSnapshot, RefLedger, TrackedSetPolicy, has_descendant, split_path,
 };
 use crate::workspace_rules::{DEFAULT_MAX_FILE_BYTES, ENGINE_RUNTIME_FILES};
 
-/// Standard `CACHEDIR.TAG` header prefix defined by the Cache Directory Tagging
-/// Specification.
 const CACHEDIR_TAG_PREFIX: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
-
-/// Maximum file size scanned for inline credential material (1 MiB).
 const MAX_SECRET_SCAN_BYTES: u64 = 1024 * 1024;
-
-/// Maximum Merkle tree depth inspected during verification.
 const MAX_VERIFY_TREE_DEPTH: usize = 128;
 
-/// Directory names always excluded as untracked build caches or build artifacts
-/// when capturing a verifiable workspace checkpoint.
+/// Directory names always excluded as untracked build caches or build artifacts.
 pub const CHECKPOINT_BUILD_CACHE_DIRS: &[&str] = &[
     "target",
     ".spawn",
@@ -61,8 +54,7 @@ pub const CHECKPOINT_BUILD_CACHE_DIRS: &[&str] = &[
     ".tox",
 ];
 
-/// Closed reason classifying why a workspace path was excluded from a
-/// verifiable checkpoint.
+/// Closed reason classifying why a workspace path was excluded from a checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CheckpointExclusionReason {
@@ -152,8 +144,7 @@ pub struct VerificationProgressItem {
     pub evidence_digest: Option<String>,
 }
 
-/// Task context persisted inside a verifiable checkpoint manifest so any
-/// successor host or authorized model can continue without guessing.
+/// Task context persisted inside a verifiable checkpoint manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointTaskContext {
     /// Optional task numeric ID.
@@ -167,7 +158,7 @@ pub struct CheckpointTaskContext {
     /// Non-negotiable constraints, invariants, or file-lease boundaries.
     #[serde(default)]
     pub constraints: Vec<String>,
-    /// Optional data-boundary tag (e.g. cell/project boundary).
+    /// Optional data-boundary tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_boundary: Option<String>,
     /// Engine name active when the checkpoint was captured.
@@ -178,13 +169,12 @@ pub struct CheckpointTaskContext {
     pub model: Option<String>,
 }
 
-/// Canonical CAS-stored manifest (`context_bundle_digest`) describing a
-/// pre-commit verifiable workspace checkpoint.
+/// Canonical CAS-stored manifest (`context_bundle_digest`) describing a checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiableCheckpointManifest {
     /// Format version (`1`).
     pub version: u32,
-    /// Root `spawn-commit-v2` / `spawn-snapshot-v1` digest (`sha256:...`).
+    /// Root commit/snapshot digest (`sha256:...`).
     pub snapshot_digest: String,
     /// Root `spawn-tree-v1` digest (`sha256:...`).
     pub tree_digest: String,
@@ -195,9 +185,9 @@ pub struct VerifiableCheckpointManifest {
     pub tracked_diffs: Vec<TrackedFileDiff>,
     /// Allowed untracked files included in the checkpoint tree.
     pub untracked_included: Vec<IncludedUntrackedFile>,
-    /// Paths excluded (credentials, caches, build artifacts, ignored, oversized).
+    /// Paths excluded during capture.
     pub excluded: Vec<ExcludedCheckpointEntry>,
-    /// Required task context (goal, constraints, boundary, engine/model).
+    /// Required task context.
     pub task_context: CheckpointTaskContext,
     /// Acceptance/test verification progress recorded at checkpoint time.
     pub verification_progress: Vec<VerificationProgressItem>,
@@ -224,7 +214,7 @@ pub enum CheckpointIntegrity {
         verified_files: usize,
         /// Missing CAS digests (`sha256:...`).
         missing_digests: Vec<String>,
-        /// Corrupted CAS digests (`sha256:...`) that failed SHA-256 verification.
+        /// Corrupted CAS digests (`sha256:...`).
         corrupted_digests: Vec<String>,
         /// Workspace paths affected by missing or damaged objects.
         affected_paths: Vec<String>,
@@ -264,8 +254,7 @@ impl CheckpointVerification {
     }
 }
 
-/// Result of verifying every materialized file on a destination host against a
-/// checkpoint's expected `spawn-tree-v1` digest.
+/// Result of verifying every materialized file on disk against a checkpoint's tree digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaterializedVerification {
     /// Expected root tree digest.
@@ -278,7 +267,7 @@ pub struct MaterializedVerification {
     pub missing_files: Vec<String>,
     /// Paths whose on-disk SHA-256 did not match the tree digest.
     pub mismatched_files: Vec<String>,
-    /// Credential paths detected in the materialized tree (must always be empty).
+    /// Credential paths detected in the materialized tree.
     pub credential_leaks: Vec<String>,
 }
 
@@ -294,10 +283,10 @@ impl MaterializedVerification {
 /// One candidate confirmed checkpoint evaluated in newest-to-oldest order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointCandidate {
-    /// Optional monotonic turn sequence (remote checkpoints).
+    /// Optional monotonic turn sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_seq: Option<u64>,
-    /// Optional lease epoch (remote checkpoints).
+    /// Optional lease epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_epoch: Option<u64>,
     /// Snapshot digest (`sha256:...`).
@@ -337,13 +326,13 @@ pub enum CheckpointSelection {
         /// Full verification proof.
         verification: CheckpointVerification,
     },
-    /// One or more newer checkpoints were damaged; safely fell back to a valid predecessor.
+    /// One or more newer checkpoints were damaged; fell back to an earlier valid checkpoint.
     FallbackToPreviousValid {
         /// Selected earlier valid checkpoint.
         chosen: CheckpointCandidate,
         /// Full verification proof of the chosen fallback.
         verification: CheckpointVerification,
-        /// Newer checkpoints that failed digest verification and were skipped.
+        /// Newer checkpoints skipped due to verification failure.
         skipped_damaged: Vec<DamagedCheckpoint>,
     },
     /// No confirmed checkpoint in the candidate chain passed verification.
@@ -356,7 +345,7 @@ pub enum CheckpointSelection {
 /// Output of [`capture_verifiable_checkpoint`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedVerifiableCheckpoint {
-    /// Published D6 snapshot metadata.
+    /// Published D6 snapshot digest.
     pub snapshot_digest: String,
     /// Root tree digest (`sha256:...`).
     pub tree_digest: String,
@@ -389,8 +378,7 @@ pub struct CheckpointForkOutcome {
     pub verification: CheckpointVerification,
 }
 
-/// Outcome of a non-destructive rollback (append-only revert commit) to a
-/// verified checkpoint.
+/// Outcome of a non-destructive rollback (append-only revert commit) to a verified checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointRollbackOutcome {
     /// Branch rolled back via non-destructive revert commit.
@@ -416,7 +404,7 @@ pub struct CheckpointDrillReport {
     pub selected_snapshot_digest: String,
     /// Tree digest restored in the drill.
     pub selected_tree_digest: String,
-    /// True if the newest checkpoint was damaged and drill safely fell back.
+    /// True if the newest checkpoint was damaged and drill fell back.
     pub fallback_used: bool,
     /// Newer checkpoints skipped due to missing or corrupted objects.
     pub skipped_damaged: Vec<DamagedCheckpoint>,
@@ -428,7 +416,7 @@ pub struct CheckpointDrillReport {
 pub struct CaptureCheckpointRequest<'a> {
     /// Project identifier in `RefLedger`.
     pub project: &'a str,
-    /// Target branch or checkpoint ref name (e.g. `agent/task-1` or `wip/ckpt-1`).
+    /// Target branch or checkpoint ref name.
     pub ref_name: &'a str,
     /// Ref kind in `RefLedger`.
     pub ref_kind: D6RefKind,
@@ -450,168 +438,165 @@ pub struct CaptureCheckpointRequest<'a> {
     pub task_context: CheckpointTaskContext,
     /// Verification/acceptance progress persisted inside the checkpoint manifest.
     pub verification_progress: Vec<VerificationProgressItem>,
-    /// Maximum allowed single-file size (defaults to [`DEFAULT_MAX_FILE_BYTES`] when `None`).
+    /// Maximum allowed single-file size (defaults to [`DEFAULT_MAX_FILE_BYTES`]).
     pub max_file_bytes: Option<u64>,
     /// Unix millisecond timestamp for the commit and manifest.
     pub now_ms: i64,
 }
 
+fn bad_input(msg: impl Into<String>) -> D6StoreError {
+    D6StoreError::InvalidInput(msg.into())
+}
+
+fn join_rel_str(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
 /// Returns true if `dir` carries a valid `CACHEDIR.TAG` marker file (rejecting symlinks).
 pub fn is_cachedir_tagged(dir: &Path) -> bool {
     let tag_path = dir.join("CACHEDIR.TAG");
-    let Ok(meta) = fs::symlink_metadata(&tag_path) else {
-        return false;
-    };
-    if !meta.file_type().is_file() {
+    if !fs::symlink_metadata(&tag_path).is_ok_and(|m| m.file_type().is_file()) {
         return false;
     }
-    let Ok(mut file) = fs::File::open(&tag_path) else {
-        return false;
-    };
     let mut buf = [0u8; 43];
-    file.read_exact(&mut buf).is_ok() && buf == CACHEDIR_TAG_PREFIX
+    fs::File::open(&tag_path).is_ok_and(|mut f| f.read_exact(&mut buf).is_ok())
+        && buf == CACHEDIR_TAG_PREFIX
 }
 
-/// Returns `Some(reason)` if a path segment or file extension identifies a
-/// build cache or build artifact directory/file.
+/// Returns `Some(reason)` if a path segment or file extension identifies a build cache or artifact.
 pub fn classify_build_or_cache_path(
     rel_path: &str,
     is_dir: bool,
 ) -> Option<CheckpointExclusionReason> {
     let lower = rel_path.to_ascii_lowercase();
-    for segment in lower.split('/') {
-        if BUILD_OUTPUT.contains(&segment)
-            || matches!(segment, "dist" | "build" | "out" | "zig-out")
-        {
+    for seg in lower.split('/') {
+        if BUILD_OUTPUT.contains(&seg) || matches!(seg, "dist" | "build" | "out" | "zig-out") {
             return Some(CheckpointExclusionReason::BuildArtifact {});
         }
-        if CHECKPOINT_BUILD_CACHE_DIRS.contains(&segment) || segment.ends_with(".egg-info") {
+        if CHECKPOINT_BUILD_CACHE_DIRS.contains(&seg) || seg.ends_with(".egg-info") {
             return Some(CheckpointExclusionReason::BuildCache {});
         }
     }
-    if !is_dir {
-        let file_name = lower.rsplit('/').next().unwrap_or(&lower);
-        let ext = Path::new(file_name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default();
-        if matches!(
-            ext,
-            "o" | "a" | "so" | "dylib" | "pyc" | "pyo" | "class" | "rlib" | "rmeta" | "tsbuildinfo"
-        ) {
-            return Some(CheckpointExclusionReason::BuildArtifact {});
-        }
-    }
-    None
+    let ext = (!is_dir)
+        .then(|| {
+            Path::new(lower.rsplit('/').next().unwrap_or(&lower))
+                .extension()
+                .and_then(|e| e.to_str())
+        })
+        .flatten()
+        .unwrap_or_default();
+    matches!(
+        ext,
+        "o" | "a" | "so" | "dylib" | "pyc" | "pyo" | "class" | "rlib" | "rmeta" | "tsbuildinfo"
+    )
+    .then_some(CheckpointExclusionReason::BuildArtifact {})
 }
 
-/// Returns true when `rel_path` matches a known credential, private key, or
-/// secret configuration filename/directory.
+/// Returns true when `rel_path` matches a known credential, private key, or secret config path.
 pub fn is_credential_path(rel_path: &str) -> bool {
+    const SECRET_FILES: &[&str] = &[
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".pgpass",
+        "credentials.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
+        "master.key",
+    ];
     let lower = rel_path.to_ascii_lowercase();
-    let segments: Vec<&str> = lower.split('/').collect();
-    if segments
-        .iter()
-        .any(|seg| matches!(*seg, ".ssh" | ".gnupg" | ".aws" | ".kube"))
+    if lower
+        .split('/')
+        .any(|s| matches!(s, ".ssh" | ".gnupg" | ".aws" | ".kube"))
     {
         return true;
     }
-    let Some(&file_name) = segments.last() else {
+    let Some(name) = lower.rsplit('/').next() else {
         return false;
     };
-    if file_name == ".env"
-        || (file_name.starts_with(".env.")
+    let is_env = name == ".env"
+        || (name.starts_with(".env.")
             && !matches!(
-                file_name,
+                name,
                 ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
-            ))
-    {
-        return true;
-    }
-    if matches!(
-        file_name,
-        "id_rsa"
-            | "id_ed25519"
-            | "id_ecdsa"
-            | "id_dsa"
-            | ".netrc"
-            | ".npmrc"
-            | ".pypirc"
-            | ".pgpass"
-            | "credentials.json"
-            | "secrets.json"
-            | "secrets.yaml"
-            | "secrets.yml"
-            | "master.key"
-    ) {
-        return true;
-    }
-    let ext = Path::new(file_name)
+            ));
+    let ext = Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default();
-    if file_name.starts_with("service-account") && ext == "json" {
-        return true;
-    }
-    matches!(ext, "pem" | "key" | "p12" | "pfx" | "jks" | "kdbx")
+    is_env
+        || SECRET_FILES.contains(&name)
+        || (name.starts_with("service-account") && ext == "json")
+        || matches!(ext, "pem" | "key" | "p12" | "pfx" | "jks" | "kdbx")
 }
 
-/// Returns true when `bytes` contain recognizable credential/secret material
-/// detected by [`spawn_core::redact::redact`] or PEM private-key headers.
-/// Scans both prefix and suffix windows when payloads exceed [`MAX_SECRET_SCAN_BYTES`],
-/// and decodes lossily so non-UTF-8 files cannot evade detection.
+/// Returns true when `bytes` contain recognizable credential/secret material.
 pub fn contains_credential_material(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }
     let half = (MAX_SECRET_SCAN_BYTES / 2) as usize;
     if bytes.len() as u64 > MAX_SECRET_SCAN_BYTES {
-        return scan_credential_window(&bytes[..half])
-            || scan_credential_window(&bytes[bytes.len() - half..]);
+        scan_credential_window(&bytes[..half])
+            || scan_credential_window(&bytes[bytes.len() - half..])
+    } else {
+        scan_credential_window(bytes)
     }
-    scan_credential_window(bytes)
 }
 
 fn scan_credential_window(window: &[u8]) -> bool {
     let text = String::from_utf8_lossy(window);
-    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
-        return true;
-    }
-    redact(&text) != text
+    (text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----")) || redact(&text) != text
 }
 
 fn file_contains_credential_material(path: &Path, size: u64) -> Result<bool, D6StoreError> {
-    use std::io::{Seek, SeekFrom};
     if size == 0 {
         return Ok(false);
     }
     if size <= MAX_SECRET_SCAN_BYTES {
-        let raw = fs::read(path)?;
-        return Ok(contains_credential_material(&raw));
+        return Ok(contains_credential_material(&fs::read(path)?));
     }
     let window_u64 = MAX_SECRET_SCAN_BYTES / 4;
-    let window = usize::try_from(window_u64).unwrap_or(256 * 1024);
     let mut file = fs::File::open(path)?;
-    let mut head = vec![0u8; window];
-    let n_head = file.read(&mut head)?;
-    if scan_credential_window(&head[..n_head]) {
+    let mut buf = vec![0u8; usize::try_from(window_u64).unwrap_or(256 * 1024)];
+    let n_head = file.read(&mut buf)?;
+    if scan_credential_window(&buf[..n_head]) {
         return Ok(true);
     }
     file.seek(SeekFrom::Start(size.saturating_sub(window_u64)))?;
-    let mut tail = vec![0u8; window];
-    let n_tail = file.read(&mut tail)?;
-    Ok(scan_credential_window(&tail[..n_tail]))
+    let n_tail = file.read(&mut buf)?;
+    Ok(scan_credential_window(&buf[..n_tail]))
 }
 
-fn is_engine_runtime_path(rel_path: &str) -> bool {
-    ENGINE_RUNTIME_FILES.iter().any(|prefix| {
-        rel_path == *prefix
-            || rel_path
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+fn classify_excluded_path(
+    rel: &str,
+    is_dir: bool,
+    disk_dir: Option<&Path>,
+) -> Option<CheckpointExclusionReason> {
+    if is_credential_path(rel) {
+        Some(CheckpointExclusionReason::CredentialPath {})
+    } else if ENGINE_RUNTIME_FILES
+        .iter()
+        .any(|p| rel == *p || rel.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
+    {
+        Some(CheckpointExclusionReason::EngineRuntime {})
+    } else if disk_dir.is_some_and(is_cachedir_tagged) {
+        Some(CheckpointExclusionReason::BuildCache {})
+    } else {
+        classify_build_or_cache_path(rel, is_dir)
+    }
 }
 
+#[derive(Default)]
 struct CaptureAcc {
     mutations: Vec<TreeMutation>,
     seen_paths: BTreeSet<Vec<u8>>,
@@ -631,30 +616,25 @@ impl CaptureAcc {
         prev: Option<&TreeEntry>,
     ) {
         self.seen_paths.insert(rel_bytes.to_vec());
+        if prev.is_some_and(|p| {
+            p.kind == kind && p.id == stored_digest.as_bytes() && p.size == stored_size
+        }) {
+            return;
+        }
+        self.mutations.push(TreeMutation::Upsert {
+            path: split_path(rel_bytes),
+            kind,
+            id: stored_digest.as_bytes(),
+            size: stored_size,
+        });
         if let Some(prev) = prev {
-            let prev_digest = Digest::from_raw_sha256(prev.id);
-            if prev.kind != kind || prev.id != stored_digest.as_bytes() || prev.size != stored_size
-            {
-                self.mutations.push(TreeMutation::Upsert {
-                    path: split_rel(rel_bytes),
-                    kind,
-                    id: stored_digest.as_bytes(),
-                    size: stored_size,
-                });
-                self.tracked_diffs.push(TrackedFileDiff {
-                    path: rel_str,
-                    change: TrackedDiffKind::Modified {},
-                    base_digest: prev_digest.to_string(),
-                    new_digest: Some(stored_digest.to_string()),
-                });
-            }
-        } else {
-            self.mutations.push(TreeMutation::Upsert {
-                path: split_rel(rel_bytes),
-                kind,
-                id: stored_digest.as_bytes(),
-                size: stored_size,
+            self.tracked_diffs.push(TrackedFileDiff {
+                path: rel_str,
+                change: TrackedDiffKind::Modified {},
+                base_digest: Digest::from_raw_sha256(prev.id).to_string(),
+                new_digest: Some(stored_digest.to_string()),
             });
+        } else {
             self.untracked_included.push(IncludedUntrackedFile {
                 path: rel_str,
                 digest: stored_digest.to_string(),
@@ -674,24 +654,23 @@ fn ingest_scanned_entry(
     acc: &mut CaptureAcc,
 ) -> Result<(), D6StoreError> {
     let rel_str = std::str::from_utf8(rel_bytes)
-        .map_err(|_| D6StoreError::InvalidInput("non-utf8 workspace path".to_string()))?
+        .map_err(|_| bad_input("non-utf8 workspace path"))?
         .to_string();
     let in_base = base_map.contains_key(rel_bytes);
-    if is_credential_path(&rel_str) {
-        acc.excluded_map
-            .insert(rel_str, CheckpointExclusionReason::CredentialPath {});
-        return Ok(());
-    }
-    if !in_base && let Some(reason) = classify_build_or_cache_path(&rel_str, false) {
+    let excluded = if is_credential_path(&rel_str) {
+        Some(CheckpointExclusionReason::CredentialPath {})
+    } else if !in_base {
+        classify_build_or_cache_path(&rel_str, false).or_else(|| {
+            has_cachedir_ancestor(req.workspace_dir, &rel_str)
+                .then_some(CheckpointExclusionReason::BuildCache {})
+        })
+    } else {
+        None
+    };
+    if let Some(reason) = excluded {
         acc.excluded_map.insert(rel_str, reason);
         return Ok(());
     }
-    if !in_base && has_cachedir_ancestor(req.workspace_dir, &rel_str) {
-        acc.excluded_map
-            .insert(rel_str, CheckpointExclusionReason::BuildCache {});
-        return Ok(());
-    }
-
     let disk_path = req.workspace_dir.join(entry_path);
     let meta = fs::symlink_metadata(&disk_path)?;
     let prev = base_map.get(rel_bytes);
@@ -737,11 +716,15 @@ fn ingest_scanned_entry(
     Ok(())
 }
 
-fn scan_checkpoint_mutations(
+/// Scan `workspace_dir`, exclude credentials/caches/artifacts/ignored/oversized paths,
+/// persist diffs + manifest into CAS, publish a `CommitV2` ref, and verify all digests.
+pub fn capture_verifiable_checkpoint(
     store: &CasMerkleStore,
+    ledger: &dyn RefLedger,
     req: &CaptureCheckpointRequest<'_>,
-    base_map: &BTreeMap<Vec<u8>, TreeEntry>,
-) -> Result<CaptureAcc, D6StoreError> {
+) -> Result<CapturedVerifiableCheckpoint, D6StoreError> {
+    let base_digest = req.base_tree.cloned().unwrap_or_else(empty_tree_digest);
+    let base_map = store.flatten_tree(&base_digest)?;
     let max_file_bytes = req.max_file_bytes.unwrap_or(DEFAULT_MAX_FILE_BYTES);
     let policy = TrackedSetPolicy {
         base_tree: req.base_tree,
@@ -757,37 +740,29 @@ fn scan_checkpoint_mutations(
                 .map(str::to_string)
         })
         .collect();
-    let mut acc = CaptureAcc {
-        mutations: Vec::new(),
-        seen_paths: BTreeSet::new(),
-        tracked_diffs: Vec::new(),
-        untracked_included: Vec::new(),
-        excluded_map: BTreeMap::new(),
-    };
+    let mut acc = CaptureAcc::default();
     collect_excluded_entries(
         req.workspace_dir,
         "",
-        base_map,
+        &base_map,
         &scanned_paths,
         &mut acc.excluded_map,
     )?;
-
     for entry in scanned {
         ingest_scanned_entry(
             store,
             req,
-            base_map,
+            &base_map,
             max_file_bytes,
             entry.path.as_path(),
             entry.path.as_bytes(),
             &mut acc,
         )?;
     }
-
-    for (existing_path, prev) in base_map {
+    for (existing_path, prev) in &base_map {
         if !acc.seen_paths.contains(existing_path) {
             acc.mutations.push(TreeMutation::Remove {
-                path: split_rel(existing_path),
+                path: split_path(existing_path),
             });
             acc.tracked_diffs.push(TrackedFileDiff {
                 path: String::from_utf8_lossy(existing_path).to_string(),
@@ -797,20 +772,7 @@ fn scan_checkpoint_mutations(
             });
         }
     }
-    Ok(acc)
-}
 
-/// Scan `workspace_dir`, exclude credentials/caches/build artifacts/ignored/oversized
-/// paths, persist tracked diffs + allowed untracked files + manifest into CAS,
-/// publish a `CommitV2` checkpoint ref, and verify every content digest before returning.
-pub fn capture_verifiable_checkpoint(
-    store: &CasMerkleStore,
-    ledger: &dyn RefLedger,
-    req: &CaptureCheckpointRequest<'_>,
-) -> Result<CapturedVerifiableCheckpoint, D6StoreError> {
-    let base_digest = req.base_tree.cloned().unwrap_or_else(empty_tree_digest);
-    let base_map = store.flatten_tree(&base_digest)?;
-    let acc = scan_checkpoint_mutations(store, req, &base_map)?;
     let next_tree = store.apply_mutations(&base_digest, &acc.mutations)?;
     let parents: Vec<Digest> = req.base_snapshot.into_iter().cloned().collect();
     let published = store.publish_commit_v2(
@@ -838,12 +800,15 @@ pub fn capture_verifiable_checkpoint(
             landing_task_id: req.task_context.task_id,
         },
     )?;
+    finalize_checkpoint(store, req, &published, acc)
+}
 
-    let excluded: Vec<ExcludedCheckpointEntry> = acc
-        .excluded_map
-        .into_iter()
-        .map(|(path, reason)| ExcludedCheckpointEntry { path, reason })
-        .collect();
+fn finalize_checkpoint(
+    store: &CasMerkleStore,
+    req: &CaptureCheckpointRequest<'_>,
+    published: &PublishedSnapshot,
+    acc: CaptureAcc,
+) -> Result<CapturedVerifiableCheckpoint, D6StoreError> {
     let manifest = VerifiableCheckpointManifest {
         version: 1,
         snapshot_digest: published.snapshot.to_string(),
@@ -851,17 +816,21 @@ pub fn capture_verifiable_checkpoint(
         base_snapshot_digest: req.base_snapshot.map(ToString::to_string),
         tracked_diffs: acc.tracked_diffs,
         untracked_included: acc.untracked_included,
-        excluded,
+        excluded: acc
+            .excluded_map
+            .into_iter()
+            .map(|(path, reason)| ExcludedCheckpointEntry { path, reason })
+            .collect(),
         task_context: req.task_context.clone(),
         verification_progress: req.verification_progress.clone(),
         recorded_at_ms: req.now_ms,
     };
-    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|error| {
-        D6StoreError::InvalidInput(format!("encode checkpoint manifest: {error}"))
-    })?;
-    let context_digest = store.cas().put_bytes(NS_BLOB, &manifest_bytes)?;
+    let context_digest = store.cas().put_bytes(
+        NS_BLOB,
+        &serde_json::to_vec(&manifest)
+            .map_err(|e| bad_input(format!("encode checkpoint manifest: {e}")))?,
+    )?;
     store.cas().sync_store()?;
-
     let verification = verify_checkpoint_migration_ready(
         store.cas(),
         &published.snapshot,
@@ -870,12 +839,11 @@ pub fn capture_verifiable_checkpoint(
         None,
     );
     if !verification.is_migration_allowed() {
-        return Err(D6StoreError::InvalidInput(format!(
+        return Err(bad_input(format!(
             "checkpoint failed pre-migration digest verification: {:?}",
             verification.integrity
         )));
     }
-
     Ok(CapturedVerifiableCheckpoint {
         snapshot_digest: published.snapshot.to_string(),
         tree_digest: published.tree.to_string(),
@@ -890,13 +858,10 @@ pub fn capture_verifiable_checkpoint(
 fn has_cachedir_ancestor(workspace_dir: &Path, rel_path: &str) -> bool {
     let mut cur = workspace_dir.to_path_buf();
     let parts: Vec<&str> = rel_path.split('/').collect();
-    for seg in parts.iter().take(parts.len().saturating_sub(1)) {
+    parts.iter().take(parts.len().saturating_sub(1)).any(|seg| {
         cur.push(seg);
-        if is_cachedir_tagged(&cur) {
-            return true;
-        }
-    }
-    false
+        is_cachedir_tagged(&cur)
+    })
 }
 
 fn collect_excluded_entries(
@@ -906,80 +871,32 @@ fn collect_excluded_entries(
     scanned_paths: &BTreeSet<String>,
     excluded: &mut BTreeMap<String, CheckpointExclusionReason>,
 ) -> Result<(), D6StoreError> {
-    let mut entries: Vec<fs::DirEntry> = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        entries.push(entry?);
-    }
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
     entries.sort_by_key(fs::DirEntry::file_name);
-
     for entry in entries {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
+        let Some(name_str) = name.to_str().filter(|&s| s != ".git") else {
             continue;
         };
-        if name_str == ".git" {
-            continue;
-        }
-        let rel = if rel_prefix.is_empty() {
-            name_str.to_string()
-        } else {
-            format!("{rel_prefix}/{name_str}")
-        };
+        let rel = join_rel_str(rel_prefix, name_str);
         let meta = fs::symlink_metadata(entry.path())?;
         if meta.file_type().is_dir() {
-            let has_base_below = {
-                let mut prefix = rel.as_bytes().to_vec();
-                prefix.push(b'/');
-                base_map
-                    .range(prefix.clone()..)
-                    .next()
-                    .is_some_and(|(k, _)| k.starts_with(&prefix))
-            };
-            if !has_base_below {
-                if is_credential_path(&rel) {
-                    excluded.insert(rel, CheckpointExclusionReason::CredentialPath {});
-                    continue;
-                }
-                if is_engine_runtime_path(&rel) {
-                    excluded.insert(rel, CheckpointExclusionReason::EngineRuntime {});
-                    continue;
-                }
-                if is_cachedir_tagged(&entry.path()) {
-                    excluded.insert(rel, CheckpointExclusionReason::BuildCache {});
-                    continue;
-                }
-                if let Some(reason) = classify_build_or_cache_path(&rel, true) {
-                    excluded.insert(rel, reason);
-                    continue;
-                }
+            if !has_descendant(base_map, rel.as_bytes())
+                && let Some(reason) = classify_excluded_path(&rel, true, Some(&entry.path()))
+            {
+                excluded.insert(rel, reason);
+                continue;
             }
             collect_excluded_entries(&entry.path(), &rel, base_map, scanned_paths, excluded)?;
         } else if !scanned_paths.contains(&rel) && !base_map.contains_key(rel.as_bytes()) {
-            let reason = if is_credential_path(&rel) {
-                CheckpointExclusionReason::CredentialPath {}
-            } else if is_engine_runtime_path(&rel) {
-                CheckpointExclusionReason::EngineRuntime {}
-            } else if let Some(build_reason) = classify_build_or_cache_path(&rel, false) {
-                build_reason
-            } else {
-                CheckpointExclusionReason::GitIgnore {}
-            };
+            let reason = classify_excluded_path(&rel, false, None)
+                .unwrap_or(CheckpointExclusionReason::GitIgnore {});
             excluded.insert(rel, reason);
         }
     }
     Ok(())
 }
 
-fn split_rel(rel: &[u8]) -> Vec<Vec<u8>> {
-    rel.split(|&b| b == b'/').map(<[u8]>::to_vec).collect()
-}
-
-/// Verify every CAS object belonging to a checkpoint (snapshot envelope, root &
-/// child trees, every file blob or chunk-index + chunks, optional context bundle,
-/// and optional transcript tail) without mutating CAS.
-///
-/// Never reports [`CheckpointIntegrity::Verified`] if any object is missing or
-/// fails SHA-256 verification.
 #[derive(Default)]
 struct TreeVerifyAcc {
     seen_trees: BTreeSet<Digest>,
@@ -990,28 +907,45 @@ struct TreeVerifyAcc {
     affected_paths: Vec<String>,
 }
 
-fn unrecoverable_verification(
-    snapshot_digest: &Digest,
-    tree_digest: Option<String>,
-    reason: String,
-    missing_digests: Vec<String>,
-    corrupted_digests: Vec<String>,
-) -> CheckpointVerification {
-    CheckpointVerification {
-        snapshot_digest: snapshot_digest.to_string(),
-        tree_digest,
-        integrity: CheckpointIntegrity::Unrecoverable {
-            reason,
-            missing_digests,
-            corrupted_digests,
-        },
-        manifest: None,
+impl TreeVerifyAcc {
+    fn record_cas_err(&mut self, error: &CasError, digest: &Digest, path: Option<&str>) {
+        if error.is_not_found() {
+            self.missing.push(digest.to_string());
+        } else {
+            self.corrupted.push(digest.to_string());
+        }
+        if let Some(p) = path {
+            self.affected_paths.push(p.to_string());
+        }
+    }
+
+    fn record_corrupt(&mut self, digest: &Digest, path: Option<&str>) {
+        self.corrupted.push(digest.to_string());
+        if let Some(p) = path {
+            self.affected_paths.push(p.to_string());
+        }
+    }
+
+    fn unrecoverable(
+        self,
+        snapshot_digest: &Digest,
+        tree_digest: Option<String>,
+        reason: String,
+    ) -> CheckpointVerification {
+        CheckpointVerification {
+            snapshot_digest: snapshot_digest.to_string(),
+            tree_digest,
+            integrity: CheckpointIntegrity::Unrecoverable {
+                reason,
+                missing_digests: self.missing,
+                corrupted_digests: self.corrupted,
+            },
+            manifest: None,
+        }
     }
 }
 
-/// Verify every CAS object belonging to a checkpoint (snapshot envelope, root
-/// and child trees, every file blob or chunk-index + chunks, optional context
-/// bundle, and optional transcript tail) without mutating CAS.
+/// Verify every CAS object belonging to a checkpoint without mutating CAS.
 pub fn verify_checkpoint_migration_ready(
     cas: &Store,
     snapshot_digest: &Digest,
@@ -1020,21 +954,15 @@ pub fn verify_checkpoint_migration_ready(
     transcript_tail_digest: Option<&Digest>,
 ) -> CheckpointVerification {
     let mut acc = TreeVerifyAcc::default();
+    let exp_str = expected_tree_digest.map(ToString::to_string);
     let commit_bytes = match cas.read_with(snapshot_digest, OnDamage::Keep) {
         Ok(bytes) => bytes,
         Err(error) => {
-            classify_cas_err(
-                &error,
+            acc.record_cas_err(&error, snapshot_digest, None);
+            return acc.unrecoverable(
                 snapshot_digest,
-                &mut acc.missing,
-                &mut acc.corrupted,
-            );
-            return unrecoverable_verification(
-                snapshot_digest,
-                expected_tree_digest.map(ToString::to_string),
+                exp_str,
                 format!("snapshot object unreadable: {error}"),
-                acc.missing,
-                acc.corrupted,
             );
         }
     };
@@ -1042,12 +970,10 @@ pub fn verify_checkpoint_migration_ready(
         Ok(obj) => obj,
         Err(error) => {
             acc.corrupted.push(snapshot_digest.to_string());
-            return unrecoverable_verification(
+            return acc.unrecoverable(
                 snapshot_digest,
-                expected_tree_digest.map(ToString::to_string),
+                exp_str,
                 format!("snapshot envelope malformed: {error}"),
-                acc.missing,
-                acc.corrupted,
             );
         }
     };
@@ -1056,28 +982,23 @@ pub fn verify_checkpoint_migration_ready(
         && *expected != tree_digest
     {
         acc.corrupted.push(tree_digest.to_string());
-        return unrecoverable_verification(
+        return acc.unrecoverable(
             snapshot_digest,
             Some(tree_digest.to_string()),
             format!("snapshot tree digest {tree_digest} does not match expected {expected}"),
-            acc.missing,
-            acc.corrupted,
         );
     }
-
-    if tree_digest != empty_tree_digest() {
-        let root_ok = verify_tree_recursive(cas, &tree_digest, "", 0, &mut acc);
-        if !root_ok && acc.verified_files == 0 && acc.affected_paths.is_empty() {
-            return unrecoverable_verification(
-                snapshot_digest,
-                Some(tree_digest.to_string()),
-                "root tree object missing or corrupted".to_string(),
-                acc.missing,
-                acc.corrupted,
-            );
-        }
+    if tree_digest != empty_tree_digest()
+        && !verify_tree_recursive(cas, &tree_digest, "", 0, &mut acc)
+        && acc.verified_files == 0
+        && acc.affected_paths.is_empty()
+    {
+        return acc.unrecoverable(
+            snapshot_digest,
+            Some(tree_digest.to_string()),
+            "root tree object missing or corrupted".to_string(),
+        );
     }
-
     let manifest = verify_optional_attachments(
         cas,
         snapshot_digest,
@@ -1093,7 +1014,7 @@ pub fn verify_checkpoint_migration_ready(
             manifest_present: manifest.is_some(),
         }
     } else {
-        let scope = format!(
+        let recoverable_scope = format!(
             "{} file(s) verified intact; {} missing object(s), {} corrupted object(s) prevent full recovery",
             acc.verified_files,
             acc.missing.len(),
@@ -1104,10 +1025,9 @@ pub fn verify_checkpoint_migration_ready(
             missing_digests: acc.missing,
             corrupted_digests: acc.corrupted,
             affected_paths: acc.affected_paths,
-            recoverable_scope: scope,
+            recoverable_scope,
         }
     };
-
     CheckpointVerification {
         snapshot_digest: snapshot_digest.to_string(),
         tree_digest: Some(tree_digest.to_string()),
@@ -1128,30 +1048,26 @@ fn verify_optional_attachments(
     if let Some(ctx_digest) = context_bundle_digest {
         match cas.read_with(ctx_digest, OnDamage::Keep) {
             Ok(bytes) => {
-                let parsed = serde_json::from_slice::<VerifiableCheckpointManifest>(&bytes).ok();
-                let matches_envelope = parsed.as_ref().is_some_and(|m| {
-                    m.version == 1
-                        && m.snapshot_digest == snapshot_digest.to_string()
-                        && m.tree_digest == tree_digest.to_string()
-                });
-                if matches_envelope {
+                let parsed = serde_json::from_slice::<VerifiableCheckpointManifest>(&bytes)
+                    .ok()
+                    .filter(|m| {
+                        m.version == 1
+                            && m.snapshot_digest == snapshot_digest.to_string()
+                            && m.tree_digest == tree_digest.to_string()
+                    });
+                if parsed.is_some() {
                     manifest = parsed;
                 } else {
-                    acc.corrupted.push(ctx_digest.to_string());
-                    acc.affected_paths.push("<context_bundle>".to_string());
+                    acc.record_corrupt(ctx_digest, Some("<context_bundle>"));
                 }
             }
-            Err(error) => {
-                classify_cas_err(&error, ctx_digest, &mut acc.missing, &mut acc.corrupted);
-                acc.affected_paths.push("<context_bundle>".to_string());
-            }
+            Err(error) => acc.record_cas_err(&error, ctx_digest, Some("<context_bundle>")),
         }
     }
     if let Some(tail_digest) = transcript_tail_digest
         && let Err(error) = cas.verify(tail_digest)
     {
-        classify_cas_err(&error, tail_digest, &mut acc.missing, &mut acc.corrupted);
-        acc.affected_paths.push("<transcript_tail>".to_string());
+        acc.record_cas_err(&error, tail_digest, Some("<transcript_tail>"));
     }
     manifest
 }
@@ -1164,129 +1080,80 @@ fn verify_tree_recursive(
     acc: &mut TreeVerifyAcc,
 ) -> bool {
     if depth > MAX_VERIFY_TREE_DEPTH {
-        acc.corrupted.push(tree_digest.to_string());
-        acc.affected_paths.push(if prefix.is_empty() {
-            "<root>".to_string()
-        } else {
-            prefix.to_string()
-        });
+        acc.record_corrupt(
+            tree_digest,
+            Some(if prefix.is_empty() { "<root>" } else { prefix }),
+        );
         return false;
     }
     if !acc.seen_trees.insert(tree_digest.clone()) {
         return true;
     }
+    let prefix_opt = (!prefix.is_empty()).then_some(prefix);
     let tree_bytes = match cas.read_with(tree_digest, OnDamage::Keep) {
         Ok(bytes) => bytes,
         Err(error) => {
-            classify_cas_err(&error, tree_digest, &mut acc.missing, &mut acc.corrupted);
-            if !prefix.is_empty() {
-                acc.affected_paths.push(prefix.to_string());
-            }
+            acc.record_cas_err(&error, tree_digest, prefix_opt);
             return false;
         }
     };
     let Ok(tree) = Tree::decode(&tree_bytes) else {
-        acc.corrupted.push(tree_digest.to_string());
-        if !prefix.is_empty() {
-            acc.affected_paths.push(prefix.to_string());
-        }
+        acc.record_corrupt(tree_digest, prefix_opt);
         return false;
     };
-
     for entry in &tree.entries {
-        let name = String::from_utf8_lossy(&entry.name);
-        let rel = if prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{prefix}/{name}")
-        };
+        let rel = join_rel_str(prefix, &String::from_utf8_lossy(&entry.name));
         match entry.kind {
             TreeEntryKind::Dir => {
-                let child = Digest::from_raw_sha256(entry.id);
-                verify_tree_recursive(cas, &child, &rel, depth + 1, acc);
+                verify_tree_recursive(
+                    cas,
+                    &Digest::from_raw_sha256(entry.id),
+                    &rel,
+                    depth + 1,
+                    acc,
+                );
             }
             TreeEntryKind::File | TreeEntryKind::Executable | TreeEntryKind::Symlink => {
-                let blob_digest = Digest::from_raw_sha256(entry.id);
-                if verify_blob_or_chunks(cas, &blob_digest, &mut acc.missing, &mut acc.corrupted) {
-                    acc.verified_files += 1;
-                    acc.total_bytes = acc.total_bytes.saturating_add(entry.size);
+                let blob = Digest::from_raw_sha256(entry.id);
+                let res = if cas.chunk_index_path(&blob).exists() {
+                    cas.verify_stored_chunk_index(&blob).map(|_| ())
                 } else {
-                    acc.affected_paths.push(rel);
+                    cas.verify(&blob)
+                };
+                match res {
+                    Ok(()) => {
+                        acc.verified_files += 1;
+                        acc.total_bytes = acc.total_bytes.saturating_add(entry.size);
+                    }
+                    Err(error) => acc.record_cas_err(&error, &blob, Some(&rel)),
                 }
             }
-            TreeEntryKind::Gitlink => {
-                acc.verified_files += 1;
-            }
+            TreeEntryKind::Gitlink => acc.verified_files += 1,
         }
     }
     true
 }
 
-fn verify_blob_or_chunks(
-    cas: &Store,
-    blob_digest: &Digest,
-    missing: &mut Vec<String>,
-    corrupted: &mut Vec<String>,
-) -> bool {
-    if cas.chunk_index_path(blob_digest).exists() {
-        match cas.verify_stored_chunk_index(blob_digest) {
-            Ok(_) => true,
-            Err(error) => {
-                classify_cas_err(&error, blob_digest, missing, corrupted);
-                false
-            }
-        }
-    } else {
-        match cas.verify(blob_digest) {
-            Ok(()) => true,
-            Err(error) => {
-                classify_cas_err(&error, blob_digest, missing, corrupted);
-                false
-            }
-        }
-    }
-}
-
-fn classify_cas_err(
-    error: &CasError,
-    digest: &Digest,
-    missing: &mut Vec<String>,
-    corrupted: &mut Vec<String>,
-) {
-    if error.is_not_found() {
-        missing.push(digest.to_string());
-    } else {
-        corrupted.push(digest.to_string());
-    }
-}
-
-fn is_safe_rel_path(rel: &str) -> bool {
-    let path = Path::new(rel);
-    !rel.is_empty()
-        && !path.is_absolute()
-        && path
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-}
-
-/// Verify every file materialized on disk at `target_dir` against the canonical
-/// `spawn-tree-v1` digest in `cas` (per-file SHA-256 check on the new host).
+/// Verify every file materialized on disk at `target_dir` against `tree_digest` in `cas`.
 pub fn verify_materialized_workspace(
     cas: &Store,
     tree_digest: &Digest,
     target_dir: &Path,
 ) -> Result<MaterializedVerification, D6StoreError> {
-    let store = CasMerkleStore::from_store(Store::open(cas.root())?);
-    let flat = store.flatten_tree(tree_digest)?;
-    let mut verified_files = 0usize;
-    let mut total_bytes = 0u64;
-    let mut missing_files = Vec::new();
-    let mut mismatched_files = Vec::new();
-    let mut credential_leaks = Vec::new();
+    let flat = CasMerkleStore::from_store(Store::open(cas.root())?).flatten_tree(tree_digest)?;
+    let (mut verified_files, mut total_bytes) = (0usize, 0u64);
+    let (mut missing_files, mut mismatched_files, mut credential_leaks) =
+        (Vec::new(), Vec::new(), Vec::new());
 
     for (rel_bytes, entry) in &flat {
         let rel = String::from_utf8_lossy(rel_bytes).to_string();
-        if !is_safe_rel_path(&rel) {
+        let path = Path::new(&rel);
+        if rel.is_empty()
+            || path.is_absolute()
+            || !path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
             mismatched_files.push(rel);
             continue;
         }
@@ -1296,20 +1163,35 @@ pub fn verify_materialized_workspace(
         let disk_path = target_dir.join(&rel);
         let expected = Digest::from_raw_sha256(entry.id);
         match entry.kind {
-            TreeEntryKind::File | TreeEntryKind::Executable => {
+            TreeEntryKind::File | TreeEntryKind::Executable | TreeEntryKind::Symlink => {
                 let Ok(meta) = fs::symlink_metadata(&disk_path) else {
                     missing_files.push(rel);
                     continue;
                 };
-                if !meta.file_type().is_file() {
-                    mismatched_files.push(rel);
-                    continue;
-                }
-                let Ok(mut file) = fs::File::open(&disk_path) else {
-                    missing_files.push(rel);
-                    continue;
+                let actual = if entry.kind == TreeEntryKind::Symlink {
+                    if !meta.file_type().is_symlink() {
+                        mismatched_files.push(rel);
+                        continue;
+                    }
+                    let Ok(link) = fs::read_link(&disk_path) else {
+                        missing_files.push(rel);
+                        continue;
+                    };
+                    if is_credential_path(&link.to_string_lossy()) {
+                        credential_leaks.push(rel.clone());
+                    }
+                    sha256_of(link.as_os_str().as_bytes())
+                } else {
+                    if !meta.file_type().is_file() {
+                        mismatched_files.push(rel);
+                        continue;
+                    }
+                    let Ok(mut file) = fs::File::open(&disk_path) else {
+                        missing_files.push(rel);
+                        continue;
+                    };
+                    sha256_reader(&mut file)?
                 };
-                let actual = sha256_reader(&mut file)?;
                 if actual == expected {
                     verified_files += 1;
                     total_bytes = total_bytes.saturating_add(entry.size);
@@ -1317,37 +1199,10 @@ pub fn verify_materialized_workspace(
                     mismatched_files.push(rel);
                 }
             }
-            TreeEntryKind::Symlink => {
-                let Ok(meta) = fs::symlink_metadata(&disk_path) else {
-                    missing_files.push(rel);
-                    continue;
-                };
-                if !meta.file_type().is_symlink() {
-                    mismatched_files.push(rel);
-                    continue;
-                }
-                let Ok(link) = fs::read_link(&disk_path) else {
-                    missing_files.push(rel);
-                    continue;
-                };
-                if is_credential_path(&link.to_string_lossy()) {
-                    credential_leaks.push(rel.clone());
-                }
-                let actual = sha256_of(link.as_os_str().as_bytes());
-                if actual == expected {
-                    verified_files += 1;
-                    total_bytes = total_bytes.saturating_add(entry.size);
-                } else {
-                    mismatched_files.push(rel);
-                }
-            }
-            TreeEntryKind::Gitlink => {
-                verified_files += 1;
-            }
+            TreeEntryKind::Gitlink => verified_files += 1,
             TreeEntryKind::Dir => {}
         }
     }
-
     Ok(MaterializedVerification {
         tree_digest: tree_digest.to_string(),
         verified_files,
@@ -1358,10 +1213,7 @@ pub fn verify_materialized_workspace(
     })
 }
 
-/// Evaluate `candidates` (newest-first) and return the newest confirmed
-/// checkpoint whose full CAS closure passes SHA-256 verification. If the newest
-/// checkpoint is damaged or incomplete, safely falls back to the previous valid
-/// checkpoint and records every skipped damaged entry.
+/// Evaluate `candidates` (newest-first) and select the newest confirmed checkpoint passing SHA-256 verification.
 pub fn select_valid_checkpoint(
     cas: &Store,
     candidates: &[CheckpointCandidate],
@@ -1380,34 +1232,26 @@ pub fn select_valid_checkpoint(
             });
             continue;
         };
-        let tree_digest = Digest::parse(&cand.tree_digest).ok();
-        let ctx_digest = cand
-            .context_bundle_digest
-            .as_deref()
-            .and_then(|d| Digest::parse(d).ok());
-        let tail_digest = cand
-            .transcript_tail_digest
-            .as_deref()
-            .and_then(|d| Digest::parse(d).ok());
-
+        let opt_d = |s: &Option<String>| s.as_deref().and_then(|d| Digest::parse(d).ok());
         let verification = verify_checkpoint_migration_ready(
             cas,
             &snap_digest,
-            tree_digest.as_ref(),
-            ctx_digest.as_ref(),
-            tail_digest.as_ref(),
+            Digest::parse(&cand.tree_digest).ok().as_ref(),
+            opt_d(&cand.context_bundle_digest).as_ref(),
+            opt_d(&cand.transcript_tail_digest).as_ref(),
         );
         if verification.is_migration_allowed() {
-            if idx == 0 && skipped_damaged.is_empty() {
-                return CheckpointSelection::LatestValid {
+            return if idx == 0 && skipped_damaged.is_empty() {
+                CheckpointSelection::LatestValid {
                     candidate: cand.clone(),
                     verification,
-                };
-            }
-            return CheckpointSelection::FallbackToPreviousValid {
-                chosen: cand.clone(),
-                verification,
-                skipped_damaged,
+                }
+            } else {
+                CheckpointSelection::FallbackToPreviousValid {
+                    chosen: cand.clone(),
+                    verification,
+                    skipped_damaged,
+                }
             };
         }
         skipped_damaged.push(DamagedCheckpoint {
@@ -1416,15 +1260,12 @@ pub fn select_valid_checkpoint(
             integrity: verification.integrity,
         });
     }
-
     CheckpointSelection::NoneValid {
         damaged: skipped_damaged,
     }
 }
 
-/// Create a brand-new branch pointing to the newest valid checkpoint in
-/// `candidates` (with automatic fallback on corruption). Never overwrites an
-/// existing branch or newer commits.
+/// Create a brand-new branch pointing to the newest valid checkpoint in `candidates`.
 pub fn fork_branch_from_checkpoint(
     store: &CasMerkleStore,
     ledger: &dyn RefLedger,
@@ -1437,15 +1278,13 @@ pub fn fork_branch_from_checkpoint(
         .iter()
         .any(|r| r.name == new_branch)
     {
-        return Err(D6StoreError::InvalidInput(format!(
+        return Err(bad_input(format!(
             "fork target branch {new_branch:?} already exists; refusing to overwrite"
         )));
     }
     let (chosen, verification, fallback_used, skipped_damaged) =
-        unpack_selection(select_valid_checkpoint(store.cas(), candidates))?;
-    let snap = Digest::parse(&chosen.snapshot_digest)
-        .map_err(|e| D6StoreError::InvalidInput(e.to_string()))?;
-
+        select_unpacked(store.cas(), candidates)?;
+    let snap = Digest::parse(&chosen.snapshot_digest).map_err(|e| bad_input(e.to_string()))?;
     let _lock = store.lock_refs_journal()?;
     ledger.cas_ref(
         project,
@@ -1455,7 +1294,6 @@ pub fn fork_branch_from_checkpoint(
         &snap,
         "checkpoint.fork",
     )?;
-
     Ok(CheckpointForkOutcome {
         new_branch: new_branch.to_string(),
         snapshot_digest: chosen.snapshot_digest,
@@ -1466,9 +1304,7 @@ pub fn fork_branch_from_checkpoint(
     })
 }
 
-/// Non-destructively roll `branch` back to the newest valid checkpoint in
-/// `candidates` by appending a `WorkChange::Revert` `CommitV2` whose parent is
-/// the current branch head — newer commits remain intact in history.
+/// Non-destructively roll `branch` back to the newest valid checkpoint in `candidates`.
 pub fn rollback_branch_non_destructive(
     store: &CasMerkleStore,
     ledger: &dyn RefLedger,
@@ -1482,14 +1318,9 @@ pub fn rollback_branch_non_destructive(
         .list_refs(Some(project))?
         .into_iter()
         .find(|r| r.name == branch)
-        .ok_or_else(|| {
-            D6StoreError::InvalidInput(format!("branch {branch:?} not found for rollback"))
-        })?;
-    let (chosen, _verification, fallback_used, skipped_damaged) =
-        unpack_selection(select_valid_checkpoint(store.cas(), candidates))?;
-    let target_tree = Digest::parse(&chosen.tree_digest)
-        .map_err(|e| D6StoreError::InvalidInput(e.to_string()))?;
-
+        .ok_or_else(|| bad_input(format!("branch {branch:?} not found for rollback")))?;
+    let (chosen, _, fallback_used, skipped_damaged) = select_unpacked(store.cas(), candidates)?;
+    let target_tree = Digest::parse(&chosen.tree_digest).map_err(|e| bad_input(e.to_string()))?;
     let published: PublishedSnapshot = store.publish_commit_v2(
         ledger,
         &PublishCommitV2Request {
@@ -1518,7 +1349,6 @@ pub fn rollback_branch_non_destructive(
             landing_task_id: None,
         },
     )?;
-
     Ok(CheckpointRollbackOutcome {
         branch: branch.to_string(),
         preserved_head_snapshot: current_ref.snapshot.to_string(),
@@ -1530,39 +1360,31 @@ pub fn rollback_branch_non_destructive(
     })
 }
 
-/// Run an isolated checkpoint restore drill: select the newest valid checkpoint
-/// (falling back to the previous valid one on corruption), materialize into an
-/// empty `drill_dir` without touching any live workspace, and verify every
-/// materialized file's SHA-256 digest and credential cleanliness.
+/// Run an isolated checkpoint restore drill into an empty `drill_dir`.
 pub fn run_checkpoint_restore_drill(
     store: &CasMerkleStore,
     candidates: &[CheckpointCandidate],
     drill_dir: &Path,
 ) -> Result<CheckpointDrillReport, D6StoreError> {
     if drill_dir.exists() && fs::read_dir(drill_dir)?.next().is_some() {
-        return Err(D6StoreError::InvalidInput(format!(
+        return Err(bad_input(format!(
             "restore drill target {} must be empty",
             drill_dir.display()
         )));
     }
     fs::create_dir_all(drill_dir)?;
-
-    let (chosen, _verification, fallback_used, skipped_damaged) =
-        unpack_selection(select_valid_checkpoint(store.cas(), candidates))?;
-    let tree_digest = Digest::parse(&chosen.tree_digest)
-        .map_err(|e| D6StoreError::InvalidInput(e.to_string()))?;
-
+    let (chosen, _, fallback_used, skipped_damaged) = select_unpacked(store.cas(), candidates)?;
+    let tree_digest = Digest::parse(&chosen.tree_digest).map_err(|e| bad_input(e.to_string()))?;
     store.materialize_tree(&tree_digest, drill_dir, None, None)?;
     let materialized = verify_materialized_workspace(store.cas(), &tree_digest, drill_dir)?;
     if !materialized.is_clean() {
-        return Err(D6StoreError::InvalidInput(format!(
+        return Err(bad_input(format!(
             "restore drill verification failed: missing={}, mismatched={}, credential_leaks={}",
             materialized.missing_files.len(),
             materialized.mismatched_files.len(),
             materialized.credential_leaks.len()
         )));
     }
-
     Ok(CheckpointDrillReport {
         selected_snapshot_digest: chosen.snapshot_digest,
         selected_tree_digest: chosen.tree_digest,
@@ -1572,18 +1394,18 @@ pub fn run_checkpoint_restore_drill(
     })
 }
 
-fn unpack_selection(
-    selection: CheckpointSelection,
-) -> Result<
-    (
-        CheckpointCandidate,
-        CheckpointVerification,
-        bool,
-        Vec<DamagedCheckpoint>,
-    ),
-    D6StoreError,
-> {
-    match selection {
+type UnpackedSelection = (
+    CheckpointCandidate,
+    CheckpointVerification,
+    bool,
+    Vec<DamagedCheckpoint>,
+);
+
+fn select_unpacked(
+    cas: &Store,
+    candidates: &[CheckpointCandidate],
+) -> Result<UnpackedSelection, D6StoreError> {
+    match select_valid_checkpoint(cas, candidates) {
         CheckpointSelection::LatestValid {
             candidate,
             verification,
@@ -1593,7 +1415,7 @@ fn unpack_selection(
             verification,
             skipped_damaged,
         } => Ok((chosen, verification, true, skipped_damaged)),
-        CheckpointSelection::NoneValid { damaged } => Err(D6StoreError::InvalidInput(format!(
+        CheckpointSelection::NoneValid { damaged } => Err(bad_input(format!(
             "no valid confirmed checkpoint available ({} damaged candidate(s))",
             damaged.len()
         ))),

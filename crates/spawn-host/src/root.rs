@@ -1,36 +1,11 @@
-//! The workspace root as the engines see it.
-//!
-//! An engine runs in its workspace, and whatever names the workspace by
-//! path must name it as the engine's process does. tmux starts the pane in
-//! the directory it is given; the kernel resolves every symlink on the way,
-//! so the process's working directory (`getcwd`, `pwd -P`) is the resolved
-//! path, and Claude Code files its transcript under that path (every
-//! character but ASCII letters and digits replaced by `-`). A root reached
-//! through a symlink (`/home` -> `/data00/home`; on macOS `/tmp` and `/var`
-//! are links to `/private/...`) would otherwise give each workspace two
-//! names: the Bridge would watch the transcript of the one no engine writes.
-//!
-//! So the root is resolved once, where it is configured ([`canonical_root`]),
-//! and every workspace id is minted under the resolved root: the mount, the
-//! pane's working directory, the runner's exit file and the transcript path
-//! all come from that one id. Ids recorded under the root as it was
-//! configured, by a version that did not resolve it, still name the same
-//! directory; `legacy_workspace` says where it is now.
+//! Symlink-resolved workspace root canonicalization (`realpath -m`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 use std::path::{Component, Path, PathBuf};
 
-/// `path` with every symlink in it resolved, as `realpath` gives it, also
-/// when it does not exist yet: what exists is resolved, and the rest is
-/// appended with its `.` and `..` taken out (`realpath -m`), a `..` after a
-/// missing name removing that name. That is the path the kernel gives the
-/// process once the directories are made (`<base>/missing/../workspaces` is
-/// `<base>/workspaces`), so the name does not depend on whether the root
-/// existed when it was configured. A `..` never climbs above the file
-/// system's root. A relative path is taken from the current directory.
-/// Called where a root is configured, never per use.
+/// Resolve symlinks on the existing prefix of `path` and lexically normalize any missing tail.
 pub fn canonical_root(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -38,16 +13,11 @@ pub fn canonical_root(path: &Path) -> PathBuf {
         std::env::current_dir().map_or_else(|_| path.to_path_buf(), |here| here.join(path))
     };
     let mut resolved = PathBuf::new();
-    // Names at the end of `resolved` that do not exist: nothing under them
-    // does either, so they are kept as given.
     let mut missing = 0_usize;
     for component in absolute.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                // `resolved` holds no symlink (resolved, or missing), so
-                // its parent is the directory above. No current directory
-                // to start from: the `..` stays.
                 if resolved.pop() {
                     missing = missing.saturating_sub(1);
                 } else if !resolved.has_root() {
@@ -69,11 +39,6 @@ pub fn canonical_root(path: &Path) -> PathBuf {
     resolved
 }
 
-/// Where the workspace directory `directory` of `branch` is under the
-/// resolved `root`, when it was named under another spelling of that root
-/// (`<old root>/<branch>`, recorded before the root was resolved through
-/// its symlinks): the old root resolves to `root`. `None` when it names a
-/// directory under no spelling of `root`.
 pub(crate) fn legacy_workspace(root: &Path, branch: &str, directory: &Path) -> Option<PathBuf> {
     if branch.is_empty() {
         return None;

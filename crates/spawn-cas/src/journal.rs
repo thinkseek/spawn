@@ -1,12 +1,4 @@
-//! Append-only durability journal (`<cas_root>/refs.journal`) for D6 ref
-//! transitions (`#113` Fine Item 7.2).
-//!
-//! Each PostgreSQL ref commit (`spawn_ref_cas` / `spawn_ref_land_main`) locks
-//! `refs.journal` exclusively, heals any unterminated trailing crash fragment
-//! back to the last committed newline boundary, and appends one JSON line
-//! opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` followed by `sync_all()`
-//! (`fsync`) so PG backup restore windows can fast-forward reconcile recent
-//! ref moves.
+//! Append-only durability journal (`<cas_root>/refs.journal`) for D6 ref transitions.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -17,11 +9,12 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::store::open_nofollow;
+use crate::store::{open_plain_file, open_plain_with, sync_parent_dir};
 use crate::{CasError, Digest, GitOid, Store};
 
-/// File name of the CAS root ref durability journal.
 pub(crate) const REFS_JOURNAL: &str = "refs.journal";
+const TAIL_SCAN_CHUNK: usize = 8192;
+const LATEST_SEQ_CACHE_MAX_ENTRIES: usize = 512;
 
 /// One committed ref transition recorded in `refs.journal`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +27,7 @@ pub struct JournalEntry {
     pub name: String,
     /// Reference kind (`main`, `branch`, `wip`, `tag`).
     pub kind: String,
-    /// Previous snapshot (`None` when the ref was newly created).
+    /// Previous snapshot (`None` when newly created).
     pub old_snapshot: Option<Digest>,
     /// New snapshot (`sha256:<64 hex>`).
     pub new_snapshot: Digest,
@@ -59,22 +52,15 @@ fn validate_entry(entry: &JournalEntry) -> Result<(), CasError> {
     Ok(())
 }
 
-const TAIL_SCAN_CHUNK: usize = 8192;
-const TAIL_SCAN_CHUNK_U64: u64 = 8192;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TailState {
-    /// File is empty or ends cleanly with `b'\n'`; ready to append at `eof`.
-    Clean { eof: u64 },
-    /// File ends with an unterminated trailing fragment starting at `valid_end`.
-    TornTail { valid_end: u64 },
+fn offset_u64(v: usize) -> io::Result<u64> {
+    u64::try_from(v)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "journal offset overflow"))
 }
 
 fn find_last_committed_end(file: &mut fs::File, file_len: u64) -> io::Result<u64> {
-    let mut buf = [0_u8; TAIL_SCAN_CHUNK];
-    let mut cursor = file_len;
+    let (mut buf, mut cursor) = ([0_u8; TAIL_SCAN_CHUNK], file_len);
     while cursor > 0 {
-        let step_u64 = cursor.min(TAIL_SCAN_CHUNK_U64);
+        let step_u64 = cursor.min(TAIL_SCAN_CHUNK as u64);
         let step = usize::try_from(step_u64).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "journal chunk size overflow")
         })?;
@@ -82,124 +68,31 @@ fn find_last_committed_end(file: &mut fs::File, file_len: u64) -> io::Result<u64
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(&mut buf[..step])?;
         if let Some(rel) = buf[..step].iter().rposition(|&b| b == b'\n') {
-            let rel_u64 = u64::try_from(rel).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "journal offset overflow")
-            })?;
-            return Ok(start + rel_u64 + 1);
+            return Ok(start + offset_u64(rel)? + 1);
         }
         cursor = start;
     }
     Ok(0)
 }
 
-fn inspect_tail(file: &mut fs::File, file_len: u64) -> io::Result<TailState> {
+fn heal_torn_tail_and_seek(file: &mut fs::File, file_len: u64) -> io::Result<()> {
     if file_len == 0 {
-        return Ok(TailState::Clean { eof: 0 });
+        file.seek(SeekFrom::Start(0))?;
+        return Ok(());
     }
     let mut last = [0_u8; 1];
     file.seek(SeekFrom::Start(file_len - 1))?;
     file.read_exact(&mut last)?;
     if last[0] == b'\n' {
-        return Ok(TailState::Clean { eof: file_len });
-    }
-    let valid_end = find_last_committed_end(file, file_len)?;
-    Ok(TailState::TornTail { valid_end })
-}
-
-fn heal_torn_tail_and_seek(file: &mut fs::File, file_len: u64) -> io::Result<()> {
-    match inspect_tail(file, file_len)? {
-        TailState::Clean { eof } => {
-            file.seek(SeekFrom::Start(eof))?;
-        }
-        TailState::TornTail { valid_end } => {
-            file.set_len(valid_end)?;
-            file.sync_all()?;
-            file.seek(SeekFrom::Start(valid_end))?;
-        }
+        file.seek(SeekFrom::Start(file_len))?;
+    } else {
+        let valid_end = find_last_committed_end(file, file_len)?;
+        file.set_len(valid_end)?;
+        file.sync_all()?;
+        file.seek(SeekFrom::Start(valid_end))?;
     }
     Ok(())
 }
-
-/// Crash-safe reader and `flock`-serialized writer (`O_NOFOLLOW`) for `refs.journal`.
-#[derive(Debug, Clone)]
-pub struct RefJournal {
-    path: PathBuf,
-}
-
-impl RefJournal {
-    /// Handle for the journal file at `path`.
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-
-    /// Path to `refs.journal`.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Acquire an exclusive `flock` on `refs.journal`, truncate any
-    /// unterminated torn trailing fragment back to the last committed newline
-    /// boundary (and `sync_all()`), then append one committed entry and
-    /// `sync_all()`.
-    pub fn append(&self, entry: &JournalEntry) -> Result<(), CasError> {
-        validate_entry(entry)?;
-        let mut line = serde_json::to_string(entry)
-            .map_err(|_| CasError::BadFormat("failed to serialize journal entry"))?;
-        line.push('\n');
-
-        let existed = match fs::symlink_metadata(&self.path) {
-            Ok(meta) => {
-                if !meta.is_file() {
-                    return Err(CasError::NotPlain(self.path.clone()));
-                }
-                true
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error.into()),
-        };
-
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&self.path)
-            .map_err(|error| {
-                if error.raw_os_error() == Some(libc::ELOOP) {
-                    CasError::NotPlain(self.path.clone())
-                } else {
-                    error.into()
-                }
-            })?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(CasError::NotPlain(self.path.clone()));
-        }
-        if meta.permissions().mode() & 0o777 != 0o600 {
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-        }
-
-        // Hold exclusive flock across tail inspection, torn-tail truncation, and write
-        // so concurrent writers/readers never interleave with healing or partial lines.
-        file.lock()?;
-        let file_len = file.metadata()?.len();
-        heal_torn_tail_and_seek(&mut file, file_len)?;
-
-        file.write_all(line.as_bytes())?;
-        file.sync_all()?;
-
-        if !existed
-            && let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            open_nofollow(parent)?.sync_all()?;
-        }
-        Ok(())
-    }
-}
-
-const LATEST_SEQ_CACHE_MAX_ENTRIES: usize = 512;
 
 #[derive(Debug, Clone, Copy)]
 struct ValidatedPrefix {
@@ -226,17 +119,11 @@ fn store_latest_seq_cache(path: &Path, entry: ValidatedPrefix) {
 }
 
 fn open_journal_for_read(path: &Path) -> Result<Option<fs::File>, CasError> {
-    let file = match open_nofollow(path) {
+    let file = match open_plain_file(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(CasError::NotPlain(path.to_path_buf()));
-        }
-        Err(error) => return Err(error.into()),
+        Err(e) if e.is_not_found() => return Ok(None),
+        Err(e) => return Err(e),
     };
-    if !file.metadata()?.is_file() {
-        return Err(CasError::NotPlain(path.to_path_buf()));
-    }
     file.lock_shared()?;
     Ok(Some(file))
 }
@@ -246,10 +133,7 @@ fn parse_committed_lines(
     max_seq: &mut u64,
     mut entries: Option<&mut Vec<JournalEntry>>,
 ) -> Result<(), CasError> {
-    for raw_line in committed.split(|&b| b == b'\n') {
-        if raw_line.is_empty() {
-            continue;
-        }
+    for raw_line in committed.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
         let text = std::str::from_utf8(raw_line)
             .map_err(|_| CasError::BadFormat("non-utf8 committed line in refs.journal"))?;
         let entry: JournalEntry = serde_json::from_str(text)
@@ -263,22 +147,70 @@ fn parse_committed_lines(
     Ok(())
 }
 
+/// Crash-safe reader and `flock`-serialized writer (`O_NOFOLLOW`) for `refs.journal`.
+#[derive(Debug, Clone)]
+pub struct RefJournal {
+    path: PathBuf,
+}
+
 impl RefJournal {
-    /// Read all newline-committed entries under a shared `flock`, tolerating an
-    /// incomplete/torn trailing line without losing earlier committed entries.
+    /// Handle for the journal file at `path`.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Path to `refs.journal`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Acquire exclusive `flock`, heal any torn trailing fragment, append one entry, and `fsync`.
+    pub fn append(&self, entry: &JournalEntry) -> Result<(), CasError> {
+        validate_entry(entry)?;
+        let mut line = serde_json::to_string(entry)
+            .map_err(|_| CasError::BadFormat("failed to serialize journal entry"))?;
+        line.push('\n');
+
+        let existed = match fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.is_file() => true,
+            Ok(_) => return Err(CasError::NotPlain(self.path.clone())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let mut file = open_plain_with(&self.path, &opts)?;
+        if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        file.lock()?;
+        let file_len = file.metadata()?.len();
+        heal_torn_tail_and_seek(&mut file, file_len)?;
+        file.write_all(line.as_bytes())?;
+        file.sync_all()?;
+        if !existed {
+            sync_parent_dir(&self.path)?;
+        }
+        Ok(())
+    }
+
+    /// Read all newline-committed entries under a shared `flock`.
     pub fn read_all(&self) -> Result<Vec<JournalEntry>, CasError> {
         let Some(mut file) = open_journal_for_read(&self.path)? else {
             return Ok(Vec::new());
         };
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let Some(last_newline) = bytes.iter().rposition(|&b| b == b'\n') else {
+        let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') else {
             return Ok(Vec::new());
         };
-
-        let mut entries = Vec::new();
-        let mut max_seq = 0_u64;
-        parse_committed_lines(&bytes[..last_newline], &mut max_seq, Some(&mut entries))?;
+        let (mut entries, mut max_seq) = (Vec::new(), 0_u64);
+        parse_committed_lines(&bytes[..last_nl], &mut max_seq, Some(&mut entries))?;
         Ok(entries)
     }
 
@@ -288,16 +220,13 @@ impl RefJournal {
             return Ok(0);
         };
         let meta = file.metadata()?;
-        let file_len = meta.len();
-        let dev = meta.dev();
-        let ino = meta.ino();
-
+        let (file_len, dev, ino) = (meta.len(), meta.dev(), meta.ino());
         let cached = latest_seq_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&self.path)
             .copied()
-            .filter(|entry| entry.dev == dev && entry.ino == ino && file_len >= entry.valid_end);
+            .filter(|e| e.dev == dev && e.ino == ino && file_len >= e.valid_end);
 
         if let Some(entry) = cached {
             if file_len == entry.valid_end {
@@ -305,100 +234,74 @@ impl RefJournal {
             }
             if entry.valid_end > 0 {
                 file.seek(SeekFrom::Start(entry.valid_end - 1))?;
-                let cap = usize::try_from(file_len - (entry.valid_end - 1)).unwrap_or(0);
-                let mut tail = Vec::with_capacity(cap);
+                let mut tail = Vec::with_capacity(
+                    usize::try_from(file_len - (entry.valid_end - 1)).unwrap_or(0),
+                );
                 file.read_to_end(&mut tail)?;
                 if tail.first() == Some(&b'\n') {
-                    let delta = &tail[1..];
-                    let Some(last_newline) = delta.iter().rposition(|&b| b == b'\n') else {
+                    let Some(last_nl) = tail[1..].iter().rposition(|&b| b == b'\n') else {
                         return Ok(entry.max_seq);
                     };
-                    let mut max_seq = entry.max_seq;
-                    parse_committed_lines(&delta[..last_newline], &mut max_seq, None)?;
-                    let rel_u64 = u64::try_from(last_newline).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "journal offset overflow")
-                    })?;
+                    let mut seq = entry.max_seq;
+                    parse_committed_lines(&tail[1..=last_nl], &mut seq, None)?;
                     store_latest_seq_cache(
                         &self.path,
                         ValidatedPrefix {
                             dev,
                             ino,
-                            valid_end: entry.valid_end + rel_u64 + 1,
-                            max_seq,
+                            valid_end: entry.valid_end + offset_u64(last_nl)? + 1,
+                            max_seq: seq,
                         },
                     );
-                    return Ok(max_seq);
+                    return Ok(seq);
                 }
             }
         }
-
-        // First read or unvalidated/replaced prefix: validate from byte 0 so any
-        // corrupt committed line fails closed before entering the prefix cache.
         file.seek(SeekFrom::Start(0))?;
-        let cap = usize::try_from(file_len).unwrap_or(0);
-        let mut bytes = Vec::with_capacity(cap);
+        let mut bytes = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
         file.read_to_end(&mut bytes)?;
-        let Some(last_newline) = bytes.iter().rposition(|&b| b == b'\n') else {
-            store_latest_seq_cache(
-                &self.path,
-                ValidatedPrefix {
-                    dev,
-                    ino,
-                    valid_end: 0,
-                    max_seq: 0,
-                },
-            );
-            return Ok(0);
+        let (valid_end, mut max_seq) = (0_u64, 0_u64);
+        let valid_end = if let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') {
+            parse_committed_lines(&bytes[..last_nl], &mut max_seq, None)?;
+            offset_u64(last_nl)? + 1
+        } else {
+            valid_end
         };
-
-        let mut max_seq = 0_u64;
-        parse_committed_lines(&bytes[..last_newline], &mut max_seq, None)?;
-        let end_u64 = u64::try_from(last_newline)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "journal offset overflow"))?;
         store_latest_seq_cache(
             &self.path,
             ValidatedPrefix {
                 dev,
                 ino,
-                valid_end: end_u64 + 1,
+                valid_end,
                 max_seq,
             },
         );
         Ok(max_seq)
     }
 
-    /// Return entries strictly newer than `pg_latest_seq` (`seq > pg_latest_seq`)
-    /// after validating monotonic `seq` ordering and per-ref fast-forward
-    /// chaining inside the replay window.
+    /// Return strictly fast-forward entries with `seq > pg_latest_seq`.
     pub fn reconcile_entries_after(
         &self,
         pg_latest_seq: u64,
     ) -> Result<Vec<JournalEntry>, CasError> {
         let entries = self.read_all()?;
-        let mut prev_seq = 0_u64;
-        for entry in &entries {
-            if entry.seq <= prev_seq {
-                return Err(CasError::BadFormat("non-monotonic seq in refs.journal"));
-            }
-            prev_seq = entry.seq;
+        if entries.windows(2).any(|w| w[1].seq <= w[0].seq) {
+            return Err(CasError::BadFormat("non-monotonic seq in refs.journal"));
         }
-
         let suffix: Vec<JournalEntry> = entries
             .into_iter()
-            .filter(|entry| entry.seq > pg_latest_seq)
+            .filter(|e| e.seq > pg_latest_seq)
             .collect();
-
         let mut latest_per_ref: BTreeMap<(&str, &str), &Digest> = BTreeMap::new();
         for entry in &suffix {
             let key = (entry.project.as_str(), entry.name.as_str());
-            if let Some(previous_new) = latest_per_ref.get(&key)
-                && entry.old_snapshot.as_ref() != Some(*previous_new)
+            if let Some(prev_new) = latest_per_ref.insert(key, &entry.new_snapshot)
+                && entry.old_snapshot.as_ref() != Some(prev_new)
             {
                 return Err(CasError::BadFormat(
                     "broken fast-forward ref chain in refs.journal",
                 ));
             }
-            latest_per_ref.insert(key, &entry.new_snapshot);
         }
         Ok(suffix)
     }
@@ -420,8 +323,7 @@ impl Store {
         self.ref_journal().append(entry)
     }
 
-    /// Read all committed lines from `<cas_root>/refs.journal` (crash-safe
-    /// against an incomplete trailing line).
+    /// Read all committed lines from `<cas_root>/refs.journal`.
     pub fn read_ref_journal(&self) -> Result<Vec<JournalEntry>, CasError> {
         self.ref_journal().read_all()
     }

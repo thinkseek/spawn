@@ -1,16 +1,4 @@
-//! Zero-hardcoded native agent session auto-discovery & bounded tail reading (`Wave-AR AR-4A`).
-//!
-//! Discovers active session/transcript files for live agent PTYs without hardcoding a
-//! single engine directory layout or reading ambient process environment variables:
-//! - **Tier 1 (`ProcessOpenFd`)**: reflects live `/proc/<pid>/fd/*` open file descriptors
-//!   across the PTY process tree and verifies content with [`sniff_session_metadata`].
-//! - **Tier 2 (`ProcessEnvAndCwd`)**: reads target process `/proc/<pid>/cwd` and
-//!   **allowlisted non-secret path variables only** from `/proc/<pid>/environ`
-//!   (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`,
-//!   `XDG_CONFIG_HOME`, `OPENCODE_HOME`, `GEMINI_CLI_HOME`, `SPAWN_AGY_HOME`, `HOME`)
-//!   and scans bounded nested directories (handling Codex `YYYY/MM/DD/rollout-*.jsonl`,
-//!   Claude `projects/<ws>/<id>.jsonl`, Agy `transcript_full.jsonl`, OpenCode, and generic JSONL).
-//! - **Tier 3 (`DriverHint`)**: bounded scan across caller-supplied candidate roots.
+//! Zero-hardcoded native agent session auto-discovery & bounded tail reading.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -28,36 +16,20 @@ use spawn_core::agent_events::{
 };
 
 use crate::herdr_witness::ProcSnapshot;
+use crate::terminal_support::{boot_time_seconds, clock_ticks_per_second, proc_stat_after_comm};
 
-/// Hard cap on directory traversal depth below any candidate session root.
 const MAX_SCAN_DEPTH: usize = 8;
-
-/// Hard cap on candidate files stat'd/sniffed per discovery invocation.
 const MAX_SCAN_FILES: usize = 400;
-
-/// Soft byte threshold across head lines inspected during schema sniffing.
 const SNIFF_HEAD_BYTES: usize = 256 * 1024;
-
-/// Maximum head non-empty lines inspected during schema sniffing.
 const SNIFF_HEAD_LINES: usize = 48;
-
 /// Hard upper bound (`2 MiB`) for bounded session tail reads.
 pub const MAX_SESSION_READ_BYTES: usize = 2 * 1024 * 1024;
-
-/// Grace slack before process start time for recently touched session logs.
 const START_MTIME_SLACK: Duration = Duration::from_secs(5);
-
-/// TTL for cached positive session file discovery hits (re-stat'd on read).
 const POSITIVE_CACHE_TTL: Duration = Duration::from_secs(15);
-
-/// TTL for cached negative misses on background list polls.
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
-
-/// Hard cap on entries stored in the process discovery cache.
 const MAX_CACHE_ENTRIES: usize = 256;
 
-/// Strict allowlist of non-secret directory environment keys inspected on target processes.
-/// Every other env key (credentials, API keys, DB URLs, tokens) is discarded immediately.
+/// Allowlisted non-secret path env keys inspected from target `/proc/<pid>/environ`.
 const ALLOWED_ENV_DIR_KEYS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
@@ -69,14 +41,11 @@ const ALLOWED_ENV_DIR_KEYS: &[&str] = &[
     "SPAWN_AGY_HOME",
     "HOME",
 ];
-
 const IGNORED_PATH_PREFIXES: &[&str] = &[
     "/dev/", "/proc/", "/sys/", "/usr/", "/lib/", "/lib64/", "/etc/", "/run/",
 ];
-
 const IGNORED_DIR_COMPONENTS: &[&str] =
     &[".git", "node_modules", "target", ".cargo", ".pnpm-store"];
-
 const IGNORED_FILE_NAMES: &[&str] = &[
     "package.json",
     "package-lock.json",
@@ -90,12 +59,6 @@ const IGNORED_FILE_NAMES: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
 ];
-
-#[derive(Debug, Clone)]
-struct CandidateFile {
-    path: PathBuf,
-    mtime: SystemTime,
-}
 
 /// Rich session discovery outcome including explicit diagnostics and file metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,16 +82,13 @@ struct CachedDiscoveryEntry {
 
 static SESSION_CACHE: OnceLock<Mutex<BTreeMap<(u32, u64), CachedDiscoveryEntry>>> = OnceLock::new();
 
-fn session_cache() -> &'static Mutex<BTreeMap<(u32, u64), CachedDiscoveryEntry>> {
-    SESSION_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+fn lock_cache() -> std::sync::MutexGuard<'static, BTreeMap<(u32, u64), CachedDiscoveryEntry>> {
+    SESSION_CACHE
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Cached session discovery keyed by `(leader_pid, starttime_ticks)`, reusing a
-/// pre-captured [`ProcSnapshot`].
-///
-/// Positive attachments stay cached up to 15s (always verifying file presence/size/mtime
-/// via a cheap `symlink_metadata` check); negative misses stay cached up to 5s only when
-/// `allow_negative_cache` is true (used by `/api/agents` list polling).
 #[must_use]
 pub(crate) fn discover_session_cached_in(
     snapshot: &ProcSnapshot,
@@ -162,9 +122,7 @@ fn try_cached_discovery(
     hint_key: Option<&str>,
     allow_negative_cache: bool,
 ) -> Option<SessionDiscoveryOutcome> {
-    let mut cache = session_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = lock_cache();
     let entry = cache.get(&(pid, start_ticks))?.clone();
     if entry.engine_hint.as_deref() != hint_key {
         cache.remove(&(pid, start_ticks));
@@ -172,10 +130,8 @@ fn try_cached_discovery(
     }
     let age = entry.cached_at.elapsed();
     if let Some(att) = entry.outcome.attachment {
-        if age < POSITIVE_CACHE_TTL
-            && let Some(refreshed) = revalidate_cached_attachment(&att)
-        {
-            return Some(refreshed);
+        if age < POSITIVE_CACHE_TTL && regular_nonempty_meta(Path::new(&att.path)).is_some() {
+            return Some(attached_outcome(att));
         }
         cache.remove(&(pid, start_ticks));
         return None;
@@ -187,18 +143,6 @@ fn try_cached_discovery(
     None
 }
 
-fn revalidate_cached_attachment(att: &SessionAttachment) -> Option<SessionDiscoveryOutcome> {
-    let meta = fs::symlink_metadata(&att.path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    let outcome = attached_outcome(att.clone());
-    if outcome.file_bytes == Some(0) {
-        return None;
-    }
-    Some(outcome)
-}
-
 fn store_cached_discovery(
     pid: u32,
     start_ticks: u64,
@@ -208,9 +152,7 @@ fn store_cached_discovery(
     if matches!(outcome.status, SessionDiscoveryStatus::NoLivePid {}) {
         return;
     }
-    let mut cache = session_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = lock_cache();
     let now = Instant::now();
     if cache.len() >= MAX_CACHE_ENTRIES {
         cache.retain(|_, v| {
@@ -223,12 +165,12 @@ fn store_cached_discovery(
         });
     }
     if cache.len() >= MAX_CACHE_ENTRIES
-        && let Some(oldest_key) = cache
+        && let Some(oldest) = cache
             .iter()
             .min_by_key(|(_, v)| v.cached_at)
             .map(|(k, _)| *k)
     {
-        cache.remove(&oldest_key);
+        cache.remove(&oldest);
     }
     cache.insert(
         (pid, start_ticks),
@@ -246,61 +188,50 @@ fn discover_session_in_pids(
     explicit_roots: &[PathBuf],
 ) -> SessionDiscoveryOutcome {
     if pids.is_empty() {
-        if !explicit_roots.is_empty() {
-            return match discover_session_in_roots(
+        return if explicit_roots.is_empty() {
+            empty_outcome(SessionDiscoveryStatus::NoLivePid {})
+        } else {
+            discover_session_in_roots(
                 explicit_roots,
                 None,
                 None,
                 engine_hint,
                 SessionDiscoveryMethod::DriverHint,
-            ) {
-                Some(att) => attached_outcome(att),
-                None => no_match_outcome(explicit_roots.len()),
-            };
-        }
-        return SessionDiscoveryOutcome {
-            attachment: None,
-            status: SessionDiscoveryStatus::NoLivePid {},
-            file_bytes: None,
-            file_mtime_ms: None,
+            )
+            .map_or_else(
+                || {
+                    empty_outcome(SessionDiscoveryStatus::NoMatchingSessionFile {
+                        scanned_roots: explicit_roots.len(),
+                    })
+                },
+                attached_outcome,
+            )
         };
     }
-
     if let Some(open_fd) = discover_via_open_fds(pids, engine_hint) {
         return attached_outcome(open_fd);
     }
-
     let (cwd, env_roots, min_mtime) = collect_proc_context(pids);
-    let mut roots_checked = usize::from(!pids.is_empty()) + env_roots.len();
-    if !env_roots.is_empty()
-        && let Some(found) = discover_session_in_roots(
-            &env_roots,
-            cwd.as_deref(),
-            min_mtime,
-            engine_hint,
+    for (roots, method) in [
+        (
+            env_roots.as_slice(),
             SessionDiscoveryMethod::ProcessEnvAndCwd,
-        )
-    {
-        return attached_outcome(found);
+        ),
+        (explicit_roots, SessionDiscoveryMethod::DriverHint),
+    ] {
+        if !roots.is_empty()
+            && let Some(found) =
+                discover_session_in_roots(roots, cwd.as_deref(), min_mtime, engine_hint, method)
+        {
+            return attached_outcome(found);
+        }
     }
-
-    roots_checked += explicit_roots.len();
-    if !explicit_roots.is_empty()
-        && let Some(found) = discover_session_in_roots(
-            explicit_roots,
-            cwd.as_deref(),
-            min_mtime,
-            engine_hint,
-            SessionDiscoveryMethod::DriverHint,
-        )
-    {
-        return attached_outcome(found);
-    }
-
-    no_match_outcome(roots_checked)
+    empty_outcome(SessionDiscoveryStatus::NoMatchingSessionFile {
+        scanned_roots: 1 + env_roots.len() + explicit_roots.len(),
+    })
 }
 
-/// Scan `roots` (depth <= 5, symlinks skipped) for the best matching session file
+/// Scan `roots` (depth <= 8, symlinks skipped) for the best matching session file
 /// verified by content sniffing (`sniff_session_metadata`).
 #[must_use]
 pub fn discover_session_in_roots(
@@ -318,35 +249,24 @@ pub fn discover_session_in_roots(
         }
         collect_candidate_files(root, 0, &mut seen, &mut files);
     }
-    files.sort_by_key(|b| std::cmp::Reverse(b.mtime));
+    files.sort_by_key(|&(_, mtime)| std::cmp::Reverse(mtime));
 
-    let norm_cwd = target_cwd.map(normalize_lexical);
-    let mut best: Option<(u8, SystemTime, SessionAttachment)> = None;
-
-    for cand in files {
-        if let Some(cutoff) = min_mtime
-            && cand.mtime + START_MTIME_SLACK < cutoff
-        {
+    let norm_cwd = target_cwd.map(canonical_or_owned);
+    let mut best = None;
+    for (path, mtime) in files {
+        if min_mtime.is_some_and(|cutoff| mtime + START_MTIME_SLACK < cutoff) {
             continue;
         }
-        let Some(meta) = sniff_regular_file(&cand.path) else {
+        let Some(meta) = sniff_regular_file(&path) else {
             continue;
         };
         if !format_matches_engine(meta.format, engine_hint) {
             continue;
         }
-        let confidence = classify_confidence(&meta, norm_cwd.as_deref(), engine_hint);
-        let Some(conf) = confidence else {
+        let Some(conf) = classify_confidence(&meta, norm_cwd.as_deref(), engine_hint) else {
             continue;
         };
-        let score = candidate_rank(meta.format, conf, &cand.path);
-        let attachment = attachment_from_meta(&cand.path, meta, method, conf);
-        let replace = best.as_ref().is_none_or(|(best_score, best_time, _)| {
-            (score, cand.mtime) > (*best_score, *best_time)
-        });
-        if replace {
-            best = Some((score, cand.mtime, attachment));
-        }
+        update_best(&mut best, &path, mtime, meta, method, conf);
     }
     best.map(|(_, _, att)| att)
 }
@@ -377,16 +297,15 @@ pub fn read_session_tail_lines(path: &Path, max_bytes: usize) -> Result<Vec<Stri
         .map_err(|err| format!("read session file {}: {err}", path.display()))?;
     let mut text = String::from_utf8_lossy(&buf).into_owned();
     if truncated {
-        if let Some(pos) = text.find('\n') {
-            text.drain(..=pos);
-        } else {
+        let Some(pos) = text.find('\n') else {
             return Ok(Vec::new());
-        }
+        };
+        text.drain(..=pos);
     }
     Ok(text
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect())
 }
@@ -396,8 +315,7 @@ fn discover_via_open_fds(
     engine_hint: Option<&AgentEngine>,
 ) -> Option<SessionAttachment> {
     let mut seen_paths = BTreeSet::new();
-    let mut best: Option<(u8, SystemTime, SessionAttachment)> = None;
-
+    let mut best = None;
     for &pid in pids {
         let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
             continue;
@@ -410,104 +328,69 @@ fn discover_via_open_fds(
             if !seen_paths.insert(target.clone()) || !is_candidate_session_path(&target) {
                 continue;
             }
-            let Ok(file_meta) = fs::symlink_metadata(&target) else {
+            let Some(file_meta) = regular_nonempty_meta(&target) else {
                 continue;
             };
-            if file_meta.file_type().is_symlink() || !file_meta.is_file() || file_meta.len() == 0 {
-                continue;
-            }
             let Some(meta) = sniff_regular_file(&target) else {
                 continue;
             };
             if !format_matches_engine(meta.format, engine_hint) {
                 continue;
             }
-            let mtime = file_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            let score = candidate_rank(meta.format, DiscoveryConfidence::ExactFd, &target);
-            let att = attachment_from_meta(
+            let mtime = file_meta.modified().unwrap_or(UNIX_EPOCH);
+            update_best(
+                &mut best,
                 &target,
+                mtime,
                 meta,
                 SessionDiscoveryMethod::ProcessOpenFd,
                 DiscoveryConfidence::ExactFd,
             );
-            let replace = best
-                .as_ref()
-                .is_none_or(|(best_score, best_t, _)| (score, mtime) > (*best_score, *best_t));
-            if replace {
-                best = Some((score, mtime, att));
-            }
         }
     }
     best.map(|(_, _, att)| att)
 }
 
-fn parse_proc_stat_starttime_ticks(stat_text: &str) -> Option<u64> {
-    let after = stat_text.get(stat_text.rfind(')')? + 1..)?;
-    after.split_whitespace().nth(19)?.parse::<u64>().ok()
-}
-
-fn parse_proc_btime(proc_stat: &str) -> Option<u64> {
-    for line in proc_stat.lines() {
-        if let Some(rest) = line.strip_prefix("btime ") {
-            return rest.trim().parse::<u64>().ok();
-        }
+fn update_best(
+    best: &mut Option<(u8, SystemTime, SessionAttachment)>,
+    path: &Path,
+    mtime: SystemTime,
+    meta: SniffedSessionMeta,
+    method: SessionDiscoveryMethod,
+    conf: DiscoveryConfidence,
+) {
+    let score = candidate_rank(meta.format, conf, path);
+    if best
+        .as_ref()
+        .is_none_or(|(bs, bt, _)| (score, mtime) > (*bs, *bt))
+    {
+        *best = Some((score, mtime, attachment_from_meta(path, meta, method, conf)));
     }
-    None
 }
 
-fn read_linux_clk_tck() -> u64 {
-    static CLK_TCK: OnceLock<u64> = OnceLock::new();
-    *CLK_TCK.get_or_init(|| {
-        let Ok(bytes) = fs::read("/proc/self/auxv") else {
-            return 100;
-        };
-        let word = std::mem::size_of::<usize>();
-        for entry in bytes.chunks_exact(2 * word) {
-            let Ok(k_bytes) = entry[..word].try_into() else {
-                break;
-            };
-            let Ok(v_bytes) = entry[word..].try_into() else {
-                break;
-            };
-            let key = usize::from_ne_bytes(k_bytes);
-            let val = usize::from_ne_bytes(v_bytes);
-            if key == 17 {
-                if let Ok(hz) = u64::try_from(val)
-                    && (1..=10_000).contains(&hz)
-                {
-                    return hz;
-                }
-                break;
-            }
-            if key == 0 {
-                break;
-            }
-        }
-        100
-    })
-}
-
-fn read_linux_btime() -> Option<u64> {
-    static BTIME: OnceLock<Option<u64>> = OnceLock::new();
-    *BTIME.get_or_init(|| {
-        fs::read_to_string("/proc/stat")
-            .ok()
-            .and_then(|s| parse_proc_btime(&s))
-    })
+fn regular_nonempty_meta(path: &Path) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    (!meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0).then_some(meta)
 }
 
 fn read_proc_start_time_and_ticks(pid: u32) -> (Option<SystemTime>, Option<u64>) {
-    let stat_text = fs::read_to_string(format!("/proc/{pid}/stat")).ok();
-    let ticks = stat_text
-        .as_deref()
-        .and_then(parse_proc_stat_starttime_ticks);
-    let btime = read_linux_btime();
-    if let (Some(ticks), Some(btime)) = (ticks, btime) {
-        let hz = read_linux_clk_tck().max(1);
+    let ticks = fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            proc_stat_after_comm(&s)?
+                .split_whitespace()
+                .nth(19)?
+                .parse::<u64>()
+                .ok()
+        });
+    if let (Some(ticks), Some(btime)) = (
+        ticks,
+        boot_time_seconds().and_then(|b| u64::try_from(b).ok()),
+    ) {
+        let hz = clock_ticks_per_second().max(1);
         let secs = btime.saturating_add(ticks / hz);
-        let rem_ticks = ticks % hz;
         let nanos =
-            u32::try_from((u128::from(rem_ticks) * 1_000_000_000) / u128::from(hz)).unwrap_or(0);
+            u32::try_from((u128::from(ticks % hz) * 1_000_000_000) / u128::from(hz)).unwrap_or(0);
         return (Some(UNIX_EPOCH + Duration::new(secs, nanos)), Some(ticks));
     }
     let dir_mtime = fs::symlink_metadata(format!("/proc/{pid}"))
@@ -517,10 +400,9 @@ fn read_proc_start_time_and_ticks(pid: u32) -> (Option<SystemTime>, Option<u64>)
 }
 
 fn collect_proc_context(pids: &[u32]) -> (Option<PathBuf>, Vec<PathBuf>, Option<SystemTime>) {
-    let mut cwd: Option<PathBuf> = None;
-    let mut env_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut cwd = None;
+    let mut env_dirs = BTreeMap::new();
     let mut earliest_start: Option<SystemTime> = None;
-
     for &pid in pids {
         if cwd.is_none()
             && let Ok(link) = fs::read_link(format!("/proc/{pid}/cwd"))
@@ -529,72 +411,53 @@ fn collect_proc_context(pids: &[u32]) -> (Option<PathBuf>, Vec<PathBuf>, Option<
             cwd = Some(link);
         }
         if let Ok(bytes) = fs::read(format!("/proc/{pid}/environ")) {
-            extract_allowlisted_env_dirs(&bytes, &mut env_dirs);
+            for pair in bytes.split(|&b| b == 0) {
+                if let Ok(text) = std::str::from_utf8(pair)
+                    && let Some((key, val)) = text.split_once('=')
+                    && ALLOWED_ENV_DIR_KEYS.contains(&key)
+                {
+                    let path = Path::new(val.trim());
+                    if !val.trim().is_empty() && path.is_absolute() {
+                        env_dirs
+                            .entry(key.to_string())
+                            .or_insert_with(|| path.to_path_buf());
+                    }
+                }
+            }
         }
-        let (started, _) = read_proc_start_time_and_ticks(pid);
-        if let Some(created) = started {
-            earliest_start = Some(match earliest_start {
-                None => created,
-                Some(prev) => prev.min(created),
-            });
-        }
-    }
-
-    let roots = expand_env_candidate_roots(&env_dirs);
-    (cwd, roots, earliest_start)
-}
-
-fn extract_allowlisted_env_dirs(bytes: &[u8], out: &mut BTreeMap<String, PathBuf>) {
-    for pair in bytes.split(|&b| b == 0) {
-        let Ok(text) = std::str::from_utf8(pair) else {
-            continue;
-        };
-        let Some((key, val)) = text.split_once('=') else {
-            continue;
-        };
-        if !ALLOWED_ENV_DIR_KEYS.contains(&key) {
-            continue;
-        }
-        let trimmed = val.trim();
-        let path = Path::new(trimmed);
-        if !trimmed.is_empty() && path.is_absolute() && !out.contains_key(key) {
-            out.insert(key.to_string(), path.to_path_buf());
+        if let (Some(created), _) = read_proc_start_time_and_ticks(pid) {
+            earliest_start = Some(earliest_start.map_or(created, |prev| prev.min(created)));
         }
     }
+    (cwd, expand_env_candidate_roots(&env_dirs), earliest_start)
 }
 
 fn expand_env_candidate_roots(env_dirs: &BTreeMap<String, PathBuf>) -> Vec<PathBuf> {
+    const MAPPINGS: &[(&str, &str)] = &[
+        ("CODEX_HOME", "sessions"),
+        ("CLAUDE_CONFIG_DIR", "projects"),
+        ("SPAWN_AGY_HOME", ""),
+        ("OPENCODE_HOME", ""),
+        ("GEMINI_CLI_HOME", ""),
+        ("XDG_DATA_HOME", "opencode"),
+        ("HOME", ".codex/sessions"),
+        ("HOME", ".claude/projects"),
+        ("HOME", ".gemini/antigravity-cli"),
+        ("HOME", ".t3/userdata/providers/antigravity"),
+        ("HOME", ".local/share/opencode"),
+    ];
     let mut roots = Vec::new();
-    let mut push_existing = |path: PathBuf| {
-        if path.is_dir() && !roots.contains(&path) {
-            roots.push(path);
+    for &(key, sub) in MAPPINGS {
+        if let Some(dir) = env_dirs.get(key) {
+            let path = if sub.is_empty() {
+                dir.clone()
+            } else {
+                dir.join(sub)
+            };
+            if path.is_dir() && !roots.contains(&path) {
+                roots.push(path);
+            }
         }
-    };
-
-    if let Some(dir) = env_dirs.get("CODEX_HOME") {
-        push_existing(dir.join("sessions"));
-    }
-    if let Some(dir) = env_dirs.get("CLAUDE_CONFIG_DIR") {
-        push_existing(dir.join("projects"));
-    }
-    if let Some(dir) = env_dirs.get("SPAWN_AGY_HOME") {
-        push_existing(dir.clone());
-    }
-    if let Some(dir) = env_dirs.get("OPENCODE_HOME") {
-        push_existing(dir.clone());
-    }
-    if let Some(dir) = env_dirs.get("GEMINI_CLI_HOME") {
-        push_existing(dir.clone());
-    }
-    if let Some(xdg_data) = env_dirs.get("XDG_DATA_HOME") {
-        push_existing(xdg_data.join("opencode"));
-    }
-    if let Some(home) = env_dirs.get("HOME") {
-        push_existing(home.join(".codex/sessions"));
-        push_existing(home.join(".claude/projects"));
-        push_existing(home.join(".gemini/antigravity-cli"));
-        push_existing(home.join(".t3/userdata/providers/antigravity"));
-        push_existing(home.join(".local/share/opencode"));
     }
     roots
 }
@@ -603,7 +466,7 @@ fn collect_candidate_files(
     dir: &Path,
     depth: usize,
     seen: &mut BTreeSet<PathBuf>,
-    out: &mut Vec<CandidateFile>,
+    out: &mut Vec<(PathBuf, SystemTime)>,
 ) {
     if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SCAN_FILES {
         return;
@@ -629,22 +492,21 @@ fn collect_candidate_files(
         if meta.file_type().is_symlink() {
             continue;
         }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
         if meta.is_dir() {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if !IGNORED_DIR_COMPONENTS.contains(&name) {
-                subdirs.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), path));
+                subdirs.push((mtime, path));
             }
-            continue;
-        }
-        if !meta.is_file() || meta.len() == 0 {
-            continue;
-        }
-        if is_candidate_session_path(&path) && seen.insert(path.clone()) {
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            out.push(CandidateFile { path, mtime });
+        } else if meta.is_file()
+            && meta.len() > 0
+            && is_candidate_session_path(&path)
+            && seen.insert(path.clone())
+        {
+            out.push((path, mtime));
         }
     }
-    subdirs.sort_by_key(|b| std::cmp::Reverse(b.0));
+    subdirs.sort_by_key(|&(mtime, _)| std::cmp::Reverse(mtime));
     for (_, sub) in subdirs {
         if out.len() >= MAX_SCAN_FILES {
             break;
@@ -656,11 +518,7 @@ fn collect_candidate_files(
 fn prefer_agy_full_sibling(path: &Path) -> PathBuf {
     if path.file_name().and_then(|s| s.to_str()) == Some("transcript.jsonl") {
         let full = path.with_file_name("transcript_full.jsonl");
-        if let Ok(meta) = fs::symlink_metadata(&full)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && meta.len() > 0
-        {
+        if regular_nonempty_meta(&full).is_some() {
             return full;
         }
     }
@@ -672,39 +530,27 @@ fn is_candidate_session_path(path: &Path) -> bool {
         return false;
     }
     let text = path.to_string_lossy();
-    if IGNORED_PATH_PREFIXES
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
+    if IGNORED_PATH_PREFIXES.iter().any(|p| text.starts_with(p))
+        || path.components().any(|c| {
+            matches!(c, std::path::Component::Normal(os)
+                if os.to_str().is_some_and(|n| IGNORED_DIR_COMPONENTS.contains(&n)))
+        })
     {
         return false;
-    }
-    for comp in path.components() {
-        if let std::path::Component::Normal(os) = comp
-            && let Some(name) = os.to_str()
-            && IGNORED_DIR_COMPONENTS.contains(&name)
-        {
-            return false;
-        }
     }
     let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    if IGNORED_FILE_NAMES.contains(&file_name) {
-        return false;
-    }
-    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("json")
+    !IGNORED_FILE_NAMES.contains(&file_name)
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl") || e.eq_ignore_ascii_case("json"))
 }
 
 fn sniff_regular_file(path: &Path) -> Option<SniffedSessionMeta> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
-        return None;
-    }
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file.take((SNIFF_HEAD_BYTES * 2) as u64));
+    let _ = regular_nonempty_meta(path)?;
+    let mut reader = BufReader::new(File::open(path).ok()?.take((SNIFF_HEAD_BYTES * 2) as u64));
     let mut owned_lines = Vec::new();
     let mut bytes_read = 0usize;
     while owned_lines.len() < SNIFF_HEAD_LINES && bytes_read < SNIFF_HEAD_BYTES {
@@ -745,35 +591,24 @@ fn extract_session_id_from_path(path: &Path, format: SessionFileFormat) -> Optio
                     _ => None,
                 })
                 .collect();
-            for window in comps.windows(3) {
-                if window[0] == "brain"
-                    && window[2] == ".system_generated"
-                    && is_safe_session_token(window[1])
-                {
-                    return Some(window[1].to_string());
-                }
-            }
-            None
+            comps.windows(3).find_map(|w| {
+                (w[0] == "brain" && w[2] == ".system_generated" && is_safe_session_token(w[1]))
+                    .then(|| w[1].to_string())
+            })
         }
         SessionFileFormat::ClaudeJsonl => {
             let stem = path.file_stem()?.to_str()?;
             is_safe_session_token(stem).then(|| stem.to_string())
         }
         SessionFileFormat::CodexRolloutJsonl => {
-            let file_name = path.file_name()?.to_str()?;
-            let stem = path.file_stem()?.to_str()?;
-            if let Some(after) = stem.strip_prefix("rollout-") {
-                let bytes = after.as_bytes();
-                if bytes.len() > 20 && bytes[10] == b'T' && bytes[19] == b'-' {
-                    let cand = &after[20..];
-                    return (is_safe_session_token(cand)
-                        && spawn_core::driver_codex::is_codex_rollout_filename(file_name, cand))
-                    .then(|| cand.to_string());
-                }
-            }
-            (is_safe_session_token(stem)
-                && spawn_core::driver_codex::is_codex_rollout_filename(file_name, stem))
-            .then(|| stem.to_string())
+            let (file_name, stem) = (path.file_name()?.to_str()?, path.file_stem()?.to_str()?);
+            let cand = stem
+                .strip_prefix("rollout-")
+                .filter(|a| a.len() > 20 && a.as_bytes()[10] == b'T' && a.as_bytes()[19] == b'-')
+                .map_or(stem, |a| &a[20..]);
+            (is_safe_session_token(cand)
+                && spawn_core::driver_codex::is_codex_rollout_filename(file_name, cand))
+            .then(|| cand.to_string())
         }
         SessionFileFormat::OpenCodeJsonl | SessionFileFormat::GenericJsonl => None,
     }
@@ -781,9 +616,9 @@ fn extract_session_id_from_path(path: &Path, format: SessionFileFormat) -> Optio
 
 fn attached_outcome(att: SessionAttachment) -> SessionDiscoveryOutcome {
     let (file_bytes, file_mtime_ms) = match fs::symlink_metadata(&att.path) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => (
-            Some(meta.len()),
-            meta.modified()
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => (
+            Some(m.len()),
+            m.modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .and_then(|d| i64::try_from(d.as_millis()).ok()),
@@ -802,49 +637,34 @@ fn attached_outcome(att: SessionAttachment) -> SessionDiscoveryOutcome {
     }
 }
 
-const fn no_match_outcome(scanned_roots: usize) -> SessionDiscoveryOutcome {
+const fn empty_outcome(status: SessionDiscoveryStatus) -> SessionDiscoveryOutcome {
     SessionDiscoveryOutcome {
         attachment: None,
-        status: SessionDiscoveryStatus::NoMatchingSessionFile { scanned_roots },
+        status,
         file_bytes: None,
         file_mtime_ms: None,
     }
 }
 
 fn format_matches_engine(format: SessionFileFormat, engine: Option<&AgentEngine>) -> bool {
-    match engine {
-        None | Some(AgentEngine::Generic { .. }) => true,
-        Some(AgentEngine::Claude {}) => {
-            matches!(
-                format,
-                SessionFileFormat::ClaudeJsonl | SessionFileFormat::GenericJsonl
+    matches!(
+        (engine, format),
+        (None | Some(AgentEngine::Generic { .. }), _)
+            | (_, SessionFileFormat::GenericJsonl)
+            | (Some(AgentEngine::Claude {}), SessionFileFormat::ClaudeJsonl)
+            | (
+                Some(AgentEngine::Codex {}),
+                SessionFileFormat::CodexRolloutJsonl
             )
-        }
-        Some(AgentEngine::Codex {}) => {
-            matches!(
-                format,
-                SessionFileFormat::CodexRolloutJsonl | SessionFileFormat::GenericJsonl
+            | (
+                Some(AgentEngine::Agy {} | AgentEngine::Gemini {}),
+                SessionFileFormat::AgyFullJsonl
             )
-        }
-        Some(AgentEngine::Agy {}) => {
-            matches!(
-                format,
-                SessionFileFormat::AgyFullJsonl | SessionFileFormat::GenericJsonl
+            | (
+                Some(AgentEngine::OpenCode {}),
+                SessionFileFormat::OpenCodeJsonl
             )
-        }
-        Some(AgentEngine::OpenCode {}) => {
-            matches!(
-                format,
-                SessionFileFormat::OpenCodeJsonl | SessionFileFormat::GenericJsonl
-            )
-        }
-        Some(AgentEngine::Gemini {}) => {
-            matches!(
-                format,
-                SessionFileFormat::AgyFullJsonl | SessionFileFormat::GenericJsonl
-            )
-        }
-    }
+    )
 }
 
 fn classify_confidence(
@@ -853,37 +673,28 @@ fn classify_confidence(
     engine_hint: Option<&AgentEngine>,
 ) -> Option<DiscoveryConfidence> {
     if let (Some(want_cwd), Some(got_cwd)) = (norm_cwd, meta.cwd.as_deref()) {
-        let got_norm = normalize_lexical(Path::new(got_cwd));
-        if got_norm == want_cwd {
-            return Some(DiscoveryConfidence::MatchedMetadata);
-        }
-        return None;
+        return (canonical_or_owned(Path::new(got_cwd)) == want_cwd)
+            .then_some(DiscoveryConfidence::MatchedMetadata);
     }
-    if engine_hint.is_some() && meta.format != SessionFileFormat::GenericJsonl {
-        return Some(DiscoveryConfidence::HeuristicRecent);
-    }
-    if meta.native_session_id.is_some() {
-        return Some(DiscoveryConfidence::HeuristicRecent);
-    }
-    None
+    ((engine_hint.is_some() && meta.format != SessionFileFormat::GenericJsonl)
+        || meta.native_session_id.is_some())
+    .then_some(DiscoveryConfidence::HeuristicRecent)
 }
 
 fn candidate_rank(format: SessionFileFormat, confidence: DiscoveryConfidence, path: &Path) -> u8 {
-    let conf_score = match confidence {
+    let conf = match confidence {
         DiscoveryConfidence::ExactFd => 60,
         DiscoveryConfidence::MatchedMetadata => 40,
         DiscoveryConfidence::HeuristicRecent => 20,
     };
-    let fmt_score = match format {
-        SessionFileFormat::GenericJsonl => 2,
-        _ => 10,
-    };
-    let full_bonus = if path.file_name().and_then(|s| s.to_str()) == Some("transcript_full.jsonl") {
-        5
+    let fmt = if format == SessionFileFormat::GenericJsonl {
+        2
     } else {
-        0
+        10
     };
-    conf_score + fmt_score + full_bonus
+    let full =
+        u8::from(path.file_name().and_then(|s| s.to_str()) == Some("transcript_full.jsonl")) * 5;
+    conf + fmt + full
 }
 
 fn attachment_from_meta(
@@ -892,7 +703,7 @@ fn attachment_from_meta(
     method: SessionDiscoveryMethod,
     confidence: DiscoveryConfidence,
 ) -> SessionAttachment {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = canonical_or_owned(path);
     let native_session_id = meta
         .native_session_id
         .or_else(|| extract_session_id_from_path(&canonical, meta.format));
@@ -906,6 +717,6 @@ fn attachment_from_meta(
     }
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+fn canonical_or_owned(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

@@ -1,11 +1,4 @@
-//! Wire contract for the persistent node-to-gateway terminal bridge
-//! (`GET /node/v1/terminal-bridge` and loopback `/internal/v1/terminals*`).
-//!
-//! All control frames are strict JSON without duplicate keys, floats, or NUL
-//! bytes so [`crate::json::parse`] validates every frame on both sides. Live
-//! `herdr-core` attach output and flow-control frames ride on compact binary
-//! WebSocket frames (`[ver=1][id_len][stream_id][wire_type][payload]`) without
-//! base64 overhead or UTF-8 truncation of partial ANSI escape sequences.
+//! Wire contract for the node-to-gateway terminal bridge (`GET /node/v1/terminal-bridge`).
 
 use std::collections::BTreeMap;
 
@@ -20,73 +13,49 @@ use crate::{Error, PublicKey, json};
 
 /// WebSocket subprotocol negotiated on `GET /node/v1/terminal-bridge`.
 pub const BRIDGE_WS_SUBPROTOCOL: &str = "spawn-node-bridge.v1";
-
-/// Response header carrying the gateway Unix millisecond timestamp signed on
-/// HTTP `101 Switching Protocols` upgrades (where no JSON response body exists).
+/// Signed timestamp header carried on HTTP `101 Switching Protocols` upgrades.
 pub const HEADER_SERVER_TIME_MS: &str = "Spawn-Server-Time-Ms";
-
 /// Loopback upgrade subprotocol negotiated on `/internal/v1/terminals/<node>/<local>/attach`.
 pub const ADMIN_RELAY_SUBPROTOCOL: &str = "spawn-herdr-relay.v1";
-
 /// Validity window in seconds for a cached terminal inventory pushed by a node.
 pub const INVENTORY_TTL_SECS: u64 = 15;
-
-/// Maximum number of terminals permitted in one inventory push frame.
+/// Maximum terminals permitted in one inventory push frame.
 pub const MAX_TERMINALS_PER_PUSH: usize = 256;
-
-/// Maximum decoded WebSocket frame payload accepted on the bridge (256 KiB).
+/// Maximum WebSocket frame payload accepted on the bridge (256 KiB).
 pub const MAX_BRIDGE_WS_PAYLOAD: usize = 256 * 1024;
-
-/// Maximum length in ASCII bytes for an attach stream identifier.
+/// Maximum ASCII byte length for an attach stream identifier.
 pub const MAX_STREAM_ID_LEN: usize = 64;
-
-/// Maximum captured styled VT payload carried inside a single [`RemoteRawSnapshot`].
+/// Maximum styled/plain snapshot payload inside a [`RemoteRawSnapshot`].
 pub const MAX_SNAPSHOT_VT_BYTES: usize = 192 * 1024;
-
 /// Binary WebSocket bridge frame format version.
 pub const BINARY_FRAME_VERSION: u8 = 1;
-
-/// `herdr-core` wire frame type for raw PTY output bytes.
+/// `herdr-core` wire frame type for raw PTY output/input bytes.
 pub const WIRE_DATA: u8 = 0;
-
-/// `herdr-core` wire frame type for consumer byte-credit grants (`u32` LE).
+/// `herdr-core` wire frame type for byte-credit grants (`u32` LE).
 pub const WIRE_CREDIT: u8 = 1;
-
 /// `herdr-core` wire frame type for orderly channel close.
 pub const WIRE_CLOSE: u8 = 2;
-
-/// `herdr-core` wire frame type for passive PTY resize notifications (`cols: u16le, rows: u16le`).
+/// `herdr-core` wire frame type for PTY resize (`cols: u16le, rows: u16le`).
 pub const WIRE_RESIZE: u8 = 3;
-
-/// `BridgeAttachOpen.mode` value for a passive observe-only attachment
-/// (the default when the field is absent, matching every older client).
+/// `BridgeAttachOpen.mode` value for passive observe-only attachment.
 pub const ATTACH_MODE_OBSERVE: &str = "observe";
-
-/// `BridgeAttachOpen.mode` value for a bidirectional native interactive
-/// attachment: the gateway forwards client `WIRE_DATA` (raw stdin) and
-/// `WIRE_RESIZE` frames to the node on the same binary bridge channel.
+/// `BridgeAttachOpen.mode` value for bidirectional interactive attachment.
 pub const ATTACH_MODE_INTERACTIVE: &str = "interactive";
-
-/// Maximum raw stdin bytes accepted in one interactive client→node
-/// `WIRE_DATA` frame (the browser JSON `input.data` field is bounded to the
-/// same 64 KiB UTF-8 limit).
+/// Maximum raw stdin bytes in one interactive client→node `WIRE_DATA` frame.
 pub const MAX_ATTACH_INPUT_PAYLOAD: usize = 64 * 1024;
 
-/// Typed mode of one attach stream, mirroring the optional string field on
-/// [`BridgeAttachOpen`] and the loopback `/internal/v1/terminals/.../attach`
-/// `mode` query parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Typed mode of one attach stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BridgeAttachMode {
-    /// Passive `terminal.attach(observe: true)`: output/credit/close only;
-    /// upstream `WIRE_DATA`/`WIRE_RESIZE` are refused.
+    /// Passive observe-only attach (default).
+    #[default]
     Observe,
-    /// Native bidirectional `terminal.attach(observe: false)`: raw stdin and
-    /// grid resizes flow both ways exactly like a `ttyd` session.
+    /// Bidirectional interactive attach.
     Interactive,
 }
 
 impl BridgeAttachMode {
-    /// The exact wire/query string for this mode.
+    /// Exact wire/query string for this mode.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -95,7 +64,7 @@ impl BridgeAttachMode {
         }
     }
 
-    /// Parses the strict wire vocabulary; `None` for any other value.
+    /// Parse the strict wire vocabulary.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             ATTACH_MODE_OBSERVE => Some(Self::Observe),
@@ -111,16 +80,6 @@ impl BridgeAttachMode {
     }
 }
 
-impl Default for BridgeAttachMode {
-    /// The wire default is observe-only for backward compatibility.
-    fn default() -> Self {
-        Self::Observe
-    }
-}
-
-/// Returns `true` when `value` is a safe ASCII identifier matching
-/// `^[A-Za-z0-9][A-Za-z0-9._-]*$` with no `".."` path traversal and length at
-/// most `max_len`.
 fn is_safe_ident(value: &str, max_len: usize) -> bool {
     if value.is_empty() || value.len() > max_len || value.contains("..") {
         return false;
@@ -132,33 +91,55 @@ fn is_safe_ident(value: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Validates a node-local terminal address (no `/`, `\`, `..`, NUL, or control bytes).
+/// Validate a node-local terminal address.
 pub fn is_safe_local_terminal(value: &str) -> bool {
     is_safe_ident(value, 128)
 }
 
-/// Validates a canonical node name before `<node>/<local>` composition.
+/// Validate a canonical node name before `<node>/<local>` composition.
 pub fn is_safe_node_name(value: &str) -> bool {
     is_safe_ident(value, 128)
 }
 
-/// Validates a bridge attach stream identifier.
+/// Validate a bridge attach stream identifier.
 pub fn is_safe_stream_id(value: &str) -> bool {
     is_safe_ident(value, MAX_STREAM_ID_LEN)
 }
 
-/// Returns `true` if `value` contains an ASCII NUL byte.
+/// Return `true` if `value` contains an ASCII NUL byte.
 pub fn has_nul(value: &str) -> bool {
     value.as_bytes().contains(&0)
+}
+
+fn any_opt_nul(fields: &[Option<&str>]) -> bool {
+    fields.iter().flatten().any(|s| has_nul(s))
+}
+
+fn validate_response_pair<T>(
+    id: &str,
+    id_err: &'static str,
+    ok: Option<&T>,
+    err: Option<&BridgeRpcError>,
+    both_err: &'static str,
+    validate_ok: impl FnOnce(&T) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if !is_safe_stream_id(id) {
+        return Err(Error::Body(id_err));
+    }
+    match (ok, err) {
+        (Some(val), None) => validate_ok(val),
+        (None, Some(e)) => e.validate(),
+        _ => Err(Error::Body(both_err)),
+    }
 }
 
 /// Caller visibility enforced before touching external terminals on a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgeScope {
-    /// Only terminals bearing Spawn ownership labels may be observed or inspected.
+    /// Only Spawn-managed terminals.
     SpawnManagedOnly,
-    /// Both Spawn-managed and external user terminals may be observed or inspected.
+    /// Both Spawn-managed and external user terminals.
     All,
 }
 
@@ -166,7 +147,7 @@ pub enum BridgeScope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeOscStatus {
-    /// Reported agent activity state word (`idle`, `working`, `blocked`, ...).
+    /// Agent activity state word.
     pub state: String,
     /// Optional structured wait/notification kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,59 +167,43 @@ pub struct BridgeOscStatus {
 }
 
 impl BridgeOscStatus {
-    /// Rejects embedded NUL bytes and out-of-range progress percentages.
+    /// Reject embedded NUL bytes and out-of-range progress percentages.
     pub fn validate(&self) -> Result<(), Error> {
-        if has_nul(&self.state)
-            || self.kind.as_deref().is_some_and(has_nul)
-            || has_nul(&self.app)
-            || has_nul(&self.title)
-            || has_nul(&self.msg)
-            || self.progress.is_some_and(|pct| pct > 100)
-        {
-            return Err(Error::Body("invalid osc_status field"));
-        }
-        Ok(())
+        crate::ensure_body(
+            !any_opt_nul(&[
+                Some(&self.state),
+                self.kind.as_deref(),
+                Some(&self.app),
+                Some(&self.title),
+                Some(&self.msg),
+            ]) && self.progress.is_none_or(|pct| pct <= 100),
+            "invalid osc_status field",
+        )
     }
 
-    /// Converts this bridge status into the raw JSON shape accepted by
-    /// `herdr-witness` `OscStatus::from_json`.
+    /// Convert to the raw JSON shape accepted by `herdr-witness` `OscStatus::from_json`.
     pub fn to_json_value(&self) -> serde_json::Value {
-        let mut map = serde_json::Map::new();
-        map.insert("state".to_string(), serde_json::json!(self.state));
-        if let Some(kind) = &self.kind {
-            map.insert("kind".to_string(), serde_json::json!(kind));
+        let mut val = serde_json::to_value(self).unwrap_or_default();
+        if let Some(map) = val.as_object_mut() {
+            map.retain(|_, v| v.as_str() != Some(""));
+            map.insert("state".into(), serde_json::json!(self.state));
         }
-        if let Some(progress) = self.progress {
-            map.insert("progress".to_string(), serde_json::json!(progress));
-        }
-        if !self.app.is_empty() {
-            map.insert("app".to_string(), serde_json::json!(self.app));
-        }
-        if !self.title.is_empty() {
-            map.insert("title".to_string(), serde_json::json!(self.title));
-        }
-        if !self.msg.is_empty() {
-            map.insert("msg".to_string(), serde_json::json!(self.msg));
-        }
-        serde_json::Value::Object(map)
+        val
     }
 }
 
 /// Summary of one `herdr-core` terminal hosted on a remote node.
-///
-/// The node pushes unprefixed `local` terminal names; the gateway and control
-/// plane authoritatively stamp canonical `<node_name>/<local>` addresses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeTerminalSummary {
-    /// Node-local Herdr terminal address (`t1`, `spawn-dev-1`, ...).
+    /// Node-local terminal address.
     pub local: String,
-    /// Optional human-assigned Herdr terminal name.
+    /// Optional human-assigned terminal name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Spawn-managed vs external terminal origin derived from labels.
+    /// Spawn-managed vs external terminal origin.
     pub origin: TerminalOrigin,
-    /// Current live vs exited execution state.
+    /// Live vs exited state.
     pub state: TerminalLiveState,
     /// Terminal working directory.
     #[serde(default)]
@@ -249,50 +214,50 @@ pub struct NodeTerminalSummary {
     /// Original launch argv.
     #[serde(default)]
     pub argv: Vec<String>,
-    /// Arbitrary metadata labels carried by the terminal.
+    /// Arbitrary metadata labels.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
-    /// Terminal width in columns.
+    /// Width in columns.
     pub cols: u16,
-    /// Terminal height in rows.
+    /// Height in rows.
     pub rows: u16,
-    /// Detected agent runtime name (`claude`, `codex`, `agy`, ...).
+    /// Detected agent runtime name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     /// Observed coarse agent activity status.
     pub agent_status: AgentStatus,
-    /// Discovered native session attachment when available.
+    /// Discovered native session attachment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionAttachment>,
-    /// Host-observed process tree, memory, and session discovery telemetry.
+    /// Host-observed process tree, memory, and session telemetry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<TerminalTelemetrySummary>,
-    /// Monotonic turn counter tracked by `herdr-core`.
+    /// Monotonic turn counter.
     #[serde(default)]
     pub turn: u64,
-    /// Whether `keep` keeps the shell open after exit.
+    /// Whether shell stays open after exit.
     #[serde(default)]
     pub keep: bool,
 }
 
 impl NodeTerminalSummary {
-    /// Validates structural bounds and safe naming before indexing into cache.
+    /// Validate identifier safety and NUL absence.
     pub fn validate(&self) -> Result<(), Error> {
-        if !is_safe_local_terminal(&self.local)
-            || self.name.as_deref().is_some_and(has_nul)
-            || has_nul(&self.cwd)
-            || has_nul(&self.title)
-            || self.argv.iter().any(|arg| has_nul(arg))
-            || self.labels.iter().any(|(k, v)| has_nul(k) || has_nul(v))
-            || self.agent.as_deref().is_some_and(has_nul)
-        {
-            return Err(Error::Body("invalid terminal summary field"));
-        }
-        Ok(())
+        crate::ensure_body(
+            is_safe_local_terminal(&self.local)
+                && !any_opt_nul(&[
+                    self.name.as_deref(),
+                    Some(&self.cwd),
+                    Some(&self.title),
+                    self.agent.as_deref(),
+                ])
+                && !self.argv.iter().any(|a| has_nul(a))
+                && !self.labels.iter().any(|(k, v)| has_nul(k) || has_nul(v)),
+            "invalid terminal summary field",
+        )
     }
 
-    /// Stamps the gateway-verified `node_name` onto this summary to produce a
-    /// canonical [`DiscoveredTerminal`].
+    /// Stamp gateway-verified `node_name` to produce a [`DiscoveredTerminal`].
     pub fn to_discovered(&self, node_name: &str) -> DiscoveredTerminal {
         DiscoveredTerminal {
             address: format!("{node_name}/{}", self.local),
@@ -320,22 +285,22 @@ impl NodeTerminalSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalInventoryPush {
-    /// Per-connection monotonically increasing inventory sequence number.
+    /// Monotonic per-connection inventory sequence number.
     pub seq: u64,
-    /// Full set of active/retained terminals currently hosted by the node.
+    /// Active/retained terminals currently hosted by the node.
     pub terminals: Vec<NodeTerminalSummary>,
 }
 
 impl TerminalInventoryPush {
-    /// Enforces collection cap and per-terminal name/NUL invariants.
+    /// Enforce collection cap and per-terminal invariants.
     pub fn validate(&self) -> Result<(), Error> {
-        if self.terminals.len() > MAX_TERMINALS_PER_PUSH {
-            return Err(Error::Body("terminal inventory exceeds cap"));
-        }
-        for terminal in &self.terminals {
-            terminal.validate()?;
-        }
-        Ok(())
+        crate::ensure_body(
+            self.terminals.len() <= MAX_TERMINALS_PER_PUSH,
+            "terminal inventory exceeds cap",
+        )?;
+        self.terminals
+            .iter()
+            .try_for_each(NodeTerminalSummary::validate)
     }
 }
 
@@ -343,21 +308,21 @@ impl TerminalInventoryPush {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeSnapshotRequest {
-    /// Correlation identifier unique among concurrent in-flight requests.
+    /// Correlation identifier.
     pub id: String,
     /// Safe node-local terminal name.
     pub local: String,
-    /// Caller scope checked on the node before reading screen contents.
+    /// Caller visibility scope.
     pub scope: BridgeScope,
 }
 
 impl BridgeSnapshotRequest {
-    /// Validates identifiers and terminal name.
+    /// Validate identifiers.
     pub fn validate(&self) -> Result<(), Error> {
-        if !is_safe_stream_id(&self.id) || !is_safe_local_terminal(&self.local) {
-            return Err(Error::Body("invalid snapshot request identifier"));
-        }
-        Ok(())
+        crate::ensure_body(
+            is_safe_stream_id(&self.id) && is_safe_local_terminal(&self.local),
+            "invalid snapshot request identifier",
+        )
     }
 }
 
@@ -365,84 +330,80 @@ const fn default_agent_status() -> AgentStatus {
     AgentStatus::Unknown
 }
 
-/// Raw snapshot material captured on the node and converted by `spawn-serve`
-/// into an authenticated [`spawn_core::tui::TuiSnapshot`].
+/// Raw snapshot material captured on the node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteRawSnapshot {
     /// Safe node-local terminal name.
     pub local: String,
-    /// Terminal ownership classification from `herdr-core` labels.
+    /// Terminal ownership classification.
     pub origin: TerminalOrigin,
-    /// Live vs exited state from `terminal.get`.
+    /// Live vs exited state.
     pub state: TerminalLiveState,
-    /// Terminal width in columns.
+    /// Width in columns.
     pub cols: u16,
-    /// Terminal height in rows.
+    /// Height in rows.
     pub rows: u16,
     /// Optional window / OSC title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Framed `first_paint` styled VT bytes when the terminal is live.
+    /// Framed `first_paint` styled VT bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_vt: Option<String>,
-    /// Plain text captured from `terminal.read` when styled VT is unavailable.
+    /// Plain text captured from `terminal.read`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_text: Option<String>,
-    /// Source mode reported by `terminal.read` (`visible`, `scrollback`, ...).
+    /// Source mode reported by `terminal.read`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub how: Option<String>,
     /// Whether `terminal.read` included the complete requested range.
     #[serde(default)]
     pub complete: bool,
-    /// Optional truncation reason from `terminal.read`.
+    /// Optional truncation reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
-    /// Structured OSC 7501 status emitted by the foreground agent, if present.
+    /// Optional structured OSC 7501 status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub osc_status: Option<BridgeOscStatus>,
-    /// Node-detected agent engine name (including host `/proc` detection).
+    /// Node-detected agent engine name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     /// Fallback observed coarse agent status.
     #[serde(default = "default_agent_status")]
     pub agent_status: AgentStatus,
-    /// Monotonic turn counter tracked by `herdr-core`.
+    /// Monotonic turn counter.
     #[serde(default)]
     pub turn: u64,
 }
 
 impl RemoteRawSnapshot {
-    /// Validates payload sizes, identifier safety, and optional NUL absence.
+    /// Validate payload sizes, identifier safety, and optional NUL absence.
     pub fn validate(&self) -> Result<(), Error> {
-        if !is_safe_local_terminal(&self.local)
-            || self.title.as_deref().is_some_and(has_nul)
-            || self
-                .raw_vt
-                .as_ref()
-                .is_some_and(|vt| vt.len() > MAX_SNAPSHOT_VT_BYTES)
-            || self
-                .raw_text
-                .as_ref()
-                .is_some_and(|txt| txt.len() > MAX_SNAPSHOT_VT_BYTES)
-            || self.how.as_deref().is_some_and(has_nul)
-            || self.why.as_deref().is_some_and(has_nul)
-            || self.agent.as_deref().is_some_and(has_nul)
-        {
-            return Err(Error::Body("invalid remote snapshot field"));
-        }
-        if let Some(osc) = &self.osc_status {
-            osc.validate()?;
-        }
-        Ok(())
+        crate::ensure_body(
+            is_safe_local_terminal(&self.local)
+                && !any_opt_nul(&[
+                    self.title.as_deref(),
+                    self.how.as_deref(),
+                    self.why.as_deref(),
+                    self.agent.as_deref(),
+                ])
+                && self
+                    .raw_vt
+                    .as_ref()
+                    .is_none_or(|v| v.len() <= MAX_SNAPSHOT_VT_BYTES)
+                && self
+                    .raw_text
+                    .as_ref()
+                    .is_none_or(|t| t.len() <= MAX_SNAPSHOT_VT_BYTES),
+            "invalid remote snapshot field",
+        )?;
+        self.osc_status
+            .as_ref()
+            .map_or(Ok(()), BridgeOscStatus::validate)
     }
 }
 
 /// Typed, allowlisted `herdr-core` action RPCs permitted across the bridge.
-///
-/// No free-form method strings or floating-point parameters cross the wire:
-/// the node translates millisecond durations to `herdr-core` RPC parameters
-/// locally.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BridgeRpcCommand {
@@ -454,17 +415,17 @@ pub enum BridgeRpcCommand {
         /// Bypass busy checks when `true`.
         #[serde(default)]
         force: bool,
-        /// Conditional delivery precondition (`idle`, ...).
+        /// Conditional delivery precondition.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         only_if: Option<String>,
-        /// Optional settle wait timeout in milliseconds (`wait: true`).
+        /// Optional settle wait timeout in milliseconds.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_timeout_ms: Option<u64>,
     },
-    /// Deliver validated VT key chords in a single `terminal.keys` RPC.
+    /// Deliver validated VT key chords via `terminal.keys`.
     #[serde(rename = "terminal.keys")]
     Keys {
-        /// Herdr key chord specs (`ctrl+c`, `Enter`, ...).
+        /// Key chord specs.
         keys: Vec<String>,
     },
     /// Interrupt the foreground program via `terminal.interrupt`.
@@ -477,10 +438,10 @@ pub enum BridgeRpcCommand {
     /// Event-driven wait via `terminal.wait`.
     #[serde(rename = "terminal.wait")]
     Wait {
-        /// Previously observed turn counter enabling a fast-path check via `terminal.get`.
+        /// Previously observed turn counter.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_turn: Option<u64>,
-        /// Optional substring matcher passed to `terminal.wait`.
+        /// Optional substring matcher.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_contains: Option<String>,
         /// Maximum wait duration in milliseconds.
@@ -489,45 +450,29 @@ pub enum BridgeRpcCommand {
 }
 
 impl BridgeRpcCommand {
-    /// Returns the exact `herdr-core` JSON-RPC method name for this command.
-    pub const fn method_name(&self) -> &'static str {
-        match self {
-            Self::Send { .. } => "terminal.send",
-            Self::Keys { .. } => "terminal.keys",
-            Self::Interrupt { .. } => "terminal.interrupt",
-            Self::Wait { .. } => "terminal.wait",
-        }
-    }
-
-    /// Validates command bounds and NUL safety.
+    /// Validate command bounds and NUL safety.
     pub fn validate(&self) -> Result<(), Error> {
         match self {
-            Self::Send { text, only_if, .. } => {
+            Self::Send { text, only_if, .. }
                 if text.len() > 64 * 1024
-                    || has_nul(text)
-                    || only_if.as_deref().is_some_and(has_nul)
-                {
-                    return Err(Error::Body("invalid terminal.send command"));
-                }
+                    || any_opt_nul(&[Some(text.as_str()), only_if.as_deref()]) =>
+            {
+                Err(Error::Body("invalid terminal.send command"))
             }
-            Self::Keys { keys } => {
+            Self::Keys { keys }
                 if keys.is_empty()
                     || keys.len() > 64
-                    || keys.iter().any(|k| k.is_empty() || has_nul(k))
-                {
-                    return Err(Error::Body("invalid terminal.keys command"));
-                }
+                    || keys.iter().any(|k| k.is_empty() || has_nul(k)) =>
+            {
+                Err(Error::Body("invalid terminal.keys command"))
             }
-            Self::Interrupt { .. } => {}
             Self::Wait {
                 output_contains, ..
-            } => {
-                if output_contains.as_deref().is_some_and(has_nul) {
-                    return Err(Error::Body("invalid terminal.wait command"));
-                }
+            } if output_contains.as_deref().is_some_and(has_nul) => {
+                Err(Error::Body("invalid terminal.wait command"))
             }
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -535,39 +480,39 @@ impl BridgeRpcCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeRpcRequest {
-    /// Correlation identifier unique among concurrent in-flight requests.
+    /// Correlation identifier.
     pub id: String,
     /// Safe node-local terminal name.
     pub local: String,
-    /// Caller visibility enforced before executing the RPC.
+    /// Caller visibility scope.
     pub scope: BridgeScope,
     /// Typed allowlisted action command.
     pub command: BridgeRpcCommand,
 }
 
 impl BridgeRpcRequest {
-    /// Validates request identifiers and nested command fields.
+    /// Validate request identifiers and nested command.
     pub fn validate(&self) -> Result<(), Error> {
-        if !is_safe_stream_id(&self.id) || !is_safe_local_terminal(&self.local) {
-            return Err(Error::Body("invalid rpc request identifier"));
-        }
+        crate::ensure_body(
+            is_safe_stream_id(&self.id) && is_safe_local_terminal(&self.local),
+            "invalid rpc request identifier",
+        )?;
         self.command.validate()
     }
 }
 
-/// Request body accepted on the gateway's loopback `POST /internal/v1/terminals/<node>/<local>/rpc`
-/// endpoint and decoded cleanly by both `spawn-node-gateway` and `spawn-cli`.
+/// Loopback `POST /internal/v1/terminals/<node>/<local>/rpc` request body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminRpcBody {
-    /// Caller visibility enforced before executing the command.
+    /// Caller visibility scope.
     pub scope: BridgeScope,
-    /// Typed allowlisted `herdr-core` action command.
+    /// Typed allowlisted action command.
     pub command: BridgeRpcCommand,
 }
 
 impl AdminRpcBody {
-    /// Validates the nested action command under float-free node protocol rules.
+    /// Validate the nested action command.
     pub fn validate(&self) -> Result<(), Error> {
         self.command.validate()
     }
@@ -580,20 +525,20 @@ pub enum BridgeRpcResult {
     /// Outcome of `terminal.send`.
     #[serde(rename = "terminal.send")]
     Send {
-        /// Current OSC 7501 status word if reported.
+        /// Current OSC 7501 status word.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<String>,
         /// Terminal turn counter after send.
         #[serde(default)]
         turn: u64,
-        /// Whether `terminal.send` reported starting a turn.
+        /// Whether `terminal.send` started a turn.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started: Option<bool>,
     },
     /// Outcome of `terminal.keys`.
     #[serde(rename = "terminal.keys")]
     Keys {
-        /// Current OSC 7501 status word if reported.
+        /// Current OSC 7501 status word.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<String>,
         /// Terminal turn counter after keys delivery.
@@ -603,31 +548,31 @@ pub enum BridgeRpcResult {
     /// Outcome of `terminal.interrupt`.
     #[serde(rename = "terminal.interrupt")]
     Interrupt {
-        /// Raw Herdr outcome string (`stopped`, `exited`, `still_working`, ...).
+        /// Raw Herdr outcome string.
         outcome: String,
-        /// Key specification actually sent by Herdr, if any.
+        /// Key specification actually sent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
     /// Outcome of `terminal.wait`.
     #[serde(rename = "terminal.wait")]
     Wait {
-        /// Resolved terminal address returned by `herdr-core`.
+        /// Resolved terminal address.
         terminal: String,
         /// Whether the foreground process exited while waiting.
         ended: bool,
-        /// Raw Herdr wait reason (`exit`, `status`, `output`, `timeout`, ...).
+        /// Raw Herdr wait reason.
         reason: String,
-        /// Numeric exit status when the process exited normally.
+        /// Numeric exit status.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
         /// Signal number when killed by a signal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signal: Option<i32>,
-        /// Prior state name when waiting on a status transition.
+        /// Prior state name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
-        /// Current OSC 7501 status word if reported.
+        /// Current OSC 7501 status word.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<String>,
         /// Terminal turn counter at wait completion.
@@ -637,27 +582,25 @@ pub enum BridgeRpcResult {
 }
 
 impl BridgeRpcResult {
-    /// Rejects NUL bytes across optional string fields.
+    /// Reject NUL bytes across string fields.
     pub fn validate(&self) -> Result<(), Error> {
         let bad = match self {
             Self::Send { status, .. } | Self::Keys { status, .. } => {
-                status.as_deref().is_some_and(has_nul)
+                any_opt_nul(&[status.as_deref()])
             }
-            Self::Interrupt { outcome, key } => {
-                has_nul(outcome) || key.as_deref().is_some_and(has_nul)
-            }
+            Self::Interrupt { outcome, key } => any_opt_nul(&[Some(outcome), key.as_deref()]),
             Self::Wait {
                 terminal,
                 reason,
                 from,
                 status,
                 ..
-            } => {
-                has_nul(terminal)
-                    || has_nul(reason)
-                    || from.as_deref().is_some_and(has_nul)
-                    || status.as_deref().is_some_and(has_nul)
-            }
+            } => any_opt_nul(&[
+                Some(terminal),
+                Some(reason),
+                from.as_deref(),
+                status.as_deref(),
+            ]),
         };
         if bad {
             Err(Error::Body("invalid rpc result field"))
@@ -671,25 +614,23 @@ impl BridgeRpcResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeRpcError {
-    /// Suggested HTTP status code (`403`, `404`, `409`, `422`, `503`, `504`).
+    /// Suggested HTTP status code (`400..=599`).
     pub status: u16,
-    /// Stable machine error kind (`forbidden_external`, `not_found`, ...).
+    /// Stable machine error kind.
     pub kind: String,
     /// Bounded human diagnostic string without secrets.
     pub message: String,
 }
 
 impl BridgeRpcError {
-    /// Validates HTTP status range and NUL-free error fields.
+    /// Validate HTTP status range and NUL-free error fields.
     pub fn validate(&self) -> Result<(), Error> {
-        if !(400..=599).contains(&self.status)
-            || self.kind.is_empty()
-            || has_nul(&self.kind)
-            || has_nul(&self.message)
-        {
-            return Err(Error::Body("invalid bridge error payload"));
-        }
-        Ok(())
+        crate::ensure_body(
+            (400..=599).contains(&self.status)
+                && !self.kind.is_empty()
+                && !any_opt_nul(&[Some(&self.kind), Some(&self.message)]),
+            "invalid bridge error payload",
+        )
     }
 }
 
@@ -702,24 +643,22 @@ pub struct BridgeSnapshotResponse {
     /// Captured snapshot payload on success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<RemoteRawSnapshot>,
-    /// Failure details when capture failed or was refused.
+    /// Failure details on error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<BridgeRpcError>,
 }
 
 impl BridgeSnapshotResponse {
-    /// Ensures exactly one of `snapshot` or `error` is present and valid.
+    /// Ensure exactly one of `snapshot` or `error` is present and valid.
     pub fn validate(&self) -> Result<(), Error> {
-        if !is_safe_stream_id(&self.id) {
-            return Err(Error::Body("invalid snapshot response id"));
-        }
-        match (&self.snapshot, &self.error) {
-            (Some(snap), None) => snap.validate(),
-            (None, Some(err)) => err.validate(),
-            _ => Err(Error::Body(
-                "snapshot response must carry snapshot or error",
-            )),
-        }
+        validate_response_pair(
+            &self.id,
+            "invalid snapshot response id",
+            self.snapshot.as_ref(),
+            self.error.as_ref(),
+            "snapshot response must carry snapshot or error",
+            RemoteRawSnapshot::validate,
+        )
     }
 }
 
@@ -732,68 +671,60 @@ pub struct BridgeRpcResponse {
     /// Action RPC outcome on success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<BridgeRpcResult>,
-    /// Failure details when RPC execution failed or was refused.
+    /// Failure details on error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<BridgeRpcError>,
 }
 
 impl BridgeRpcResponse {
-    /// Ensures exactly one of `result` or `error` is present and valid.
+    /// Ensure exactly one of `result` or `error` is present and valid.
     pub fn validate(&self) -> Result<(), Error> {
-        if !is_safe_stream_id(&self.id) {
-            return Err(Error::Body("invalid rpc response id"));
-        }
-        match (&self.result, &self.error) {
-            (Some(res), None) => res.validate(),
-            (None, Some(err)) => err.validate(),
-            _ => Err(Error::Body("rpc response must carry result or error")),
-        }
+        validate_response_pair(
+            &self.id,
+            "invalid rpc response id",
+            self.result.as_ref(),
+            self.error.as_ref(),
+            "rpc response must carry result or error",
+            BridgeRpcResult::validate,
+        )
     }
 }
 
 /// Control-plane request to open an attach stream.
-///
-/// In the default [`BridgeAttachMode::Observe`] mode the node opens a passive
-/// `terminal.attach(observe: true)` channel and only node→gateway output,
-/// credit and close frames flow. In [`BridgeAttachMode::Interactive`] mode the
-/// node opens `terminal.attach(observe: false)` and additionally accepts
-/// gateway→node binary `WIRE_DATA` (raw stdin, at most
-/// [`MAX_ATTACH_INPUT_PAYLOAD`] per frame) and `WIRE_RESIZE`
-/// (`u16le cols, rows`) frames on the same stream id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeAttachOpen {
-    /// Unique stream identifier binding subsequent binary frames and flow control.
+    /// Unique stream identifier.
     pub stream_id: String,
     /// Safe node-local terminal name.
     pub local: String,
-    /// Caller visibility enforced before attaching.
+    /// Caller visibility scope.
     pub scope: BridgeScope,
-    /// Observer hint column width (alters the remote PTY size only in interactive mode).
+    /// Column width hint.
     pub cols: u16,
-    /// Observer hint row height (alters the remote PTY size only in interactive mode).
+    /// Row height hint.
     pub rows: u16,
-    /// Optional attach mode (`"observe"` | `"interactive"`); absent defaults to
-    /// `"observe"` so older gateways/nodes keep working unchanged.
+    /// Optional attach mode (`"observe"` | `"interactive"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
 }
 
 impl BridgeAttachOpen {
-    /// Validates identifiers, terminal name, and the optional mode vocabulary.
+    /// Validate identifiers and optional mode vocabulary.
     pub fn validate(&self) -> Result<(), Error> {
-        if !is_safe_stream_id(&self.stream_id) || !is_safe_local_terminal(&self.local) {
-            return Err(Error::Body("invalid attach_open identifier"));
-        }
-        if let Some(mode) = self.mode.as_deref()
-            && BridgeAttachMode::parse(mode).is_none()
-        {
-            return Err(Error::Body("invalid attach_open mode"));
-        }
-        Ok(())
+        crate::ensure_body(
+            is_safe_stream_id(&self.stream_id) && is_safe_local_terminal(&self.local),
+            "invalid attach_open identifier",
+        )?;
+        crate::ensure_body(
+            self.mode
+                .as_deref()
+                .is_none_or(|m| BridgeAttachMode::parse(m).is_some()),
+            "invalid attach_open mode",
+        )
     }
 
-    /// Returns the typed attach mode, defaulting to observe when the field is absent.
+    /// Return the typed attach mode (defaults to observe).
     #[must_use]
     pub fn attach_mode(&self) -> BridgeAttachMode {
         self.mode
@@ -803,54 +734,52 @@ impl BridgeAttachOpen {
     }
 }
 
-/// Node acknowledgment once `herdr-core` `terminal.attach(observe: true)` succeeds or fails.
+/// Node acknowledgment once `terminal.attach` succeeds or fails.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeAttachReady {
     /// Matching stream identifier.
     pub stream_id: String,
-    /// Whether `herdr-core` will emit `WIRE_RESIZE` frames on this channel.
+    /// Whether `WIRE_RESIZE` notifications will be emitted.
     #[serde(default)]
     pub resize_notifications: bool,
-    /// Present when opening the attach stream failed or was refused.
+    /// Present when opening the attach stream failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<BridgeRpcError>,
 }
 
 impl BridgeAttachReady {
-    /// Validates identifier and optional error fields.
+    /// Validate identifier and optional error.
     pub fn validate(&self) -> Result<(), Error> {
-        if !is_safe_stream_id(&self.stream_id) {
-            return Err(Error::Body("invalid attach_ready stream_id"));
-        }
-        if let Some(err) = &self.error {
-            err.validate()?;
-        }
-        Ok(())
+        crate::ensure_body(
+            is_safe_stream_id(&self.stream_id),
+            "invalid attach_ready stream_id",
+        )?;
+        self.error.as_ref().map_or(Ok(()), BridgeRpcError::validate)
     }
 }
 
-/// Backpressure byte-credit notification forwarded from `spawn-serve` to `herdr-core`.
+/// Backpressure byte-credit notification forwarded to `herdr-core`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeAttachCredit {
     /// Matching stream identifier.
     pub stream_id: String,
-    /// Number of observed bytes acked by the browser consumer.
+    /// Number of observed bytes acked by the consumer.
     pub bytes: u32,
 }
 
 impl BridgeAttachCredit {
-    /// Ensures valid stream id and non-zero credit grant.
+    /// Ensure valid stream id and non-zero credit grant.
     pub fn validate(&self) -> Result<(), Error> {
-        if !is_safe_stream_id(&self.stream_id) || self.bytes == 0 {
-            return Err(Error::Body("invalid attach_credit frame"));
-        }
-        Ok(())
+        crate::ensure_body(
+            is_safe_stream_id(&self.stream_id) && self.bytes > 0,
+            "invalid attach_credit frame",
+        )
     }
 }
 
-/// Orderly or abortive close signal for an active attach stream in either direction.
+/// Close signal for an active attach stream in either direction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeAttachClose {
@@ -862,72 +791,70 @@ pub struct BridgeAttachClose {
 }
 
 impl BridgeAttachClose {
-    /// Validates stream identifier and bounded NUL-free reason string.
+    /// Validate stream identifier and bounded NUL-free reason.
     pub fn validate(&self) -> Result<(), Error> {
-        if !is_safe_stream_id(&self.stream_id) || has_nul(&self.reason) || self.reason.len() > 256 {
-            return Err(Error::Body("invalid attach_close frame"));
-        }
-        Ok(())
+        crate::ensure_body(
+            is_safe_stream_id(&self.stream_id)
+                && !has_nul(&self.reason)
+                && self.reason.len() <= 256,
+            "invalid attach_close frame",
+        )
     }
 }
 
-/// Multiplexed JSON control frame carried inside WebSocket text messages on
-/// `GET /node/v1/terminal-bridge`.
+/// Multiplexed JSON control frame carried over the terminal bridge WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BridgeFrame {
     /// Node -> Gateway: current local terminal inventory.
     Inventory(TerminalInventoryPush),
-    /// Gateway -> Node: capture styled/plain snapshot for one terminal.
+    /// Gateway -> Node: capture styled/plain snapshot.
     SnapshotReq(BridgeSnapshotRequest),
-    /// Node -> Gateway: captured snapshot or structured refusal/error.
+    /// Node -> Gateway: captured snapshot or error.
     SnapshotResp(Box<BridgeSnapshotResponse>),
-    /// Gateway -> Node: execute allowlisted `herdr-core` action RPC.
+    /// Gateway -> Node: execute allowlisted action RPC.
     RpcReq(BridgeRpcRequest),
-    /// Node -> Gateway: action RPC outcome or structured error.
+    /// Node -> Gateway: action RPC outcome or error.
     RpcResp(BridgeRpcResponse),
-    /// Gateway -> Node: open an attach channel (passive `observe: true` by
-    /// default, or bidirectional `observe: false` when `mode` is interactive).
+    /// Gateway -> Node: open attach channel.
     AttachOpen(BridgeAttachOpen),
-    /// Node -> Gateway: attach open result (`resize_notifications` or refusal).
+    /// Node -> Gateway: attach open result.
     AttachReady(BridgeAttachReady),
-    /// Gateway -> Node: browser acked `bytes` of stream output (`WIRE_CREDIT`).
+    /// Gateway -> Node: consumer byte-credit grant.
     AttachCredit(BridgeAttachCredit),
-    /// Either direction: end attach stream (`WIRE_CLOSE`).
+    /// Either direction: end attach stream.
     AttachClose(BridgeAttachClose),
-    /// Either direction: application-level keepalive probe.
+    /// Keepalive probe.
     Ping {
-        /// Sender monotonic/epoch timestamp in milliseconds.
+        /// Sender timestamp in milliseconds.
         ts_ms: u64,
     },
-    /// Either direction: application-level keepalive reply.
+    /// Keepalive reply.
     Pong {
-        /// Echoed `ts_ms` from [`BridgeFrame::Ping`].
+        /// Echoed `ts_ms`.
         ts_ms: u64,
     },
 }
 
 impl BridgeFrame {
-    /// Validates all fields, bounds, and safety invariants of this frame.
+    /// Validate all fields, bounds, and safety invariants.
     pub fn validate(&self) -> Result<(), Error> {
         match self {
-            Self::Inventory(push) => push.validate(),
-            Self::SnapshotReq(req) => req.validate(),
-            Self::SnapshotResp(resp) => resp.validate(),
-            Self::RpcReq(req) => req.validate(),
-            Self::RpcResp(resp) => resp.validate(),
-            Self::AttachOpen(open) => open.validate(),
-            Self::AttachReady(ready) => ready.validate(),
-            Self::AttachCredit(credit) => credit.validate(),
-            Self::AttachClose(close) => close.validate(),
+            Self::Inventory(v) => v.validate(),
+            Self::SnapshotReq(v) => v.validate(),
+            Self::SnapshotResp(v) => v.validate(),
+            Self::RpcReq(v) => v.validate(),
+            Self::RpcResp(v) => v.validate(),
+            Self::AttachOpen(v) => v.validate(),
+            Self::AttachReady(v) => v.validate(),
+            Self::AttachCredit(v) => v.validate(),
+            Self::AttachClose(v) => v.validate(),
             Self::Ping { .. } | Self::Pong { .. } => Ok(()),
         }
     }
 }
 
-/// Strictly parses and validates one UTF-8 JSON [`BridgeFrame`] under the
-/// node-protocol JSON rules (no duplicate keys, no floats, no NUL bytes) and
-/// the bridge payload size cap.
+/// Strictly parse and validate one UTF-8 JSON [`BridgeFrame`].
 pub fn parse_bridge_frame(bytes: &[u8]) -> Result<BridgeFrame, Error> {
     if bytes.is_empty() || bytes.len() > MAX_BRIDGE_WS_PAYLOAD {
         return Err(Error::Body("bridge frame exceeds size cap or is empty"));
@@ -937,8 +864,7 @@ pub fn parse_bridge_frame(bytes: &[u8]) -> Result<BridgeFrame, Error> {
     Ok(frame)
 }
 
-/// Serializes and validates one [`BridgeFrame`], rejecting frames exceeding
-/// [`MAX_BRIDGE_WS_PAYLOAD`].
+/// Validate and serialize one [`BridgeFrame`] within [`MAX_BRIDGE_WS_PAYLOAD`].
 pub fn encode_bridge_frame(frame: &BridgeFrame) -> Result<Vec<u8>, Error> {
     frame.validate()?;
     let bytes = json::to_vec(frame);
@@ -948,73 +874,71 @@ pub fn encode_bridge_frame(frame: &BridgeFrame) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-/// Decoded binary WebSocket bridge frame carrying one `herdr-core` channel
-/// payload (`WIRE_DATA`, `WIRE_CREDIT`, `WIRE_CLOSE`, or `WIRE_RESIZE`).
+/// Decoded binary WebSocket bridge frame carrying one `herdr-core` payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedBinaryFrame<'a> {
     /// Validated ASCII attach stream identifier.
     pub stream_id: &'a str,
     /// `herdr-core` wire frame type (`WIRE_DATA..=WIRE_RESIZE`).
     pub wire_type: u8,
-    /// Raw payload bytes belonging to that wire frame.
+    /// Raw payload bytes.
     pub payload: &'a [u8],
 }
 
-/// Encodes one stream data/control frame into a WebSocket binary payload:
-/// `[version=1][stream_id_len][stream_id ASCII][wire_type][payload]`.
+fn check_binary_parts(stream_id: &str, wire_type: u8, payload: &[u8]) -> Result<(), Error> {
+    crate::ensure_body(
+        is_safe_stream_id(stream_id) && wire_type <= WIRE_RESIZE,
+        "invalid binary bridge header",
+    )?;
+    crate::ensure_body(
+        !((wire_type == WIRE_CREDIT || wire_type == WIRE_RESIZE) && payload.len() != 4),
+        "invalid binary bridge control length",
+    )
+}
+
+/// Encode one binary bridge frame: `[ver=1][id_len][stream_id][wire_type][payload]`.
 pub fn encode_binary_frame(
     stream_id: &str,
     wire_type: u8,
     payload: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    if !is_safe_stream_id(stream_id) || wire_type > WIRE_RESIZE {
-        return Err(Error::Body("invalid binary bridge header"));
-    }
-    if (wire_type == WIRE_CREDIT || wire_type == WIRE_RESIZE) && payload.len() != 4 {
-        return Err(Error::Body("invalid binary bridge control length"));
-    }
+    check_binary_parts(stream_id, wire_type, payload)?;
     let id_bytes = stream_id.as_bytes();
     let total = 3usize
         .saturating_add(id_bytes.len())
         .saturating_add(payload.len());
-    if total > MAX_BRIDGE_WS_PAYLOAD {
-        return Err(Error::Body("binary bridge frame exceeds cap"));
-    }
+    crate::ensure_body(
+        total <= MAX_BRIDGE_WS_PAYLOAD,
+        "binary bridge frame exceeds cap",
+    )?;
     let id_len = u8::try_from(id_bytes.len()).map_err(|_| Error::Body("stream_id too long"))?;
     let mut out = Vec::with_capacity(total);
-    out.push(BINARY_FRAME_VERSION);
-    out.push(id_len);
+    out.extend_from_slice(&[BINARY_FRAME_VERSION, id_len]);
     out.extend_from_slice(id_bytes);
     out.push(wire_type);
     out.extend_from_slice(payload);
     Ok(out)
 }
 
-/// Validates and zero-copy decodes one binary bridge WebSocket payload.
+/// Validate and zero-copy decode one binary bridge WebSocket payload.
 pub fn decode_binary_frame(bytes: &[u8]) -> Result<DecodedBinaryFrame<'_>, Error> {
-    if bytes.len() < 4 || bytes.len() > MAX_BRIDGE_WS_PAYLOAD {
-        return Err(Error::Body("binary bridge frame length out of bounds"));
-    }
-    if bytes[0] != BINARY_FRAME_VERSION {
-        return Err(Error::Body("unsupported binary bridge version"));
-    }
+    crate::ensure_body(
+        (4..=MAX_BRIDGE_WS_PAYLOAD).contains(&bytes.len()),
+        "binary bridge frame length out of bounds",
+    )?;
+    crate::ensure_body(
+        bytes[0] == BINARY_FRAME_VERSION,
+        "unsupported binary bridge version",
+    )?;
     let id_len = usize::from(bytes[1]);
-    if id_len == 0 || id_len > MAX_STREAM_ID_LEN || bytes.len() < 3 + id_len {
-        return Err(Error::Body("invalid binary bridge stream_id length"));
-    }
+    crate::ensure_body(
+        (1..=MAX_STREAM_ID_LEN).contains(&id_len) && bytes.len() >= 3 + id_len,
+        "invalid binary bridge stream_id length",
+    )?;
     let stream_id = std::str::from_utf8(&bytes[2..2 + id_len])
         .map_err(|_| Error::Body("non-utf8 binary bridge stream_id"))?;
-    if !is_safe_stream_id(stream_id) {
-        return Err(Error::Body("unsafe binary bridge stream_id"));
-    }
-    let wire_type = bytes[2 + id_len];
-    if wire_type > WIRE_RESIZE {
-        return Err(Error::Body("unknown binary bridge wire_type"));
-    }
-    let payload = &bytes[3 + id_len..];
-    if (wire_type == WIRE_CREDIT || wire_type == WIRE_RESIZE) && payload.len() != 4 {
-        return Err(Error::Body("invalid binary bridge control payload length"));
-    }
+    let (wire_type, payload) = (bytes[2 + id_len], &bytes[3 + id_len..]);
+    check_binary_parts(stream_id, wire_type, payload)?;
     Ok(DecodedBinaryFrame {
         stream_id,
         wire_type,
@@ -1022,9 +946,7 @@ pub fn decode_binary_frame(bytes: &[u8]) -> Result<DecodedBinaryFrame<'_>, Error
     })
 }
 
-/// Verifies the primary gateway's signature on an HTTP `101 Switching Protocols`
-/// response to `GET /node/v1/terminal-bridge` over an empty response body and
-/// returns the authenticated gateway timestamp from [`HEADER_SERVER_TIME_MS`].
+/// Verify the primary gateway's signature on an HTTP `101 Switching Protocols` response.
 pub fn verify_upgrade_response(
     primary: &PublicKey,
     request: RequestId<'_>,
@@ -1036,19 +958,16 @@ pub fn verify_upgrade_response(
         return Err(Error::Signature);
     }
     if server_time_ms_header.is_empty()
-        || !server_time_ms_header
-            .bytes()
-            .all(|byte| byte.is_ascii_digit())
+        || !server_time_ms_header.bytes().all(|b| b.is_ascii_digit())
     {
         return Err(Error::Body("invalid Spawn-Server-Time-Ms header"));
     }
     let server_time_ms = server_time_ms_header
         .parse::<u64>()
         .map_err(|_| Error::Body("invalid Spawn-Server-Time-Ms value"))?;
-    let sig = decode_signature(sig_header)?;
     primary.verify(
         &response_signing_input(101, request, server_time_ms, &[]),
-        &sig,
+        &decode_signature(sig_header)?,
     )?;
     Ok(server_time_ms)
 }

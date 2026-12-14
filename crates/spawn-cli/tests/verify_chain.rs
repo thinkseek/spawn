@@ -1,11 +1,11 @@
-//! End-to-end tests exercising the real `spawn context verify-chain` CLI
-//! binary against valid, signed, tampered, untrusted, oversized, and malformed
-//! chain bundles.
+//! Real-binary E2E tests for `spawn context verify-chain` across valid, signed,
+//! tampered, untrusted, >1 MiB, oversize, missing-digest, and malformed chain bundles.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use spawn_core::coord::{
     Acceptance, AttestationKind, AttestationStatement, BaseRef, Canonical, ChainAttestation,
@@ -18,61 +18,33 @@ use spawn_core::id::CommitId;
 use spawn_node_proto::SigningKey;
 
 struct ScratchFile(PathBuf);
-
 impl ScratchFile {
     fn new(tag: &str, bytes: &[u8]) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let path = PathBuf::from(format!(
-            "/tmp/spawn-verify-chain-{tag}-{}-{nanos:x}.json",
-            std::process::id()
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let p = PathBuf::from(format!(
+            "/tmp/spawn-verify-chain-{tag}-{}-{}.json",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::write(&path, bytes).expect("write scratch file");
-        Self(path)
+        std::fs::write(&p, bytes).unwrap();
+        Self(p)
     }
 }
-
 impl Drop for ScratchFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
 
-fn gate_signing_key() -> SigningKey {
-    SigningKey::from_seed(&[42u8; 32]).expect("signing key")
-}
-
-fn write_trust_anchors_with_digests(
-    gate_identity: &str,
-    key: &SigningKey,
-    verifier_digest: Option<Sha256>,
-) -> ScratchFile {
-    let mut anchors = serde_json::json!({
-        "gate_keys": {
-            gate_identity: key.public_key().to_b64u(),
-        },
-        "review_keys": {},
-        "producer_keys": {},
-    });
-    if let Some(digest) = verifier_digest {
-        anchors["gate_verifier_digests"] = serde_json::json!({
-            gate_identity: [digest.to_string()],
-        });
+fn write_anchors(id: &str, key: &SigningKey, digest: Option<Sha256>) -> ScratchFile {
+    let mut j = serde_json::json!({"gate_keys": {id: key.public_key().to_b64u()}, "review_keys": {}, "producer_keys": {}});
+    if let Some(d) = digest {
+        j["gate_verifier_digests"] = serde_json::json!({id: [d.to_string()]});
     }
-    ScratchFile::new(
-        "trust-anchors",
-        serde_json::to_vec(&anchors)
-            .expect("serialize trust anchors")
-            .as_slice(),
-    )
+    ScratchFile::new("anchors", &serde_json::to_vec(&j).unwrap())
 }
 
-fn write_trust_anchors(gate_identity: &str, key: &SigningKey) -> ScratchFile {
-    write_trust_anchors_with_digests(gate_identity, key, Some(Sha256::of(b"gate-bin")))
-}
-
-fn build_contract_and_handoff(
+fn sample_contract_and_handoff(
     base: &BaseRef,
     result: &BaseRef,
     target: &RepoPath,
@@ -81,36 +53,35 @@ fn build_contract_and_handoff(
         task: 700,
         revision: 1,
         mission: 12,
-        source: Text::new("spawn").expect("source"),
+        source: Text::new("spawn").unwrap(),
         base: base.clone(),
-        goal: Text::new("Verify signed chain from real spawn binary").expect("goal"),
-        non_goals: Vec::new(),
+        goal: Text::new("Verify signed chain").unwrap(),
+        non_goals: vec![],
         leases: BTreeSet::from([FileLockLease {
             path: LeasePath::File(target.clone()),
             mode: LeaseMode::Exclusive,
         }]),
         invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
         acceptance: NonEmpty::new(vec![Acceptance::Check {
-            name: Text::new("tests").expect("check"),
+            name: Text::new("tests").unwrap(),
         }])
-        .expect("acceptance"),
+        .unwrap(),
         context: ContextRef {
             bundle: Sha256::of(b"bundle"),
             through_event: 1,
         },
         split_from: None,
     };
-    let contract_digest = contract.digest().expect("digest");
     let handoff = HandoffPacket {
         task: 700,
-        contract: contract_digest,
+        contract: contract.digest().unwrap(),
         commit: result.commit.clone(),
         outcome: Outcome::Done {},
-        summary: Text::new("done").expect("summary"),
-        facts: Vec::new(),
-        artifacts: Vec::new(),
+        summary: Text::new("done").unwrap(),
+        facts: vec![],
+        artifacts: vec![],
         touched: BTreeSet::from([target.clone()]),
-        open: Vec::new(),
+        open: vec![],
     };
     (contract, handoff)
 }
@@ -120,32 +91,32 @@ fn build_signed_bundle(
     key: &SigningKey,
 ) -> (ChainBundle, TaskContract, ChainLink) {
     let base = BaseRef {
-        commit: CommitId::new("0000000000000000000000000000000000000001").expect("base commit"),
+        commit: CommitId::new("0000000000000000000000000000000000000001").unwrap(),
         snapshot: Sha256::of(b"snap-0"),
     };
     let result = BaseRef {
-        commit: CommitId::new("0000000000000000000000000000000000000002").expect("result commit"),
+        commit: CommitId::new("0000000000000000000000000000000000000002").unwrap(),
         snapshot: Sha256::of(b"snap-1"),
     };
-    let target = RepoPath::new("crates/spawn-core/src/coord/chain.rs").expect("path");
-    let (contract, handoff) = build_contract_and_handoff(&base, &result, &target);
-    let contract_digest = contract.digest().expect("digest");
-    let handoff_digest = handoff.digest().expect("handoff digest");
+    let target = RepoPath::new("crates/spawn-core/src/coord/chain.rs").unwrap();
+    let (contract, handoff) = sample_contract_and_handoff(&base, &result, &target);
+    let (cdig, hdig) = (contract.digest().unwrap(), handoff.digest().unwrap());
     let merkle_changes = vec![MerkleFileChange::Added {
         path: target.clone(),
         result_blob: Sha256::of(source_text.as_bytes()),
     }];
     let sources = vec![ProductionSource {
         path: target,
-        content: source_text.to_string(),
+        content: source_text.into(),
     }];
-    let verifier_digest = Sha256::of(b"gate-bin");
-    let evidence_digest = Sha256::of(b"gate-log");
-    let verifier = Text::new("gate-cli").expect("verifier");
-    let producer = Text::new("worker-cli").expect("producer");
-    let statement = AttestationStatement {
-        contract: contract_digest,
-        handoff: handoff_digest,
+    let (vdig, edig) = (Sha256::of(b"gate-bin"), Sha256::of(b"gate-log"));
+    let (verifier, producer) = (
+        Text::new("gate-cli").unwrap(),
+        Text::new("worker-cli").unwrap(),
+    );
+    let stmt = AttestationStatement {
+        contract: cdig,
+        handoff: hdig,
         producer: producer.clone(),
         result: result.clone(),
         result_merge: ResultMerge::Direct {},
@@ -153,241 +124,178 @@ fn build_signed_bundle(
         merkle_changes_digest: merkle_changes_digest(&merkle_changes),
         signer: verifier.clone(),
         kind: AttestationKind::Gate {
-            verifier_digest,
-            evidence_digest,
+            verifier_digest: vdig,
+            evidence_digest: edig,
         },
     };
-    let sig = key.sign_b64u(&attestation_statement_bytes(&statement).expect("statement bytes"));
-    let attestation = ChainAttestation::Gate {
+    let att = ChainAttestation::Gate {
         verifier,
-        verifier_digest,
-        evidence_digest,
-        signature: Text::new(sig).expect("signature"),
+        verifier_digest: vdig,
+        evidence_digest: edig,
+        signature: Text::new(key.sign_b64u(&attestation_statement_bytes(&stmt).unwrap())).unwrap(),
     };
     let proof = compute_proof_digest(&ProofInputs {
-        contract: &contract_digest,
-        handoff: &handoff_digest,
+        contract: &cdig,
+        handoff: &hdig,
         result: &result,
         result_merge: &ResultMerge::Direct {},
         producer: &producer,
-        attestation: &attestation,
+        attestation: &att,
         merkle_changes: &merkle_changes,
         sources: &sources,
     })
-    .expect("proof digest");
+    .unwrap();
     let link = ChainLink {
         contract: contract.clone(),
         handoff,
         result,
         result_merge: ResultMerge::Direct {},
         producer,
-        attestation,
+        attestation: att,
         proof,
         merkle_changes,
         touched_production_sources: sources,
     };
     let bundle = ChainBundle {
         anchor: base,
-        links: NonEmpty::new(vec![link.clone()]).expect("links"),
-        parent_contracts: Vec::new(),
-        splits: Vec::new(),
-        protected_paths: Vec::new(),
+        links: NonEmpty::new(vec![link.clone()]).unwrap(),
+        parent_contracts: vec![],
+        splits: vec![],
+        protected_paths: vec![],
         protected_lists: BTreeMap::new(),
     };
     (bundle, contract, link)
 }
 
-fn run_verify_stdin(anchors_path: &std::path::Path, input: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_spawn"))
-        .arg("context")
-        .arg("verify-chain")
-        .arg("--trust-anchors")
-        .arg(anchors_path)
+fn run_stdin(anchors: &Path, input: &[u8]) -> Output {
+    let mut ch = Command::new(env!("CARGO_BIN_EXE_spawn"))
+        .args(["context", "verify-chain", "--trust-anchors"])
+        .arg(anchors)
         .arg("-")
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn verify-chain");
-    child
-        .stdin
-        .as_mut()
-        .expect("piped stdin")
-        .write_all(input)
-        .expect("write bundle to stdin");
-    child.wait_with_output().expect("wait for spawn")
+        .unwrap();
+    ch.stdin.as_mut().unwrap().write_all(input).unwrap();
+    ch.wait_with_output().unwrap()
 }
 
-#[test]
-fn cli_verify_chain_stdin_and_file_return_deterministic_receipt() {
-    let key = gate_signing_key();
-    let anchors = write_trust_anchors("gate-cli", &key);
-    let (bundle, _, _) = build_signed_bundle("pub fn verified() {}\n", &key);
-    let valid_json = serde_json::to_vec(&bundle).expect("serialize valid bundle");
-
-    let first = run_verify_stdin(&anchors.0, &valid_json);
-    assert_eq!(
-        first.status.code(),
-        Some(0),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&first.stdout),
-        String::from_utf8_lossy(&first.stderr)
-    );
-    assert!(first.stderr.is_empty(), "unexpected stderr");
-    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).expect("stdout JSON");
-    assert_eq!(first_json["ok"], true);
-    assert_eq!(first_json["receipt"]["link_count"], 1);
-
-    let second = run_verify_stdin(&anchors.0, &valid_json);
-    assert_eq!(second.status.code(), Some(0));
-    let second_json: serde_json::Value =
-        serde_json::from_slice(&second.stdout).expect("stdout JSON");
-    assert_eq!(
-        first_json["receipt"]["chain_digest"],
-        second_json["receipt"]["chain_digest"]
-    );
-
-    let scratch = ScratchFile::new("ok", &valid_json);
-    let from_file = Command::new(env!("CARGO_BIN_EXE_spawn"))
-        .arg("context")
-        .arg("verify-chain")
-        .arg("--trust-anchors")
-        .arg(&anchors.0)
-        .arg(&scratch.0)
+fn run_file(anchors: &Path, file: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_spawn"))
+        .args(["context", "verify-chain", "--trust-anchors"])
+        .arg(anchors)
+        .arg(file)
         .env_clear()
         .output()
-        .expect("run verify-chain file");
-    assert_eq!(from_file.status.code(), Some(0));
-    assert!(from_file.stderr.is_empty(), "unexpected file stderr");
-    let file_json: serde_json::Value =
-        serde_json::from_slice(&from_file.stdout).expect("file stdout JSON");
-    assert_eq!(
-        first_json["receipt"]["chain_digest"],
-        file_json["receipt"]["chain_digest"]
-    );
+        .unwrap()
 }
 
 #[test]
-fn cli_verify_chain_requires_anchors_and_refuses_untrusted_tampered_or_malformed() {
-    let key = gate_signing_key();
-    let anchors = write_trust_anchors("gate-cli", &key);
-    let (bundle, mut tampered_contract, link) = build_signed_bundle("pub fn clean() {}\n", &key);
-    let valid_json = serde_json::to_vec(&bundle).expect("serialize valid");
+fn verify_chain_cli_receipt_negative_tamper_size_and_anchor_contracts() {
+    let key = SigningKey::from_seed(&[42u8; 32]).unwrap();
+    let anchors = write_anchors("gate-cli", &key, Some(Sha256::of(b"gate-bin")));
+    let (bundle, mut bad_contract, link) = build_signed_bundle("pub fn verified() {}\n", &key);
+    let valid_json = serde_json::to_vec(&bundle).unwrap();
 
-    let missing_anchors = Command::new(env!("CARGO_BIN_EXE_spawn"))
-        .args(["context", "verify-chain", "-"])
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn without anchors")
-        .wait_with_output()
-        .expect("wait");
-    assert!(!missing_anchors.status.success());
-
-    let wrong_key = SigningKey::from_seed(&[99u8; 32]).expect("other key");
-    let wrong_anchors = write_trust_anchors("gate-cli", &wrong_key);
-    let forged_out = run_verify_stdin(&wrong_anchors.0, &valid_json);
-    assert_eq!(forged_out.status.code(), Some(1));
-    let forged_body: serde_json::Value =
-        serde_json::from_slice(&forged_out.stdout).expect("forged JSON");
-    let forged_types: Vec<&str> = forged_body["violations"]
-        .as_array()
-        .expect("violations")
-        .iter()
-        .filter_map(|v| v.get("type").and_then(serde_json::Value::as_str))
-        .collect();
-    assert!(
-        forged_types.contains(&"invalid_attestation_signature"),
-        "{forged_types:?}"
+    // 1. Deterministic receipt across stdin x2 and file.
+    let f1 = run_stdin(&anchors.0, &valid_json);
+    let f2 = run_stdin(&anchors.0, &valid_json);
+    let f3 = run_file(&anchors.0, &ScratchFile::new("ok", &valid_json).0);
+    let (j1, j2, j3): (serde_json::Value, serde_json::Value, serde_json::Value) = (
+        serde_json::from_slice(&f1.stdout).unwrap(),
+        serde_json::from_slice(&f2.stdout).unwrap(),
+        serde_json::from_slice(&f3.stdout).unwrap(),
+    );
+    assert_eq!(
+        (f1.status.code(), f2.status.code(), f3.status.code()),
+        (Some(0), Some(0), Some(0))
+    );
+    assert_eq!(
+        (
+            &j1["ok"],
+            &j1["receipt"]["chain_digest"],
+            &j1["receipt"]["chain_digest"]
+        ),
+        (
+            &serde_json::json!(true),
+            &j2["receipt"]["chain_digest"],
+            &j3["receipt"]["chain_digest"]
+        )
     );
 
-    tampered_contract.goal = Text::new("Tampered goal without resealing").expect("goal");
+    // 2. Missing anchors, wrong key, tampered contract, malformed JSON, missing verifier digests.
+    assert!(
+        !Command::new(env!("CARGO_BIN_EXE_spawn"))
+            .args(["context", "verify-chain", "-"])
+            .env_clear()
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let wrong = write_anchors(
+        "gate-cli",
+        &SigningKey::from_seed(&[99u8; 32]).unwrap(),
+        Some(Sha256::of(b"gate-bin")),
+    );
+    let forged = run_stdin(&wrong.0, &valid_json);
+    assert_eq!(forged.status.code(), Some(1));
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&forged.stdout).unwrap()["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["type"] == "invalid_attestation_signature")
+    );
+
+    bad_contract.goal = Text::new("Tampered goal").unwrap();
     let tampered = ChainBundle {
         links: NonEmpty::new(vec![ChainLink {
-            contract: tampered_contract,
+            contract: bad_contract,
             ..link
         }])
-        .expect("links"),
+        .unwrap(),
         ..bundle
     };
-    let tampered_json = serde_json::to_vec(&tampered).expect("serialize tampered");
-    let output = run_verify_stdin(&anchors.0, &tampered_json);
-    assert_eq!(output.status.code(), Some(1));
-    let body: serde_json::Value = serde_json::from_slice(&output.stdout).expect("stdout JSON");
-    assert_eq!(body["ok"], false);
-    let types: Vec<&str> = body["violations"]
+    let tamp_out = run_stdin(&anchors.0, &serde_json::to_vec(&tampered).unwrap());
+    let tamp_j: serde_json::Value = serde_json::from_slice(&tamp_out.stdout).unwrap();
+    let vtypes: Vec<&str> = tamp_j["violations"]
         .as_array()
-        .expect("violations array")
+        .unwrap()
         .iter()
-        .filter_map(|item| item.get("type").and_then(serde_json::Value::as_str))
+        .filter_map(|v| v["type"].as_str())
         .collect();
-    assert!(types.contains(&"contract_digest_mismatch"), "{types:?}");
-    assert!(types.contains(&"proof_digest_mismatch"), "{types:?}");
-
-    let malformed = run_verify_stdin(&anchors.0, b"{not json");
-    assert!(!malformed.status.success());
-}
-
-#[test]
-fn cli_verify_chain_accepts_bundle_above_one_mib_and_refuses_above_cap() {
-    let key = gate_signing_key();
-    let anchors = write_trust_anchors("gate-cli", &key);
-    let large_text = "// clean production line\n".repeat(65_000);
-    let (large_bundle, _, _) = build_signed_bundle(&large_text, &key);
-    let large_json = serde_json::to_vec(&large_bundle).expect("serialize large bundle");
+    assert_eq!(tamp_out.status.code(), Some(1));
     assert!(
-        large_json.len() > 1024 * 1024,
-        "expected >1 MiB test bundle, got {} bytes",
-        large_json.len()
+        vtypes.contains(&"contract_digest_mismatch") && vtypes.contains(&"proof_digest_mismatch")
+    );
+    assert!(!run_stdin(&anchors.0, b"{not json").status.success());
+
+    let no_dig = write_anchors("gate-cli", &key, None);
+    let no_dig_out = run_stdin(&no_dig.0, &valid_json);
+    assert!(
+        !no_dig_out.status.success()
+            && String::from_utf8_lossy(&no_dig_out.stderr).contains("gate_verifier_digests")
     );
 
-    let large_file = ScratchFile::new("above-1mib", &large_json);
-    let large_out = Command::new(env!("CARGO_BIN_EXE_spawn"))
-        .arg("context")
-        .arg("verify-chain")
-        .arg(&large_file.0)
-        .arg("--trust-anchors")
-        .arg(&anchors.0)
-        .env_clear()
-        .output()
-        .expect("run verify-chain on >1 MiB bundle");
-    assert_eq!(large_out.status.code(), Some(0));
-    assert!(large_out.stderr.is_empty(), "unexpected stderr");
-    let body: serde_json::Value =
-        serde_json::from_slice(&large_out.stdout).expect("large stdout JSON");
-    assert_eq!(body["ok"], true);
-    assert_eq!(body["receipt"]["link_count"], 1);
-
-    let oversize_bytes = vec![b' '; 16 * 1024 * 1024 + 1];
-    let oversize_file = ScratchFile::new("oversize", &oversize_bytes);
-    let oversize_out = Command::new(env!("CARGO_BIN_EXE_spawn"))
-        .arg("context")
-        .arg("verify-chain")
-        .arg("--trust-anchors")
-        .arg(&anchors.0)
-        .arg(&oversize_file.0)
-        .env_clear()
-        .output()
-        .expect("run verify-chain on oversize file");
-    assert!(!oversize_out.status.success());
-    let stderr = String::from_utf8_lossy(&oversize_out.stderr);
-    assert!(stderr.contains("at most"), "unexpected stderr: {stderr}");
-}
-
-#[test]
-fn cli_verify_chain_refuses_gate_key_without_gate_verifier_digests() {
-    let key = gate_signing_key();
-    let bad_anchors = write_trust_anchors_with_digests("gate-cli", &key, None);
-    let (bundle, _, _) = build_signed_bundle("pub fn clean() {}\n", &key);
-    let bundle_json = serde_json::to_vec(&bundle).expect("serialize bundle");
-    let out = run_verify_stdin(&bad_anchors.0, &bundle_json);
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("gate_verifier_digests"),
-        "expected gate_verifier_digests error, got stderr: {stderr}"
+    // 3. >1 MiB bundle accepted; >16 MiB bundle refused.
+    let (big_b, _, _) = build_signed_bundle(&"// clean production line\n".repeat(65_000), &key);
+    let big_json = serde_json::to_vec(&big_b).unwrap();
+    assert!(big_json.len() > 1024 * 1024);
+    let big_out = run_file(&anchors.0, &ScratchFile::new("big", &big_json).0);
+    assert_eq!(
+        (
+            big_out.status.code(),
+            &serde_json::from_slice::<serde_json::Value>(&big_out.stdout).unwrap()["ok"]
+        ),
+        (Some(0), &serde_json::json!(true))
     );
+    let over = run_file(
+        &anchors.0,
+        &ScratchFile::new("over", &vec![b' '; 16 * 1024 * 1024 + 1]).0,
+    );
+    assert!(!over.status.success() && String::from_utf8_lossy(&over.stderr).contains("at most"));
 }

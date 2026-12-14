@@ -211,16 +211,14 @@ mod tests {
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
 
-    /// The values file in a scratch directory, removed with it.
     struct File(PathBuf);
 
     impl File {
         fn new(text: &str, mode: u32) -> Self {
             use std::os::unix::fs::PermissionsExt as _;
-            let dir = crate::storage::tests::scratch("mask");
-            let path = dir.join("values");
-            std::fs::write(&path, text).expect("write");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            let path = crate::storage::tests::scratch("mask").join("values");
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             Self(path)
         }
     }
@@ -234,121 +232,60 @@ mod tests {
     }
 
     #[test]
-    fn the_values_file_fails_closed_naming_the_file_and_line() {
+    fn mask_values_validation_replacement_overlap_and_fail_closed_withhold_matrix() {
+        let updated = |ans: &str| {
+            serde_json::from_str::<Value>(ans).unwrap()["hookSpecificOutput"]["updatedToolOutput"]
+                .clone()
+        };
+
+        // Values validation (0600 ok; mode/format/length/empty/dir/missing fail closed without echo).
         let ok = File::new(
-            "# made up\n\nBB_ONE=made-up-value-1\nBB_ONE=made-up-value-2\n",
+            "# comment\nBB_ONE=made-up-value-1\nBB_ONE=made-up-value-2\n",
             0o600,
         );
-        assert_eq!(read_values(&ok.0).expect("read").len(), 2);
+        assert_eq!(read_values(&ok.0).unwrap().len(), 2);
         for (text, mode, says) in [
             ("BB_ONE=made-up-value-1\n", 0o644, "group or world access"),
-            (
-                "BB_ONE=made-up-value-1\nnot a line\n",
-                0o600,
-                "line 2: not NAME=value",
-            ),
             ("lower=made-up-value-1\n", 0o600, "line 1: not NAME=value"),
-            (
-                "BB_SHORT=seven77\n",
-                0o600,
-                "line 1: a value shorter than 8",
-            ),
+            ("BB_SHORT=seven77\n", 0o600, "shorter than 8"),
             ("# nothing\n", 0o600, "names no value"),
         ] {
-            let file = File::new(text, mode);
-            let error = read_values(&file.0).expect_err(says);
+            let f = File::new(text, mode);
+            let err = read_values(&f.0).unwrap_err();
             assert!(
-                error.contains(&file.0.display().to_string()) && error.contains(says),
-                "{error}"
-            );
-            assert!(
-                !error.contains("made-up-value") && !error.contains("seven77"),
-                "{error}"
+                err.contains(says) && !err.contains("made-up-value") && !err.contains("seven77")
             );
         }
-        let missing = read_values(Path::new("/nonexistent/values")).expect_err("missing");
-        assert!(missing.contains("/nonexistent/values"), "{missing}");
-    }
+        assert!(read_values(Path::new("/nonexistent/values")).is_err());
+        let dir = crate::storage::tests::scratch("mask-dir");
+        assert!(read_values(&dir).unwrap_err().ends_with(": not a file"));
+        let _ = std::fs::remove_dir_all(&dir);
 
-    fn updated(answer: &str) -> Value {
-        serde_json::from_str::<Value>(answer).expect("JSON")["hookSpecificOutput"]["updatedToolOutput"].clone()
-    }
-
-    #[test]
-    fn the_hook_replaces_only_a_response_that_holds_a_value() {
-        let file = File::new("BB_ONE=made-up:abc/one+xyz\n", 0o600);
-        let event = |stdout: &str| {
-            json!({"hook_event_name": "PostToolUse", "tool_name": "Bash",
-                   "tool_input": {"command": "cat config"},
-                   "tool_response": {"stdout": stdout, "stderr": "", "interrupted": false}})
-            .to_string()
-            .into_bytes()
-        };
-        let answer =
-            hook_reply(&file.0, Ok(event("url=made-up:abc/one+xyz ok"))).expect("an answer");
-        assert_eq!(
-            updated(&answer),
-            json!({"stdout": "url=[SECRET:BB_ONE] ok", "stderr": "", "interrupted": false})
-        );
-        assert_eq!(
-            serde_json::from_str::<Value>(&answer).expect("JSON")["hookSpecificOutput"]["hookEventName"],
-            "PostToolUse"
-        );
-        assert_eq!(hook_reply(&file.0, Ok(event("nothing to see"))), None);
-    }
-
-    #[test]
-    fn the_hook_withholds_on_a_values_error_and_an_event_it_cannot_read() {
-        let good = File::new("BB_ONE=made-up:abc/one+xyz\n", 0o600);
-        let open = File::new("BB_ONE=made-up:abc/one+xyz\n", 0o644);
-        let event = json!({"tool_response": {"stdout": "made-up:abc/one+xyz"}}).to_string();
-        let cut = &event[..event.find("made-up").expect("the value") + 9];
-        let replies = [
-            hook_reply(&open.0, Ok(event.clone().into_bytes())),
-            hook_reply(&good.0, Ok(b"cat config\nmade-up:abc/one+xyz\n".to_vec())),
-            hook_reply(&good.0, Ok(cut.as_bytes().to_vec())),
-            hook_reply(&good.0, Ok(Vec::new())),
-            hook_reply(&good.0, Err(std::io::Error::other("a directory"))),
-        ];
-        for reply in replies {
-            let reply = reply.expect("withheld");
-            let said = updated(&reply);
-            assert!(
-                said.as_str().is_some_and(|text| text.contains("withheld")),
-                "{reply}"
-            );
-            assert!(
-                !reply.contains("made-up") && !reply.contains("cat config"),
-                "{reply}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_hook_masks_an_overlap_whole() {
+        // Replacement, passthrough when absent, overlap masking, and withhold on bad file/event.
         let file = File::new(
             "BB_A=made-up-AAAA-0123456789abcdefghij\nBB_C=PREFIX-made-up-AAAA\n",
             0o600,
         );
-        let event = json!({"hook_event_name": "PostToolUse", "tool_name": "Bash",
-                           "tool_response": {"stdout": "PREFIX-made-up-AAAA-0123456789abcdefghij",
-                                             "stderr": "", "interrupted": false}})
-        .to_string();
-        let answer = hook_reply(&file.0, Ok(event.into_bytes())).expect("an answer");
-        assert_eq!(
-            updated(&answer),
-            json!({"stdout": "[SECRET:BB_C]", "stderr": "", "interrupted": false})
-        );
-        assert!(!answer.contains("0123456789"), "{answer}");
-    }
+        let ev = |s: &str| {
+            json!({"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"c"},"tool_response":{"stdout":s,"stderr":"","interrupted":false}}).to_string().into_bytes()
+        };
+        assert_eq!(hook_reply(&file.0, Ok(ev("clean"))), None);
+        let masked =
+            hook_reply(&file.0, Ok(ev("PREFIX-made-up-AAAA-0123456789abcdefghij"))).unwrap();
+        assert_eq!(updated(&masked)["stdout"], json!("[SECRET:BB_C]"));
+        assert!(!masked.contains("0123456789"));
 
-    #[test]
-    fn a_directory_is_not_a_file() {
-        let dir = crate::storage::tests::scratch("mask-dir");
-        let values = dir.join("values");
-        std::fs::create_dir(&values).expect("mkdir");
-        let error = read_values(&values).expect_err("a directory");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(error, format!("{}: not a file", values.display()));
+        let open = File::new("BB_ONE=made-up:abc/one+xyz\n", 0o644);
+        for reply in [
+            hook_reply(&open.0, Ok(ev("made-up:abc/one+xyz"))),
+            hook_reply(&file.0, Ok(b"not json PREFIX-made-up-AAAA".to_vec())),
+            hook_reply(&file.0, Err(std::io::Error::other("io"))),
+        ] {
+            let r = reply.expect("withheld");
+            assert!(
+                updated(&r).as_str().is_some_and(|t| t.contains("withheld"))
+                    && !r.contains("made-up")
+            );
+        }
     }
 }

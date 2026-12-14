@@ -1,17 +1,13 @@
-//! What of the host a view inherits read-only: the engine's program chain,
-//! safe toolchains and config, explicit paths, and extra mounts.
+//! Host read-only inheritance: program resolution, safe toolchains/config, and extra mounts.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use super::bwrap::BwrapView;
-use super::contexts::{BindContext, InheritCheckCtx};
-use super::engines::ViewEngine;
-use super::paths::{paths_overlap, prospective_canonical};
-use super::policy::{HomeIsolation, HostInheritMode};
-use super::program::collect_program_ro_binds;
-use super::secrets::{
-    dir_has_direct_secret_entry, gitconfig_has_no_inline_secrets, is_secret_candidate,
+use super::config::{
+    HomeIsolation, HostInheritMode, ViewEngine, dir_has_direct_secret_entry,
+    gitconfig_has_no_inline_secrets, is_secret_candidate,
 };
+use super::plan::{BindContext, BwrapView, paths_overlap, prospective_canonical};
 
 const AUTO_INHERIT_HOME_DIRS: &[&str] = &[
     ".rustup",
@@ -23,8 +19,103 @@ const AUTO_INHERIT_HOME_DIRS: &[&str] = &[
     ".local/opt",
     ".local/share/mise",
 ];
+const AUTO_INHERIT_HOME_FILES: &[&str] = &[".cargo/config.toml", ".cargo/config", ".gitconfig"];
 
-const AUTO_INHERIT_HOME_FILES: &[&str] = &[".cargo/config.toml", ".cargo/config"];
+struct InheritCheckCtx<'a> {
+    bind: &'a BindContext<'a>,
+    home: &'a Path,
+    engine_home: &'a Path,
+    forbidden: &'a [PathBuf],
+    engine_homes: &'a [PathBuf],
+}
+
+pub(super) fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+}
+
+pub(super) fn find_program_entry(program: &str, path_env: Option<&str>) -> Option<PathBuf> {
+    if program.contains('/') {
+        let path = PathBuf::from(program);
+        return is_executable(&path).then_some(path);
+    }
+    let path_os = path_env.map(std::ffi::OsString::from)?;
+    std::env::split_paths(&path_os)
+        .map(|dir| dir.join(program))
+        .find(|cand| is_executable(cand))
+}
+
+pub(super) fn find_program(program: &str, path_env: Option<&str>) -> Option<PathBuf> {
+    find_program_entry(program, path_env).map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !path.is_absolute() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    out
+}
+
+fn collect_program_ro_binds(
+    prog: &Path,
+    canon: &Path,
+    safe: &dyn Fn(&Path) -> bool,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut binds: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut push_dest = |dest: PathBuf| {
+        if safe(&dest) && !binds.iter().any(|(_, d)| d == &dest) {
+            binds.push((canon.to_path_buf(), dest));
+        }
+    };
+    push_dest(canon.to_path_buf());
+    let mut cur = prog.to_path_buf();
+    for _ in 0..16 {
+        if let (Some(parent), Some(name)) = (cur.parent(), cur.file_name())
+            && let Ok(cp) = std::fs::canonicalize(parent)
+        {
+            push_dest(cp.join(name));
+        }
+        if let Ok(prosp) = prospective_canonical(&cur) {
+            push_dest(prosp);
+        }
+        push_dest(cur.clone());
+        let Ok(target) = std::fs::read_link(&cur) else {
+            break;
+        };
+        let next = if target.is_absolute() {
+            target
+        } else {
+            cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+        };
+        cur = lexical_normalize(&next);
+    }
+    binds
+}
+
+fn canonical_dir_or_file(raw: &Path, label: &str) -> Result<PathBuf, String> {
+    let resolved =
+        std::fs::canonicalize(raw).map_err(|err| format!("{label} {}: {err}", raw.display()))?;
+    let meta = std::fs::symlink_metadata(&resolved)
+        .map_err(|err| format!("{label} {}: {err}", resolved.display()))?;
+    if !meta.is_dir() && !meta.is_file() {
+        return Err(format!(
+            "{label} {} is neither a directory nor a regular file",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
 
 impl BwrapView {
     pub(super) fn resolve_engine_ro_binaries(
@@ -37,26 +128,26 @@ impl BwrapView {
         if self.config.home_isolation != HomeIsolation::Whitelist {
             return Vec::new();
         }
-        let Some(prog) = engine.and_then(|kind| self.config.engines.program(kind)) else {
+        let Some(prog) = engine.and_then(|k| self.config.engines.program(k)) else {
             return Vec::new();
         };
         let Ok(canon) = std::fs::canonicalize(prog) else {
             return Vec::new();
         };
-        if !std::fs::symlink_metadata(&canon).is_ok_and(|meta| meta.is_file()) {
+        if !std::fs::symlink_metadata(&canon).is_ok_and(|m| m.is_file()) {
             return Vec::new();
         }
         let forbidden = self.forbidden_home_targets_for(engine);
         let engine_homes = self.canonical_engine_homes_for(engine);
-        let blocked = |path: &Path| {
-            paths_overlap(path, ctx.private)
-                || paths_overlap(path, engine_home)
-                || engine_homes.iter().any(|dir| paths_overlap(path, dir))
-                || forbidden.iter().any(|bad| paths_overlap(path, bad))
+        let blocked = |p: &Path| {
+            paths_overlap(p, ctx.private)
+                || paths_overlap(p, engine_home)
+                || engine_homes.iter().any(|d| paths_overlap(p, d))
+                || forbidden.iter().any(|b| paths_overlap(p, b))
                 || ctx
                     .masked
                     .iter()
-                    .any(|mask| **mask != home && paths_overlap(path, mask))
+                    .any(|m| **m != home && paths_overlap(p, m))
         };
         if blocked(&canon) || is_secret_candidate(&canon) {
             return Vec::new();
@@ -85,22 +176,19 @@ impl BwrapView {
             ));
         }
         if paths_overlap(resolved, ctx.engine_home)
-            || ctx
-                .engine_homes
-                .iter()
-                .any(|dir| paths_overlap(resolved, dir))
+            || ctx.engine_homes.iter().any(|d| paths_overlap(resolved, d))
         {
             return Err(format!(
                 "{label} {} overlaps an engine home",
                 resolved.display()
             ));
         }
-        if ctx.forbidden.iter().any(|bad| paths_overlap(resolved, bad))
+        if ctx.forbidden.iter().any(|b| paths_overlap(resolved, b))
             || ctx
                 .bind
                 .masked
                 .iter()
-                .any(|mask| **mask != ctx.home && paths_overlap(resolved, mask))
+                .any(|m| **m != ctx.home && paths_overlap(resolved, m))
         {
             return Err(format!(
                 "{label} {} overlaps a masked path",
@@ -139,9 +227,9 @@ impl BwrapView {
         Ok(())
     }
 
-    fn resolve_auto_inherit_entries<'a>(
+    fn resolve_auto_inherit_entries(
         &self,
-        rels: impl IntoIterator<Item = &'a str>,
+        rels: &[&str],
         expect_dir: bool,
         ctx: &InheritCheckCtx<'_>,
         binds: &mut Vec<(PathBuf, PathBuf)>,
@@ -154,10 +242,9 @@ impl BwrapView {
         };
         for rel in rels {
             let candidate = self.config.home.join(rel);
-            if std::fs::symlink_metadata(&candidate).is_err() {
-                continue;
-            }
-            let Ok(resolved) = std::fs::canonicalize(&candidate) else {
+            let Ok(resolved) = std::fs::symlink_metadata(&candidate)
+                .and_then(|_| std::fs::canonicalize(&candidate))
+            else {
                 continue;
             };
             if (expect_dir && !resolved.is_dir()) || (!expect_dir && !resolved.is_file()) {
@@ -177,7 +264,7 @@ impl BwrapView {
                 skipped.push((candidate, why));
                 continue;
             }
-            if !binds.iter().any(|(_, existing)| existing == &dest) {
+            if !binds.iter().any(|(_, d)| d == &dest) {
                 binds.push((resolved, dest));
             }
         }
@@ -191,7 +278,7 @@ impl BwrapView {
         engine_home: &Path,
         skipped: &mut Vec<(PathBuf, String)>,
     ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-        let mut binds: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut binds = Vec::new();
         let forbidden = self.forbidden_home_targets_for(engine);
         let engine_homes = self.canonical_engine_homes_for(engine);
         let check_ctx = InheritCheckCtx {
@@ -201,40 +288,26 @@ impl BwrapView {
             forbidden: &forbidden,
             engine_homes: &engine_homes,
         };
-
         if self.config.inherit_host == HostInheritMode::Auto
             && self.config.home_isolation == HomeIsolation::Whitelist
         {
             self.resolve_auto_inherit_entries(
-                AUTO_INHERIT_HOME_DIRS.iter().copied(),
+                AUTO_INHERIT_HOME_DIRS,
                 true,
                 &check_ctx,
                 &mut binds,
                 skipped,
             );
             self.resolve_auto_inherit_entries(
-                AUTO_INHERIT_HOME_FILES
-                    .iter()
-                    .copied()
-                    .chain([".gitconfig"]),
+                AUTO_INHERIT_HOME_FILES,
                 false,
                 &check_ctx,
                 &mut binds,
                 skipped,
             );
         }
-
         for raw in &self.config.inherit_host_paths {
-            let resolved = std::fs::canonicalize(raw)
-                .map_err(|error| format!("inherit host path {}: {error}", raw.display()))?;
-            let meta = std::fs::symlink_metadata(&resolved)
-                .map_err(|error| format!("inherit host path {}: {error}", resolved.display()))?;
-            if !meta.is_dir() && !meta.is_file() {
-                return Err(format!(
-                    "inherit host path {} is neither a directory nor a regular file",
-                    resolved.display()
-                ));
-            }
+            let resolved = canonical_dir_or_file(raw, "inherit host path")?;
             Self::check_host_inherit_target(&resolved, "inherit host path", &check_ctx)?;
             if let Ok(prosp) = prospective_canonical(raw)
                 && prosp != resolved
@@ -242,15 +315,14 @@ impl BwrapView {
                 && prosp != home
             {
                 Self::check_host_inherit_target(&prosp, "inherit host path", &check_ctx)?;
-                if !binds.iter().any(|(_, existing)| existing == &prosp) {
+                if !binds.iter().any(|(_, d)| d == &prosp) {
                     binds.push((resolved.clone(), prosp));
                 }
             }
-            if !binds.iter().any(|(_, existing)| existing == &resolved) {
+            if !binds.iter().any(|(_, d)| d == &resolved) {
                 binds.push((resolved.clone(), resolved));
             }
         }
-
         Ok(binds)
     }
 
@@ -262,16 +334,7 @@ impl BwrapView {
     ) -> Result<Vec<(PathBuf, bool)>, String> {
         let mut extra_binds = Vec::new();
         for mount in &self.config.extra_mounts {
-            let resolved = std::fs::canonicalize(&mount.path)
-                .map_err(|error| format!("extra mount {}: {error}", mount.path.display()))?;
-            let meta = std::fs::symlink_metadata(&resolved)
-                .map_err(|error| format!("extra mount {}: {error}", resolved.display()))?;
-            if !meta.is_dir() && !meta.is_file() {
-                return Err(format!(
-                    "extra mount {} is neither a directory nor a regular file",
-                    resolved.display()
-                ));
-            }
+            let resolved = canonical_dir_or_file(&mount.path, "extra mount")?;
             Self::refuse_extra_target(&resolved, "extra mount", ctx, home)?;
             if paths_overlap(&resolved, engine_home) {
                 return Err(format!(

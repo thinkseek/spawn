@@ -1,9 +1,4 @@
-//! `tree_sha256_v1`: the deterministic digest of a directory, shared by the
-//! integrator's `scenarios_sha256` and the node's `registry` key. Every
-//! regular file under the directory (symbolic links are not followed), its
-//! path relative to the directory, sorted bytewise; the digest is the
-//! SHA-256 of the lines `<hex SHA-256 of the file>  <path>\n` (sha256sum's
-//! format, two spaces).
+//! `tree_sha256_v1`: deterministic SHA-256 digest of a directory's regular files.
 
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -12,19 +7,17 @@ use sha2::{Digest as _, Sha256};
 
 use crate::digest::to_hex;
 
-/// The file names skipped for `registry` only: cargo's lock files, which
-/// change while gates run.
+/// File names skipped for `registry` only (cargo lock files).
 pub const TREE_SKIP_REGISTRY: [&str; 2] = [".package-cache", ".package-cache-mutate"];
 
-/// The digest of `dir`, skipping files whose name is one of `skip`.
+/// The digest of `dir`, skipping files whose name is in `skip`.
 pub fn tree_sha256_v1(dir: &Path, skip: &[&str]) -> std::io::Result<String> {
-    let mut files: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+    let mut files = Vec::new();
     walk(dir, Path::new(""), skip, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut all = Sha256::new();
     for (relative, path) in files {
-        let bytes = std::fs::read(&path)?;
-        all.update(to_hex(&Sha256::digest(&bytes)).as_bytes());
+        all.update(to_hex(&Sha256::digest(std::fs::read(&path)?)).as_bytes());
         all.update(b"  ");
         all.update(&relative);
         all.update(b"\n");
@@ -32,8 +25,7 @@ pub fn tree_sha256_v1(dir: &Path, skip: &[&str]) -> std::io::Result<String> {
     Ok(to_hex(&all.finalize()))
 }
 
-/// The scenario set's digest (`inputs.scenarios_sha256`); `None` when the
-/// directory cannot be read whole.
+/// The scenario set's digest; `None` when the directory cannot be read whole.
 pub fn scenarios_sha256(dir: &Path) -> Option<String> {
     tree_sha256_v1(dir, &[]).ok()
 }

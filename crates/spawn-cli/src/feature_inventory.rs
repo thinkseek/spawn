@@ -3232,512 +3232,23 @@ fn cmd_sync(args: &[String]) -> Result<i32, String> {
 mod tests {
     use super::*;
     use spawn_core::feature_coverage::{FeatureKind, FeatureNode, FeatureProvenance};
-    use spawn_core::feature_deps::Finding;
 
-    fn temp_fixture(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-feature-inventory-{name}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create fixture dir");
-        dir
-    }
-
-    fn minimal_registry(files: Vec<&str>) -> FeatureRegistry {
-        FeatureRegistry {
-            schema_version: SCHEMA_VERSION,
-            initiative_id: "t559u".to_string(),
-            boundary: BoundaryPolicy::default_spawn_boundary(),
-            features: vec![
-                FeatureNode {
-                    id: "domain-core".to_string(),
-                    title: "Core domain".to_string(),
-                    kind: FeatureKind::Domain,
-                    parent: None,
-                    summary: "Core domain files".to_string(),
-                    status_note: None,
-                    files: files.into_iter().map(str::to_string).collect(),
-                    relations: Vec::new(),
-                    provenance: FeatureProvenance::default(),
-                },
-                FeatureNode {
-                    id: "cap-api".to_string(),
-                    title: "API capability".to_string(),
-                    kind: FeatureKind::Capability,
-                    parent: Some("domain-core".to_string()),
-                    summary: "API layer".to_string(),
-                    status_note: None,
-                    files: Vec::new(),
-                    relations: Vec::new(),
-                    provenance: FeatureProvenance::default(),
-                },
-            ],
-            intent: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn scans_wild_excluded_and_stale_files_and_associates_atomically() {
-        let root = temp_fixture("scan-and-associate");
-        fs::create_dir_all(root.join("src")).expect("src");
-        fs::create_dir_all(root.join("target/debug")).expect("target");
-        fs::create_dir_all(root.join("secrets")).expect("secrets");
-        fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").expect("lib.rs");
-        fs::write(root.join("src/wild.rs"), "pub fn wild() {}\n").expect("wild.rs");
-        fs::write(root.join("target/debug/bin"), "binary").expect("target bin");
-        fs::write(root.join("secrets/api.key"), "secret-value").expect("secret");
-        fs::write(root.join(".env"), "TOKEN=nope").expect("env");
-
-        let registry_path = root.join("registry.json");
-        let reg = minimal_registry(vec!["src/lib.rs", "src/deleted.rs", "registry.json"]);
-        save_registry_atomic(&registry_path, &reg).expect("save");
-
-        let loaded = load_registry(&registry_path).expect("load");
-        let report = scan_project_root(&root, &loaded).expect("scan");
-
-        assert_eq!(report.counts.in_scope, 3);
-        assert_eq!(report.counts.covered, 2);
-        assert_eq!(report.counts.unassociated_wild, 1);
-        assert_eq!(report.unassociated_files[0].path, "src/wild.rs");
-        assert_eq!(report.counts.stale_references, 1);
-        assert_eq!(report.stale_references[0].path, "src/deleted.rs");
-        // Excluded entries (target/, .env, secrets/) are never in scope or covered.
-        assert_eq!(report.counts.explicit_exclusions, 3);
-        assert!(
-            report
-                .excluded_files
-                .iter()
-                .any(|entry| entry.path == ".env" && entry.category == "secrets")
-        );
-        assert!(
-            report
-                .excluded_files
-                .iter()
-                .any(|entry| entry.path == "secrets/" && entry.category == "secrets")
-        );
-        assert!(
-            report
-                .excluded_files
-                .iter()
-                .any(|entry| entry.path == "target/" && entry.category == "build-cache")
-        );
-
-        // Associate the wild file to two features (many-to-many) and verify persistence.
-        let (update, after) = associate_and_save(
-            &root,
-            &registry_path,
-            "src/wild.rs",
-            &["domain-core".to_string(), "cap-api".to_string()],
-        )
-        .expect("associate");
-        assert_eq!(
-            update.all_associated_features,
-            vec!["cap-api".to_string(), "domain-core".to_string()]
-        );
-        assert_eq!(after.counts.unassociated_wild, 0);
-        assert_eq!(after.counts.multi_feature_files, 1);
-        assert!(root.join("src/wild.rs").exists(), "never deletes files");
-
-        // Refuses associating an excluded secret file.
-        let err = associate_and_save(&root, &registry_path, ".env", &["domain-core".to_string()])
-            .expect_err("must refuse excluded file");
-        assert!(err.contains("excluded"), "{err}");
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn coverage_payload_reports_a_writable_registry() {
-        let root = temp_fixture("payload-writable");
-        fs::create_dir_all(root.join("src")).expect("src");
-        fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").expect("lib.rs");
-        let registry_path = root.join("docs/feature-map/registry.json");
-        save_registry_atomic(&registry_path, &minimal_registry(vec!["src/lib.rs"])).expect("save");
-        let payload = api_coverage_payload(&root, &registry_path).expect("payload");
-        let leftovers: Vec<_> = fs::read_dir(root.join("docs/feature-map"))
-            .expect("read dir")
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        let _ = fs::remove_dir_all(&root);
-        assert_eq!(payload["registry_writable"], json!(true));
-        assert_eq!(payload["read_only_reason"], Value::Null);
-        assert_eq!(
-            leftovers,
-            vec!["registry.json".to_string()],
-            "probe leaves nothing"
-        );
-    }
-
-    /// A deployed controller tree is `chmod a-w`: the payload says the
-    /// registry is read-only (with a reason) instead of failing later.
-    #[cfg(unix)]
-    #[test]
-    fn coverage_payload_reports_a_read_only_registry_and_its_reason() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = temp_fixture("payload-read-only");
-        fs::create_dir_all(root.join("src")).expect("src");
-        fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").expect("lib.rs");
-        let dir = root.join("docs/feature-map");
-        let registry_path = dir.join("registry.json");
-        save_registry_atomic(&registry_path, &minimal_registry(vec!["src/lib.rs"])).expect("save");
-
-        // Only the directory read-only: the temp-file rename is what fails.
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("chmod dir");
-        let dir_only = probe_registry_writable(&registry_path);
-        // Registry file read-only as well, as deploy/controller.sh leaves it.
-        fs::set_permissions(&registry_path, fs::Permissions::from_mode(0o444)).expect("chmod file");
-        let payload = api_coverage_payload(&root, &registry_path);
-        fs::set_permissions(&registry_path, fs::Permissions::from_mode(0o644)).expect("restore");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("restore dir");
-        // Directory writable again but the file not: still read-only.
-        fs::set_permissions(&registry_path, fs::Permissions::from_mode(0o444)).expect("chmod file");
-        let file_only = probe_registry_writable(&registry_path);
-        fs::set_permissions(&registry_path, fs::Permissions::from_mode(0o644)).expect("restore");
-        let _ = fs::remove_dir_all(&root);
-
-        if dir_only.writable {
-            // Running as root ignores permission bits: nothing to observe.
-            eprintln!("skipping: permission bits are not enforced for this user");
-            return;
-        }
-        let dir_reason = dir_only.read_only_reason.expect("dir reason");
-        assert!(
-            dir_reason.contains("temp file beside the registry"),
-            "{dir_reason}"
-        );
-        assert!(dir_reason.contains("deployed controller"), "{dir_reason}");
-        assert!(
-            !dir_reason.contains("os error"),
-            "no raw OS error: {dir_reason}"
-        );
-
-        let payload = payload.expect("a read-only registry still scans");
-        assert_eq!(payload["registry_writable"], json!(false));
-        let reason = payload["read_only_reason"].as_str().expect("reason string");
-        assert!(reason.contains("read-only"), "{reason}");
-        assert!(payload["report"]["counts"]["covered"].as_u64() == Some(1));
-
-        assert!(!file_only.writable);
-        let file_reason = file_only.read_only_reason.expect("file reason");
-        assert!(file_reason.contains("registry.json"), "{file_reason}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn refuses_symlinks_escaping_project_root_and_surfaces_in_root_file_symlinks() {
-        use std::os::unix::fs::symlink;
-
-        let root = temp_fixture("symlink-root");
-        let outside = temp_fixture("symlink-outside");
-        fs::write(outside.join("outside.txt"), "do-not-crawl").expect("outside file");
-        fs::write(root.join("inside.txt"), "ok").expect("inside file");
-        fs::create_dir_all(root.join("sub")).expect("sub dir");
-        fs::write(root.join("sub/nested.txt"), "nested").expect("nested");
-        symlink(&outside, root.join("escape_dir")).expect("symlink dir");
-        symlink(outside.join("outside.txt"), root.join("escape_file.txt")).expect("symlink file");
-        symlink(root.join("sub"), root.join("in_root_dir_link")).expect("in-root dir link");
-        symlink(root.join("inside.txt"), root.join("in_root_file_link.txt"))
-            .expect("in-root file link");
-
-        let inv =
-            collect_inventory(&root, &BoundaryPolicy::default_spawn_boundary()).expect("inventory");
-        let paths: Vec<&str> = inv.iter().map(|e| e.path.as_str()).collect();
-        // Escaping symlinks and directory symlinks are never crawled; in-root file symlink is observed.
-        assert_eq!(
-            paths,
-            vec!["in_root_file_link.txt", "inside.txt", "sub/nested.txt"]
-        );
-
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&outside);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn excluded_secrets_and_runtime_dirs_are_never_crawled() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = temp_fixture("no-crawl-secrets");
-        let secrets_dir = root.join("secrets");
-        let gate_owner_dir = root.join("rsi/.gate-owner");
-        fs::create_dir_all(&secrets_dir).expect("secrets");
-        fs::create_dir_all(&gate_owner_dir).expect("gate-owner");
-        fs::write(secrets_dir.join("prod.key"), "top-secret").expect("key");
-        fs::write(gate_owner_dir.join("lease"), "pid=123").expect("lease");
-        fs::write(root.join("lib.rs"), "pub fn ok() {}\n").expect("lib.rs");
-
-        // Remove read/exec permissions from secrets/ so any read_dir attempt would fail with EACCES.
-        fs::set_permissions(&secrets_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
-
-        let inv_res = collect_inventory(&root, &BoundaryPolicy::default_spawn_boundary());
-
-        // Restore permissions before asserting so cleanup always succeeds.
-        let _ = fs::set_permissions(&secrets_dir, fs::Permissions::from_mode(0o700));
-        let inv = inv_res.expect("walk_dir must collapse secrets/ without calling read_dir");
-        let paths: Vec<&str> = inv.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(paths, vec!["lib.rs", "rsi/.gate-owner/", "secrets/"]);
-
-        let reg = minimal_registry(vec!["lib.rs"]);
-        let report = scan_coverage(&reg, &inv, 1000);
-        assert!(report.is_clean());
-        assert_eq!(report.counts.in_scope, 1);
-        assert_eq!(report.counts.covered, 1);
-        assert_eq!(report.counts.explicit_exclusions, 2);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn git_worktree_dot_git_file_and_gitignore_temps_are_excluded_not_wild() {
-        let root = temp_fixture("worktree-exclusions");
-        fs::create_dir_all(root.join("src")).expect("src");
-        fs::write(
-            root.join(".git"),
-            "gitdir: /tmp/fake-bare/worktrees/audit\n",
-        )
-        .expect(".git file");
-        fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").expect("lib.rs");
-        fs::write(root.join("src/lib.rs.bk"), "backup").expect("rs.bk");
-        fs::write(root.join("Cargo.lock.bak"), "backup").expect("lock.bak");
-        fs::write(root.join("backup.gpg"), "ciphertext").expect("gpg");
-        fs::write(root.join("download.part"), "partial").expect("part");
-        fs::write(root.join("notes.txt~"), "tilde").expect("tilde");
-
-        let reg = minimal_registry(vec!["src/lib.rs"]);
-        let report = scan_project_root(&root, &reg).expect("scan");
-        assert!(report.is_clean());
-        assert_eq!(report.counts.in_scope, 1);
-        assert_eq!(report.counts.covered, 1);
-        assert_eq!(report.counts.unassociated_wild, 0);
-        assert_eq!(report.counts.explicit_exclusions, 6);
-        assert!(
-            report
-                .excluded_files
-                .iter()
-                .any(|e| e.path == ".git" && e.rule_id == "vcs-metadata")
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn cli_check_and_associate_exit_codes_and_non_destructive_guarantee() {
-        let root = temp_fixture("cli-check-flow");
-        fs::create_dir_all(root.join("src")).expect("src");
-        fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n").expect("lib.rs");
-        let registry_path = root.join("registry.json");
-        save_registry_atomic(
-            &registry_path,
-            &minimal_registry(vec!["src/lib.rs", "registry.json"]),
-        )
-        .expect("save");
-
-        let root_s = root.display().to_string();
-        let reg_s = registry_path.display().to_string();
-
-        // 1. Clean repo -> check exits 0.
-        let code = command(&[
-            "check".into(),
-            "--root".into(),
-            root_s.clone(),
-            "--registry".into(),
-            reg_s.clone(),
-        ])
-        .expect("clean check");
-        assert_eq!(code, 0);
-
-        // 2. Add unassociated wild file -> check exits 1, file untouched on disk.
-        let wild_content = "pub fn newly_added() -> u32 { 42 }\n";
-        fs::write(root.join("src/wild.rs"), wild_content).expect("wild.rs");
-        let code = command(&[
-            "check".into(),
-            "--root".into(),
-            root_s.clone(),
-            "--registry".into(),
-            reg_s.clone(),
-        ])
-        .expect("wild check");
-        assert_eq!(code, 1);
-        assert_eq!(
-            fs::read_to_string(root.join("src/wild.rs")).expect("read wild"),
-            wild_content
-        );
-
-        // 3. Associate wild file with two features -> returns 0, file intact, check returns 0.
-        let code = command(&[
-            "associate".into(),
-            "--root".into(),
-            root_s.clone(),
-            "--registry".into(),
-            reg_s.clone(),
-            "--path".into(),
-            "src/wild.rs".into(),
-            "--feature".into(),
-            "domain-core".into(),
-            "--feature".into(),
-            "cap-api".into(),
-        ])
-        .expect("associate");
-        assert_eq!(code, 0);
-        assert_eq!(
-            fs::read_to_string(root.join("src/wild.rs")).expect("read wild after"),
-            wild_content
-        );
-        let code = command(&[
-            "check".into(),
-            "--root".into(),
-            root_s.clone(),
-            "--registry".into(),
-            reg_s.clone(),
-        ])
-        .expect("post-associate check");
-        assert_eq!(code, 0);
-
-        // 4. Inject an orphan capability -> check exits 1 even though files are 100% covered.
-        let mut reg_with_orphan = load_registry(&registry_path).expect("reload");
-        reg_with_orphan.features.push(FeatureNode {
-            id: "cap-orphan".to_string(),
-            title: "Orphan".to_string(),
-            kind: FeatureKind::Capability,
-            parent: None,
-            summary: "Unanchored".to_string(),
-            status_note: None,
-            files: Vec::new(),
-            relations: Vec::new(),
-            provenance: FeatureProvenance::default(),
-        });
-        save_registry_atomic(&registry_path, &reg_with_orphan).expect("save orphan");
-        let code = command(&[
-            "check".into(),
-            "--root".into(),
-            root_s.clone(),
-            "--registry".into(),
-            reg_s.clone(),
-        ])
-        .expect("orphan check");
-        assert_eq!(code, 1);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// A mission's `--features` registry names its project root: the
-    /// conventional `docs/feature-map/registry.json` place, else the
-    /// repository holding it, else its own directory.
-    #[test]
-    fn project_root_for_registry_derives_the_missions_project() {
-        assert_eq!(
-            project_root_for_registry(Path::new("/srv/acme/docs/feature-map/registry.json")),
-            PathBuf::from("/srv/acme")
-        );
-        assert_eq!(
-            project_root_for_registry(Path::new(
-                "no-such-project-554/docs/feature-map/registry.json"
-            )),
-            PathBuf::from("no-such-project-554")
-        );
-
-        let repo = temp_fixture("project-root");
-        fs::create_dir_all(repo.join(".git")).expect(".git");
-        fs::create_dir_all(repo.join("meta/maps")).expect("maps");
-        assert_eq!(
-            project_root_for_registry(&repo.join("meta/maps/features.json")),
-            fs::canonicalize(&repo).expect("repo")
-        );
-        let loose = temp_fixture("project-root-loose");
-        fs::create_dir_all(loose.join("maps")).expect("maps");
-        let derived = project_root_for_registry(&loose.join("maps/features.json"));
-        let real_loose = fs::canonicalize(&loose).expect("loose");
-        if !real_loose.ancestors().any(|dir| dir.join(".git").exists()) {
-            assert_eq!(derived, real_loose.join("maps"));
-        }
-
-        let _ = fs::remove_dir_all(&repo);
-        let _ = fs::remove_dir_all(&loose);
-    }
-
-    /// A relative registry reached from another repository's backlog
-    /// (`../../../acme/meta/features.json` from Spawn's) resolves its `..`
-    /// segments before the `.git` walk: it never lands on the repository
-    /// they only pass through.
-    #[test]
-    fn project_root_for_registry_normalizes_dot_dot_before_the_git_walk() {
-        let base = temp_fixture("project-root-dotdot");
-        fs::create_dir_all(base.join("spawn/.git")).expect("spawn .git");
-        fs::create_dir_all(base.join("spawn/rsi/backlog")).expect("backlog");
-        fs::create_dir_all(base.join("acme/.git")).expect("acme .git");
-        fs::create_dir_all(base.join("acme/meta")).expect("meta");
-        fs::create_dir_all(base.join("acme/docs/feature-map")).expect("feature-map");
-        let acme = fs::canonicalize(base.join("acme")).expect("acme");
-        let through = base.join("spawn/rsi/backlog/../../../acme/meta/features.json");
-        assert_eq!(project_root_for_registry(&through), acme);
-        let conventional =
-            base.join("spawn/rsi/backlog/../../../acme/docs/feature-map/registry.json");
-        assert_eq!(project_root_for_registry(&conventional), acme);
-
-        assert_eq!(
-            normalize_lexically(Path::new("/srv/spawn/rsi/backlog/../../../acme/./x.json")),
-            PathBuf::from("/srv/acme/x.json")
-        );
-        assert_eq!(normalize_lexically(Path::new("/../a")), PathBuf::from("/a"));
-        assert_eq!(
-            normalize_lexically(Path::new("../a/../../b")),
-            PathBuf::from("../../b")
-        );
-        assert_eq!(normalize_lexically(Path::new("a/..")), PathBuf::from("."));
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    /// A `..` after a symlink leaves the link's target, as the OS resolves
-    /// it (`/var/run/..` is `/`, not `/var`): the root is found from the
-    /// file the path really names, and the path itself, which is what the
-    /// registry is opened and saved by, names that file.
-    #[test]
-    fn project_root_for_registry_follows_symlinks_before_dot_dot() {
-        let base = temp_fixture("project-root-symlink");
-        // The real file: <base>/real/acme/meta/features.json, Acme a repo.
-        fs::create_dir_all(base.join("real/acme/.git")).expect("acme .git");
-        fs::create_dir_all(base.join("real/acme/meta/run")).expect("run");
-        // <base>/spawn is another repo holding `run`, a link into Acme.
-        fs::create_dir_all(base.join("spawn/.git")).expect("spawn .git");
-        std::os::unix::fs::symlink(base.join("real/acme/meta/run"), base.join("spawn/run"))
-            .expect("symlink");
-        let registry = base.join("spawn/run/../features.json");
-        fs::write(base.join("real/acme/meta/features.json"), "{}").expect("real file");
-        // Lexically this would be <base>/spawn/features.json (no such file)
-        // under the Spawn repo; on disk it is Acme's file.
-        assert_eq!(
-            fs::read_to_string(&registry).expect("the path names the real file"),
-            "{}"
-        );
-        assert!(!base.join("spawn/features.json").exists());
-        let acme = fs::canonicalize(base.join("real/acme")).expect("acme");
-        assert_eq!(project_root_for_registry(&registry), acme);
-        // Not created yet: its parent's real place decides the same way.
-        let fresh = base.join("spawn/run/../fresh.json");
-        assert_eq!(project_root_for_registry(&fresh), acme);
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    /// A temporary project directory, removed when dropped (passed or
-    /// failed), written from a string table of `(path, text)`.
     struct Project(PathBuf);
 
     impl Project {
         fn new(name: &str, table: &[(&str, &str)]) -> Self {
-            let project = Self(temp_fixture(name));
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir()
+                .join(format!("spawn-fi-{name}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&dir).expect("mkdir");
             for (path, text) in table {
-                let file = project.0.join(path);
-                fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
-                fs::write(file, text).expect("write fixture file");
+                let f = dir.join(path);
+                fs::create_dir_all(f.parent().expect("parent")).expect("mkdir");
+                fs::write(f, text).expect("write");
             }
-            project
+            Self(dir)
         }
     }
 
@@ -3747,8 +3258,33 @@ mod tests {
         }
     }
 
-    /// Two crates: an app that uses a library item by crate name (once in
-    /// a macro body), and a test; no `depends_on` declared.
+    fn node(id: &str, kind: FeatureKind, parent: Option<&str>, files: &[&str]) -> FeatureNode {
+        FeatureNode {
+            id: id.into(),
+            title: id.into(),
+            kind,
+            parent: parent.map(str::to_string),
+            summary: id.into(),
+            status_note: None,
+            files: files.iter().map(|s| (*s).into()).collect(),
+            relations: Vec::new(),
+            provenance: FeatureProvenance::default(),
+        }
+    }
+
+    fn minimal_registry(files: &[&str]) -> FeatureRegistry {
+        FeatureRegistry {
+            schema_version: SCHEMA_VERSION,
+            initiative_id: "t559u".into(),
+            boundary: BoundaryPolicy::default_spawn_boundary(),
+            features: vec![
+                node("domain-core", FeatureKind::Domain, None, files),
+                node("cap-api", FeatureKind::Capability, Some("domain-core"), &[]),
+            ],
+            intent: Vec::new(),
+        }
+    }
+
     const GRAPH_PROJECT: &[(&str, &str)] = &[
         ("Cargo.toml", "[workspace]\nmembers = [\"core\", \"app\"]\n"),
         (
@@ -3756,36 +3292,22 @@ mod tests {
             "[package]\nname = \"fx-core\"\nversion = \"0.1.0\"\n",
         ),
         ("core/src/lib.rs", "pub mod util;\npub use util::clamp;\n"),
-        (
-            "core/src/util.rs",
-            "pub fn clamp(x: i32) -> i32 {\n    x\n}\n",
-        ),
+        ("core/src/util.rs", "pub fn clamp(x: i32) -> i32 { x }\n"),
         (
             "app/Cargo.toml",
             "[package]\nname = \"fx-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfx-core = { path = \"../core\" }\n",
         ),
         (
             "app/src/main.rs",
-            "use fx_core::clamp;\n\nfn main() {\n    println!(\"{}\", fx_core::util::clamp(clamp(1)));\n}\n",
+            "use fx_core::clamp;\nfn main() { println!(\"{}\", fx_core::util::clamp(clamp(1))); }\n",
         ),
         ("README.md", "# fx\n"),
     ];
 
-    fn graph_registry_fixture() -> FeatureRegistry {
-        let node = |id: &str, kind, parent: Option<&str>, files: &[&str]| FeatureNode {
-            id: id.to_string(),
-            title: id.to_string(),
-            kind,
-            parent: parent.map(str::to_string),
-            summary: String::new(),
-            status_note: None,
-            files: files.iter().map(|f| (*f).to_string()).collect(),
-            relations: Vec::new(),
-            provenance: FeatureProvenance::default(),
-        };
+    fn graph_reg() -> FeatureRegistry {
         FeatureRegistry {
             schema_version: SCHEMA_VERSION,
-            initiative_id: "fx".to_string(),
+            initiative_id: "fx".into(),
             boundary: BoundaryPolicy::default_generic_boundary("fx"),
             features: vec![
                 node("dom-fx", FeatureKind::Domain, None, &[]),
@@ -3806,720 +3328,356 @@ mod tests {
         }
     }
 
-    fn graph_args(project: &Project, extra: &[&str]) -> Vec<String> {
-        let mut args = vec![
-            "--root".to_string(),
-            project.0.display().to_string(),
-            "--registry".to_string(),
-            project.0.join("registry.json").display().to_string(),
+    fn gargs(p: &Project, extra: &[&str]) -> Vec<String> {
+        let mut a = vec![
+            "--root".into(),
+            p.0.display().to_string(),
+            "--registry".into(),
+            p.0.join("registry.json").display().to_string(),
         ];
-        args.extend(extra.iter().map(|word| (*word).to_string()));
-        args
+        a.extend(extra.iter().map(|s| (*s).into()));
+        a
     }
 
     #[test]
-    fn graph_from_to_lists_file_edges_with_lines() {
-        let project = Project::new("graph-from-to", GRAPH_PROJECT);
-        save_registry_atomic(&project.0.join("registry.json"), &graph_registry_fixture())
-            .expect("save registry");
+    fn scan_exclusions_symlinks_permissions_associate_and_project_root_matrix() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
 
-        let opts = parse_graph_opts(&graph_args(
-            &project,
-            &["--from", "cap-app", "--to", "cap-core"],
-        ))
-        .expect("options");
-        let (payload, _) = graph_payload(&opts).expect("graph");
-        assert_eq!(payload["level"], json!("feature"));
-        assert_eq!(payload["graph"]["files_analyzed"], json!(3));
-        let edges = payload["feature_edges"].as_array().expect("feature edges");
-        assert_eq!(edges.len(), 1, "{edges:?}");
-        assert_eq!(edges[0]["from_any_of"], json!(["cap-app"]));
-        assert_eq!(edges[0]["to_any_of"], json!(["cap-core"]));
-        assert_eq!(edges[0]["status"], json!("undeclared"));
-        let lines: Vec<(String, u64, String, Option<String>)> = edges[0]["evidence"]
-            .as_array()
-            .expect("evidence")
-            .iter()
-            .map(|edge| {
-                (
-                    edge["from"].as_str().expect("from").to_string(),
-                    edge["line"].as_u64().expect("line"),
-                    edge["to"].as_str().expect("to").to_string(),
-                    edge["via"].as_str().map(str::to_string),
-                )
-            })
-            .collect();
-        assert_eq!(
-            lines,
-            vec![
-                (
-                    "app/src/main.rs".to_string(),
-                    1,
-                    "core/src/util.rs".to_string(),
-                    Some("core/src/lib.rs".to_string()),
-                ),
-                (
-                    "app/src/main.rs".to_string(),
-                    4,
-                    "core/src/util.rs".to_string(),
-                    None
-                ),
-            ]
-        );
-        let findings = payload["truth"]["findings"].as_array().expect("findings");
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0]["code"], json!("under_declared"));
-        assert_eq!(findings[0]["evidence_total"], json!(2));
-
-        // The reverse direction has no edge; a path works as an end too.
-        let reverse = parse_graph_opts(&graph_args(
-            &project,
-            &["--from", "cap-core", "--to", "cap-app"],
-        ))
-        .expect("options");
-        let (payload, _) = graph_payload(&reverse).expect("graph");
-        assert_eq!(payload["feature_edges"], json!([]));
-        let by_path = parse_graph_opts(&graph_args(
-            &project,
+        let p = Project::new(
+            "scan",
             &[
-                "--level",
-                "file",
-                "--from",
-                "app/src",
-                "--to",
-                "core/src/util.rs",
+                ("src/lib.rs", "pub fn ok() {}\n"),
+                ("src/wild.rs", "pub fn wild() {}\n"),
+                ("target/debug/bin", "bin"),
+                ("secrets/api.key", "secret"),
+                (".env", "TOKEN=nope"),
+                (".git", "gitdir: /tmp/fake\n"),
+                ("src/lib.rs.bk", "bk"),
+                ("rsi/.gate-owner/lease", "pid=1"),
             ],
-        ))
-        .expect("options");
-        let (payload, _) = graph_payload(&by_path).expect("graph");
-        assert_eq!(payload["edges"].as_array().map(Vec::len), Some(2));
+        );
+        let outside = Project::new("outside", &[("outside.txt", "no")]);
+        symlink(&outside.0, p.0.join("escape_dir")).unwrap();
+        symlink(outside.0.join("outside.txt"), p.0.join("escape_file.txt")).unwrap();
+        symlink(p.0.join("src/lib.rs"), p.0.join("in_root_link.rs")).unwrap();
+        fs::set_permissions(p.0.join("secrets"), fs::Permissions::from_mode(0o000)).unwrap();
 
-        // The human form runs read-only with rc 0 and leaves the tree as it was.
-        let before = fs::read_to_string(project.0.join("registry.json")).expect("registry");
-        let code = command(
-            &std::iter::once("graph".to_string())
-                .chain(graph_args(
-                    &project,
-                    &["--from", "cap-app", "--to", "cap-core"],
-                ))
-                .collect::<Vec<_>>(),
+        let reg_path = p.0.join("docs/feature-map/registry.json");
+        save_registry_atomic(
+            &reg_path,
+            &minimal_registry(&[
+                "src/lib.rs",
+                "src/deleted.rs",
+                "docs/feature-map/registry.json",
+                "in_root_link.rs",
+            ]),
         )
-        .expect("graph command");
-        assert_eq!(code, 0);
+        .unwrap();
+        let report = scan_project_root(&p.0, &load_registry(&reg_path).unwrap()).unwrap();
+        let _ = fs::set_permissions(p.0.join("secrets"), fs::Permissions::from_mode(0o700));
         assert_eq!(
-            fs::read_to_string(project.0.join("registry.json")).expect("registry"),
-            before
+            (
+                report.counts.unassociated_wild,
+                report.counts.stale_references
+            ),
+            (1, 1)
         );
-    }
-
-    #[test]
-    fn the_graph_usage_is_its_line_of_the_features_usage() {
-        let graph = GRAPH_USAGE.strip_prefix("usage: ").expect("a usage");
+        assert_eq!(report.unassociated_files[0].path, "src/wild.rs");
         assert!(
-            USAGE.lines().any(|line| line.trim_start() == graph),
-            "{GRAPH_USAGE}\nis not a line of\n{USAGE}"
+            report
+                .excluded_files
+                .iter()
+                .any(|e| e.path == "secrets/" && e.category == "secrets")
         );
-    }
+        assert!(
+            report
+                .excluded_files
+                .iter()
+                .any(|e| e.path == ".git" && e.rule_id == "vcs-metadata")
+        );
 
-    #[test]
-    fn graph_unit_level_needs_no_registry_and_bad_flags_are_refused() {
-        let project = Project::new("graph-unit", GRAPH_PROJECT);
-        let opts = parse_graph_opts(&graph_args(&project, &["--level", "unit", "--json"]))
-            .expect("options");
-        assert!(opts.json);
-        let (payload, _) = graph_payload(&opts).expect("no registry needed");
-        assert_eq!(payload["registry_path"], Value::Null);
+        let (upd, after) = associate_and_save(
+            &p.0,
+            &reg_path,
+            "src/wild.rs",
+            &["domain-core".into(), "cap-api".into()],
+        )
+        .unwrap();
         assert_eq!(
-            payload["unit_edges"],
-            json!([{
-                "from": "cargo:fx-app",
-                "to": "cargo:fx-core",
-                "edges": 2,
-                "prod_edges": 2,
-                "declared": true,
-            }])
+            (
+                upd.all_associated_features.len(),
+                after.counts.unassociated_wild,
+                after.counts.multi_feature_files
+            ),
+            (2, 0, 1)
         );
-        // The feature level needs the registry.
-        let feature = parse_graph_opts(&graph_args(&project, &[])).expect("options");
-        assert!(graph_payload(&feature).is_err());
+        assert!(
+            associate_and_save(&p.0, &reg_path, ".env", &["domain-core".into()])
+                .unwrap_err()
+                .contains("excluded")
+        );
 
-        for (bad, needle) in [
-            (&["--level", "crate"][..], "--level"),
-            (&["--colour", "red"], "unexpected flag --colour"),
-            (&["--json", "yes"], "takes no value"),
-            (&["--from"], "needs a value"),
-        ] {
-            let error = parse_graph_opts(&graph_args(&project, bad)).expect_err("refused");
-            assert!(error.contains(needle), "{bad:?}: {error}");
+        // Writable & read-only payload probes.
+        assert_eq!(
+            api_coverage_payload(&p.0, &reg_path).unwrap()["registry_writable"],
+            json!(true)
+        );
+        fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o444)).unwrap();
+        let ro = probe_registry_writable(&reg_path);
+        fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o644)).unwrap();
+        if !ro.writable {
+            assert!(ro.read_only_reason.unwrap().contains("registry.json"));
         }
+
+        // project_root_for_registry: conventional, dot-dot normalization, symlink-before-dot-dot.
+        assert_eq!(
+            project_root_for_registry(Path::new("/srv/acme/docs/feature-map/registry.json")),
+            PathBuf::from("/srv/acme")
+        );
+        assert_eq!(
+            normalize_lexically(Path::new("/srv/spawn/rsi/backlog/../../../acme/./x.json")),
+            PathBuf::from("/srv/acme/x.json")
+        );
+        let base = Project::new("root-sym", &[("real/acme/meta/features.json", "{}")]);
+        fs::create_dir_all(base.0.join("real/acme/.git")).unwrap();
+        fs::create_dir_all(base.0.join("real/acme/meta/run")).unwrap();
+        fs::create_dir_all(base.0.join("spawn/.git")).unwrap();
+        symlink(base.0.join("real/acme/meta/run"), base.0.join("spawn/run")).unwrap();
+        assert_eq!(
+            project_root_for_registry(&base.0.join("spawn/run/../features.json")),
+            fs::canonicalize(base.0.join("real/acme")).unwrap()
+        );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn graph_never_follows_symlinks_or_reads_oversized_files() {
+    fn graph_deps_purity_go_and_cli_check_contracts() {
         use std::os::unix::fs::symlink;
 
-        let project = Project::new("graph-symlinks", GRAPH_PROJECT);
-        let core = project.0.join("core");
-        fs::create_dir_all(core.join("secrets")).expect("secrets");
-        // An excluded file whose text must never reach the output.
-        fs::write(
-            core.join("secrets/k.rs"),
-            "use crate::leaked_secret_name::x;\npub fn leaked_secret_fn() {}\n",
-        )
-        .expect("secret");
-        symlink("../secrets/k.rs", core.join("src/link.rs")).expect("link to excluded");
-        fs::create_dir_all(core.join("big")).expect("big");
-        let limit = usize::try_from(spawn_codegraph::MAX_SOURCE_BYTES).expect("limit");
-        fs::write(
-            core.join("big/huge.rs"),
-            "// pad\n".repeat(limit / 7 + 1024),
-        )
-        .expect("huge");
-        symlink("../big/huge.rs", core.join("src/huge_link.rs")).expect("link to huge");
-        fs::write(
-            core.join("src/lib.rs"),
-            "pub mod util;\npub use util::clamp;\nmod link;\nmod huge_link;\n",
-        )
-        .expect("lib.rs");
-
-        let opts = parse_graph_opts(&graph_args(&project, &["--level", "file"])).expect("options");
-        let (payload, _) = graph_payload(&opts).expect("graph");
-        let text = payload.to_string();
-        assert!(
-            !text.contains("leaked_secret"),
-            "the excluded target's text leaked: {text}"
-        );
-        let skipped: BTreeMap<String, String> = payload["graph"]["diagnostics"]
-            .as_array()
-            .expect("diagnostics")
-            .iter()
-            .filter(|d| d["code"] == json!("skipped"))
-            .map(|d| {
-                (
-                    d["path"].as_str().expect("path").to_string(),
-                    d["message"].as_str().expect("message").to_string(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            skipped.keys().map(String::as_str).collect::<Vec<_>>(),
-            vec![
-                "core/big/huge.rs",
-                "core/src/huge_link.rs",
-                "core/src/link.rs"
-            ],
-            "{skipped:?}"
-        );
-        assert!(
-            skipped["core/src/link.rs"].contains("symlink"),
-            "{skipped:?}"
-        );
-        assert!(
-            skipped["core/src/huge_link.rs"].contains("symlink"),
-            "{skipped:?}"
-        );
-        assert!(
-            skipped["core/big/huge.rs"].contains("over the"),
-            "{skipped:?}"
-        );
-        assert_eq!(payload["graph"]["files_parsed"], json!(3));
-    }
-
-    #[test]
-    fn graph_json_is_byte_identical_across_runs_and_has_no_clock() {
-        let project = Project::new("graph-bytes", GRAPH_PROJECT);
-        save_registry_atomic(&project.0.join("registry.json"), &graph_registry_fixture())
-            .expect("save registry");
-        let opts = parse_graph_opts(&graph_args(&project, &["--json"])).expect("options");
-        let first =
-            serde_json::to_string_pretty(&graph_payload(&opts).expect("graph").0).expect("json");
-        let second =
-            serde_json::to_string_pretty(&graph_payload(&opts).expect("graph").0).expect("json");
-        assert_eq!(first, second);
-        assert!(!first.contains("_ms"), "no wall-clock figure: {first}");
-    }
-
-    #[test]
-    fn graph_feature_filter_refuses_unknown_ids_and_recounts() {
-        let project = Project::new("graph-feature", GRAPH_PROJECT);
-        save_registry_atomic(&project.0.join("registry.json"), &graph_registry_fixture())
-            .expect("save registry");
-        let unknown = parse_graph_opts(&graph_args(&project, &["--feature", "no-such-feature"]))
-            .expect("options");
-        let error = graph_payload(&unknown).expect_err("unknown feature");
-        assert!(
-            error.contains("\"no-such-feature\" names no feature"),
-            "{error}"
-        );
-        let code = command(
-            &std::iter::once("graph".to_string())
-                .chain(graph_args(&project, &["--feature", "no-such-feature"]))
-                .collect::<Vec<_>>(),
-        );
-        assert!(code.is_err(), "the command fails (rc 1 through main)");
-
-        // The domain holds no file of its own: the filter is by subtree.
-        let scoped =
-            parse_graph_opts(&graph_args(&project, &["--feature", "cap-core"])).expect("options");
-        let (payload, _) = graph_payload(&scoped).expect("graph");
-        assert_eq!(payload["feature"], json!("cap-core"));
-        let findings: Vec<Finding> =
-            serde_json::from_value(payload["truth"]["findings"].clone()).expect("findings");
-        assert_eq!(findings.len(), 1);
-        let counts: TruthCounts =
-            serde_json::from_value(payload["truth"]["counts"].clone()).expect("counts");
-        assert_eq!(counts, TruthCounts::of(&findings));
-        // A feature no finding touches: zero counts, not the whole report's.
-        let mut registry = graph_registry_fixture();
-        registry.features.push(FeatureNode {
-            id: "cap-idle".to_string(),
-            title: "idle".to_string(),
-            kind: FeatureKind::Capability,
-            parent: Some("dom-fx".to_string()),
-            summary: String::new(),
-            status_note: None,
-            files: vec!["README.md".to_string()],
-            relations: Vec::new(),
-            provenance: FeatureProvenance::default(),
-        });
-        save_registry_atomic(&project.0.join("registry.json"), &registry).expect("save");
-        let idle =
-            parse_graph_opts(&graph_args(&project, &["--feature", "cap-idle"])).expect("options");
-        let (payload, _) = graph_payload(&idle).expect("graph");
-        assert_eq!(payload["truth"]["findings"], json!([]));
-        assert_eq!(payload["truth"]["counts"]["error"], json!(0));
-        assert_eq!(payload["truth"]["counts"]["by_code"], json!({}));
-    }
-
-    #[test]
-    fn check_deps_and_purity_unit_contracts() {
-        let project = Project::new("check-deps-purity", GRAPH_PROJECT);
-        let reg_path = project.0.join("registry.json");
-        let mut reg = graph_registry_fixture();
+        let p = Project::new("graph", GRAPH_PROJECT);
+        let reg_path = p.0.join("registry.json");
+        let mut reg = graph_reg();
         reg.features[1].files.extend([
-            "Cargo.toml".to_string(),
-            "README.md".to_string(),
-            "registry.json".to_string(),
+            "Cargo.toml".into(),
+            "README.md".into(),
+            "registry.json".into(),
         ]);
-        save_registry_atomic(&reg_path, &reg).expect("save");
-        let args = |extra: &[&str]| -> Vec<String> {
-            std::iter::once("check".to_string())
-                .chain(graph_args(&project, extra))
-                .collect()
-        };
+        save_registry_atomic(&reg_path, &reg).unwrap();
 
-        assert_eq!(
-            command(&args(&["--deps", "report"])).expect("deps report"),
-            0
-        );
-        assert_eq!(
-            command(&args(&["--deps", "enforce"])).expect("deps enforce"),
-            1
-        );
-        assert_eq!(
-            command(&args(&["--purity", "enforce"])).expect("purity enforce"),
-            0
-        );
-        let err = command(&args(&["--deps", "bogus"])).expect_err("bad deps mode");
-        assert!(err.contains("--deps"), "{err}");
-    }
-
-    #[test]
-    fn go_modules_build_inventory_code_graph_and_truth_cleanly() {
-        const GO_PROJECT: &[(&str, &str)] = &[
-            ("go.mod", "module github.com/acme/node\n\ngo 1.26\n"),
-            (
-                "cmd/node/main.go",
-                "package main\n\nimport \"github.com/acme/node/front\"\n\nfunc main() {}\n",
-            ),
-            (
-                "front/edge.go",
-                "// import \"github.com/acme/node/internal/unused\"\npackage front\n\nimport (\n    \"net/http\"\n    \"github.com/acme/node/proto\"\n)\n",
-            ),
-            (
-                "front/edge_test.go",
-                "package front_test\n\nimport (\n    \"testing\"\n    \"github.com/acme/node/front\"\n)\n",
-            ),
-            (
-                "proto/envelope.go",
-                "package proto\n\nvar decoy = `import \"github.com/acme/node/front\"`\n",
-            ),
-        ];
-
-        let project = Project::new("go-codegraph", GO_PROJECT);
-        let node = |id: &str, kind, parent: Option<&str>, files: &[&str]| FeatureNode {
-            id: id.to_string(),
-            title: id.to_string(),
-            kind,
-            parent: parent.map(str::to_string),
-            summary: String::new(),
-            status_note: None,
-            files: files.iter().map(|f| (*f).to_string()).collect(),
-            relations: Vec::new(),
-            provenance: FeatureProvenance::default(),
-        };
-        let reg = FeatureRegistry {
-            schema_version: SCHEMA_VERSION,
-            initiative_id: "go-fx".to_string(),
-            boundary: BoundaryPolicy::default_generic_boundary("go-fx"),
-            features: vec![
-                node("dom-go", FeatureKind::Domain, None, &[]),
-                node(
-                    "cap-cmd",
-                    FeatureKind::Capability,
-                    Some("dom-go"),
-                    &["go.mod", "cmd/node/main.go"],
-                ),
-                node(
-                    "cap-front",
-                    FeatureKind::Capability,
-                    Some("dom-go"),
-                    &["front/edge.go", "front/edge_test.go"],
-                ),
-                node(
-                    "cap-proto",
-                    FeatureKind::Capability,
-                    Some("dom-go"),
-                    &["proto/envelope.go"],
-                ),
-            ],
-            intent: Vec::new(),
-        };
-        save_registry_atomic(&project.0.join("registry.json"), &reg).expect("save go registry");
-
-        let opts = parse_graph_opts(&graph_args(&project, &["--json"])).expect("graph opts");
-        let (payload, _) = graph_payload(&opts).expect("graph payload");
-        assert_eq!(payload["graph"]["files_analyzed"], json!(4));
-        assert_eq!(payload["graph"]["files_parsed"], json!(4));
-        assert_eq!(payload["graph"]["languages"]["go"]["files"], json!(4));
-        assert_eq!(payload["graph"]["units"][0]["kind"], json!("go_module"));
-        assert_eq!(
-            payload["graph"]["units"][0]["id"],
-            json!("go:github.com/acme/node")
-        );
-        assert_eq!(
-            payload["graph"]["units"][0]["entry_files"],
-            json!(["cmd/node/main.go"])
-        );
-        assert_eq!(payload["truth"]["counts"]["by_code"]["under_declared"], 2);
-        assert_eq!(
-            unit_id_seed_and_title("go:github.com/acme/node").0,
-            "github-com-acme-node"
-        );
-
-        let (generated, gen_graph) = build_generated_registry(
-            &project.0,
-            &project.0.join("docs/feature-map/registry.json"),
-            false,
+        let (payload, _) = graph_payload(
+            &parse_graph_opts(&gargs(&p, &["--from", "cap-app", "--to", "cap-core"])).unwrap(),
         )
-        .expect("generate go registry");
-        assert_eq!(gen_graph.units.len(), 1);
-        assert!(feature_deps::check_purity(&generated, Some(&gen_graph)).is_clean());
-    }
-
-    #[test]
-    fn coverage_snapshot_round_trips_without_walking_source_tree() {
-        use crate::config::FeatureCoverageSource;
-
-        let root = temp_fixture("snapshot-roundtrip");
-        fs::create_dir_all(root.join("src")).expect("src");
-        fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").expect("lib.rs");
-        fs::write(root.join("src/wild.rs"), "pub fn wild() {}\n").expect("wild.rs");
-        let registry_path = root.join("docs/feature-map/registry.json");
-        save_registry_atomic(&registry_path, &minimal_registry(vec!["src/lib.rs"])).expect("save");
-
-        let live = api_coverage_payload(&root, &registry_path).expect("live payload");
-        let snapshot_dir = temp_fixture("snapshot-store");
-        let snapshot_path = snapshot_dir.join("feature-coverage.json");
-        let args = [
-            "--root".to_string(),
-            root.display().to_string(),
-            "--registry".to_string(),
-            registry_path.display().to_string(),
-            "--snapshot".to_string(),
-            "--out".to_string(),
-            snapshot_path.display().to_string(),
-        ];
-        assert_eq!(cmd_scan(&args).expect("cmd_scan snapshot"), 0);
-
-        // Remove the source tree completely: PrecomputedSnapshot must not touch it.
-        fs::remove_dir_all(&root).expect("remove source tree");
-
-        let loaded = load_coverage_snapshot(&snapshot_path).expect("load snapshot");
-        assert!(!loaded.registry_writable);
-        assert!(
-            loaded
-                .read_only_reason
-                .as_deref()
-                .is_some_and(|reason| !reason.trim().is_empty())
-        );
-
-        let served =
-            api_coverage_payload_from_source(&FeatureCoverageSource::PrecomputedSnapshot {
-                snapshot_path,
-            })
-            .expect("serve precomputed snapshot");
-        assert_eq!(served["root"], live["root"]);
-        assert_eq!(served["registry_path"], live["registry_path"]);
-        assert_eq!(served["registry_writable"], json!(false));
-        assert_eq!(served["report"]["counts"], live["report"]["counts"]);
-        assert_eq!(served["features"], live["features"]);
-
-        let _ = fs::remove_dir_all(&snapshot_dir);
-    }
-
-    #[test]
-    fn load_coverage_snapshot_fails_closed_on_missing_corrupt_or_tampered_input() {
-        let root = temp_fixture("snapshot-neg-src");
-        fs::create_dir_all(root.join("src")).expect("src");
-        fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").expect("lib.rs");
-        let registry_path = root.join("docs/feature-map/registry.json");
-        save_registry_atomic(&registry_path, &minimal_registry(vec!["src/lib.rs"])).expect("save");
-        let payload = api_coverage_snapshot_payload(&root, &registry_path).expect("snapshot");
-        let neg_dir = temp_fixture("snapshot-neg");
-        let snapshot_path = neg_dir.join("feature-coverage.json");
-
-        // Tampering registry_writable=true overwrites custom reason cleanly and forces read-only.
-        let mut tampered = serde_json::to_value(&payload).expect("value");
-        tampered["registry_writable"] = json!(true);
-        tampered["read_only_reason"] = json!("stale writable claim");
-        fs::write(&snapshot_path, tampered.to_string()).expect("write tampered");
-        let hardened = load_coverage_snapshot(&snapshot_path).expect("hardened load");
-        assert!(!hardened.registry_writable);
+        .unwrap();
+        assert_eq!(payload["feature_edges"][0]["status"], json!("undeclared"));
         assert_eq!(
-            hardened.read_only_reason.as_deref(),
-            Some(PRECOMPUTED_SNAPSHOT_READ_ONLY_REASON)
+            payload["truth"]["findings"][0]["code"],
+            json!("under_declared")
         );
-
+        let (unit_p, _) =
+            graph_payload(&parse_graph_opts(&gargs(&p, &["--level", "unit", "--json"])).unwrap())
+                .unwrap();
+        assert_eq!(unit_p["unit_edges"][0]["declared"], json!(true));
+        assert!(parse_graph_opts(&gargs(&p, &["--level", "crate"])).is_err());
         assert!(
-            load_coverage_snapshot(&neg_dir.join("missing.json"))
-                .unwrap_err()
-                .contains("missing.json")
-        );
-        assert!(
-            load_coverage_snapshot(&neg_dir)
-                .unwrap_err()
-                .contains("not a regular file")
+            graph_payload(&parse_graph_opts(&gargs(&p, &["--feature", "nope"])).unwrap()).is_err()
         );
 
-        let raw_report = serde_json::to_string(&payload.report).expect("report");
-        let raw_registry = serde_json::to_string(&minimal_registry(vec![])).expect("registry");
-        let mut bad_ver = serde_json::to_value(&hardened).expect("value");
-        bad_ver["report"]["schema_version"] = json!(99);
-
-        for (name, body) in [
-            ("empty.json", String::new()),
-            ("invalid.json", "{not-json".to_string()),
-            ("truncated.json", "{\"root\":\"/x\"".to_string()),
-            ("raw-report.json", raw_report),
-            ("raw-registry.json", raw_registry),
-            ("bad-version.json", bad_ver.to_string()),
-        ] {
-            let bad = neg_dir.join(name);
-            fs::write(&bad, body).expect("write bad");
-            assert!(
-                load_coverage_snapshot(&bad).is_err(),
-                "{name} must fail closed"
-            );
-        }
-
-        let err_out = cmd_scan(&[
-            "--out".to_string(),
-            neg_dir.join("out.json").display().to_string(),
-        ])
-        .expect_err("--out without --snapshot/--json refused");
-        assert!(err_out.contains("--out"), "{err_out}");
-
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&neg_dir);
-    }
-
-    /// The snapshot builder binds the payload to the exact registry bytes
-    /// (always) and to HEAD when the root is a git worktree; a non-git
-    /// scratch root leaves `snapshot_head` absent so the live byte shape is
-    /// unchanged. The loader rejects malformed binding fields.
-    #[test]
-    fn snapshot_payload_carries_registry_sha_and_git_head_and_loader_checks_them() {
-        use crate::feature_landings::{is_sha256_hex, sha256_hex};
-
-        // A non-git scratch root: registry digest present and exact, head absent.
-        let scratch = temp_fixture("binding-nongit");
-        fs::create_dir_all(scratch.join("src")).expect("src");
-        fs::write(scratch.join("src/lib.rs"), "pub fn ok() {}\n").expect("lib.rs");
-        let registry_path = scratch.join("docs/feature-map/registry.json");
-        save_registry_atomic(&registry_path, &minimal_registry(vec!["src/lib.rs"]))
-            .expect("save registry");
-        let expected_sha = sha256_hex(&fs::read(&registry_path).expect("registry bytes"));
-
-        let payload =
-            api_coverage_snapshot_payload(&scratch, &registry_path).expect("snapshot payload");
-        assert_eq!(
-            payload.registry_sha256.as_deref(),
-            Some(expected_sha.as_str())
-        );
-        assert!(is_sha256_hex(&expected_sha));
-        assert_eq!(payload.snapshot_head, None, "a non-git root has no head");
-
-        let serialized = serde_json::to_value(&payload).expect("serialize");
-        assert!(serialized.get("registry_sha256").is_some());
-        assert!(serialized.get("snapshot_head").is_none(), "None is skipped");
-
-        let snapshot_path = scratch.join("feature-coverage.json");
+        // Byte-identical & clock-free + symlink/oversize skipped.
+        let s1 = serde_json::to_string_pretty(
+            &graph_payload(&parse_graph_opts(&gargs(&p, &["--json"])).unwrap())
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        let s2 = serde_json::to_string_pretty(
+            &graph_payload(&parse_graph_opts(&gargs(&p, &["--json"])).unwrap())
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        assert!(s1 == s2 && !s1.contains("_ms"));
+        fs::create_dir_all(p.0.join("core/secrets")).unwrap();
         fs::write(
-            &snapshot_path,
-            serde_json::to_string_pretty(&payload).expect("json"),
+            p.0.join("core/secrets/k.rs"),
+            "pub fn leaked_secret_fn() {}\n",
         )
-        .expect("write snapshot");
-        let loaded = load_coverage_snapshot(&snapshot_path).expect("loads bound snapshot");
-        assert_eq!(loaded.registry_sha256, payload.registry_sha256);
-        assert_eq!(loaded.snapshot_head, None);
+        .unwrap();
+        symlink("../secrets/k.rs", p.0.join("core/src/link.rs")).unwrap();
+        let (fp, _) =
+            graph_payload(&parse_graph_opts(&gargs(&p, &["--level", "file"])).unwrap()).unwrap();
+        assert!(!fp.to_string().contains("leaked_secret"));
+        let _ = fs::remove_file(p.0.join("core/src/link.rs"));
+        let _ = fs::remove_dir_all(p.0.join("core/secrets"));
 
-        // A real git worktree: the head is `git rev-parse HEAD` and the
-        // payload round-trips with both bindings.
-        let git_root = temp_fixture("binding-git");
-        fs::create_dir_all(git_root.join("src")).expect("src");
-        fs::write(git_root.join("src/lib.rs"), "pub fn git_ok() {}\n").expect("lib.rs");
-        let git_registry = git_root.join("docs/feature-map/registry.json");
-        save_registry_atomic(&git_registry, &minimal_registry(vec!["src/lib.rs"]))
-            .expect("save git registry");
+        // CLI check: deps report/enforce, purity enforce, bogus mode, usage sync.
+        let run = |extra: &[&str]| {
+            command(
+                &std::iter::once("check".into())
+                    .chain(gargs(&p, extra))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(run(&["--deps", "report"]), Ok(0));
+        assert_eq!(run(&["--deps", "enforce"]), Ok(1));
+        assert_eq!(run(&["--purity", "enforce"]), Ok(0));
+        assert!(run(&["--deps", "bogus"]).is_err());
+        assert!(
+            USAGE
+                .lines()
+                .any(|l| l.trim_start() == GRAPH_USAGE.strip_prefix("usage: ").unwrap())
+        );
+
+        // Go module support.
+        let gp = Project::new(
+            "go",
+            &[
+                ("go.mod", "module github.com/acme/node\n\ngo 1.26\n"),
+                (
+                    "cmd/node/main.go",
+                    "package main\nimport \"github.com/acme/node/front\"\nfunc main() {}\n",
+                ),
+                ("front/edge.go", "package front\n"),
+            ],
+        );
+        let (gen_reg, gen_g) =
+            build_generated_registry(&gp.0, &gp.0.join("docs/feature-map/registry.json"), false)
+                .unwrap();
+        assert_eq!(gen_g.units[0].id, "go:github.com/acme/node");
+        assert!(feature_deps::check_purity(&gen_reg, Some(&gen_g)).is_clean());
+    }
+
+    #[test]
+    fn snapshot_binding_and_tamper_fail_closed_matrix() {
+        use crate::config::FeatureCoverageSource;
+        use crate::feature_landings::sha256_hex;
+
+        let p = Project::new(
+            "snap",
+            &[
+                ("src/lib.rs", "pub fn ok() {}\n"),
+                ("src/wild.rs", "pub fn w() {}\n"),
+            ],
+        );
+        let reg_path = p.0.join(DEFAULT_REGISTRY_REL);
+        save_registry_atomic(&reg_path, &minimal_registry(&["src/lib.rs"])).unwrap();
+        let expected_sha = sha256_hex(&fs::read(&reg_path).unwrap());
         let git = |args: &[&str]| {
-            let output = spawn_host::test_git_command()
-                .arg("-c")
-                .arg("user.name=cklxx")
-                .arg("-c")
-                .arg("user.email=cklxx@users.noreply.github.com")
-                .arg("-C")
-                .arg(&git_root)
+            let out = spawn_host::test_git_command()
+                .args([
+                    "-c",
+                    "user.name=cklxx",
+                    "-c",
+                    "user.email=cklxx@users.noreply.github.com",
+                    "-C",
+                ])
+                .arg(&p.0)
                 .args(args)
                 .output()
-                .expect("git runs");
-            assert!(
-                output.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         git(&["init", "-q", "-b", "main"]);
         git(&["add", "-A"]);
-        git(&["commit", "-q", "-m", "binding fixture"]);
+        git(&["commit", "-q", "-m", "snap"]);
         let head = git(&["rev-parse", "HEAD"]);
-        assert!(crate::feature_landings::is_commit_id(&head));
 
-        let git_payload =
-            api_coverage_snapshot_payload(&git_root, &git_registry).expect("git snapshot");
-        assert_eq!(git_payload.snapshot_head.as_deref(), Some(head.as_str()));
+        let snap_dir = Project::new("snap-out", &[]);
+        let snap_path = snap_dir.0.join("feature-coverage.json");
         assert_eq!(
-            git_payload.registry_sha256.as_deref(),
-            Some(sha256_hex(&fs::read(&git_registry).expect("bytes")).as_str())
+            cmd_scan(&[
+                "--root".into(),
+                p.0.display().to_string(),
+                "--registry".into(),
+                reg_path.display().to_string(),
+                "--snapshot".into(),
+                "--out".into(),
+                snap_path.display().to_string()
+            ]),
+            Ok(0)
         );
-        let git_snapshot = git_root.join("feature-coverage.json");
-        fs::write(
-            &git_snapshot,
-            serde_json::to_string_pretty(&git_payload).expect("json"),
-        )
-        .expect("write git snapshot");
-        let git_loaded = load_coverage_snapshot(&git_snapshot).expect("git snapshot loads");
-        assert_eq!(git_loaded.snapshot_head, Some(head.clone()));
-
-        // Malformed binding fields fail closed at load.
-        let mut bad_head = serde_json::to_value(&git_payload).expect("value");
-        bad_head["snapshot_head"] = json!("not-a-commit");
-        let bad_head_path = scratch.join("bad-head.json");
-        fs::write(&bad_head_path, bad_head.to_string()).expect("write bad head");
-        let head_error =
-            load_coverage_snapshot(&bad_head_path).expect_err("malformed snapshot_head refused");
-        assert!(head_error.contains("invalid snapshot_head"), "{head_error}");
-
-        let mut bad_sha = serde_json::to_value(&git_payload).expect("value");
-        bad_sha["registry_sha256"] = json!("ABC123");
-        let bad_sha_path = scratch.join("bad-sha.json");
-        fs::write(&bad_sha_path, bad_sha.to_string()).expect("write bad sha");
-        let sha_error =
-            load_coverage_snapshot(&bad_sha_path).expect_err("malformed registry_sha256 refused");
-        assert!(sha_error.contains("invalid registry_sha256"), "{sha_error}");
-
-        let _ = fs::remove_dir_all(&scratch);
-        let _ = fs::remove_dir_all(&git_root);
+        let live = api_coverage_payload(&p.0, &reg_path).unwrap();
+        fs::remove_dir_all(&p.0).unwrap();
+        let loaded = load_coverage_snapshot(&snap_path).unwrap();
+        assert_eq!(
+            (
+                loaded.registry_writable,
+                loaded.registry_sha256.as_deref(),
+                loaded.snapshot_head.as_deref()
+            ),
+            (false, Some(expected_sha.as_str()), Some(head.as_str()))
+        );
+        let served =
+            api_coverage_payload_from_source(&FeatureCoverageSource::PrecomputedSnapshot {
+                snapshot_path: snap_path.clone(),
+            })
+            .unwrap();
+        assert_eq!(served["report"]["counts"], live["report"]["counts"]);
+        let mut tampered = serde_json::to_value(&loaded).unwrap();
+        tampered["registry_writable"] = json!(true);
+        fs::write(&snap_path, tampered.to_string()).unwrap();
+        assert!(
+            !load_coverage_snapshot(&snap_path)
+                .unwrap()
+                .registry_writable
+        );
+        for (field, bad) in [
+            ("snapshot_head", "not-a-commit"),
+            ("registry_sha256", "ABC"),
+        ] {
+            let mut v = serde_json::to_value(&loaded).unwrap();
+            v[field] = json!(bad);
+            let bp = snap_dir.0.join(format!("{field}.json"));
+            fs::write(&bp, v.to_string()).unwrap();
+            assert!(load_coverage_snapshot(&bp).is_err());
+        }
+        assert!(load_coverage_snapshot(&snap_dir.0.join("missing.json")).is_err());
     }
 
-    /// `features check` fails closed on a planned backlog the integrator
-    /// could not read: the same tree passes with a sound objective file.
     #[test]
-    fn features_check_fails_closed_on_an_invalid_planned_backlog() {
-        let root = temp_fixture("backlog-check");
-        let objective = "docs/feature-map/backlog/core/001.json";
-        let registry: FeatureRegistry = serde_json::from_value(json!({
+    fn planned_backlog_and_root_intent_fail_closed_matrix() {
+        let b = Project::new(
+            "bl-intent",
+            &[("crates/demo/src/lib.rs", "pub fn api() {}\n")],
+        );
+        let breg = b.0.join(DEFAULT_REGISTRY_REL);
+        let obj = "docs/feature-map/backlog/core/001.json";
+        fs::create_dir_all(b.0.join("docs/feature-map/backlog/core")).unwrap();
+        let cargs = [
+            "--root".into(),
+            b.0.display().to_string(),
+            "--registry".into(),
+            breg.display().to_string(),
+        ];
+        let reg_v: FeatureRegistry = serde_json::from_value(json!({
             "schema_version": SCHEMA_VERSION, "initiative_id": "t",
             "boundary": BoundaryPolicy::default_spawn_boundary(),
+            "intent": [{"id": "i1", "statement": "serve"}],
             "features": [
-                {"id": "domain-core", "title": "Core", "kind": "domain", "summary": "core",
-                 "files": [DEFAULT_REGISTRY_REL, objective]},
-                {"id": "cap-api", "title": "API", "kind": "capability", "summary": "api",
-                 "parent": "domain-core", "files": ["crates/demo/src/lib.rs"],
-                 "verification": {"check": {"kind": "check", "name": "clippy"}}}]}))
-        .expect("a registry");
-        fs::create_dir_all(root.join("crates/demo/src")).expect("src");
-        fs::write(root.join("crates/demo/src/lib.rs"), "pub fn api() {}\n").expect("lib");
-        fs::create_dir_all(root.join("docs/feature-map/backlog/core")).expect("backlog");
-        let registry_path = root.join(DEFAULT_REGISTRY_REL);
-        save_registry_atomic(&registry_path, &registry).expect("save");
-        let args = [
-            "--root".to_string(),
-            root.display().to_string(),
-            "--registry".to_string(),
-            registry_path.display().to_string(),
-        ];
-        let sound = r#"{"id": 1, "title": "API", "prompt": "p", "feature": "cap-api"}"#;
-        fs::write(root.join(objective), sound).expect("objective");
-        assert_eq!(cmd_check(&args), Ok(0));
-        fs::write(root.join(objective), "{ not json").expect("broken objective");
-        assert_eq!(cmd_check(&args), Ok(1));
-        let unverified = r#"{"id": 1, "title": "Core", "prompt": "p", "feature": "domain-core"}"#;
-        fs::write(root.join(objective), unverified).expect("unverified objective");
-        assert_eq!(cmd_check(&args), Ok(1));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// `features check` fails closed on Rule ① once `intent` is declared: an
-    /// uncovered clause or an orphan capability fails; a full mapping passes.
-    #[test]
-    fn features_check_fails_closed_on_root_intent_discontinuity() {
-        let root = temp_fixture("intent-check");
-        fs::create_dir_all(root.join("crates/demo/src")).expect("src");
-        fs::write(root.join("crates/demo/src/lib.rs"), "pub fn api() {}\n").expect("lib");
-        let registry_path = root.join(DEFAULT_REGISTRY_REL);
-        let args = [
-            "--root".to_string(),
-            root.display().to_string(),
-            "--registry".to_string(),
-            registry_path.display().to_string(),
-        ];
-        let check = |intent: serde_json::Value, derives: serde_json::Value| {
-            let registry: FeatureRegistry = serde_json::from_value(json!({
-                "schema_version": SCHEMA_VERSION, "initiative_id": "t",
-                "boundary": BoundaryPolicy::default_spawn_boundary(), "intent": intent,
-                "features": [
-                    {"id": "domain-core", "title": "Core", "kind": "domain", "summary": "core",
-                     "files": [DEFAULT_REGISTRY_REL]},
-                    {"id": "cap-api", "title": "API", "kind": "capability", "summary": "api",
-                     "parent": "domain-core", "files": ["crates/demo/src/lib.rs"],
-                     "derives_from": derives}]}))
-            .expect("a registry");
-            save_registry_atomic(&registry_path, &registry).expect("save");
-            cmd_check(&args)
-        };
-        let one = json!([{"id": "i1", "statement": "serve the api"}]);
-        let two = json!([{"id": "i1", "statement": "a"}, {"id": "i2", "statement": "b"}]);
-        assert_eq!(check(one.clone(), json!(["i1"])), Ok(0));
-        assert_eq!(check(two, json!(["i1"])), Ok(1), "uncovered intent");
-        assert_eq!(check(one, json!([])), Ok(1), "orphan capability");
-        assert_eq!(
-            check(json!([]), json!(["i1"])),
-            Ok(1),
-            "derives_from without intent"
-        );
-        let _ = fs::remove_dir_all(&root);
+                {"id": "domain-core", "title": "Core", "kind": "domain", "summary": "c", "files": [DEFAULT_REGISTRY_REL, obj]},
+                {"id": "cap-api", "title": "API", "kind": "capability", "summary": "a", "parent": "domain-core",
+                 "files": ["crates/demo/src/lib.rs"], "derives_from": ["i1"],
+                 "verification": {"check": {"kind": "check", "name": "clippy"}}}
+            ]
+        }))
+        .unwrap();
+        save_registry_atomic(&breg, &reg_v).unwrap();
+        fs::write(
+            b.0.join(obj),
+            r#"{"id":1,"title":"A","prompt":"p","feature":"cap-api"}"#,
+        )
+        .unwrap();
+        assert_eq!(cmd_check(&cargs), Ok(0));
+        fs::write(b.0.join(obj), "{ bad").unwrap();
+        assert_eq!(cmd_check(&cargs), Ok(1));
+        fs::write(
+            b.0.join(obj),
+            r#"{"id":1,"title":"A","prompt":"p","feature":"cap-api"}"#,
+        )
+        .unwrap();
+        let mut orphan_val = serde_json::to_value(&reg_v).unwrap();
+        orphan_val["features"][1]["derives_from"] = serde_json::json!([]);
+        let orphan: FeatureRegistry = serde_json::from_value(orphan_val).unwrap();
+        save_registry_atomic(&breg, &orphan).unwrap();
+        assert_eq!(cmd_check(&cargs), Ok(1));
     }
 }

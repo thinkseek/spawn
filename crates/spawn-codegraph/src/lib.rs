@@ -1,23 +1,5 @@
-//! Source extractors for the feature map's code dependency truth (GitHub
-//! issue #100): the code graph a repository's files make, in the model of
-//! [`spawn_core::feature_deps`].
-//!
-//! - `manifest`: strict built-in readers for the TOML subset of `Cargo.toml`
-//!   and `pyproject.toml`, JSON/JSONC `package.json` / `tsconfig*.json` /
-//!   `jsconfig*.json`, and `go.mod` module manifests (zero external parser crates);
-//! - [`rust`]: what one Rust file says, read with `syn`;
-//! - `ecma`: what one TypeScript / JavaScript file says, read with a
-//!   hand-written lexer;
-//! - [`python`]: what one Python `.py` / `.pyi` file says, read with a
-//!   hand-written lexer;
-//! - [`go`]: what one Go `.go` file says (`package` clause and static
-//!   `import` declarations), read with a hand-written lexer;
-//! - [`resolve`]: units, targets, module trees, and every reference resolved
-//!   to a file of the in-scope inventory.
-//!
-//! Pure: no filesystem, process or network. The caller (the `spawn features
-//! graph` command) is the only reader of files; it passes the in-scope
-//! inventory and the texts of the files [`wants`] accepts.
+//! Pure source extractors for the feature map's code dependency truth
+//! ([`spawn_core::feature_deps`]): Rust, JS/TS, Python, Go, and their manifests.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -33,10 +15,12 @@ pub mod resolve;
 pub mod rust;
 mod scaffold;
 
-/// A source file larger than this is not read (listed as skipped).
+use scaffold::file_name;
+
+/// Source files larger than this are skipped rather than read.
 pub const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// What the graph cannot see, and which way each blind spot errs.
+/// Known static-analysis blind spots and their error direction.
 pub const LIMITS: [&str; 20] = [
     "value-flow-without-a-named-path: misses an edge",
     "rust-shadowing-is-approximated: explicit names, child modules, crates, local items, then declarations behind globs, then macro mentions",
@@ -60,14 +44,16 @@ pub const LIMITS: [&str; 20] = [
     "globs-are-not-chased-across-globs: a glob whose leading segment comes only from another glob (use super::*; use sub::*;) is not resolved; names it brings miss an edge",
 ];
 
-/// Pure-Rust Go source header extractor (`package` clause and `import` declarations).
+/// Pure-Rust Go source header extractor (`package` clause and static `import` declarations).
 pub mod go {
     use spawn_core::feature_deps::Scope;
+
+    use crate::scaffold::{CharCursor, decode_escape, strip_bom};
 
     /// One static Go `import` entry extracted from a `.go` file header.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct GoImport {
-        /// Imported package path (for example `"github.com/acme/pkg"` or `"fmt"`).
+        /// Imported package path (e.g. `"github.com/acme/pkg"` or `"fmt"`).
         pub path: String,
         /// Optional explicit alias (`"alias"`, `"."`, or `"_"`).
         pub alias: Option<String>,
@@ -88,9 +74,7 @@ pub mod go {
 
     /// Whether `path` is a Go source file (`.go`).
     pub fn is_go_source(path: &str) -> bool {
-        std::path::Path::new(path)
-            .extension()
-            .is_some_and(|ext| ext == "go")
+        crate::scaffold::extension(path) == Some("go")
     }
 
     /// Whether `path` follows Go's test source naming convention (`*_test.go`).
@@ -103,8 +87,8 @@ pub mod go {
         crate::scaffold::scope(is_test_path(path))
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum TokKind {
+    #[derive(PartialEq, Eq)]
+    enum Tok {
         Ident(String),
         Str(String),
         Dot,
@@ -114,69 +98,32 @@ pub mod go {
         Other,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct Tok {
-        kind: TokKind,
-        line: u32,
-    }
-
-    struct GoLexer {
-        chars: Vec<char>,
-        at: usize,
-        line: u32,
-    }
+    struct GoLexer(CharCursor);
 
     impl GoLexer {
-        fn new(source: &str) -> Self {
-            let trimmed = crate::scaffold::strip_bom(source);
-            Self {
-                chars: trimmed.chars().collect(),
-                at: 0,
-                line: 1,
-            }
-        }
-
-        fn peek(&self) -> Option<char> {
-            crate::scaffold::peek(&self.chars, self.at)
-        }
-
-        fn peek_at(&self, offset: usize) -> Option<char> {
-            crate::scaffold::peek_at(&self.chars, self.at, offset)
-        }
-
-        fn bump(&mut self) -> Option<char> {
-            crate::scaffold::bump(&self.chars, &mut self.at, &mut self.line)
-        }
-
-        fn skip_ws_and_comments(&mut self) -> Result<(), String> {
+        fn skip_ws(&mut self) -> Result<(), String> {
             loop {
-                match self.peek() {
+                match self.0.peek() {
                     Some(c) if c.is_whitespace() => {
-                        self.bump();
+                        self.0.bump();
                     }
-                    Some('/') if self.peek_at(1) == Some('/') => {
-                        self.bump();
-                        self.bump();
-                        while self.peek().is_some_and(|c| c != '\n') {
-                            self.bump();
-                        }
+                    Some('/') if self.0.peek_at(1) == Some('/') => {
+                        self.0.bump_n(2);
+                        self.0.skip_until_newline();
                     }
-                    Some('/') if self.peek_at(1) == Some('*') => {
-                        let start = self.line;
-                        self.bump();
-                        self.bump();
+                    Some('/') if self.0.peek_at(1) == Some('*') => {
+                        let start = self.0.line;
+                        self.0.bump_n(2);
                         let mut closed = false;
-                        while let Some(c) = self.bump() {
-                            if c == '*' && self.peek() == Some('/') {
-                                self.bump();
+                        while let Some(c) = self.0.bump() {
+                            if c == '*' && self.0.peek() == Some('/') {
+                                self.0.bump();
                                 closed = true;
                                 break;
                             }
                         }
                         if !closed {
-                            return Err(format!(
-                                "unterminated /* */ comment starting on line {start}"
-                            ));
+                            return Err(format!("unterminated /* */ comment on line {start}"));
                         }
                     }
                     _ => return Ok(()),
@@ -184,260 +131,151 @@ pub mod go {
             }
         }
 
-        fn read_escape(&mut self, start_line: u32) -> Result<char, String> {
-            let Some(esc) = self.bump() else {
-                return Err(format!("unterminated escape on line {start_line}"));
+        fn read_escape(&mut self, line: u32) -> Result<char, String> {
+            let esc = self
+                .0
+                .bump()
+                .ok_or_else(|| format!("unterminated escape on line {line}"))?;
+            if let Ok(b) = u8::try_from(esc)
+                && let Some(dec) = decode_escape(b, true, false)
+            {
+                return Ok(char::from(dec));
+            }
+            let (radix, n, init) = match esc {
+                'x' => (16, 2, 0),
+                'u' => (16, 4, 0),
+                'U' => (16, 8, 0),
+                '0'..='7' => (8, 2, esc.to_digit(8).unwrap_or(0)),
+                other => return Err(format!("unknown Go escape \\{other} on line {line}")),
             };
-            match esc {
-                'a' => Ok('\x07'),
-                'b' => Ok('\x08'),
-                'f' => Ok('\x0c'),
-                'n' => Ok('\n'),
-                'r' => Ok('\r'),
-                't' => Ok('\t'),
-                'v' => Ok('\x0b'),
-                '\\' | '"' | '\'' => Ok(esc),
-                'x' => self.read_hex_escape(2, start_line),
-                'u' => self.read_hex_escape(4, start_line),
-                'U' => self.read_hex_escape(8, start_line),
-                '0'..='7' => self.read_octal_escape(esc, start_line),
-                other => Err(format!("unknown Go escape \\{other} on line {start_line}")),
+            let val = self
+                .0
+                .read_radix(radix, n, init)
+                .map_err(|_| format!("invalid escape on line {line}"))?;
+            if radix == 8 {
+                u8::try_from(val)
+                    .map(char::from)
+                    .map_err(|_| format!("octal escape > 255 on line {line}"))
+            } else {
+                char::from_u32(val).ok_or_else(|| format!("invalid Unicode scalar on line {line}"))
             }
         }
 
-        fn read_hex_escape(&mut self, digits: usize, start_line: u32) -> Result<char, String> {
-            let mut value = 0u32;
-            for _ in 0..digits {
-                let Some(ch) = self.bump() else {
-                    return Err(format!("short hex escape on line {start_line}"));
-                };
-                let Some(d) = ch.to_digit(16) else {
-                    return Err(format!(
-                        "invalid hex escape digit {ch:?} on line {start_line}"
-                    ));
-                };
-                value = value * 16 + d;
-            }
-            char::from_u32(value)
-                .ok_or_else(|| format!("invalid Unicode scalar in escape on line {start_line}"))
-        }
-
-        fn read_octal_escape(&mut self, first: char, start_line: u32) -> Result<char, String> {
-            let mut value = first.to_digit(8).unwrap_or(0);
-            for _ in 0..2 {
-                let Some(ch) = self.bump() else {
-                    return Err(format!("short octal escape on line {start_line}"));
-                };
-                let Some(d) = ch.to_digit(8) else {
-                    return Err(format!(
-                        "invalid octal escape digit {ch:?} on line {start_line}"
-                    ));
-                };
-                value = value * 8 + d;
-            }
-            if value > 0xff {
-                return Err(format!("octal escape > 255 on line {start_line}"));
-            }
-            Ok(char::from(u8::try_from(value).unwrap_or(0)))
-        }
-
-        fn read_interpreted_string(&mut self, start_line: u32) -> Result<String, String> {
-            self.bump();
+        fn read_string(&mut self, raw: bool, line: u32) -> Result<String, String> {
+            self.0.bump();
             let mut out = String::new();
-            while let Some(c) = self.bump() {
-                match c {
-                    '"' => return Ok(out),
-                    '\n' => {
-                        return Err(format!("newline in string literal on line {start_line}"));
-                    }
-                    '\\' => out.push(self.read_escape(start_line)?),
-                    other => out.push(other),
+            while let Some(c) = self.0.bump() {
+                match (raw, c) {
+                    (true, '`') | (false, '"') => return Ok(out),
+                    (true, '\r') => {}
+                    (false, '\n') => return Err(format!("newline in string on line {line}")),
+                    (false, '\\') => out.push(self.read_escape(line)?),
+                    (_, other) => out.push(other),
                 }
             }
-            Err(format!("unterminated string literal on line {start_line}"))
+            Err(format!("unterminated string on line {line}"))
         }
 
-        fn read_raw_string(&mut self, start_line: u32) -> Result<String, String> {
-            self.bump();
-            let mut out = String::new();
-            while let Some(c) = self.bump() {
-                match c {
-                    '`' => return Ok(out),
-                    '\r' => {}
-                    other => out.push(other),
-                }
-            }
-            Err(format!("unterminated raw string on line {start_line}"))
-        }
-
-        fn next_token(&mut self) -> Result<Option<Tok>, String> {
-            self.skip_ws_and_comments()?;
-            let line = self.line;
-            let Some(ch) = self.peek() else {
+        fn next_token(&mut self) -> Result<Option<(Tok, u32)>, String> {
+            self.skip_ws()?;
+            let line = self.0.line;
+            let Some(ch) = self.0.peek() else {
                 return Ok(None);
             };
-            let kind = match ch {
-                '(' => {
-                    self.bump();
-                    TokKind::LParen
-                }
-                ')' => {
-                    self.bump();
-                    TokKind::RParen
-                }
-                ';' => {
-                    self.bump();
-                    TokKind::Semi
-                }
-                '.' => {
-                    self.bump();
-                    TokKind::Dot
-                }
-                '"' => TokKind::Str(self.read_interpreted_string(line)?),
-                '`' => TokKind::Str(self.read_raw_string(line)?),
+            let tok = match ch {
+                '"' | '`' => Tok::Str(self.read_string(ch == '`', line)?),
                 c if c.is_alphabetic() || c == '_' => {
-                    let mut ident = String::new();
-                    while let Some(nc) = self.peek() {
-                        if nc.is_alphanumeric() || nc == '_' {
-                            ident.push(nc);
-                            self.bump();
-                        } else {
-                            break;
-                        }
-                    }
-                    TokKind::Ident(ident)
+                    Tok::Ident(self.0.eat_while(|nc| nc.is_alphanumeric() || nc == '_'))
                 }
                 _ => {
-                    self.bump();
-                    TokKind::Other
+                    self.0.bump();
+                    match ch {
+                        '(' => Tok::LParen,
+                        ')' => Tok::RParen,
+                        ';' => Tok::Semi,
+                        '.' => Tok::Dot,
+                        _ => Tok::Other,
+                    }
                 }
             };
-            Ok(Some(Tok { kind, line }))
+            Ok(Some((tok, line)))
         }
-    }
 
-    fn parse_import_spec(lexer: &mut GoLexer, first: Tok) -> Result<GoImport, String> {
-        match first.kind {
-            TokKind::Str(path) => Ok(GoImport {
-                path,
-                alias: None,
-                line: first.line,
-            }),
-            TokKind::Dot => expect_import_path(lexer, Some(".".to_string()), first.line),
-            TokKind::Ident(alias) => expect_import_path(lexer, Some(alias), first.line),
-            _ => Err(format!(
-                "unexpected token in Go import on line {}",
-                first.line
-            )),
-        }
-    }
-
-    fn expect_import_path(
-        lexer: &mut GoLexer,
-        alias: Option<String>,
-        alias_line: u32,
-    ) -> Result<GoImport, String> {
-        let Some(next) = lexer.next_token()? else {
-            return Err(format!(
-                "expected import path after alias on line {alias_line}"
-            ));
-        };
-        let TokKind::Str(path) = next.kind else {
-            return Err(format!(
-                "expected string literal import path on line {}",
-                next.line
-            ));
-        };
-        Ok(GoImport {
-            path,
-            alias,
-            line: next.line,
-        })
-    }
-
-    fn parse_import_block(lexer: &mut GoLexer, open_line: u32) -> Result<Vec<GoImport>, String> {
-        let mut out = Vec::new();
-        while let Some(tok) = lexer.next_token()? {
-            match tok.kind {
-                TokKind::Semi => {}
-                TokKind::RParen => return Ok(out),
-                _ => out.push(parse_import_spec(lexer, tok)?),
+        fn import_spec(&mut self, (first, line): (Tok, u32)) -> Result<GoImport, String> {
+            let alias = match first {
+                Tok::Str(path) => {
+                    return Ok(GoImport {
+                        path,
+                        alias: None,
+                        line,
+                    });
+                }
+                Tok::Dot => ".".to_string(),
+                Tok::Ident(alias) => alias,
+                _ => return Err(format!("unexpected token in Go import on line {line}")),
+            };
+            match self.next_token()? {
+                Some((Tok::Str(path), next_line)) => Ok(GoImport {
+                    path,
+                    alias: Some(alias),
+                    line: next_line,
+                }),
+                _ => Err(format!("expected import path after alias on line {line}")),
             }
         }
-        Err(format!(
-            "unterminated import block starting on line {open_line}"
-        ))
     }
 
     fn parse_inner(source: &str) -> Result<GoFileFacts, String> {
-        let mut lexer = GoLexer::new(source);
+        let mut lex = GoLexer(CharCursor::new(strip_bom(source)));
         let mut facts = GoFileFacts::default();
-
-        let Some(first) = lexer.next_token()? else {
+        let Some((first, line)) = lex.next_token()? else {
             return Ok(facts);
         };
-        if first.kind != TokKind::Ident("package".to_string()) {
-            return Err(format!("expected 'package' clause on line {}", first.line));
+        if first != Tok::Ident("package".to_string()) {
+            return Err(format!("expected 'package' clause on line {line}"));
         }
-        let Some(pkg_tok) = lexer.next_token()? else {
-            return Err(format!(
-                "expected package name after 'package' on line {}",
-                first.line
-            ));
+        let Some((Tok::Ident(pkg), _)) = lex.next_token()? else {
+            return Err(format!("expected package name on line {line}"));
         };
-        let TokKind::Ident(pkg_name) = pkg_tok.kind else {
-            return Err(format!(
-                "invalid package name token on line {}",
-                pkg_tok.line
-            ));
-        };
-        facts.package_name = Some(pkg_name);
-
-        while let Some(tok) = lexer.next_token()? {
-            match tok.kind {
-                TokKind::Semi => {}
-                TokKind::Ident(ref kw) if kw == "import" => {
-                    let Some(next) = lexer.next_token()? else {
-                        return Err(format!(
-                            "incomplete import declaration on line {}",
-                            tok.line
-                        ));
-                    };
-                    if next.kind == TokKind::LParen {
-                        facts
-                            .imports
-                            .extend(parse_import_block(&mut lexer, next.line)?);
+        facts.package_name = Some(pkg);
+        while let Some((tok, ln)) = lex.next_token()? {
+            match tok {
+                Tok::Semi => {}
+                Tok::Ident(ref kw) if kw == "import" => {
+                    let next = lex
+                        .next_token()?
+                        .ok_or_else(|| format!("incomplete import on line {ln}"))?;
+                    if next.0 == Tok::LParen {
+                        loop {
+                            let inner = lex
+                                .next_token()?
+                                .ok_or_else(|| format!("unterminated import block on line {ln}"))?;
+                            match inner.0 {
+                                Tok::Semi => {}
+                                Tok::RParen => break,
+                                _ => facts.imports.push(lex.import_spec(inner)?),
+                            }
+                        }
                     } else {
-                        facts.imports.push(parse_import_spec(&mut lexer, next)?);
+                        facts.imports.push(lex.import_spec(next)?);
                     }
                 }
-                // Go allows `import` declarations only before the first top-level
-                // `func`/`type`/`var`/`const` declaration.
                 _ => break,
             }
         }
-
         Ok(facts)
     }
 
     /// Parse the `package` name and static `import` declarations of a Go file.
     pub fn parse(source: &str) -> GoFileFacts {
-        match parse_inner(source) {
-            Ok(facts) => facts,
-            Err(message) => GoFileFacts {
-                package_name: None,
-                imports: Vec::new(),
-                unparsed: Some(message),
-            },
-        }
+        parse_inner(source).unwrap_or_else(|msg| GoFileFacts {
+            unparsed: Some(msg),
+            ..GoFileFacts::default()
+        })
     }
 }
 
-/// Whether the extractors read `path` (repository-relative): Rust sources
-/// and `Cargo.toml` manifests, TypeScript / JavaScript sources and
-/// `package.json`, `tsconfig*.json` and `jsconfig*.json` manifests, Python
-/// sources (`.py` / `.pyi`) and `pyproject.toml` manifests, and Go sources
-/// (`.go`) and `go.mod` manifests.
+/// Whether the extractors read `path` (repository-relative).
 pub fn wants(path: &str) -> bool {
     is_rust_source(path)
         || is_cargo_manifest(path)
@@ -450,54 +288,38 @@ pub fn wants(path: &str) -> bool {
         || is_go_mod(path)
 }
 
-use scaffold::file_name;
-
-/// A `go.mod`, at the root or in a subdirectory.
 pub(crate) fn is_go_mod(path: &str) -> bool {
     file_name(path) == "go.mod"
 }
 
-/// A `pyproject.toml`, at the root or in a directory.
 pub(crate) fn is_pyproject_toml(path: &str) -> bool {
     file_name(path) == "pyproject.toml"
 }
 
-/// A `package.json`, at the root or in a directory.
 pub(crate) fn is_package_json(path: &str) -> bool {
     file_name(path) == "package.json"
 }
 
-/// A `tsconfig*.json` or `jsconfig*.json` (an `extends` target may be
-/// `tsconfig.base.json`).
 pub(crate) fn is_tsconfig(path: &str) -> bool {
     let name = file_name(path);
     (name.starts_with("tsconfig") || name.starts_with("jsconfig"))
-        && std::path::Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        && scaffold::extension(name).is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
-/// A `.rs` file (the compiler reads no other spelling).
 pub(crate) fn is_rust_source(path: &str) -> bool {
-    std::path::Path::new(path)
-        .extension()
-        .is_some_and(|extension| extension == "rs")
+    scaffold::extension(path) == Some("rs")
 }
 
-/// A `Cargo.toml`, at the root or in a directory.
 pub(crate) fn is_cargo_manifest(path: &str) -> bool {
-    path == "Cargo.toml" || path.ends_with("/Cargo.toml")
+    file_name(path) == "Cargo.toml"
 }
 
-/// Build the code graph. `inventory` is every in-scope path: the only
-/// paths a reference may resolve to. `sources` holds the texts of the
-/// in-scope paths [`wants`] accepts.
+/// Build the code graph from an in-scope `inventory` and `sources` text map.
 pub fn build(inventory: &BTreeSet<String>, sources: &BTreeMap<String, String>) -> CodeGraph {
     resolve::build(inventory, sources)
 }
 
-/// Build the code graph of a string table of `(path, text)`: every path is
-/// in scope, and the texts of the paths [`wants`] accepts are read.
+/// Build the code graph from an in-memory `(path, text)` table.
 pub fn build_from_table(table: &[(&str, &str)]) -> CodeGraph {
     let inventory = table.iter().map(|(path, _)| (*path).to_string()).collect();
     let sources = table

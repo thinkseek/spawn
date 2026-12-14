@@ -89,10 +89,14 @@ fn wants_filter_and_polyglot_determinism_contract() {
         serde_json::to_vec(&g1).unwrap(),
         serde_json::to_vec(&g2).unwrap()
     );
-    assert!(has_edge(&g1, "app/src/main.rs", "core/src/m.rs"));
-    assert!(has_edge(&g1, "web/src/a.ts", "web/src/b.ts"));
-    assert!(has_edge(&g1, "py/app.py", "py/pkg/core.py"));
-    assert!(has_edge(&g1, "go/cmd/main.go", "go/pkg/p.go"));
+    for (from, to) in [
+        ("app/src/main.rs", "core/src/m.rs"),
+        ("web/src/a.ts", "web/src/b.ts"),
+        ("py/app.py", "py/pkg/core.py"),
+        ("go/cmd/main.go", "go/pkg/p.go"),
+    ] {
+        assert!(has_edge(&g1, from, to));
+    }
 }
 
 #[test]
@@ -130,36 +134,40 @@ fn rust_modules_reexports_macros_scopes_and_parser_safety() {
     ];
     let g = build_from_table(table);
     let edges = edges_of(&g);
-    assert!(edges.contains(&(
-        "lib/src/lib.rs",
-        "lib/src/impls/real.rs",
-        EdgeKind::Mod,
-        Scope::Prod
-    )));
-    assert!(edges.contains(&(
-        "lib/src/lib.rs",
-        "lib/src/data.txt",
-        EdgeKind::Include,
-        Scope::Prod
-    )));
-    assert!(edges.contains(&(
-        "lib/src/sub.rs",
-        "lib/src/helper.rs",
-        EdgeKind::Use,
-        Scope::Test
-    )));
-    assert!(edges.contains(&(
-        "bin/src/main.rs",
-        "lib/src/sub.rs",
-        EdgeKind::Use,
-        Scope::Prod
-    )));
-    assert!(edges.contains(&(
-        "bin/tests/it.rs",
-        "lib/src/sub.rs",
-        EdgeKind::Use,
-        Scope::Test
-    )));
+    for expected in [
+        (
+            "lib/src/lib.rs",
+            "lib/src/impls/real.rs",
+            EdgeKind::Mod,
+            Scope::Prod,
+        ),
+        (
+            "lib/src/lib.rs",
+            "lib/src/data.txt",
+            EdgeKind::Include,
+            Scope::Prod,
+        ),
+        (
+            "lib/src/sub.rs",
+            "lib/src/helper.rs",
+            EdgeKind::Use,
+            Scope::Test,
+        ),
+        (
+            "bin/src/main.rs",
+            "lib/src/sub.rs",
+            EdgeKind::Use,
+            Scope::Prod,
+        ),
+        (
+            "bin/tests/it.rs",
+            "lib/src/sub.rs",
+            EdgeKind::Use,
+            Scope::Test,
+        ),
+    ] {
+        assert!(edges.contains(&expected));
+    }
     assert!(g.diagnostics.iter().any(|d| d.path == "lib/src/orphan.rs"));
     assert!(
         g.units
@@ -167,7 +175,6 @@ fn rust_modules_reexports_macros_scopes_and_parser_safety() {
             .all(|u| !u.declared_units.iter().any(|d| d == "fake"))
     );
 
-    // Pathological nesting degrades safely to unparsed without panicking.
     let deep = format!("fn f() {{ {} }}", "(".repeat(300) + &")".repeat(300));
     let gd = build_from_table(&[
         ("Cargo.toml", "[package]\nname=\"d\"\nversion=\"0.1.0\"\n"),
@@ -238,7 +245,6 @@ fn ecma_tsconfig_exports_barrels_assets_and_lexer_safety() {
             .any(|d| d.path == "packages/app/src/app.ts")
     );
 
-    // Malformed / deeply nested JS never panics.
     let bad = format!("const x = {};", "[".repeat(400) + &"]".repeat(400));
     let _ = build_from_table(&[("package.json", "{}"), ("src/a.js", &bad)]);
 }

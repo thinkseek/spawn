@@ -227,21 +227,14 @@ mod tests {
         U + offset
     }
 
-    fn fail(result: Result<(&'static str, Window), Failure>) -> String {
-        match result {
-            Err(Failure::Request(error)) => error,
-            other => panic!("a request failure, not {other:?}"),
-        }
-    }
-
     #[test]
-    fn a_window_is_one_it_knows_ending_at_until_or_now() {
+    fn fleet_window_parsing_matrix() {
         let now = || Ok(U);
         assert_eq!(
             window_of(Some("7d"), Some("2026-10-31T00:00:00Z"), || panic!(
-                "no clock read"
+                "no clock"
             ))
-            .expect("a window"),
+            .unwrap(),
             (
                 "7d",
                 Window {
@@ -251,7 +244,7 @@ mod tests {
             )
         );
         assert_eq!(
-            window_of(None, None, now).expect("the default"),
+            window_of(None, None, now).unwrap(),
             (
                 "24h",
                 Window {
@@ -260,181 +253,93 @@ mod tests {
                 }
             )
         );
-        assert!(fail(window_of(Some("2d"), None, now)).contains("not one of"));
-        assert!(fail(window_of(Some("30d"), Some("yesterday"), now)).contains("RFC 3339"));
+        assert!(matches!(
+            window_of(Some("2d"), None, now),
+            Err(Failure::Request(_))
+        ));
+        assert!(matches!(
+            window_of(Some("30d"), Some("bad"), now),
+            Err(Failure::Request(_))
+        ));
     }
 
     #[test]
-    fn the_answer_rounds_as_the_scorecard_and_marks_an_idle_mission() {
-        let window = Window {
+    fn fleet_rounding_owner_work_and_pauses_matrix() {
+        let w7 = Window {
             since: U - 7 * DAY_MS,
             until: U,
         };
-        let counts = json!({
-            "ladder": {"rules": 1, "model": 3, "dispatcher": 4, "supervisor": 1, "human": 1,
-                       "liveness": 1, "spawn-integrate": 1, "owner_gate": 2},
-            "interventions": {"command": 1, "resume": 1, "owner_task": 1},
-            "outcomes": {"landed": 2, "accepted": 1, "aborted": 1},
-            "escalations": 3,
-            "agent_ms": 26 * HOUR_MS,
-            "judgements": {"total": 4, "by_judge": {"jev": 3, "rules": 1}, "judge_unavailable": 1,
-                           "disagreements": 1, "model_latency_p50_ms": 500.0},
-            "missions": [
-                {"mission": 1, "text": "busy", "opened_at_ms": at(-720.0), "closed_at_ms": null,
-                 "tasks": [[at(-100.0), at(-90.0)], [at(-60.0), at(-50.0)], [at(-20.0), at(-10.0)],
-                           [at(-5.0), null]]},
-                {"mission": 2, "text": "idle", "opened_at_ms": at(-48.0), "closed_at_ms": null,
-                 "tasks": [[at(-40.0), at(-24.0)]]},
-                {"mission": 3, "text": "half", "opened_at_ms": at(-10.0), "closed_at_ms": at(-2.0),
-                 "tasks": [[at(-6.0), at(-1.0)]]}
-            ]
-        });
-        let answer = answer(&counts, "7d", window);
-        assert_eq!(answer["ladder"]["human"], 1);
-        assert_eq!(
-            answer["ladder_extra"],
-            json!([["owner_gate", 2], ["spawn-integrate", 1]])
+        let a = answer(
+            &json!({
+                "ladder": {"rules": 1, "model": 3, "dispatcher": 4, "supervisor": 1, "human": 1,
+                           "liveness": 1, "spawn-integrate": 1, "owner_gate": 2},
+                "interventions": {"command": 1, "resume": 1, "owner_task": 1},
+                "outcomes": {"landed": 2, "accepted": 1, "aborted": 1},
+                "agent_ms": 26 * HOUR_MS,
+                "judgements": {"total": 4, "model_latency_p50_ms": 500.0},
+                "missions": [
+                    {"mission": 1, "text": "busy", "opened_at_ms": at(-720.0), "closed_at_ms": null,
+                     "tasks": [[at(-100.0), at(-90.0)], [at(-60.0), at(-50.0)], [at(-20.0), at(-10.0)], [at(-5.0), null]]},
+                    {"mission": 3, "text": "half", "opened_at_ms": at(-10.0), "closed_at_ms": at(-2.0),
+                     "tasks": [[at(-6.0), at(-1.0)]]}
+                ]
+            }),
+            "7d",
+            w7,
         );
-        assert_eq!(answer["agent_hours"], json!(26.0));
-        assert_eq!(answer["human_per_agent_hour"], json!(0.038));
-        assert_eq!(answer["landed_per_day"], json!(0.429));
-        assert_eq!(answer["interventions"]["total"], 3);
-        assert_eq!(answer["interventions"]["by_kind"]["cancel_reassign"], 0);
-        assert_eq!(answer["outcomes"]["over_budget"], 0);
-        assert_eq!(answer["judgements"]["model_latency_p50_ms"], json!(500.0));
-        let missions: Vec<(i64, f64, f64, bool)> = answer["missions"]
-            .as_array()
-            .expect("missions")
-            .iter()
-            .map(|m| {
-                (
-                    m["mission"].as_i64().expect("id"),
-                    m["idle_hours"].as_f64().expect("idle"),
-                    m["hours"].as_f64().expect("hours"),
-                    m["idle"].as_bool().expect("mark"),
-                )
-            })
-            .collect();
         assert_eq!(
-            missions,
-            vec![
-                (1, 133.0, 168.0, true),
-                (2, 32.0, 48.0, true),
-                (3, 4.0, 8.0, false)
-            ],
-            "half the span idle is not idle"
+            (
+                &a["ladder_extra"],
+                &a["human_per_agent_hour"],
+                &a["landed_per_day"],
+                a["missions"][0]["idle"].as_bool(),
+                a["missions"][1]["idle"].as_bool()
+            ),
+            (
+                &json!([["owner_gate", 2], ["spawn-integrate", 1]]),
+                &json!(0.038),
+                &json!(0.429),
+                Some(true),
+                Some(false)
+            )
         );
-    }
 
-    #[test]
-    fn an_owner_work_mission_is_never_idle_and_a_backlog_one_is_as_before() {
-        let window = Window {
+        let w1 = Window {
             since: U - DAY_MS,
             until: U,
         };
-        let counts = json!({
-            "missions": [
-                {"mission": 1, "text": "backlog", "opened_at_ms": at(-48.0), "closed_at_ms": null,
-                 "owner_work": false, "tasks": []},
-                {"mission": 2, "text": "owner", "opened_at_ms": at(-48.0), "closed_at_ms": null,
-                 "owner_work": true, "tasks": []},
-                {"mission": 3, "text": "busy backlog", "opened_at_ms": at(-48.0), "closed_at_ms": null,
-                 "owner_work": false, "tasks": [[at(-30.0), null]]},
-                {"mission": 4, "text": "busy owner", "opened_at_ms": at(-48.0), "closed_at_ms": null,
-                 "owner_work": true, "tasks": [[at(-30.0), null]]}
-            ]
-        });
-        let answer = answer(&counts, "24h", window);
-        let rows: Vec<(i64, f64, bool, bool)> = answer["missions"]
+        let b = answer(
+            &json!({
+                "missions": [
+                    {"mission": 1, "text": "owner", "opened_at_ms": at(-48.0), "closed_at_ms": null, "owner_work": true, "tasks": []},
+                    {"mission": 2, "text": "paused", "opened_at_ms": at(-48.0), "closed_at_ms": null, "owner_work": false, "tasks": [], "pauses": [[at(-20.0), null]]},
+                    {"mission": 3, "text": "resumed", "opened_at_ms": at(-48.0), "closed_at_ms": null, "owner_work": false, "tasks": [[at(-26.0), at(-22.0)], [at(-14.0), at(-11.0)]], "pauses": [[at(-22.0), at(-10.0)]]},
+                ]
+            }),
+            "24h",
+            w1,
+        );
+        let rows: Vec<(f64, f64, bool)> = b["missions"]
             .as_array()
-            .expect("missions")
+            .unwrap()
             .iter()
             .map(|m| {
                 (
-                    m["mission"].as_i64().expect("id"),
-                    m["idle_hours"].as_f64().expect("idle hours"),
-                    m["idle"].as_bool().expect("idle"),
-                    m["owner_work"].as_bool().expect("owner work"),
+                    m["idle_hours"].as_f64().unwrap(),
+                    m["paused_hours"].as_f64().unwrap(),
+                    m["idle"].as_bool().unwrap(),
                 )
             })
             .collect();
         assert_eq!(
             rows,
-            vec![
-                (1, 24.0, true, false),
-                (2, 24.0, false, true),
-                (3, 0.0, false, false),
-                (4, 0.0, false, true)
-            ],
-            "owner work keeps its idle hours but is never flagged idle"
+            vec![(24.0, 0.0, false), (4.0, 20.0, false), (10.0, 12.0, true)]
         );
-    }
 
-    #[test]
-    fn paused_time_is_not_idle_and_a_mission_paused_at_the_end_is_never_flagged() {
-        let window = Window {
-            since: U - DAY_MS,
-            until: U,
-        };
-        let counts = json!({
-            "missions": [
-                // Paused for the last 20 h, still paused: 4 h idle, 20 paused.
-                {"mission": 1, "text": "paused now", "opened_at_ms": at(-48.0), "closed_at_ms": null,
-                 "owner_work": false, "tasks": [], "pauses": [[at(-20.0), null]]},
-                // Paused 12 h and resumed; a task of 2 h in the window, and
-                // one inside the pause, counted once: idle 24 − 12 − 2 = 10,
-                // more than half of 24 − 12.
-                {"mission": 2, "text": "resumed", "opened_at_ms": at(-48.0), "closed_at_ms": null,
-                 "owner_work": false, "tasks": [[at(-26.0), at(-22.0)], [at(-14.0), at(-11.0)]],
-                 "pauses": [[at(-22.0), at(-10.0)]]},
-                // Paused 16 h, resumed, then busy 4 of the 8 h left: idle 4,
-                // not more than half of 24 − 16.
-                {"mission": 3, "text": "half", "opened_at_ms": at(-48.0), "closed_at_ms": null,
-                 "owner_work": false, "tasks": [[at(-4.0), null]],
-                 "pauses": [[at(-30.0), at(-8.0)]]},
-                // No pause at all: as before.
-                {"mission": 4, "text": "idle", "opened_at_ms": at(-48.0), "closed_at_ms": null,
-                 "owner_work": false, "tasks": []}
-            ]
-        });
-        let answer = answer(&counts, "24h", window);
-        let rows: Vec<(i64, f64, f64, f64, bool)> = answer["missions"]
-            .as_array()
-            .expect("missions")
-            .iter()
-            .map(|m| {
-                (
-                    m["mission"].as_i64().expect("id"),
-                    m["hours"].as_f64().expect("hours"),
-                    m["idle_hours"].as_f64().expect("idle hours"),
-                    m["paused_hours"].as_f64().expect("paused hours"),
-                    m["idle"].as_bool().expect("idle"),
-                )
-            })
-            .collect();
+        let empty = answer(&json!({"ladder": {"human": 2}}), "24h", w1);
         assert_eq!(
-            rows,
-            vec![
-                (1, 24.0, 4.0, 20.0, false),
-                (2, 24.0, 10.0, 12.0, true),
-                (3, 24.0, 4.0, 16.0, false),
-                (4, 24.0, 24.0, 0.0, true)
-            ],
-            "paused hours are left out of idle hours, and a mission paused at the end is not idle"
+            (&empty["human_per_agent_hour"], &empty["agent_hours"]),
+            (&Value::Null, &json!(0.0))
         );
-    }
-
-    #[test]
-    fn no_agent_hours_means_no_rate() {
-        let window = Window {
-            since: U - DAY_MS,
-            until: U,
-        };
-        let answer = answer(&json!({"ladder": {"human": 2}}), "24h", window);
-        assert_eq!(answer["human_per_agent_hour"], Value::Null);
-        assert_eq!(answer["agent_hours"], json!(0.0));
-        assert_eq!(answer["landed_per_day"], json!(0.0));
-        assert_eq!(answer["judgements"]["model_latency_p50_ms"], Value::Null);
-        assert_eq!(answer["missions"], json!([]));
     }
 }

@@ -2,9 +2,10 @@
 //! launch files, process-tree cleanup, and workspace/transcript file I/O.
 
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 use std::ffi::OsString;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -24,17 +25,8 @@ pub struct TerminalHostEnv {
     pub xdg_config_home: Option<PathBuf>,
     /// `$XDG_RUNTIME_DIR` override for sockets and terminal state records.
     pub xdg_runtime_dir: Option<PathBuf>,
-    /// Fixed base under which `herdr-core` places its socket tree
-    /// (`<base>/hcr`), state (`<base>/hcs`) and config (`<base>/hcc`).
-    ///
-    /// When set, it overrides the `$HOME`/`$XDG_*` defaults for every
-    /// socket path, so callers that need Unix socket paths to stay within
-    /// Linux's 107-byte `sun_path` limit (for example gate sandboxes whose
-    /// `HOME` is a deep scratch path) pass a short directory here. The
-    /// effective path is validated when the host is constructed, so an
-    /// over-long `runtime_base` fails eagerly instead of after a builder
-    /// chain. Production leaves this `None` and honors the XDG/runtime
-    /// defaults.
+    /// Fixed base under which `herdr-core` places its socket tree (`<base>/hcr`),
+    /// state (`<base>/hcs`), and config (`<base>/hcc`) to stay under `sun_path` limits.
     pub runtime_base: Option<PathBuf>,
     /// Parent environment variable keys matching controller scrub rules to strip from
     /// spawned terminal daemon child processes.
@@ -54,10 +46,7 @@ impl TerminalHostEnv {
     }
 }
 
-/// Variables kept out of spawned terminal server environments, besides every
-/// `SPAWN_*` one (see [`scrub`]).
 const SCRUBBED: [&str; 2] = ["PGPASSWORD", "TYPESAFE_API_KEY"];
-
 const STATIC_HERDR_SCRUBBED: [&str; 6] = [
     "PGPASSWORD",
     "TYPESAFE_API_KEY",
@@ -66,6 +55,11 @@ const STATIC_HERDR_SCRUBBED: [&str; 6] = [
     "HC_SOCKET",
     "HC_SESSION",
 ];
+
+pub(crate) const HANGUP_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const KILL_WAIT: Duration = Duration::from_secs(2);
+const GONE_POLL: Duration = Duration::from_millis(20);
+pub(crate) const LAUNCH: &str = "launch";
 
 pub(crate) fn remove_scrubbed_env(command: &mut Command, host_env: &TerminalHostEnv) {
     for key in STATIC_HERDR_SCRUBBED {
@@ -76,51 +70,35 @@ pub(crate) fn remove_scrubbed_env(command: &mut Command, host_env: &TerminalHost
     }
 }
 
-/// Whether a variable of the controller's stays out of terminal hosts and
-/// spawned `herdr-core` processes: every `SPAWN_*` setting (database logins,
-/// the serve token, repository and workspace root), the secrets in
-/// [`SCRUBBED`], and every `HERDR_*` / `HC_*` variable. A pane gets only what
-/// its launch passes explicitly; an agent that runs the black-box or e2e
-/// scripts in its pane must not reach the live fleet or user session.
 pub(crate) fn scrub(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|name| {
-        name.starts_with("SPAWN_")
-            || name.starts_with("HERDR_")
-            || name.starts_with("HC_")
-            || SCRUBBED.contains(&name)
+    name.to_str().is_some_and(|n| {
+        n.starts_with("SPAWN_")
+            || n.starts_with("HERDR_")
+            || n.starts_with("HC_")
+            || SCRUBBED.contains(&n)
     })
 }
 
-/// Whether `name` may name Spawn's Herdr session: a plain word that is not
-/// Herdr's `default` session.
 pub(crate) fn valid_session(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name != "default"
         && name
             .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
-/// Terminal clear sequence prepended to launch scripts so the line that ran
-/// the script is cleared before the engine starts drawing.
-const CLEAR_SCREEN: &str = "printf '\\033[H\\033[2J\\033[3J'\n";
-
-/// Builds the `/bin/sh` launch script for `launch`: clears the pane, exports
-/// `launch.environment`, unlinks itself, and `exec`s `launch.program`.
 pub(crate) fn launch_script(launch: &Launch) -> Result<String, TerminalError> {
-    let mut script = String::from(CLEAR_SCREEN);
-    script.push_str("set -a\n");
-    script.push_str(&environment_text(&launch.environment)?);
-    script.push_str("set +a\nrm -f -- \"$0\"\nexec ");
-    let mut words = vec![launch.program.clone()];
+    let mut words = Vec::with_capacity(1 + launch.arguments.len());
+    words.push(launch.program.clone());
     words.extend(launch.arguments.iter().cloned());
-    script.push_str(&spawn_core::shell::shell_join(&words));
-    script.push('\n');
-    Ok(script)
+    Ok(format!(
+        "printf '\\033[H\\033[2J\\033[3J'\nset -a\n{}set +a\nrm -f -- \"$0\"\nexec {}\n",
+        environment_text(&launch.environment)?,
+        spawn_core::shell::shell_join(&words),
+    ))
 }
 
-/// Whether a failed Unix socket connect indicates no daemon is listening there.
 pub(crate) fn no_listener(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -128,7 +106,6 @@ pub(crate) fn no_listener(error: &std::io::Error) -> bool {
     )
 }
 
-/// Verifies `path` is a directory accessible only to this user.
 pub(crate) fn private(path: &Path) -> Result<(), TerminalError> {
     if crate::process::private_to_us(path) {
         Ok(())
@@ -140,29 +117,12 @@ pub(crate) fn private(path: &Path) -> Result<(), TerminalError> {
     }
 }
 
-/// Returns the peer daemon identity (`pid` and boot-relative `started_at_ms`)
-/// for a connected Unix stream belonging to this user.
-#[cfg(target_os = "linux")]
-pub(crate) fn peer_server(stream: &std::os::unix::net::UnixStream) -> Option<TerminalServer> {
-    let peer = rustix::net::sockopt::socket_peercred(stream).ok()?;
-    if peer.uid.as_raw() != crate::process::current_uid() {
-        return None;
-    }
-    let pid = u32::try_from(peer.pid.as_raw_nonzero().get()).ok()?;
-    Some(TerminalServer {
-        pid,
-        started_at_ms: started_at_ms(crate::process::start_time(pid)?)?,
-    })
-}
-
-/// Off Linux (`SO_PEERCRED` / `/proc`), the peer daemon cannot be authenticated.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn peer_server(_stream: &std::os::unix::net::UnixStream) -> Option<TerminalServer> {
-    None
+pub(crate) fn proc_stat_after_comm(stat: &str) -> Option<&str> {
+    stat.get(stat.rfind(')')? + 1..)
 }
 
 #[cfg(target_os = "linux")]
-fn boot_time_seconds() -> Option<i64> {
+pub(crate) fn boot_time_seconds() -> Option<i64> {
     static BOOT_TIME_SECS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     if let Some(&boot) = BOOT_TIME_SECS.get() {
         return Some(boot);
@@ -170,7 +130,7 @@ fn boot_time_seconds() -> Option<i64> {
     let stat = std::fs::read_to_string("/proc/stat").ok()?;
     let boot: i64 = stat
         .lines()
-        .find_map(|line| line.strip_prefix("btime "))?
+        .find_map(|l| l.strip_prefix("btime "))?
         .trim()
         .parse()
         .ok()?;
@@ -178,28 +138,43 @@ fn boot_time_seconds() -> Option<i64> {
     Some(boot)
 }
 
-#[cfg(target_os = "linux")]
-fn started_at_ms(ticks: u64) -> Option<i64> {
-    static CLOCK_TICKS_PER_SEC: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let boot = boot_time_seconds()?;
-    let hertz = *CLOCK_TICKS_PER_SEC.get_or_init(|| rustix::param::clock_ticks_per_second().max(1));
-    let after = i64::try_from(ticks.saturating_mul(1000) / hertz).ok()?;
-    boot.checked_mul(1000)?.checked_add(after)
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn boot_time_seconds() -> Option<i64> {
+    None
 }
 
-/// How long [`spawn_core::port::TerminalHost::terminate`] waits for a killed
-/// terminal's processes to exit after closing hangs their terminal up.
-pub(crate) const HANGUP_WAIT: Duration = Duration::from_secs(5);
-/// How long [`spawn_core::port::TerminalHost::terminate`] waits after sending survivors SIGKILL.
-pub(crate) const KILL_WAIT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+pub(crate) fn clock_ticks_per_second() -> u64 {
+    static HZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HZ.get_or_init(|| rustix::param::clock_ticks_per_second().max(1))
+}
 
-/// How often that wait looks.
-const GONE_POLL: Duration = Duration::from_millis(20);
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn clock_ticks_per_second() -> u64 {
+    100
+}
 
-/// The kind of [`write_private`] file a launch's environment goes through.
-pub(crate) const LAUNCH: &str = "launch";
+#[cfg(target_os = "linux")]
+pub(crate) fn peer_server(stream: &std::os::unix::net::UnixStream) -> Option<TerminalServer> {
+    let peer = rustix::net::sockopt::socket_peercred(stream).ok()?;
+    if peer.uid.as_raw() != crate::process::current_uid() {
+        return None;
+    }
+    let pid = u32::try_from(peer.pid.as_raw_nonzero().get()).ok()?;
+    let ticks = crate::process::start_time(pid)?;
+    let boot = boot_time_seconds()?;
+    let after = i64::try_from(ticks.saturating_mul(1000) / clock_ticks_per_second()).ok()?;
+    Some(TerminalServer {
+        pid,
+        started_at_ms: boot.checked_mul(1000)?.checked_add(after)?,
+    })
+}
 
-/// Send `signal` to every live process in the sessions led by `leaders`.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn peer_server(_stream: &std::os::unix::net::UnixStream) -> Option<TerminalServer> {
+    None
+}
+
 pub(crate) fn signal_sessions(leaders: &[u32], signal: rustix::process::Signal) {
     for pid in session_members(leaders) {
         if let Some(pid) = rustix::process::Pid::from_raw(pid.cast_signed()) {
@@ -208,8 +183,6 @@ pub(crate) fn signal_sessions(leaders: &[u32], signal: rustix::process::Signal) 
     }
 }
 
-/// Wait for every process in the sessions led by `leaders` to exit after
-/// `closed_by` (for `waits.0`), then SIGKILL survivors and wait `waits.1`.
 pub(crate) fn wait_sessions_gone(
     terminal: &TerminalName,
     leaders: &[u32],
@@ -231,22 +204,12 @@ pub(crate) fn wait_sessions_gone(
     )))
 }
 
-/// End the processes left beneath a terminated terminal's workspace (a
-/// daemon the engine detached: agy's `--bg-updater`, a `nohup` server) by
-/// pid, before the caller's final checkpoint (design section 5.4): every
-/// live process of this user whose working directory is `directory` or
-/// below it, read from `/proc/<pid>/cwd` (an exact link, never an argument
-/// pattern), gets SIGTERM, and SIGKILL after `waits.0`; one left after
-/// `waits.1` more is an error naming it. A signal goes through a pidfd
-/// opened while the process's directory still matched, so a reused pid is
-/// never signalled. Never this process; never a directory too broad to be
-/// one workspace ([`sweepable`]).
 pub(crate) fn end_stragglers(
     directory: &str,
     waits: (Duration, Duration),
     home_dir: Option<&Path>,
 ) -> Result<(), TerminalError> {
-    let directory = std::path::Path::new(directory);
+    let directory = Path::new(directory);
     if !sweepable(directory, home_dir) {
         return Ok(());
     }
@@ -258,8 +221,8 @@ pub(crate) fn end_stragglers(
         if found.is_empty() {
             return Ok(());
         }
-        for pid in &found {
-            signal_beneath(*pid, directory, signal);
+        for &pid in &found {
+            signal_beneath(pid, directory, signal);
         }
         let deadline = Instant::now() + wait;
         while !stragglers_beneath(directory).is_empty() && Instant::now() < deadline {
@@ -277,71 +240,71 @@ pub(crate) fn end_stragglers(
     )))
 }
 
-/// Whether `directory` may be swept: an absolute path of at least three
-/// parts (`/tmp/a` and `/home/user` are never one workspace), that is not
-/// this process's working directory, the home directory or the temporary
-/// directory, nor above any of them.
-fn sweepable(directory: &std::path::Path, home_dir: Option<&Path>) -> bool {
+fn sweepable(directory: &Path, home_dir: Option<&Path>) -> bool {
     use std::path::Component;
     if !directory.is_absolute()
         || directory
             .components()
-            .filter(|part| matches!(part, Component::Normal(_)))
+            .filter(|c| matches!(c, Component::Normal(_)))
             .count()
             < 3
         || directory
             .components()
-            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
         return false;
     }
-    let shared = [
+    [
         std::env::current_dir().ok(),
         home_dir.map(Path::to_path_buf),
         crate::home::Home::of_account().path,
         Some(std::env::temp_dir()),
-    ];
-    !shared
-        .into_iter()
-        .flatten()
-        .any(|shared| shared.starts_with(directory))
+    ]
+    .into_iter()
+    .flatten()
+    .all(|shared| !shared.starts_with(directory))
 }
 
-/// The live processes of this user, this one excepted, whose working
-/// directory is `directory` or below it, by `/proc/<pid>/cwd`.
-fn stragglers_beneath(directory: &std::path::Path) -> Vec<u32> {
-    use std::os::unix::fs::MetadataExt;
+fn scan_proc_pids(mut pred: impl FnMut(u32) -> bool) -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
-    let uid = crate::process::current_uid();
-    let own = std::process::id();
     let mut found: Vec<u32> = entries
         .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| *pid != own)
-        .filter(|pid| {
-            std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|meta| meta.uid() == uid)
-                && std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .ok()
-                    .and_then(|stat| session_of(&stat))
-                    .is_some_and(|(state, _)| state != 'Z')
-                && cwd_beneath(*pid, directory)
-        })
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pred(pid))
         .collect();
     found.sort_unstable();
     found
 }
 
-/// Whether `/proc/<pid>/cwd` is `directory` or below it.
-fn cwd_beneath(pid: u32, directory: &std::path::Path) -> bool {
+fn read_proc_state_session(pid: u32) -> Option<(char, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = proc_stat_after_comm(&stat)?.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let session = fields.nth(2)?.parse().ok()?;
+    Some((state, session))
+}
+
+fn stragglers_beneath(directory: &Path) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = crate::process::current_uid();
+    let own = std::process::id();
+    scan_proc_pids(|pid| {
+        pid != own
+            && std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == uid)
+            && read_proc_state_session(pid).is_some_and(|(state, _)| state != 'Z')
+            && cwd_beneath(pid, directory)
+    })
+}
+
+fn cwd_beneath(pid: u32, directory: &Path) -> bool {
     std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd.starts_with(directory))
 }
 
-/// `signal` to `pid` through a pidfd, only while its working directory is
-/// still beneath `directory` once the pidfd holds it.
 #[cfg(target_os = "linux")]
-fn signal_beneath(pid: u32, directory: &std::path::Path, signal: rustix::process::Signal) {
+fn signal_beneath(pid: u32, directory: &Path, signal: rustix::process::Signal) {
+    // Open pidfd first, then re-verify cwd so a reused PID is never signalled.
     let Some(raw) = rustix::process::Pid::from_raw(pid.cast_signed()) else {
         return;
     };
@@ -353,18 +316,9 @@ fn signal_beneath(pid: u32, directory: &std::path::Path, signal: rustix::process
     }
 }
 
-/// Without pidfds (every target but Linux) no signal is sent: a signal by
-/// pid after a check of its directory could reach a process that reused the
-/// pid in between, which [`end_stragglers`] promises never happens. Nor is
-/// one needed: stragglers are found through `/proc/<pid>/cwd`, so where
-/// there is no pidfd there is no `/proc` either and none is ever found. Were
-/// one found, it would outlive both rounds and [`end_stragglers`] would name
-/// it in its error.
 #[cfg(not(target_os = "linux"))]
-fn signal_beneath(_pid: u32, _directory: &std::path::Path, _signal: rustix::process::Signal) {}
+fn signal_beneath(_pid: u32, _directory: &Path, _signal: rustix::process::Signal) {}
 
-/// The processes still in the sessions `leaders` lead once none is left or
-/// `limit` passes.
 fn until_gone(leaders: &[u32], limit: Duration) -> Vec<u32> {
     let deadline = Instant::now() + limit;
     loop {
@@ -376,51 +330,24 @@ fn until_gone(leaders: &[u32], limit: Duration) -> Vec<u32> {
     }
 }
 
-/// The live processes (a zombie writes nothing) whose session is one of
-/// `leaders`, by `/proc/<pid>/stat`. A process that left the session
-/// (`setsid`) is not among them.
 fn session_members(leaders: &[u32]) -> Vec<u32> {
     if leaders.is_empty() {
         return Vec::new();
     }
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let mut members: Vec<u32> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| {
-            std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .ok()
-                .and_then(|stat| session_of(&stat))
-                .is_some_and(|(state, session)| state != 'Z' && leaders.contains(&session))
-        })
-        .collect();
-    members.sort_unstable();
-    members
+    scan_proc_pids(|pid| {
+        read_proc_state_session(pid).is_some_and(|(s, sess)| s != 'Z' && leaders.contains(&sess))
+    })
 }
 
-/// A `/proc/<pid>/stat` line's state and session: the fields after the
-/// command's closing parenthesis (a command can hold spaces and parentheses)
-/// are state, ppid, pgrp, session.
-fn session_of(stat: &str) -> Option<(char, u32)> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    let mut fields = rest.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let session = fields.nth(2)?.parse().ok()?;
-    Some((state, session))
-}
-
-/// `environment` as `NAME='value'` lines for a shell to source.
 pub(crate) fn environment_text(environment: &[(String, String)]) -> Result<String, TerminalError> {
     let mut text = String::new();
     for (key, value) in environment {
-        let name_ok = key
-            .chars()
+        let ok = key
+            .bytes()
             .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !name_ok {
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !ok {
             return Err(TerminalError(format!(
                 "{key} is not an environment variable name"
             )));
@@ -433,38 +360,32 @@ pub(crate) fn environment_text(environment: &[(String, String)]) -> Result<Strin
     Ok(text)
 }
 
-/// `text` in a new file only this uid reads (mode 600, created exclusively)
-/// in `directory`: what must reach a pane launch without appearing on any
-/// command line in `/proc`. The caller removes it.
 pub(crate) fn write_private(
-    directory: &std::path::Path,
+    directory: &Path,
     terminal: &TerminalName,
     kind: &str,
     extension: &str,
     what: &str,
     text: &str,
-) -> Result<std::path::PathBuf, TerminalError> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+) -> Result<PathBuf, TerminalError> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
+        .map_or(0, |d| d.as_nanos());
     let path = directory.join(format!(
         "spawn-{kind}-{}-{}-{nanos}.{extension}",
         terminal.as_str(),
         std::process::id()
     ));
-    let failed =
-        |error: std::io::Error| TerminalError(format!("write {what} of {terminal}: {error}"));
+    let failed = |err: std::io::Error| TerminalError(format!("write {what} of {terminal}: {err}"));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)
         .map_err(failed)?;
-    if let Err(error) = file.write_all(text.as_bytes()) {
+    if let Err(err) = file.write_all(text.as_bytes()) {
         let _ = std::fs::remove_file(&path);
-        return Err(failed(error));
+        return Err(failed(err));
     }
     Ok(path)
 }
@@ -479,66 +400,54 @@ fn open_file_for_read(
     workspace: &WorkspaceId,
     path: &str,
 ) -> Result<OpenedTarget, TerminalError> {
-    use std::os::unix::fs::OpenOptionsExt;
-
     if let Some(beneath) = beneath
-        && let Some(relative) = beneath.relative(std::path::Path::new(path))
+        && let Some(relative) = beneath.relative(Path::new(path))
     {
-        return match beneath.open_read(relative).map_err(TerminalError)? {
-            Some(file) => Ok(OpenedTarget::File {
+        return Ok(match beneath.open_read(relative).map_err(TerminalError)? {
+            Some(file) => OpenedTarget::File {
                 file,
                 shown: beneath.root().join(relative).display().to_string(),
-            }),
-            None => Ok(OpenedTarget::Missing),
-        };
+            },
+            None => OpenedTarget::Missing,
+        });
     }
     let top = workspace.path().trim_end_matches('/');
-    match path
-        .strip_prefix(top)
-        .and_then(|rest| rest.strip_prefix('/'))
+    if let Some(relative) = path.strip_prefix(top).and_then(|r| r.strip_prefix('/'))
+        && !top.is_empty()
     {
-        Some(relative) if !top.is_empty() => {
-            let shown = format!("{top}/{relative}");
-            let opened = crate::agent_files::open_regular(
-                std::path::Path::new(top),
-                &crate::tree_path::TreePath::from(relative),
-            )
-            .map_err(|error| TerminalError(format!("open {shown}: {error}")))?;
-            Ok(match opened {
-                Some(crate::agent_files::Opened { file, .. }) => OpenedTarget::File { file, shown },
-                None => OpenedTarget::Missing,
-            })
-        }
-        _ => {
-            let opened = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path);
-            let file = match opened {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(OpenedTarget::Missing);
-                }
-                Err(error) => return Err(TerminalError(format!("open {path}: {error}"))),
-            };
-            let regular = file
-                .metadata()
-                .map_err(|error| TerminalError(format!("stat {path}: {error}")))?
-                .is_file();
-            if !regular {
-                return Err(TerminalError(format!("{path} is not a regular file")));
-            }
-            Ok(OpenedTarget::File {
-                file,
-                shown: path.to_string(),
-            })
-        }
+        let shown = format!("{top}/{relative}");
+        let opened = crate::agent_files::open_regular(
+            Path::new(top),
+            &crate::tree_path::TreePath::from(relative),
+        )
+        .map_err(|err| TerminalError(format!("open {shown}: {err}")))?;
+        return Ok(match opened {
+            Some(crate::agent_files::Opened { file, .. }) => OpenedTarget::File { file, shown },
+            None => OpenedTarget::Missing,
+        });
     }
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(OpenedTarget::Missing),
+        Err(err) => return Err(TerminalError(format!("open {path}: {err}"))),
+    };
+    if !file
+        .metadata()
+        .map_err(|err| TerminalError(format!("stat {path}: {err}")))?
+        .is_file()
+    {
+        return Err(TerminalError(format!("{path} is not a regular file")));
+    }
+    Ok(OpenedTarget::File {
+        file,
+        shown: path.to_string(),
+    })
 }
 
-/// [`spawn_core::port::TerminalHost::read_from`] on this machine's files:
-/// below `beneath` when present, through the workspace for workspace files,
-/// or safely via `O_NOFOLLOW | O_NONBLOCK` otherwise.
 pub(crate) fn read_from_files(
     beneath: Option<&crate::beneath::Beneath>,
     workspace: &WorkspaceId,
@@ -555,11 +464,10 @@ pub(crate) fn read_from_files(
     let mut bytes = Vec::with_capacity(cap);
     file.seek(SeekFrom::Start(offset))
         .and_then(|_| (&mut file).take(READ_LIMIT as u64).read_to_end(&mut bytes))
-        .map_err(|error| TerminalError(format!("read {shown}: {error}")))?;
+        .map_err(|err| TerminalError(format!("read {shown}: {err}")))?;
     Ok(Some(bytes))
 }
 
-/// O(1) [`spawn_core::port::TerminalHost::file_length`] on this machine's files.
 pub(crate) fn file_length_files(
     beneath: Option<&crate::beneath::Beneath>,
     workspace: &WorkspaceId,
@@ -570,28 +478,24 @@ pub(crate) fn file_length_files(
     };
     let len = file
         .metadata()
-        .map_err(|error| TerminalError(format!("stat {shown}: {error}")))?
+        .map_err(|err| TerminalError(format!("stat {shown}: {err}")))?
         .len();
     Ok(Some(len))
 }
 
-/// [`spawn_core::port::TerminalHost::write_new`] on this machine's files,
-/// below `beneath` through it ([`read_from_files`]).
 pub(crate) fn write_new_file(
     beneath: Option<&crate::beneath::Beneath>,
     path: &str,
     bytes: &[u8],
 ) -> Result<bool, TerminalError> {
     if let Some(beneath) = beneath
-        && let Some(relative) = beneath.relative(std::path::Path::new(path))
+        && let Some(relative) = beneath.relative(Path::new(path))
     {
         return beneath.write_new(relative, bytes).map_err(TerminalError);
     }
     write_local(path, bytes)
 }
 
-/// [`spawn_core::port::TerminalHost::replace_grown`] on this machine's files,
-/// below `beneath` through it ([`read_from_files`]).
 pub(crate) fn replace_grown_file(
     beneath: Option<&crate::beneath::Beneath>,
     path: &str,
@@ -599,7 +503,7 @@ pub(crate) fn replace_grown_file(
     current: &[u8],
 ) -> Result<bool, TerminalError> {
     if let Some(beneath) = beneath
-        && let Some(relative) = beneath.relative(std::path::Path::new(path))
+        && let Some(relative) = beneath.relative(Path::new(path))
     {
         return beneath
             .replace_grown(relative, bytes, current)
@@ -608,16 +512,40 @@ pub(crate) fn replace_grown_file(
     replace_local(path, bytes, current)
 }
 
-/// Replace the regular file `path` with `bytes` if it holds exactly
-/// `current`, never with fewer bytes: whether it was replaced. The bytes go
-/// to a temporary file beside it first, made durable, with the file's mode,
-/// and a rename puts it in place, so the file is whole, old or new, at every
-/// moment.
+fn write_durable_temp(
+    parent: &Path,
+    name: &std::ffi::OsStr,
+    tag: &str,
+    perms: Option<std::fs::Permissions>,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    let temp = parent.join(format!(
+        ".{}.spawn-{tag}-{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&temp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    if let Some(p) = &perms {
+        opts.mode(p.mode() & 0o7777);
+    }
+    let res = opts.open(&temp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        if let Some(p) = perms {
+            f.set_permissions(p)?;
+        }
+        f.sync_all()
+    });
+    if let Err(err) = res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(temp)
+}
+
 fn replace_local(path: &str, bytes: &[u8], current: &[u8]) -> Result<bool, TerminalError> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let failed =
-        |what: &str, error: std::io::Error| TerminalError(format!("{what} {path}: {error}"));
+    let failed = |what: &str, err: std::io::Error| TerminalError(format!("{what} {path}: {err}"));
     if bytes.len() < current.len() {
         return Err(TerminalError(format!(
             "replacing {path} would shorten it: {} bytes for {}",
@@ -625,95 +553,53 @@ fn replace_local(path: &str, bytes: &[u8], current: &[u8]) -> Result<bool, Termi
             current.len()
         )));
     }
-    let target = std::path::Path::new(path);
+    let target = Path::new(path);
     let metadata = match target.symlink_metadata() {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(failed("inspect", error)),
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(failed("inspect", err)),
     };
     if !metadata.is_file() {
         return Err(TerminalError(format!("{path} is not a regular file")));
     }
-    if std::fs::read(target).map_err(|error| failed("read", error))? != current {
+    if std::fs::read(target).map_err(|err| failed("read", err))? != current {
         return Ok(false);
     }
     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(TerminalError(format!("{path} names no file")));
     };
-    let temporary = parent.join(format!(
-        ".{}.spawn-replace-{}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&temporary);
-    // Made with the file's mode, so it is never more open than the file,
-    // even before the mode is set exactly (the umask only narrows it).
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(metadata.permissions().mode() & 0o7777)
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.set_permissions(metadata.permissions())?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temporary, target))
-        // The rename is durable once the directory is.
-        .and_then(|()| std::fs::File::open(parent)?.sync_all());
-    match written {
+    let temp = write_durable_temp(parent, name, "replace", Some(metadata.permissions()), bytes)
+        .map_err(|err| failed("replace", err))?;
+    match std::fs::rename(&temp, target).and_then(|()| std::fs::File::open(parent)?.sync_all()) {
         Ok(()) => Ok(true),
-        Err(error) => {
-            let _ = std::fs::remove_file(&temporary);
-            Err(failed("replace", error))
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(failed("replace", err))
         }
     }
 }
 
-/// Create `path` holding `bytes` unless something is there: whether it was
-/// written. The bytes go to a temporary file beside it first, made durable,
-/// and a hard link puts it in place, which never replaces an existing file:
-/// the file appears whole or not at all.
 fn write_local(path: &str, bytes: &[u8]) -> Result<bool, TerminalError> {
-    use std::io::Write;
-    let target = std::path::Path::new(path);
+    let target = Path::new(path);
     if target.symlink_metadata().is_ok() {
         return Ok(false);
     }
-    let failed =
-        |what: &str, error: std::io::Error| TerminalError(format!("{what} {path}: {error}"));
+    let failed = |what: &str, err: std::io::Error| TerminalError(format!("{what} {path}: {err}"));
     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(TerminalError(format!("{path} names no file")));
     };
-    std::fs::create_dir_all(parent).map_err(|error| failed("create the directory of", error))?;
-    let temporary = parent.join(format!(
-        ".{}.spawn-write-{}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&temporary);
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        });
-    let linked = written.and_then(|()| std::fs::hard_link(&temporary, target));
-    let _ = std::fs::remove_file(&temporary);
+    std::fs::create_dir_all(parent).map_err(|err| failed("create the directory of", err))?;
+    let temp = write_durable_temp(parent, name, "write", None, bytes)
+        .map_err(|err| failed("write", err))?;
+    let linked = std::fs::hard_link(&temp, target);
+    let _ = std::fs::remove_file(&temp);
     match linked {
         Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(failed("write", error)),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(failed("write", err)),
     }
 }
 
-/// [`spawn_core::port::TerminalHost::list_dirs`] on this machine's files: below
-/// `beneath` through it ([`read_from_files`]), else the local directory, opened
-/// without following a symlink at its last component. Each entry is stated
-/// without following it: only directories count, newest modification first
-/// (then by name), at most [`LIST_DIRS_LIMIT`].
 pub(crate) fn list_dirs_files(
     beneath: Option<&crate::beneath::Beneath>,
     dir: &str,
@@ -721,9 +607,6 @@ pub(crate) fn list_dirs_files(
     list_dirs_files_up_to(beneath, dir, LIST_DIRS_LIMIT)
 }
 
-/// [`spawn_core::port::TerminalHost::list_dirs_up_to`] on this machine's files:
-/// identical symlink-safe traversal and newest-first ordering as [`list_dirs_files`],
-/// truncated to `limit` entries rather than [`LIST_DIRS_LIMIT`].
 pub(crate) fn list_dirs_files_up_to(
     beneath: Option<&crate::beneath::Beneath>,
     dir: &str,
@@ -731,7 +614,7 @@ pub(crate) fn list_dirs_files_up_to(
 ) -> Result<Vec<String>, TerminalError> {
     use rustix::fs::{Mode, OFlags};
     if let Some(beneath) = beneath
-        && let Some(relative) = beneath.relative(std::path::Path::new(dir))
+        && let Some(relative) = beneath.relative(Path::new(dir))
     {
         let Some(opened) = beneath.open_dir(relative).map_err(TerminalError)? else {
             return Ok(Vec::new());
@@ -750,8 +633,6 @@ pub(crate) fn list_dirs_files_up_to(
     newest_dirs(&fd, dir, limit)
 }
 
-/// The subdirectories of the open directory `fd` (`shown` in errors), as
-/// [`list_dirs_files_up_to`] gives them.
 fn newest_dirs(
     fd: &std::os::fd::OwnedFd,
     shown: &str,
@@ -769,14 +650,13 @@ fn newest_dirs(
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             continue;
         }
-        // Not followed: a symlink is a symlink, never the directory it names.
         let Ok(stat) = rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
             continue;
         };
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             continue;
         }
-        #[allow(clippy::useless_conversion)] // the fields' widths differ by platform
+        #[allow(clippy::useless_conversion)]
         let modified = (
             i64::from(stat.st_mtime),
             i64::try_from(stat.st_mtime_nsec).unwrap_or(0),
@@ -787,3 +667,52 @@ fn newest_dirs(
     found.truncate(limit);
     Ok(found.into_iter().map(|(_, name)| name).collect())
 }
+
+macro_rules! fwd_methods {
+    ($self:ident, $target:expr => $(fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(
+            fn $name(&$self, $($arg: $ty),*) -> $ret {
+                $target.$name($($arg),*)
+            }
+        )*
+    };
+}
+
+macro_rules! delegate_terminal_host_terminal_ops {
+    (|$self:ident, $term:ident| $target:expr) => {
+        fn start(&$self, launch: &spawn_core::port::Launch) -> Result<(), TerminalError> {
+            let $term = &launch.terminal;
+            $target.start(launch)
+        }
+        crate::terminal_support::fwd_methods!($self, $target =>
+            fn stage_text($term: &TerminalName, w: &WorkspaceId, t: &str) -> Result<(), TerminalError>;
+            fn submit_staged($term: &TerminalName, w: &WorkspaceId) -> Result<(), TerminalError>;
+            fn submit_text($term: &TerminalName, w: &WorkspaceId, t: &str) -> Result<(), TerminalError>;
+            fn send_keys($term: &TerminalName, w: &WorkspaceId, k: &[&str]) -> Result<(), TerminalError>;
+            fn capture_snapshot($term: &TerminalName, w: &WorkspaceId) -> Result<Option<spawn_core::tui::TuiSnapshot>, TerminalError>;
+            fn send_key_chords($term: &TerminalName, w: &WorkspaceId, k: &spawn_core::tui::KeyChordSequence, g: Option<spawn_core::port::KeyGuard>) -> Result<(), spawn_core::port::KeySendError>;
+            fn is_alive($term: &TerminalName, w: &WorkspaceId) -> Result<bool, TerminalError>;
+            fn runner($term: &TerminalName, w: &WorkspaceId) -> Result<spawn_core::port::Runner, TerminalError>;
+            fn capture_tail($term: &TerminalName, w: &WorkspaceId, l: usize) -> Result<String, TerminalError>;
+            fn terminate($term: &TerminalName, w: &WorkspaceId) -> Result<(), TerminalError>;
+            fn agent($term: &TerminalName, w: &WorkspaceId) -> Result<Option<spawn_core::port::AgentReading>, TerminalError>;
+        );
+    };
+}
+
+macro_rules! delegate_terminal_host_file_ops {
+    (|$self:ident| $target:expr) => {
+        crate::terminal_support::fwd_methods!($self, $target =>
+            fn read_from(w: &WorkspaceId, p: &str, o: u64) -> Result<Option<Vec<u8>>, TerminalError>;
+            fn file_length(w: &WorkspaceId, p: &str) -> Result<Option<u64>, TerminalError>;
+            fn list_dirs(w: &WorkspaceId, d: &str) -> Result<Vec<String>, TerminalError>;
+            fn list_dirs_up_to(w: &WorkspaceId, d: &str, l: usize) -> Result<Vec<String>, TerminalError>;
+            fn write_new(w: &WorkspaceId, p: &str, b: &[u8]) -> Result<bool, TerminalError>;
+            fn replace_grown(w: &WorkspaceId, p: &str, b: &[u8], c: &[u8]) -> Result<bool, TerminalError>;
+        );
+    };
+}
+
+pub(crate) use {
+    delegate_terminal_host_file_ops, delegate_terminal_host_terminal_ops, fwd_methods,
+};

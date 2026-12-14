@@ -1,8 +1,4 @@
-//! The response signature (section 2.3): every response the gateway itself
-//! produces, success or refusal, carries `Spawn-Primary-Key` and
-//! `Spawn-Primary-Sig` over seven lines that bind the request's
-//! `(node_id, boot_id, seq)`. The daemon believes nothing unsigned; artifact
-//! bodies are the one exception (their content address verifies them).
+//! Gateway response signing and verification (section 2.3).
 
 use serde::{Deserialize, Serialize};
 
@@ -11,26 +7,26 @@ use crate::keys::{PublicKey, SigningKey, decode_signature};
 use crate::refusal::Refusal;
 use crate::{Envelope, Error, VERSION, json};
 
-/// The first line of the response signing input.
+/// First line of the response signing input.
 pub const RESPONSE_PREFIX: &str = "spawn-node-resp-v1";
-/// Header carrying the primary gateway key id (lowercase hex SHA-256).
+/// Header carrying the primary gateway key id.
 pub const HEADER_PRIMARY_KEY: &str = "Spawn-Primary-Key";
 /// Header carrying the base64url primary Ed25519 signature.
 pub const HEADER_PRIMARY_SIG: &str = "Spawn-Primary-Sig";
 
-/// The request a response answers.
+/// Request `(node_id, boot_id, seq)` bound into a signed response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestId<'a> {
-    /// 64-char hex node identifier bound to this request.
+    /// 64-char hex node identifier.
     pub node_id: &'a str,
-    /// 32-char lowercase hex boot identifier bound to this request.
+    /// 32-char lowercase hex boot identifier.
     pub boot_id: &'a str,
-    /// Request sequence number bound to this request.
+    /// Request sequence number.
     pub seq: u64,
 }
 
 impl Envelope {
-    /// The `(node_id, boot_id, seq)` a response to this request binds.
+    /// Request identity bound into the response signature.
     pub fn id(&self) -> RequestId<'_> {
         RequestId {
             node_id: &self.node_id,
@@ -40,7 +36,7 @@ impl Envelope {
     }
 }
 
-/// The seven signed lines of a response, each ended by `\n`.
+/// Seven signed lines of a gateway response, each terminated by `\n`.
 pub fn response_signing_input(
     status: u16,
     request: RequestId<'_>,
@@ -57,17 +53,17 @@ pub fn response_signing_input(
     .into_bytes()
 }
 
-/// The two response headers.
+/// Signed response header pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseSignature {
-    /// `Spawn-Primary-Key`: the primary's key id.
+    /// `Spawn-Primary-Key`: primary key id.
     pub primary_key: String,
-    /// `Spawn-Primary-Sig`: base64url.
+    /// `Spawn-Primary-Sig`: base64url signature.
     pub sig: String,
 }
 
 impl ResponseSignature {
-    /// Returns both response signature headers in canonical pair order.
+    /// Return both response signature headers in canonical order.
     pub fn to_headers(&self) -> [(&'static str, String); 2] {
         [
             (HEADER_PRIMARY_KEY, self.primary_key.clone()),
@@ -76,8 +72,7 @@ impl ResponseSignature {
     }
 }
 
-/// The gateway's signature of a response. `server_time_ms` must be the
-/// value the body carries.
+/// Sign a gateway response binding `(status, request, server_time_ms, body)`.
 pub fn sign_response(
     primary: &SigningKey,
     status: u16,
@@ -101,10 +96,7 @@ struct ServerTime {
     server_time_ms: u64,
 }
 
-/// The daemon's check of a response: the key id is the pinned primary's,
-/// the body is strict JSON with a `server_time_ms`, and the signature over
-/// the seven lines verifies. Returns `server_time_ms`, the only clock a
-/// node adapts to. Any failure is a transport failure (no state change).
+/// Verify a gateway response signature and return its authenticated `server_time_ms`.
 pub fn verify_response(
     primary: &PublicKey,
     status: u16,
@@ -125,7 +117,7 @@ pub fn verify_response(
     Ok(server_time_ms)
 }
 
-/// The body of every refusal: `{"v":1,"error":"…","server_time_ms":N}`.
+/// JSON body of every refusal response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefusalBody {
     /// Protocol version (`1`).
@@ -137,7 +129,7 @@ pub struct RefusalBody {
 }
 
 impl RefusalBody {
-    /// Builds a [`RefusalBody`] from a typed [`Refusal`] and `server_time_ms`.
+    /// Build a refusal body from a typed [`Refusal`] and timestamp.
     pub fn new(refusal: Refusal, server_time_ms: u64) -> Self {
         Self {
             v: VERSION,
@@ -146,13 +138,12 @@ impl RefusalBody {
         }
     }
 
-    /// The exact bytes the gateway sends.
+    /// Serialize to canonical JSON bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         json::to_vec(self)
     }
 
-    /// The refusal this body and `status` name; `None` for a pair v1 does
-    /// not have.
+    /// Map `(status, self.error)` back to a typed [`Refusal`].
     pub fn refusal(&self, status: u16) -> Option<Refusal> {
         Refusal::from_wire(status, &self.error)
     }

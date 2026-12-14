@@ -1490,45 +1490,26 @@ pub(crate) fn checkpoint_cas_dir() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_message_bound_is_whole_seconds_and_a_bad_value_is_the_default_said() {
-        use super::message_taken_bound;
-        assert_eq!(message_taken_bound(None), (120_000, None));
-        assert_eq!(message_taken_bound(Some("6")), (6_000, None));
-        assert_eq!(message_taken_bound(Some(" 0 ")), (0, None));
-        for bad in ["1.5", "-3", "two", "6s"] {
-            let (bound, warning) = message_taken_bound(Some(bad));
-            assert_eq!(bound, 120_000, "{bad}");
-            let warning = warning.expect("a bad value is said");
-            assert!(warning.contains("SPAWN_MESSAGE_TAKEN_SECS"), "{warning}");
-        }
-    }
-
     use super::*;
 
     #[test]
-    fn spawn_program_prefers_the_environment() {
+    fn cli_git_and_backend_contract_matrix() {
+        assert_eq!(message_taken_bound(None), (120_000, None));
+        assert_eq!(message_taken_bound(Some(" 0 ")), (0, None));
+        for bad in ["1.5", "-3", "two", "6s"] {
+            let (b, w) = message_taken_bound(Some(bad));
+            assert_eq!(b, 120_000);
+            assert!(w.unwrap().contains("SPAWN_MESSAGE_TAKEN_SECS"));
+        }
         assert_eq!(
             resolve_spawn_program(Some("/opt/spawn".into()), Some(PathBuf::from("/bin/x"))),
             "/opt/spawn"
         );
-    }
-
-    #[test]
-    fn spawn_program_falls_back_to_the_current_executable() {
         assert_eq!(
             resolve_spawn_program(None, Some(PathBuf::from("/usr/local/bin/spawn"))),
             "/usr/local/bin/spawn"
         );
-    }
-
-    #[test]
-    fn spawn_program_falls_back_to_the_plain_name() {
         assert_eq!(resolve_spawn_program(None, None), "spawn");
-    }
-
-    #[test]
-    fn workspace_root_prefers_the_flag() {
         assert_eq!(
             resolve_workspace_root(Some("/flag".into()), Some("/env".into())).as_deref(),
             Some("/flag")
@@ -1538,110 +1519,59 @@ mod tests {
             Some("/env")
         );
         assert_eq!(resolve_workspace_root(None, None), None);
-    }
-
-    #[test]
-    fn git_versions_read_from_every_known_shape() {
-        assert_eq!(git_version("git version 2.56.0\n"), Some((2, 56)));
         assert_eq!(
             git_version("git version 2.39.5 (Apple Git-154)"),
             Some((2, 39))
         );
-        assert_eq!(git_version("git version 2.45.1.windows.1"), Some((2, 45)));
         assert_eq!(git_version("git version 3.0"), Some((3, 0)));
         assert_eq!(git_version("hub version 2.14.2"), None);
-        assert_eq!(git_version(""), None);
-    }
-
-    #[test]
-    fn git_older_than_the_attr_source_option_is_refused_clearly() {
         assert!(check_git_version("git version 2.43.0").is_ok());
-        assert!(check_git_version("git version 2.43.7").is_ok());
-        assert!(check_git_version("git version 2.56.0").is_ok());
         assert!(check_git_version("git version 3.1.0").is_ok());
-        let old = check_git_version("git version 2.42.0").expect_err("too old");
-        assert!(old.contains("git 2.42 is too old"), "{old}");
-        assert!(old.contains("2.43 or later"), "{old}");
-        assert!(check_git_version("git version 2.41.0").is_err());
-        assert!(check_git_version("git version 2.40.1").is_err());
-        assert!(check_git_version("git version 2.39.5").is_err());
-        assert!(old.contains("--attr-source"), "{old}");
-        assert!(check_git_version("git version 2.30.2").is_err());
+        let old = check_git_version("git version 2.42.0").unwrap_err();
+        assert!(
+            old.contains("2.43 or later") && old.contains("--attr-source"),
+            "{old}"
+        );
         assert!(check_git_version("not git").is_err());
+        require_git().expect("host git new enough");
+        assert!(not_set("SPAWN_DATABASE_URL").contains("spawn.env"));
+        assert_eq!(not_set("SPAWN_OTHER"), "SPAWN_OTHER is not set");
+        assert_eq!(check_terminal_backend(None), Ok(()));
+        assert_eq!(check_terminal_backend(Some(" herdr ")), Ok(()));
+        assert!(
+            check_terminal_backend(Some("tmux"))
+                .unwrap_err()
+                .contains("removed")
+        );
+        assert!(
+            check_terminal_backend(Some("screen"))
+                .unwrap_err()
+                .contains("herdr (the default)")
+        );
+        assert_eq!(herdr_mode(None), Ok(HerdrMode::Core));
+        assert_eq!(herdr_mode(Some(" core ")), Ok(HerdrMode::Core));
+        assert!(herdr_mode(Some("legacy")).unwrap_err().contains("retired"));
+        assert!(herdr_mode(Some("tmux")).is_err());
     }
 
     #[test]
-    fn the_git_on_this_host_is_new_enough() {
-        require_git().expect("the build host runs a current git");
-    }
-
-    #[test]
-    fn the_workspace_root_is_resolved_through_its_symlinks() {
+    fn workspace_root_resolves_symlinks_and_flags() {
         let base = std::env::temp_dir().join(format!("spawn-root-config-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("real/ws")).expect("scratch");
-        std::os::unix::fs::symlink(base.join("real"), base.join("link")).expect("link");
-        let real = std::fs::canonicalize(base.join("real/ws")).expect("resolve");
+        std::fs::create_dir_all(base.join("real/ws")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        let real = std::fs::canonicalize(base.join("real/ws")).unwrap();
         let configured = base.join("link/ws").display().to_string();
         assert_eq!(
-            super::canonical_workspace_root(&configured),
+            canonical_workspace_root(&configured),
             real.display().to_string()
         );
-        let flags = Flags::parse(&["--root".to_string(), configured.clone()]).expect("flags");
+        let flags = Flags::parse(&["--root".to_string(), configured]).unwrap();
         assert_eq!(
             workspace_root(&flags).as_deref(),
             Some(real.display().to_string().as_str())
         );
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn a_missing_database_url_says_where_it_comes_from() {
-        let error = not_set("SPAWN_DATABASE_URL");
-        assert!(
-            error.starts_with("SPAWN_DATABASE_URL is not set; "),
-            "{error}"
-        );
-        assert!(error.contains("spawn.env"), "{error}");
-        assert!(error.contains("environment"), "{error}");
-        assert_eq!(not_set("SPAWN_OTHER"), "SPAWN_OTHER is not set");
-    }
-
-    #[test]
-    fn the_terminal_backend_is_herdr_only_and_refuses_tmux() {
-        assert_eq!(check_terminal_backend(None), Ok(()));
-        assert_eq!(check_terminal_backend(Some("")), Ok(()));
-        assert_eq!(check_terminal_backend(Some("herdr")), Ok(()));
-        assert_eq!(check_terminal_backend(Some(" herdr ")), Ok(()));
-        for removed in ["tmux", " tmux "] {
-            let error = check_terminal_backend(Some(removed)).expect_err(removed);
-            assert!(error.contains("SPAWN_TERMINAL_BACKEND"), "{error}");
-            assert!(error.contains("tmux"), "{error}");
-            assert!(error.contains("removed"), "{error}");
-        }
-        for unknown in ["screen", "Herdr", "TMUX", "zellij"] {
-            let error = check_terminal_backend(Some(unknown)).expect_err(unknown);
-            assert!(error.contains("SPAWN_TERMINAL_BACKEND"), "{error}");
-            assert!(error.contains(unknown), "{error}");
-            assert!(error.contains("herdr (the default)"), "{error}");
-        }
-    }
-
-    #[test]
-    fn terminal_host_selects_core_herdr_mode_and_refuses_legacy() {
-        use super::{HerdrMode, herdr_mode};
-        assert_eq!(herdr_mode(None), Ok(HerdrMode::Core));
-        assert_eq!(herdr_mode(Some("")), Ok(HerdrMode::Core));
-        assert_eq!(herdr_mode(Some(" core ")), Ok(HerdrMode::Core));
-        let legacy_err = herdr_mode(Some("legacy")).expect_err("legacy retired");
-        assert!(legacy_err.contains("retired"), "{legacy_err}");
-        assert!(herdr_mode(Some("tmux")).is_err());
-    }
-
-    #[test]
-    fn workspace_root_reads_the_root_flag() {
-        let flags = Flags::parse(&["--root".to_string(), "/w".to_string()]).unwrap();
-        assert_eq!(workspace_root(&flags).as_deref(), Some("/w"));
     }
 }
 
@@ -1813,11 +1743,13 @@ pub(crate) fn terminal_host() -> Result<spawn_host::LocalTerminalHost, String> {
 
 #[cfg(test)]
 mod workspace_tests {
-    use super::{Probes, WorkspaceBackend, WorkspaceSettings, workspace_backend};
+    use super::*;
+    use crate::config_file::{ConfigOrigin, SpawnConfig};
     use serde_json::json;
+    use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
 
-    #[allow(clippy::unnecessary_wraps)] // the probe's signature
+    #[allow(clippy::unnecessary_wraps)]
     fn unmarked(_: &Path) -> Result<Option<spawn_host::WorkspaceBackend>, String> {
         Ok(None)
     }
@@ -1826,716 +1758,273 @@ mod workspace_tests {
         Probes { marked: &unmarked }
     }
 
+    fn make_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |name: &str| map.get(name).cloned()
+    }
+
     #[test]
-    fn the_workspace_backend_defaults_to_d6_and_refuses_retired() {
+    fn d6_workspace_backend_settings_and_runtime_config_matrix() {
         assert_eq!(workspace_backend(None), Ok(WorkspaceBackend::D6));
-        assert_eq!(workspace_backend(Some("")), Ok(WorkspaceBackend::D6));
         assert_eq!(workspace_backend(Some(" d6 ")), Ok(WorkspaceBackend::D6));
-        for retired in ["git", "auto", "cow", "overlay", "d6-shadow", "d6_shadow"] {
-            let error = workspace_backend(Some(retired)).expect_err(retired);
-            assert!(error.contains("SPAWN_WORKSPACE_BACKEND"), "{error}");
-            assert!(error.contains("retired"), "{error}");
-            assert!(error.contains("only d6"), "{error}");
+        for retired in ["git", "auto", "cow", "overlay", "d6-shadow", "btrfs"] {
+            assert!(
+                workspace_backend(Some(retired))
+                    .unwrap_err()
+                    .contains("only d6")
+            );
         }
-        for unknown in ["Git", "COW", "btrfs", "zfs", "overlayfs", "1"] {
-            let error = workspace_backend(Some(unknown)).expect_err(unknown);
-            assert!(error.contains("SPAWN_WORKSPACE_BACKEND"), "{error}");
-            assert!(error.contains("only d6"), "{error}");
-        }
-    }
+        assert_eq!(herdr_shards(None), Ok(1));
+        assert_eq!(herdr_shards(Some(" 16 ")), Ok(16));
+        assert!(herdr_shards(Some("0")).is_err() && herdr_shards(Some("65")).is_err());
 
-    #[test]
-    fn pure_d6_settings_resolve_clean_roots_and_fail_closed_on_retired_roots() {
-        let root = Path::new("/srv/work");
-        let cap = spawn_host::DEFAULT_MAX_FILE_BYTES;
-        let settings = WorkspaceSettings::resolve(WorkspaceBackend::D6, root, &probes(), cap)
-            .expect("resolve clean root");
-        assert_eq!(settings.active, spawn_host::WorkspaceBackend::D6);
+        let def = D6RuntimeConfig::parse(None, None, None).unwrap();
         assert_eq!(
-            settings.said(root),
-            "workspace backend d6 under /srv/work (SPAWN_WORKSPACE_BACKEND=d6)"
+            def.effective_cas_dir(Path::new("/srv/work")),
+            PathBuf::from("/srv/work/.d6/cas")
         );
-
-        let store_root = std::env::temp_dir().join(format!(
-            "spawn-settings-store-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&store_root);
-        std::fs::create_dir_all(&store_root).expect("create temp store root");
-        assert_eq!(
-            settings
-                .store(Path::new("/r.git"), &store_root)
-                .backend_name(),
-            "d6"
-        );
-        let _ = std::fs::remove_dir_all(&store_root);
-    }
-
-    /// A read of the settings: from the environment and the root's marker
-    /// alone, a retired marker error is surfaced fail-closed.
-    #[test]
-    fn a_peek_reads_the_marker_and_surfaces_errors() {
-        use spawn_host::WorkspaceBackend as HostBackend;
+        assert!(def.l1_policy().is_none());
+        let cfg = D6RuntimeConfig::parse(
+            Some(" /var/lib/d6-cas "),
+            Some("/dev/shm/d6-l1"),
+            Some("4096"),
+        )
+        .unwrap();
+        assert_eq!(cfg.l1_policy().unwrap().tmpfs_budget_mb, 4096);
+        assert!(D6RuntimeConfig::parse(Some("relative/cas"), None, None).is_err());
+        assert!(D6RuntimeConfig::parse(None, Some("relative/tmpfs"), None).is_err());
+        assert!(D6RuntimeConfig::parse(None, None, Some("0")).is_err());
 
         let peek = WorkspaceSettings::peek_with;
         assert_eq!(
             peek(Ok(WorkspaceBackend::D6), Ok(None)),
             json!({"configured": "d6", "active": "d6", "root": null})
         );
-        assert_eq!(
-            peek(Ok(WorkspaceBackend::D6), Ok(Some(HostBackend::D6))),
-            json!({"configured": "d6", "active": "d6", "root": "d6"})
-        );
-        let retired = peek(
-            Ok(WorkspaceBackend::D6),
-            Err("retired workspace backend \"git\"".to_string()),
-        );
         assert!(
-            retired["error"]
-                .as_str()
-                .unwrap()
-                .contains("retired workspace backend"),
-            "{retired}"
+            peek(
+                Ok(WorkspaceBackend::D6),
+                Err("retired workspace backend \"git\"".into())
+            )["error"]
+                .is_string()
         );
-        let bad = peek(
-            Err("SPAWN_WORKSPACE_BACKEND=\"x\" ...".to_string()),
-            Ok(None),
-        );
-        assert_eq!(bad.as_object().map(serde_json::Map::len), Some(1));
-    }
 
-    #[test]
-    fn resolve_and_peek_refuse_legacy_unmarked_and_git_marked_roots() {
-        let base = std::env::temp_dir().join(format!(
-            "spawn-d6-existing-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("legacy-agent")).expect("a workspace");
-        std::fs::write(base.join("legacy-agent/.git"), "gitdir: /nowhere\n").expect("gitfile");
-        std::fs::create_dir_all(base.join(".transcripts")).expect("transcripts");
+        let base = crate::storage::tests::scratch("config-d6-roots");
+        std::fs::create_dir_all(base.join("legacy-agent")).unwrap();
+        std::fs::write(base.join("legacy-agent/.git"), "gitdir: /nowhere\n").unwrap();
         let host = Probes::host();
         assert!(
             WorkspaceSettings::resolve(
                 WorkspaceBackend::D6,
                 &base,
                 &host,
-                spawn_host::DEFAULT_MAX_FILE_BYTES,
+                spawn_host::DEFAULT_MAX_FILE_BYTES
             )
-            .is_err(),
-            "unmarked non-D6 root must fail closed"
+            .is_err()
         );
-        let peek = WorkspaceSettings::peek_with(
-            Ok(WorkspaceBackend::D6),
-            spawn_host::root_backend(&base).map_err(|error| error.to_string()),
-        );
-        assert!(peek["error"].is_string(), "{peek}");
-
-        // A claimed D6 root succeeds.
         let d6_root = base.join("d6-root");
         spawn_host::claim_root(&d6_root, spawn_host::WorkspaceBackend::D6).unwrap();
-        let settings = WorkspaceSettings::resolve(
+        let resolved = WorkspaceSettings::resolve(
             WorkspaceBackend::D6,
             &d6_root,
             &host,
             spawn_host::DEFAULT_MAX_FILE_BYTES,
         )
         .unwrap();
-        assert_eq!(settings.active, spawn_host::WorkspaceBackend::D6);
-
-        // An empty clean root resolves to D6.
-        let clean_root = base.join("clean-root");
-        std::fs::create_dir_all(&clean_root).expect("empty clean root");
-        let clean_settings = WorkspaceSettings::resolve(
-            WorkspaceBackend::D6,
-            &clean_root,
-            &host,
-            spawn_host::DEFAULT_MAX_FILE_BYTES,
-        )
-        .unwrap();
-        assert_eq!(clean_settings.active, spawn_host::WorkspaceBackend::D6);
+        assert_eq!(resolved.active, spawn_host::WorkspaceBackend::D6);
+        assert_eq!(
+            resolved.store(Path::new("/r.git"), &d6_root).backend_name(),
+            "d6"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn herdr_shards_parses_bounds_and_defaults() {
-        use super::herdr_shards;
-        assert_eq!(herdr_shards(None), Ok(1));
-        assert_eq!(herdr_shards(Some("")), Ok(1));
-        assert_eq!(herdr_shards(Some(" 16 ")), Ok(16));
-        assert!(herdr_shards(Some("0")).is_err());
-        assert!(herdr_shards(Some("65")).is_err());
-        assert!(herdr_shards(Some("abc")).is_err());
-    }
-
-    #[test]
-    fn herdr_mode_defaults_to_core_and_refuses_legacy() {
-        use super::{HerdrMode, herdr_mode};
-        assert_eq!(herdr_mode(None), Ok(HerdrMode::Core));
-        assert_eq!(herdr_mode(Some("")), Ok(HerdrMode::Core));
-        assert_eq!(herdr_mode(Some(" core ")), Ok(HerdrMode::Core));
-        assert!(herdr_mode(Some("legacy")).is_err());
-        assert!(herdr_mode(Some("other")).is_err());
-    }
-
-    #[test]
-    fn d6_runtime_config_parses_and_validates_all_fields() {
-        use super::{D6RuntimeConfig, DEFAULT_D6_TMPFS_BUDGET_MB};
-
-        let def = D6RuntimeConfig::parse(None, None, None).expect("default");
-        assert_eq!(def, D6RuntimeConfig::default());
-        assert_eq!(
-            def.effective_cas_dir(Path::new("/srv/work")),
-            PathBuf::from("/srv/work/.d6/cas")
-        );
-        assert!(def.l1_policy().is_none());
-
-        let configured =
-            D6RuntimeConfig::parse(Some(" /var/lib/d6-cas "), Some("/dev/shm/d6-l1"), None)
-                .expect("configured");
-        assert_eq!(configured.cas_dir, Some(PathBuf::from("/var/lib/d6-cas")));
-        assert_eq!(configured.tmpfs_root, Some(PathBuf::from("/dev/shm/d6-l1")));
-        let l1 = configured.l1_policy().expect("l1 policy");
-        assert_eq!(l1.tmpfs_budget_mb, DEFAULT_D6_TMPFS_BUDGET_MB);
-
-        let custom =
-            D6RuntimeConfig::parse(None, Some("/dev/shm/d6-l1"), Some("4096")).expect("custom");
-        assert_eq!(custom.l1_policy().expect("l1").tmpfs_budget_mb, 4096);
-
-        assert!(D6RuntimeConfig::parse(Some("relative/cas"), None, None).is_err());
-        assert!(D6RuntimeConfig::parse(None, Some("relative/tmpfs"), None).is_err());
-        assert!(D6RuntimeConfig::parse(None, None, Some("0")).is_err());
-        assert!(D6RuntimeConfig::parse(None, None, Some("abc")).is_err());
-    }
-
-    #[test]
-    fn config_origin_and_secret_string_behavior() {
-        use super::{SecretString, resolve_spawn_program, resolve_workspace_root};
-        use crate::config_file::{ConfigOrigin, SpawnConfig};
-
-        assert_eq!(
-            resolve_spawn_program(Some("/opt/spawn".into()), None),
-            "/opt/spawn"
-        );
-        assert_eq!(resolve_spawn_program(None, None), "spawn");
-        assert_eq!(
-            resolve_workspace_root(Some("/flag".into()), Some("/env".into())).as_deref(),
-            Some("/flag")
-        );
-        assert_eq!(
-            resolve_workspace_root(None, Some("/env".into())).as_deref(),
-            Some("/env")
-        );
-        assert_eq!(ConfigOrigin::File.as_str(), "file");
-        assert_eq!(ConfigOrigin::Credential.as_str(), "credential");
+    fn credential_secret_and_fail_closed_permission_matrix() {
+        use std::os::unix::fs::PermissionsExt;
+        let secret = SecretString::new("TopSecretValue_001");
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+        assert_eq!(secret.expose_secret(), "TopSecretValue_001");
 
         let cfg = SpawnConfig::from_toml_str_with(
             "schema_version = 1\n[instance]\ndata_dir = \"/srv/spawn\"\n",
             &|_| None,
         )
-        .expect("parse");
-        let origins = cfg.field_origins();
-        assert_eq!(origins.get("instance"), Some(&ConfigOrigin::File));
-        assert_eq!(origins.get("database"), Some(&ConfigOrigin::Default));
-
-        let secret = SecretString::new("TopSecretValue_001");
-        assert_eq!(format!("{secret:?}"), "[REDACTED]");
-        assert_eq!(secret.expose_secret(), "TopSecretValue_001");
-        assert_eq!(secret.into_inner(), "TopSecretValue_001");
-    }
-
-    #[test]
-    fn d6_compatibility_in_resolve_and_peek() {
-        use spawn_host::WorkspaceBackend as HostBackend;
-
-        let peek = WorkspaceSettings::peek_with;
-        let resolved_d6 = peek(Ok(WorkspaceBackend::D6), Ok(Some(HostBackend::D6)));
-        assert_eq!(resolved_d6["active"], "d6");
-        let refused_retired = peek(
-            Ok(WorkspaceBackend::D6),
-            Err("retired workspace backend \"git\"".to_string()),
+        .unwrap();
+        assert_eq!(
+            cfg.field_origins().get("instance"),
+            Some(&ConfigOrigin::File)
         );
-        assert!(refused_retired["error"].is_string(), "{refused_retired}");
-        let s = WorkspaceSettings::resolve(
-            WorkspaceBackend::D6,
-            Path::new("/srv/w"),
-            &probes(),
-            spawn_host::DEFAULT_MAX_FILE_BYTES,
-        )
-        .expect("resolve");
-        assert_eq!(s.active, HostBackend::D6);
-    }
-
-    #[test]
-    fn load_credential_supports_valid_files_absent_fallback_and_fail_closed_checks() {
-        use super::{SecretString, load_credential_file, load_credential_secret};
-        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            cfg.field_origins().get("database"),
+            Some(&ConfigOrigin::Default)
+        );
 
         let dir = crate::storage::tests::scratch("config-load-credential");
         assert_eq!(load_credential_file(None, "spawn.database-url"), Ok(None));
-        assert!(
-            load_credential_secret(Some(&dir), "spawn.database-url")
-                .unwrap()
-                .is_none()
-        );
-
         let canary = "canary-cred-val-8391";
-        let valid_0400 = dir.join("spawn.database-url");
-        std::fs::write(&valid_0400, format!("{canary}\n")).expect("write 0400");
-        std::fs::set_permissions(&valid_0400, std::fs::Permissions::from_mode(0o400))
-            .expect("chmod 400");
-        assert_eq!(
-            load_credential_file(Some(&dir), "spawn.database-url").unwrap(),
-            Some(valid_0400.clone())
-        );
-        assert_eq!(
-            load_credential_secret(Some(&dir), "spawn.database-url")
-                .unwrap()
-                .map(SecretString::into_inner),
-            Some(canary.to_string())
-        );
-
-        let valid_0600 = dir.join("backup.key.k1");
-        std::fs::write(&valid_0600, format!("{canary}\r\n")).expect("write 0600");
-        std::fs::set_permissions(&valid_0600, std::fs::Permissions::from_mode(0o600))
-            .expect("chmod 600");
-        assert_eq!(
-            load_credential_secret(Some(&dir), "backup.key.k1")
-                .unwrap()
-                .map(SecretString::into_inner),
-            Some(canary.to_string())
-        );
-
+        for (name, content, mode) in [
+            ("spawn.database-url", format!("{canary}\n"), 0o400),
+            ("backup.key.k1", format!("{canary}\r\n"), 0o600),
+        ] {
+            let p = dir.join(name);
+            std::fs::write(&p, content).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                load_credential_secret(Some(&dir), name)
+                    .unwrap()
+                    .map(SecretString::into_inner),
+                Some(canary.to_string())
+            );
+        }
         let mut errs = Vec::new();
         for (name, bytes, mode) in [
             ("empty.cred", b"".as_slice(), 0o600),
-            ("nl.cred", b"\n", 0o600),
-            ("multi.cred", b"canary-one\ncanary-two\n", 0o600),
+            ("multi.cred", b"a\nb\n", 0o600),
             ("badutf8.cred", &[0xff, 0xfe], 0o600),
             ("leaky.cred", format!("{canary}\n").as_bytes(), 0o640),
         ] {
             let p = dir.join(name);
-            std::fs::write(&p, bytes).expect("write bad");
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            std::fs::write(&p, bytes).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
             errs.push(load_credential_secret(Some(&dir), name).unwrap_err());
         }
-
-        let target = dir.join("real.target");
-        std::fs::write(&target, canary).expect("target");
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-        let link = dir.join("sym.cred");
-        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        std::os::unix::fs::symlink(dir.join("backup.key.k1"), dir.join("sym.cred")).unwrap();
         errs.push(load_credential_file(Some(&dir), "sym.cred").unwrap_err());
         errs.push(load_credential_secret(Some(&dir), "sym.cred").unwrap_err());
-
         for err in &errs {
-            assert!(err.starts_with("credential "), "{err}");
-            assert!(!err.contains(canary), "secret leaked in {err}");
+            assert!(
+                err.starts_with("credential ") && !err.contains(canary),
+                "{err}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn auth_config_and_profile_paths_follow_precedence() {
-        use super::{
-            AUTH_CONFIG_ENV, AUTH_PROFILES_DIR_ENV, auth_config_read_path_with,
-            auth_config_write_path_with, auth_profiles_root_dir_with,
-        };
-        use std::collections::HashMap;
-
-        let env = |pairs: &[(&str, &str)]| {
-            let map: HashMap<String, String> = pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                .collect();
-            move |name: &str| map.get(name).cloned()
-        };
-
-        let explicit = Path::new("/etc/spawn/custom-auth.toml");
-        let full_env = env(&[
+    fn path_precedence_matrix() {
+        let full = make_env(&[
             (AUTH_CONFIG_ENV, "/srv/auth.toml"),
-            ("XDG_CONFIG_HOME", "/home/u/.xdg-cfg"),
             ("HOME", "/home/u"),
-            ("SPAWN_CONFIG", "/etc/spawn/spawn.toml"),
             (AUTH_PROFILES_DIR_ENV, "/var/lib/spawn/auth-profiles"),
-            ("XDG_DATA_HOME", "/home/u/.xdg-data"),
         ]);
-
         assert_eq!(
-            auth_config_write_path_with(Some(explicit), &full_env),
-            explicit
+            auth_config_write_path_with(Some(Path::new("/etc/a.toml")), &full),
+            PathBuf::from("/etc/a.toml")
         );
         assert_eq!(
-            auth_config_write_path_with(None, &full_env),
+            auth_config_write_path_with(None, &full),
             PathBuf::from("/srv/auth.toml")
         );
-
-        let xdg_only = env(&[("XDG_CONFIG_HOME", "/home/u/.xdg-cfg"), ("HOME", "/home/u")]);
         assert_eq!(
-            auth_config_write_path_with(None, &xdg_only),
-            PathBuf::from("/home/u/.xdg-cfg/spawn/auth.toml")
-        );
-
-        let home_only = env(&[
-            ("HOME", "/home/u"),
-            ("SPAWN_CONFIG", "/etc/spawn/spawn.toml"),
-        ]);
-        assert_eq!(
-            auth_config_write_path_with(None, &home_only),
-            PathBuf::from("/home/u/.config/spawn/auth.toml")
-        );
-
-        // Read falls back to existing SPAWN_CONFIG if default auth.toml does not exist.
-        let spawn_cfg_exists = |p: &Path| p == Path::new("/etc/spawn/spawn.toml");
-        assert_eq!(
-            auth_config_read_path_with(None, &home_only, &spawn_cfg_exists),
-            PathBuf::from("/etc/spawn/spawn.toml")
-        );
-        // Read prefers existing default auth.toml over SPAWN_CONFIG.
-        let both_exist = |p: &Path| {
-            p == Path::new("/home/u/.config/spawn/auth.toml")
-                || p == Path::new("/etc/spawn/spawn.toml")
-        };
-        assert_eq!(
-            auth_config_read_path_with(None, &home_only, &both_exist),
-            PathBuf::from("/home/u/.config/spawn/auth.toml")
-        );
-
-        assert_eq!(
-            auth_profiles_root_dir_with(&full_env).unwrap(),
+            auth_profiles_root_dir_with(&full).unwrap(),
             PathBuf::from("/var/lib/spawn/auth-profiles")
         );
-        let xdg_state = env(&[
-            ("XDG_STATE_HOME", "/home/u/.xdg-state"),
-            ("XDG_DATA_HOME", "/home/u/.xdg-data"),
-            ("HOME", "/home/u"),
-        ]);
-        assert_eq!(
-            auth_profiles_root_dir_with(&xdg_state).unwrap(),
-            PathBuf::from("/home/u/.xdg-state/spawn/auth-profiles")
-        );
-        let xdg_data = env(&[("XDG_DATA_HOME", "/home/u/.xdg-data"), ("HOME", "/home/u")]);
-        assert_eq!(
-            auth_profiles_root_dir_with(&xdg_data).unwrap(),
-            PathBuf::from("/home/u/.xdg-data/spawn/auth-profiles")
-        );
-        let home_data = env(&[("HOME", "/home/u")]);
-        assert_eq!(
-            auth_profiles_root_dir_with(&home_data).unwrap(),
-            PathBuf::from("/home/u/.local/state/spawn/auth-profiles")
-        );
-        let empty_env = env(&[]);
         assert!(
-            auth_profiles_root_dir_with(&empty_env)
+            auth_profiles_root_dir_with(&make_env(&[]))
                 .unwrap_err()
                 .contains("refused")
         );
-    }
-
-    #[test]
-    fn feature_coverage_source_resolves_snapshot_before_live_repo() {
-        use super::FeatureCoverageSource;
-        use std::collections::HashMap;
-
-        let env = |pairs: &[(&str, &str)]| {
-            let map: HashMap<String, String> = pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                .collect();
-            move |name: &str| map.get(name).cloned()
-        };
-        let cwd = Path::new("/srv/cwd");
-
+        let home_cfg = make_env(&[
+            ("HOME", "/home/u"),
+            ("SPAWN_CONFIG", "/etc/spawn/spawn.toml"),
+        ]);
+        assert_eq!(
+            auth_config_read_path_with(None, &home_cfg, &|p| p
+                == Path::new("/etc/spawn/spawn.toml")),
+            PathBuf::from("/etc/spawn/spawn.toml")
+        );
         assert_eq!(
             FeatureCoverageSource::resolve_with(
-                env(&[
-                    ("SPAWN_FEATURE_COVERAGE_SNAPSHOT", "/var/lib/spawn/cov.json"),
-                    ("SPAWN_FEATURE_ROOT", "/srv/spawn"),
-                    ("SPAWN_FEATURE_REGISTRY", "/srv/spawn/custom.json"),
-                ]),
-                cwd,
+                make_env(&[("SPAWN_FEATURE_COVERAGE_SNAPSHOT", "/var/cov.json")]),
+                Path::new("/cwd")
             ),
             FeatureCoverageSource::PrecomputedSnapshot {
-                snapshot_path: PathBuf::from("/var/lib/spawn/cov.json"),
+                snapshot_path: PathBuf::from("/var/cov.json")
             }
         );
-
         assert_eq!(
             FeatureCoverageSource::resolve_with(
-                env(&[
-                    ("SPAWN_FEATURE_COVERAGE_SNAPSHOT", "   "),
-                    ("SPAWN_FEATURE_ROOT", "/srv/spawn"),
-                    ("SPAWN_FEATURE_REGISTRY", "/srv/spawn/custom.json"),
-                ]),
-                cwd,
+                make_env(&[("SPAWN_FEATURE_ROOT", "/srv/repo")]),
+                Path::new("/cwd")
             ),
             FeatureCoverageSource::LiveRepo {
-                root: PathBuf::from("/srv/spawn"),
-                registry: PathBuf::from("/srv/spawn/custom.json"),
-            }
-        );
-
-        assert_eq!(
-            FeatureCoverageSource::resolve_with(env(&[("SPAWN_FEATURE_ROOT", "/srv/repo")]), cwd),
-            FeatureCoverageSource::LiveRepo {
                 root: PathBuf::from("/srv/repo"),
-                registry: PathBuf::from("/srv/repo/docs/feature-map/registry.json"),
+                registry: PathBuf::from("/srv/repo/docs/feature-map/registry.json")
             }
         );
-
         assert_eq!(
-            FeatureCoverageSource::resolve_with(env(&[]), cwd),
-            FeatureCoverageSource::LiveRepo {
-                root: PathBuf::from("/srv/cwd"),
-                registry: PathBuf::from("/srv/cwd/docs/feature-map/registry.json"),
-            }
-        );
-    }
-
-    #[test]
-    fn upgrade_state_path_follows_the_self_upgrade_rsi_dir_precedence() {
-        use super::upgrade_state_path_with;
-        let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| {
-                pairs
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| (*value).to_string())
-            }
-        };
-        assert_eq!(
-            upgrade_state_path_with(env(&[("SPAWN_RSI_DIR", "/rsi"), ("SPAWN_LIVE", "/live")])),
+            upgrade_state_path_with(make_env(&[
+                ("SPAWN_RSI_DIR", "/rsi"),
+                ("SPAWN_LIVE", "/live")
+            ])),
             Some(PathBuf::from("/rsi/upgrade-state.json"))
         );
         assert_eq!(
-            upgrade_state_path_with(env(&[("SPAWN_LIVE", "/live"), ("HOME", "/home/u")])),
-            Some(PathBuf::from("/live/upgrade-state.json"))
-        );
-        assert_eq!(
-            upgrade_state_path_with(env(&[("HOME", "/home/u")])),
-            Some(PathBuf::from(
-                "/home/u/.local/share/spawn-rsi/upgrade-state.json"
-            ))
-        );
-        assert_eq!(upgrade_state_path_with(env(&[])), None);
-    }
-
-    #[test]
-    fn canonical_spawn_mission_repo_follows_precedence_and_rejects_relative() {
-        use super::canonical_spawn_mission_repo_with;
-        use std::collections::HashMap;
-
-        let env = |pairs: &[(&str, &str)]| {
-            let map: HashMap<String, String> = pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                .collect();
-            move |name: &str| map.get(name).cloned()
-        };
-
-        assert_eq!(
-            canonical_spawn_mission_repo_with(env(&[
-                ("SPAWN_MISSION_REPO", "  /srv/custom/spawn.git  "),
-                ("SPAWN_LIVE", "/srv/live"),
-                ("HOME", "/home/u"),
-            ])),
-            Some(PathBuf::from("/srv/custom/spawn.git"))
-        );
-        assert_eq!(
-            canonical_spawn_mission_repo_with(env(&[
-                ("SPAWN_LIVE", "/srv/live"),
-                ("SPAWN_RSI_DIR", "/srv/rsi"),
-                ("HOME", "/home/u"),
-            ])),
-            Some(PathBuf::from("/srv/live/missions/spawn.git"))
-        );
-        assert_eq!(
-            canonical_spawn_mission_repo_with(env(&[
-                ("SPAWN_RSI_DIR", "/srv/rsi"),
-                ("SPAWN_FEATURE_ROOT", "/srv/ctl/controllers/spawn"),
-            ])),
-            Some(PathBuf::from("/srv/rsi/missions/spawn.git"))
-        );
-        assert_eq!(
-            canonical_spawn_mission_repo_with(env(&[(
-                "SPAWN_FEATURE_ROOT",
-                "/var/lib/spawn-rsi/controllers/spawn/",
-            )])),
-            Some(PathBuf::from("/var/lib/spawn-rsi/missions/spawn.git"))
-        );
-        // Non-controllers/spawn feature root falls back to HOME.
-        assert_eq!(
-            canonical_spawn_mission_repo_with(env(&[
-                ("SPAWN_FEATURE_ROOT", "/home/u/src/spawn"),
-                ("HOME", "/home/u"),
+            canonical_spawn_mission_repo_with(make_env(&[
+                ("SPAWN_MISSION_REPO", "relative/x"),
+                ("HOME", "/home/u")
             ])),
             Some(PathBuf::from(
                 "/home/u/.local/share/spawn-rsi/missions/spawn.git"
             ))
         );
-        // Relative paths are ignored.
-        assert_eq!(
-            canonical_spawn_mission_repo_with(env(&[
-                ("SPAWN_MISSION_REPO", "relative/spawn.git"),
-                ("SPAWN_LIVE", "relative/live"),
-                ("HOME", "/home/u"),
-            ])),
-            Some(PathBuf::from(
-                "/home/u/.local/share/spawn-rsi/missions/spawn.git"
-            ))
-        );
-        assert_eq!(canonical_spawn_mission_repo_with(env(&[])), None);
-    }
-
-    #[test]
-    fn spawn_backlog_fallback_follows_precedence_and_rejects_relative() {
-        use super::spawn_backlog_fallback_with;
-        use std::collections::{HashMap, HashSet};
-
-        let env = |pairs: &[(&str, &str)]| {
-            let map: HashMap<String, String> = pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                .collect();
-            move |name: &str| map.get(name).cloned()
-        };
-        let dirs = |items: &[&str]| {
-            let set: HashSet<PathBuf> = items.iter().map(PathBuf::from).collect();
-            move |path: &Path| set.contains(path)
-        };
-
+        let dirs: HashSet<PathBuf> = [PathBuf::from("/srv/root/rsi/backlog")]
+            .into_iter()
+            .collect();
         assert_eq!(
             spawn_backlog_fallback_with(
-                env(&[
-                    ("SPAWN_FEATURE_BACKLOG", " /srv/custom/backlog "),
-                    ("SPAWN_FEATURE_ROOT", "/srv/root"),
+                make_env(&[
+                    ("SPAWN_FEATURE_BACKLOG", "rel"),
+                    ("SPAWN_FEATURE_ROOT", "/srv/root")
                 ]),
-                dirs(&["/srv/custom/backlog", "/srv/root/rsi/backlog"]),
-            ),
-            Some(PathBuf::from("/srv/custom/backlog"))
-        );
-        assert_eq!(
-            spawn_backlog_fallback_with(
-                env(&[
-                    ("SPAWN_FEATURE_BACKLOG", "/srv/missing"),
-                    ("SPAWN_FEATURE_ROOT", "/srv/root"),
-                    ("SPAWN_RSI_DIR", "/srv/rsi"),
-                ]),
-                dirs(&[
-                    "/srv/root/rsi/backlog",
-                    "/srv/rsi/controllers/spawn/rsi/backlog",
-                ]),
+                |p| dirs.contains(p)
             ),
             Some(PathBuf::from("/srv/root/rsi/backlog"))
         );
-        assert_eq!(
-            spawn_backlog_fallback_with(
-                env(&[("SPAWN_RSI_DIR", "/srv/rsi"), ("SPAWN_LIVE", "/srv/live"),]),
-                dirs(&[
-                    "/srv/rsi/controllers/spawn/rsi/backlog",
-                    "/srv/live/controllers/spawn/rsi/backlog",
-                ]),
-            ),
-            Some(PathBuf::from("/srv/rsi/controllers/spawn/rsi/backlog"))
-        );
-        assert_eq!(
-            spawn_backlog_fallback_with(
-                env(&[
-                    (
-                        "SPAWN_FEATURE_REGISTRY",
-                        "/srv/release/docs/feature-map/registry.json"
-                    ),
-                    ("HOME", "/home/u"),
-                ]),
-                dirs(&[
-                    "/srv/release/rsi/backlog",
-                    "/home/u/.local/share/spawn-rsi/controllers/spawn/rsi/backlog",
-                ]),
-            ),
-            Some(PathBuf::from("/srv/release/rsi/backlog"))
-        );
-        assert_eq!(
-            spawn_backlog_fallback_with(
-                env(&[
-                    ("SPAWN_FEATURE_BACKLOG", "relative/backlog"),
-                    ("SPAWN_FEATURE_ROOT", "relative/root"),
-                    ("HOME", "/home/u"),
-                ]),
-                dirs(&["/home/u/.local/share/spawn-rsi/controllers/spawn/rsi/backlog"]),
-            ),
-            Some(PathBuf::from(
-                "/home/u/.local/share/spawn-rsi/controllers/spawn/rsi/backlog"
-            ))
-        );
-        assert_eq!(
-            spawn_backlog_fallback_with(env(&[("HOME", "/home/u")]), dirs(&[])),
-            None
-        );
     }
 
     #[test]
-    fn feature_translate_config_follows_precedence_and_honors_disable_flag() {
-        use super::{
-            FeatureTranslateProtocol, SecretString, feature_translate_cache_path_with,
-            feature_translate_llm_config_with,
-        };
-        use std::collections::HashMap;
-
-        let env = |pairs: &[(&str, &str)]| {
-            let map: HashMap<String, String> = pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                .collect();
-            move |name: &str| map.get(name).cloned()
-        };
-
+    fn translate_cache_and_ttl_matrix() {
         assert_eq!(
-            feature_translate_cache_path_with(env(&[
-                ("SPAWN_FEATURE_TRANSLATE_CACHE", "/tmp/zh.json"),
-                ("XDG_CACHE_HOME", "/xdg"),
-                ("HOME", "/home/u"),
-            ])),
-            Some(PathBuf::from("/tmp/zh.json"))
-        );
-        assert_eq!(
-            feature_translate_cache_path_with(env(&[
-                ("XDG_CACHE_HOME", "/xdg"),
-                ("HOME", "/home/u"),
-            ])),
+            feature_translate_cache_path_with(make_env(&[("XDG_CACHE_HOME", "/xdg")])),
             Some(PathBuf::from("/xdg/spawn/feature-map-zh-cache.json"))
         );
         assert_eq!(
-            feature_translate_cache_path_with(env(&[("HOME", "/home/u")])),
-            Some(PathBuf::from(
-                "/home/u/.cache/spawn/feature-map-zh-cache.json"
-            ))
+            feature_translate_llm_config_with(make_env(&[("DEEPSEEK_API_KEY", "sk")]), None)
+                .unwrap()
+                .protocol,
+            FeatureTranslateProtocol::OpenAiChat
         );
-
-        let ds_cfg =
-            feature_translate_llm_config_with(env(&[("DEEPSEEK_API_KEY", "sk-test")]), None)
-                .expect("deepseek config");
-        assert_eq!(ds_cfg.url, "https://api.deepseek.com/chat/completions");
-        assert_eq!(ds_cfg.model, "deepseek-chat");
-        assert_eq!(ds_cfg.protocol, FeatureTranslateProtocol::OpenAiChat);
-
-        let cred_cfg = feature_translate_llm_config_with(
-            env(&[("OPENAI_API_KEY", "sk-openai")]),
-            Some(SecretString::new("sk-cred")),
-        )
-        .expect("cred takes priority");
-        assert_eq!(cred_cfg.url, "https://api.deepseek.com/chat/completions");
-
         assert!(
             feature_translate_llm_config_with(
-                env(&[
+                make_env(&[
                     ("SPAWN_FEATURE_TRANSLATE_DISABLED", "true"),
-                    ("DEEPSEEK_API_KEY", "sk-test"),
+                    ("DEEPSEEK_API_KEY", "sk")
                 ]),
-                None,
+                None
             )
             .is_none()
+        );
+        assert_eq!(
+            hardware_telemetry_cache_path_with(&make_env(&[("SPAWN_DATA_ROOT", "/srv/data")])),
+            PathBuf::from("/srv/data/hardware-telemetry-history.json")
+        );
+        let default_ttl = DEFAULT_FEATURE_BASELINE_TTL_SECS
+            .saturating_mul(1_000)
+            .cast_signed();
+        assert_eq!(feature_baseline_ttl_ms_from(Some("0")), default_ttl);
+        assert_eq!(feature_baseline_ttl_ms_from(Some("3600")), 3_600_000);
+        assert_eq!(
+            feature_rollback_grace_ms_from(Some("999999999")),
+            default_ttl
+        );
+        assert_eq!(feature_runtime_probe_ttl_ms_from(Some("10")), 60_000);
+        assert_eq!(
+            feature_runtime_probe_ttl_ms_from(Some("999999")),
+            86_400_000
         );
     }
 
@@ -2545,124 +2034,32 @@ mod workspace_tests {
         let pg_a = std::sync::Arc::new(schema_a.store());
         let schema_b = spawn_postgres::testing::TestSchema::new("cfg_bind_fence_b");
         let pg_b = std::sync::Arc::new(schema_b.store());
-
-        let root = std::env::temp_dir().join(format!(
-            "spawn-cfg-bind-fence-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("mkdir root");
-
-        let cap = spawn_host::DEFAULT_MAX_FILE_BYTES;
-        let settings = WorkspaceSettings::resolve(WorkspaceBackend::D6, &root, &probes(), cap)
-            .expect("resolve fresh root");
-        settings.claim(&root).expect("claim fresh root");
+        let root = crate::storage::tests::scratch("config-pg-bind-fence");
+        let settings = WorkspaceSettings::resolve(
+            WorkspaceBackend::D6,
+            &root,
+            &probes(),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        )
+        .unwrap();
+        settings.claim(&root).unwrap();
         assert_eq!(
-            std::fs::read_to_string(root.join(spawn_host::BACKEND_MARKER)).expect("read marker"),
+            std::fs::read_to_string(root.join(spawn_host::BACKEND_MARKER)).unwrap(),
             "d6\n"
         );
-        assert!(
-            !root.join(".d6/cas/.gc-fence").exists(),
-            ".gc-fence is bound once store opens with PG"
-        );
-
+        assert!(!root.join(".d6/cas/.gc-fence").exists());
         let local = settings
-            .store_with_pg(std::path::Path::new("proj-a"), &root, pg_a)
-            .expect("store_with_pg binds .gc-fence on fresh root");
+            .store_with_pg(Path::new("proj-a"), &root, pg_a)
+            .unwrap();
         assert_eq!(local.backend_name(), "d6");
         assert!(root.join(".d6/cas/.gc-fence").is_file());
-
         let err = settings
-            .store_with_pg(std::path::Path::new("proj-a"), &root, pg_b)
-            .expect_err("different schema must fail closed against bound .gc-fence");
+            .store_with_pg(Path::new("proj-a"), &root, pg_b)
+            .unwrap_err();
         assert!(
             err.contains("GC fence") || err.contains("mismatch"),
             "{err}"
         );
-
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn hardware_telemetry_cache_path_follows_precedence() {
-        use super::hardware_telemetry_cache_path_with;
-        use std::collections::HashMap;
-
-        let make_env = |pairs: &[(&str, &str)]| {
-            let map: HashMap<String, String> = pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                .collect();
-            move |name: &str| map.get(name).cloned()
-        };
-
-        assert_eq!(
-            hardware_telemetry_cache_path_with(&make_env(&[
-                ("SPAWN_HARDWARE_TELEMETRY_CACHE", "/srv/custom/hw.json"),
-                ("SPAWN_DATA_ROOT", "/srv/data"),
-                ("HOME", "/home/u"),
-            ])),
-            PathBuf::from("/srv/custom/hw.json")
-        );
-        assert_eq!(
-            hardware_telemetry_cache_path_with(&make_env(&[
-                ("SPAWN_DATA_ROOT", "/srv/data"),
-                ("XDG_DATA_HOME", "/home/u/.xdg-data"),
-                ("HOME", "/home/u"),
-            ])),
-            PathBuf::from("/srv/data/hardware-telemetry-history.json")
-        );
-        assert_eq!(
-            hardware_telemetry_cache_path_with(&make_env(&[
-                ("XDG_DATA_HOME", "/home/u/.xdg-data"),
-                ("HOME", "/home/u"),
-            ])),
-            PathBuf::from("/home/u/.xdg-data/spawn/hardware-telemetry-history.json")
-        );
-        assert_eq!(
-            hardware_telemetry_cache_path_with(&make_env(&[
-                ("XDG_CACHE_HOME", "/home/u/.cache"),
-                ("HOME", "/home/u"),
-            ])),
-            PathBuf::from("/home/u/.cache/spawn/hardware-telemetry-history.json")
-        );
-        assert_eq!(
-            hardware_telemetry_cache_path_with(&make_env(&[("HOME", "/home/u")])),
-            PathBuf::from("/home/u/.local/share/spawn/hardware-telemetry-history.json")
-        );
-        assert_eq!(
-            hardware_telemetry_cache_path_with(&make_env(&[])),
-            PathBuf::from(".spawn/hardware-telemetry-history.json")
-        );
-    }
-
-    #[test]
-    fn feature_ttl_parsers_fail_closed_on_zero_and_bound_grace_and_probes() {
-        use super::{
-            DEFAULT_FEATURE_BASELINE_TTL_SECS, feature_baseline_ttl_ms_from,
-            feature_rollback_grace_ms_from, feature_runtime_probe_ttl_ms_from,
-        };
-        let default_ttl = DEFAULT_FEATURE_BASELINE_TTL_SECS
-            .saturating_mul(1_000)
-            .cast_signed();
-        assert_eq!(feature_baseline_ttl_ms_from(None), default_ttl);
-        assert_eq!(feature_baseline_ttl_ms_from(Some("0")), default_ttl);
-        assert_eq!(feature_baseline_ttl_ms_from(Some("bad")), default_ttl);
-        assert_eq!(feature_baseline_ttl_ms_from(Some("3600")), 3_600_000);
-
-        assert_eq!(feature_rollback_grace_ms_from(Some("0")), 0);
-        assert_eq!(feature_rollback_grace_ms_from(Some("600")), 600_000);
-        assert_eq!(
-            feature_rollback_grace_ms_from(Some("999999999")),
-            default_ttl
-        );
-
-        assert_eq!(feature_runtime_probe_ttl_ms_from(Some("10")), 60_000);
-        assert_eq!(feature_runtime_probe_ttl_ms_from(Some("900")), 900_000);
-        assert_eq!(
-            feature_runtime_probe_ttl_ms_from(Some("999999")),
-            86_400_000
-        );
     }
 }

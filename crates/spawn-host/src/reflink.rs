@@ -1,12 +1,5 @@
-//! Descriptor-safe file cloning and exclusive-copy primitives (`clone_or_copy`,
-//! `reflink_file`, `reflink_supported`) used by [`crate::D6Workspace`].
-//!
-//! All file opens use `O_NOFOLLOW` (`O_DIRECTORY` on parent directories,
-//! `O_CREAT | O_EXCL | O_NOFOLLOW` on newly created targets) so symlinks and
-//! pre-existing targets are refused without following links or clobbering
-//! existing files. On Linux (`ioctl_ficlone`) and Apple targets
-//! (`fclonefileat`), clones share extents when the filesystem supports it and
-//! fall back to byte copies inside [`clone_or_copy`] otherwise.
+//! Descriptor-safe file cloning (`clone_or_copy`, `reflink_file`, `reflink_supported`)
+//! and warm `target/` cache (`target_cache`) used by [`crate::D6Workspace`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -28,38 +21,6 @@ use rustix::io::Errno;
 static HAS_UNSUPPORTED_DEVS: AtomicBool = AtomicBool::new(false);
 static UNSUPPORTED_CLONE_DEVS: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
 
-fn unsupported_clone_devs() -> &'static Mutex<HashSet<(u64, u64)>> {
-    UNSUPPORTED_CLONE_DEVS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn clone_dev_pair(from: &fs::File, directory: &impl AsFd) -> Option<(u64, u64)> {
-    let src_dev = from.metadata().ok()?.dev();
-    let dst_stat = rustix::fs::fstat(directory).ok()?;
-    #[cfg(target_os = "linux")]
-    let dst_dev = dst_stat.st_dev;
-    #[cfg(not(target_os = "linux"))]
-    let dst_dev = u64::try_from(dst_stat.st_dev).ok()?;
-    Some((src_dev, dst_dev))
-}
-
-fn is_pair_clone_unsupported(pair: (u64, u64)) -> bool {
-    unsupported_clone_devs()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&pair)
-}
-
-fn mark_pair_clone_unsupported(pair: (u64, u64)) {
-    let mut set = unsupported_clone_devs()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if set.len() >= 1024 {
-        set.clear();
-    }
-    set.insert(pair);
-    HAS_UNSUPPORTED_DEVS.store(true, Ordering::Relaxed);
-}
-
 const FILE_MODE: Mode = Mode::RUSR
     .union(Mode::WUSR)
     .union(Mode::RGRP)
@@ -74,15 +35,41 @@ pub enum CloneKind {
     Copied,
 }
 
+fn lock_unsupported() -> std::sync::MutexGuard<'static, HashSet<(u64, u64)>> {
+    UNSUPPORTED_CLONE_DEVS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn clone_dev_pair(from: &fs::File, directory: &impl AsFd) -> Option<(u64, u64)> {
+    let src_dev = from.metadata().ok()?.dev();
+    let dst_stat = rustix::fs::fstat(directory).ok()?;
+    #[cfg(target_os = "linux")]
+    let dst_dev = dst_stat.st_dev;
+    #[cfg(not(target_os = "linux"))]
+    let dst_dev = u64::try_from(dst_stat.st_dev).ok()?;
+    Some((src_dev, dst_dev))
+}
+
+fn mark_pair_unsupported(from: &fs::File, directory: &impl AsFd) {
+    if let Some(pair) = clone_dev_pair(from, directory) {
+        let mut set = lock_unsupported();
+        if set.len() >= 1024 {
+            set.clear();
+        }
+        set.insert(pair);
+        HAS_UNSUPPORTED_DEVS.store(true, Ordering::Relaxed);
+    }
+}
+
 fn unsupported(what: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, what.to_string())
 }
 
-/// Whether a clone error means "this file system cannot clone these":
-/// `FICLONE` on Linux, `fclonefileat` on Apple targets.
 fn clone_unsupported(errno: Errno) -> bool {
     #[cfg(target_os = "linux")]
-    let unsupported = [
+    let list = [
         Errno::OPNOTSUPP,
         Errno::NOTTY,
         Errno::XDEV,
@@ -91,29 +78,15 @@ fn clone_unsupported(errno: Errno) -> bool {
         Errno::PERM,
     ];
     #[cfg(not(target_os = "linux"))]
-    let unsupported = [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::XDEV, Errno::NOSYS];
-    unsupported.contains(&errno)
+    let list = [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::XDEV, Errno::NOSYS];
+    list.contains(&errno)
 }
 
-/// The new regular file `name` in `directory`, made exclusively (never
-/// over an existing name, never through a link), open for reading and
-/// writing.
-fn create_at(directory: &impl AsFd, name: &OsStr) -> io::Result<fs::File> {
-    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    Ok(fs::File::from(rustix::fs::openat(
-        directory, name, flags, FILE_MODE,
-    )?))
-}
-
-/// Copy every byte of `from`, from its start whatever its offset, into
-/// `to`.
 fn copy_from_start(from: &fs::File, to: &fs::File) -> io::Result<()> {
     use std::os::unix::fs::FileExt as _;
-
     #[cfg(target_os = "linux")]
     {
-        let mut in_off = 0_u64;
-        let mut out_off = 0_u64;
+        let (mut in_off, mut out_off) = (0_u64, 0_u64);
         loop {
             match rustix::fs::copy_file_range(
                 from,
@@ -129,34 +102,44 @@ fn copy_from_start(from: &fs::File, to: &fs::File) -> io::Result<()> {
                 {
                     break;
                 }
-                Err(error) => return Err(error.into()),
+                Err(err) => return Err(err.into()),
             }
         }
     }
-
     thread_local! {
         static COPY_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0_u8; 256 * 1024]);
     }
     COPY_BUF.with(|cell| {
-        let mut buffer = cell.borrow_mut();
+        let mut buf = cell.borrow_mut();
         let mut at = 0_u64;
         loop {
-            let read = from.read_at(&mut buffer, at)?;
-            if read == 0 {
+            let n = from.read_at(&mut buf, at)?;
+            if n == 0 {
                 return Ok(());
             }
-            to.write_all_at(&buffer[..read], at)?;
-            at += u64::try_from(read).unwrap_or(0);
+            to.write_all_at(&buf[..n], at)?;
+            at += u64::try_from(n).unwrap_or(0);
         }
     })
 }
 
-/// Clone the open file `from` into the new file `name` of `directory`, by
-/// descriptor on both sides: `ioctl(FICLONE)` on Linux, `fclonefileat(2)`
-/// on Apple targets. A target that exists is never replaced
-/// ([`io::ErrorKind::AlreadyExists`]). When the file system cannot clone,
-/// `copy` decides: the bytes are copied into the exclusively made target,
-/// or [`io::ErrorKind::Unsupported`] is answered and no target is left.
+fn finish_target_mtime(
+    to: fs::File,
+    src_mtime: Option<std::time::SystemTime>,
+    directory: &impl AsFd,
+    name: &OsStr,
+    kind: CloneKind,
+) -> io::Result<(fs::File, CloneKind)> {
+    if let Some(mtime) = src_mtime
+        && let Err(err) = to.set_times(fs::FileTimes::new().set_modified(mtime))
+    {
+        drop(to);
+        let _ = rustix::fs::unlinkat(directory, name, rustix::fs::AtFlags::empty());
+        return Err(err);
+    }
+    Ok((to, kind))
+}
+
 fn clone_at(
     from: &fs::File,
     directory: &impl AsFd,
@@ -167,7 +150,7 @@ fn clone_at(
     let src_mtime = from.metadata().ok().and_then(|m| m.modified().ok());
     let skip_clone = copy
         && HAS_UNSUPPORTED_DEVS.load(Ordering::Relaxed)
-        && clone_dev_pair(from, directory).is_some_and(is_pair_clone_unsupported);
+        && clone_dev_pair(from, directory).is_some_and(|p| lock_unsupported().contains(&p));
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
@@ -176,136 +159,95 @@ fn clone_at(
             {
                 Ok(()) => {
                     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                    let opened = rustix::fs::openat(directory, name, flags, Mode::empty());
-                    return match opened {
-                        Ok(file) => Ok((fs::File::from(file), CloneKind::Reflinked)),
-                        Err(error) => {
+                    return match rustix::fs::openat(directory, name, flags, Mode::empty()) {
+                        Ok(f) => Ok((fs::File::from(f), CloneKind::Reflinked)),
+                        Err(e) => {
                             let _ = remove();
-                            Err(error.into())
+                            Err(e.into())
                         }
                     };
                 }
-                Err(errno) if clone_unsupported(errno) => {
-                    if let Some(pair) = clone_dev_pair(from, directory) {
-                        mark_pair_clone_unsupported(pair);
-                    }
-                }
-                Err(errno) => return Err(errno.into()),
+                Err(e) if clone_unsupported(e) => mark_pair_unsupported(from, directory),
+                Err(e) => return Err(e.into()),
             }
         }
         if !copy {
             return Err(unsupported("fclonefileat: the volume cannot clone"));
         }
     }
-    let to = create_at(directory, name)?;
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let to = fs::File::from(rustix::fs::openat(directory, name, flags, FILE_MODE)?);
     #[cfg(target_os = "linux")]
     if !skip_clone {
         match rustix::fs::ioctl_ficlone(&to, from) {
             Ok(()) => {
-                if let Some(mtime) = src_mtime
-                    && let Err(error) = to.set_times(fs::FileTimes::new().set_modified(mtime))
-                {
-                    drop(to);
-                    let _ = remove();
-                    return Err(error);
-                }
-                return Ok((to, CloneKind::Reflinked));
+                return finish_target_mtime(to, src_mtime, directory, name, CloneKind::Reflinked);
             }
-            Err(errno) if clone_unsupported(errno) && copy => {
-                if let Some(pair) = clone_dev_pair(from, directory) {
-                    mark_pair_clone_unsupported(pair);
-                }
-            }
-            Err(errno) => {
-                if clone_unsupported(errno)
-                    && let Some(pair) = clone_dev_pair(from, directory)
-                {
-                    mark_pair_clone_unsupported(pair);
+            Err(e) if clone_unsupported(e) && copy => mark_pair_unsupported(from, directory),
+            Err(e) => {
+                if clone_unsupported(e) {
+                    mark_pair_unsupported(from, directory);
                 }
                 drop(to);
                 let _ = remove();
-                return Err(if clone_unsupported(errno) {
-                    unsupported(format!("FICLONE: {errno}"))
+                return Err(if clone_unsupported(e) {
+                    unsupported(format!("FICLONE: {e}"))
                 } else {
-                    errno.into()
+                    e.into()
                 });
             }
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
-    let _ = skip_clone;
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
-    if !copy {
-        drop(to);
-        let _ = remove();
-        return Err(unsupported("no copy-on-write clone on this OS"));
-    }
-    match copy_from_start(from, &to) {
-        Ok(()) => {
-            if let Some(mtime) = src_mtime
-                && let Err(error) = to.set_times(fs::FileTimes::new().set_modified(mtime))
-            {
-                drop(to);
-                let _ = remove();
-                return Err(error);
-            }
-            Ok((to, CloneKind::Copied))
-        }
-        Err(error) => {
+    {
+        let _ = skip_clone;
+        if !copy {
             drop(to);
             let _ = remove();
-            Err(error)
+            return Err(unsupported("no copy-on-write clone on this OS"));
         }
     }
-}
-
-struct DirFd(OwnedFd);
-
-impl DirFd {
-    fn open(path: &Path) -> io::Result<Self> {
-        Ok(Self(rustix::fs::open(
-            path,
-            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?))
+    if let Err(err) = copy_from_start(from, &to) {
+        drop(to);
+        let _ = remove();
+        return Err(err);
     }
+    finish_target_mtime(to, src_mtime, directory, name, CloneKind::Copied)
 }
 
-/// `source`, open for reading without following a link at its name and
-/// without blocking on a FIFO, and the directory `target` goes in, open by
-/// descriptor, with `target`'s last component.
-fn open_pair<'t>(source: &Path, target: &'t Path) -> io::Result<(fs::File, DirFd, &'t OsStr)> {
+fn open_pair<'t>(source: &Path, target: &'t Path) -> io::Result<(fs::File, OwnedFd, &'t OsStr)> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let from = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(source)?;
-    let parent = match target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let name = target
         .file_name()
         .ok_or_else(|| io::Error::other(format!("{} names no file", target.display())))?;
-    Ok((from, DirFd::open(parent)?, name))
+    let dir = rustix::fs::open(
+        parent,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok((from, dir, name))
 }
 
-/// Clone `source` into the new file `target` (which must not exist) so the
-/// two share their data extents until either is written. A file system that
-/// cannot clone answers [`io::ErrorKind::Unsupported`] and leaves no target.
+/// Clone `source` into the new file `target` (which must not exist) sharing extents.
 pub fn reflink_file(source: &Path, target: &Path) -> io::Result<()> {
-    let (from, directory, name) = open_pair(source, target)?;
-    clone_at(&from, &directory.0, name, false).map(drop)
+    let (from, dir, name) = open_pair(source, target)?;
+    clone_at(&from, &dir, name, false).map(drop)
 }
 
-/// [`reflink_file`], or a copy (into an exclusively made target) when the
-/// file system cannot clone.
+/// [`reflink_file`], or a copy (into an exclusively made target) when cloning is unsupported.
 pub fn clone_or_copy(source: &Path, target: &Path) -> io::Result<CloneKind> {
-    let (from, directory, name) = open_pair(source, target)?;
-    clone_at(&from, &directory.0, name, true).map(|(_, kind)| kind)
+    let (from, dir, name) = open_pair(source, target)?;
+    clone_at(&from, &dir, name, true).map(|(_, kind)| kind)
 }
 
-/// A name no other call of this process uses: `<pid>-<n>`.
 pub(crate) fn unique_suffix() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!(
@@ -315,9 +257,7 @@ pub(crate) fn unique_suffix() -> String {
     )
 }
 
-/// Whether files in `directory` can be cloned copy-on-write: a probe file
-/// (larger than btrfs's inline-extent limit) is cloned there and both are
-/// removed.
+/// Whether files in `directory` can be cloned copy-on-write (16 KiB probe).
 pub fn reflink_supported(directory: &Path) -> bool {
     let suffix = unique_suffix();
     let source = directory.join(format!(".reflink-probe-{suffix}"));
@@ -332,14 +272,6 @@ pub fn reflink_supported(directory: &Path) -> bool {
 
 /// Zero-config warm `target/` cache (`cow-full` / `ext4-3p-ro`).
 pub(crate) mod target_cache {
-    /// Zero-config, fail-closed warm `target/` cache under `<root>/.d6/target-cache`.
-    ///
-    /// Automatically selects extent/inode sharing via kernel reflink probing (`reflink_supported`),
-    /// with ZERO environment-variable switches:
-    /// - CoW volumes (Btrfs/APFS): harvests clean workspace `target/` and seeds mounts via
-    ///   `reflink_file` ONLY + `changed_paths` mtime touch.
-    /// - Non-CoW volumes (`ext4`): strips workspace crates/incremental/bins, freezes 3rd-party
-    ///   `deps/` and `build/` to `0444`/`0555`, and seeds mounts via read-only hardlinks + writable `.fingerprint/`.
     use std::collections::HashSet;
     use std::fs;
     use std::io::Read;
@@ -375,7 +307,6 @@ pub(crate) mod target_cache {
         FreezeRo,
     }
 
-    /// Harvest `<ws>/target` via O(1) `rename` into `<root>/.d6/target-cache/<key>` on unmount.
     pub(crate) fn harvest_warm_target(
         root: &Path,
         locks_dir: &Path,
@@ -389,7 +320,7 @@ pub(crate) mod target_cache {
         };
         if target_meta.file_type().is_symlink()
             || !target_meta.is_dir()
-            || !has_dir_nofollow(&ws_target.join("debug").join("deps"))
+            || !has_dir_nofollow(&ws_target.join("debug/deps"))
         {
             return false;
         }
@@ -403,11 +334,11 @@ pub(crate) mod target_cache {
         let Ok(cr_meta) = fs::symlink_metadata(&cache_root) else {
             return false;
         };
-        if cr_meta.file_type().is_symlink() || cr_meta.dev() != target_meta.dev() {
-            return false;
-        }
         let cache_dir = cache_root.join(&key);
-        if fs::symlink_metadata(&cache_dir).is_ok() {
+        if cr_meta.file_type().is_symlink()
+            || cr_meta.dev() != target_meta.dev()
+            || fs::symlink_metadata(&cache_dir).is_ok()
+        {
             return false;
         }
         let Some(_lock) = try_lock_key(locks_dir, &key, true) else {
@@ -416,7 +347,6 @@ pub(crate) mod target_cache {
         if fs::symlink_metadata(&cache_dir).is_ok() {
             return false;
         }
-
         let cow = reflink_supported(root);
         if cow && !is_clean_cow() {
             return false;
@@ -429,7 +359,6 @@ pub(crate) mod target_cache {
         if !cow && ws_pkgs.is_empty() {
             return false;
         }
-
         let stage_dir = cache_root.join(format!(
             ".stage-{}-{}",
             std::process::id(),
@@ -437,15 +366,18 @@ pub(crate) mod target_cache {
         ));
         let staged_target = stage_dir.join("target");
         if fs::create_dir(&stage_dir).is_err()
-            || fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o755)).is_err()
+            || !set_mode(&stage_dir, 0o755)
             || fs::rename(&ws_target, &staged_target).is_err()
         {
             remove_tree_forced(&stage_dir);
             return false;
         }
-
         let ok = if cow {
-            prepare_cow_full(&stage_dir, &staged_target, head_tree)
+            remove_tree_forced(&staged_target.join("debug/incremental"));
+            let _ = fs::remove_file(staged_target.join("debug/.cargo-lock"));
+            sanitize_tree_modes(&staged_target, FilePermPolicy::Keep)
+                && fs::write(stage_dir.join(MODE_FILE), format!("{MODE_COW_FULL}\n")).is_ok()
+                && fs::write(stage_dir.join(BASE_TREE_FILE), format!("{head_tree}\n")).is_ok()
         } else {
             prepare_ext4_3p_ro(&stage_dir, &staged_target, ws, &ws_pkgs)
         };
@@ -457,7 +389,6 @@ pub(crate) mod target_cache {
         true
     }
 
-    /// Seed `<staged>/target` from `<root>/.d6/target-cache/<key>`; fails closed with zero byte-copies.
     pub(crate) fn seed_warm_target(
         root: &Path,
         locks_dir: &Path,
@@ -465,11 +396,9 @@ pub(crate) mod target_cache {
         staged: &Path,
         head_tree: &Digest,
     ) -> bool {
-        seed_warm_target_checked(root, locks_dir, store, staged, head_tree)
-            .is_ok_and(|seeded| seeded)
+        seed_warm_target_checked(root, locks_dir, store, staged, head_tree).is_ok_and(|s| s)
     }
 
-    /// Seed `<staged>/target` from `<root>/.d6/target-cache/<key>`, returning a diagnostic reason on skip/failure.
     pub(crate) fn seed_warm_target_checked(
         root: &Path,
         locks_dir: &Path,
@@ -504,7 +433,6 @@ pub(crate) mod target_cache {
         if !has_dir_nofollow(&cached_target) {
             return Err("missing_cached_target");
         }
-
         let res = match mode.as_str() {
             MODE_COW_FULL => {
                 if !reflink_supported(staged) {
@@ -541,14 +469,6 @@ pub(crate) mod target_cache {
         res
     }
 
-    fn prepare_cow_full(stage_dir: &Path, staged_target: &Path, head_tree: &Digest) -> bool {
-        remove_tree_forced(&staged_target.join("debug").join("incremental"));
-        let _ = fs::remove_file(staged_target.join("debug").join(".cargo-lock"));
-        sanitize_tree_modes(staged_target, FilePermPolicy::Keep)
-            && fs::write(stage_dir.join(MODE_FILE), format!("{MODE_COW_FULL}\n")).is_ok()
-            && fs::write(stage_dir.join(BASE_TREE_FILE), format!("{head_tree}\n")).is_ok()
-    }
-
     fn prepare_ext4_3p_ro(
         stage_dir: &Path,
         staged_target: &Path,
@@ -565,9 +485,11 @@ pub(crate) mod target_cache {
             return false;
         }
         let mut ws_hashes = HashSet::new();
-        let fp_dir = debug_dir.join(".fingerprint");
-        let deps_dir = debug_dir.join("deps");
-        let build_dir = debug_dir.join("build");
+        let (fp_dir, deps_dir, build_dir) = (
+            debug_dir.join(".fingerprint"),
+            debug_dir.join("deps"),
+            debug_dir.join("build"),
+        );
         has_dir_nofollow(&deps_dir)
             && collect_depinfo_ws_hashes(&deps_dir, &ws_depinfo_prefixes(ws), &mut ws_hashes)
             && prune_fingerprints(&fp_dir, ws_pkgs, &mut ws_hashes)
@@ -577,22 +499,15 @@ pub(crate) mod target_cache {
     }
 
     fn seed_ext4_3p_ro(cached_target: &Path, staged_target: &Path) -> bool {
-        let c_debug = cached_target.join("debug");
+        let (c_debug, s_debug) = (cached_target.join("debug"), staged_target.join("debug"));
         let (c_deps, c_fp, c_build) = (
             c_debug.join("deps"),
             c_debug.join(".fingerprint"),
             c_debug.join("build"),
         );
-        if !has_dir_nofollow(&c_deps) || !has_dir_nofollow(&c_fp) {
-            return false;
-        }
-        let s_debug = staged_target.join("debug");
-        let (s_deps, s_fp, s_build) = (
-            s_debug.join("deps"),
-            s_debug.join(".fingerprint"),
-            s_debug.join("build"),
-        );
-        if fs::create_dir(staged_target).is_err()
+        if !has_dir_nofollow(&c_deps)
+            || !has_dir_nofollow(&c_fp)
+            || fs::create_dir(staged_target).is_err()
             || !set_mode(staged_target, 0o755)
             || fs::create_dir(&s_debug).is_err()
             || !set_mode(&s_debug, 0o755)
@@ -600,16 +515,14 @@ pub(crate) mod target_cache {
             return false;
         }
         for marker in [".rustc_info.json", "CACHEDIR.TAG"] {
-            let src = cached_target.join(marker);
-            let dst = staged_target.join(marker);
-            if let Ok(m) = fs::symlink_metadata(&src)
-                && m.file_type().is_file()
+            let (src, dst) = (cached_target.join(marker), staged_target.join(marker));
+            if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file())
                 && (clone_or_copy(&src, &dst).is_err() || !set_mode(&dst, 0o644))
             {
                 return false;
             }
         }
-        let fp_ok = copy_tree_with(&c_fp, &s_fp, &|src, dst, m| {
+        let fp_ok = copy_tree_with(&c_fp, &s_debug.join(".fingerprint"), &|src, dst, m| {
             clone_or_copy(src, dst).is_ok()
                 && set_mode(dst, (m.permissions().mode() & 0o777) | 0o200)
         });
@@ -617,8 +530,9 @@ pub(crate) mod target_cache {
             (m.permissions().mode() & 0o222) == 0 && fs::hard_link(src, dst).is_ok()
         };
         fp_ok
-            && copy_tree_with(&c_deps, &s_deps, &hl)
-            && (!has_dir_nofollow(&c_build) || copy_tree_with(&c_build, &s_build, &hl))
+            && copy_tree_with(&c_deps, &s_debug.join("deps"), &hl)
+            && (!has_dir_nofollow(&c_build)
+                || copy_tree_with(&c_build, &s_debug.join("build"), &hl))
     }
 
     fn copy_tree_with(
@@ -667,27 +581,23 @@ pub(crate) mod target_cache {
                 return false;
             }
             let path = staged.join(tp.as_path());
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
                 continue;
             }
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&path)
-                .or_else(|err| {
-                    if err.kind() == std::io::ErrorKind::PermissionDenied {
-                        fs::OpenOptions::new()
-                            .read(true)
-                            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                            .open(&path)
-                    } else {
-                        Err(err)
-                    }
-                });
-            let Ok(file) = file else {
+            let open = |write| {
+                fs::OpenOptions::new()
+                    .write(write)
+                    .read(!write)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&path)
+            };
+            let Ok(file) = open(true).or_else(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    open(false)
+                } else {
+                    Err(e)
+                }
+            }) else {
                 return false;
             };
             if file
@@ -705,8 +615,7 @@ pub(crate) mod target_cache {
             return false;
         };
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            if !keep.contains(&name.to_string_lossy().as_ref()) {
+            if !keep.contains(&entry.file_name().to_string_lossy().as_ref()) {
                 remove_tree_forced(&entry.path());
             }
         }
@@ -723,15 +632,11 @@ pub(crate) mod target_cache {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let name = entry.file_name();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.is_dir() || meta.file_type().is_symlink() {
+            if !has_dir_nofollow(&path) {
                 remove_tree_forced(&path);
                 continue;
             }
-            match split_pkg_hash(&name.to_string_lossy()) {
+            match split_pkg_hash(&entry.file_name().to_string_lossy()) {
                 Some((pkg, hash)) if is_workspace_pkg(ws_pkgs, pkg) || ws_hashes.contains(hash) => {
                     ws_hashes.insert(hash.to_string());
                     remove_tree_forced(&path);
@@ -748,33 +653,23 @@ pub(crate) mod target_cache {
     }
 
     fn depinfo_touches_workspace(text: &str, prefixes: &[String]) -> bool {
-        let token_touches_ws = |tok: &str| {
-            if tok.is_empty() {
+        let touches = |tok: &str| {
+            !tok.is_empty()
+                && (!tok.starts_with('/')
+                    || prefixes
+                        .iter()
+                        .any(|p| tok.starts_with(p) && !tok.starts_with(&format!("{p}target/"))))
+        };
+        text.lines().map(str::trim).any(|line| {
+            if line.is_empty() || line.starts_with('#') {
                 return false;
             }
-            if !tok.starts_with('/') {
-                return true;
-            }
-            prefixes
-                .iter()
-                .any(|p| tok.starts_with(p) && !tok.starts_with(&format!("{p}target/")))
-        };
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
             if let Some((_, rhs)) = line.split_once(": ") {
-                if rhs.split_whitespace().any(token_touches_ws) {
-                    return true;
-                }
-            } else if let Some(target) = line.strip_suffix(':')
-                && token_touches_ws(target.trim())
-            {
-                return true;
+                rhs.split_whitespace().any(touches)
+            } else {
+                line.strip_suffix(':').is_some_and(|t| touches(t.trim()))
             }
-        }
-        false
+        })
     }
 
     fn collect_depinfo_ws_hashes(
@@ -787,18 +682,13 @@ pub(crate) mod target_cache {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() || path.extension().and_then(|e| e.to_str()) != Some("d")
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+                || path.extension().and_then(|e| e.to_str()) != Some("d")
             {
                 continue;
             }
-            let Some(bytes) = read_regular_bytes(&path, MAX_DEPINFO_BYTES) else {
-                continue;
-            };
-            let text = String::from_utf8_lossy(&bytes);
-            if depinfo_touches_workspace(&text, prefixes)
+            if let Some(bytes) = read_regular_bytes(&path, MAX_DEPINFO_BYTES)
+                && depinfo_touches_workspace(&String::from_utf8_lossy(&bytes), prefixes)
                 && let Some((_, hash)) = dep_filename_hash(&entry.file_name().to_string_lossy())
             {
                 ws_hashes.insert(hash.to_string());
@@ -820,22 +710,18 @@ pub(crate) mod target_cache {
                 remove_tree_forced(&path);
                 continue;
             }
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            let Some((_, hash)) = dep_filename_hash(&name_str) else {
+            let keep = dep_filename_hash(&entry.file_name().to_string_lossy())
+                .is_some_and(|(_, hash)| !ws_hashes.contains(hash));
+            if !keep {
                 let _ = fs::remove_file(&path);
-                continue;
-            };
-            if ws_hashes.contains(hash) {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
-            let ro = if meta.permissions().mode() & 0o111 != 0 {
-                0o555
-            } else {
-                0o444
-            };
-            if !set_mode(&path, ro) {
+            } else if !set_mode(
+                &path,
+                if meta.permissions().mode() & 0o111 != 0 {
+                    0o555
+                } else {
+                    0o444
+                },
+            ) {
                 return false;
             }
         }
@@ -859,14 +745,10 @@ pub(crate) mod target_cache {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let keep = !meta.file_type().is_symlink()
-                && meta.is_dir()
-                && split_pkg_hash(&entry.file_name().to_string_lossy()).is_some_and(
-                    |(pkg, hash)| !is_workspace_pkg(ws_pkgs, pkg) && !ws_hashes.contains(hash),
-                );
+            let keep = has_dir_nofollow(&path)
+                && split_pkg_hash(&entry.file_name().to_string_lossy()).is_some_and(|(pkg, h)| {
+                    !is_workspace_pkg(ws_pkgs, pkg) && !ws_hashes.contains(h)
+                });
             if !keep {
                 remove_tree_forced(&path);
             } else if !sanitize_tree_modes(&path, FilePermPolicy::FreezeRo) {
@@ -924,6 +806,13 @@ pub(crate) mod target_cache {
 
     fn discover_workspace_packages(ws: &Path) -> HashSet<String> {
         let mut pkgs = HashSet::new();
+        let insert_pkg = |dir: &Path, pkgs: &mut HashSet<String>| {
+            if let Some(t) = read_regular_trimmed(&dir.join("Cargo.toml"), MAX_MANIFEST_BYTES)
+                && let Some(name) = parse_package_name(&t)
+            {
+                pkgs.insert(name);
+            }
+        };
         let Some(root_toml) = read_regular_trimmed(&ws.join("Cargo.toml"), MAX_MANIFEST_BYTES)
         else {
             return pkgs;
@@ -936,29 +825,21 @@ pub(crate) mod target_cache {
                 continue;
             }
             if let Some(prefix) = member.strip_suffix("/*") {
-                let Some(parent) = resolve_safe_rel_dir(ws, prefix) else {
-                    continue;
-                };
-                if let Ok(entries) = fs::read_dir(parent) {
+                if let Some(parent) = resolve_safe_rel_dir(ws, prefix)
+                    && let Ok(entries) = fs::read_dir(parent)
+                {
                     for sub in entries
                         .flatten()
                         .map(|e| e.path())
                         .filter(|p| has_dir_nofollow(p))
                     {
-                        if let Some(t) =
-                            read_regular_trimmed(&sub.join("Cargo.toml"), MAX_MANIFEST_BYTES)
-                            && let Some(name) = parse_package_name(&t)
-                        {
-                            pkgs.insert(name);
-                        }
+                        insert_pkg(&sub, &mut pkgs);
                     }
                 }
             } else if let Some(dir) = resolve_safe_rel_dir(ws, &member)
                 && has_dir_nofollow(&dir)
-                && let Some(t) = read_regular_trimmed(&dir.join("Cargo.toml"), MAX_MANIFEST_BYTES)
-                && let Some(name) = parse_package_name(&t)
             {
-                pkgs.insert(name);
+                insert_pkg(&dir, &mut pkgs);
             }
         }
         pkgs
@@ -970,14 +851,11 @@ pub(crate) mod target_cache {
         }
         let mut out = ws.to_path_buf();
         for seg in rel.split('/') {
-            if seg.is_empty() || seg == "." || seg == ".." || seg == ".git" {
+            if matches!(seg, "" | "." | ".." | ".git") {
                 return None;
             }
             out.push(seg);
-            if fs::symlink_metadata(&out)
-                .ok()
-                .is_some_and(|m| m.file_type().is_symlink())
-            {
+            if fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink()) {
                 return None;
             }
         }
@@ -985,11 +863,11 @@ pub(crate) mod target_cache {
     }
 
     fn parse_package_name(toml: &str) -> Option<String> {
-        let mut section = String::new();
+        let mut section = "";
         for raw in toml.lines() {
             let line = strip_toml_comment(raw).trim();
             if let Some(hdr) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                section = hdr.trim().to_string();
+                section = hdr.trim();
             } else if section == "package"
                 && let Some(rhs) = line
                     .strip_prefix("name")
@@ -1002,13 +880,13 @@ pub(crate) mod target_cache {
     }
 
     fn parse_workspace_members(toml: &str) -> Vec<String> {
-        let (mut section, mut in_members, mut buf) = (String::new(), false, String::new());
+        let (mut section, mut in_members, mut buf) = ("", false, String::new());
         for raw in toml.lines() {
             let line = strip_toml_comment(raw).trim();
             if !in_members
                 && let Some(hdr) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
             {
-                section = hdr.trim().to_string();
+                section = hdr.trim();
             } else if section == "workspace" && !in_members {
                 if let Some(rhs) = line
                     .strip_prefix("members")
@@ -1046,8 +924,8 @@ pub(crate) mod target_cache {
         line
     }
 
-    fn extract_quoted_strings(s: &str) -> Vec<String> {
-        let (mut out, mut rest) = (Vec::new(), s);
+    fn extract_quoted_strings(mut rest: &str) -> Vec<String> {
+        let mut out = Vec::new();
         while let Some(idx) = rest.find(['"', '\'']) {
             let q = char::from(rest.as_bytes()[idx]);
             rest = &rest[idx + 1..];
@@ -1066,7 +944,9 @@ pub(crate) mod target_cache {
         let (pkg, hash) = name.rsplit_once('-')?;
         (!pkg.is_empty()
             && hash.len() == 16
-            && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
         .then_some((pkg, hash))
     }
 
@@ -1093,7 +973,7 @@ pub(crate) mod target_cache {
         let Ok(entries) = fs::read_dir(cache_root) else {
             return;
         };
-        let mut live: Vec<(String, PathBuf, SystemTime)> = Vec::new();
+        let mut live = Vec::new();
         for entry in entries.flatten() {
             let (name_str, path) = (
                 entry.file_name().to_string_lossy().into_owned(),
@@ -1160,7 +1040,6 @@ pub(crate) mod target_cache {
         fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     }
 
-    /// Remove a file, symlink, or directory tree (even with `0444` files or read-only dirs).
     pub(crate) fn remove_tree_forced(dir: &Path) {
         let Ok(meta) = fs::symlink_metadata(dir) else {
             return;
@@ -1174,11 +1053,8 @@ pub(crate) mod target_cache {
         }
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
-            if let Ok(m) = fs::symlink_metadata(&d)
-                && m.is_dir()
-                && !m.file_type().is_symlink()
-            {
-                let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+            if has_dir_nofollow(&d) {
+                let _ = set_mode(&d, 0o700);
                 if let Ok(entries) = fs::read_dir(&d) {
                     stack.extend(entries.flatten().map(|e| e.path()));
                 }

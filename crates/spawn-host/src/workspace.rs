@@ -1,8 +1,5 @@
-//! The pure D6 workspace store of the machine Spawn runs on ([`D6Workspace`]).
-//!
-//! Every workspace root runs the single supported backend ([`WorkspaceBackend::D6`]),
-//! claimed once via [`claim_root`]. Legacy Git, `cow`, `overlay`, and `d6-shadow`
-//! markers or directories fail closed in [`root_backend`] / [`claim_root`].
+//! Pure D6 workspace store wrapper ([`LocalWorkspaceStore`] -> [`D6Workspace`])
+//! and fail-closed backend root marker enforcement ([`claim_root`], [`root_backend`]).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -52,9 +49,8 @@ impl D6StoreOptions {
 }
 
 impl std::fmt::Debug for D6StoreOptions {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("D6StoreOptions")
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("D6StoreOptions")
             .field("cas_root", &self.cas.cas().root())
             .field("l1_policy", &self.l1_policy)
             .field("max_file_bytes", &self.max_file_bytes)
@@ -62,15 +58,19 @@ impl std::fmt::Debug for D6StoreOptions {
     }
 }
 
-/// The file under a workspace root that names the one backend its
-/// workspaces run on ([`claim_root`]).
+/// Marker file under a workspace root naming its backend ([`claim_root`]).
 pub const BACKEND_MARKER: &str = ".spawn-workspace-backend";
-
 /// Legacy workspace backend names retired by ADR-008 (`Purge-1`).
 pub const RETIRED_BACKEND_NAMES: &[&str] =
     &["git", "auto", "cow", "overlay", "d6-shadow", "d6_shadow"];
 
-/// Why a candidate workspace backend name failed strict validation in [`WorkspaceBackend::parse_strict`].
+const RETIRED_BACKEND_DIRS: &[(&str, &str)] = &[
+    (".cow", "cow"),
+    (".overlay", "overlay"),
+    (".d6-shadow", "d6-shadow"),
+];
+
+/// Why a candidate workspace backend name failed strict validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendNameError<'a> {
     /// Name belongs to [`RETIRED_BACKEND_NAMES`].
@@ -105,43 +105,40 @@ impl WorkspaceBackend {
         RETIRED_BACKEND_NAMES.contains(&name)
     }
 
-    /// Parse a configured or marker backend string after ASCII/Unicode edge trimming,
-    /// distinguishing retired names ([`BackendNameError::Retired`]) from unknown values
-    /// ([`BackendNameError::Unsupported`]).
+    /// Parse a backend string, distinguishing retired names from unknown values.
     pub fn parse_strict(raw: &str) -> Result<Self, BackendNameError<'_>> {
         let trimmed = raw.trim();
-        if let Some(backend) = Self::parse(trimmed) {
-            return Ok(backend);
+        if let Some(b) = Self::parse(trimmed) {
+            Ok(b)
+        } else if Self::is_retired_name(trimmed) {
+            Err(BackendNameError::Retired(trimmed))
+        } else {
+            Err(BackendNameError::Unsupported(trimmed))
         }
-        if Self::is_retired_name(trimmed) {
-            return Err(BackendNameError::Retired(trimmed));
-        }
-        Err(BackendNameError::Unsupported(trimmed))
     }
 }
 
 impl serde::Serialize for WorkspaceBackend {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.name())
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.name())
     }
 }
 
 impl<'de> serde::Deserialize<'de> for WorkspaceBackend {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let name = String::deserialize(deserializer)?;
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(d)?;
         match Self::parse_strict(&name) {
-            Ok(backend) => Ok(backend),
-            Err(BackendNameError::Retired(retired)) => Err(serde::de::Error::custom(format!(
-                "storage.workspace_backend={retired:?} names a retired workspace backend: only \"d6\" is supported"
+            Ok(b) => Ok(b),
+            Err(BackendNameError::Retired(r)) => Err(serde::de::Error::custom(format!(
+                "storage.workspace_backend={r:?} names a retired workspace backend: only \"d6\" is supported"
             ))),
-            Err(BackendNameError::Unsupported(unknown)) => Err(serde::de::Error::custom(format!(
-                "storage.workspace_backend={unknown:?} is unsupported: only \"d6\" is supported"
+            Err(BackendNameError::Unsupported(u)) => Err(serde::de::Error::custom(format!(
+                "storage.workspace_backend={u:?} is unsupported: only \"d6\" is supported"
             ))),
         }
     }
 }
 
-/// Whether `requested` may safely share a root already initialized by `existing`.
 pub(crate) const fn backends_compatible(
     existing: WorkspaceBackend,
     requested: WorkspaceBackend,
@@ -152,72 +149,50 @@ pub(crate) const fn backends_compatible(
     )
 }
 
-const RETIRED_BACKEND_DIRS: &[(&str, &str)] = &[
-    (".cow", "cow"),
-    (".overlay", "overlay"),
-    (".d6-shadow", "d6-shadow"),
-];
-
-fn retired_backend_dir_error(root: &Path, entry_path: &Path, backend: &str) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!(
-            "workspace root {} contains retired {backend} backend directory {} \
-             (use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/upgrading.md)",
-            root.display(),
-            entry_path.display()
-        ),
-    )
+fn invalid_data(msg: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
 
-/// The backend `root` runs on, read and never written: `"d6"` from [`BACKEND_MARKER`]
-/// or `.d6/`, `None` for a non-existent/empty root. Any retired backend marker
-/// ([`RETIRED_BACKEND_NAMES`]), unknown marker, retired backend directory
-/// (`.cow/`, `.overlay/`, `.d6-shadow/`), or unmarked legacy Git worktree directory
-/// (containing `.git`) without `.d6/` fails closed.
+/// Detect the backend `root` runs on, failing closed on retired markers, retired dirs, or legacy `.git` dirs.
 pub fn root_backend(root: &Path) -> std::io::Result<Option<WorkspaceBackend>> {
-    match std::fs::read_to_string(root.join(BACKEND_MARKER)) {
+    let marker = root.join(BACKEND_MARKER);
+    match std::fs::read_to_string(&marker) {
         Ok(text) => {
             return match WorkspaceBackend::parse_strict(&text) {
-                Ok(backend) => Ok(Some(backend)),
-                Err(BackendNameError::Retired(retired)) => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "{} names retired workspace backend {retired:?} \
-                         (use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/upgrading.md)",
-                        root.join(BACKEND_MARKER).display(),
-                    ),
-                )),
-                Err(BackendNameError::Unsupported(unknown)) => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "{} names no workspace backend: {unknown:?}",
-                        root.join(BACKEND_MARKER).display(),
-                    ),
-                )),
+                Ok(b) => Ok(Some(b)),
+                Err(BackendNameError::Retired(r)) => Err(invalid_data(format!(
+                    "{} names retired workspace backend {r:?} \
+                     (use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/upgrading.md)",
+                    marker.display()
+                ))),
+                Err(BackendNameError::Unsupported(u)) => Err(invalid_data(format!(
+                    "{} names no workspace backend: {u:?}",
+                    marker.display()
+                ))),
             };
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
-    let mut has_d6 = false;
-    let mut legacy_ws_entry = None;
+    let (mut has_d6, mut legacy_ws) = (false, None);
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
-        if let Some(name_str) = name.to_str() {
-            if let Some((_, retired)) = RETIRED_BACKEND_DIRS
-                .iter()
-                .find(|(dir_name, _)| *dir_name == name_str)
-            {
-                return Err(retired_backend_dir_error(root, &entry.path(), retired));
+        if let Some(s) = name.to_str() {
+            if let Some((_, retired)) = RETIRED_BACKEND_DIRS.iter().find(|(d, _)| *d == s) {
+                return Err(invalid_data(format!(
+                    "workspace root {} contains retired {retired} backend directory {} \
+                     (use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/upgrading.md)",
+                    root.display(),
+                    entry.path().display()
+                )));
             }
-            if name_str == ".d6" {
+            if s == ".d6" {
                 has_d6 = true;
                 continue;
             }
@@ -225,52 +200,46 @@ pub fn root_backend(root: &Path) -> std::io::Result<Option<WorkspaceBackend>> {
         if !name.as_encoded_bytes().starts_with(b".")
             && entry.file_type()?.is_dir()
             && entry.path().join(".git").symlink_metadata().is_ok()
-            && legacy_ws_entry.is_none()
+            && legacy_ws.is_none()
         {
-            legacy_ws_entry = Some(entry.path());
+            legacy_ws = Some(entry.path());
         }
     }
     if has_d6 {
         Ok(Some(WorkspaceBackend::D6))
-    } else if let Some(entry_path) = legacy_ws_entry {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "workspace root {} contains non-D6 workspace directory {} without .d6/ \
-                 (refusing unmarked legacy root; use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/upgrading.md)",
-                root.display(),
-                entry_path.display()
-            ),
-        ))
+    } else if let Some(entry_path) = legacy_ws {
+        Err(invalid_data(format!(
+            "workspace root {} contains non-D6 workspace directory {} without .d6/ \
+             (refusing unmarked legacy root; use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/upgrading.md)",
+            root.display(),
+            entry_path.display()
+        )))
     } else {
         Ok(None)
     }
 }
 
-/// Claim `root` for `backend`: atomically writes [`BACKEND_MARKER`] via hard-link so
-/// concurrent processes see one winner. Refuses, with nothing written, when `root`
-/// holds a retired backend marker/directory or unmarked non-D6 workspaces ([`root_backend`]).
+/// Atomically claim `root` for `backend` via hard-linked [`BACKEND_MARKER`].
 pub fn claim_root(root: &Path, backend: WorkspaceBackend) -> Result<(), String> {
     let marker = root.join(BACKEND_MARKER);
-    let read = |root: &Path| root_backend(root).map_err(|error| error.to_string());
+    let read = |r: &Path| root_backend(r).map_err(|e| e.to_string());
     let existing = match read(root)? {
         Some(_) if marker.is_file() => return Ok(()),
         other => other,
     };
-    let marker_backend = existing.unwrap_or(backend);
-    std::fs::create_dir_all(root).map_err(|error| format!("create {}: {error}", root.display()))?;
+    std::fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
     let staged = root.join(format!(
         "{BACKEND_MARKER}.{}",
         crate::reflink::unique_suffix()
     ));
-    std::fs::write(&staged, format!("{}\n", marker_backend.name()))
+    std::fs::write(&staged, format!("{}\n", existing.unwrap_or(backend).name()))
         .and_then(|()| std::fs::File::open(&staged)?.sync_all())
-        .map_err(|error| format!("write {}: {error}", staged.display()))?;
+        .map_err(|e| format!("write {}: {e}", staged.display()))?;
     let linked = std::fs::hard_link(&staged, &marker);
     let _ = std::fs::remove_file(&staged);
     match linked {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match read(root)? {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match read(root)? {
             Some(there) if backends_compatible(there, backend) => Ok(()),
             Some(there) => Err(format!(
                 "workspace root {} has incompatible backend {}",
@@ -279,7 +248,7 @@ pub fn claim_root(root: &Path, backend: WorkspaceBackend) -> Result<(), String> 
             )),
             None => Err(format!("{} vanished while claimed", marker.display())),
         },
-        Err(error) => Err(format!("claim {}: {error}", marker.display())),
+        Err(e) => Err(format!("claim {}: {e}", marker.display())),
     }
 }
 
@@ -287,9 +256,19 @@ pub fn claim_root(root: &Path, backend: WorkspaceBackend) -> Result<(), String> 
 #[derive(Debug)]
 pub struct LocalWorkspaceStore(D6Workspace<DynRefLedger>);
 
+macro_rules! forward_self_0 {
+    ($( $(#[$meta:meta])* $vis:vis fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty; )*) => {
+        $(
+            $(#[$meta])*
+            $vis fn $name(&self $(, $arg: $ty)*) -> $ret {
+                self.0.$name($($arg),*)
+            }
+        )*
+    };
+}
+
 impl LocalWorkspaceStore {
-    /// Pure-Rust CAS Merkle + ledger workspace store (`D6Workspace`) for `project`
-    /// with workspaces under `root`.
+    /// Construct a D6 workspace store for `project` under `root`.
     pub fn d6(project: impl Into<String>, root: impl AsRef<Path>, options: D6StoreOptions) -> Self {
         let mut store = D6Workspace::new(
             project,
@@ -334,11 +313,6 @@ impl LocalWorkspaceStore {
         claim_root(self.root(), self.backend())
     }
 
-    /// The resolved root workspaces live under.
-    pub fn root(&self) -> &Path {
-        self.0.root()
-    }
-
     /// Checkpoint the mounted `workspace` directory cleanly under `WorkspaceStore::commit`.
     pub fn checkpoint(
         &self,
@@ -348,153 +322,45 @@ impl LocalWorkspaceStore {
         self.0.commit(workspace, message)
     }
 
-    /// Discard the mounted `workspace` directory cleanly (and any L1 state).
-    pub fn discard(&self, workspace: &WorkspaceId) -> Result<(), WorkspaceError> {
-        self.0.discard(workspace)
-    }
-
-    /// [`WorkspaceStore::set_aside`], only while `ready` says the agent is
-    /// idle, asked under the branch's lock before anything is written.
-    pub fn set_aside_when(
-        &self,
-        branch: &BranchName,
-        start: Option<&str>,
-        message: &str,
-        ready: &dyn Fn() -> Result<(), String>,
-    ) -> Result<SetAside, WorkspaceError> {
-        self.0.set_aside_when(branch, start, message, ready)
-    }
-
-    /// Commit the workspace, asking `take_back` first, under the branch's
-    /// lock, when its branch is gone.
-    pub fn commit_or_take_back(
-        &self,
-        workspace: &WorkspaceId,
-        message: &str,
-        take_back: &dyn Fn() -> Result<(), WorkspaceError>,
-    ) -> Result<Commit, WorkspaceError> {
-        self.0.commit_or_take_back(workspace, message, take_back)
-    }
-
-    /// Persists worker workspace changes/HEAD into `refs/spawn/workers/<branch>/head`
-    /// and `target_refs`.
-    pub fn pin_worker_head(
-        &self,
-        branch: &str,
-        directory: Option<&Path>,
-        target_refs: &[&str],
-    ) -> Result<Option<CommitId>, WorkspaceError> {
-        self.0.pin_worker_head(branch, directory, target_refs)
-    }
-
-    /// Files `commit` changes against `base` that hold an unresolved conflict marker block.
-    pub fn conflict_markers(
-        &self,
-        base: &str,
-        commit: &str,
-    ) -> Result<Vec<String>, WorkspaceError> {
-        self.0.conflict_markers(base, commit)
-    }
-
-    /// Non-marker conflict `main` copies recorded for `branch`, if any.
-    pub fn main_copies(&self, branch: &str) -> Option<(String, Vec<String>)> {
-        self.0.main_copies(branch)
-    }
-
-    /// Whether a merge of `main` into `branch` is waiting on conflict marker resolution.
-    pub fn has_pending_merge(&self, branch: &str) -> bool {
-        self.0.has_pending_merge(branch)
+    forward_self_0! {
+        /// The resolved root workspaces live under.
+        pub fn root(&self) -> &Path;
+        /// Discard the mounted `workspace` directory cleanly (and any L1 state).
+        pub fn discard(&self, workspace: &WorkspaceId) -> Result<(), WorkspaceError>;
+        /// [`WorkspaceStore::set_aside`] guarded by `ready` under the branch lock.
+        pub fn set_aside_when(&self, branch: &BranchName, start: Option<&str>, message: &str, ready: &dyn Fn() -> Result<(), String>) -> Result<SetAside, WorkspaceError>;
+        /// Commit the workspace, asking `take_back` first when its branch is gone.
+        pub fn commit_or_take_back(&self, workspace: &WorkspaceId, message: &str, take_back: &dyn Fn() -> Result<(), WorkspaceError>) -> Result<Commit, WorkspaceError>;
+        /// Persist worker workspace changes/HEAD into worker and `target_refs`.
+        pub fn pin_worker_head(&self, branch: &str, directory: Option<&Path>, target_refs: &[&str]) -> Result<Option<CommitId>, WorkspaceError>;
+        /// Files `commit` changes against `base` holding unresolved conflict markers.
+        pub fn conflict_markers(&self, base: &str, commit: &str) -> Result<Vec<String>, WorkspaceError>;
+        /// Non-marker conflict `main` copies recorded for `branch`, if any.
+        pub fn main_copies(&self, branch: &str) -> Option<(String, Vec<String>)>;
+        /// Whether a merge of `main` into `branch` awaits conflict marker resolution.
+        pub fn has_pending_merge(&self, branch: &str) -> bool;
     }
 }
 
 impl WorkspaceStore for LocalWorkspaceStore {
-    fn project(&self) -> &str {
-        self.0.project()
-    }
-
-    fn ensure_branch(
-        &self,
-        branch: &BranchName,
-        from: Option<&str>,
-    ) -> Result<Branch, WorkspaceError> {
-        self.0.ensure_branch(branch, from)
-    }
-
-    fn mount(&self, branch: &BranchName) -> Result<WorkspaceId, WorkspaceError> {
-        self.0.mount(branch)
-    }
-
-    fn mount_when(
-        &self,
-        branch: &BranchName,
-        ready: &dyn Fn() -> Result<(), String>,
-    ) -> Result<WorkspaceId, WorkspaceError> {
-        self.0.mount_when(branch, ready)
-    }
-
-    fn canonical(&self, workspace: &WorkspaceId) -> WorkspaceId {
-        self.0.canonical(workspace)
-    }
-
-    fn commit(&self, workspace: &WorkspaceId, message: &str) -> Result<Commit, WorkspaceError> {
-        self.0.commit(workspace, message)
-    }
-
-    fn unmount(&self, workspace: &WorkspaceId) -> Result<(), WorkspaceError> {
-        self.0.unmount(workspace)
-    }
-
-    fn unmount_when(
-        &self,
-        workspace: &WorkspaceId,
-        ready: &dyn Fn() -> Result<(), WorkspaceError>,
-    ) -> Result<(), WorkspaceError> {
-        self.0.unmount_when(workspace, ready)
-    }
-
-    fn is_mounted(&self, workspace: &WorkspaceId) -> bool {
-        self.0.is_mounted(workspace)
-    }
-
-    fn merge_main_clean(&self, branch: &BranchName) -> Result<BaseMerge, WorkspaceError> {
-        self.0.merge_main_clean(branch)
-    }
-
-    fn merge_base(&self, workspace: &WorkspaceId) -> Result<BaseMerge, WorkspaceError> {
-        self.0.merge_base(workspace)
-    }
-
-    fn merge_base_when(
-        &self,
-        workspace: &WorkspaceId,
-        ready: &dyn Fn() -> Result<(), String>,
-    ) -> Result<BaseMerge, WorkspaceError> {
-        self.0.merge_base_when(workspace, ready)
-    }
-
-    fn hold(&self, workspace: &WorkspaceId) -> Option<Hold> {
-        self.0.hold(workspace)
-    }
-
-    fn set_aside(
-        &self,
-        branch: &BranchName,
-        start: Option<&str>,
-        message: &str,
-    ) -> Result<SetAside, WorkspaceError> {
-        self.0.set_aside(branch, start, message)
-    }
-
-    fn notices(&self, workspace: &WorkspaceId) -> Vec<String> {
-        self.0.notices(workspace)
-    }
-
-    fn notices_told(&self, workspace: &WorkspaceId, notices: &[String]) {
-        self.0.notices_told(workspace, notices);
-    }
-
-    fn branch_head(&self, branch: &BranchName) -> Result<Option<CommitId>, WorkspaceError> {
-        self.0.branch_head(branch)
+    forward_self_0! {
+        fn project(&self) -> &str;
+        fn ensure_branch(&self, branch: &BranchName, from: Option<&str>) -> Result<Branch, WorkspaceError>;
+        fn mount(&self, branch: &BranchName) -> Result<WorkspaceId, WorkspaceError>;
+        fn mount_when(&self, branch: &BranchName, ready: &dyn Fn() -> Result<(), String>) -> Result<WorkspaceId, WorkspaceError>;
+        fn canonical(&self, workspace: &WorkspaceId) -> WorkspaceId;
+        fn commit(&self, workspace: &WorkspaceId, message: &str) -> Result<Commit, WorkspaceError>;
+        fn unmount(&self, workspace: &WorkspaceId) -> Result<(), WorkspaceError>;
+        fn unmount_when(&self, workspace: &WorkspaceId, ready: &dyn Fn() -> Result<(), WorkspaceError>) -> Result<(), WorkspaceError>;
+        fn is_mounted(&self, workspace: &WorkspaceId) -> bool;
+        fn merge_main_clean(&self, branch: &BranchName) -> Result<BaseMerge, WorkspaceError>;
+        fn merge_base(&self, workspace: &WorkspaceId) -> Result<BaseMerge, WorkspaceError>;
+        fn merge_base_when(&self, workspace: &WorkspaceId, ready: &dyn Fn() -> Result<(), String>) -> Result<BaseMerge, WorkspaceError>;
+        fn hold(&self, workspace: &WorkspaceId) -> Option<Hold>;
+        fn set_aside(&self, branch: &BranchName, start: Option<&str>, message: &str) -> Result<SetAside, WorkspaceError>;
+        fn notices(&self, workspace: &WorkspaceId) -> Vec<String>;
+        fn notices_told(&self, workspace: &WorkspaceId, notices: &[String]) -> ();
+        fn branch_head(&self, branch: &BranchName) -> Result<Option<CommitId>, WorkspaceError>;
     }
 }
 

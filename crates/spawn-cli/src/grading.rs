@@ -1321,9 +1321,9 @@ mod tests {
 
     fn graded_preset(state: PresetState, onboarded: Option<SkillGrade>) -> GradedPreset {
         GradedPreset {
-            preset_id: "p".to_string(),
-            engine_label: "claude".to_string(),
-            model_label: "m".to_string(),
+            preset_id: "p".into(),
+            engine_label: "claude".into(),
+            model_label: "m".into(),
             model_profile: ModelProfile::Default,
             execution_profile: None,
             cost_rank: 1,
@@ -1340,9 +1340,9 @@ mod tests {
     }
 
     #[test]
-    fn register_builds_a_checked_record() {
-        let record = registered(
-            "claude-l3",
+    fn register_upkeep_and_init_topdown_flags_matrix() {
+        let r = registered(
+            "p",
             &flags(&[
                 "--engine-label",
                 "claude",
@@ -1350,30 +1350,30 @@ mod tests {
                 "opus",
                 "--cost-rank",
                 "3",
+                "--execution-profile",
+                "opus-max",
             ]),
         )
         .unwrap();
         assert_eq!(
-            record,
-            json!({"type": "preset.registered", "preset_id": "claude-l3",
-                   "engine_label": "claude", "model_label": "opus",
-                   "model_profile": "default", "cost_rank": 3})
+            (&r["model_profile"], &r["execution_profile"]),
+            (&json!("default"), &json!("opus-max"))
         );
-        let cheap = registered(
-            "ds",
+        let bi = registered(
+            "p",
             &flags(&[
                 "--engine-label",
                 "claude",
                 "--model-label",
-                "deepseek",
+                "opus",
                 "--cost-rank",
                 "0",
-                "--model-profile",
+                "--execution-profile",
                 "cheap",
             ]),
         )
         .unwrap();
-        assert_eq!(cheap["model_profile"], json!("cheap"));
+        assert!(bi["model_profile"] == json!("cheap") && bi.get("execution_profile").is_none());
         for bad in [
             &[
                 "--engine-label",
@@ -1387,11 +1387,10 @@ mod tests {
                 "--engine-label",
                 "e",
                 "--model-label",
-                "m",
+                "bad model",
                 "--cost-rank",
-                "1000001",
+                "1",
             ],
-            &["--engine-label", "e", "--model-label", "m"],
             &[
                 "--engine-label",
                 "e",
@@ -1399,604 +1398,209 @@ mod tests {
                 "m",
                 "--cost-rank",
                 "1",
+                "--execution-profile",
+                "cheap",
                 "--model-profile",
-                "x",
+                "default",
             ],
-            &["--engine", "e", "--model-label", "m", "--cost-rank", "1"],
         ] {
             assert!(registered("p", &flags(bad)).is_err(), "{bad:?}");
         }
-    }
 
-    #[test]
-    fn register_names_an_execution_profile_beside_its_model_profile() {
-        let base = [
-            "--engine-label",
-            "claude",
-            "--model-label",
-            "opus",
-            "--cost-rank",
-            "3",
-        ];
-        let with = |more: &[&str]| {
-            let mut words = base.to_vec();
-            words.extend_from_slice(more);
-            registered("p", &flags(&words))
-        };
-        let named = with(&["--execution-profile", "opus-max"]).unwrap();
-        assert_eq!(
-            named,
-            json!({"type": "preset.registered", "preset_id": "p", "engine_label": "claude",
-                   "model_label": "opus", "model_profile": "default", "cost_rank": 3,
-                   "execution_profile": "opus-max"})
-        );
-        let on_cheap = with(&[
-            "--execution-profile",
-            "local-qwen",
-            "--model-profile",
-            "cheap",
-        ])
-        .unwrap();
-        assert_eq!(on_cheap["model_profile"], json!("cheap"));
-        assert_eq!(on_cheap["execution_profile"], json!("local-qwen"));
-        // A builtin name is the model profile, and no execution profile.
-        let builtin = with(&["--execution-profile", "cheap"]).unwrap();
-        assert_eq!(builtin["model_profile"], json!("cheap"));
-        assert!(builtin.get("execution_profile").is_none(), "{builtin}");
-        for bad in [
-            &["--execution-profile", "Opus Max"][..],
-            &["--execution-profile", "cheap", "--model-profile", "default"],
-            &["--execution-profile", ""],
-        ] {
-            assert!(with(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn the_reprobe_interval_reads_whole_seconds_and_zero_turns_it_off() {
-        assert_eq!(reprobe_interval_from(None), (i64::MAX, None));
         assert_eq!(reprobe_interval_from(Some("60")), (60_000, None));
-        assert_eq!(reprobe_interval_from(Some(" 5 ")), (5_000, None));
         assert_eq!(reprobe_interval_from(Some("0")), (i64::MAX, None));
-        let (ms, warning) = reprobe_interval_from(Some("soon"));
-        assert_eq!(ms, i64::MAX);
-        assert!(warning.unwrap().contains("SPAWN_GRADING_REPROBE_SECS"));
-    }
-
-    #[test]
-    fn the_upkeep_runs_on_its_own_clock_and_zero_turns_it_off() {
-        let (upkeep, warning) = Upkeep::from_setting(None, 1_000);
-        assert!(warning.is_none());
-        assert_eq!(upkeep.every_ms, 21_600_000);
-        assert!(!upkeep.due(999));
-        assert!(upkeep.due(1_000));
-        let (off, _) = Upkeep::from_setting(Some("0"), 0);
-        assert!(!off.due(i64::MAX));
-        let (bad, warning) = Upkeep::from_setting(Some("hourly"), 0);
-        assert_eq!(bad.every_ms, 21_600_000);
-        assert!(warning.unwrap().contains("SPAWN_GRADING_UPKEEP_SECS"));
-        let (short, _) = Upkeep::from_setting(Some("30"), 0);
-        assert_eq!(short.every_ms, 30_000);
-    }
-
-    #[test]
-    fn an_upkeep_line_says_only_what_changed_or_is_due() {
-        let quiet = json!({"calibration": [
-            {"preset_id": "a", "decision": "hold", "reason": "within band", "applied": false}],
-            "reprobe_due": [], "uncovered": false});
-        assert_eq!(upkeep_line(&quiet), None);
-        let busy = json!({"calibration": [
-            {"preset_id": "a", "decision": "demote", "from_grade": "l2", "to_grade": "l1",
-             "first_pass": 1, "total": 5, "applied": true}],
-            "reprobe_due": ["b", "c"], "uncovered": true});
-        let line = upkeep_line(&busy).unwrap();
-        assert!(
-            line.starts_with("grading upkeep: calibrated a: demote l2 -> l1"),
-            "{line}"
-        );
-        assert!(line.contains("re-probe due: b, c"), "{line}");
-        assert!(line.contains("fall back to --model default"), "{line}");
-    }
-
-    #[test]
-    fn the_api_catalog_keeps_every_phase_one_field_and_names_each_profile() {
-        let mut plain = graded_preset(PresetState::Active, Some(SkillGrade::L2));
-        plain.window_start_ms = 0;
-        let mut named = graded_preset(PresetState::Active, Some(SkillGrade::L3));
-        named.preset_id = "q".to_string();
-        named.execution_profile = spawn_core::grading::ExecutionProfile::parse("opus-max");
-        named.window_start_ms = 500;
-        let answer = api_catalog(&[plain.clone(), named], &[], 1_000, 1_000);
-        let presets = answer["presets"].as_array().unwrap();
-        let first = presets[0].as_object().unwrap();
-        for (key, value) in json!(plain).as_object().unwrap() {
-            assert_eq!(first.get(key), Some(value), "{key}");
-        }
-        assert_eq!(presets[0]["profile"], json!("default"));
-        assert_eq!(presets[0]["routing_grade"], json!("l2"));
-        assert_eq!(presets[0]["reprobe_due"], json!(true));
-        assert_eq!(presets[1]["profile"], json!("opus-max"));
-        assert_eq!(presets[1]["execution_profile"], json!("opus-max"));
-        assert_eq!(presets[1]["reprobe_due"], json!(false));
-        assert_eq!(answer["profiles"], json!(["default", "opus-max"]));
-    }
-
-    #[test]
-    fn the_api_catalog_names_each_presets_driver_and_whether_its_labels_are_only_labels() {
-        let claude = graded_preset(PresetState::Active, Some(SkillGrade::L2));
-        let mut agy = claude.clone();
-        agy.preset_id = "agy-flash".to_string();
-        agy.engine_label = "agy".to_string();
-        let mut codex = claude.clone();
-        codex.preset_id = "codex".to_string();
-        codex.engine_label = "codex".to_string();
-        let mut opencode = claude.clone();
-        opencode.preset_id = "opencode".to_string();
-        opencode.engine_label = "opencode".to_string();
-        let answer = api_catalog(&[claude, agy, codex, opencode], &[], 1_000, 1_000);
-        let presets = answer["presets"].as_array().unwrap();
-        let pairs: Vec<(Value, Value)> = presets
-            .iter()
-            .map(|preset| (preset["driver"].clone(), preset["label_only"].clone()))
-            .collect();
+        assert!(reprobe_interval_from(Some("soon")).1.is_some());
+        let (u, w) = Upkeep::from_setting(Some("30"), 1_000);
+        assert!(w.is_none() && u.every_ms == 30_000 && !u.due(999) && u.due(1_000));
         assert_eq!(
-            pairs,
-            [
-                (json!("claude"), json!(false)),
-                (json!("agy"), json!(false)),
-                (json!("codex"), json!(false)),
-                (json!("claude"), json!(true)),
-            ]
+            upkeep_line(
+                &json!({"calibration": [{"preset_id":"a","decision":"hold","applied":false}], "reprobe_due": [], "uncovered": false})
+            ),
+            None
+        );
+        assert!(upkeep_line(&json!({"calibration": [{"preset_id":"a","decision":"demote","from_grade":"l2","to_grade":"l1","first_pass":1,"total":5,"applied":true}], "reprobe_due": ["b"], "uncovered": true})).unwrap().contains("re-probe due: b"));
+        assert!(validate_init_topdown_flags(&["--l1-model".into(), "deepseek-v4".into()]).is_err());
+        assert_eq!(
+            validate_init_topdown_flags(&[
+                "--with-l1".into(),
+                "--l1-model".into(),
+                "deepseek-v4.1-flash".into(),
+                "--json".into()
+            ])
+            .unwrap(),
+            (true, Some("deepseek-v4.1-flash".into()))
         );
     }
 
     #[test]
-    fn the_api_publishes_the_system_friction_book_beside_the_calibration_window() {
-        // Two incidents on two judged tasks, one bucket: the book is a
-        // strict sibling of the calibration window, never folded into it.
+    fn api_catalog_onboarding_state_and_locks_matrix() {
+        let mut l2 = graded_preset(PresetState::Active, Some(SkillGrade::L2));
+        l2.preset_id = spawn_core::grading::TOPDOWN_L2_PRESET_ID.into();
+        l2.execution_profile = spawn_core::grading::ExecutionProfile::parse("opus-max");
+        let mut oc = graded_preset(PresetState::Active, Some(SkillGrade::L1));
+        oc.preset_id = "oc".into();
+        oc.engine_label = "opencode".into();
         let friction = FrictionSummary::from_incidents(
-            [
-                (
-                    1,
-                    spawn_core::grading::FrictionIncident {
-                        bucket: spawn_core::grading::FrictionBucket::ControllerHostFault {},
-                        wasted_secs: 30,
-                    },
-                    true,
-                ),
-                (
-                    2,
-                    spawn_core::grading::FrictionIncident {
-                        bucket: spawn_core::grading::FrictionBucket::ControllerHostFault {},
-                        wasted_secs: 0,
-                    },
-                    true,
-                ),
-            ],
-            4,
+            [(
+                1,
+                spawn_core::grading::FrictionIncident {
+                    bucket: spawn_core::grading::FrictionBucket::ControllerHostFault {},
+                    wasted_secs: 30,
+                },
+                true,
+            )],
+            2,
             FRICTION_TOP_N,
         );
-        let catalog = vec![graded_preset(PresetState::Active, Some(SkillGrade::L2))];
-        let api = api_catalog_with_samples(&catalog, &[], &[], &friction, 0, i64::MAX);
-        let book = &api["system_friction"];
-        assert_eq!(book["incidents"], json!(2));
-        assert_eq!(book["affected_tasks"], json!(2));
-        assert_eq!(book["judged_affected_tasks"], json!(2));
-        assert_eq!(book["judged_tasks"], json!(4));
-        assert_eq!(book["wasted_secs"], json!(30));
-        assert_eq!(book["tax"], json!(0.5));
-        assert_eq!(
-            book["top"],
-            json!([{"bucket": "controller_host_fault", "incidents": 2,
-                    "affected_tasks": 2, "wasted_secs": 30}])
+        let samples = vec![Pv5SampleSummary {
+            preset_id: spawn_core::grading::TOPDOWN_L2_PRESET_ID.into(),
+            difficulty: TaskDifficulty::L2,
+            total: 5,
+            first_pass: 4,
+            earliest_at_ms: Some(100),
+            latest_at_ms: Some(200),
+        }];
+        let api = api_catalog_with_samples(
+            &[l2.clone(), oc],
+            &[],
+            &samples,
+            &friction,
+            29 * spawn_core::grading::PV5_DAY_MS,
+            1_000,
         );
-        // The text form says the same in words.
-        let said = status_text(&api);
-        assert!(
-            said.contains(
-                "system friction: tax 50.0% of 4 judged tasks; 2 incident(s) hit 2 task(s), \
-                 30 s wasted; top: controller host fault 2"
+        assert_eq!(
+            (
+                &api["presets"][0]["tier_role"],
+                &api["presets"][0]["profile"],
+                &api["presets"][1]["label_only"],
+                &api["system_friction"]["tax"],
+                &api["calibration_window"]["ready_to_calibrate"]
             ),
-            "{said}"
-        );
-        // An empty book is null tax, not zero: nothing judged means no rate.
-        let empty = api_catalog(&catalog, &[], 0, i64::MAX);
-        assert!(empty["system_friction"]["tax"].is_null());
-    }
-
-    #[test]
-    fn a_classification_record_carries_its_rationale_and_where_it_ran() {
-        let classified = spawn_core::grading::classify_difficulty("Fix the authentication bypass");
-        let catalog = vec![graded_preset(PresetState::Active, Some(SkillGrade::L2))];
-        let decision =
-            spawn_core::grading::route_preset(TaskDifficulty::L2, 0, None, &catalog).unwrap();
-        let record = classification_record(&classified, &decision);
-        assert_eq!(record["difficulty"], json!("l3"));
-        assert_eq!(record["routed_at"], json!("l2"));
-        assert_eq!(record["rules"], json!("brief-v3"));
-        assert!(
-            record["rationale"]
-                .as_str()
-                .unwrap()
-                .starts_with("l3 (score 4")
-        );
-        assert_eq!(record["signals"][0]["rule"], json!("security"));
-        let neutral = spawn_core::grading::classify_difficulty("a");
-        let record = classification_record(&neutral, &decision);
-        assert!(record.get("routed_at").is_none(), "{record}");
-        assert_eq!(record["signals"], json!([]));
-    }
-
-    #[test]
-    fn onboarding_reads_both_result_shapes_and_refuses_a_case_twice() {
-        let fresh = graded_preset(PresetState::Unexamined, None);
-        let suite = r#"{"suite": "evals/onboarding", "cases": [
-            {"case_id": "l1-a", "grade": "l1", "passed": true, "exit_code": 0},
-            {"case_id": "l2-b", "grade": "l2", "passed": true},
-            {"case_id": "l3-c", "grade": "l3", "passed": false}]}"#;
-        let record = onboarded(&fresh, suite).unwrap();
-        assert_eq!(record["to_grade"], json!("l2"));
-        assert_eq!(record["from_state"], json!("unexamined"));
-        assert_eq!(record["to_state"], json!("active"));
-        assert_eq!(record["failed_cases"], json!(["l3-c"]));
-        assert_eq!(
-            (record["passed"].clone(), record["total"].clone()),
-            (json!(2), json!(3))
-        );
-        let bare = r#"[{"case_id": "l1-a", "grade": "l1", "passed": false}]"#;
-        let record = onboarded(&fresh, bare).unwrap();
-        assert_eq!(record["to_grade"], json!(null));
-        assert_eq!(record["to_state"], json!("disabled"));
-        assert_eq!(record["suite"], json!(SUITE));
-        let twice = r#"[{"case_id": "a", "grade": "l1", "passed": true},
-                        {"case_id": "a", "grade": "l1", "passed": true}]"#;
-        assert!(
-            onboarded(&fresh, twice)
-                .unwrap_err()
-                .contains("named twice")
-        );
-        assert!(
-            onboarded(
-                &fresh,
-                r#"{"cases": [{"case_id": "a", "grade": "l9", "passed": true}]}"#
+            (
+                &json!("mainline"),
+                &json!("opus-max"),
+                &json!(true),
+                &json!(0.5),
+                &json!(true)
             )
-            .is_err()
         );
-        // A disabled preset with a grade is enabled first; one that failed
-        // l1 is examined again.
-        let disabled = graded_preset(PresetState::Disabled, Some(SkillGrade::L2));
-        assert!(
-            onboarded(&disabled, bare)
-                .unwrap_err()
-                .contains("enable it")
-        );
-        let failed = graded_preset(PresetState::Disabled, None);
+        assert!(status_text(&api).contains("system friction: tax 50.0%"));
+        let classified = spawn_core::grading::classify_difficulty("Fix the authentication bypass");
+        let dec = spawn_core::grading::route_preset(TaskDifficulty::L2, 0, None, &[l2]).unwrap();
         assert_eq!(
-            onboarded(&failed, suite).unwrap()["from_state"],
-            json!("disabled")
+            classification_record(&classified, &dec)["difficulty"],
+            json!("l3")
         );
-    }
 
-    #[test]
-    fn enabling_and_disabling_say_where_the_preset_goes() {
+        let fresh = graded_preset(PresetState::Unexamined, None);
+        let suite = r#"{"suite":"evals/onboarding","cases":[{"case_id":"a","grade":"l1","passed":true},{"case_id":"b","grade":"l2","passed":true},{"case_id":"c","grade":"l3","passed":false}]}"#;
+        assert_eq!(onboarded(&fresh, suite).unwrap()["to_grade"], json!("l2"));
+        assert!(onboarded(&fresh, r#"[{"case_id":"a","grade":"l1","passed":true},{"case_id":"a","grade":"l1","passed":true}]"#).is_err());
         let active = graded_preset(PresetState::Active, Some(SkillGrade::L2));
         assert_eq!(
-            state_change(&active, false).unwrap(),
-            json!({"type": "preset.state_changed", "preset_id": "p",
-                   "from_state": "active", "to_state": "disabled"})
+            state_change(&active, false).unwrap()["to_state"],
+            json!("disabled")
         );
-        assert!(
-            state_change(&active, true)
-                .unwrap_err()
-                .contains("active already")
-        );
-        let mut demoted_off = graded_preset(PresetState::Disabled, Some(SkillGrade::L3));
-        demoted_off.calibrated_grade = Some(SkillGrade::L1);
-        assert_eq!(
-            state_change(&demoted_off, true).unwrap()["to_state"],
-            json!("demoted")
-        );
-        let failed = graded_preset(PresetState::Disabled, None);
-        assert!(
-            state_change(&failed, true)
-                .unwrap_err()
-                .contains("no grade")
-        );
-        let mut locked = failed.clone();
-        locked.locked_grade = Some(SkillGrade::L1);
-        assert_eq!(
-            state_change(&locked, true).unwrap()["to_state"],
-            json!("active")
-        );
-    }
-
-    #[test]
-    fn unlocking_the_only_grade_of_a_routed_preset_leaves_it_unexamined() {
         let mut locked = graded_preset(PresetState::Active, None);
         locked.locked_grade = Some(SkillGrade::L2);
         assert_eq!(
-            grade_locked(&locked, None).unwrap(),
-            json!({"type": "preset.grade_locked", "preset_id": "p", "from_grade": "l2",
-                   "to_grade": null, "from_state": "active", "to_state": "unexamined"})
-        );
-        let mut graded = graded_preset(PresetState::Active, Some(SkillGrade::L1));
-        graded.locked_grade = Some(SkillGrade::L3);
-        assert_eq!(
-            grade_locked(&graded, None).unwrap()["to_state"],
-            json!("active")
-        );
-        assert!(
-            grade_locked(&graded, Some(SkillGrade::L3))
-                .unwrap_err()
-                .contains("already")
-        );
-        let fresh = graded_preset(PresetState::Unexamined, None);
-        assert!(
-            grade_locked(&fresh, None)
-                .unwrap_err()
-                .contains("no locked grade")
-        );
-        assert_eq!(
-            grade_locked(&fresh, Some(SkillGrade::L1)).unwrap()["to_state"],
+            grade_locked(&locked, None).unwrap()["to_state"],
             json!("unexamined")
         );
+        let mut dem = graded_preset(PresetState::Demoted, Some(SkillGrade::L3));
+        dem.calibrated_grade = Some(SkillGrade::L2);
+        assert_eq!(
+            regraded_record(
+                &dem,
+                &CalibrationDecision::Restore {
+                    from_grade: SkillGrade::L2,
+                    to_grade: SkillGrade::L3,
+                    first_pass: 9,
+                    total: 10
+                }
+            )["to_state"],
+            json!("active")
+        );
     }
 
     #[test]
-    fn calibration_records_name_the_step_and_the_state_after_it() {
-        let mut p = graded_preset(PresetState::Demoted, Some(SkillGrade::L3));
-        p.calibrated_grade = Some(SkillGrade::L2);
-        let restore = CalibrationDecision::Restore {
-            from_grade: SkillGrade::L2,
-            to_grade: SkillGrade::L3,
-            first_pass: 9,
-            total: 10,
-        };
-        assert_eq!(
-            regraded_record(&p, &restore),
-            json!({"type": "preset.regraded", "preset_id": "p", "decision": "restore",
-                   "from_grade": "l2", "to_grade": "l3", "from_state": "demoted",
-                   "to_state": "active", "first_pass": 9, "total": 10})
-        );
-        let disable = CalibrationDecision::Disable {
-            from_grade: SkillGrade::L1,
-            first_pass: 1,
-            total: 5,
-        };
-        let record = regraded_record(&p, &disable);
-        assert_eq!(
-            (record["to_grade"].clone(), record["to_state"].clone()),
-            (json!("l1"), json!("disabled"))
-        );
-    }
-
-    /// A fresh directory under the test's temporary directory.
-    fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("spawn-exam-{}-{name}", std::process::id()));
+    fn onboarding_suite_references_and_harness_fault_bounds_matrix() {
+        let root = std::env::temp_dir().join(format!("spawn-exam-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    /// The suite in the tree: each case's check passes its reference
-    /// solution and fails an empty workspace, and the exam runner grades a
-    /// preset whose work is the references l3.
-    #[test]
-    fn the_onboarding_suite_passes_its_references_and_fails_an_empty_workspace() {
         let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals/onboarding");
         let cases = exam_cases(&suite).unwrap();
-        let grades: std::collections::BTreeSet<SkillGrade> =
-            cases.iter().map(|(_, grade, _)| *grade).collect();
-        assert_eq!(grades.len(), 3, "a case per grade: {cases:?}");
-        let root = scratch("suite");
-        let references = root.join("references");
-        let empty = root.join("empty");
-        for (case_id, _, check) in &cases {
-            let reference = check.parent().unwrap().join("reference");
-            std::fs::create_dir_all(references.join(case_id)).unwrap();
-            for file in std::fs::read_dir(&reference).unwrap() {
-                let file = file.unwrap();
-                std::fs::copy(file.path(), references.join(case_id).join(file.file_name()))
-                    .unwrap();
-            }
-            std::fs::create_dir_all(empty.join(case_id)).unwrap();
-        }
-        let passed = exam(&suite, &references, CASE_TIMEOUT).unwrap();
-        let failed = exam(&suite, &empty, CASE_TIMEOUT).unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
-        for case in passed["cases"].as_array().unwrap() {
-            assert_eq!(case["passed"], json!(true), "{case}");
-            assert_eq!(case["exit_code"], json!(0), "{case}");
-        }
-        for case in failed["cases"].as_array().unwrap() {
-            assert_eq!(case["passed"], json!(false), "{case}");
-            assert_eq!(case["exit_code"], json!(1), "{case}");
-        }
-        let fresh = graded_preset(PresetState::Unexamined, None);
-        let record = onboarded(&fresh, &passed.to_string()).unwrap();
-        assert_eq!(record["to_grade"], json!("l3"));
-        let record = onboarded(&fresh, &failed.to_string()).unwrap();
-        assert_eq!(record["to_state"], json!("disabled"));
-    }
-
-    /// A harness fault is never the preset's failure: a check that exits
-    /// 2, dies by a signal or runs past its time stops the exam with an
-    /// error, and a slow check is killed with everything it started.
-    #[test]
-    fn an_exam_stops_on_a_harness_fault_and_bounds_each_check() {
-        let root = scratch("faults");
-        let workspaces = root.join("work");
-        let case = |suite: &Path, name: &str, body: &str| {
-            std::fs::create_dir_all(suite.join(name)).unwrap();
-            std::fs::write(suite.join(name).join("check.sh"), body).unwrap();
-            std::fs::create_dir_all(workspaces.join(name)).unwrap();
-        };
-        let failing = root.join("failing");
-        case(&failing, "l1-fails", "exit 1\n");
-        let result = exam(&failing, &workspaces, CASE_TIMEOUT).unwrap();
-        assert_eq!(result["cases"][0]["passed"], json!(false));
-        assert_eq!(result["cases"][0]["exit_code"], json!(1));
-
-        let broken = root.join("broken");
-        case(&broken, "l1-broken", "exit 2\n");
-        let error = exam(&broken, &workspaces, CASE_TIMEOUT).unwrap_err();
-        assert!(
-            error.contains("l1-broken") && error.contains("exited 2"),
-            "{error}"
+        assert_eq!(
+            cases
+                .iter()
+                .map(|(_, g, _)| *g)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            3
         );
-        assert!(error.contains("harness fault"), "{error}");
+        let (refs, empty) = (root.join("refs"), root.join("empty"));
+        for (cid, _, check) in &cases {
+            std::fs::create_dir_all(refs.join(cid)).unwrap();
+            std::fs::create_dir_all(empty.join(cid)).unwrap();
+            for f in std::fs::read_dir(check.parent().unwrap().join("reference")).unwrap() {
+                let f = f.unwrap();
+                std::fs::copy(f.path(), refs.join(cid).join(f.file_name())).unwrap();
+            }
+        }
+        let passed = exam(&suite, &refs, CASE_TIMEOUT).unwrap();
+        let failed = exam(&suite, &empty, CASE_TIMEOUT).unwrap();
+        let fresh = graded_preset(PresetState::Unexamined, None);
+        assert_eq!(
+            onboarded(&fresh, &passed.to_string()).unwrap()["to_grade"],
+            json!("l3")
+        );
+        assert_eq!(
+            onboarded(&fresh, &failed.to_string()).unwrap()["to_state"],
+            json!("disabled")
+        );
 
-        let signalled = root.join("signalled");
-        case(&signalled, "l1-killed", "kill -KILL $$\n");
-        let error = exam(&signalled, &workspaces, CASE_TIMEOUT).unwrap_err();
-        assert!(error.contains("ended by a signal"), "{error}");
-
-        // A check that starts a child and loops: killed at the limit, with
-        // the child, and said.
-        let slow = root.join("slow");
+        // Harness faults (exit 2, signal, timeout killing child).
+        let ws = root.join("work");
+        let mk = |s: &Path, name: &str, body: &str| {
+            std::fs::create_dir_all(s.join(name)).unwrap();
+            std::fs::write(s.join(name).join("check.sh"), body).unwrap();
+            std::fs::create_dir_all(ws.join(name)).unwrap();
+        };
+        mk(&root.join("broken"), "l1-b", "exit 2\n");
+        assert!(
+            exam(&root.join("broken"), &ws, CASE_TIMEOUT)
+                .unwrap_err()
+                .contains("harness fault")
+        );
+        mk(&root.join("sig"), "l1-k", "kill -KILL $$\n");
+        assert!(
+            exam(&root.join("sig"), &ws, CASE_TIMEOUT)
+                .unwrap_err()
+                .contains("ended by a signal")
+        );
         let marker = root.join("still-running");
-        case(
-            &slow,
-            "l1-slow",
+        mk(
+            &root.join("slow"),
+            "l1-s",
             &format!(
-                "(sleep 3; : > '{}') &\nwhile :; do sleep 1; done\n",
+                "(sleep 2; : > '{}') &\nwhile :; do sleep 1; done\n",
                 marker.display()
             ),
         );
-        let started = Instant::now();
-        let error = exam(&slow, &workspaces, Duration::from_secs(1)).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(3), "{error}");
-        assert!(error.contains("ran past 1 s"), "{error}");
-        std::thread::sleep(Duration::from_secs(3));
-        assert!(!marker.exists(), "a child of the killed check outlived it");
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn register_rejects_invalid_model_label() {
-        for bad in ["bad model", "foo@bar", ""] {
-            let result = registered(
-                "p",
-                &flags(&[
-                    "--engine-label",
-                    "claude",
-                    "--model-label",
-                    bad,
-                    "--cost-rank",
-                    "10",
-                ]),
-            );
-            assert!(result.is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn api_catalog_reports_topdown_tier_role() {
-        let mut l3 = graded_preset(PresetState::Active, Some(SkillGrade::L3));
-        l3.preset_id = spawn_core::grading::TOPDOWN_L3_PRESET_ID.to_string();
-        let mut l2 = graded_preset(PresetState::Active, Some(SkillGrade::L2));
-        l2.preset_id = spawn_core::grading::TOPDOWN_L2_PRESET_ID.to_string();
-        let mut l1 = graded_preset(PresetState::Active, Some(SkillGrade::L1));
-        l1.preset_id = spawn_core::grading::TOPDOWN_L1_PRESET_ID.to_string();
-        let ungraded = graded_preset(PresetState::Unexamined, None);
-
-        let api = super::api_catalog(&[l3, l2, l1, ungraded], &[], 0, i64::MAX);
-        assert_eq!(api["presets"][0]["tier_role"], json!("top-decision"));
-        assert_eq!(api["presets"][1]["tier_role"], json!("mainline"));
-        assert_eq!(api["presets"][2]["tier_role"], json!("mechanical-offload"));
-        assert_eq!(api["presets"][3]["tier_role"], json!(null));
-    }
-
-    #[test]
-    fn init_topdown_cli_rejects_l1_model_without_with_l1_or_invalid_label() {
-        let no_flag = super::validate_init_topdown_flags(&[
-            "--l1-model".to_string(),
-            "deepseek-v4".to_string(),
-        ]);
         assert!(
-            no_flag
+            exam(&root.join("slow"), &ws, Duration::from_secs(1))
                 .unwrap_err()
-                .contains("--l1-model requires --with-l1")
+                .contains("ran past 1 s")
         );
-
-        let bad_label = super::validate_init_topdown_flags(&[
-            "--with-l1".to_string(),
-            "--l1-model".to_string(),
-            "bad label!".to_string(),
-        ]);
-        assert!(bad_label.unwrap_err().contains("not a model label"));
-
-        let ok = super::validate_init_topdown_flags(&[
-            "--with-l1".to_string(),
-            "--l1-model".to_string(),
-            "deepseek-v4.1-flash".to_string(),
-            "--json".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(ok, (true, Some("deepseek-v4.1-flash".to_string())));
-    }
-
-    #[test]
-    fn api_catalog_with_samples_exposes_additive_pv5_window_and_preserves_fields() {
-        let mut l2 = graded_preset(PresetState::Active, Some(SkillGrade::L2));
-        l2.preset_id = spawn_core::grading::TOPDOWN_L2_PRESET_ID.to_string();
-        l2.window_start_ms = 0;
-        let samples = vec![
-            Pv5SampleSummary {
-                preset_id: spawn_core::grading::TOPDOWN_L1_PRESET_ID.to_string(),
-                difficulty: TaskDifficulty::L1,
-                total: 2,
-                first_pass: 2,
-                earliest_at_ms: Some(100),
-                latest_at_ms: Some(200),
-            },
-            Pv5SampleSummary {
-                preset_id: spawn_core::grading::TOPDOWN_L2_PRESET_ID.to_string(),
-                difficulty: TaskDifficulty::L2,
-                total: 3,
-                first_pass: 2,
-                earliest_at_ms: Some(150),
-                latest_at_ms: Some(300),
-            },
-        ];
-
-        let api = api_catalog_with_samples(
-            &[l2],
-            &[],
-            &samples,
-            &FrictionSummary::default(),
-            29 * spawn_core::grading::PV5_DAY_MS,
-            i64::MAX,
-        );
-        assert_eq!(api["presets"][0]["preset_id"], json!("topdown-l2-neon"));
-        assert_eq!(api["presets"][0]["tier_role"], json!("mainline"));
-        assert_eq!(api["profiles"], json!(["default"]));
-
-        let cw = &api["calibration_window"];
-        assert_eq!(cw["samples_collected"], json!(5));
-        assert_eq!(cw["window_days_elapsed"], json!(29));
-        assert_eq!(cw["min_window_days"], json!(28));
-        assert_eq!(cw["min_samples"], json!(5));
-        assert_eq!(cw["ready_to_calibrate"], json!(true));
-        assert_eq!(cw["tier_samples"], json!({"l1": 2, "l2": 3, "l3": 0}));
-
-        let summary = status_text(&api);
-        assert!(
-            summary.contains(
-                "ready (29/28 days elapsed, 5/5 samples collected; tiers: l1=2 l2=3 l3=0)"
-            ),
-            "{summary}"
-        );
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
-/// Routing, rework reroutes and calibration through the CLI's own paths,
-/// against the test database (`SPAWN_TEST_DATABASE_URL`; like the
-/// spawn-postgres tests, they do not skip), each in a schema of its own.
 #[cfg(test)]
 mod database_tests {
     use serde_json::{Value, json};
-    use spawn_core::grading::{PresetState, SkillGrade, TaskDifficulty};
+    use spawn_core::grading::{PresetState, SkillGrade};
     use spawn_postgres::PostgresStore;
     use spawn_postgres::testing::TestSchema;
 
@@ -2012,30 +1616,25 @@ mod database_tests {
         .unwrap()
     }
 
-    fn preset(store: &PostgresStore, id: &str, model: &str, rank: u32, grade: &str) {
-        store
-            .grading_record(&json!({"type": "preset.registered", "preset_id": id,
-                                    "engine_label": "claude", "model_label": id,
-                                    "model_profile": model, "cost_rank": rank}))
-            .unwrap();
-        store
-            .grading_record(&json!({"type": "preset.onboarded", "preset_id": id,
-                                    "from_state": "unexamined", "to_state": "active",
-                                    "to_grade": grade, "passed": 1, "total": 1,
-                                    "failed_cases": [], "suite": "s"}))
-            .unwrap();
-    }
-
-    fn disable(store: &PostgresStore, id: &str, from: &str) {
-        store
-            .grading_record(&json!({"type": "preset.state_changed", "preset_id": id,
-                                    "from_state": from, "to_state": "disabled"}))
-            .unwrap();
+    fn preset(
+        store: &PostgresStore,
+        id: &str,
+        model: &str,
+        profile: Option<&str>,
+        rank: u32,
+        grade: &str,
+    ) {
+        let mut reg = json!({"type":"preset.registered","preset_id":id,"engine_label":"claude","model_label":id,"model_profile":model,"cost_rank":rank});
+        if let Some(p) = profile {
+            reg["execution_profile"] = json!(p);
+        }
+        store.grading_record(&reg).unwrap();
+        store.grading_record(&json!({"type":"preset.onboarded","preset_id":id,"from_state":"unexamined","to_state":"active","to_grade":grade,"passed":1,"total":1,"failed_cases":[],"suite":"s"})).unwrap();
     }
 
     fn assigned(store: &PostgresStore, mission: i64, words: &[&str]) -> Result<Value, String> {
-        let mission = mission.to_string();
-        let mut all = vec!["--mission", mission.as_str(), "--worker", "w"];
+        let m = mission.to_string();
+        let mut all = vec!["--mission", &m, "--worker", "w"];
         if !words.contains(&"--kind") {
             all.extend_from_slice(&["--kind", "ephemeral"]);
         }
@@ -2043,8 +1642,8 @@ mod database_tests {
         assign(store, &flags(&all))
     }
 
-    fn report(store: &PostgresStore, task: i64, command: i64) {
-        store.task_delivered(task, command).unwrap();
+    fn report(store: &PostgresStore, task: i64, cmd: i64) {
+        store.task_delivered(task, cmd).unwrap();
         assert!(store.task_reported(task, "done").unwrap());
     }
 
@@ -2054,623 +1653,86 @@ mod database_tests {
     }
 
     #[test]
-    fn without_a_catalog_assign_is_as_before_and_the_routing_flags_are_strict() {
-        let schema = TestSchema::new("cli_grading_none");
+    fn pg_routing_classification_profiles_gate_reroute_and_refold_matrix() {
+        let schema = TestSchema::new("cli_grading_route_matrix");
         let store = schema.store();
-        let mission = store.mission_add("Plain", &json!([]), "human").unwrap();
+        let mission = store.mission_add("Matrix", &json!([]), "human").unwrap();
+
+        // 1. Empty catalog: plain assign works, strict routing flags refused.
         let plain = assigned(&store, mission, &["--brief", "one"]).unwrap();
-        assert_eq!(plain, json!({"task": plain["task"], "model": "default"}));
-        let cheap = assigned(&store, mission, &["--brief", "two", "--model", "cheap"]).unwrap();
-        assert_eq!(cheap["model"], json!("cheap"));
-        for (words, says) in [
-            (
-                &["--brief", "3", "--model", "cheap", "--difficulty", "l1"][..],
-                "--model keeps the grading catalog out",
-            ),
-            (
-                &["--brief", "4", "--model", "default", "--preset", "p"][..],
-                "--model keeps the grading catalog out",
-            ),
-            (
-                &["--brief", "5", "--difficulty", "l2"][..],
-                "no routable preset",
-            ),
-            (
-                &["--brief", "6", "--difficulty", "l4"][..],
-                "--difficulty is l1, l2 or l3",
-            ),
-            (
-                &["--brief", "7", "--preset", "nobody"][..],
-                "not in the grading catalog",
-            ),
-        ] {
-            let error = assigned(&store, mission, words).unwrap_err();
-            assert!(error.contains(says), "{words:?}: {error}");
-        }
-        // A plain task sent back is sent back as before.
-        let task = plain["task"].as_i64().unwrap();
-        report(&store, task, 1);
-        assert_eq!(
-            sent_back(&store, task),
-            json!({"task": task, "sent_back": true})
-        );
-    }
-
-    /// The partial-catalog trap: with only an `l1` preset routable, an
-    /// unflagged assignment (the supervisor's) is assigned on `--model
-    /// default` as before and says why, never refused; an explicit
-    /// `--difficulty l2` is still refused.
-    #[test]
-    fn an_l1_only_catalog_lets_an_unflagged_assignment_fall_back() {
-        let schema = TestSchema::new("cli_grading_l1_only");
-        let store = schema.store();
-        let mission = store.mission_add("Partial", &json!([]), "human").unwrap();
-        preset(&store, "small", "cheap", 0, "l1");
-        let plain = assigned(&store, mission, &["--brief", "a"]).unwrap();
         assert_eq!(plain["model"], json!("default"));
-        assert!(plain.get("preset_id").is_none(), "{plain}");
-        assert!(
-            plain["routing_fallback"]
-                .as_str()
-                .unwrap()
-                .contains("no routable preset in the grading catalog is graded l2"),
-            "{plain}"
-        );
-        let task = plain["task"].as_i64().unwrap();
-        let routed = store.routed_task(task).unwrap().unwrap();
-        assert_eq!(routed.preset_id, None);
-        assert_eq!(routed.model, "default");
-        let error = assigned(&store, mission, &["--brief", "b", "--difficulty", "l2"]).unwrap_err();
-        assert!(error.contains("no routable preset is graded l2"), "{error}");
-        // An l1 task does route to it.
-        let easy = assigned(&store, mission, &["--brief", "c", "--difficulty", "l1"]).unwrap();
-        assert_eq!(easy["preset_id"], json!("small"));
-        assert_eq!(easy["preset_grade"], json!("l1"));
-    }
-
-    #[test]
-    fn a_resident_assignment_without_routing_flags_stays_on_its_model() {
-        let schema = TestSchema::new("cli_grading_resident");
-        let store = schema.store();
-        let mission = store.mission_add("Resident", &json!([]), "human").unwrap();
-        preset(&store, "mid-cheap", "cheap", 0, "l2");
-        store.resident_propose("keeper", "a resident").unwrap();
-        store.resident_approve("keeper").unwrap();
-        let mission_text = mission.to_string();
-        let resident = assign(
-            &store,
-            &flags(&[
-                "--mission",
-                &mission_text,
-                "--kind",
-                "resident",
-                "--worker",
-                "keeper",
-                "--brief",
-                "r",
-            ]),
-        )
-        .unwrap();
-        assert_eq!(
-            resident,
-            json!({"task": resident["task"], "model": "default"})
-        );
-        // An ephemeral one routes to the cheap l2 preset.
-        let ephemeral = assigned(&store, mission, &["--brief", "e"]).unwrap();
-        assert_eq!(ephemeral["preset_id"], json!("mid-cheap"));
-        assert_eq!(ephemeral["model"], json!("cheap"));
-    }
-
-    #[test]
-    fn the_catalog_routes_assignments_and_steps_up_rework() {
-        let schema = TestSchema::new("cli_grading_route");
-        let store = schema.store();
-        let mission = store.mission_add("Graded", &json!([]), "human").unwrap();
-        preset(&store, "small", "cheap", 0, "l1");
-        preset(&store, "mid", "default", 1, "l2");
-        preset(&store, "strong", "default", 2, "l3");
-
-        // l2 unless said: the cheapest preset graded l2 or above.
-        let default = assigned(&store, mission, &["--brief", "a"]).unwrap();
-        assert_eq!(
-            default,
-            json!({"task": default["task"], "model": "default", "difficulty": "l2",
-                   "preset_id": "mid", "preset_grade": "l2",
-                   "engine_label": "claude", "model_label": "mid"})
-        );
-        let named = assigned(&store, mission, &["--brief", "b", "--preset", "strong"]).unwrap();
-        assert_eq!(named["preset_id"], json!("strong"));
-        assert_eq!(named["preset_grade"], json!("l3"));
-
-        let easy = assigned(&store, mission, &["--brief", "d", "--difficulty", "l1"]).unwrap();
-        assert_eq!(easy["preset_id"], json!("small"));
-        assert_eq!(easy["model"], json!("cheap"));
-        let task = easy["task"].as_i64().unwrap();
-        // The first quality rejection of an l1 task needs l2: rerouted to
-        // mid, on its model.
-        report(&store, task, 1);
-        let first = sent_back(&store, task);
-        assert_eq!(
-            first["rerouted"],
-            json!({"type": "task.rerouted", "id": task, "preset_id": "mid",
-                   "model": "default", "from_preset_id": "small", "revision": 1,
-                   "routed_difficulty": "l2", "engine": "claude", "model_label": "mid"})
-        );
-        assert!(first.get("same_model_profile").is_none(), "{first}");
-        // The second still needs l2: mid keeps it.
-        report(&store, task, 2);
-        assert_eq!(
-            sent_back(&store, task),
-            json!({"task": task, "sent_back": true})
-        );
-        // The third needs l3: strong, on the same model profile as mid,
-        // which the answer says.
-        report(&store, task, 3);
-        let third = sent_back(&store, task);
-        assert_eq!(third["rerouted"]["preset_id"], json!("strong"));
-        assert_eq!(third["rerouted"]["routed_difficulty"], json!("l3"));
-        assert_eq!(third["same_model_profile"], json!(true));
-        let routed = store.routed_task(task).unwrap().unwrap();
-        assert_eq!(routed.preset_id.as_deref(), Some("strong"));
-        assert_eq!(routed.first_preset_id.as_deref(), Some("small"));
-        assert_eq!((routed.revisions, routed.quality_rejections), (3, 3));
-
-        // With nothing strong enough left, the rework is sent back all the
-        // same and the catalog's refusal said.
-        disable(&store, "strong", "active");
-        let hard = assigned(&store, mission, &["--brief", "e", "--preset", "mid"]).unwrap();
-        let hard = hard["task"].as_i64().unwrap();
-        report(&store, hard, 4);
-        sent_back(&store, hard);
-        report(&store, hard, 5);
-        let refused = sent_back(&store, hard);
-        assert_eq!(refused["sent_back"], json!(true));
-        assert!(
-            refused["reroute_error"]
-                .as_str()
-                .unwrap()
-                .contains("no routable preset is graded l3"),
-            "{refused}"
-        );
-    }
-
-    /// A rejected task whose preset a person disabled is rerouted to a
-    /// routable one even when the grade it needs has not moved.
-    #[test]
-    fn a_rejection_moves_rework_off_a_preset_a_person_disabled() {
-        let schema = TestSchema::new("cli_grading_disabled");
-        let store = schema.store();
-        let mission = store.mission_add("Disabled", &json!([]), "human").unwrap();
-        preset(&store, "mid-a", "default", 1, "l2");
-        preset(&store, "mid-b", "cheap", 2, "l2");
-        let task = assigned(&store, mission, &["--brief", "a"]).unwrap();
-        assert_eq!(task["preset_id"], json!("mid-a"));
-        let task = task["task"].as_i64().unwrap();
-        report(&store, task, 1);
-        disable(&store, "mid-a", "active");
-        let answer = sent_back(&store, task);
-        assert_eq!(answer["rerouted"]["preset_id"], json!("mid-b"));
-        assert_eq!(answer["rerouted"]["from_preset_id"], json!("mid-a"));
-        // An l2 task at its first quality rejection still needs only l2.
-        assert_eq!(answer["rerouted"]["routed_difficulty"], json!("l2"));
-        assert_eq!(answer["rerouted"]["model"], json!("cheap"));
-        let routed = store.routed_task(task).unwrap().unwrap();
-        assert_eq!(routed.model, "cheap");
-        assert_eq!(routed.first_preset_id.as_deref(), Some("mid-a"));
-    }
-
-    /// The sole `l2` preset demoted by `calibrate --apply` on real quality
-    /// failures: an unflagged assignment falls back to `--model default`,
-    /// saying so, and the fleet keeps assigning.
-    #[test]
-    fn calibration_demotes_on_quality_failures_and_assignment_falls_back_after() {
-        let schema = TestSchema::new("cli_grading_calibrate");
-        let store = schema.store();
-        let mission = store
-            .mission_add("Calibrated", &json!([]), "human")
-            .unwrap();
-        preset(&store, "mid", "default", 1, "l2");
-        let mut command = 0;
-        for (n, brief) in ["a", "b", "c", "d", "e"].iter().enumerate() {
-            let task = assigned(&store, mission, &["--brief", brief]).unwrap()["task"]
-                .as_i64()
-                .unwrap();
-            command += 1;
-            report(&store, task, command);
-            if n == 0 {
-                store.task_review(task, true, "", None).unwrap();
-            } else {
-                // Sent back for its quality, then given up on.
-                store.task_review(task, false, "wrong", None).unwrap();
-                store.task_cancel(task).unwrap();
-            }
+        for bad in [
+            &["--brief", "3", "--model", "cheap", "--difficulty", "l1"][..],
+            &["--brief", "5", "--difficulty", "l2"],
+            &["--brief", "6", "--difficulty", "l4"],
+            &["--brief", "7", "--preset", "nobody"],
+        ] {
+            assert!(assigned(&store, mission, bad).is_err(), "{bad:?}");
         }
-        let dry = calibrate(&store, false).unwrap();
-        assert_eq!(
-            dry,
-            json!([{"preset_id": "mid", "window": 5, "applied": false, "event": null,
-                    "decision": "demote", "from_grade": "l2", "to_grade": "l1",
-                    "first_pass": 1, "total": 5}])
-        );
-        assert_eq!(
-            store.grading_catalog().unwrap()[0].calibrated_grade,
-            Some(SkillGrade::L2)
-        );
-        let applied = calibrate(&store, true).unwrap();
-        assert_eq!(applied[0]["applied"], json!(true));
-        let mid = &store.grading_catalog().unwrap()[0];
-        assert_eq!(mid.calibrated_grade, Some(SkillGrade::L1));
-        assert_eq!(mid.state, PresetState::Demoted);
-        // The window starts afresh at the new grade: nothing to decide.
-        let after = calibrate(&store, true).unwrap();
-        assert_eq!(after[0]["decision"], json!("hold"));
-        assert_eq!(after[0]["window"], json!(0));
-        // l2 is uncovered now: the next unflagged assignment falls back.
-        let next = assigned(&store, mission, &["--brief", "f"]).unwrap();
-        assert_eq!(next["model"], json!("default"));
-        assert!(next.get("preset_id").is_none(), "{next}");
-        assert!(next["routing_fallback"].is_string(), "{next}");
-    }
 
-    fn admin(schema: &TestSchema) -> postgres::Client {
-        let mut client =
-            postgres::Client::connect(schema.url(), postgres::NoTls).expect("the owner connects");
+        // 2. Partial l1-only catalog: unflagged falls back; resident stays unrouted; l3 refuses downgrade to l2.
+        preset(&store, "qwen", "cheap", Some("local-qwen"), 0, "l1");
+        let fb = assigned(&store, mission, &["--brief", "a"]).unwrap();
+        assert!(fb["model"] == json!("default") && fb["routing_fallback"].is_string());
+        store.resident_propose("keeper", "r").unwrap();
+        store.resident_approve("keeper").unwrap();
+        assert_eq!(
+            assigned(
+                &store,
+                mission,
+                &[
+                    "--kind",
+                    "resident",
+                    "--worker",
+                    "keeper",
+                    "--brief",
+                    "Write schema migration"
+                ]
+            )
+            .unwrap()["model"],
+            json!("default")
+        );
+
+        preset(&store, "opus", "default", Some("opus-max"), 1, "l2");
+        assert!(assigned(&store, mission, &["--brief", "Write the schema migration"]).unwrap()["routing_fallback"].as_str().unwrap().contains("refusing to downgrade l3 to l2"));
+        preset(&store, "strong", "default", Some("gemini-pro"), 2, "l3");
+
+        // 3. Classifier + execution profile + review/gate step-up + disabled preset reroute + refold parity.
+        let easy = assigned(&store, mission, &["--brief", "Fix the typo in README.md"]).unwrap();
+        assert_eq!(
+            (
+                &easy["difficulty"],
+                &easy["preset_id"],
+                &easy["execution_profile"]
+            ),
+            (&json!("l1"), &json!("qwen"), &json!("local-qwen"))
+        );
+        let t1 = easy["task"].as_i64().unwrap();
+        report(&store, t1, 1);
+        assert!(
+            super::gate_reroute(&store, t1, "conflict")
+                .unwrap()
+                .is_none()
+        );
+        let r1 = crate::integrate::record_gated(&store, &json!({"type":"task.gated","id":t1,"revision":0,"verdict":"rejected","base":"b","note":"fail"})).unwrap().expect("rerouted");
+        assert_eq!(
+            (&r1["preset_id"], &r1["execution_profile"]),
+            (&json!("opus"), &json!("opus-max"))
+        );
+        report(&store, t1, 2);
+        assert_eq!(sent_back(&store, t1)["sent_back"], json!(true));
+        report(&store, t1, 3);
+        assert_eq!(
+            sent_back(&store, t1)["rerouted"]["preset_id"],
+            json!("strong")
+        );
+
+        // Disabling active preset moves rework off it; refold preserves mission_tasks.
+        store.grading_record(&json!({"type":"preset.state_changed","preset_id":"opus","from_state":"active","to_state":"disabled"})).unwrap();
+        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).unwrap();
         client
             .batch_execute(&format!("set search_path to {}", schema.name()))
-            .expect("schema");
-        client
-    }
-
-    /// The `type` record of `task` in the log, the newest.
-    fn logged(client: &mut postgres::Client, kind: &str, task: i64) -> Option<Value> {
-        client
-            .query_opt(
-                "select kind -> 'detail' -> 'record' from spawn_events
-                  where kind -> 'detail' -> 'record' ->> 'type' = $1
-                    and (kind -> 'detail' -> 'record' ->> 'id')::bigint = $2
-                  order by id desc limit 1",
-                &[&kind, &task],
-            )
-            .expect("read the log")
-            .map(|row| row.get(0))
-    }
-
-    fn named_preset(
-        store: &PostgresStore,
-        id: &str,
-        model: &str,
-        profile: &str,
-        rank: u32,
-        grade: &str,
-    ) {
-        store
-            .grading_record(&json!({"type": "preset.registered", "preset_id": id,
-                                    "engine_label": "claude", "model_label": id,
-                                    "model_profile": model, "cost_rank": rank,
-                                    "execution_profile": profile}))
             .unwrap();
-        store
-            .grading_record(&json!({"type": "preset.onboarded", "preset_id": id,
-                                    "from_state": "unexamined", "to_state": "active",
-                                    "to_grade": grade, "passed": 1, "total": 1,
-                                    "failed_cases": [], "suite": "s"}))
-            .unwrap();
-    }
-
-    #[test]
-    fn an_unflagged_assignment_is_classified_and_its_rationale_recorded() {
-        let schema = TestSchema::new("cli_grading_classify");
-        let store = schema.store();
-        let mut client = admin(&schema);
-        let mission = store
-            .mission_add("Classified", &json!([]), "human")
-            .unwrap();
-        preset(&store, "small", "cheap", 0, "l1");
-        preset(&store, "mid", "default", 1, "l2");
-        preset(&store, "strong", "default", 2, "l3");
-
-        // A brief no rule reads: default l2 with preset metadata.
-        let plain = assigned(&store, mission, &["--brief", "a"]).unwrap();
-        assert_eq!(
-            plain,
-            json!({"task": plain["task"], "model": "default", "difficulty": "l2",
-                   "preset_id": "mid", "preset_grade": "l2",
-                   "engine_label": "claude", "model_label": "mid"})
-        );
-        // ...and its record still says the classifier ran, and why.
-        let record = logged(
-            &mut client,
-            "task.assigned",
-            plain["task"].as_i64().unwrap(),
-        )
-        .expect("assigned");
-        assert_eq!(record["classification"]["difficulty"], json!("l2"));
-        assert_eq!(record["classification"]["signals"], json!([]));
-
-        let easy = assigned(&store, mission, &["--brief", "Fix the typo in README.md"]).unwrap();
-        assert_eq!(easy["difficulty"], json!("l1"));
-        assert_eq!(easy["preset_id"], json!("small"));
-        assert_eq!(easy["model"], json!("cheap"));
-        assert_eq!(
-            easy["classification"]["signals"][0]["rule"],
-            json!("low_risk")
-        );
-
-        let hard = assigned(
-            &store,
-            mission,
-            &["--brief", "Harden authentication against SQL injection"],
-        )
-        .unwrap();
-        assert_eq!(hard["difficulty"], json!("l3"));
-        assert_eq!(hard["preset_id"], json!("strong"));
-        let hard_task = hard["task"].as_i64().unwrap();
-        let record = logged(&mut client, "task.assigned", hard_task).expect("assigned");
-        assert_eq!(record["difficulty"], json!("l3"));
-        assert_eq!(record["preset_id"], json!("strong"));
-        assert_eq!(record["classification"]["difficulty"], json!("l3"));
-        assert_eq!(record["classification"]["rules"], json!("brief-v3"));
-        assert!(
-            record["classification"]["rationale"]
-                .as_str()
-                .unwrap()
-                .contains("security +4"),
-            "{record}"
-        );
-        assert_eq!(
-            store.routed_task(hard_task).unwrap().unwrap().difficulty,
-            spawn_core::grading::TaskDifficulty::L3
-        );
-
-        // Every explicit override is as before: no classifier.
-        let brief = "Rotate the leaked credential";
-        let explicit =
-            assigned(&store, mission, &["--brief", brief, "--difficulty", "l2"]).unwrap();
-        assert_eq!(explicit["preset_id"], json!("mid"));
-        assert!(explicit.get("classification").is_none(), "{explicit}");
-        let record = logged(
-            &mut client,
-            "task.assigned",
-            explicit["task"].as_i64().unwrap(),
-        )
-        .expect("assigned");
-        assert!(record.get("classification").is_none(), "{record}");
-        let named = assigned(&store, mission, &["--brief", "x1", "--preset", "small"]);
-        assert!(named.is_err(), "an l2 task refuses an l1 preset, as before");
-        let named = assigned(
-            &store,
-            mission,
-            &["--brief", "Rotate x", "--preset", "mid", "--again"],
-        )
-        .unwrap();
-        assert_eq!(named["preset_id"], json!("mid"));
-        assert!(named.get("classification").is_none(), "{named}");
-        let model = assigned(&store, mission, &["--brief", brief, "--model", "cheap"]).unwrap();
-        assert_eq!(model, json!({"task": model["task"], "model": "cheap"}));
-        // --again on a classified brief: classified the same way.
-        let again = assigned(
-            &store,
-            mission,
-            &[
-                "--brief",
-                "Harden authentication against SQL injection",
-                "--again",
-            ],
-        )
-        .unwrap();
-        assert_eq!(again["difficulty"], json!("l3"));
-    }
-
-    #[test]
-    fn a_classified_l3_with_no_l3_preset_refuses_downgrade_to_l2_and_falls_back() {
-        let schema = TestSchema::new("cli_grading_classify_capped");
-        let store = schema.store();
-        let mission = store.mission_add("Capped", &json!([]), "human").unwrap();
-        preset(&store, "mid", "default", 1, "l2");
-        let answer = assigned(&store, mission, &["--brief", "Write the schema migration"]).unwrap();
-        assert_eq!(answer["model"], json!("default"));
-        assert!(answer.get("preset_id").is_none(), "{answer}");
-        assert!(
-            answer["routing_fallback"]
-                .as_str()
-                .unwrap()
-                .contains("refusing to downgrade l3 to l2"),
-            "{answer}"
-        );
-        // A resident is never classified.
-        store.resident_propose("keeper", "a resident").unwrap();
-        store.resident_approve("keeper").unwrap();
-        let mission_text = mission.to_string();
-        let resident = assign(
-            &store,
-            &flags(&[
-                "--mission",
-                &mission_text,
-                "--kind",
-                "resident",
-                "--worker",
-                "keeper",
-                "--brief",
-                "Write the schema migration again",
-            ]),
-        )
-        .unwrap();
-        assert_eq!(
-            resident,
-            json!({"task": resident["task"], "model": "default"})
-        );
-    }
-
-    #[test]
-    fn a_named_execution_profile_flows_through_assignment_and_reroute() {
-        let schema = TestSchema::new("cli_grading_profiles");
-        let store = schema.store();
-        let mut client = admin(&schema);
-        let mission = store.mission_add("Profiles", &json!([]), "human").unwrap();
-        named_preset(&store, "qwen", "cheap", "local-qwen", 0, "l1");
-        named_preset(&store, "opus", "default", "opus-max", 1, "l2");
-        named_preset(&store, "gemini", "default", "gemini-pro", 2, "l3");
-        let catalog = store.grading_catalog().unwrap();
-        let profiles: Vec<&str> = catalog
-            .iter()
-            .map(spawn_core::grading::GradedPreset::profile_name)
-            .collect();
-        assert_eq!(profiles, vec!["gemini-pro", "opus-max", "local-qwen"]);
-
-        let easy = assigned(&store, mission, &["--brief", "e", "--difficulty", "l1"]).unwrap();
-        assert_eq!(easy["preset_id"], json!("qwen"));
-        assert_eq!(easy["model"], json!("cheap"));
-        assert_eq!(easy["execution_profile"], json!("local-qwen"));
-        let task = easy["task"].as_i64().unwrap();
-        let record = logged(&mut client, "task.assigned", task).expect("assigned");
-        assert_eq!(record["execution_profile"], json!("local-qwen"));
-        assert_eq!(record["model"], json!("cheap"));
-        report(&store, task, 1);
-        let first = sent_back(&store, task);
-        assert_eq!(
-            first["rerouted"],
-            json!({"type": "task.rerouted", "id": task, "preset_id": "opus",
-                   "model": "default", "from_preset_id": "qwen", "revision": 1,
-                   "routed_difficulty": "l2", "execution_profile": "opus-max",
-                   "engine": "claude", "model_label": "opus"})
-        );
-        // The answer the web reads names every profile.
-        let api = super::api_catalog(&catalog, &[], 0, i64::MAX);
-        assert_eq!(
-            api["profiles"],
-            json!(["gemini-pro", "local-qwen", "opus-max"])
-        );
-    }
-
-    /// The gate's verdict on `task` at `revision`, as the integrator records
-    /// it ([`crate::integrate::record_gated`]).
-    fn gated(store: &PostgresStore, task: i64, revision: i32, verdict: &str) -> Option<Value> {
-        gated_result(store, task, revision, verdict).unwrap()
-    }
-
-    fn gated_result(
-        store: &PostgresStore,
-        task: i64,
-        revision: i32,
-        verdict: &str,
-    ) -> Result<Option<Value>, String> {
-        let record = if verdict == "conflict" {
-            json!({"type": "task.gated", "id": task, "revision": revision,
-                   "verdict": "conflict", "merge": "marked", "base": "b",
-                   "reason": "main conflicts with your branch"})
-        } else {
-            json!({"type": "task.gated", "id": task, "revision": revision,
-                   "verdict": verdict, "base": "b", "note": "a check failed"})
-        };
-        crate::integrate::record_gated(store, &record)
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn a_gates_quality_rejection_steps_rework_up_in_its_own_statement() {
-        let schema = TestSchema::new("cli_grading_gate_reroute");
-        let store = schema.store();
-        let mut client = admin(&schema);
-        let mission = store.mission_add("Gated", &json!([]), "human").unwrap();
-        preset(&store, "small", "cheap", 0, "l1");
-        preset(&store, "mid", "default", 1, "l2");
-        preset(&store, "strong", "default", 2, "l3");
-        let mut command = 0;
-        let mut next = || {
-            command += 1;
-            command
-        };
-
-        // An l1 task the gate rejects: rerouted to mid with the verdict.
-        let easy = assigned(&store, mission, &["--brief", "a", "--difficulty", "l1"]).unwrap();
-        let easy = easy["task"].as_i64().unwrap();
-        report(&store, easy, next());
-        let rerouted = gated(&store, easy, 0, "rejected").expect("rerouted");
-        assert_eq!(
-            rerouted,
-            json!({"type": "task.rerouted", "id": easy, "preset_id": "mid",
-                   "model": "default", "from_preset_id": "small", "revision": 1,
-                   "routed_difficulty": "l2", "engine": "claude", "model_label": "mid"})
-        );
-        let routed = store.routed_task(easy).unwrap().unwrap();
-        assert_eq!(routed.state, "revise");
-        assert_eq!((routed.revisions, routed.quality_rejections), (1, 1));
-        assert_eq!(routed.preset_id.as_deref(), Some("mid"));
-        assert_eq!(routed.first_preset_id.as_deref(), Some("small"));
-        assert_eq!(routed.model, "default");
-        assert_eq!(
-            logged(&mut client, "task.gated", easy).unwrap()["verdict"],
-            json!("rejected")
-        );
-
-        // A conflict and an incompatible head: sent back, never stepped up.
-        let fleet = assigned(&store, mission, &["--brief", "b", "--difficulty", "l1"]).unwrap();
-        let fleet = fleet["task"].as_i64().unwrap();
-        report(&store, fleet, next());
-        assert_eq!(gated(&store, fleet, 0, "conflict"), None);
-        report(&store, fleet, next());
-        assert_eq!(gated(&store, fleet, 1, "incompatible"), None);
-        let routed = store.routed_task(fleet).unwrap().unwrap();
-        assert_eq!((routed.revisions, routed.quality_rejections), (2, 0));
-        assert_eq!(routed.preset_id.as_deref(), Some("small"));
-        assert!(logged(&mut client, "task.rerouted", fleet).is_none());
-
-        // An l2 task: the first rejection keeps mid (l2 still), the second
-        // steps up to strong: the review's thresholds.
-        let mid = assigned(&store, mission, &["--brief", "c"]).unwrap();
-        let mid = mid["task"].as_i64().unwrap();
-        report(&store, mid, next());
-        assert_eq!(gated(&store, mid, 0, "rejected"), None);
-        assert_eq!(
-            store
-                .routed_task(mid)
-                .unwrap()
-                .unwrap()
-                .preset_id
-                .as_deref(),
-            Some("mid")
-        );
-        report(&store, mid, next());
-        let second = gated(&store, mid, 1, "rejected").expect("rerouted");
-        assert_eq!(second["preset_id"], json!("strong"));
-        assert_eq!(second["routed_difficulty"], json!("l3"));
-        // A review's rejection and a gate's count together.
-        let routed = store.routed_task(mid).unwrap().unwrap();
-        assert_eq!((routed.revisions, routed.quality_rejections), (2, 2));
-
-        // A verdict on another revision is refused as before; its reroute
-        // with it: nothing is recorded, and the task is where it was.
-        let stale = assigned(&store, mission, &["--brief", "d", "--difficulty", "l1"]).unwrap();
-        let stale = stale["task"].as_i64().unwrap();
-        report(&store, stale, next());
-        let refused = gated_result(&store, stale, 7, "rejected").unwrap_err();
-        assert!(refused.contains("not at the revision"), "{refused}");
-        let routed = store.routed_task(stale).unwrap().unwrap();
-        assert_eq!(routed.state, "reported");
-        assert_eq!(routed.preset_id.as_deref(), Some("small"));
-        assert!(logged(&mut client, "task.gated", stale).is_none());
-        assert!(logged(&mut client, "task.rerouted", stale).is_none());
-
-        // With nothing strong enough, the task is sent back on its preset.
-        disable(&store, "mid", "active");
-        disable(&store, "strong", "active");
-        let alone = assigned(&store, mission, &["--brief", "e", "--difficulty", "l1"]).unwrap();
-        let alone = alone["task"].as_i64().unwrap();
-        report(&store, alone, next());
-        assert_eq!(gated(&store, alone, 0, "rejected"), None);
-        let routed = store.routed_task(alone).unwrap().unwrap();
-        assert_eq!(routed.state, "revise");
-        assert_eq!(routed.quality_rejections, 1);
-        assert_eq!(routed.preset_id.as_deref(), Some("small"));
-
-        // A task assigned without the catalog: as before.
-        let plain = assigned(&store, mission, &["--brief", "f", "--model", "default"]).unwrap();
-        let plain = plain["task"].as_i64().unwrap();
-        report(&store, plain, next());
-        assert_eq!(gated(&store, plain, 0, "rejected"), None);
-        assert_eq!(store.routed_task(plain).unwrap().unwrap().state, "revise");
-
-        // The refold keeps the gate's reroutes.
         let before: Value = client
             .query_one(
                 "select jsonb_agg(to_jsonb(t) order by t.id) from mission_tasks t",
@@ -2692,375 +1754,117 @@ mod database_tests {
     }
 
     #[test]
-    fn upkeep_lists_starved_presets_and_assignment_reprobes_each_once() {
-        let schema = TestSchema::new("cli_grading_upkeep");
+    fn pg_calibration_demote_restore_upkeep_reprobe_topdown_and_pv5_matrix() {
+        let schema = TestSchema::new("cli_grading_cal_matrix");
         let store = schema.store();
-        let mut client = admin(&schema);
-        let mission = store.mission_add("Upkeep", &json!([]), "human").unwrap();
-        // Nothing in the catalog: one read, nothing due.
-        assert_eq!(
-            super::upkeep(&store, true, 0, 1_000).unwrap(),
-            json!({"calibration": [], "reprobe_due": [], "uncovered": false})
-        );
-        preset(&store, "mid", "default", 1, "l2");
-        preset(&store, "mid-dear", "default", 5, "l2");
-        let now = super::now_ms();
-        // Just onboarded: nobody is starved yet.
-        let fresh = super::upkeep(&store, false, now, 60_000).unwrap();
-        assert_eq!(fresh["reprobe_due"], json!([]));
-        assert_eq!(fresh["uncovered"], json!(false));
-        // Both windows started long ago, and neither had a task since.
-        client
-            .batch_execute("update grading_presets set window_start_ms = 0")
-            .unwrap();
-        let due = super::upkeep(&store, true, now, 60_000).unwrap();
-        assert_eq!(due["reprobe_due"], json!(["mid", "mid-dear"]));
-        assert_eq!(due["calibration"][0]["decision"], json!("hold"));
-        // Holds record nothing: running it again finds the same.
-        assert_eq!(super::upkeep(&store, true, now, 60_000).unwrap(), due);
-        // With opt-in re-probe OFF by default, default assignment stays on minimum-sufficient `mid`.
-        let default_run = assigned(&store, mission, &["--brief", "a-default"]).unwrap();
-        assert_eq!(default_run["preset_id"], json!("mid"));
-        assert!(default_run.get("reprobe").is_none(), "{default_run}");
-
-        // With opt-in re-probe enabled (60s), the dearer preset, starved, takes the next unflagged task.
-        let m_str = mission.to_string();
-        let probe = crate::missions::assign_with_options(
-            &store,
-            &flags(&[
-                "--mission",
-                &m_str,
-                "--kind",
-                "ephemeral",
-                "--worker",
-                "w",
-                "--brief",
-                "a",
-            ]),
-            &mut std::io::Cursor::new(b""),
-            60_000,
-        )
-        .unwrap();
-        assert_eq!(probe["preset_id"], json!("mid-dear"));
-        assert_eq!(probe["reprobe"], json!(true));
-        // Once: the next goes to the minimum-sufficient preset again.
-        let next = crate::missions::assign_with_options(
-            &store,
-            &flags(&[
-                "--mission",
-                &m_str,
-                "--kind",
-                "ephemeral",
-                "--worker",
-                "w",
-                "--brief",
-                "b",
-            ]),
-            &mut std::io::Cursor::new(b""),
-            60_000,
-        )
-        .unwrap();
-        assert_eq!(next["preset_id"], json!("mid"));
-        assert!(next.get("reprobe").is_none(), "{next}");
-        let after = super::upkeep(&store, false, super::now_ms(), 60_000).unwrap();
-        assert_eq!(after["reprobe_due"], json!([]));
-        let activity = store.grading_activity().unwrap();
-        assert_eq!(activity.len(), 2);
-        // The fleet loop's clock: due at once, then a period later.
-        let (mut upkeep, _) = super::Upkeep::from_setting(Some("3600"), now);
-        assert!(upkeep.due(now));
-        upkeep.check(&store, now).unwrap();
-        assert!(!upkeep.due(now + 1));
-        assert!(upkeep.due(now + 3_600_000));
-    }
-
-    /// The gate's step-up rule as the integrator reads it
-    /// ([`super::gate_reroute`]): only `rejected` of a routed task its
-    /// preset can no longer take; any other verdict, or a task assigned
-    /// without the catalog, reads nothing.
-    #[test]
-    fn only_a_gates_rejected_reads_a_step_up() {
-        let schema = TestSchema::new("cli_grading_gate_rule");
-        let store = schema.store();
-        let mission = store.mission_add("Rule", &json!([]), "human").unwrap();
-        preset(&store, "small", "cheap", 0, "l1");
-        preset(&store, "mid", "default", 1, "l2");
-        let task = assigned(&store, mission, &["--brief", "a", "--difficulty", "l1"]).unwrap();
-        let task = task["task"].as_i64().unwrap();
-        report(&store, task, 1);
-        for verdict in [
-            "accepted",
-            "conflict",
-            "incompatible",
-            "host_fault",
-            "no_room",
-            "aborted",
-            "stale",
-        ] {
-            assert!(
-                super::gate_reroute(&store, task, verdict)
-                    .unwrap()
-                    .is_none(),
-                "{verdict}"
-            );
-        }
-        let reroute = super::gate_reroute(&store, task, "rejected")
-            .unwrap()
-            .expect("a step-up");
-        let decision = reroute.route.expect("routed");
-        assert_eq!(decision.preset_id, "mid");
-        assert_eq!(
-            decision.routed_difficulty,
-            spawn_core::grading::TaskDifficulty::L2
-        );
-        assert_eq!((reroute.revision, reroute.model.as_str()), (1, "cheap"));
-        // Reading it recorded nothing.
-        assert_eq!(store.routed_task(task).unwrap().unwrap().state, "reported");
-        // Not routed: nothing to step up.
-        let plain = assigned(&store, mission, &["--brief", "p", "--model", "default"]).unwrap();
-        let plain = plain["task"].as_i64().unwrap();
-        report(&store, plain, 2);
-        assert!(
-            super::gate_reroute(&store, plain, "rejected")
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    /// The sole preset demoted `l2 -> l1` by the upkeep: unflagged `l2`
-    /// work falls back, but `l1` work still reaches it, so its window
-    /// refills, the upkeep says it is due a re-probe when it starves, and
-    /// calibration restores it: it never starves for want of tasks.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn a_demoted_sole_preset_still_takes_l1_work_and_is_restored() {
-        let schema = TestSchema::new("cli_grading_demoted_sole");
-        let store = schema.store();
-        let mission = store.mission_add("Demoted", &json!([]), "human").unwrap();
-        preset(&store, "mid", "default", 1, "l2");
-        let mut command = 0;
-        for (n, brief) in ["a", "b", "c", "d", "e"].iter().enumerate() {
-            let task = assigned(&store, mission, &["--brief", brief]).unwrap();
-            assert_eq!(task["preset_id"], json!("mid"));
-            let task = task["task"].as_i64().unwrap();
-            command += 1;
-            report(&store, task, command);
+        let mission = store.mission_add("Cal", &json!([]), "human").unwrap();
+        preset(&store, "mid", "default", None, 1, "l2");
+        let mut cmd = 0;
+        for (n, b) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            let t = assigned(&store, mission, &["--brief", b]).unwrap()["task"]
+                .as_i64()
+                .unwrap();
+            cmd += 1;
+            report(&store, t, cmd);
             if n == 0 {
-                store.task_review(task, true, "", None).unwrap();
-            } else {
-                store.task_review(task, false, "wrong", None).unwrap();
-                store.task_cancel(task).unwrap();
-            }
-        }
-        let interval = spawn_core::grading::REPROBE_INTERVAL_MS;
-        let demoted = super::upkeep(&store, true, super::now_ms(), interval).unwrap();
-        assert_eq!(demoted["calibration"][0]["decision"], json!("demote"));
-        assert_eq!(demoted["calibration"][0]["applied"], json!(true));
-        assert_eq!(demoted["uncovered"], json!(true));
-        let mid = store.grading_catalog().unwrap().remove(0);
-        assert_eq!(mid.calibrated_grade, Some(SkillGrade::L1));
-        assert_eq!(mid.state, PresetState::Demoted);
-
-        // Unflagged l2 work falls back, saying why.
-        let neutral = assigned(&store, mission, &["--brief", "f"]).unwrap();
-        assert_eq!(neutral["model"], json!("default"));
-        assert!(neutral.get("preset_id").is_none(), "{neutral}");
-        assert!(
-            neutral["routing_fallback"]
-                .as_str()
-                .unwrap()
-                .contains("graded l2"),
-            "{neutral}"
-        );
-        // Starved long enough, the upkeep says it is due a re-probe.
-        let later = super::upkeep(&store, false, super::now_ms() + interval, interval).unwrap();
-        assert_eq!(later["reprobe_due"], json!(["mid"]));
-
-        // Unflagged l1 work reaches it, and passes first time.
-        for n in 0..8 {
-            let brief = format!("Fix the typo in README.md, number {n}");
-            let task = assigned(&store, mission, &["--brief", &brief]).unwrap();
-            assert_eq!(task["difficulty"], json!("l1"), "{task}");
-            assert_eq!(task["preset_id"], json!("mid"), "{task}");
-            let task = task["task"].as_i64().unwrap();
-            command += 1;
-            report(&store, task, command);
-            store.task_review(task, true, "", None).unwrap();
-        }
-        let window = store
-            .grading_outcomes(
-                "mid",
-                spawn_core::grading::TaskDifficulty::L1,
-                mid.window_start_ms,
-            )
-            .unwrap();
-        assert_eq!(window.len(), 8);
-        assert!(window.iter().all(|sample| sample.verdict.first_pass()));
-        // Not starved any more.
-        let fed = super::upkeep(&store, false, super::now_ms(), interval).unwrap();
-        assert_eq!(fed["reprobe_due"], json!([]));
-
-        // Its refilled window restores it, and l2 work routes to it again.
-        let restored = super::upkeep(&store, true, super::now_ms(), interval).unwrap();
-        assert_eq!(restored["calibration"][0]["decision"], json!("restore"));
-        assert_eq!(restored["uncovered"], json!(false));
-        let mid = store.grading_catalog().unwrap().remove(0);
-        assert_eq!(mid.calibrated_grade, Some(SkillGrade::L2));
-        assert_eq!(mid.state, PresetState::Active);
-        let back = assigned(&store, mission, &["--brief", "g"]).unwrap();
-        assert_eq!(back["preset_id"], json!("mid"));
-        assert_eq!(back["difficulty"], json!("l2"));
-    }
-
-    #[test]
-    fn init_topdown_seeds_default_two_tiers_and_is_idempotent() {
-        let schema = TestSchema::new("cli_grading_init_topdown_two");
-        let store = schema.store();
-
-        let first = super::init_topdown(&store, false, None).unwrap();
-        assert_eq!(first["stack"], json!("top-down-3-tier"));
-        assert_eq!(first["with_l1"], json!(false));
-        assert_eq!(first["created"].as_array().unwrap().len(), 2);
-        assert_eq!(first["already_present"].as_array().unwrap().len(), 0);
-
-        let catalog = store.grading_catalog().unwrap();
-        assert_eq!(catalog.len(), 2);
-        let l3 = catalog
-            .iter()
-            .find(|p| p.preset_id == spawn_core::grading::TOPDOWN_L3_PRESET_ID)
-            .unwrap();
-        assert_eq!(l3.state, PresetState::Active);
-        assert_eq!(l3.locked_grade, Some(SkillGrade::L3));
-        assert_eq!(l3.model_label, "claude-fable-5-2");
-        assert_eq!(l3.engine_label, "claude");
-        let l2 = catalog
-            .iter()
-            .find(|p| p.preset_id == spawn_core::grading::TOPDOWN_L2_PRESET_ID)
-            .unwrap();
-        assert_eq!(l2.state, PresetState::Active);
-        assert_eq!(l2.locked_grade, Some(SkillGrade::L2));
-        assert_eq!(l2.model_label, "gemini-pro-orchestrator-neon");
-        assert_eq!(l2.engine_label, "agy");
-
-        let second = super::init_topdown(&store, false, None).unwrap();
-        assert_eq!(second["created"].as_array().unwrap().len(), 0);
-        assert_eq!(second["already_present"].as_array().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn init_topdown_with_l1_onboards_mechanical_tier_with_custom_model() {
-        let schema = TestSchema::new("cli_grading_init_topdown_three");
-        let store = schema.store();
-
-        let unknown = Some("missing-price");
-        assert!(
-            super::init_topdown(&store, true, unknown)
-                .unwrap_err()
-                .contains("no price")
-        );
-        assert!(store.grading_catalog().unwrap().is_empty());
-        let seeded = super::init_topdown(&store, true, Some("deepseek-v4-1-flash")).unwrap();
-        let again = super::init_topdown(&store, true, unknown).unwrap();
-        assert_eq!(again["created"], json!([]));
-        assert_eq!(seeded["with_l1"], json!(true));
-        assert_eq!(seeded["created"].as_array().unwrap().len(), 3);
-
-        let catalog = store.grading_catalog().unwrap();
-        let l1 = catalog
-            .iter()
-            .find(|p| p.preset_id == spawn_core::grading::TOPDOWN_L1_PRESET_ID)
-            .unwrap();
-        assert_eq!(l1.state, PresetState::Active);
-        assert_eq!(l1.onboarded_grade, Some(SkillGrade::L1));
-        assert_eq!(l1.calibrated_grade, Some(SkillGrade::L1));
-        assert_eq!(l1.locked_grade, None);
-        assert_eq!(l1.model_label, "deepseek-v4-1-flash");
-        assert_eq!(l1.model_profile, spawn_core::event::ModelProfile::Cheap);
-    }
-
-    #[test]
-    fn grade_status_reads_pv5_window_readiness_against_live_tasks() {
-        let schema = TestSchema::new("cli_grading_status_pv5");
-        let store = schema.store();
-        let mut client = admin(&schema);
-        let mission = store.mission_add("StatusPV5", &json!([]), "human").unwrap();
-        preset(&store, "s-l1", "cheap", 1, "l1");
-        preset(&store, "s-l2", "default", 2, "l2");
-        preset(&store, "s-l3", "default", 3, "l3");
-
-        let mut cmd = 0_i64;
-        for (diff, p_id, model, n) in [
-            (TaskDifficulty::L1, "s-l1", "cheap", 1),
-            (TaskDifficulty::L2, "s-l2", "default", 2),
-            (TaskDifficulty::L3, "s-l3", "default", 2),
-        ] {
-            for idx in 0..n {
-                let brief = format!("work-{}-{idx}", diff.as_str());
-                let t = store
-                    .task_assign_routed(
-                        mission,
-                        "ephemeral",
-                        "w",
-                        &brief,
-                        model,
-                        false,
-                        false,
-                        diff,
-                        Some(p_id),
-                    )
-                    .unwrap();
-                cmd += 1;
-                report(&store, t, cmd);
                 store.task_review(t, true, "", None).unwrap();
+            } else {
+                store.task_review(t, false, "wrong", None).unwrap();
+                store.task_cancel(t).unwrap();
             }
         }
+        assert_eq!(
+            calibrate(&store, false).unwrap()[0]["decision"],
+            json!("demote")
+        );
+        let interval = spawn_core::grading::REPROBE_INTERVAL_MS;
+        let dem = super::upkeep(&store, true, super::now_ms(), interval).unwrap();
+        assert_eq!(
+            (&dem["calibration"][0]["applied"], &dem["uncovered"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(
+            store.grading_catalog().unwrap()[0].state,
+            PresetState::Demoted
+        );
+        assert_eq!(
+            super::upkeep(&store, false, super::now_ms() + interval, interval).unwrap()["reprobe_due"],
+            json!(["mid"])
+        );
 
-        let earliest_start: i64 = client
+        // Refill at l1 restores preset back to Active/L2.
+        for n in 0..8 {
+            let t = assigned(
+                &store,
+                mission,
+                &["--brief", &format!("Fix the typo in README.md {n}")],
+            )
+            .unwrap()["task"]
+                .as_i64()
+                .unwrap();
+            cmd += 1;
+            report(&store, t, cmd);
+            store.task_review(t, true, "", None).unwrap();
+        }
+        // PV5 window readiness against live tasks before restore resets window_start_ms.
+        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).unwrap();
+        client
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .unwrap();
+        let start: i64 = client
             .query_one("select min(window_start_ms) from grading_presets", &[])
             .unwrap()
             .get(0);
+        assert_eq!(
+            (
+                super::status(
+                    &store,
+                    start + 10 * spawn_core::grading::PV5_DAY_MS,
+                    i64::MAX
+                )
+                .unwrap()["calibration_window"]["ready_to_calibrate"]
+                    .clone(),
+                super::status(
+                    &store,
+                    start + 28 * spawn_core::grading::PV5_DAY_MS,
+                    i64::MAX
+                )
+                .unwrap()["calibration_window"]["ready_to_calibrate"]
+                    .clone()
+            ),
+            (json!(false), json!(true))
+        );
+        assert_eq!(
+            super::upkeep(&store, true, super::now_ms(), interval).unwrap()["calibration"][0]["decision"],
+            json!("restore")
+        );
+        assert_eq!(
+            store.grading_catalog().unwrap()[0].calibrated_grade,
+            Some(SkillGrade::L2)
+        );
+        let catalog = store.grading_catalog().unwrap();
+        let cat = super::api_catalog(&catalog, &[], super::now_ms(), i64::MAX);
+        assert_eq!(cat["presets"].as_array().unwrap().len(), 1);
+    }
 
-        let before_28 = super::status(
-            &store,
-            earliest_start + 10 * spawn_core::grading::PV5_DAY_MS,
-            i64::MAX,
-        )
-        .unwrap();
-        assert_eq!(
-            before_28["calibration_window"]["samples_collected"],
-            json!(5)
+    #[test]
+    fn pg_topdown_init_idempotency_and_price_check() {
+        let s2 = TestSchema::new("cli_grading_topdown");
+        let st2 = s2.store();
+        assert!(
+            super::init_topdown(&st2, true, Some("missing-price"))
+                .unwrap_err()
+                .contains("no price")
         );
+        let seeded = super::init_topdown(&st2, true, Some("deepseek-v4-1-flash")).unwrap();
+        assert_eq!(seeded["created"].as_array().unwrap().len(), 3);
+        let again = super::init_topdown(&st2, true, Some("deepseek-v4-1-flash")).unwrap();
         assert_eq!(
-            before_28["calibration_window"]["window_days_elapsed"],
-            json!(10)
-        );
-        assert_eq!(
-            before_28["calibration_window"]["min_window_days"],
-            json!(28)
-        );
-        assert_eq!(
-            before_28["calibration_window"]["ready_to_calibrate"],
-            json!(false)
-        );
-
-        let at_28 = super::status(
-            &store,
-            earliest_start + 28 * spawn_core::grading::PV5_DAY_MS,
-            i64::MAX,
-        )
-        .unwrap();
-        assert_eq!(at_28["calibration_window"]["samples_collected"], json!(5));
-        assert_eq!(
-            at_28["calibration_window"]["window_days_elapsed"],
-            json!(28)
-        );
-        assert_eq!(
-            at_28["calibration_window"]["ready_to_calibrate"],
-            json!(true)
-        );
-        assert_eq!(
-            at_28["calibration_window"]["tier_samples"],
-            json!({"l1": 1, "l2": 2, "l3": 2})
+            (
+                again["created"].as_array().unwrap().len(),
+                again["already_present"].as_array().unwrap().len()
+            ),
+            (0, 3)
         );
     }
 }

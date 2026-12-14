@@ -1,22 +1,4 @@
-//! The transcript archive in a local directory (docs/storage.md,
-//! "Transcript archive"): `<root>/<agent>/<native>.jsonl` is copy 0 of a
-//! native session's transcript, `<root>/<agent>/<native>.<n>.jsonl` copy
-//! `n`. The Bridge's root is `<workspace root>/.transcripts`.
-//!
-//! The progress records ([`spawn_core::transcripts::ArchiveProgress`]) are
-//! beside it, not in it: `<root>-progress/<agent>/<native>.json`
-//! (`<workspace root>/.transcripts-progress`), one JSON object each,
-//! replaced whole (a temporary file renamed over it), so the archive's own
-//! files stay the transcripts' bytes alone. So are the copies' records
-//! (objective 175, [`spawn_core::transcripts::CopySource`]):
-//! `<root>-sources/<agent>/<native>.<copy>.json`, through the same writer,
-//! durably.
-//!
-//! Every file is reached from the directory above the archive (the
-//! workspace root) through [`crate::beneath`] (objective 175 R7): a link
-//! below it (`.transcripts`, an agent's directory, a copy, a record) is
-//! never followed, and a file with a second hard link is never read or
-//! written; each is an error, and nothing is copied.
+//! Local filesystem [`TranscriptArchive`] reached descriptor-safely through [`Beneath`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -30,32 +12,25 @@ use spawn_core::transcripts::{ArchiveProgress, CopySource};
 
 use crate::beneath::Beneath;
 
-/// The directory of the workspace root the archive lives in.
+/// Workspace-root subdirectory holding transcript copies.
 pub const TRANSCRIPT_DIRECTORY: &str = ".transcripts";
 
-/// Transcript archive in a directory of this host.
+/// Local transcript archive with sidecar `-progress` and `-sources` directories.
 #[derive(Debug, Clone)]
 pub struct LocalTranscriptArchive {
-    /// The directory above the archive, every file reached from it.
     below: Beneath,
-    /// The archive's own directory name (`.transcripts`).
     name: String,
 }
 
 impl LocalTranscriptArchive {
-    /// Archive under `root`, created as copies are written; its progress
-    /// records under `<root>-progress`, its copies' records under
-    /// `<root>-sources`.
+    /// Archive under `root`, with progress under `<root>-progress` and sources under `<root>-sources`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let above = root.parent().map(Path::to_path_buf).unwrap_or_default();
         Self::below(Beneath::new(above), &root)
     }
 
-    /// The loop's archive, `<workspace root>/.transcripts`, reached from
-    /// `workspace_root` as given: pinned when the loop's mask is a
-    /// stand-in's (`Beneath::pinned`), so a root swapped for a link after
-    /// the pin writes nothing through it.
+    /// Loop archive `<workspace_root>/.transcripts`, keeping any pin on `workspace_root`.
     #[must_use]
     pub fn for_loop(workspace_root: Beneath) -> Self {
         let root = workspace_root.root().join(TRANSCRIPT_DIRECTORY);
@@ -65,17 +40,15 @@ impl LocalTranscriptArchive {
     fn below(below: Beneath, root: &Path) -> Self {
         let name = root
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
+            .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         Self { below, name }
     }
 
-    /// `<name><suffix>/<agent>`, relative to the directory above.
     fn agent_dir(&self, suffix: &str, agent: &AgentId) -> PathBuf {
         PathBuf::from(format!("{}{suffix}", self.name)).join(agent.as_str())
     }
 
-    /// The file name of copy `copy` of `native` ([`plain_names`]).
     fn copy_name(agent: &AgentId, native: &str, copy: usize) -> Result<String, ArchiveError> {
         plain_names(agent, native)?;
         Ok(if copy == 0 {
@@ -85,7 +58,6 @@ impl LocalTranscriptArchive {
         })
     }
 
-    /// Copy `copy` of `native`, relative to the directory above.
     fn copy_path(
         &self,
         agent: &AgentId,
@@ -97,7 +69,6 @@ impl LocalTranscriptArchive {
             .join(Self::copy_name(agent, native, copy)?))
     }
 
-    /// Whether copy `copy` of `native` exists.
     fn made(&self, agent: &AgentId, native: &str, copy: usize) -> Result<bool, ArchiveError> {
         Ok(self
             .below
@@ -105,16 +76,31 @@ impl LocalTranscriptArchive {
             .map_err(ArchiveError)?
             .is_some())
     }
+
+    fn put_json(
+        &self,
+        suffix: &str,
+        agent: &AgentId,
+        file_name: &str,
+        mut line: String,
+        durable: bool,
+    ) -> Result<(), ArchiveError> {
+        let directory = self
+            .below
+            .make_dir(&self.agent_dir(suffix, agent))
+            .map_err(ArchiveError)?;
+        line.push('\n');
+        Beneath::replace_whole(&directory, file_name, line.as_bytes(), durable)
+            .map_err(ArchiveError)
+    }
 }
 
-/// A native id names a file, so it is held to letters, digits, `-` and `_`
-/// (Claude Code's are UUIDs), and so is the agent.
 fn plain_names(agent: &AgentId, native: &str) -> Result<(), ArchiveError> {
     let plain = |text: &str| {
         !text.is_empty()
             && text
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     };
     if !plain(native) || !plain(agent.as_str()) {
         return Err(ArchiveError(format!(
@@ -138,7 +124,7 @@ impl TranscriptArchive for LocalTranscriptArchive {
             };
             let length = file
                 .metadata()
-                .map_err(|error| failed("stat", &self.below.root().join(&path), &error))?
+                .map_err(|e| failed("stat", &self.below.root().join(&path), &e))?
                 .len();
             lengths.push(length);
         }
@@ -165,7 +151,7 @@ impl TranscriptArchive for LocalTranscriptArchive {
                 file.take(u64::try_from(limit).unwrap_or(u64::MAX))
                     .read_to_end(&mut bytes)
             })
-            .map_err(|error| failed("read", &shown, &error))?;
+            .map_err(|e| failed("read", &shown, &e))?;
         Ok(bytes)
     }
 
@@ -183,17 +169,9 @@ impl TranscriptArchive for LocalTranscriptArchive {
                 "copy {copy} of {native} would be past the next"
             )));
         }
-        let directory = self
-            .below
-            .make_dir(&self.agent_dir("", agent))
-            .map_err(ArchiveError)?;
-        let shown = self
-            .below
-            .root()
-            .join(self.agent_dir("", agent))
-            .join(&name);
-        // Only a copy's first append creates it: a refused one leaves no
-        // empty copy behind.
+        let dir_rel = self.agent_dir("", agent);
+        let directory = self.below.make_dir(&dir_rel).map_err(ArchiveError)?;
+        let shown = self.below.root().join(&dir_rel).join(&name);
         let Some((mut file, created)) =
             Beneath::open_append(&directory, &name, at == 0).map_err(ArchiveError)?
         else {
@@ -201,13 +179,10 @@ impl TranscriptArchive for LocalTranscriptArchive {
                 "copy {copy} of {native} holds 0 bytes, not {at}"
             )));
         };
-        // Two writers of one copy take turns; each checks the length under
-        // the lock, so neither writes over the other.
-        file.lock()
-            .map_err(|error| failed("lock", &shown, &error))?;
+        file.lock().map_err(|e| failed("lock", &shown, &e))?;
         let length = file
             .metadata()
-            .map_err(|error| failed("stat", &shown, &error))?
+            .map_err(|e| failed("stat", &shown, &e))?
             .len();
         if length != at {
             return Err(ArchiveError(format!(
@@ -216,8 +191,7 @@ impl TranscriptArchive for LocalTranscriptArchive {
         }
         file.write_all(bytes)
             .and_then(|()| file.sync_data())
-            .map_err(|error| failed("write", &shown, &error))?;
-        // A new file is durable once its directory is.
+            .map_err(|e| failed("write", &shown, &e))?;
         if created {
             directory.sync().map_err(ArchiveError)?;
         }
@@ -226,19 +200,13 @@ impl TranscriptArchive for LocalTranscriptArchive {
 
     fn put_progress(&self, progress: &ArchiveProgress, durable: bool) -> Result<(), ArchiveError> {
         plain_names(&progress.agent, &progress.native)?;
-        let directory = self
-            .below
-            .make_dir(&self.agent_dir("-progress", &progress.agent))
-            .map_err(ArchiveError)?;
-        let mut line = progress.to_json();
-        line.push('\n');
-        Beneath::replace_whole(
-            &directory,
+        self.put_json(
+            "-progress",
+            &progress.agent,
             &format!("{}.json", progress.native),
-            line.as_bytes(),
+            progress.to_json(),
             durable,
         )
-        .map_err(ArchiveError)
     }
 
     fn progress(&self) -> Result<Vec<ArchiveProgress>, ArchiveError> {
@@ -250,10 +218,10 @@ impl TranscriptArchive for LocalTranscriptArchive {
             }
             let directory = root.join(&agent);
             for (name, is_dir) in self.below.list(&directory).map_err(ArchiveError)? {
-                let record = Path::new(&name)
+                let is_json = Path::new(&name)
                     .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
-                if is_dir || name.starts_with('.') || !record {
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+                if is_dir || name.starts_with('.') || !is_json {
                     continue;
                 }
                 if let Some(bytes) = self
@@ -298,18 +266,12 @@ impl TranscriptArchive for LocalTranscriptArchive {
                 "no copy {copy} of {native} to record"
             )));
         }
-        let directory = self
-            .below
-            .make_dir(&self.agent_dir("-sources", agent))
-            .map_err(ArchiveError)?;
-        let mut line = source.to_json();
-        line.push('\n');
-        Beneath::replace_whole(
-            &directory,
+        self.put_json(
+            "-sources",
+            agent,
             &format!("{native}.{copy}.json"),
-            line.as_bytes(),
+            source.to_json(),
             true,
         )
-        .map_err(ArchiveError)
     }
 }

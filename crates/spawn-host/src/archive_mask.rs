@@ -1,42 +1,5 @@
-//! The transcript archive's credential mask (objective 175): built from the
-//! places the value collector gives, never from a value handed over (values
-//! may not pass through a file, a pipe or an argument, cc-astra A51).
-//!
-//! [`CollectorMask`] runs `python3 -I -B <tool>` (the installed
-//! `INSTALLED_TOOL`; `TOOL_LIMIT`) and reads its JSON: per source a
-//! path and the stamp of the descriptor the collector read it through
-//! (`size`, `mtime_ns`, `dev`, `ino`, `ctime_ns`, every field required, so an
-//! older collector's answer is refused); per value a path, a line (the file
-//! split as the collector's read() splits it: `\r\n`, a lone `\r`, `\n` and
-//! NUL) or a pointer of sorted-key and list indexes into a JSON source, a
-//! byte span, a transform (`raw`; `pct`: the span percent-decoded as
-//! Python's `urllib.parse.unquote` does, then `sub`; `short`: a short URL
-//! password's shape by its `form`, `pair`, `b64` or `word`, from `user` and
-//! `pw` places and the collector's literal `pre`/`post` text) and a name.
-//! Each source is opened here, its fstat before and after the read compared
-//! with the collector's stamp (a same-size rewrite with its mtime set back
-//! moves its ctime), and every place read from it. A source missing or
-//! unreadable, a tool that refuses or answers no JSON, a stamp that is not
-//! the file's, or a place that is not there is an error naming the path,
-//! never a value. Every rule of what is a credential stays in the
-//! collector; the values go into the [`Mask`] in memory only.
-//!
-//! The mask is kept with the stamps it was built from. Each call stats every
-//! source, every accepted-missing path (`accepted_paths`), every watched
-//! directory (`watch`, by mtime) and every probed path (`probe`, by
-//! existence), and runs the tool again when one differs, the last run is
-//! `REBUILD_AFTER` old, or the last call failed. [`ArchiveMask::current`]
-//! is true only for the mask kept now while none of these changed.
-//!
-//! A stand-in tool (`SPAWN_ARCHIVE_LOCATIONS_TOOL`) is honoured only in a
-//! gate's sandbox (`SPAWN_GATE_SANDBOX=1`, exactly), and even there not when
-//! a root it would mask for (the workspace root, the transcripts directory)
-//! is inside the account's home from the password database, unless that
-//! home is a tmpfs here ([`crate::home`]): a root is judged where its links
-//! lead. Refused, no tool runs and every mask is refused, so nothing is
-//! copied. The guarantee covers live roots inside the account's home; a
-//! launcher with root, or one that binds the live tree elsewhere, is
-//! privileged tampering, which this does not stand against.
+//! Transcript archive credential mask built in memory from the location collector's
+//! JSON places and descriptor stamps (`size`, `mtime_ns`, `dev`, `ino`, `ctime_ns`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -55,24 +18,14 @@ use spawn_core::transcripts::ARCHIVE_MARKER;
 
 use crate::home::Home;
 
-/// The default directory where the lead installs redaction helpers.
 const INSTALLED_DIR: &str = "/usr/local/lib/spawn/redact";
-
-/// The value collector's location tool, installed by the lead.
-/// Inline loader invoked only when `secret-values.py` is present without `emit-locations.py`.
 const COLLECTOR_LOADER: &str = "import importlib.util, json, os, sys\n\
 spec = importlib.util.spec_from_file_location('secret_values', sys.argv[1])\n\
 mod = importlib.util.module_from_spec(spec)\n\
 spec.loader.exec_module(mod)\n\
 print(json.dumps(mod.locate(os.path.expanduser('~'))))\n";
-
-/// How long one run of the tool may take.
 const TOOL_LIMIT: Duration = Duration::from_secs(30);
-
-/// How old a kept mask may be before an archive attempt builds it again.
 const REBUILD_AFTER: Duration = Duration::from_mins(10);
-
-/// Why a named stand-in is refused outside a gate's sandbox.
 const SANDBOX_ONLY: &str = "SPAWN_ARCHIVE_LOCATIONS_TOOL is honoured only in a gate's \
     sandbox (SPAWN_GATE_SANDBOX=1): no location tool is run";
 
@@ -86,14 +39,10 @@ pub struct StandIn {
 }
 
 impl StandIn {
-    /// The loop's one line saying it (R6).
+    /// The loop's warning line when a stand-in location tool is active.
     #[must_use]
     pub fn said(&self) -> String {
-        let roots: Vec<String> = self
-            .roots
-            .iter()
-            .map(|root| root.display().to_string())
-            .collect();
+        let roots: Vec<String> = self.roots.iter().map(|r| r.display().to_string()).collect();
         format!(
             "spawn: WARNING: the transcript archive is masked by the stand-in location tool {} \
              (SPAWN_GATE_SANDBOX=1), not the installed collector, for the roots {}",
@@ -103,7 +52,6 @@ impl StandIn {
     }
 }
 
-/// A source's stamp: the five fields of the descriptor it was read through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     size: u64,
@@ -113,36 +61,32 @@ struct Stamp {
     ctime_ns: i128,
 }
 
+fn ns(sec: i64, nsec: i64) -> i128 {
+    i128::from(sec) * 1_000_000_000 + i128::from(nsec)
+}
+
 impl Stamp {
-    fn of(metadata: &std::fs::Metadata) -> Self {
+    fn of(m: &std::fs::Metadata) -> Self {
         Self {
-            size: metadata.len(),
-            mtime_ns: i128::from(metadata.mtime()) * 1_000_000_000
-                + i128::from(metadata.mtime_nsec()),
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            ctime_ns: i128::from(metadata.ctime()) * 1_000_000_000
-                + i128::from(metadata.ctime_nsec()),
+            size: m.len(),
+            mtime_ns: ns(m.mtime(), m.mtime_nsec()),
+            dev: m.dev(),
+            ino: m.ino(),
+            ctime_ns: ns(m.ctime(), m.ctime_nsec()),
         }
     }
 
     fn from_json(source: &Value) -> Option<Self> {
-        let number = |name: &str| source.get(name).and_then(Value::as_i64).map(i128::from);
         Some(Self {
             size: source.get("size")?.as_u64()?,
-            mtime_ns: number("mtime_ns")?,
+            mtime_ns: i128::from(source.get("mtime_ns")?.as_i64()?),
             dev: source.get("dev")?.as_u64()?,
             ino: source.get("ino")?.as_u64()?,
-            ctime_ns: number("ctime_ns")?,
+            ctime_ns: i128::from(source.get("ctime_ns")?.as_i64()?),
         })
     }
 }
 
-fn mtime_ns(metadata: &std::fs::Metadata) -> i128 {
-    i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec())
-}
-
-/// What a kept mask was built from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Stamps {
     sources: Vec<(PathBuf, Stamp)>,
@@ -152,37 +96,27 @@ struct Stamps {
 }
 
 impl Stamps {
-    /// Whether anything it was built from changed: a source's stamp (by
-    /// stat), an accepted path that exists, a watched directory's mtime, a
-    /// probed path's existence.
     fn changed(&self) -> bool {
-        self.sources.iter().any(|(path, stamp)| {
-            std::fs::metadata(path).map_or(true, |metadata| Stamp::of(&metadata) != *stamp)
-        }) || self
-            .accepted
+        self.sources
             .iter()
-            .any(|path| path.symlink_metadata().is_ok())
-            || self.watch.iter().any(|(path, mtime)| {
-                std::fs::metadata(path)
+            .any(|(p, s)| std::fs::metadata(p).map_or(true, |m| Stamp::of(&m) != *s))
+            || self.accepted.iter().any(|p| p.symlink_metadata().is_ok())
+            || self.watch.iter().any(|(p, t)| {
+                std::fs::metadata(p)
                     .ok()
-                    .map(|metadata| mtime_ns(&metadata))
-                    != *mtime
+                    .map(|m| ns(m.mtime(), m.mtime_nsec()))
+                    != *t
             })
-            || self
-                .probe
-                .iter()
-                .any(|(path, exists)| path.exists() != *exists)
+            || self.probe.iter().any(|(p, ex)| p.exists() != *ex)
     }
 }
 
-/// The mask kept, with what it was built from and when.
 struct Kept {
     mask: Arc<Mask>,
     stamps: Stamps,
     built: Instant,
 }
 
-/// Which tool runs, or why none does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tool {
     Run(PathBuf),
@@ -190,19 +124,13 @@ enum Tool {
     Refused(String),
 }
 
-fn current_exe_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-}
-
 fn resolve_installed_tool(installed_dir: &Path, exe_dir: Option<&Path>) -> Tool {
-    for candidate_dir in std::iter::once(installed_dir).chain(exe_dir) {
-        let emitter = candidate_dir.join("emit-locations.py");
+    for dir in std::iter::once(installed_dir).chain(exe_dir) {
+        let emitter = dir.join("emit-locations.py");
         if emitter.is_file() {
             return Tool::Run(emitter);
         }
-        let collector = candidate_dir.join("secret-values.py");
+        let collector = dir.join("secret-values.py");
         if collector.is_file() {
             return Tool::Collector(collector);
         }
@@ -219,76 +147,49 @@ pub struct CollectorMaskConfig {
     pub sandbox: Option<String>,
 }
 
-/// The credential mask the value collector's places give (module docs).
+/// The credential mask built from the value collector's reported locations.
 pub struct CollectorMask {
     tool: Tool,
     kept: Mutex<Option<Kept>>,
 }
 
 impl CollectorMask {
-    /// The loop's mask, for `roots` (the workspace root and the transcripts
-    /// directory), configured explicitly from [`CollectorMaskConfig`]: the
-    /// stand-in it accepted, if one, to be said and its roots pinned.
+    /// Build a mask for `roots` configured explicitly from [`CollectorMaskConfig`].
     #[must_use]
     pub fn from_config(roots: &[PathBuf], config: &CollectorMaskConfig) -> (Self, Option<StandIn>) {
-        Self::configured(
-            config.tool.clone(),
-            config.sandbox.as_deref(),
-            roots,
-            &Home::of_account(),
-        )
-    }
-
-    /// The mask as `tool` (`SPAWN_ARCHIVE_LOCATIONS_TOOL`) and `sandbox`
-    /// (`SPAWN_GATE_SANDBOX`) configure it, for `roots`, against `home`.
-    #[must_use]
-    fn configured(
-        tool: Option<PathBuf>,
-        sandbox: Option<&str>,
-        roots: &[PathBuf],
-        home: &Home,
-    ) -> (Self, Option<StandIn>) {
-        Self::configured_with_dirs(
-            tool,
-            sandbox,
-            roots,
-            home,
-            Path::new(INSTALLED_DIR),
-            current_exe_dir().as_deref(),
-        )
-    }
-
-    /// Like [`Self::configured`], with explicit `installed_dir` and `exe_dir`
-    /// fallback search roots.
-    #[must_use]
-    fn configured_with_dirs(
-        tool: Option<PathBuf>,
-        sandbox: Option<&str>,
-        roots: &[PathBuf],
-        home: &Home,
-        installed_dir: &Path,
-        exe_dir: Option<&Path>,
-    ) -> (Self, Option<StandIn>) {
-        let Some(tool) = tool else {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(Path::to_path_buf));
+        let Some(tool) = config.tool.clone() else {
             return (
                 Self {
-                    tool: resolve_installed_tool(installed_dir, exe_dir),
+                    tool: resolve_installed_tool(Path::new(INSTALLED_DIR), exe_dir.as_deref()),
                     kept: Mutex::new(None),
                 },
                 None,
             );
         };
-        if sandbox != Some("1") {
-            return (Self::refused(SANDBOX_ONLY.to_string()), None);
+        if config.sandbox.as_deref() != Some("1") {
+            return (
+                Self {
+                    tool: Tool::Refused(SANDBOX_ONLY.to_string()),
+                    kept: Mutex::new(None),
+                },
+                None,
+            );
         }
+        let home = Home::of_account();
         for root in roots {
             if let Some(why) = home.refuses(&judged(root), root) {
                 return (
-                    Self::refused(format!(
-                        "SPAWN_ARCHIVE_LOCATIONS_TOOL is refused for this loop: {why}; a \
-                         stand-in serves only roots outside the account's home (or a tmpfs \
-                         home, a gate's sandbox): no location tool is run"
-                    )),
+                    Self {
+                        tool: Tool::Refused(format!(
+                            "SPAWN_ARCHIVE_LOCATIONS_TOOL is refused for this loop: {why}; a \
+                             stand-in serves only roots outside the account's home (or a tmpfs \
+                             home, a gate's sandbox): no location tool is run"
+                        )),
+                        kept: Mutex::new(None),
+                    },
                     None,
                 );
             }
@@ -297,29 +198,20 @@ impl CollectorMask {
             tool: tool.clone(),
             roots: roots.to_vec(),
         };
-        (Self::with_tool(tool), Some(stand_in))
+        (
+            Self {
+                tool: Tool::Run(tool),
+                kept: Mutex::new(None),
+            },
+            Some(stand_in),
+        )
     }
 
-    /// The mask `tool`'s places give.
-    #[must_use]
-    fn with_tool(tool: PathBuf) -> Self {
-        Self {
-            tool: Tool::Run(tool),
-            kept: Mutex::new(None),
-        }
-    }
-
-    /// Verifies that the configured location tool is permitted, exists as a
-    /// regular file, and parses cleanly under `python3 -I -B`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a diagnostic message when a stand-in was refused, the tool script
-    /// is missing, or `python3` cannot parse the script.
+    /// Verify the configured location tool is permitted, exists, and parses under `python3 -I -B`.
     pub fn preflight(&self) -> Result<(), String> {
         let path = match &self.tool {
             Tool::Refused(why) => return Err(why.clone()),
-            Tool::Run(path) | Tool::Collector(path) => path,
+            Tool::Run(p) | Tool::Collector(p) => p,
         };
         if !path.is_file() {
             return Err(format!(
@@ -339,9 +231,9 @@ impl CollectorMask {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|error| {
+            .map_err(|err| {
                 format!(
-                    "archive mask preflight could not run python3 on {}: {error}",
+                    "archive mask preflight could not run python3 on {}: {err}",
                     path.display()
                 )
             })?;
@@ -354,21 +246,12 @@ impl CollectorMask {
         Ok(())
     }
 
-    /// A mask that is never had, saying `why`.
-    fn refused(why: String) -> Self {
-        Self {
-            tool: Tool::Refused(why),
-            kept: Mutex::new(None),
-        }
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Kept>> {
         self.kept
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether `kept` may be used now.
     fn fresh(kept: &Kept) -> bool {
         kept.built.elapsed() < REBUILD_AFTER && !kept.stamps.changed()
     }
@@ -385,10 +268,8 @@ impl ArchiveMask for CollectorMask {
         {
             return Ok(held.mask.clone());
         }
-        // Stale, never built, or the last call failed: built again.
         *kept = None;
-        let answer = run(&self.tool)?;
-        let (values, stamps) = build(&answer)?;
+        let (values, stamps) = build(&run(&self.tool)?)?;
         let mask = Arc::new(Mask::new(&values, ARCHIVE_MARKER));
         *kept = Some(Kept {
             mask: mask.clone(),
@@ -401,15 +282,11 @@ impl ArchiveMask for CollectorMask {
     fn current(&self, mask: &Arc<Mask>) -> bool {
         self.lock()
             .as_ref()
-            .is_some_and(|kept| Arc::ptr_eq(&kept.mask, mask) && Self::fresh(kept))
+            .is_some_and(|k| Arc::ptr_eq(&k.mask, mask) && Self::fresh(k))
     }
 }
 
-/// The loop's roots as its files are reached ([`crate::beneath`]): the
-/// workspace root, which the archive is reached from, and with a stand-in
-/// the engines' projects root too, both pinned; with the installed tool
-/// the workspace root is walked unpinned and the projects root is read as
-/// before (the user's own links are theirs).
+/// Loop roots reached through [`crate::beneath::Beneath`], pinned when using a stand-in tool.
 pub struct LoopRoots {
     /// Root covering agent workspaces (`<workspace root>`), pinned when using a stand-in.
     pub workspace: crate::beneath::Beneath,
@@ -417,12 +294,7 @@ pub struct LoopRoots {
     pub projects: Option<crate::beneath::Beneath>,
 }
 
-/// [`LoopRoots`] for `stand_in` (the one `CollectorMask::configured`
-/// accepted, if any).
-///
-/// # Errors
-///
-/// Why a stand-in's root may not be pinned: paths only.
+/// Resolve [`LoopRoots`] for `stand_in` (pinned when a stand-in is active).
 pub fn loop_roots(
     stand_in: Option<&StandIn>,
     workspace_root: &Path,
@@ -442,11 +314,8 @@ pub fn loop_roots(
     }
 }
 
-/// `root` where its links lead: its deepest existing directory resolved,
-/// the rest of it as written.
 fn judged(root: &Path) -> PathBuf {
-    let mut base = root.to_path_buf();
-    let mut rest = Vec::new();
+    let (mut base, mut rest) = (root.to_path_buf(), Vec::new());
     while !base.exists() {
         let (Some(parent), Some(name)) = (base.parent(), base.file_name()) else {
             break;
@@ -454,27 +323,24 @@ fn judged(root: &Path) -> PathBuf {
         rest.push(name.to_os_string());
         base = parent.to_path_buf();
     }
-    let mut judged = std::fs::canonicalize(&base).unwrap_or(base);
+    let mut out = std::fs::canonicalize(&base).unwrap_or(base);
     for name in rest.iter().rev() {
-        judged.push(name);
+        out.push(name);
     }
-    judged
+    out
 }
 
-/// The tool's answer: `python3 -I -B <tool>` (or inline loader calling
-/// `secret-values.py::locate`), no stdin, bounded by [`TOOL_LIMIT`].
-/// Its stderr is never shown (only how it ended).
 fn run(tool: &Tool) -> Result<Value, String> {
     let mut cmd = Command::new("python3");
-    cmd.arg("-I").arg("-B");
+    cmd.args(["-I", "-B"]);
     let shown = match tool {
-        Tool::Run(path) => {
-            cmd.arg(path);
-            path.display().to_string()
+        Tool::Run(p) => {
+            cmd.arg(p);
+            p.display().to_string()
         }
-        Tool::Collector(path) => {
-            cmd.arg("-c").arg(COLLECTOR_LOADER).arg(path);
-            path.display().to_string()
+        Tool::Collector(p) => {
+            cmd.arg("-c").arg(COLLECTOR_LOADER).arg(p);
+            p.display().to_string()
         }
         Tool::Refused(why) => return Err(why.clone()),
     };
@@ -483,20 +349,20 @@ fn run(tool: &Tool) -> Result<Value, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("the location tool {shown} could not be run: {error}"))?;
+        .map_err(|e| format!("the location tool {shown} could not be run: {e}"))?;
     let mut stdout = child.stdout.take();
-    let (send, answer) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(stdout) = stdout.as_mut() {
-            let _ = stdout.read_to_end(&mut bytes);
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.read_to_end(&mut bytes);
         }
-        let _ = send.send(bytes);
+        let _ = tx.send(bytes);
     });
     let deadline = Instant::now() + TOOL_LIMIT;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(s)) => break s,
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -506,10 +372,10 @@ fn run(tool: &Tool) -> Result<Value, String> {
                 ));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(error) => return Err(format!("the location tool {shown}: {error}")),
+            Err(e) => return Err(format!("the location tool {shown}: {e}")),
         }
     };
-    let bytes = answer
+    let bytes = rx
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|_| format!("the location tool {shown}'s answer did not end in time"))?;
     if !status.success() {
@@ -519,7 +385,6 @@ fn run(tool: &Tool) -> Result<Value, String> {
         .map_err(|_| format!("the location tool {shown} answered no JSON"))
 }
 
-/// The strings of the answer's list `name`, as paths.
 fn paths(answer: &Value, name: &str) -> Vec<PathBuf> {
     answer[name]
         .as_array()
@@ -530,24 +395,22 @@ fn paths(answer: &Value, name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Named values, `(name, value)`.
 type Values = Vec<(String, Vec<u8>)>;
 
-/// The values the answer places and the stamps the mask is kept with.
 fn build(answer: &Value) -> Result<(Values, Stamps), String> {
     if !answer.is_object() || !answer["sources"].is_array() || !answer["entries"].is_array() {
         return Err("the location tool's answer is not {sources, entries, ...}".to_string());
     }
-    if let Some(path) = paths(answer, "unreadable").first() {
+    if let Some(p) = paths(answer, "unreadable").first() {
         return Err(format!(
             "the location tool could not read {}: nothing is copied until it can",
-            path.display()
+            p.display()
         ));
     }
-    if let Some(path) = paths(answer, "missing").first() {
+    if let Some(p) = paths(answer, "missing").first() {
         return Err(format!(
             "{} is missing (the location tool expects it): nothing is copied until it is there",
-            path.display()
+            p.display()
         ));
     }
     let mut stamps = Stamps::default();
@@ -563,48 +426,49 @@ fn build(answer: &Value) -> Result<(Values, Stamps), String> {
         stamps.sources.push((path, stamp));
     }
     stamps.accepted = paths(answer, "accepted_paths");
-    if let Some(relative) = stamps.accepted.iter().find(|path| !path.is_absolute()) {
+    if let Some(rel) = stamps.accepted.iter().find(|p| !p.is_absolute()) {
         return Err(format!(
             "the location tool's accepted path {} is not absolute",
-            relative.display()
+            rel.display()
         ));
     }
-    for watched in answer["watch"].as_array().into_iter().flatten() {
-        let path = PathBuf::from(watched["path"].as_str().unwrap_or_default());
-        let mtime = watched["mtime_ns"].as_i64().map(i128::from);
-        stamps.watch.push((path, mtime));
+    for w in answer["watch"].as_array().into_iter().flatten() {
+        stamps.watch.push((
+            PathBuf::from(w["path"].as_str().unwrap_or_default()),
+            w["mtime_ns"].as_i64().map(i128::from),
+        ));
     }
-    for probed in answer["probe"].as_array().into_iter().flatten() {
-        let path = PathBuf::from(probed["path"].as_str().unwrap_or_default());
-        stamps
-            .probe
-            .push((path, probed["exists"].as_bool().unwrap_or(false)));
+    for p in answer["probe"].as_array().into_iter().flatten() {
+        stamps.probe.push((
+            PathBuf::from(p["path"].as_str().unwrap_or_default()),
+            p["exists"].as_bool().unwrap_or(false),
+        ));
     }
     let mut read: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut values = Vec::new();
     for entry in answer["entries"].as_array().into_iter().flatten() {
         let path = PathBuf::from(entry["path"].as_str().unwrap_or_default());
-        let bytes = if let Some((_, bytes)) = read.iter().find(|(at, _)| *at == path) {
-            bytes.clone()
+        let bytes = if let Some((_, b)) = read.iter().find(|(at, _)| *at == path) {
+            b.clone()
         } else {
             let stamp = stamps
                 .sources
                 .iter()
                 .find(|(at, _)| *at == path)
-                .map(|(_, stamp)| *stamp)
+                .map(|(_, s)| *s)
                 .ok_or_else(|| {
                     format!(
                         "the location tool places a value in {} but gives no stamp of it",
                         path.display()
                     )
                 })?;
-            let bytes = read_stamped(&path, stamp)?;
-            read.push((path.clone(), bytes.clone()));
-            bytes
+            let b = read_stamped(&path, stamp)?;
+            read.push((path.clone(), b.clone()));
+            b
         };
         let name = entry["name"]
             .as_str()
-            .filter(|name| !name.is_empty())
+            .filter(|n| !n.is_empty())
             .ok_or_else(|| format!("a place in {} has no name", path.display()))?;
         let text = place_text(&bytes, entry, &path)?;
         values.push((name.to_string(), value_at(&text, entry, &path)?));
@@ -612,72 +476,57 @@ fn build(answer: &Value) -> Result<(Values, Stamps), String> {
     Ok((values, stamps))
 }
 
-/// The file at `path`, read through a descriptor whose stamp before and
-/// after the read is `stamp`.
 fn read_stamped(path: &Path, stamp: Stamp) -> Result<Vec<u8>, String> {
     let shown = path.display();
-    let not_it = || {
-        format!(
-            "{shown} is not the file the location tool read (its size, mtime, device, inode or \
-             ctime differs): the mask is built again"
-        )
+    let verify = |file: &std::fs::File| -> Result<(), String> {
+        let meta = file.metadata().map_err(|e| format!("stat {shown}: {e}"))?;
+        if Stamp::of(&meta) != stamp {
+            return Err(format!(
+                "{shown} is not the file the location tool read (its size, mtime, device, inode or \
+                 ctime differs): the mask is built again"
+            ));
+        }
+        Ok(())
     };
     let mut file =
-        std::fs::File::open(path).map_err(|error| format!("{shown}: cannot be read: {error}"))?;
-    let before = file
-        .metadata()
-        .map_err(|error| format!("stat {shown}: {error}"))?;
-    if Stamp::of(&before) != stamp {
-        return Err(not_it());
-    }
+        std::fs::File::open(path).map_err(|e| format!("{shown}: cannot be read: {e}"))?;
+    verify(&file)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
-        .map_err(|error| format!("{shown}: cannot be read: {error}"))?;
-    let after = file
-        .metadata()
-        .map_err(|error| format!("stat {shown}: {error}"))?;
-    if Stamp::of(&after) != stamp {
-        return Err(not_it());
-    }
+        .map_err(|e| format!("{shown}: cannot be read: {e}"))?;
+    verify(&file)?;
     Ok(bytes)
 }
 
-/// `bytes` split as the collector's read() splits a file: at `\r\n`, a
-/// lone `\r`, `\n` and NUL.
-#[must_use]
 fn lines(bytes: &[u8]) -> Vec<&[u8]> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut at = 0;
+    let (mut out, mut start, mut at) = (Vec::new(), 0, 0);
     while at < bytes.len() {
         match bytes[at] {
             b'\r' if bytes.get(at + 1) == Some(&b'\n') => {
-                lines.push(&bytes[start..at]);
+                out.push(&bytes[start..at]);
                 at += 2;
                 start = at;
             }
             b'\r' | b'\n' | 0 => {
-                lines.push(&bytes[start..at]);
+                out.push(&bytes[start..at]);
                 at += 1;
                 start = at;
             }
             _ => at += 1,
         }
     }
-    lines.push(&bytes[start..]);
-    lines
+    out.push(&bytes[start..]);
+    out
 }
 
-/// The text a place's span is in: its line, or the JSON leaf its pointer
-/// names (object keys in sorted order, list indexes).
 fn place_text(bytes: &[u8], entry: &Value, path: &Path) -> Result<Vec<u8>, String> {
     let shown = path.display();
     if let Some(number) = entry["line"].as_u64() {
         let all = lines(bytes);
         return usize::try_from(number)
             .ok()
-            .and_then(|number| all.get(number))
-            .map(|line| line.to_vec())
+            .and_then(|n| all.get(n))
+            .map(|l| l.to_vec())
             .ok_or_else(|| format!("{shown} has no line {number} that the location tool places"));
     }
     let Some(pointer) = entry["ptr"].as_array() else {
@@ -685,58 +534,56 @@ fn place_text(bytes: &[u8], entry: &Value, path: &Path) -> Result<Vec<u8>, Strin
             "a place in {shown} names neither a line nor a pointer"
         ));
     };
-    let document: Value = serde_json::from_slice(bytes)
+    let doc: Value = serde_json::from_slice(bytes)
         .map_err(|_| format!("{shown} is not the JSON the location tool read"))?;
-    let mut at = &document;
+    let mut at = &doc;
     for step in pointer {
-        let index = step
+        let idx = step
             .as_u64()
-            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|i| usize::try_from(i).ok())
             .ok_or_else(|| format!("a pointer into {shown} is not indexes"))?;
         at = match at {
             Value::Object(map) => {
                 let mut keys: Vec<&String> = map.keys().collect();
                 keys.sort();
-                keys.get(index).and_then(|key| map.get(*key))
+                keys.get(idx).and_then(|k| map.get(*k))
             }
-            Value::Array(items) => items.get(index),
+            Value::Array(items) => items.get(idx),
             _ => None,
         }
         .ok_or_else(|| format!("{shown} has no place at the pointer the location tool gives"))?;
     }
     at.as_str()
-        .map(|leaf| leaf.as_bytes().to_vec())
+        .map(|s| s.as_bytes().to_vec())
         .ok_or_else(|| format!("the leaf the location tool places in {shown} is not a string"))
 }
 
-/// `text[span]`, the span `[start, end]` in `place`.
 fn span<'a>(text: &'a [u8], place: &Value, path: &Path) -> Result<&'a [u8], String> {
     let bounds = place["span"]
         .as_array()
-        .filter(|bounds| bounds.len() == 2)
-        .and_then(|bounds| Some((bounds[0].as_u64()?, bounds[1].as_u64()?)))
-        .and_then(|(start, end)| Some((usize::try_from(start).ok()?, usize::try_from(end).ok()?)))
+        .filter(|b| b.len() == 2)
+        .and_then(|b| {
+            Some((
+                usize::try_from(b[0].as_u64()?).ok()?,
+                usize::try_from(b[1].as_u64()?).ok()?,
+            ))
+        })
         .ok_or_else(|| format!("a place in {} has no span", path.display()))?;
     text.get(bounds.0..bounds.1)
         .ok_or_else(|| format!("a place in {} runs past its text", path.display()))
 }
 
-/// `text` percent-decoded as Python's `urllib.parse.unquote` does: each
-/// `%XX` of two hex digits a byte, anything else as it is, the result read
-/// as UTF-8 with each invalid sequence replaced.
-#[must_use]
 fn unquote(text: &[u8]) -> Vec<u8> {
-    let hex = |byte: u8| char::from(byte).to_digit(16);
-    let mut out = Vec::with_capacity(text.len());
-    let mut at = 0;
+    let hex = |b: u8| char::from(b).to_digit(16);
+    let (mut out, mut at) = (Vec::with_capacity(text.len()), 0);
     while at < text.len() {
         if text[at] == b'%'
-            && let (Some(high), Some(low)) = (
+            && let (Some(hi), Some(lo)) = (
                 text.get(at + 1).copied().and_then(hex),
                 text.get(at + 2).copied().and_then(hex),
             )
         {
-            out.push(u8::try_from(high * 16 + low).unwrap_or(0));
+            out.push(u8::try_from(hi * 16 + lo).unwrap_or(0));
             at += 3;
         } else {
             out.push(text[at]);
@@ -746,8 +593,6 @@ fn unquote(text: &[u8]) -> Vec<u8> {
     String::from_utf8_lossy(&out).into_owned().into_bytes()
 }
 
-/// The value one place gives: raw, percent-decoded, or a short password's
-/// shape.
 fn value_at(text: &[u8], place: &Value, path: &Path) -> Result<Vec<u8>, String> {
     let shown = path.display();
     match place["t"].as_str().unwrap_or("raw") {
@@ -756,8 +601,7 @@ fn value_at(text: &[u8], place: &Value, path: &Path) -> Result<Vec<u8>, String> 
             let decoded = unquote(span(text, place, path)?);
             match place.get("sub") {
                 Some(sub) if !sub.is_null() => {
-                    let inner = serde_json::json!({"span": sub});
-                    Ok(span(&decoded, &inner, path)?.to_vec())
+                    Ok(span(&decoded, &serde_json::json!({"span": sub}), path)?.to_vec())
                 }
                 _ => Ok(decoded),
             }
@@ -786,7 +630,6 @@ fn value_at(text: &[u8], place: &Value, path: &Path) -> Result<Vec<u8>, String> 
     }
 }
 
-/// `bytes` in standard base64, padded.
 fn base64(bytes: &[u8]) -> Vec<u8> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = Vec::new();
@@ -798,11 +641,11 @@ fn base64(bytes: &[u8]) -> Vec<u8> {
         ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]);
+            out.push(if i <= chunk.len() {
+                ALPHABET[((n >> (18 - 6 * i)) & 0x3f) as usize]
             } else {
-                out.push(b'=');
-            }
+                b'='
+            });
         }
     }
     out

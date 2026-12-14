@@ -1,19 +1,51 @@
 //! Canonical Merkle `Tree` (`spawn-tree-v1`), `Snapshot` (`spawn-snapshot-v1`),
-//! and in-memory persistent `O(|diff| + depth)` tree editor (`D6 Phase 0`).
+//! and persistent `O(|diff| + depth)` tree editor.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
 
 use crate::chunker::CHUNK_MAX;
-use crate::{CasError, Digest, NS_TREE, OnDamage, Store, sha256_of};
+use crate::{CasError, Digest, NS_TREE, OnDamage, Store, WriteBarrier, sha256_of};
 
-/// Magic header for `spawn-tree-v1` canonical tree objects.
 pub(crate) const TREE_MAGIC: &[u8] = b"spawn-tree-v1\n";
-
-/// Magic header for `spawn-snapshot-v1` canonical commit-envelope objects.
 pub(crate) const SNAPSHOT_MAGIC: &[u8] = b"spawn-snapshot-v1\n";
-
 const GIT_OID_SHA1_LEN: u64 = 20;
 const GIT_OID_SHA256_LEN: u64 = 32;
+
+pub(crate) fn read_fixed<const N: usize>(
+    bytes: &[u8],
+    pos: &mut usize,
+    err: &'static str,
+) -> Result<[u8; N], CasError> {
+    let slice = bytes.get(*pos..*pos + N).ok_or(CasError::BadFormat(err))?;
+    *pos += N;
+    slice.try_into().map_err(|_| CasError::BadFormat(err))
+}
+
+pub(crate) fn parse_strict_usize(bytes: &[u8]) -> Option<usize> {
+    if bytes == b"0" {
+        return Some(0);
+    }
+    if bytes.is_empty() || !matches!(bytes[0], b'1'..=b'9') || !bytes.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse::<usize>().ok()
+}
+
+pub(crate) fn read_line<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    err: &'static str,
+) -> Result<&'a [u8], CasError> {
+    let rest = bytes.get(*pos..).unwrap_or(&[]);
+    let end = rest
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or(CasError::BadFormat(err))?;
+    *pos += end + 1;
+    Ok(&rest[..end])
+}
 
 /// Entry kind inside a canonical `spawn-tree-v1` node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -22,11 +54,11 @@ pub enum TreeEntryKind {
     File,
     /// Regular executable file (`x`, Git mode `100755`).
     Executable,
-    /// Symbolic link (`l`, Git mode `120000`, `id = sha256(target_bytes)`).
+    /// Symbolic link (`l`, Git mode `120000`).
     Symlink,
-    /// Non-empty subdirectory (`d`, Git mode `40000`, `id = child tree sha256`, `size = 0`).
+    /// Non-empty subdirectory (`d`, Git mode `40000`).
     Dir,
-    /// Submodule gitlink (`g`, Git mode `160000`, left-aligned zero-padded commit OID, `size = oid len`).
+    /// Submodule gitlink (`g`, Git mode `160000`).
     Gitlink,
 }
 
@@ -69,48 +101,41 @@ pub struct TreeEntry {
 }
 
 impl TreeEntry {
-    /// Construct a regular file entry (`100644`).
-    pub fn file(name: impl Into<Vec<u8>>, digest: &Digest, size: u64) -> Self {
+    fn from_digest(
+        kind: TreeEntryKind,
+        name: impl Into<Vec<u8>>,
+        digest: &Digest,
+        size: u64,
+    ) -> Self {
         Self {
-            kind: TreeEntryKind::File,
+            kind,
             name: name.into(),
             id: digest.as_bytes(),
             size,
         }
+    }
+
+    /// Construct a regular file entry (`100644`).
+    pub fn file(name: impl Into<Vec<u8>>, digest: &Digest, size: u64) -> Self {
+        Self::from_digest(TreeEntryKind::File, name, digest, size)
     }
 
     /// Construct an executable file entry (`100755`).
     pub fn executable(name: impl Into<Vec<u8>>, digest: &Digest, size: u64) -> Self {
-        Self {
-            kind: TreeEntryKind::Executable,
-            name: name.into(),
-            id: digest.as_bytes(),
-            size,
-        }
+        Self::from_digest(TreeEntryKind::Executable, name, digest, size)
     }
 
-    /// Construct a symlink entry (`120000`, `size` = target bytes length).
+    /// Construct a symlink entry (`120000`).
     pub fn symlink(name: impl Into<Vec<u8>>, target_digest: &Digest, target_len: u64) -> Self {
-        Self {
-            kind: TreeEntryKind::Symlink,
-            name: name.into(),
-            id: target_digest.as_bytes(),
-            size: target_len,
-        }
+        Self::from_digest(TreeEntryKind::Symlink, name, target_digest, target_len)
     }
 
     /// Construct a non-empty directory entry (`40000`, `size = 0`).
     pub fn dir(name: impl Into<Vec<u8>>, tree_digest: &Digest) -> Self {
-        Self {
-            kind: TreeEntryKind::Dir,
-            name: name.into(),
-            id: tree_digest.as_bytes(),
-            size: 0,
-        }
+        Self::from_digest(TreeEntryKind::Dir, name, tree_digest, 0)
     }
 
-    /// Construct a gitlink submodule entry (`160000`), accepting 20-byte (SHA-1)
-    /// or 32-byte (SHA-256) raw commit OIDs.
+    /// Construct a gitlink submodule entry (`160000`, 20-byte or 32-byte raw OID).
     pub fn gitlink(name: impl Into<Vec<u8>>, oid: &[u8]) -> Result<Self, CasError> {
         if oid.len() != 20 && oid.len() != 32 {
             return Err(CasError::BadFormat("gitlink oid must be 20 or 32 bytes"));
@@ -125,51 +150,44 @@ impl TreeEntry {
         })
     }
 
-    /// Return the SHA-256 CAS digest if this entry is `File`, `Executable`, `Symlink`, or `Dir`.
+    /// Return the SHA-256 CAS digest for non-gitlink entries.
     pub fn digest(&self) -> Option<Digest> {
-        match self.kind {
-            TreeEntryKind::Gitlink => None,
-            TreeEntryKind::File
-            | TreeEntryKind::Executable
-            | TreeEntryKind::Symlink
-            | TreeEntryKind::Dir => Some(Digest::from_raw_sha256(self.id)),
-        }
+        (self.kind != TreeEntryKind::Gitlink).then(|| Digest::from_raw_sha256(self.id))
     }
 
-    /// Return raw commit OID slice if this entry is a `Gitlink`.
+    /// Return raw commit OID slice for a `Gitlink` entry.
     pub fn gitlink_oid(&self) -> Option<&[u8]> {
-        if self.kind != TreeEntryKind::Gitlink {
-            return None;
-        }
-        let len = usize::try_from(self.size).ok()?;
-        self.id.get(..len)
+        (self.kind == TreeEntryKind::Gitlink)
+            .then(|| {
+                usize::try_from(self.size)
+                    .ok()
+                    .and_then(|n| self.id.get(..n))
+            })
+            .flatten()
     }
 }
 
 /// Validate a single `spawn-tree-v1` entry component name.
 pub fn is_valid_entry_name(name: &[u8]) -> bool {
-    if name.is_empty() || name.len() > usize::from(u16::MAX) {
-        return false;
-    }
-    if name.contains(&b'/') || name.contains(&0) {
-        return false;
-    }
-    if name == b"." || name == b".." {
+    if name.is_empty()
+        || name.len() > usize::from(u16::MAX)
+        || name.contains(&b'/')
+        || name.contains(&0)
+        || name == b"."
+        || name == b".."
+    {
         return false;
     }
     let trimmed_len = name
         .iter()
         .rposition(|&b| b != b'.' && b != b' ')
         .map_or(0, |last| last + 1);
-    if name[..trimmed_len].eq_ignore_ascii_case(b".git") {
-        return false;
-    }
-    true
+    !name[..trimmed_len].eq_ignore_ascii_case(b".git")
 }
 
 /// SHA-256 digest of the canonical empty `spawn-tree-v1` node (`count = 0`).
 pub fn empty_tree_digest() -> Digest {
-    static EMPTY: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
+    static EMPTY: OnceLock<Digest> = OnceLock::new();
     EMPTY
         .get_or_init(|| {
             let mut bytes = Vec::with_capacity(TREE_MAGIC.len() + 4);
@@ -217,11 +235,11 @@ pub struct Tree {
 impl Tree {
     /// Validate entries, sort ascending by `name`, and reject duplicates.
     pub fn from_entries(mut entries: Vec<TreeEntry>) -> Result<Self, CasError> {
-        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        entries.sort_by(|l, r| l.name.cmp(&r.name));
         let empty = empty_tree_digest().as_bytes();
-        for (index, entry) in entries.iter().enumerate() {
+        for (i, entry) in entries.iter().enumerate() {
             validate_entry(entry, &empty)?;
-            if index > 0 && entries[index - 1].name == entry.name {
+            if i > 0 && entries[i - 1].name == entry.name {
                 return Err(CasError::BadFormat("duplicate tree entry name"));
             }
         }
@@ -234,9 +252,9 @@ impl Tree {
             .map_err(|_| CasError::BadFormat("too many entries"))?;
         let empty = empty_tree_digest().as_bytes();
         let mut total = TREE_MAGIC.len() + 4;
-        for (index, entry) in self.entries.iter().enumerate() {
+        for (i, entry) in self.entries.iter().enumerate() {
             validate_entry(entry, &empty)?;
-            if index > 0 && self.entries[index - 1].name >= entry.name {
+            if i > 0 && self.entries[i - 1].name >= entry.name {
                 return Err(CasError::BadFormat("tree entries must be strictly sorted"));
             }
             total = total
@@ -250,7 +268,6 @@ impl Tree {
                 max: CHUNK_MAX,
             });
         }
-
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(TREE_MAGIC);
         out.extend_from_slice(&count.to_be_bytes());
@@ -268,53 +285,36 @@ impl Tree {
 
     /// Strictly decode canonical `spawn-tree-v1` bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, CasError> {
-        if bytes.len() < TREE_MAGIC.len() + 4 || &bytes[..TREE_MAGIC.len()] != TREE_MAGIC {
+        if bytes.len() < TREE_MAGIC.len() + 4 || !bytes.starts_with(TREE_MAGIC) {
             return Err(CasError::BadFormat("missing spawn-tree-v1 header"));
         }
         let mut pos = TREE_MAGIC.len();
-        let count = usize::try_from(u32::from_be_bytes(
-            bytes[pos..pos + 4]
-                .try_into()
-                .map_err(|_| CasError::BadFormat("truncated tree entry count"))?,
-        ))
+        let count = usize::try_from(u32::from_be_bytes(read_fixed::<4>(
+            bytes,
+            &mut pos,
+            "truncated tree entry count",
+        )?))
         .map_err(|_| CasError::BadFormat("tree entry count overflow"))?;
-        pos += 4;
         let empty = empty_tree_digest().as_bytes();
         let mut entries: Vec<TreeEntry> = Vec::with_capacity(count.min(4096));
-        for index in 0..count {
-            let kind_byte = *bytes
-                .get(pos)
-                .ok_or(CasError::BadFormat("truncated tree entry kind"))?;
-            pos += 1;
-            let kind = TreeEntryKind::from_code(kind_byte)
-                .ok_or(CasError::BadFormat("unknown tree entry kind"))?;
-            let name_len = usize::from(u16::from_be_bytes(
-                bytes
-                    .get(pos..pos + 2)
-                    .ok_or(CasError::BadFormat("truncated entry name length"))?
-                    .try_into()
-                    .map_err(|_| CasError::BadFormat("truncated entry name length"))?,
-            ));
-            pos += 2;
+        for i in 0..count {
+            let kind = TreeEntryKind::from_code(
+                read_fixed::<1>(bytes, &mut pos, "truncated tree entry kind")?[0],
+            )
+            .ok_or(CasError::BadFormat("unknown tree entry kind"))?;
+            let name_len = usize::from(u16::from_be_bytes(read_fixed::<2>(
+                bytes,
+                &mut pos,
+                "truncated entry name length",
+            )?));
             let name = bytes
                 .get(pos..pos + name_len)
                 .ok_or(CasError::BadFormat("truncated entry name"))?
                 .to_vec();
             pos += name_len;
-            let id: [u8; 32] = bytes
-                .get(pos..pos + 32)
-                .ok_or(CasError::BadFormat("truncated entry id"))?
-                .try_into()
-                .map_err(|_| CasError::BadFormat("truncated entry id"))?;
-            pos += 32;
-            let size = u64::from_be_bytes(
-                bytes
-                    .get(pos..pos + 8)
-                    .ok_or(CasError::BadFormat("truncated entry size"))?
-                    .try_into()
-                    .map_err(|_| CasError::BadFormat("truncated entry size"))?,
-            );
-            pos += 8;
+            let id = read_fixed::<32>(bytes, &mut pos, "truncated entry id")?;
+            let size =
+                u64::from_be_bytes(read_fixed::<8>(bytes, &mut pos, "truncated entry size")?);
             let entry = TreeEntry {
                 kind,
                 name,
@@ -322,17 +322,16 @@ impl Tree {
                 size,
             };
             validate_entry(&entry, &empty)?;
-            if index > 0 && entries[index - 1].name >= entry.name {
+            if i > 0 && entries[i - 1].name >= entry.name {
                 return Err(CasError::BadFormat(
                     "tree entries are unsorted or duplicate",
                 ));
             }
             entries.push(entry);
         }
-        if pos != bytes.len() {
-            return Err(CasError::BadFormat("trailing bytes in tree object"));
-        }
-        Ok(Self { entries })
+        (pos == bytes.len())
+            .then_some(Self { entries })
+            .ok_or(CasError::BadFormat("trailing bytes in tree object"))
     }
 }
 
@@ -343,52 +342,20 @@ pub struct Snapshot {
     pub tree: Digest,
     /// Parent snapshot digests in Git first-parent order.
     pub parents: Vec<Digest>,
-    /// Verbatim raw Git commit body (everything after `tree`/`parent` header lines,
-    /// preserving `author`, `committer`, `gpgsig`, custom headers, and message).
+    /// Verbatim raw Git commit body (everything after `tree`/`parent` header lines).
     pub commit_body: Vec<u8>,
-}
-
-fn parse_strict_decimal(bytes: &[u8]) -> Option<usize> {
-    if bytes.is_empty() {
-        return None;
-    }
-    if bytes == b"0" {
-        return Some(0);
-    }
-    if !matches!(bytes[0], b'1'..=b'9') || !bytes.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    std::str::from_utf8(bytes).ok()?.parse::<usize>().ok()
-}
-
-fn read_line<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8], CasError> {
-    let rest = bytes.get(*pos..).unwrap_or(&[]);
-    let rel_end = rest
-        .iter()
-        .position(|&b| b == b'\n')
-        .ok_or(CasError::BadFormat("unterminated snapshot header line"))?;
-    let line = &rest[..rel_end];
-    *pos += rel_end + 1;
-    Ok(line)
 }
 
 impl Snapshot {
     /// Encode into canonical `spawn-snapshot-v1` bytes.
     pub fn encode(&self) -> Result<Vec<u8>, CasError> {
+        use std::fmt::Write as _;
         let mut header = String::with_capacity(96 + self.parents.len() * 80);
-        header.push_str("spawn-snapshot-v1\n");
-        header.push_str("tree ");
-        header.push_str(&self.tree.to_string());
-        header.push('\n');
-        for parent in &self.parents {
-            header.push_str("parent ");
-            header.push_str(&parent.to_string());
-            header.push('\n');
+        let _ = writeln!(header, "spawn-snapshot-v1\ntree {}", self.tree);
+        for p in &self.parents {
+            let _ = writeln!(header, "parent {p}");
         }
-        header.push_str("commit ");
-        header.push_str(&self.commit_body.len().to_string());
-        header.push('\n');
-
+        let _ = writeln!(header, "commit {}", self.commit_body.len());
         let total = header.len().saturating_add(self.commit_body.len());
         if total > CHUNK_MAX {
             return Err(CasError::TooLarge {
@@ -409,30 +376,26 @@ impl Snapshot {
             return Err(CasError::BadFormat("missing spawn-snapshot-v1 header"));
         }
         let mut pos = SNAPSHOT_MAGIC.len();
-        let tree_line = read_line(bytes, &mut pos)?;
-        let tree_raw = tree_line
+        let tree_raw = read_line(bytes, &mut pos, "unterminated snapshot header line")?
             .strip_prefix(b"tree ")
             .ok_or(CasError::BadFormat("expected tree line in snapshot"))?;
-        let tree_str =
-            std::str::from_utf8(tree_raw).map_err(|_| CasError::BadFormat("non-utf8 tree line"))?;
-        let tree = Digest::parse(tree_str)?;
-
+        let tree = Digest::parse(
+            std::str::from_utf8(tree_raw).map_err(|_| CasError::BadFormat("non-utf8 tree line"))?,
+        )?;
         let mut parents = Vec::new();
-        let commit_len: usize;
-        loop {
-            let line = read_line(bytes, &mut pos)?;
-            if let Some(parent_raw) = line.strip_prefix(b"parent ") {
-                let parent_str = std::str::from_utf8(parent_raw)
+        let commit_len = loop {
+            let line = read_line(bytes, &mut pos, "unterminated snapshot header line")?;
+            if let Some(raw) = line.strip_prefix(b"parent ") {
+                let s = std::str::from_utf8(raw)
                     .map_err(|_| CasError::BadFormat("non-utf8 parent line"))?;
-                parents.push(Digest::parse(parent_str)?);
-            } else if let Some(len_raw) = line.strip_prefix(b"commit ") {
-                commit_len = parse_strict_decimal(len_raw)
+                parents.push(Digest::parse(s)?);
+            } else if let Some(raw) = line.strip_prefix(b"commit ") {
+                break parse_strict_usize(raw)
                     .ok_or(CasError::BadFormat("invalid commit byte length"))?;
-                break;
             } else {
                 return Err(CasError::BadFormat("unexpected snapshot header line"));
             }
-        }
+        };
         if bytes.len().saturating_sub(pos) != commit_len {
             return Err(CasError::BadFormat("snapshot commit body length mismatch"));
         }
@@ -458,7 +421,7 @@ pub enum TreeMutation {
         /// Entry size (`oid.len()` for gitlink).
         size: u64,
     },
-    /// Remove an entry or subtree at `path` (automatically prunes emptied parents).
+    /// Remove an entry or subtree at `path` (prunes emptied parents).
     Remove {
         /// Non-empty path segments relative to the tree root.
         path: Vec<Vec<u8>>,
@@ -467,22 +430,12 @@ pub enum TreeMutation {
 
 type TreePayload = (TreeEntryKind, [u8; 32], u64);
 type MutationOp<'a> = (&'a [Vec<u8>], Option<TreePayload>);
-
-enum MutationView<'a> {
-    Upsert {
-        kind: TreeEntryKind,
-        id: [u8; 32],
-        size: u64,
-    },
-    Remove,
-    Nested(&'a [Vec<u8>], Option<TreePayload>),
-}
+type GroupedOps<'a> = (bool, Option<TreePayload>, Vec<MutationOp<'a>>);
 
 fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), CasError> {
-    let mut leaf_upserts: BTreeSet<&[Vec<u8>]> = BTreeSet::new();
-    let mut exact_paths: BTreeSet<(&[Vec<u8>], bool)> = BTreeSet::new();
-    for mutation in mutations {
-        let (path, is_upsert) = match mutation {
+    let (mut leaf_upserts, mut exact_paths) = (BTreeSet::new(), BTreeSet::new());
+    for m in mutations {
+        let (path, is_upsert) = match m {
             TreeMutation::Upsert {
                 path,
                 kind,
@@ -513,15 +466,9 @@ fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), CasError> {
             leaf_upserts.insert(path);
         }
     }
-    for mutation in mutations {
-        let (path, is_upsert) = match mutation {
-            TreeMutation::Upsert { path, .. } => (path.as_slice(), true),
-            TreeMutation::Remove { path } => (path.as_slice(), false),
-        };
-        for cut in 1..path.len() {
-            if leaf_upserts.contains(&path[..cut]) {
-                return Err(CasError::BadFormat("conflicting file and child mutations"));
-            }
+    for &(path, is_upsert) in &exact_paths {
+        if (1..path.len()).any(|cut| leaf_upserts.contains(&path[..cut])) {
+            return Err(CasError::BadFormat("conflicting file and child mutations"));
         }
         if !is_upsert && leaf_upserts.contains(path) {
             return Err(CasError::BadFormat(
@@ -533,21 +480,28 @@ fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), CasError> {
 }
 
 impl Store {
-    /// Store a canonical `spawn-tree-v1` node in [`NS_TREE`], returning its SHA-256 digest.
-    pub fn put_tree(&self, tree: &Tree) -> Result<Digest, CasError> {
-        self.put_tree_with_barrier(tree, crate::WriteBarrier::Immediate)
+    pub(crate) fn put_encoded_tree_obj(
+        &self,
+        bytes: &[u8],
+        barrier: WriteBarrier,
+    ) -> Result<Digest, CasError> {
+        let digest = sha256_of(bytes);
+        self.put_or_repair_hashed_bytes_with_barrier(NS_TREE, bytes, &digest, barrier)?;
+        Ok(digest)
     }
 
-    /// [`Self::put_tree`] with caller-selected crash-durability barrier.
+    /// Store a canonical `spawn-tree-v1` node in [`NS_TREE`].
+    pub fn put_tree(&self, tree: &Tree) -> Result<Digest, CasError> {
+        self.put_tree_with_barrier(tree, WriteBarrier::Immediate)
+    }
+
+    /// [`Self::put_tree`] with caller-selected durability barrier.
     pub fn put_tree_with_barrier(
         &self,
         tree: &Tree,
-        barrier: crate::WriteBarrier,
+        barrier: WriteBarrier,
     ) -> Result<Digest, CasError> {
-        let bytes = tree.encode()?;
-        let digest = sha256_of(&bytes);
-        self.put_or_repair_hashed_bytes_with_barrier(NS_TREE, &bytes, &digest, barrier)?;
-        Ok(digest)
+        self.put_encoded_tree_obj(&tree.encode()?, barrier)
     }
 
     /// Read, verify, and decode a canonical `spawn-tree-v1` node.
@@ -555,70 +509,55 @@ impl Store {
         self.read_tree_with(digest, OnDamage::Remove)
     }
 
-    /// [`read_tree`](Self::read_tree), with damaged bytes removed or kept as
-    /// `on_damage` says.
+    /// [`Self::read_tree`] with caller-selected damage handling.
     pub fn read_tree_with(&self, digest: &Digest, on_damage: OnDamage) -> Result<Tree, CasError> {
-        let bytes = self.read_with_bounded(
-            digest,
-            on_damage,
-            u64::try_from(CHUNK_MAX).unwrap_or(u64::MAX),
-        )?;
-        Tree::decode(&bytes)
+        Tree::decode(&self.read_with_bounded(digest, on_damage, CHUNK_MAX as u64)?)
     }
 
-    /// Store a canonical `spawn-snapshot-v1` commit envelope in [`NS_TREE`],
-    /// returning its SHA-256 digest.
+    /// Store a canonical `spawn-snapshot-v1` commit envelope in [`NS_TREE`].
     pub fn put_merkle_snapshot(&self, snapshot: &Snapshot) -> Result<Digest, CasError> {
-        self.put_merkle_snapshot_with_barrier(snapshot, crate::WriteBarrier::Immediate)
+        self.put_merkle_snapshot_with_barrier(snapshot, WriteBarrier::Immediate)
     }
 
-    /// [`Self::put_merkle_snapshot`] with caller-selected crash-durability barrier.
+    /// [`Self::put_merkle_snapshot`] with caller-selected durability barrier.
     pub fn put_merkle_snapshot_with_barrier(
         &self,
         snapshot: &Snapshot,
-        barrier: crate::WriteBarrier,
+        barrier: WriteBarrier,
     ) -> Result<Digest, CasError> {
-        let bytes = snapshot.encode()?;
-        let digest = sha256_of(&bytes);
-        self.put_or_repair_hashed_bytes_with_barrier(NS_TREE, &bytes, &digest, barrier)?;
-        Ok(digest)
+        self.put_encoded_tree_obj(&snapshot.encode()?, barrier)
     }
 
     /// Read, verify, and decode a canonical `spawn-snapshot-v1` commit envelope.
     pub fn read_merkle_snapshot(&self, digest: &Digest) -> Result<Snapshot, CasError> {
-        let bytes = self.read_with_bounded(
-            digest,
-            OnDamage::Remove,
-            u64::try_from(CHUNK_MAX).unwrap_or(u64::MAX),
-        )?;
-        Snapshot::decode(&bytes)
+        Snapshot::decode(&self.read_with_bounded(digest, OnDamage::Remove, CHUNK_MAX as u64)?)
     }
 
-    /// Ensure the canonical empty tree node exists in [`NS_TREE`] and return its digest.
+    /// Ensure the canonical empty tree node exists in [`NS_TREE`].
     pub fn put_empty_tree(&self) -> Result<Digest, CasError> {
         self.put_tree(&Tree::default())
     }
 
-    /// Apply a batch of path-level mutations to `base_tree` in `O(|diff| + depth)`,
-    /// only reading and writing trees along modified paths.
+    /// Apply path-level mutations to `base_tree` in `O(|diff| + depth)`.
     pub fn apply_tree_mutations(
         &self,
         base_tree: &Digest,
         mutations: &[TreeMutation],
     ) -> Result<Digest, CasError> {
-        let mut read_tree = |digest: &Digest| self.read_tree(digest).map(std::sync::Arc::new);
-        let mut put_tree = |tree: &Tree| self.put_tree(tree);
-        self.apply_tree_mutations_with_io(base_tree, mutations, &mut read_tree, &mut put_tree)
+        self.apply_tree_mutations_with_io(
+            base_tree,
+            mutations,
+            &mut |d| self.read_tree(d).map(Arc::new),
+            &mut |t| self.put_tree(t),
+        )
     }
 
-    /// Apply path-level mutations using caller-provided tree read/put callbacks
-    /// so higher-level caches (`Arc<Tree>`) and deferred barriers integrate
-    /// without re-reading or re-decoding unchanged parent nodes from disk.
+    /// Apply path-level mutations using caller-provided tree read/put callbacks.
     pub fn apply_tree_mutations_with_io<E: From<CasError>>(
         &self,
         base_tree: &Digest,
         mutations: &[TreeMutation],
-        read_tree: &mut impl FnMut(&Digest) -> Result<std::sync::Arc<Tree>, E>,
+        read_tree: &mut impl FnMut(&Digest) -> Result<Arc<Tree>, E>,
         put_tree: &mut impl FnMut(&Tree) -> Result<Digest, E>,
     ) -> Result<Digest, E> {
         validate_mutations(mutations)?;
@@ -628,12 +567,7 @@ impl Store {
             }
             return Ok(base_tree.clone());
         }
-        let empty_digest = empty_tree_digest();
-        let initial = if *base_tree == empty_digest {
-            None
-        } else {
-            Some(base_tree.clone())
-        };
+        let initial = (*base_tree != empty_tree_digest()).then(|| base_tree.clone());
         let items: Vec<MutationOp<'_>> = mutations
             .iter()
             .map(|m| match m {
@@ -655,68 +589,45 @@ impl Store {
     fn mutate_subtree_with_io<E: From<CasError>>(
         current_digest: Option<&Digest>,
         ops: &[MutationOp<'_>],
-        read_tree: &mut impl FnMut(&Digest) -> Result<std::sync::Arc<Tree>, E>,
+        read_tree: &mut impl FnMut(&Digest) -> Result<Arc<Tree>, E>,
         put_tree: &mut impl FnMut(&Tree) -> Result<Digest, E>,
     ) -> Result<Option<Digest>, E> {
         let mut entries: BTreeMap<Vec<u8>, TreeEntry> = match current_digest {
-            Some(digest) => read_tree(digest)?
+            Some(d) => read_tree(d)?
                 .entries
                 .iter()
-                .map(|entry| (entry.name.clone(), entry.clone()))
+                .map(|e| (e.name.clone(), e.clone()))
                 .collect(),
             None => BTreeMap::new(),
         };
-
-        let mut grouped: BTreeMap<&[u8], Vec<MutationView<'_>>> = BTreeMap::new();
+        let mut grouped: BTreeMap<&[u8], GroupedOps<'_>> = BTreeMap::new();
         for &(path, payload) in ops {
-            let head = path[0].as_slice();
-            let entry = grouped.entry(head).or_default();
+            let slot = grouped.entry(path[0].as_slice()).or_default();
             if path.len() == 1 {
                 match payload {
-                    Some((kind, id, size)) => entry.push(MutationView::Upsert { kind, id, size }),
-                    None => entry.push(MutationView::Remove),
+                    Some(p) => slot.1 = Some(p),
+                    None => slot.0 = true,
                 }
             } else {
-                entry.push(MutationView::Nested(&path[1..], payload));
+                slot.2.push((&path[1..], payload));
             }
         }
-
-        for (name, group) in grouped {
-            let mut has_leaf_remove = false;
-            let mut leaf_upsert: Option<TreePayload> = None;
-            let mut child_ops: Vec<MutationOp<'_>> = Vec::new();
-            for item in group {
-                match item {
-                    MutationView::Remove => has_leaf_remove = true,
-                    MutationView::Upsert { kind, id, size } => {
-                        leaf_upsert = Some((kind, id, size));
-                    }
-                    MutationView::Nested(rest, payload) => child_ops.push((rest, payload)),
-                }
-            }
-
+        for (name, (has_leaf_remove, leaf_upsert, child_ops)) in grouped {
             if has_leaf_remove {
                 entries.remove(name);
             }
             if !child_ops.is_empty() {
+                let has_insert = child_ops.iter().any(|(_, p)| p.is_some());
                 let child_base = match entries.get(name) {
-                    Some(existing) if existing.kind == TreeEntryKind::Dir => {
-                        Some(Digest::from_raw_sha256(existing.id))
+                    Some(e) if e.kind == TreeEntryKind::Dir => Some(Digest::from_raw_sha256(e.id)),
+                    Some(_) if has_insert => {
+                        return Err(E::from(CasError::BadFormat(
+                            "cannot descend into non-directory entry without removing it",
+                        )));
                     }
-                    Some(_) => {
-                        // A non-Dir entry cannot absorb nested inserts unless explicitly removed,
-                        // while nested removes under a missing/non-dir path are safe no-ops.
-                        let has_insert = child_ops.iter().any(|(_, payload)| payload.is_some());
-                        if has_insert {
-                            return Err(E::from(CasError::BadFormat(
-                                "cannot descend into non-directory entry without removing it",
-                            )));
-                        }
-                        None
-                    }
-                    None => None,
+                    _ => None,
                 };
-                if child_base.is_some() || child_ops.iter().any(|(_, payload)| payload.is_some()) {
+                if child_base.is_some() || has_insert {
                     match Self::mutate_subtree_with_io(
                         child_base.as_ref(),
                         &child_ops,
@@ -744,14 +655,11 @@ impl Store {
                 );
             }
         }
-
         if entries.is_empty() {
             return Ok(None);
         }
-        let tree = Tree {
+        Ok(Some(put_tree(&Tree {
             entries: entries.into_values().collect(),
-        };
-        let digest = put_tree(&tree)?;
-        Ok(Some(digest))
+        })?))
     }
 }

@@ -1,45 +1,4 @@
-//! `spawn-cas`: the unified content-addressed store (design §10, D6 Phase 0),
-//! on-disk compatible with `spawn-node`'s Go `cas` package:
-//!
-//! ```text
-//! <cas>/.spawn-cas                      marker (CAS_MARKER)
-//! <cas>/objects/<algo>/<2 hex>/<hex>    one immutable object, mode 0444
-//! <cas>/chunk-index/<algo>/<2 hex>/<hex>  spawn-chunks-v1 index for > 4 MiB blobs
-//! <cas>/pins/<owner>/<name>             a text file of digests something holds
-//! <cas>/access/<ns>/<algo>/<hex>        LRU record: its mtime is the last use
-//! <cas>/tmp/                            writes land here, then rename
-//! ```
-//!
-//! # Class B & Persistent D6 Namespaces
-//!
-//! Ephemeral namespaces (`artifacts`, `base-cache`, `backup`, `data`,
-//! `context`) are crash-only unless pinned; D6 persistent namespaces (`tree`,
-//! `blob`) are never LRU-evicted and support filesystem-level
-//! [`Store::sync_store`] before publishing PostgreSQL snapshot roots.
-//!
-//! # Digests
-//!
-//! Every content address uses `sha256:<64 hex>`, lowercase; unprefixed digests
-//! and legacy `blake3:` addresses are refused everywhere (`D6 Fine Item 7.1`).
-//!
-//! # Safety rules
-//!
-//! - Bytes are verified on the way in ([`Store::commit`], [`Store::put`],
-//!   [`Store::publish`], [`Store::put_blob`]) and on [`Store::read`] /
-//!   [`Store::stream_blob`]; bytes that do not hash to their address are
-//!   refused and removed.
-//! - Objects and chunk indices are opened `O_NOFOLLOW | O_NONBLOCK`: symlinks
-//!   and special files are refused, never followed.
-//! - A non-empty directory without [`CAS_MARKER`] is never taken for a
-//!   store ([`CasError::NotCas`]).
-//! - [`Store::pin`] and [`Store::gc`] exclude each other (an `flock` on
-//!   `pins/.lock`, across threads and processes).
-//!
-//! # Data snapshots
-//!
-//! [`Manifest`] is manifest-v1, a data snapshot's manifest: the
-//! `tree_sha256_v1` line list of a directory; the snapshot's identity is
-//! `sha256:<tree_sha256_v1>`.
+//! `spawn-cas`: unified content-addressed store (`sha256:<64 hex>`, D6 Phase 0).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -114,8 +73,7 @@ pub enum CasError {
         /// What the content hashes to (`sha256:<64 hex>`).
         got: String,
     },
-    /// An owner, pin name or namespace outside
-    /// `[A-Za-z0-9_][A-Za-z0-9._:-]{0,127}`.
+    /// An owner, pin name or namespace outside `[A-Za-z0-9_][A-Za-z0-9._:-]{0,127}`.
     #[error("{what} {name:?}: not [A-Za-z0-9_][A-Za-z0-9._:-]{{0,127}}")]
     BadName {
         /// Which kind of name.
@@ -145,8 +103,7 @@ pub enum CasError {
         /// What is wrong with it.
         reason: &'static str,
     },
-    /// Canonical `spawn-tree-v1`, `spawn-snapshot-v1`, `spawn-commit-v2`, or
-    /// `spawn-chunks-v1` encoding violation.
+    /// Canonical `spawn-tree-v1`, `spawn-snapshot-v1`, `spawn-commit-v2`, or `spawn-chunks-v1` encoding violation.
     #[error("malformed CAS object format: {0}")]
     BadFormat(&'static str),
     /// Object exceeded the write-side 4 MiB single-object hard cap.
@@ -199,7 +156,7 @@ pub enum CasError {
 impl CasError {
     /// Whether this is a missing file or object.
     pub fn is_not_found(&self) -> bool {
-        matches!(self, Self::Io(error) if error.kind() == io::ErrorKind::NotFound)
+        matches!(self, Self::Io(e) if e.kind() == io::ErrorKind::NotFound)
     }
 
     /// Whether this is a digest mismatch.
@@ -211,7 +168,7 @@ impl CasError {
 impl From<CasError> for io::Error {
     fn from(error: CasError) -> Self {
         match error {
-            CasError::Io(error) => error,
+            CasError::Io(e) => e,
             CasError::NotCas(_)
             | CasError::BadDigest { .. }
             | CasError::BadName { .. }

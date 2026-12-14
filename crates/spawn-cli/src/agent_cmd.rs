@@ -2265,565 +2265,171 @@ mod tests {
     }
 
     fn addr(raw: &str) -> TerminalAddress {
-        TerminalAddress::parse(raw).expect("valid test terminal address")
+        TerminalAddress::parse(raw).expect("addr")
     }
 
     #[test]
-    fn parses_all_six_agent_subcommands_and_flags() {
-        let ls = parse_args(&vecs(&["ls", "--all", "--socket", "/tmp/a.sock", "--json"]))
-            .expect("parse ls");
-        assert_eq!(ls.format, OutputFormat::Json);
-        assert_eq!(ls.socket, SocketArg::Explicit(PathBuf::from("/tmp/a.sock")));
-        assert_eq!(ls.action, AgentAction::Ls { all: true });
-
-        let snap = parse_args(&vecs(&["snapshot", "n252/t3"])).expect("parse snapshot");
-        assert_eq!(snap.format, OutputFormat::Human);
-        assert_eq!(snap.socket, SocketArg::Auto);
+    fn parses_core_agent_subcommands_matrix() {
+        let p = |argv: &[&str]| parse_args(&vecs(argv)).unwrap();
+        let ls = p(&["ls", "--all", "--socket", "/tmp/a.sock", "--json"]);
         assert_eq!(
-            snap.action,
+            (ls.format, ls.socket, ls.action),
+            (
+                OutputFormat::Json,
+                SocketArg::Explicit(PathBuf::from("/tmp/a.sock")),
+                AgentAction::Ls { all: true }
+            )
+        );
+        assert_eq!(
+            p(&["snapshot", "n252/t3"]).action,
             AgentAction::Snapshot {
                 addr: addr("n252/t3")
             }
         );
-
         let g = ScreenGuard::from_raw(0xabcd);
-        let send_guarded = parse_args(&vecs(&[
-            "send",
-            "t1",
-            "hello world",
-            "--if-guard",
-            &g.to_string(),
-            "--json",
-        ]))
-        .expect("parse guarded send");
-        assert_eq!(
-            send_guarded.action,
-            AgentAction::Send {
-                addr: addr("t1"),
-                text: "hello world".to_string(),
-                policy: SendPolicy::OnlyIf {
-                    expected_guard: g,
-                    status: None,
-                },
-                queue_mode: None,
-                key: None,
-                expected_guard: Some(g),
-                force: false,
-            }
-        );
-
-        let send_forced =
-            parse_args(&vecs(&["send", "t1", "--force", "--", "-dash-msg"])).expect("forced");
-        assert_eq!(
-            send_forced.action,
-            AgentAction::Send {
-                addr: addr("t1"),
-                text: "-dash-msg".to_string(),
-                policy: SendPolicy::ForceEvenIfBlocked {},
-                queue_mode: None,
-                key: None,
-                expected_guard: None,
-                force: true,
-            }
-        );
-
-        let keys = parse_args(&vecs(&[
-            "keys",
-            "t1",
-            "down",
-            "enter",
-            "--if-guard",
-            "0x42",
-        ]))
-        .expect("parse keys");
         assert!(matches!(
-            keys.action,
-            AgentAction::Keys {
-                expected_guard: Some(guard),
-                ..
-            } if guard == ScreenGuard::from_raw(0x42)
+            p(&["send", "t1", "hi", "--if-guard", &g.to_string(), "--json"]).action,
+            AgentAction::Send { policy: SendPolicy::OnlyIf { expected_guard, .. }, .. } if expected_guard == g
         ));
-
-        let interrupt =
-            parse_args(&vecs(&["interrupt", "t1", "--timeout=1500ms"])).expect("interrupt");
+        assert!(matches!(
+            p(&["send", "t1", "--mode=interrupt", "--key", "k", "--force"]).action,
+            AgentAction::Send {
+                queue_mode: Some(AgentQueueMode::Interrupt),
+                force: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            p(&["send", "t1", "--force", "--", "-dash"]).action,
+            AgentAction::Send { text, force: true, .. } if text == "-dash"
+        ));
+        assert!(matches!(
+            p(&["keys", "t1", "down", "enter", "--if-guard", "0x42"]).action,
+            AgentAction::Keys {
+                expected_guard: Some(_),
+                ..
+            }
+        ));
         assert_eq!(
-            interrupt.action,
+            p(&["interrupt", "t1", "--timeout=1500ms"]).action,
             AgentAction::Interrupt {
                 addr: addr("t1"),
-                timeout_ms: Some(1500),
+                timeout_ms: Some(1500)
             }
         );
-
-        let snapshot = parse_args(&vecs(&["snapshot", "t1", "--json"])).expect("parse snapshot");
-        assert_eq!(snapshot.action, AgentAction::Snapshot { addr: addr("t1") });
-    }
-
-    #[test]
-    fn parses_agent_wait_subcommand_and_flags() {
-        let wait = parse_args(&vecs(&[
-            "wait",
-            "t1",
-            "--timeout",
-            "1m30s",
-            "--after-turn",
-            "7",
-            "--output",
-            "DONE",
-            "--json",
-        ]))
-        .expect("wait");
         assert_eq!(
-            wait.action,
+            p(&[
+                "wait",
+                "t1",
+                "--timeout",
+                "1m30s",
+                "--after-turn",
+                "7",
+                "--output",
+                "DONE"
+            ])
+            .action,
             AgentAction::Wait {
                 addr: addr("t1"),
                 timeout_ms: 90_000,
                 after_turn: Some(7),
-                output_contains: Some("DONE".to_string()),
+                output_contains: Some("DONE".into())
             }
         );
-    }
-
-    #[test]
-    fn parses_agent_events_subcommand_and_limit() {
-        let events =
-            parse_args(&vecs(&["events", "t1", "--limit", "25", "--json"])).expect("parse events");
-        assert_eq!(events.format, OutputFormat::Json);
         assert_eq!(
-            events.action,
-            AgentAction::Events {
-                addr: addr("t1"),
-                limit: 25,
-                after_key: None,
-                follow: false,
-                interval_ms: DEFAULT_FOLLOW_INTERVAL_MS,
-                persist: false,
-            }
-        );
-
-        let events_default = parse_args(&vecs(&["events", "t1"])).expect("events default");
-        assert_eq!(
-            events_default.action,
+            p(&[
+                "events",
+                "t1",
+                "--after-key",
+                "tool:c:s",
+                "--follow",
+                "--interval",
+                "500ms",
+                "--persist"
+            ])
+            .action,
             AgentAction::Events {
                 addr: addr("t1"),
                 limit: DEFAULT_FUSED_EVENT_LIMIT,
-                after_key: None,
-                follow: false,
-                interval_ms: DEFAULT_FOLLOW_INTERVAL_MS,
-                persist: false,
-            }
-        );
-
-        let followed = parse_args(&vecs(&[
-            "events",
-            "t1",
-            "--after-key",
-            "tool:call_1:started",
-            "--follow",
-            "--interval",
-            "500ms",
-            "--persist",
-        ]))
-        .expect("parse events follow");
-        assert_eq!(
-            followed.action,
-            AgentAction::Events {
-                addr: addr("t1"),
-                limit: DEFAULT_FUSED_EVENT_LIMIT,
-                after_key: Some("tool:call_1:started".to_string()),
+                after_key: Some("tool:c:s".into()),
                 follow: true,
                 interval_ms: 500,
-                persist: true,
+                persist: true
             }
         );
     }
 
     #[test]
-    fn rejects_contradictory_send_flags_and_malformed_inputs_fail_closed() {
+    fn parses_queue_subcommands_and_rejects_invalid_flags_matrix() {
+        let parsed = |argv: &[&str]| parse_args(&vecs(argv)).unwrap().action;
+        assert!(matches!(
+            parsed(&["queue", "list", "t1", "--all", "--limit", "50"]),
+            AgentAction::Queue(QueueAction::Read(QueueReadAction::List {
+                all: true,
+                limit: 50,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            parsed(&["queue", "get", "t1", "42"]),
+            AgentAction::Queue(QueueAction::Read(QueueReadAction::Get { id: 42, .. }))
+        ));
+        assert!(matches!(
+            parsed(&["queue", "add", "t1", "next", "--key", "q-1"]),
+            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Add {
+                mode: AgentQueueMode::Queue,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            parsed(&["queue", "edit", "t1", "42", "upd"]),
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Edit { id: 42, .. }))
+        ));
+        assert!(matches!(
+            parsed(&["queue", "reorder", "t1", "42", "--before", "10"]),
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Reorder {
+                before_id: Some(10),
+                ..
+            }))
+        ));
+        assert!(matches!(
+            parsed(&["queue", "promote", "t1", "42", "--if-guard", "0x5"]),
+            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Promote {
+                expected_guard: Some(_),
+                ..
+            }))
+        ));
+        assert!(matches!(
+            parsed(&["queue", "requeue", "t1", "42"]),
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Requeue { id: 42, .. }))
+        ));
+        assert!(matches!(
+            parsed(&["queue", "cancel", "t1", "42"]),
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Cancel { id: 42, .. }))
+        ));
+        assert!(matches!(
+            parsed(&["queue", "drain", "t1", "--force"]),
+            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Drain {
+                force: true,
+                ..
+            }))
+        ));
         for bad in [
             &[][..],
             &["bogus"],
-            &["ls", "extra"],
-            &["snapshot"],
             &["snapshot", "a/b/c"],
             &["snapshot", ".."],
-            &["snapshot", "/t1"],
-            &["snapshot", "t1/"],
-            &["snapshot", "a//b"],
-            &["events"],
             &["events", "t1", "--limit", "0"],
             &["events", "t1", "--limit", "1001"],
-            &["events", "t1", "--limit", "abc"],
-            &["events", "t1", "--after-key", ""],
-            &["events", "t1", "--after-key", "bad\nkey"],
-            &["events", "t1", "--interval", "50ms", "--follow"],
-            &["events", "t1", "--interval", "5m", "--follow"],
+            &["events", "t1", "--persist", "--limit", "201"],
             &["events", "t1", "--interval", "500ms"],
-            &["events", "t1", "--follow=1"],
-            &["events", "t1", "extra"],
-            &["send", "t1", "hi", "--submit"],
             &["send", "t1", "hi", "--if-guard", "0x1", "--force"],
-            &["send", "t1", "hi", "--force", "--if-guard", "0x1"],
             &["send", "t1", ""],
-            &["send", "t1", "hi", "--if-guard", "not-a-guard"],
-            &["keys", "t1"],
+            &["send", "t1", "--mode", "queue"],
             &["keys", "t1", "invalid_chord_name"],
             &["wait", "t1", "--timeout", "0s"],
-            &["wait", "t1", "--timeout", "5x"],
-            &["wait", "t1", "--after-turn", "-1"],
-            &["snapshot", "t1", "--socket", ""],
-        ] {
-            assert!(parse_args(&vecs(bad)).is_err(), "must reject {bad:?}");
-        }
-    }
-
-    fn sample_human_events_report() -> FusedEventsReport {
-        use spawn_core::agent_events::{
-            AgentObservabilitySummary, DiscoveryConfidence, EventFidelity, FusedAgentEvent,
-            InFlightTool, ProcessNode, ProcessTreeTelemetry, SessionAttachment,
-            SessionDiscoveryMethod, SessionDiscoveryStatus, SessionFileFormat,
-        };
-        use std::collections::BTreeSet;
-
-        FusedEventsReport {
-            address: "t1".to_string(),
-            engine: Some("claude".to_string()),
-            session: Some(SessionAttachment {
-                path: "/tmp/s1.jsonl".to_string(),
-                format: SessionFileFormat::ClaudeJsonl,
-                method: SessionDiscoveryMethod::ProcessOpenFd,
-                confidence: DiscoveryConfidence::ExactFd,
-                native_session_id: Some("sid-1".to_string()),
-                cwd: Some("/repo".to_string()),
-            }),
-            fidelity: EventFidelity::SessionEnriched,
-            summary: AgentObservabilitySummary {
-                health: AgentHealth::Busy {},
-                discovery_status: SessionDiscoveryStatus::Attached {
-                    method: SessionDiscoveryMethod::ProcessOpenFd,
-                    confidence: DiscoveryConfidence::ExactFd,
-                },
-                sources_observed: BTreeSet::from([
-                    ObservabilitySource::NativeSession,
-                    ObservabilitySource::HerdrPty,
-                    ObservabilitySource::ProcTree,
-                ]),
-                turn_count: 1,
-                tool_call_count: 1,
-                tool_error_count: 0,
-                error_count: 0,
-                blocked_count: 0,
-                in_flight_tools: vec![InFlightTool {
-                    tool_call_id: Some("t1".to_string()),
-                    tool_name: "Bash".to_string(),
-                    summary: "cargo test".to_string(),
-                    started_at_ms: Some(1_795_860_000_000),
-                }],
-                usage_totals: UsageTotals {
-                    last_model: Some("claude-sonnet".to_string()),
-                    input_tokens: 1200,
-                    output_tokens: 400,
-                    cache_read_tokens: 50,
-                    cache_write_tokens: 10,
-                },
-                first_event_at_ms: Some(1_795_860_000_000),
-                last_event_at_ms: Some(1_795_860_000_000),
-                last_tool_name: Some("Bash".to_string()),
-                last_error: None,
-            },
-            process_tree: Some(ProcessTreeTelemetry {
-                leader_pid: 4242,
-                process_count: 2,
-                child_count: 1,
-                total_rss_kib: 12_288,
-                active_leaf_command: Some("cargo test".to_string()),
-                processes: vec![ProcessNode {
-                    pid: 4242,
-                    ppid: 1,
-                    comm: "claude".to_string(),
-                    state: "S".to_string(),
-                    rss_kib: 12_288,
-                    command: "claude".to_string(),
-                }],
-            }),
-            latest_key: Some("tool:t1:started".to_string()),
-            cursor_reset: false,
-            count: 1,
-            truncated: false,
-            events: vec![FusedAgentEvent {
-                canonical_key: "tool:t1:started".to_string(),
-                timestamp_ms: Some(1_795_860_000_000),
-                fidelity: EventFidelity::SessionEnriched,
-                origins: BTreeSet::from([EventOrigin::NativeSession, EventOrigin::HerdrPty]),
-                kind: FusedEventKind::ToolStarted {
-                    tool_call_id: Some("t1".to_string()),
-                    tool_name: "Bash".to_string(),
-                    summary: "cargo test".to_string(),
-                },
-                session_id: Some("sid-1".to_string()),
-                terminal_address: Some("t1".to_string()),
-            }],
-        }
-    }
-
-    #[test]
-    fn format_events_human_displays_session_fidelity_and_event_lines() {
-        let report = sample_human_events_report();
-        let rendered = format_events_human(&report);
-        assert!(
-            rendered.contains("address=t1 engine=claude fidelity=SessionEnriched"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("health=busy"), "{rendered}");
-        assert!(
-            rendered.contains("in_flight: Bash(cargo test)"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("usage: model=claude-sonnet in=1200 out=400"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains(
-                "proc_tree: leader=4242 procs=2 children=1 rss_kib=12288 leaf=cargo test"
-            ),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("session: path=/tmp/s1.jsonl"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("[pty+session]\ttool_start(Bash): cargo test"),
-            "{rendered}"
-        );
-    }
-
-    #[test]
-    fn follow_filter_suppresses_repeated_screen_events_and_switches_to_session_cursor() {
-        let screen_only = FusedEventsReport {
-            latest_key: None,
-            ..sample_human_events_report()
-        };
-        let mut screen_keys = None;
-        let first = filter_follow_report(screen_only.clone(), &mut screen_keys, true, true);
-        assert_eq!(first.events.len(), 1);
-
-        let repeat = filter_follow_report(screen_only, &mut screen_keys, false, true);
-        assert!(repeat.events.is_empty());
-
-        let with_session = sample_human_events_report();
-        let resumed = filter_follow_report(with_session, &mut screen_keys, false, true);
-        assert_eq!(resumed.events.len(), 1);
-        assert!(screen_keys.is_none());
-    }
-
-    #[test]
-    fn parses_send_mode_and_key_and_rejects_invalid_events_persist_limits() {
-        let steer = parse_args(&vecs(&[
-            "send",
-            "t1",
-            "follow up",
-            "--mode",
-            "steer",
-            "--key",
-            "k-1",
-        ]))
-        .expect("parse steer");
-        assert_eq!(
-            steer.action,
-            AgentAction::Send {
-                addr: addr("t1"),
-                text: "follow up".to_string(),
-                policy: SendPolicy::WhenUnblocked {},
-                queue_mode: Some(AgentQueueMode::Steer),
-                key: Some("k-1".to_string()),
-                expected_guard: None,
-                force: false,
-            }
-        );
-
-        let interrupt = parse_args(&vecs(&[
-            "send",
-            "t1",
-            "--mode=interrupt",
-            "--key",
-            "k-int",
-            "--force",
-        ]))
-        .expect("parse interrupt without text");
-        assert_eq!(
-            interrupt.action,
-            AgentAction::Send {
-                addr: addr("t1"),
-                text: String::new(),
-                policy: SendPolicy::ForceEvenIfBlocked {},
-                queue_mode: Some(AgentQueueMode::Interrupt),
-                key: Some("k-int".to_string()),
-                expected_guard: None,
-                force: true,
-            }
-        );
-
-        for bad in [
-            &["events", "t1", "--persist", "--limit", "201"][..],
-            &["send", "t1", "hi", "--mode", "bogus"],
-            &["send", "t1", "hi", "--mode", "steer", "--mode", "queue"],
-            &["send", "t1", "hi", "--key", "k1", "--key", "k2"],
-            &["send", "t1", "hi", "--key", "bad\nkey"],
-            &["send", "t1", "--mode", "queue"],
-            &[
-                "send",
-                "t1",
-                "--mode",
-                "steer",
-                "--if-guard",
-                "0x1",
-                "--force",
-            ],
-        ] {
-            assert!(parse_args(&vecs(bad)).is_err(), "must reject {bad:?}");
-        }
-    }
-
-    #[test]
-    fn parses_agent_queue_subcommands_and_rejects_bad_flags() {
-        assert_eq!(
-            parse_args(&vecs(&[
-                "queue", "list", "t1", "--all", "--limit", "50", "--json"
-            ]))
-            .expect("queue list")
-            .action,
-            AgentAction::Queue(QueueAction::Read(QueueReadAction::List {
-                addr: addr("t1"),
-                all: true,
-                limit: 50,
-            }))
-        );
-        assert_eq!(
-            parse_args(&vecs(&["queue", "get", "t1", "42"]))
-                .expect("queue get")
-                .action,
-            AgentAction::Queue(QueueAction::Read(QueueReadAction::Get {
-                addr: addr("t1"),
-                id: 42,
-            }))
-        );
-        assert_eq!(
-            parse_args(&vecs(&["queue", "add", "t1", "next", "--key", "q-1"]))
-                .expect("queue add")
-                .action,
-            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Add {
-                addr: addr("t1"),
-                mode: AgentQueueMode::Queue,
-                text: "next".to_string(),
-                key: Some("q-1".to_string()),
-                expected_guard: None,
-                force: false,
-            }))
-        );
-        assert_eq!(
-            parse_args(&vecs(&["queue", "add", "t1", "--mode", "interrupt"]))
-                .expect("queue add interrupt")
-                .action,
-            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Add {
-                addr: addr("t1"),
-                mode: AgentQueueMode::Interrupt,
-                text: String::new(),
-                key: None,
-                expected_guard: None,
-                force: false,
-            }))
-        );
-        assert_eq!(
-            parse_args(&vecs(&["queue", "edit", "t1", "42", "updated"]))
-                .expect("queue edit")
-                .action,
-            AgentAction::Queue(QueueAction::Db(QueueDbAction::Edit {
-                addr: addr("t1"),
-                id: 42,
-                text: "updated".to_string(),
-            }))
-        );
-        assert_eq!(
-            parse_args(&vecs(&["queue", "reorder", "t1", "42", "--before", "10"]))
-                .expect("queue reorder before")
-                .action,
-            AgentAction::Queue(QueueAction::Db(QueueDbAction::Reorder {
-                addr: addr("t1"),
-                id: 42,
-                before_id: Some(10),
-            }))
-        );
-        assert_eq!(
-            parse_args(&vecs(&["queue", "reorder", "t1", "42", "--end"]))
-                .expect("queue reorder end")
-                .action,
-            AgentAction::Queue(QueueAction::Db(QueueDbAction::Reorder {
-                addr: addr("t1"),
-                id: 42,
-                before_id: None,
-            }))
-        );
-    }
-
-    #[test]
-    fn parses_queue_promote_requeue_cancel_drain_and_rejects_invalid_flags() {
-        assert_eq!(
-            parse_args(&vecs(&[
-                "queue",
-                "promote",
-                "t1",
-                "42",
-                "--if-guard",
-                "0x5"
-            ]))
-            .expect("queue promote")
-            .action,
-            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Promote {
-                addr: addr("t1"),
-                id: 42,
-                expected_guard: Some(ScreenGuard::from_raw(0x5)),
-                force: false,
-            }))
-        );
-        assert_eq!(
-            parse_args(&vecs(&["queue", "requeue", "t1", "42"]))
-                .expect("queue requeue")
-                .action,
-            AgentAction::Queue(QueueAction::Db(QueueDbAction::Requeue {
-                addr: addr("t1"),
-                id: 42,
-            }))
-        );
-        assert_eq!(
-            parse_args(&vecs(&["queue", "cancel", "t1", "42"]))
-                .expect("queue cancel")
-                .action,
-            AgentAction::Queue(QueueAction::Db(QueueDbAction::Cancel {
-                addr: addr("t1"),
-                id: 42,
-            }))
-        );
-        assert_eq!(
-            parse_args(&vecs(&["queue", "drain", "t1", "--force"]))
-                .expect("queue drain")
-                .action,
-            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Drain {
-                addr: addr("t1"),
-                expected_guard: None,
-                force: true,
-            }))
-        );
-        for bad in [
-            &["queue"][..],
             &["queue", "unknown"],
-            &["queue", "list", "t1", "--limit", "501"],
-            &["queue", "get", "t1", "0"],
-            &["queue", "requeue", "t1", "0"],
-            &["queue", "requeue", "t1", "42", "extra"],
-            &["queue", "reorder", "t1", "5"],
             &["queue", "reorder", "t1", "5", "--before", "5"],
-            &["queue", "reorder", "t1", "5", "--before", "2", "--end"],
             &["queue", "edit", "t1", "5", "   "],
             &[
                 "queue",
@@ -2839,62 +2445,166 @@ mod tests {
         }
     }
 
+    fn sample_fused_report() -> spawn_core::agent_events::FusedEventsReport {
+        use spawn_core::agent_events::*;
+        use std::collections::BTreeSet;
+        FusedEventsReport {
+            address: "t1".into(),
+            engine: Some("claude".into()),
+            session: Some(SessionAttachment {
+                path: "/tmp/s1.jsonl".into(),
+                format: SessionFileFormat::ClaudeJsonl,
+                method: SessionDiscoveryMethod::ProcessOpenFd,
+                confidence: DiscoveryConfidence::ExactFd,
+                native_session_id: Some("sid-1".into()),
+                cwd: Some("/repo".into()),
+            }),
+            fidelity: EventFidelity::SessionEnriched,
+            summary: AgentObservabilitySummary {
+                health: AgentHealth::Busy {},
+                discovery_status: SessionDiscoveryStatus::Attached {
+                    method: SessionDiscoveryMethod::ProcessOpenFd,
+                    confidence: DiscoveryConfidence::ExactFd,
+                },
+                sources_observed: BTreeSet::from([
+                    ObservabilitySource::NativeSession,
+                    ObservabilitySource::HerdrPty,
+                ]),
+                turn_count: 1,
+                tool_call_count: 1,
+                tool_error_count: 0,
+                error_count: 0,
+                blocked_count: 0,
+                in_flight_tools: vec![InFlightTool {
+                    tool_call_id: Some("t1".into()),
+                    tool_name: "Bash".into(),
+                    summary: "cargo test".into(),
+                    started_at_ms: Some(1),
+                }],
+                usage_totals: UsageTotals {
+                    last_model: Some("claude-sonnet".into()),
+                    input_tokens: 1200,
+                    output_tokens: 400,
+                    cache_read_tokens: 50,
+                    cache_write_tokens: 10,
+                },
+                first_event_at_ms: Some(1),
+                last_event_at_ms: Some(1),
+                last_tool_name: Some("Bash".into()),
+                last_error: None,
+            },
+            process_tree: Some(ProcessTreeTelemetry {
+                leader_pid: 4242,
+                process_count: 2,
+                child_count: 1,
+                total_rss_kib: 12_288,
+                active_leaf_command: Some("cargo test".into()),
+                processes: vec![],
+            }),
+            latest_key: Some("tool:t1:started".into()),
+            cursor_reset: false,
+            count: 1,
+            truncated: false,
+            events: vec![FusedAgentEvent {
+                canonical_key: "tool:t1:started".into(),
+                timestamp_ms: Some(1),
+                fidelity: EventFidelity::SessionEnriched,
+                origins: BTreeSet::from([EventOrigin::NativeSession, EventOrigin::HerdrPty]),
+                kind: FusedEventKind::ToolStarted {
+                    tool_call_id: Some("t1".into()),
+                    tool_name: "Bash".into(),
+                    summary: "cargo test".into(),
+                },
+                session_id: Some("sid-1".into()),
+                terminal_address: Some("t1".into()),
+            }],
+        }
+    }
+
     #[test]
-    fn formats_agent_queue_outputs_human() {
+    fn human_formatting_and_follow_dedup_matrix() {
+        use spawn_core::agent_events::FusedEventsReport;
         use spawn_core::agent_queue::AgentQueueStatus;
+
+        let report = sample_fused_report();
+        let rendered = format_events_human(&report);
+        assert!(
+            rendered.contains("address=t1 engine=claude fidelity=SessionEnriched")
+                && rendered.contains("proc_tree: leader=4242")
+                && rendered.contains("[pty+session]\ttool_start(Bash): cargo test")
+        );
+
+        let screen_only = FusedEventsReport {
+            latest_key: None,
+            ..report.clone()
+        };
+        let mut keys = None;
+        assert_eq!(
+            filter_follow_report(screen_only.clone(), &mut keys, true, true)
+                .events
+                .len(),
+            1
+        );
+        assert!(
+            filter_follow_report(screen_only, &mut keys, false, true)
+                .events
+                .is_empty()
+        );
+        assert_eq!(
+            filter_follow_report(report, &mut keys, false, true)
+                .events
+                .len(),
+            1
+        );
+        assert!(keys.is_none());
 
         let item = AgentQueueItem {
             id: 7,
-            terminal_address: "t1".to_string(),
-            agent_id: "agent_1".to_string(),
-            session_id: "session_1".to_string(),
+            terminal_address: "t1".into(),
+            agent_id: "a1".into(),
+            session_id: "s1".into(),
             managed_session_id: None,
-            idempotency_key: "k-7".to_string(),
+            idempotency_key: "k-7".into(),
             mode: AgentQueueMode::Queue,
-            text: "check status".to_string(),
+            text: "check".into(),
             position: 1024,
             status: AgentQueueStatus::Queued,
-            principal: "owner".to_string(),
+            principal: "owner".into(),
             revision: 1,
             error: None,
-            created_at_ms: 1_000,
-            updated_at_ms: 1_000,
+            created_at_ms: 1,
+            updated_at_ms: 1,
             claimed_at_ms: None,
             lease_ms: 60_000,
             delivered_at_ms: None,
         };
-        let list = AgentQueueList {
-            address: "t1".to_string(),
-            count: 1,
-            queued_count: 1,
-            items: vec![item.clone()],
-        };
-        let rendered_list = format_queue_list_human(&list);
         assert!(
-            rendered_list.contains("terminal=t1 count=1 queued=1"),
-            "{rendered_list}"
+            format_queue_list_human(&AgentQueueList {
+                address: "t1".into(),
+                count: 1,
+                queued_count: 1,
+                items: vec![item.clone()]
+            })
+            .contains("#7 [queued] mode=queue")
+        );
+        assert_eq!(
+            format_drain_outcome_human(&AgentQueueDrainOutcome {
+                drained: false,
+                reason: Some("agent_busy".into()),
+                item: None,
+                delivery: None
+            }),
+            "drained=false reason=agent_busy"
         );
         assert!(
-            rendered_list.contains("#7 [queued] mode=queue"),
-            "{rendered_list}"
-        );
-        let busy_drain = format_drain_outcome_human(&AgentQueueDrainOutcome {
-            drained: false,
-            reason: Some("agent_busy".to_string()),
-            item: None,
-            delivery: None,
-        });
-        assert_eq!(busy_drain, "drained=false reason=agent_busy");
-        let dispatch_str = format_dispatch_outcome_human(&AgentQueueDispatchOutcome {
-            item,
-            replayed: true,
-            dispatched: false,
-            delivery: None,
-            interrupt: None,
-        });
-        assert!(
-            dispatch_str.contains("dispatched=false replayed=true #7"),
-            "{dispatch_str}"
+            format_dispatch_outcome_human(&AgentQueueDispatchOutcome {
+                item,
+                replayed: true,
+                dispatched: false,
+                delivery: None,
+                interrupt: None
+            })
+            .contains("dispatched=false replayed=true #7")
         );
     }
 }

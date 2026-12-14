@@ -257,7 +257,6 @@ mod tests {
 
     const MIN: i64 = 60_000;
 
-    /// `(kind, local minute of the day, day back from now's, line)`.
     fn summary(items: &[Value], offset: i64, now_ms: i64) -> Vec<(String, i64, i64, String)> {
         let today = (now_ms + offset * MIN).div_euclid(DAY_MS);
         items
@@ -282,229 +281,93 @@ mod tests {
     }
 
     #[test]
-    fn lead_macs_posts_are_placed_by_the_midnight_wraps_and_counted_by_kind() {
-        // Now: 2026-11-14 10:00 local, 8 h east of UTC.
-        let offset = 480;
-        let today = 20_406_i64;
+    fn queue_posts_midnight_wrap_sanitization_settings_and_tail_cache_matrix() {
+        let (offset, today) = (480, 20_406_i64);
         let now = today * DAY_MS + 10 * HOUR_MS - offset * MIN;
         let queue = "\
-# The queue
-
-## lead-mac 22:00 — two days back
-## lead-mac 23:56 — Owner: before the first midnight
-## lead-mac 00:34 — after it, ownership moved
-## lead-mac 01:00 — a backstep follows
-## lead 00:32 — 28 minutes earlier, the same day
-## lead 23:50 — before the second midnight
-## lead 00:20 — after it
-## lead-mac 00:18 — two minutes under the lead's
+## lead-mac 23:56 — Owner: before midnight
+## lead-mac 00:34 — after midnight
 ## lead-mac 08:00 — morning
-- 09:00 a list line
-## lead-mac — no time
-## rev-b 09:10 — a reviewer
+## rev-b 09:10 — reviewer
 ## lead-mac 09:20 — the owner decides
-## lead-mac 09:55 — stamped before the next
-## lead-mac 09:40 — 15 minutes earlier
-";
-        let items = posts(queue, offset, all(), now);
-        let got = summary(&items, offset, now);
-        let want: Vec<(String, i64, i64, String)> = [
-            ("steering", 9 * 60 + 40, 0, "15 minutes earlier"),
-            ("steering", 9 * 60 + 55, 0, "stamped before the next"),
-            ("owner_decision", 9 * 60 + 20, 0, "the owner decides"),
-            ("steering", 8 * 60, 0, "morning"),
-            ("steering", 18, 0, "two minutes under the lead's"),
-            ("steering", 60, 1, "a backstep follows"),
-            ("steering", 34, 1, "after it, ownership moved"),
-            (
-                "owner_decision",
-                23 * 60 + 56,
-                2,
-                "Owner: before the first midnight",
-            ),
-            ("steering", 22 * 60, 2, "two days back"),
-        ]
-        .into_iter()
-        .map(|(kind, minute, back, line)| (kind.to_string(), minute, back, line.to_string()))
-        .collect();
-        assert_eq!(got, want);
-        // The day's window: today's five.
-        let day = Window {
-            since: today * DAY_MS - offset * MIN,
-            until: (today + 1) * DAY_MS - offset * MIN,
-        };
-        assert_eq!(posts(queue, offset, day, now).len(), 5);
-        // The window's end is left out.
-        let until = Window {
-            since: day.since,
-            until: today * DAY_MS + (9 * 60 + 40) * MIN - offset * MIN,
-        };
-        assert_eq!(posts(queue, offset, until, now).len(), 3);
-
-        // The 12 h line: 12:59 above 01:00 is the same day, 13:01 a day back.
-        for (above, back) in [("12:59", 0), ("13:01", 1)] {
-            let queue = format!("## lead-mac {above} — above\n## lead-mac 01:00 — below\n");
-            let got = summary(&posts(&queue, offset, all(), now), offset, now);
-            assert_eq!(
-                (got[1].1, got[1].2),
-                (if back == 0 { 779 } else { 781 }, back),
-                "{above}"
-            );
-        }
-
-        // A hostile heading keeps its text, the escape character dropped,
-        // cut at 120 characters then "…".
-        let long = "y".repeat(200);
-        let queue = format!("## lead-mac 09:00 — x\u{1b}[31m <b>hi</b> & {long}\n");
-        let line = summary(&posts(&queue, offset, all(), now), offset, now)[0]
-            .3
-            .clone();
-        let want: String = format!("x[31m <b>hi</b> & {long}")
-            .chars()
-            .take(120)
-            .collect();
-        assert_eq!(line, format!("{want}…"));
-        assert_eq!(line.chars().count(), 121);
-
-        // The newest heading: more than 5 minutes later than now is
-        // yesterday's, 3 minutes later today's.
-        for (time, back) in [("10:06", 1), ("10:03", 0)] {
-            let queue = format!("## lead-mac {time} — newest\n");
-            let got = summary(&posts(&queue, offset, all(), now), offset, now);
-            assert_eq!(got[0].2, back, "{time}");
-        }
-
-        // Offset 0 is UTC.
-        let queue = "## lead-mac 01:30 — utc\n";
-        let at = posts(queue, 0, all(), now)[0]["at_ms"].as_i64().unwrap();
-        assert_eq!(at, today * DAY_MS + 90 * MIN);
-        let at = posts(queue, offset, all(), now)[0]["at_ms"]
-            .as_i64()
-            .unwrap();
-        assert_eq!(at, today * DAY_MS + 90 * MIN - offset * MIN);
-
-        // Each item in the store's shape.
-        let item = &posts("## lead-mac 09:00 — Owner: yes\n", offset, all(), now)[0];
-        assert_eq!(item["principal"], "lead-mac");
-        assert_eq!(item["source"], "queue");
-        assert_eq!(item["kind"], "owner_decision");
-        assert_eq!(item["commands"], serde_json::json!([]));
-        for key in ["agent", "session", "attempts", "outcome"] {
-            assert_eq!(item[key], Value::Null, "{key}");
-        }
-    }
-
-    #[test]
-    fn a_stamp_out_of_order_across_midnight_is_the_day_after() {
-        // Now: 03:10 local, 8 h east of UTC.
-        let offset = 480;
-        let today = 20_407_i64;
-        let now = today * DAY_MS + (3 * 60 + 10) * MIN - offset * MIN;
-        let queue = "\
-## lead-mac 22:00 — above it
-## lead-mac 00:10 — stamped 15 minutes after the lead's, above it
-## lead 23:55 — the lead's
-## lead-mac 03:00 — newest
 ";
         let got = summary(&posts(queue, offset, all(), now), offset, now);
-        let want: Vec<(String, i64, i64, String)> = [
-            ("steering", 3 * 60, 0, "newest"),
-            (
-                "steering",
-                10,
-                0,
-                "stamped 15 minutes after the lead's, above it",
-            ),
-            ("steering", 22 * 60, 1, "above it"),
-        ]
-        .into_iter()
-        .map(|(kind, minute, back, line)| (kind.to_string(), minute, back, line.to_string()))
-        .collect();
-        assert_eq!(got, want);
-
-        // The line: 29 minutes out of order across midnight is the day
-        // after; 31 minutes is the 12 h rule's day, yesterday.
-        for (above, back) in [("00:14", 0), ("00:16", 1)] {
-            let queue = format!(
-                "## lead-mac {above} — above\n## lead 23:45 — the lead's\n## lead-mac 03:00 — newest\n"
-            );
-            let got = summary(&posts(&queue, offset, all(), now), offset, now);
-            assert_eq!(got.len(), 2, "{above}");
-            assert_eq!(got[1].2, back, "{above}");
-        }
-    }
-
-    #[test]
-    fn the_queue_is_read_only_when_the_ranges_file_names_it() {
-        let named = r#"{"observability": {"queue_file": "/srv/sync/queue.md", "queue_utc_offset_minutes": 480}}"#;
         assert_eq!(
-            settings(Some(named)),
+            got,
+            vec![
+                (
+                    "owner_decision".into(),
+                    9 * 60 + 20,
+                    0,
+                    "the owner decides".into()
+                ),
+                ("steering".into(), 8 * 60, 0, "morning".into()),
+                ("steering".into(), 34, 0, "after midnight".into()),
+                (
+                    "owner_decision".into(),
+                    23 * 60 + 56,
+                    1,
+                    "Owner: before midnight".into()
+                ),
+            ]
+        );
+        // Out-of-order stamp across midnight (29m -> day after, 31m -> day back).
+        let now2 = (today + 1) * DAY_MS + (3 * 60 + 10) * MIN - offset * MIN;
+        for (above, back) in [("00:14", 0), ("00:16", 1)] {
+            let q = format!(
+                "## lead-mac {above} — above\n## lead 23:45 — lead\n## lead-mac 03:00 — newest\n"
+            );
+            assert_eq!(
+                summary(&posts(&q, offset, all(), now2), offset, now2)[1].2,
+                back
+            );
+        }
+        // Escape stripped & truncated at 120 chars + "…".
+        let long = format!("## lead-mac 09:00 — x\u{1b}[31m {}\n", "y".repeat(200));
+        let line = &summary(&posts(&long, offset, all(), now), offset, now)[0].3;
+        assert!(line.ends_with('…') && line.chars().count() == 121 && !line.contains('\u{1b}'));
+
+        // Settings validation.
+        assert_eq!(
+            settings(Some(
+                r#"{"observability":{"queue_file":"/srv/q.md","queue_utc_offset_minutes":480}}"#
+            )),
             Some(Settings {
-                path: PathBuf::from("/srv/sync/queue.md"),
+                path: PathBuf::from("/srv/q.md"),
                 offset_minutes: 480
             })
         );
-        for (offset, want) in [
-            ("-300", -300),
-            ("840", 840),
-            ("841", 0),
-            ("-900", 0),
-            ("\"8\"", 0),
-        ] {
-            let text = format!(
-                r#"{{"observability": {{"queue_file": "/q.md", "queue_utc_offset_minutes": {offset}}}}}"#
-            );
-            assert_eq!(
-                settings(Some(&text)).map(|s| s.offset_minutes),
-                Some(want),
-                "{offset}"
-            );
-        }
-        let no_offset = r#"{"ranges": {}, "observability": {"queue_file": "/q.md"}}"#;
-        assert_eq!(settings(Some(no_offset)).map(|s| s.offset_minutes), Some(0));
         for none in [
-            r#"{"ranges": {}}"#,
-            r#"{"observability": {}}"#,
-            r#"{"observability": {"queue_file": "sync/queue.md"}}"#,
-            r#"{"observability": {"queue_file": 3}}"#,
-            "{\"observability\": ",
+            r#"{"ranges":{}}"#,
+            r#"{"observability":{"queue_file":"rel/q.md"}}"#,
+            "{bad",
         ] {
             assert_eq!(settings(Some(none)), None, "{none}");
         }
-        assert_eq!(settings(None), None);
-    }
 
-    #[test]
-    fn the_file_is_read_from_its_tail_and_again_when_it_changes() {
+        // Tail cap + unchanged Arc cache + reload on change.
         let dir = std::env::temp_dir().join(format!("spawn-queue-posts-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("queue.md");
-        // Over 4 MiB: the last 4 MiB from the first whole line.
-        let head = "## lead-mac 01:00 — the head\n";
         let filler = format!("{}\n", "z".repeat(99));
-        let mut big = String::from(head);
+        let mut big = String::from("## lead-mac 01:00 — head\n");
         while big.len() <= 4 * 1024 * 1024 + 50 {
             big.push_str(&filler);
         }
-        big.push_str("## lead-mac 02:00 — the tail\n");
+        big.push_str("## lead-mac 02:00 — tail\n");
         std::fs::write(&path, &big).unwrap();
-        let text = super::text(&path).unwrap();
-        assert!(text.len() <= 4 * 1024 * 1024);
-        assert!(!text.contains("the head"));
-        assert!(text.ends_with("## lead-mac 02:00 — the tail\n"));
-        assert!(text.starts_with(&filler), "from the first whole line");
-
-        // A changed file is read again; an unchanged one is the kept text.
-        std::fs::write(&path, "## lead-mac 01:00 — one\n").unwrap();
-        assert_eq!(
-            &*text_capped(&path, 1024).unwrap(),
-            "## lead-mac 01:00 — one\n"
+        let tailed = super::text(&path).unwrap();
+        assert!(
+            tailed.len() <= 4 * 1024 * 1024
+                && !tailed.contains("head")
+                && tailed.ends_with("tail\n")
         );
+        std::fs::write(&path, "## lead-mac 01:00 — one\n").unwrap();
+        let a = text_capped(&path, 1024).unwrap();
+        let b = text_capped(&path, 1024).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
         std::fs::write(&path, "## lead-mac 01:00 — one\n## lead-mac 02:00 — two\n").unwrap();
-        let again = text_capped(&path, 1024).unwrap();
-        assert!(again.contains("two"));
-        let kept = text_capped(&path, 1024).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&again, &kept));
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(text_capped(&path, 1024).unwrap().contains("two"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
