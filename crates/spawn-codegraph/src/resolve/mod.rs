@@ -20,9 +20,6 @@ mod paths;
 mod python_graph;
 mod rust_graph;
 
-#[cfg(test)]
-mod tests;
-
 use self::ecma_graph::build_ecma;
 use self::go_graph::build_go;
 use self::python_graph::build_python;

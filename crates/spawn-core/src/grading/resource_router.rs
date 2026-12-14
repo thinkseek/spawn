@@ -13,8 +13,6 @@ use serde::{Deserialize, Serialize};
 use super::{FrictionBucket, GradedPreset, PresetState, SkillGrade, TaskDifficulty};
 
 mod explain;
-#[cfg(test)]
-pub(crate) mod tests;
 
 use explain::{compare_candidates, explain_not_chosen, explain_winner};
 

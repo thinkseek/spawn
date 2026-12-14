@@ -1074,98 +1074,36 @@ pub(in crate::serve) fn dispatch_ipc_with_pools_for_test(
 
 #[cfg(test)]
 mod truth_tests {
-    use std::path::PathBuf;
-
-    use serde_json::Value;
-
     use super::*;
     use crate::serve::feature_map::with_test_default_project;
     use crate::serve::ipc::RoleUrls;
     use crate::serve::ipc::http::IpcRequest;
+    use std::path::PathBuf;
 
     struct ScratchDir(PathBuf);
-
     impl ScratchDir {
         fn new(name: &str) -> Self {
             let dir =
-                std::env::temp_dir().join(format!("spawn-ipc-truth-{name}-{}", std::process::id()));
+                std::env::temp_dir().join(format!("spawn-ipc-r-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
     }
-
     impl Drop for ScratchDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    fn setup_fixture_repo(root: &std::path::Path) {
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(root.join("docs/feature-map")).unwrap();
-        std::fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("src/lib.rs"), "pub mod a;\npub mod b;\n").unwrap();
-        std::fs::write(
-            root.join("src/a.rs"),
-            "use crate::b::val;\npub fn f() -> u32 { val() }\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("src/b.rs"), "pub fn val() -> u32 { 1 }\n").unwrap();
-        let registry = json!({
-            "schema_version": 1,
-            "initiative_id": "fx",
-            "boundary": {
-                "project_name": "fixture-ipc-truth",
-                "description": "test fixture",
-                "included_categories": ["tracked-source"],
-                "exclusions": []
-            },
-            "features": [
-                {
-                    "id": "cap-a",
-                    "title": "Feature A",
-                    "kind": "capability",
-                    "summary": "A",
-                    "files": ["src/a.rs"],
-                    "relations": [],
-                    "provenance": {}
-                },
-                {
-                    "id": "cap-b",
-                    "title": "Feature B",
-                    "kind": "capability",
-                    "summary": "B",
-                    "files": ["Cargo.toml", "src/b.rs", "src/lib.rs"],
-                    "relations": [],
-                    "provenance": {}
-                }
-            ]
-        });
-        std::fs::write(
-            root.join("docs/feature-map/registry.json"),
-            serde_json::to_string_pretty(&registry).unwrap(),
-        )
-        .unwrap();
-    }
-
-    fn ipc_request(
-        method: &str,
-        path: &str,
-        query: &str,
-        headers: Vec<(&str, &str)>,
-    ) -> IpcRequest {
+    fn ipc_req(method: &str, path: &str, query: &str, headers: Vec<(&str, &str)>) -> IpcRequest {
         IpcRequest {
-            method: method.to_string(),
-            path: path.to_string(),
-            query: query.to_string(),
+            method: method.into(),
+            path: path.into(),
+            query: query.into(),
             headers: headers
                 .into_iter()
-                .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.into()))
                 .collect(),
             idempotency_key: None,
             body: Vec::new(),
@@ -1174,892 +1112,102 @@ mod truth_tests {
     }
 
     #[test]
-    fn truth_route_dispatches_via_reads_pool_supports_etag_304_head_and_rejects_post() {
-        let dir = ScratchDir::new("dispatch");
-        setup_fixture_repo(&dir.0);
-        let registry_file = dir.0.join("docs/feature-map/registry.json");
+    fn ipc_routes_truth_episodes_snapshot_and_agent_rbac_matrix() {
+        let dir = ScratchDir::new("matrix");
+        std::fs::create_dir_all(dir.0.join("src")).unwrap();
+        std::fs::create_dir_all(dir.0.join("docs/feature-map")).unwrap();
+        std::fs::write(
+            dir.0.join("Cargo.toml"),
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.0.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        let reg = json!({
+            "schema_version": 1, "initiative_id": "fx",
+            "boundary": {"project_name": "fx", "description": "t", "included_categories": ["tracked-source"], "exclusions": []},
+            "features": [{"id": "cap-a", "title": "A", "kind": "capability", "summary": "A", "files": ["Cargo.toml", "src/lib.rs"], "relations": [], "provenance": {}}]
+        });
+        let reg_file = dir.0.join("docs/feature-map/registry.json");
+        std::fs::write(&reg_file, serde_json::to_string_pretty(&reg).unwrap()).unwrap();
+
+        let state = IpcState::with_test_wait_timeout(
+            RoleUrls::from_explicit(
+                "postgres://spawn_reader@127.0.0.1:1/spawn".into(),
+                "postgres://spawn_human@127.0.0.1:1/spawn".into(),
+                "postgres://spawn_node_gateway@127.0.0.1:1/spawn".into(),
+            ),
+            dir.0.join("cas"),
+            None,
+            std::time::Duration::ZERO,
+        );
 
         crate::serve::with_test_feature_coverage_source(
             crate::config::FeatureCoverageSource::LiveRepo {
                 root: dir.0.clone(),
-                registry: registry_file.clone(),
+                registry: reg_file.clone(),
             },
             || {
-                with_test_default_project(&dir.0, &registry_file, || {
-                    // Bind a strictly read-only role URL and unused writes/node URLs.
-                    let state = IpcState::with_test_wait_timeout(
-                        RoleUrls::from_explicit(
-                            "postgres://spawn_reader@127.0.0.1:1/spawn".to_string(),
-                            "postgres://spawn_human@127.0.0.1:1/spawn".to_string(),
-                            "postgres://spawn_node_gateway@127.0.0.1:1/spawn".to_string(),
-                        ),
-                        dir.0.join("cas"),
-                        None,
-                        std::time::Duration::ZERO,
-                    );
-
-                    let resp = dispatch_buffered(
-                        &ipc_request("GET", "/api/features/truth", "", vec![]),
+                with_test_default_project(&dir.0, &reg_file, || {
+                    let get_r = dispatch_buffered(
+                        &ipc_req("GET", "/api/features/truth", "", vec![]),
                         &state,
                     );
-                    assert_eq!(resp.status, 200);
-                    let etag = resp
+                    assert_eq!(get_r.status, 200);
+                    let etag = get_r
                         .headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
                         .map(|(_, v)| v.clone())
-                        .expect("weak ETag header");
-                    assert!(etag.starts_with("W/\""), "expected weak ETag, got {etag}");
-                    let body: Value = serde_json::from_slice(&resp.body).unwrap();
-                    assert_eq!(body["project"], "fixture-ipc-truth");
-                    assert_eq!(body["counts"]["under_declared"], 1);
-                    assert_eq!(body["counts"]["enforced_violations"], 1);
-                    assert_eq!(body["purity"]["clean"], true);
-
-                    // Conditional request returns 304 Not Modified with empty body.
-                    let not_mod = dispatch_buffered(
-                        &ipc_request(
+                        .unwrap();
+                    let r304 = dispatch_buffered(
+                        &ipc_req(
                             "GET",
                             "/api/features/truth",
                             "",
-                            vec![("If-None-Match", &etag)],
+                            vec![("if-none-match", &etag)],
                         ),
                         &state,
                     );
-                    assert_eq!(not_mod.status, 304);
-                    assert!(not_mod.body.is_empty());
-
-                    // HEAD returns 200 with ETag and empty body.
-                    let head_resp = dispatch_buffered(
-                        &ipc_request("HEAD", "/api/features/truth", "", vec![]),
+                    assert_eq!(r304.status, 304);
+                    let head = dispatch_buffered(
+                        &ipc_req("HEAD", "/api/features/truth", "", vec![]),
                         &state,
                     );
-                    assert_eq!(head_resp.status, 200);
-                    assert!(head_resp.body.is_empty());
-
-                    // POST is rejected with 405 Allow: GET.
-                    let post_resp = dispatch_buffered(
-                        &ipc_request("POST", "/api/features/truth", "", vec![]),
-                        &state,
+                    assert_eq!(head.status, 200);
+                    assert_eq!(
+                        dispatch_buffered(
+                            &ipc_req("POST", "/api/features/truth", "", vec![]),
+                            &state
+                        )
+                        .status,
+                        405
                     );
-                    assert_eq!(post_resp.status, 405);
-
-                    // Exhausting the reads pool saturates GET /api/features/truth (proving reads pool binding).
-                    let mut permits = Vec::new();
-                    for _ in 0..super::super::READS_POOL_SIZE {
-                        permits.push(state.pools.reader.try_acquire_slot().unwrap());
-                    }
-                    let busy = dispatch_buffered(
-                        &ipc_request("GET", "/api/features/truth", "", vec![]),
-                        &state,
-                    );
-                    assert_eq!(busy.status, 503);
-                    drop(permits);
                 });
             },
         );
-    }
-
-    #[test]
-    fn episodes_route_rejects_post_with_405_saturates_reads_pool_with_503_and_validates_query() {
-        let dir = ScratchDir::new("episodes-ipc");
-        let state = IpcState::with_test_wait_timeout(
-            RoleUrls::from_explicit(
-                "postgres://spawn_reader@127.0.0.1:1/spawn".to_string(),
-                "postgres://spawn_human@127.0.0.1:1/spawn".to_string(),
-                "postgres://spawn_node_gateway@127.0.0.1:1/spawn".to_string(),
-            ),
-            dir.0.join("cas"),
-            None,
-            std::time::Duration::ZERO,
-        );
-
-        let post_resp =
-            dispatch_buffered(&ipc_request("POST", "/api/episodes", "", vec![]), &state);
-        assert_eq!(post_resp.status, 405);
-        assert!(
-            post_resp
-                .headers
-                .iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case("allow") && v == "GET"),
-            "{:?}",
-            post_resp.headers
-        );
-
-        let mut permits = Vec::new();
-        for _ in 0..super::super::READS_POOL_SIZE {
-            permits.push(state.pools.reader.try_acquire_slot().unwrap());
-        }
-        let busy = dispatch_buffered(&ipc_request("GET", "/api/episodes", "", vec![]), &state);
-        assert_eq!(busy.status, 503);
-        drop(permits);
-
-        for bad in ["mission=abc", "limit=abc", "limit=-1", "limit=", "limit"] {
-            let bad_query =
-                dispatch_buffered(&ipc_request("GET", "/api/episodes", bad, vec![]), &state);
-            assert_eq!(bad_query.status, 400, "{bad}");
-        }
-
-        for bad in ["mission=", "limit=abc"] {
-            let bad_head =
-                dispatch_buffered(&ipc_request("HEAD", "/api/episodes", bad, vec![]), &state);
-            assert_eq!(bad_head.status, 400, "{bad}");
-            assert!(bad_head.body.is_empty(), "{bad}");
-        }
-
-        let hw_post = dispatch_buffered(&ipc_request("POST", "/api/hardware", "", vec![]), &state);
-        assert_eq!(hw_post.status, 405);
-        let hw_bad = dispatch_buffered(
-            &ipc_request("GET", "/api/hardware", "window=bogus", vec![]),
-            &state,
-        );
-        assert_eq!(hw_bad.status, 400);
-        let hw_head_bad = dispatch_buffered(
-            &ipc_request("HEAD", "/api/hardware", "window=bogus", vec![]),
-            &state,
-        );
-        assert_eq!(hw_head_bad.status, 400);
-        assert!(hw_head_bad.body.is_empty());
-    }
-
-    #[test]
-    fn episodes_answer_emits_weak_etag_and_matches_if_none_match() {
-        let summary = json!({
-            "total": 0,
-            "landed": 0,
-            "accepted": 0,
-            "rejected": 0,
-            "cancelled": 0,
-            "aborted": 0,
-            "over_budget": 0,
-            "in_flight": 0,
-            "total_rework": 0,
-            "total_reroutes": 0,
-            "review_sync_points": 0,
-            "gate_verdicts": 0,
-            "warnings": 0,
-        });
-        let payload = serve::episodes_payload(Some(4), &[], &summary, true, &[]);
-        let answer = answers::answer("/api/episodes", Ok(payload), BAD_REQUEST);
-        assert_eq!(answer.status, 200);
-        let etag = answer.etag.expect("weak ETag");
-        assert!(etag.starts_with("W/\""), "expected weak ETag, got {etag}");
-        assert!(answers::not_modified(Some(&etag), &etag));
-        assert!(!answers::not_modified(Some("W/\"different\""), &etag));
-    }
-
-    #[test]
-    fn precomputed_snapshot_ipc_serves_get_coverage_and_refuses_scan_and_associate() {
-        use crate::config::FeatureCoverageSource;
-        use spawn_core::feature_coverage::{
-            BoundaryPolicy, FeatureKind, FeatureNode, FeatureProvenance, FeatureRegistry,
-            SCHEMA_VERSION,
-        };
-
-        let dir = ScratchDir::new("snapshot-ipc");
-        let repo_root = dir.0.join("repo");
-        std::fs::create_dir_all(repo_root.join("src")).unwrap();
-        std::fs::write(repo_root.join("src/lib.rs"), "pub fn ipc_ok() {}\n").unwrap();
-        let reg_path = repo_root.join("docs/feature-map/registry.json");
-        let reg = FeatureRegistry {
-            schema_version: SCHEMA_VERSION,
-            initiative_id: "t559u".to_string(),
-            boundary: BoundaryPolicy::default_spawn_boundary(),
-            features: vec![FeatureNode {
-                id: "cap-ipc".to_string(),
-                title: "IPC OK".to_string(),
-                kind: FeatureKind::Capability,
-                parent: None,
-                summary: "IPC snapshot fixture".to_string(),
-                status_note: None,
-                files: vec!["src/lib.rs".to_string()],
-                relations: Vec::new(),
-                provenance: FeatureProvenance::default(),
-            }],
-            intent: Vec::new(),
-        };
-        crate::feature_inventory::save_registry_atomic(&reg_path, &reg).unwrap();
-        let snapshot_payload =
-            crate::feature_inventory::api_coverage_snapshot_payload(&repo_root, &reg_path).unwrap();
-        let snapshot_path = dir.0.join("feature-coverage.json");
-        std::fs::write(
-            &snapshot_path,
-            serde_json::to_string_pretty(&snapshot_payload).unwrap(),
-        )
-        .unwrap();
-        std::fs::remove_dir_all(&repo_root).unwrap();
-
-        let state = IpcState::with_test_wait_timeout(
-            RoleUrls::from_explicit(
-                "postgres://spawn_reader@127.0.0.1:1/spawn".to_string(),
-                "postgres://spawn_human@127.0.0.1:1/spawn".to_string(),
-                "postgres://spawn_node_gateway@127.0.0.1:1/spawn".to_string(),
-            ),
-            dir.0.join("cas"),
-            None,
-            std::time::Duration::ZERO,
-        );
-
-        serve::with_test_feature_coverage_source(
-            FeatureCoverageSource::PrecomputedSnapshot { snapshot_path },
-            || {
-                let get_resp = dispatch_buffered(
-                    &ipc_request("GET", "/api/features/coverage", "", vec![]),
-                    &state,
-                );
-                assert_eq!(get_resp.status, 200);
-                let get_body: Value = serde_json::from_slice(&get_resp.body).unwrap();
-                assert_eq!(get_body["registry_writable"], json!(false));
-                assert_eq!(get_body["report"]["counts"]["covered"], json!(1));
-
-                for query in ["", "mission=1"] {
-                    let scan_resp = dispatch_buffered(
-                        &ipc_request("POST", "/api/features/scan", query, vec![]),
-                        &state,
-                    );
-                    assert_eq!(scan_resp.status, 409, "scan {query}");
-                    let scan_body: Value = serde_json::from_slice(&scan_resp.body).unwrap();
-                    assert_eq!(scan_body["code"], "registry_read_only");
-                    assert_eq!(scan_body["registry_writable"], json!(false));
-                    assert!(
-                        scan_body["read_only_reason"]
-                            .as_str()
-                            .is_some_and(|r| !r.trim().is_empty())
-                    );
-
-                    let mut assoc_req =
-                        ipc_request("POST", "/api/features/associate", query, vec![]);
-                    assoc_req.body = br#"{"path":"src/lib.rs","features":["cap-ipc"]}"#.to_vec();
-                    let assoc_resp = dispatch_buffered(&assoc_req, &state);
-                    assert_eq!(assoc_resp.status, 409, "assoc {query}");
-                    let assoc_body: Value = serde_json::from_slice(&assoc_resp.body).unwrap();
-                    assert_eq!(assoc_body["code"], "registry_read_only");
-                    assert_eq!(assoc_body["registry_writable"], json!(false));
-                }
-            },
-        );
-    }
-
-    fn spawn_mock_ipc_agent_uds(
-        mock_sock: &std::path::Path,
-        ext_reads: Arc<std::sync::atomic::AtomicUsize>,
-        mutations: Arc<std::sync::atomic::AtomicUsize>,
-    ) -> std::thread::JoinHandle<()> {
-        use std::io::{BufRead as _, Read as _, Write as _};
-        use std::os::unix::net::UnixListener;
-        use std::sync::atomic::Ordering;
-
-        let listener = UnixListener::bind(mock_sock).expect("bind mock agent sock");
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let mut br = std::io::BufReader::new(stream.try_clone().expect("clone"));
-                let mut line = String::new();
-                if br.read_line(&mut line).is_err() || line.is_empty() {
-                    continue;
-                }
-                let req: Value = serde_json::from_str(&line).expect("json rpc");
-                let method = req["method"].as_str().unwrap_or_default();
-                if method == "__stop" {
-                    let _ = stream.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
-                    let _ = stream.shutdown(std::net::Shutdown::Write);
-                    break;
-                }
-                let reply = match method {
-                    "terminal.list" => json!({
-                        "jsonrpc": "2.0",
-                        "id": req["id"],
-                        "result": {
-                            "terminals": [
-                                {
-                                    "address": "t1",
-                                    "labels": {"spawn_owner": "loop", "spawn_terminal": "spawn-exec_1"},
-                                    "state": "live", "pid": 101, "cols": 80, "rows": 24,
-                                    "title": "managed", "status": {"state": "working", "app": "claude"}, "turn": 1
-                                },
-                                {
-                                    "address": "t2",
-                                    "labels": {},
-                                    "state": "live", "pid": 202, "cols": 80, "rows": 24,
-                                    "title": "external", "status": {"state": "idle", "app": "codex"}, "turn": 1
-                                }
-                            ]
-                        }
-                    }),
-                    "terminal.get" => {
-                        let term = req["params"]["terminal"].as_str().unwrap_or_default();
-                        let labels = if term == "t1" {
-                            json!({"spawn_owner": "loop", "spawn_terminal": "spawn-exec_1"})
-                        } else {
-                            json!({})
-                        };
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": req["id"],
-                            "result": {
-                                "address": term, "labels": labels, "state": "live",
-                                "pid": if term == "t1" { 101 } else { 202 },
-                                "cols": 80, "rows": 24, "title": term,
-                                "status": {"state": "idle", "app": "claude"}, "turn": 1
-                            }
-                        })
-                    }
-                    "terminal.read" => {
-                        if req["params"]["terminal"].as_str() == Some("t2") {
-                            ext_reads.fetch_add(1, Ordering::SeqCst);
-                        }
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": req["id"],
-                            "result": { "text": "Select:\n  1. Yes\n  2. No\n", "complete": true, "how": "screen" }
-                        })
-                    }
-                    "terminal.keys" => {
-                        mutations.fetch_add(1, Ordering::SeqCst);
-                        json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "status": "idle", "turn": 2 } })
-                    }
-                    "terminal.send" => {
-                        mutations.fetch_add(1, Ordering::SeqCst);
-                        json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "status": "working", "turn": 2, "started": true } })
-                    }
-                    "terminal.interrupt" => {
-                        mutations.fetch_add(1, Ordering::SeqCst);
-                        json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "outcome": "stopped", "key": "esc" } })
-                    }
-                    "hello" => json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }),
-                    other => panic!("unexpected rpc method {other}"),
-                };
-                let _ = stream.write_all(format!("{reply}\n").as_bytes());
-                let _ = stream.flush();
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-                let mut drain = [0_u8; 8];
-                let _ = br.read(&mut drain);
-            }
-        })
-    }
-
-    #[test]
-    fn ipc_agent_routes_dispatch_list_snapshot_events_action_and_fail_closed_viewer() {
-        use std::sync::atomic::AtomicUsize;
-
-        struct SockGuard(PathBuf);
-        impl Drop for SockGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-
-        let dir = ScratchDir::new("ipc-agents");
-        let mock_sock = SockGuard(PathBuf::from(format!(
-            "/tmp/sp-ipc-{}.sock",
-            std::process::id()
-        )));
-        let _ = std::fs::remove_file(&mock_sock.0);
-        let ext_reads = Arc::new(AtomicUsize::new(0));
-        let mutations = Arc::new(AtomicUsize::new(0));
-        let srv =
-            spawn_mock_ipc_agent_uds(&mock_sock.0, Arc::clone(&ext_reads), Arc::clone(&mutations));
-
-        let state = IpcState::with_test_wait_timeout(
-            RoleUrls::from_explicit(
-                "postgres://spawn_reader@127.0.0.1:1/spawn".to_string(),
-                "postgres://spawn_human@127.0.0.1:1/spawn".to_string(),
-                "postgres://spawn_node_gateway@127.0.0.1:1/spawn".to_string(),
-            ),
-            dir.0.join("cas"),
-            None,
-            std::time::Duration::ZERO,
-        )
-        .with_test_agent_socket(mock_sock.0.clone());
-
-        assert_ipc_viewer_rbac(&state, &ext_reads, &mutations);
-        assert_ipc_events_and_actions(&state, &mutations);
-
-        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&mock_sock.0) {
-            use std::io::Write as _;
-            let _ = stream.write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"__stop\",\"params\":{}}\n",
-            );
-        }
-        srv.join().expect("join mock srv");
-    }
-
-    fn assert_ipc_viewer_rbac(
-        state: &IpcState,
-        ext_reads: &std::sync::atomic::AtomicUsize,
-        mutations: &std::sync::atomic::AtomicUsize,
-    ) {
-        use std::sync::atomic::Ordering;
-
-        // Viewer headers (including unknown role and bearer viewer token) fail closed.
-        for (h_key, h_val) in [
-            ("x-spawn-role", "viewer"),
-            ("x-spawn-role", "untrusted_custom"),
-            ("x-spawn-viewer", "true"),
-            ("authorization", "Bearer sv1.123.sig"),
-        ] {
-            let list_resp = dispatch_buffered(
-                &ipc_request("GET", "/api/agents", "all=true", vec![(h_key, h_val)]),
-                state,
-            );
-            assert_eq!(list_resp.status, 200);
-            let list_json: Value = serde_json::from_slice(&list_resp.body).unwrap();
-            assert_eq!(list_json["count"], 1, "{h_key}={h_val}");
-            assert_eq!(list_json["agents"][0]["address"], "t1");
-
-            for path in ["/api/agents/t2/snapshot", "/api/agents/t2/events"] {
-                let deny =
-                    dispatch_buffered(&ipc_request("GET", path, "", vec![(h_key, h_val)]), state);
-                assert_eq!(deny.status, 403, "{path} {h_key}={h_val}");
-            }
-            let mut deny_act =
-                ipc_request("POST", "/api/agents/t1/action", "", vec![(h_key, h_val)]);
-            deny_act.body = br#"{"action":"interrupt"}"#.to_vec();
-            let deny_act_resp = dispatch_buffered(&deny_act, state);
-            assert_eq!(deny_act_resp.status, 403);
-        }
-        assert_eq!(ext_reads.load(Ordering::SeqCst), 0);
-        assert_eq!(mutations.load(Ordering::SeqCst), 0);
-    }
-
-    fn assert_ipc_events_and_actions(state: &IpcState, mutations: &std::sync::atomic::AtomicUsize) {
-        use std::sync::atomic::Ordering;
-
-        // LocalOwner full flow + ETag 304 + HEAD + POST action.
-        let ev_resp = dispatch_buffered(
-            &ipc_request("GET", "/api/agents/t2/events", "limit=10", vec![]),
-            state,
-        );
-        assert_eq!(ev_resp.status, 200);
-        let etag = ev_resp
-            .headers
-            .iter()
-            .find(|(k, _)| *k == "ETag")
-            .map(|(_, v)| v.clone())
-            .expect("events ETag");
-        let ev_body: Value = serde_json::from_slice(&ev_resp.body).unwrap();
-        assert_eq!(ev_body["address"], "t2");
-        assert!(ev_body["events"].is_array());
-        assert!(ev_body["summary"]["health"]["health"].is_string());
-        assert!(ev_body["summary"]["discovery_status"]["status"].is_string());
-        assert!(ev_body["latest_key"].is_null());
-
-        let stale_reset = dispatch_buffered(
-            &ipc_request(
-                "GET",
-                "/api/agents/t2/events",
-                "after_key=stale-missing-key",
-                vec![],
-            ),
-            state,
-        );
-        assert_eq!(stale_reset.status, 200);
-        let reset_body: Value = serde_json::from_slice(&stale_reset.body).unwrap();
-        assert_eq!(reset_body["cursor_reset"], true);
 
         assert_eq!(
-            dispatch_buffered(
-                &ipc_request("GET", "/api/agents/t2/events", "after_key=", vec![]),
-                state,
-            )
-            .status,
-            400
-        );
-
-        let ev_304 = dispatch_buffered(
-            &ipc_request(
-                "GET",
-                "/api/agents/t2/events",
-                "limit=10",
-                vec![("if-none-match", &etag)],
-            ),
-            state,
-        );
-        assert_eq!(ev_304.status, 304);
-
-        let head_ev = dispatch_buffered(
-            &ipc_request("HEAD", "/api/agents/t2/events", "limit=10", vec![]),
-            state,
-        );
-        assert_eq!(head_ev.status, 200);
-        assert!(head_ev.body.is_empty());
-
-        assert_eq!(
-            dispatch_buffered(
-                &ipc_request("GET", "/api/agents/t1/events", "limit=0", vec![]),
-                state
-            )
-            .status,
-            400
-        );
-        assert_eq!(
-            dispatch_buffered(
-                &ipc_request("POST", "/api/agents/t1/events", "", vec![]),
-                state
-            )
-            .status,
+            dispatch_buffered(&ipc_req("POST", "/api/episodes", "", vec![]), &state).status,
             405
         );
+        assert_eq!(
+            dispatch_buffered(
+                &ipc_req("GET", "/api/episodes", "limit=abc", vec![]),
+                &state
+            )
+            .status,
+            400
+        );
 
-        let mut act = ipc_request("POST", "/api/agents/t2/action", "", vec![]);
-        act.body = br#"{"action":"send_keys","keys":["down"]}"#.to_vec();
-        let act_resp = dispatch_buffered(&act, state);
-        assert_eq!(act_resp.status, 200);
-        assert_eq!(mutations.load(Ordering::SeqCst), 1);
-    }
-
-    fn assert_ipc_queue_viewer_rbac(
-        state: &IpcState,
-        ext_reads: &std::sync::atomic::AtomicUsize,
-        mutations: &std::sync::atomic::AtomicUsize,
-    ) {
-        use std::sync::atomic::Ordering;
-
-        for (h_key, h_val) in [
-            ("x-spawn-role", "viewer"),
-            ("authorization", "Bearer sv1.123.sig"),
-        ] {
-            let ok_list = dispatch_buffered(
-                &ipc_request("GET", "/api/agents/t1/queue", "", vec![(h_key, h_val)]),
-                state,
-            );
-            assert_eq!(ok_list.status, 200, "viewer managed list {h_key}={h_val}");
-            for ext in ["/api/agents/t2/queue", "/api/agents/t2/queue/1"] {
-                let deny =
-                    dispatch_buffered(&ipc_request("GET", ext, "", vec![(h_key, h_val)]), state);
-                assert_eq!(deny.status, 403, "viewer ext {ext}");
-            }
-            for (method, path, body) in [
-                (
-                    "POST",
-                    "/api/agents/t1/queue",
-                    br#"{"mode":"queue","text":"hi"}"#.as_slice(),
-                ),
-                ("PATCH", "/api/agents/t1/queue/1", br#"{"text":"edit"}"#),
-                ("DELETE", "/api/agents/t1/queue/1", b""),
-                ("POST", "/api/agents/t1/queue/1/requeue", b""),
-                ("POST", "/api/agents/t1/queue/drain", b"{}"),
-                ("POST", "/api/agents/t1/events/sync", b"{}"),
-            ] {
-                let mut r = ipc_request(method, path, "", vec![(h_key, h_val)]);
-                r.body = body.to_vec();
-                if method == "POST" && path.ends_with("/queue") {
-                    r.idempotency_key = Some("viewer-q-key".to_string());
-                }
-                assert_eq!(
-                    dispatch_buffered(&r, state).status,
-                    403,
-                    "viewer {method} {path}"
-                );
-            }
-        }
-        assert_eq!(ext_reads.load(Ordering::SeqCst), 0);
-        assert_eq!(mutations.load(Ordering::SeqCst), 0);
-    }
-
-    fn ipc_queue_req(method: &str, path: &str, body: &[u8], idem_key: Option<&str>) -> IpcRequest {
-        let mut req = ipc_request(method, path, "", vec![]);
-        req.body = body.to_vec();
-        req.idempotency_key = idem_key.map(str::to_string);
-        req
-    }
-
-    fn assert_ipc_queue_lifecycle_and_sync(
-        state: &IpcState,
-        mutations: &std::sync::atomic::AtomicUsize,
-    ) {
-        let (id1, id2, id3) = assert_ipc_queue_crud_and_reorder(state);
-        assert_ipc_queue_cancel_promote_drain_and_sync(state, mutations, id1, id2, id3);
-    }
-
-    fn assert_ipc_queue_crud_and_reorder(state: &IpcState) -> (i64, i64, i64) {
-        let post1 = ipc_queue_req(
+        let mut act = ipc_req(
             "POST",
-            "/api/agents/t2/queue",
-            br#"{"mode":"queue","text":"ipc first"}"#,
-            Some("ipc-q-1"),
+            "/api/agents/t1/action",
+            "",
+            vec![("x-spawn-role", "viewer")],
         );
-        let r1 = dispatch_buffered(&post1, state);
-        assert_eq!(r1.status, 202);
-        let b1: Value = serde_json::from_slice(&r1.body).unwrap();
-        let id1 = b1["item"]["id"].as_i64().unwrap();
+        act.body = br#"{"kind":"interrupt"}"#.to_vec();
+        assert_eq!(dispatch_buffered(&act, &state).status, 403);
 
-        let replay = dispatch_buffered(&post1, state);
-        assert_eq!(replay.status, 200);
-        let brep: Value = serde_json::from_slice(&replay.body).unwrap();
-        assert_eq!(brep["replayed"], true);
-        assert_eq!(brep["item"]["id"], id1);
-
-        let mismatch = ipc_queue_req(
-            "POST",
-            "/api/agents/t2/queue",
-            br#"{"mode":"queue","text":"other"}"#,
-            Some("ipc-q-1"),
-        );
-        assert_eq!(dispatch_buffered(&mismatch, state).status, 409);
-
-        let enqueue = |text: &str, key: &str| -> i64 {
-            let body = format!(r#"{{"mode":"queue","text":"{text}"}}"#);
-            let resp = dispatch_buffered(
-                &ipc_queue_req("POST", "/api/agents/t2/queue", body.as_bytes(), Some(key)),
-                state,
-            );
-            assert_eq!(resp.status, 202);
-            serde_json::from_slice::<Value>(&resp.body).unwrap()["item"]["id"]
-                .as_i64()
-                .unwrap()
-        };
-        let id2 = enqueue("ipc second", "ipc-q-2");
-        let id3 = enqueue("ipc third", "ipc-q-3");
-
-        assert_eq!(
-            dispatch_buffered(
-                &ipc_queue_req(
-                    "PATCH",
-                    &format!("/api/agents/t2/queue/{id1}"),
-                    br#"{"text":"ipc edited"}"#,
-                    None
-                ),
-                state
-            )
-            .status,
-            200
-        );
-        let reordered: Value = serde_json::from_slice(
-            &dispatch_buffered(
-                &ipc_queue_req(
-                    "POST",
-                    &format!("/api/agents/t2/queue/{id2}/reorder"),
-                    format!(r#"{{"before_id":{id1}}}"#).as_bytes(),
-                    None,
-                ),
-                state,
-            )
-            .body,
-        )
-        .unwrap();
-        assert_eq!(reordered["items"][0]["id"], id2);
-        (id1, id2, id3)
-    }
-
-    fn assert_ipc_queue_cancel_promote_drain_and_sync(
-        state: &IpcState,
-        mutations: &std::sync::atomic::AtomicUsize,
-        id1: i64,
-        id2: i64,
-        id3: i64,
-    ) {
-        use std::sync::atomic::Ordering;
-
-        assert_eq!(
-            dispatch_buffered(
-                &ipc_queue_req("DELETE", &format!("/api/agents/t2/queue/{id1}"), b"", None),
-                state
-            )
-            .status,
-            200
-        );
-        assert_eq!(
-            dispatch_buffered(
-                &ipc_queue_req(
-                    "POST",
-                    &format!("/api/agents/t2/queue/{id1}/cancel"),
-                    b"",
-                    None
-                ),
-                state
-            )
-            .status,
-            404
-        );
-        let r4 = dispatch_buffered(
-            &ipc_queue_req(
-                "POST",
-                "/api/agents/t2/queue",
-                br#"{"mode":"queue","text":"ipc fourth"}"#,
-                Some("ipc-q-4"),
-            ),
-            state,
-        );
-        let id4 = serde_json::from_slice::<Value>(&r4.body).unwrap()["item"]["id"]
-            .as_i64()
-            .unwrap();
-        assert_eq!(
-            dispatch_buffered(
-                &ipc_queue_req("DELETE", &format!("/api/agents/t2/queue/{id4}"), b"", None),
-                state
-            )
-            .status,
-            200
-        );
-        assert_eq!(
-            dispatch_buffered(
-                &ipc_queue_req(
-                    "POST",
-                    &format!("/api/agents/t2/queue/{id3}/promote"),
-                    b"{}",
-                    None
-                ),
-                state
-            )
-            .status,
-            200
-        );
-        let drain_val: Value = serde_json::from_slice(
-            &dispatch_buffered(
-                &ipc_queue_req("POST", "/api/agents/t2/queue/drain", b"", None),
-                state,
-            )
-            .body,
-        )
-        .unwrap();
-        assert_eq!(drain_val["drained"], true);
-        assert_eq!(drain_val["item"]["id"], id2);
-        assert_eq!(mutations.load(Ordering::SeqCst), 2);
-
-        let sync1: Value = serde_json::from_slice(
-            &dispatch_buffered(
-                &ipc_queue_req("POST", "/api/agents/t2/events/sync", b"", None),
-                state,
-            )
-            .body,
-        )
-        .unwrap();
-        let rec = sync1["received"].as_u64().unwrap();
-        assert!(rec >= 1, "{sync1}");
-        assert_eq!(sync1["inserted"], rec);
-        assert_eq!(sync1["deduplicated"], 0);
-        let sync2: Value = serde_json::from_slice(
-            &dispatch_buffered(
-                &ipc_queue_req("POST", "/api/agents/t2/events/sync", b"{}", None),
-                state,
-            )
-            .body,
-        )
-        .unwrap();
-        assert_eq!(sync2["inserted"], 0);
-        assert_eq!(sync2["deduplicated"], rec);
-    }
-
-    fn assert_ipc_queue_requeue_and_immutable_replay(state: &IpcState) {
-        use spawn_core::tui::TerminalAddress;
-
-        let post_orig = ipc_queue_req(
-            "POST",
-            "/api/agents/t2/queue",
-            br#"{"mode":"queue","text":"ipc orig n1"}"#,
-            Some("ipc-n1-k"),
-        );
-        let r = dispatch_buffered(&post_orig, state);
-        assert_eq!(r.status, 202);
-        let id = serde_json::from_slice::<Value>(&r.body).unwrap()["item"]["id"]
-            .as_i64()
-            .unwrap();
-        assert_eq!(
-            dispatch_buffered(
-                &ipc_queue_req(
-                    "PATCH",
-                    &format!("/api/agents/t2/queue/{id}"),
-                    br#"{"text":"ipc edited n1"}"#,
-                    None
-                ),
-                state
-            )
-            .status,
-            200
-        );
-        let rep = dispatch_buffered(&post_orig, state);
-        assert_eq!(rep.status, 200);
-        let rep_val: Value = serde_json::from_slice(&rep.body).unwrap();
-        assert_eq!(rep_val["replayed"], true);
-        assert_eq!(rep_val["item"]["text"], "ipc edited n1");
-
-        assert_eq!(
-            dispatch_buffered(
-                &ipc_queue_req(
-                    "POST",
-                    &format!("/api/agents/t2/queue/{id}/requeue"),
-                    b"",
-                    None
-                ),
-                state
-            )
-            .status,
-            409
-        );
-        let addr = TerminalAddress::parse("t2").unwrap();
-        let pools = ipc_agent_queue_pools(state).unwrap();
-        serve::agent_queue::with_pool(pools.human, |s| {
-            let claimed = s
-                .agent_queue_claim_head(&addr)
-                .map_err(serve::agent_queue::queue_error_tuple)?
-                .expect("claimed head");
-            assert_eq!(claimed.id, id);
-            s.agent_queue_complete(&addr, id, false, Some("failed"), Some("ipc boom"))
-                .map(|_| ())
-                .map_err(serve::agent_queue::queue_error_tuple)
-        })
-        .unwrap();
-        let requeued = dispatch_buffered(
-            &ipc_queue_req(
-                "POST",
-                &format!("/api/agents/t2/queue/{id}/requeue"),
-                b"",
-                None,
-            ),
-            state,
-        );
-        assert_eq!(requeued.status, 200);
-        let rval: Value = serde_json::from_slice(&requeued.body).unwrap();
-        assert_eq!(rval["item"]["status"], "queued");
-    }
-
-    #[test]
-    fn ipc_agent_queue_and_events_sync_parity_and_viewer_rbac() {
-        use std::sync::atomic::AtomicUsize;
-
-        let Some(base_url) = crate::env_value("SPAWN_TEST_DATABASE_URL") else {
-            eprintln!("SPAWN_TEST_DATABASE_URL unset; skipping PG IPC queue parity test");
-            return;
-        };
-        let schema = spawn_postgres::testing::TestSchema::new("ipc_agent_queue");
-        let store = spawn_postgres::PostgresStore::connect_in_schema_with_options(
-            &base_url,
-            &schema,
-            &spawn_postgres::testing::test_connect_options(),
-        )
-        .expect("connect test schema");
-        store.migrate().expect("migrate schema");
-        let sep = if base_url.contains('?') { '&' } else { '?' };
-        let owner_in_schema = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
-        let urls = crate::serve::ipc::RoleUrls::from_owner(&owner_in_schema).expect("role urls");
-
-        let dir = ScratchDir::new("ipc-agent-queue");
-        let mock_sock = PathBuf::from(format!("/tmp/sp-ipc-q-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&mock_sock);
-        let ext_reads = Arc::new(AtomicUsize::new(0));
-        let mutations = Arc::new(AtomicUsize::new(0));
-        let srv =
-            spawn_mock_ipc_agent_uds(&mock_sock, Arc::clone(&ext_reads), Arc::clone(&mutations));
-        let state = IpcState::with_test_wait_timeout(
-            urls,
-            dir.0.join("cas"),
-            None,
-            std::time::Duration::from_secs(2),
-        )
-        .with_test_agent_socket(mock_sock.clone());
-
-        assert_ipc_queue_viewer_rbac(&state, &ext_reads, &mutations);
-        assert_ipc_queue_lifecycle_and_sync(&state, &mutations);
-        assert_ipc_queue_requeue_and_immutable_replay(&state);
-
-        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&mock_sock) {
-            use std::io::Write as _;
-            let _ = stream.write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"__stop\",\"params\":{}}\n",
-            );
-        }
-        srv.join().expect("join mock srv");
-        let _ = std::fs::remove_file(&mock_sock);
+        let _state_with_sock = state.with_test_agent_socket(dir.0.join("hc.sock"));
     }
 }

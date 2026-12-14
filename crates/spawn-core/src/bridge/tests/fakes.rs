@@ -1,21 +1,13 @@
 #![cfg(test)]
-//! Stand-in stores, queues and hosts shared by several topics.
+//! Stand-in stores and hosts shared by the trust-guard contract.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use super::rig::{resumable_agent, resumable_session};
-use crate::command::{CommandAction, NamedKey, Outcome, Submission};
-use crate::event::{CommandStep, EventKind, GlobalPosition};
-use crate::id::{
-    BranchName, CommandId, ExecutionId, IdempotencyKey, Principal, TerminalName, WorkspaceId,
-};
+use crate::command::{CommandAction, NamedKey, Submission};
+use crate::id::{CommandId, IdempotencyKey, Principal, TerminalName, WorkspaceId};
 use crate::memory::MemoryStore;
-use crate::port::{
-    BridgeShard, CommandQueue, EventLog, Launch, ShardCoverage, StoreError, TerminalError,
-    TerminalHost, WorkspaceError, WorkspaceStore,
-};
+use crate::port::{CommandQueue, Launch, TerminalError, TerminalHost};
 
 pub(super) fn submit_key(
     store: &Arc<MemoryStore>,
@@ -34,175 +26,6 @@ pub(super) fn submit_key(
             },
         )
         .expect("submit")
-}
-
-pub(super) struct ConcurrentCommits {
-    pub(super) inner: Arc<MemoryStore>,
-    pub(super) bound: usize,
-    pub(super) active: AtomicUsize,
-    pub(super) peak: AtomicUsize,
-    entered: Mutex<usize>,
-    cv: Condvar,
-}
-
-impl ConcurrentCommits {
-    pub(super) fn with_bound(inner: Arc<MemoryStore>, bound: usize) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            bound,
-            active: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-            entered: Mutex::new(0),
-            cv: Condvar::new(),
-        })
-    }
-}
-
-impl WorkspaceStore for ConcurrentCommits {
-    fn project(&self) -> &str {
-        self.inner.project()
-    }
-    fn ensure_branch(
-        &self,
-        branch: &BranchName,
-        from: Option<&str>,
-    ) -> Result<crate::port::Branch, WorkspaceError> {
-        self.inner.ensure_branch(branch, from)
-    }
-    fn mount(&self, branch: &BranchName) -> Result<WorkspaceId, WorkspaceError> {
-        self.inner.mount(branch)
-    }
-    fn commit(
-        &self,
-        workspace: &WorkspaceId,
-        message: &str,
-    ) -> Result<crate::port::Commit, WorkspaceError> {
-        let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak.fetch_max(cur, Ordering::SeqCst);
-        {
-            let mut entered = self.entered.lock().expect("entered");
-            *entered += 1;
-            self.cv.notify_all();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while *entered < self.bound {
-                let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                let (next, _) = self.cv.wait_timeout(entered, rem).expect("wait");
-                entered = next;
-            }
-        }
-        let out = self.inner.commit(workspace, message);
-        self.active.fetch_sub(1, Ordering::SeqCst);
-        out
-    }
-    fn unmount(&self, workspace: &WorkspaceId) -> Result<(), WorkspaceError> {
-        self.inner.unmount(workspace)
-    }
-    fn is_mounted(&self, workspace: &WorkspaceId) -> bool {
-        self.inner.is_mounted(workspace)
-    }
-    fn notices(&self, workspace: &WorkspaceId) -> Vec<String> {
-        self.inner.notices(workspace)
-    }
-    fn notices_told(&self, workspace: &WorkspaceId, notices: &[String]) {
-        self.inner.notices_told(workspace, notices);
-    }
-    fn branch_head(
-        &self,
-        branch: &BranchName,
-    ) -> Result<Option<crate::id::CommitId>, WorkspaceError> {
-        self.inner.branch_head(branch)
-    }
-}
-
-pub(super) struct RecordedQueue {
-    pub(super) inner: Arc<MemoryStore>,
-    pub(super) releases: Mutex<Vec<(CommandId, Duration)>>,
-}
-
-impl RecordedQueue {
-    pub(super) fn new(inner: Arc<MemoryStore>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            releases: Mutex::new(Vec::new()),
-        })
-    }
-
-    pub(super) fn take_releases(&self) -> Vec<(CommandId, Duration)> {
-        std::mem::take(&mut *self.releases.lock().expect("releases"))
-    }
-}
-
-impl CommandQueue for RecordedQueue {
-    fn recover_worker(
-        &self,
-        worker: &str,
-    ) -> Result<(Box<dyn crate::port::CommandOwnership>, usize), StoreError> {
-        self.inner.recover_worker(worker)
-    }
-
-    fn recover_worker_for_shard(
-        &self,
-        worker: &str,
-        shard: BridgeShard,
-    ) -> Result<(Box<dyn crate::port::CommandOwnership>, usize), StoreError> {
-        self.inner.recover_worker_for_shard(worker, shard)
-    }
-
-    fn shard_coverage(&self) -> Result<Option<ShardCoverage>, StoreError> {
-        self.inner.shard_coverage()
-    }
-
-    fn record_engine_check(
-        &self,
-        worker: &str,
-        running: &[crate::id::ExecutionId],
-    ) -> Result<(), StoreError> {
-        self.inner.record_engine_check(worker, running)
-    }
-
-    fn submit(
-        &self,
-        principal: &Principal,
-        submission: &crate::command::Submission,
-    ) -> Result<CommandId, StoreError> {
-        self.inner.submit(principal, submission)
-    }
-    fn claim(
-        &self,
-        worker: &str,
-        ttl: Duration,
-    ) -> Result<Option<crate::command::Claimed>, StoreError> {
-        self.inner.claim(worker, ttl)
-    }
-    fn claim_for_shard(
-        &self,
-        worker: &str,
-        ttl: Duration,
-        shard: BridgeShard,
-    ) -> Result<Option<crate::command::Claimed>, StoreError> {
-        self.inner.claim_for_shard(worker, ttl, shard)
-    }
-    fn finish(
-        &self,
-        claimed: &crate::command::Claimed,
-        outcome: &Outcome,
-    ) -> Result<(), StoreError> {
-        self.inner.finish(claimed, outcome)
-    }
-    fn release(
-        &self,
-        claimed: &crate::command::Claimed,
-        retry_in: Duration,
-    ) -> Result<(), StoreError> {
-        self.releases
-            .lock()
-            .expect("releases")
-            .push((claimed.command_id, retry_in));
-        self.inner.release(claimed, retry_in)
-    }
 }
 
 pub(super) fn styled_claude_trust(select_yes: bool) -> crate::tui::TuiSnapshot {
@@ -322,22 +145,4 @@ impl TerminalHost for ShiftingHost {
     ) -> Result<(), TerminalError> {
         self.inner.terminate(terminal, workspace)
     }
-}
-
-pub(super) fn count_abort_steps(store: &MemoryStore, execution: &ExecutionId) -> usize {
-    store
-        .read_global(GlobalPosition(0), 100_000)
-        .expect("read")
-        .into_iter()
-        .filter(|record| {
-            record.event.execution_id.as_ref() == Some(execution)
-                && matches!(
-                    record.event.kind,
-                    EventKind::CommandStepped {
-                        step: CommandStep::PressAborted,
-                        ..
-                    }
-                )
-        })
-        .count()
 }

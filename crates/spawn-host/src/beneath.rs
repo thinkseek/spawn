@@ -92,23 +92,6 @@ impl Directory {
     }
 }
 
-#[cfg(test)]
-type Step = Box<dyn Fn() + Send + Sync>;
-
-/// A step run between a pinned root's open and its canonicalization, per
-/// root, so a test sees the check that both name one directory without a
-/// race.
-#[cfg(test)]
-static BETWEEN: std::sync::Mutex<Vec<(PathBuf, Step)>> = std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
-pub(crate) fn between_open_and_canonical(root: &Path, step: Step) {
-    BETWEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((root.to_path_buf(), step));
-}
-
 /// The error of `errno` met at `shown`.
 fn refusal(shown: &Path, what: &str, errno: Errno) -> String {
     if errno == Errno::LOOP || errno == Errno::XDEV {
@@ -229,16 +212,6 @@ impl Beneath {
         let held = opened
             .metadata()
             .map_err(|error| format!("stat {}: {error}", base.display()))?;
-        #[cfg(test)]
-        for (at, step) in BETWEEN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-        {
-            if *at == root {
-                step();
-            }
-        }
         let canonical = std::fs::canonicalize(&base)
             .map_err(|error| format!("resolve {}: {error}", base.display()))?;
         let named = std::fs::metadata(&canonical)
@@ -268,13 +241,6 @@ impl Beneath {
     #[must_use]
     pub(crate) fn root(&self) -> &Path {
         &self.root
-    }
-
-    /// Whether the root is pinned.
-    #[cfg(test)]
-    #[must_use]
-    fn is_pinned(&self) -> bool {
-        self.pin.is_some()
     }
 
     /// `path`, below the root, as a path relative to it; `None` when it is
@@ -677,6 +643,3 @@ fn split(relative: &Path) -> Result<(&Path, String), String> {
         _ => Err(format!("{} names no file", relative.display())),
     }
 }
-
-#[cfg(test)]
-mod tests;

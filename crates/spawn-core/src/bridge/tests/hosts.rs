@@ -1,8 +1,7 @@
 #![cfg(test)]
-//! Pane fixtures, and terminal hosts that count their calls ([`Counted`])
-//! or witness readings ([`Witnessed`]).
+//! Pane fixtures and a terminal host that counts its calls ([`Counted`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,11 +14,6 @@ pub(super) const READY: &str = "❯ \n  deepseek-ai/DeepSeek-V4.1-Flash · 余�
 
 /// A pane of a turn that runs.
 pub(super) const BUSY: &str = "✽ Effecting… (esc to interrupt)\n❯ \n  model line";
-
-/// A pane the engine blocked on a question of its own: the choices sit
-/// at the prompt position.
-pub(super) const DIALOG: &str = "claude: Which branch should I use?\n\
-                          ❯ 1. main\n  2. a new one\n";
 
 /// The memory terminal, counting the panes it is asked for.
 pub(super) struct Counted {
@@ -51,28 +45,6 @@ impl Counted {
             runner_failures: AtomicUsize::new(0),
             kill_fails: std::sync::atomic::AtomicBool::new(false),
         })
-    }
-
-    pub(super) fn captures(&self) -> usize {
-        *self.captures.lock().expect("lock")
-    }
-
-    pub(super) fn delay_next(&self, terminal: TerminalName) {
-        self.delayed.lock().expect("delayed").insert(terminal);
-    }
-
-    pub(super) fn keys(&self) -> Vec<String> {
-        self.keys.lock().expect("keys").clone()
-    }
-
-    /// How many times `path` was read through [`TerminalHost::read_from`].
-    pub(super) fn read_count_of(&self, path: &str) -> usize {
-        self.read_paths
-            .lock()
-            .expect("read paths lock")
-            .iter()
-            .filter(|read_path| read_path.as_str() == path)
-            .count()
     }
 }
 
@@ -203,166 +175,5 @@ impl TerminalHost for Counted {
             return Err(TerminalError("the engine would not die".to_string()));
         }
         self.inner.terminate(terminal, workspace)
-    }
-}
-
-/// The memory terminal with a host's agent readings (as Herdr gives
-/// them), one for every terminal.
-pub(super) struct Witnessed {
-    pub(super) inner: Arc<MemoryStore>,
-    pub(super) reading: Mutex<Option<crate::port::AgentReading>>,
-    pub(super) asked: AtomicUsize,
-    /// What [`TerminalHost::list_dirs`] answers for each directory
-    /// (newest first, as a host orders them), and the directories asked.
-    dirs: Mutex<HashMap<String, Vec<String>>>,
-    pub(super) listed: Mutex<Vec<String>>,
-}
-
-impl Witnessed {
-    pub(super) fn over(inner: Arc<MemoryStore>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            reading: Mutex::new(None),
-            asked: AtomicUsize::new(0),
-            dirs: Mutex::new(HashMap::new()),
-            listed: Mutex::new(Vec::new()),
-        })
-    }
-
-    pub(super) fn set(&self, reading: crate::port::AgentReading) {
-        *self.reading.lock().expect("reading") = Some(reading);
-    }
-
-    pub(super) fn clear(&self) {
-        *self.reading.lock().expect("reading") = None;
-    }
-
-    pub(super) fn set_dirs(&self, dir: &str, names: &[&str]) {
-        self.dirs.lock().expect("dirs").insert(
-            dir.to_string(),
-            names.iter().map(|name| (*name).to_string()).collect(),
-        );
-    }
-}
-
-impl TerminalHost for Witnessed {
-    fn start(&self, launch: &Launch) -> Result<(), TerminalError> {
-        self.inner.start(launch)
-    }
-    fn stage_text(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        text: &str,
-    ) -> Result<(), TerminalError> {
-        self.inner.stage_text(terminal, workspace, text)
-    }
-    fn submit_staged(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<(), TerminalError> {
-        self.inner.submit_staged(terminal, workspace)
-    }
-    fn send_keys(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        keys: &[&str],
-    ) -> Result<(), TerminalError> {
-        self.inner.send_keys(terminal, workspace, keys)
-    }
-    fn is_alive(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<bool, TerminalError> {
-        self.inner.is_alive(terminal, workspace)
-    }
-    fn server(&self) -> crate::port::ServerSeen {
-        self.inner.server()
-    }
-    fn runner(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<crate::port::Runner, TerminalError> {
-        self.inner.runner(terminal, workspace)
-    }
-    fn capture_tail(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        lines: usize,
-    ) -> Result<String, TerminalError> {
-        self.inner.capture_tail(terminal, workspace, lines)
-    }
-    fn capture_snapshot(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<Option<crate::tui::TuiSnapshot>, TerminalError> {
-        self.inner.capture_snapshot(terminal, workspace)
-    }
-    fn send_key_chords(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        keys: &crate::tui::KeyChordSequence,
-        expected_guard: Option<crate::port::KeyGuard>,
-    ) -> Result<(), crate::port::KeySendError> {
-        self.inner
-            .send_key_chords(terminal, workspace, keys, expected_guard)
-    }
-    fn read_from(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-        offset: u64,
-    ) -> Result<Option<Vec<u8>>, TerminalError> {
-        self.inner.read_from(workspace, path, offset)
-    }
-    fn write_new(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-        bytes: &[u8],
-    ) -> Result<bool, TerminalError> {
-        self.inner.write_new(workspace, path, bytes)
-    }
-    fn terminate(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<(), TerminalError> {
-        self.inner.terminate(terminal, workspace)
-    }
-    fn list_dirs(&self, workspace: &WorkspaceId, dir: &str) -> Result<Vec<String>, TerminalError> {
-        self.list_dirs_up_to(workspace, dir, crate::port::LIST_DIRS_LIMIT)
-    }
-    fn list_dirs_up_to(
-        &self,
-        _workspace: &WorkspaceId,
-        dir: &str,
-        limit: usize,
-    ) -> Result<Vec<String>, TerminalError> {
-        self.listed.lock().expect("listed").push(dir.to_string());
-        let mut names = self
-            .dirs
-            .lock()
-            .expect("dirs")
-            .get(dir)
-            .cloned()
-            .unwrap_or_default();
-        names.truncate(limit);
-        Ok(names)
-    }
-    fn agent(
-        &self,
-        _terminal: &TerminalName,
-        _workspace: &WorkspaceId,
-    ) -> Result<Option<crate::port::AgentReading>, TerminalError> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
-        Ok(self.reading.lock().expect("reading").clone())
     }
 }

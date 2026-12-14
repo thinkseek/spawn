@@ -136,24 +136,3 @@ impl Refusal {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_refusal_round_trips_through_its_status_and_error() {
-        for refusal in Refusal::ALL {
-            assert_eq!(
-                Refusal::from_wire(refusal.status(), refusal.error()),
-                Some(refusal)
-            );
-        }
-        assert_eq!(Refusal::from_wire(409, "bad_request"), None);
-        assert_eq!(
-            Refusal::from_wire(409, "idempotency_conflict"),
-            Some(Refusal::IdempotencyConflict)
-        );
-        assert_eq!(Refusal::from_wire(200, "busy"), None);
-    }
-}

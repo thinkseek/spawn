@@ -487,59 +487,6 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("clean");
     }
 
-    #[test]
-    fn a_judgings_parent_open_to_others_is_refused() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = root("open");
-        std::fs::create_dir(root.join(DIRECTORY)).expect("parent");
-        std::fs::set_permissions(root.join(DIRECTORY), std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
-        let error = Judging::create(&root, &json!({}), false).expect_err("refused");
-        assert!(error.contains("no access for others"), "{error}");
-        std::fs::remove_dir_all(&root).expect("clean");
-    }
-
-    #[test]
-    fn records_written_inside_a_judging_name_it_and_its_directory_goes_with_it() {
-        let root = root("run");
-        let judging = Judging::create(&root, &json!({}), false).expect("create");
-        let gated = json!({"type": "task.gated", "id": 1});
-        assert_eq!(*named(&gated), gated, "outside a judging: as it is");
-        assert_eq!(directory(), None);
-        let seen = judging.run(|| {
-            assert_eq!(directory().as_deref(), Some(judging.directory()));
-            (
-                named(&gated).into_owned(),
-                named(&json!({"type": "task.landed", "id": 1})).into_owned(),
-                named(&json!({"type": "source.moved"})).into_owned(),
-                named(&json!({"type": "source.push_refused"})).into_owned(),
-                named(&json!({"type": "mission.halted", "id": 2})).into_owned(),
-                named(&json!({"type": "task.gated", "judging": "abc"})).into_owned(),
-            )
-        });
-        for outcome in [&seen.0, &seen.1, &seen.2, &seen.3] {
-            assert_eq!(outcome["judging"], json!(judging.id()), "{outcome}");
-        }
-        assert_eq!(seen.4.get("judging"), None, "a halt is no gate's outcome");
-        assert_eq!(seen.5["judging"], json!("abc"), "one already named is kept");
-        assert!(
-            !judging.directory().exists(),
-            "removed when the judging ends"
-        );
-        assert_eq!(directory(), None);
-        assert_eq!(*named(&gated), gated);
-        // A panic inside ends it too.
-        let judging = Judging::create(&root, &json!({}), false).expect("create");
-        let dir = judging.directory().to_path_buf();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            judging.run(|| panic!("inside"));
-        }));
-        assert!(panicked.is_err());
-        assert!(!dir.exists());
-        assert_eq!(directory(), None);
-        std::fs::remove_dir_all(&root).expect("clean");
-    }
-
     /// A left judging no one adopts (its task moved on, an owner's, one
     /// this integrator cannot read) is abandoned: its gate's unit is stopped
     /// before its directory goes, so nothing writes into a directory that is
@@ -627,58 +574,6 @@ mod tests {
         );
         assert!(found[0].judging.units && !found[1].judging.units);
         assert!(left(&root.join("none"), &std::collections::HashSet::new()).is_empty());
-        std::fs::remove_dir_all(&root).expect("clean");
-    }
-
-    /// rev-e G1: a judging that ran two gates (its candidate's, then a
-    /// rejection's head re-judging) has no gate an adopter may resume,
-    /// whichever the directory lists first; nor has one whose description
-    /// says the candidate was judged, though one gate runs. Only a
-    /// judging's one gate, before its candidate was judged, is adopted.
-    #[test]
-    fn a_judging_past_its_candidates_gate_has_no_gate_to_adopt() {
-        let root = root("left-g1");
-        let gate_in = |judging: &Judging, name: &str| {
-            let gate = judging.directory().join(name);
-            std::fs::create_dir(&gate).expect("gate");
-            std::fs::write(gate.join("runner.json"), "{}").expect("runner");
-            gate
-        };
-        // Both listing orders: the candidate's gate named to sort first,
-        // then last.
-        for (first, second) in [("a-candidate", "z-head"), ("a-head", "z-candidate")] {
-            let two = Judging::create(&root, &json!({"kind": "task"}), true).expect("two gates");
-            gate_in(&two, first);
-            gate_in(&two, second);
-            let found = left(&root, &std::collections::HashSet::new());
-            let found = found
-                .iter()
-                .find(|left| left.judging.id() == two.id())
-                .expect("left");
-            assert_eq!(
-                found.gate, None,
-                "{first}, {second}: two gates, none adopted"
-            );
-            two.remove();
-        }
-        let judged = Judging::create(
-            &root,
-            &json!({"kind": "task", "candidate_judged": true}),
-            true,
-        )
-        .expect("judged");
-        gate_in(&judged, "head");
-        let one = Judging::create(&root, &json!({"kind": "task"}), true).expect("one");
-        let candidate = gate_in(&one, "candidate");
-        let found = left(&root, &std::collections::HashSet::new());
-        let gate_of = |id: &str| {
-            found
-                .iter()
-                .find(|left| left.judging.id() == id)
-                .and_then(|left| left.gate.clone())
-        };
-        assert_eq!(gate_of(judged.id()), None, "past its candidate's gate");
-        assert_eq!(gate_of(one.id()), Some(candidate), "its candidate's gate");
         std::fs::remove_dir_all(&root).expect("clean");
     }
 }

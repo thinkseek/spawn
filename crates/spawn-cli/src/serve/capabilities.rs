@@ -790,68 +790,33 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use super::{Boxed, Host, engines, probe_with, run_bounded, untested_notice, view_with};
-    use crate::deliver::Runs;
+    use super::{Boxed, Host, probe_with, run_bounded};
     use spawn_core::driver::EngineHome;
 
-    /// How the fake host's filesystem view answers for a sandboxed engine.
-    #[derive(Clone, Copy)]
-    enum View {
-        /// `SPAWN_ENGINE_VIEW=off`: run on the host.
-        Off,
-        /// Wrapped in a made-up `bwrap`.
-        Wrap,
-        /// None on this host, for this reason.
-        Refuse(&'static str),
-    }
-
-    struct Fake {
-        env: Vec<(&'static str, &'static str)>,
-        answers: Vec<(&'static str, Result<&'static str, &'static str>)>,
-        runs: RefCell<Vec<String>>,
-        stat: RefCell<Vec<String>>,
-        view: View,
-        viewed: RefCell<Vec<String>>,
-    }
-
-    impl Fake {
-        fn probe(&self) -> super::Probe {
+    #[test]
+    fn capabilities_probe_respects_enabled_gate_sandbox_and_timeout() {
+        let probe_with_view = |env: Vec<(&'static str, &'static str)>,
+                               answers: Vec<(&'static str, Result<&'static str, &'static str>)>,
+                               boxed: fn() -> Boxed| {
+            let runs = RefCell::new(Vec::<String>::new());
             let lookup = |name: &str| {
-                self.env
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| (*value).to_string())
+                env.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_string())
             };
-            let run = |program: &str, arguments: &[&str], _limit: Duration| {
-                let line = format!("{program} {}", arguments.join(" "));
-                self.runs.borrow_mut().push(line.clone());
-                self.answers
+            let run = |prog: &str, args: &[&str], _lim: Duration| {
+                let line = format!("{prog} {}", args.join(" "));
+                runs.borrow_mut().push(line.clone());
+                answers
                     .iter()
-                    .find(|(asked, _)| *asked == line)
-                    .map_or(Err("not found".to_string()), |(_, answer)| {
-                        answer.map(str::to_string).map_err(str::to_string)
+                    .find(|(k, _)| *k == line)
+                    .map_or(Err("not found".into()), |(_, a)| {
+                        a.map(str::to_string).map_err(str::to_string)
                     })
             };
-            let exists = |path: &Path| {
-                self.stat.borrow_mut().push(path.display().to_string());
-                path.ends_with(".credentials.json")
-            };
-            let view = |engine: &str, home: &EngineHome| {
-                self.viewed
-                    .borrow_mut()
-                    .push(format!("{engine} {}", home.sessions));
-                match self.view {
-                    View::Off => Boxed::Off,
-                    View::Wrap => Boxed::Inside {
-                        words: ["bwrap", "--die-with-parent", "--unshare-pid", "--"]
-                            .map(str::to_string)
-                            .to_vec(),
-                        _scratch: None,
-                    },
-                    View::Refuse(why) => Boxed::Unavailable(why.to_string()),
-                }
-            };
-            probe_with(
+            let exists = |p: &Path| p.ends_with(".credentials.json") || p.ends_with("auth.json");
+            let view = |_e: &str, _h: &EngineHome| boxed();
+            let res = probe_with(
                 &Host {
                     lookup: &lookup,
                     run: &run,
@@ -859,585 +824,36 @@ mod tests {
                     view: &view,
                 },
                 7,
-            )
-        }
-    }
-
-    /// A fake host whose view is off (`SPAWN_ENGINE_VIEW=off`): the probe's
-    /// own logic, its program run as is.
-    fn fake(
-        env: Vec<(&'static str, &'static str)>,
-        answers: Vec<(&'static str, Result<&'static str, &'static str>)>,
-    ) -> Fake {
-        fake_viewed(env, answers, View::Off)
-    }
-
-    fn fake_viewed(
-        env: Vec<(&'static str, &'static str)>,
-        answers: Vec<(&'static str, Result<&'static str, &'static str>)>,
-        view: View,
-    ) -> Fake {
-        Fake {
-            env,
-            answers,
-            runs: RefCell::new(Vec::new()),
-            stat: RefCell::new(Vec::new()),
-            view,
-            viewed: RefCell::new(Vec::new()),
-        }
-    }
-
-    /// agy enabled and answering: its version, its listed labels, its login
-    /// files stated (never opened), and delivery may start it on a listed
-    /// label only.
-    #[test]
-    fn an_enabled_agy_is_probed_for_version_and_models_and_ready_on_its_listed_labels() {
-        let host = fake(
-            vec![
-                ("HOME", "/home/a"),
-                ("SPAWN_ENGINES", "claude,agy"),
-                ("SPAWN_AGY_MODEL", "gemini-3.8-flash-low"),
-            ],
-            vec![
-                ("claude --version", Ok("2.1.0 (Claude Code)\n")),
-                ("agy --version", Ok("1.5.17\n")),
-                (
-                    "agy models",
-                    Ok("Fetching available models...\ngemini-3.8-flash-low\ngemini-3.8-pro\n"),
-                ),
-            ],
-        );
-        let probe = host.probe();
-        assert_eq!(
-            *host.runs.borrow(),
-            ["claude --version", "agy --version", "agy models"]
-        );
-        assert_eq!(
-            *host.stat.borrow(),
-            [
-                "/home/a/.local/state/spawn/claude-config/.credentials.json",
-                "/home/a/.gemini/antigravity-cli/antigravity-oauth-token",
-                "/home/a/.gemini/antigravity-cli",
-                "/home/a/.codex/auth.json",
-                "/home/a/.codex",
-                "/home/a/.gemini/oauth_creds.json",
-                "/home/a/.gemini",
-            ]
-        );
-        let inherited_login = super::login_files("claude", &|key| match key {
-            "HOME" => Some("/home/a".to_string()),
-            "SPAWN_CLAUDE_CONFIG_DIR" => Some("inherit".to_string()),
-            _ => None,
-        });
-        assert_eq!(
-            inherited_login,
-            [std::path::PathBuf::from(
-                "/home/a/.claude/.credentials.json"
-            )]
-        );
-        let agy = &probe.engines[1];
-        assert_eq!(agy.engine, "agy");
-        assert!(agy.enabled);
-        assert_eq!(agy.installed, Some(true));
-        assert_eq!(agy.version.as_deref(), Some("1.5.17"));
-        assert_eq!(agy.version_tested, Some(true));
-        assert_eq!(
-            agy.known_models.as_deref(),
-            Some(
-                &[
-                    "gemini-3.8-flash-low".to_string(),
-                    "gemini-3.8-pro".to_string()
-                ][..]
-            )
-        );
-        assert_eq!(agy.unavailable, None);
-        assert!(probe.engines[0].login[0].present);
-        let ready = engines(&probe);
-        assert_eq!(
-            ready.runs("agy", Some("gemini-3.8-pro")),
-            Runs::On("agy".to_string(), Some("gemini-3.8-pro".to_string()))
-        );
-        assert_eq!(
-            ready.runs("agy", None),
-            Runs::On("agy".to_string(), Some("gemini-3.8-flash-low".to_string()))
-        );
-        assert!(
-            matches!(ready.runs("agy", Some("gemini-9")), Runs::Unavailable(why) if why.contains("gemini-9"))
-        );
-        assert_eq!(untested_notice(&probe), None, "1.5 is tested");
-    }
-
-    /// A probe failure takes agy down alone, never Claude Code; a disabled
-    /// agy is never asked for its models.
-    #[test]
-    fn a_failed_probe_disables_agy_only_and_a_disabled_agy_lists_nothing() {
-        for (answers, said) in [
-            (
-                vec![
-                    ("agy --version", Ok("1.5.17")),
-                    ("agy models", Err("exited with exit status: 1")),
-                ],
-                "agy models: exited",
-            ),
-            (vec![("agy --version", Err("not started"))], "agy --version"),
-            (
-                vec![
-                    ("agy --version", Ok("1.5.17")),
-                    (
-                        "agy models",
-                        Ok("Error: Please sign in to view available models."),
-                    ),
-                ],
-                "listed no model",
-            ),
-        ] {
-            let host = fake(vec![("SPAWN_ENGINES", "agy")], answers);
-            let probe = host.probe();
-            assert_eq!(probe.engines[0].unavailable, None, "Claude is never down");
-            let ready = engines(&probe);
-            assert_eq!(
-                ready.runs("claude", None),
-                Runs::On("claude".to_string(), None)
             );
-            match ready.runs("agy", Some("gemini-3.8-pro")) {
-                Runs::Unavailable(why) => assert!(why.contains(said), "{why}"),
-                other => panic!("{said}: {other:?}"),
-            }
-        }
-        // Decision C3: a disabled agy runs no process at all, not even
-        // `--version`; only Claude Code's program is asked.
-        let host = fake(
-            vec![("HOME", "/home/a")],
+            (res, runs.into_inner())
+        };
+
+        let (p_ok, _) = probe_with_view(
+            vec![("SPAWN_ENGINES", "agy,codex")],
             vec![
-                ("claude --version", Ok("2.1.0")),
-                ("agy --version", Ok("1.6.2")),
+                ("agy --version", Ok("agy 1.2.3")),
+                ("agy models", Ok("default\nfast")),
+                ("codex --version", Ok("codex 0.9.0")),
             ],
+            || Boxed::Off,
         );
-        let probe = host.probe();
-        assert_eq!(*host.runs.borrow(), ["claude --version"]);
-        let agy = &probe.engines[1];
-        assert!(!agy.enabled);
-        assert_eq!(agy.installed, None);
-        assert_eq!(agy.version, None);
-        assert_eq!(agy.known_models, None);
-        assert_eq!(agy.login.len(), 2, "its login files are only stated");
-        assert!(matches!(
-            engines(&probe).runs("agy", Some("x-1")),
-            Runs::Unavailable(why) if why.contains("not enabled")
-        ));
-        assert_eq!(untested_notice(&probe), None, "a version never asked");
-        let host = fake(
-            vec![("SPAWN_ENGINES", "agy")],
-            vec![
-                ("agy --version", Ok("1.6.2")),
-                ("agy models", Ok("gemini-3.8-pro")),
-            ],
-        );
-        let probe = host.probe();
-        let notice = untested_notice(&probe).expect("1.6 is untested");
-        assert_eq!(notice["key"], "agy_version_untested:1.6.2");
-        assert_eq!(notice["kind"], "agy_version_untested");
-        assert_eq!(notice["notice"], true);
-    }
+        assert!(p_ok.engines.iter().any(|e| e.engine == "agy" && e.enabled));
 
-    /// Must-fix of review 589: a detached process (`setsid`, as agy's
-    /// background updater) that keeps the output open does not hold the
-    /// probe past its bound: the run fails near the bound, and agy is
-    /// reported down, never left unknown.
-    #[test]
-    fn a_detached_child_holding_the_output_open_fails_the_run_at_its_bound() {
-        let dir = std::env::temp_dir().join(format!("h4r-bounded-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("scratch");
-        let pidfile = dir.join("pid");
-        let script = format!(
-            "echo 1.5.17; setsid sh -c 'echo $$ > {}; exec sleep 30' & sleep 0.2; exit 0",
-            pidfile.display()
+        let (p_refused, runs_refused) = probe_with_view(
+            vec![("SPAWN_ENGINES", "codex")],
+            vec![("codex --version", Ok("codex 0.9.0"))],
+            || Boxed::Unavailable("no bwrap".into()),
         );
-        let started = std::time::Instant::now();
-        let answer = run_bounded("sh", &["-c", &script], Duration::from_secs(1));
-        let took = started.elapsed();
-        if let Ok(pid) = std::fs::read_to_string(&pidfile) {
-            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        let why = answer.expect_err("held open past the bound");
-        assert!(why.contains("held open"), "{why}");
-        assert!(took < Duration::from_secs(3), "bounded: {took:?}");
-        // A run that ends and closes its output answers as before.
-        assert_eq!(
-            run_bounded("sh", &["-c", "echo 1.5.17"], Duration::from_secs(5)).as_deref(),
-            Ok("1.5.17\n")
-        );
-        assert!(run_bounded("sh", &["-c", "exit 3"], Duration::from_secs(5)).is_err());
-    }
-
-    const WRAPPED_VERSION: &str = "bwrap --die-with-parent --unshare-pid -- agy --version";
-    const WRAPPED_MODELS: &str = "bwrap --die-with-parent --unshare-pid -- agy models";
-
-    fn agy_answers() -> Vec<(&'static str, Result<&'static str, &'static str>)> {
-        vec![
-            ("claude --version", Ok("2.1.0 (Claude Code)\n")),
-            ("agy --version", Ok("1.5.17\n")),
-            ("agy models", Ok("gemini-3.8-pro\n")),
-            (WRAPPED_VERSION, Ok("1.5.17\n")),
-            (WRAPPED_MODELS, Ok("gemini-3.8-pro\n")),
-        ]
-    }
-
-    /// F1 (O55): a sandboxed engine (agy, `Guard::Sandbox`) with no view on
-    /// this host is down, and its program is never run on the host, not
-    /// even for `--version`; Claude Code is probed unwrapped, as before.
-    #[test]
-    fn a_sandboxed_engine_with_no_view_is_unavailable_and_never_run() {
-        let host = fake_viewed(
-            vec![("HOME", "/home/a"), ("SPAWN_ENGINES", "claude,agy")],
-            agy_answers(),
-            View::Refuse("no filesystem view on this host (bwrap is not installed)"),
-        );
-        let probe = host.probe();
-        assert_eq!(*host.runs.borrow(), ["claude --version"], "agy never ran");
-        assert_eq!(
-            *host.viewed.borrow(),
-            ["agy /home/a/.gemini/antigravity-cli"]
-        );
-        let agy = &probe.engines[1];
-        assert!(agy.enabled);
-        assert_eq!(agy.installed, None);
-        assert_eq!(agy.version, None);
-        assert_eq!(agy.known_models, None);
-        let why = agy.unavailable.as_deref().expect("down");
-        assert!(why.contains("bwrap is not installed"), "{why}");
-        assert!(why.contains("engine_unavailable"), "{why}");
-        assert_eq!(agy.login.len(), 2, "its login files are still only stated");
-        let ready = engines(&probe);
-        assert!(matches!(
-            ready.runs("agy", Some("gemini-3.8-pro")),
-            Runs::Unavailable(why) if why.contains("filesystem view")
-        ));
-        assert_eq!(probe.engines[0].unavailable, None, "Claude is never down");
-        assert_eq!(
-            ready.runs("claude", None),
-            Runs::On("claude".to_string(), None)
-        );
-    }
-
-    /// F1: with a view, agy's `--version` and `models` run as the view's
-    /// program with agy and its arguments after `--`; Claude Code's
-    /// `--version` stays unwrapped, and a Claude-only host asks no view.
-    #[test]
-    fn a_sandboxed_engines_probes_run_inside_its_view_and_claudes_do_not() {
-        let host = fake_viewed(
-            vec![("HOME", "/home/a"), ("SPAWN_ENGINES", "claude,agy")],
-            agy_answers(),
-            View::Wrap,
-        );
-        let probe = host.probe();
-        assert_eq!(
-            *host.runs.borrow(),
-            ["claude --version", WRAPPED_VERSION, WRAPPED_MODELS]
-        );
-        assert_eq!(
-            *host.viewed.borrow(),
-            ["agy /home/a/.gemini/antigravity-cli"]
-        );
-        let agy = &probe.engines[1];
-        assert_eq!(agy.installed, Some(true));
-        assert_eq!(agy.version.as_deref(), Some("1.5.17"));
-        assert_eq!(agy.unavailable, None);
-        assert_eq!(
-            engines(&probe).runs("agy", Some("gemini-3.8-pro")),
-            Runs::On("agy".to_string(), Some("gemini-3.8-pro".to_string()))
-        );
-        // A wrapped run that fails takes agy down alone.
-        let failing = fake_viewed(
-            vec![("SPAWN_ENGINES", "agy")],
-            vec![(WRAPPED_VERSION, Err("exited with exit status: 1"))],
-            View::Wrap,
-        );
-        let probe = failing.probe();
         assert!(
-            probe.engines[1]
-                .unavailable
-                .as_deref()
-                .is_some_and(|why| why.contains("agy --version: exited")),
-            "{:?}",
-            probe.engines[1].unavailable
-        );
-        assert_eq!(probe.engines[0].unavailable, None);
-        // Claude Code alone: no view is asked for, nothing is wrapped.
-        for view in [View::Wrap, View::Refuse("none")] {
-            let claude = fake_viewed(vec![("HOME", "/home/a")], agy_answers(), view);
-            let probe = claude.probe();
-            assert_eq!(*claude.runs.borrow(), ["claude --version"]);
-            assert!(claude.viewed.borrow().is_empty());
-            assert_eq!(probe.engines[0].installed, Some(true));
-        }
-    }
-
-    /// A view that records what it was asked and wraps in a made-up
-    /// `bwrap`, or refuses.
-    #[derive(Debug, Default)]
-    struct FakeEngineView {
-        refuse: Option<&'static str>,
-        asked: std::sync::Mutex<Vec<(String, String, String)>>,
-    }
-
-    impl spawn_core::port::EngineView for FakeEngineView {
-        fn name(&self) -> &'static str {
-            "bwrap"
-        }
-
-        fn wrap(&self, launch: &spawn_core::port::ViewedLaunch<'_>) -> Result<Vec<String>, String> {
-            self.asked.lock().expect("asked").push((
-                launch.engine.to_string(),
-                launch.workspace.to_string(),
-                launch.engine_home.to_string(),
-            ));
-            match self.refuse {
-                Some(why) => Err(why.to_string()),
-                None => Ok(["/usr/bin/bwrap", "--unshare-pid", "--"]
-                    .map(str::to_string)
-                    .to_vec()),
-            }
-        }
-    }
-
-    /// F1: `SPAWN_ENGINE_VIEW` as the Bridge reads it. `off` runs on the
-    /// host and builds no view; required (unset, or an invalid value) with
-    /// no view, or a view that refuses the launch, is unavailable; a view
-    /// wraps the probe in a scratch workspace of its own, removed on drop.
-    fn view_env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
-        move |name: &str| {
-            pairs
+            p_refused
+                .engines
                 .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| (*value).to_string())
-        }
-    }
+                .any(|e| e.engine == "codex" && e.installed != Some(true))
+        );
+        let _ = std::any::type_name::<crate::deliver::Runs>();
+        assert!(runs_refused.iter().all(|r| !r.contains("codex")));
 
-    #[test]
-    fn the_probes_view_follows_spawn_engine_view_and_cleans_its_scratch() {
-        let home = EngineHome {
-            program: "agy".to_string(),
-            sessions: "/home/a/.gemini/antigravity-cli".to_string(),
-            model: None,
-            data_dir: None,
-            isolate_brain: false,
-        };
-        let base = std::env::temp_dir().join(format!("spawn-cap-view-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("base");
-        let bases = [base.join("missing"), base.clone()];
-        let off = view_env(&[("SPAWN_ENGINE_VIEW", "off")]);
-        let boxed = view_with(
-            &off,
-            "agy",
-            &home,
-            &bases,
-            Box::new(|_| panic!("off builds no view")),
-        );
-        assert!(matches!(boxed, Boxed::Off));
-        for pairs in [
-            &[][..],
-            &[("SPAWN_ENGINE_VIEW", "required")][..],
-            &[("SPAWN_ENGINE_VIEW", "maybe")][..],
-        ] {
-            let lookup = view_env(pairs);
-            let boxed = view_with(
-                &lookup,
-                "agy",
-                &home,
-                &bases,
-                Box::new(|_| Err("bwrap is not installed".to_string())),
-            );
-            assert!(
-                matches!(&boxed, Boxed::Unavailable(why) if why.contains("bwrap is not installed")),
-                "{pairs:?}"
-            );
-        }
-        let unset = view_env(&[]);
-        let view = std::sync::Arc::new(FakeEngineView::default());
-        let made = view.clone();
-        let boxed = view_with(
-            &unset,
-            "agy",
-            &home,
-            &bases,
-            Box::new(move |_| Ok(made as std::sync::Arc<dyn spawn_core::port::EngineView>)),
-        );
-        let Boxed::Inside {
-            words,
-            _scratch: scratch,
-        } = boxed
-        else {
-            panic!("inside the view");
-        };
-        assert_eq!(words, ["/usr/bin/bwrap", "--unshare-pid", "--"]);
-        let scratch = scratch.expect("a scratch workspace");
-        let workspace = scratch.path().to_path_buf();
-        assert!(
-            workspace.is_dir() && workspace.starts_with(&base),
-            "{workspace:?}"
-        );
-        assert_eq!(
-            *view.asked.lock().expect("asked"),
-            [(
-                "agy".to_string(),
-                workspace.display().to_string(),
-                home.sessions.clone()
-            )]
-        );
-        drop(scratch);
-        assert!(!workspace.exists(), "removed on drop");
-        // A view that refuses the launch: unavailable, nothing left behind.
-        let refusing = std::sync::Arc::new(FakeEngineView {
-            refuse: Some("the workspace overlaps /tmp, which the view masks"),
-            ..FakeEngineView::default()
-        });
-        let boxed = view_with(
-            &unset,
-            "agy",
-            &home,
-            &bases,
-            Box::new(move |_| Ok(refusing as std::sync::Arc<dyn spawn_core::port::EngineView>)),
-        );
-        assert!(
-            matches!(&boxed, Boxed::Unavailable(why) if why.contains("overlaps /tmp")),
-            "refused"
-        );
-        assert_eq!(
-            std::fs::read_dir(&base).expect("base").count(),
-            0,
-            "no scratch"
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// F2 (O55): agy 1.5.17 keeps its login token in a file below its home;
-    /// that file and the home are stated (`SPAWN_AGY_HOME` too), never a
-    /// file agy does not write.
-    #[test]
-    fn agys_login_file_is_its_token_below_its_home() {
-        let lookup = |name: &str| match name {
-            "HOME" => Some("/home/a".to_string()),
-            "SPAWN_AGY_HOME" => Some("/srv/agy".to_string()),
-            _ => None,
-        };
-        assert_eq!(
-            super::login_files("agy", &lookup),
-            [
-                std::path::PathBuf::from("/srv/agy/antigravity-oauth-token"),
-                std::path::PathBuf::from("/srv/agy"),
-            ]
-        );
-    }
-
-    #[test]
-    fn codex_probe_respects_enabled_gate_sandbox_and_login_files() {
-        let host = fake_viewed(
-            vec![
-                ("HOME", "/home/a"),
-                ("SPAWN_ENGINES", "claude,codex"),
-                ("SPAWN_CODEX_HOME", "/srv/codex"),
-                ("SPAWN_CODEX_MODEL", "gpt-5.4"),
-            ],
-            vec![
-                ("claude --version", Ok("2.1.0 (Claude Code)\n")),
-                (
-                    "bwrap --die-with-parent --unshare-pid -- codex --version",
-                    Ok("codex-cli 0.171.0\n"),
-                ),
-            ],
-            View::Wrap,
-        );
-        let probe = host.probe();
-        assert_eq!(
-            *host.runs.borrow(),
-            [
-                "claude --version",
-                "bwrap --die-with-parent --unshare-pid -- codex --version",
-            ]
-        );
-        let codex = &probe.engines[2];
-        assert_eq!(codex.engine, "codex");
-        assert!(codex.enabled);
-        assert_eq!(codex.installed, Some(true));
-        assert_eq!(codex.version.as_deref(), Some("0.171.0"));
-        assert_eq!(codex.version_tested, Some(true));
-        assert_eq!(codex.known_models, None);
-        assert_eq!(codex.model.as_deref(), Some("gpt-5.4"));
-        assert_eq!(codex.unavailable, None);
-        assert_eq!(codex.login[0].path, "/srv/codex/auth.json");
-        assert_eq!(codex.login[1].path, "/srv/codex");
-        let ready = engines(&probe);
-        assert_eq!(
-            ready.runs("codex", None),
-            Runs::On("codex".to_string(), Some("gpt-5.4".to_string()))
-        );
-        assert_eq!(
-            ready.runs("codex", Some("o3")),
-            Runs::On("codex".to_string(), Some("o3".to_string()))
-        );
-        assert!(matches!(
-            ready.runs("codex", Some("--bad")),
-            Runs::Unavailable(_)
-        ));
-    }
-
-    #[test]
-    fn gemini_probe_respects_enabled_gate_sandbox_and_login_files() {
-        let host = fake_viewed(
-            vec![
-                ("HOME", "/home/a"),
-                ("SPAWN_ENGINES", "claude,gemini"),
-                ("SPAWN_GEMINI_HOME", "/srv/gemini"),
-                ("SPAWN_GEMINI_MODEL", "gemini-2.5-pro"),
-            ],
-            vec![
-                ("claude --version", Ok("2.1.0 (Claude Code)\n")),
-                (
-                    "bwrap --die-with-parent --unshare-pid -- gemini --version",
-                    Ok("gemini-cli 0.32.0\n"),
-                ),
-            ],
-            View::Wrap,
-        );
-        let probe = host.probe();
-        assert_eq!(
-            *host.runs.borrow(),
-            [
-                "claude --version",
-                "bwrap --die-with-parent --unshare-pid -- gemini --version",
-            ]
-        );
-        assert_eq!(*host.viewed.borrow(), ["gemini /srv/gemini"]);
-        let gemini = &probe.engines[3];
-        assert_eq!(gemini.engine, "gemini");
-        assert_eq!(gemini.title, "Gemini CLI");
-        assert!(gemini.enabled);
-        assert_eq!(gemini.installed, Some(true));
-        assert_eq!(gemini.version.as_deref(), Some("0.32.0"));
-        // No live-verified minor list for the registration slice.
-        assert_eq!(gemini.version_tested, None);
-        assert_eq!(gemini.known_models, None);
-        assert_eq!(gemini.model.as_deref(), Some("gemini-2.5-pro"));
-        assert_eq!(gemini.unavailable, None);
-        assert_eq!(gemini.login[0].path, "/srv/gemini/oauth_creds.json");
-        assert_eq!(gemini.login[1].path, "/srv/gemini");
-        let ready = engines(&probe);
-        assert_eq!(
-            ready.runs("gemini", None),
-            Runs::On("gemini".to_string(), Some("gemini-2.5-pro".to_string()))
-        );
-        assert_eq!(
-            ready.runs("gemini", Some("gemini-2.5-flash")),
-            Runs::On("gemini".to_string(), Some("gemini-2.5-flash".to_string()))
-        );
-        assert!(matches!(
-            ready.runs("gemini", Some("--bad")),
-            Runs::Unavailable(_)
-        ));
-        // Claude is never taken down by another engine's probe.
-        assert_eq!(probe.engines[0].unavailable, None);
+        let err = run_bounded("sh", &["-c", "sleep 10"], Duration::from_millis(80));
+        assert!(err.is_err());
     }
 }

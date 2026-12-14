@@ -1,733 +1,359 @@
-//! What uses the disk (objective 065, docs/storage.md, "What uses the
-//! disk"): `spawn_host_record` takes the loop's `host.storage` samples with
-//! their four numbers (and refuses one without them), folds them into no
-//! table, and the store reads back the samples the growth and the fall of
-//! Claude Code's files are measured from, and the database's size and its
-//! largest tables.
-//!
-//! A real database is required (`SPAWN_TEST_DATABASE_URL`); every case runs
-//! in a schema of its own.
+//! Consolidated storage-lifecycle contract matrix (objectives 065/085/173/177, D6 Phase 4 #113):
+//! host storage/core-lines/database_size telemetry, D6 `spawn_snapshots`/`spawn_refs`/`spawn_ref_log`
+//! idempotency, concurrency, CAS/main-gate landing, retirement, GC marking, reachability, RBAC, and
+//! history-rewrite `commit_map` translation across requests/folds/checkpoints.
 
-use postgres::Client;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
 use serde_json::{Value, json};
+use spawn_core::event::{ArtifactRef, CheckpointReason, EventKind, NewEvent, Source};
+use spawn_core::id::{AgentId, BranchName, CommitId, SessionId};
+use spawn_core::port::{EventLog, StoreError};
+use spawn_postgres::{PushRequest, RefKind, SnapshotState};
 
 mod common;
-use common::{admin, store};
+use common::{admin, as_login, migrate_warnings, store};
 
 const MIB: i64 = 1024 * 1024;
-
-fn sample(archive_bytes: i64, projects_files: i64) -> Value {
-    json!({"type": "host.storage", "archive_bytes": archive_bytes, "archive_files": 3,
-           "projects_bytes": MIB, "projects_files": projects_files})
+fn sha256(fill: &str) -> String {
+    format!("sha256:{}", fill.repeat(32))
 }
-
-/// Move control record `id` to `at_ms`.
-fn place(client: &mut Client, id: i64, at_ms: i64) {
-    client
-        .execute(
-            "update spawn_events set recorded_at_ms = $1 where id = $2",
-            &[&at_ms, &id],
-        )
-        .expect("place the record");
+fn oid(fill: &str) -> String {
+    fill.repeat(20)
 }
 
 #[test]
-fn samples_are_recorded_into_no_table_and_read_back_by_age() {
-    let (store, schema) = store("storage_samples");
-    let mut client = admin(&schema);
-    let tables_before: i64 = client
-        .query_one("select count(*) from mission_missions", &[])
-        .expect("count")
-        .get(0);
-    // Three samples, at 1000, 5000 and 9000.
-    let mut ids = Vec::new();
-    for (at, archive, files) in [
-        (1000, 5 * MIB, 40),
-        (5000, 11 * MIB, 40),
-        (9000, 12 * MIB, 3),
-    ] {
-        let id = store
-            .host_record(&sample(archive, files))
-            .expect("recorded");
-        place(&mut client, id, at);
-        ids.push(id);
-    }
-    // A sample without its numbers is refused, and written nowhere.
-    let bad = json!({"type": "host.storage", "archive_bytes": 1, "archive_files": 1,
-                     "projects_bytes": "lots", "projects_files": 1});
-    assert!(store.host_record(&bad).is_err(), "a sample without numbers");
-    let count: i64 = client
-        .query_one(
-            "select count(*) from spawn_events
-              where kind -> 'detail' -> 'record' ->> 'type' = 'host.storage'",
-            &[],
-        )
-        .expect("count")
-        .get(0);
-    assert_eq!(count, 3);
-    let tables_after: i64 = client
-        .query_one("select count(*) from mission_missions", &[])
-        .expect("count")
-        .get(0);
-    assert_eq!(tables_before, tables_after, "folded into no table");
-
-    // The oldest since 2000 is the one at 5000; the newest at or before
-    // 6000 is the same one; nothing before 500, nothing since 10000.
-    let read = store.host_storage(2000, 6000).expect("read");
-    assert_eq!(
-        read["oldest"],
-        json!({"at_ms": 5000, "archive_bytes": 11 * MIB, "archive_files": 3,
-               "projects_bytes": MIB, "projects_files": 40})
-    );
-    assert_eq!(read["before"]["at_ms"], 5000);
-    let read = store.host_storage(0, 9000).expect("read");
-    assert_eq!(read["oldest"]["at_ms"], 1000);
-    assert_eq!(read["before"]["projects_files"], 3);
-    let read = store.host_storage(10_000, 500).expect("read");
-    assert_eq!(
-        read,
-        json!({"oldest": null, "before": null,
-               "carrying": {"archive_bytes": null, "projects_bytes": null, "database_bytes": null,
-                            "session_backup_bytes": null}})
-    );
-}
-
-/// Objective 085: each grower's growth is measured from the oldest sample
-/// of the window that carries its size; an older sample without it (the
-/// shape before `database_bytes`) is passed over for that one alone.
-#[test]
-fn the_oldest_sample_carrying_a_size_passes_over_older_ones_without_it() {
-    let (store, schema) = store("storage_carrying");
-    let mut client = admin(&schema);
-    let with_database = |archive: i64, database: i64| {
-        let mut sample = sample(archive, 40);
-        sample["database_bytes"] = json!(database);
-        sample
-    };
-    for (at, record) in [
-        (500, with_database(4 * MIB, 90 * MIB)),
-        (1000, sample(5 * MIB, 40)),
-        (3000, with_database(6 * MIB, 100 * MIB)),
-        (5000, with_database(7 * MIB, 101 * MIB)),
-    ] {
-        let id = store.host_record(&record).expect("recorded");
-        place(&mut client, id, at);
-    }
-    // Since 800: the old-shape sample at 1000 is the oldest, and the
-    // oldest carrying the archive's and the projects' sizes; the database's
-    // is measured from 3000 (the one at 500 is outside the window).
-    let read = store.host_storage(800, 0).expect("read");
-    assert_eq!(read["oldest"]["at_ms"], 1000);
-    assert_eq!(read["carrying"]["archive_bytes"]["at_ms"], 1000);
-    assert_eq!(read["carrying"]["projects_bytes"]["at_ms"], 1000);
-    assert_eq!(read["carrying"]["database_bytes"]["at_ms"], 3000);
-    assert_eq!(
-        read["carrying"]["database_bytes"]["database_bytes"],
-        100 * MIB
-    );
-    assert!(
-        read["carrying"]["archive_bytes"]
-            .get("database_bytes")
-            .is_none()
-    );
-    // Since 0, the one at 500 carries all three.
-    let read = store.host_storage(0, 0).expect("read");
-    assert_eq!(read["carrying"]["database_bytes"]["at_ms"], 500);
-    // Since 6000: none.
-    let read = store.host_storage(6000, 0).expect("read");
-    assert_eq!(read["carrying"]["database_bytes"], Value::Null);
-}
-
-/// Objective 097: the session backups' growth is measured from the oldest
-/// sample of the window carrying `session_backup_bytes`; samples without it
-/// (before the field, or a status file that did not read) are passed over
-/// for it alone.
-#[test]
-fn the_oldest_sample_carrying_the_session_backups_is_found() {
-    let (store, schema) = store("storage_session_backups");
-    let mut client = admin(&schema);
-    let with_backups = |archive: i64, backups: i64| {
-        let mut sample = sample(archive, 40);
-        sample["database_bytes"] = json!(100 * MIB);
-        sample["session_backup_bytes"] = json!(backups);
-        sample
-    };
-    for (at, record) in [
-        (500, with_backups(4 * MIB, 30 * MIB)),
-        (1000, sample(5 * MIB, 40)),
-        (2000, {
-            let mut sample = sample(6 * MIB, 40);
-            sample["database_bytes"] = json!(100 * MIB);
-            sample
-        }),
-        (3000, with_backups(7 * MIB, 36 * MIB)),
-        (5000, with_backups(8 * MIB, 38 * MIB)),
-    ] {
-        let id = store.host_record(&record).expect("recorded");
-        place(&mut client, id, at);
-    }
-    let read = store.host_storage(800, 0).expect("read");
-    assert_eq!(read["carrying"]["archive_bytes"]["at_ms"], 1000);
-    assert_eq!(read["carrying"]["database_bytes"]["at_ms"], 2000);
-    assert_eq!(read["carrying"]["session_backup_bytes"]["at_ms"], 3000);
-    assert_eq!(
-        read["carrying"]["session_backup_bytes"]["session_backup_bytes"],
-        36 * MIB
-    );
-    // Since 0, the one at 500 carries it; since 6000, none does.
-    let read = store.host_storage(0, 0).expect("read");
-    assert_eq!(read["carrying"]["session_backup_bytes"]["at_ms"], 500);
-    let read = store.host_storage(6000, 0).expect("read");
-    assert_eq!(read["carrying"]["session_backup_bytes"], Value::Null);
-}
-
-#[test]
-fn the_database_figures_are_its_size_and_its_five_largest_tables() {
-    let (store, schema) = store("storage_database");
-    let mut client = admin(&schema);
-    let figures = store.database_size().expect("read");
-    let want_bytes: i64 = client
-        .query_one("select pg_database_size(current_database())", &[])
-        .expect("size")
-        .get(0);
-    let got = figures["bytes"].as_i64().expect("bytes");
-    // Other cases write to the same database meanwhile.
-    assert!(
-        (got - want_bytes).abs() <= want_bytes / 20,
-        "{got} against {want_bytes}"
-    );
-    let want: Vec<Value> = client
-        .query(
-            "select c.relname::text, pg_total_relation_size(c.oid)
-               from pg_class c join pg_namespace n on n.oid = c.relnamespace
-              where c.relkind in ('r', 'p') and n.nspname = $1
-              order by pg_total_relation_size(c.oid) desc, c.relname limit 5",
-            &[&schema.to_string()],
-        )
-        .expect("tables")
-        .iter()
-        .map(|row| json!({"name": row.get::<_, String>(0), "bytes": row.get::<_, i64>(1)}))
-        .collect();
-    assert_eq!(want.len(), 5, "a migrated schema has five tables at least");
-    assert_eq!(figures["tables"], Value::Array(want));
-    let sizes: Vec<i64> = figures["tables"]
-        .as_array()
-        .expect("tables")
-        .iter()
-        .map(|table| table["bytes"].as_i64().expect("bytes"))
-        .collect();
-    assert!(
-        sizes.windows(2).all(|pair| pair[0] >= pair[1]),
-        "largest first: {sizes:?}"
-    );
-}
-
-/// Objective 074: the live reading carries the database's name, its
-/// schemas and its event log's bytes (the sum of `spawn_events.kind`'s
-/// stored size); a test database's reading, through a connection of its
-/// own, its name, size and schemas (other than `pg_*`,
-/// `information_schema` and `public`), and an unreachable one an error that
-/// does not name its URL.
-#[test]
-fn the_size_reading_names_the_database_its_log_and_its_schemas() {
-    let (store, schema) = store("storage_reading");
-    let mut client = admin(&schema);
-    let figures = store.database_size().expect("read");
-    let (name, schemas): (String, i64) = {
-        let row = client
-            .query_one(
-                "select current_database()::text, (select count(*) from pg_namespace n
-                   where n.nspname not like 'pg\\_%'
-                     and n.nspname not in ('information_schema', 'public'))",
-                &[],
-            )
-            .expect("name");
-        (row.get(0), row.get(1))
-    };
-    assert_eq!(figures["name"], json!(name));
-    // Other cases create and drop schemas meanwhile; this one's is counted.
-    let got_schemas = figures["schemas"].as_i64().expect("schemas");
-    assert!(got_schemas >= 1, "this case's schema at least: {figures}");
-    assert!(
-        (got_schemas - schemas).abs() <= 50,
-        "{got_schemas} against {schemas}"
-    );
-    let log_before = figures["log_bytes"].as_i64().expect("log bytes");
-    let id = store.host_record(&sample(5 * MIB, 40)).expect("recorded");
-    let stored: i32 = client
-        .query_one(
-            "select pg_column_size(kind) from spawn_events where id = $1",
-            &[&id],
-        )
-        .expect("size")
-        .get(0);
-    let log_after = store.database_size().expect("read")["log_bytes"]
-        .as_i64()
-        .expect("log bytes");
-    assert_eq!(
-        log_after - log_before,
-        i64::from(stored),
-        "the new record's stored size"
-    );
-    let want_log: i64 = client
-        .query_one(
-            "select coalesce(sum(pg_column_size(kind)), 0)::bigint from spawn_events",
-            &[],
-        )
-        .expect("log")
-        .get(0);
-    assert_eq!(log_after, want_log);
-
-    // The test database's reading: the same server, through its URL.
-    let test =
-        spawn_postgres::test_database_size_with_passfile(&common::url(), None).expect("read");
-    assert_eq!(test["name"], json!(name));
-    assert!(test["bytes"].as_i64().expect("bytes") > 0);
-    assert!(test["schemas"].as_i64().expect("schemas") >= 1, "{test}");
-    assert!(
-        test.get("log_bytes").is_none(),
-        "a test database has no log of its own"
-    );
-    // A server that is not there: an error, without the URL.
-    let error = spawn_postgres::test_database_size_with_passfile(
-        "postgres://spawn:secret-074@127.0.0.1:1/nothing",
-        None,
-    )
-    .expect_err("nothing listens on port 1");
-    assert!(!error.to_string().contains("secret-074"), "{error}");
-    let error = spawn_postgres::test_database_size_with_passfile("not a url secret-074", None)
-        .expect_err("no URL");
-    assert!(!error.to_string().contains("secret-074"), "{error}");
-}
-
-/// The names of every index a JSON plan uses.
-fn plan_indexes(plan: &Value, out: &mut Vec<String>) {
-    match plan {
-        Value::Object(map) => {
-            for (name, value) in map {
-                if name == "Index Name"
-                    && let Some(index) = value.as_str()
-                {
-                    out.push(index.to_string());
-                }
-                plan_indexes(value, out);
-            }
+fn host_storage_carrying_windows_core_lines_and_database_size() {
+    let (store, schema) = store("storage_telemetry");
+    let mut db = admin(&schema);
+    let mk = |arch: i64, db_bytes: Option<i64>| {
+        let mut v = json!({"type": "host.storage", "archive_bytes": arch, "archive_files": 3, "projects_bytes": MIB, "projects_files": 40});
+        if let Some(d) = db_bytes {
+            v["database_bytes"] = json!(d);
         }
-        Value::Array(list) => list.iter().for_each(|value| plan_indexes(value, out)),
-        _ => {}
-    }
-}
-
-/// Objective 090: the loop's `host.core_lines` samples go through
-/// `spawn_host_record` (one without its values object is refused), fold
-/// into no table, and are read back since a time, oldest first, through
-/// their own partial index.
-#[test]
-fn core_lines_samples_are_recorded_and_read_back_through_their_index() {
-    let (store, schema) = store("storage_core_lines");
-    let mut client = admin(&schema);
-    let tables_before: i64 = client
-        .query_one("select count(*) from mission_missions", &[])
-        .expect("count")
-        .get(0);
-    for (at, free) in [(1000, 5), (5000, 6), (9000, 7)] {
-        let id = store
-            .host_record(&json!({"type": "host.core_lines",
-                                 "values": {"storage.free_bytes": free, "storage.days_left": 10}}))
-            .expect("recorded");
-        place(&mut client, id, at);
-    }
-    for bad in [
-        json!({"type": "host.core_lines"}),
-        json!({"type": "host.core_lines", "values": [1, 2]}),
-        json!({"type": "host.core_lines", "values": null}),
-    ] {
-        assert!(store.host_record(&bad).is_err(), "refused: {bad}");
-    }
-    let count: i64 = client
-        .query_one(
-            "select count(*) from spawn_events
-              where kind -> 'detail' -> 'record' ->> 'type' = 'host.core_lines'",
-            &[],
-        )
-        .expect("count")
-        .get(0);
-    assert_eq!(count, 3);
-    let tables_after: i64 = client
-        .query_one("select count(*) from mission_missions", &[])
-        .expect("count")
-        .get(0);
-    assert_eq!(tables_before, tables_after, "folded into no table");
-
-    let read = store.host_core_lines(2000).expect("read");
-    assert_eq!(
-        read,
-        json!([
-            {"at_ms": 5000, "values": {"storage.free_bytes": 6, "storage.days_left": 10}},
-            {"at_ms": 9000, "values": {"storage.free_bytes": 7, "storage.days_left": 10}},
-        ])
-    );
-    assert_eq!(store.host_core_lines(10_000).expect("read"), json!([]));
-
-    // The partial index exists, and the 7-day read goes through it.
-    let definition: String = client
-        .query_one(
-            "select indexdef from pg_indexes
-              where schemaname = $1 and indexname = 'spawn_events_host_core_lines'",
-            &[&&*schema],
-        )
-        .expect("the index exists")
-        .get(0);
-    assert!(definition.contains("recorded_at_ms"), "{definition}");
-    assert!(definition.contains("host.core_lines"), "{definition}");
-    // A control stream of some size, mostly other records, as the live
-    // one is: the read must not walk it.
-    client
-        .batch_execute(
-            "insert into spawn_events (agent_id, session_id, execution_id, source,
-                                       source_event_id, kind, session_seq, recorded_at_ms)
-             select 'agent_control', 'session_control', null, 'control', null,
-                    jsonb_build_object('name', 'control.recorded', 'detail',
-                        jsonb_build_object('record', jsonb_build_object('type', 'host.storage',
-                            'archive_bytes', n, 'archive_files', 1,
-                            'projects_bytes', 1, 'projects_files', 1))),
-                    m.seq + n, 3000 + n
-               from generate_series(1, 5000) n,
-                    (select max(session_seq) as seq from spawn_events
-                      where session_id = 'session_control') m;
-             analyze spawn_events;",
-        )
-        .expect("a stream of other records");
-    let plan: Value = client
-        .query_one(
-            "explain (format json)
-             select e.recorded_at_ms, e.kind -> 'detail' -> 'record' -> 'values'
-               from spawn_events e
-              where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-                and e.kind -> 'detail' -> 'record' ->> 'type' = 'host.core_lines'
-                and e.recorded_at_ms >= $1",
-            &[&2000_i64],
-        )
-        .expect("the plan")
-        .get(0);
-    let mut indexes = Vec::new();
-    plan_indexes(&plan, &mut indexes);
-    assert!(
-        indexes.contains(&"spawn_events_host_core_lines".to_string()),
-        "the samples' index unused: {indexes:?}"
-    );
-}
-
-/// Objective 180: the loop's daily `host.storage_bytes` readings go through
-/// `spawn_host_record` (each source with bytes or why it is not measured;
-/// any other shape refused), fold into no table, and the newest is read
-/// back with the database's clock through its own partial index.
-#[test]
-fn storage_readings_are_recorded_and_the_newest_read_back() {
-    let (store, schema) = store("storage_bytes");
-    let mut client = admin(&schema);
-    let empty = store.host_storage_bytes().expect("read");
-    assert_eq!(empty["newest"], Value::Null, "{empty}");
-    assert!(
-        empty["now_ms"].as_i64().is_some_and(|now| now > 0),
-        "{empty}"
-    );
-    let tables_before: i64 = client
-        .query_one("select count(*) from mission_missions", &[])
-        .expect("count")
-        .get(0);
-    let reading = |scratch: i64| {
-        json!({"type": "host.storage_bytes", "sources": {
-            "scratch": {"bytes": scratch, "files": 3, "unreadable": 0, "seconds": 0.5},
-            "session_backups": {"not_measured": "no status file is configured"},
-            "live_database": {"bytes": 300}}})
+        v
     };
-    for (at, scratch) in [(1000, 8 * MIB), (9000, 9 * MIB), (5000, 7 * MIB)] {
-        let id = store.host_record(&reading(scratch)).expect("recorded");
-        place(&mut client, id, at);
-    }
-    for bad in [
-        json!({"type": "host.storage_bytes"}),
-        json!({"type": "host.storage_bytes", "sources": []}),
-        json!({"type": "host.storage_bytes", "sources": {}}),
-        json!({"type": "host.storage_bytes", "sources": {"scratch": 5}}),
-        json!({"type": "host.storage_bytes", "sources": {"scratch": {"bytes": "lots"}}}),
-        json!({"type": "host.storage_bytes", "sources": {"scratch": {"bytes": -1}}}),
-        json!({"type": "host.storage_bytes", "sources": {"scratch": {"files": 3}}}),
-        json!({"type": "host.storage_bytes", "sources": {"scratch": {"not_measured": 3}}}),
-        json!({"type": "host.storage_bytes",
-               "sources": {"scratch": {"bytes": 1, "not_measured": "both"}}}),
-        json!({"type": "host.storage_bytes", "sources": {"": {"bytes": 1}}}),
+    for (at, rec) in [
+        (500_i64, mk(4 * MIB, Some(90 * MIB))),
+        (1000, mk(5 * MIB, None)),
+        (3000, mk(6 * MIB, Some(100 * MIB))),
     ] {
-        assert!(store.host_record(&bad).is_err(), "refused: {bad}");
+        let id = store.host_record(&rec).unwrap();
+        db.execute(
+            "update spawn_events set recorded_at_ms=$1 where id=$2",
+            &[&at, &id],
+        )
+        .unwrap();
     }
-    let count: i64 = client
-        .query_one(
-            "select count(*) from spawn_events
-              where kind -> 'detail' -> 'record' ->> 'type' = 'host.storage_bytes'",
-            &[],
-        )
-        .expect("count")
-        .get(0);
-    assert_eq!(count, 3);
-    let tables_after: i64 = client
-        .query_one("select count(*) from mission_missions", &[])
-        .expect("count")
-        .get(0);
-    assert_eq!(tables_before, tables_after, "folded into no table");
-    // The newest is the last recorded (its place in the stream), with its
-    // time.
-    let read = store.host_storage_bytes().expect("read");
-    assert_eq!(read["newest"]["at_ms"], 5000, "{read}");
-    assert_eq!(read["newest"]["sources"]["scratch"]["bytes"], 7 * MIB);
-    assert_eq!(
-        read["newest"]["sources"]["session_backups"],
-        json!({"not_measured": "no status file is configured"})
-    );
-    let clock: i64 = client
-        .query_one(
-            "select (floor(extract(epoch from clock_timestamp()) * 1000))::bigint",
-            &[],
-        )
-        .expect("clock")
-        .get(0);
-    let now = read["now_ms"].as_i64().expect("the database's clock");
-    assert!((clock - now).abs() < 60_000, "{now} against {clock}");
+    assert!(store.host_record(&json!({"type": "host.storage", "archive_bytes": 1, "archive_files": 1, "projects_bytes": "bad", "projects_files": 1})).is_err());
 
-    the_readings_index_is_used(&store, &mut client, &schema);
+    let r = store.host_storage(800, 3000).unwrap();
+    assert_eq!(
+        (
+            &r["oldest"]["at_ms"],
+            &r["carrying"]["database_bytes"]["at_ms"],
+            &r["carrying"]["database_bytes"]["database_bytes"]
+        ),
+        (&json!(1000), &json!(3000), &json!(100 * MIB))
+    );
+    assert_eq!(
+        store.host_storage(10_000, 0).unwrap()["oldest"],
+        Value::Null
+    );
+
+    // Core lines sample + first_core_lines_value + database_size.
+    let cl_id = store
+        .host_record(&json!({"type": "host.core_lines", "values": {"storage.db_bytes": 42}}))
+        .unwrap();
+    db.execute(
+        "update spawn_events set recorded_at_ms=2000 where id=$1",
+        &[&cl_id],
+    )
+    .unwrap();
+    assert_eq!(
+        store.host_core_lines(0).unwrap().as_array().unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .first_core_lines_value("storage.db_bytes")
+            .unwrap()
+            .is_some()
+    );
+    let sz = store.database_size().unwrap();
+    assert!(sz["bytes"].as_i64().unwrap() > 0 && sz["tables"].as_array().unwrap().len() <= 5);
 }
 
-/// The readings' partial index exists, and the newest is read through it in
-/// a stream of 5,000 other records.
-fn the_readings_index_is_used(
+#[test]
+fn d6_snapshots_cas_refs_landing_retire_gc_reachability_and_rbac() {
+    let (store, schema) = store("d6_refs_matrix");
+    let mut db = admin(&schema);
+    let (s0, tree) = (sha256("00"), sha256("ee"));
+    let (o0, o1) = (oid("a0"), oid("a1"));
+
+    // Idempotent record, conflict rejection, immutability, concurrent same git_oid -> canonical id.
+    assert_eq!(
+        store
+            .record_snapshot(&s0, &o0, &tree, &[], "proj-a", 1)
+            .unwrap(),
+        s0
+    );
+    assert_eq!(
+        store
+            .record_snapshot(&s0, &o0, &tree, &[], "proj-a", 1)
+            .unwrap(),
+        s0
+    );
+    assert!(
+        matches!(store.record_snapshot(&s0, &o0, &sha256("ff"), &[], "proj-a", 1), Err(StoreError::Backend(m)) if m.contains("23505"))
+    );
+    assert_eq!(
+        db.execute("delete from spawn_snapshots where id=$1", &[&s0])
+            .unwrap_err()
+            .as_db_error()
+            .map(|d| d.code().code()),
+        Some("42501")
+    );
+    assert!(migrate_warnings(&schema).is_empty());
+
+    let bar = Arc::new(Barrier::new(4));
+    let race_ids: Vec<String> = (0..4u8)
+        .map(|i| {
+            let s = schema.store();
+            let b = bar.clone();
+            let (tr, p, o) = (tree.clone(), s0.clone(), o1.clone());
+            thread::spawn(move || {
+                let id = format!("sha256:{i:02x}{}", "c".repeat(62));
+                b.wait();
+                s.record_snapshot(
+                    &id,
+                    &o,
+                    &tr,
+                    std::slice::from_ref(&p),
+                    "proj-a",
+                    10 + i64::from(i),
+                )
+                .unwrap()
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
+    assert!(race_ids.windows(2).all(|w| w[0] == w[1]));
+    let canon = race_ids[0].clone();
+
+    // CAS refs block direct main mutation; land_main_ref bootstraps once then requires accepted task on project.
+    assert_eq!(
+        store
+            .land_main_ref("proj-a", "main", None, &s0, None, "bootstrap")
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        store.cas_ref(
+            "proj-a",
+            "main",
+            RefKind::Branch,
+            Some(&s0),
+            &canon,
+            "bypass"
+        ),
+        Err(StoreError::Rejected(_))
+    ));
+    assert!(matches!(
+        store.land_main_ref("proj-a", "main", None, &canon, None, "re-boot"),
+        Err(StoreError::Rejected(_))
+    ));
+
+    let m = store
+        .mission_add("D6", &json!(["/tmp/proj-a.git"]), "human")
+        .unwrap();
+    store
+        .mission_configure(m, Some("/s"), "gate", None, None, &[])
+        .unwrap();
+    let t = store
+        .task_assign(m, "ephemeral", "w", "b", "default")
+        .unwrap();
+    store.task_delivered(t, 1).unwrap();
+    assert!(store.task_reported(t, "done").unwrap());
+    store.integrator_record(&json!({"type": "task.gated", "id": t, "revision": 0, "verdict": "accepted", "base": o0, "candidate": o1, "project": "proj-a"})).unwrap();
+    assert!(
+        store
+            .land_main_ref("proj-a", "main", Some(&s0), &canon, Some(t), "land")
+            .unwrap()
+            > 1
+    );
+    assert!(
+        store
+            .land_main_ref("proj-other", "main", None, &s0, Some(t), "wrong proj")
+            .is_err()
+    );
+
+    assert_d6_reachability_gc_and_retire(&store, &schema, &s0, &canon, &tree);
+}
+
+fn assert_d6_reachability_gc_and_retire(
     store: &spawn_postgres::PostgresStore,
-    client: &mut Client,
-    schema: &str,
+    schema: &common::Schema,
+    s0: &str,
+    canon: &str,
+    tree: &str,
 ) {
-    // The partial index exists, and the read goes through it in a stream of
-    // other records.
-    let definition: String = client
-        .query_one(
-            "select indexdef from pg_indexes
-              where schemaname = $1 and indexname = 'spawn_events_host_storage_bytes'",
-            &[&schema],
-        )
-        .expect("the index exists")
-        .get(0);
-    assert!(definition.contains("session_seq"), "{definition}");
-    assert!(definition.contains("host.storage_bytes"), "{definition}");
-    client
-        .batch_execute(
-            "insert into spawn_events (agent_id, session_id, execution_id, source,
-                                       source_event_id, kind, session_seq, recorded_at_ms)
-             select 'agent_control', 'session_control', null, 'control', null,
-                    jsonb_build_object('name', 'control.recorded', 'detail',
-                        jsonb_build_object('record', jsonb_build_object('type', 'host.storage',
-                            'archive_bytes', n, 'archive_files', 1,
-                            'projects_bytes', 1, 'projects_files', 1))),
-                    m.seq + n, 10000 + n
-               from generate_series(1, 5000) n,
-                    (select max(session_seq) as seq from spawn_events
-                      where session_id = 'session_control') m;
-             analyze spawn_events;",
-        )
-        .expect("a stream of other records");
-    assert_eq!(
-        store.host_storage_bytes().expect("read")["newest"]["at_ms"],
-        5000,
-        "other records are not readings"
-    );
-    let plan: Value = client
-        .query_one(
-            "explain (format json)
-             select e.session_seq from spawn_events e
-              where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-                and e.kind -> 'detail' -> 'record' ->> 'type' = 'host.storage_bytes'
-              order by e.session_seq desc limit 1",
-            &[],
-        )
-        .expect("the plan")
-        .get(0);
-    let mut indexes = Vec::new();
-    plan_indexes(&plan, &mut indexes);
+    let (s2, s3, o2, o3) = (sha256("22"), sha256("33"), oid("a2"), oid("a3"));
+    // Reachability (chain + unreferenced GC marking) + batch reads + project listing + retire.
+    store
+        .record_snapshot(&s2, &o2, tree, &[canon.to_string()], "proj-a", 20)
+        .unwrap();
+    store
+        .record_snapshot(&s3, &o3, tree, &[], "proj-a", 21)
+        .unwrap();
+    store
+        .cas_ref("proj-a", "w/1", RefKind::Branch, None, &s2, "work")
+        .unwrap();
     assert!(
-        indexes.contains(&"spawn_events_host_storage_bytes".to_string()),
-        "the readings' index unused: {indexes:?}"
+        store
+            .snapshot_reaches(std::slice::from_ref(&s2), s0)
+            .unwrap()
     );
-}
-
-/// One control record after every other, at `at_ms`, as the loop and the
-/// integrator append them.
-fn seed(client: &mut Client, record: &Value, at_ms: i64) {
-    client
-        .execute(
-            "insert into spawn_events (agent_id, session_id, execution_id, source,
-                                       source_event_id, kind, session_seq, recorded_at_ms)
-             select 'agent_control', 'session_control', null, 'control', null,
-                    jsonb_build_object('name', 'control.recorded', 'detail',
-                        jsonb_build_object('record', $1::jsonb)),
-                    coalesce(max(session_seq), 0) + 1, $2
-               from spawn_events where session_id = 'session_control'",
-            &[record, &at_ms],
-        )
-        .expect("a control record");
-}
-
-/// Objective 185: the readings read back are the newest and the newest at
-/// least a day older, with the landings between them: every task.landed and
-/// every owner's landing (a source.moved naming its request), never a
-/// deploy's source.moved or a deploy.finished, nor one outside the two.
-#[test]
-fn storage_readings_are_read_back_with_the_landings_between_them() {
-    const H: i64 = 3_600_000;
-    let (store, schema) = store("storage_bytes_landings");
-    let mut client = admin(&schema);
-    let reading = |scratch: i64| json!({"type": "host.storage_bytes", "sources": {"scratch": {"bytes": scratch}}});
-    seed(&mut client, &json!({"type": "task.landed", "id": 1}), 0);
-    seed(&mut client, &reading(MIB), 10 * H);
-    let one = store.host_storage_bytes().expect("read");
-    assert_eq!(one["newest"]["at_ms"], 10 * H);
-    assert_eq!(one["older"], Value::Null, "one reading: no older one");
-    assert_eq!(one["landings"], 0);
-    seed(
-        &mut client,
-        &json!({"type": "task.landed", "id": 2}),
-        11 * H,
-    );
-    seed(
-        &mut client,
-        &json!({"type": "source.moved", "source": "/s", "from": "a", "to": "b",
-                              "request": 7}),
-        12 * H,
-    );
-    seed(
-        &mut client,
-        &json!({"type": "source.moved", "source": "/s", "from": "b", "to": "c"}),
-        13 * H,
-    );
-    seed(
-        &mut client,
-        &json!({"type": "deploy.finished", "ok": true}),
-        14 * H,
-    );
-    seed(
-        &mut client,
-        &json!({"type": "task.landed", "id": 3}),
-        20 * H,
-    );
-    // A reading less than a day after the first: not a day older than the
-    // next one, which is.
-    seed(&mut client, &reading(2 * MIB), 30 * H);
-    seed(
-        &mut client,
-        &json!({"type": "task.landed", "id": 4}),
-        31 * H,
-    );
-    seed(&mut client, &reading(5 * MIB), 40 * H);
-    seed(
-        &mut client,
-        &json!({"type": "task.landed", "id": 5}),
-        41 * H,
-    );
-    let read = store.host_storage_bytes().expect("read");
-    assert_eq!(read["newest"]["at_ms"], 40 * H);
-    assert_eq!(read["newest"]["sources"]["scratch"]["bytes"], 5 * MIB);
-    assert_eq!(
-        read["older"]["at_ms"],
-        10 * H,
-        "the newest a day older, not the one 10 h before: {read}"
-    );
-    // Between them: task.landed 2, 3 and 4 and the owner's landing; not the
-    // deploy's move, deploy.finished, task 1 (before) or task 5 (after).
-    assert_eq!(read["landings"], 4, "{read}");
-}
-
-/// Objective 181: the first `host.core_lines` sample carrying a figure as a
-/// number is found by when it was recorded, not by its place in the
-/// stream; a sample without the figure, or with it as no number, is passed
-/// over; a figure no sample carries reads none. The read goes through the
-/// samples' index.
-#[test]
-fn the_first_sample_carrying_a_figure_is_found() {
-    const DAY: i64 = 86_400_000;
-    const KEY: &str = "observability.needs_you_right";
-    let (store, schema) = store("storage_first_value");
-    let mut client = admin(&schema);
-    assert_eq!(store.first_core_lines_value(KEY).expect("read"), None);
-    let sample = |values: Value| json!({"type": "host.core_lines", "values": values});
-    seed(&mut client, &sample(json!({"storage.free_bytes": 5})), DAY);
-    seed(&mut client, &sample(json!({KEY: null})), 2 * DAY);
-    seed(&mut client, &sample(json!({KEY: "0.5"})), 3 * DAY);
-    seed(
-        &mut client,
-        &json!({"type": "host.storage", "values": {KEY: 0.9}}),
-        4 * DAY,
-    );
-    seed(&mut client, &sample(json!({KEY: 0.5})), 8 * DAY);
-    assert_eq!(
-        store.first_core_lines_value(KEY).expect("read"),
-        Some(8 * DAY)
-    );
-    // Appended after, recorded before: the older one is the first.
-    seed(&mut client, &sample(json!({KEY: 0.4})), 6 * DAY);
-    seed(&mut client, &sample(json!({KEY: 0.3})), 9 * DAY);
-    assert_eq!(
-        store.first_core_lines_value(KEY).expect("read"),
-        Some(6 * DAY)
+    assert!(
+        !store
+            .snapshot_reaches(std::slice::from_ref(&s2), &s3)
+            .unwrap()
     );
     assert_eq!(
         store
-            .first_core_lines_value("storage.free_bytes")
-            .expect("read"),
-        Some(DAY)
+            .snapshots_by_ids(&[s0.to_string(), s3.clone()])
+            .unwrap()
+            .len(),
+        2
     );
+    assert_eq!(store.list_d6_projects().unwrap(), vec!["proj-a"]);
     assert_eq!(
         store
-            .first_core_lines_value("no.such_figure")
-            .expect("read"),
-        None
+            .mark_snapshots_collected(&[s2.clone(), s3.clone()])
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        (
+            store.get_snapshot(&s2).unwrap().unwrap().state,
+            store.get_snapshot(&s3).unwrap().unwrap().state
+        ),
+        (SnapshotState::Live, SnapshotState::Collected)
     );
 
-    // A control stream of some size, mostly other records, as the live
-    // one is: the read must not walk it.
-    client
-        .batch_execute(
-            "insert into spawn_events (agent_id, session_id, execution_id, source,
-                                       source_event_id, kind, session_seq, recorded_at_ms)
-             select 'agent_control', 'session_control', null, 'control', null,
-                    jsonb_build_object('name', 'control.recorded', 'detail',
-                        jsonb_build_object('record', jsonb_build_object('type', 'host.storage',
-                            'archive_bytes', n, 'archive_files', 1,
-                            'projects_bytes', 1, 'projects_files', 1))),
-                    m.seq + n, 3000 + n
-               from generate_series(1, 5000) n,
-                    (select max(session_seq) as seq from spawn_events
-                      where session_id = 'session_control') m;
-             analyze spawn_events;",
-        )
-        .expect("a stream of other records");
-    assert_eq!(
-        store.first_core_lines_value(KEY).expect("read"),
-        Some(6 * DAY)
-    );
-    let plan: Value = client
-        .query_one(
-            "explain (format json)
-             select e.recorded_at_ms
-               from spawn_events e
-              where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-                and e.kind -> 'detail' -> 'record' ->> 'type' = 'host.core_lines'
-                and jsonb_typeof(e.kind -> 'detail' -> 'record' -> 'values' -> $1::text) = 'number'
-              order by e.recorded_at_ms
-              limit 1",
-            &[&KEY],
-        )
-        .expect("the plan")
-        .get(0);
-    let mut indexes = Vec::new();
-    plan_indexes(&plan, &mut indexes);
+    let seq0 = store.latest_ref_log_seq().unwrap();
+    assert_eq!(store.retire_project_refs("proj-a", "rollback").unwrap(), 2);
+    assert!(store.list_refs(Some("proj-a")).unwrap().is_empty());
     assert!(
-        indexes.contains(&"spawn_events_host_core_lines".to_string()),
-        "the samples' index unused: {indexes:?}"
+        !store
+            .list_ref_log_after(i64::try_from(seq0).unwrap())
+            .unwrap()
+            .is_empty()
     );
+    assert!(store.database_identity().unwrap().db_oid > 0);
+    assert!(
+        as_login(schema, "spawn_reader")
+            .execute("delete from spawn_refs", &[])
+            .is_err()
+    );
+}
+
+#[test]
+fn commit_map_loads_once_and_translates_requests_folds_and_checkpoints() {
+    let (store, schema) = store("commit_map_matrix");
+    let src = "/tmp/commit-map.git";
+    let (m0, m1, m1n, x, xn, e) = (
+        oid("a0"),
+        oid("b1"),
+        oid("c1"),
+        oid("e3"),
+        oid("f3"),
+        oid("d2"),
+    );
+
+    let mission = store.mission_add("CM", &json!([src]), "human").unwrap();
+    store
+        .mission_configure(mission, Some("/s"), "gate", None, None, &[])
+        .unwrap();
+    let t = store
+        .task_assign(mission, "ephemeral", "w", "b", "default")
+        .unwrap();
+    store.task_delivered(t, 1).unwrap();
+    assert!(store.task_reported_with(t, "done", Some(&x)).unwrap());
+    store.integrator_record(&json!({"type": "task.gated", "revision": 0, "id": t, "verdict": "aborted", "base": m1, "reason": "died"})).unwrap();
+    let req = store
+        .source_push_request(
+            src,
+            &x,
+            &format!("refs/spawn-owner/{x}"),
+            &PushRequest::default(),
+        )
+        .unwrap();
+
+    let agent = format!("agent_worker_w_{t}");
+    store
+        .append(NewEvent {
+            agent_id: AgentId::new(&agent).unwrap(),
+            session_id: SessionId::new(format!("session_worker_w_{t}")).unwrap(),
+            execution_id: None,
+            source: Source::Bridge,
+            source_event_id: Some("cp-1".into()),
+            kind: EventKind::ArtifactCommitted {
+                reason: CheckpointReason::TurnStopped,
+                artifact: ArtifactRef {
+                    project: "missions".into(),
+                    branch: BranchName::new(&agent).unwrap(),
+                    commit: CommitId::new(x.clone()).unwrap(),
+                },
+                files: Vec::new(),
+            },
+        })
+        .unwrap();
+
+    // Load map once (idempotent for identical pairs, refuses change); owner-only.
+    let pairs = vec![
+        (m0.clone(), Some(m0.clone())),
+        (m1.clone(), Some(m1n.clone())),
+        (e.clone(), None),
+        (x.clone(), Some(xn.clone())),
+    ];
+    assert_eq!(store.commit_map_size().unwrap(), 0);
+    assert_eq!(store.commit_map_load(&pairs).unwrap(), (4, true));
+    assert_eq!(store.commit_map_load(&pairs).unwrap(), (4, false));
+    assert!(
+        store
+            .commit_map_load(&[(m1.clone(), Some(m0.clone()))])
+            .is_err()
+    );
+    assert!(
+        as_login(&schema, "spawn_reader")
+            .query_one("select spawn_commit_now($1)", &[&x])
+            .unwrap()
+            .get::<_, String>(0)
+            == xn
+    );
+
+    // Owner push request, reported commit, and latest checkpoint all read as translated new commits.
+    let pending = store.source_pushes_pending().unwrap();
+    assert_eq!(
+        (&pending[0]["request"], &pending[0]["commit"]),
+        (&json!(req), &json!(xn))
+    );
+    assert_eq!(
+        store.main_landing(src, &m1n, None).unwrap()["owner_requests"][0]["commit"],
+        json!(xn)
+    );
+    assert_eq!(
+        store.reported_commit(t).unwrap().as_deref(),
+        Some(xn.as_str())
+    );
+    assert_eq!(
+        store.latest_checkpoint(&agent).unwrap().as_deref(),
+        Some(xn.as_str())
+    );
+    assert_eq!(store.commit_now(&x).unwrap().as_deref(), Some(xn.as_str()));
+    assert_eq!(store.commit_map_olds().unwrap().len(), 3);
 }

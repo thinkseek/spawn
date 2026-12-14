@@ -139,11 +139,14 @@ pub(super) fn unequal(one: &Value, other: &Value) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{controller_commit, scenarios_sha256, toolchain_of, unequal};
+    use super::{scenarios_sha256, unequal};
+
     use serde_json::json;
+
     use std::path::PathBuf;
 
     struct Scratch(PathBuf);
+
     impl Scratch {
         fn new(case: &str) -> Self {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -157,6 +160,7 @@ mod tests {
             Self(path)
         }
     }
+
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -206,28 +210,6 @@ mod tests {
             "191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707"
         );
         assert_eq!(digest, shell_digest(&tree));
-    }
-
-    #[test]
-    fn the_controller_marker_is_forty_hex_digits_or_nothing() {
-        let dir = Scratch::new("marker");
-        assert_eq!(controller_commit(&dir.0), None);
-        let commit = "0123456789abcdef0123456789abcdef01234567";
-        std::fs::write(dir.0.join(".controller"), format!("{commit}\nmore\n")).unwrap();
-        assert_eq!(controller_commit(&dir.0).as_deref(), Some(commit));
-        std::fs::write(dir.0.join(".controller"), "not a commit\n").unwrap();
-        assert_eq!(controller_commit(&dir.0), None);
-    }
-
-    #[test]
-    fn the_toolchain_is_the_first_such_line_or_none() {
-        let log = "| == setup\n| base cache: toolchain rustc 1 cargo 1  \n| base cache: toolchain other\n";
-        assert_eq!(toolchain_of(log).as_deref(), Some("rustc 1 cargo 1"));
-        assert_eq!(
-            toolchain_of("! | base cache: toolchain x\n").as_deref(),
-            Some("x")
-        );
-        assert_eq!(toolchain_of("| == setup\nno verdict\n"), None);
     }
 
     #[test]

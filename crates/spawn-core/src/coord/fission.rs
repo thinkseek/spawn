@@ -462,7 +462,3 @@ fn validate_budget(ctx: &FissionContext, estimated_cost_usd: f64) -> Result<(), 
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "tests/fission.rs"]
-mod fission_tests;

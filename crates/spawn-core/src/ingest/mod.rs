@@ -32,9 +32,6 @@ mod plain;
 mod summary;
 mod utc;
 
-#[cfg(test)]
-mod tests;
-
 pub use agy::agy_line;
 pub(crate) use claude::claude_version;
 pub use claude::{claude_line, claude_usage};

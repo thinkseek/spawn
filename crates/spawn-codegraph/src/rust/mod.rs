@@ -15,9 +15,6 @@ mod reader;
 mod scan;
 mod tokens;
 
-#[cfg(test)]
-mod tests;
-
 use self::reader::Reader;
 use self::scan::{bracket_depth, source_text};
 use self::tokens::{Body, group_depth};

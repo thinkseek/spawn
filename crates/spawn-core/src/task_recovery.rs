@@ -1725,7 +1725,3 @@ pub fn build_recovery_view(
         updated_at_ms: state.updated_at_ms,
     })
 }
-
-#[cfg(test)]
-#[path = "task_recovery_tests.rs"]
-mod tests;

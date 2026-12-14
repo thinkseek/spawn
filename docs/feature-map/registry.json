@@ -297,8 +297,8 @@
           "52bf19cd3"
         ],
         "tests": [
-          "crates/spawn-host/tests/branches.rs",
-          "crates/spawn-host/tests/runner.rs"
+          "crates/spawn-host/tests/d6_workspace.rs",
+          "crates/spawn-host/tests/herdr_core.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -334,7 +334,6 @@
           "5e416443d"
         ],
         "tests": [
-          "crates/spawn-core/tests/observe_tiers.rs",
           "crates/spawn-jev/tests/api.rs"
         ],
         "deploys": [],
@@ -447,7 +446,7 @@
         ],
         "tests": [
           "crates/spawn-cli/tests/cost_page.rs",
-          "crates/spawn-postgres/tests/backup.rs"
+          "crates/spawn-postgres/tests/gc.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -720,41 +719,11 @@
         "crates/spawn-core/src/bridge/steps.rs",
         "crates/spawn-core/src/bridge/steps_state.rs",
         "crates/spawn-core/src/bridge/stop.rs",
-        "crates/spawn-core/src/bridge/tests/agy_binding.rs",
-        "crates/spawn-core/src/bridge/tests/agy_markers.rs",
-        "crates/spawn-core/src/bridge/tests/agy_rig.rs",
-        "crates/spawn-core/src/bridge/tests/agy_view.rs",
-        "crates/spawn-core/src/bridge/tests/archive.rs",
-        "crates/spawn-core/src/bridge/tests/archive_failure.rs",
-        "crates/spawn-core/src/bridge/tests/backoff.rs",
-        "crates/spawn-core/src/bridge/tests/capture.rs",
-        "crates/spawn-core/src/bridge/tests/checkpoints.rs",
-        "crates/spawn-core/src/bridge/tests/credentials.rs",
-        "crates/spawn-core/src/bridge/tests/db_down.rs",
-        "crates/spawn-core/src/bridge/tests/engine_checks.rs",
         "crates/spawn-core/src/bridge/tests/fakes.rs",
-        "crates/spawn-core/src/bridge/tests/fold_snapshot.rs",
-        "crates/spawn-core/src/bridge/tests/gated.rs",
         "crates/spawn-core/src/bridge/tests/hosts.rs",
         "crates/spawn-core/src/bridge/tests/mod.rs",
-        "crates/spawn-core/src/bridge/tests/mount_cancel.rs",
-        "crates/spawn-core/src/bridge/tests/mount_release.rs",
-        "crates/spawn-core/src/bridge/tests/orphan_sweep.rs",
-        "crates/spawn-core/src/bridge/tests/pane_excerpt.rs",
-        "crates/spawn-core/src/bridge/tests/readings.rs",
-        "crates/spawn-core/src/bridge/tests/replay_dedup.rs",
         "crates/spawn-core/src/bridge/tests/rig.rs",
-        "crates/spawn-core/src/bridge/tests/runners.rs",
-        "crates/spawn-core/src/bridge/tests/sandbox.rs",
-        "crates/spawn-core/src/bridge/tests/shard_runners.rs",
-        "crates/spawn-core/src/bridge/tests/shards.rs",
-        "crates/spawn-core/src/bridge/tests/starts.rs",
-        "crates/spawn-core/src/bridge/tests/tick_report.rs",
-        "crates/spawn-core/src/bridge/tests/trust.rs",
         "crates/spawn-core/src/bridge/tests/trust_guard.rs",
-        "crates/spawn-core/src/bridge/tests/trust_restart.rs",
-        "crates/spawn-core/src/bridge/tests/turn_failed_facts.rs",
-        "crates/spawn-core/src/bridge/tests/watch.rs",
         "crates/spawn-core/src/bridge/tick.rs",
         "crates/spawn-core/src/bridge/trust.rs",
         "crates/spawn-core/src/bridge/view.rs",
@@ -779,20 +748,6 @@
         "crates/spawn-core/src/ingest/normalized.rs",
         "crates/spawn-core/src/ingest/plain.rs",
         "crates/spawn-core/src/ingest/summary.rs",
-        "crates/spawn-core/src/ingest/tests/agy/cancel.rs",
-        "crates/spawn-core/src/ingest/tests/agy/generic.rs",
-        "crates/spawn-core/src/ingest/tests/agy/mod.rs",
-        "crates/spawn-core/src/ingest/tests/agy/system_message.rs",
-        "crates/spawn-core/src/ingest/tests/agy/turn.rs",
-        "crates/spawn-core/src/ingest/tests/claude.rs",
-        "crates/spawn-core/src/ingest/tests/jobs.rs",
-        "crates/spawn-core/src/ingest/tests/mod.rs",
-        "crates/spawn-core/src/ingest/tests/tool_summaries/credentials.rs",
-        "crates/spawn-core/src/ingest/tests/tool_summaries/lines.rs",
-        "crates/spawn-core/src/ingest/tests/tool_summaries/mod.rs",
-        "crates/spawn-core/src/ingest/tests/tool_summaries/words.rs",
-        "crates/spawn-core/src/ingest/tests/usage.rs",
-        "crates/spawn-core/src/ingest/tests/utc.rs",
         "crates/spawn-core/src/ingest/utc.rs",
         "crates/spawn-core/src/lib.rs",
         "crates/spawn-core/src/mask.rs",
@@ -837,13 +792,11 @@
         "crates/spawn-core/testdata/spawn-ipc-v1/routes.json",
         "crates/spawn-core/tests/api.rs",
         "crates/spawn-core/tests/audit_lifecycle.rs",
-        "crates/spawn-core/tests/background_jobs.rs",
         "crates/spawn-core/tests/codex_driver.rs",
         "crates/spawn-core/tests/cross_model_handoff.rs",
         "crates/spawn-core/tests/dependency_guard.rs",
         "crates/spawn-core/tests/gemini_driver.rs",
         "crates/spawn-core/tests/spawn_ipc_v1.rs",
-        "crates/spawn-core/tests/waiting_inputs.rs",
         "deploy/systemd/spawn-loop.service",
         "docs/architecture.md",
         "docs/design.md",
@@ -860,7 +813,9 @@
         "rsi/backlog/244.json",
         "rsi/scenarios/nightly/matrix-bridge-transcripts.sh",
         "rsi/scenarios/nightly/matrix-alerts.sh",
-        "rsi/scenarios/nightly/matrix-secrets-masking.sh"
+        "rsi/scenarios/nightly/matrix-secrets-masking.sh",
+        "crates/spawn-core/tests/contract_pure.rs",
+        "crates/spawn-core/tests/contract_agent_queue.rs"
       ],
       "relations": [],
       "provenance": {
@@ -1076,22 +1031,13 @@
         "crates/spawn-postgres/tests/api.rs",
         "crates/spawn-postgres/tests/automations.rs",
         "crates/spawn-postgres/tests/common/mod.rs",
-        "crates/spawn-postgres/tests/device_tokens.rs",
         "crates/spawn-postgres/tests/env_boundary_guard.rs",
         "crates/spawn-postgres/tests/first-shapes.sql",
-        "crates/spawn-postgres/tests/fold_snapshots.rs",
         "crates/spawn-postgres/tests/gc.rs",
-        "crates/spawn-postgres/tests/hazards_483_381.rs",
-        "crates/spawn-postgres/tests/identity.rs",
         "crates/spawn-postgres/tests/lock_order_guard.rs",
-        "crates/spawn-postgres/tests/retired_events.rs",
         "crates/spawn-postgres/tests/roles.rs",
         "crates/spawn-postgres/tests/schema_guard.rs",
-        "crates/spawn-postgres/tests/sources.rs",
         "crates/spawn-postgres/tests/upgrade.rs",
-        "crates/spawn-postgres/tests/verifiable_checkpoints.rs",
-        "crates/spawn-postgres/tests/waiting.rs",
-        "crates/spawn-postgres/tests/wake.rs",
         "deploy/fleet-test-db.sh",
         "deploy/systemd/spawn-fleet-test-db.service",
         "rsi/backlog/023.json",
@@ -1168,7 +1114,6 @@
       "summary": "Disk budget enforcement, btrfs extent inspection, commit-map provenance, schema vacuum/sweep, Core-lines storage metrics, and leased scratch directory cleanup.",
       "files": [
         "crates/spawn-cas/src/manifest.rs",
-        "crates/spawn-cas/tests/manifest.rs",
         "crates/spawn-cli/src/alerts/databases.rs",
         "crates/spawn-cli/src/alerts/host.rs",
         "crates/spawn-cli/src/alerts/scrub.rs",
@@ -1250,9 +1195,6 @@
         "crates/spawn-postgres/src/commit_map.rs",
         "crates/spawn-postgres/src/d6_refs.rs",
         "crates/spawn-postgres/src/provenance.rs",
-        "crates/spawn-postgres/tests/commit_map.rs",
-        "crates/spawn-postgres/tests/commit_map_checkpoints.rs",
-        "crates/spawn-postgres/tests/d6_refs.rs",
         "crates/spawn-postgres/tests/provenance.rs",
         "crates/spawn-postgres/tests/storage.rs",
         "deploy/clean-remigrate-db.sh",
@@ -1368,12 +1310,12 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-cas/tests/manifest.rs",
           "crates/spawn-cli/src/scratch_sweep/tests.rs",
           "crates/spawn-cli/tests/prov_data.rs",
           "crates/spawn-cli/tests/prov_durability.rs",
-          "crates/spawn-postgres/tests/d6_refs.rs",
-          "scripts/test-storage-extents.py"
+          "scripts/test-storage-extents.py",
+          "crates/spawn-cas/tests/store.rs",
+          "crates/spawn-postgres/tests/storage.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -1440,7 +1382,6 @@
         "crates/spawn-host/examples/storage_benchmark.rs",
         "crates/spawn-host/src/agent_files.rs",
         "crates/spawn-host/src/beneath.rs",
-        "crates/spawn-host/src/beneath/tests.rs",
         "crates/spawn-host/src/git_process.rs",
         "crates/spawn-host/src/home.rs",
         "crates/spawn-host/src/lib.rs",
@@ -1448,10 +1389,6 @@
         "crates/spawn-host/src/root.rs",
         "crates/spawn-host/src/tree_path.rs",
         "crates/spawn-host/src/workspace_rules.rs",
-        "crates/spawn-host/tests/branches.rs",
-        "crates/spawn-host/tests/identity.rs",
-        "crates/spawn-host/tests/runtime_files.rs",
-        "crates/spawn-postgres/tests/sources.rs",
         "docs/storage.md",
         "rsi/backlog/003.json",
         "rsi/backlog/004.json",
@@ -1466,7 +1403,8 @@
         "rsi/backlog/194.json",
         "rsi/backlog/205.json",
         "rsi/scenarios/177.sh",
-        "rsi/scenarios/nightly/matrix-git-history.sh"
+        "rsi/scenarios/nightly/matrix-git-history.sh",
+        "crates/spawn-postgres/tests/upgrade.rs"
       ],
       "relations": [
         {
@@ -1497,8 +1435,7 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-host/tests/branches.rs",
-          "crates/spawn-host/tests/identity.rs"
+          "crates/spawn-host/tests/d6_workspace.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -1537,10 +1474,7 @@
         "crates/spawn-cli/src/commands/engine.rs",
         "crates/spawn-core/src/shell.rs",
         "crates/spawn-core/tests/terminal_server.rs",
-        "crates/spawn-core/tests/terminate_off_loop.rs",
         "crates/spawn-core/tests/transient_terminal.rs",
-        "crates/spawn-core/tests/zombie.rs",
-        "crates/spawn-host/src/audit.rs",
         "crates/spawn-host/src/container.rs",
         "crates/spawn-host/src/engine_view/bwrap.rs",
         "crates/spawn-host/src/engine_view/config.rs",
@@ -1563,14 +1497,6 @@
         "crates/spawn-host/src/engine_view/sandbox_wire.rs",
         "crates/spawn-host/src/engine_view/secrets.rs",
         "crates/spawn-host/src/engine_view/targets.rs",
-        "crates/spawn-host/src/engine_view/tests/claude.rs",
-        "crates/spawn-host/src/engine_view/tests/codex.rs",
-        "crates/spawn-host/src/engine_view/tests/engines.rs",
-        "crates/spawn-host/src/engine_view/tests/env.rs",
-        "crates/spawn-host/src/engine_view/tests/masks.rs",
-        "crates/spawn-host/src/engine_view/tests/mod.rs",
-        "crates/spawn-host/src/engine_view/tests/program.rs",
-        "crates/spawn-host/src/engine_view/tests/whitelist.rs",
         "crates/spawn-host/src/engine_view/validate.rs",
         "crates/spawn-host/src/engine_view/words.rs",
         "crates/spawn-host/src/herdr_core.rs",
@@ -1581,19 +1507,17 @@
         "crates/spawn-host/src/session_discovery.rs",
         "crates/spawn-host/src/terminal_support.rs",
         "crates/spawn-host/src/watch.rs",
-        "crates/spawn-host/tests/api.rs",
         "crates/spawn-host/tests/engine_view.rs",
         "crates/spawn-host/tests/herdr_core.rs",
-        "crates/spawn-host/tests/runner.rs",
         "crates/spawn-host/tests/undumpable_auxv.rs",
-        "crates/spawn-postgres/tests/zombie.rs",
         "rsi/backlog/025.json",
         "rsi/backlog/028.json",
         "rsi/backlog/032.json",
         "rsi/backlog/044.json",
         "rsi/scenarios/nightly/matrix-bridge-transcripts.sh",
         "rsi/scenarios/nightly/check-j06-recover-a.sh",
-        "rsi/scenarios/nightly/check-j07-recover-b.sh"
+        "rsi/scenarios/nightly/check-j07-recover-b.sh",
+        "crates/spawn-postgres/tests/agent_queue.rs"
       ],
       "relations": [
         {
@@ -1616,8 +1540,7 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-host/tests/runner.rs",
-          "crates/spawn-core/tests/terminate_off_loop.rs"
+          "crates/spawn-host/tests/herdr_core.rs"
         ],
         "deploys": [],
         "artifacts": [],
@@ -1647,9 +1570,7 @@
       "files": [
         "crates/spawn-core/src/transcripts.rs",
         "crates/spawn-host/src/archive_mask.rs",
-        "crates/spawn-host/src/archive_mask/tests.rs",
         "crates/spawn-host/src/transcripts.rs",
-        "crates/spawn-host/tests/resume_copies.rs",
         "docs/storage.md",
         "rsi/backlog/048.json",
         "rsi/backlog/175.json",
@@ -1684,7 +1605,7 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-host/tests/resume_copies.rs"
+          "crates/spawn-host/tests/d6_workspace.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -1784,10 +1705,7 @@
         "crates/spawn-cas/testdata/d6-cas-v2/commit_minimal.bin",
         "crates/spawn-cas/testdata/d6-cas-v2/commit_native.bin",
         "crates/spawn-cas/testdata/d6-cas-v2/manifest.json",
-        "crates/spawn-cas/tests/chunk_index_verify.rs",
-        "crates/spawn-cas/tests/commit_v2.rs",
         "crates/spawn-cas/tests/d6_cas.rs",
-        "crates/spawn-cas/tests/d6_journal_gc.rs",
         "crates/spawn-cas/tests/store.rs",
         "crates/spawn-host/src/cas_merkle.rs",
         "crates/spawn-host/src/cas_merkle/changed.rs",
@@ -1798,16 +1716,10 @@
         "crates/spawn-host/src/git_border.rs",
         "crates/spawn-host/src/merkle_merge.rs",
         "crates/spawn-host/src/merkle_merge/predict.rs",
-        "crates/spawn-host/src/merkle_merge/predict/tests/cases.rs",
-        "crates/spawn-host/src/merkle_merge/predict/tests/drift.rs",
-        "crates/spawn-host/src/merkle_merge/predict/tests/mod.rs",
         "crates/spawn-host/src/reflink.rs",
         "crates/spawn-host/src/workspace.rs",
         "crates/spawn-host/tests/d6_border.rs",
-        "crates/spawn-host/tests/d6_ledger_canonical.rs",
-        "crates/spawn-host/tests/d6_merge_oracle.rs",
         "crates/spawn-host/tests/d6_workspace.rs",
-        "crates/spawn-host/tests/verifiable_checkpoints.rs",
         "docs/d6-cas-v1.md"
       ],
       "relations": [
@@ -1832,13 +1744,9 @@
           "2a785c5cd"
         ],
         "tests": [
-          "crates/spawn-cas/tests/chunk_index_verify.rs",
-          "crates/spawn-cas/tests/commit_v2.rs",
           "crates/spawn-cas/tests/d6_cas.rs",
-          "crates/spawn-cas/tests/d6_journal_gc.rs",
           "crates/spawn-cas/tests/store.rs",
-          "crates/spawn-host/tests/d6_workspace.rs",
-          "crates/spawn-host/tests/d6_ledger_canonical.rs"
+          "crates/spawn-host/tests/d6_workspace.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -1875,7 +1783,6 @@
         "crates/spawn-cli/src/set_aside.rs",
         "crates/spawn-cli/src/sources.rs",
         "crates/spawn-host/src/workspace.rs",
-        "crates/spawn-host/tests/local_workspace.rs",
         "docs/architecture.md",
         "docs/storage.md"
       ],
@@ -1911,7 +1818,7 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-host/tests/local_workspace.rs"
+          "crates/spawn-host/tests/d6_workspace.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -1950,7 +1857,6 @@
         "crates/spawn-core/src/observe/snapshot.rs",
         "crates/spawn-core/src/screen.rs",
         "crates/spawn-core/tests/models.rs",
-        "crates/spawn-core/tests/observe_tiers.rs",
         "crates/spawn-core/tests/reply.rs",
         "crates/spawn-core/tests/screen_audit.rs",
         "rsi/backlog/010.json",
@@ -1972,7 +1878,6 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-core/tests/observe_tiers.rs",
           "crates/spawn-core/tests/screen_audit.rs"
         ],
         "deploys": [],
@@ -2006,8 +1911,6 @@
         "crates/spawn-jev/Cargo.toml",
         "crates/spawn-jev/src/lib.rs",
         "crates/spawn-jev/tests/api.rs",
-        "crates/spawn-jev/tests/out_sock.rs",
-        "crates/spawn-jev/tests/relay.rs",
         "deploy/systemd/spawn-jev-relay.path",
         "deploy/systemd/spawn-jev-relay-reload.service",
         "deploy/systemd/spawn-jev-relay.service",
@@ -2288,18 +2191,6 @@
         "crates/spawn-core/src/control/task_gated.rs",
         "crates/spawn-core/src/control/task_records.rs",
         "crates/spawn-core/src/control/task_reported.rs",
-        "crates/spawn-core/src/control/tests/checkpoint.rs",
-        "crates/spawn-core/src/control/tests/coord_records.rs",
-        "crates/spawn-core/src/control/tests/drills.rs",
-        "crates/spawn-core/src/control/tests/episode_parts.rs",
-        "crates/spawn-core/src/control/tests/episode_views.rs",
-        "crates/spawn-core/src/control/tests/episodes.rs",
-        "crates/spawn-core/src/control/tests/follow_up_records.rs",
-        "crates/spawn-core/src/control/tests/gate_verdicts.rs",
-        "crates/spawn-core/src/control/tests/mod.rs",
-        "crates/spawn-core/src/control/tests/records.rs",
-        "crates/spawn-core/src/control/tests/replay.rs",
-        "crates/spawn-core/src/control/tests/task_assigned.rs",
         "crates/spawn-core/src/control/validate.rs",
         "crates/spawn-core/src/control/vocab.rs",
         "crates/spawn-core/src/control/wire.rs",
@@ -2332,17 +2223,9 @@
         "crates/spawn-core/src/coord/mod.rs",
         "crates/spawn-core/src/coord/path.rs",
         "crates/spawn-core/src/coord/protected.rs",
-        "crates/spawn-core/src/coord/tests/baseline.rs",
         "crates/spawn-core/src/coord/tests/chain.rs",
-        "crates/spawn-core/src/coord/tests/classify.rs",
-        "crates/spawn-core/src/coord/tests/extend.rs",
-        "crates/spawn-core/src/coord/tests/fission.rs",
-        "crates/spawn-core/src/coord/tests/golden.rs",
-        "crates/spawn-core/src/coord/tests/lease.rs",
         "crates/spawn-core/src/coord/tests/mod.rs",
         "crates/spawn-core/src/coord/tests/samples.rs",
-        "crates/spawn-core/src/coord/tests/values.rs",
-        "crates/spawn-core/src/coord/tests/wire.rs",
         "crates/spawn-core/src/coord/text.rs",
         "crates/spawn-core/src/coord/wire.rs",
         "crates/spawn-core/src/follow_up.rs",
@@ -2377,44 +2260,14 @@
         "crates/spawn-postgres/src/replay_cache/tests.rs",
         "crates/spawn-postgres/src/sessions.rs",
         "crates/spawn-postgres/src/verifications.rs",
-        "crates/spawn-postgres/tests/activity.rs",
         "crates/spawn-postgres/tests/admission.rs",
-        "crates/spawn-postgres/tests/cancelled.rs",
         "crates/spawn-postgres/tests/common/coord.rs",
         "crates/spawn-postgres/tests/control.rs",
-        "crates/spawn-postgres/tests/control_records.rs",
-        "crates/spawn-postgres/tests/coord_assign.rs",
-        "crates/spawn-postgres/tests/coord_canonical.rs",
-        "crates/spawn-postgres/tests/coord_contracts.rs",
-        "crates/spawn-postgres/tests/coord_drift.rs",
-        "crates/spawn-postgres/tests/coord_gate.rs",
-        "crates/spawn-postgres/tests/coord_golden.rs",
-        "crates/spawn-postgres/tests/coord_handover.rs",
         "crates/spawn-postgres/tests/coord_reads.rs",
-        "crates/spawn-postgres/tests/coord_records.rs",
-        "crates/spawn-postgres/tests/duplicates.rs",
         "crates/spawn-postgres/tests/experience.rs",
         "crates/spawn-postgres/tests/fixtures/legacy_mission_rows_prefix.sql",
-        "crates/spawn-postgres/tests/follow_up_read_contract.rs",
-        "crates/spawn-postgres/tests/follow_ups.rs",
-        "crates/spawn-postgres/tests/holds.rs",
-        "crates/spawn-postgres/tests/intents.rs",
-        "crates/spawn-postgres/tests/jobs.rs",
-        "crates/spawn-postgres/tests/judgings.rs",
-        "crates/spawn-postgres/tests/merges.rs",
-        "crates/spawn-postgres/tests/message_due.rs",
-        "crates/spawn-postgres/tests/pause.rs",
         "crates/spawn-postgres/tests/recovery.rs",
-        "crates/spawn-postgres/tests/reissue.rs",
-        "crates/spawn-postgres/tests/restart.rs",
-        "crates/spawn-postgres/tests/retire.rs",
-        "crates/spawn-postgres/tests/review_state.rs",
-        "crates/spawn-postgres/tests/stage_facts.rs",
-        "crates/spawn-postgres/tests/stalls.rs",
-        "crates/spawn-postgres/tests/steal.rs",
         "crates/spawn-postgres/tests/verification-133-brief.txt",
-        "crates/spawn-postgres/tests/verification.rs",
-        "crates/spawn-postgres/tests/waiting.rs",
         "docs/fleet-architecture.md",
         "rsi/backlog/007.json",
         "rsi/backlog/009.json",
@@ -2446,7 +2299,10 @@
         "web/src/episodes.ts",
         "crates/spawn-cli/src/automations.rs",
         "crates/spawn-cli/src/automations/tests.rs",
-        "crates/spawn-cli/src/automations_cli.rs"
+        "crates/spawn-cli/src/automations_cli.rs",
+        "crates/spawn-core/tests/contract_coord.rs",
+        "crates/spawn-postgres/tests/dashboard.rs",
+        "crates/spawn-postgres/tests/agent_queue.rs"
       ],
       "relations": [
         {
@@ -2587,7 +2443,6 @@
         "crates/spawn-cli/src/integrate/warm.rs",
         "crates/spawn-cli/src/integrate/watchdog.rs",
         "crates/spawn-cli/src/remote_redispatch.rs",
-        "crates/spawn-postgres/tests/probe.rs",
         "deploy/gate-env.sh",
         "deploy/gate/pin-manifest.json",
         "deploy/hold.sh",
@@ -2683,7 +2538,8 @@
         "scripts/timing/shim-git.bash",
         "scripts/timing/shim-spawn.bash",
         "scripts/timing/timing.sh",
-        "scripts/timing/with.sh"
+        "scripts/timing/with.sh",
+        "crates/spawn-postgres/tests/upgrade.rs"
       ],
       "relations": [
         {
@@ -2797,7 +2653,6 @@
         "crates/spawn-core/src/grading/resource_replay.rs",
         "crates/spawn-core/src/grading/resource_router.rs",
         "crates/spawn-core/src/grading/resource_router/explain.rs",
-        "crates/spawn-core/src/grading/resource_router/tests.rs",
         "crates/spawn-postgres/sql/schema.sql",
         "crates/spawn-postgres/src/grading.rs",
         "crates/spawn-postgres/src/model_prices.rs",
@@ -2897,7 +2752,7 @@
       "title": "Fleet Node Registry, Heartbeats & Drain",
       "kind": "capability",
       "parent": "domain-missions-fleet",
-      "summary": "Owned machines as fleet nodes (M7 #555): `spawn node list|drain|undrain` over the v1 nodes and the historical P1 node rows the store still holds, `spawn node remove` for a historical P1 row only (a v1 node is retired with `spawn node revoke`), the low-battery soft drain (`SPAWN_NODE_LOW_BATTERY_PCT`), the PostgreSQL node store and the Fleet page's node rows (the P1 SSH track, `spawn node add --ssh [--via ...]`, `spawn node probe` and the loop's SSH heartbeat worker with its inventory/beat scripts and `SPAWN_NODE_LOST_SECS`, was retired in ADR-008 Purge-2B, held out by `nodes/tests.rs`'s ratchet; the Issue #85/#87 Rust sync TCP/UDP/coordinator mesh `serve|register|coord|connect` in Issue #113 Phase 2d, both in favor of Go `spawn-node`). spawn-node v1 (design \u00a7\u00a72\u20133, \u00a77; PR S2): the shared `spawn-node-proto` crate (signed request envelope and response, size caps, strict JSON, the heartbeat/spec/grant/result/enroll bodies, `tree_sha256_v1` behind `integrate/inputs.rs::scenarios_sha256`) and its golden fixtures `testdata/node-protocol-v1/` (Probe P6). PR S3: the synchronous `spawn-node-gateway` binary (std-only HTTP/1.1, restricted `spawn_node_gateway` login, verify-then-commit `spawn_node_gw_*` calls, 120 s key cache, per-source/per-node pacing, signed responses and grants, streamed results, ranged artifacts) and the protocol text `docs/node-protocol-v1.md`. PR S4 (M2): `integrate/remote.rs` (content-addressed artifacts for the gateway: delta/baseline git bundles, the deterministic controller pack, the registry manifest; the grant env as GATE_ENV minus node-owned names and any database URL; enqueue, lease wait and `take_local` fallback; a stored node result read back into `gate/decision.rs::decide` and routed by the \u00a76.2 outcomes matrix with strikes, exclusion, degraded and the poison-pill refund; the nodes' sweep from the integrator's pass), and `nodes/v1.rs` (`spawn node enroll-token|revoke`, `list|drain|undrain` over P1 and v1 nodes). PR S5 (M3a/M3b): the primary remote gate behind `SPAWN_GATE_REMOTE=node` (inert when unset or `local`, refused otherwise): `remote.rs::Primary` publishes and queues a task's candidate gate as a `gate` job, waits `SPAWN_REMOTE_QUEUE_WAIT_SECS` for a lease and judges locally only when its fenced `take_local` wins; a node's exit-0 acceptance on the job's own five inputs is the task's verdict (M3a, `env.runner` `node:<name>`), its rejection is judged again here unless `SPAWN_GATE_REMOTE_BELIEVE_REJECT=1` (M3b); every other \u00a76.2 outcome is settled on the ledger alone and falls back to the local gate (fallback_local), never an abort, host fault or no_room of the task; a gate on a red main (`SPAWN_GATE_BASE_CHECK`) is never queued and runs locally; an urgent owner landing discards a waiting judging and takes its queued job back; a predecessor's queued gate jobs are taken back at the first pass (`integrate/remote_primary_tests.rs`). AR-5B stage 1 (`docs/ar-5b-remote-agent-contract.md`): `SPAWN_GATE_REMOTE=node-required` (`Fallback::RemoteRequired`, owner decision 3A) never judges a gate on a thin control plane: what `node` would judge here is refused instead; `RemoteJobKind::Agent` / wire `JobKind::Agent` with typed `AgentInputs` matching Go `spawn-node@94e5bc16`, the 5A capability gate (`node_proto::agent::eligible`: unattended agents only on namespace-sandboxed nodes, Mac24 attended only, nodes without `spawn-hc` never granted `agent`), and the contract tests over the Go node's own bytes and the live `spawn_node_gw_agent_events` ingestion (`remote_agent.rs`). AR-5C PR-3: the thin control plane under `node-required` runs nothing of a gate here (no warm bases, no adopted gates, no room checks, no local judging; a red main's base check, a task's head re-judged after a believed rejection and an owner's landing gate each go to a node, the last at owner priority), and remote agent sessions (`agent_jobs.rs`): `spawn task remote` delivers an assigned or sent-back task as an `agent` job (its base the source's main or the agent's branch, its brief an inline prompt of at most 6 KiB, an engine slot and, unattended, 32 GiB of L0) with its `task.delivered` in one transaction; every integrator pass with a remote spool (`SPAWN_NODE_RESULTS`, or the admin bridge, the bundle streamed into staging under its size bound, and its results swept by the gateway's listing `GET /internal/v1/results` once their job moved past their epoch) collects completed agent jobs (a completed job whose result is gone is the node's fault; a task delivered to a node takes no local report and no new contract, and an attended job that would be queued again is dead-lettered) (a head that is no commit or not on the job's base is the node's fault; a push the agent's branch already holds is done; a contracted task, or one with a local delivery in flight, is never delivered to a node) (bundle checked, fetched, pushed without force to `spawn/<agent>`, recorded as an `artifact.committed` `node_returned` under the job's execution, the task reported with the head, the run judged valid) and judges every other ending the node's fault on the ledger alone; a delivered task's remote job counts as its activity while queued, leased, pending or completed, and a dead-lettered one raises an alert and is never run on this host.",
+      "summary": "Owned machines as fleet nodes (M7 #555): `spawn node list|drain|undrain` over the v1 nodes and the historical P1 node rows the store still holds, `spawn node remove` for a historical P1 row only (a v1 node is retired with `spawn node revoke`), the low-battery soft drain (`SPAWN_NODE_LOW_BATTERY_PCT`), the PostgreSQL node store and the Fleet page's node rows (the P1 SSH track, `spawn node add --ssh [--via ...]`, `spawn node probe` and the loop's SSH heartbeat worker with its inventory/beat scripts and `SPAWN_NODE_LOST_SECS`, was retired in ADR-008 Purge-2B, held out by `nodes/tests.rs`'s ratchet; the Issue #85/#87 Rust sync TCP/UDP/coordinator mesh `serve|register|coord|connect` in Issue #113 Phase 2d, both in favor of Go `spawn-node`). spawn-node v1 (design §§2–3, §7; PR S2): the shared `spawn-node-proto` crate (signed request envelope and response, size caps, strict JSON, the heartbeat/spec/grant/result/enroll bodies, `tree_sha256_v1` behind `integrate/inputs.rs::scenarios_sha256`) and its golden fixtures `testdata/node-protocol-v1/` (Probe P6). PR S3: the synchronous `spawn-node-gateway` binary (std-only HTTP/1.1, restricted `spawn_node_gateway` login, verify-then-commit `spawn_node_gw_*` calls, 120 s key cache, per-source/per-node pacing, signed responses and grants, streamed results, ranged artifacts) and the protocol text `docs/node-protocol-v1.md`. PR S4 (M2): `integrate/remote.rs` (content-addressed artifacts for the gateway: delta/baseline git bundles, the deterministic controller pack, the registry manifest; the grant env as GATE_ENV minus node-owned names and any database URL; enqueue, lease wait and `take_local` fallback; a stored node result read back into `gate/decision.rs::decide` and routed by the §6.2 outcomes matrix with strikes, exclusion, degraded and the poison-pill refund; the nodes' sweep from the integrator's pass), and `nodes/v1.rs` (`spawn node enroll-token|revoke`, `list|drain|undrain` over P1 and v1 nodes). PR S5 (M3a/M3b): the primary remote gate behind `SPAWN_GATE_REMOTE=node` (inert when unset or `local`, refused otherwise): `remote.rs::Primary` publishes and queues a task's candidate gate as a `gate` job, waits `SPAWN_REMOTE_QUEUE_WAIT_SECS` for a lease and judges locally only when its fenced `take_local` wins; a node's exit-0 acceptance on the job's own five inputs is the task's verdict (M3a, `env.runner` `node:<name>`), its rejection is judged again here unless `SPAWN_GATE_REMOTE_BELIEVE_REJECT=1` (M3b); every other §6.2 outcome is settled on the ledger alone and falls back to the local gate (fallback_local), never an abort, host fault or no_room of the task; a gate on a red main (`SPAWN_GATE_BASE_CHECK`) is never queued and runs locally; an urgent owner landing discards a waiting judging and takes its queued job back; a predecessor's queued gate jobs are taken back at the first pass (`integrate/remote_primary_tests.rs`). AR-5B stage 1 (`docs/ar-5b-remote-agent-contract.md`): `SPAWN_GATE_REMOTE=node-required` (`Fallback::RemoteRequired`, owner decision 3A) never judges a gate on a thin control plane: what `node` would judge here is refused instead; `RemoteJobKind::Agent` / wire `JobKind::Agent` with typed `AgentInputs` matching Go `spawn-node@94e5bc16`, the 5A capability gate (`node_proto::agent::eligible`: unattended agents only on namespace-sandboxed nodes, Mac24 attended only, nodes without `spawn-hc` never granted `agent`), and the contract tests over the Go node's own bytes and the live `spawn_node_gw_agent_events` ingestion (`remote_agent.rs`). AR-5C PR-3: the thin control plane under `node-required` runs nothing of a gate here (no warm bases, no adopted gates, no room checks, no local judging; a red main's base check, a task's head re-judged after a believed rejection and an owner's landing gate each go to a node, the last at owner priority), and remote agent sessions (`agent_jobs.rs`): `spawn task remote` delivers an assigned or sent-back task as an `agent` job (its base the source's main or the agent's branch, its brief an inline prompt of at most 6 KiB, an engine slot and, unattended, 32 GiB of L0) with its `task.delivered` in one transaction; every integrator pass with a remote spool (`SPAWN_NODE_RESULTS`, or the admin bridge, the bundle streamed into staging under its size bound, and its results swept by the gateway's listing `GET /internal/v1/results` once their job moved past their epoch) collects completed agent jobs (a completed job whose result is gone is the node's fault; a task delivered to a node takes no local report and no new contract, and an attended job that would be queued again is dead-lettered) (a head that is no commit or not on the job's base is the node's fault; a push the agent's branch already holds is done; a contracted task, or one with a local delivery in flight, is never delivered to a node) (bundle checked, fetched, pushed without force to `spawn/<agent>`, recorded as an `artifact.committed` `node_returned` under the job's execution, the task reported with the head, the run judged valid) and judges every other ending the node's fault on the ledger alone; a delivered task's remote job counts as its activity while queued, leased, pending or completed, and a dead-lettered one raises an alert and is never run on this host.",
       "files": [
         "crates/spawn-cli/src/agent_jobs.rs",
         "crates/spawn-cli/src/agent_jobs/native_resume.rs",
@@ -2934,18 +2789,13 @@
         "crates/spawn-node-gateway/src/main.rs",
         "crates/spawn-node-gateway/src/primary.rs",
         "crates/spawn-node-gateway/src/reload.rs",
-        "crates/spawn-node-gateway/src/reload/tests.rs",
         "crates/spawn-node-gateway/src/results.rs",
         "crates/spawn-node-gateway/src/s3_offload.rs",
         "crates/spawn-node-gateway/src/span.rs",
         "crates/spawn-node-gateway/src/terminal_bridge.rs",
-        "crates/spawn-node-gateway/tests/admin.rs",
-        "crates/spawn-node-gateway/tests/cas_batch.rs",
         "crates/spawn-node-gateway/tests/cas_sync.rs",
         "crates/spawn-node-gateway/tests/common/mod.rs",
         "crates/spawn-node-gateway/tests/fixtures.rs",
-        "crates/spawn-node-gateway/tests/ledger.rs",
-        "crates/spawn-node-gateway/tests/pkcs8_fixture.rs",
         "crates/spawn-node-proto/Cargo.toml",
         "crates/spawn-node-proto/src/codec.rs",
         "crates/spawn-node-proto/src/enroll.rs",
@@ -2990,14 +2840,9 @@
         "crates/spawn-node-proto/testdata/spawn-e2e-v2/MANIFEST.sha256",
         "crates/spawn-node-proto/testdata/spawn-e2e-v2/reject.json",
         "crates/spawn-node-proto/testdata/spawn-e2e-v2/vectors.json",
-        "crates/spawn-node-proto/tests/cas_go_parity.rs",
         "crates/spawn-node-proto/tests/node_protocol_v1.rs",
-        "crates/spawn-node-proto/tests/pkcs8_ed25519_v2.rs",
-        "crates/spawn-node-proto/tests/spawn_e2e_v2.rs",
         "crates/spawn-postgres/src/nodes.rs",
         "crates/spawn-postgres/src/remote_jobs.rs",
-        "crates/spawn-postgres/tests/native_resume.rs",
-        "crates/spawn-postgres/tests/node_release.rs",
         "crates/spawn-postgres/tests/nodes.rs",
         "crates/spawn-postgres/tests/remote_jobs.rs",
         "deploy/systemd/spawn-node-edge.path",
@@ -3065,14 +2910,10 @@
           "crates/spawn-cli/src/nodes/availability.rs",
           "crates/spawn-cli/src/nodes/power/tests.rs",
           "crates/spawn-cli/src/nodes/tests.rs",
-          "crates/spawn-node-gateway/tests/cas_batch.rs",
           "crates/spawn-node-gateway/tests/cas_sync.rs",
-          "crates/spawn-node-proto/tests/cas_go_parity.rs",
           "crates/spawn-node-gateway/tests/fixtures.rs",
-          "crates/spawn-node-gateway/tests/ledger.rs",
           "crates/spawn-node-proto/tests/node_protocol_v1.rs",
-          "crates/spawn-postgres/tests/nodes.rs",
-          "crates/spawn-postgres/tests/node_release.rs"
+          "crates/spawn-postgres/tests/nodes.rs"
         ],
         "deploys": [
           "deploy/systemd/spawn-node-gateway.service"
@@ -3133,7 +2974,6 @@
         "crates/spawn-postgres/src/model_prices.rs",
         "crates/spawn-postgres/src/scorecard.rs",
         "crates/spawn-postgres/tests/cost.rs",
-        "crates/spawn-postgres/tests/cost_reconcile.rs",
         "crates/spawn-postgres/tests/scorecard.rs",
         "docs/always-on-benchmark.md",
         "docs/design.md",
@@ -3298,7 +3138,6 @@
         "crates/spawn-cli/src/alerts/unverified.rs",
         "crates/spawn-postgres/src/acks.rs",
         "crates/spawn-postgres/src/alerts.rs",
-        "crates/spawn-postgres/tests/acks.rs",
         "crates/spawn-postgres/tests/alert_reds.rs",
         "crates/spawn-postgres/tests/alerts.rs",
         "rsi/backlog/030.json",
@@ -3407,7 +3246,7 @@
         "commits": [],
         "tests": [
           "crates/spawn-postgres/tests/alerts.rs",
-          "crates/spawn-postgres/tests/acks.rs"
+          "crates/spawn-postgres/tests/alert_reds.rs"
         ],
         "deploys": [],
         "artifacts": [],
@@ -3442,7 +3281,6 @@
         "crates/spawn-kdf/Cargo.toml",
         "crates/spawn-kdf/src/lib.rs",
         "crates/spawn-postgres/src/control_mask.rs",
-        "crates/spawn-postgres/tests/control_mask.rs",
         "crates/spawn-postgres/tests/text_masked.rs",
         "deploy/systemd/spawn-credential-health.service",
         "deploy/systemd/spawn-credential-health.timer",
@@ -3473,7 +3311,8 @@
         "scripts/redact/secret-values.py",
         "scripts/redact/test-secret-values.sh",
         "scripts/rsi/check-credential-prints.py",
-        "scripts/rsi/test-check-credential-prints.sh"
+        "scripts/rsi/test-check-credential-prints.sh",
+        "crates/spawn-core/tests/redact_matrix.rs"
       ],
       "relations": [
         {
@@ -3502,9 +3341,9 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-postgres/tests/control_mask.rs",
           "scripts/keep/test-credential-health.sh",
-          "scripts/redact/test-secret-values.sh"
+          "scripts/redact/test-secret-values.sh",
+          "crates/spawn-postgres/tests/text_masked.rs"
         ],
         "deploys": [],
         "artifacts": [],
@@ -3542,7 +3381,6 @@
         "crates/spawn-cli/src/serve/core_lines/drills.rs",
         "crates/spawn-cli/src/serve/core_lines/recoverability.rs",
         "crates/spawn-cli/tests/recoverable_storage.rs",
-        "crates/spawn-postgres/tests/backup.rs",
         "deploy/backup/README.md",
         "deploy/backup/lib.sh",
         "deploy/backup/pg-backup.sh",
@@ -3610,7 +3448,8 @@
         "rsi/scenarios/nightly/matrix-backup-restore.sh",
         "rsi/scenarios/nightly/198.sh",
         "rsi/scenarios/nightly/238.sh",
-        "crates/spawn-host/src/systemd.rs"
+        "crates/spawn-host/src/systemd.rs",
+        "crates/spawn-postgres/tests/gc.rs"
       ],
       "relations": [
         {
@@ -3665,8 +3504,8 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-postgres/tests/backup.rs",
-          "deploy/test-session-backup.sh"
+          "deploy/test-session-backup.sh",
+          "crates/spawn-postgres/tests/gc.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -3953,13 +3792,7 @@
         "crates/spawn-postgres/sql/schema.sql",
         "crates/spawn-postgres/src/attention_triage.rs",
         "crates/spawn-postgres/src/watermark.rs",
-        "crates/spawn-postgres/tests/attention_triage.rs",
         "crates/spawn-postgres/tests/dashboard.rs",
-        "crates/spawn-postgres/tests/home_liveness.rs",
-        "crates/spawn-postgres/tests/human_input.rs",
-        "crates/spawn-postgres/tests/human_key.rs",
-        "crates/spawn-postgres/tests/human_resume.rs",
-        "crates/spawn-postgres/tests/serve_watermark.rs",
         "deploy/systemd/spawn-serve.service",
         "deploy/systemd/spawn-serve.socket",
         "docs/api.md",
@@ -4102,8 +3935,8 @@
           "crates/spawn-cli/src/serve/hardware.rs",
           "crates/spawn-cli/tests/viewer_token.rs",
           "crates/spawn-cli/src/serve/home/upgrade.rs",
-          "crates/spawn-postgres/tests/attention_triage.rs",
-          "crates/spawn-cli/src/serve/host_pressure.rs"
+          "crates/spawn-cli/src/serve/host_pressure.rs",
+          "crates/spawn-postgres/tests/dashboard.rs"
         ],
         "deploys": [],
         "artifacts": [],
@@ -4142,7 +3975,6 @@
         "crates/spawn-cli/src/serve/stream/tests.rs",
         "crates/spawn-cli/src/serve/transport.rs",
         "crates/spawn-cli/src/serve/transport/tests.rs",
-        "crates/spawn-postgres/tests/master_message.rs",
         "web/index.html",
         "web/src/agentRoster.ts",
         "web/src/agentRuntime.ts",
@@ -4217,7 +4049,8 @@
         "web/src/components/Sidebar.tsx",
         "web/test/attach.test.ts",
         "web/test/console.test.ts",
-        "web/test/runtime.test.ts"
+        "web/test/runtime.test.ts",
+        "crates/spawn-postgres/tests/dashboard.rs"
       ],
       "relations": [
         {
@@ -4309,9 +4142,9 @@
           "crates/spawn-cli/src/serve/stream/tests.rs",
           "crates/spawn-cli/src/serve/transport/tests.rs",
           "crates/spawn-cli/src/serve.rs",
-          "crates/spawn-postgres/tests/master_message.rs",
           "web/test/liveTopics.test.ts",
-          "web/test/validated.test.ts"
+          "web/test/validated.test.ts",
+          "crates/spawn-postgres/tests/dashboard.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -5438,22 +5271,16 @@
         "crates/spawn-codegraph/src/resolve/paths.rs",
         "crates/spawn-codegraph/src/resolve/python_graph.rs",
         "crates/spawn-codegraph/src/resolve/rust_graph.rs",
-        "crates/spawn-codegraph/src/resolve/tests.rs",
         "crates/spawn-codegraph/src/rust/collector.rs",
         "crates/spawn-codegraph/src/rust/mod.rs",
         "crates/spawn-codegraph/src/rust/reader.rs",
         "crates/spawn-codegraph/src/rust/scan.rs",
-        "crates/spawn-codegraph/src/rust/tests.rs",
         "crates/spawn-codegraph/src/rust/tokens.rs",
         "crates/spawn-codegraph/src/scaffold.rs",
-        "crates/spawn-codegraph/tests/ecma_graph.rs",
-        "crates/spawn-codegraph/tests/fixtures/mod.rs",
-        "crates/spawn-codegraph/tests/python_graph.rs",
         "crates/spawn-codegraph/tests/rust_graph.rs",
         "crates/spawn-core/src/feature_deps.rs",
         "web/src/components/features/DependencyTruthPanel.tsx",
         "crates/spawn-core/src/feature_coverage.rs",
-        "crates/spawn-core/tests/feature_coverage.rs",
         "rsi/scenarios/check-features.sh",
         "crates/spawn-cli/src/feature_observe.rs",
         "web/src/featureCoverage.ts",
@@ -5481,10 +5308,7 @@
         "tests": [
           "crates/spawn-cli/tests/features_graph.rs",
           "crates/spawn-cli/tests/features_sync.rs",
-          "crates/spawn-codegraph/tests/ecma_graph.rs",
-          "crates/spawn-codegraph/tests/python_graph.rs",
           "crates/spawn-codegraph/tests/rust_graph.rs",
-          "crates/spawn-core/tests/feature_coverage.rs",
           "rsi/scenarios/check-features.sh"
         ],
         "deploys": [],
@@ -5588,11 +5412,10 @@
         "scripts/blackbox/test-e2e-stub.sh",
         "scripts/e2e.sh",
         "crates/spawn-core/src/task_recovery.rs",
-        "crates/spawn-core/src/task_recovery_tests.rs",
         "crates/spawn-postgres/src/task_recovery.rs",
-        "crates/spawn-postgres/tests/task_recovery.rs",
         "crates/spawn-cli/src/agent_jobs/recovery.rs",
-        "crates/spawn-cli/src/agent_jobs/recovery_tests.rs"
+        "crates/spawn-cli/src/agent_jobs/recovery_tests.rs",
+        "crates/spawn-postgres/tests/recovery.rs"
       ],
       "relations": [
         {
@@ -5625,9 +5448,9 @@
         ],
         "tests": [
           "crates/spawn-postgres/tests/remote_jobs.rs",
-          "crates/spawn-postgres/tests/native_resume.rs",
           "crates/spawn-cli/src/agent_jobs/tests.rs",
-          "scripts/blackbox/test-e2e-stub.sh"
+          "scripts/blackbox/test-e2e-stub.sh",
+          "crates/spawn-postgres/tests/nodes.rs"
         ],
         "deploys": [],
         "artifacts": [],
@@ -5764,10 +5587,10 @@
         "tests": [
           "crates/spawn-postgres/tests/control.rs",
           "crates/spawn-postgres/tests/remote_jobs.rs",
-          "crates/spawn-postgres/tests/native_resume.rs",
           "crates/spawn-cli/src/missions.rs",
           "crates/spawn-cli/src/agent_jobs/tests.rs",
-          "crates/spawn-cli/src/integrate/remote.rs"
+          "crates/spawn-cli/src/integrate/remote.rs",
+          "crates/spawn-postgres/tests/nodes.rs"
         ],
         "deploys": [],
         "artifacts": [],

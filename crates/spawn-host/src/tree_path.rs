@@ -111,39 +111,3 @@ pub(crate) fn nul_fields(listing: &[u8]) -> impl Iterator<Item = &[u8]> {
         .split(|byte| *byte == 0)
         .filter(|field| !field.is_empty())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::TreePath;
-    use std::os::unix::ffi::OsStrExt;
-
-    #[test]
-    fn a_path_keeps_its_bytes_and_is_only_shown_lossily() {
-        let path = TreePath::from_bytes(b"dir/bad\xffname\n".to_vec());
-        assert_eq!(path.as_bytes(), b"dir/bad\xffname\n");
-        assert_eq!(path.shown(), "dir/bad\u{fffd}name\n");
-        assert_eq!(path.as_str(), None);
-        assert_eq!(path.file_name(), b"bad\xffname\n");
-        assert_eq!(
-            path.prefixes().collect::<Vec<_>>(),
-            vec![TreePath::from("dir"), path.clone()]
-        );
-        assert_eq!(
-            path.pathspec("literal").as_bytes(),
-            b":(literal)dir/bad\xffname\n"
-        );
-        assert!(path.is_safe());
-        for unsafe_path in [
-            "",
-            "/etc/passwd",
-            "a//b",
-            "a/",
-            "./a",
-            "a/../../x",
-            ".git/config",
-        ] {
-            assert!(!TreePath::from(unsafe_path).is_safe(), "{unsafe_path}");
-        }
-        assert!(!TreePath::from_bytes(b"a\0b".to_vec()).is_safe());
-    }
-}

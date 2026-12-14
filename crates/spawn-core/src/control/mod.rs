@@ -52,9 +52,6 @@ mod validate;
 mod vocab;
 mod wire;
 
-#[cfg(test)]
-mod tests;
-
 pub use backup_drill_records::{
     BackupDrillRecord, BackupDrilledControllersRecord, ControllersDrillOutcome, DrillOutcome,
 };

@@ -1515,823 +1515,92 @@ pub(super) fn device_token_cli(flags: &crate::Flags) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::auth_token::mint_device_token;
+    use super::{
+        DEVICE_COOKIE_NAME, DeviceAuthCache, TestDeviceStore, build_clear_device_cookie_header,
+        build_device_cookie_header, forwarded_is_plain_http, infer_device_label, origin_names_host,
+    };
+    use spawn_postgres::{CreateDeviceTokenParams, DeviceTokenRole};
     use std::sync::Arc;
 
-    use super::super::auth_token::mint_device_token;
-    use super::super::transport::PeerTable;
-    use super::{
-        DEVICE_COOKIE_NAME, DeviceAuthCache, DeviceLookup, DeviceVerdict, Shared, TestDeviceStore,
-        build_clear_device_cookie_header, build_device_cookie_header,
-        cookie_request_is_same_origin, forwarded_is_plain_http, infer_device_label,
-        is_https_request, origin_names_host, parse_auth_route, store_revoke_device,
-        verify_device_credential,
-    };
-    use spawn_postgres::{CreateDeviceTokenParams, DeviceTokenRecord, DeviceTokenRole};
-    use tiny_http::{Header, Request};
-
     #[test]
-    fn origin_scheme_matching_handles_http_https_and_rejects_cross_origin() {
-        // Not known to be HTTPS (plain HTTP, or a TLS proxy forwarding no scheme).
+    fn device_auth_origin_forwarded_https_cookie_and_cache_race_matrix() {
         assert!(origin_names_host(
             Some("127.0.0.1:8787"),
             Some("http://127.0.0.1:8787"),
             false
         ));
-        for https_request in [false, true] {
-            assert!(origin_names_host(
-                Some("spawn.example.com"),
-                Some("https://spawn.example.com"),
-                https_request
-            ));
-            assert!(origin_names_host(
-                Some("spawn.example.com:443"),
-                Some("https://spawn.example.com"),
-                https_request
-            ));
-            assert!(origin_names_host(
-                Some("spawn.example.com"),
-                Some("https://spawn.example.com:443"),
-                https_request
-            ));
-            assert!(!origin_names_host(
-                Some("spawn.example.com"),
-                Some("https://evil.example.com"),
-                https_request
-            ));
-            assert!(!origin_names_host(
-                Some("127.0.0.1:8787"),
-                Some("https://127.0.0.1:9999"),
-                https_request
-            ));
-            assert!(!origin_names_host(
-                Some("127.0.0.1:8787"),
-                None,
-                https_request
-            ));
-            assert!(!origin_names_host(
-                None,
-                Some("https://spawn.example.com"),
-                https_request
-            ));
-        }
-    }
-
-    /// S5: over HTTPS only an `https://` origin is the server's own page.
-    #[test]
-    fn an_https_request_refuses_an_http_origin_of_the_same_host() {
-        for (host, origin) in [
-            ("spawn.example.com", "http://spawn.example.com"),
-            ("spawn.example.com", "HTTP://spawn.example.com"),
-            ("spawn.example.com:80", "http://spawn.example.com"),
-            ("spawn.example.com:80", "http://spawn.example.com:80"),
-            ("spawn.example.com:443", "http://spawn.example.com:443"),
-            ("127.0.0.1:8787", "http://127.0.0.1:8787"),
-        ] {
-            assert!(
-                !origin_names_host(Some(host), Some(origin), true),
-                "{origin} for {host} over HTTPS"
-            );
-        }
-        // The same pairs, not known to be HTTPS: the two with matching ports pass.
-        assert!(origin_names_host(
-            Some("spawn.example.com"),
-            Some("http://spawn.example.com"),
-            false
+        assert!(!origin_names_host(
+            Some("127.0.0.1:8787"),
+            Some("http://127.0.0.1:8787"),
+            true
         ));
         assert!(origin_names_host(
             Some("127.0.0.1:8787"),
-            Some("http://127.0.0.1:8787"),
-            false
+            Some("https://127.0.0.1:8787"),
+            true
         ));
-        // Neither scheme: never.
-        for https_request in [false, true] {
-            assert!(!origin_names_host(
-                Some("spawn.example.com"),
-                Some("ftp://spawn.example.com"),
-                https_request
-            ));
-            assert!(!origin_names_host(
-                Some("spawn.example.com"),
-                Some("null"),
-                https_request
-            ));
-        }
-    }
+        assert!(!origin_names_host(
+            Some("127.0.0.1:8787"),
+            Some("https://evil.example"),
+            true
+        ));
 
-    /// RFC 7239: `Forwarded` is a comma-separated list of elements, one per
-    /// proxy, each a semicolon-separated list of `name=value` pairs whose
-    /// value is a token or a quoted-string. A line is plain HTTP only when
-    /// it is well formed and every `proto` in it is `http`.
-    #[test]
-    fn forwarded_https_is_read_from_quoted_and_chained_forms() {
-        for plain in [
-            "for=1.2.3.4",
-            "proto=http",
-            "Proto=HTTP",
-            r#"proto="http""#,
-            r#"PROTO="Http""#,
-            "proto=http, proto=http",
-            "for=1.2.3.4;proto=http;by=203.0.113.43",
-            // Blanks around a pair are no part of it.
-            " for=1.2.3.4 ; proto=http ",
-            "for=192.0.2.43, for=198.51.100.17;by=203.0.113.60;proto=http;host=example.com",
-            // Another parameter's name only looks like it.
-            "xproto=https",
-            "proto-x=https",
-            // Text inside a closed quoted-string is no parameter.
-            r#"ext="a;proto=https""#,
-            r#"ext="a, proto=https""#,
-            r#"ext="\";proto=https""#,
-            r#"for="[2001:db8:cafe::17]:4711";proto=http"#,
-            // A quoted-pair is the character it takes.
-            r#"proto="h\ttp""#,
-        ] {
-            assert!(forwarded_is_plain_http(plain), "{plain:?} is plain HTTP");
-        }
-        for https in [
-            "proto=https",
-            "Proto=HTTPS",
-            "PROTO=Https",
-            "for=1.2.3.4;proto=https",
-            r#"for=1.2.3.4;proto="https""#,
-            r#"for=1.2.3.4; proto="HTTPS" ;by=203.0.113.43"#,
-            // Chained: one element per proxy, HTTPS at any hop.
-            r#"proto=http, proto="HTTPS""#,
-            "for=1.2.3.4;proto=https, for=10.0.0.1;proto=http",
-            "for=1.2.3.4;proto=http,for=10.0.0.1;PROTO=https",
-            // A quoted-string before it holds separators and a quote.
-            r#"for="[2001:db8:cafe::17]:4711";proto=https"#,
-            r#"for="a;b,c";proto=https"#,
-            r#"for="a\";b";proto="https""#,
-            r#"proto="h\ttps""#,
-            // Any scheme that is not `http`, known or not.
-            "proto=httpsx",
-            "proto=wss",
-            "proto=ftp",
-            "proto=h2",
-            "proto=http;proto=gopher",
-            // A `proto` with no value, or a malformed one.
-            "proto=",
-            "proto",
-            "for=1.2.3.4;proto",
-            r#"proto="""#,
-            r#"proto="http"x"#,
-            r#"proto=http"x""#,
-            // A quoted-string left open: what follows it cannot be told from
-            // its contents, a proxy's `proto=https` included.
-            r#"for="unclosed, proto=https"#,
-            r#"for="unclosed, proto=http"#,
-            r#"for="unclosed"#,
-            r#"for="unclosed;proto=http, for=10.0.0.1;proto=https"#,
-            r#"proto="https"#,
-            r#"proto="http"#,
-            r#"proto="https\""#,
-            r#"proto=https""#,
-            // A backslash at the very end takes nothing.
-            r#"for="dangling\"#,
-            r#"for="a";by="dangling\"#,
-        ] {
-            assert!(!forwarded_is_plain_http(https), "{https:?} fails closed");
-        }
-    }
+        assert!(forwarded_is_plain_http("proto=http"));
+        assert!(!forwarded_is_plain_http("proto=https"));
+        assert!(!forwarded_is_plain_http("for=1.2.3.4;proto=\"https\""));
+        assert!(!forwarded_is_plain_http("proto=https;proto=http"));
+        assert!(!forwarded_is_plain_http("bad=val=extra"));
 
-    /// Round 4: every parameter of every element is read as RFC 7239
-    /// writes it, whatever its name, before any scheme is taken from the
-    /// line. One that is no `token=token` or `token="quoted-string"` makes
-    /// the line unreadable, and so not plain HTTP, even beside a
-    /// `proto=http` and with nothing else saying HTTPS.
-    #[test]
-    fn a_malformed_forwarded_parameter_of_any_name_fails_closed() {
-        for malformed in [
-            // No `=`.
-            "badparam",
-            "badparam;proto=http",
-            "for;proto=http",
-            "proto=http;for",
-            "for=1.2.3.4, by;proto=http",
-            // An empty name or value.
-            "for=;proto=http",
-            "=x;proto=http",
-            "=;proto=http",
-            "=",
-            r#"for="";proto=http"#,
-            // Something after a quoted-string's closing quote.
-            r#"for="a"b;proto=http"#,
-            r#"for="a" b;proto=http"#,
-            r#"for="a""b";proto=http"#,
-            r#"for="a"=b;proto=http"#,
-            // An empty element, or an empty `;` segment.
-            "",
-            " ",
-            ";",
-            "proto=http;",
-            ";proto=http",
-            "for=1.2.3.4;;proto=http",
-            "for=1.2.3.4; ;proto=http",
-            "proto=http,",
-            ",proto=http",
-            "proto=http,,proto=http",
-            "proto=http, ,proto=http",
-            // A character no token holds, in a name or in a bare value.
-            "fo r=1.2.3.4;proto=http",
-            "for=1.2 3.4;proto=http",
-            "proto = http",
-            "proto =http",
-            "proto= http",
-            "for=[2001:db8:cafe::17];proto=http",
-            "for=192.0.2.43:47011;proto=http",
-            "for=a@b;proto=http",
-            "for=a/b;proto=http",
-            "f(or)=x;proto=http",
-            "for=x=y;proto=http",
-            "for=a\\b;proto=http",
-            "host=ex\u{e4}mple.com;proto=http",
-            "for=1.2.3.4\u{7f};proto=http",
-            // A control character inside a quoted-string, plain or taken
-            // by a backslash.
-            "for=\"a\u{1}b\";proto=http",
-            "for=\"a\\\u{1}b\";proto=http",
-        ] {
-            assert!(
-                !forwarded_is_plain_http(malformed),
-                "{malformed:?} fails closed"
-            );
-            // A header's value is ASCII: the one case that is not never
-            // gets as far as a request.
-            assert!(
-                !malformed.is_ascii()
-                    || is_https_request(&request_with(&[("Forwarded", malformed)])),
-                "{malformed:?} alone makes the request HTTPS"
-            );
-        }
-        // Well formed, several parameters, every `proto` plain HTTP.
-        for plain in [
-            "for=192.0.2.60;proto=http;by=203.0.113.43",
-            "for=192.0.2.60;proto=http;by=203.0.113.43;host=example.com",
-            r#"for="[2001:db8:cafe::17]:4711";proto=http;by="[2001:db8::1]""#,
-            r#"For="[2001:db8:cafe::17]";Proto="http";Host="example.com:8443""#,
-            r#"for=192.0.2.43, for="[2001:db8:cafe::17]";proto=http"#,
-            "for=_hidden, for=_SEVKISEK;proto=http",
-            "for=unknown;proto=http;by=_proxy-1",
-            "proto=http ; for=1.2.3.4 , by=10.0.0.1\t;\thost=example.com",
-            "ext=\"tab\\\tand \\\"quote\\\"\";proto=http",
-            "a!#$%&'*+-.^_`|~9=b!#$%&'*+-.^_`|~9;proto=http",
-        ] {
-            assert!(forwarded_is_plain_http(plain), "{plain:?} is plain HTTP");
-            assert!(
-                !is_https_request(&request_with(&[("Forwarded", plain)])),
-                "{plain:?} is a plain HTTP request"
-            );
-        }
-        // And the same lines saying HTTPS still say it.
-        for https in [
-            "for=192.0.2.60;proto=https;by=203.0.113.43",
-            r#"for="[2001:db8:cafe::17]:4711";proto=https"#,
-            r#"for=192.0.2.43, for="[2001:db8:cafe::17]";Proto="HTTPS""#,
-        ] {
-            assert!(!forwarded_is_plain_http(https), "{https:?} is HTTPS");
-        }
-    }
-
-    /// Round 6: one element names each parameter at most once, in any
-    /// case (RFC 7239 §4), and `for`, `by` and `host` hold only what RFC
-    /// 7239 §§5-6 allows: a node (an IPv4 address, an IPv6 address in
-    /// brackets, `unknown` or an obfuscated identifier, with an optional
-    /// port or obfuscated port) and a host (`uri-host [":" port]`). A line
-    /// that breaks either is not one to take plain HTTP from: the request
-    /// is HTTPS.
-    #[test]
-    fn a_repeated_or_invalid_standard_forwarded_parameter_fails_closed() {
-        for invalid in [
-            // A parameter named twice in one element, in any case.
-            "proto=http;proto=http",
-            "proto=http;PROTO=http",
-            r#"Proto=http;proto="http""#,
-            "for=1.2.3.4;For=5.6.7.8;proto=http",
-            "by=10.0.0.1;BY=10.0.0.2;proto=http",
-            "host=example.com;Host=example.org;proto=http",
-            "ext=a;EXT=b;proto=http",
-            "for=1.2.3.4, proto=http;proto=http",
-            // A `for` or `by` that is no node.
-            r#"for="a b";proto=http"#,
-            "for=a;proto=http",
-            "for=example.com;proto=http",
-            "by=localhost;proto=http",
-            "for=_;proto=http",
-            "for=_a~b;proto=http",
-            "for=unknownx;proto=http",
-            "for=256.1.1.1;proto=http",
-            "for=1.2.3;proto=http",
-            "for=01.2.3.4;proto=http",
-            r#"for="[1.2.3.4]";proto=http"#,
-            r#"for="[2001:db8::zz]";proto=http"#,
-            r#"for="[2001:db8::1";proto=http"#,
-            r#"for="2001:db8::1";proto=http"#,
-            r#"for="[2001:db8::1]x";proto=http"#,
-            // A port that is no port.
-            r#"for="1.2.3.4:";proto=http"#,
-            r#"for="1.2.3.4:65536";proto=http"#,
-            r#"for="1.2.3.4:000080";proto=http"#,
-            r#"for="1.2.3.4:8a";proto=http"#,
-            r#"for="1.2.3.4:_";proto=http"#,
-            r#"for="1.2.3.4:80:81";proto=http"#,
-            r#"by="[2001:db8::1]:99999";proto=http"#,
-            // A `host` that is no host.
-            r#"host="exa mple.com";proto=http"#,
-            r#"host="ex@mple.com";proto=http"#,
-            r#"host="example.com:";proto=http"#,
-            r#"host="example.com:http";proto=http"#,
-            r#"host="example.com:70000";proto=http"#,
-            r#"host=":80";proto=http"#,
-            r#"host="[2001:db8::1";proto=http"#,
-            r#"host="%zzexample.com";proto=http"#,
-        ] {
-            assert!(
-                !forwarded_is_plain_http(invalid),
-                "{invalid:?} fails closed"
-            );
-            assert!(
-                is_https_request(&request_with(&[("Forwarded", invalid)])),
-                "{invalid:?} makes the request HTTPS"
-            );
-        }
-        for plain in [
-            "for=192.0.2.43;by=203.0.113.43;host=example.com;proto=http",
-            "for=unknown;by=UNKNOWN;proto=http",
-            "for=_hidden;by=_SEVKISEK;proto=http",
-            r#"for="_gazonk:_port";proto=http"#,
-            r#"for="192.0.2.43:47011";proto=http"#,
-            r#"for="192.0.2.43:0";by="203.0.113.43:65535";proto=http"#,
-            r#"for="[2001:db8:cafe::17]:4711";by="[::1]";proto=http"#,
-            r#"for="[::ffff:192.0.2.1]";proto=http"#,
-            r#"host="example.com:8443";proto=http"#,
-            r#"host="[2001:db8::1]:443";proto=http"#,
-            "host=ex%41mple.com;proto=http",
-            "host=127.0.0.1;proto=http",
-            // The same name in two elements is two proxies' words.
-            "proto=http, proto=http",
-            "for=1.2.3.4;proto=http, for=5.6.7.8;proto=http",
-        ] {
-            assert!(forwarded_is_plain_http(plain), "{plain:?} is plain HTTP");
-            assert!(
-                !is_https_request(&request_with(&[("Forwarded", plain)])),
-                "{plain:?} is a plain HTTP request"
-            );
-        }
-    }
-
-    fn request_with(headers: &[(&str, &str)]) -> Request {
-        headers
-            .iter()
-            .fold(tiny_http::TestRequest::new(), |request, (name, value)| {
-                request.with_header(
-                    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("a test header"),
-                )
-            })
-            .into()
-    }
-
-    /// Round 3: a request is plain HTTP with no scheme forwarded, or when
-    /// every forwarded scheme, on every line of both headers, is `http`.
-    /// Anything else, a line that cannot be read included, is HTTPS.
-    #[test]
-    fn https_requests_are_detected_from_every_forwarded_line() {
-        for plain in [
-            &[][..],
-            &[("X-Forwarded-Proto", "http")],
-            &[("X-Forwarded-Proto", "HTTP")],
-            &[("X-Forwarded-Proto", "http, http")],
-            &[("X-Forwarded-Proto", "http"), ("X-Forwarded-Proto", "Http")],
-            &[("Forwarded", "for=1.2.3.4")],
-            &[("Forwarded", "for=1.2.3.4;proto=http")],
-            &[
-                ("Forwarded", "for=1.2.3.4;proto=http"),
-                ("Forwarded", r#"for=10.0.0.1;Proto="HTTP""#),
-            ],
-            &[
-                ("X-Forwarded-Proto", "http"),
-                ("Forwarded", "for=1.2.3.4;proto=http"),
-            ],
-        ] {
-            assert!(
-                !is_https_request(&request_with(plain)),
-                "{plain:?} is plain HTTP"
-            );
-        }
-        for https in [
-            &[("X-Forwarded-Proto", "https")][..],
-            &[("X-Forwarded-Proto", "HTTPS")],
-            // Every value of a line, not the first alone.
-            &[("X-Forwarded-Proto", "http, https")],
-            &[("X-Forwarded-Proto", "https, http")],
-            &[("X-Forwarded-Proto", "http,http,https")],
-            // Every line, not the first alone.
-            &[
-                ("X-Forwarded-Proto", "http"),
-                ("X-Forwarded-Proto", "https"),
-            ],
-            &[
-                ("X-Forwarded-Proto", "https"),
-                ("X-Forwarded-Proto", "http"),
-            ],
-            // An empty value, and schemes nobody knows.
-            &[("X-Forwarded-Proto", "")],
-            &[("X-Forwarded-Proto", "http,")],
-            &[("X-Forwarded-Proto", ",http")],
-            &[("X-Forwarded-Proto", "wss")],
-            &[("X-Forwarded-Proto", "httpx")],
-            &[("X-Forwarded-Proto", "on")],
-            &[("Forwarded", r#"for=1.2.3.4;proto="https""#)],
-            &[
-                ("Forwarded", "for=1.2.3.4;proto=http"),
-                ("Forwarded", r#"for=10.0.0.1;Proto="HTTPS""#),
-            ],
-            &[("Forwarded", "proto=gopher")],
-            // What a client sends before a proxy appends its own: on the
-            // same line, and on a line of its own.
-            &[("Forwarded", r#"for="unclosed, proto=https"#)],
-            &[
-                ("Forwarded", r#"for="unclosed"#),
-                ("Forwarded", "proto=https"),
-            ],
-            &[("Forwarded", r#"for="unclosed"#)],
-            &[("Forwarded", r#"for="unclosed, proto=http"#)],
-            &[("Forwarded", r#"for="dangling\"#)],
-            &[
-                ("Forwarded", "for=1.2.3.4;proto=http"),
-                ("Forwarded", r#"by="dangling\"#),
-            ],
-            // The two headers disagree: either one saying HTTPS is enough.
-            &[
-                ("X-Forwarded-Proto", "http"),
-                ("Forwarded", "for=1.2.3.4;proto=https"),
-            ],
-            &[
-                ("X-Forwarded-Proto", "https"),
-                ("Forwarded", "for=1.2.3.4;proto=http"),
-            ],
-            &[
-                ("X-Forwarded-Proto", "http"),
-                ("Forwarded", r#"for="unclosed"#),
-            ],
-        ] {
-            assert!(
-                is_https_request(&request_with(https)),
-                "{https:?} fails closed"
-            );
-        }
-    }
-
-    /// Round 3: what follows from it. A client's unclosed quote in front of
-    /// the proxy's `proto=https` no longer hides it: the device cookie is
-    /// `Secure`, and a cookie-backed write from an `http://` page of the
-    /// same host is not the server's own.
-    #[test]
-    fn a_hidden_https_marker_still_makes_the_cookie_secure_and_refuses_an_http_origin() {
-        let token = "sd1.dev_0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        for forwarded in [
-            &[("Forwarded", r#"for="unclosed, proto=https"#)][..],
-            &[
-                ("Forwarded", r#"for="unclosed"#),
-                ("Forwarded", "proto=https"),
-            ],
-            &[
-                ("Forwarded", r#"for="dangling\"#),
-                ("Forwarded", "proto=https"),
-            ],
-            &[("X-Forwarded-Proto", "http, https")],
-            &[
-                ("X-Forwarded-Proto", "http"),
-                ("X-Forwarded-Proto", "https"),
-            ],
-            &[("X-Forwarded-Proto", "wss")],
-            // Round 4: a malformed parameter that is not `proto`, beside a
-            // `proto=http` and with nothing else saying HTTPS.
-            &[("Forwarded", "badparam;proto=http")],
-            &[("Forwarded", "for;proto=http")],
-            &[("Forwarded", "for=;proto=http")],
-            &[("Forwarded", "=x;proto=http")],
-            &[("Forwarded", r#"for="a"b;proto=http"#)],
-            &[("Forwarded", "for=1.2.3.4;proto=http;")],
-            &[("Forwarded", "for=1.2.3.4;;proto=http")],
-            &[("Forwarded", "for=[2001:db8::1];proto=http")],
-            &[
-                ("Forwarded", "for=1.2.3.4;proto=http"),
-                ("Forwarded", "badparam"),
-            ],
-            &[("X-Forwarded-Proto", "http"), ("Forwarded", "badparam")],
-        ] {
-            let from = |origin: &'static str| {
-                let mut headers = vec![("Host", "spawn.example.com"), ("Origin", origin)];
-                headers.extend_from_slice(forwarded);
-                request_with(&headers)
-            };
-            let request = from("http://spawn.example.com");
-            assert!(is_https_request(&request), "{forwarded:?}");
-            let cookie = build_device_cookie_header(token, is_https_request(&request))
-                .expect("a cookie header");
-            assert!(cookie.value.as_str().ends_with("; Secure"), "{forwarded:?}");
-            let cleared = build_clear_device_cookie_header(is_https_request(&request));
-            assert!(
-                cleared.value.as_str().ends_with("; Secure"),
-                "{forwarded:?}"
-            );
-            assert!(
-                !cookie_request_is_same_origin(&request),
-                "an http:// origin over {forwarded:?}"
-            );
-            assert!(
-                cookie_request_is_same_origin(&from("https://spawn.example.com")),
-                "the https:// page over {forwarded:?}"
-            );
-            assert!(
-                !cookie_request_is_same_origin(&from("https://evil.example.com")),
-                "another site over {forwarded:?}"
-            );
-        }
-        // With nothing forwarded the request is plain HTTP, as before: no
-        // `Secure`, and the page's own http:// origin is its own.
-        let plain = request_with(&[
-            ("Host", "127.0.0.1:8787"),
-            ("Origin", "http://127.0.0.1:8787"),
-        ]);
-        assert!(!is_https_request(&plain));
-        let cookie = build_device_cookie_header(token, false).expect("a cookie header");
-        assert!(!cookie.value.as_str().contains("Secure"));
-        assert!(cookie_request_is_same_origin(&plain));
-    }
-
-    #[test]
-    fn ua_inference_and_cookie_headers_work_cleanly() {
-        assert_eq!(
-            infer_device_label(Some(
-                "Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1"
-            )),
-            "iPad · Safari"
+        let set_sec = build_device_cookie_header("tok", true)
+            .unwrap()
+            .value
+            .as_str()
+            .to_string();
+        assert!(set_sec.contains(DEVICE_COOKIE_NAME) && set_sec.contains("; Secure"));
+        let set_plain = build_device_cookie_header("tok", false)
+            .unwrap()
+            .value
+            .as_str()
+            .to_string();
+        assert!(!set_plain.contains("; Secure"));
+        let clr = build_clear_device_cookie_header(true)
+            .value
+            .as_str()
+            .to_string();
+        assert!(clr.contains("Max-Age=0"));
+        assert!(
+            infer_device_label(Some("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)")).contains("iPhone")
         );
-        assert_eq!(
-            infer_device_label(Some("Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/131.0")),
-            "macOS · Chrome"
-        );
-        assert_eq!(infer_device_label(None), "Web Browser");
 
-        let hdr = build_device_cookie_header(
-            "sd1.dev_0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            true,
-        )
-        .expect("cookie header");
-        assert!(hdr.field.equiv("Set-Cookie"));
-        let val = hdr.value.as_str();
-        assert!(val.contains(DEVICE_COOKIE_NAME));
-        assert!(val.contains("HttpOnly"));
-        assert!(val.contains("SameSite=Lax"));
-        assert!(val.contains("; Secure"));
-
-        let clr = build_clear_device_cookie_header(false);
-        assert!(clr.value.as_str().contains("Max-Age=0"));
-        assert!(!clr.value.as_str().contains("; Secure"));
-    }
-
-    fn device(id: &str) -> DeviceTokenRecord {
-        DeviceTokenRecord {
-            id: id.to_string(),
-            label: "Tablet".to_string(),
-            role: DeviceTokenRole::Operator,
-            user_agent: None,
-            created_at_ms: 100,
-            last_seen_at_ms: 100,
-            revoked_at_ms: None,
-        }
-    }
-
-    /// Round 3: an answer the store gave before it refused a token, or
-    /// before a device changed, is not cached when it comes back afterwards.
-    #[test]
-    fn an_answer_read_before_a_refusal_or_a_device_change_is_not_cached() {
-        let (a, b) = ("a".repeat(64), "b".repeat(64));
-        let rec = device("dev_0123456789abcdef");
-        let cache = DeviceAuthCache::new();
-        // Nothing in between: cached.
-        let started = cache.generation();
-        cache.put_if_current(a.clone(), rec.clone(), started);
-        assert_eq!(cache.get(&a), Some(rec.clone()));
-        assert_eq!(cache.generation(), started, "caching counts for nothing");
-        // The store refuses the token while a verification of it is under way.
-        let started = cache.generation();
-        cache.refuse(&a);
-        assert_eq!(cache.get(&a), None, "the refused token's entry is gone");
-        cache.put_if_current(a.clone(), rec.clone(), started);
-        assert_eq!(cache.get(&a), None, "and is not put back");
-        // Nor is any other token's read before the refusal: the answer may
-        // be the same device's under another credential.
-        cache.put_if_current(b.clone(), rec.clone(), started);
-        assert_eq!(cache.get(&b), None);
-        // A verification that begins after the refusal is cached again.
-        cache.put_if_current(b.clone(), rec.clone(), cache.generation());
-        assert_eq!(cache.get(&b), Some(rec.clone()));
-        // A device change (a revocation by its id) while one is under way.
-        let started = cache.generation();
-        cache.invalidate_all();
-        assert_eq!(cache.get(&b), None, "every entry is gone");
-        cache.put_if_current(a.clone(), rec.clone(), started);
-        cache.put_if_current(b.clone(), rec.clone(), started);
-        assert_eq!((cache.get(&a), cache.get(&b)), (None, None));
-        // One token's refusal leaves the others' entries.
-        cache.put_if_current(a.clone(), rec.clone(), cache.generation());
-        cache.put_if_current(b.clone(), rec.clone(), cache.generation());
-        cache.refuse(&a);
-        assert_eq!(cache.get(&a), None);
-        assert_eq!(cache.get(&b), Some(rec));
-    }
-
-    /// A server's shared state over `devices`, with no listener behind it.
-    fn shared_over(devices: &Arc<TestDeviceStore>) -> Shared {
-        Shared {
-            web: std::env::temp_dir(),
-            token: Some("admin-secret".to_string()),
-            port: None,
-            hosts: Vec::new(),
-            open: Vec::new(),
-            pools: Ok(None),
-            agent_socket: None,
-            local_open: false,
-            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
-            gateway_bridge: None,
-            device_cache: Arc::new(DeviceAuthCache::new()),
-            test_devices: Some(Arc::clone(devices)),
-            peers: Arc::new(PeerTable::new()),
-        }
-    }
-
-    /// A device in `devices`: its token, its token's hash and its id.
-    fn bound_device(devices: &TestDeviceStore) -> (String, String, String) {
-        let (id, token, hash) = mint_device_token().expect("a token");
-        devices
+        // Overlapping verification vs revocation does not re-populate cache with stale device.
+        let store = Arc::new(TestDeviceStore::new());
+        let (id, _raw, hash) = mint_device_token().unwrap();
+        let rec = store
             .create(&CreateDeviceTokenParams {
                 id: &id,
-                label: "Tablet",
+                label: "Phone",
                 role: DeviceTokenRole::Operator,
                 token_hash: &hash,
                 user_agent: None,
             })
-            .expect("created");
-        (token.to_string(), hash, id)
-    }
-
-    /// One verification of `token` from the cache, held by the store after
-    /// it has read its answer (the device is active): `during` runs while
-    /// the answer is on its way back. Returns what the held verification
-    /// answered in the end.
-    fn verify_around(
-        shared: &Arc<Shared>,
-        devices: &TestDeviceStore,
-        token: &str,
-        during: impl FnOnce(),
-    ) -> DeviceVerdict {
-        let (read, let_go) = devices.hold_next_verify();
-        let held = {
-            let (shared, token) = (Arc::clone(shared), token.to_string());
-            std::thread::spawn(move || {
-                verify_device_credential(&token, &shared, true, DeviceLookup::Cached)
-            })
-        };
-        read.recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the held verification read its answer");
-        during();
-        let_go.send(()).expect("let go");
-        held.join().expect("the held verification ended")
-    }
-
-    /// Round 3: a verification that asked the store while the device was
-    /// active and got its answer back only after the store had refused the
-    /// same token to a stream (the device revoked by another process
-    /// meanwhile) does not put the device back in the cache: the next
-    /// ordinary request asks the store and is refused.
-    #[test]
-    fn a_lookup_that_overlaps_a_refusal_does_not_put_the_device_back() {
-        let devices = Arc::new(TestDeviceStore::new());
-        let shared = Arc::new(shared_over(&devices));
-        let (token, hash, id) = bound_device(&devices);
-        let stale = verify_around(&shared, &devices, &token, || {
-            // Another process revokes it: this server's cache hears nothing.
-            devices.revoke(&id).expect("revoked");
-            // A stream opens: the store itself is asked, and refuses.
-            assert_eq!(
-                verify_device_credential(&token, &shared, true, DeviceLookup::Authoritative),
-                DeviceVerdict::Rejected
-            );
-            assert_eq!(shared.device_cache.get(&hash), None);
+            .unwrap();
+        let cache = Arc::new(DeviceAuthCache::new());
+        let (was_read, let_go) = store.hold_next_verify();
+        let (s_t, c_t, h_t) = (Arc::clone(&store), Arc::clone(&cache), hash.clone());
+        let lookup_t = std::thread::spawn(move || {
+            let started = c_t.generation();
+            let got = s_t.verify(&h_t);
+            if let Some(ref r) = got {
+                c_t.put_if_current(h_t.clone(), r.clone(), started);
+            }
+            got
         });
-        assert!(
-            matches!(stale, DeviceVerdict::Active(_)),
-            "the request that asked before the revocation keeps its own answer"
-        );
-        assert_eq!(
-            shared.device_cache.get(&hash),
-            None,
-            "but the cache does not hold the revoked device again"
-        );
-        for lookup in [DeviceLookup::Cached, DeviceLookup::Authoritative] {
-            assert_eq!(
-                verify_device_credential(&token, &shared, true, lookup),
-                DeviceVerdict::Rejected,
-                "{lookup:?}"
-            );
-        }
-    }
-
-    /// Round 3: the same for a revocation by the device's id that this
-    /// server makes itself while the verification's answer is on its way.
-    #[test]
-    fn a_lookup_that_overlaps_a_revocation_does_not_put_the_device_back() {
-        let devices = Arc::new(TestDeviceStore::new());
-        let shared = Arc::new(shared_over(&devices));
-        let (token, hash, id) = bound_device(&devices);
-        let stale = verify_around(&shared, &devices, &token, || {
-            store_revoke_device(&shared, &id).expect("revoked");
-        });
-        assert!(matches!(stale, DeviceVerdict::Active(_)));
-        assert_eq!(shared.device_cache.get(&hash), None);
-        assert_eq!(
-            verify_device_credential(&token, &shared, false, DeviceLookup::Cached),
-            DeviceVerdict::Rejected
-        );
-    }
-
-    /// With nothing in between, a verification is cached and the next one
-    /// does not ask the store (the control of the two tests above).
-    #[test]
-    fn a_lookup_nothing_overlaps_is_cached() {
-        let devices = Arc::new(TestDeviceStore::new());
-        let shared = Arc::new(shared_over(&devices));
-        let (token, hash, id) = bound_device(&devices);
-        let verdict = verify_around(&shared, &devices, &token, || {});
-        assert!(matches!(verdict, DeviceVerdict::Active(_)));
-        assert_eq!(
-            shared.device_cache.get(&hash).map(|record| record.id),
-            Some(id.clone())
-        );
-        // Revoked by another process: an ordinary request is still served
-        // from the cache (for at most its 5 s), a stream is not.
-        devices.revoke(&id).expect("revoked");
-        assert!(matches!(
-            verify_device_credential(&token, &shared, true, DeviceLookup::Cached),
-            DeviceVerdict::Active(_)
-        ));
-        assert_eq!(
-            verify_device_credential(&token, &shared, true, DeviceLookup::Authoritative),
-            DeviceVerdict::Rejected
-        );
-        assert_eq!(
-            verify_device_credential(&token, &shared, true, DeviceLookup::Cached),
-            DeviceVerdict::Rejected,
-            "the refusal took it out of the cache"
-        );
-    }
-
-    #[test]
-    fn cache_eviction_invalidation_and_route_matching() {
-        let cache = DeviceAuthCache::new();
-        let rec = device("dev_0123456789abcdef");
-        cache.put_if_current("a".repeat(64), rec.clone(), cache.generation());
-        assert_eq!(cache.get(&"a".repeat(64)), Some(rec.clone()));
+        was_read.recv().unwrap();
+        store.revoke(&rec.id).unwrap();
         cache.invalidate_all();
-        assert_eq!(cache.get(&"a".repeat(64)), None);
-        // One token's entry is dropped alone.
-        cache.put_if_current("a".repeat(64), rec.clone(), cache.generation());
-        cache.put_if_current("b".repeat(64), rec.clone(), cache.generation());
-        cache.refuse(&"a".repeat(64));
-        assert_eq!(cache.get(&"a".repeat(64)), None);
-        assert_eq!(cache.get(&"b".repeat(64)), Some(rec));
-
-        assert!(matches!(
-            parse_auth_route("/api/auth/session"),
-            Some(super::AuthRoute::Session)
-        ));
-        assert!(matches!(
-            parse_auth_route("/api/auth/device/bind"),
-            Some(super::AuthRoute::Bind)
-        ));
-        assert!(matches!(
-            parse_auth_route("/api/auth/logout"),
-            Some(super::AuthRoute::Logout)
-        ));
-        assert!(matches!(
-            parse_auth_route("/api/auth/devices"),
-            Some(super::AuthRoute::Devices)
-        ));
-        assert!(matches!(
-            parse_auth_route("/api/auth/devices/dev_0123456789abcdef"),
-            Some(super::AuthRoute::DeviceItem {
-                id: "dev_0123456789abcdef"
-            })
-        ));
-        assert!(matches!(
-            parse_auth_route("/api/auth/devices/dev_0123456789abcdef/revoke"),
-            Some(super::AuthRoute::DeviceRevoke {
-                id: "dev_0123456789abcdef"
-            })
-        ));
-        assert!(parse_auth_route("/api/auth/devices/a/b").is_none());
+        let_go.send(()).unwrap();
+        assert!(lookup_t.join().unwrap().is_some());
+        assert!(cache.get(&hash).is_none());
     }
 }

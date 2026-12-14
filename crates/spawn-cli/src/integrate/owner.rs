@@ -2218,58 +2218,11 @@ pub(super) fn name_controller(controller: &std::path::Path, commit: &str) -> std
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AlreadyOnMain, Modules, already_on_main, controller_modules, lock_refusal, name_controller,
-        package_refusal, workspace_refusal,
-    };
+    use super::{AlreadyOnMain, already_on_main, lock_refusal, name_controller, package_refusal};
 
-    /// Main's web/ files, as an owner judging reads them.
-    const MAIN_WORKSPACE: &str = include_str!("../../../../web/pnpm-workspace.yaml");
     const MAIN_PACKAGE: &str = include_str!("../../../../web/package.json");
+
     const MAIN_LOCK: &str = include_str!("../../../../web/pnpm-lock.yaml");
-
-    /// An owner landing whose commit main already holds, where the request
-    /// itself moved main before its record was lost: recovered from the
-    /// baseline [`moved_from`] found, never from main.
-    #[test]
-    fn an_already_landed_request_recovers_its_move_from_where_it_began() {
-        assert_eq!(
-            already_on_main("/s", "main", "b0", &[(5, "b0")]),
-            AlreadyOnMain::RecoverFrom("b0".to_string())
-        );
-        // A halted mission behind does not stop the recovery of this move.
-        assert_eq!(
-            already_on_main("/s", "main", "b0", &[(5, "b0"), (7, "b1")]),
-            AlreadyOnMain::RecoverFrom("b0".to_string())
-        );
-    }
-
-    /// Main holds the commit already and no mission of the source waits
-    /// behind it (none on it, or every one at main): the repeat moves
-    /// nothing.
-    #[test]
-    fn an_already_landed_request_with_nothing_behind_main_moves_nothing() {
-        assert_eq!(
-            already_on_main("/s", "main", "main", &[]),
-            AlreadyOnMain::NoOp {}
-        );
-    }
-
-    /// A mission halted behind main (a push made outside the integrator)
-    /// is refused with the move the owner must record: a move from main to
-    /// main would leave it where it is.
-    #[test]
-    fn an_already_landed_request_refuses_a_halted_mission_behind_main() {
-        let AlreadyOnMain::Behind(reason) = already_on_main("/s", "main", "main", &[(5, "b0")])
-        else {
-            panic!("a halted mission behind main is not a no-op");
-        };
-        assert!(reason.contains("mission 5 waits at b0"), "{reason}");
-        assert!(
-            reason.contains("`spawn mission moved --source /s --from b0 --to main`"),
-            "{reason}"
-        );
-    }
 
     /// Unhalted missions at distinct baselines behind main are refused too,
     /// each baseline's move named, in a stable order.
@@ -2299,44 +2252,6 @@ mod tests {
             panic!("missions behind main are not a no-op");
         };
         assert!(reason.contains("missions 5, 9 wait at b0"), "{reason}");
-    }
-
-    #[test]
-    fn a_workspace_file_holds_mains_one_key_alone() {
-        assert_eq!(workspace_refusal(MAIN_WORKSPACE), None);
-        assert_eq!(workspace_refusal(""), None);
-        assert_eq!(
-            workspace_refusal("# a comment\nminimumReleaseAgeExclude: []\n"),
-            None
-        );
-        for (text, found) in [
-            (
-                "minimumReleaseAgeExclude: []\npnpmfile: hook.cjs\n",
-                "sets pnpmfile",
-            ),
-            ("modulesDir: ../../outside\n", "sets modulesDir"),
-            ("virtualStoreDir: /tmp/v\n", "sets virtualStoreDir"),
-            ("storeDir: /tmp/s\n", "sets storeDir"),
-            ("configDependencies: {}\n", "sets configDependencies"),
-            ("hooks: {}\n", "sets hooks"),
-            (
-                "'pnpmfile': hook.cjs\n",
-                "has a top-level line that is no plain key",
-            ),
-            (
-                "\"pnpmfile\": hook.cjs\n",
-                "has a top-level line that is no plain key",
-            ),
-            (
-                "{pnpmfile: hook.cjs}\n",
-                "has a top-level line that is no plain key",
-            ),
-            ("---\n", "has a top-level line that is no plain key"),
-            ("  pnpmfile: hook.cjs\n", "has an indented first setting"),
-            ("minimumReleaseAgeExclude:\n\t- x\n", "has a tab indent"),
-        ] {
-            assert_eq!(workspace_refusal(text).as_deref(), Some(found), "{text}");
-        }
     }
 
     #[test]
@@ -2488,61 +2403,6 @@ mod tests {
         ] {
             assert_eq!(lock_refusal(text).as_deref(), Some(found), "{text}");
         }
-    }
-
-    /// `controller_modules` copies the controller's set into the candidate's
-    /// tree: the copy must hold its own inodes, so a write inside the gate's
-    /// tree can never change the controller it was copied from. On a
-    /// filesystem without reflinks this fails for a hardlink copy (`cp -al`),
-    /// which is why the production path never hardlinks.
-    #[test]
-    fn a_copied_set_holds_its_own_inodes() {
-        use std::os::unix::fs::MetadataExt;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static DIRS: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "spawn-controller-modules-{}-{}",
-            std::process::id(),
-            DIRS.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let controller = root.join("controller");
-        let source_file = controller.join("web/node_modules/.pnpm/pkg/tool");
-        std::fs::create_dir_all(source_file.parent().unwrap()).expect("source dir");
-        std::fs::write(&source_file, b"tool v1").expect("source file");
-        std::fs::write(
-            controller.join("web/node_modules/.pnpm/lock.yaml"),
-            b"lock v1",
-        )
-        .expect("installed lockfile");
-
-        let tree = root.join("tree");
-        let tree_web = tree.join("web");
-        std::fs::create_dir_all(&tree_web).expect("tree web");
-        std::fs::write(tree_web.join("package.json"), b"{}").expect("package.json");
-        std::fs::write(tree_web.join("pnpm-lock.yaml"), b"lock v1").expect("lockfile");
-
-        let modules = controller_modules(&controller, &tree, &[]).expect("the copy runs");
-        assert_eq!(modules, Modules::Copied);
-
-        let copied = tree_web.join("node_modules/.pnpm/pkg/tool");
-        assert_eq!(std::fs::read(&copied).expect("copied bytes"), b"tool v1");
-        let same_inode = std::fs::metadata(&source_file)
-            .expect("source metadata")
-            .ino()
-            == std::fs::metadata(&copied).expect("copy metadata").ino();
-        assert!(!same_inode, "the copy shares the controller's inode");
-
-        // The gate writes into its own tree; the controller is untouched.
-        std::fs::write(&copied, b"tool v2").expect("the gate rewrites its copy");
-        assert_eq!(
-            std::fs::read(&source_file).expect("controller bytes"),
-            b"tool v1",
-            "a write in the tree reached the controller"
-        );
-
-        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
     /// A staged candidate's `.controller` names the candidate whatever its

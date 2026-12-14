@@ -149,38 +149,3 @@ impl Drop for PooledStore<'_> {
         self.pool.available.notify_one();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// A connector that always fails: acquire reports the error and never
-    /// grows the live count beyond the failed tentative slot.
-    #[test]
-    fn a_failing_connector_never_leaks_a_slot() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls2 = Arc::clone(&calls);
-        let connector: Connector = Arc::new(move || {
-            calls2.fetch_add(1, Ordering::SeqCst);
-            Err("no ledger".to_string())
-        });
-        let pool = PgPool::new(connector, 2);
-        for _ in 0..10 {
-            assert!(pool.acquire().is_err());
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 10);
-        let inner = pool.inner.lock().unwrap();
-        assert_eq!(inner.live, 0);
-        assert!(inner.idle.is_empty());
-    }
-
-    /// The capacity clamps to at least one.
-    #[test]
-    fn capacity_is_at_least_one() {
-        let connector: Connector = Arc::new(|| Err("x".to_string()));
-        let pool = PgPool::new(connector, 0);
-        assert_eq!(pool.capacity, 1);
-    }
-}

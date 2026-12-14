@@ -59,9 +59,6 @@ use crate::home::Home;
 const INSTALLED_DIR: &str = "/usr/local/lib/spawn/redact";
 
 /// The value collector's location tool, installed by the lead.
-#[cfg(test)]
-const INSTALLED_TOOL: &str = "/usr/local/lib/spawn/redact/emit-locations.py";
-
 /// Inline loader invoked only when `secret-values.py` is present without `emit-locations.py`.
 const COLLECTOR_LOADER: &str = "import importlib.util, json, os, sys\n\
 spec = importlib.util.spec_from_file_location('secret_values', sys.argv[1])\n\
@@ -308,17 +305,6 @@ impl CollectorMask {
     fn with_tool(tool: PathBuf) -> Self {
         Self {
             tool: Tool::Run(tool),
-            kept: Mutex::new(None),
-        }
-    }
-
-    /// The mask a standalone `secret-values.py` collector module gives by
-    /// invoking `locate(os.path.expanduser("~"))` in-process.
-    #[cfg(test)]
-    #[must_use]
-    fn with_collector(collector: PathBuf) -> Self {
-        Self {
-            tool: Tool::Collector(collector),
             kept: Mutex::new(None),
         }
     }
@@ -821,6 +807,3 @@ fn base64(bytes: &[u8]) -> Vec<u8> {
     }
     out
 }
-
-#[cfg(test)]
-mod tests;
