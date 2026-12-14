@@ -763,6 +763,7 @@ export async function startFixtureServer({ dist, scenario = "remote-operator", p
       if (!SCENARIOS.includes(name)) throw new Error(`no scenario ${name}`);
       state.scenario = name;
       state.blocker = true;
+      state.denseMap = false;
       state.latencyMs = 0;
       state.streamReady = true;
       state.n199Lost = false;

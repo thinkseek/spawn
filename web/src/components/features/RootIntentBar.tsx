@@ -6,6 +6,7 @@ import { featuresForIntent, intentClauseSummary } from "../../features";
 import { FOCUS_RING, cx, tr, useLocale } from "../ui";
 
 export interface RootIntentBarProps {
+  inDrawer?: boolean;
   intent: IntentClause[];
   features: Feature[];
   selected: IntentFilter;
@@ -22,6 +23,7 @@ export interface RootIntentBarProps {
  * the expanded rows. A clause is a filter: selecting it keeps the
  * capabilities that derive from it and opens the first one. */
 export function RootIntentBar({
+  inDrawer = false,
   intent,
   features,
   selected,
@@ -31,6 +33,7 @@ export function RootIntentBar({
   const { locale } = useLocale();
   const [expanded, setExpanded] = useState(false);
   if (intent.length === 0) return null;
+  const row = expanded || inDrawer;
   const selectedClause = selected.kind === "clause" ? selected.clause_id : null;
   const linkButton = cx(
     "inline-flex shrink-0 items-center gap-0.5 rounded-chip px-1.5 py-px text-micro font-medium hover:underline",
@@ -53,7 +56,7 @@ export function RootIntentBar({
         <Crosshair size={12} aria-hidden="true" />
         {tr(locale, `根意图 · ${intent.length}`, `Root intent · ${intent.length}`)}
       </span>
-      <span className={cx("order-last flex shrink-0 items-center gap-1", expanded && "ml-auto")}>
+      <span className={cx("order-last flex shrink-0 items-center gap-1", row && "ml-auto")}>
         {selectedClause !== null && (
           <button type="button" onClick={() => onSelect({ kind: "all" })} className={cx(linkButton, "text-info")}>
             {tr(locale, "显示全部能力", "Show all capabilities")}
@@ -66,10 +69,10 @@ export function RootIntentBar({
           className={cx(linkButton, "text-muted-foreground hover:text-foreground")}
         >
           {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-          {expanded ? tr(locale, "收起", "Collapse") : tr(locale, "展开全部", "Expand all")}
+          {expanded ? tr(locale, "收起", "Collapse") : inDrawer ? tr(locale, "查看示例", "Examples") : tr(locale, "展开全部", "Expand all")}
         </button>
       </span>
-      <ul className={expanded ? "order-last flex basis-full flex-col gap-1" : "flex min-w-0 flex-1 flex-wrap gap-1.5"}>
+      <ul className={row ? "order-last flex basis-full flex-col gap-1" : "flex min-w-0 flex-1 flex-wrap gap-1.5"}>
         {intent.map((clause) => {
           const summary = intentClauseSummary(features, clause.id);
           const on = selectedClause === clause.id;
@@ -92,7 +95,7 @@ export function RootIntentBar({
           ].filter(Boolean);
           const proven = summary.verified + summary.live;
           return (
-            <li key={clause.id} className={expanded ? "min-w-0" : "min-w-0 max-w-full"}>
+            <li key={clause.id} className={row ? "min-w-0" : "min-w-0 max-w-full"}>
               <button
                 type="button"
                 aria-pressed={on}
@@ -104,7 +107,7 @@ export function RootIntentBar({
                 }}
                 className={cx(
                   "flex min-w-0 text-left transition-colors",
-                  expanded
+                  row
                     ? "w-full flex-col gap-0.5 rounded-control px-2 py-1.5"
                     : "h-7 max-w-full items-center gap-2 rounded-full px-3 shadow-hairline",
                   on ? "bg-surface-selected" : "hover:bg-surface-hover",
@@ -114,15 +117,15 @@ export function RootIntentBar({
                 <span
                   className={cx(
                     "min-w-0 text-caption",
-                    expanded ? "text-foreground" : "max-w-[18rem] truncate",
-                    !expanded && (on ? "font-medium text-foreground" : "text-muted-foreground"),
+                    row ? "text-foreground [overflow-wrap:anywhere]" : "max-w-[18rem] truncate",
+                    !row && (on ? "font-medium text-foreground" : "text-muted-foreground"),
                   )}
                 >
                   {clause.statement}
                 </span>
-                {expanded ? (
+                {row ? (
                   <span className="tnum text-micro text-faint-foreground">
-                    {[counts, ...examples].join(" · ")}
+                    {expanded ? [counts, ...examples].join(" · ") : counts}
                   </span>
                 ) : (
                   <span

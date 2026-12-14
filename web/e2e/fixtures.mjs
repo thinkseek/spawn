@@ -560,6 +560,14 @@ function featureMap(now, state) {
     feature(now, "cap-event-log", "Append-only Event Log", "capability", "domain-storage-postgres", "live"),
     feature(now, "cap-retention-planner", "Retention Planner", "capability", "domain-storage-postgres", "planned"),
   ];
+  if (state.denseMap) {
+    features.length = 0;
+    for (let i = 0; i < 57; i++) {
+      const parent = i < 10 ? null : `branch-${i % 10}`;
+      features.push(feature(now, `branch-${i}`, `Branch ${i}`, parent ? "capability" : "domain", parent, "implemented"));
+    }
+    features[0].derives_from = ["intent-0"];
+  }
   const count = (pick) => features.filter(pick).length;
   const mission = {
     id: 4,
@@ -595,7 +603,7 @@ function featureMap(now, state) {
       relations_total: features.reduce((sum, f) => sum + f.relations.length, 0),
       files_indexed: 0,
       shared_files: {},
-      hierarchy_roots: ["domain-dashboard-web", "domain-missions-fleet", "domain-storage-postgres"],
+      hierarchy_roots: features.filter((f) => !f.parent).map((f) => f.id),
       single_truth_counts: {
         undefined: count((f) => f.single_truth.kind === "undefined"),
         unproven: count((f) => f.single_truth.kind === "unproven"),
@@ -606,7 +614,10 @@ function featureMap(now, state) {
       single_truth_root_proof_hash: null,
     },
     features,
-    unmapped: [],
+    intent: state.denseMap ? Array.from({ length: 6 }, (_, i) => ({
+      id: `intent-${i}`, statement: `Long product outcome statement for the capability map ${i}`,
+    })) : [],
+    unmapped: state.denseMap ? Array.from({ length: 187 }, (_, i) => ({ id: i + 1 })) : [],
   };
   return {
     generated_at_ms: now,

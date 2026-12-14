@@ -4,6 +4,7 @@ import {
   GitBranch,
   Layers,
   LayoutGrid,
+  ListTree,
   Network,
   OctagonAlert,
   RefreshCw,
@@ -86,7 +87,7 @@ import {
   mindMapEscapeAction,
   validateFeatureGraph,
 } from "../../featuresGraph";
-import { Card, FOCUS_RING, LiveStatus, PageHeader, chip, cx, tr, useLocale } from "../ui";
+import { Card, Drawer, FOCUS_RING, LiveStatus, PageHeader, chip, cx, tr, useLocale } from "../ui";
 import { ActiveSpineView } from "./ActiveSpineView";
 import { ArchitectureView } from "./ArchitectureView";
 import { FeatureInspector } from "./FeatureInspector";
@@ -152,6 +153,7 @@ export function FeatureMapView({
   const [buildUpdate, setBuildUpdate] = useState<{ serverHead: string; clientHead: string } | null>(
     null,
   );
+  const [mapInfoOpen, setMapInfoOpen] = useState(false);
   const [mindMapFullscreen, setMindMapFullscreen] = useState(false);
   // The columns view filter: all, or one of the 5 closed FeatureTruth states.
   const [truthFilter, setTruthFilter] = useState<FeatureTruthKind | null>(null);
@@ -332,6 +334,20 @@ export function FeatureMapView({
     [onCoverageChange],
   );
 
+  const intentBar = mission && mission.intent.length > 0 && (
+    <RootIntentBar
+      inDrawer={viewMode === "mindmap"}
+      intent={mission.intent}
+      features={mission.features}
+      selected={intentFilter}
+      onSelect={(filter) => {
+        setIntentFilter(filter);
+        setMapInfoOpen(false);
+      }}
+      onFocusCapability={handleJumpToNode}
+    />
+  );
+
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
       {buildUpdate && (
@@ -376,6 +392,7 @@ export function FeatureMapView({
         </div>
       )}
       <PageHeader
+        repeatsNav={viewMode === "mindmap" && !coverage}
         title={
           <h1 className="truncate text-body font-semibold text-foreground">
             {tr(locale, "能力地图", "Feature map")}
@@ -476,16 +493,8 @@ export function FeatureMapView({
         )}
       </PageHeader>
 
-      {!coverage && mission && mission.intent.length > 0 && (
-        <div className="shrink-0 px-4 pt-3 sm:px-5">
-          <RootIntentBar
-            intent={mission.intent}
-            features={mission.features}
-            selected={intentFilter}
-            onSelect={setIntentFilter}
-            onFocusCapability={handleJumpToNode}
-          />
-        </div>
+      {!coverage && viewMode !== "mindmap" && intentBar && (
+        <div className="shrink-0 px-4 pt-3 sm:px-5">{intentBar}</div>
       )}
 
       {coverage ? (
@@ -587,58 +596,90 @@ export function FeatureMapView({
           className={
             fullscreen
               ? "fixed inset-0 z-50 flex flex-col bg-page-canvas"
-              : "flex min-h-0 flex-1 flex-col gap-3 overflow-x-hidden overflow-y-auto px-4 py-3 sm:px-5"
+              : "flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto"
           }
         >
-          {!fullscreen && (
-            <MissionHeaderStack mission={mission} graphIssues={graphIssues} onOpenCoverage={onOpenCoverage} />
+          {mapInfoOpen && (
+            <Drawer
+              width="max-w-xl"
+              header={<h2 className="text-body font-semibold">{tr(locale, "地图详情", "Map details")}</h2>}
+              onClose={() => setMapInfoOpen(false)}
+            >
+              <div className="flex min-h-0 flex-col gap-3 overflow-y-auto overscroll-contain p-4">
+                {intentBar}
+                <MissionHeaderStack
+                  mission={mission}
+                  graphIssues={graphIssues}
+                  onOpenCoverage={() => {
+                    setMapInfoOpen(false);
+                    onOpenCoverage();
+                  }}
+                />
+                <UnmappedNotice mission={mission} />
+              </div>
+            </Drawer>
           )}
-          <div
-            className={cx(
-              "flex min-w-0 flex-1 flex-col",
-              fullscreen ? "min-h-0" : "gap-3",
-            )}
-          >
-            <FeatureMindMap
-              mission={mission}
-              tree={tree}
-              relationIndex={relationIndex}
-              groupingMode={groupingMode}
-              onGroupingModeChange={setGroupingMode}
-              selectedNodeId={selectedNodeId}
-              onSelectNode={setSelectedNodeId}
-              focusTrigger={focusTrigger}
-              fullscreen={fullscreen}
-              onToggleFullscreen={() => setMindMapFullscreen((on) => !on)}
-              canvasOverlay={
-                // The inspector floats over the canvas, in and out of
-                // fullscreen: opening it never resizes the map, and the map
-                // pans the selected card into the part left in view. A sheet
-                // from the bottom on a phone, a panel on the right above.
-                selectedNode ? (
-                  <div
-                    data-mindmap-overlay-drawer="true"
-                    className="absolute inset-x-0 bottom-0 z-30 flex h-[58%] flex-col overflow-hidden rounded-t-card border-t border-surface-border bg-surface shadow-raised sm:inset-x-auto sm:inset-y-0 sm:right-0 sm:h-auto sm:w-[400px] sm:max-w-[92vw] sm:rounded-none sm:border-t-0 sm:border-l"
-                  >
-                    <FeatureInspector
-                      mission={mission}
-                      node={selectedNode}
-                      tree={tree}
-                      fileIndex={fileIndex}
-                      relationIndex={relationIndex}
-                      truth={truthData}
-                      wideAt="lg"
-                      overlay
-                      onSelectNode={handleJumpToNode}
-                      onOpenSession={onOpenSession}
-                      onClose={() => setSelectedNodeId(null)}
-                    />
-                  </div>
-                ) : null
-              }
-            />
-          </div>
-          {!fullscreen && <UnmappedNotice mission={mission} />}
+          <FeatureMindMap
+            detailsButton={
+              <button
+                type="button"
+                aria-haspopup="dialog"
+                data-mindmap-details="true"
+                onClick={() => setMapInfoOpen(true)}
+                className={cx(
+                  "tnum inline-flex h-8 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption hover:bg-surface-hover",
+                  intentFilter.kind === "clause" ? "bg-info-tint text-info" : "text-muted-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                <ListTree size={14} aria-hidden="true" />
+                {mission.intent.length > 0
+                  ? tr(locale, `根意图 ${mission.intent.length}`, `Root intent ${mission.intent.length}`)
+                  : tr(locale, "地图详情", "Map details")}
+                {mission.unmapped.length > 0 &&
+                  tr(locale, ` · 未映射 ${mission.unmapped.length}`, ` · Unmapped ${mission.unmapped.length}`)}
+                {(mission.blocker || mission.backlog_error || mission.mapping.error || graphIssues.length > 0) && (
+                  <OctagonAlert size={14} className="text-destructive" aria-label={tr(locale, "查看异常", "View issues")} />
+                )}
+              </button>
+            }
+            mission={mission}
+            tree={tree}
+            relationIndex={relationIndex}
+            groupingMode={groupingMode}
+            onGroupingModeChange={setGroupingMode}
+            selectedNodeId={selectedNodeId}
+            onSelectNode={setSelectedNodeId}
+            focusTrigger={focusTrigger}
+            fullscreen={fullscreen}
+            onToggleFullscreen={() => setMindMapFullscreen((on) => !on)}
+            canvasOverlay={
+              // The inspector floats over the canvas, in and out of
+              // fullscreen: opening it never resizes the map, and the map
+              // pans the selected card into the part left in view. A sheet
+              // from the bottom on a phone, a panel on the right above.
+              selectedNode ? (
+                <div
+                  data-mindmap-overlay-drawer="true"
+                  className="absolute inset-x-0 bottom-0 z-30 flex h-[58%] flex-col overflow-hidden rounded-t-card border-t border-surface-border bg-surface shadow-raised sm:inset-x-auto sm:inset-y-0 sm:right-0 sm:h-auto sm:w-[400px] sm:max-w-[92vw] sm:rounded-none sm:border-t-0 sm:border-l"
+                >
+                  <FeatureInspector
+                    mission={mission}
+                    node={selectedNode}
+                    tree={tree}
+                    fileIndex={fileIndex}
+                    relationIndex={relationIndex}
+                    truth={truthData}
+                    wideAt="lg"
+                    overlay
+                    onSelectNode={handleJumpToNode}
+                    onOpenSession={onOpenSession}
+                    onClose={() => setSelectedNodeId(null)}
+                  />
+                </div>
+              ) : null
+            }
+          />
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
