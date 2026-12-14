@@ -1,5 +1,4 @@
-//! `GET /ipc/v1/events` NDJSON upstream stream and direct UDS `GET /api/stream`
-//! SSE fallback (`docs/spawn-ipc-v1.md` §3.4).
+//! `GET /ipc/v1/events` NDJSON upstream stream and UDS `GET /api/stream` SSE fallback.
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -22,7 +21,6 @@ use crate::serve::stream::{
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const POLL_WAIT: Duration = Duration::from_millis(500);
-const DEFAULT_TAIL: usize = 0;
 
 struct EventTimedWriter {
     chunks: SyncSender<Vec<u8>>,
@@ -65,6 +63,18 @@ impl EventTimedWriter {
         self.emit_raw(&bytes)
     }
 
+    fn emit_or_resync(&mut self, line: &str, after_id: Option<u64>) -> bool {
+        match self.emit_line(line) {
+            Ok(()) => true,
+            Err(err) => {
+                if matches!(err, EmitError::SlowConsumer | EmitError::Oversize) {
+                    let _ = self.emit_line(&resync_line("slow_consumer", after_id, None, None));
+                }
+                false
+            }
+        }
+    }
+
     fn emit_raw(&mut self, bytes: &[u8]) -> Result<(), EmitError> {
         match self.chunks.try_send(bytes.to_vec()) {
             Ok(()) => {}
@@ -94,20 +104,9 @@ enum StartCursor {
     Tail(usize),
 }
 
-fn parse_query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
-    query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .find_map(|pair| match pair.split_once('=') {
-            Some((k, v)) if k == name => Some(v),
-            _ => None,
-        })
-}
-
 fn parse_events_query(query: &str) -> Result<StartCursor, String> {
-    let after = parse_query_param(query, "after");
-    let tail = parse_query_param(query, "tail");
-    let after_ts = parse_query_param(query, "after_ts");
+    let after = crate::serve::parameter(query, "after");
+    let tail = crate::serve::parameter(query, "tail");
     if after.is_some() && tail.is_some() {
         return Err("specify either after or tail, not both".to_string());
     }
@@ -115,14 +114,12 @@ fn parse_events_query(query: &str) -> Result<StartCursor, String> {
         let id = after_raw
             .parse::<u64>()
             .map_err(|_| format!("invalid after cursor {after_raw:?}"))?;
-        let ts_ms = match after_ts {
-            Some(ts_raw) => Some(
-                ts_raw
-                    .parse::<i64>()
-                    .map_err(|_| format!("invalid after_ts cursor {ts_raw:?}"))?,
-            ),
-            None => None,
-        };
+        let ts_ms = crate::serve::parameter(query, "after_ts")
+            .map(|raw| {
+                raw.parse::<i64>()
+                    .map_err(|_| format!("invalid after_ts cursor {raw:?}"))
+            })
+            .transpose()?;
         return Ok(StartCursor::After { id, ts_ms });
     }
     if let Some(tail_raw) = tail {
@@ -134,7 +131,6 @@ fn parse_events_query(query: &str) -> Result<StartCursor, String> {
         }
         return Ok(StartCursor::Tail(count));
     }
-    let _ = DEFAULT_TAIL;
     Ok(StartCursor::Live)
 }
 
@@ -153,15 +149,10 @@ pub(super) fn latest_cursor(store: &PostgresStore) -> Result<(u64, i64), StoreEr
 
 fn event_line(entry: &LogEntry) -> String {
     json!({
-        "type": "event",
-        "id": entry.position.0,
-        "agent_id": entry.agent_id,
-        "session_id": entry.session_id,
-        "execution_id": entry.execution_id,
-        "source": entry.source,
-        "event_name": entry.event_name,
-        "detail": entry.detail,
-        "recorded_at_ms": entry.recorded_at.0,
+        "type": "event", "id": entry.position.0, "agent_id": entry.agent_id,
+        "session_id": entry.session_id, "execution_id": entry.execution_id,
+        "source": entry.source, "event_name": entry.event_name,
+        "detail": entry.detail, "recorded_at_ms": entry.recorded_at.0,
     })
     .to_string()
 }
@@ -173,13 +164,24 @@ fn resync_line(
     recorded_at_ms: Option<i64>,
 ) -> String {
     json!({
-        "type": "resync",
-        "reason": reason,
-        "after_id": after_id,
-        "latest_id": latest_id,
-        "recorded_at_ms": recorded_at_ms,
+        "type": "resync", "reason": reason, "after_id": after_id,
+        "latest_id": latest_id, "recorded_at_ms": recorded_at_ms,
     })
     .to_string()
+}
+
+fn append_entries(
+    entries: &[LogEntry],
+    pending: &mut Vec<String>,
+    cursor_id: &mut u64,
+    cursor_ts: &mut i64,
+) -> usize {
+    for entry in entries {
+        *cursor_id = entry.position.0;
+        *cursor_ts = entry.recorded_at.0;
+        pending.push(event_line(entry));
+    }
+    entries.len()
 }
 
 fn collect_ndjson_catchup(
@@ -188,70 +190,36 @@ fn collect_ndjson_catchup(
     latest_id: u64,
     latest_ts: i64,
 ) -> Result<(Vec<String>, u64, i64, usize), StoreError> {
-    let mut pending_lines = Vec::new();
+    let mut pending = Vec::new();
     let mut cursor_id = latest_id;
     let mut cursor_ts = latest_ts;
-    let mut replayed = 0_usize;
+    let mut replayed = 0;
 
     match start {
-        StartCursor::Live => {}
-        StartCursor::Tail(n) => {
-            if n > 0 && latest_id > 0 {
-                let start_pos = latest_id.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
-                let entries = store.log_after(GlobalPosition(start_pos), n)?;
-                replayed = entries.len();
-                for entry in &entries {
-                    cursor_id = entry.position.0;
-                    cursor_ts = entry.recorded_at.0;
-                    pending_lines.push(event_line(entry));
-                }
-            }
+        StartCursor::Tail(n) if n > 0 && latest_id > 0 => {
+            let start_pos = latest_id.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
+            let entries = store.log_after(GlobalPosition(start_pos), n)?;
+            replayed = append_entries(&entries, &mut pending, &mut cursor_id, &mut cursor_ts);
         }
+        StartCursor::Live | StartCursor::Tail(_) => {}
         StartCursor::After { id, ts_ms } => {
+            let resync = |reason| resync_line(reason, Some(id), Some(latest_id), Some(latest_ts));
             if id > latest_id {
-                pending_lines.push(resync_line(
-                    "cursor_ahead",
-                    Some(id),
-                    Some(latest_id),
-                    Some(latest_ts),
-                ));
-            } else if let Some(asked_ts) = ts_ms
-                && asked_ts > latest_ts
-                && latest_id > 0
-            {
-                pending_lines.push(resync_line(
-                    "stream_reset",
-                    Some(id),
-                    Some(latest_id),
-                    Some(latest_ts),
-                ));
+                pending.push(resync("cursor_ahead"));
+            } else if ts_ms.is_some_and(|asked| asked > latest_ts && latest_id > 0) {
+                pending.push(resync("stream_reset"));
             } else {
                 let entries = store.log_after(GlobalPosition(id), REPLAY_MAX + 1)?;
                 if entries.len() > REPLAY_MAX {
-                    pending_lines.push(resync_line(
-                        "behind",
-                        Some(id),
-                        Some(latest_id),
-                        Some(latest_ts),
-                    ));
+                    pending.push(resync("behind"));
                 } else {
-                    replayed = entries.len();
-                    for entry in &entries {
-                        cursor_id = entry.position.0;
-                        cursor_ts = entry.recorded_at.0;
-                        pending_lines.push(event_line(entry));
-                    }
+                    replayed =
+                        append_entries(&entries, &mut pending, &mut cursor_id, &mut cursor_ts);
                 }
             }
         }
     }
-    Ok((pending_lines, cursor_id, cursor_ts, replayed))
-}
-
-fn emit_stream_err(writer: &mut EventTimedWriter, err: EmitError, after_id: Option<u64>) {
-    if matches!(err, EmitError::SlowConsumer | EmitError::Oversize) {
-        let _ = writer.emit_line(&resync_line("slow_consumer", after_id, None, None));
-    }
+    Ok((pending, cursor_id, cursor_ts, replayed))
 }
 
 fn emit_ndjson_live_frame(
@@ -263,10 +231,9 @@ fn emit_ndjson_live_frame(
     if frame.event == "resync" {
         if let Ok(data) = serde_json::from_str::<Value>(&frame.data) {
             let reason = data["reason"].as_str().unwrap_or("stream_reset");
-            let after_id = data["after_event_id"].as_u64();
             let latest_id = data["latest_event_id"].as_u64();
-            if let Err(err) = writer.emit_line(&resync_line(reason, after_id, latest_id, None)) {
-                emit_stream_err(writer, err, Some(*cursor_id));
+            let line = resync_line(reason, data["after_event_id"].as_u64(), latest_id, None);
+            if !writer.emit_or_resync(&line, Some(*cursor_id)) {
                 return false;
             }
             if let Some(latest_id) = latest_id {
@@ -275,10 +242,9 @@ fn emit_ndjson_live_frame(
         }
         return true;
     }
-    let Some(id_i64) = frame.id else {
+    let Some(id) = frame.id.map(|id| u64::try_from(id).unwrap_or(0)) else {
         return true;
     };
-    let id = u64::try_from(id_i64).unwrap_or(0);
     if id <= *cursor_id {
         return true;
     }
@@ -299,8 +265,7 @@ fn emit_ndjson_live_frame(
         return false;
     }
     obj.insert("type".to_string(), Value::String("event".to_string()));
-    if let Err(err) = writer.emit_line(&Value::Object(obj).to_string()) {
-        emit_stream_err(writer, err, Some(*cursor_id));
+    if !writer.emit_or_resync(&Value::Object(obj).to_string(), Some(*cursor_id)) {
         return false;
     }
     *cursor_id = id;
@@ -308,8 +273,29 @@ fn emit_ndjson_live_frame(
     true
 }
 
-/// Serve `GET /ipc/v1/events` as NDJSON over UDS via the shared `events_hub`
-/// (`EVENTS_POOL`), holding a `READS_POOL` connection only for transient catch-up.
+fn open_stream<T>(
+    mut stream: UnixStream,
+    state: &Arc<IpcState>,
+    head: &str,
+    catch_up: impl FnMut(&PostgresStore) -> Result<(T, i64), StoreError>,
+) -> Option<(EventTimedWriter, Subscription, T)> {
+    let live = state.pools.events_hub.subscribe();
+    state.pools.ensure_stream_listener();
+    let (data, floor) = match super::with_read(&state.pools.reader, catch_up) {
+        Ok(caught) => caught,
+        Err((status, msg)) => {
+            let code = if status == 503 { "busy" } else { "internal" };
+            let _ = write_json_error(&mut stream, status, code, &msg, true);
+            return None;
+        }
+    };
+    live.floor(floor);
+    if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
+        return None;
+    }
+    Some((EventTimedWriter::new(stream, WRITE_TIMEOUT), live, data))
+}
+
 pub(super) fn serve_ndjson_events(
     mut stream: UnixStream,
     query: &str,
@@ -323,50 +309,32 @@ pub(super) fn serve_ndjson_events(
             return;
         }
     };
-    let live = state.pools.events_hub.subscribe();
-    state.pools.ensure_stream_listener();
-    let (latest_id, latest_ts, pending_lines, mut cursor_id, mut cursor_ts, replayed) =
-        match super::with_read(&state.pools.reader, |reader_conn| {
-            let (latest_id, latest_ts) = latest_cursor(reader_conn)?;
-            let (pending_lines, cursor_id, cursor_ts, replayed) =
-                collect_ndjson_catchup(reader_conn, start, latest_id, latest_ts)?;
-            Ok((
-                latest_id,
-                latest_ts,
-                pending_lines,
-                cursor_id,
-                cursor_ts,
-                replayed,
-            ))
-        }) {
-            Ok(caught) => caught,
-            Err((status, msg)) => {
-                let code = if status == 503 { "busy" } else { "internal" };
-                let _ = write_json_error(&mut stream, status, code, &msg, true);
-                return;
-            }
-        };
-    live.floor(i64::try_from(cursor_id).unwrap_or(i64::MAX));
-
     let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\n\
                 Cache-Control: no-store\r\nConnection: close\r\n\r\n";
-    if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
+    let Some((
+        mut writer,
+        live,
+        (latest_id, latest_ts, pending_lines, mut cursor_id, mut cursor_ts, replayed),
+    )) = open_stream(stream, state, head, |conn| {
+        let (latest_id, latest_ts) = latest_cursor(conn)?;
+        let (pending, cid, cts, replayed) =
+            collect_ndjson_catchup(conn, start, latest_id, latest_ts)?;
+        let floor = i64::try_from(cid).unwrap_or(i64::MAX);
+        Ok(((latest_id, latest_ts, pending, cid, cts, replayed), floor))
+    })
+    else {
         return;
-    }
-    let mut writer = EventTimedWriter::new(stream, WRITE_TIMEOUT);
+    };
     let ready = json!({
-        "type": "ready",
-        "latest_id": latest_id,
-        "recorded_at_ms": latest_ts,
-        "replayed": replayed,
+        "type": "ready", "latest_id": latest_id,
+        "recorded_at_ms": latest_ts, "replayed": replayed,
     })
     .to_string();
     if writer.emit_line(&ready).is_err() {
         return;
     }
     for line in &pending_lines {
-        if let Err(err) = writer.emit_line(line) {
-            emit_stream_err(&mut writer, err, Some(cursor_id));
+        if !writer.emit_or_resync(line, Some(cursor_id)) {
             return;
         }
     }
@@ -385,13 +353,10 @@ pub(super) fn serve_ndjson_events(
             Err(RecvTimeoutError::Timeout) => {
                 if last_hb.elapsed() >= HEARTBEAT_INTERVAL {
                     let hb = json!({
-                        "type": "hb",
-                        "latest_id": cursor_id,
-                        "recorded_at_ms": cursor_ts,
+                        "type": "hb", "latest_id": cursor_id, "recorded_at_ms": cursor_ts,
                     })
                     .to_string();
-                    if let Err(err) = writer.emit_line(&hb) {
-                        emit_stream_err(&mut writer, err, Some(cursor_id));
+                    if !writer.emit_or_resync(&hb, Some(cursor_id)) {
                         return;
                     }
                     last_hb = Instant::now();
@@ -426,13 +391,13 @@ fn stream_sse_live(
                 last_hb = Instant::now();
             }
             Err(RecvTimeoutError::Timeout) => {
-                let frame_bytes = if last_hb.elapsed() >= HEARTBEAT_INTERVAL {
+                let bytes = if last_hb.elapsed() >= HEARTBEAT_INTERVAL {
                     last_hb = Instant::now();
                     b": keepalive\n\n".as_slice()
                 } else {
                     PROBE_FRAME.as_bytes()
                 };
-                if writer.emit_raw(frame_bytes).is_err() {
+                if writer.emit_raw(bytes).is_err() {
                     return;
                 }
             }
@@ -446,14 +411,9 @@ fn stream_sse_live(
             }
         }
     }
-    // The core drains (SIGTERM, its stop flag): the page comes back to the
-    // next core in a quarter second, and its `Last-Event-ID` replays from
-    // `sent`.
     let _ = writer.emit_raw(crate::serve::stream::restart(sent).as_bytes());
 }
 
-/// Serve `GET /api/stream` over UDS via the shared `events_hub` (`EVENTS_POOL`),
-/// borrowing `READS_POOL` strictly for transient catch-up before streaming.
 pub(super) fn serve_api_sse(
     mut stream: UnixStream,
     query: &str,
@@ -468,26 +428,14 @@ pub(super) fn serve_api_sse(
             return;
         }
     };
-    let live = state.pools.events_hub.subscribe();
-    state.pools.ensure_stream_listener();
-    let (first, sent) = match super::with_read(&state.pools.reader, |reader_conn| {
-        crate::serve::stream::catch_up_store(reader_conn, wanted)
-    }) {
-        Ok(caught) => caught,
-        Err((status, msg)) => {
-            let code = if status == 503 { "busy" } else { "internal" };
-            let _ = write_json_error(&mut stream, status, code, &msg, true);
-            return;
-        }
-    };
-    live.floor(sent);
-
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
                 Cache-Control: no-cache, no-store\r\nConnection: close\r\n\r\nretry: 3000\n\n";
-    if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
+    let Some((mut writer, live, (first, sent))) = open_stream(stream, state, head, |conn| {
+        let (first, sent) = crate::serve::stream::catch_up_store(conn, wanted)?;
+        Ok(((first, sent), sent))
+    }) else {
         return;
-    }
-    let mut writer = EventTimedWriter::new(stream, WRITE_TIMEOUT);
+    };
     for frame in &first {
         if writer.emit_raw(frame.render().as_bytes()).is_err() {
             return;

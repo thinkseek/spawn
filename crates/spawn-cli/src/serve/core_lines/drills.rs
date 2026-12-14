@@ -1,53 +1,4 @@
-//! The recoverability north star (objective 093): the critical resources
-//! whose restore drill passed in the last 7 days, with the age of the
-//! newest session backup and of the oldest passed drill.
-//!
-//! Which resources count is the recovery table's (sync/recovery.md), so the
-//! rows live in the Core lines file beside the ranges, read at every
-//! request:
-//!
-//! ```text
-//! "recoverability": {
-//!   "drills": [{"name", "record"?: <type>, "unit"?: <name>.service}],
-//!   "session_backup_status"?: <path>
-//! }
-//! ```
-//!
-//! A row with `record` passed at the newest control record of that type
-//! with `ok` true (the database drill's `backup.verified`, backup.rs
-//! `record_verified`); its newest drill (`last`, objective 105) is the
-//! newest record of that type whatever its `ok`, both read in one statement
-//! (`drill_of_type`). A row with `unit` is read without root through
-//! `$SPAWN_SYSTEMCTL show -p
-//! LoadState,Result,ExecMainStatus,ExecMainExitTimestamp --timestamp=unix --
-//! <unit>` (default `systemctl`), its arguments as argv
-//! and no shell, each call bounded ([`UNIT_LIMIT`]; one that runs over is no
-//! pass) and its duration logged: it passed when `Result` is `success` and
-//! `ExecMainStatus` 0, at its exit timestamp, and the same output gives its
-//! newest run (`last`: not ok, with "Result=<Result>,
-//! ExecMainStatus=<status>", otherwise). A reading is kept for
-//! [`UNIT_KEPT_MS`]. The system manager is asked first; when it does not
-//! know the unit (`LoadState=not-found`, where it also answers
-//! `Result=success`, `ExecMainStatus=0` and no exit: no pass), the user
-//! manager is asked once (`--user show ...`, the same bound, logged, kept
-//! the same), since a drill can be a `--user` unit (objective 231: the
-//! controllers' drill, installed in ~/.config/systemd/user, read as never
-//! passed). A unit the user manager knew is remembered as the user's
-//! ([`USER_UNITS`]) and asked of it first from then on, so the system
-//! manager's "not found" is not asked (and logged) again on every reading;
-//! once the user manager no longer knows it, it is forgotten and the system
-//! manager asked again. A unit both managers know is the system manager's, and so is
-//! an answer with no `LoadState` line (a stand-in, an older systemd); a
-//! system call that fails is no reading, never asked again. A unit name other than
-//! `[A-Za-z0-9][A-Za-z0-9@._-]*.service` is never run ([`unit_allowed`]) and
-//! the log names it as refused: systemctl reads a leading `-` as an option
-//! (`-H<host>` is an SSH connection to that host), and a `.timer` has no
-//! `ExecMain*` result, so it could never pass. A row with neither has no
-//! drill. The north star is out of the rows (objective 181,
-//! [`out_of_rows`]). The session backups' status file (`at`, epoch seconds) gives the
-//! newest backup's age.
-//!
-//! Monitoring only: no gate, integrator or deploy step reads any of it.
+//! Recoverability north star: restore drills and backup age readings.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
@@ -60,37 +11,25 @@ use serde_json::{Value, json};
 use spawn_core::control::{ControlRecord, ControllersDrillOutcome, DrillOutcome};
 
 use super::Figure;
+use crate::serve::lock;
 
-/// How long one `systemctl show` may run before it counts as no pass.
 pub(super) const UNIT_LIMIT: Duration = Duration::from_secs(3);
-
-/// How long a unit's reading is kept, so a Home poll does not call
-/// systemctl again at every request.
 const UNIT_KEPT_MS: i64 = 60_000;
-
-/// The window of the north star: 7 days.
 const WEEK_MS: i64 = 7 * 86_400_000;
 
-/// Where a row's drill reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Source {
-    /// The newest control record of this type with `ok` true.
     Record(String),
-    /// A systemd unit's last run.
     Unit(String),
-    /// No drill.
     None,
 }
 
-/// One row of the recovery table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Drill {
     pub(super) name: String,
     pub(super) source: Source,
 }
 
-/// The file's `recoverability`: whether it names one, its rows, in order,
-/// and the session backups' status file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Config {
     pub(super) present: bool,
@@ -98,11 +37,8 @@ pub(super) struct Config {
     pub(super) status: Option<PathBuf>,
 }
 
-/// The `recoverability` of the Core lines file's `text` (`None`: no file).
-/// A file that is not JSON, or without the object, gives no rows; a row
-/// without a name is passed over.
 pub(super) fn config(text: Option<&str>) -> Config {
-    let Some(value) = text.and_then(|text| serde_json::from_str::<Value>(text).ok()) else {
+    let Some(value) = text.and_then(|t| serde_json::from_str::<Value>(t).ok()) else {
         return Config::default();
     };
     let section = &value["recoverability"];
@@ -136,55 +72,22 @@ pub(super) fn config(text: Option<&str>) -> Config {
     }
 }
 
-/// Whether systemctl may be asked about `unit`: a letter or digit first
-/// (never `-`, which systemctl reads as an option), then letters, digits
-/// and `@._-`, ending in `.service` (a timer has no `ExecMain*` result).
 pub(super) fn unit_allowed(unit: &str) -> bool {
     let Some(stem) = unit.strip_suffix(".service") else {
         return false;
     };
     let mut chars = stem.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphanumeric())
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-'))
 }
 
-/// The last pass in `systemctl show`'s output: `Result=success`,
-/// `ExecMainStatus=0` and `ExecMainExitTimestamp=@<epoch seconds>`, in ms;
-/// `None` otherwise (a failure, or a unit that has not run).
-pub(super) fn parse_show(text: &str) -> Option<i64> {
-    let mut properties = BTreeMap::new();
-    for line in text.lines() {
-        if let Some((key, value)) = line.split_once('=') {
-            properties.insert(key.trim(), value.trim());
-        }
-    }
-    if properties.get("Result") != Some(&"success")
-        || properties.get("ExecMainStatus") != Some(&"0")
-    {
-        return None;
-    }
-    let seconds: i64 = properties
-        .get("ExecMainExitTimestamp")?
-        .trim_start_matches('@')
-        .parse()
-        .ok()?;
-    (seconds > 0).then(|| seconds.saturating_mul(1000))
-}
-
-/// A row's newest drill, whatever it gave (objective 105).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Last {
-    /// When it ended; `None` when that is not known (a unit's run with no
-    /// exit timestamp).
     pub(super) at_ms: Option<i64>,
     pub(super) ok: bool,
-    /// "" when it passed.
     pub(super) reason: String,
 }
 
-/// What a row's drill gave: its last pass and its newest drill.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Reading {
     pub(super) passed_at_ms: Option<i64>,
@@ -192,34 +95,31 @@ pub(super) struct Reading {
 }
 
 impl Reading {
-    /// Counted by the north star at `since`: a pass at or after it, and a
-    /// newest drill that did not fail.
     fn counts(&self, since: i64) -> bool {
         self.passed_at_ms.is_some_and(|at| at >= since)
             && self.last.as_ref().is_none_or(|last| last.ok)
     }
 }
 
-/// The newest run in `systemctl show`'s output: ok exactly when `Result`
-/// is `success` and `ExecMainStatus` 0, at its `ExecMainExitTimestamp`
-/// (`None` without one), its reason "Result=<Result>,
-/// ExecMainStatus=<status>" when not ok. `None` for a unit that has not
-/// run: no `Result`, or a success with no exit timestamp (what systemd
-/// shows for a unit never started).
+pub(super) fn parse_show(text: &str) -> Option<i64> {
+    parse_last(text)
+        .filter(|last| last.ok)
+        .and_then(|last| last.at_ms)
+}
+
 pub(super) fn parse_last(text: &str) -> Option<Last> {
-    let mut properties = BTreeMap::new();
-    for line in text.lines() {
-        if let Some((key, value)) = line.split_once('=') {
-            properties.insert(key.trim(), value.trim());
-        }
-    }
+    let properties: BTreeMap<&str, &str> = text
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect();
     let result = *properties.get("Result")?;
     let status = properties.get("ExecMainStatus").copied().unwrap_or("");
     let at_ms = properties
         .get("ExecMainExitTimestamp")
         .and_then(|at| at.trim_start_matches('@').parse::<i64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .map(|seconds| seconds.saturating_mul(1000));
+        .filter(|s| *s > 0)
+        .map(|s| s.saturating_mul(1000));
     let ok = result == "success" && status == "0";
     if ok && at_ms.is_none() {
         return None;
@@ -235,11 +135,6 @@ pub(super) fn parse_last(text: &str) -> Option<Last> {
     })
 }
 
-/// A record type's reading from [`spawn_postgres::PostgresStore::drill_of_type`]'s
-/// `{at_ms, record, passed_at_ms}`: the newest record's verdict. A restore
-/// drill's (`backup.drilled.*`) is its [`DrillOutcome`] ([`drill_verdict`]);
-/// any other type's (the database drill's `backup.verified`) is ok exactly
-/// when its `ok` is JSON true, its reason its `reason` when a string, else "".
 pub(super) fn record_reading(answer: Option<&Value>) -> Reading {
     let Some(answer) = answer else {
         return Reading::default();
@@ -261,11 +156,6 @@ pub(super) fn record_reading(answer: Option<&Value>) -> Reading {
     }
 }
 
-/// A restore drill record's verdict, read through its closed outcome: ok
-/// with reason "" when it passed, its reason when it failed (a controllers
-/// run that could not restore the backup failed with its reason). A drill
-/// record no writer could have written (one `spawn_backup_record` refuses)
-/// is no pass, and says why. `None` for a record of another type.
 fn drill_verdict(record: &Value) -> Option<(bool, String)> {
     if !record["type"].as_str()?.starts_with("backup.drilled.") {
         return None;
@@ -295,12 +185,6 @@ fn drill_verdict(record: &Value) -> Option<(bool, String)> {
     })
 }
 
-/// `<program> [--user] show -p
-/// LoadState,Result,ExecMainStatus,ExecMainExitTimestamp --timestamp=unix --
-/// <unit>`, as argv, no stdin, its output read: the system manager's, or
-/// the user manager's with `user` (objective 231). `Err` when it could not
-/// start, ran over `limit` (killed, with what it started) or failed. A name
-/// [`unit_allowed`] refuses is never run.
 pub(super) fn show(
     program: &str,
     unit: &str,
@@ -328,11 +212,6 @@ pub(super) fn show(
         .process_group(0)
         .spawn()
         .map_err(|error| format!("{program}: {error}"))?;
-    // The output is read on a thread of its own, so a child that fills its
-    // pipe cannot hold this one past its limit. Its text comes back on a
-    // channel: one deadline bounds both the child's exit and the end of its
-    // output (cc-astra A25), since a process the child started can hold the
-    // pipe open after the child itself has exited.
     let mut stdout = child.stdout.take();
     let (send, output) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
@@ -364,8 +243,6 @@ pub(super) fn show(
         }
     };
     let Ok(text) = output.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
-        // What it started still holds the pipe: its group is killed and the
-        // reader is left to end with the pipe, never joined here.
         kill_group();
         return Err(format!(
             "its output did not end within {} ms (a process it started holds it)",
@@ -380,140 +257,91 @@ pub(super) fn show(
     }
 }
 
-/// The units' readings kept: `(read at, reading)` by unit.
 static UNITS: Mutex<BTreeMap<String, (i64, Reading)>> = Mutex::new(BTreeMap::new());
-
-/// Held across a unit's cache check, call and keeping: a reading that runs
-/// beside another (serve's warm reading and the first request) waits for
-/// its call and takes what it kept, so each unit is asked once.
 static SHOWING: Mutex<()> = Mutex::new(());
-
-/// The units the user manager knew when the system manager did not, by
-/// `(program, unit)`: asked of the user manager first ([`read_unit`]).
 static USER_UNITS: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
-
-/// The refused names already in the log: each is named once.
 static REFUSED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-/// A unit's last pass and last run at `now_ms`, from one `systemctl show`,
-/// kept for [`UNIT_KEPT_MS`] (one call at a time, [`SHOWING`]); each call
-/// is logged with its duration. A
-/// refused name is logged (once) and not run.
 fn unit_reading(unit: &str, now_ms: i64) -> Reading {
     if !unit_allowed(unit) {
-        let mut refused = REFUSED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if refused.insert(unit.to_string()) {
+        if lock(&REFUSED).insert(unit.to_string()) {
             eprintln!(
                 "core-lines: drill unit {unit:?} refused: not [A-Za-z0-9][A-Za-z0-9@._-]*.service"
             );
         }
         return Reading::default();
     }
-    let _showing = SHOWING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((at, reading)) = UNITS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(unit)
-        .cloned()
+    let _showing = lock(&SHOWING);
+    if let Some((at, reading)) = lock(&UNITS).get(unit).cloned()
         && now_ms.saturating_sub(at) < UNIT_KEPT_MS
     {
         return reading;
     }
     let program = crate::env_value("SPAWN_SYSTEMCTL").unwrap_or_else(|| "systemctl".to_string());
     let reading = read_unit(&program, unit, UNIT_LIMIT);
-    UNITS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(unit.to_string(), (now_ms, reading.clone()));
+    lock(&UNITS).insert(unit.to_string(), (now_ms, reading.clone()));
     reading
 }
 
-/// Whether a `systemctl show` answer says the manager does not know the
-/// unit: a `LoadState=not-found` line, and no other load state (masked,
-/// error, bad-setting, merged, stub are known units).
 pub(super) fn not_found(text: &str) -> bool {
     text.lines()
         .any(|line| line.trim_end() == "LoadState=not-found")
 }
 
-/// A unit's last pass and last run from `program`, each call logged with
-/// its duration: the system manager's answer, or, when it says the unit is
-/// not found, the user manager's (objective 231), asked once with the same
-/// `limit`. A system call that fails is no reading and is not asked again.
-/// A unit the user manager knew is remembered ([`USER_UNITS`]) and asked of
-/// it first on the next reading, without the system manager's probe; when
-/// the user manager no longer knows it, it is forgotten and the system
-/// manager is asked as above (a unit moved back to the system's).
+fn show_timed(
+    program: &str,
+    unit: &str,
+    user: bool,
+    limit: Duration,
+) -> (Result<String, String>, u128) {
+    let started = Instant::now();
+    (
+        show(program, unit, user, limit),
+        started.elapsed().as_millis(),
+    )
+}
+
 fn read_unit(program: &str, unit: &str, limit: Duration) -> Reading {
     let key = (program.to_string(), unit.to_string());
-    let user_units = || {
-        USER_UNITS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
-    if user_units().contains(&key) {
-        let started = Instant::now();
-        let shown = show(program, unit, true, limit);
-        let took = started.elapsed().as_millis();
-        match shown {
-            Ok(text) if not_found(&text) => {
-                eprintln!(
-                    "core-lines: {program} --user show {unit}: no longer a user unit ({took} ms); asking the system manager"
-                );
-                user_units().remove(&key);
-            }
-            Ok(text) => {
-                eprintln!("core-lines: {program} --user show {unit}: {took} ms");
-                return unit_of(&text);
-            }
+    let run = |user: bool| {
+        let flag = if user { " --user" } else { "" };
+        let (res, took) = show_timed(program, unit, user, limit);
+        match res {
+            Ok(text) => Some((text, took, flag)),
             Err(why) => {
-                eprintln!("core-lines: {program} --user show {unit}: {why} ({took} ms)");
-                return Reading::default();
+                eprintln!("core-lines: {program}{flag} show {unit}: {why} ({took} ms)");
+                None
             }
-        }
-    }
-    let started = Instant::now();
-    let shown = show(program, unit, false, limit);
-    let took = started.elapsed().as_millis();
-    let text = match shown {
-        Ok(text) if not_found(&text) => {
-            eprintln!(
-                "core-lines: {program} show {unit}: not a system unit ({took} ms); asking the user manager"
-            );
-            let started = Instant::now();
-            let shown = show(program, unit, true, limit);
-            let took = started.elapsed().as_millis();
-            match shown {
-                Ok(text) => {
-                    eprintln!("core-lines: {program} --user show {unit}: {took} ms");
-                    if !not_found(&text) {
-                        user_units().insert(key);
-                    }
-                    text
-                }
-                Err(why) => {
-                    eprintln!("core-lines: {program} --user show {unit}: {why} ({took} ms)");
-                    return Reading::default();
-                }
-            }
-        }
-        Ok(text) => {
-            eprintln!("core-lines: {program} show {unit}: {took} ms");
-            text
-        }
-        Err(why) => {
-            eprintln!("core-lines: {program} show {unit}: {why} ({took} ms)");
-            return Reading::default();
         }
     };
+    let first_user = lock(&USER_UNITS).contains(&key);
+    let Some((text, took, flag)) = run(first_user) else {
+        return Reading::default();
+    };
+    if !not_found(&text) {
+        eprintln!("core-lines: {program}{flag} show {unit}: {took} ms");
+        return unit_of(&text);
+    }
+    let msg = if first_user {
+        lock(&USER_UNITS).remove(&key);
+        "no longer a user unit ({took} ms); asking the system manager"
+    } else {
+        "not a system unit ({took} ms); asking the user manager"
+    };
+    eprintln!(
+        "core-lines: {program}{flag} show {unit}: {}",
+        msg.replace("{took}", &took.to_string())
+    );
+    let Some((text, took, flag)) = run(!first_user) else {
+        return Reading::default();
+    };
+    eprintln!("core-lines: {program}{flag} show {unit}: {took} ms");
+    if !first_user && !not_found(&text) {
+        lock(&USER_UNITS).insert(key);
+    }
     unit_of(&text)
 }
 
-/// A unit's last pass and last run from its `systemctl show` answer.
 fn unit_of(text: &str) -> Reading {
     Reading {
         passed_at_ms: parse_show(text),
@@ -521,9 +349,6 @@ fn unit_of(text: &str) -> Reading {
     }
 }
 
-/// Each row's reading, in order: a record's from `record` (each type read
-/// once however many rows name it), a unit's from `unit` (only for a name
-/// [`unit_allowed`] takes), none without a drill.
 pub(super) fn readings(
     config: &Config,
     mut record: impl FnMut(&str) -> Reading,
@@ -544,9 +369,6 @@ pub(super) fn readings(
         .collect()
 }
 
-/// The answer's `drills`: `{name, source, passed_at_ms, last}` in the
-/// file's order, `source` "record <type>", "unit <name>" or null, `last`
-/// `{at_ms, ok, reason}` or null.
 pub(super) fn drills_json(config: &Config, readings: &[Reading]) -> Value {
     json!(
         config
@@ -564,32 +386,22 @@ pub(super) fn drills_json(config: &Config, readings: &[Reading]) -> Value {
                     |last| json!({"at_ms": last.at_ms, "ok": last.ok, "reason": last.reason}),
                 );
                 json!({
-                    "name": drill.name, "source": source,
-                    "passed_at_ms": reading.passed_at_ms, "last": last,
+                    "name": drill.name,
+                    "source": source,
+                    "passed_at_ms": reading.passed_at_ms,
+                    "last": last,
                 })
             })
             .collect::<Vec<_>>()
     )
 }
 
-/// The status file's `at` (epoch seconds), in ms; `None` without a
-/// readable one.
 pub(super) fn status_at_ms(path: Option<&Path>) -> Option<i64> {
     let text = std::fs::read_to_string(path?).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
-    let seconds = value["at"].as_i64()?;
-    Some(seconds.saturating_mul(1000))
+    Some(value["at"].as_i64()?.saturating_mul(1000))
 }
 
-/// The north star and the two ages at `now_ms`, from the rows' readings
-/// and the status file's moment:
-/// - `recoverability.restores_passed`: the rows whose last pass is within
-///   7 days and whose newest drill did not fail (none, or ok: objective
-///   105); null with no rows;
-/// - `recoverability.session_backup_age`: `now_ms` less the status file's
-///   moment; null without one;
-/// - `recoverability.oldest_drill_age`: `now_ms` less the oldest last pass,
-///   rows that never passed left out; null with none.
 pub(super) fn figures(
     readings: &[Reading],
     status_at_ms: Option<i64>,
@@ -601,12 +413,7 @@ pub(super) fn figures(
     let within = if readings.is_empty() {
         Value::Null
     } else {
-        json!(
-            readings
-                .iter()
-                .filter(|reading| reading.counts(since))
-                .count()
-        )
+        json!(readings.iter().filter(|r| r.counts(since)).count())
     };
     (
         Figure::new(
@@ -626,19 +433,12 @@ pub(super) fn figures(
                 "recoverability.oldest_drill_age",
                 "Age of the oldest passed drill",
                 "ms",
-                age(readings
-                    .iter()
-                    .filter_map(|reading| reading.passed_at_ms)
-                    .min()),
+                age(readings.iter().filter_map(|r| r.passed_at_ms).min()),
             ),
         ],
     )
 }
 
-/// The north star out of the recovery table's rows (objective 181): `of`
-/// the row count and the note "rows: <name>, ..." in the file's order, rows
-/// without a drill among them; neither with no rows. What counts is
-/// [`figures`]'s, unchanged.
 pub(super) fn out_of_rows(star: &mut Figure, config: &Config) {
     if config.drills.is_empty() {
         return;
@@ -649,27 +449,18 @@ pub(super) fn out_of_rows(star: &mut Figure, config: &Config) {
         config
             .drills
             .iter()
-            .map(|drill| drill.name.as_str())
+            .map(|d| d.name.as_str())
             .collect::<Vec<_>>()
             .join(", ")
     ));
 }
 
-/// The drills read now: the north star, the two ages and the answer's
-/// `drills`, from the Core lines file's `text` and the store.
 pub(super) struct Drills {
     pub(super) north_star: Figure,
     pub(super) guardrails: Vec<Figure>,
     pub(super) list: Value,
 }
 
-/// Read the drills of the file's `text` at `now_ms`: a record type's newest
-/// record and last pass from the store in one statement (a failed read is
-/// no reading, and logged), a unit's through systemctl
-/// ([`unit_reading`]). The two ages join the line only when the file
-/// names its recovery table (`recoverability`): without one both would be
-/// null by construction, and objective 087's line stays its four
-/// guardrails. The north star is always there (null with no rows).
 pub(super) fn read(
     store: &spawn_postgres::PostgresStore,
     text: Option<&str>,
@@ -687,7 +478,6 @@ pub(super) fn read(
         },
         |unit| unit_reading(unit, now_ms),
     );
-    // A refused name is named in the log too.
     for drill in &config.drills {
         if let Source::Unit(unit) = &drill.source
             && !unit_allowed(unit)

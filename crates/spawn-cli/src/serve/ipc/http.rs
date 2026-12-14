@@ -1,5 +1,4 @@
-//! Strict HTTP/1.1 framing, limits, and header validation for `spawn-ipc-v1`
-//! (`docs/spawn-ipc-v1.md`).
+//! Strict HTTP/1.1 framing, limits, and header validation for `spawn-ipc-v1`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -15,33 +14,6 @@ const MAX_HEADERS: usize = 64;
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
 
 type ParsedHeaders = (BTreeMap<String, String>, bool, Option<usize>);
-
-struct HeadError {
-    status: u16,
-    code: &'static str,
-    message: String,
-    close: bool,
-}
-
-impl HeadError {
-    fn bad_request(message: impl Into<String>) -> Self {
-        Self {
-            status: 400,
-            code: "bad_request",
-            message: message.into(),
-            close: true,
-        }
-    }
-
-    fn into_outcome(self) -> ReadOutcome {
-        ReadOutcome::Error {
-            status: self.status,
-            code: self.code,
-            message: self.message,
-            close: self.close,
-        }
-    }
-}
 
 pub(super) struct IpcRequest {
     pub(super) method: String,
@@ -70,16 +42,6 @@ pub(super) struct IpcResponse {
 }
 
 impl IpcResponse {
-    pub(super) fn json(status: u16, value: &Value) -> Self {
-        Self {
-            status,
-            content_type: "application/json; charset=utf-8",
-            body: value.to_string().into_bytes(),
-            headers: Vec::new(),
-            close: false,
-        }
-    }
-
     pub(super) fn text(status: u16, content_type: &'static str, body: Vec<u8>) -> Self {
         Self {
             status,
@@ -90,14 +52,16 @@ impl IpcResponse {
         }
     }
 
-    pub(super) fn empty(status: u16) -> Self {
-        Self {
+    pub(super) fn json(status: u16, value: &Value) -> Self {
+        Self::text(
             status,
-            content_type: "application/json; charset=utf-8",
-            body: Vec::new(),
-            headers: Vec::new(),
-            close: false,
-        }
+            "application/json; charset=utf-8",
+            value.to_string().into_bytes(),
+        )
+    }
+
+    pub(super) fn empty(status: u16) -> Self {
+        Self::text(status, "application/json; charset=utf-8", Vec::new())
     }
 
     pub(super) fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
@@ -122,32 +86,27 @@ pub(super) enum ReadOutcome {
     },
 }
 
-fn bad_request(message: impl Into<String>, close: bool) -> ReadOutcome {
+fn read_error(status: u16, code: &'static str, msg: impl Into<String>, close: bool) -> ReadOutcome {
     ReadOutcome::Error {
-        status: 400,
-        code: "bad_request",
-        message: message.into(),
+        status,
+        code,
+        message: msg.into(),
         close,
     }
 }
 
-fn length_required(message: impl Into<String>, close: bool) -> ReadOutcome {
-    ReadOutcome::Error {
-        status: 411,
-        code: "length_required",
-        message: message.into(),
-        close,
-    }
+fn bad_request(msg: impl Into<String>, close: bool) -> ReadOutcome {
+    read_error(400, "bad_request", msg, close)
 }
 
 pub(super) fn write_response(
     stream: &mut UnixStream,
     response: &IpcResponse,
 ) -> std::io::Result<()> {
-    let reason = reason_phrase(response.status);
     let mut head = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Length: {}\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\n",
         response.status,
+        reason_phrase(response.status),
         response.body.len()
     );
     if !response.body.is_empty() || response.status != 304 {
@@ -176,9 +135,10 @@ pub(super) fn write_json_error(
     message: &str,
     close: bool,
 ) -> std::io::Result<()> {
-    let response =
-        IpcResponse::json(status, &json!({ "error": message, "code": code })).with_close(close);
-    write_response(stream, &response)
+    write_response(
+        stream,
+        &IpcResponse::json(status, &json!({ "error": message, "code": code })).with_close(close),
+    )
 }
 
 pub(super) fn reason_phrase(status: u16) -> &'static str {
@@ -200,35 +160,28 @@ pub(super) fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
+fn invalid_data(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+}
+
 fn read_crlf_line(
     reader: &mut BufReader<UnixStream>,
     max_len: usize,
 ) -> std::io::Result<Option<String>> {
     let mut raw = Vec::new();
-    let n = reader.read_until(b'\n', &mut raw)?;
-    if n == 0 {
+    if reader.read_until(b'\n', &mut raw)? == 0 {
         return Ok(None);
     }
     if raw.len() > max_len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "line exceeds limit",
-        ));
+        return Err(invalid_data("line exceeds limit"));
     }
-    let Some(stripped) = raw.strip_suffix(b"\r\n") else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "missing CRLF line ending",
-        ));
-    };
+    let stripped = raw
+        .strip_suffix(b"\r\n")
+        .ok_or_else(|| invalid_data("missing CRLF line ending"))?;
     if stripped.contains(&b'\r') || stripped.contains(&b'\n') || stripped.contains(&0) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "control byte in HTTP head",
-        ));
+        return Err(invalid_data("control byte in HTTP head"));
     }
-    let text = std::str::from_utf8(stripped)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 HTTP head"))?;
+    let text = std::str::from_utf8(stripped).map_err(|_| invalid_data("non-utf8 HTTP head"))?;
     Ok(Some(text.to_string()))
 }
 
@@ -250,6 +203,29 @@ fn max_body_bytes_for_path(path: &str) -> usize {
     } else {
         MAX_IPC_BODY_BYTES
     }
+}
+
+fn resolve_idempotency_key(
+    method: &str,
+    headers: &BTreeMap<String, String>,
+    body: &[u8],
+) -> Result<Option<String>, String> {
+    if matches!(method, "GET" | "HEAD") {
+        return Ok(None);
+    }
+    let raw_key = headers
+        .get("idempotency-key")
+        .ok_or_else(|| "Idempotency-Key header is mandatory on non-GET requests".to_string())?;
+    let key = validate_idempotency_key(raw_key)?;
+    if !body.is_empty()
+        && body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{')
+        && let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body)
+        && let Some(Value::String(body_key)) = obj.get("key")
+        && body_key != &key
+    {
+        return Err("Idempotency-Key header differs from JSON body key".to_string());
+    }
+    Ok(Some(key))
 }
 
 pub(super) fn read_request(reader: &mut BufReader<UnixStream>) -> ReadOutcome {
@@ -276,74 +252,57 @@ pub(super) fn read_request(reader: &mut BufReader<UnixStream>) -> ReadOutcome {
     else {
         return bad_request("malformed HTTP/1.1 request line", true);
     };
-    if version != "HTTP/1.1" || target.is_empty() || !target.starts_with('/') {
+    if version != "HTTP/1.1" || !target.starts_with('/') {
         return bad_request(
             "only HTTP/1.1 requests with origin-form targets are accepted",
             true,
         );
     }
-
     let (raw_headers, has_te, content_length) = match read_headers(reader) {
         Ok(parsed) => parsed,
-        Err(err) => return err.into_outcome(),
+        Err(msg) => return bad_request(msg, true),
     };
     if has_te {
-        return length_required(
+        return read_error(
+            411,
+            "length_required",
             "Transfer-Encoding is forbidden on spawn-ipc-v1; send Content-Length",
             true,
         );
     }
     if !matches!(method, "GET" | "HEAD") && content_length.is_none() {
-        return length_required("Content-Length is mandatory on non-GET IPC requests", true);
+        return read_error(
+            411,
+            "length_required",
+            "Content-Length is mandatory on non-GET IPC requests",
+            true,
+        );
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let body_len = content_length.unwrap_or(0);
     let max_body = max_body_bytes_for_path(path);
     if body_len > max_body {
-        return ReadOutcome::Error {
-            status: 413,
-            code: "payload_too_large",
-            message: format!("request body {body_len} exceeds limit ({max_body})"),
-            close: true,
-        };
+        return read_error(
+            413,
+            "payload_too_large",
+            format!("request body {body_len} exceeds limit ({max_body})"),
+            true,
+        );
     }
-
     let mut body = vec![0_u8; body_len];
     if body_len > 0
         && let Err(err) = reader.read_exact(&mut body)
     {
         return bad_request(format!("incomplete request body: {err}"), true);
     }
-
-    let idempotency_key = if matches!(method, "GET" | "HEAD") {
-        None
-    } else {
-        let Some(raw_key) = raw_headers.get("idempotency-key") else {
-            return bad_request(
-                "Idempotency-Key header is mandatory on non-GET requests",
-                false,
-            );
-        };
-        let key = match validate_idempotency_key(raw_key) {
-            Ok(key) => key,
-            Err(why) => return bad_request(why, false),
-        };
-        if !body.is_empty()
-            && body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{')
-            && let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&body)
-            && let Some(Value::String(body_key)) = obj.get("key")
-            && body_key != &key
-        {
-            return bad_request("Idempotency-Key header differs from JSON body key", false);
-        }
-        Some(key)
+    let idempotency_key = match resolve_idempotency_key(method, &raw_headers, &body) {
+        Ok(key) => key,
+        Err(why) => return bad_request(why, false),
     };
-
     let close = raw_headers.get("connection").is_some_and(|v| {
         v.split(',')
             .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
     });
-
     ReadOutcome::Request(IpcRequest {
         method: method.to_string(),
         path: path.to_string(),
@@ -355,23 +314,23 @@ pub(super) fn read_request(reader: &mut BufReader<UnixStream>) -> ReadOutcome {
     })
 }
 
-fn read_headers(reader: &mut BufReader<UnixStream>) -> Result<ParsedHeaders, HeadError> {
+fn read_headers(reader: &mut BufReader<UnixStream>) -> Result<ParsedHeaders, String> {
     let mut headers = BTreeMap::new();
     let mut has_te = false;
     let mut content_length = None;
     for _ in 0..MAX_HEADERS {
         let line = read_crlf_line(reader, MAX_HEADER_LINE_BYTES)
-            .map_err(|err| HeadError::bad_request(format!("malformed header: {err}")))?
-            .ok_or_else(|| HeadError::bad_request("unexpected EOF in headers"))?;
+            .map_err(|err| format!("malformed header: {err}"))?
+            .ok_or_else(|| "unexpected EOF in headers".to_string())?;
         if line.is_empty() {
             return Ok((headers, has_te, content_length));
         }
         let Some((name, value)) = line.split_once(':') else {
-            return Err(HeadError::bad_request("header missing colon"));
+            return Err("header missing colon".to_string());
         };
         let lower = name.trim_end().to_ascii_lowercase();
         if lower.is_empty() || lower.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
-            return Err(HeadError::bad_request("invalid header name"));
+            return Err("invalid header name".to_string());
         }
         let val = value.trim().to_string();
         if lower == "transfer-encoding" {
@@ -381,14 +340,12 @@ fn read_headers(reader: &mut BufReader<UnixStream>) -> Result<ParsedHeaders, Hea
                 || val.is_empty()
                 || !val.bytes().all(|b| b.is_ascii_digit())
             {
-                return Err(HeadError::bad_request(
-                    "invalid or duplicate Content-Length",
-                ));
+                return Err("invalid or duplicate Content-Length".to_string());
             }
-            let parsed = val
-                .parse::<usize>()
-                .map_err(|_| HeadError::bad_request("Content-Length overflow"))?;
-            content_length = Some(parsed);
+            content_length = Some(
+                val.parse::<usize>()
+                    .map_err(|_| "Content-Length overflow".to_string())?,
+            );
         }
         headers
             .entry(lower)
@@ -398,5 +355,5 @@ fn read_headers(reader: &mut BufReader<UnixStream>) -> Result<ParsedHeaders, Hea
             })
             .or_insert(val);
     }
-    Err(HeadError::bad_request("too many headers"))
+    Err("too many headers".to_string())
 }

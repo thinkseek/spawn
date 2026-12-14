@@ -1,14 +1,4 @@
 //! `run`, the command an engine's terminal starts.
-//!
-//! The pane holds no database login: the runner writes what the Bridge
-//! cannot see for itself, the exit status, to a file the Bridge reads.
-//! Claude Code's own transcript and screen tell the Bridge the rest.
-//!
-//! A program the OS killed has no exit status. The runner records the
-//! signal that killed it beside the status (`<SPAWN_EXIT_FILE>.signal`,
-//! `9` for a SIGKILL), leaving the status file empty as before: the
-//! Bridge's `execution.ended` then names the signal, and a killed engine
-//! is no longer indistinguishable from one that exited 0.
 
 use std::process::Command;
 
@@ -23,18 +13,19 @@ pub(crate) const USAGE: &str = "usage: spawn run -- <program> [<argument>...]\n 
                                 SPAWN_EXIT_FILE and forwards its exit code; Spawn configures this,\n       \
                                 you do not call it)";
 
-/// `spawn run -- <program> [args]`: start the engine, write its exit status
-/// to `SPAWN_EXIT_FILE` (and the signal that killed it to
-/// `SPAWN_EXIT_FILE.signal`), and forward its exit code. The engine's
-/// output goes to the pane untouched.
 pub(crate) fn run(rest: &[String]) -> Result<i32, String> {
     run_to(rest, env_value("SPAWN_EXIT_FILE").as_deref())
 }
 
-/// [`run`], with the exit file named rather than read from the environment
-/// (the test of a signal death needs no process-wide variable).
+fn write_atomic(path: &str, body: &str) {
+    let partial = format!("{path}.partial");
+    if std::fs::write(&partial, body).is_ok() {
+        let _ = std::fs::rename(&partial, path);
+    }
+}
+
 fn run_to(rest: &[String], exit_file: Option<&str>) -> Result<i32, String> {
-    let words: &[String] = match rest.split_first() {
+    let words = match rest.split_first() {
         Some((first, tail)) if first == "--" => tail,
         Some(_) => rest,
         None => return Err("run needs a program after --".to_string()),
@@ -42,33 +33,22 @@ fn run_to(rest: &[String], exit_file: Option<&str>) -> Result<i32, String> {
     let (program, arguments) = words
         .split_first()
         .ok_or_else(|| "run needs a program after --".to_string())?;
-    let mut child = Command::new(program)
+    let status = Command::new(program)
         .args(arguments)
         .spawn()
-        .map_err(|error| format!("start {program}: {error}"))?;
-    let status = child.wait().map_err(|error| error.to_string())?;
+        .map_err(|e| format!("start {program}: {e}"))?
+        .wait()
+        .map_err(|e| e.to_string())?;
     let code = status.code();
     if let Some(path) = exit_file {
-        // Written whole, then renamed, so the Bridge never reads half a code.
-        let text = code.map_or_else(String::new, |code| code.to_string());
-        let partial = format!("{path}.partial");
-        if let Some(parent) = std::path::Path::new(&path).parent() {
+        if let Some(parent) = std::path::Path::new(path).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if std::fs::write(&partial, text).is_ok() {
-            let _ = std::fs::rename(&partial, path);
-        }
-        // The signal comes from the same wait, and only when there is one:
-        // an exit with a code leaves no signal file, and a stale one from
-        // an earlier run of the same path is removed first.
+        let text = code.map_or_else(String::new, |c| c.to_string());
+        write_atomic(path, &text);
         let signal_path = format!("{path}.signal");
         match status.signal() {
-            Some(signal) => {
-                let partial = format!("{signal_path}.partial");
-                if std::fs::write(&partial, signal.to_string()).is_ok() {
-                    let _ = std::fs::rename(&partial, &signal_path);
-                }
-            }
+            Some(sig) => write_atomic(&signal_path, &sig.to_string()),
             None => {
                 let _ = std::fs::remove_file(&signal_path);
             }

@@ -57,6 +57,10 @@ fn edge(kind: ProvEdgeKind, dst: &str) -> ProvEdgeInput {
     }
 }
 
+fn rec(s: &PostgresStore, c: &ProvChangeInput, en: &[ProvEntryInput], ed: &[ProvEdgeInput]) -> i64 {
+    s.record_change(c, en, ed).unwrap()
+}
+
 fn db_msg(err: &postgres::Error) -> String {
     err.as_db_error()
         .map_or_else(|| err.to_string(), |db| db.message().to_string())
@@ -72,15 +76,13 @@ fn count(client: &mut Client, table: &str) -> i64 {
 #[test]
 fn provenance_schema_rbac_and_append_only_immutability() {
     let (store, schema) = store("prov_rbac_immut");
-    let id = store
-        .record_change(
-            &change("c-1", 1, "a", 1_000),
-            &[entry("src/a.rs", "ba")],
-            &[edge(ProvEdgeKind::Used, "x")],
-        )
-        .unwrap();
+    let id = rec(
+        &store,
+        &change("c-1", 1, "a", 1_000),
+        &[entry("src/a.rs", "ba")],
+        &[edge(ProvEdgeKind::Used, "x")],
+    );
 
-    // Re-migrate + refold preserve rows and triggers.
     assert!(migrate_warnings(&schema).is_empty());
     store.migrate().unwrap();
     let mut client = admin(&schema);
@@ -90,10 +92,12 @@ fn provenance_schema_rbac_and_append_only_immutability() {
     for t in TABLES {
         assert_eq!(count(&mut client, t), 1);
     }
-    let triggers: i64 = client.query_one("select count(*) from pg_trigger where tgrelid in ('prov_changes'::regclass,'prov_entries'::regclass,'prov_edges'::regclass) and not tgisinternal", &[]).unwrap().get(0);
-    assert_eq!(triggers, 6);
+    let trigs: i64 = client
+        .query_one("select count(*) from pg_trigger where tgrelid in ('prov_changes'::regclass,'prov_entries'::regclass,'prov_edges'::regclass) and not tgisinternal", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(trigs, 6);
 
-    // Table & function privileges: reader SELECT only, others none.
     let (reader, sup, human) = (
         common::login(&schema, "spawn_reader"),
         common::login(&schema, "spawn_supervisor"),
@@ -135,18 +139,14 @@ fn provenance_schema_rbac_and_append_only_immutability() {
             .get::<_, i64>(0),
         1
     );
-    assert!(
-        db_msg(
-            &rdr.execute(
-                "insert into prov_edges (kind,src,dst,at_ms) values ('used',$1,'x',1)",
-                &[&id]
-            )
-            .unwrap_err()
+    let err = rdr
+        .execute(
+            "insert into prov_edges (kind,src,dst,at_ms) values ('used',$1,'x',1)",
+            &[&id],
         )
-        .contains("permission denied")
-    );
+        .unwrap_err();
+    assert!(db_msg(&err).contains("permission denied"));
 
-    // Owner UPDATE / DELETE / TRUNCATE blocked by triggers.
     for stmt in [
         "update prov_changes set agent_id='z'",
         "delete from prov_changes",
@@ -171,7 +171,6 @@ fn provenance_roundtrip_idempotency_atomicity_and_checks() {
     let (store, schema) = store("prov_roundtrip_checks");
     let mut client = admin(&schema);
 
-    // Check constraints & malformed JSON rejected atomically.
     let good = json!({"change_id": "c-ok", "rev": 1, "kind": "edit", "domain": "code", "agent_id": "a", "base": "t0", "result": "t1", "boundary": "job", "at_ms": 1});
     let with = |k: &str, v: serde_json::Value| {
         let mut m = good.clone();
@@ -234,11 +233,11 @@ fn provenance_roundtrip_idempotency_atomicity_and_checks() {
             .is_err()
     );
     assert_eq!(count(&mut client, "prov_changes"), 0);
-    assert_provenance_roundtrip_and_atomicity(&store);
+
+    assert_roundtrip_and_atomicity(&store);
 }
 
-fn assert_provenance_roundtrip_and_atomicity(store: &PostgresStore) {
-    // Roundtrip + reads by key/id/path/agent/execution + reordered idempotency + conflict/dangling/dup atomicity.
+fn assert_roundtrip_and_atomicity(store: &PostgresStore) {
     let c1 = change("c-1", 1, "agent_a", 1_000);
     let entries = [
         entry("src/b.rs", "b1"),
@@ -260,7 +259,7 @@ fn assert_provenance_roundtrip_and_atomicity(store: &PostgresStore) {
         },
         edge(ProvEdgeKind::Includes, "c-0"),
     ];
-    let id = store.record_change(&c1, &entries, &edges).unwrap();
+    let id = rec(store, &c1, &entries, &edges);
     assert_eq!(store.prov_change("c-1", 1).unwrap().unwrap().id, id);
     assert_eq!(
         store.prov_change_by_id(id).unwrap().unwrap().change_id,
@@ -269,16 +268,16 @@ fn assert_provenance_roundtrip_and_atomicity(store: &PostgresStore) {
     assert_eq!(store.prov_entries(id).unwrap()[0].path, "src/a.rs");
     assert_eq!(store.prov_edges(id).unwrap()[1].at_ms, 1_000);
     assert_eq!(
-        store
-            .record_change(
-                &c1,
-                &[entries[1].clone(), entries[0].clone()],
-                &[edges[1].clone(), edges[0].clone()]
-            )
-            .unwrap(),
+        rec(
+            store,
+            &c1,
+            &[entries[1].clone(), entries[0].clone()],
+            &[edges[1].clone(), edges[0].clone()]
+        ),
         id
     );
-    let mut conflict = c1.clone();
+
+    let mut conflict = c1;
     conflict.agent_id = "agent_z".into();
     assert!(
         store
@@ -288,22 +287,19 @@ fn assert_provenance_roundtrip_and_atomicity(store: &PostgresStore) {
             .contains("recorded already with different content")
     );
 
-    let rev2 = store
-        .record_change(
-            &change("c-1", 2, "agent_a", 2_000),
-            &[entry("src/b.rs", "b2")],
-            &[],
-        )
-        .unwrap();
-    assert_eq!(
-        store
-            .prov_changes_for_path("src/b.rs")
-            .unwrap()
-            .iter()
-            .map(|c| c.id)
-            .collect::<Vec<_>>(),
-        [id, rev2]
+    let rev2 = rec(
+        store,
+        &change("c-1", 2, "agent_a", 2_000),
+        &[entry("src/b.rs", "b2")],
+        &[],
     );
+    let by_path: Vec<_> = store
+        .prov_changes_for_path("src/b.rs")
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(by_path, [id, rev2]);
     assert_eq!(store.prov_changes_for_agent("agent_a").unwrap().len(), 2);
     assert_eq!(
         store
@@ -312,6 +308,7 @@ fn assert_provenance_roundtrip_and_atomicity(store: &PostgresStore) {
             .len(),
         2
     );
+
     let mut bad_orig = entry("src/d.rs", "bd");
     bad_orig.origin = Some(id + 999);
     assert!(
@@ -328,154 +325,116 @@ fn assert_provenance_roundtrip_and_atomicity(store: &PostgresStore) {
             )
             .is_err()
     );
-    assert_eq!(store.prov_change("c-4", 1).unwrap(), None);
-    assert_eq!(store.prov_change("c-5", 1).unwrap(), None);
+    assert_eq!(
+        (
+            store.prov_change("c-4", 1).unwrap(),
+            store.prov_change("c-5", 1).unwrap()
+        ),
+        (None, None)
+    );
 }
 
 #[test]
 fn provenance_blast_radius_cycles_clique_and_deep_diamonds() {
     let (store, _schema) = store("prov_blast");
-    let ch_a = store
-        .record_change(
-            &change("A", 1, "a", 1),
-            &[entry("a.rs", "ba")],
-            &[edge(ProvEdgeKind::Used, "B")],
-        )
-        .unwrap();
-    let ch_b = store
-        .record_change(
-            &change("B", 1, "b", 2),
-            &[entry("b.rs", "bb")],
-            &[edge(ProvEdgeKind::Used, "A")],
-        )
-        .unwrap();
-    let ch_c = store
-        .record_change(
-            &change("C", 1, "c", 3),
-            &[entry("c.rs", "bc")],
-            &[
-                edge(ProvEdgeKind::Includes, "bb"),
-                edge(ProvEdgeKind::Supersedes, "C"),
-            ],
-        )
-        .unwrap();
+    let used = |dst: &str| edge(ProvEdgeKind::Used, dst);
+    let ch_a = rec(
+        &store,
+        &change("A", 1, "a", 1),
+        &[entry("a.rs", "ba")],
+        &[used("B")],
+    );
+    let ch_b = rec(
+        &store,
+        &change("B", 1, "b", 2),
+        &[entry("b.rs", "bb")],
+        &[used("A")],
+    );
+    let ch_c = rec(
+        &store,
+        &change("C", 1, "c", 3),
+        &[entry("c.rs", "bc")],
+        &[
+            edge(ProvEdgeKind::Includes, "bb"),
+            edge(ProvEdgeKind::Supersedes, "C"),
+        ],
+    );
     let mut back = entry("c.rs", "bc");
     back.origin = Some(ch_c);
     let d_in = change("D", 1, "d", 4);
     let d_tree = d_in.result.clone();
-    let ch_d = store.record_change(&d_in, &[back], &[]).unwrap();
-    let ch_e = store
-        .record_change(
-            &change("E", 1, "e", 5),
-            &[],
-            &[edge(ProvEdgeKind::Redacts, &d_tree)],
-        )
-        .unwrap();
+    let ch_d = rec(&store, &d_in, &[back], &[]);
+    let ch_e = rec(
+        &store,
+        &change("E", 1, "e", 5),
+        &[],
+        &[edge(ProvEdgeKind::Redacts, &d_tree)],
+    );
 
-    let fwd = store
-        .prov_blast_radius(ch_a, ProvDirection::Forward, 32)
-        .unwrap();
-    let summary: Vec<_> = fwd.iter().map(|n| (n.id, n.depth, n.via)).collect();
+    let walk = |id, dir, d| store.prov_blast_radius(id, dir, d).unwrap();
+    let summary: Vec<_> = walk(ch_a, ProvDirection::Forward, 32)
+        .iter()
+        .map(|n| (n.id, n.depth, n.via))
+        .collect();
     assert_eq!(
         summary,
         [
             (ch_b, 1, ProvLink::Edge(ProvEdgeKind::Used)),
             (ch_c, 2, ProvLink::Edge(ProvEdgeKind::Includes)),
             (ch_d, 3, ProvLink::Origin),
-            (ch_e, 4, ProvLink::Edge(ProvEdgeKind::Redacts))
+            (ch_e, 4, ProvLink::Edge(ProvEdgeKind::Redacts)),
         ]
     );
-    let bwd = store
-        .prov_blast_radius(ch_e, ProvDirection::Backward, 32)
-        .unwrap();
-    assert_eq!(
-        bwd.iter().map(|n| n.id).collect::<Vec<_>>(),
-        [ch_d, ch_c, ch_b, ch_a]
-    );
-    assert_eq!(
-        store
-            .prov_blast_radius(ch_a, ProvDirection::Forward, 2)
-            .unwrap()
-            .len(),
-        2
-    );
-    assert!(
-        store
-            .prov_blast_radius(ch_a, ProvDirection::Forward, 0)
-            .unwrap()
-            .is_empty()
-    );
-    assert_clique_and_diamond_walks(&store);
-}
+    let bwd: Vec<_> = walk(ch_e, ProvDirection::Backward, 32)
+        .iter()
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(bwd, [ch_d, ch_c, ch_b, ch_a]);
+    assert_eq!(walk(ch_a, ProvDirection::Forward, 2).len(), 2);
+    assert!(walk(ch_a, ProvDirection::Forward, 0).is_empty());
 
-fn assert_clique_and_diamond_walks(store: &PostgresStore) {
     // Dense 12-clique & 32-layer diamond finish well under 2s without exponential blowup.
     let names: Vec<_> = (0..12).map(|n| format!("N{n}")).collect();
     let clique: Vec<_> = names
         .iter()
         .enumerate()
         .map(|(i, n)| {
-            let es: Vec<_> = names.iter().map(|o| edge(ProvEdgeKind::Used, o)).collect();
-            store
-                .record_change(
-                    &change(n, 1, "n", i64::try_from(100 + i).unwrap()),
-                    &[],
-                    &es,
-                )
-                .unwrap()
+            let es: Vec<_> = names.iter().map(|o| used(o)).collect();
+            rec(
+                &store,
+                &change(n, 1, "n", i64::try_from(100 + i).unwrap()),
+                &[],
+                &es,
+            )
         })
         .collect();
     let t0 = Instant::now();
-    let cr = store
-        .prov_blast_radius(clique[0], ProvDirection::Forward, u16::MAX)
-        .unwrap();
+    let cr = walk(clique[0], ProvDirection::Forward, u16::MAX);
     assert!(
         t0.elapsed() < Duration::from_secs(2) && cr.len() == 11 && cr.iter().all(|n| n.depth == 1)
     );
 
-    let mut tops = vec![
-        store
-            .record_change(&change("T0", 1, "d", 200), &[], &[])
-            .unwrap(),
-    ];
+    let mut tops = vec![rec(&store, &change("T0", 1, "d", 200), &[], &[])];
     for i in 1..=32 {
-        let prev = format!("T{}", i - 1);
-        let (l, r) = (format!("L{i}"), format!("R{i}"));
-        let ts = i64::from(200 + i * 3);
-        store
-            .record_change(
-                &change(&l, 1, "d", ts),
-                &[],
-                &[edge(ProvEdgeKind::Used, &prev)],
-            )
-            .unwrap();
-        store
-            .record_change(
-                &change(&r, 1, "d", ts + 1),
-                &[],
-                &[edge(ProvEdgeKind::Used, &prev)],
-            )
-            .unwrap();
-        tops.push(
-            store
-                .record_change(
-                    &change(&format!("T{i}"), 1, "d", ts + 2),
-                    &[],
-                    &[edge(ProvEdgeKind::Used, &l), edge(ProvEdgeKind::Used, &r)],
-                )
-                .unwrap(),
+        let (prev, l, r, ts) = (
+            format!("T{}", i - 1),
+            format!("L{i}"),
+            format!("R{i}"),
+            i64::from(200 + i * 3),
         );
+        rec(&store, &change(&l, 1, "d", ts), &[], &[used(&prev)]);
+        rec(&store, &change(&r, 1, "d", ts + 1), &[], &[used(&prev)]);
+        tops.push(rec(
+            &store,
+            &change(&format!("T{i}"), 1, "d", ts + 2),
+            &[],
+            &[used(&l), used(&r)],
+        ));
     }
     let t1 = Instant::now();
-    let dr = store
-        .prov_blast_radius(tops[0], ProvDirection::Forward, u16::MAX)
-        .unwrap();
-    assert!(t1.elapsed() < Duration::from_secs(2) && dr.len() == 96);
-    assert_eq!(
-        store
-            .prov_blast_radius(tops[32], ProvDirection::Backward, u16::MAX)
-            .unwrap()
-            .len(),
-        96
+    assert!(
+        t1.elapsed() < Duration::from_secs(2)
+            && walk(tops[0], ProvDirection::Forward, u16::MAX).len() == 96
     );
+    assert_eq!(walk(tops[32], ProvDirection::Backward, u16::MAX).len(), 96);
 }

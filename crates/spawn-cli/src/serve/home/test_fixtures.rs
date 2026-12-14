@@ -1,7 +1,3 @@
-//! Shared fixed reads for Home's read-model tests (`tests.rs`): the agent
-//! rows, boards, enrolled nodes and full `Inputs` the tests build answers
-//! from. No database; every timestamp is relative to [`NOW`].
-
 use serde_json::{Value, json};
 
 use super::Inputs;
@@ -13,8 +9,7 @@ pub(super) fn row(session: &str, agent: &str, role: &str, status: &Value) -> Val
     json!({
         "session_id": session, "agent_id": agent, "role": role,
         "live": status["kind"] != "ended", "watched": status["kind"] != "unreachable",
-        "execution_id": format!("exec_{session}"),
-        "label": format!("{session} label"),
+        "execution_id": format!("exec_{session}"), "label": format!("{session} label"),
         "activity": {"last_event_at_ms": NOW - 1_000, "current_tool": null, "jobs": []},
         "status": status,
     })
@@ -107,14 +102,7 @@ pub(super) fn supervisor_with(
 ) -> SupervisorState {
     let rows: Vec<Value> = status
         .iter()
-        .map(|status| {
-            row(
-                "session_supervisor",
-                "agent_supervisor",
-                "supervisor",
-                status,
-            )
-        })
+        .map(|s| row("session_supervisor", "agent_supervisor", "supervisor", s))
         .collect();
     super::fleet::supervisor(&rows, attention, supervised, NOW, &[]).state
 }
@@ -181,9 +169,6 @@ pub(super) fn fleet_rows() -> Vec<Value> {
     ]
 }
 
-/// A rich answer: a cluster with a lost worker, an active supervisor with
-/// notes, a missing resident, every bucket, a halted mission, and an action
-/// queue of every capability.
 pub(in crate::serve) fn rich_inputs() -> Inputs {
     let mut rows = fleet_rows();
     rows[0]["activity"]["current_tool"] = json!("Bash");
@@ -202,8 +187,8 @@ pub(in crate::serve) fn rich_inputs() -> Inputs {
     let mut board = board();
     board["missions"].as_array_mut().unwrap().push(
         json!({"id": 6, "mission_name": "Supply PA", "state": "active",
-                     "halted": "validator failed on main", "updated_at_ms": NOW - 9_000,
-                     "halt": {"event": 91, "at_ms": NOW - 8_000, "gone": ["003.sh"]}, "tasks": []}),
+               "halted": "validator failed on main", "updated_at_ms": NOW - 9_000,
+               "halt": {"event": 91, "at_ms": NOW - 8_000, "gone": ["003.sh"]}, "tasks": []}),
     );
     input.missions = Ok(board);
     input.attention = Ok(json!({
@@ -251,56 +236,39 @@ pub(super) fn queue_with_alerts(alerts: &Value) -> super::actions::ActionRequire
     })
 }
 
-/// A board with one open objective mission per placement: `acme_core` runs
-/// remotely and holds task 31; `acme_web` runs remotely and waits on task
-/// 32, which an ephemeral worker holds; `acme_docs` runs remotely with no
-/// work at all; `acme_local` is placed here and has no terminal.
 pub(super) fn remote_board() -> Value {
+    let mk_m = |id: i64, name: &str, state: &str, slug: &str, remote: bool, tasks: Value| {
+        let mut obj =
+            json!({"backlog": format!("rsi/backlog/{slug}"), "resident": format!("acme_{slug}")});
+        if remote {
+            obj["placement"] = json!("remote");
+        }
+        json!({
+            "id": id, "mission_name": name, "state": state, "gate": "/g", "accept": "gate",
+            "halted": null, "halt": null, "paused": null, "objectives": obj,
+            "updated_at_ms": NOW - 5_000, "tasks": tasks,
+        })
+    };
+    let mk_res = |slug: &str| {
+        json!({"name": format!("acme_{slug}"), "agent_id": format!("agent_resident_acme_{slug}"),
+               "session_id": format!("session_resident_acme_{slug}"), "state": "approved"})
+    };
     json!({
         "missions": [
-            {"id": 7, "mission_name": "acme core", "state": "active", "gate": "/g",
-             "accept": "gate", "halted": null, "halt": null, "paused": null,
-             "objectives": {"backlog": "rsi/backlog/core", "resident": "acme_core",
-                            "placement": "remote"},
-             "updated_at_ms": NOW - 5_000,
-             "tasks": [
+            mk_m(7, "acme core", "active", "core", true, json!([
                 {"id": 31, "state": "delivered", "session_id": "session_resident_acme_core",
-                 "agent_id": "agent_resident_acme_core", "created_at_ms": NOW - 4_000,
-                 "stages": []},
-             ]},
-            {"id": 8, "mission_name": "acme web", "state": "active", "gate": "/g",
-             "accept": "gate", "halted": null, "halt": null, "paused": null,
-             "objectives": {"backlog": "rsi/backlog/web", "resident": "acme_web",
-                            "placement": "remote"},
-             "updated_at_ms": NOW - 5_000,
-             "tasks": [
+                 "agent_id": "agent_resident_acme_core", "created_at_ms": NOW - 4_000, "stages": []}
+            ])),
+            mk_m(8, "acme web", "active", "web", true, json!([
                 {"id": 32, "state": "delivered", "session_id": "session_worker_32",
-                 "agent_id": "agent_worker_objective_32", "created_at_ms": NOW - 4_000,
-                 "stages": []},
+                 "agent_id": "agent_worker_objective_32", "created_at_ms": NOW - 4_000, "stages": []},
                 {"id": 33, "state": "landed", "session_id": "session_worker_33",
-                 "agent_id": "agent_worker_objective_33", "created_at_ms": NOW - 9_000,
-                 "stages": []},
-             ]},
-            {"id": 9, "mission_name": "acme docs", "state": "open", "gate": "/g",
-             "accept": "gate", "halted": null, "halt": null, "paused": null,
-             "objectives": {"backlog": "rsi/backlog/docs", "resident": "acme_docs",
-                            "placement": "remote"},
-             "updated_at_ms": NOW - 5_000, "tasks": []},
-            {"id": 10, "mission_name": "acme local", "state": "open", "gate": "/g",
-             "accept": "gate", "halted": null, "halt": null, "paused": null,
-             "objectives": {"backlog": "rsi/backlog/local", "resident": "acme_local"},
-             "updated_at_ms": NOW - 5_000, "tasks": []},
+                 "agent_id": "agent_worker_objective_33", "created_at_ms": NOW - 9_000, "stages": []}
+            ])),
+            mk_m(9, "acme docs", "open", "docs", true, json!([])),
+            mk_m(10, "acme local", "open", "local", false, json!([])),
         ],
-        "residents": [
-            {"name": "acme_core", "agent_id": "agent_resident_acme_core",
-             "session_id": "session_resident_acme_core", "state": "approved"},
-            {"name": "acme_docs", "agent_id": "agent_resident_acme_docs",
-             "session_id": "session_resident_acme_docs", "state": "approved"},
-            {"name": "acme_local", "agent_id": "agent_resident_acme_local",
-             "session_id": "session_resident_acme_local", "state": "approved"},
-            {"name": "acme_web", "agent_id": "agent_resident_acme_web",
-             "session_id": "session_resident_acme_web", "state": "approved"},
-        ],
+        "residents": [mk_res("core"), mk_res("docs"), mk_res("local"), mk_res("web")],
         "holds": [],
     })
 }

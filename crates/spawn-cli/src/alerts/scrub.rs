@@ -1,21 +1,14 @@
-//! Scrubbing: what an alert quotes never carries a password or a token.
+//! URL-credential scrubbing for alert text and evidence.
 
 use serde_json::Value;
 
-/// A password in a URL is a secret: evidence never holds one. `scheme://
-/// user:password@host` becomes `scheme://user:***@host`.
 pub(crate) fn scrub(text: &str) -> String {
+    let sep = |c: char| c.is_whitespace() || matches!(c, '"' | '\'');
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(index) = rest.find("://") {
-        let before = &rest[..index];
-        let start = before
-            .rfind(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-            .map_or(0, |at| at + 1);
-        let after = &rest[index..];
-        let end = after
-            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-            .unwrap_or(after.len());
+        let start = rest[..index].rfind(sep).map_or(0, |at| at + 1);
+        let end = rest[index..].find(sep).unwrap_or(rest.len() - index);
         out.push_str(&rest[..start]);
         out.push_str(&redact(&rest[start..index + end]));
         rest = &rest[index + end..];
@@ -37,7 +30,6 @@ fn redact(token: &str) -> String {
     format!("{scheme}://{}:***{}", &rest[..colon], &rest[at..])
 }
 
-/// [`scrub`] applied to every string an evidence object holds.
 pub(super) fn scrub_value(value: &Value) -> Value {
     match value {
         Value::String(text) => Value::String(scrub(text)),

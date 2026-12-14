@@ -7,7 +7,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -20,30 +19,7 @@ use super::{
     PoolConfig, RoleConnPool, RoleUrls, ServePools, bind_uds, dispatch_ipc_with_pools_for_test,
     spawn_ipc_server, spawn_ipc_server_with_config, verify_peer_uid,
 };
-
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new(_tag: &str) -> Self {
-        use std::os::unix::fs::DirBuilderExt;
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::fs::canonicalize("/tmp").unwrap_or_else(|_| std::env::temp_dir());
-        for _ in 0..32 {
-            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let dir = root.join(format!("sp-ipc-{}-{seq}", std::process::id()));
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => return Self(dir),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => panic!("create scratch {}: {e}", dir.display()),
-            }
-        }
-        panic!("could not allocate IPC scratch");
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::serve::tests::short_uds_sock_dir;
 
 fn ipc_fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../spawn-core/testdata/spawn-ipc-v1")
@@ -125,15 +101,15 @@ fn ipc_golden_routes_pools_uds_permissions_and_cas_bridge() {
     assert_eq!(pools["node"], super::NODE_POOL_SIZE);
     assert_eq!(pools["events"], super::EVENTS_POOL_SIZE);
 
-    let dir = Scratch::new("bind");
-    let sock = dir.0.join("nested").join("core.sock");
+    let dir = short_uds_sock_dir("ipc-bind");
+    let sock = dir.join("nested").join("core.sock");
     let (listener, _lock, _, ()) = bind_uds(&sock, |_| Ok(())).unwrap();
     assert_eq!(
         std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
         0o600
     );
     assert_eq!(
-        std::fs::metadata(dir.0.join("nested"))
+        std::fs::metadata(dir.join("nested"))
             .unwrap()
             .permissions()
             .mode()
@@ -144,12 +120,12 @@ fn ipc_golden_routes_pools_uds_permissions_and_cas_bridge() {
     let (srv, _) = listener.accept().unwrap();
     verify_peer_uid(&srv).unwrap();
 
-    let cas_root = dir.0.join("cas");
+    let cas_root = dir.join("cas");
     let store = Store::open(&cas_root).unwrap();
     let digest = store
         .put_bytes(NS_ARTIFACTS, b"spawn-ipc-v1 cas bytes")
         .unwrap();
-    let ipc_sock = dir.0.join("ipc.sock");
+    let ipc_sock = dir.join("ipc.sock");
     let urls = RoleUrls::from_explicit(
         "postgres://spawn_reader@127.0.0.1:1/spawn".into(),
         "postgres://spawn_human@127.0.0.1:1/spawn".into(),
@@ -202,8 +178,8 @@ fn ipc_pool_reuse_eviction_and_end_to_end_pg_routes() {
     assert!(pool.try_acquire_slot().is_none());
     drop((c2, s1));
 
-    let dir = Scratch::new("pg");
-    let sock = dir.0.join("pg.sock");
+    let dir = short_uds_sock_dir("ipc-pg");
+    let sock = dir.join("pg.sock");
     let urls = RoleUrls::from_owner(&owner).unwrap();
     let cfg = PoolConfig {
         reads: 2,
@@ -213,7 +189,7 @@ fn ipc_pool_reuse_eviction_and_end_to_end_pg_routes() {
         wait_timeout: Duration::from_secs(2),
     };
     let _srv =
-        spawn_ipc_server_with_config(sock.clone(), urls, dir.0.join("cas"), None, cfg).unwrap();
+        spawn_ipc_server_with_config(sock.clone(), urls, dir.join("cas"), None, cfg).unwrap();
     let (st, _, _) = exchange_raw(
         &sock,
         b"GET /api/overview HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",

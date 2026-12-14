@@ -1,21 +1,4 @@
-//! Bounded shared PostgreSQL connection pool for the gateway's worker
-//! threads (Track 2B: PgPool decoupling).
-//!
-//! Before this, every HTTP worker owned one lazily-connected
-//! [`PostgresStore`] for its whole life (`SPAWN_NODE_GATEWAY_WORKERS`
-//! connections, default 6). Raising the worker count to 64 for the
-//! `spawn-cas-batch-v1` throughput target would have pinned 64 PostgreSQL
-//! backends even though a request spends most of its time reading the
-//! network and the CAS disk. The pool here is a bounded queue of idle
-//! stores guarded by a `Mutex<VecDeque<_>>` plus a [`Condvar`]: a worker
-//! checks a store out only for the duration of one
-//! [`crate::gateway::Gateway::ledger`] call and returns it cleanly; a store
-//! whose call failed is dropped instead of returned, and the pool's live
-//! count is decremented so a broken connection can never leak a capacity
-//! slot.
-//!
-//! The pool is synchronous and `std`-only, like the rest of the gateway;
-//! there is no async runtime and no unsafe code.
+//! Bounded synchronous PostgreSQL connection pool shared across gateway workers.
 
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -24,23 +7,14 @@ use spawn_postgres::PostgresStore;
 
 use crate::gateway::Connector;
 
-/// Default maximum number of live PostgreSQL connections shared by all
-/// worker threads (`SPAWN_NODE_GATEWAY_DB_POOL` overrides). The old
-/// per-worker default was 6; the shared pool keeps that backend budget
-/// while allowing 64 workers to queue for a connection.
+/// Default maximum live PostgreSQL connections (`SPAWN_NODE_GATEWAY_DB_POOL`).
 pub const DEFAULT_DB_POOL: usize = 6;
 
-/// The pool's guarded state: idle reusable stores and the count of stores
-/// that exist (idle plus checked out).
 struct PoolInner {
     idle: VecDeque<PostgresStore>,
     live: usize,
 }
 
-/// A bounded pool of [`PostgresStore`] connections shared by every gateway
-/// worker. At most `capacity` live connections are ever opened; checkout
-/// beyond that waits on the [`Condvar`] until a store is returned or a
-/// broken slot is freed.
 pub(crate) struct PgPool {
     connector: Connector,
     capacity: usize,
@@ -49,8 +23,6 @@ pub(crate) struct PgPool {
 }
 
 impl PgPool {
-    /// Builds a pool opening at most `capacity` connections through
-    /// `connector` (a capacity of 0 is clamped to 1).
     pub(crate) fn new(connector: Connector, capacity: usize) -> Self {
         Self {
             connector,
@@ -63,10 +35,6 @@ impl PgPool {
         }
     }
 
-    /// Checks out a connection: pops an idle store when one is queued, opens
-    /// a new one while fewer than `capacity` live connections exist, or
-    /// waits for a return. A connector failure frees the tentative slot and
-    /// wakes a waiter; the error string is the connector's own diagnostic.
     pub(crate) fn acquire(&self) -> Result<PooledStore<'_>, String> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -104,10 +72,6 @@ impl PgPool {
     }
 }
 
-/// A connection checked out of a [`PgPool`] for one ledger call. On drop the
-/// store is pushed back to the idle queue unless [`PooledStore::discard`]
-/// was called, in which case the broken store is dropped and the pool's
-/// live count is freed.
 pub(crate) struct PooledStore<'a> {
     pool: &'a PgPool,
     store: Option<PostgresStore>,
@@ -115,15 +79,10 @@ pub(crate) struct PooledStore<'a> {
 }
 
 impl PooledStore<'_> {
-    /// The borrowed connection for the duration of one ledger call.
     pub(crate) fn get(&self) -> &PostgresStore {
-        self.store
-            .as_ref()
-            .expect("a checked-out pool store is present")
+        self.store.as_ref().expect("checked-out pool store present")
     }
 
-    /// Marks the connection as broken: its call failed, so it must not be
-    /// returned to the idle queue.
     pub(crate) fn discard(&mut self) {
         self.discard = true;
     }
@@ -140,8 +99,6 @@ impl Drop for PooledStore<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.discard {
-            // The broken `PostgresStore` drops here, closing its backend;
-            // the live slot is freed for the next acquire.
             inner.live = inner.live.saturating_sub(1);
         } else {
             inner.idle.push_back(store);

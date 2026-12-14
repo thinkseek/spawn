@@ -1,5 +1,4 @@
-//! `database_size`: the live database against its log, and the test
-//! databases' leftover schemas.
+//! `database_size` alerts comparing live and test database sizes against the event log.
 
 use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
@@ -7,14 +6,11 @@ use spawn_postgres::PostgresStore;
 use super::scrub::scrub;
 use super::state::{Event, Monitor};
 
-/// One database's size reading (`database_size`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DatabaseSize {
-    /// "live", "test" (the gates') or "fleet_test" (the engines').
     role: &'static str,
     name: String,
     bytes: u64,
-    /// Its schemas other than `pg_*`, `information_schema` and `public`.
     schemas: u64,
 }
 
@@ -29,8 +25,6 @@ impl DatabaseSize {
     }
 }
 
-/// `bytes` over `log_bytes` to one decimal (half up); none for an empty
-/// log.
 pub(super) fn ratio_of(bytes: u64, log_bytes: u64) -> Option<f64> {
     if log_bytes == 0 {
         return None;
@@ -40,8 +34,6 @@ pub(super) fn ratio_of(bytes: u64, log_bytes: u64) -> Option<f64> {
     format!("{}.{}", tenths / 10, tenths % 10).parse().ok()
 }
 
-/// "12.0 MB" under 1024 MB, "3.0 GB" from there, as the storage card says
-/// a size (half up).
 pub(super) fn size_text(bytes: u64) -> String {
     const MIB: u128 = 1024 * 1024;
     let bytes = u128::from(bytes);
@@ -55,9 +47,6 @@ pub(super) fn size_text(bytes: u64) -> String {
 }
 
 impl Monitor {
-    /// The databases' sizes, every `SPAWN_ALERT_DATABASE_SECS`: the live
-    /// one's (with its event log's bytes) through the store, each test
-    /// database's through a connection of its own ([`Monitor::database_events`]).
     pub(super) fn read_databases(
         &mut self,
         store: &PostgresStore,
@@ -65,7 +54,7 @@ impl Monitor {
         out: &mut Vec<Event>,
         lines: &mut Vec<String>,
     ) {
-        let live = store.database_size().map_err(|error| error.to_string());
+        let live = store.database_size().map_err(|e| e.to_string());
         let passfile = crate::config::pg_passfile();
         let tests: Vec<(&'static str, Result<Value, String>)> = self
             .settings
@@ -75,22 +64,13 @@ impl Monitor {
                 (
                     *role,
                     spawn_postgres::test_database_size_with_passfile(&url.0, passfile.as_deref())
-                        .map_err(|error| error.to_string()),
+                        .map_err(|e| e.to_string()),
                 )
             })
             .collect();
         self.database_events(now, live, &tests, out, lines);
     }
 
-    /// `database_size`, from one reading: the live database's (`{name,
-    /// bytes, schemas, log_bytes}`) and each test database's (`{name, bytes,
-    /// schemas}`, by role). A database at or above the floor and above the
-    /// ratio times the live log's bytes opens one alert (one open per
-    /// database); one open whose database this reading finds no longer so
-    /// clears, the reading its evidence. Without the live reading nothing
-    /// is decided (there is no log to measure against); a test database
-    /// that cannot be read is a line, and its alert, if any, stays as it
-    /// was.
     pub(super) fn database_events(
         &self,
         now: i64,
@@ -116,18 +96,15 @@ impl Monitor {
         let mut readings: Vec<DatabaseSize> = Vec::new();
         let mut read = |role: &'static str, value: &Value, lines: &mut Vec<String>| {
             match DatabaseSize::from_value(role, value) {
-                Some(reading) => {
-                    if readings.iter().all(|seen| seen.name != reading.name) {
-                        readings.push(reading);
-                    }
-                }
+                Some(r) if readings.iter().all(|seen| seen.name != r.name) => readings.push(r),
+                Some(_) => {}
                 None => lines.push(format!("alerts: the {role} database's size: unreadable")),
             }
         };
         read("live", &live, lines);
         for (role, reading) in tests {
             match reading {
-                Ok(value) => read(role, value, lines),
+                Ok(v) => read(role, v, lines),
                 Err(error) => lines.push(format!(
                     "alerts: the {role} database's size: {}",
                     scrub(error)
@@ -136,20 +113,19 @@ impl Monitor {
         }
         let floor = u128::from(self.settings.database_floor_mb) * 1024 * 1024;
         let ratio = u128::from(self.settings.database_ratio);
-        for reading in readings {
-            let subject = format!("database {}", reading.name);
-            let bytes = u128::from(reading.bytes);
-            let over = bytes >= floor && bytes > ratio * u128::from(log_bytes);
+        for r in readings {
+            let subject = format!("database {}", r.name);
+            let bytes = u128::from(r.bytes);
             let evidence = json!({
-                "database": reading.name, "role": reading.role, "bytes": reading.bytes,
-                "log_bytes": log_bytes, "ratio": ratio_of(reading.bytes, log_bytes),
-                "schemas": reading.schemas, "floor_mb": self.settings.database_floor_mb,
+                "database": r.name, "role": r.role, "bytes": r.bytes, "log_bytes": log_bytes,
+                "ratio": ratio_of(r.bytes, log_bytes), "schemas": r.schemas,
+                "floor_mb": self.settings.database_floor_mb,
                 "max_ratio": self.settings.database_ratio, "reading_ms": now,
             });
             let open = self.open_keys("database_size", &subject);
-            if over {
+            if bytes >= floor && bytes > ratio * u128::from(log_bytes) {
                 if open.is_empty() {
-                    let against = ratio_of(reading.bytes, log_bytes).map_or_else(
+                    let against = ratio_of(r.bytes, log_bytes).map_or_else(
                         || "and the live event log is empty".to_string(),
                         |ratio| {
                             format!(
@@ -158,28 +134,22 @@ impl Monitor {
                             )
                         },
                     );
-                    out.push(Event::Fire {
-                        key: format!("database_size:{}:{now}", reading.name),
-                        kind: "database_size",
-                        text: format!(
-                            "database {} ({}) holds {}, {against}: {} schemas",
-                            reading.name,
-                            reading.role,
-                            size_text(reading.bytes),
-                            reading.schemas
-                        ),
+                    out.push(Event::fire(
+                        format!("database_size:{}:{now}", r.name),
+                        "database_size",
                         subject,
                         evidence,
-                        notice: false,
-                    });
+                        format!(
+                            "database {} ({}) holds {}, {against}: {} schemas",
+                            r.name,
+                            r.role,
+                            size_text(r.bytes),
+                            r.schemas
+                        ),
+                    ));
                 }
             } else {
-                for key in open {
-                    out.push(Event::Clear {
-                        key,
-                        evidence: evidence.clone(),
-                    });
-                }
+                Self::clear_keys(open, &evidence, out);
             }
         }
     }

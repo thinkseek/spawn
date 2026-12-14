@@ -1,46 +1,28 @@
-//! `upgrade`: the builds Home's page compares against its own bundle
-//! (`versionSkew`, #623), and the last self-upgrade by its `update_id`.
-//!
-//! `server_build_sha` stamps this `thinkseek/spawn` control plane; enrolled
-//! workers run `thinkseek/spawn-node` and carry optional `node_version` plus
-//! the closed-ADT `rollout` verdict (`nodes/rollout.rs`, #350).
-//!
-//! `deploy/self-upgrade.sh` records each run in `<rsi>/upgrade-state.json`
-//! under one `update_id`: `upgrading` (Pending), `trial_prepared` (the new
-//! release linked, its units not yet restarted), then `active` (Committed)
-//! or `rolled_back` / `rollback_failed`, the watchdog's rollback keeping
-//! the update_id it undoes. A record without an update_id (written before
-//! #623), `superseded` by `deploy.sh`, or unreadable says nothing: `last`
-//! is null.
+//! `upgrade`: control plane & worker builds and last self-upgrade lifecycle.
 
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Inputs, int, text};
+use super::{Inputs, int, str_or, text};
 
-/// One self-upgrade's state, as its state file says it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(in crate::serve) enum UpgradeLifecycle {
-    /// Accepted; the new release is not linked yet.
     Pending {
         update_id: String,
         from_version: String,
         to_version: String,
     },
-    /// The new release is linked; its units restart and are probed.
     TrialPrepared {
         update_id: String,
         from_version: String,
         to_version: String,
     },
-    /// Every probe passed: the new release is live.
     Committed {
         update_id: String,
         version: String,
         at_ms: i64,
     },
-    /// A probe (or the watchdog) failed it: `restored_version` is live again.
     RolledBack {
         update_id: String,
         restored_version: String,
@@ -48,7 +30,6 @@ pub(in crate::serve) enum UpgradeLifecycle {
         reason: String,
         at_ms: i64,
     },
-    /// It failed and so did its rollback: the owner must act.
     RollbackFailed {
         update_id: String,
         failed_version: String,
@@ -57,8 +38,6 @@ pub(in crate::serve) enum UpgradeLifecycle {
     },
 }
 
-/// A worker's rollout verdict against the active `spawn_node_release` ledger
-/// (`nodes/rollout.rs`, #350), projected for Home's version-skew notice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(in crate::serve) enum NodeRolloutStatus {
@@ -68,7 +47,6 @@ pub(in crate::serve) enum NodeRolloutStatus {
     Behind { tag: String },
 }
 
-/// A worker's build, as `/api/nodes` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(in crate::serve) struct NodeBuild {
     pub(in crate::serve) name: String,
@@ -79,17 +57,13 @@ pub(in crate::serve) struct NodeBuild {
     pub(in crate::serve) rollout: Option<NodeRolloutStatus>,
 }
 
-/// `upgrade`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(in crate::serve) struct HomeUpgrade {
-    /// The build this control plane runs; null when it was not stamped.
     pub(in crate::serve) server_build_sha: Option<String>,
-    /// Every enrolled worker that reports its build, by name.
     pub(in crate::serve) nodes: Vec<NodeBuild>,
     pub(in crate::serve) last: Option<UpgradeLifecycle>,
 }
 
-/// `upgrade` from Home's reads (`nodes` is the node list read, if it was).
 pub(super) fn from_inputs(inputs: &Inputs, nodes: Option<&Value>) -> HomeUpgrade {
     upgrade(
         inputs.server_build_sha.as_deref(),
@@ -99,26 +73,19 @@ pub(super) fn from_inputs(inputs: &Inputs, nodes: Option<&Value>) -> HomeUpgrade
 }
 
 fn non_empty_text(value: &Value, key: &str) -> Option<String> {
-    text(value, key)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    value
+        .get(key)
+        .and_then(crate::serve::trimmed)
         .map(str::to_string)
 }
 
 fn node_rollout(value: &Value) -> Option<NodeRolloutStatus> {
+    let tag = non_empty_text(value, "tag");
     match text(value, "state")? {
-        "current" => Some(NodeRolloutStatus::Current {
-            tag: non_empty_text(value, "tag")?,
-        }),
-        "upgrading" => Some(NodeRolloutStatus::Upgrading {
-            tag: non_empty_text(value, "tag"),
-        }),
-        "rolled_back" => Some(NodeRolloutStatus::RolledBack {
-            tag: non_empty_text(value, "tag")?,
-        }),
-        "behind" => Some(NodeRolloutStatus::Behind {
-            tag: non_empty_text(value, "tag")?,
-        }),
+        "current" => Some(NodeRolloutStatus::Current { tag: tag? }),
+        "upgrading" => Some(NodeRolloutStatus::Upgrading { tag }),
+        "rolled_back" => Some(NodeRolloutStatus::RolledBack { tag: tag? }),
+        "behind" => Some(NodeRolloutStatus::Behind { tag: tag? }),
         _ => None,
     }
 }
@@ -157,42 +124,40 @@ pub(in crate::serve) fn upgrade(
     }
 }
 
-/// The lifecycle `upgrade-state.json` records ([module docs](self)).
 pub(in crate::serve) fn lifecycle(state: &Value) -> Option<UpgradeLifecycle> {
     let update_id = text(state, "update_id")
         .filter(|id| !id.is_empty())?
         .to_string();
-    let field = |key: &str| text(state, key).unwrap_or_default().to_string();
     let at_ms = int(state, "updated_at_epoch")
         .unwrap_or(0)
         .saturating_mul(1000);
     Some(match text(state, "status")? {
         "upgrading" => UpgradeLifecycle::Pending {
             update_id,
-            from_version: field("previous_version"),
-            to_version: field("current_version"),
+            from_version: str_or(state, "previous_version"),
+            to_version: str_or(state, "current_version"),
         },
         "trial_prepared" => UpgradeLifecycle::TrialPrepared {
             update_id,
-            from_version: field("previous_version"),
-            to_version: field("current_version"),
+            from_version: str_or(state, "previous_version"),
+            to_version: str_or(state, "current_version"),
         },
         "active" => UpgradeLifecycle::Committed {
             update_id,
-            version: field("current_version"),
+            version: str_or(state, "current_version"),
             at_ms,
         },
         "rolled_back" => UpgradeLifecycle::RolledBack {
             update_id,
-            restored_version: field("current_version"),
-            failed_version: field("rolled_back_from"),
-            reason: field("reason"),
+            restored_version: str_or(state, "current_version"),
+            failed_version: str_or(state, "rolled_back_from"),
+            reason: str_or(state, "reason"),
             at_ms,
         },
         "rollback_failed" => UpgradeLifecycle::RollbackFailed {
             update_id,
-            failed_version: field("rolled_back_from"),
-            reason: field("reason"),
+            failed_version: str_or(state, "rolled_back_from"),
+            reason: str_or(state, "reason"),
             at_ms,
         },
         _ => return None,
@@ -303,36 +268,22 @@ mod tests {
     #[test]
     fn workers_project_node_version_from_top_level_and_heartbeat() {
         let nodes = json!([
-            {
-                "name": "n1-top",
-                "status": "active",
-                "build_sha": "1111111",
-                "node_version": " 0.1.21 ",
-            },
-            {
-                "name": "n2-beat",
-                "status": "active",
-                "build_sha": "2222222",
-                "heartbeat": {"version": " 0.1.20 "},
-            },
-            {
-                "name": "n3-blank",
-                "status": "active",
-                "build_sha": "3333333",
-                "node_version": "   ",
-            },
+            {"name": "n1-top", "status": "active", "build_sha": "1111111", "node_version": " 0.1.21 "},
+            {"name": "n2-beat", "status": "active", "build_sha": "2222222", "heartbeat": {"version": " 0.1.20 "}},
+            {"name": "n3-blank", "status": "active", "build_sha": "3333333", "node_version": "   "},
         ]);
         let answer = upgrade(Some("f9bf0300"), Some(&nodes), None);
+        let got: Vec<_> = answer
+            .nodes
+            .iter()
+            .map(|n| (n.name.as_str(), n.node_version.as_deref()))
+            .collect();
         assert_eq!(
-            answer
-                .nodes
-                .iter()
-                .map(|n| (n.name.as_str(), n.node_version.as_deref()))
-                .collect::<Vec<_>>(),
-            vec![
+            got,
+            [
                 ("n1-top", Some("0.1.21")),
                 ("n2-beat", Some("0.1.20")),
-                ("n3-blank", None),
+                ("n3-blank", None)
             ]
         );
     }
@@ -357,56 +308,56 @@ mod tests {
             {"name": "n8-null", "status": "active", "build_sha": "8888888", "rollout": null},
         ]);
         let answer = upgrade(Some("f9bf0300"), Some(&nodes), None);
-        let actual: Vec<(&str, Option<&NodeRolloutStatus>)> = answer
+        let actual: Vec<_> = answer
             .nodes
             .iter()
             .map(|n| (n.name.as_str(), n.rollout.as_ref()))
             .collect();
-        let current = NodeRolloutStatus::Current {
-            tag: "v0.1.21".into(),
-        };
-        let up_tagged = NodeRolloutStatus::Upgrading {
-            tag: Some("v0.1.21".into()),
-        };
-        let up_stale = NodeRolloutStatus::Upgrading { tag: None };
-        let rolled_back = NodeRolloutStatus::RolledBack {
-            tag: "v0.1.21".into(),
-        };
-        let behind = NodeRolloutStatus::Behind {
-            tag: "v0.1.21".into(),
-        };
+        let expected = [
+            Some(NodeRolloutStatus::Current {
+                tag: "v0.1.21".into(),
+            }),
+            Some(NodeRolloutStatus::Upgrading {
+                tag: Some("v0.1.21".into()),
+            }),
+            Some(NodeRolloutStatus::Upgrading { tag: None }),
+            Some(NodeRolloutStatus::RolledBack {
+                tag: "v0.1.21".into(),
+            }),
+            Some(NodeRolloutStatus::Behind {
+                tag: "v0.1.21".into(),
+            }),
+            None,
+            None,
+            None,
+        ];
         assert_eq!(
             actual,
-            vec![
-                ("n1-current", Some(&current)),
-                ("n2-upgrading-tagged", Some(&up_tagged)),
-                ("n3-upgrading-stale", Some(&up_stale)),
-                ("n4-rolled-back", Some(&rolled_back)),
-                ("n5-behind", Some(&behind)),
-                ("n6-invalid", None),
-                ("n7-empty-tag", None),
-                ("n8-null", None),
+            [
+                ("n1-current", expected[0].as_ref()),
+                ("n2-upgrading-tagged", expected[1].as_ref()),
+                ("n3-upgrading-stale", expected[2].as_ref()),
+                ("n4-rolled-back", expected[3].as_ref()),
+                ("n5-behind", expected[4].as_ref()),
+                ("n6-invalid", expected[5].as_ref()),
+                ("n7-empty-tag", expected[6].as_ref()),
+                ("n8-null", expected[7].as_ref()),
             ]
         );
-        assert_eq!(
-            serde_json::to_value(&answer.nodes[0]).unwrap()["rollout"],
-            json!({"state": "current", "tag": "v0.1.21"})
-        );
-        assert_eq!(
-            serde_json::to_value(&answer.nodes[1]).unwrap()["rollout"],
-            json!({"state": "upgrading", "tag": "v0.1.21"})
-        );
-        assert_eq!(
-            serde_json::to_value(&answer.nodes[2]).unwrap()["rollout"],
-            json!({"state": "upgrading", "tag": null})
-        );
-        assert_eq!(
-            serde_json::to_value(&answer.nodes[3]).unwrap()["rollout"],
-            json!({"state": "rolled_back", "tag": "v0.1.21"})
-        );
-        assert_eq!(
-            serde_json::to_value(&answer.nodes[4]).unwrap()["rollout"],
-            json!({"state": "behind", "tag": "v0.1.21"})
-        );
+        for (i, want) in [
+            json!({"state": "current", "tag": "v0.1.21"}),
+            json!({"state": "upgrading", "tag": "v0.1.21"}),
+            json!({"state": "upgrading", "tag": null}),
+            json!({"state": "rolled_back", "tag": "v0.1.21"}),
+            json!({"state": "behind", "tag": "v0.1.21"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                serde_json::to_value(&answer.nodes[i]).unwrap()["rollout"],
+                want
+            );
+        }
     }
 }

@@ -1,31 +1,15 @@
-//! Which requests the `--ipc` core answers once a drain begins, and how
-//! the drain waits for them, decided under one lock so neither side can
-//! miss the other:
-//!
-//! - A client the accept loop takes is owed its first answer, counted
-//!   ([`Admissions::owe`]) on the accepting thread before it is handed to
-//!   its own. The drain's wait runs on that same thread once the accept
-//!   loop has returned, so it always sees every client taken.
-//! - A later request on a kept-alive connection is admitted
-//!   ([`Admissions::admit`]) only while no stop is asked, read under the
-//!   lock the wait takes: once the wait has seen nothing under way, nothing
-//!   is admitted after it.
-//! - The wait ([`Admissions::wait_idle`]) sleeps on a condition the last
-//!   answer signals, for at most the drain's grace.
+//! Request admission and graceful drain wait for the `--ipc` core.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The requests being answered (module doc).
 #[derive(Default)]
 pub(super) struct Admissions {
     answering: Mutex<usize>,
     idle: Condvar,
 }
 
-/// One request being answered, counted until it is dropped (its answer
-/// written, or its connection gone).
 pub(super) struct Answering(Arc<Admissions>);
 
 impl Admissions {
@@ -35,15 +19,11 @@ impl Admissions {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A client just taken: its first request is owed an answer, counted
-    /// from now, whatever the stop flag says.
     pub(super) fn owe(admissions: &Arc<Self>) -> Answering {
         *admissions.count() += 1;
         Answering(Arc::clone(admissions))
     }
 
-    /// A later request on a kept-alive connection: counted, unless `stop`
-    /// is asked (none is then: the connection closes unanswered).
     pub(super) fn admit(admissions: &Arc<Self>, stop: &AtomicBool) -> Option<Answering> {
         let mut answering = admissions.count();
         if stop.load(Ordering::Acquire) {
@@ -53,8 +33,6 @@ impl Admissions {
         Some(Answering(Arc::clone(admissions)))
     }
 
-    /// Wait until no request is being answered, at most `grace`; whether
-    /// none is. Called once the stop is asked.
     pub(super) fn wait_idle(&self, grace: Duration) -> bool {
         let until = Instant::now() + grace;
         let mut answering = self.count();

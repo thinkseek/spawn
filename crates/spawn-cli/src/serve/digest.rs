@@ -1,40 +1,13 @@
-//! `GET /api/context/digest` (issue #91 P1a): the fleet in one small
-//! answer, for a phone's first screen or a prompt's context, so neither
-//! reads every board: shared among the pages that poll like the boards
-//! (`answers::shared`, its `generated_at_ms` left out of its ETag).
-//!
-//! ```text
-//! { "generated_at_ms": ...,
-//!   "fleet": {"sessions": n, "live": n, "states": {"WORKING": n, ...}},
-//!   "nodes": [{name, state, load1, mem_available, power, low_battery_drain,
-//!              effective_drained, schedulable}],
-//!   "missions": [{id, title, state, halted, open_tasks,
-//!                 last_gate_failure: {task, verdict, reason, at_ms} | null}],
-//!   "approvals": [{id, kind, session_id, label}],
-//!   "for_owner": [{text, at_ms}],
-//!   "digest_text": "...",        // Markdown, under DIGEST_TEXT_MAX bytes
-//!   "warnings": [...] }
-//! ```
-//!
-//! Every part is read through the reader login as its own board reads it
-//! (`/api/overview`'s states, `/api/nodes` with the soft drain,
-//! `/api/missions`' board and last gates, `/api/approvals`, the supervisor's
-//! `for_owner` of `/api/attention`); a part that cannot be read is empty and
-//! named in `warnings`, and the rest still answers. Texts are masked
-//! (`spawn_core::redact`) and cut short: a gate's reason to
-//! [`REASON_CHARS`], a note to [`NOTE_CHARS`].
+//! `GET /api/context/digest`: compact fleet summary and bounded Markdown digest.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-/// The most bytes `digest_text` holds (it says when it was cut).
 pub(super) const DIGEST_TEXT_MAX: usize = 4000;
-/// The most missions, approvals and notes listed.
 const MISSIONS_MAX: usize = 8;
 const APPROVALS_MAX: usize = 10;
 const NOTES_MAX: usize = 6;
-/// A gate failure's reason, and a note, cut to this many characters.
 const REASON_CHARS: usize = 240;
 const NOTE_CHARS: usize = 240;
 
@@ -47,7 +20,6 @@ fn clip(text: &str, chars: usize) -> String {
     out
 }
 
-/// One line of a text: its first non-blank line.
 fn first_line(text: &str) -> &str {
     text.lines()
         .map(str::trim)
@@ -55,28 +27,19 @@ fn first_line(text: &str) -> &str {
         .unwrap_or("")
 }
 
-/// What the digest is made of, as the boards read them.
 #[derive(Debug, Default)]
 pub(super) struct Parts {
-    /// `/api/overview`'s `sessions` (each with its `observation`).
     pub(super) sessions: Vec<Value>,
-    /// The sessions with a live execution.
     pub(super) live: usize,
-    /// The node list with the soft drain (`nodes::power::with_soft_drain`).
     pub(super) nodes: Value,
-    /// The mission board, and the last gate of each task by id.
     pub(super) board: Value,
     pub(super) gates: Value,
-    /// `/api/approvals`' items.
     pub(super) approvals: Vec<Value>,
-    /// The supervisor's `for_owner` notes.
     pub(super) for_owner: Value,
-    /// Optional raw `coordinator_view_inputs` JSON for live DAG projection.
     pub(super) coord_view_inputs: Option<Value>,
     pub(super) warnings: Vec<String>,
 }
 
-/// A mission's last gate that did not accept, among its tasks.
 fn last_failure(mission: &Value, gates: &Value) -> Value {
     mission["tasks"]
         .as_array()
@@ -137,7 +100,6 @@ fn compose_dag(raw_inputs: Option<&Value>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The digest of `parts` at `now` (module doc).
 pub(super) fn compose(parts: &Parts, now: i64) -> Value {
     let mut states: BTreeMap<String, usize> = BTreeMap::new();
     for session in &parts.sessions {
@@ -185,8 +147,7 @@ pub(super) fn compose(parts: &Parts, now: i64) -> Value {
         .filter(|note| note["settled"] != true)
         .take(NOTES_MAX)
         .map(|note| {
-            json!({"text": clip(note["text"].as_str().unwrap_or(""), NOTE_CHARS),
-                   "at_ms": note["at_ms"]})
+            json!({"text": clip(note["text"].as_str().unwrap_or(""), NOTE_CHARS), "at_ms": note["at_ms"]})
         })
         .collect();
     let dag = compose_dag(parts.coord_view_inputs.as_ref());
@@ -200,15 +161,9 @@ pub(super) fn compose(parts: &Parts, now: i64) -> Value {
         parts.approvals.len(),
     );
     json!({
-        "generated_at_ms": now,
-        "fleet": fleet,
-        "nodes": nodes,
-        "missions": missions,
-        "approvals": approvals,
-        "for_owner": for_owner,
-        "dag": dag,
-        "digest_text": text,
-        "warnings": parts.warnings,
+        "generated_at_ms": now, "fleet": fleet, "nodes": nodes, "missions": missions,
+        "approvals": approvals, "for_owner": for_owner, "dag": dag,
+        "digest_text": text, "warnings": parts.warnings,
     })
 }
 
@@ -274,9 +229,6 @@ fn push_mission_lines(missions: &[Value], lines: &mut Vec<String>) {
     }
 }
 
-/// The Markdown block: a heading and a few bullets per part, under
-/// [`DIGEST_TEXT_MAX`] bytes, whole lines only, with a last line saying it
-/// was cut.
 fn digest_text(
     fleet: &Value,
     nodes: &[Value],
@@ -335,7 +287,7 @@ fn digest_text(
     let cut_note = "- (cut short: see /api/context/digest)";
     let mut out = String::new();
     for line in lines {
-        let line: String = line.replace(['\r', '\n'], " ");
+        let line = line.replace(['\r', '\n'], " ");
         if out.len() + line.len() + 1 + cut_note.len() + 1 > DIGEST_TEXT_MAX {
             out.push_str(cut_note);
             out.push('\n');
@@ -347,76 +299,63 @@ fn digest_text(
     out
 }
 
-/// `GET /api/context/digest`: the parts read, then [`compose`]d.
+fn warn_or<T, E: std::fmt::Display>(
+    res: Result<T, E>,
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> Option<T> {
+    res.map_err(|e| warnings.push(format!("digest: {label}: {e}")))
+        .ok()
+}
+
 pub(super) fn digest() -> Result<Value, String> {
     let mut parts = Parts::default();
-    // Issue #469: read `/api/overview` FIRST, before this digest holds its own
-    // reader-store lease. `overview()` opens a store of its own; holding a
-    // pooled store across that nested `open_store()` would, under
-    // `SPAWN_SERVE_READS_POOL=1`, make the nested acquire wait on the only
-    // connection (held by this function) and time out fail-soft, recording a
-    // `digest: the sessions: … pool saturated` warning and returning a
-    // partial 200. Each board read now acquires and parks/reuses the single
-    // thread-local slot in turn, so a one-slot pool serves the whole digest
-    // with no nested acquisition.
-    match super::overview() {
-        Ok(overview) => {
-            parts.sessions = overview["sessions"].as_array().cloned().unwrap_or_default();
-        }
-        Err(error) => parts
-            .warnings
-            .push(format!("digest: the sessions: {error}")),
+    let mut warnings = Vec::new();
+    // Read `/api/overview` before opening our own store lease so a 1-slot read pool does not deadlock.
+    if let Some(overview) = warn_or(super::overview(), "the sessions", &mut warnings) {
+        parts.sessions = overview["sessions"].as_array().cloned().unwrap_or_default();
     }
     let store = super::open_store()?;
-    match store.fleet_health() {
-        Ok(health) => {
-            parts.live = health["live"]
-                .as_u64()
-                .and_then(|live| usize::try_from(live).ok())
-                .unwrap_or(0);
-        }
-        Err(error) => parts.warnings.push(format!("digest: the fleet: {error}")),
+    if let Some(health) = warn_or(store.fleet_health(), "the fleet", &mut warnings) {
+        parts.live = health["live"]
+            .as_u64()
+            .and_then(|live| usize::try_from(live).ok())
+            .unwrap_or(0);
     }
-    match store.nodes() {
-        Ok(mut nodes) => {
-            crate::nodes::power::with_soft_drain(
-                &mut nodes,
-                crate::nodes::power::low_battery_from_env(),
-            );
-            parts.nodes = nodes;
-        }
-        Err(error) => parts.warnings.push(format!("digest: the nodes: {error}")),
+    if let Some(mut nodes) = warn_or(store.nodes(), "the nodes", &mut warnings) {
+        crate::nodes::power::with_soft_drain(
+            &mut nodes,
+            crate::nodes::power::low_battery_from_env(),
+        );
+        parts.nodes = nodes;
     }
-    match store.mission_board(20) {
-        Ok(board) => parts.board = board,
-        Err(error) => parts
-            .warnings
-            .push(format!("digest: the missions: {error}")),
+    if let Some(board) = warn_or(store.mission_board(20), "the missions", &mut warnings) {
+        parts.board = board;
     }
-    match store.last_gates() {
-        Ok(gates) => parts.gates = gates,
-        Err(error) => parts.warnings.push(format!("digest: the gates: {error}")),
+    if let Some(gates) = warn_or(store.last_gates(), "the gates", &mut warnings) {
+        parts.gates = gates;
     }
-    match store.coordinator_view_inputs() {
-        Ok(inputs) => parts.coord_view_inputs = Some(inputs),
-        Err(error) => parts
-            .warnings
-            .push(format!("digest: the coordination dag: {error}")),
-    }
+    parts.coord_view_inputs = warn_or(
+        store.coordinator_view_inputs(),
+        "the coordination dag",
+        &mut warnings,
+    );
     drop(store);
-    match super::approvals::approvals() {
-        Ok(read) => parts.approvals = read["items"].as_array().cloned().unwrap_or_default(),
-        Err(error) => parts
-            .warnings
-            .push(format!("digest: the approvals: {error}")),
+    if let Some(read) = warn_or(
+        super::approvals::approvals(),
+        "the approvals",
+        &mut warnings,
+    ) {
+        parts.approvals = read["items"].as_array().cloned().unwrap_or_default();
     }
-    // The digest's own read is not cached, so neither are its inputs.
-    match super::attention::attention(super::Freshness::Now) {
-        Ok(view) => parts.for_owner = view["supervisor"]["for_owner"].clone(),
-        Err(error) => parts
-            .warnings
-            .push(format!("digest: for the owner: {error}")),
+    if let Some(view) = warn_or(
+        super::attention::attention(super::Freshness::Now),
+        "for the owner",
+        &mut warnings,
+    ) {
+        parts.for_owner = view["supervisor"]["for_owner"].clone();
     }
+    parts.warnings = warnings;
     Ok(compose(&parts, super::now_ms()))
 }
 

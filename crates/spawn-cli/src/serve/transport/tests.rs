@@ -167,15 +167,13 @@ fn door_peer_identity_passthrough_concurrency_and_drop() {
     assert!(known.abort.severed());
     eventually("entry removed", || clients(&server) == 0);
 
-    // Direct connection to tiny_http bypasses the door and is nobody's client.
     assert!(
         server
             .recv_timeout(Duration::from_millis(1))
             .unwrap()
             .is_none()
     );
-    let backend = server.past_the_door().unwrap();
-    let mut direct = TcpStream::connect(backend).unwrap();
+    let mut direct = TcpStream::connect(server.past_the_door().unwrap()).unwrap();
     direct
         .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         .unwrap();
@@ -183,7 +181,6 @@ fn door_peer_identity_passthrough_concurrency_and_drop() {
     assert!(server.peers().client(&direct_req).is_none());
     let _ = direct_req.respond(Response::from_string("direct"));
 
-    // Bidirectional payload echo + concurrent clients.
     let body: Vec<u8> = (0usize..128 * 1024)
         .map(|i| u8::try_from(i % 251).unwrap())
         .collect();
@@ -208,7 +205,6 @@ fn door_peer_identity_passthrough_concurrency_and_drop() {
     let sep = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     assert_eq!(&resp[sep..], body.as_slice());
 
-    // Dropping the door frees its port cleanly.
     let addr = server.address();
     drop(server);
     let deadline = Instant::now() + Duration::from_millis(500);
@@ -243,10 +239,8 @@ fn upgrade_grant_and_sentinel_filters_and_refusals() {
         }
     }
 
-    // Wrong nonce is forwarded verbatim; real nonce later is stripped.
     let mut combined = upgrade_wire_block("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false);
-    let real_grant = format!("X-Spawn-Upgrade-Grant: {NONCE}\r\n\r\n");
-    combined.extend_from_slice(real_grant.as_bytes());
+    combined.extend_from_slice(format!("X-Spawn-Upgrade-Grant: {NONCE}\r\n\r\n").as_bytes());
     let mut filter = UpgradeGrantFilter::new(NONCE);
     let mut out = Vec::new();
     for c in combined.chunks(3) {
@@ -256,7 +250,6 @@ fn upgrade_grant_and_sentinel_filters_and_refusals() {
     assert!(contains_bytes(&out, b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
     assert!(!contains_bytes(&out, NONCE.as_bytes()));
 
-    // SentinelFilter matches exact marker across chunks and releases mismatches.
     let sentinel = mint_close_sentinel();
     let mut sf = SentinelFilter::new(&sentinel);
     let mut stream = b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec();
@@ -268,17 +261,15 @@ fn upgrade_grant_and_sentinel_filters_and_refusals() {
     assert!(sf.complete());
     assert_eq!(emitted, b"HTTP/1.1 200 OK\r\n\r\nhello");
 
-    // Test-only refusal doubles exercise Severed and Draining arms.
-    let severed = Client::test_refusing_upgrade(UpgradeRefused::Severed);
-    assert_eq!(
-        severed.abort.begin_upgrade().unwrap_err(),
-        UpgradeRefused::Severed
-    );
-    let draining = Client::test_refusing_upgrade(UpgradeRefused::Draining);
-    assert_eq!(
-        draining.abort.begin_upgrade().unwrap_err(),
-        UpgradeRefused::Draining
-    );
+    for kind in [UpgradeRefused::Severed, UpgradeRefused::Draining] {
+        assert_eq!(
+            Client::test_refusing_upgrade(kind)
+                .abort
+                .begin_upgrade()
+                .unwrap_err(),
+            kind
+        );
+    }
 }
 
 #[test]
@@ -310,7 +301,6 @@ fn abort_deadlines_cap_and_closing_verdict_matrix() {
     drop(g2);
     drain_asks(&mut relay);
 
-    // Cap at MAX_ABORT_DEADLINES evicts latest deadlines.
     let base = Instant::now();
     for token in 1000..(1000 + MAX_ABORT_DEADLINES as u64 + 2) {
         let until = base + Duration::from_secs((token - 1000) + 1);
@@ -321,53 +311,50 @@ fn abort_deadlines_cap_and_closing_verdict_matrix() {
         assert_eq!(o.earliest_abort_at(), Some(base + Duration::from_secs(1)));
     }
 
-    // Closing deadline verdict: live vs expired hard deadline vs expired stream.
     let now = Instant::now();
     let past = now.checked_sub(Duration::from_secs(1)).unwrap();
-    let (o_live, _, _) = relayed(StreamDeadline::Unbounded, b"");
-    assert!(!closing_deadline_passed(&Closing {
-        open: o_live,
-        filter: SentinelFilter::new(&mint_close_sentinel()),
-        deadline: now + Duration::from_secs(30),
-    }));
-    let (o_exp, _, _) = relayed(StreamDeadline::Unbounded, b"");
-    assert!(closing_deadline_passed(&Closing {
-        open: o_exp,
-        filter: SentinelFilter::new(&mint_close_sentinel()),
-        deadline: past,
-    }));
-    let (o_stream_exp, _, _) = relayed(StreamDeadline::Monotonic { closes_at: past }, b"");
-    assert!(closing_deadline_passed(&Closing {
-        open: o_stream_exp,
-        filter: SentinelFilter::new(&mint_close_sentinel()),
-        deadline: now + Duration::from_secs(30),
-    }));
+    for (sd, dl, expected) in [
+        (
+            StreamDeadline::Unbounded,
+            now + Duration::from_secs(30),
+            false,
+        ),
+        (StreamDeadline::Unbounded, past, true),
+        (
+            StreamDeadline::Monotonic { closes_at: past },
+            now + Duration::from_secs(30),
+            true,
+        ),
+    ] {
+        let (open, _, _) = relayed(sd, b"");
+        let closing = Closing {
+            open,
+            filter: SentinelFilter::new(&mint_close_sentinel()),
+            deadline: dl,
+        };
+        assert_eq!(closing_deadline_passed(&closing), expected);
+    }
 
-    // Unresponsive-with-bridge test seam shuts down live bridge cleanly.
     let server = door();
     let mut cli = connect(&server);
     cli.write_all(b"GET /x HTTP/1.1\r\nHost: x\r\n\r\n")
         .unwrap();
     let req = server.recv().unwrap();
     let real_abort = server.peers().client(&req).unwrap().abort;
-    let inert = real_abort.test_unresponsive_with_bridge(42);
-    inert.abort();
+    real_abort.test_unresponsive_with_bridge(42).abort();
     let _gated = TransportAbort::test_with_gate(43, Arc::new(Gate::new()));
     let _ = req.respond(Response::from_string("ok"));
 }
 
 #[test]
 fn framing_state_machine_and_request_line_contract_matrix() {
-    // 431 header too large across chunks.
     assert!(
         FrameError::HeaderTooLarge
             .raw_response()
             .starts_with(b"HTTP/1.1 431")
     );
     let big = vec![b'X'; MAX_RELAY_HEADER_BYTES + 1];
-    let mut f = ClientFraming::new();
-    let mut out = Vec::new();
-    let mut tripped = false;
+    let (mut f, mut out, mut tripped) = (ClientFraming::new(), Vec::new(), false);
     for c in big.chunks(17) {
         if matches!(f.feed(c, &mut out), Err(FrameError::HeaderTooLarge)) {
             tripped = true;
@@ -376,7 +363,6 @@ fn framing_state_machine_and_request_line_contract_matrix() {
     }
     assert!(tripped && out.is_empty());
 
-    // 400 conflicting CL vs equal duplicate CL.
     assert!(
         FrameError::BadRequest
             .raw_response()
@@ -389,21 +375,18 @@ fn framing_state_machine_and_request_line_contract_matrix() {
         b"GET / HTTP/1.1\r\nX-Bad: a\x00b\r\n\r\n",
     ] {
         let mut f = ClientFraming::new();
-        let mut out = Vec::new();
         assert!(
-            matches!(f.feed(bad, &mut out), Err(FrameError::BadRequest)),
+            matches!(f.feed(bad, &mut Vec::new()), Err(FrameError::BadRequest)),
             "expected 400 for {bad:?}"
         );
     }
 
     let equal_cl =
         b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello";
-    let mut f = ClientFraming::new();
-    let mut out = Vec::new();
+    let (mut f, mut out) = (ClientFraming::new(), Vec::new());
     f.feed(equal_cl, &mut out).unwrap();
     assert_eq!(out, equal_cl);
 
-    // 413 Content-Length over cap (POST has JSON body, HEAD omits body).
     let post413 = FrameError::ContentTooLarge { is_head: false }.raw_response();
     let head413 = FrameError::ContentTooLarge { is_head: true }.raw_response();
     assert!(
@@ -415,22 +398,18 @@ fn framing_state_machine_and_request_line_contract_matrix() {
         "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
         MAX_RELAY_CONTENT_LENGTH + 1
     );
-    let mut f = ClientFraming::new();
     assert!(matches!(
-        f.feed(over_cl.as_bytes(), &mut Vec::new()),
+        ClientFraming::new().feed(over_cl.as_bytes(), &mut Vec::new()),
         Err(FrameError::ContentTooLarge { is_head: false })
     ));
 
-    // Chunked valid + pipelined second request across chunk boundaries.
     let chunked = b"POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n";
-    let mut f = ClientFraming::new();
-    let mut out = Vec::new();
+    let (mut f, mut out) = (ClientFraming::new(), Vec::new());
     for c in chunked.chunks(7) {
         f.feed(c, &mut out).unwrap();
     }
     assert_eq!(out, chunked);
 
-    // Request line & connection close predicate table.
     for (line, is_head, is_10, rejected) in [
         (&b"GET / HTTP/1.1"[..], false, false, false),
         (b"HEAD /x HTTP/1.1", true, false, false),
@@ -439,19 +418,30 @@ fn framing_state_machine_and_request_line_contract_matrix() {
         (b"GET /", false, false, true),
     ] {
         let info = RequestLineInfo::parse(line);
-        assert_eq!(info.is_head, is_head);
-        assert_eq!(info.protocol == RequestLineProtocol::Http10, is_10);
-        assert_eq!(info.protocol == RequestLineProtocol::Rejected, rejected);
+        assert_eq!(
+            (
+                info.is_head,
+                info.protocol == RequestLineProtocol::Http10,
+                info.protocol == RequestLineProtocol::Rejected,
+            ),
+            (is_head, is_10, rejected)
+        );
     }
-    assert!(!tiny_http_connection_closes(false, None));
-    assert!(tiny_http_connection_closes(false, Some(b"close")));
-    assert!(tiny_http_connection_closes(false, Some(b"upgrade")));
-    assert!(tiny_http_connection_closes(true, None));
-    assert!(!tiny_http_connection_closes(true, Some(b"keep-alive")));
+    for (is_10, hdr, expected) in [
+        (false, None, false),
+        (false, Some(&b"close"[..]), true),
+        (false, Some(b"upgrade"), true),
+        (true, None, true),
+        (true, Some(b"keep-alive"), false),
+    ] {
+        assert_eq!(tiny_http_connection_closes(is_10, hdr), expected);
+    }
 
     let routed = parse_header_routing(b"GET / HTTP/1.1\r\nConnection: Upgrade").unwrap();
-    assert_eq!(routed.body, HeaderBodyMode::Upgrade);
-    assert!(routed.connection_close);
+    assert_eq!(
+        (routed.body, routed.connection_close),
+        (HeaderBodyMode::Upgrade, true)
+    );
 }
 
 #[test]
@@ -480,7 +470,6 @@ fn framing_real_socket_refusals_leave_door_healthy() {
         assert!(text.starts_with(expected_prefix), "got: {text:?}");
     }
 
-    // Door remains healthy for a normal request right after refusals.
     let mut ok_cli = connect(&server);
     ok_cli
         .write_all(b"GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -491,7 +480,6 @@ fn framing_real_socket_refusals_leave_door_healthy() {
     let (resp, clean) = read_out(&mut ok_cli);
     assert!(clean && String::from_utf8_lossy(&resp).ends_with("healthy"));
 
-    // Expired Closing reaped by Relay::expire sends no terminal bytes.
     let (open, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"");
     let mut relay = relay_of(open);
     let (tx, _rx) = mpsc::channel::<Result<(), ()>>();

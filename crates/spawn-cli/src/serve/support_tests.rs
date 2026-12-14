@@ -1,9 +1,4 @@
 //! Shared raw-HTTP test harness for the `serve` handler.
-//!
-//! These helpers live outside the (very large) `serve.rs` so the server
-//! module stays under its code-health line cap. They are test-only and are
-//! reused by `serve`'s own unit tests and the subscription center tests
-//! (`serve/subscriptions/tests.rs`).
 
 #![cfg(test)]
 #![allow(clippy::disallowed_methods)]
@@ -13,19 +8,13 @@ use std::sync::Arc;
 use super::transport::BoundServer;
 use super::{Shared, handle, open_networks, server_hosts};
 
-/// One answer of `serve`'s request handler.
 #[derive(Debug)]
 pub(super) struct Answer {
     pub(super) status: u16,
-    /// The status line and headers.
     pub(super) head: String,
     pub(super) body: serde_json::Value,
 }
 
-/// One raw exchange with `serve`'s request handler, `token` set (or
-/// none), `open` as `SPAWN_SERVE_OPEN_NETWORKS` and `owner` as
-/// `SPAWN_DATABASE_URL`: `raw` is sent as it is, `PORT` replaced by the
-/// server's port.
 pub(super) fn exchange(
     token: Option<&'static str>,
     open: &str,
@@ -73,9 +62,6 @@ pub(super) fn exchange(
     }
 }
 
-/// A POST of `body` to `path`, sending `headers` (each ending in CRLF,
-/// `PORT` replaced) and its length, to a server set up as [`exchange`]
-/// says.
 pub(super) fn post(
     token: Option<&'static str>,
     open: &str,

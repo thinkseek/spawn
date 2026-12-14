@@ -1,11 +1,6 @@
-//! The exact bytes of one member of a JSON object: an enroll body carries
-//! the node's spec as its `spec` member, and the gateway hashes those bytes
-//! as received (`spec_sha256`), as it hashes a `POST /node/v1/spec` body,
-//! instead of re-serialising anything. The body has passed the strict JSON
-//! check before this runs.
+//! Exact byte-range extraction for a top-level member in a strict JSON object.
 
-/// The byte range of the value of the top-level member `key` (written
-/// without escapes) of the JSON object `body`; `None` when absent.
+/// Byte range of top-level member `key` in JSON object `body`, or `None` when absent.
 pub fn member(body: &[u8], key: &str) -> Option<std::ops::Range<usize>> {
     let mut at = skip_ws(body, 0);
     if body.get(at) != Some(&b'{') {
@@ -42,7 +37,6 @@ fn skip_ws(body: &[u8], mut at: usize) -> usize {
     at
 }
 
-/// The index just past the string starting at `at` (its opening quote).
 fn string_end(body: &[u8], at: usize) -> Option<usize> {
     if body.get(at) != Some(&b'"') {
         return None;
@@ -57,7 +51,6 @@ fn string_end(body: &[u8], at: usize) -> Option<usize> {
     }
 }
 
-/// The index just past the value starting at `at`.
 fn value_end(body: &[u8], at: usize) -> Option<usize> {
     match body.get(at)? {
         b'"' => string_end(body, at),

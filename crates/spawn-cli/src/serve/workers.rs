@@ -1,34 +1,19 @@
-//! `spawn serve`'s fixed request workers and the bounded queue in front of
-//! them, and how they stop: within the same deadline as the door that fed
-//! them ([`super::transport::BoundServer::stopped_by`]).
-//!
-//! Once its listener stops, the door has passed on the answers under way
-//! for at most its grace and closed every client. A request still queued
-//! then has no client to answer: it is dropped, never dispatched, and no
-//! worker takes another item once the queue is closed. A handler already
-//! running is waited for only until the deadline; one still running then
-//! is left to finish on its own (or to the process's exit after a drain),
-//! so serve's exit stays inside its unit's `TimeoutStopSec=`.
+//! Fixed HTTP request worker pool with bounded queue and deadline-bounded shutdown.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-/// `count` threads, each answering the next queued item with one handler,
-/// and a queue of at most `queue_cap` items beyond the ones under way.
 pub(super) struct Workers<T> {
     shared: Arc<Shared<T>>,
     threads: Vec<JoinHandle<()>>,
 }
 
 struct Shared<T> {
-    /// Items under way and queued, at most.
     outstanding: usize,
     state: Mutex<State<T>>,
-    /// An item queued, or the queue closed.
     work: Condvar,
-    /// No item under way any more.
     idle: Condvar,
 }
 
@@ -39,9 +24,6 @@ struct State<T> {
 }
 
 impl<T: Send + 'static> Workers<T> {
-    /// Start `count` threads named `name-<n>`, each calling `handle` on the
-    /// items it takes. A thread that cannot be started is said and not
-    /// counted.
     pub(super) fn start(
         count: usize,
         queue_cap: usize,
@@ -72,9 +54,6 @@ impl<T: Send + 'static> Workers<T> {
         Self { shared, threads }
     }
 
-    /// Queue `item`, or give it back when every worker is busy and the
-    /// queue full (or no worker started, or the queue is closed): the
-    /// caller answers it 503.
     pub(super) fn offer(&self, item: T) -> Result<(), T> {
         let mut state = self.shared.lock();
         if self.threads.is_empty()
@@ -89,9 +68,6 @@ impl<T: Send + 'static> Workers<T> {
         Ok(())
     }
 
-    /// Close the queue (module doc): the items queued are dropped, never
-    /// handled, and the handlers under way are waited for until `deadline`.
-    /// Whether none was still under way then (each worker then joined).
     pub(super) fn close_by(self, deadline: Instant) -> bool {
         let queued = {
             let mut state = self.shared.lock();
@@ -126,8 +102,6 @@ impl<T> Shared<T> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// One worker's life: the next item while the queue is open, never one
-    /// after it is closed.
     fn work_on(&self, handle: &(impl Fn(T) + ?Sized)) {
         loop {
             let item = {

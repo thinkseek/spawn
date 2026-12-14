@@ -1,5 +1,4 @@
-//! `postgres_crash`: the crash lines the database logs append, cleared by a
-//! ready line or by silence.
+//! `postgres_crash` alerts from tailed PostgreSQL log files.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -9,36 +8,21 @@ use serde_json::json;
 use super::state::{Event, LogWatch, Monitor};
 use super::time::days_from_civil;
 
-/// On start, the last part of a log is read, not all of it.
 const LOG_TAIL_BYTES: u64 = 1024 * 1024;
-
-/// The most one reading takes from a log that grew a lot.
 const LOG_READ_LIMIT: u64 = 4 * 1024 * 1024;
-
-/// The most lines one crash occurrence quotes.
 const CRASH_LINES: usize = 10;
-
-/// A crash line older than this is history, not a reading.
 const CRASH_MAX_AGE_MS: i64 = 86_400_000;
-
-/// The line a recovered server writes.
 const READY_LINE: &str = "database system is ready to accept connections";
-
-/// The three lines the fleet's monitor called a crash.
 const CRASH_PATTERNS: [&str; 3] = ["terminated by signal", "No space left", "could not resize"];
 
-/// The bytes appended to `log`'s file since its last reading, as text, and
-/// whether more than one reading takes was left. On start, the last
-/// [`LOG_TAIL_BYTES`] only.
 fn read_appended(path: &Path, log: &mut LogWatch) -> Result<Option<(String, bool)>, String> {
-    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-    let length = file.metadata().map_err(|error| error.to_string())?.len();
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let length = file.metadata().map_err(|e| e.to_string())?.len();
     if !log.seated {
         log.offset = length.saturating_sub(LOG_TAIL_BYTES);
         log.seated = true;
     }
     if length < log.offset {
-        // Rotated or truncated: read the new file from its start.
         log.offset = 0;
         log.carry.clear();
     }
@@ -47,20 +31,18 @@ fn read_appended(path: &Path, log: &mut LogWatch) -> Result<Option<(String, bool
     }
     let start = length.saturating_sub(LOG_READ_LIMIT).max(log.offset);
     if start > log.offset {
-        // Too far behind: skip ahead, and say nothing about what was skipped.
         log.offset = start;
         log.carry.clear();
     }
     file.seek(SeekFrom::Start(log.offset))
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     file.take(LOG_READ_LIMIT)
         .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     log.offset = log.offset.saturating_add(bytes.len() as u64);
     let truncated = log.offset < length;
     log.carry.push_str(&String::from_utf8_lossy(&bytes));
-    // A line the reading cut waits for its end in the next one.
     let (complete, carry) = match log.carry.rfind('\n') {
         Some(at) => (
             log.carry[..=at].to_string(),
@@ -72,19 +54,11 @@ fn read_appended(path: &Path, log: &mut LogWatch) -> Result<Option<(String, bool
     Ok(Some((complete, truncated)))
 }
 
-/// The stamp and `[pid]` of a crash line stamped within the day, as written,
-/// with the stamp's spaces folded out so the key is one word:
-/// `2026-11-08T18:25:00.123UTC[1]`. `None` for any other line.
 pub(super) fn crash_stamp(line: &str, now: i64) -> Option<(i64, String)> {
-    if !CRASH_PATTERNS.iter().any(|pattern| line.contains(pattern)) {
+    if !CRASH_PATTERNS.iter().any(|p| line.contains(p)) || line.len() < 26 {
         return None;
     }
-    let bytes = line.as_bytes();
-    if bytes.len() < 26 {
-        return None;
-    }
-    let date = line.get(0..10)?;
-    let time = line.get(11..19)?;
+    let (date, time) = (line.get(0..10)?, line.get(11..19)?);
     if date.as_bytes()[4] != b'-'
         || date.as_bytes()[7] != b'-'
         || time.as_bytes()[2] != b':'
@@ -96,14 +70,17 @@ pub(super) fn crash_stamp(line: &str, now: i64) -> Option<(i64, String)> {
     {
         return None;
     }
-    let year: i64 = date.get(0..4)?.parse().ok()?;
-    let month: u32 = date.get(5..7)?.parse().ok()?;
-    let day: u32 = date.get(8..10)?.parse().ok()?;
-    let hour: i64 = time.get(0..2)?.parse().ok()?;
-    let minute: i64 = time.get(3..5)?.parse().ok()?;
-    let second: i64 = time.get(6..8)?.parse().ok()?;
-    let mut rest = line.get(19..)?;
-    let mut millis: i64 = 0;
+    let (year, month, day): (i64, u32, u32) = (
+        date.get(0..4)?.parse().ok()?,
+        date.get(5..7)?.parse().ok()?,
+        date.get(8..10)?.parse().ok()?,
+    );
+    let (hour, minute, second): (i64, i64, i64) = (
+        time.get(0..2)?.parse().ok()?,
+        time.get(3..5)?.parse().ok()?,
+        time.get(6..8)?.parse().ok()?,
+    );
+    let (mut rest, mut millis) = (line.get(19..)?, 0i64);
     if let Some(fraction) = rest.strip_prefix('.') {
         let digits: String = fraction.chars().take_while(char::is_ascii_digit).collect();
         if digits.len() != 3 {
@@ -112,19 +89,13 @@ pub(super) fn crash_stamp(line: &str, now: i64) -> Option<(i64, String)> {
         millis = digits.parse().ok()?;
         rest = fraction.get(3..)?;
     }
+    let (offset_min, rest) = zone(rest.strip_prefix(' ')?)?;
     let rest = rest.strip_prefix(' ')?;
-    let (offset_min, rest) = zone(rest)?;
-    let rest = rest.strip_prefix(' ')?;
-    if !rest.starts_with('[') {
+    let end = rest.strip_prefix('[')?.find(']')?;
+    if !rest.get(1..=end)?.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    let end = rest.find(']')?;
-    if !rest.get(1..end)?.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let written = line.get(..line.len() - rest.len() + end + 1)?;
-    // The key is one word: the stamp's spaces are folded out, its text (the
-    // date, the time, the zone, the pid) as the line wrote it.
+    let written = line.get(..line.len() - rest.len() + end + 2)?;
     let prefix = format!(
         "{}T{}",
         written.get(..10)?,
@@ -132,13 +103,13 @@ pub(super) fn crash_stamp(line: &str, now: i64) -> Option<(i64, String)> {
     );
     let stamp = days_from_civil(year, month, day)
         .checked_mul(86_400)?
-        .checked_add(hour * 3600 + minute * 60 + second)?;
-    let stamp = stamp * 1000 + millis - i64::from(offset_min) * 60_000;
+        .checked_add(hour * 3600 + minute * 60 + second)?
+        * 1000
+        + millis
+        - i64::from(offset_min) * 60_000;
     (stamp >= now - CRASH_MAX_AGE_MS).then_some((stamp, prefix))
 }
 
-/// A postgres log's time zone (`UTC`, `+08`, `-05:30`, `+0800`), as minutes
-/// east of UTC, and what follows.
 fn zone(text: &str) -> Option<(i32, &str)> {
     if let Some(rest) = text.strip_prefix("UTC") {
         return Some((0, rest));
@@ -175,28 +146,22 @@ fn zone(text: &str) -> Option<(i32, &str)> {
 }
 
 impl Monitor {
-    /// A crash line that no ready line followed, and that has been silent
-    /// for `SPAWN_ALERT_PG_QUIET_SECS`, clears itself.
     pub(super) fn quiet_crashes(&self, now: i64, out: &mut Vec<Event>) {
         for log in &self.logs {
             let open = self.open_keys("postgres_crash", log.subject);
             let quiet = now.saturating_sub(log.last_match_ms);
-            if open.is_empty() || quiet < self.settings.quiet_ms {
-                continue;
-            }
-            for key in open {
-                out.push(Event::Clear {
-                    key,
-                    evidence: json!({
-                        "quiet_secs": quiet / 1000, "last_line": log.last_line,
-                        "reading_ms": now,
+            if !open.is_empty() && quiet >= self.settings.quiet_ms {
+                Self::clear_keys(
+                    open,
+                    &json!({
+                        "quiet_secs": quiet / 1000, "last_line": log.last_line, "reading_ms": now,
                     }),
-                });
+                    out,
+                );
             }
         }
     }
 
-    /// Read what the log `index` appended since the last reading.
     pub(super) fn read_log(
         &mut self,
         index: usize,
@@ -206,16 +171,15 @@ impl Monitor {
     ) {
         let subject = self.logs[index].subject;
         let Some(path) = self.logs[index].path.clone() else {
-            let message = if subject == "test" {
+            let msg = if subject == "test" {
                 "alerts: SPAWN_TEST_DATABASE_LOG names no log: the test database's crash lines are not read"
             } else {
                 "alerts: SPAWN_DATABASE_LOG names no log: the live database's crash lines are not read"
             };
-            self.say_once(index, message, lines);
+            self.say_once(index, msg, lines);
             return;
         };
-        let read = read_appended(&path, &mut self.logs[index]);
-        let (text, truncated) = match read {
+        let (text, truncated) = match read_appended(&path, &mut self.logs[index]) {
             Ok(Some(read)) => read,
             Ok(None) => {
                 self.logs[index].said = false;
@@ -240,7 +204,6 @@ impl Monitor {
         }
     }
 
-    /// Say `message` once per log, until it reads again.
     fn say_once(&mut self, index: usize, message: &str, lines: &mut Vec<String>) {
         if !self.logs[index].said {
             self.logs[index].said = true;
@@ -248,8 +211,6 @@ impl Monitor {
         }
     }
 
-    /// The crash lines of one reading: the occurrences that fire, and the
-    /// ready line that clears an open one.
     pub(super) fn lines_of_log(
         &mut self,
         index: usize,
@@ -259,38 +220,33 @@ impl Monitor {
         out: &mut Vec<Event>,
     ) {
         let subject = self.logs[index].subject;
+        let log_path = path.display().to_string();
         let mut matching: Vec<String> = Vec::new();
         for line in text.lines() {
-            if let Some((_stamp, prefix)) = crash_stamp(line, now) {
+            if let Some((_, prefix)) = crash_stamp(line, now) {
                 self.logs[index].last_match_ms = now;
                 self.logs[index].last_line = Some(line.to_string());
-                if matching.len() < CRASH_LINES && matching.last() != Some(&line.to_string()) {
+                if matching.len() < CRASH_LINES && matching.last().map(String::as_str) != Some(line)
+                {
                     matching.push(line.to_string());
                 }
                 let key = format!("postgres_crash:{subject}:{prefix}");
                 if !self.known.contains_key(&key) {
-                    out.push(Event::Fire {
+                    out.push(Event::fire(
                         key,
-                        kind: "postgres_crash",
-                        subject: subject.to_string(),
-                        evidence: json!({
-                            "log": path.display().to_string(),
-                            "lines": matching, "reading_ms": now,
-                        }),
-                        text: format!("the {subject} database's log: {}", line.trim()),
-                        notice: false,
-                    });
+                        "postgres_crash",
+                        subject,
+                        json!({"log": log_path, "lines": matching, "reading_ms": now}),
+                        format!("the {subject} database's log: {}", line.trim()),
+                    ));
                 }
             } else if line.contains(READY_LINE) {
-                for key in self.open_keys("postgres_crash", subject) {
-                    out.push(Event::Clear {
-                        key,
-                        evidence: json!({
-                            "line": line.trim(),
-                            "log": path.display().to_string(), "reading_ms": now,
-                        }),
-                    });
-                }
+                self.clear_open(
+                    "postgres_crash",
+                    subject,
+                    &json!({"line": line.trim(), "log": log_path, "reading_ms": now}),
+                    out,
+                );
             }
         }
     }

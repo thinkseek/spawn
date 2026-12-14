@@ -1,6 +1,4 @@
-//! Stateless HMAC-SHA256 read-only viewer tokens (`sv1.<exp>.<sig>`),
-//! persistent device tokens (`sd1.<device_id>.<secret>`), and
-//! closed [`AuthPrincipal`] authorization for `spawn serve`.
+//! Stateless HMAC-SHA256 viewer tokens (`sv1`), persistent device tokens (`sd1`), and `AuthPrincipal`.
 
 use std::fmt::Write as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,46 +10,22 @@ use sha2::{Digest, Sha256};
 use spawn_postgres::{DeviceTokenRecord, DeviceTokenRole, validate_device_id};
 use zeroize::Zeroizing;
 
-/// Wire prefix identifying a short-lived read-only viewer token.
 pub(super) const VIEWER_TOKEN_PREFIX: &str = "sv1";
-
-/// Wire prefix identifying a persistent per-device credential.
 pub(super) const DEVICE_TOKEN_PREFIX: &str = "sd1";
-
-/// Domain separation label binding viewer subkeys strictly to `ReadOnlyViewer`.
 const VIEWER_SUBKEY_DOMAIN: &[u8] = b"spawn.serve.readonly-viewer.hmac-sha256.v1";
-
-/// Domain separation label for constant-time admin bearer comparison.
 const ADMIN_COMPARE_DOMAIN: &[u8] = b"spawn.serve.admin-token.compare.v1";
-
-/// Default lifetime when `spawn serve viewer-token` omits `--ttl` (2 hours).
 pub(super) const DEFAULT_VIEWER_TTL_SECS: u64 = 2 * 60 * 60;
-
-/// Maximum permitted lifetime for any minted viewer token (24 hours).
 pub(super) const MAX_VIEWER_TTL_SECS: u64 = 24 * 60 * 60;
-
-/// How long one `/api/stream` connection of a device principal runs before it
-/// closes and the page reconnects, to be verified again: the longest a revoked
-/// device goes on receiving events ([`AuthPrincipal::stream_deadline`]).
 pub(super) const DEVICE_STREAM_WINDOW: Duration = Duration::from_mins(5);
+pub(super) const READONLY_MUTATION_ERROR: &str = "read-only viewer token cannot mutate state";
 
-/// When an `/api/stream` connection must close ([`AuthPrincipal::stream_deadline`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StreamDeadline {
-    /// The owner's and the admin token's streams run until their client leaves.
     Unbounded,
-    /// A viewer token's own expiry: a time of day, as the token states it.
     WallClock { expires_at_ms: i64 },
-    /// The end of a device's window: a point on the monotonic clock, which
-    /// setting the system's time does not move.
     Monotonic { closes_at: Instant },
 }
 
-/// Error body message returned when a `ReadOnlyViewer` attempts any mutation.
-pub(super) const READONLY_MUTATION_ERROR: &str = "read-only viewer token cannot mutate state";
-
-/// What is left of a [`StreamDeadline`] at one reading of the clocks
-/// ([`stream_window`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StreamWindow {
     Unbounded,
@@ -59,8 +33,6 @@ pub(super) enum StreamWindow {
     Expired,
 }
 
-/// One reading of both clocks a [`StreamDeadline`] is measured on. The time
-/// of day is `None` when the system's clock cannot be read.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Clocks {
     pub(super) monotonic: Instant,
@@ -76,8 +48,6 @@ impl Clocks {
     }
 }
 
-/// What is left of `deadline` at `now`. Each deadline is read on its own
-/// clock alone: the time of day says nothing about a device's window.
 pub(super) fn stream_window(deadline: StreamDeadline, now: Clocks) -> StreamWindow {
     match deadline {
         StreamDeadline::Unbounded => StreamWindow::Unbounded,
@@ -102,32 +72,26 @@ pub(super) fn stream_window(deadline: StreamDeadline, now: Clocks) -> StreamWind
     }
 }
 
-/// Closed authorization principal resolved for every HTTP/SSE request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AuthPrincipal {
-    /// Unauthenticated owner-authorized request from loopback (`SPAWN_SERVE_LOCAL_OPEN=1`),
-    /// an allowed CIDR (`SPAWN_SERVE_OPEN_NETWORKS`), or a token-less loopback server.
     LocalOwner,
-    /// Caller presenting the master admin `SPAWN_SERVE_TOKEN`.
     AdminToken,
-    /// Caller presenting a bound, unrevoked persistent operator device token (`sd1.`).
     DeviceOperator {
         device_id: String,
         label: String,
         via_cookie: bool,
     },
-    /// Caller presenting a bound, unrevoked persistent read-only device token (`sd1.`).
     DeviceViewer {
         device_id: String,
         label: String,
         via_cookie: bool,
     },
-    /// Caller presenting a verified, unexpired read-only `sv1` viewer token.
-    ReadOnlyViewer { expires_at_ms: i64 },
+    ReadOnlyViewer {
+        expires_at_ms: i64,
+    },
 }
 
 impl AuthPrincipal {
-    /// Builds the appropriate device-bound [`AuthPrincipal`] from a persisted record.
     pub(super) fn from_device_record(record: &DeviceTokenRecord, via_cookie: bool) -> Self {
         match record.role {
             DeviceTokenRole::Operator => Self::DeviceOperator {
@@ -143,7 +107,6 @@ impl AuthPrincipal {
         }
     }
 
-    /// Only owner/admin/operator principals may issue state mutations (including Master Control).
     pub(super) const fn can_mutate(&self) -> bool {
         matches!(
             self,
@@ -151,29 +114,13 @@ impl AuthPrincipal {
         )
     }
 
-    /// Wall-clock Unix deadline in milliseconds at which the credential itself
-    /// lapses (`None`: it has no expiry of its own; a device's ends by revocation).
     pub(super) const fn credential_expires_at_ms(&self) -> Option<i64> {
         match self {
-            Self::LocalOwner
-            | Self::AdminToken
-            | Self::DeviceOperator { .. }
-            | Self::DeviceViewer { .. } => None,
             Self::ReadOnlyViewer { expires_at_ms } => Some(*expires_at_ms),
+            _ => None,
         }
     }
 
-    /// When an `/api/stream` connection opened at `opened` must close.
-    ///
-    /// A viewer token's stream ends with the token. A device's ends
-    /// [`DEVICE_STREAM_WINDOW`] after it opens: a stream is authorized
-    /// once, as it opens, so without a bound a device revoked afterwards
-    /// would go on receiving events for as long as it kept the connection.
-    /// The page reconnects from its cursor and is verified again; a revoked
-    /// device is refused there. The window is measured on the monotonic
-    /// clock: were it a time of day, setting the system's time back would
-    /// lengthen it. A window that cannot be placed on that clock is already
-    /// over.
     pub(super) fn stream_deadline(&self, opened: Instant) -> StreamDeadline {
         match self {
             Self::LocalOwner | Self::AdminToken => StreamDeadline::Unbounded,
@@ -186,7 +133,6 @@ impl AuthPrincipal {
         }
     }
 
-    /// Returns true when the credential arrived via the `HttpOnly` device cookie (requires CSRF origin check on mutations).
     pub(super) const fn is_cookie_auth(&self) -> bool {
         matches!(
             self,
@@ -200,7 +146,6 @@ impl AuthPrincipal {
         )
     }
 
-    /// Returns the bound device ID when authenticated via a `sd1.` device credential.
     pub(super) fn device_id(&self) -> Option<&str> {
         match self {
             Self::DeviceOperator { device_id, .. } | Self::DeviceViewer { device_id, .. } => {
@@ -210,7 +155,6 @@ impl AuthPrincipal {
         }
     }
 
-    /// Returns `"operator"` or `"viewer"`.
     pub(super) const fn role_name(&self) -> &'static str {
         if self.can_mutate() {
             "operator"
@@ -219,7 +163,6 @@ impl AuthPrincipal {
         }
     }
 
-    /// Stable machine-readable principal kind name for `/api/auth/session`.
     pub(super) const fn principal_name(&self) -> &'static str {
         match self {
             Self::LocalOwner => "local_owner",
@@ -230,21 +173,15 @@ impl AuthPrincipal {
         }
     }
 
-    /// Stable non-secret principal identity tag used to reject cross-account
-    /// or post-rotation retries when the client pins `X-Spawn-Expected-Principal`.
     pub(super) fn identity_tag(&self) -> String {
         match self {
-            Self::LocalOwner => "local_owner".to_string(),
-            Self::AdminToken => "admin_token".to_string(),
             Self::DeviceOperator { device_id, .. } => format!("device_operator:{device_id}"),
             Self::DeviceViewer { device_id, .. } => format!("device_viewer:{device_id}"),
-            Self::ReadOnlyViewer { .. } => "readonly_viewer".to_string(),
+            _ => self.principal_name().to_string(),
         }
     }
 }
 
-/// Current Unix timestamp in milliseconds, returning `None` if the system
-/// clock precedes the Unix epoch or overflows `i64` (fails closed).
 pub(super) fn current_epoch_ms() -> Option<i64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -252,8 +189,6 @@ pub(super) fn current_epoch_ms() -> Option<i64> {
         .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
 }
 
-/// Closed reason why a `sv1` viewer token failed verification (every variant maps
-/// fail-closed to `401 Unauthorized`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ViewerTokenError {
     EmptyMasterSecret,
@@ -264,15 +199,12 @@ pub(super) enum ViewerTokenError {
     Expired,
 }
 
-/// Constant-time byte-slice comparison backed by `ring::hmac::verify`.
 pub(super) fn constant_time_eq(given: &[u8], expected: &[u8]) -> bool {
     let key = hmac::Key::new(hmac::HMAC_SHA256, ADMIN_COMPARE_DOMAIN);
     let expected_mac = hmac::sign(&key, expected);
     hmac::verify(&key, given, expected_mac.as_ref()).is_ok()
 }
 
-/// Current Unix timestamp in whole seconds (fails closed if the system clock
-/// precedes the Unix epoch).
 pub(super) fn current_epoch_secs() -> Result<u64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -280,15 +212,12 @@ pub(super) fn current_epoch_secs() -> Result<u64, String> {
         .map_err(|error| format!("system clock precedes Unix epoch: {error}"))
 }
 
-/// Parse a compact duration string (`30s`, `15m`, `2h`, `1h30m`, `1d`) into
-/// seconds, enforcing `1s <= ttl <= 24h`.
 pub(super) fn parse_ttl_secs(input: &str) -> Result<u64, String> {
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         return Err("TTL must not be empty (expected e.g. 30m, 2h, 24h)".to_string());
     }
-    let mut i = 0_usize;
-    let mut total = 0_u64;
+    let (mut i, mut total) = (0_usize, 0_u64);
     while i < bytes.len() {
         let num_start = i;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -335,13 +264,20 @@ pub(super) fn parse_ttl_secs(input: &str) -> Result<u64, String> {
 fn derive_viewer_subkey(master_token: &str) -> Zeroizing<[u8; 32]> {
     let key = hmac::Key::new(hmac::HMAC_SHA256, master_token.as_bytes());
     let digest = hmac::sign(&key, VIEWER_SUBKEY_DOMAIN);
-    let mut out = Zeroizing::new([0_u8; 32]);
-    out.copy_from_slice(digest.as_ref());
-    out
+    let mut subkey = Zeroizing::new([0_u8; 32]);
+    subkey.copy_from_slice(digest.as_ref());
+    subkey
 }
 
-/// Mint a deterministic stateless `sv1.<exp_epoch_secs>.<b64url_hmac>` token.
-/// Never logs or embeds `master_token` in returned values or error messages.
+fn viewer_signing_key(master_token: &str) -> hmac::Key {
+    let subkey = derive_viewer_subkey(master_token);
+    hmac::Key::new(hmac::HMAC_SHA256, &subkey[..])
+}
+
+fn secs_to_epoch_ms(secs: u64) -> Option<i64> {
+    i64::try_from(secs).ok().and_then(|s| s.checked_mul(1_000))
+}
+
 pub(super) fn mint_viewer_token(
     master_token: &str,
     now_secs: u64,
@@ -358,19 +294,14 @@ pub(super) fn mint_viewer_token(
     let exp_secs = now_secs
         .checked_add(ttl_secs)
         .ok_or_else(|| "viewer token expiration overflows u64".to_string())?;
-    let expires_at_ms = i64::try_from(exp_secs)
-        .ok()
-        .and_then(|secs| secs.checked_mul(1_000))
+    let expires_at_ms = secs_to_epoch_ms(exp_secs)
         .ok_or_else(|| "viewer token expiration overflows i64 milliseconds".to_string())?;
-    let subkey = derive_viewer_subkey(master_token);
-    let signing_key = hmac::Key::new(hmac::HMAC_SHA256, &subkey[..]);
     let signing_input = format!("{VIEWER_TOKEN_PREFIX}.{exp_secs}");
-    let tag = hmac::sign(&signing_key, signing_input.as_bytes());
+    let tag = hmac::sign(&viewer_signing_key(master_token), signing_input.as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(tag.as_ref());
     Ok((format!("{signing_input}.{sig_b64}"), expires_at_ms))
 }
 
-/// Verify a `sv1.<exp_epoch_secs>.<b64url_hmac>` viewer token fail-closed.
 pub(super) fn verify_viewer_token(
     candidate: &str,
     master_token: &str,
@@ -395,33 +326,26 @@ pub(super) fn verify_viewer_token(
     let exp_secs: u64 = exp_part
         .parse()
         .map_err(|_| ViewerTokenError::ClockOverflow)?;
-    let expires_at_ms = i64::try_from(exp_secs)
-        .ok()
-        .and_then(|secs| secs.checked_mul(1_000))
-        .ok_or(ViewerTokenError::ClockOverflow)?;
-
+    let expires_at_ms = secs_to_epoch_ms(exp_secs).ok_or(ViewerTokenError::ClockOverflow)?;
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_part)
         .map_err(|_| ViewerTokenError::InvalidSignatureEncoding)?;
     if sig_bytes.len() != 32 || URL_SAFE_NO_PAD.encode(&sig_bytes) != sig_part {
         return Err(ViewerTokenError::InvalidSignatureEncoding);
     }
-
-    let subkey = derive_viewer_subkey(master_token);
-    let signing_key = hmac::Key::new(hmac::HMAC_SHA256, &subkey[..]);
     let signing_input = format!("{prefix}.{exp_part}");
-    hmac::verify(&signing_key, signing_input.as_bytes(), &sig_bytes)
-        .map_err(|_| ViewerTokenError::InvalidSignature)?;
-
+    hmac::verify(
+        &viewer_signing_key(master_token),
+        signing_input.as_bytes(),
+        &sig_bytes,
+    )
+    .map_err(|_| ViewerTokenError::InvalidSignature)?;
     if now_secs >= exp_secs {
         return Err(ViewerTokenError::Expired);
     }
     Ok(AuthPrincipal::ReadOnlyViewer { expires_at_ms })
 }
 
-/// Authenticate an explicit bearer or `?token=` credential against `master_token`.
-/// Rejects everything except the exact `AdminToken` or a valid unexpired `sv1` token.
-/// Device tokens (`sd1.*`) require store verification and are checked separately in `serve::access`.
 pub(super) fn authenticate_bearer(
     candidate: &str,
     master_token: &str,
@@ -430,21 +354,21 @@ pub(super) fn authenticate_bearer(
     if !master_token.is_empty() && constant_time_eq(candidate.as_bytes(), master_token.as_bytes()) {
         return Some(AuthPrincipal::AdminToken);
     }
-    let now = now_secs?;
-    verify_viewer_token(candidate, master_token, now).ok()
+    verify_viewer_token(candidate, master_token, now_secs?).ok()
 }
 
-/// Computes lowercase hex SHA-256 of a raw device credential for database lookup/storage.
-pub(super) fn hash_device_token(raw: &str) -> String {
-    let digest = Sha256::digest(raw.as_bytes());
-    let mut out = String::with_capacity(64);
-    for byte in digest {
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         let _ = write!(out, "{byte:02x}");
     }
     out
 }
 
-/// Validates syntactic well-formedness of a `sd1.<device_id>.<32B_b64url>` credential.
+pub(super) fn hash_device_token(raw: &str) -> String {
+    hex_encode(&Sha256::digest(raw.as_bytes()))
+}
+
 pub(super) fn is_device_token_format(candidate: &str) -> bool {
     let mut parts = candidate.split('.');
     let (Some(prefix), Some(device_id), Some(secret), None) =
@@ -455,14 +379,11 @@ pub(super) fn is_device_token_format(candidate: &str) -> bool {
     if prefix != DEVICE_TOKEN_PREFIX || validate_device_id(device_id).is_err() {
         return false;
     }
-    let Ok(bytes) = URL_SAFE_NO_PAD.decode(secret) else {
-        return false;
-    };
-    bytes.len() == 32 && URL_SAFE_NO_PAD.encode(&bytes) == secret
+    URL_SAFE_NO_PAD
+        .decode(secret)
+        .is_ok_and(|bytes| bytes.len() == 32 && URL_SAFE_NO_PAD.encode(&bytes) == secret)
 }
 
-/// Mints a fresh persistent random device token (`sd1.<dev_id>.<secret>`), returning
-/// `(device_id, raw_token_zeroizing, sha256_hex_hash)`.
 pub(super) fn mint_device_token() -> Result<(String, Zeroizing<String>, String), String> {
     let rng = SystemRandom::new();
     let mut id_bytes = [0_u8; 8];
@@ -471,12 +392,7 @@ pub(super) fn mint_device_token() -> Result<(String, Zeroizing<String>, String),
     let mut secret_bytes = Zeroizing::new([0_u8; 32]);
     rng.fill(&mut secret_bytes[..])
         .map_err(|_| "system randomness unavailable for device secret".to_string())?;
-
-    let mut device_id = String::with_capacity(20);
-    device_id.push_str("dev_");
-    for byte in id_bytes {
-        let _ = write!(device_id, "{byte:02x}");
-    }
+    let device_id = format!("dev_{}", hex_encode(&id_bytes));
     let secret_b64 = Zeroizing::new(URL_SAFE_NO_PAD.encode(&secret_bytes[..]));
     let raw_token = Zeroizing::new(format!(
         "{DEVICE_TOKEN_PREFIX}.{device_id}.{}",
@@ -503,14 +419,17 @@ mod tests {
 
     #[test]
     fn ttl_parser_enforces_units_bounds_and_max_24h() {
-        assert_eq!(parse_ttl_secs("1s"), Ok(1));
-        assert_eq!(parse_ttl_secs("30m"), Ok(1_800));
-        assert_eq!(parse_ttl_secs("2h"), Ok(DEFAULT_VIEWER_TTL_SECS));
-        assert_eq!(parse_ttl_secs("1h30m"), Ok(5_400));
-        assert_eq!(parse_ttl_secs("24h"), Ok(MAX_VIEWER_TTL_SECS));
-        assert_eq!(parse_ttl_secs("1d"), Ok(MAX_VIEWER_TTL_SECS));
-
-        for invalid in [
+        for (raw, secs) in [
+            ("1s", 1),
+            ("30m", 1_800),
+            ("2h", DEFAULT_VIEWER_TTL_SECS),
+            ("1h30m", 5_400),
+            ("24h", MAX_VIEWER_TTL_SECS),
+            ("1d", MAX_VIEWER_TTL_SECS),
+        ] {
+            assert_eq!(parse_ttl_secs(raw), Ok(secs));
+        }
+        for bad in [
             "",
             "0s",
             "0h",
@@ -525,7 +444,7 @@ mod tests {
             "h",
             "99999999999999999999h",
         ] {
-            assert!(parse_ttl_secs(invalid).is_err(), "{invalid:?} must fail");
+            assert!(parse_ttl_secs(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -534,15 +453,13 @@ mod tests {
         let (tok, exp_ms) = mint_viewer_token(MASTER, NOW, 7_200).expect("mint");
         assert_eq!(exp_ms, i64::try_from(NOW + 7_200).expect("i64") * 1_000);
         assert!(tok.starts_with(&format!("{VIEWER_TOKEN_PREFIX}.{}.", NOW + 7_200)));
-        assert!(!tok.contains(MASTER));
-        assert!(tok.bytes().all(|b| b.is_ascii_graphic()));
+        assert!(!tok.contains(MASTER) && tok.bytes().all(|b| b.is_ascii_graphic()));
         assert!(!tok.contains(['+', '/', '=']));
+        assert_eq!(
+            mint_viewer_token(MASTER, NOW, 7_200).unwrap(),
+            (tok.clone(), exp_ms)
+        );
 
-        let (tok2, exp_ms2) = mint_viewer_token(MASTER, NOW, 7_200).expect("deterministic");
-        assert_eq!(tok, tok2);
-        assert_eq!(exp_ms, exp_ms2);
-
-        // Domain-separated subkey differs from signing directly with the raw master secret.
         let raw_key = hmac::Key::new(hmac::HMAC_SHA256, MASTER.as_bytes());
         let raw_sig = URL_SAFE_NO_PAD.encode(hmac::sign(
             &raw_key,
@@ -555,28 +472,17 @@ mod tests {
     #[test]
     fn verify_and_authenticate_enforce_expiry_tamper_and_format_fail_closed() {
         let (tok, exp_ms) = mint_viewer_token(MASTER, NOW, 3_600).expect("mint");
-        assert_eq!(
-            verify_viewer_token(&tok, MASTER, NOW),
-            Ok(AuthPrincipal::ReadOnlyViewer {
-                expires_at_ms: exp_ms
-            })
-        );
-        assert_eq!(
-            verify_viewer_token(&tok, MASTER, NOW + 3_599),
-            Ok(AuthPrincipal::ReadOnlyViewer {
-                expires_at_ms: exp_ms
-            })
-        );
-        assert_eq!(
-            verify_viewer_token(&tok, MASTER, NOW + 3_600),
-            Err(ViewerTokenError::Expired)
-        );
-        assert_eq!(
-            verify_viewer_token(&tok, MASTER, NOW + 5_000),
-            Err(ViewerTokenError::Expired)
-        );
-
-        // Wrong master secret -> InvalidSignature.
+        let ok_viewer = Ok(AuthPrincipal::ReadOnlyViewer {
+            expires_at_ms: exp_ms,
+        });
+        assert_eq!(verify_viewer_token(&tok, MASTER, NOW), ok_viewer);
+        assert_eq!(verify_viewer_token(&tok, MASTER, NOW + 3_599), ok_viewer);
+        for expired_at in [NOW + 3_600, NOW + 5_000] {
+            assert_eq!(
+                verify_viewer_token(&tok, MASTER, expired_at),
+                Err(ViewerTokenError::Expired)
+            );
+        }
         assert_eq!(
             verify_viewer_token(&tok, "wrong-secret", NOW),
             Err(ViewerTokenError::InvalidSignature)
@@ -586,28 +492,20 @@ mod tests {
             Err(ViewerTokenError::EmptyMasterSecret)
         );
 
-        // Signature tamper & expiration tamper -> InvalidSignature.
         let mut flipped = tok.clone().into_bytes();
         let last = flipped.len() - 1;
         flipped[last] = if flipped[last] == b'A' { b'B' } else { b'A' };
-        let tampered_sig = String::from_utf8(flipped).expect("ascii");
-        let sig_res = verify_viewer_token(&tampered_sig, MASTER, NOW);
-        assert!(
-            matches!(
-                sig_res,
-                Err(ViewerTokenError::InvalidSignature | ViewerTokenError::InvalidSignatureEncoding)
-            ),
-            "tampered sig got {sig_res:?}"
-        );
+        let sig_res = verify_viewer_token(&String::from_utf8(flipped).unwrap(), MASTER, NOW);
+        assert!(matches!(
+            sig_res,
+            Err(ViewerTokenError::InvalidSignature | ViewerTokenError::InvalidSignatureEncoding)
+        ));
 
-        let sig_only = tok.rsplit('.').next().expect("sig");
-        let tampered_exp = format!("sv1.{}.{sig_only}", NOW + 9_999);
+        let tampered_exp = format!("sv1.{}.{}", NOW + 9_999, tok.rsplit('.').next().unwrap());
         assert_eq!(
             verify_viewer_token(&tampered_exp, MASTER, NOW),
             Err(ViewerTokenError::InvalidSignature)
         );
-
-        // Malformed formats.
         for bad in [
             "",
             MASTER,
@@ -620,62 +518,50 @@ mod tests {
             "sv1.1795838000.",
             "sv1.1795838000.not_32_bytes",
         ] {
-            assert!(
-                verify_viewer_token(bad, MASTER, NOW).is_err(),
-                "{bad:?} must fail closed"
-            );
+            assert!(verify_viewer_token(bad, MASTER, NOW).is_err(), "{bad:?}");
         }
 
-        // authenticate_bearer principal separation & RBAC.
         let admin = authenticate_bearer(MASTER, MASTER, Some(NOW));
         assert_eq!(admin, Some(AuthPrincipal::AdminToken));
         assert!(admin.as_ref().is_some_and(AuthPrincipal::can_mutate));
         let opened = Instant::now();
         for unbounded in [AuthPrincipal::LocalOwner, AuthPrincipal::AdminToken] {
             assert_eq!(unbounded.stream_deadline(opened), StreamDeadline::Unbounded);
+            assert_eq!(unbounded.credential_expires_at_ms(), None);
         }
-        assert_eq!(AuthPrincipal::LocalOwner.credential_expires_at_ms(), None);
-        assert_eq!(AuthPrincipal::AdminToken.credential_expires_at_ms(), None);
 
-        let viewer = authenticate_bearer(&tok, MASTER, Some(NOW));
+        let viewer = authenticate_bearer(&tok, MASTER, Some(NOW)).unwrap();
         assert_eq!(
             viewer,
-            Some(AuthPrincipal::ReadOnlyViewer {
+            AuthPrincipal::ReadOnlyViewer {
                 expires_at_ms: exp_ms
-            })
+            }
         );
-        assert!(!viewer.as_ref().is_some_and(AuthPrincipal::can_mutate));
-        // A viewer's stream ends with its token, whenever it was opened.
-        for opened in [opened, opened + Duration::from_hours(2)] {
+        assert!(!viewer.can_mutate());
+        for t in [opened, opened + Duration::from_hours(2)] {
             assert_eq!(
-                viewer
-                    .as_ref()
-                    .map(|principal| principal.stream_deadline(opened)),
-                Some(StreamDeadline::WallClock {
+                viewer.stream_deadline(t),
+                StreamDeadline::WallClock {
                     expires_at_ms: exp_ms
-                })
+                }
             );
         }
-        assert_eq!(
-            viewer
-                .as_ref()
-                .and_then(AuthPrincipal::credential_expires_at_ms),
-            Some(exp_ms)
-        );
-
-        assert_eq!(authenticate_bearer(&tok, MASTER, Some(NOW + 3_600)), None);
-        assert_eq!(authenticate_bearer(&tok, MASTER, None), None);
-        assert_eq!(authenticate_bearer(&tampered_exp, MASTER, Some(NOW)), None);
+        assert_eq!(viewer.credential_expires_at_ms(), Some(exp_ms));
+        for (cand, now) in [
+            (tok.as_str(), Some(NOW + 3_600)),
+            (tok.as_str(), None),
+            (tampered_exp.as_str(), Some(NOW)),
+        ] {
+            assert_eq!(authenticate_bearer(cand, MASTER, now), None);
+        }
     }
 
     #[test]
     fn device_token_mint_format_hash_and_principal_capabilities() {
         let (dev_id, raw, hash_hex) = super::mint_device_token().expect("mint device token");
-        assert!(raw.starts_with("sd1.dev_"));
-        assert!(super::is_device_token_format(&raw));
+        assert!(raw.starts_with("sd1.dev_") && super::is_device_token_format(&raw));
         assert_eq!(hash_hex.len(), 64);
         assert_eq!(super::hash_device_token(&raw), hash_hex);
-
         for bad in [
             "",
             "sv1.1795838000.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -683,68 +569,58 @@ mod tests {
             "sd1.dev_0123456789abcdef.short",
             &format!("sd1.{dev_id}.bad!"),
         ] {
-            assert!(
-                !super::is_device_token_format(bad),
-                "{bad:?} must fail closed"
-            );
+            assert!(!super::is_device_token_format(bad), "{bad:?}");
         }
 
         let op = AuthPrincipal::DeviceOperator {
             device_id: dev_id.clone(),
-            label: "iPad".to_string(),
+            label: "iPad".into(),
             via_cookie: true,
         };
-        assert!(op.can_mutate());
-        assert!(op.is_cookie_auth());
+        assert!(op.can_mutate() && op.is_cookie_auth());
         assert_eq!(op.device_id(), Some(dev_id.as_str()));
-        assert_eq!(op.role_name(), "operator");
-        assert_eq!(op.principal_name(), "device_operator");
+        assert_eq!(
+            (op.role_name(), op.principal_name()),
+            ("operator", "device_operator")
+        );
 
         let vw = AuthPrincipal::DeviceViewer {
-            device_id: dev_id.clone(),
-            label: "Display".to_string(),
+            device_id: dev_id,
+            label: "Display".into(),
             via_cookie: false,
         };
-        assert!(!vw.can_mutate());
-        assert!(!vw.is_cookie_auth());
-        assert_eq!(vw.role_name(), "viewer");
-        assert_eq!(vw.principal_name(), "device_viewer");
+        assert!(!vw.can_mutate() && !vw.is_cookie_auth());
+        assert_eq!(
+            (vw.role_name(), vw.principal_name()),
+            ("viewer", "device_viewer")
+        );
     }
 
-    /// B3: a device's stream is bounded, so a device revoked while its stream
-    /// is open stops receiving events within the window.
     #[test]
     fn device_streams_close_after_a_bounded_window_while_the_credential_never_lapses() {
-        let operator = AuthPrincipal::DeviceOperator {
-            device_id: "dev_0123456789abcdef".to_string(),
-            label: "iPad".to_string(),
-            via_cookie: true,
-        };
-        let viewer = AuthPrincipal::DeviceViewer {
-            device_id: "dev_fedcba9876543210".to_string(),
-            label: "Display".to_string(),
-            via_cookie: false,
-        };
+        let devices = [
+            AuthPrincipal::DeviceOperator {
+                device_id: "dev_0123456789abcdef".into(),
+                label: "iPad".into(),
+                via_cookie: true,
+            },
+            AuthPrincipal::DeviceViewer {
+                device_id: "dev_fedcba9876543210".into(),
+                label: "Display".into(),
+                via_cookie: false,
+            },
+        ];
         assert_eq!(super::DEVICE_STREAM_WINDOW, Duration::from_mins(5));
         let opened = Instant::now();
-        for device in [&operator, &viewer] {
-            // Bounded from the moment the stream opens, on the monotonic
-            // clock: no time of day is part of the deadline.
-            assert_eq!(
-                device.stream_deadline(opened),
-                StreamDeadline::Monotonic {
-                    closes_at: opened + super::DEVICE_STREAM_WINDOW
-                }
-            );
-            // A later stream (the page's reconnect) gets a window of its own.
-            let later = opened + Duration::from_secs(1);
-            assert_eq!(
-                device.stream_deadline(later),
-                StreamDeadline::Monotonic {
-                    closes_at: later + super::DEVICE_STREAM_WINDOW
-                }
-            );
-            // The credential itself is persistent: only revocation ends it.
+        for device in &devices {
+            for t in [opened, opened + Duration::from_secs(1)] {
+                assert_eq!(
+                    device.stream_deadline(t),
+                    StreamDeadline::Monotonic {
+                        closes_at: t + super::DEVICE_STREAM_WINDOW
+                    }
+                );
+            }
             assert_eq!(device.credential_expires_at_ms(), None);
         }
     }
@@ -752,16 +628,20 @@ mod tests {
     #[test]
     fn constant_time_eq_compares_bytes_accurately() {
         assert!(constant_time_eq(b"abc", b"abc"));
-        assert!(!constant_time_eq(b"abd", b"abc"));
-        assert!(!constant_time_eq(b"ab", b"abc"));
-        assert!(!constant_time_eq(b"", b"abc"));
+        for other in [&b"abd"[..], b"ab", b""] {
+            assert!(!constant_time_eq(other, b"abc"));
+        }
     }
 
     #[test]
     fn mint_rejects_empty_secret_and_overlong_or_overflowing_ttls() {
-        assert!(mint_viewer_token("", NOW, 60).is_err());
-        assert!(mint_viewer_token(MASTER, NOW, 0).is_err());
-        assert!(mint_viewer_token(MASTER, NOW, MAX_VIEWER_TTL_SECS + 1).is_err());
-        assert!(mint_viewer_token(MASTER, u64::MAX - 10, 60).is_err());
+        for (secret, now, ttl) in [
+            ("", NOW, 60),
+            (MASTER, NOW, 0),
+            (MASTER, NOW, MAX_VIEWER_TTL_SECS + 1),
+            (MASTER, u64::MAX - 10, 60),
+        ] {
+            assert!(mint_viewer_token(secret, now, ttl).is_err());
+        }
     }
 }

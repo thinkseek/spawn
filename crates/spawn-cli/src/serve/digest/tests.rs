@@ -1,9 +1,5 @@
-//! The digest composed from the boards' parts, without a database: what it
-//! keeps of each, the latest gate failure of a mission, and its Markdown
-//! block's bound.
-
 #![cfg(test)]
-#![allow(clippy::disallowed_methods)] // DB-backed regression reads SPAWN_TEST_DATABASE_URL
+#![allow(clippy::disallowed_methods)]
 
 use super::{DIGEST_TEXT_MAX, Parts, compose};
 use serde_json::{Value, json};
@@ -68,9 +64,7 @@ fn the_digest_keeps_a_few_facts_of_every_board() {
     assert_eq!(missions[0]["halted"], "3 rejections");
     assert_eq!(
         missions[0]["last_gate_failure"],
-        json!({"task": 71, "verdict": "rejected", "reason": "check-tests failed: 2 tests",
-               "at_ms": 20}),
-        "the latest gate that did not accept"
+        json!({"task": 71, "verdict": "rejected", "reason": "check-tests failed: 2 tests", "at_ms": 20})
     );
     assert_eq!(
         digest["approvals"],
@@ -103,10 +97,7 @@ fn the_digest_keeps_a_few_facts_of_every_board() {
 fn the_markdown_block_stays_under_its_bound_and_masks_secrets() {
     let mut big = parts();
     big.approvals = (0..10)
-        .map(|n| {
-            json!({"id": n, "kind": "choice", "session_id": format!("session_{n}"),
-                        "label": "x".repeat(400)})
-        })
+        .map(|n| json!({"id": n, "kind": "choice", "session_id": format!("session_{n}"), "label": "x".repeat(400)}))
         .collect();
     big.for_owner = Value::Array(
         (0..6)
@@ -150,29 +141,21 @@ fn empty_parts_still_make_a_digest() {
 #[test]
 fn coordination_dag_inputs_populate_digest_dag_and_markdown() {
     let mut p = parts();
-    p.coord_view_inputs = Some(json!({
-        "tasks": [
-            {
-                "id": 1,
-                "mission": 7,
-                "state": "delivered",
-                "session_id": "s1",
-                "leases": [{"kind": "dir", "path": "crates/a", "mode": "exclusive"}]
-            },
-            {
-                "id": 2,
-                "mission": 7,
-                "state": "assigned",
-                "session_id": "s2",
-                "predecessor": 1,
-                "leases": [{"kind": "dir", "path": "crates/b", "mode": "exclusive"}]
-            }
-        ]
-    }));
+    p.coord_view_inputs = Some(json!({"tasks": [
+        {"id": 1, "mission": 7, "state": "delivered", "session_id": "s1",
+         "leases": [{"kind": "dir", "path": "crates/a", "mode": "exclusive"}]},
+        {"id": 2, "mission": 7, "state": "assigned", "session_id": "s2", "predecessor": 1,
+         "leases": [{"kind": "dir", "path": "crates/b", "mode": "exclusive"}]}
+    ]}));
     let digest = compose(&p, 100);
-    assert_eq!(digest["dag"]["node_count"], 2);
-    assert_eq!(digest["dag"]["wave_count"], 2);
-    assert_eq!(digest["dag"]["critical_path_len"], 2);
+    assert_eq!(
+        (
+            &digest["dag"]["node_count"],
+            &digest["dag"]["wave_count"],
+            &digest["dag"]["critical_path_len"]
+        ),
+        (&json!(2), &json!(2), &json!(2))
+    );
     let text = digest["digest_text"].as_str().expect("text");
     assert!(text.contains("### Coordination DAG"), "{text}");
     assert!(
@@ -181,28 +164,11 @@ fn coordination_dag_inputs_populate_digest_dag_and_markdown() {
     );
 }
 
-/// Issue #469 regression: with a ONE-slot reader pool (the
-/// `SPAWN_SERVE_READS_POOL=1` shape, here an explicit size-1 pool with a short
-/// acquire timeout so a nested acquisition fails fast), [`super::digest`] must
-/// read `/api/overview` and every other part through the same thread-local
-/// slot without a nested `open_store()` contention warning.
-///
-/// Before the reorder, `digest()` held its own pooled store (the only
-/// connection) across the call to `overview()`, which opened a second store;
-/// the nested acquire timed out and the sessions part was recorded as a
-/// `digest: the sessions: … pool saturated` warning while the answer stayed
-/// HTTP 200 but partial. The test database is the gate-provided disposable
-/// `SPAWN_TEST_DATABASE_URL` (the same convention as the other DB-backed
-/// `serve::` tests); the schema is migrated into a schema of this test's own.
 #[test]
 fn digest_serves_complete_parts_under_a_single_slot_reader_pool() {
     use std::time::Duration;
-
     use zeroize::Zeroizing;
 
-    // The POOL=1 regression needs a migrated disposable PostgreSQL (the gate
-    // provides `SPAWN_TEST_DATABASE_URL`); without one it skips rather than
-    // failing a DB-free unit run, matching the RoleConnPool lifecycle test.
     let Ok(url) = std::env::var("SPAWN_TEST_DATABASE_URL") else {
         eprintln!("SPAWN_TEST_DATABASE_URL unset; skipping POOL=1 digest regression");
         return;
@@ -213,36 +179,35 @@ fn digest_serves_complete_parts_under_a_single_slot_reader_pool() {
         schema.name(),
         &spawn_postgres::testing::test_connect_options(),
     )
-    .expect("migrate the digest single-slot test schema");
-    let separator = if url.contains('?') { '&' } else { '?' };
-    let owner = format!("{url}{separator}options=-csearch_path%3D{}", schema.name());
-    // Exactly one reader connection and a 500 ms acquire bound: the old
-    // nested-open shape would burn the timeout and emit the sessions warning.
+    .expect("migrate digest single-slot schema");
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let owner = format!("{url}{sep}options=-csearch_path%3D{}", schema.name());
     let pool = crate::serve::ipc::RoleConnPool::new(
         "reads-digest-pool1-test",
         Zeroizing::new(owner),
         1,
         Duration::from_millis(500),
     );
-    let result = crate::serve::run_with_reader_pool_status(
+    let value = crate::serve::run_with_reader_pool_status(
         &pool,
         false,
         super::digest,
         Result::is_err,
-        |error| Err(format!("single-slot reader pool busy fallback: {error}")),
-    );
-    let value = result.expect("digest must succeed with a size-1 reader pool");
-    let warnings = value["warnings"].as_array().expect("warnings is an array");
-    let joined = warnings
+        |err| Err(format!("single-slot reader pool busy fallback: {err}")),
+    )
+    .expect("digest must succeed with a size-1 reader pool");
+    let joined = value["warnings"]
+        .as_array()
+        .expect("warnings")
         .iter()
-        .filter_map(|warning| warning.as_str())
+        .filter_map(Value::as_str)
         .collect::<Vec<_>>()
         .join(" | ");
     assert!(
         !joined.contains("the sessions")
             && !joined.contains("pool saturated")
             && !joined.contains("busy:"),
-        "a POOL=1 digest must not hit nested reader-pool contention: {joined}"
+        "POOL=1 digest hit contention: {joined}"
     );
     for key in [
         "fleet",

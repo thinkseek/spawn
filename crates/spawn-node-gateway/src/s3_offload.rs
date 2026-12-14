@@ -1,21 +1,11 @@
 //! Opt-in S3 / Cloudflare R2 / Tencent COS artifact offload via pure-Rust AWS
-//! SigV4 signing (`ring::hmac` + `sha2::Sha256`) and `curl --config -` stdin
-//! transport (zero new Cargo dependencies, zero credentials in argv or env).
-//!
-//! When configured via `SPAWN_NODE_ARTIFACTS_S3_*` and Keep's
-//! `$CREDENTIALS_DIRECTORY/artifacts-s3.credentials` (or
-//! `SPAWN_NODE_ARTIFACTS_S3_CREDENTIALS_FILE`), artifacts at or above
-//! [`S3OffloadConfig::min_bytes`] uploaded to the admin bridge are mirrored to
-//! object storage and marked with a sidecar `<artifact>.s3` file. Mirrored
-//! artifacts in job grants and `registry-manifest.json` are served directly as
-//! short-lived presigned `https://` URLs; unmirrored or transient-failure
-//! artifacts transparently serve from the local gateway.
+//! SigV4 signing and `curl --config -` stdin transport.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs::OpenOptions;
-use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::io::{self, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -28,39 +18,41 @@ use spawn_core::node_proto::codec::sha256_hex;
 use zeroize::Zeroizing;
 
 use crate::artifacts;
-use crate::config::ENV_CREDENTIALS_DIRECTORY;
+use crate::config::{ENV_CREDENTIALS_DIRECTORY, read_strict_secret_file};
 
-/// Environment variable setting the S3-compatible HTTPS endpoint (`https://host[:port]`).
+/// S3-compatible HTTPS endpoint (`https://host[:port]`).
 pub const ENV_S3_ENDPOINT: &str = "SPAWN_NODE_ARTIFACTS_S3_ENDPOINT";
-/// Environment variable naming the destination S3/R2/COS bucket.
+/// Destination S3/R2/COS bucket name.
 pub const ENV_S3_BUCKET: &str = "SPAWN_NODE_ARTIFACTS_S3_BUCKET";
-/// Environment variable overriding the SigV4 signing region (default `auto`).
+/// SigV4 signing region override (default `auto`).
 pub const ENV_S3_REGION: &str = "SPAWN_NODE_ARTIFACTS_S3_REGION";
-/// Environment variable overriding the object key prefix (default `artifacts/`).
+/// Object key prefix override (default `artifacts/`).
 pub const ENV_S3_PREFIX: &str = "SPAWN_NODE_ARTIFACTS_S3_PREFIX";
-/// Environment variable setting the presigned GET TTL in seconds (clamped `60..=3600`, default `900`).
+/// Presigned GET TTL in seconds (`60..=3600`, default `900`).
 pub const ENV_S3_PRESIGN_TTL_SECS: &str = "SPAWN_NODE_ARTIFACTS_S3_PRESIGN_TTL_SECS";
-/// Environment variable setting the minimum artifact byte size to offload (default `262144`).
+/// Minimum artifact byte size to offload (default `262144`).
 pub const ENV_S3_MIN_BYTES: &str = "SPAWN_NODE_ARTIFACTS_S3_MIN_BYTES";
-/// Environment variable naming the S3 credentials file (`ACCESS_KEY_ID` / `SECRET_ACCESS_KEY`).
+/// Path to S3 credentials file (`ACCESS_KEY_ID` / `SECRET_ACCESS_KEY`).
 pub const ENV_S3_CREDENTIALS_FILE: &str = "SPAWN_NODE_ARTIFACTS_S3_CREDENTIALS_FILE";
-/// Keep credential filename under `$CREDENTIALS_DIRECTORY` for S3 artifact offload.
+/// Keep credential filename under `$CREDENTIALS_DIRECTORY`.
 pub const CREDENTIAL_S3_FILE: &str = "artifacts-s3.credentials";
 
-/// Default SigV4 signing region (works with Cloudflare R2 and S3-compatible endpoints).
+/// Default SigV4 signing region.
 pub const DEFAULT_S3_REGION: &str = "auto";
-/// Default object key prefix inside the bucket.
+/// Default bucket key prefix.
 pub const DEFAULT_S3_PREFIX: &str = "artifacts/";
-/// Default presigned GET lifetime in seconds (15 minutes).
+/// Default presigned GET lifetime in seconds.
 pub const DEFAULT_S3_PRESIGN_TTL_SECS: u64 = 900;
-/// Minimum allowed presigned GET lifetime in seconds.
+/// Minimum presigned GET lifetime in seconds.
 pub const MIN_S3_PRESIGN_TTL_SECS: u64 = 60;
-/// Maximum allowed presigned GET lifetime in seconds.
+/// Maximum presigned GET lifetime in seconds.
 pub const MAX_S3_PRESIGN_TTL_SECS: u64 = 3600;
-/// Default minimum artifact size (256 KiB) eligible for S3 offload.
+/// Default minimum artifact size eligible for S3 offload.
 pub const DEFAULT_S3_MIN_BYTES: u64 = 262_144;
-/// Maximum accepted credential file byte length.
+/// Maximum accepted credential file length in bytes.
 pub const MAX_S3_CREDENTIALS_FILE: u64 = 8192;
+/// Maximum digests cached in memory as already mirrored.
+pub const MAX_MIRRORED_CACHE: usize = 16_384;
 
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const AWS4_ALGO: &str = "AWS4-HMAC-SHA256";
@@ -73,105 +65,98 @@ static MARKER_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct S3OffloadConfig {
     /// Normalized `https://<host>[:<port>]` endpoint without trailing slash.
     pub endpoint: String,
-    /// Normalized lowercase HTTP `Host` header value (`host` or `host:port`).
+    /// Normalized lowercase HTTP `Host` header value.
     pub host: String,
     /// Target bucket name.
     pub bucket: String,
-    /// SigV4 signing region (e.g. `auto`, `us-east-1`).
+    /// SigV4 signing region.
     pub region: String,
     /// Normalized object key prefix (`""` or `<segments>/`).
     pub prefix: String,
     /// Maximum presigned GET TTL in seconds (`60..=3600`).
     pub presign_ttl_secs: u64,
-    /// Minimum blob length in bytes required before mirroring to S3.
+    /// Minimum blob length in bytes required before mirroring.
     pub min_bytes: u64,
-    /// Path to the S3 credentials file (never logs secret values).
+    /// Path to the S3 credentials file.
     pub credentials_file: PathBuf,
 }
 
 impl S3OffloadConfig {
-    /// Parse S3 offload configuration from `env`, returning `Ok(None)` only when
-    /// none of the S3 offload variables or Keep credential file are present.
-    ///
-    /// Partial configurations (for example an endpoint without a bucket or
-    /// credentials) fail closed.
+    /// Parses S3 offload config from `env`, failing closed on partial configs.
     pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
         let non_empty = |name: &str| {
             env(name)
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
         };
-        let keep_path = non_empty(ENV_CREDENTIALS_DIRECTORY)
-            .map(|dir| PathBuf::from(dir).join(CREDENTIAL_S3_FILE));
+        let keep_path =
+            non_empty(ENV_CREDENTIALS_DIRECTORY).map(|d| PathBuf::from(d).join(CREDENTIAL_S3_FILE));
         let keep_exists = match &keep_path {
             Some(path) => match std::fs::symlink_metadata(path) {
                 Ok(_) => true,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                Err(error) => return Err(format!("credential {CREDENTIAL_S3_FILE}: {error}")),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(err) => return Err(format!("credential {CREDENTIAL_S3_FILE}: {err}")),
             },
             None => false,
         };
-
-        let endpoint_raw = non_empty(ENV_S3_ENDPOINT);
-        let bucket_raw = non_empty(ENV_S3_BUCKET);
-        let region_raw = non_empty(ENV_S3_REGION);
-        let prefix_raw = non_empty(ENV_S3_PREFIX);
-        let ttl_raw = non_empty(ENV_S3_PRESIGN_TTL_SECS);
-        let min_bytes_raw = non_empty(ENV_S3_MIN_BYTES);
-        let creds_env_raw = non_empty(ENV_S3_CREDENTIALS_FILE);
-
-        let any_configured = endpoint_raw.is_some()
-            || bucket_raw.is_some()
-            || region_raw.is_some()
-            || prefix_raw.is_some()
-            || ttl_raw.is_some()
-            || min_bytes_raw.is_some()
-            || creds_env_raw.is_some()
-            || keep_exists;
-        if !any_configured {
+        let raw = [
+            ENV_S3_ENDPOINT,
+            ENV_S3_BUCKET,
+            ENV_S3_REGION,
+            ENV_S3_PREFIX,
+            ENV_S3_PRESIGN_TTL_SECS,
+            ENV_S3_MIN_BYTES,
+            ENV_S3_CREDENTIALS_FILE,
+        ]
+        .map(non_empty);
+        if !keep_exists && raw.iter().all(Option::is_none) {
             return Ok(None);
         }
-
-        let endpoint_str = endpoint_raw.ok_or_else(|| format!("{ENV_S3_ENDPOINT} is not set"))?;
-        let (endpoint, host) = parse_endpoint(&endpoint_str, false)?;
-
+        let [
+            endpoint_raw,
+            bucket_raw,
+            region_raw,
+            prefix_raw,
+            ttl_raw,
+            min_bytes_raw,
+            creds_raw,
+        ] = raw;
+        let (endpoint, host) = parse_endpoint(
+            &endpoint_raw.ok_or_else(|| format!("{ENV_S3_ENDPOINT} is not set"))?,
+            false,
+        )?;
         let bucket = bucket_raw.ok_or_else(|| format!("{ENV_S3_BUCKET} is not set"))?;
         if !is_valid_bucket(&bucket) {
             return Err(format!(
                 "{ENV_S3_BUCKET} must be 3..=63 lowercase [a-z0-9.-] starting/ending alphanumeric with no '..'"
             ));
         }
-
         let region = region_raw.unwrap_or_else(|| DEFAULT_S3_REGION.to_string());
         if !is_valid_region(&region) {
             return Err(format!(
                 "{ENV_S3_REGION} must be 1..=64 ASCII [a-z0-9-] characters"
             ));
         }
-
         let prefix = match prefix_raw {
             Some(raw) => normalize_prefix(&raw)?,
             None => DEFAULT_S3_PREFIX.to_string(),
         };
-
-        let presign_ttl_secs = match ttl_raw {
-            Some(raw) => raw
-                .parse::<u64>()
-                .map_err(|_| format!("{ENV_S3_PRESIGN_TTL_SECS} must be a non-negative integer"))?
-                .clamp(MIN_S3_PRESIGN_TTL_SECS, MAX_S3_PRESIGN_TTL_SECS),
-            None => DEFAULT_S3_PRESIGN_TTL_SECS,
+        let parse_u64 = |val: Option<String>, name: &str, default: u64| {
+            val.map_or(Ok(default), |raw| {
+                raw.parse::<u64>()
+                    .map_err(|_| format!("{name} must be a non-negative integer"))
+            })
         };
-
-        let min_bytes = match min_bytes_raw {
-            Some(raw) => raw
-                .parse::<u64>()
-                .map_err(|_| format!("{ENV_S3_MIN_BYTES} must be a non-negative integer"))?,
-            None => DEFAULT_S3_MIN_BYTES,
-        };
-
+        let presign_ttl_secs = parse_u64(
+            ttl_raw,
+            ENV_S3_PRESIGN_TTL_SECS,
+            DEFAULT_S3_PRESIGN_TTL_SECS,
+        )?
+        .clamp(MIN_S3_PRESIGN_TTL_SECS, MAX_S3_PRESIGN_TTL_SECS);
+        let min_bytes = parse_u64(min_bytes_raw, ENV_S3_MIN_BYTES, DEFAULT_S3_MIN_BYTES)?;
         let credentials_file = if keep_exists {
             keep_path.ok_or_else(|| format!("credential {CREDENTIAL_S3_FILE} unavailable"))?
-        } else if let Some(path_str) = creds_env_raw {
+        } else if let Some(path_str) = creds_raw {
             let path = PathBuf::from(path_str);
             if !path.is_absolute() {
                 return Err(format!(
@@ -184,7 +169,6 @@ impl S3OffloadConfig {
                 "S3 offload requires $CREDENTIALS_DIRECTORY/{CREDENTIAL_S3_FILE} or {ENV_S3_CREDENTIALS_FILE}"
             ));
         };
-
         Ok(Some(Self {
             endpoint,
             host,
@@ -197,8 +181,7 @@ impl S3OffloadConfig {
         }))
     }
 
-    /// Names of S3 offload variables that differ between `before` and `after`
-    /// for SIGHUP reload immutability reporting.
+    /// Names of S3 offload env vars differing between `before` and `after`.
     pub fn changed_env_keys(before: Option<&Self>, after: Option<&Self>) -> Vec<&'static str> {
         if before == after {
             return Vec::new();
@@ -220,7 +203,7 @@ impl S3OffloadConfig {
                 ),
             ]
             .into_iter()
-            .filter_map(|(name, changed)| changed.then_some(name))
+            .filter_map(|(name, diff)| diff.then_some(name))
             .collect(),
             _ => vec![ENV_S3_ENDPOINT, ENV_S3_BUCKET, ENV_S3_CREDENTIALS_FILE],
         }
@@ -244,7 +227,7 @@ impl fmt::Debug for S3Credentials {
 }
 
 impl S3Credentials {
-    /// Construct credentials directly in memory, wrapping keys in [`Zeroizing`].
+    /// Constructs credentials directly in memory, zeroized on drop.
     pub fn from_parts(access_key_id: &str, secret_access_key: &str) -> Result<Self, String> {
         validate_cred_value("ACCESS_KEY_ID", access_key_id)?;
         validate_cred_value("SECRET_ACCESS_KEY", secret_access_key)?;
@@ -254,65 +237,25 @@ impl S3Credentials {
         })
     }
 
-    /// Load `ACCESS_KEY_ID` and `SECRET_ACCESS_KEY` from `path` without
-    /// following symlinks, requiring a regular file of mode `0400` or `0600`.
+    /// Loads `ACCESS_KEY_ID` and `SECRET_ACCESS_KEY` from a mode-`0400`/`0600` regular file.
     pub fn load(path: &Path) -> Result<Self, String> {
         let label = path
             .file_name()
-            .and_then(|name| name.to_str())
+            .and_then(|n| n.to_str())
             .unwrap_or(CREDENTIAL_S3_FILE);
-        let flags = (OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC)
-            .bits()
-            .cast_signed();
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(flags)
-            .open(path)
-            .map_err(|error| format!("S3 credentials file {label}: {error}"))?;
-        let meta = file
-            .metadata()
-            .map_err(|error| format!("S3 credentials file {label}: {error}"))?;
-        if !meta.file_type().is_file() {
-            return Err(format!(
-                "S3 credentials file {label} must be a regular file"
-            ));
-        }
-        let mode = meta.permissions().mode() & 0o7777;
-        if mode != 0o400 && mode != 0o600 {
-            return Err(format!(
-                "S3 credentials file {label} has mode {mode:o}: must be 0400 or 0600"
-            ));
-        }
-        if meta.len() == 0 {
-            return Err(format!("S3 credentials file {label} is empty"));
-        }
-        if meta.len() > MAX_S3_CREDENTIALS_FILE {
-            return Err(format!(
-                "S3 credentials file {label} exceeds {MAX_S3_CREDENTIALS_FILE} bytes"
-            ));
-        }
-        let mut bytes = Zeroizing::new(Vec::new());
-        file.take(MAX_S3_CREDENTIALS_FILE + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("S3 credentials file {label}: {error}"))?;
-        if bytes.len() as u64 > MAX_S3_CREDENTIALS_FILE {
-            return Err(format!(
-                "S3 credentials file {label} exceeds {MAX_S3_CREDENTIALS_FILE} bytes"
-            ));
-        }
-        let raw_bytes = std::mem::take(&mut *bytes);
-        let text = Zeroizing::new(
-            String::from_utf8(raw_bytes)
-                .map_err(|_| format!("S3 credentials file {label} is not valid UTF-8"))?,
-        );
+        let text = read_strict_secret_file(
+            path,
+            &format!("S3 credentials file {label}"),
+            MAX_S3_CREDENTIALS_FILE,
+            true,
+        )?;
         Self::parse_text(&text, label)
     }
 
     fn parse_text(text: &str, label: &str) -> Result<Self, String> {
-        let mut access_key: Option<Zeroizing<String>> = None;
-        let mut secret_key: Option<Zeroizing<String>> = None;
-        for (idx, raw_line) in text.lines().enumerate() {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+        let (mut access_key, mut secret_key) = (None, None);
+        for (idx, raw) in text.lines().enumerate() {
+            let line = raw.strip_suffix('\r').unwrap_or(raw).trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -322,31 +265,21 @@ impl S3Credentials {
                     idx + 1
                 ));
             };
-            let key = key.trim();
-            let val = strip_matching_quotes(val.trim());
-            match key {
-                "ACCESS_KEY_ID" => {
-                    if access_key.is_some() {
-                        return Err(format!("S3 credentials file {label} repeats ACCESS_KEY_ID"));
-                    }
-                    validate_cred_value("ACCESS_KEY_ID", val)?;
-                    access_key = Some(Zeroizing::new(val.to_string()));
-                }
-                "SECRET_ACCESS_KEY" => {
-                    if secret_key.is_some() {
-                        return Err(format!(
-                            "S3 credentials file {label} repeats SECRET_ACCESS_KEY"
-                        ));
-                    }
-                    validate_cred_value("SECRET_ACCESS_KEY", val)?;
-                    secret_key = Some(Zeroizing::new(val.to_string()));
-                }
+            let (key, val) = (key.trim(), strip_matching_quotes(val.trim()));
+            let slot = match key {
+                "ACCESS_KEY_ID" => &mut access_key,
+                "SECRET_ACCESS_KEY" => &mut secret_key,
                 other => {
                     return Err(format!(
                         "S3 credentials file {label} has unknown key {other:?}"
                     ));
                 }
+            };
+            if slot.is_some() {
+                return Err(format!("S3 credentials file {label} repeats {key}"));
             }
+            validate_cred_value(key, val)?;
+            *slot = Some(Zeroizing::new(val.to_string()));
         }
         Ok(Self {
             access_key_id: access_key
@@ -357,20 +290,6 @@ impl S3Credentials {
     }
 }
 
-/// Maximum digests remembered in memory as already mirrored. Past this the
-/// oldest entry is evicted (FIFO); an evicted digest is transparently
-/// re-learned from its `<artifact>.s3` sidecar on the next
-/// [`S3Offload::has_mirrored`] check, so eviction costs one `lstat`, never a
-/// re-upload. At ~100 bytes per owned [`Digest`] plus set/queue slots this
-/// caps the cache at a few MiB instead of growing with every artifact the
-/// gateway process ever mirrored.
-pub const MAX_MIRRORED_CACHE: usize = 16_384;
-
-/// Bounded FIFO set of digests known to be mirrored.
-///
-/// `set` answers membership; `order` holds the same digests oldest-first so
-/// the front is the eviction victim. Both always contain exactly the same
-/// digests and never exceed `capacity`.
 #[derive(Debug)]
 struct MirroredCache {
     set: HashSet<Digest>,
@@ -391,9 +310,6 @@ impl MirroredCache {
         self.set.contains(digest)
     }
 
-    /// Records `digest`, evicting the oldest entries while over capacity. A
-    /// digest already present keeps its position (mirrored state is
-    /// immutable, so there is nothing to refresh).
     fn insert(&mut self, digest: &Digest) {
         if self.capacity == 0 || self.set.contains(digest) {
             return;
@@ -436,7 +352,7 @@ impl fmt::Debug for S3Offload {
 }
 
 impl S3Offload {
-    /// Construct a new offload client for `config`, `credentials`, and local `artifacts_root`.
+    /// Constructs a new S3 offload client.
     pub fn new(
         config: S3OffloadConfig,
         credentials: S3Credentials,
@@ -452,8 +368,7 @@ impl S3Offload {
         }
     }
 
-    /// Construct a test-only client permitting plain `http://127.0.0.1` or `http://[::1]`
-    /// endpoints for local loopback HTTP server verification.
+    /// Test-only client permitting loopback `http://127.0.0.1` or `http://[::1]` endpoints.
     #[cfg(test)]
     pub fn new_for_loopback_test(
         endpoint_url: &str,
@@ -491,7 +406,7 @@ impl S3Offload {
         })
     }
 
-    /// The validated configuration in force.
+    /// Validated configuration in force.
     pub fn config(&self) -> &S3OffloadConfig {
         &self.config
     }
@@ -507,31 +422,32 @@ impl S3Offload {
         )
     }
 
-    /// Path-style raw URI path (`/<bucket>/<object_key>`) for `digest`.
     fn raw_path(&self, digest: &Digest) -> String {
         format!("/{}/{}", self.config.bucket, self.object_key(digest))
     }
 
-    /// Generate a SigV4 presigned `GET` URL for `digest`, clamping `ttl_secs`
-    /// to `MIN_S3_PRESIGN_TTL_SECS..=self.config.presign_ttl_secs`.
+    fn signer(&self) -> SigV4<'_> {
+        SigV4 {
+            host: &self.config.host,
+            region: &self.config.region,
+            service: S3_SERVICE,
+            access_key_id: &self.credentials.access_key_id,
+            secret_access_key: &self.credentials.secret_access_key,
+        }
+    }
+
+    /// Generates a SigV4 presigned `GET` URL for `digest`.
     pub fn presign_get(&self, digest: &Digest, now_unix_secs: u64, ttl_secs: u64) -> String {
-        let clamped_ttl = ttl_secs.clamp(MIN_S3_PRESIGN_TTL_SECS, self.config.presign_ttl_secs);
-        let raw_path = self.raw_path(digest);
-        presign_url_raw(
+        let ttl = ttl_secs.clamp(MIN_S3_PRESIGN_TTL_SECS, self.config.presign_ttl_secs);
+        self.signer().presign_url(
             &self.config.endpoint,
-            &self.config.host,
-            &self.config.region,
-            S3_SERVICE,
-            &self.credentials.access_key_id,
-            &self.credentials.secret_access_key,
-            &raw_path,
+            &self.raw_path(digest),
             now_unix_secs,
-            clamped_ttl,
+            ttl,
         )
     }
 
-    /// Compute SigV4 request headers (`x-amz-date`, `x-amz-content-sha256`,
-    /// `Authorization`) for a `HEAD` or `PUT` against `digest`.
+    /// Computes SigV4 request headers (`x-amz-date`, `x-amz-content-sha256`, `Authorization`).
     pub fn sign_headers(
         &self,
         method: &str,
@@ -539,15 +455,9 @@ impl S3Offload {
         payload_sha256: &str,
         now_unix_secs: u64,
     ) -> Vec<(String, String)> {
-        let raw_path = self.raw_path(digest);
-        sign_headers_raw(
+        self.signer().sign_headers(
             method,
-            &self.config.host,
-            &self.config.region,
-            S3_SERVICE,
-            &self.credentials.access_key_id,
-            &self.credentials.secret_access_key,
-            &raw_path,
+            &self.raw_path(digest),
             "",
             &[],
             payload_sha256,
@@ -555,71 +465,45 @@ impl S3Offload {
         )
     }
 
-    /// True if `digest` is known mirrored in the bounded in-memory cache or
-    /// via a regular non-symlink `<artifact>.s3` sidecar marker (populating
-    /// the cache on hit, so a digest evicted from the cache recovers here).
+    /// True if `digest` is cached mirrored or has a regular `<artifact>.s3` sidecar.
     pub fn has_mirrored(&self, digest: &Digest) -> bool {
-        {
-            let guard = self
-                .mirrored
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.contains(digest) {
-                return true;
-            }
+        if crate::lock(&self.mirrored).contains(digest) {
+            return true;
         }
         let local_path = artifacts::artifact_path(&self.artifacts_root, digest);
         if marker_exists(&marker_path_for(&local_path)) {
-            let mut guard = self
-                .mirrored
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.insert(digest);
+            self.record_mirrored(digest);
             return true;
         }
         false
     }
 
-    /// Mirror `local_path` (already verified as `digest` of length `len`) to S3
-    /// when `len >= min_bytes`.
-    ///
-    /// Returns `Ok(false)` when skipped due to size threshold, `Ok(true)` when
-    /// already mirrored or successfully uploaded/confirmed via `HEAD`+`PUT`.
+    /// Mirrors `local_path` to S3 when `len >= min_bytes` via `HEAD` + `PUT`.
     pub fn mirror_put(&self, digest: &Digest, local_path: &Path, len: u64) -> Result<bool, String> {
         if len < self.config.min_bytes {
             return Ok(false);
         }
-        if self.has_mirrored(digest) {
-            return Ok(true);
-        }
         let marker = marker_path_for(local_path);
-        if marker_exists(&marker) {
+        if self.has_mirrored(digest) || marker_exists(&marker) {
             self.record_mirrored(digest);
             return Ok(true);
         }
-
-        let now_secs = current_unix_secs();
         let url = format!(
             "{}{}",
             self.config.endpoint,
             uri_encode(&self.raw_path(digest), false)
         );
-        let head_headers = self.sign_headers("HEAD", digest, EMPTY_SHA256, now_secs);
-        let head_status = self.run_curl_head(&url, &head_headers)?;
-        if matches!(head_status, 200 | 204) {
-            write_marker_atomic(&marker)?;
-            self.record_mirrored(digest);
-            return Ok(true);
-        }
-        if !matches!(head_status, 403 | 404) {
-            return Err(format!("S3 HEAD {digest} returned HTTP {head_status}"));
-        }
-
-        let put_now = current_unix_secs();
-        let put_headers = self.sign_headers("PUT", digest, digest.hex(), put_now);
-        let put_status = self.run_curl_put(&url, local_path, &put_headers)?;
-        if !matches!(put_status, 200 | 201 | 204) {
-            return Err(format!("S3 PUT {digest} returned HTTP {put_status}"));
+        let head_headers = self.sign_headers("HEAD", digest, EMPTY_SHA256, current_unix_secs());
+        let head_status = self.run_curl(&url, None, &head_headers)?;
+        if !matches!(head_status, 200 | 204) {
+            if !matches!(head_status, 403 | 404) {
+                return Err(format!("S3 HEAD {digest} returned HTTP {head_status}"));
+            }
+            let put_headers = self.sign_headers("PUT", digest, digest.hex(), current_unix_secs());
+            let put_status = self.run_curl(&url, Some(local_path), &put_headers)?;
+            if !matches!(put_status, 200 | 201 | 204) {
+                return Err(format!("S3 PUT {digest} returned HTTP {put_status}"));
+            }
         }
         write_marker_atomic(&marker)?;
         self.record_mirrored(digest);
@@ -627,11 +511,7 @@ impl S3Offload {
     }
 
     fn record_mirrored(&self, digest: &Digest) {
-        let mut guard = self
-            .mirrored
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(digest);
+        crate::lock(&self.mirrored).insert(digest);
     }
 
     #[cfg(test)]
@@ -645,39 +525,21 @@ impl S3Offload {
         false
     }
 
-    fn run_curl_head(&self, url: &str, headers: &[(String, String)]) -> Result<u16, String> {
-        let cfg = self.build_curl_config(url, None, headers)?;
-        run_curl_with_config(&cfg)
-    }
-
-    fn run_curl_put(
-        &self,
-        url: &str,
-        local_path: &Path,
-        headers: &[(String, String)],
-    ) -> Result<u16, String> {
-        let cfg = self.build_curl_config(url, Some(local_path), headers)?;
-        run_curl_with_config(&cfg)
-    }
-
-    fn build_curl_config(
+    fn run_curl(
         &self,
         url: &str,
         upload_path: Option<&Path>,
         headers: &[(String, String)],
-    ) -> Result<Zeroizing<String>, String> {
+    ) -> Result<u16, String> {
         let mut cfg = Zeroizing::new(String::with_capacity(512));
         cfg.push_str("silent\nshow-error\n");
         if !self.allow_http() {
             cfg.push_str("proto = \"=https\"\n");
         }
         let _ = writeln!(cfg, "url = \"{}\"", escape_curl_value(url)?);
-        let _ = writeln!(
-            cfg,
-            "header = \"{}\"",
-            escape_curl_value(&format!("Host: {}", self.config.host))?
-        );
-        for (name, value) in headers {
+        for (name, value) in std::iter::once(("Host", self.config.host.as_str()))
+            .chain(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        {
             let _ = writeln!(
                 cfg,
                 "header = \"{}\"",
@@ -690,14 +552,12 @@ impl S3Offload {
                 .ok_or_else(|| "artifact path is not valid UTF-8".to_string())?;
             cfg.push_str("request = \"PUT\"\n");
             let _ = writeln!(cfg, "upload-file = \"{}\"", escape_curl_value(path_str)?);
-            cfg.push_str("header = \"Expect:\"\n");
-            cfg.push_str("connect-timeout = 10\nmax-time = 600\n");
+            cfg.push_str("header = \"Expect:\"\nconnect-timeout = 10\nmax-time = 600\n");
         } else {
-            cfg.push_str("head\n");
-            cfg.push_str("connect-timeout = 10\nmax-time = 20\n");
+            cfg.push_str("head\nconnect-timeout = 10\nmax-time = 20\n");
         }
         cfg.push_str("output = \"/dev/null\"\nwrite-out = \"%{http_code}\"\n");
-        Ok(cfg)
+        run_curl_with_config(&cfg)
     }
 }
 
@@ -708,16 +568,16 @@ fn run_curl_with_config(cfg: &Zeroizing<String>) -> Result<u16, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("spawn curl: {error}"))?;
+        .map_err(|e| format!("spawn curl: {e}"))?;
     if let Some(mut stdin) = child.stdin.take()
-        && let Err(error) = stdin.write_all(cfg.as_bytes())
+        && let Err(e) = stdin.write_all(cfg.as_bytes())
     {
         let _ = child.wait();
-        return Err(format!("write curl config: {error}"));
+        return Err(format!("write curl config: {e}"));
     }
     let output = child
         .wait_with_output()
-        .map_err(|error| format!("wait curl: {error}"))?;
+        .map_err(|e| format!("wait curl: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
@@ -757,8 +617,7 @@ fn marker_path_for(local_path: &Path) -> PathBuf {
 }
 
 fn marker_exists(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
 }
 
 fn write_marker_atomic(marker_path: &Path) -> Result<(), String> {
@@ -781,138 +640,143 @@ fn write_marker_atomic(marker_path: &Path) -> Result<(), String> {
         .mode(0o644)
         .custom_flags(flags)
         .open(&tmp_path)
-        .map_err(|error| format!("create marker temp: {error}"))?;
-    if let Err(error) = file.write_all(b"1\n").and_then(|()| file.sync_all()) {
+        .map_err(|e| format!("create marker temp: {e}"))?;
+    if let Err(e) = file.write_all(b"1\n").and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("write marker temp: {error}"));
+        return Err(format!("write marker temp: {e}"));
     }
     drop(file);
-    if let Err(error) = std::fs::rename(&tmp_path, marker_path) {
+    if let Err(e) = std::fs::rename(&tmp_path, marker_path) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("rename marker: {error}"));
+        return Err(format!("rename marker: {e}"));
     }
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pure SigV4 presign helper taking explicit AWS vector fields"
-)]
-fn presign_url_raw(
-    endpoint: &str,
-    host: &str,
-    region: &str,
-    service: &str,
-    access_key_id: &str,
-    secret_access_key: &str,
-    raw_path: &str,
-    now_unix_secs: u64,
-    ttl_secs: u64,
-) -> String {
-    let (date_stamp, amz_date) = format_utc(now_unix_secs);
-    let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
-    let canonical_uri = uri_encode(raw_path, false);
-
-    let mut params = vec![
-        ("X-Amz-Algorithm".to_string(), AWS4_ALGO.to_string()),
-        (
-            "X-Amz-Credential".to_string(),
-            format!("{access_key_id}/{credential_scope}"),
-        ),
-        ("X-Amz-Date".to_string(), amz_date.clone()),
-        ("X-Amz-Expires".to_string(), ttl_secs.to_string()),
-        ("X-Amz-SignedHeaders".to_string(), "host".to_string()),
-    ];
-    let canonical_query = canonical_query_string(&mut params);
-    let canonical_headers = format!("host:{host}\n");
-    let canonical_request = format!(
-        "GET\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
-    );
-    let request_hash = sha256_hex(canonical_request.as_bytes());
-    let string_to_sign = format!("{AWS4_ALGO}\n{amz_date}\n{credential_scope}\n{request_hash}");
-    let signing_key = derive_signing_key(secret_access_key, &date_stamp, region, service);
-    let signature = hex_lower(&hmac_sha256(&*signing_key, string_to_sign.as_bytes()));
-    format!("{endpoint}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}")
+struct SigV4<'a> {
+    host: &'a str,
+    region: &'a str,
+    service: &'a str,
+    access_key_id: &'a str,
+    secret_access_key: &'a str,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pure SigV4 header-signing helper taking explicit AWS vector fields"
-)]
-fn sign_headers_raw(
-    method: &str,
-    host: &str,
-    region: &str,
-    service: &str,
-    access_key_id: &str,
-    secret_access_key: &str,
-    raw_path: &str,
-    raw_query: &str,
-    extra_headers: &[(&str, &str)],
-    payload_sha256: &str,
-    now_unix_secs: u64,
-) -> Vec<(String, String)> {
-    let (date_stamp, amz_date) = format_utc(now_unix_secs);
-    let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
-    let canonical_uri = uri_encode(raw_path, false);
+impl SigV4<'_> {
+    fn sign_canonical(
+        &self,
+        canonical_request: &str,
+        date_stamp: &str,
+        amz_date: &str,
+        scope: &str,
+    ) -> String {
+        let request_hash = sha256_hex(canonical_request.as_bytes());
+        let string_to_sign = format!("{AWS4_ALGO}\n{amz_date}\n{scope}\n{request_hash}");
+        let signing_key = derive_signing_key(
+            self.secret_access_key,
+            date_stamp,
+            self.region,
+            self.service,
+        );
+        spawn_node_proto::codec::hex(&hmac_sha256(&*signing_key, string_to_sign.as_bytes()))
+    }
 
-    let mut query_pairs: Vec<(String, String)> = if raw_query.is_empty() {
-        Vec::new()
-    } else {
-        raw_query
+    fn scope_and_uri(
+        &self,
+        raw_path: &str,
+        now_unix_secs: u64,
+    ) -> (String, String, String, String) {
+        let (date_stamp, amz_date) = format_utc(now_unix_secs);
+        let scope = format!("{date_stamp}/{}/{}/aws4_request", self.region, self.service);
+        (date_stamp, amz_date, scope, uri_encode(raw_path, false))
+    }
+
+    fn presign_url(
+        &self,
+        endpoint: &str,
+        raw_path: &str,
+        now_unix_secs: u64,
+        ttl_secs: u64,
+    ) -> String {
+        let (date_stamp, amz_date, scope, canonical_uri) =
+            self.scope_and_uri(raw_path, now_unix_secs);
+        let mut params = vec![
+            ("X-Amz-Algorithm".to_string(), AWS4_ALGO.to_string()),
+            (
+                "X-Amz-Credential".to_string(),
+                format!("{}/{scope}", self.access_key_id),
+            ),
+            ("X-Amz-Date".to_string(), amz_date.clone()),
+            ("X-Amz-Expires".to_string(), ttl_secs.to_string()),
+            ("X-Amz-SignedHeaders".to_string(), "host".to_string()),
+        ];
+        let canonical_query = canonical_query_string(&mut params);
+        let canonical_request = format!(
+            "GET\n{canonical_uri}\n{canonical_query}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
+            self.host
+        );
+        let signature = self.sign_canonical(&canonical_request, &date_stamp, &amz_date, &scope);
+        format!("{endpoint}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}")
+    }
+
+    fn sign_headers(
+        &self,
+        method: &str,
+        raw_path: &str,
+        raw_query: &str,
+        extra_headers: &[(&str, &str)],
+        payload_sha256: &str,
+        now_unix_secs: u64,
+    ) -> Vec<(String, String)> {
+        let (date_stamp, amz_date, scope, canonical_uri) =
+            self.scope_and_uri(raw_path, now_unix_secs);
+        let mut query_pairs: Vec<(String, String)> = raw_query
             .split('&')
-            .filter(|part| !part.is_empty())
-            .map(|part| match part.split_once('=') {
+            .filter(|p| !p.is_empty())
+            .map(|p| match p.split_once('=') {
                 Some((k, v)) => (k.to_string(), v.to_string()),
-                None => (part.to_string(), String::new()),
+                None => (p.to_string(), String::new()),
             })
-            .collect()
-    };
-    let canonical_query = canonical_query_string(&mut query_pairs);
-
-    let mut headers: Vec<(String, String)> = Vec::with_capacity(3 + extra_headers.len());
-    headers.push(("host".to_string(), host.to_string()));
-    headers.push((
-        "x-amz-content-sha256".to_string(),
-        payload_sha256.to_string(),
-    ));
-    headers.push(("x-amz-date".to_string(), amz_date.clone()));
-    for (k, v) in extra_headers {
-        headers.push((k.trim().to_ascii_lowercase(), normalize_header_value(v)));
-    }
-    headers.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut canonical_headers = String::new();
-    let mut signed_headers = String::new();
-    for (idx, (k, v)) in headers.iter().enumerate() {
-        canonical_headers.push_str(k);
-        canonical_headers.push(':');
-        canonical_headers.push_str(v);
-        canonical_headers.push('\n');
-        if idx > 0 {
-            signed_headers.push(';');
+            .collect();
+        let canonical_query = canonical_query_string(&mut query_pairs);
+        let mut headers = vec![
+            ("host".to_string(), self.host.to_string()),
+            (
+                "x-amz-content-sha256".to_string(),
+                payload_sha256.to_string(),
+            ),
+            ("x-amz-date".to_string(), amz_date.clone()),
+        ];
+        headers.extend(
+            extra_headers
+                .iter()
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), normalize_header_value(v))),
+        );
+        headers.sort_by(|a, b| a.0.cmp(&b.0));
+        let (mut canonical_headers, mut signed_headers) = (String::new(), String::new());
+        for (idx, (k, v)) in headers.iter().enumerate() {
+            let _ = writeln!(canonical_headers, "{k}:{v}");
+            if idx > 0 {
+                signed_headers.push(';');
+            }
+            signed_headers.push_str(k);
         }
-        signed_headers.push_str(k);
+        let canonical_request = format!(
+            "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_sha256}"
+        );
+        let signature = self.sign_canonical(&canonical_request, &date_stamp, &amz_date, &scope);
+        let authorization = format!(
+            "{AWS4_ALGO} Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+            self.access_key_id
+        );
+        vec![
+            ("x-amz-date".to_string(), amz_date),
+            (
+                "x-amz-content-sha256".to_string(),
+                payload_sha256.to_string(),
+            ),
+            ("Authorization".to_string(), authorization),
+        ]
     }
-
-    let canonical_request = format!(
-        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_sha256}"
-    );
-    let request_hash = sha256_hex(canonical_request.as_bytes());
-    let string_to_sign = format!("{AWS4_ALGO}\n{amz_date}\n{credential_scope}\n{request_hash}");
-    let signing_key = derive_signing_key(secret_access_key, &date_stamp, region, service);
-    let signature = hex_lower(&hmac_sha256(&*signing_key, string_to_sign.as_bytes()));
-    let authorization = format!(
-        "{AWS4_ALGO} Credential={access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
-    );
-    vec![
-        ("x-amz-date".to_string(), amz_date),
-        (
-            "x-amz-content-sha256".to_string(),
-            payload_sha256.to_string(),
-        ),
-        ("Authorization".to_string(), authorization),
-    ]
 }
 
 fn canonical_query_string(params: &mut Vec<(String, String)>) -> String {
@@ -921,49 +785,34 @@ fn canonical_query_string(params: &mut Vec<(String, String)>) -> String {
         .map(|(k, v)| (uri_encode(&k, true), uri_encode(&v, true)))
         .collect();
     encoded.sort();
-    let mut out = String::new();
-    for (idx, (k, v)) in encoded.iter().enumerate() {
-        if idx > 0 {
-            out.push('&');
-        }
-        out.push_str(k);
-        out.push('=');
-        out.push_str(v);
-    }
-    out
+    encoded
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn normalize_header_value(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut in_space = false;
-    for ch in raw.trim().chars() {
-        if ch == ' ' || ch == '\t' {
-            if !in_space {
-                out.push(' ');
-                in_space = true;
-            }
-        } else {
-            out.push(ch);
-            in_space = false;
-        }
-    }
-    out
+    raw.split([' ', '\t'])
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-/// Strict RFC-3986 percent encoding (encode `/` when `encode_slash` is true).
+/// Strict RFC-3986 percent encoding (encodes `/` when `encode_slash` is true).
 pub fn uri_encode(input: &str, encode_slash: bool) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        if byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'_' | b'.' | b'~')
-            || (*byte == b'/' && !encode_slash)
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (b == b'/' && !encode_slash)
         {
-            out.push(char::from(*byte));
+            out.push(char::from(b));
         } else {
             out.push('%');
-            out.push(char::from(HEX[usize::from(byte >> 4)]));
-            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
         }
     }
     out
@@ -983,31 +832,15 @@ fn derive_signing_key(
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let signing_key = hmac::Key::new(hmac::HMAC_SHA256, key);
-    let tag = hmac::sign(&signing_key, data);
+    let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data);
     let mut out = [0_u8; 32];
     out.copy_from_slice(tag.as_ref());
     out
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
-}
-
 fn format_utc(unix_secs: u64) -> (String, String) {
     let days = i64::try_from(unix_secs / 86_400).unwrap_or(i64::MAX / 2);
-    let secs_of_day = unix_secs % 86_400;
-    let hh = secs_of_day / 3600;
-    let mm = (secs_of_day % 3600) / 60;
-    let ss = secs_of_day % 60;
-
-    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+    let sod = unix_secs % 86_400;
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -1018,16 +851,20 @@ fn format_utc(unix_secs: u64) -> (String, String) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = (y + i64::from(m <= 2)).clamp(1970, 9999);
-
     let date_stamp = format!("{year:04}{m:02}{d:02}");
-    let amz_date = format!("{date_stamp}T{hh:02}{mm:02}{ss:02}Z");
+    let amz_date = format!(
+        "{date_stamp}T{:02}{:02}{:02}Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    );
     (date_stamp, amz_date)
 }
 
 fn current_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
+        .map_or(0, |d| d.as_secs())
 }
 
 fn parse_endpoint(raw: &str, allow_http: bool) -> Result<(String, String), String> {
@@ -1056,12 +893,11 @@ fn parse_endpoint(raw: &str, allow_http: bool) -> Result<(String, String), Strin
         ));
     }
     let (host_lower, port) = split_authority(authority)?;
-    let normalized_host = match port {
+    let host = match port {
         Some(p) if p != default_port => format!("{host_lower}:{p}"),
         _ => host_lower,
     };
-    let normalized_endpoint = format!("{scheme}://{normalized_host}");
-    Ok((normalized_endpoint, normalized_host))
+    Ok((format!("{scheme}://{host}"), host))
 }
 
 fn split_authority(authority: &str) -> Result<(String, Option<u16>), String> {
@@ -1074,8 +910,8 @@ fn split_authority(authority: &str) -> Result<(String, Option<u16>), String> {
         }
         let port = if tail.is_empty() {
             None
-        } else if let Some(port_str) = tail.strip_prefix(':') {
-            Some(parse_port(port_str)?)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(parse_port(p)?)
         } else {
             return Err(format!("{ENV_S3_ENDPOINT} has invalid host suffix"));
         };
@@ -1104,19 +940,17 @@ fn parse_port(raw: &str) -> Result<u16, String> {
     }
     raw.parse::<u16>()
         .ok()
-        .filter(|port| *port >= 1)
+        .filter(|p| *p >= 1)
         .ok_or_else(|| format!("{ENV_S3_ENDPOINT} port must be 1..=65535"))
 }
 
 fn is_valid_bucket(bucket: &str) -> bool {
-    let bytes = bucket.as_bytes();
-    let is_alnum_lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    (3..=63).contains(&bytes.len())
-        && is_alnum_lower(bytes[0])
-        && is_alnum_lower(bytes[bytes.len() - 1])
-        && bytes
-            .iter()
-            .all(|b| is_alnum_lower(*b) || *b == b'.' || *b == b'-')
+    let b = bucket.as_bytes();
+    let ok = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    (3..=63).contains(&b.len())
+        && ok(b[0])
+        && ok(b[b.len() - 1])
+        && b.iter().all(|&c| ok(c) || c == b'.' || c == b'-')
         && !bucket.contains("..")
 }
 
@@ -1128,30 +962,29 @@ fn is_valid_region(region: &str) -> bool {
 }
 
 fn normalize_prefix(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        || trimmed.contains(['?', '#', '\\'])
-        || trimmed.contains("..")
-        || trimmed.contains("//")
+    let t = raw.trim();
+    if t.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || t.contains(['?', '#', '\\'])
+        || t.contains("..")
+        || t.contains("//")
     {
         return Err(format!("{ENV_S3_PREFIX} contains invalid characters"));
     }
-    let stripped = trimmed.trim_matches('/');
-    if stripped.is_empty() {
-        Ok(String::new())
+    let s = t.trim_matches('/');
+    Ok(if s.is_empty() {
+        String::new()
     } else {
-        Ok(format!("{stripped}/"))
-    }
+        format!("{s}/")
+    })
 }
 
-fn strip_matching_quotes(value: &str) -> &str {
-    if value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')))
+fn strip_matching_quotes(v: &str) -> &str {
+    if v.len() >= 2
+        && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
     {
-        &value[1..value.len() - 1]
+        &v[1..v.len() - 1]
     } else {
-        value
+        v
     }
 }
 
@@ -1186,13 +1019,15 @@ mod tests {
             ("20130524".into(), "20130524T000000Z".into())
         );
 
-        let presigned = presign_url_raw(
+        let signer = SigV4 {
+            host: "examplebucket.s3.amazonaws.com",
+            region: "us-east-1",
+            service: "s3",
+            access_key_id: AK,
+            secret_access_key: SK,
+        };
+        let presigned = signer.presign_url(
             "https://examplebucket.s3.amazonaws.com",
-            "examplebucket.s3.amazonaws.com",
-            "us-east-1",
-            "s3",
-            AK,
-            SK,
             "/test.txt",
             TS,
             86_400,
@@ -1201,13 +1036,8 @@ mod tests {
             "X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
         ));
 
-        let get_h = sign_headers_raw(
+        let get_h = signer.sign_headers(
             "GET",
-            "examplebucket.s3.amazonaws.com",
-            "us-east-1",
-            "s3",
-            AK,
-            SK,
             "/test.txt",
             "",
             &[("Range", "bytes=0-9")],

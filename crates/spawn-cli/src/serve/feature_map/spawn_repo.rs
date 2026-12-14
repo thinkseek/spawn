@@ -1,8 +1,6 @@
-//! Whether a mission tracks Spawn's own repository
-//! ([`is_spawn_repo_mission_with`]), by its GitHub remote or the canonical
-//! local bare repository.
+//! Whether a mission tracks Spawn's own repository.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
@@ -59,39 +57,33 @@ fn is_spawn_remote_url(raw: &str) -> bool {
         };
         return host.eq_ignore_ascii_case("github.com") && has_spawn_github_path(path);
     }
-
-    // SCP-like SSH syntax: `[user@]github.com:thinkseek/spawn[.git]`
     if raw.starts_with('/') || raw.starts_with('.') || raw.starts_with('~') {
         return false;
     }
     let Some((host_part, path_part)) = raw.split_once(':') else {
         return false;
     };
-    if host_part.contains('/') {
-        return false;
-    }
-    let Some(host) = strip_single_userinfo(host_part) else {
-        return false;
-    };
-    host.eq_ignore_ascii_case("github.com") && has_spawn_github_path(path_part)
+    !host_part.contains('/')
+        && strip_single_userinfo(host_part).is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+        && has_spawn_github_path(path_part)
 }
 
 fn normalize_abs_lexical_path(path: &Path) -> Option<PathBuf> {
     let mut components = path.components();
-    if !matches!(components.next(), Some(std::path::Component::RootDir)) {
+    if !matches!(components.next(), Some(Component::RootDir)) {
         return None;
     }
     let mut out = PathBuf::from("/");
     for comp in components {
         match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::Normal(seg) => out.push(seg),
-            std::path::Component::ParentDir => {
+            Component::CurDir => {}
+            Component::Normal(seg) => out.push(seg),
+            Component::ParentDir => {
                 if !out.pop() {
                     return None;
                 }
             }
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+            Component::RootDir | Component::Prefix(_) => return None,
         }
     }
     Some(out)
@@ -105,33 +97,27 @@ fn is_canonical_local_spawn_repo(raw: &str, canonical_spawn_repo: Option<&Path>)
         return false;
     }
     let candidate = Path::new(raw);
-    if let (Some(norm_cand), Some(norm_canon)) = (
+    if let (Some(a), Some(b)) = (
         normalize_abs_lexical_path(candidate),
         normalize_abs_lexical_path(canonical),
-    ) && norm_cand == norm_canon
+    ) && a == b
     {
         return true;
     }
-    if let (Ok(canon_cand), Ok(canon_expected)) = (
-        std::fs::canonicalize(candidate),
-        std::fs::canonicalize(canonical),
-    ) {
-        return canon_cand == canon_expected;
-    }
-    false
+    matches!(
+        (std::fs::canonicalize(candidate), std::fs::canonicalize(canonical)),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 fn source_is_spawn_repo(raw: &str, canonical_spawn_repo: Option<&Path>) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
-        return false;
-    }
-    is_spawn_remote_url(trimmed) || is_canonical_local_spawn_repo(trimmed, canonical_spawn_repo)
+    !trimmed.is_empty()
+        && !trimmed.bytes().any(|b| b.is_ascii_whitespace())
+        && (is_spawn_remote_url(trimmed)
+            || is_canonical_local_spawn_repo(trimmed, canonical_spawn_repo))
 }
 
-/// Whether `mission` tracks `thinkseek/spawn` itself (by parsed `github.com`
-/// remote URL or exact match against `canonical_spawn_repo`), and is therefore
-/// eligible for read-only `SPAWN_FEATURE_REGISTRY` control-plane fallback.
 pub(in crate::serve) fn is_spawn_repo_mission_with(
     mission: &Value,
     canonical_spawn_repo: Option<&Path>,

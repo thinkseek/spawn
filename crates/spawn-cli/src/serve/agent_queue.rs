@@ -1,6 +1,4 @@
-//! Shared global agent persistent queue bus and observation ledger ingest
-//! orchestration used identically by HTTP (`serve.rs`), UDS IPC
-//! (`serve/ipc/routes.rs`), and CLI (`agent_cmd.rs`).
+//! Shared global agent persistent queue bus and observation ledger ingest orchestration.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -11,10 +9,10 @@ use spawn_core::agent_events::DEFAULT_FUSED_EVENT_LIMIT;
 use spawn_core::agent_queue::{
     AgentEventsSyncRequest, AgentLedgerSyncSummary, AgentQueueDispatchOutcome,
     AgentQueueDispatchRequest, AgentQueueDrainOutcome, AgentQueueDrainRequest,
-    AgentQueueEditRequest, AgentQueueItem, AgentQueueList, AgentQueueMode,
-    AgentQueuePromoteRequest, AgentQueueReorderRequest, AgentQueueStatus, DEFAULT_QUEUE_LIST_LIMIT,
-    MAX_LEDGER_BATCH_EVENTS, MAX_QUEUE_LIST_LIMIT, build_ledger_batch, queue_body_sha256,
-    resolve_terminal_ledger_identity, validate_dispatch_request, validate_queue_key,
+    AgentQueueEditRequest, AgentQueueItem, AgentQueueMode, AgentQueuePromoteRequest,
+    AgentQueueReorderRequest, AgentQueueStatus, DEFAULT_QUEUE_LIST_LIMIT, MAX_LEDGER_BATCH_EVENTS,
+    MAX_QUEUE_LIST_LIMIT, build_ledger_batch, queue_body_sha256, resolve_terminal_ledger_identity,
+    validate_dispatch_request, validate_queue_key,
 };
 use spawn_core::port::{AgentStatus, StoreError};
 use spawn_core::redact::redact;
@@ -32,7 +30,6 @@ use super::BAD_REQUEST;
 use super::answers::{self, Answer};
 use super::ipc::{PoolError, RoleConnPool};
 
-/// Target terminal address and Herdr socket discovery context shared by CLI, HTTP, and IPC.
 #[derive(Clone, Copy)]
 pub(crate) struct QueueHerdrTarget<'a> {
     pub(crate) address: &'a TerminalAddress,
@@ -41,14 +38,12 @@ pub(crate) struct QueueHerdrTarget<'a> {
     pub(crate) gateway_bridge: Option<&'a super::attach::GatewayBridgeClient>,
 }
 
-/// Pool pair (`reads` + `writes`) shared by HTTP `serve.rs` and UDS `ipc/routes.rs`.
 #[derive(Clone, Copy)]
 pub(crate) struct QueuePools<'a> {
     pub(crate) reader: &'a Arc<RoleConnPool>,
     pub(crate) human: &'a Arc<RoleConnPool>,
 }
 
-/// Short-lived store access handle ensuring pools are never nested or held across Herdr RPCs.
 #[derive(Clone, Copy)]
 pub(crate) enum QueueStoreAccess<'a> {
     Direct(&'a PostgresStore),
@@ -191,6 +186,22 @@ impl QueueTargetClient<'_> {
     }
 }
 
+fn remote_bridge_for(
+    target: QueueHerdrTarget<'_>,
+    err: GlobalHerdrError,
+) -> Result<(&super::attach::GatewayBridgeClient, &str, &str), (u16, String)> {
+    if matches!(
+        err.kind,
+        GlobalErrorKind::NotFound | GlobalErrorKind::Unavailable
+    ) && let Some(bridge) = target.gateway_bridge
+        && let Some((node, local)) =
+            super::attach::GatewayBridgeClient::split_remote_address(target.address.as_str())
+    {
+        return Ok((bridge, node, local));
+    }
+    Err(agent_error_tuple(err))
+}
+
 fn ensure_viewer_origin(
     target: QueueHerdrTarget<'_>,
     visibility: DiscoveryScope,
@@ -205,25 +216,12 @@ fn ensure_viewer_origin(
             .terminal_origin_scoped(target.address.as_str(), visibility)
             .map(|_| ())
             .map_err(agent_error_tuple),
-        Err(err)
-            if matches!(
-                err.kind,
-                GlobalErrorKind::NotFound | GlobalErrorKind::Unavailable
-            ) && target.gateway_bridge.is_some() =>
-        {
-            let Some(bridge) = target.gateway_bridge else {
-                return Err(agent_error_tuple(err));
-            };
-            let Some((node, local)) =
-                super::attach::GatewayBridgeClient::split_remote_address(target.address.as_str())
-            else {
-                return Err(agent_error_tuple(err));
-            };
+        Err(err) => {
+            let (bridge, node, local) = remote_bridge_for(target, err)?;
             bridge
                 .fetch_raw_snapshot(node, local, visibility)
                 .map(|_| ())
         }
-        Err(err) => Err(agent_error_tuple(err)),
     }
 }
 
@@ -248,36 +246,28 @@ fn inspect_live_client(
         }
         Err(err) => err,
     };
-    if matches!(
-        local_err.kind,
-        GlobalErrorKind::NotFound | GlobalErrorKind::Unavailable
-    ) && let Some(bridge) = target.gateway_bridge
-        && let Some((node, local)) =
-            super::attach::GatewayBridgeClient::split_remote_address(target.address.as_str())
-    {
-        if bridge.is_observe_only_remote(node, local) {
-            return Err((
-                409,
-                format!(
-                    "observe_only: terminal {} has no controllable input channel",
-                    target.address
-                ),
-            ));
-        }
-        let raw = bridge.fetch_raw_snapshot(node, local, DiscoveryScope::All)?;
-        let origin = raw.origin.clone();
-        let snap = super::attach::GatewayBridgeClient::raw_snapshot_to_tui(node, raw);
-        return Ok((
-            QueueTargetClient::Remote {
-                bridge,
-                node,
-                local,
-            },
-            snap,
-            origin,
+    let (bridge, node, local) = remote_bridge_for(target, local_err)?;
+    if bridge.is_observe_only_remote(node, local) {
+        return Err((
+            409,
+            format!(
+                "observe_only: terminal {} has no controllable input channel",
+                target.address
+            ),
         ));
     }
-    Err(agent_error_tuple(local_err))
+    let raw = bridge.fetch_raw_snapshot(node, local, DiscoveryScope::All)?;
+    let origin = raw.origin.clone();
+    let snap = super::attach::GatewayBridgeClient::raw_snapshot_to_tui(node, raw);
+    Ok((
+        QueueTargetClient::Remote {
+            bridge,
+            node,
+            local,
+        },
+        snap,
+        origin,
+    ))
 }
 
 fn verify_guard(
@@ -314,23 +304,14 @@ pub(super) fn list_queue_answer(
 ) -> Result<Answer, (u16, String)> {
     let (include_closed, limit) = parse_queue_list_query(query).map_err(|err| (400, err))?;
     ensure_viewer_origin(target, visibility)?;
-    let list = list_queue_from_pool(pool, target.address, include_closed, limit)?;
+    let list = with_pool(pool, |store| {
+        store
+            .list_agent_queue(target.address, include_closed, limit)
+            .map_err(|err| store_error_tuple(&err))
+    })?;
     let val =
         serde_json::to_value(&list).map_err(|err| (500, format!("encode queue list: {err}")))?;
     Ok(answers::answer("/api/agents/*/queue", Ok(val), BAD_REQUEST))
-}
-
-pub(super) fn list_queue_from_pool(
-    pool: &Arc<RoleConnPool>,
-    addr: &TerminalAddress,
-    include_closed: bool,
-    limit: usize,
-) -> Result<AgentQueueList, (u16, String)> {
-    with_pool(pool, |store| {
-        store
-            .list_agent_queue(addr, include_closed, limit)
-            .map_err(|err| store_error_tuple(&err))
-    })
 }
 
 pub(super) fn get_queue_item_answer(
@@ -377,7 +358,7 @@ fn verify_expected_target_session(
 ) -> Result<(), (u16, String)> {
     let Some(expected) = expected_owner_session
         .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .filter(|v| !v.is_empty())
     else {
         return Ok(());
     };
@@ -418,12 +399,11 @@ fn dispatch_queue_with_target(
         s.find_agent_queue_by_key(principal, key)
             .map_err(|e| store_error_tuple(&e))
     })? {
-        let body_sha = queue_body_sha256(&text);
         if existing.item.terminal_address == target.address.as_str()
             && existing.initial_mode == req.mode
-            && existing.initial_body_sha256 == body_sha
+            && existing.initial_body_sha256 == queue_body_sha256(&text)
         {
-            return Ok((200, replayed_outcome(existing.item)));
+            return Ok((200, dispatch_outcome(existing.item, true, None, None)));
         }
         return Err((
             409,
@@ -455,43 +435,32 @@ fn dispatch_queue_with_target(
         })
         .map_err(queue_error_tuple)
     })?;
-
     if replayed {
-        return Ok((200, replayed_outcome(item)));
+        return Ok((200, dispatch_outcome(item, true, None, None)));
     }
     if item.status != AgentQueueStatus::Delivering {
-        return Ok((202, queued_outcome(item)));
+        return Ok((202, dispatch_outcome(item, false, None, None)));
     }
-    execute_claimed_dispatch(
-        access,
-        &ClaimedTarget {
-            client: &client,
-            addr: target.address,
-            snap: &snap,
-        },
-        item,
-        req,
-        &text,
-    )
+    execute_claimed_dispatch(access, &client, target.address, &snap, item, req, &text)
 }
 
-fn replayed_outcome(item: AgentQueueItem) -> AgentQueueDispatchOutcome {
+fn dispatch_outcome(
+    item: AgentQueueItem,
+    replayed: bool,
+    delivery: Option<TuiActionOutcome>,
+    interrupt: Option<TuiActionOutcome>,
+) -> AgentQueueDispatchOutcome {
+    let dispatched = if replayed {
+        item.status == AgentQueueStatus::Delivered
+    } else {
+        delivery.is_some() || interrupt.is_some()
+    };
     AgentQueueDispatchOutcome {
-        dispatched: item.status == AgentQueueStatus::Delivered,
         item,
-        replayed: true,
-        delivery: None,
-        interrupt: None,
-    }
-}
-
-fn queued_outcome(item: AgentQueueItem) -> AgentQueueDispatchOutcome {
-    AgentQueueDispatchOutcome {
-        item,
-        replayed: false,
-        dispatched: false,
-        delivery: None,
-        interrupt: None,
+        replayed,
+        dispatched,
+        delivery,
+        interrupt,
     }
 }
 
@@ -517,10 +486,16 @@ fn should_claim_immediately(
     }
 }
 
-struct ClaimedTarget<'a> {
-    client: &'a QueueTargetClient<'a>,
-    addr: &'a TerminalAddress,
-    snap: &'a TuiSnapshot,
+fn complete_item(
+    access: QueueStoreAccess<'_>,
+    addr: &TerminalAddress,
+    item_id: i64,
+    label: &str,
+) -> Result<AgentQueueItem, (u16, String)> {
+    access.write(|s| {
+        s.agent_queue_complete(addr, item_id, true, Some(label), None)
+            .map_err(queue_error_tuple)
+    })
 }
 
 fn fail_delivery(
@@ -545,44 +520,58 @@ fn fail_delivery(
 
 fn execute_claimed_dispatch(
     access: QueueStoreAccess<'_>,
-    target: &ClaimedTarget<'_>,
+    client: &QueueTargetClient<'_>,
+    addr: &TerminalAddress,
+    snap: &TuiSnapshot,
     item: AgentQueueItem,
     req: &AgentQueueDispatchRequest,
     text: &str,
 ) -> Result<(u16, AgentQueueDispatchOutcome), (u16, String)> {
     match item.mode {
-        AgentQueueMode::Queue => Ok((202, queued_outcome(item))),
+        AgentQueueMode::Queue => Ok((202, dispatch_outcome(item, false, None, None))),
         AgentQueueMode::Auto => {
-            execute_auto_claimed(access, target.client, target.addr, &item, req, text)
-        }
-        AgentQueueMode::Steer => {
-            let was_idle = target.snap.agent_status() == AgentStatus::Idle;
-            let (done, delivery, interrupt) = execute_steer_delivery(
+            let action = send_text_action(text, send_policy(req.expected_guard, req.force, true));
+            match execute_or_requeue_if_busy(
                 access,
-                target.client,
-                &SteerDelivery {
-                    addr: target.addr,
-                    was_idle,
-                    expected_guard: req.expected_guard,
-                    force: req.force,
-                    item_id: item.id,
-                    text,
-                },
-            )?;
+                client,
+                addr,
+                item.id,
+                &action,
+                req.expected_guard.is_none() && !req.force,
+            )? {
+                Ok((done, delivery)) => {
+                    Ok((200, dispatch_outcome(done, false, Some(delivery), None)))
+                }
+                Err(requeued) => Ok((202, dispatch_outcome(requeued, false, None, None))),
+            }
+        }
+        AgentQueueMode::Steer | AgentQueueMode::Interrupt => {
+            let is_steer = item.mode == AgentQueueMode::Steer;
             Ok((
                 200,
-                AgentQueueDispatchOutcome {
-                    item: done,
-                    replayed: false,
-                    dispatched: true,
-                    delivery: Some(delivery),
-                    interrupt,
-                },
+                execute_interrupt_and_send(
+                    access,
+                    client,
+                    &InterruptSend {
+                        addr,
+                        item_id: item.id,
+                        do_interrupt: !is_steer || snap.agent_status() != AgentStatus::Idle,
+                        expected_guard: is_steer.then_some(req.expected_guard).flatten(),
+                        force: req.force,
+                        text,
+                        label: if is_steer { "steered" } else { "interrupted" },
+                    },
+                )?,
             ))
         }
-        AgentQueueMode::Interrupt => {
-            execute_interrupt_claimed(access, target.client, target.addr, &item, req.force, text)
-        }
+    }
+}
+
+fn send_text_action(text: &str, policy: SendPolicy) -> TuiAction {
+    TuiAction::SendText {
+        text: text.to_string(),
+        policy,
+        wait_timeout_ms: None,
     }
 }
 
@@ -598,156 +587,76 @@ fn send_policy(expected_guard: Option<ScreenGuard>, force: bool, idle_only: bool
     }
 }
 
-/// Executes a claimed `auto` delivery or requeues when the terminal turns busy.
-///
-/// Delivery semantics are **at-least-once**: if `client.execute` delivers the
-/// message and the subsequent `agent_queue_complete` DB write fails or times out,
-/// the item remains `delivering` until lease expiry or manual `requeue`, so a
-/// later delivery attempt may send it again.
-fn execute_auto_claimed(
+fn execute_or_requeue_if_busy(
     access: QueueStoreAccess<'_>,
     client: &QueueTargetClient<'_>,
     addr: &TerminalAddress,
-    item: &AgentQueueItem,
-    req: &AgentQueueDispatchRequest,
-    text: &str,
-) -> Result<(u16, AgentQueueDispatchOutcome), (u16, String)> {
-    let action = TuiAction::SendText {
-        text: text.to_string(),
-        policy: send_policy(req.expected_guard, req.force, true),
-        wait_timeout_ms: None,
-    };
-    match client.execute(addr.as_str(), &action) {
-        Ok(delivery) => {
-            let done = access.write(|s| {
-                s.agent_queue_complete(addr, item.id, true, Some("delivered"), None)
-                    .map_err(queue_error_tuple)
-            })?;
-            Ok((
-                200,
-                AgentQueueDispatchOutcome {
-                    item: done,
-                    replayed: false,
-                    dispatched: true,
-                    delivery: Some(delivery),
-                    interrupt: None,
-                },
-            ))
-        }
-        Err(err)
-            if err.kind == GlobalErrorKind::StateConflict
-                && req.expected_guard.is_none()
-                && !req.force =>
-        {
+    item_id: i64,
+    action: &TuiAction,
+    requeue_on_conflict: bool,
+) -> Result<Result<(AgentQueueItem, TuiActionOutcome), AgentQueueItem>, (u16, String)> {
+    match client.execute(addr.as_str(), action) {
+        Ok(delivery) => Ok(Ok((
+            complete_item(access, addr, item_id, "delivered")?,
+            delivery,
+        ))),
+        Err(err) if err.kind == GlobalErrorKind::StateConflict && requeue_on_conflict => {
             let requeued = access.write(|s| {
-                s.agent_queue_requeue(addr, item.id)
+                s.agent_queue_requeue(addr, item_id)
                     .map_err(queue_error_tuple)
             })?;
-            Ok((202, queued_outcome(requeued)))
+            Ok(Err(requeued))
         }
-        Err(err) => Err(fail_delivery(access, addr, item.id, err)),
+        Err(err) => Err(fail_delivery(access, addr, item_id, err)),
     }
 }
 
-struct SteerDelivery<'a> {
+struct InterruptSend<'a> {
     addr: &'a TerminalAddress,
-    was_idle: bool,
+    item_id: i64,
+    do_interrupt: bool,
     expected_guard: Option<ScreenGuard>,
     force: bool,
-    item_id: i64,
     text: &'a str,
+    label: &'a str,
 }
 
-fn execute_steer_delivery(
+fn execute_interrupt_and_send(
     access: QueueStoreAccess<'_>,
     client: &QueueTargetClient<'_>,
-    steer: &SteerDelivery<'_>,
-) -> Result<(AgentQueueItem, TuiActionOutcome, Option<TuiActionOutcome>), (u16, String)> {
-    let interrupt = if steer.was_idle {
-        None
-    } else {
-        let int_action = TuiAction::Interrupt {
-            timeout_ms: Some(5_000),
-        };
-        match client.execute(steer.addr.as_str(), &int_action) {
-            Ok(out) => Some(out),
-            Err(err) => return Err(fail_delivery(access, steer.addr, steer.item_id, err)),
-        }
-    };
-    let guard_after = interrupt
-        .is_none()
-        .then_some(steer.expected_guard)
-        .flatten();
-    let action = TuiAction::SendText {
-        text: steer.text.to_string(),
-        policy: send_policy(guard_after, steer.force, false),
-        wait_timeout_ms: None,
-    };
-    match client.execute(steer.addr.as_str(), &action) {
-        Ok(delivery) => {
-            let done = access.write(|s| {
-                s.agent_queue_complete(steer.addr, steer.item_id, true, Some("steered"), None)
-                    .map_err(queue_error_tuple)
-            })?;
-            Ok((done, delivery, interrupt))
-        }
-        Err(err) => Err(fail_delivery(access, steer.addr, steer.item_id, err)),
-    }
-}
-
-fn execute_interrupt_claimed(
-    access: QueueStoreAccess<'_>,
-    client: &QueueTargetClient<'_>,
-    addr: &TerminalAddress,
-    item: &AgentQueueItem,
-    force: bool,
-    text: &str,
-) -> Result<(u16, AgentQueueDispatchOutcome), (u16, String)> {
-    let int_out = match client.execute(
-        addr.as_str(),
-        &TuiAction::Interrupt {
-            timeout_ms: Some(5_000),
-        },
-    ) {
-        Ok(out) => out,
-        Err(err) => return Err(fail_delivery(access, addr, item.id, err)),
-    };
-    let delivery = if text.is_empty() {
-        None
-    } else {
-        let action = TuiAction::SendText {
-            text: text.to_string(),
-            policy: send_policy(None, force, false),
-            wait_timeout_ms: None,
-        };
-        match client.execute(addr.as_str(), &action) {
-            Ok(out) => Some(out),
-            Err(err) => return Err(fail_delivery(access, addr, item.id, err)),
-        }
-    };
-    let done = access.write(|s| {
-        s.agent_queue_complete(addr, item.id, true, Some("interrupted"), None)
-            .map_err(queue_error_tuple)
-    })?;
-    Ok((
-        200,
-        AgentQueueDispatchOutcome {
-            item: done,
-            replayed: false,
-            dispatched: true,
-            delivery,
-            interrupt: Some(int_out),
-        },
-    ))
-}
-
-pub(crate) fn promote_queue_item(
-    access: QueueStoreAccess<'_>,
-    target: QueueHerdrTarget<'_>,
-    id: i64,
-    req: &AgentQueuePromoteRequest,
+    spec: &InterruptSend<'_>,
 ) -> Result<AgentQueueDispatchOutcome, (u16, String)> {
-    if req.expected_guard.is_some() && req.force {
+    let run = |action: &TuiAction| {
+        client
+            .execute(spec.addr.as_str(), action)
+            .map_err(|err| fail_delivery(access, spec.addr, spec.item_id, err))
+    };
+    let interrupt = if spec.do_interrupt {
+        Some(run(&TuiAction::Interrupt {
+            timeout_ms: Some(5_000),
+        })?)
+    } else {
+        None
+    };
+    let guard_after = interrupt.is_none().then_some(spec.expected_guard).flatten();
+    let delivery = if spec.label == "interrupted" && spec.text.is_empty() {
+        None
+    } else {
+        Some(run(&send_text_action(
+            spec.text,
+            send_policy(guard_after, spec.force, false),
+        ))?)
+    };
+    let done = complete_item(access, spec.addr, spec.item_id, spec.label)?;
+    Ok(dispatch_outcome(done, false, delivery, interrupt))
+}
+
+fn check_live_target(
+    target: QueueHerdrTarget<'_>,
+    expected_guard: Option<ScreenGuard>,
+    force: bool,
+) -> Result<(QueueTargetClient<'_>, TuiSnapshot), (u16, String)> {
+    if expected_guard.is_some() && force {
         return Err((
             400,
             format!("{BAD_REQUEST}cannot combine expected_guard with force=true"),
@@ -757,31 +666,34 @@ pub(crate) fn promote_queue_item(
     if !matches!(snap.live_state(), TerminalLiveState::Live { .. }) {
         return Err((409, format!("terminal {} is not live", target.address)));
     }
+    Ok((client, snap))
+}
+
+pub(crate) fn promote_queue_item(
+    access: QueueStoreAccess<'_>,
+    target: QueueHerdrTarget<'_>,
+    id: i64,
+    req: &AgentQueuePromoteRequest,
+) -> Result<AgentQueueDispatchOutcome, (u16, String)> {
+    let (client, snap) = check_live_target(target, req.expected_guard, req.force)?;
     verify_guard(&snap, req.expected_guard)?;
     let item = access.write(|s| {
         s.agent_queue_promote(target.address, id)
             .map_err(queue_error_tuple)
     })?;
-    let was_idle = snap.agent_status() == AgentStatus::Idle;
-    let (done, delivery, interrupt) = execute_steer_delivery(
+    execute_interrupt_and_send(
         access,
         &client,
-        &SteerDelivery {
+        &InterruptSend {
             addr: target.address,
-            was_idle,
+            item_id: item.id,
+            do_interrupt: snap.agent_status() != AgentStatus::Idle,
             expected_guard: req.expected_guard,
             force: req.force,
-            item_id: item.id,
             text: &item.text,
+            label: "steered",
         },
-    )?;
-    Ok(AgentQueueDispatchOutcome {
-        item: done,
-        replayed: false,
-        dispatched: true,
-        delivery: Some(delivery),
-        interrupt,
-    })
+    )
 }
 
 pub(crate) fn drain_queue(
@@ -789,16 +701,7 @@ pub(crate) fn drain_queue(
     target: QueueHerdrTarget<'_>,
     req: &AgentQueueDrainRequest,
 ) -> Result<AgentQueueDrainOutcome, (u16, String)> {
-    if req.expected_guard.is_some() && req.force {
-        return Err((
-            400,
-            format!("{BAD_REQUEST}cannot combine expected_guard with force=true"),
-        ));
-    }
-    let (client, snap, _origin) = inspect_live_client(target)?;
-    if !matches!(snap.live_state(), TerminalLiveState::Live { .. }) {
-        return Err((409, format!("terminal {} is not live", target.address)));
-    }
+    let (client, snap) = check_live_target(target, req.expected_guard, req.force)?;
     if snap.agent_status() != AgentStatus::Idle && !req.force {
         return Ok(empty_drain("agent_busy"));
     }
@@ -817,7 +720,37 @@ pub(crate) fn drain_queue(
     else {
         return Ok(empty_drain("queue_empty"));
     };
-    execute_drained_item(access, &client, target.address, &claimed, req)
+    let action = if claimed.mode == AgentQueueMode::Interrupt && claimed.text.is_empty() {
+        TuiAction::Interrupt {
+            timeout_ms: Some(5_000),
+        }
+    } else {
+        send_text_action(
+            &claimed.text,
+            send_policy(req.expected_guard, req.force, true),
+        )
+    };
+    match execute_or_requeue_if_busy(
+        access,
+        &client,
+        target.address,
+        claimed.id,
+        &action,
+        req.expected_guard.is_none() && !req.force,
+    )? {
+        Ok((done, delivery)) => Ok(AgentQueueDrainOutcome {
+            drained: true,
+            reason: None,
+            item: Some(done),
+            delivery: Some(delivery),
+        }),
+        Err(requeued) => Ok(AgentQueueDrainOutcome {
+            drained: false,
+            reason: Some("agent_busy".to_string()),
+            item: Some(requeued),
+            delivery: None,
+        }),
+    }
 }
 
 fn empty_drain(reason: &str) -> AgentQueueDrainOutcome {
@@ -826,57 +759,6 @@ fn empty_drain(reason: &str) -> AgentQueueDrainOutcome {
         reason: Some(reason.to_string()),
         item: None,
         delivery: None,
-    }
-}
-
-fn execute_drained_item(
-    access: QueueStoreAccess<'_>,
-    client: &QueueTargetClient<'_>,
-    addr: &TerminalAddress,
-    claimed: &AgentQueueItem,
-    req: &AgentQueueDrainRequest,
-) -> Result<AgentQueueDrainOutcome, (u16, String)> {
-    let action = if claimed.mode == AgentQueueMode::Interrupt && claimed.text.is_empty() {
-        TuiAction::Interrupt {
-            timeout_ms: Some(5_000),
-        }
-    } else {
-        TuiAction::SendText {
-            text: claimed.text.clone(),
-            policy: send_policy(req.expected_guard, req.force, true),
-            wait_timeout_ms: None,
-        }
-    };
-    match client.execute(addr.as_str(), &action) {
-        Ok(delivery) => {
-            let done = access.write(|s| {
-                s.agent_queue_complete(addr, claimed.id, true, Some("delivered"), None)
-                    .map_err(queue_error_tuple)
-            })?;
-            Ok(AgentQueueDrainOutcome {
-                drained: true,
-                reason: None,
-                item: Some(done),
-                delivery: Some(delivery),
-            })
-        }
-        Err(err)
-            if err.kind == GlobalErrorKind::StateConflict
-                && req.expected_guard.is_none()
-                && !req.force =>
-        {
-            let requeued = access.write(|s| {
-                s.agent_queue_requeue(addr, claimed.id)
-                    .map_err(queue_error_tuple)
-            })?;
-            Ok(AgentQueueDrainOutcome {
-                drained: false,
-                reason: Some("agent_busy".to_string()),
-                item: Some(requeued),
-                delivery: None,
-            })
-        }
-        Err(err) => Err(fail_delivery(access, addr, claimed.id, err)),
     }
 }
 
@@ -915,20 +797,8 @@ pub(crate) fn sync_agent_events(
                     .map_err(agent_error_tuple)?;
                 (origin, report)
             }
-            Err(err)
-                if matches!(
-                    err.kind,
-                    GlobalErrorKind::NotFound | GlobalErrorKind::Unavailable
-                ) && target.gateway_bridge.is_some() =>
-            {
-                let Some(bridge) = target.gateway_bridge else {
-                    return Err(agent_error_tuple(err));
-                };
-                let Some((node, local)) = super::attach::GatewayBridgeClient::split_remote_address(
-                    target.address.as_str(),
-                ) else {
-                    return Err(agent_error_tuple(err));
-                };
+            Err(err) => {
+                let (bridge, node, local) = remote_bridge_for(target, err)?;
                 bridge.events_with_origin(
                     node,
                     local,
@@ -937,7 +807,6 @@ pub(crate) fn sync_agent_events(
                     req.after_key.as_deref(),
                 )?
             }
-            Err(err) => return Err(agent_error_tuple(err)),
         };
     let identity = resolve_terminal_ledger_identity(target.address, &origin);
     let batch = build_ledger_batch(&report, target.address, limit);
@@ -997,6 +866,15 @@ pub(super) fn post_queue_bytes(
     serialize_json(status, outcome, "AgentQueueDispatchOutcome")
 }
 
+fn queue_item_op_bytes(
+    human: &Arc<RoleConnPool>,
+    label: &str,
+    op: impl FnOnce(&PostgresStore) -> Result<AgentQueueItem, AgentQueueError>,
+) -> Result<(u16, Value), (u16, String)> {
+    let item = with_pool(human, |s| op(s).map_err(queue_error_tuple))?;
+    serialize_json(200, json!({ "item": item }), label)
+}
+
 pub(super) fn edit_queue_item_bytes(
     human: &Arc<RoleConnPool>,
     target: QueueHerdrTarget<'_>,
@@ -1004,12 +882,9 @@ pub(super) fn edit_queue_item_bytes(
     raw_body: &[u8],
 ) -> Result<(u16, Value), (u16, String)> {
     let req: AgentQueueEditRequest = parse_required_json(raw_body, "agent queue edit")?;
-    let item = with_pool(human, |store| {
-        store
-            .agent_queue_edit(target.address, id, &req.text)
-            .map_err(queue_error_tuple)
-    })?;
-    serialize_json(200, json!({ "item": item }), "edited queue item")
+    queue_item_op_bytes(human, "edited queue item", |s| {
+        s.agent_queue_edit(target.address, id, &req.text)
+    })
 }
 
 pub(super) fn reorder_queue_item_bytes(
@@ -1019,9 +894,8 @@ pub(super) fn reorder_queue_item_bytes(
     raw_body: &[u8],
 ) -> Result<(u16, Value), (u16, String)> {
     let req: AgentQueueReorderRequest = parse_required_json(raw_body, "agent queue reorder")?;
-    let (item, items) = with_pool(human, |store| {
-        store
-            .agent_queue_reorder(target.address, id, req.before_id)
+    let (item, items) = with_pool(human, |s| {
+        s.agent_queue_reorder(target.address, id, req.before_id)
             .map_err(queue_error_tuple)
     })?;
     serialize_json(
@@ -1038,8 +912,11 @@ pub(super) fn promote_queue_item_bytes(
     raw_body: &[u8],
 ) -> Result<(u16, Value), (u16, String)> {
     let req: AgentQueuePromoteRequest = parse_optional_json(raw_body, "agent queue promote")?;
-    let outcome = promote_queue_item(QueueStoreAccess::WritePool(human), target, id, &req)?;
-    serialize_json(200, outcome, "promoted queue item")
+    serialize_json(
+        200,
+        promote_queue_item(QueueStoreAccess::WritePool(human), target, id, &req)?,
+        "promoted queue item",
+    )
 }
 
 pub(super) fn cancel_queue_item_bytes(
@@ -1047,30 +924,19 @@ pub(super) fn cancel_queue_item_bytes(
     target: QueueHerdrTarget<'_>,
     id: i64,
 ) -> Result<(u16, Value), (u16, String)> {
-    let item = with_pool(human, |store| {
-        store
-            .agent_queue_cancel(target.address, id)
-            .map_err(queue_error_tuple)
-    })?;
-    serialize_json(200, json!({ "item": item }), "cancelled queue item")
+    queue_item_op_bytes(human, "cancelled queue item", |s| {
+        s.agent_queue_cancel(target.address, id)
+    })
 }
 
-/// Requeues a `delivering` or `failed` item back to `queued`.
-///
-/// Requeue preserves **at-least-once** delivery semantics: both recovering a
-/// `delivering` item whose transport send succeeded before a `complete` DB error
-/// and manually requeueing an in-lease `delivering` item allow re-delivery.
 pub(super) fn requeue_queue_item_bytes(
     human: &Arc<RoleConnPool>,
     target: QueueHerdrTarget<'_>,
     id: i64,
 ) -> Result<(u16, Value), (u16, String)> {
-    let item = with_pool(human, |store| {
-        store
-            .agent_queue_requeue(target.address, id)
-            .map_err(queue_error_tuple)
-    })?;
-    serialize_json(200, json!({ "item": item }), "requeued queue item")
+    queue_item_op_bytes(human, "requeued queue item", |s| {
+        s.agent_queue_requeue(target.address, id)
+    })
 }
 
 pub(super) fn drain_queue_bytes(
@@ -1079,8 +945,11 @@ pub(super) fn drain_queue_bytes(
     raw_body: &[u8],
 ) -> Result<(u16, Value), (u16, String)> {
     let req: AgentQueueDrainRequest = parse_optional_json(raw_body, "agent queue drain")?;
-    let outcome = drain_queue(QueueStoreAccess::Pooled(pools), target, &req)?;
-    serialize_json(200, outcome, "queue drain outcome")
+    serialize_json(
+        200,
+        drain_queue(QueueStoreAccess::Pooled(pools), target, &req)?,
+        "queue drain outcome",
+    )
 }
 
 pub(super) fn sync_events_bytes(
@@ -1089,8 +958,11 @@ pub(super) fn sync_events_bytes(
     raw_body: &[u8],
 ) -> Result<(u16, Value), (u16, String)> {
     let req: AgentEventsSyncRequest = parse_optional_json(raw_body, "agent events sync")?;
-    let summary = sync_agent_events(QueueStoreAccess::WritePool(human), target, &req)?;
-    serialize_json(200, summary, "AgentLedgerSyncSummary")
+    serialize_json(
+        200,
+        sync_agent_events(QueueStoreAccess::WritePool(human), target, &req)?,
+        "AgentLedgerSyncSummary",
+    )
 }
 
 #[cfg(test)]

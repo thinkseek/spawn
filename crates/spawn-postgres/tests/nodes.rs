@@ -18,6 +18,7 @@ mod common;
 use common::{admin, as_login, store};
 
 const SPEC_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const BOOT_ID: &str = "00000000000000018796a5b4c3d2e1f0";
 const TARGET_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const NEW_SHA: &str = "fedcba9876543210fedcba9876543210fedcba98";
 
@@ -43,23 +44,25 @@ fn enroll(store: &PostgresStore, name: &str, seed: u8, labels: &[&str]) -> Strin
     let (tok, pk) = ([seed; 32], [seed.wrapping_add(100); 32]);
     store.node_enroll_token(name, None, &tok, 600_000).unwrap();
     let spec = json!({"v": 1, "name": name, "labels": labels});
-    let res = store
-        .node_gw_enroll(
-            &NodeEnroll {
-                token_sha256: &tok,
-                pubkey: &pk,
-                boot_id: "00000000000000018796a5b4c3d2e1f0",
-                spec_sha256: SPEC_SHA,
-                spec: &spec,
-            },
-            |a| a["ok"] == true,
-        )
-        .unwrap();
+    let req = NodeEnroll {
+        token_sha256: &tok,
+        pubkey: &pk,
+        boot_id: BOOT_ID,
+        spec_sha256: SPEC_SHA,
+        spec: &spec,
+    };
+    let res = store.node_gw_enroll(&req, |a| a["ok"] == true).unwrap();
     assert!(res.committed);
     res.answer["node_id"].as_str().unwrap().into()
 }
 
-fn beat_body(sha: Option<&str>, upgrade: Option<Value>) -> Value {
+fn beat_ans(
+    store: &PostgresStore,
+    nid: &str,
+    seq: i64,
+    sha: Option<&str>,
+    upgrade: Option<Value>,
+) -> Value {
     let mut b = json!({"v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": SPEC_SHA,
         "capacities": {"gate_sandbox": {"free": 1, "total": 4}}, "tmpfs_budget_mb": {"free": 1, "total": 2},
         "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"});
@@ -69,7 +72,10 @@ fn beat_body(sha: Option<&str>, upgrade: Option<Value>) -> Value {
     if let Some(u) = upgrade {
         b["upgrade"] = u;
     }
-    b
+    store
+        .node_gw_beat(nid, BOOT_ID, seq, &b, |_| true)
+        .unwrap()
+        .answer
 }
 
 #[test]
@@ -77,15 +83,11 @@ fn nodes_lifecycle_hops_coord_power_and_rbac() {
     let (store, schema) = store("nodes_lifecycle");
     assert_eq!(store.nodes().unwrap(), json!([]));
 
-    // Restricted logins cannot record node events; invalid joins/endpoints refused.
     for login in ["spawn_supervisor", "spawn_reader"] {
-        assert_eq!(
-            as_login(&schema, login)
-                .query_one("select spawn_node_record($1)", &[&joined("r", "s")])
-                .unwrap_err()
-                .code(),
-            Some(&SqlState::INSUFFICIENT_PRIVILEGE)
-        );
+        let err = as_login(&schema, login)
+            .query_one("select spawn_node_record($1)", &[&joined("r", "s")])
+            .unwrap_err();
+        assert_eq!(err.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
     }
     for bad in [
         joined("r", "-oProxyCommand=sh"),
@@ -96,54 +98,62 @@ fn nodes_lifecycle_hops_coord_power_and_rbac() {
         assert!(store.node_record(&bad).is_err(), "{bad}");
     }
 
-    // Join -> heartbeat -> lost -> back -> drain -> undrain -> remove; stays outside control fold.
     let join = store
         .node_record(&joined("runner", "spawn-runner"))
         .unwrap();
     assert!(store.node_record(&joined("runner", "other")).is_err());
-    store.node_record(&json!({"type": "node.heartbeat", "name": "runner", "join": join, "load1": 2.5, "mem_available": 1024, "disk_free": 4096})).unwrap();
-    store
-        .node_record(
-            &json!({"type": "node.lost", "name": "runner", "join": join, "silent_ms": 60_000}),
-        )
-        .unwrap();
-    assert_eq!(store.nodes().unwrap()[0]["state"], "lost");
-    store
-        .node_record(&json!({"type": "node.back", "name": "runner", "join": join, "down_ms": 100}))
-        .unwrap();
-    store
-        .node_record(&json!({"type": "node.drained", "name": "runner"}))
-        .unwrap();
-    assert_eq!(store.nodes().unwrap()[0]["state"], "drained");
-    store
-        .node_record(&json!({"type": "node.undrained", "name": "runner"}))
-        .unwrap();
-    store
-        .node_record(&json!({"type": "node.removed", "name": "runner"}))
-        .unwrap();
+    for (rec, want_state) in [
+        (
+            json!({"type": "node.heartbeat", "name": "runner", "join": join, "load1": 2.5, "mem_available": 1024, "disk_free": 4096}),
+            None,
+        ),
+        (
+            json!({"type": "node.lost", "name": "runner", "join": join, "silent_ms": 60_000}),
+            Some("lost"),
+        ),
+        (
+            json!({"type": "node.back", "name": "runner", "join": join, "down_ms": 100}),
+            None,
+        ),
+        (
+            json!({"type": "node.drained", "name": "runner"}),
+            Some("drained"),
+        ),
+        (json!({"type": "node.undrained", "name": "runner"}), None),
+        (json!({"type": "node.removed", "name": "runner"}), None),
+    ] {
+        store.node_record(&rec).unwrap();
+        if let Some(st) = want_state {
+            assert_eq!(store.nodes().unwrap()[0]["state"], st);
+        }
+    }
     assert_eq!(store.nodes().unwrap(), json!([]));
 
-    // Global log decodes node records as control events; hop cycle rejected; tcp/coord join works.
     let log = store.read_global(GlobalPosition(0), 50).unwrap();
     assert!(log.iter().all(
         |e| matches!(e.event.kind, EventKind::NodeRecorded { .. }) && e.event.kind.is_control()
     ));
-    let mut tcp_b = joined("edge-b", "edge-b");
-    tcp_b["transport"] = json!("tcp");
-    tcp_b["endpoint"] = json!("10.0.0.1:9000");
-    store.node_record(&tcp_b).unwrap();
-    let mut tcp_a = joined("edge-a", "edge-a");
-    tcp_a["transport"] = json!("tcp");
-    tcp_a["endpoint"] = json!("10.0.0.2:9000");
-    tcp_a["via"] = json!(["edge-b"]);
-    store.node_record(&tcp_a).unwrap();
+
+    let mk_tcp = |name: &str, ep: &str, via: Option<&str>| {
+        let mut v = joined(name, name);
+        (v["transport"], v["endpoint"]) = (json!("tcp"), json!(ep));
+        if let Some(h) = via {
+            v["via"] = json!([h]);
+        }
+        v
+    };
+    store
+        .node_record(&mk_tcp("edge-b", "10.0.0.1:9000", None))
+        .unwrap();
+    store
+        .node_record(&mk_tcp("edge-a", "10.0.0.2:9000", Some("edge-b")))
+        .unwrap();
     store
         .node_record(&json!({"type": "node.removed", "name": "edge-b"}))
         .unwrap();
-    tcp_b["via"] = json!(["edge-a"]);
     assert!(
         store
-            .node_record(&tcp_b)
+            .node_record(&mk_tcp("edge-b", "10.0.0.1:9000", Some("edge-a")))
             .unwrap_err()
             .to_string()
             .contains("makes a loop")
@@ -157,20 +167,28 @@ fn node_release_ledger_monotonic_seq_rbac_and_one_at_a_time_offer_machine() {
     let mut db = admin(&schema);
     assert!(store.node_release().unwrap().is_none());
 
-    // Monotonic seq across set/replace/clear/re-set; invalid inputs never bump seq.
     let r1 = store
         .set_node_release("v0.7.0", TARGET_SHA, &assets())
         .unwrap();
     let r2 = store
         .set_node_release("v0.7.1", NEW_SHA, &assets())
         .unwrap();
-    assert_eq!((r1.seq, r2.seq), (1, 2));
-    assert_eq!(store.clear_node_release().unwrap(), Some(2));
-    assert_eq!(store.clear_node_release().unwrap(), None);
-    let r3 = store
-        .set_node_release("v0.8.0", TARGET_SHA, &assets())
-        .unwrap();
-    assert_eq!(r3.seq, 3);
+    assert_eq!(
+        (
+            r1.seq,
+            r2.seq,
+            store.clear_node_release().unwrap(),
+            store.clear_node_release().unwrap()
+        ),
+        (1, 2, Some(2), None)
+    );
+    assert_eq!(
+        store
+            .set_node_release("v0.8.0", TARGET_SHA, &assets())
+            .unwrap()
+            .seq,
+        3
+    );
     assert!(
         store
             .set_node_release("bad tag!", TARGET_SHA, &assets())
@@ -184,7 +202,6 @@ fn node_release_ledger_monotonic_seq_rbac_and_one_at_a_time_offer_machine() {
     );
     assert_eq!(store.node_release().unwrap().unwrap().seq, 3);
 
-    // Gateway denied setter/clear/table; reader allowed SELECT.
     let (gw, rdr) = (
         common::login(&schema, "spawn_node_gateway"),
         common::login(&schema, "spawn_reader"),
@@ -206,83 +223,47 @@ fn node_release_ledger_monotonic_seq_rbac_and_one_at_a_time_offer_machine() {
         .get::<_, bool>(0)
     );
 
-    // Concurrent beats reserve exactly one offer slot; darwin/arm64 platform matches.
     let n1 = enroll(&store, "nr-a", 1, &["os:linux", "arch:x86_64"]);
     let n2 = enroll(&store, "nr-b", 2, &["os:darwin", "arch:arm64"]);
     let n3 = enroll(&store, "nr-c", 3, &["os:freebsd", "arch:amd64"]);
     let zero = "0".repeat(40);
-    let freebsd = store
-        .node_gw_beat(
-            &n3,
-            "00000000000000018796a5b4c3d2e1f0",
-            1,
-            &beat_body(Some(&zero), None),
-            |_| true,
-        )
-        .unwrap()
-        .answer;
-    assert!(freebsd.get("release").is_none());
+    assert!(
+        beat_ans(&store, &n3, 1, Some(&zero), None)
+            .get("release")
+            .is_none()
+    );
 
     let bar = Arc::new(Barrier::new(2));
     let handles: Vec<_> = [n1.clone(), n2.clone()]
         .into_iter()
         .map(|nid| {
-            let s = schema.store();
-            let b = bar.clone();
-            let body = beat_body(Some(&zero), None);
+            let (s, b, z) = (schema.store(), bar.clone(), zero.clone());
             thread::spawn(move || {
                 b.wait();
-                s.node_gw_beat(&nid, "00000000000000018796a5b4c3d2e1f0", 1, &body, |_| true)
-                    .unwrap()
-                    .answer
+                beat_ans(&s, &nid, 1, Some(&z), None)
                     .get("release")
                     .is_some()
             })
         })
         .collect();
     let got: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    assert_eq!(
-        got.iter().filter(|&&x| x).count(),
-        1,
-        "exactly one node claims offer slot"
-    );
+    assert_eq!(got.iter().filter(|&&x| x).count(), 1);
 
-    // Rolled-back halts same seq; new release seq resumes offers.
-    assert_rollback_halt_and_resume(
-        &store,
-        if got[0] { &n1 } else { &n2 },
-        if got[0] { &n2 } else { &n1 },
-        &zero,
+    let (holder, other) = if got[0] { (&n1, &n2) } else { (&n2, &n1) };
+    let rb = json!({"state": "rolled_back", "seq": 3, "build_sha": TARGET_SHA, "reason": "verify_failed"});
+    beat_ans(&store, holder, 2, Some(&zero), Some(rb));
+    assert!(
+        beat_ans(&store, other, 2, Some(&zero), None)
+            .get("release")
+            .is_none()
     );
-}
-
-fn assert_rollback_halt_and_resume(store: &PostgresStore, holder: &str, other: &str, zero: &str) {
-    store.node_gw_beat(holder, "00000000000000018796a5b4c3d2e1f0", 2, &beat_body(Some(zero), Some(json!({"state": "rolled_back", "seq": 3, "build_sha": TARGET_SHA, "reason": "verify_failed"}))), |_| true).unwrap();
-    let blocked = store
-        .node_gw_beat(
-            other,
-            "00000000000000018796a5b4c3d2e1f0",
-            2,
-            &beat_body(Some(zero), None),
-            |_| true,
-        )
-        .unwrap()
-        .answer;
-    assert!(blocked.get("release").is_none(), "rollback halts seq 3");
     store
         .set_node_release("v0.8.1", NEW_SHA, &assets())
         .unwrap();
-    let resumed = store
-        .node_gw_beat(
-            other,
-            "00000000000000018796a5b4c3d2e1f0",
-            3,
-            &beat_body(Some(zero), None),
-            |_| true,
-        )
-        .unwrap()
-        .answer;
-    assert_eq!(resumed["release"]["seq"], 4);
+    assert_eq!(
+        beat_ans(&store, other, 3, Some(&zero), None)["release"]["seq"],
+        4
+    );
 }
 
 #[test]
@@ -316,49 +297,48 @@ fn native_resume_capability_lookup_previous_job_and_admission() {
         json!([])
     );
 
-    sql.batch_execute("insert into mission_missions (id,text,origin,sources,state,created_at_ms,updated_at_ms) values (5,'L','test','[\"spawn\"]'::jsonb,'active',1,2); \
-        insert into mission_tasks (id,mission_id,kind,agent_id,session_id,brief,state,created_by,created_at_ms,updated_at_ms) values \
-        (1,5,'resident','agent_resident_ll','a1','p','accepted','h',1,2),(2,5,'resident','agent_resident_ll','a2','n','assigned','h',1,2);").unwrap();
+    sql.batch_execute(
+        "insert into mission_missions (id,text,origin,sources,state,created_at_ms,updated_at_ms) values (5,'L','test','[\"spawn\"]'::jsonb,'active',1,2); \
+         insert into mission_tasks (id,mission_id,kind,agent_id,session_id,brief,state,created_by,created_at_ms,updated_at_ms) values \
+         (1,5,'resident','agent_resident_ll','a1','p','accepted','h',1,2),(2,5,'resident','agent_resident_ll','a2','n','assigned','h',1,2);",
+    )
+    .unwrap();
 
     let scope = "mission:5/res:agent_resident_ll";
-    let mk_job = |id: &str, task: i64, nat: Option<Value>| {
-        let mut inputs = json!({"engine": "claude", "terminal": id, "workspace": {"repo": "spawn", "base": "c".repeat(40)}, "prompt_mode": "oneshot"});
-        if let Some(n) = nat {
-            inputs["native_resume"] = n;
-        }
-        RemoteJobSpec {
-            job_id: id.into(),
-            kind: RemoteJobKind::Agent,
-            cell_id: None,
-            priority: None,
-            judging_id: None,
-            mission_id: Some(5),
-            task_id: Some(task),
-            spec: json!({"timeout_s": 14_400, "inputs": inputs}),
-            requires: BTreeMap::new(),
-            cost: BTreeMap::from([("agent_claude".into(), 1), ("tmpfs_mb".into(), 32_768)]),
-            base_commit: Some("c".repeat(40)),
-            max_attempts: None,
-            queue_wait_ms: None,
-            attended_on: None,
-            required_labels: Vec::new(),
-        }
+    let base = "c".repeat(40);
+    let mk_job = |id: &str, task: i64, nat: Value| RemoteJobSpec {
+        job_id: id.into(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: Some(5),
+        task_id: Some(task),
+        spec: json!({"timeout_s": 14_400, "inputs": {"engine": "claude", "terminal": id, "workspace": {"repo": "spawn", "base": base}, "prompt_mode": "oneshot", "native_resume": nat}}),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([("agent_claude".into(), 1), ("tmpfs_mb".into(), 32_768)]),
+        base_commit: Some(base.clone()),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: None,
+        required_labels: Vec::new(),
     };
     let prev = "agent-111111111111-aaaaaaaa";
     store
-        .remote_job_enqueue(&mk_job(prev, 1, Some(json!({"scope": scope}))))
+        .remote_job_enqueue(&mk_job(prev, 1, json!({"scope": scope})))
         .unwrap();
     assert!(
         store
             .remote_job_enqueue(&mk_job(
                 "agent-111111111111-cccccccc",
                 1,
-                Some(json!({"scope": scope, "session_id": "s-1"}))
+                json!({"scope": scope, "session_id": "s-1"})
             ))
             .is_err()
     );
 
-    let res = json!({"exit_code": 0, "timed_out": false, "signal": null, "native_session": {"session_id": "s-1", "content_sha256": digest('a'), "bytes": 4096, "engine": "claude", "scope": scope, "job_id": prev, "lease_epoch": 1}});
+    let res = json!({"exit_code": 0, "timed_out": false, "signal": null,
+        "native_session": {"session_id": "s-1", "content_sha256": digest('a'), "bytes": 4096, "engine": "claude", "scope": scope, "job_id": prev, "lease_epoch": 1}});
     sql.execute("update spawn_remote_jobs set state='completed', node_id=$1, finished_at_ms=10, result=$2 where job_id=$3", &[&id1, &res, &prev]).unwrap();
     let got = store
         .resident_native_job(2, "agent_resident_ll")

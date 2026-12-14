@@ -5,7 +5,6 @@
 
 use postgres::Client;
 use serde_json::{Value, json};
-use spawn_postgres::PostgresStore;
 
 mod common;
 use common::{admin, store};
@@ -25,22 +24,25 @@ fn last_record(client: &mut Client, kind: &str) -> Value {
              order by id desc limit 1",
             &[&kind],
         )
-        .expect("record")
+        .unwrap()
         .get(0)
 }
 
 fn assert_clean(what: &str, text: &str) {
-    assert!(text.contains("[redacted]"), "{what}: {text}");
     assert!(
-        !text.contains(TOKEN) && !text.contains(PASSWORD),
+        text.contains("[redacted]") && !text.contains(TOKEN) && !text.contains(PASSWORD),
         "{what}: {text}"
     );
+}
+
+fn assert_rec_clean(client: &mut Client, kind: &str, field: &str) {
+    assert_clean(kind, last_record(client, kind)[field].as_str().unwrap());
 }
 
 fn text_of(client: &mut Client, sql: &str, id: i64) -> String {
     client
         .query_one(sql, &[&id])
-        .expect("row")
+        .unwrap()
         .get::<_, Option<String>>(0)
         .unwrap_or_default()
 }
@@ -53,12 +55,7 @@ fn mission_task_charter_and_reason_limits_are_stored_masked() {
     let mission = store
         .mission_add(&format!("m: {}", secret()), &json!([]), "human")
         .unwrap();
-    assert_clean(
-        "mission record",
-        last_record(&mut client, "mission.added")["text"]
-            .as_str()
-            .unwrap(),
-    );
+    assert_rec_clean(&mut client, "mission.added", "text");
     assert_clean(
         "mission row",
         &text_of(
@@ -77,12 +74,7 @@ fn mission_task_charter_and_reason_limits_are_stored_masked() {
             "default",
         )
         .unwrap();
-    assert_clean(
-        "brief record",
-        last_record(&mut client, "task.assigned")["brief"]
-            .as_str()
-            .unwrap(),
-    );
+    assert_rec_clean(&mut client, "task.assigned", "brief");
     assert_clean(
         "brief row",
         &text_of(
@@ -98,12 +90,7 @@ fn mission_task_charter_and_reason_limits_are_stored_masked() {
             .task_reported(task, &format!("## Outcome\n{}", secret()))
             .unwrap()
     );
-    assert_clean(
-        "report record",
-        last_record(&mut client, "task.reported")["report"]
-            .as_str()
-            .unwrap(),
-    );
+    assert_rec_clean(&mut client, "task.reported", "report");
     assert_clean(
         "report row",
         &text_of(
@@ -116,12 +103,7 @@ fn mission_task_charter_and_reason_limits_are_stored_masked() {
     store
         .task_review(task, false, &format!("redo: {}", secret()), None)
         .unwrap();
-    assert_clean(
-        "review record",
-        last_record(&mut client, "task.reviewed")["note"]
-            .as_str()
-            .unwrap(),
-    );
+    assert_rec_clean(&mut client, "task.reviewed", "note");
     assert_clean(
         "review row",
         &text_of(
@@ -139,23 +121,10 @@ fn mission_task_charter_and_reason_limits_are_stored_masked() {
         "revise"
     );
 
-    assert_reason_limits_and_closing_masked(&store, &mut client, mission);
-}
-
-fn assert_reason_limits_and_closing_masked(
-    store: &PostgresStore,
-    client: &mut Client,
-    mission: i64,
-) {
     store
         .resident_propose("core", &format!("charter: {}", secret()))
         .unwrap();
-    assert_clean(
-        "charter record",
-        last_record(client, "resident.proposed")["charter"]
-            .as_str()
-            .unwrap(),
-    );
+    assert_rec_clean(&mut client, "resident.proposed", "charter");
     let charter: String = client
         .query_one(
             "select charter from mission_residents where name = 'core'",
@@ -165,7 +134,14 @@ fn assert_reason_limits_and_closing_masked(
         .get(0);
     assert_clean("charter row", &charter);
 
-    // Char-limit reasons (pause/hold/deploy = 500 chars) and byte-limit restart (2000 bytes).
+    assert_reason_limits_masked(&store, &mut client, mission);
+}
+
+fn assert_reason_limits_masked(
+    store: &spawn_postgres::PostgresStore,
+    client: &mut Client,
+    mission: i64,
+) {
     let reason_500 = format!("{} PWD=x", "é".repeat(494));
     assert_eq!(reason_500.chars().count(), 500);
     store.mission_pause(mission, Some(&reason_500)).unwrap();
@@ -193,21 +169,11 @@ fn assert_reason_limits_and_closing_masked(
     store
         .mission_pause(held_m, Some(&format!("hold: {}", secret())))
         .unwrap();
-    assert_clean(
-        "short pause",
-        last_record(client, "mission.paused")["reason"]
-            .as_str()
-            .unwrap(),
-    );
+    assert_rec_clean(client, "mission.paused", "reason");
     store
         .mission_close(mission, "done", &format!("over: {}", secret()))
         .unwrap();
-    assert_clean(
-        "closing summary",
-        last_record(client, "mission.closed")["summary"]
-            .as_str()
-            .unwrap(),
-    );
+    assert_rec_clean(client, "mission.closed", "summary");
 
     let t2 = store
         .task_assign(held_m, "ephemeral", "r", "Do it.", "default")
@@ -243,7 +209,6 @@ fn control_records_mask_free_text_and_preserve_structured_keys() {
         t
     };
 
-    // Gate rejection: free text masked, structured keys preserved.
     let t_rej = mk_reported("w1");
     let (base, cand) = ("b".repeat(40), "c".repeat(40));
     store
@@ -283,16 +248,15 @@ fn control_records_mask_free_text_and_preserve_structured_keys() {
         assert!(!log.contains(TOKEN) && !log.contains(PASSWORD));
     }
 
-    // Host fault: fact keys preserved, DB URL password & fact reason masked.
     let t_hf = mk_reported("w2");
-    store.integrator_record(&json!({
-        "type": "task.gated", "id": t_hf, "revision": 0, "verdict": "host_fault",
-        "base": "b0", "scenarios": 0,
-        "reason": format!("host fault: postgres://spawn:{PASSWORD}@db/spawn refused"),
-        "evidence": "sandbox_never_started", "backoff_ms": 300_000, "host_faults": 1, "escalate": false,
-        "fact": {"on": "sandbox", "scenario": "092.sh", "runs": "never started",
-                 "tree": "candidate", "reason": format!("printed {TOKEN}")},
-    })).unwrap();
+    store
+        .integrator_record(&json!({
+            "type": "task.gated", "id": t_hf, "revision": 0, "verdict": "host_fault",
+            "base": "b0", "scenarios": 0, "reason": format!("host fault: postgres://spawn:{PASSWORD}@db/spawn refused"),
+            "evidence": "sandbox_never_started", "backoff_ms": 300_000, "host_faults": 1, "escalate": false,
+            "fact": {"on": "sandbox", "scenario": "092.sh", "runs": "never started", "tree": "candidate", "reason": format!("printed {TOKEN}")},
+        }))
+        .unwrap();
     let hf = last_record(&mut client, "task.gated");
     assert_eq!(
         (
@@ -306,16 +270,17 @@ fn control_records_mask_free_text_and_preserve_structured_keys() {
     assert!(hf_reason.contains("postgres://spawn:") && !hf_reason.contains(PASSWORD));
     assert_clean("fact.reason", hf["fact"]["reason"].as_str().unwrap());
 
-    // Deploy 500-char reason masked within limit; alert masked and cleared by key.
     let reason = format!("{} PWD=x", "d".repeat(494));
     store.deploy_record(&json!({"type": "deploy.finished", "ok": false, "head": "a".repeat(40), "by": "landing", "reason": reason})).unwrap();
     let dep = last_record(&mut client, "deploy.finished");
-    assert_eq!(dep["reason"].as_str().unwrap().chars().count(), 500);
-    assert!(!dep["reason"].as_str().unwrap().contains("PWD=x"));
+    let dep_r = dep["reason"].as_str().unwrap();
+    assert!(dep_r.chars().count() == 500 && !dep_r.contains("PWD=x"));
 
     let key = "deploy_failed:landing:1";
-    store.alert_record(&json!({"type": "alert.fired", "key": key, "kind": "deploy_failed", "subject": "deploy",
-        "text": format!("failed: {}", secret()), "evidence": {"output": format!("Bearer {TOKEN}")}, "notice": false})).unwrap();
+    store
+        .alert_record(&json!({"type": "alert.fired", "key": key, "kind": "deploy_failed", "subject": "deploy",
+            "text": format!("failed: {}", secret()), "evidence": {"output": format!("Bearer {TOKEN}")}, "notice": false}))
+        .unwrap();
     let fired = last_record(&mut client, "alert.fired");
     assert_clean("alert.text", fired["text"].as_str().unwrap());
     assert_clean(
@@ -323,9 +288,11 @@ fn control_records_mask_free_text_and_preserve_structured_keys() {
         fired["evidence"]["output"].as_str().unwrap(),
     );
     store.alert_record(&json!({"type": "alert.cleared", "key": key, "kind": "deploy_failed", "subject": "deploy"})).unwrap();
-    let state: String = client
-        .query_one("select state from spawn_alerts where key = $1", &[&key])
-        .unwrap()
-        .get(0);
-    assert_ne!(state, "open");
+    assert_ne!(
+        client
+            .query_one("select state from spawn_alerts where key = $1", &[&key])
+            .unwrap()
+            .get::<_, String>(0),
+        "open"
+    );
 }

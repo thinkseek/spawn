@@ -1,8 +1,3 @@
-//! Home read-model contract matrix: cluster topology, supervisor states &
-//! notes, agent buckets & always-on, mission progress & stalls, action queue
-//! dedup/triage/supervisor-first routing, remote overlay, and Wave S2A
-//! cross-driver authority + expired vouch `unreachable`.
-
 use serde_json::{Value, json};
 
 use super::fleet::{
@@ -71,8 +66,7 @@ fn assert_supervisor_and_agents_projection() {
     assert_eq!(summary.latest_notes.len(), 1);
 
     let b = board();
-    let ctx = Context::new(Some(&b));
-    let agents = super::fleet::agents(&fleet_rows(), &ctx);
+    let agents = super::fleet::agents(&fleet_rows(), &Context::new(Some(&b)));
     assert_eq!(
         agents.running + agents.idle + agents.waiting_human + agents.unreachable,
         agents.total
@@ -134,27 +128,24 @@ fn home_cluster_topology_supervisor_agents_and_missions_contract() {
         super::fleet::node_reasons(&c, false)[0],
         HealthReason::NodeOffline { .. }
     ));
-
     assert_supervisor_and_agents_projection();
 }
 
 #[test]
 fn home_action_queue_health_tone_triage_and_remote_overlay_contract() {
-    let rich = rich_inputs();
-    let out = build(&rich);
+    let out = build(&rich_inputs());
     assert_ne!(out.system_status.tone, SystemHealthTone::Healthy);
     assert_eq!(
         out.action_required.act_count + out.action_required.know_count,
         out.action_required.items.len()
     );
 
-    let quiet = inputs(json!([row(
+    let q_out = build(&inputs(json!([row(
         "session_supervisor",
         "agent_supervisor",
         "supervisor",
         &idle()
-    )]));
-    let q_out = build(&quiet);
+    )])));
     assert_eq!(q_out.system_status.tone, SystemHealthTone::Healthy);
     assert!(q_out.system_status.reasons.is_empty());
 
@@ -164,8 +155,7 @@ fn home_action_queue_health_tone_triage_and_remote_overlay_contract() {
         {"key": "unknown_kind:1", "kind": "unknown_kind", "subject": "host", "state": "open",
          "text": "mystery", "fired_at_ms": NOW - 500, "verdict": " ", "evidence": {}},
     ]);
-    let q = queue_with_alerts(&alerts);
-    let v = serde_json::to_value(&q).unwrap();
+    let v = serde_json::to_value(queue_with_alerts(&alerts)).unwrap();
     let items = v["items"].as_array().unwrap();
     assert!(items.iter().any(|i| i["key"] == "alert:drill_failed:ctl:1"));
     assert!(items.iter().any(|i| i["key"] == "alert:unknown_kind:1"));
@@ -187,79 +177,62 @@ fn home_action_queue_health_tone_triage_and_remote_overlay_contract() {
     );
 }
 
-// =========================================================================
-// Wave S2A mandatory regression contract (preserved verbatim)
-// =========================================================================
-
 #[test]
 fn home_projects_authority_across_drivers_and_marks_expired_remote_vouch_unreachable() {
-    let remote_auth = json!({
-        "node_id": "node-n252", "boot_id": "b1", "lease_epoch": 3, "driver": "remote_sandbox"
-    });
-    let local_auth = json!({
-        "node_id": "orb", "boot_id": "99", "lease_epoch": 7, "driver": "herdr_local"
-    });
-    let mut remote_row = row(
+    let remote_auth = json!({"node_id": "node-n252", "boot_id": "b1", "lease_epoch": 3, "driver": "remote_sandbox"});
+    let local_auth =
+        json!({"node_id": "orb", "boot_id": "99", "lease_epoch": 7, "driver": "herdr_local"});
+    let mk_live = |sess: &str, agent: &str, since: i64, auth: &Value, job: Option<&str>| {
+        let mut r = row(
+            sess,
+            agent,
+            "worker",
+            &json!({"kind": "working", "since_ms": since, "authority": auth}),
+        );
+        r["live"] = json!(true);
+        r["watched"] = json!(true);
+        r["authority"] = auth.clone();
+        if let Some(j) = job {
+            r["remote_job_id"] = json!(j);
+        }
+        r
+    };
+    let remote_row = mk_live(
         "session_resident_langlogic",
         "agent_resident_langlogic",
-        "worker",
-        &json!({"kind": "working", "since_ms": NOW - 30_000, "authority": remote_auth}),
+        NOW - 30_000,
+        &remote_auth,
+        Some("agent-langlogic-1"),
     );
-    remote_row["live"] = json!(true);
-    remote_row["watched"] = json!(true);
-    remote_row["remote_job_id"] = json!("agent-langlogic-1");
-    remote_row["authority"] = remote_auth.clone();
-
-    let mut local_row = row(
+    let local_row = mk_live(
         "session_local_1",
         "agent_worker_local",
-        "worker",
-        &json!({"kind": "working", "since_ms": NOW - 20_000, "authority": local_auth}),
+        NOW - 20_000,
+        &local_auth,
+        None,
     );
-    local_row["live"] = json!(true);
-    local_row["watched"] = json!(true);
-    local_row["authority"] = local_auth.clone();
 
     let mut input = inputs(json!([remote_row, local_row]));
     input.missions = Ok(json!({"missions": [], "residents": [], "holds": []}));
     input.remote_agents = json!([
-        {
-            "job_id": "agent-langlogic-1",
-            "state": "leased",
-            "session_id": "session_resident_langlogic",
-            "agent_id": "agent_resident_langlogic",
-            "node": "n252", "engine": "claude", "model": "claude-opus-5-5",
-            "leased_at_ms": NOW - 30_000, "enqueued_at_ms": NOW - 40_000,
-            "resident_name": "langlogic",
-            "as_of_ms": NOW,
-            "vouch": {
-                "driver": "remote_sandbox",
-                "authority": {"node_id": "node-n252", "boot_id": "b1", "lease_epoch": 3},
-                "vouched_at_ms": NOW - 2_000,
-                "expires_at_ms": NOW + 28_000
-            }
-        },
-        {
-            "job_id": "agent-expired-standalone",
-            "state": "leased",
-            "session_id": null,
-            "agent_id": null,
-            "node": "n252", "engine": "claude", "model": null,
-            "leased_at_ms": NOW - 90_000, "enqueued_at_ms": NOW - 100_000,
-            "as_of_ms": NOW,
-            "vouch": {
-                "driver": "remote_sandbox",
-                "authority": {"node_id": "node-n252", "boot_id": "b1", "lease_epoch": 4},
-                "vouched_at_ms": NOW - 60_000,
-                "expires_at_ms": NOW - 1
-            }
-        }
+        {"job_id": "agent-langlogic-1", "state": "leased", "session_id": "session_resident_langlogic",
+         "agent_id": "agent_resident_langlogic", "node": "n252", "engine": "claude",
+         "model": "claude-opus-5-5", "leased_at_ms": NOW - 30_000, "enqueued_at_ms": NOW - 40_000,
+         "resident_name": "langlogic", "as_of_ms": NOW,
+         "vouch": {"driver": "remote_sandbox", "authority": {"node_id": "node-n252", "boot_id": "b1", "lease_epoch": 3},
+                   "vouched_at_ms": NOW - 2_000, "expires_at_ms": NOW + 28_000}},
+        {"job_id": "agent-expired-standalone", "state": "leased", "session_id": null, "agent_id": null,
+         "node": "n252", "engine": "claude", "model": null, "leased_at_ms": NOW - 90_000,
+         "enqueued_at_ms": NOW - 100_000, "as_of_ms": NOW,
+         "vouch": {"driver": "remote_sandbox", "authority": {"node_id": "node-n252", "boot_id": "b1", "lease_epoch": 4},
+                   "vouched_at_ms": NOW - 60_000, "expires_at_ms": NOW - 1}}
     ]);
     let answer = serde_json::to_value(build(&input)).expect("home answer");
     let agents = &answer["agents"];
-    assert_eq!(agents["running"], json!(2));
-    assert_eq!(agents["unreachable"], json!(1));
-    assert_eq!(agents["total"], json!(3));
+    assert_eq!(
+        (&agents["running"], &agents["unreachable"], &agents["total"]),
+        (&json!(2), &json!(1), &json!(3))
+    );
     let items = agents["items"].as_array().expect("items");
     let langlogic = items
         .iter()
@@ -277,6 +250,6 @@ fn home_projects_authority_across_drivers_and_marks_expired_remote_vouch_unreach
     let expired = items
         .iter()
         .find(|i| i["session_id"] == "agent-expired-standalone")
-        .expect("expired standalone");
+        .expect("expired");
     assert_eq!(expired["bucket"], json!("unreachable"));
 }

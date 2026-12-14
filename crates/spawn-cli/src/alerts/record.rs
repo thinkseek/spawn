@@ -1,5 +1,4 @@
-//! Recording: the record each [`Event`] writes, the flush that writes them
-//! once each, and what the step knows is open and may clear ([`after`]).
+//! Alert event recording, idempotent flush, and open-alert helpers.
 
 use serde_json::{Value, json};
 use spawn_core::port::StoreError;
@@ -8,21 +7,7 @@ use spawn_postgres::PostgresStore;
 use super::scrub::scrub_value;
 use super::state::{Event, Monitor, Row};
 
-/// Whether a clear's `evidence` comes after what the alert `row` fired on,
-/// read from the alert's own evidence (what the store holds, never the
-/// step's memory, which a restart empties): a record-borne clear names a
-/// control record or event (`event_id`) later in the log than the one the
-/// alert fired on; any other (a reading, `reading_ms`, or else the time it
-/// is decided, `now`) is taken at or after the alert's reading, or its
-/// firing.
 pub(super) fn after(row: &Row, evidence: &Value, now: i64) -> bool {
-    // R3 (Codex High CR R1): overlapping controller runs are buffered and
-    // flushed out of run order, so an older run's clear can carry a HIGHER
-    // control event id than the newer-run failure it would clear. The run
-    // start is persisted in both alert evidences (`spawn_alerts.evidence`),
-    // so this guard also survives a restart replay. A clear from an older
-    // run never admits, even when its event_id is larger; equal/absent runs
-    // fall through to the event-id rule below (legacy records have no run).
     if let (Some(by_run), Some(on_run)) = (evidence["run"].as_i64(), row.evidence["run"].as_i64())
         && by_run < on_run
     {
@@ -41,10 +26,23 @@ pub(super) fn after(row: &Row, evidence: &Value, now: i64) -> bool {
     read >= fired
 }
 
+fn row_from_fired(record: &Value, fired_event_id: i64, fired_at_ms: i64) -> Row {
+    Row {
+        kind: record["kind"].as_str().unwrap_or_default().to_string(),
+        subject: record["subject"].as_str().unwrap_or_default().to_string(),
+        state: if record["notice"].as_bool() == Some(true) {
+            "notice"
+        } else {
+            "open"
+        }
+        .to_string(),
+        evidence: record["evidence"].clone(),
+        fired_event_id,
+        fired_at_ms,
+    }
+}
+
 impl Monitor {
-    /// The record `event` writes, or none when it writes nothing: a fire
-    /// already known, a clear that clears nothing ([`Self::clears`]), an
-    /// update of an alert not open.
     fn record_of(&self, event: &Event, now: i64) -> Option<Value> {
         let key = event.key().to_string();
         Some(match event {
@@ -86,8 +84,6 @@ impl Monitor {
         })
     }
 
-    /// Record `events`, in order, each once: the store refuses a second
-    /// `alert.fired` for a key, so two loops at once still fire once.
     pub(super) fn flush(
         &mut self,
         store: &PostgresStore,
@@ -98,9 +94,6 @@ impl Monitor {
         self.flush_with(now, events, lines, |record| store.alert_record(record));
     }
 
-    /// The writer is separate so the state after each store outcome can be
-    /// exercised without a database; production always writes through
-    /// [`PostgresStore::alert_record`].
     pub(super) fn flush_with(
         &mut self,
         now: i64,
@@ -113,79 +106,51 @@ impl Monitor {
             let Some(record) = self.record_of(event, now) else {
                 continue;
             };
+            let kind = record["type"].as_str().unwrap_or_default();
             match write(&record) {
                 Ok(id) => {
-                    let kind = record["kind"].as_str().unwrap_or_default().to_string();
-                    let subject = record["subject"].as_str().unwrap_or_default().to_string();
-                    let fired = record["type"] == "alert.fired";
-                    if record["type"] == "alert.updated" {
-                        if let Some(row) = self.known.get_mut(&key) {
-                            row.evidence = record["evidence"].clone();
+                    let subject = record["subject"].as_str().unwrap_or_default();
+                    match kind {
+                        "alert.updated" => {
+                            if let Some(row) = self.known.get_mut(&key) {
+                                row.evidence = record["evidence"].clone();
+                            }
+                            lines.push(format!("alerts: updated {key} ({subject})"));
                         }
-                        lines.push(format!("alerts: updated {key} ({subject})"));
-                    } else if fired {
-                        self.known.insert(
-                            key.clone(),
-                            Row {
-                                kind,
-                                subject: subject.clone(),
-                                state: if record["notice"].as_bool() == Some(true) {
-                                    "notice".to_string()
-                                } else {
-                                    "open".to_string()
-                                },
-                                evidence: record["evidence"].clone(),
-                                fired_event_id: id,
-                                fired_at_ms: now,
-                            },
-                        );
-                        lines.push(format!("alerts: fired {key} ({subject})"));
-                    } else if let Some(row) = self.known.get_mut(&key) {
-                        row.state = "cleared".to_string();
-                        lines.push(format!("alerts: cleared {key} ({subject})"));
+                        "alert.fired" => {
+                            self.known
+                                .insert(key.clone(), row_from_fired(&record, id, now));
+                            lines.push(format!("alerts: fired {key} ({subject})"));
+                        }
+                        _ => {
+                            if let Some(row) = self.known.get_mut(&key) {
+                                row.state = "cleared".to_string();
+                                lines.push(format!("alerts: cleared {key} ({subject})"));
+                            }
+                        }
                     }
-                    // The store accepted the event: the episode's explicit
-                    // sync marker may move to Synced. Transient errors and
-                    // rejections leave it Dirty so the next tick retries.
                     if record["kind"].as_str() == Some(super::server_errors::KIND) {
                         self.note_server_event_synced(&key);
                     }
                 }
                 Err(StoreError::Rejected(why)) => {
-                    // Another loop recorded it (or the record was refused):
-                    // the store's word stands, and the step goes on.
-                    let fired = record["type"] == "alert.fired";
-                    if fired {
-                        self.known.entry(key.clone()).or_insert_with(|| Row {
-                            kind: record["kind"].as_str().unwrap_or_default().to_string(),
-                            subject: record["subject"].as_str().unwrap_or_default().to_string(),
-                            state: if record["notice"].as_bool() == Some(true) {
-                                "notice".to_string()
-                            } else {
-                                "open".to_string()
-                            },
-                            evidence: record["evidence"].clone(),
-                            fired_event_id: 0,
-                            fired_at_ms: 0,
-                        });
-                    } else if record["type"] == "alert.updated" {
-                        // An update the store refused changes nothing here:
-                        // the alert stays as the step knows it.
-                    } else if let Some(row) = self.known.get_mut(&key) {
-                        // A clear the store refused: the alert is not open
-                        // there (cleared or judged), so it is not retried.
-                        row.state = "cleared".to_string();
+                    match kind {
+                        "alert.fired" => {
+                            self.known
+                                .entry(key.clone())
+                                .or_insert_with(|| row_from_fired(&record, 0, 0));
+                        }
+                        "alert.updated" => {}
+                        _ => {
+                            if let Some(row) = self.known.get_mut(&key) {
+                                row.state = "cleared".to_string();
+                            }
+                        }
                     }
                     lines.push(format!("alerts: {key}: {why}"));
                 }
                 Err(error) => {
-                    // The alert stays open, but its message reading already
-                    // moved the watermark past the clearing event. Put that
-                    // watermark back and make the next pass read the open
-                    // alert again, even after the late-append margin. A
-                    // refusal above is different: the store says the alert
-                    // is no longer open, so there is nothing to retry.
-                    if record["type"] == "alert.cleared" && key.starts_with("message_not_taken:") {
+                    if kind == "alert.cleared" && key.starts_with("message_not_taken:") {
                         self.messages_since = self.messages_previous_since;
                         self.messages_due = Some(now);
                     }
@@ -195,7 +160,6 @@ impl Monitor {
         }
     }
 
-    /// The keys of the open alerts of one kind and subject.
     pub(super) fn open_keys(&self, kind: &str, subject: &str) -> Vec<String> {
         self.known
             .iter()
@@ -204,14 +168,52 @@ impl Monitor {
             .collect()
     }
 
+    pub(super) fn clear_open(
+        &self,
+        kind: &str,
+        subject: &str,
+        evidence: &Value,
+        out: &mut Vec<Event>,
+    ) {
+        Self::clear_keys(self.open_keys(kind, subject), evidence, out);
+    }
+
+    pub(super) fn clear_keys(
+        keys: impl IntoIterator<Item = String>,
+        evidence: &Value,
+        out: &mut Vec<Event>,
+    ) {
+        for key in keys {
+            out.push(Event::clear(key, evidence.clone()));
+        }
+    }
+
+    pub(super) fn push_fire_or_update(
+        &self,
+        fire: Event,
+        same: impl FnOnce(&Value, &Value) -> bool,
+        out: &mut Vec<Event>,
+    ) {
+        if let Event::Fire {
+            key,
+            evidence,
+            text,
+            ..
+        } = &fire
+            && let Some(row) = self.known.get(key)
+        {
+            if row.open() && !same(&row.evidence, evidence) {
+                out.push(Event::update(key.clone(), evidence.clone(), text.clone()));
+            }
+            return;
+        }
+        out.push(fire);
+    }
+
     pub(super) fn is_open(&self, key: &str) -> bool {
         self.known.get(key).is_some_and(Row::open)
     }
 
-    /// Whether a clear of `key` with `evidence`, decided at `now`, is
-    /// recorded: the alert is open in the store, and the evidence comes
-    /// after what it fired on ([`after`]). One that does not clears
-    /// nothing, and is no error.
     pub(super) fn clears(&self, key: &str, evidence: &Value, now: i64) -> bool {
         self.known
             .get(key)

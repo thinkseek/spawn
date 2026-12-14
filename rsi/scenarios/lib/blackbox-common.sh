@@ -6,11 +6,7 @@ BB_SCENARIO_ID=""
 
 if ! command -v harness >/dev/null 2>&1; then
     harness() {
-        if [ -n "$BB_SCENARIO_ID" ]; then
-            printf '%s: harness: %s\n' "$BB_SCENARIO_ID" "$*" >&2
-        else
-            printf 'harness: %s\n' "$*" >&2
-        fi
+        printf '%s: %s\n' "${BB_SCENARIO_ID:+$BB_SCENARIO_ID: }harness" "$*" >&2
         exit 2
     }
 fi
@@ -47,23 +43,13 @@ bb_scenario_runtime_bus() {
 
 bb_scenario_xdg_dirs() {
     bb_xd_root=${1:-$WORK}
-    XDG_RUNTIME_DIR=$bb_xd_root/r
-    XDG_STATE_HOME=$bb_xd_root/state
-    XDG_CONFIG_HOME=$bb_xd_root/config
+    XDG_RUNTIME_DIR=$bb_xd_root/r XDG_STATE_HOME=$bb_xd_root/state XDG_CONFIG_HOME=$bb_xd_root/config
     mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME"
     export XDG_RUNTIME_DIR XDG_STATE_HOME XDG_CONFIG_HOME
 }
 
 bb_scenario_git_config() {
-    cat >"$WORK/gitconfig" <<'EOF'
-[user]
-	name = bb
-	email = bb@localhost
-[init]
-	defaultBranch = main
-[commit]
-	gpgsign = false
-EOF
+    printf '[user]\n\tname = bb\n\temail = bb@localhost\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n' >"$WORK/gitconfig"
     GIT_CONFIG_GLOBAL=$WORK/gitconfig
     export GIT_CONFIG_GLOBAL
 }
@@ -75,8 +61,7 @@ bb_scenario_require_tools() {
 }
 
 bb_scenario_require_assertions() {
-    [ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-        harness "no $controller/scripts/blackbox/assertions.sh"
+    [ -f "$controller/scripts/blackbox/assertions.sh" ] || harness "no $controller/scripts/blackbox/assertions.sh"
 }
 
 bb_scenario_new_work() {
@@ -102,15 +87,14 @@ bb_scenario_database_create() {
 }
 
 bb_scenario_database_drop() {
-    if [ -n "$database_made" ]; then
+    [ -z "$database_made" ] ||
         sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1 || true
-    fi
 }
 
 bb_scenario_init_db() {
     tries=0
     while :; do
-        capture "$SPAWN_BIN" init-db
+        capture env -u SPAWN_TEST_DATABASE_URL "$SPAWN_BIN" init-db
         [ "$status" -eq 0 ] && break
         tries=$((tries + 1))
         [ "$tries" -lt 5 ] || harness "init-db failed $tries times: $(err)"
@@ -119,16 +103,15 @@ bb_scenario_init_db() {
 }
 
 bb_scenario_assert_database() {
-    if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1; then
+    psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1 ||
         harness "the database is unreachable (while checking: $*)"
-    fi
 }
 
 bb_scenario_finish() {
     rc=$1
     cleanup
-    if [ "$rc" -eq 0 ]; then exit 0; fi
-    if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
+    [ "$rc" -eq 0 ] && exit 0
+    [ "$rc" -eq 1 ] && [ -n "$asserted" ] && exit 1
     [ "$rc" -eq 2 ] || echo "$2: harness: unexpected exit $rc" >&2
     exit 2
 }
@@ -157,15 +140,10 @@ bb_stop_pid() { # <pid>: TERM, wait up to 30s, then KILL
 }
 
 bb_scenario_stop_loop() {
-    if [ -n "${loop_pid-}" ]; then
-        bb_scenario_kill_pid "$loop_pid"
-        loop_pid=""
-    fi
+    [ -z "${loop_pid-}" ] || { bb_scenario_kill_pid "$loop_pid"; loop_pid=""; }
 }
 
-bb_scenario_remove_work_writable() {
-    bb_rm_tree "$WORK"
-}
+bb_scenario_remove_work_writable() { bb_rm_tree "$WORK"; }
 
 bb_scenario_install_db_fail() {
     fail() {
@@ -181,20 +159,16 @@ bb_herdr_setup() { # <session-prefix> [xdg-root]
     SPAWN_HC=${SPAWN_HERDR_CORE_PROGRAM-}
     if [ -z "$SPAWN_HC" ]; then
         bb_hc_dir=$(dirname "$SPAWN_BIN")
-        if [ -x "$bb_hc_dir/spawn-hc" ]; then
-            SPAWN_HC=$bb_hc_dir/spawn-hc
-        elif [ -x "$(dirname "$bb_hc_dir")/spawn-hc" ]; then
-            SPAWN_HC=$(dirname "$bb_hc_dir")/spawn-hc
-        elif command -v spawn-hc >/dev/null 2>&1; then
-            SPAWN_HC=$(command -v spawn-hc)
+        if [ -x "$bb_hc_dir/spawn-hc" ]; then SPAWN_HC=$bb_hc_dir/spawn-hc
+        elif [ -x "$(dirname "$bb_hc_dir")/spawn-hc" ]; then SPAWN_HC=$(dirname "$bb_hc_dir")/spawn-hc
+        elif command -v spawn-hc >/dev/null 2>&1; then SPAWN_HC=$(command -v spawn-hc)
         fi
     fi
     [ -n "$SPAWN_HC" ] && [ -x "$SPAWN_HC" ] ||
         harness "spawn-hc is not installed (set SPAWN_HERDR_CORE_PROGRAM or build sibling spawn-hc beside SPAWN_BIN)"
     bb_scenario_xdg_dirs "${2:-$WORK}"
     hc_id=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
-    SPAWN_HERDR_SESSION="$1-$hc_id"
-    SPAWN_HERDR_CORE_PROGRAM=$SPAWN_HC
+    SPAWN_HERDR_SESSION="$1-$hc_id" SPAWN_HERDR_CORE_PROGRAM=$SPAWN_HC
     export SPAWN_HERDR_SESSION SPAWN_HERDR_CORE_PROGRAM
 }
 
@@ -243,14 +217,9 @@ fi
 
 # bb_scenario_bootstrap <id> <db_prefix> [--no-runtime-dir] [tool ...]
 bb_scenario_bootstrap() {
-    BB_SCENARIO_ID=$1
-    bb_bs_db_prefix=$2
+    BB_SCENARIO_ID=$1 bb_bs_db_prefix=$2 bb_bs_xdg=1
     shift 2
-    bb_bs_xdg=1
-    if [ "${1-}" = "--no-runtime-dir" ]; then
-        bb_bs_xdg=0
-        shift
-    fi
+    if [ "${1-}" = "--no-runtime-dir" ]; then bb_bs_xdg=0; shift; fi
     [ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
     [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
     bb_scenario_require_assertions
@@ -276,37 +245,23 @@ bb_finish_begin() {
 }
 
 bb_scenario_finish_hook() {
-    rc=$?
-    trap - EXIT
-    set +e
+    bb_finish_begin
     [ "$rc" -eq 0 ] || "$1"
     bb_scenario_finish "$rc" "$BB_SCENARIO_ID"
 }
 
 if ! command -v note >/dev/null 2>&1; then
-    note() {
-        if [ -n "$BB_SCENARIO_ID" ]; then printf '%s: %s\n' "$BB_SCENARIO_ID" "$*" >&2
-        else printf '%s\n' "$*" >&2
-        fi
-    }
+    note() { printf '%s%s\n' "${BB_SCENARIO_ID:+$BB_SCENARIO_ID: }" "$*" >&2; }
 fi
-if ! command -v q >/dev/null 2>&1; then
-    q() { scalar "$1"; }
-fi
-if ! command -v now >/dev/null 2>&1; then
-    now() { date +%s; }
-fi
+if ! command -v q >/dev/null 2>&1; then q() { scalar "$1"; }; fi
+if ! command -v now >/dev/null 2>&1; then now() { date +%s; }; fi
 
 bb_wait_serve_port() { # <log-file> [max-tenths]
-    bb_wsp_i=0
-    bb_wsp_max=${2:-100}
+    bb_wsp_i=0 bb_wsp_max=${2:-100}
     while [ "$bb_wsp_i" -lt "$bb_wsp_max" ]; do
         bb_wsp_i=$((bb_wsp_i + 1))
         bb_wsp_p=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$1" 2>/dev/null | head -n 1)
-        if [ -n "$bb_wsp_p" ]; then
-            printf '%s\n' "$bb_wsp_p"
-            return 0
-        fi
+        if [ -n "$bb_wsp_p" ]; then printf '%s\n' "$bb_wsp_p"; return 0; fi
         sleep 0.1
     done
     return 1
@@ -320,15 +275,9 @@ bb_start_serve_web() { # <web-dir>
     base="http://127.0.0.1:$port"
 }
 
-if ! command -v start_serve >/dev/null 2>&1; then
-    start_serve() { bb_start_serve_web "$WORK/web"; }
-fi
+if ! command -v start_serve >/dev/null 2>&1; then start_serve() { bb_start_serve_web "$WORK/web"; }; fi
 if ! command -v stop_serve >/dev/null 2>&1; then
-    stop_serve() {
-        [ -n "${serve_pid-}" ] || return 0
-        bb_scenario_kill_pid "$serve_pid"
-        serve_pid=""
-    }
+    stop_serve() { [ -z "${serve_pid-}" ] || { bb_scenario_kill_pid "$serve_pid"; serve_pid=""; }; }
 fi
 if ! command -v start_loop >/dev/null 2>&1; then
     start_loop() {
@@ -336,13 +285,11 @@ if ! command -v start_loop >/dev/null 2>&1; then
         loop_pid=$!
     }
 fi
-if ! command -v stop_loop >/dev/null 2>&1; then
-    stop_loop() { bb_scenario_stop_loop; }
-fi
+if ! command -v stop_loop >/dev/null 2>&1; then stop_loop() { bb_scenario_stop_loop; }; fi
 
-bb_run_loop_start() {
+bb_run_loop_start() { # [script_path]
     rm -f "$WORK/loop.stop" "$WORK/loop.pid"
-    sh "$WORK/run-loop" &
+    sh "${1:-$WORK/run-loop}" &
     wrapper_pid=$!
     i=0
     until [ -s "$WORK/loop.pid" ]; do
@@ -361,10 +308,7 @@ bb_run_loop_stop() {
     while kill -0 "$wrapper_pid" 2>/dev/null; do
         i=$((i + 1))
         if [ "$i" -eq 150 ] && [ -n "$child" ]; then kill -KILL "$child" 2>/dev/null || true; fi
-        if [ "$i" -ge 200 ]; then
-            kill -KILL "$wrapper_pid" 2>/dev/null || true
-            break
-        fi
+        if [ "$i" -ge 200 ]; then kill -KILL "$wrapper_pid" 2>/dev/null || true; break; fi
         sleep 0.2
     done
     wait "$wrapper_pid" 2>/dev/null || true
@@ -409,10 +353,7 @@ bb_init_web_world() { # <id> [tools...]
     trap finish EXIT
     trap 'exit 130' INT TERM
     : >"$WORK/failures"
-    check_failed() {
-        echo "blackbox: $*" >&2
-        echo "$*" >>"$WORK/failures"
-    }
+    check_failed() { echo "blackbox: $*" >&2; echo "$*" >>"$WORK/failures"; }
 }
 
 bb_stage_web() {
@@ -422,16 +363,22 @@ bb_stage_web() {
     ln -s "$controller/web/node_modules" "$WORK/web/node_modules"
 }
 
+bb_init_db_world() { # common db+assertions+failures setup for serve/loop worlds
+    bb_scenario_database_create
+    # shellcheck source=scripts/blackbox/assertions.sh
+    . "$controller/scripts/blackbox/assertions.sh"
+    bb_scenario_install_db_fail
+    : >"$WORK/failures"
+}
+
 bb_init_serve_world() { # <id> <db_prefix> [tools...]
-    bb_isw_id=$1
-    bb_isw_prefix=$2
+    bb_isw_id=$1 bb_isw_prefix=$2
     shift 2
     bb_scenario_bootstrap "$bb_isw_id" "$bb_isw_prefix" "$@"
     SPAWN_CLAUDE_PROJECTS=$WORK/home/projects
     mkdir -p "$SPAWN_CLAUDE_PROJECTS"
     export SPAWN_CLAUDE_PROJECTS
-    serve_pid=""
-    loop_pid=""
+    serve_pid="" loop_pid=""
     cleanup() {
         bb_scenario_kill_pid "$serve_pid"
         bb_scenario_stop_loop
@@ -439,26 +386,15 @@ bb_init_serve_world() { # <id> <db_prefix> [tools...]
         bb_scenario_remove_work_writable
     }
     scenario_diagnostics() {
-        if [ -s "$WORK/api.json" ]; then
-            echo "$BB_SCENARIO_ID: last API answer (first 40 lines):" >&2
-            head -n 40 "$WORK/api.json" >&2
-        fi
-        if [ -s "$WORK/serve.log" ]; then
-            echo "$BB_SCENARIO_ID: serve.log tail:" >&2
-            tail -n 15 "$WORK/serve.log" >&2
-        fi
+        [ ! -s "$WORK/api.json" ] || { echo "$BB_SCENARIO_ID: last API answer (first 40 lines):" >&2; head -n 40 "$WORK/api.json" >&2; }
+        [ ! -s "$WORK/serve.log" ] || { echo "$BB_SCENARIO_ID: serve.log tail:" >&2; tail -n 15 "$WORK/serve.log" >&2; }
     }
     finish() { bb_scenario_finish_hook scenario_diagnostics; }
     trap finish EXIT
     trap 'exit 130' INT TERM
-    bb_scenario_database_create
-    # shellcheck source=scripts/blackbox/assertions.sh
-    . "$controller/scripts/blackbox/assertions.sh"
-    bb_scenario_install_db_fail
-    : >"$WORK/failures"
+    bb_init_db_world
     bb_clear_spawn_env
-    SPAWN_DATABASE_URL="$server_url/$SPAWN_DB_NAME"
-    SPAWN_WORKSPACE_ROOT=$WORK/ws
+    SPAWN_DATABASE_URL="$server_url/$SPAWN_DB_NAME" SPAWN_WORKSPACE_ROOT=$WORK/ws
     export SPAWN_DATABASE_URL SPAWN_WORKSPACE_ROOT
     mkdir -p "$SPAWN_WORKSPACE_ROOT"
     bb_scenario_init_db
@@ -513,51 +449,43 @@ bb_api_get() { # <path> [out-file]
 }
 
 bb_api_post() { # <path> <json> [out-file]
-    bb_ap_out=${3:-$WORK/api.json}
     curl -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
-        -H "Origin: $base" -d "$2" -o "$bb_ap_out" -w '%{http_code}' \
+        -H "Origin: $base" -d "$2" -o "${3:-$WORK/api.json}" -w '%{http_code}' \
         "$base$1" 2>/dev/null || printf '000'
 }
 
 bb_git_bare_repo() { # <bare-dir> <seed-dir> [file] [content]
-    bb_gr_bare=$1
-    bb_gr_seed=$2
-    bb_gr_file=${3:-README.md}
-    bb_gr_body=${4:-seed}
-    git init -q --bare --initial-branch=main "$bb_gr_bare"
-    git init -q --initial-branch=main "$bb_gr_seed"
-    printf '%s\n' "$bb_gr_body" >"$bb_gr_seed/$bb_gr_file"
-    git -C "$bb_gr_seed" add "$bb_gr_file"
-    git -C "$bb_gr_seed" commit -q -m "initial seed"
-    git -C "$bb_gr_seed" remote add origin "$bb_gr_bare"
-    git -C "$bb_gr_seed" push -q origin main
-    git -C "$bb_gr_seed" rev-parse HEAD
+    git init -q --bare --initial-branch=main "$1"
+    git init -q --initial-branch=main "$2"
+    printf '%s\n' "${4:-seed}" >"$2/${3:-README.md}"
+    git -C "$2" add "${3:-README.md}"
+    git -C "$2" commit -q -m "initial seed"
+    git -C "$2" remote add origin "$1"
+    git -C "$2" push -q origin main
+    git -C "$2" rev-parse HEAD
 }
 
 bb_expect_failures_empty() {
-    if [ -s "$WORK/failures" ]; then
+    [ ! -s "$WORK/failures" ] || {
         asserted=1
         echo "${BB_SCENARIO_ID:-blackbox}: $(wc -l <"$WORK/failures") check(s) failed" >&2
         exit 1
-    fi
+    }
 }
 
 bb_make_quiet_engine() { # [path]
-    bb_qe_path=${1:-$WORK/claude}
-    bb_engine >"$bb_qe_path" <<'ENGINE'
+    bb_engine >"${1:-$WORK/claude}" <<'ENGINE'
 #!/usr/bin/env bash
 printf 'Welcome to Claude Code\n\n❯ '
 while :; do
   if bb_read_line typed; then printf 'you: %s\n\nidle\n❯ ' "$typed"; fi
 done
 ENGINE
-    chmod 755 "$bb_qe_path"
+    chmod 755 "${1:-$WORK/claude}"
 }
 
 bb_run_node_test() { # <label> <test_file> <out_file> [ENV=val ...]
-    bb_nt_label=$1
-    bb_nt_file=$2
-    bb_nt_out=$3
+    bb_nt_label=$1 bb_nt_file=$2 bb_nt_out=$3
     shift 3
     if ! env "$@" node --test "$bb_nt_file" >"$bb_nt_out" 2>&1; then
         check_failed "$bb_nt_label: $(grep -E 'not ok|AssertionError|expected|actual|Error' "$bb_nt_out" | head -n 10 | tr '\n' ' ' | head -c 900)"
@@ -571,47 +499,28 @@ bb_control_record() { # <json>
     printf '%s\n' "$bb_cr_id"
 }
 
-bb_export_loop_env() { # sets standard isolated loop/workspace/stall env vars
-    SPAWN_DATABASE_URL="$server_url/$SPAWN_DB_NAME"
-    SPAWN_GIT_REPO=$repo
-    SPAWN_WORKSPACE_ROOT=$WORK/ws
-    SPAWN_CLAUDE_PROGRAM=$WORK/claude
-    SPAWN_CLAUDE_PROJECTS=$WORK/projects
-    BB_PROJECTS=$SPAWN_CLAUDE_PROJECTS
-    BB_WORK=$WORK
-    BB_PATH=$PATH
-    SPAWN_WORKER=worker-bb
-    SPAWN_LOOP_INTERVAL_MS=300
-    SPAWN_ALERT_CHECK_SECS=2
-    SPAWN_STALL_ACTIVITY_SECS=1800
-    SPAWN_STALL_DELIVERY_SECS=1800
-    SPAWN_STALL_REVIEW_SECS=1800
-    SPAWN_STALL_GATE_SECS=1800
-    SPAWN_STALL_LANDING_SECS=1800
-    SPAWN_STALL_STOP_SECS=1800
-    SPAWN_STALL_HALTED_SECS=1800
-    SPAWN_MISSION_FILE=$WORK/mission.md
-    SPAWN_DISK_WARN_GB=0
-    SPAWN_DISK_FLOOR_GB=0
+bb_export_loop_env() { # [repo] [claude_prog]
+    SPAWN_DATABASE_URL="$server_url/$SPAWN_DB_NAME" SPAWN_GIT_REPO=${1:-$repo}
+    SPAWN_WORKSPACE_ROOT=$WORK/ws SPAWN_CLAUDE_PROGRAM=${2:-$WORK/claude} SPAWN_CLAUDE_PROJECTS=$WORK/projects
+    BB_PROJECTS=$SPAWN_CLAUDE_PROJECTS BB_WORK=$WORK BB_PATH=$PATH
+    SPAWN_WORKER=worker-bb SPAWN_LOOP_INTERVAL_MS=300 SPAWN_ALERT_CHECK_SECS=2
+    SPAWN_MISSION_FILE=$WORK/mission.md SPAWN_DISK_WARN_GB=0 SPAWN_DISK_FLOOR_GB=0
+    for bb_sv in ACTIVITY DELIVERY REVIEW GATE LANDING STOP HALTED; do
+        eval "SPAWN_STALL_${bb_sv}_SECS=1800"
+        export "SPAWN_STALL_${bb_sv}_SECS"
+    done
     export SPAWN_DATABASE_URL SPAWN_GIT_REPO SPAWN_WORKSPACE_ROOT SPAWN_CLAUDE_PROGRAM \
         SPAWN_CLAUDE_PROJECTS BB_PROJECTS BB_WORK BB_PATH SPAWN_WORKER SPAWN_LOOP_INTERVAL_MS \
-        SPAWN_ALERT_CHECK_SECS SPAWN_STALL_ACTIVITY_SECS SPAWN_STALL_DELIVERY_SECS \
-        SPAWN_STALL_REVIEW_SECS SPAWN_STALL_GATE_SECS SPAWN_STALL_LANDING_SECS \
-        SPAWN_STALL_STOP_SECS SPAWN_STALL_HALTED_SECS SPAWN_MISSION_FILE \
-        SPAWN_DISK_WARN_GB SPAWN_DISK_FLOOR_GB
+        SPAWN_ALERT_CHECK_SECS SPAWN_MISSION_FILE SPAWN_DISK_WARN_GB SPAWN_DISK_FLOOR_GB
 }
 
 # bb_init_loop_world <id> <db_prefix> <hc_prefix> <diag_fn> [tools...]
 bb_init_loop_world() {
-    bb_ilw_id=$1
-    bb_ilw_db=$2
-    bb_ilw_hc=$3
-    bb_ilw_diag=$4
+    bb_ilw_id=$1 bb_ilw_db=$2 bb_ilw_hc=$3 bb_ilw_diag=$4
     shift 4
     bb_scenario_bootstrap "$bb_ilw_id" "$bb_ilw_db" --no-runtime-dir "$@"
     bb_herdr_setup "$bb_ilw_hc" "$WORK"
-    loop_pid=""
-    serve_pid=""
+    loop_pid="" serve_pid=""
     cleanup() {
         bb_scenario_stop_loop
         stop_serve
@@ -622,11 +531,7 @@ bb_init_loop_world() {
     finish() { bb_scenario_finish_hook "$bb_ilw_diag"; }
     trap finish EXIT
     trap 'exit 130' INT TERM
-    bb_scenario_database_create
-    # shellcheck source=scripts/blackbox/assertions.sh
-    . "$controller/scripts/blackbox/assertions.sh"
-    bb_scenario_install_db_fail
-    : >"$WORK/failures"
+    bb_init_db_world
     bb_scenario_git_config
     repo=$WORK/repo.git
     bb_git_bare_repo "$repo" "$WORK/seed" README.md base >/dev/null

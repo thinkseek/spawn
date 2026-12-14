@@ -1,11 +1,7 @@
 //! Single-truth cryptographic Feature Map verification and bottom-up proof rollup.
-//!
-//! Verifies each contracted task via [`crate::coord_cli::verify_task_chain_classified`]
-//! (backed by a bounded process-local cache keyed on contract/handoff/verifier/gate/
-//! trust-policy/CAS digests), folds proofs bottom-up over `parent` containment and
-//! `ProductionOnly` `depends_on` edges, and reconciles against `live_anchor`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -16,6 +12,7 @@ use spawn_core::feature_deps::is_test_only_path;
 use spawn_postgres::SourceMovedEdge;
 
 use crate::coord_cli::TaskChainVerifyError;
+use crate::serve::{lock, trimmed};
 
 use super::model::Spec;
 pub(super) use super::runtime_obs::{
@@ -29,11 +26,7 @@ pub(super) const PROOF_CACHE_CAP: usize = 2048;
 pub(super) const PG_BUNDLE_CACHE_SENTINEL: &str = "<pg-bundle>";
 
 fn opt_nonempty_str(map: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
-    map.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    map.get(key).and_then(trimmed).map(str::to_string)
 }
 
 fn is_test_only_spec(spec: &Spec) -> bool {
@@ -43,65 +36,48 @@ fn is_test_only_spec(spec: &Spec) -> bool {
 const SINGLE_TRUTH_NODE_DOMAIN: &[u8] = b"spawn-single-truth-node-v1";
 const SINGLE_TRUTH_ROOT_DOMAIN: &[u8] = b"spawn-single-truth-mission-root-v1";
 
-/// Why a defined feature is not yet proven. One closed classification per
-/// missing-evidence kind, so the card can name the gap and the next step
-/// instead of rendering every absence as the same failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum EvidenceGap {
-    /// No signed baseline and no verified task chain names this feature.
     MissingSignature,
-    /// A trusted baseline exists, but not for the deployed commit and the
-    /// verified chain does not carry it there (old signature).
     StaleSignature,
-    /// A stored baseline at the deploy commit was refused by the trust policy.
     UntrustedSignature,
-    /// A task chain touching this feature was cryptographically rejected.
     ChainBroken,
-    /// The trusted baseline ran this feature's check and it did not pass.
     VerificationFailed,
-    /// The feature's own proof holds but a dependency or child has none.
     DependencyUnverified,
-    /// Chain verification could not run (trust anchors or store read).
     VerificationUnavailable,
 }
 
-/// The closed-ADT single-truth verdict attached to each feature node under `"single_truth"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum FeatureTruth {
-    /// Feature has no `verification` atomic proposition in the registry.
     Undefined {},
-    /// Feature is defined (`verification` present) but lacks a cryptographically
-    /// verified candidate or has unverified children / production dependencies.
     Unproven {
         reason: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         missing_children: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unverified_dependencies: Vec<String>,
-        /// The kind of evidence that is missing. `None` only for payloads
-        /// written before the classification existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<EvidenceGap>,
-        /// One actionable sentence naming what proves this feature.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next_step: Option<String>,
     },
-    /// Candidate commit and all production dependencies/children pass cryptographic `verify_chain`.
-    Verified { commit: String, proof_hash: String },
-    /// Cryptographically verified commit matches the live deploy anchor head.
+    Verified {
+        commit: String,
+        proof_hash: String,
+    },
     Live {
         commit: String,
         proof_hash: String,
         deploy_event: i64,
     },
-    /// A deploy claims this feature without a cryptographic proof: an
-    /// observation, never a promotion to `Live`.
-    UnverifiedLiveDrift { deploy_event: i64, reason: String },
+    UnverifiedLiveDrift {
+        deploy_event: i64,
+        reason: String,
+    },
 }
 
-/// Cryptographically verified task proof backed by [`crate::coord_cli::verify_task_chain`].
 #[derive(Debug, Clone)]
 pub(super) struct VerifiedTaskProof {
     pub(super) task_id: i64,
@@ -111,7 +87,6 @@ pub(super) struct VerifiedTaskProof {
     pub(super) proof_hash: String,
 }
 
-/// Cryptographically rejected task failure captured for diagnostics (never promoted to verified).
 #[derive(Debug, Clone)]
 pub(super) struct RejectedTaskProof {
     pub(super) task_id: i64,
@@ -121,7 +96,6 @@ pub(super) struct RejectedTaskProof {
     pub(super) reason: String,
 }
 
-/// Landed task that lacks a valid cryptographic chain verification proof.
 #[derive(Debug, Clone)]
 pub(super) struct UnverifiedLandedTask {
     pub(super) task_id: i64,
@@ -130,7 +104,6 @@ pub(super) struct UnverifiedLandedTask {
     pub(super) commit: Option<String>,
 }
 
-/// A baseline statement verified under the trust policy and TTL rules for the target commit.
 #[derive(Debug, Clone)]
 pub(super) struct VerifiedBaseline {
     pub(super) statement: BaselineAttestationStatement,
@@ -140,7 +113,6 @@ pub(super) struct VerifiedBaseline {
     pub(super) expires_at_ms: i64,
 }
 
-/// Clock and TTL settings for one single-truth verification pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct VerifyClock {
     pub(super) now_ms: i64,
@@ -158,30 +130,22 @@ impl VerifyClock {
     }
 }
 
-/// Per-mission cryptographic verification context computed from PG + D6 CAS + TrustPolicy.
 #[derive(Debug, Clone)]
 pub(super) struct SingleTruthContext {
     pub(super) verified_tasks: Vec<VerifiedTaskProof>,
     pub(super) rejected_tasks: Vec<RejectedTaskProof>,
     pub(super) unverified_landed_tasks: Vec<UnverifiedLandedTask>,
     pub(super) verified_chain_head: Option<String>,
-    /// The commit the first verified landed chain starts from.
     pub(super) verified_chain_anchor: Option<String>,
     pub(super) verified_chain_commits: BTreeSet<String>,
     pub(super) mission_baseline: Option<String>,
     pub(super) verification_error: Option<String>,
     pub(super) baseline: Option<VerifiedBaseline>,
-    /// A cryptographically valid baseline that failed TTL freshness (never promoted).
     pub(super) baseline_stale: Option<StaleBaseline>,
-    /// Why a stored baseline at the target was refused, when one was.
     pub(super) baseline_rejected: Option<String>,
-    /// Stored per-feature online runtime probes for this mission.
     pub(super) runtime_probes: Vec<RuntimeProbeObservation>,
-    /// Open `mission_source_reds` episodes for this mission's source.
     pub(super) source_reds: Vec<SourceRedEpisode>,
-    /// Server-side upper bound on online runtime probe freshness.
     pub(super) runtime_probe_max_ttl_ms: i64,
-    /// Single-read evaluation timestamp (UTC epoch ms).
     pub(super) evaluated_at_ms: i64,
 }
 
@@ -209,7 +173,6 @@ impl Default for SingleTruthContext {
     }
 }
 
-/// Where a feature's own proof came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProofSource {
     VerifiedTaskChain,
@@ -225,7 +188,6 @@ impl ProofSource {
     }
 }
 
-/// One feature's own proven commit and proof hash, with the evidence source.
 #[derive(Debug, Clone)]
 pub(super) struct OwnProof {
     pub(super) commit: String,
@@ -233,7 +195,6 @@ pub(super) struct OwnProof {
     pub(super) source: ProofSource,
 }
 
-/// Canonical cache key binding a deterministic `verify_chain` outcome to its exact inputs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct ProofCacheKey {
     pub(super) task_id: i64,
@@ -246,7 +207,6 @@ pub(super) struct ProofCacheKey {
     pub(super) persisted_chain_digest: Option<String>,
 }
 
-/// Cached deterministic verification outcome (`Verified` or cryptographic `Rejected`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CachedTaskOutcome {
     Verified {
@@ -262,9 +222,6 @@ pub(super) enum CachedTaskOutcome {
 static VERIFIED_TASK_PROOF_CACHE: OnceLock<Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>>> =
     OnceLock::new();
 
-/// Canonical cache key binding a continuous multi-link landed chain verification
-/// outcome to its exact task order, per-task contract/handoff/bundle digests,
-/// trust policy, CAS directory, and live PG split provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct MissionChainCacheKey {
     pub(super) ordered_task_ids: Vec<i64>,
@@ -272,7 +229,6 @@ pub(super) struct MissionChainCacheKey {
     pub(super) split_provenance_digest: String,
 }
 
-/// Verified per-link output cached inside [`CachedMissionChainOutcome`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CachedChainLinkProof {
     pub(super) task_id: i64,
@@ -281,13 +237,10 @@ pub(super) struct CachedChainLinkProof {
     pub(super) proof_hash: String,
 }
 
-/// Deterministic outcome of verifying a contiguous contracted landed sequence:
-/// longest unbroken verified prefix plus downstream cryptographic rejections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CachedMissionChainOutcome {
     pub(super) verified_links: Vec<CachedChainLinkProof>,
     pub(super) verified_head: Option<String>,
-    /// The chain's anchor, when the whole sequence verified.
     pub(super) verified_anchor: Option<String>,
     pub(super) rejected: Vec<(i64, String)>,
 }
@@ -305,9 +258,34 @@ fn mission_chain_cache() -> &'static Mutex<HashMap<MissionChainCacheKey, CachedM
     MISSION_CHAIN_PROOF_CACHE.get_or_init(Mutex::default)
 }
 
+fn cached_verify<K: Eq + Hash, V: Clone>(
+    cache: &Mutex<HashMap<K, V>>,
+    key: Option<K>,
+    compute: impl FnOnce() -> Result<V, String>,
+) -> Result<V, String> {
+    if let Some(ref k) = key
+        && let Some(cached) = lock(cache).get(k).cloned()
+    {
+        return Ok(cached);
+    }
+    let outcome = compute()?;
+    if let Some(k) = key {
+        let mut guard = lock(cache);
+        if guard.len() >= PROOF_CACHE_CAP && !guard.contains_key(&k) {
+            guard.clear();
+        }
+        guard.insert(k, outcome.clone());
+    }
+    Ok(outcome)
+}
+
 fn push_len_u64(out: &mut Vec<u8>, len: usize) {
-    let n = u64::try_from(len).unwrap_or(u64::MAX);
-    out.extend_from_slice(&n.to_be_bytes());
+    out.extend_from_slice(&u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes());
+}
+
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    push_len_u64(out, bytes.len());
+    out.extend_from_slice(bytes);
 }
 
 fn push_key_map(out: &mut Vec<u8>, keys: &BTreeMap<String, [u8; 32]>) {
@@ -318,9 +296,6 @@ fn push_key_map(out: &mut Vec<u8>, keys: &BTreeMap<String, [u8; 32]>) {
     }
 }
 
-/// Canonical SHA-256 digest of a [`TrustPolicy`], invalidating cached proof
-/// outcomes whenever any trusted gate key, verifier digest, review key, or
-/// producer key changes.
 pub(super) fn trust_policy_digest(trust: &TrustPolicy) -> String {
     let mut preimage = Vec::new();
     push_len_prefixed(&mut preimage, b"spawn-trust-policy-cache-v1");
@@ -355,16 +330,12 @@ pub(super) fn build_proof_cache_key(
 ) -> Option<ProofCacheKey> {
     let task_id = task.get("id").and_then(Value::as_i64)?;
     let chain = task.get("chain").and_then(Value::as_object)?;
-    let contract_digest = opt_nonempty_str(chain, "contract_digest")?;
-    let handoff_digest = opt_nonempty_str(chain, "handoff_digest")?;
-    let verifier_digest = opt_nonempty_str(chain, "verifier_digest");
-    let gate_verdict = opt_nonempty_str(chain, "gate_verdict");
     Some(ProofCacheKey {
         task_id,
-        contract_digest,
-        handoff_digest,
-        verifier_digest,
-        gate_verdict,
+        contract_digest: opt_nonempty_str(chain, "contract_digest")?,
+        handoff_digest: opt_nonempty_str(chain, "handoff_digest")?,
+        verifier_digest: opt_nonempty_str(chain, "verifier_digest"),
+        gate_verdict: opt_nonempty_str(chain, "gate_verdict"),
         trust_policy_digest: trust_digest.to_string(),
         cas_dir: cas_dir.map_or_else(
             || PathBuf::from(PG_BUNDLE_CACHE_SENTINEL),
@@ -372,20 +343,6 @@ pub(super) fn build_proof_cache_key(
         ),
         persisted_chain_digest,
     })
-}
-
-fn cache_insert(
-    cache: &Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>>,
-    key: ProofCacheKey,
-    outcome: CachedTaskOutcome,
-) {
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.len() >= PROOF_CACHE_CAP && !guard.contains_key(&key) {
-        guard.clear();
-    }
-    guard.insert(key, outcome);
 }
 
 pub(super) fn verify_task_with_cache<F>(
@@ -396,33 +353,15 @@ pub(super) fn verify_task_with_cache<F>(
 where
     F: FnOnce() -> Result<CachedTaskOutcome, TaskChainVerifyError>,
 {
-    if let Some(ref cache_key) = key {
-        let guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = guard.get(cache_key) {
-            return Ok(cached.clone());
-        }
-    }
-    match verify() {
-        Ok(outcome) => {
-            if let Some(cache_key) = key {
-                cache_insert(cache, cache_key, outcome.clone());
-            }
-            Ok(outcome)
-        }
+    cached_verify(cache, key, || match verify() {
+        Ok(outcome) => Ok(outcome),
         Err(TaskChainVerifyError::Cryptographic(reason)) => {
-            let outcome = CachedTaskOutcome::Rejected { reason };
-            if let Some(cache_key) = key {
-                cache_insert(cache, cache_key, outcome.clone());
-            }
-            Ok(outcome)
+            Ok(CachedTaskOutcome::Rejected { reason })
         }
         Err(TaskChainVerifyError::Transient(err)) => Err(err),
-    }
+    })
 }
 
-/// Mission-level summary across the closed [`FeatureTruth`] variants.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct SingleTruthSummary {
     pub(super) undefined: usize,
@@ -434,10 +373,22 @@ pub(super) struct SingleTruthSummary {
     pub(super) runtime: RuntimeSummary,
 }
 
-fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(bytes);
+fn push_count_prefixed(out: &mut Vec<u8>, len: usize) {
+    push_len_prefixed(out, &u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes());
+}
+
+fn push_proven_refs(
+    out: &mut Vec<u8>,
+    ids: &[String],
+    proven: &BTreeMap<String, (String, String)>,
+) {
+    push_count_prefixed(out, ids.len());
+    for id in ids {
+        push_len_prefixed(out, id.as_bytes());
+        if let Some((_, hash)) = proven.get(id) {
+            push_len_prefixed(out, hash.as_bytes());
+        }
+    }
 }
 
 fn compute_single_truth_node_hash(
@@ -451,28 +402,8 @@ fn compute_single_truth_node_hash(
     push_len_prefixed(&mut preimage, SINGLE_TRUTH_NODE_DOMAIN);
     push_len_prefixed(&mut preimage, id.as_bytes());
     push_len_prefixed(&mut preimage, own_proof_hash.unwrap_or_default().as_bytes());
-    push_len_prefixed(
-        &mut preimage,
-        &u64::try_from(children.len())
-            .unwrap_or(u64::MAX)
-            .to_be_bytes(),
-    );
-    for kid in children {
-        push_len_prefixed(&mut preimage, kid.as_bytes());
-        if let Some((_, hash)) = proven.get(kid) {
-            push_len_prefixed(&mut preimage, hash.as_bytes());
-        }
-    }
-    push_len_prefixed(
-        &mut preimage,
-        &u64::try_from(deps.len()).unwrap_or(u64::MAX).to_be_bytes(),
-    );
-    for dep in deps {
-        push_len_prefixed(&mut preimage, dep.as_bytes());
-        if let Some((_, hash)) = proven.get(dep) {
-            push_len_prefixed(&mut preimage, hash.as_bytes());
-        }
-    }
+    push_proven_refs(&mut preimage, children, proven);
+    push_proven_refs(&mut preimage, deps, proven);
     Sha256::of(&preimage).to_string()
 }
 
@@ -484,12 +415,7 @@ fn compute_single_truth_mission_root_hash(proven_entries: &[(String, String)]) -
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut preimage = Vec::new();
     push_len_prefixed(&mut preimage, SINGLE_TRUTH_ROOT_DOMAIN);
-    push_len_prefixed(
-        &mut preimage,
-        &u64::try_from(sorted.len())
-            .unwrap_or(u64::MAX)
-            .to_be_bytes(),
-    );
+    push_count_prefixed(&mut preimage, sorted.len());
     for (id, hash) in &sorted {
         push_len_prefixed(&mut preimage, id.as_bytes());
         push_len_prefixed(&mut preimage, hash.as_bytes());
@@ -510,65 +436,11 @@ fn task_raw_touched_prod(task: &Value) -> BTreeSet<String> {
 }
 
 fn task_commit(task: &Value) -> Option<String> {
-    task.get("candidate")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            task.get("chain")
-                .and_then(Value::as_object)
-                .and_then(|chain| opt_nonempty_str(chain, "commit"))
-        })
-}
-
-fn collect_unverified_landed_tasks(tasks: &[Value]) -> Vec<UnverifiedLandedTask> {
-    tasks
-        .iter()
-        .filter(|task| task.get("state").and_then(Value::as_str) == Some("landed"))
-        .filter_map(|task| {
-            let task_id = task.get("id").and_then(Value::as_i64)?;
-            let objective = task
-                .get("objective")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok());
-            Some(UnverifiedLandedTask {
-                task_id,
-                objective,
-                touched_files_set: task_raw_touched_prod(task),
-                commit: task_commit(task),
-            })
-        })
-        .collect()
-}
-
-fn resolve_task_cache_key(
-    store: &spawn_postgres::PostgresStore,
-    task: &Value,
-    task_id: i64,
-    trust_digest: &str,
-    effective_cas_dir: Option<&Path>,
-    thin_mode: bool,
-) -> Option<ProofCacheKey> {
-    if !thin_mode {
-        return build_proof_cache_key(task, trust_digest, effective_cas_dir, None);
-    }
-    match store.get_chain_bundle(task_id) {
-        Ok(Some((digest, raw_bundle))) => persisted_bundle_cache_digest(&digest, &raw_bundle)
-            .and_then(|fp| build_proof_cache_key(task, trust_digest, effective_cas_dir, Some(fp))),
-        Ok(None) => build_proof_cache_key(task, trust_digest, effective_cas_dir, None),
-        Err(_) => None,
-    }
-}
-
-struct VerifyTaskContext<'a> {
-    store: &'a spawn_postgres::PostgresStore,
-    cas_dir: Option<&'a Path>,
-    effective_cas_dir: Option<&'a Path>,
-    thin_mode: bool,
-    trust: &'a TrustPolicy,
-    trust_digest: &'a str,
-    cache: &'a Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>>,
+    trimmed(&task["candidate"]).map(str::to_string).or_else(|| {
+        task.get("chain")
+            .and_then(Value::as_object)
+            .and_then(|chain| opt_nonempty_str(chain, "commit"))
+    })
 }
 
 fn task_objective(task: &Value) -> Option<u32> {
@@ -581,22 +453,66 @@ fn is_contracted_task(task: &Value) -> bool {
     task.get("chain").and_then(Value::as_object).is_some()
 }
 
+fn collect_unverified_landed_tasks(tasks: &[Value]) -> Vec<UnverifiedLandedTask> {
+    tasks
+        .iter()
+        .filter(|task| task.get("state").and_then(Value::as_str) == Some("landed"))
+        .filter_map(|task| {
+            Some(UnverifiedLandedTask {
+                task_id: task.get("id").and_then(Value::as_i64)?,
+                objective: task_objective(task),
+                touched_files_set: task_raw_touched_prod(task),
+                commit: task_commit(task),
+            })
+        })
+        .collect()
+}
+
+fn resolve_task_cache_key(
+    ctx_in: &VerifyTaskContext<'_>,
+    task: &Value,
+    task_id: i64,
+) -> Option<ProofCacheKey> {
+    let fp = if ctx_in.thin_mode {
+        match ctx_in.store.get_chain_bundle(task_id) {
+            Ok(Some((digest, raw_bundle))) => {
+                Some(persisted_bundle_cache_digest(&digest, &raw_bundle)?)
+            }
+            Ok(None) => None,
+            Err(_) => return None,
+        }
+    } else {
+        None
+    };
+    build_proof_cache_key(task, ctx_in.trust_digest, ctx_in.effective_cas_dir, fp)
+}
+
+struct VerifyTaskContext<'a> {
+    store: &'a spawn_postgres::PostgresStore,
+    cas_dir: Option<&'a Path>,
+    effective_cas_dir: Option<&'a Path>,
+    thin_mode: bool,
+    trust: &'a TrustPolicy,
+    trust_digest: &'a str,
+    cache: &'a Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>>,
+}
+
+fn push_json_list<T: Serialize>(out: &mut Vec<u8>, items: &[T]) -> Option<()> {
+    push_len_u64(out, items.len());
+    for item in items {
+        push_len_prefixed(out, &serde_json::to_vec(item).ok()?);
+    }
+    Some(())
+}
+
 fn split_provenance_cache_digest(
     parents: &[spawn_core::coord::TaskContract],
     splits: &[spawn_core::coord::SplitEdge],
 ) -> Option<String> {
     let mut preimage = Vec::new();
     push_len_prefixed(&mut preimage, b"spawn-split-provenance-cache-v1");
-    push_len_u64(&mut preimage, parents.len());
-    for parent in parents {
-        let bytes = serde_json::to_vec(parent).ok()?;
-        push_len_prefixed(&mut preimage, &bytes);
-    }
-    push_len_u64(&mut preimage, splits.len());
-    for edge in splits {
-        let bytes = serde_json::to_vec(edge).ok()?;
-        push_len_prefixed(&mut preimage, &bytes);
-    }
+    push_json_list(&mut preimage, parents)?;
+    push_json_list(&mut preimage, splits)?;
     Some(Sha256::of(&preimage).to_string())
 }
 
@@ -608,14 +524,7 @@ fn build_mission_chain_cache_key(
     let mut task_keys = Vec::with_capacity(tasks.len());
     let mut contract_digests = Vec::with_capacity(tasks.len());
     for (task, &task_id) in tasks.iter().zip(ordered_ids) {
-        let key = resolve_task_cache_key(
-            ctx_in.store,
-            task,
-            task_id,
-            ctx_in.trust_digest,
-            ctx_in.effective_cas_dir,
-            ctx_in.thin_mode,
-        )?;
+        let key = resolve_task_cache_key(ctx_in, task, task_id)?;
         contract_digests.push(key.contract_digest.parse::<Sha256>().ok()?);
         task_keys.push(key);
     }
@@ -623,26 +532,11 @@ fn build_mission_chain_cache_key(
         .store
         .get_split_provenance_for_contracts(&contract_digests)
         .ok()?;
-    let split_provenance_digest = split_provenance_cache_digest(&parents, &splits)?;
     Some(MissionChainCacheKey {
         ordered_task_ids: ordered_ids.to_vec(),
         task_keys,
-        split_provenance_digest,
+        split_provenance_digest: split_provenance_cache_digest(&parents, &splits)?,
     })
-}
-
-fn mission_chain_cache_insert(
-    cache: &Mutex<HashMap<MissionChainCacheKey, CachedMissionChainOutcome>>,
-    key: MissionChainCacheKey,
-    outcome: CachedMissionChainOutcome,
-) {
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.len() >= PROOF_CACHE_CAP && !guard.contains_key(&key) {
-        guard.clear();
-    }
-    guard.insert(key, outcome);
 }
 
 fn verify_mission_chain_with_cache<F>(
@@ -653,19 +547,17 @@ fn verify_mission_chain_with_cache<F>(
 where
     F: FnOnce() -> Result<CachedMissionChainOutcome, TaskChainVerifyError>,
 {
-    if let Some(ref cache_key) = key {
-        let guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = guard.get(cache_key) {
-            return Ok(cached.clone());
-        }
-    }
-    let outcome = verify().map_err(TaskChainVerifyError::into_message)?;
-    if let Some(cache_key) = key {
-        mission_chain_cache_insert(cache, cache_key, outcome.clone());
-    }
-    Ok(outcome)
+    cached_verify(cache, key, || {
+        verify().map_err(TaskChainVerifyError::into_message)
+    })
+}
+
+fn changed_prod_files(link: &spawn_core::coord::ChainLink) -> BTreeSet<String> {
+    link.merkle_changes
+        .iter()
+        .map(|change| change.path().as_str().to_string())
+        .filter(|path| !is_test_only_path(path))
+        .collect()
 }
 
 fn extract_verified_chain_links(
@@ -678,12 +570,7 @@ fn extract_verified_chain_links(
         .iter()
         .map(|link| CachedChainLinkProof {
             task_id: link.contract.task,
-            changed_files_set: link
-                .merkle_changes
-                .iter()
-                .map(|change| change.path().as_str().to_string())
-                .filter(|path| !is_test_only_path(path))
-                .collect(),
+            changed_files_set: changed_prod_files(link),
             commit: link.result.commit.as_str().to_string(),
             proof_hash: proof_hash.clone(),
         })
@@ -695,12 +582,15 @@ fn verify_contiguous_landed_chain(
     ctx_in: &VerifyTaskContext<'_>,
     ordered_ids: &[i64],
 ) -> Result<CachedMissionChainOutcome, TaskChainVerifyError> {
-    match crate::coord_cli::verify_mission_chain_classified(
-        ctx_in.store,
-        ctx_in.cas_dir,
-        ordered_ids,
-        ctx_in.trust,
-    ) {
+    let verify = |ids: &[i64]| {
+        crate::coord_cli::verify_mission_chain_classified(
+            ctx_in.store,
+            ctx_in.cas_dir,
+            ids,
+            ctx_in.trust,
+        )
+    };
+    match verify(ordered_ids) {
         Ok((bundle, receipt)) => {
             let (verified_links, verified_head) = extract_verified_chain_links(&bundle, &receipt);
             Ok(CachedMissionChainOutcome {
@@ -712,18 +602,11 @@ fn verify_contiguous_landed_chain(
         }
         Err(TaskChainVerifyError::Transient(err)) => Err(TaskChainVerifyError::Transient(err)),
         Err(TaskChainVerifyError::Cryptographic(full_reason)) => {
-            let mut lo = 0usize;
-            let mut hi = ordered_ids.len();
-            let mut best_prefix = None;
-            let mut break_reason = full_reason;
+            let (mut lo, mut hi, mut best_prefix, mut break_reason) =
+                (0usize, ordered_ids.len(), None, full_reason);
             while lo + 1 < hi {
                 let mid = lo + (hi - lo) / 2;
-                match crate::coord_cli::verify_mission_chain_classified(
-                    ctx_in.store,
-                    ctx_in.cas_dir,
-                    &ordered_ids[..mid],
-                    ctx_in.trust,
-                ) {
+                match verify(&ordered_ids[..mid]) {
                     Ok(ok) => {
                         lo = mid;
                         best_prefix = Some(ok);
@@ -741,15 +624,14 @@ fn verify_contiguous_landed_chain(
                 || (Vec::new(), None),
                 |(b, r)| extract_verified_chain_links(b, r),
             );
-            let rejected = ordered_ids[lo..]
-                .iter()
-                .map(|&task_id| (task_id, break_reason.clone()))
-                .collect();
             Ok(CachedMissionChainOutcome {
                 verified_links,
                 verified_head,
                 verified_anchor: None,
-                rejected,
+                rejected: ordered_ids[lo..]
+                    .iter()
+                    .map(|&id| (id, break_reason.clone()))
+                    .collect(),
             })
         }
     }
@@ -765,12 +647,12 @@ fn push_rejected_task(out: &mut SingleTruthContext, task: &Value, task_id: i64, 
     });
 }
 
-/// Whether the recorded moves strictly between `prev` and `next` landing step
-/// main, with no gap, from `prev`'s result to the base `next` was judged on.
 fn moves_bridge(prev: &Value, next: &Value, moves: &[SourceMovedEdge]) -> bool {
     let seq = |task: &Value| task["landed_seq"].as_i64().unwrap_or(i64::MAX);
-    let (range, chain_base) = (seq(prev)..seq(next), next["chain"]["base_commit"].as_str());
-    let base = next["base"].as_str().or(chain_base);
+    let range = seq(prev)..seq(next);
+    let base = next["base"]
+        .as_str()
+        .or(next["chain"]["base_commit"].as_str());
     let (start, mut at) = (task_commit(prev), task_commit(prev));
     for edge in moves.iter().filter(|e| range.contains(&e.session_seq)) {
         at = at.filter(|at| *at == edge.from).map(|_| edge.to.clone());
@@ -787,15 +669,14 @@ fn verify_landed_sequence(
     verified_ids: &mut BTreeSet<i64>,
     out: &mut SingleTruthContext,
 ) {
+    let by_id: HashMap<i64, &Value> = own_tasks
+        .iter()
+        .filter_map(|task| task.get("id").and_then(Value::as_i64).map(|id| (id, task)))
+        .collect();
     for contiguous_landed in landed.chunk_by(|prev, next| !moves_bridge(prev, next, moves)) {
         let ordered_ids: Vec<i64> = contiguous_landed
             .iter()
             .filter_map(|task| task.get("id").and_then(Value::as_i64))
-            .collect();
-        // Own tasks only: a sibling's link proves the shared files, never an objective.
-        let by_id: HashMap<i64, &Value> = own_tasks
-            .iter()
-            .filter_map(|task| task.get("id").and_then(Value::as_i64).map(|id| (id, task)))
             .collect();
         let cache_key = build_mission_chain_cache_key(verify_ctx, contiguous_landed, &ordered_ids);
         match verify_mission_chain_with_cache(mission_chain_cache(), cache_key, || {
@@ -808,10 +689,9 @@ fn verify_landed_sequence(
                 for link in outcome.verified_links {
                     verified_ids.insert(link.task_id);
                     out.verified_chain_commits.insert(link.commit.clone());
-                    let objective = by_id.get(&link.task_id).and_then(|t| task_objective(t));
                     out.verified_tasks.push(VerifiedTaskProof {
                         task_id: link.task_id,
-                        objective,
+                        objective: by_id.get(&link.task_id).and_then(|t| task_objective(t)),
                         changed_files_set: link.changed_files_set,
                         commit: link.commit,
                         proof_hash: link.proof_hash,
@@ -823,9 +703,7 @@ fn verify_landed_sequence(
                     }
                 }
             }
-            Err(err) => {
-                out.verification_error = Some(err);
-            }
+            Err(err) => out.verification_error = Some(err),
         }
         if !ordered_ids.iter().all(|id| verified_ids.contains(id)) {
             break;
@@ -852,20 +730,7 @@ fn verify_one_contracted_task(
     let Some(task_id) = task.get("id").and_then(Value::as_i64) else {
         return;
     };
-    let objective = task
-        .get("objective")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
-    let fallback_touched = task_raw_touched_prod(task);
-    let commit = task_commit(task);
-    let cache_key = resolve_task_cache_key(
-        ctx_in.store,
-        task,
-        task_id,
-        ctx_in.trust_digest,
-        ctx_in.effective_cas_dir,
-        ctx_in.thin_mode,
-    );
+    let cache_key = resolve_task_cache_key(ctx_in, task, task_id);
     let outcome = verify_task_with_cache(ctx_in.cache, cache_key, || {
         let (bundle, receipt) = crate::coord_cli::verify_task_chain_classified(
             ctx_in.store,
@@ -875,14 +740,8 @@ fn verify_one_contracted_task(
             ctx_in.trust,
         )?;
         let link = &bundle.links.as_slice()[0];
-        let changed_files_set: BTreeSet<String> = link
-            .merkle_changes
-            .iter()
-            .map(|change| change.path().as_str().to_string())
-            .filter(|path| !is_test_only_path(path))
-            .collect();
         Ok(CachedTaskOutcome::Verified {
-            changed_files_set,
+            changed_files_set: changed_prod_files(link),
             commit: link.result.commit.as_str().to_string(),
             proof_hash: receipt.chain_digest.to_string(),
         })
@@ -896,26 +755,19 @@ fn verify_one_contracted_task(
             verified_ids.insert(task_id);
             out.verified_tasks.push(VerifiedTaskProof {
                 task_id,
-                objective,
+                objective: task_objective(task),
                 changed_files_set,
                 commit,
                 proof_hash,
             });
         }
         Ok(CachedTaskOutcome::Rejected { reason }) | Err(reason) => {
-            out.rejected_tasks.push(RejectedTaskProof {
-                task_id,
-                objective,
-                touched_files_set: fallback_touched,
-                commit,
-                reason,
-            });
+            push_rejected_task(out, task, task_id, reason);
         }
     }
 }
 
 struct PartitionedTasks<'a> {
-    /// Landings before the newest one `reanchor` accepted: behind its signed baseline.
     behind_baseline: Vec<&'a Value>,
     contiguous_landed: Vec<&'a Value>,
     post_gap_contracted: Vec<(&'a Value, i64)>,
@@ -927,8 +779,8 @@ fn partition_mission_tasks<'a>(
     stream: Option<Vec<&'a Value>>,
     mut reanchor: impl FnMut(&Value) -> bool,
 ) -> PartitionedTasks<'a> {
-    let mut landed_tasks: Vec<&Value> = Vec::new();
-    let mut other_contracted: Vec<&Value> = Vec::new();
+    let mut landed_tasks = Vec::new();
+    let mut other_contracted = Vec::new();
     for task in tasks {
         match task.get("state").and_then(Value::as_str) {
             Some("landed") => landed_tasks.push(task),
@@ -938,42 +790,35 @@ fn partition_mission_tasks<'a>(
         }
     }
     let mut landed_tasks = stream.unwrap_or(landed_tasks);
-    landed_tasks.sort_by_key(|task| {
+    landed_tasks.sort_by_key(|t| {
         (
-            task.get("landed_seq")
-                .and_then(Value::as_i64)
-                .unwrap_or(i64::MAX),
-            task.get("updated_at_ms")
-                .and_then(Value::as_i64)
-                .unwrap_or(i64::MAX),
-            task.get("id").and_then(Value::as_i64).unwrap_or(i64::MAX),
+            t["landed_seq"].as_i64().unwrap_or(i64::MAX),
+            t["updated_at_ms"].as_i64().unwrap_or(i64::MAX),
+            t["id"].as_i64().unwrap_or(i64::MAX),
         )
     });
-    landed_tasks.dedup_by_key(|task| task.get("id").and_then(Value::as_i64));
+    landed_tasks.dedup_by_key(|t| t["id"].as_i64());
     let start = landed_tasks
         .iter()
         .rposition(|t| is_contracted_task(t) && reanchor(t));
     let behind_baseline = landed_tasks.drain(..start.unwrap_or(0)).collect();
-
-    let mut seen_contracted = false;
-    let mut gap_task_id: Option<i64> = None;
-    let mut contiguous_landed: Vec<&Value> = Vec::new();
-    let mut post_gap_contracted: Vec<(&Value, i64)> = Vec::new();
+    let (mut seen_contracted, mut gap_task_id) = (false, None);
+    let (mut contiguous_landed, mut post_gap_contracted) = (Vec::new(), Vec::new());
     for task in landed_tasks {
-        let contracted_task = is_contracted_task(task);
+        let contracted = is_contracted_task(task);
         if !seen_contracted {
-            if contracted_task {
+            if contracted {
                 seen_contracted = true;
                 contiguous_landed.push(task);
             }
         } else if let Some(gap_id) = gap_task_id {
-            if contracted_task && tasks.iter().any(|own| own["id"] == task["id"]) {
+            if contracted && tasks.iter().any(|own| own["id"] == task["id"]) {
                 post_gap_contracted.push((task, gap_id));
             }
-        } else if contracted_task {
+        } else if contracted {
             contiguous_landed.push(task);
         } else {
-            gap_task_id = Some(task.get("id").and_then(Value::as_i64).unwrap_or(0));
+            gap_task_id = Some(task["id"].as_i64().unwrap_or(0));
         }
     }
     PartitionedTasks {
@@ -984,14 +829,6 @@ fn partition_mission_tasks<'a>(
     }
 }
 
-/// Cryptographically verify every contracted task in `mission` using
-/// `verify_mission_chain_classified` for the contiguous landed sequence and
-/// `verify_task_chain_classified` for non-landed contracted candidates (from PG
-/// and D6 CAS when `cas_dir` is available, or from persisted
-/// self-authenticating `ChainBundle` on thin control planes) backed by bounded
-/// proof caches. Never trusts bare `gate_signed` or `review_signed` booleans;
-/// fails closed when `trust` is unavailable.
-/// External trust & environment inputs for [`verify_mission_tasks_crypto`].
 pub(super) struct VerifyEnv<'a> {
     pub(super) cas_dir: Option<&'a Path>,
     pub(super) trust: Option<&'a TrustPolicy>,
@@ -1010,11 +847,7 @@ fn load_runtime_observations(
     {
         ctx.runtime_probes = parse_runtime_probes(&raw_probes);
     }
-    if let Some(first_src) = mission
-        .get("sources")
-        .and_then(|s| s.get(0))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    if let Some(first_src) = mission["sources"][0].as_str().filter(|s| !s.is_empty())
         && let Ok(raw_reds) = store.feature_source_reds(&[first_src])
     {
         ctx.source_reds = parse_source_reds(&raw_reds, Some(first_src));
@@ -1063,22 +896,17 @@ pub(super) fn verify_mission_tasks_crypto(
         clock,
     } = *env;
     let mut ctx = SingleTruthContext {
-        mission_baseline: mission
-            .get("baseline")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
+        mission_baseline: trimmed(&mission["baseline"]).map(str::to_string),
         runtime_probe_max_ttl_ms: clock.runtime_probe_max_ttl_ms,
         evaluated_at_ms: clock.now_ms,
         ..SingleTruthContext::default()
     };
     let parsed_anchor = parse_live_anchor(live_anchor);
-    let anchor_head = parsed_anchor.as_ref().map(|anchor| anchor.head.clone());
+    let anchor_head = parsed_anchor.as_ref().map(|a| a.head.clone());
     let target = anchor_head.clone().or_else(|| ctx.mission_baseline.clone());
     let (stream, moves, peers) =
         stream.map_or((None, &[][..], Vec::new()), |(l, m, p)| (Some(l), m, p));
-    let own = mission.get("id").and_then(Value::as_i64);
+    let own = mission["id"].as_i64();
     let missions: Vec<i64> = own
         .into_iter()
         .chain(peers.into_iter().filter(|p| Some(*p) != own))
@@ -1097,7 +925,7 @@ pub(super) fn verify_mission_tasks_crypto(
     ctx.baseline = loaded.valid;
     ctx.baseline_stale = loaded.stale;
     ctx.baseline_rejected = loaded.rejected;
-    let Some(tasks) = mission.get("tasks").and_then(Value::as_array) else {
+    let Some(tasks) = mission["tasks"].as_array() else {
         return ctx;
     };
     let attested = match (&ctx.baseline, trust) {
@@ -1108,22 +936,9 @@ pub(super) fn verify_mission_tasks_crypto(
     };
     let mut reanchor = None;
     let partition = partition_mission_tasks(tasks, stream, |task| {
-        let base = task["base"]
-            .as_str()
-            .map(str::trim)
-            .filter(|b| !b.is_empty())
-            .or(task["chain"]["base_commit"].as_str());
+        let base = trimmed(&task["base"]).or(task["chain"]["base_commit"].as_str());
         reanchor = base.filter(|b| attested.contains(*b)).and_then(|b| {
-            load_verified_baseline(
-                store,
-                &missions,
-                Some(b),
-                trust,
-                None,
-                clock.now_ms,
-                clock.ttl_policy,
-            )
-            .valid
+            load_verified_baseline(store, &missions, Some(b), trust, None, clock).valid
         });
         reanchor.is_some()
     });
@@ -1144,16 +959,13 @@ pub(super) fn verify_mission_tasks_crypto(
     let unbroken = partition.post_gap_contracted.is_empty();
     run_contracted_verification(tasks, moves, partition, &verify_ctx, &mut ctx);
     if let Some(b) = reanchor.filter(|b| unbroken && carries_forward(&ctx, b, target.as_deref())) {
-        let commit = b.statement.commit.as_str().to_string();
-        ctx.verified_chain_commits.insert(commit);
+        ctx.verified_chain_commits
+            .insert(b.statement.commit.as_str().to_string());
         ctx.baseline = Some(b);
     }
     ctx
 }
 
-/// Prepare the verification pass: no contracted work and every gap that
-/// leaves nothing to verify return `None` after recording why. Fails closed
-/// without a trust policy; never promotes an unverifiable chain.
 fn begin_verification<'a>(
     ctx: &mut SingleTruthContext,
     tasks: &[Value],
@@ -1178,8 +990,6 @@ fn begin_verification<'a>(
     None
 }
 
-/// Whether `b` carries forward to `target`: a chain from `b`'s commit itself
-/// verified, with nothing rejected or unproven, up to the target.
 fn carries_forward(ctx: &SingleTruthContext, b: &VerifiedBaseline, target: Option<&str>) -> bool {
     ctx.rejected_tasks.is_empty()
         && ctx.unverified_landed_tasks.is_empty()
@@ -1188,27 +998,29 @@ fn carries_forward(ctx: &SingleTruthContext, b: &VerifiedBaseline, target: Optio
         && ctx.verified_chain_head.as_deref() == target
 }
 
-/// `spec`'s result in the trusted baseline: its proof when its check passed
-/// there, else why not. The baseline attests the whole tree at its commit, so
-/// landings before it never poison it.
 fn baseline_result(spec: &Spec, ctx: &SingleTruthContext) -> Option<Result<OwnProof, String>> {
     let baseline = ctx.baseline.as_ref()?;
     let commit = baseline.statement.commit.as_str();
     let (kind, check) = spec.verification.as_ref()?.check.run_parts()?;
-    let results = &baseline.statement.results;
-    let result = results.iter().find(|r| r.id == spec.id)?;
+    let result = baseline
+        .statement
+        .results
+        .iter()
+        .find(|r| r.id == spec.id)?;
     let at = short_commit(commit);
     if result.check_digest != baseline_check_digest(kind, check) {
         return Some(Err(format!("baseline at {at} ran another check")));
     }
     if !result.passed {
-        let exit = result.exit;
         return Some(Err(format!(
-            "baseline check did not pass at {at} (exit {exit})"
+            "baseline check did not pass at {at} (exit {})",
+            result.exit
         )));
     }
-    let (digest, id) = (&baseline.digest, &spec.id);
-    let leaf = format!("spawn-single-truth-baseline-leaf-v1\n{digest}\n{id}");
+    let leaf = format!(
+        "spawn-single-truth-baseline-leaf-v1\n{}\n{}",
+        baseline.digest, spec.id
+    );
     Some(Ok(OwnProof {
         commit: commit.to_string(),
         proof_hash: Sha256::of(leaf.as_bytes()).to_string(),
@@ -1224,6 +1036,19 @@ fn spec_prod_files(spec: &Spec) -> BTreeSet<&str> {
         .collect()
 }
 
+fn spec_matches_task(
+    spec: &Spec,
+    prod_files: &BTreeSet<&str>,
+    objective: Option<u32>,
+    touched_files: &BTreeSet<String>,
+) -> bool {
+    objective.is_some_and(|obj| spec.objectives.contains(&obj))
+        || (!prod_files.is_empty()
+            && touched_files
+                .iter()
+                .any(|touched| prod_files.contains(touched.as_str())))
+}
+
 fn match_verified_for_spec<'a>(
     spec: &Spec,
     verified_tasks: &'a [VerifiedTaskProof],
@@ -1231,36 +1056,16 @@ fn match_verified_for_spec<'a>(
     let prod_files = spec_prod_files(spec);
     verified_tasks
         .iter()
-        .filter(|entry| {
-            let objective_matches = entry
-                .objective
-                .is_some_and(|obj| spec.objectives.contains(&obj));
-            let file_matches = !prod_files.is_empty()
-                && entry
-                    .changed_files_set
-                    .iter()
-                    .any(|changed| prod_files.contains(changed.as_str()));
-            objective_matches || file_matches
-        })
-        .max_by_key(|entry| entry.task_id)
+        .filter(|e| spec_matches_task(spec, &prod_files, e.objective, &e.changed_files_set))
+        .max_by_key(|e| e.task_id)
 }
 
 fn match_rejected_task_reason(spec: &Spec, ctx: &SingleTruthContext) -> Option<String> {
     let prod_files = spec_prod_files(spec);
     ctx.rejected_tasks
         .iter()
-        .filter(|entry| {
-            let objective_matches = entry
-                .objective
-                .is_some_and(|obj| spec.objectives.contains(&obj));
-            let file_matches = !prod_files.is_empty()
-                && entry
-                    .touched_files_set
-                    .iter()
-                    .any(|touched| prod_files.contains(touched.as_str()));
-            objective_matches || file_matches
-        })
-        .max_by_key(|entry| entry.task_id)
+        .filter(|e| spec_matches_task(spec, &prod_files, e.objective, &e.touched_files_set))
+        .max_by_key(|e| e.task_id)
         .map(|rej| format!("task #{}: {}", rej.task_id, rej.reason))
 }
 
@@ -1278,7 +1083,6 @@ fn build_single_truth_graph(specs: &[Spec]) -> SingleTruthGraph {
         .collect();
     let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut prod_deps_by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
     for spec in specs {
         if let Some(parent) = spec.parent.as_deref()
             && known_ids.contains(parent)
@@ -1289,20 +1093,17 @@ fn build_single_truth_graph(specs: &[Spec]) -> SingleTruthGraph {
                 .or_default()
                 .push(spec.id.clone());
         }
-        let mut deps = Vec::new();
-        for rel in &spec.relations {
-            if rel.kind != "depends_on" {
-                continue;
-            }
-            if test_only_ids.contains(spec.id.as_str())
-                || test_only_ids.contains(rel.target.as_str())
-            {
-                continue;
-            }
-            if known_ids.contains(rel.target.as_str()) {
-                deps.push(rel.target.clone());
-            }
-        }
+        let mut deps: Vec<String> = spec
+            .relations
+            .iter()
+            .filter(|rel| {
+                rel.kind == "depends_on"
+                    && !test_only_ids.contains(spec.id.as_str())
+                    && !test_only_ids.contains(rel.target.as_str())
+                    && known_ids.contains(rel.target.as_str())
+            })
+            .map(|rel| rel.target.clone())
+            .collect();
         deps.sort();
         deps.dedup();
         prod_deps_by_id.insert(spec.id.clone(), deps);
@@ -1322,7 +1123,6 @@ fn solve_least_fixed_point(
     graph: &SingleTruthGraph,
     own_verified: &BTreeMap<String, OwnProof>,
 ) -> BTreeMap<String, (String, String)> {
-    // Least-fixed-point induction guarantees dependency cycles never self-certify.
     let mut proven: BTreeMap<String, (String, String)> = BTreeMap::new();
     for _ in 0..=specs.len() {
         let mut changed = false;
@@ -1338,8 +1138,8 @@ fn solve_least_fixed_point(
                 .prod_deps_by_id
                 .get(&spec.id)
                 .map_or(&[][..], Vec::as_slice);
-            if !children.iter().all(|kid| proven.contains_key(kid))
-                || !deps.iter().all(|dep| proven.contains_key(dep))
+            if !children.iter().all(|k| proven.contains_key(k))
+                || !deps.iter().all(|d| proven.contains_key(d))
             {
                 continue;
             }
@@ -1347,7 +1147,7 @@ fn solve_least_fixed_point(
                 if !children.is_empty() {
                     let commit = children
                         .iter()
-                        .filter_map(|kid| proven.get(kid).map(|(c, _)| c.clone()))
+                        .filter_map(|k| proven.get(k).map(|(c, _)| c.clone()))
                         .max()
                         .unwrap_or_default();
                     let proof_hash =
@@ -1397,15 +1197,12 @@ fn has_defined_descendant(
             return true;
         }
         if let Some(kids) = children_by_parent.get(cur) {
-            for kid in kids {
-                stack.push(kid.as_str());
-            }
+            stack.extend(kids.iter().map(String::as_str));
         }
     }
     false
 }
 
-/// The live deploy anchor: the deploy event that shipped the running source.
 #[derive(Debug, Clone)]
 pub(super) struct LiveAnchor {
     pub(super) event: i64,
@@ -1415,32 +1212,18 @@ pub(super) struct LiveAnchor {
 }
 
 pub(super) fn parse_live_anchor(live_anchor: Option<&Value>) -> Option<LiveAnchor> {
-    let anchor = live_anchor?;
+    let anchor = live_anchor?.as_object()?;
     if anchor.get("ok").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let event = anchor.get("event").and_then(Value::as_i64)?;
-    let head = anchor
-        .get("head")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|h| !h.is_empty())?
-        .to_string();
-    let reason = anchor
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .map(str::to_string);
     Some(LiveAnchor {
-        event,
-        head,
+        event: anchor.get("event").and_then(Value::as_i64)?,
+        head: opt_nonempty_str(anchor, "head")?,
         at_ms: anchor.get("at_ms").and_then(Value::as_i64),
-        reason,
+        reason: opt_nonempty_str(anchor, "reason"),
     })
 }
 
-/// The next action that would prove a feature with `gap`, one sentence.
 fn gap_next_step(gap: EvidenceGap) -> &'static str {
     match gap {
         EvidenceGap::MissingSignature => {
@@ -1496,25 +1279,16 @@ fn derive_node_base_truth(
             proof_hash: proof_hash.clone(),
         };
     }
-    let children = graph
-        .children_by_parent
-        .get(&spec.id)
-        .map_or(&[][..], Vec::as_slice);
-    let deps = graph
-        .prod_deps_by_id
-        .get(&spec.id)
-        .map_or(&[][..], Vec::as_slice);
-    let missing_children: Vec<String> = children
-        .iter()
-        .filter(|kid| !proven.contains_key(kid.as_str()))
-        .cloned()
-        .collect();
-    let unverified_dependencies: Vec<String> = deps
-        .iter()
-        .filter(|dep| !proven.contains_key(dep.as_str()))
-        .cloned()
-        .collect();
-
+    let missing = |map: &BTreeMap<String, Vec<String>>| -> Vec<String> {
+        map.get(&spec.id)
+            .into_iter()
+            .flatten()
+            .filter(|id| !proven.contains_key(id.as_str()))
+            .cloned()
+            .collect()
+    };
+    let missing_children = missing(&graph.children_by_parent);
+    let unverified_dependencies = missing(&graph.prod_deps_by_id);
     if spec.kind == "domain" {
         if spec.verification.is_none()
             && !has_defined_descendant(&spec.id, spec_by_id, &graph.children_by_parent, proven)
@@ -1545,13 +1319,14 @@ fn derive_node_base_truth(
     if spec.verification.is_none() {
         return FeatureTruth::Undefined {};
     }
-    let baseline_failure = baseline_result(spec, ctx).and_then(Result::err);
-    let baseline_failure = baseline_failure.filter(|_| !own_verified.contains_key(&spec.id));
+    let own = own_verified.contains_key(&spec.id);
+    let baseline_failure = baseline_result(spec, ctx)
+        .and_then(Result::err)
+        .filter(|_| !own);
     let task_rejection = match_rejected_task_reason(spec, ctx);
     let rejected = task_rejection
         .clone()
         .or_else(|| ctx.verification_error.clone());
-    let own = own_verified.contains_key(&spec.id);
     let cause = if baseline_failure.is_some() {
         EvidenceGap::VerificationFailed
     } else if own {
@@ -1590,20 +1365,6 @@ fn derive_node_base_truth(
     unproven(reason, cause, missing_children, unverified_dependencies)
 }
 
-fn spec_matches_task(
-    spec: &Spec,
-    prod_files: &BTreeSet<&str>,
-    objective: Option<u32>,
-    touched_files: &BTreeSet<String>,
-) -> bool {
-    let objective_matches = objective.is_some_and(|obj| spec.objectives.contains(&obj));
-    let file_matches = !prod_files.is_empty()
-        && touched_files
-            .iter()
-            .any(|touched| prod_files.contains(touched.as_str()));
-    objective_matches || file_matches
-}
-
 pub(super) fn short_commit(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
@@ -1615,38 +1376,32 @@ fn unverified_live_drift_reason(
 ) -> Option<String> {
     let prod_files = spec_prod_files(spec);
     let baseline_matches = ctx.mission_baseline.as_deref() == Some(anchor_head);
+    let on_anchor = |obj, files: &BTreeSet<String>, commit: Option<&str>| {
+        spec_matches_task(spec, &prod_files, obj, files)
+            && (commit == Some(anchor_head) || baseline_matches)
+    };
+    let short = short_commit(anchor_head);
     if let Some(rej) = ctx
         .rejected_tasks
         .iter()
-        .filter(|entry| {
-            spec_matches_task(spec, &prod_files, entry.objective, &entry.touched_files_set)
-                && (entry.commit.as_deref() == Some(anchor_head) || baseline_matches)
-        })
-        .max_by_key(|entry| entry.task_id)
+        .filter(|e| on_anchor(e.objective, &e.touched_files_set, e.commit.as_deref()))
+        .max_by_key(|e| e.task_id)
     {
         return Some(format!(
-            "rejected task #{} on deploy anchor {}: {}",
-            rej.task_id,
-            short_commit(anchor_head),
-            rej.reason
+            "rejected task #{} on deploy anchor {short}: {}",
+            rej.task_id, rej.reason
         ));
     }
-    if let Some(landed) = ctx
-        .unverified_landed_tasks
+    ctx.unverified_landed_tasks
         .iter()
-        .filter(|entry| {
-            spec_matches_task(spec, &prod_files, entry.objective, &entry.touched_files_set)
-                && (entry.commit.as_deref() == Some(anchor_head) || baseline_matches)
+        .filter(|e| on_anchor(e.objective, &e.touched_files_set, e.commit.as_deref()))
+        .max_by_key(|e| e.task_id)
+        .map(|landed| {
+            format!(
+                "landed task #{} on deploy anchor {short} lacks cryptographic chain proof",
+                landed.task_id
+            )
         })
-        .max_by_key(|entry| entry.task_id)
-    {
-        return Some(format!(
-            "landed task #{} on deploy anchor {} lacks cryptographic chain proof",
-            landed.task_id,
-            short_commit(anchor_head)
-        ));
-    }
-    None
 }
 
 fn reconcile_with_live_anchor(
@@ -1657,10 +1412,6 @@ fn reconcile_with_live_anchor(
 ) -> FeatureTruth {
     match base_truth {
         FeatureTruth::Verified { commit, proof_hash } => match anchor_info {
-            // Live requires the anchor's exact commit or a verified chain
-            // that ends at it: a deploy record alone never proves a feature.
-            // A rollback anchor is older than the chain, so its head cannot
-            // match a newer verified head and nothing is promoted by it.
             Some(anchor)
                 if anchor.head == commit
                     || (ctx.verified_chain_head.as_deref() == Some(anchor.head.as_str())
@@ -1688,10 +1439,6 @@ fn reconcile_with_live_anchor(
     }
 }
 
-/// Derive closed-ADT [`FeatureTruth`] for every node via bottom-up least-fixed-point
-/// induction over `parent` containment and `ProductionOnly` `depends_on` edges, then
-/// reconcile against `live_anchor` and attach `"single_truth"` and `"release_evidence"`
-/// to each feature row.
 pub(super) fn attach_single_truth(
     specs: &[Spec],
     live_anchor: Option<&Value>,
@@ -1701,7 +1448,7 @@ pub(super) fn attach_single_truth(
     let graph = build_single_truth_graph(specs);
     let spec_by_id: BTreeMap<&str, &Spec> = specs.iter().map(|s| (s.id.as_str(), s)).collect();
     let anchor_info = parse_live_anchor(live_anchor);
-    let anchor_head = anchor_info.as_ref().map(|anchor| anchor.head.as_str());
+    let anchor_head = anchor_info.as_ref().map(|a| a.head.as_str());
     let eval_now_ms = if ctx.evaluated_at_ms > 0 {
         ctx.evaluated_at_ms
     } else {
@@ -1714,8 +1461,6 @@ pub(super) fn attach_single_truth(
         anchor_info.as_ref(),
         eval_now_ms,
     );
-    // A baseline at the target binds it; one carried forward from an older
-    // commit yields to the landings after it.
     let direct = ctx.baseline.as_ref().is_some_and(|b| {
         let at = Some(b.statement.commit.as_str());
         anchor_head == at || ctx.mission_baseline.as_deref() == at
@@ -1727,14 +1472,12 @@ pub(super) fn attach_single_truth(
                 return None;
             }
             let task = || {
-                match_verified_for_spec(spec, &ctx.verified_tasks).map(|proof| OwnProof {
-                    commit: proof.commit.clone(),
-                    proof_hash: proof.proof_hash.clone(),
+                match_verified_for_spec(spec, &ctx.verified_tasks).map(|p| OwnProof {
+                    commit: p.commit.clone(),
+                    proof_hash: p.proof_hash.clone(),
                     source: ProofSource::VerifiedTaskChain,
                 })
             };
-            // A direct baseline that ran this check and failed (or ran another
-            // check) fails closed: an older task proof never masks it.
             let own = match (direct, baseline_result(spec, ctx)) {
                 (true, Some(result)) => result.ok(),
                 (true, None) => task(),
@@ -1744,18 +1487,16 @@ pub(super) fn attach_single_truth(
         })
         .collect();
     let proven = solve_least_fixed_point(specs, &graph, &own_verified);
-
     let mut summary = SingleTruthSummary {
         runtime: summarize_runtime(specs, &runtime_verdicts),
         ..SingleTruthSummary::default()
     };
-    let mut verified_hashes: Vec<(String, String)> = Vec::new();
+    let mut verified_hashes = Vec::new();
     let fallback_unknown = super::runtime_obs::FeatureRuntimeVerdict::Unknown { expired: None };
     for (spec, row) in specs.iter().zip(features.iter_mut()) {
         let base_truth =
             derive_node_base_truth(spec, ctx, &own_verified, &proven, &spec_by_id, &graph);
         let final_truth = reconcile_with_live_anchor(spec, base_truth, ctx, anchor_info.as_ref());
-
         match &final_truth {
             FeatureTruth::Undefined {} => summary.undefined += 1,
             FeatureTruth::Unproven { .. } => summary.unproven += 1,
@@ -1787,7 +1528,6 @@ pub(super) fn attach_single_truth(
             );
         }
     }
-
     if !specs.is_empty()
         && summary.undefined == 0
         && summary.unproven == 0
@@ -1795,12 +1535,9 @@ pub(super) fn attach_single_truth(
     {
         summary.root_proof_hash = compute_single_truth_mission_root_hash(&verified_hashes);
     }
-
     summary
 }
 
-/// Merge closed-ADT `single_truth_counts` and `single_truth_root_proof_hash`
-/// into the mission's `graph` JSON object.
 pub(super) fn merge_single_truth_into_graph(
     mut graph: Value,
     summary: &SingleTruthSummary,
@@ -1808,13 +1545,7 @@ pub(super) fn merge_single_truth_into_graph(
     if let Some(obj) = graph.as_object_mut() {
         obj.insert(
             "single_truth_counts".to_string(),
-            json!({
-                "undefined": summary.undefined,
-                "unproven": summary.unproven,
-                "verified": summary.verified,
-                "live": summary.live,
-                "unverified_live_drift": summary.unverified_live_drift,
-            }),
+            json!({"undefined": summary.undefined, "unproven": summary.unproven, "verified": summary.verified, "live": summary.live, "unverified_live_drift": summary.unverified_live_drift}),
         );
         obj.insert(
             "single_truth_root_proof_hash".to_string(),
@@ -1839,21 +1570,10 @@ mod tests {
 
     #[test]
     fn proof_cache_key_differs_when_persisted_chain_digest_changes() {
-        let task = json!({
-            "id": 42,
-            "chain": {
-                "contract_digest": "sha256:aaaa",
-                "handoff_digest": "sha256:bbbb",
-                "verifier_digest": "sha256:cccc",
-                "gate_verdict": "accepted"
-            }
-        });
+        let task = json!({"id": 42, "chain": {"contract_digest": "sha256:aaaa", "handoff_digest": "sha256:bbbb", "verifier_digest": "sha256:cccc", "gate_verdict": "accepted"}});
         let key_none = build_proof_cache_key(&task, "tp", None, None).expect("key none");
-        let key_v1 = build_proof_cache_key(&task, "tp", None, Some("sha256:1111".to_string()))
-            .expect("key v1");
-        let key_v2 = build_proof_cache_key(&task, "tp", None, Some("sha256:2222".to_string()))
-            .expect("key v2");
-
+        let key_v1 = build_proof_cache_key(&task, "tp", None, Some("sha256:1111".into())).unwrap();
+        let key_v2 = build_proof_cache_key(&task, "tp", None, Some("sha256:2222".into())).unwrap();
         assert_ne!(key_none, key_v1);
         assert_ne!(key_v1, key_v2);
 
@@ -1862,40 +1582,30 @@ mod tests {
         let verified = CachedTaskOutcome::Verified {
             changed_files_set: BTreeSet::new(),
             commit: "a".repeat(40),
-            proof_hash: "sha256:proof".to_string(),
+            proof_hash: "sha256:proof".into(),
         };
-
-        verify_task_with_cache(&cache, Some(key_v1.clone()), || {
-            calls.set(calls.get() + 1);
-            Ok(verified.clone())
-        })
-        .expect("v1 first");
-        verify_task_with_cache(&cache, Some(key_v1), || {
-            calls.set(calls.get() + 1);
-            Ok(verified.clone())
-        })
-        .expect("v1 hit");
-        assert_eq!(calls.get(), 1);
-
-        verify_task_with_cache(&cache, Some(key_v2), || {
-            calls.set(calls.get() + 1);
-            Ok(CachedTaskOutcome::Rejected {
-                reason: "tampered bundle".to_string(),
+        let run = |k, out: CachedTaskOutcome| {
+            verify_task_with_cache(&cache, Some(k), || {
+                calls.set(calls.get() + 1);
+                Ok(out)
             })
-        })
-        .expect("v2 invalidates cache");
+            .unwrap()
+        };
+        run(key_v1.clone(), verified.clone());
+        run(key_v1, verified);
+        assert_eq!(calls.get(), 1);
+        run(
+            key_v2,
+            CachedTaskOutcome::Rejected {
+                reason: "tampered bundle".into(),
+            },
+        );
         assert_eq!(calls.get(), 2);
 
-        let fp_orig =
-            persisted_bundle_cache_digest("sha256:d1", &json!({"links": [{"sig": "ok"}]}))
-                .expect("fp orig");
-        let fp_digest_changed =
-            persisted_bundle_cache_digest("sha256:d2", &json!({"links": [{"sig": "ok"}]}))
-                .expect("fp digest changed");
-        let fp_tampered_bundle =
-            persisted_bundle_cache_digest("sha256:d1", &json!({"links": [{"sig": "bad"}]}))
-                .expect("fp tampered bundle");
-        assert_ne!(fp_orig, fp_digest_changed);
-        assert_ne!(fp_orig, fp_tampered_bundle);
+        let fp =
+            |d, sig| persisted_bundle_cache_digest(d, &json!({"links": [{"sig": sig}]})).unwrap();
+        let orig = fp("sha256:d1", "ok");
+        assert_ne!(orig, fp("sha256:d2", "ok"));
+        assert_ne!(orig, fp("sha256:d1", "bad"));
     }
 }

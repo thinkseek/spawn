@@ -1,5 +1,3 @@
-//! Read-only subscription & runtime capacity tests (`serve/subscriptions.rs`).
-
 use super::super::support_tests::{exchange, post};
 use super::*;
 use serde_json::json;
@@ -22,8 +20,31 @@ fn sample_account(account_id: &str, pool_id: Option<&str>, status: &str) -> Budg
     }
 }
 
-fn unavailable_keep() -> KeepRead {
-    KeepRead::Unavailable("no agent in tests".to_string())
+fn keep_state(last_contact_ms: Option<i64>, held: Vec<KeepHeld>) -> KeepRead {
+    KeepRead::State {
+        state: KeepState {
+            node: "n252".to_string(),
+            mode: "connected".to_string(),
+            last_contact: None,
+            held,
+        },
+        last_contact_ms,
+    }
+}
+
+fn held_claude(id: &str, session: &str, issued: &str, expires: &str) -> KeepHeld {
+    KeepHeld {
+        lease: KeepLease {
+            lease_id: id.to_string(),
+            entry_id: "claude-main".to_string(),
+            kind: "claude_cli".to_string(),
+            route: "claude".to_string(),
+            node: "n252".to_string(),
+            session: Some(session.to_string()),
+            issued_at: Some(issued.to_string()),
+            expires_at: Some(expires.to_string()),
+        },
+    }
 }
 
 #[test]
@@ -37,68 +58,44 @@ fn a_masked_account_keeps_no_raw_identifier() {
 #[test]
 fn keep_clock_skew_makes_the_source_unavailable() {
     let now = 1_000_000_000;
-    let keep = KeepRead::State {
-        state: KeepState {
-            node: "n252".to_string(),
-            mode: "connected".to_string(),
-            last_contact: None,
-            held: Vec::new(),
-        },
-        last_contact_ms: Some(now - KEEP_STALE_MS - 1),
-    };
-    let source = keep_source(&keep, now, &[]);
+    let source = keep_source(
+        &keep_state(Some(now - KEEP_STALE_MS - 1), Vec::new()),
+        now,
+        &[],
+    );
     assert_eq!(source["available"], false);
     assert_eq!(source["stale"], true);
     assert_eq!(source["clock_skew_ms"], KEEP_STALE_MS + 1);
-    let future = KeepRead::State {
-        state: KeepState {
-            node: "n252".to_string(),
-            mode: "connected".to_string(),
-            last_contact: None,
-            held: Vec::new(),
-        },
-        last_contact_ms: Some(now + KEEP_STALE_MS + 1),
-    };
-    assert_eq!(keep_source(&future, now, &[])["stale"], true);
+    assert_eq!(
+        keep_source(
+            &keep_state(Some(now + KEEP_STALE_MS + 1), Vec::new()),
+            now,
+            &[]
+        )["stale"],
+        true
+    );
 }
 
 #[test]
 fn a_shared_pool_is_counted_once() {
     let now = 1_000_000;
-    let keep = KeepRead::State {
-        state: KeepState {
-            node: "n252".to_string(),
-            mode: "connected".to_string(),
-            last_contact: None,
-            held: vec![
-                KeepHeld {
-                    lease: KeepLease {
-                        lease_id: "kl_1".to_string(),
-                        entry_id: "claude-main".to_string(),
-                        kind: "claude_cli".to_string(),
-                        route: "claude".to_string(),
-                        node: "n252".to_string(),
-                        session: Some("session_1".to_string()),
-                        issued_at: Some("1970-01-01T00:16:30Z".to_string()),
-                        expires_at: Some("1970-01-01T00:33:20Z".to_string()),
-                    },
-                },
-                KeepHeld {
-                    lease: KeepLease {
-                        lease_id: "kl_2".to_string(),
-                        entry_id: "claude-main".to_string(),
-                        kind: "claude_cli".to_string(),
-                        route: "claude".to_string(),
-                        node: "n252".to_string(),
-                        session: Some("session_2".to_string()),
-                        issued_at: Some("1970-01-01T00:16:35Z".to_string()),
-                        expires_at: Some("1970-01-01T00:33:25Z".to_string()),
-                    },
-                },
-            ],
-        },
-        last_contact_ms: Some(now),
-    };
+    let keep = keep_state(
+        Some(now),
+        vec![
+            held_claude(
+                "kl_1",
+                "session_1",
+                "1970-01-01T00:16:30Z",
+                "1970-01-01T00:33:20Z",
+            ),
+            held_claude(
+                "kl_2",
+                "session_2",
+                "1970-01-01T00:16:35Z",
+                "1970-01-01T00:33:25Z",
+            ),
+        ],
+    );
     let accounts = vec![
         sample_account("acct-1", Some("anthropic:keep:claude-main"), "active"),
         sample_account("acct-2", Some("anthropic:keep:claude-main"), "active"),
@@ -111,16 +108,24 @@ fn a_shared_pool_is_counted_once() {
     assert_eq!(pools[0]["source"], "keep+budget");
     assert_eq!(pools[0]["leases_in_use"], 2);
     assert_eq!(pools[0]["accounts"].as_array().map(Vec::len), Some(2));
-    assert_eq!(answer["counts"]["pools"], 1);
-    assert_eq!(answer["counts"]["available_pools"], 1);
-    assert_eq!(answer["counts"]["leases_in_use"], 2);
+    assert_eq!(
+        (
+            &answer["counts"]["pools"],
+            &answer["counts"]["available_pools"],
+            &answer["counts"]["leases_in_use"]
+        ),
+        (&json!(1), &json!(1), &json!(2))
+    );
 }
 
 #[test]
 fn the_answer_holds_no_credential_shaped_field() {
-    let now = 1_000_000;
-    let accounts = vec![sample_account("alice@example.com", None, "active")];
-    let answer = view(&unavailable_keep(), &accounts, &[], now);
+    let answer = view(
+        &KeepRead::Unavailable("no agent in tests".to_string()),
+        &[sample_account("alice@example.com", None, "active")],
+        &[],
+        1_000_000,
+    );
     let text = answer.to_string();
     for forbidden in [
         "\"api_key\":",
@@ -133,11 +138,10 @@ fn the_answer_holds_no_credential_shaped_field() {
     ] {
         assert!(
             !text.to_ascii_lowercase().contains(forbidden),
-            "{forbidden} must not appear: {text}"
+            "{forbidden} in {text}"
         );
     }
-    assert!(text.contains("a***@example.com"));
-    assert!(!text.contains("alice@example.com"));
+    assert!(text.contains("a***@example.com") && !text.contains("alice@example.com"));
 }
 
 #[test]
@@ -165,26 +169,19 @@ fn keep_state_parses_leases_and_times() {
 
 #[test]
 fn rfc3339_reads_offsets_and_rejects_other_shapes() {
-    assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
-    assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:01.5Z"), Some(1_500));
-    assert_eq!(
-        parse_rfc3339_ms("2026-12-13T01:54:22.941577214Z"),
-        Some(1_797_126_862_941)
-    );
-    assert_eq!(
-        parse_rfc3339_ms("2026-12-13T02:54:22.941+01:00"),
-        Some(1_797_126_862_941)
-    );
-    assert_eq!(
-        parse_rfc3339_ms("2024-02-29T23:59:59Z"),
-        Some(1_709_251_199_000)
-    );
-    assert_eq!(parse_rfc3339_ms("2024-13-01T00:00:00Z"), None);
-    assert_eq!(parse_rfc3339_ms("not a time"), None);
+    for (raw, want) in [
+        ("1970-01-01T00:00:00Z", Some(0)),
+        ("1970-01-01T00:00:01.5Z", Some(1_500)),
+        ("2026-12-13T01:54:22.941577214Z", Some(1_797_126_862_941)),
+        ("2026-12-13T02:54:22.941+01:00", Some(1_797_126_862_941)),
+        ("2024-02-29T23:59:59Z", Some(1_709_251_199_000)),
+        ("2024-13-01T00:00:00Z", None),
+        ("not a time", None),
+    ] {
+        assert_eq!(parse_rfc3339_ms(raw), want, "{raw}");
+    }
 }
 
-/// `GET /api/subscriptions` is strictly read-only runtime truth; `POST` on it
-/// is 405 and the retired fake CRUD write routes return 404.
 #[test]
 fn the_subscription_routes_answer_and_hold_no_credential() {
     let headers = "Host: 127.0.0.1:PORT\r\nAuthorization: Bearer secret\r\n";
@@ -197,24 +194,27 @@ fn the_subscription_routes_answer_and_hold_no_credential() {
     assert_eq!(read.status, 200, "{:?}", read.body);
     assert_eq!(read.body["read_only"], json!(true));
     assert!(read.body["keep"].is_object());
-    assert!(read.body["accounts"].is_array());
-    assert!(read.body["pools"].is_array());
-    assert!(read.body["presets"].is_array());
+    for key in ["accounts", "pools", "presets"] {
+        assert!(read.body[key].is_array(), "{key}");
+    }
     let text = read.body.to_string();
     for forbidden in ["\"secret\":", "\"token\":", "\"credential\":"] {
         assert!(!text.contains(forbidden), "{forbidden} in {text}");
     }
 
-    let post_self = post(
-        Some("secret"),
-        "",
-        None,
-        "/api/subscriptions",
-        &format!("{headers}Content-Type: application/json\r\n"),
-        "{}",
+    let post_hdrs = format!("{headers}Content-Type: application/json\r\n");
+    assert_eq!(
+        post(
+            Some("secret"),
+            "",
+            None,
+            "/api/subscriptions",
+            &post_hdrs,
+            "{}"
+        )
+        .status,
+        405
     );
-    assert_eq!(post_self.status, 405, "{:?}", post_self.body);
-
     for removed in [
         "/api/subscriptions/discover",
         "/api/subscriptions/connect",
@@ -222,14 +222,7 @@ fn the_subscription_routes_answer_and_hold_no_credential() {
         "/api/subscriptions/nope/reauth",
         "/api/subscriptions/nope/revoke",
     ] {
-        let resp = post(
-            Some("secret"),
-            "",
-            None,
-            removed,
-            &format!("{headers}Content-Type: application/json\r\n"),
-            "{}",
-        );
+        let resp = post(Some("secret"), "", None, removed, &post_hdrs, "{}");
         assert_eq!(resp.status, 404, "{removed}: {:?}", resp.body);
     }
 }

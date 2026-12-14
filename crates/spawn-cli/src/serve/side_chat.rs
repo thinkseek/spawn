@@ -1,37 +1,20 @@
-//! `POST /api/sessions/<id>/side-chat`: a read-only side question about a
-//! session (#618).
-//!
-//! The page sends a short, already-condensed context snapshot of the
-//! session's timeline, the side chat's earlier turns and the new question;
-//! the answer comes from the small-model endpoint `spawn serve` already
-//! uses for feature-map translation (`config::feature_translate_llm_config`).
-//!
-//! Isolation is structural: the handler is given no database handle, no
-//! command queue and no session writer, so a side chat cannot append to
-//! `spawn_events`, steer, interrupt or wake the session it asks about. The
-//! context and turns are credential-redacted before they leave the host,
-//! and at most [`MAX_IN_FLIGHT`] asks hold a request worker at once.
+//! `POST /api/sessions/<id>/side-chat`: read-only side question about a session (#618).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tiny_http::{Method, Request};
+use tiny_http::Request;
 
 use super::small_model::{llm_text, post_via_curl, redact_credentials};
-use super::{AuthPrincipal, BAD_REQUEST, Shared, json_response, not_allowed, write_body};
+use super::{AuthPrincipal, BAD_REQUEST, Shared, respond_post, write_body};
 use crate::config::{
     FeatureTranslateLlmConfig, FeatureTranslateProtocol, feature_translate_llm_config,
 };
 
-/// Longest question, in UTF-8 bytes.
 pub(super) const MAX_QUESTION: usize = 2_000;
-/// Longest context snapshot, in UTF-8 bytes.
 pub(super) const MAX_CONTEXT: usize = 8_000;
-/// Most earlier turns carried along (the page keeps the newest).
 pub(super) const MAX_TURNS: usize = 4;
-/// Side chats answered at once; one more is refused with 429 so the fixed
-/// request workers are never all waiting on the model.
 const MAX_IN_FLIGHT: usize = 2;
 
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -45,7 +28,6 @@ struct SideChatBody {
     turns: Vec<SideChatTurn>,
 }
 
-/// One earlier question and the answer it got.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SideChatTurn {
@@ -53,7 +35,6 @@ pub(super) struct SideChatTurn {
     pub(super) answer: String,
 }
 
-/// A checked, redacted side question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SideChatAsk {
     pub(super) session_id: String,
@@ -62,7 +43,6 @@ pub(super) struct SideChatAsk {
     pub(super) turns: Vec<SideChatTurn>,
 }
 
-/// The body as a side question, or `(400, why)`.
 pub(super) fn parse_ask(session_id: &str, raw: &[u8]) -> Result<SideChatAsk, (u16, String)> {
     let bad = |why: String| (400, format!("{BAD_REQUEST}{why}"));
     let body: SideChatBody = serde_json::from_slice(raw)
@@ -100,16 +80,14 @@ nothing you say reaches the session. Answer only from the context snapshot and t
 side-chat turns; say so plainly when they do not hold the answer. Be brief and concrete; reply \
 in the language of the question.";
 
-/// The chat-completion request for `ask`, in `config`'s protocol.
 pub(super) fn request_body(config: &FeatureTranslateLlmConfig, ask: &SideChatAsk) -> Value {
-    let mut messages = vec![json!({
-        "role": "user",
-        "content": format!(
-            "Session {} — context snapshot (read-only):\n{}",
-            ask.session_id, ask.context
-        ),
-    })];
-    messages.push(json!({ "role": "assistant", "content": "Understood." }));
+    let mut messages = vec![
+        json!({
+            "role": "user",
+            "content": format!("Session {} — context snapshot (read-only):\n{}", ask.session_id, ask.context),
+        }),
+        json!({ "role": "assistant", "content": "Understood." }),
+    ];
     for turn in &ask.turns {
         messages.push(json!({ "role": "user", "content": turn.question }));
         messages.push(json!({ "role": "assistant", "content": turn.answer }));
@@ -130,7 +108,6 @@ pub(super) fn request_body(config: &FeatureTranslateLlmConfig, ask: &SideChatAsk
     }
 }
 
-/// Releases its in-flight slot when dropped.
 struct Slot;
 
 impl Slot {
@@ -150,25 +127,15 @@ impl Drop for Slot {
     }
 }
 
-/// `POST /api/sessions/<id>/side-chat`.
 pub(super) fn respond(
-    mut request: Request,
+    request: Request,
     session_id: &str,
     access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
-    if *request.method() != Method::Post {
-        return request
-            .respond(not_allowed("POST"))
-            .map_err(|error| error.to_string());
-    }
-    let (status, body) = match answered(&mut request, session_id, access, shared) {
-        Ok(answer) => (200, json!({ "answer": answer })),
-        Err((status, error)) => (status, json!({ "error": error })),
-    };
-    request
-        .respond(json_response(status, &body))
-        .map_err(|error| error.to_string())
+    respond_post(request, |req| {
+        answered(req, session_id, access, shared).map(|answer| (200, json!({ "answer": answer })))
+    })
 }
 
 fn answered(

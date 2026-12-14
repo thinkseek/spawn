@@ -1,46 +1,20 @@
 //! Host pressure episodes for `GET /api/hardware` (issue #621).
-//!
-//! The `hardware-sampler` thread, the only observer, advances
-//! [`PressureEpisodes`] on each 60-second tick using a closed per-kind state
-//! machine (`Pending` -> `Open`) with sustain debouncing and hysteresis:
-//!
-//! - `cpu`: opens after 3 consecutive ticks `>= 95%` (with `severe_since_ms`
-//!   backdated to the first severe tick), stays open while `>= 85%`, and never
-//!   alerts on a single-sample burst.
-//! - `memory`: opens immediately on `>= 95%` (and pre-tick `GET` emits
-//!   `severe_since_ms: null`), opens after 2 consecutive ticks in `90%..95%`,
-//!   and stays open while `>= 85%`.
-//! - `disk`: opens immediately when any writable non-memory disk is `>= 95%`
-//!   (and pre-tick `GET` emits `severe_since_ms: null`), and stays open while
-//!   any qualifying disk is `>= 92%`.
 
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 use spawn_postgres::{NodeDisk, NodeDiskRole};
 
-/// Memory used share for immediate emergency onset (1 tick, and pre-tick GET).
 const EMERGENCY_MEM_USED_PCT: f64 = 95.0;
-/// Memory used share for sustained severe onset (2 consecutive ticks).
 const SEVERE_MEM_USED_PCT: f64 = 90.0;
-/// Memory used share hysteresis floor while an episode is already open.
 const CLEAR_MEM_USED_PCT: f64 = 85.0;
 const MEM_SUSTAIN_TICKS: u8 = 2;
-
-/// CPU share (busy share, or 1m load over cores) for sustained severe onset
-/// (3 consecutive ticks).
 const SEVERE_CPU_PCT: f64 = 95.0;
-/// CPU share hysteresis floor while an episode is already open.
 const CLEAR_CPU_PCT: f64 = 85.0;
 const CPU_SUSTAIN_TICKS: u8 = 3;
-
-/// A writable physical disk's used share for immediate severe onset.
 const SEVERE_DISK_USED_PCT: u8 = 95;
-/// Writable physical disk hysteresis floor while an episode is already open.
 const CLEAR_DISK_USED_PCT: u8 = 92;
 
-/// A dimension a node can be under severe pressure on. Closed: a kind no
-/// node reading measures has no variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum PressureKind {
@@ -51,7 +25,6 @@ pub(super) enum PressureKind {
 
 const ALL_KINDS: [PressureKind; 3] = [PressureKind::Memory, PressureKind::Cpu, PressureKind::Disk];
 
-/// A node's live telemetry reading evaluated for host pressure.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PressureReading<'a> {
     pub(super) cpu_pct: Option<f64>,
@@ -59,15 +32,12 @@ pub(super) struct PressureReading<'a> {
     pub(super) disks: &'a [NodeDisk],
 }
 
-/// One severe kind as a hardware card shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct PressureEntry {
     pub(super) kind: PressureKind,
-    /// When the sampler first saw this episode; `None` before any tick has.
     pub(super) severe_since_ms: Option<i64>,
 }
 
-/// Closed per-`(node, kind)` episode lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EpisodeState {
     Pending { first_seen_ms: i64, ticks: u8 },
@@ -90,18 +60,6 @@ fn stays_open(kind: PressureKind, reading: &PressureReading<'_>) -> bool {
             .is_some_and(|pct| pct >= CLEAR_MEM_USED_PCT),
         PressureKind::Disk => {
             max_writable_disk_used_pct(reading.disks).is_some_and(|pct| pct >= CLEAR_DISK_USED_PCT)
-        }
-    }
-}
-
-fn is_immediate_emergency(kind: PressureKind, reading: &PressureReading<'_>) -> bool {
-    match kind {
-        PressureKind::Cpu => false,
-        PressureKind::Memory => reading
-            .mem_used_pct
-            .is_some_and(|pct| pct >= EMERGENCY_MEM_USED_PCT),
-        PressureKind::Disk => {
-            max_writable_disk_used_pct(reading.disks).is_some_and(|pct| pct >= SEVERE_DISK_USED_PCT)
         }
     }
 }
@@ -143,40 +101,37 @@ fn next_episode_state(
         }) => {
             let required = required_onset_ticks(kind, reading)?;
             let next_ticks = ticks.saturating_add(1);
-            if next_ticks >= required || required == 1 {
-                Some(EpisodeState::Open {
+            Some(if next_ticks >= required || required == 1 {
+                EpisodeState::Open {
                     since_ms: first_seen_ms,
-                })
+                }
             } else {
-                Some(EpisodeState::Pending {
+                EpisodeState::Pending {
                     first_seen_ms,
                     ticks: next_ticks,
-                })
-            }
+                }
+            })
         }
         None => {
             let required = required_onset_ticks(kind, reading)?;
-            if required <= 1 {
-                Some(EpisodeState::Open { since_ms: now_ms })
+            Some(if required <= 1 {
+                EpisodeState::Open { since_ms: now_ms }
             } else {
-                Some(EpisodeState::Pending {
+                EpisodeState::Pending {
                     first_seen_ms: now_ms,
                     ticks: 1,
-                })
-            }
+                }
+            })
         }
     }
 }
 
-/// Active and pending pressure episodes keyed by `(node, kind)`.
 #[derive(Debug, Default)]
 pub(super) struct PressureEpisodes {
     states: BTreeMap<(String, PressureKind), EpisodeState>,
 }
 
 impl PressureEpisodes {
-    /// One sampler tick: advance each observed node's pressure states;
-    /// episodes of any node not observed on this tick close.
     pub(super) fn advance<'a>(
         &mut self,
         observed: impl IntoIterator<Item = (&'a str, PressureReading<'a>)>,
@@ -186,8 +141,9 @@ impl PressureEpisodes {
         for (node, reading) in observed {
             for kind in ALL_KINDS {
                 let key = (node.to_string(), kind);
-                let prev = self.states.get(&key).copied();
-                if let Some(state) = next_episode_state(prev, kind, &reading, now_ms) {
+                if let Some(state) =
+                    next_episode_state(self.states.get(&key).copied(), kind, &reading, now_ms)
+                {
                     next.insert(key, state);
                 }
             }
@@ -195,7 +151,6 @@ impl PressureEpisodes {
         self.states = next;
     }
 
-    /// What a card shows for its current pressure reading.
     pub(super) fn entries(&self, node: &str, reading: &PressureReading<'_>) -> Vec<PressureEntry> {
         ALL_KINDS
             .into_iter()
@@ -209,7 +164,7 @@ impl PressureEpisodes {
                         severe_since_ms: Some(*since_ms),
                     });
                 }
-                is_immediate_emergency(kind, reading).then_some(PressureEntry {
+                (required_onset_ticks(kind, reading) == Some(1)).then_some(PressureEntry {
                     kind,
                     severe_since_ms: None,
                 })

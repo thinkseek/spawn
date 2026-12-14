@@ -4,7 +4,7 @@
 use serde_json::json;
 
 use super::ControlPlaneFallback;
-use super::answer::{build, build_with_fallback, read_map};
+use super::answer::{MapOptions, build, build_with_fallback, read_map};
 use super::graph::graph_summary;
 use super::mapping::{parse_mapping, parse_mapping_declared};
 use super::model::Native;

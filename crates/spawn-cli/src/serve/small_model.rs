@@ -1,8 +1,4 @@
-//! The small-model endpoint `spawn serve` talks to (configured by
-//! `config::feature_translate_llm_config`): one POST through `curl` with the
-//! key kept in a 0600 header file, the reply text of an OpenAI- or
-//! Anthropic-shaped envelope, and credential redaction. Shared by
-//! feature-map translation and the read-only Side Chat.
+//! Small-model HTTP POST helper (`curl`) and credential redaction for feature-map and Side Chat.
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -19,8 +15,6 @@ use crate::config::{FeatureTranslateLlmConfig, FeatureTranslateProtocol};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// The model's reply text from a chat completion envelope (OpenAI
-/// `choices[0].message.content`, or Anthropic's joined `text` blocks).
 pub(super) fn llm_text(
     protocol: FeatureTranslateProtocol,
     raw_json: &str,
@@ -60,7 +54,6 @@ pub(super) fn post_via_curl(
             let _ = fs::remove_file(&self.0);
         }
     }
-
     let cfg_path = std::env::temp_dir().join(format!(
         "spawn-small-model-{}-{}.curl",
         std::process::id(),
@@ -68,7 +61,7 @@ pub(super) fn post_via_curl(
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     ));
-    let mut cfg_contents = String::from(
+    let mut cfg = String::from(
         "header = \"Content-Type: application/json\"\nheader = \"Accept: application/json\"\nheader = \"Expect:\"\n",
     );
     if let Some(secret) = config.api_key.as_ref() {
@@ -76,33 +69,26 @@ pub(super) fn post_via_curl(
             .expose_secret()
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
-        match config.protocol {
-            FeatureTranslateProtocol::OpenAiChat => {
-                let _ = writeln!(cfg_contents, "header = \"Authorization: Bearer {escaped}\"");
-            }
-            FeatureTranslateProtocol::AnthropicMessages => {
-                let _ = writeln!(cfg_contents, "header = \"x-api-key: {escaped}\"");
-            }
-        }
+        let auth = match config.protocol {
+            FeatureTranslateProtocol::OpenAiChat => format!("Authorization: Bearer {escaped}"),
+            FeatureTranslateProtocol::AnthropicMessages => format!("x-api-key: {escaped}"),
+        };
+        let _ = writeln!(cfg, "header = \"{auth}\"");
     }
     if config.protocol == FeatureTranslateProtocol::AnthropicMessages {
-        cfg_contents.push_str("header = \"anthropic-version: 2023-06-01\"\n");
+        cfg.push_str("header = \"anthropic-version: 2023-06-01\"\n");
     }
-
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        opts.mode(0o600);
-    }
+    opts.mode(0o600);
     let mut file = opts
         .open(&cfg_path)
         .map_err(|e| format!("create curl header config: {e}"))?;
     let _guard = TempConfigGuard(cfg_path.clone());
-    file.write_all(cfg_contents.as_bytes())
+    file.write_all(cfg.as_bytes())
         .map_err(|e| format!("write curl header config: {e}"))?;
     drop(file);
-
     let mut child = Command::new("curl")
         .args([
             "--silent",
@@ -123,7 +109,6 @@ pub(super) fn post_via_curl(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn curl: {e}"))?;
-
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(body.as_bytes())
@@ -133,8 +118,11 @@ pub(super) fn post_via_curl(
         .wait_with_output()
         .map_err(|e| format!("wait for curl: {e}"))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("curl exited {}: {}", output.status, stderr.trim()));
+        return Err(format!(
+            "curl exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
     if output.stdout.len() > MAX_RESPONSE_BYTES {
         return Err(format!("HTTP response exceeded {MAX_RESPONSE_BYTES} bytes"));
@@ -142,7 +130,6 @@ pub(super) fn post_via_curl(
     String::from_utf8(output.stdout).map_err(|e| format!("non-UTF8 curl response: {e}"))
 }
 
-/// `text` with URL passwords and `key=`/`token=`/`Bearer ` values masked.
 pub(super) fn redact_credentials(text: &str) -> String {
     let mut scrubbed = crate::alerts::scrub(text);
     for marker in ["key=", "token=", "Bearer "] {

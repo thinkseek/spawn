@@ -1,5 +1,4 @@
-//! One capability's fields as a mapping writes them: ids, tags, files,
-//! relations, and the typed field readers.
+//! Capability field readers and validators (ids, tags, files, relations).
 
 use std::collections::BTreeSet;
 
@@ -7,7 +6,6 @@ use serde_json::{Map, Value};
 
 use super::model::Relation;
 
-/// Allowed values for a relation's `kind` field.
 const RELATION_KINDS: &[&str] = &[
     "depends_on",
     "blocks",
@@ -20,13 +18,53 @@ const RELATION_KINDS: &[&str] = &[
     "contains",
 ];
 
-pub(super) fn validate_feature_id(id: &str, place: &str) -> Result<(), String> {
-    if id.is_empty()
-        || id.len() > 80
-        || !id.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-        })
+fn is_slug(text: &str, max_len: usize) -> bool {
+    !text.is_empty()
+        && text.len() <= max_len
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn optional_array<'a>(
+    object: &'a Map<String, Value>,
+    field: &str,
+    at: &str,
+    max: usize,
+) -> Result<&'a [Value], String> {
+    let Some(value) = object.get(field).filter(|v| !v.is_null()) else {
+        return Ok(&[]);
+    };
+    let list = value
+        .as_array()
+        .ok_or_else(|| format!("{at}.{field} is an array"))?;
+    if list.len() > max {
+        return Err(format!("{at}.{field} has at most {max} entries"));
+    }
+    Ok(list)
+}
+
+fn checked_optional_text(
+    object: &Map<String, Value>,
+    field: &str,
+    place: &str,
+    max_chars: usize,
+) -> Result<Option<String>, String> {
+    let value = optional_text(object, field, place)?
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    if let Some(text) = &value
+        && (text.chars().count() > max_chars || text.chars().any(char::is_control))
     {
+        return Err(format!(
+            "{place}.{field} is at most {max_chars} characters without control characters"
+        ));
+    }
+    Ok(value)
+}
+
+pub(super) fn validate_feature_id(id: &str, place: &str) -> Result<(), String> {
+    if !is_slug(id, 80) {
         return Err(format!(
             "{place} is lowercase letters, digits, - and _ (at most 80), not `{id}`"
         ));
@@ -34,70 +72,42 @@ pub(super) fn validate_feature_id(id: &str, place: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn tags_of(object: &Map<String, Value>, at: &str) -> Result<Vec<String>, String> {
-    let Some(value) = object.get("tags") else {
-        return Ok(Vec::new());
-    };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    let list = value
-        .as_array()
-        .ok_or_else(|| format!("{at}.tags is an array"))?;
-    if list.len() > 50 {
-        return Err(format!("{at}.tags has at most 50 entries"));
-    }
+fn collect_unique_strings(
+    object: &Map<String, Value>,
+    field: &str,
+    at: &str,
+    max: usize,
+    mut parse: impl FnMut(&str, &str) -> Result<String, String>,
+) -> Result<Vec<String>, String> {
+    let list = optional_array(object, field, at, max)?;
     let mut out = Vec::with_capacity(list.len());
     let mut seen = BTreeSet::new();
     for (index, entry) in list.iter().enumerate() {
-        let place = format!("{at}.tags[{index}]");
+        let place = format!("{at}.{field}[{index}]");
         let raw = entry
             .as_str()
             .ok_or_else(|| format!("{place} is a string, not {entry}"))?;
-        let tag = raw.trim();
-        if tag.is_empty()
-            || tag.len() > 40
-            || !tag.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-            })
-        {
-            return Err(format!(
-                "{place} is a lowercase tag (letters, digits, - and _, at most 40), not `{raw}`"
-            ));
-        }
-        if seen.insert(tag.to_string()) {
-            out.push(tag.to_string());
+        let val = parse(raw, &place)?;
+        if seen.insert(val.clone()) {
+            out.push(val);
         }
     }
     Ok(out)
 }
 
+pub(super) fn tags_of(object: &Map<String, Value>, at: &str) -> Result<Vec<String>, String> {
+    collect_unique_strings(object, "tags", at, 50, |raw, place| {
+        let tag = raw.trim();
+        is_slug(tag, 40).then(|| tag.to_string()).ok_or_else(|| {
+            format!(
+                "{place} is a lowercase tag (letters, digits, - and _, at most 40), not `{raw}`"
+            )
+        })
+    })
+}
+
 pub(super) fn files_of(object: &Map<String, Value>, at: &str) -> Result<Vec<String>, String> {
-    let Some(value) = object.get("files") else {
-        return Ok(Vec::new());
-    };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    let list = value
-        .as_array()
-        .ok_or_else(|| format!("{at}.files is an array"))?;
-    if list.len() > 500 {
-        return Err(format!("{at}.files has at most 500 entries"));
-    }
-    let mut out = Vec::with_capacity(list.len());
-    let mut seen = BTreeSet::new();
-    for (index, entry) in list.iter().enumerate() {
-        let place = format!("{at}.files[{index}]");
-        let raw = entry
-            .as_str()
-            .ok_or_else(|| format!("{place} is a string, not {entry}"))?;
-        let normalized = normalize_repo_path(raw, &place)?;
-        if seen.insert(normalized.clone()) {
-            out.push(normalized);
-        }
-    }
-    Ok(out)
+    collect_unique_strings(object, "files", at, 500, normalize_repo_path)
 }
 
 fn normalize_repo_path(raw: &str, place: &str) -> Result<String, String> {
@@ -119,7 +129,7 @@ fn normalize_repo_path(raw: &str, place: &str) -> Result<String, String> {
             "{place} must use POSIX `/` separators, not `{raw}`"
         ));
     }
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts = Vec::new();
     for segment in raw.split('/') {
         if segment.is_empty() || segment == "." {
             continue;
@@ -136,18 +146,7 @@ fn normalize_repo_path(raw: &str, place: &str) -> Result<String, String> {
 }
 
 pub(super) fn relations_of(object: &Map<String, Value>, at: &str) -> Result<Vec<Relation>, String> {
-    let Some(value) = object.get("relations") else {
-        return Ok(Vec::new());
-    };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    let list = value
-        .as_array()
-        .ok_or_else(|| format!("{at}.relations is an array"))?;
-    if list.len() > 200 {
-        return Err(format!("{at}.relations has at most 200 entries"));
-    }
+    let list = optional_array(object, "relations", at, 200)?;
     let mut out: Vec<Relation> = Vec::with_capacity(list.len());
     for (index, entry) in list.iter().enumerate() {
         let place = format!("{at}.relations[{index}]");
@@ -156,7 +155,7 @@ pub(super) fn relations_of(object: &Map<String, Value>, at: &str) -> Result<Vec<
             .ok_or_else(|| format!("{place} is an object"))?;
         if let Some(key) = obj
             .keys()
-            .find(|key| !matches!(key.as_str(), "kind" | "target" | "label" | "note"))
+            .find(|k| !matches!(k.as_str(), "kind" | "target" | "label" | "note"))
         {
             return Err(format!("{place} has an unknown field `{key}`"));
         }
@@ -169,34 +168,13 @@ pub(super) fn relations_of(object: &Map<String, Value>, at: &str) -> Result<Vec<
         }
         let target = required_text(obj, "target", &place)?;
         validate_feature_id(&target, &format!("{place}.target"))?;
-        let label = optional_text(obj, "label", &place)?
-            .map(|text| text.trim().to_string())
-            .filter(|text| !text.is_empty());
-        if let Some(label_text) = &label
-            && (label_text.chars().count() > 120 || label_text.chars().any(char::is_control))
-        {
-            return Err(format!(
-                "{place}.label is at most 120 characters without control characters"
-            ));
-        }
-        let note = optional_text(obj, "note", &place)?
-            .map(|text| text.trim().to_string())
-            .filter(|text| !text.is_empty());
-        if let Some(note_text) = &note
-            && (note_text.chars().count() > 500 || note_text.chars().any(char::is_control))
-        {
-            return Err(format!(
-                "{place}.note is at most 500 characters without control characters"
-            ));
-        }
-        let label = label.or(note);
+        let label = checked_optional_text(obj, "label", &place, 120)?
+            .or(checked_optional_text(obj, "note", &place, 500)?);
         if let Some(existing) = out
             .iter_mut()
-            .find(|existing| existing.kind == kind && existing.target == target)
+            .find(|e| e.kind == kind && e.target == target)
         {
-            if existing.label.is_none() {
-                existing.label = label;
-            }
+            existing.label = existing.label.take().or(label);
             continue;
         }
         out.push(Relation {
@@ -216,7 +194,7 @@ pub(super) fn required_positive(
     object
         .get(name)
         .and_then(Value::as_i64)
-        .filter(|number| *number >= 1)
+        .filter(|n| *n >= 1)
         .ok_or_else(|| format!("{at}.{name} is a whole number from 1"))
 }
 
@@ -229,7 +207,7 @@ pub(super) fn optional_positive(
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
             .as_i64()
-            .filter(|number| *number >= 1)
+            .filter(|n| *n >= 1)
             .map(Some)
             .ok_or_else(|| format!("{at}.{name} is a whole number from 1, not {value}")),
     }

@@ -61,7 +61,7 @@ fn ticket_wire_framing_guards_and_busy_refusal_contract() {
     let (c_ok, r_ok, _) = recv_relayed_cl0(&server, port, "/api/guard-ok");
     let g_ok = super::GuardedRequest {
         request: r_ok,
-        _in_flight: tracker.enter(101),
+        in_flight: tracker.enter(101),
     };
     g_ok.handle(|r| {
         assert_eq!(tracker.count(101), 1);
@@ -72,7 +72,7 @@ fn ticket_wire_framing_guards_and_busy_refusal_contract() {
     let (c_p, r_p, _) = recv_relayed_cl0(&server, port, "/api/guard-panic");
     let g_p = super::GuardedRequest {
         request: r_p,
-        _in_flight: tracker.enter(102),
+        in_flight: tracker.enter(102),
     };
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         g_p.handle(|_| panic!("drop-order"));
