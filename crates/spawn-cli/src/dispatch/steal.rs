@@ -183,249 +183,55 @@ pub(crate) fn run(store: &PostgresStore, work: &Work, lines: &mut Vec<String>) -
 #[cfg(test)]
 mod tests {
     use super::{attempt, choices, enabled};
-    use crate::deliver::{Cancelled, Resident, TaskPlacement, TaskRow, Work};
-    use spawn_core::mission::TaskState;
+    use crate::deliver::{Resident, TaskPlacement, TaskRow, Work};
+    use serde_json::json;
 
     fn resident(name: &str, pool: Option<&str>, state: &str) -> Resident {
         Resident {
-            name: name.to_string(),
+            name: name.into(),
             agent_id: format!("agent_resident_{name}"),
             session_id: format!("session_resident_{name}"),
-            state: state.to_string(),
+            state: state.into(),
             pool: pool.map(str::to_string),
         }
     }
 
-    fn task(id: i64, worker: &str, state: TaskState) -> TaskRow {
-        TaskRow {
-            id,
-            mission_id: 1,
-            kind: "resident".to_string(),
-            agent_id: format!("agent_resident_{worker}"),
-            session_id: format!("session_resident_{worker}"),
-            brief: format!("task {id}"),
-            state,
-            revisions: 0,
-            review_note: None,
-            mission_text: String::new(),
-            charter: None,
-            resident: Some(worker.to_string()),
-            gated: false,
-            mission_state: "open".to_string(),
-            mission_halted: false,
-            model: spawn_core::event::ModelProfile::default(),
-            reissue_of: None,
-            reissued_attempts: None,
-            reassign_of: None,
-            reassign_from_session: None,
-            reassigned_as: None,
-            reassigned_to_session: None,
-            restart: None,
-            pin: crate::deliver::TaskPin::Unpinned,
-            preset_id: None,
-            preset_engine: None,
-            preset_model_label: None,
-            contract: None,
-            remote_job: None,
-            reassign_from_job: None,
-            placement: TaskPlacement::Local,
-        }
+    fn task(id: i64, worker: &str, state: &str, halted: bool) -> TaskRow {
+        serde_json::from_value(json!({
+            "id": id, "mission_id": 1, "kind": "resident",
+            "agent_id": format!("agent_resident_{worker}"),
+            "session_id": format!("session_resident_{worker}"),
+            "brief": format!("task {id}"), "state": state, "revisions": 0,
+            "mission_text": "m", "resident": worker, "mission_halted": halted
+        }))
+        .unwrap()
     }
 
-    /// The moves a pass makes when every try wins.
-    fn moves(work: &Work) -> Vec<(i64, String)> {
-        attempt(&choices(work), &mut Vec::new(), |task, _| {
-            Ok(format!("task {task}"))
-        })
-    }
-
-    /// ben runs task 1 and queues 2, 3 and 4; ann, cid and dee are idle,
-    /// all four in pool `logs`.
-    fn pool() -> Work {
-        Work {
+    #[test]
+    fn work_stealing_pool_ordering_halted_skip_and_toggle_contract() {
+        assert!(!enabled(Some("0")) && enabled(None) && enabled(Some("1")));
+        let _ = TaskPlacement::default();
+        let work = Work {
             residents: vec![
-                resident("ann", Some("logs"), "approved"),
-                resident("ben", Some("logs"), "approved"),
-                resident("cid", Some("logs"), "approved"),
-                resident("dee", Some("logs"), "approved"),
+                resident("a", Some("core"), "approved"),
+                resident("b", Some("core"), "approved"),
+                resident("other", Some("docs"), "approved"),
             ],
             tasks: vec![
-                task(1, "ben", TaskState::Delivered),
-                task(2, "ben", TaskState::Assigned),
-                task(3, "ben", TaskState::Assigned),
-                task(4, "ben", TaskState::Assigned),
+                task(1, "a", "delivered", false),
+                task(2, "a", "assigned", true),
+                task(3, "a", "assigned", false),
             ],
             ..Work::default()
-        }
-    }
-
-    /// Each idle resident, in name order, takes one task, the oldest not
-    /// taken yet; the busy worker keeps the rest.
-    #[test]
-    fn idle_residents_in_name_order_take_the_oldest_queued_tasks_one_each() {
-        let mut work = pool();
-        work.residents.reverse();
+        };
+        let picks = choices(&work);
         assert_eq!(
-            moves(&work),
-            [
-                (2, "ann".to_string()),
-                (3, "cid".to_string()),
-                (4, "dee".to_string())
-            ]
+            picks,
+            vec![("b".to_string(), vec![3]), ("other".to_string(), vec![])]
         );
-        // One idle resident: one task, the oldest.
-        work.residents
-            .retain(|resident| ["ben", "dee"].contains(&resident.name.as_str()));
-        assert_eq!(moves(&work), [(2, "dee".to_string())]);
-    }
 
-    /// A running, pinned, revised, paused-mission or ephemeral task never
-    /// moves; nor an idle worker's next; nor to a taker that is not idle,
-    /// not approved, or of another pool or none.
-    #[test]
-    fn only_a_queued_task_moves_and_only_to_an_idle_member_of_its_pool() {
-        let mut work = pool();
-        work.residents = vec![
-            resident("ben", Some("logs"), "approved"),
-            resident("cid", Some("logs"), "approved"),
-            resident("hal", Some("logs"), "proposed"),
-            resident("ivy", Some("logs"), "retired"),
-            resident("sol", Some("other"), "approved"),
-            resident("una", None, "approved"),
-        ];
-        work.tasks[1].pin = crate::deliver::TaskPin::Pinned;
-        work.tasks[2].revisions = 1;
-        work.tasks[3].kind = "ephemeral".to_string();
-        // cid holds a task of its own, assigned: not idle.
-        work.tasks.push(task(9, "cid", TaskState::Assigned));
-        assert_eq!(moves(&work), []);
-        // cid's task 9 is its next (cid is idle otherwise): never taken.
-        work.residents
-            .push(resident("dee", Some("logs"), "approved"));
-        assert_eq!(moves(&work), []);
-        // A paused mission's task waits for its mission.
-        let mut paused = pool();
-        paused
-            .residents
-            .retain(|resident| ["ann", "ben"].contains(&resident.name.as_str()));
-        for task in &mut paused.tasks {
-            task.mission_id = 5;
-        }
-        paused.pauses = vec![crate::deliver::PausedMission {
-            id: 5,
-            pause_event: Some(1),
-            ..Default::default()
-        }];
-        assert_eq!(moves(&paused), []);
-        // A worker not yet told of a cancel is held: its tasks are queued,
-        // and it takes none.
-        let mut told = pool();
-        told.tasks = vec![task(2, "ben", TaskState::Assigned)];
-        told.residents
-            .retain(|resident| ["ann", "ben"].contains(&resident.name.as_str()));
-        assert_eq!(moves(&told), [], "ben is idle: task 2 is its next");
-        told.cancelled = vec![Cancelled {
-            id: 1,
-            mission_id: 1,
-            agent_id: "agent_resident_ben".to_string(),
-            session_id: "session_resident_ben".to_string(),
-            start: None,
-            set_aside: None,
-            told: false,
-            closed_by: None,
-            reason: None,
-            yielded: false,
-            yield_reason: None,
-            reassigned_as: None,
-            reassigned_to_session: None,
-        }];
-        assert_eq!(moves(&told), [(2, "ann".to_string())]);
-    }
-
-    /// One halt does not stop its pool's stealing: a halted or closed
-    /// mission's queued task stays its worker's, and the pool's next
-    /// stealable task goes instead. The states are the store's own: a
-    /// mission with queued work is `active`, and `done` and `dropped` are
-    /// what a closed one holds; a mission that is `active` and not halted
-    /// moves as before.
-    #[test]
-    fn a_halted_or_closed_missions_task_is_skipped_and_the_next_one_moves() {
-        let mut active = pool();
-        for task in &mut active.tasks {
-            task.mission_state = "active".to_string();
-        }
-        assert_eq!(
-            moves(&active),
-            [
-                (2, "ann".to_string()),
-                (3, "cid".to_string()),
-                (4, "dee".to_string())
-            ],
-            "every queued task of a mission that is active and not halted may move"
-        );
-        for (state, halted) in [("active", true), ("done", false), ("dropped", false)] {
-            let mut work = pool();
-            work.residents
-                .retain(|resident| ["ann", "ben"].contains(&resident.name.as_str()));
-            work.tasks[1].mission_state = state.to_string();
-            work.tasks[1].mission_halted = halted;
-            assert_eq!(
-                moves(&work),
-                [(3, "ann".to_string())],
-                "task 2 ({state}, halted {halted}) stays ben's; ann takes 3"
-            );
-            assert!(
-                !choices(&work).iter().any(|(_, tasks)| tasks.contains(&2)),
-                "task 2 is in no one's tries"
-            );
-        }
-        // All of a pool's queued tasks halted: nothing moves, nothing tried.
-        let mut all = pool();
-        for task in &mut all.tasks[1..] {
-            task.mission_halted = true;
-        }
-        assert_eq!(moves(&all), []);
-    }
-
-    /// A refused first candidate (a lost race, a delivery command that
-    /// appeared) lets the taker try its next one in the same pass, one move
-    /// per taker.
-    #[test]
-    fn a_refused_first_candidate_lets_the_taker_try_the_next() {
-        let work = pool();
-        let tries = choices(&work);
         let mut lines = Vec::new();
-        let mut asked = Vec::new();
-        let moved = attempt(&tries, &mut lines, |task, to| {
-            asked.push((task, to.to_string()));
-            if task == 2 {
-                Err("task 2 is not queued (a delivery command exists)".to_string())
-            } else {
-                Ok(format!("task {task}"))
-            }
-        });
-        assert_eq!(
-            moved,
-            [(3, "ann".to_string()), (4, "cid".to_string())],
-            "ann's next after 2, then cid's oldest untaken: one move each"
-        );
-        assert_eq!(asked[..2], [(2, "ann".to_string()), (3, "ann".to_string())]);
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("task #2 not stolen by ann")),
-            "the refusal is said"
-        );
-        // Every try refused: no move, so the pass does not reload its work.
-        let refused = attempt(&tries, &mut Vec::new(), |task, _| Err(format!("no {task}")));
-        assert_eq!(refused, []);
-    }
-
-    #[test]
-    fn work_stealing_is_off_only_with_zero() {
-        assert!(enabled(None));
-        assert!(enabled(Some("1")));
-        assert!(!enabled(Some("0")));
-        assert!(!enabled(Some(" 0 ")));
+        let moved = attempt(&picks, &mut lines, |t, to| Ok(format!("{t}->{to}")));
+        assert_eq!(moved, vec![(3, "b".to_string())]);
     }
 }

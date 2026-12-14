@@ -1,51 +1,25 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 
 import { appStore, ensureAppStoreBridge } from "./appStore.ts";
-import { DEFAULT_POLL_INTERVAL_MS, type ResourceSnapshot } from "./framework/store.ts";
+import {
+  DEFAULT_POLL_INTERVAL_MS,
+  nextCheckedAt,
+  nextFreshness,
+  pollStoreKey,
+  resolveSseIntervalMs,
+  type ResourceFreshness,
+  type ResourceSnapshot,
+} from "./framework/store.ts";
 import type { LiveTopic } from "./stream.ts";
 
 export { LIVE_MIN_GAP_MS } from "./appStore.ts";
-export const LIVE_STRETCH = 4;
-export const CHECKED_AT_INTERVAL_MS = 30_000;
-
-export function pollStoreKey(key: string): string {
-  return `poll:${key}`;
-}
-
-export type ResourceFreshness =
-  | { readonly kind: "pending" }
-  | { readonly kind: "live_fresh"; readonly confirmedAtMs: number }
-  | { readonly kind: "stale_cached"; readonly lastConfirmedAtMs: number | null }
-  | {
-      readonly kind: "subscription_failed";
-      readonly reason: string;
-      readonly lastConfirmedAtMs: number | null;
-    };
-
-const PENDING: ResourceFreshness = { kind: "pending" };
-
-export function nextFreshness(
-  previous: ResourceFreshness | null,
-  read: { hasData: boolean; dataChanged: boolean; error: string | null; updatedAt: number | null },
-): ResourceFreshness {
-  if (read.error !== null) {
-    return previous?.kind === "subscription_failed" &&
-      previous.reason === read.error &&
-      previous.lastConfirmedAtMs === read.updatedAt
-      ? previous
-      : { kind: "subscription_failed", reason: read.error, lastConfirmedAtMs: read.updatedAt };
-  }
-  if (read.updatedAt !== null) {
-    return previous?.kind === "live_fresh" && !read.dataChanged
-      ? previous
-      : { kind: "live_fresh", confirmedAtMs: read.updatedAt };
-  }
-  if (read.hasData)
-    return previous?.kind === "stale_cached"
-      ? previous
-      : { kind: "stale_cached", lastConfirmedAtMs: null };
-  return previous?.kind === "pending" ? previous : PENDING;
-}
+export {
+  LIVE_STRETCH,
+  nextCheckedAt,
+  pollStoreKey,
+  resolveSseIntervalMs,
+  type ResourceFreshness,
+} from "./framework/store.ts";
 
 export interface PollResult<T> {
   data: T | null;
@@ -60,34 +34,6 @@ export interface StorePollOptions<T> {
   keepInterval?: boolean;
   initial?: () => T | null;
   enabled?: boolean;
-}
-
-export function resolveSseIntervalMs(
-  intervalMs: number,
-  hasLiveTopics: boolean,
-  keepInterval: boolean,
-): number {
-  return hasLiveTopics && !keepInterval ? intervalMs * LIVE_STRETCH : intervalMs;
-}
-
-export interface CheckedAtDecision {
-  checked: boolean;
-  updatedAt: number | null;
-  lastUpdatedAt: number | null;
-  dataChanged: boolean;
-  lastCheckedAt: number | null;
-}
-
-export function nextCheckedAt(d: CheckedAtDecision): number | null {
-  if (!d.checked) return null;
-  if (d.updatedAt === null || d.updatedAt === d.lastUpdatedAt) return d.lastCheckedAt;
-  if (
-    d.lastCheckedAt === null ||
-    d.dataChanged ||
-    d.updatedAt - d.lastCheckedAt >= CHECKED_AT_INTERVAL_MS
-  )
-    return d.updatedAt;
-  return d.lastCheckedAt;
 }
 
 interface PollProjection<T> {
