@@ -11148,22 +11148,19 @@ create table if not exists spawn_remote_jobs (
            or (node_id is not null and lease_expires_ms is not null))
 ) with (fillfactor = 70);
 
--- One rule for admission, diagnostics, the board and reconciliation. The
--- deadline opens a 60 s diagnostic window for a zero-attempt agent blocker.
--- Only queued agent jobs age out. A terminal task or mission invalidates work
--- at once; gate jobs legitimately wait on reported/accepted/landing tasks and
--- on gated done missions, and manage their own take-local wait window.
+-- One rule for admission, diagnostics, the board and reconciliation. Only
+-- queued `kind = 'agent'` jobs are reconciled here: a terminal task or mission
+-- invalidates queued agent work at once, and a passed queue_deadline_ms opens
+-- a 60 s diagnostic window before expiry. Non-agent jobs (`gate`,
+-- `gate_shadow`, `build`, `de_batch`) manage their own lifecycle and wait
+-- windows (e.g. `gate_shadow` legitimately queues on `landed` tasks).
 create or replace view spawn_remote_queue as
 select j.job_id, case
     when j.kind = 'agent'
          and t.state in ('landed','accepted','reported','landing','cancelled','failed','rejected')
         then 'task_terminal'
-    when j.kind <> 'agent'
-         and t.state in ('landed','cancelled','failed','rejected')
-        then 'task_terminal'
-    when (j.kind = 'agent' and m.state in ('done','dropped','cancelled','aborted'))
-         or (j.kind <> 'agent' and (m.state in ('dropped','cancelled','aborted')
-                                    or (m.state = 'done' and m.gate is null)))
+    when j.kind = 'agent'
+         and m.state in ('done','dropped','cancelled','aborted')
         then 'mission_terminal'
     when j.kind = 'agent'
          and j.queue_deadline_ms <= (extract(epoch from statement_timestamp()) * 1000)::bigint - 60000
@@ -12832,8 +12829,13 @@ begin
            lease_expires_ms = null, grace_until_ms = null
      where job_id = p_job_id and lease_epoch = p_lease_epoch
        and state in ('leased', 'result_pending')
-       and node_id = p_node_id and boot_id = v_boot
-       and (not (p_result ? 'boot_id') or p_result ->> 'boot_id' = v_boot)
+       and node_id = p_node_id
+       -- Active leases require the current boot incarnation; reboot-surviving
+       -- `result_pending` uploads retain their prior boot_id until delivered.
+       and (state <> 'leased' or boot_id = v_boot)
+       and (not (p_result ? 'boot_id')
+            or p_result ->> 'boot_id' = v_boot
+            or (state = 'result_pending' and p_result ->> 'boot_id' = boot_id))
        and (not (p_result ? 'node_id') or p_result ->> 'node_id' = p_node_id)
        -- An agent's return (its bundle and report) comes from an agent job only.
        and (kind = 'agent' or not (p_result ? 'agent_return'))
@@ -12887,8 +12889,9 @@ create or replace function spawn_node_gw_result_preflight(
              when exists (select 1 from spawn_remote_jobs j
                            where j.job_id = p_job_id and j.lease_epoch = p_lease_epoch
                              and j.node_id = p_node_id
-                             and j.boot_id = (select n.boot_id from spawn_node_state n
-                                               where n.node_id = p_node_id)
+                             and (j.state <> 'leased'
+                                  or j.boot_id = (select n.boot_id from spawn_node_state n
+                                                   where n.node_id = p_node_id))
                              and j.state in ('leased', 'result_pending'))
                then 'accept'
              when exists (select 1 from spawn_remote_jobs j
@@ -13763,7 +13766,8 @@ begin
            set state = 'cancelled', finished_at_ms = v_now, lease_epoch = j.lease_epoch + 1,
                result = jsonb_build_object('cancelled_reason', q.cancelled_reason)
           from spawn_remote_queue q
-         where j.job_id = q.job_id and j.state = 'queued' and q.cancelled_reason is not null
+         where j.job_id = q.job_id and j.kind = 'agent' and j.state = 'queued'
+           and q.cancelled_reason is not null
         returning j.job_id, j.kind, j.lease_epoch, j.task_id, j.mission_id, j.result)
     select coalesce(jsonb_agg(jsonb_build_object(
                'name', 'control-plane', 'type', 'remote_job.cancelled',

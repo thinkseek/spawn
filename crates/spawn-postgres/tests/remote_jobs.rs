@@ -12371,6 +12371,14 @@ fn sweep_cancels_invalid_work_once_and_preserves_the_admission_window() {
     assert_eq!(node_records(&mut client)["remote_job.cancelled"], 4);
     assert!(store.queue_admission_blockers().unwrap().is_empty());
 
+    assert_sweep_preserves_gate_and_shadow_jobs(&store, &mut client, mission);
+}
+
+fn assert_sweep_preserves_gate_and_shadow_jobs(
+    store: &PostgresStore,
+    client: &mut postgres::Client,
+    mission: i64,
+) {
     // Gate jobs legitimately run while a task is `reported`/`accepted` (even on
     // a gated `done` mission) and must never be falsely cancelled by sweep.
     client
@@ -12391,7 +12399,23 @@ fn sweep_cancels_invalid_work_once_and_preserves_the_admission_window() {
         .unwrap();
     assert_eq!(store.node_sweep().unwrap().cancelled, 0);
     assert_eq!(
-        state(&store, "gate-reported-001").state(),
+        state(store, "gate-reported-001").state(),
+        RemoteJobState::Queued
+    );
+    // `gate_shadow` jobs on a `landed` task must also never be cancelled by sweep.
+    client
+        .execute(
+            "update mission_tasks set state = 'landed' where id = 42",
+            &[],
+        )
+        .unwrap();
+    let mut shadow = gate_job("gate-shadow-001");
+    shadow.kind = spawn_postgres::RemoteJobKind::GateShadow;
+    shadow.task_id = Some(42);
+    store.remote_job_enqueue(&shadow).unwrap();
+    assert_eq!(store.node_sweep().unwrap().cancelled, 0);
+    assert_eq!(
+        state(store, "gate-shadow-001").state(),
         RemoteJobState::Queued
     );
 }
@@ -12521,4 +12545,54 @@ fn cross_driver_local_remote_local_transitions_and_stale_fencing() {
     assert_eq!(row["execution_id"], "exec_local_2");
     assert_eq!(row["authority"]["driver"], "herdr_local");
     assert_eq!(row["authority"]["node_id"], "orb");
+}
+
+#[test]
+fn reboot_surviving_result_pending_completes_after_new_boot_id() {
+    let (store, _schema, _client) = rj_fixture("rj_reboot_pending");
+    let node = enroll(&store, "n252", 63, &json!({}));
+    store
+        .remote_job_enqueue(&gate_job("job-reboot-pend"))
+        .unwrap();
+    assert_eq!(
+        grants(&idle_beat(&store, &node, 1)),
+        [("job-reboot-pend".into(), 1)]
+    );
+    // Reboot to boot(2) carrying the finished job in lease_results_pending.
+    let ans = beat_once(
+        &store,
+        &node,
+        &boot(2),
+        1,
+        &beat(&[], &[("job-reboot-pend".into(), 1)], 4, 50_000),
+    );
+    assert_eq!(ans["ok"], true);
+    assert_eq!(
+        state(&store, "job-reboot-pend").state(),
+        RemoteJobState::ResultPending
+    );
+    let res = result(0, 'e');
+    assert_eq!(
+        store
+            .node_gw_result_preflight(
+                &node,
+                "job-reboot-pend",
+                1,
+                res["result_sha256"].as_str().unwrap(),
+            )
+            .unwrap(),
+        spawn_postgres::ResultPreflight::Accept
+    );
+    assert!(gw_result_answer(
+        &store,
+        &node,
+        "job-reboot-pend",
+        1,
+        &res,
+        "reboot-surviving result_pending upload must succeed"
+    ));
+    assert_eq!(
+        state(&store, "job-reboot-pend").state(),
+        RemoteJobState::Completed
+    );
 }
