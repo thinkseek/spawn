@@ -108,14 +108,11 @@ impl Monitor {
         let moved = clock_wm > self.watermark_pos();
         if moved {
             self.advance_control(store, now, clock_wm, &mut lines)?;
-            let observations = store
-                .alert_observations()
+            let (observations, commands) = store
+                .alert_changes(self.commands_after)
                 .map_err(|error| error.to_string())?;
             self.read_supervisor(store, now, &observations, &mut lines);
             self.observe(&observations, &mut events);
-            let commands = store
-                .alert_failed_commands(self.commands_after)
-                .map_err(|error| error.to_string())?;
             self.commands(&commands, &mut events);
             self.commands_after = now.saturating_sub(1000);
         }
@@ -132,7 +129,19 @@ impl Monitor {
         // moved, and after a read that failed (objective 193).
         self.read_archives(store, now, moved, &mut lines);
         let task_stalled_due = self.delivered_silence_due_ms.is_some_and(|due| now >= due);
-        if reading_due || task_stalled_due {
+        let periodic = reading_due
+            .then(|| {
+                store
+                    .alert_periodic(
+                        now.saturating_sub(super::gates::GATE_JOB_WINDOW_MS),
+                        self.settings.task_stalled_ms > 0,
+                    )
+                    .ok()
+            })
+            .flatten();
+        if let Some([_, _, _, _, activity]) = &periodic {
+            self.task_activity(activity, now, &mut events);
+        } else if reading_due || task_stalled_due {
             self.read_task_activity(store, now, &mut events, &mut lines);
         }
         if reading_due {
@@ -140,13 +149,24 @@ impl Monitor {
             self.read_host(now, &mut events, &mut lines);
             self.read_integrator(store, now, &mut events, &mut lines);
             self.read_controllers(store, now, &mut events, &mut lines);
-            self.read_sources(store, now, &mut events, &mut lines);
-            self.read_gates(store, now, &mut events, &mut lines);
+            if let Some([sources, jobs, ..]) = &periodic {
+                let watched = super::sources::host_sources(sources);
+                events.extend(self.source_events(&watched, crate::sources::source_readable, now));
+                self.gates(jobs, now, &mut events);
+            } else {
+                self.read_sources(store, now, &mut events, &mut lines);
+                self.read_gates(store, now, &mut events, &mut lines);
+            }
             self.read_defect_gates(store, now, &mut events, &mut lines);
             self.read_budgets(store, now, &mut events, &mut lines);
             self.read_unverified(store, now, &mut events, &mut lines);
-            self.read_source_reds(store, now, &mut events, &mut lines);
-            self.read_host_fault_streaks(store, now, &mut events, &mut lines);
+            if let Some([_, _, reds, streaks, _]) = &periodic {
+                self.source_reds(now, reds, &mut events);
+                self.host_fault_streaks(now, streaks, &mut events);
+            } else {
+                self.read_source_reds(store, now, &mut events, &mut lines);
+                self.read_host_fault_streaks(store, now, &mut events, &mut lines);
+            }
             self.read_idle(now, &mut events);
             if now >= self.database_due_ms {
                 self.database_due_ms = now.saturating_add(self.settings.database_ms);

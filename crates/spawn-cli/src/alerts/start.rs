@@ -203,7 +203,7 @@ impl Monitor {
         lines: &mut Vec<String>,
         page_limit: i64,
     ) -> Result<(), String> {
-        let mirror = store.alert_mirror().map_err(|error| error.to_string())?;
+        let (mirror, stalls, rows) = store.alert_startup().map_err(|error| error.to_string())?;
         // Where the event log stood when the missions and tasks were read,
         // from the same snapshot (objective 106): every record visible in
         // `MIRROR`'s snapshot is replayed at start and excluded in `CONTROL`,
@@ -229,8 +229,7 @@ impl Monitor {
         // the two stall watches' `since` fields from the control stream so a
         // restarted loop still alerts on a task already stalled (the
         // watchdog-1204 loops ended only at a deploy/restart).
-        self.seed_task_stall_since(store)?;
-        let rows = store.alert_rows().map_err(|error| error.to_string())?;
+        self.seed_task_stall_since(&stalls);
         self.seed_rows(&rows["rows"]);
         // #742: the gate each task's stall episode belongs to, from the rows
         // read back, so the key fired again after a gate names the same job.
@@ -250,15 +249,12 @@ impl Monitor {
         self.closed_defects(None, now, &mut events);
         self.reconcile_mission_halted(now, &mut events);
         self.start_parked(&mirror, now, &mut events);
-        let observations = store
-            .alert_observations()
+        self.commands_after = now.saturating_sub(COMMAND_LOOKBACK_MS);
+        let (observations, commands) = store
+            .alert_changes(self.commands_after)
             .map_err(|error| error.to_string())?;
         self.read_supervisor(store, now, &observations, lines);
         self.observe(&observations, &mut events);
-        self.commands_after = now.saturating_sub(COMMAND_LOOKBACK_MS);
-        let commands = store
-            .alert_failed_commands(self.commands_after)
-            .map_err(|error| error.to_string())?;
         self.commands(&commands, &mut events);
         // The messages, read back as they stand: an alert the store holds
         // fires nothing again, and one due while the loop was down fires.
@@ -454,10 +450,7 @@ impl Monitor {
     /// Only a timing that describes the state the mirror folded is adopted:
     /// a commit racing the two start reads is folded on the first control
     /// pass, which sets the same fields from the record itself.
-    fn seed_task_stall_since(&mut self, store: &PostgresStore) -> Result<(), String> {
-        let rows = store
-            .alert_task_stall_since()
-            .map_err(|error| error.to_string())?;
+    fn seed_task_stall_since(&mut self, rows: &Value) {
         for row in rows.as_array().into_iter().flatten() {
             let Some(id) = row["task_id"].as_i64() else {
                 continue;
@@ -480,6 +473,5 @@ impl Monitor {
                 _ => {}
             }
         }
-        Ok(())
     }
 }

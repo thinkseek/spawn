@@ -79,6 +79,17 @@ pub struct AutomationRecord {
     pub updated_at_ms: i64,
 }
 
+/// One statement snapshot for a scheduler pass, in automation and run ID order.
+#[derive(Debug, Default)]
+pub struct AutomationTick {
+    /// Definitions, including inactive ones with outstanding runs.
+    pub automations: Vec<AutomationRecord>,
+    /// In-flight runs and their linked task states.
+    pub running: Vec<(AutomationRunRecord, Option<String>)>,
+    /// Earliest active deadline before any writes by this pass.
+    pub next_due_ms: Option<i64>,
+}
+
 /// Stored row from `spawn_automation_runs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationRunRecord {
@@ -252,6 +263,41 @@ impl PostgresStore {
             )
             .map_err(|error| backend(&error))?;
         row.try_get::<_, Value>(0).map_err(corrupt)
+    }
+
+    /// The partial unique index allows at most one in-flight run per automation.
+    /// Typed parameters avoid a separate prepare round trip even on first use.
+    pub fn automation_tick(&self) -> Result<AutomationTick, StoreError> {
+        let sql = format!(
+            "select a.*, to_jsonb(r) as run, k.state as task_state
+               from ({SELECT_AUTOMATIONS}) a
+               left join spawn_automation_runs r on r.automation_id = a.id
+                and r.status in ('queued', 'running')
+               left join mission_tasks k on k.id = r.task_id
+              order by a.id"
+        );
+        let rows = self
+            .lock()
+            .query_typed(&sql, &[(&None::<i64>, postgres::types::Type::INT8)])
+            .map_err(|error| backend(&error))?;
+        let mut tick = AutomationTick::default();
+        for row in &rows {
+            let auto = decode_automation_row(row)?;
+            if let Some(run) = row.try_get::<_, Option<Value>>("run").map_err(corrupt)? {
+                tick.running.push((
+                    serde_json::from_value(run).map_err(corrupt)?,
+                    row.try_get("task_state").map_err(corrupt)?,
+                ));
+            }
+            if matches!(auto.state, AutomationState::Active {})
+                && let Some(at) = auto.next_due_ms
+            {
+                tick.next_due_ms = Some(tick.next_due_ms.map_or(at, |due| due.min(at)));
+            }
+            tick.automations.push(auto);
+        }
+        tick.running.sort_unstable_by_key(|(run, _)| run.id);
+        Ok(tick)
     }
 
     /// List automations, optionally filtered to one mission.

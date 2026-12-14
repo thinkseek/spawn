@@ -6151,6 +6151,7 @@
         "rsi/scenarios/check-code-health.sh",
         "scripts/check-changed.sh",
         "scripts/check-code-health.py",
+        "scripts/slim/snapshot-diff-gate.sh",
         "scripts/code-health-watch.json",
         "scripts/test-check-code-health.sh",
         "web/scripts/checkDeadExports.mjs",

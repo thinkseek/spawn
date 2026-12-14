@@ -1045,13 +1045,6 @@ pub(crate) fn load_if_permitted(
     Ok(Some((rows, work)))
 }
 
-/// What stalls are measured from, read after the facts and rows: a record
-/// newer than them only makes a step look younger.
-fn load_stalls(store: &PostgresStore) -> Result<stall::Stalls, String> {
-    serde_json::from_value(store.stall_facts().map_err(|error| error.to_string())?)
-        .map_err(|error| format!("stall facts: {error}"))
-}
-
 /// Extract one array field from the batched `dispatch_records` payload,
 /// failing the pass if a field is absent or not an array.
 fn record_list<'a>(
@@ -1148,10 +1141,39 @@ static ORDER_LOGGED: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(
 /// yields, closes and orders, expired holds and drains, the recovery's
 /// final model records, and main's external moves (the main-movement alert
 /// rows only, [`digest::MAIN_NOTICE_KINDS`]).
-fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
-    let bundle = store
-        .dispatch_records()
-        .map_err(|error| format!("dispatch records: {error}"))?;
+fn record_items(
+    store: &PostgresStore,
+) -> Result<(Vec<Escalation>, Result<stall::Stalls, String>), String> {
+    let (bundle, notices, operational, stalls) = if let Ok([bundle, notices, operational, stalls]) =
+        store.dispatch_alert_inputs(
+            &digest::MAIN_NOTICE_KINDS,
+            &digest::SUPERVISOR_FIRST_ALERT_KINDS,
+        ) {
+        (
+            bundle,
+            serde_json::from_value(notices).map_err(|e| format!("alert rows: {e}"))?,
+            serde_json::from_value(operational)
+                .map_err(|e| format!("open operational alert rows: {e}"))?,
+            Ok(stalls),
+        )
+    } else {
+        // Preserve the separate permissions and nonfatal stall failure of
+        // restricted logins, even if just one relation was denied.
+        let bundle = store
+            .dispatch_records()
+            .map_err(|e| format!("dispatch records: {e}"))?;
+        let notices = match store.alert_rows_of(&digest::MAIN_NOTICE_KINDS) {
+            Ok(rows) => rows,
+            Err(spawn_core::port::StoreError::Rejected(_)) => Vec::new(),
+            Err(error) => return Err(format!("alert rows: {error}")),
+        };
+        let operational = match store.open_alert_rows_of(&digest::SUPERVISOR_FIRST_ALERT_KINDS) {
+            Ok(rows) => rows,
+            Err(spawn_core::port::StoreError::Rejected(_)) => Vec::new(),
+            Err(error) => return Err(format!("open operational alert rows: {error}")),
+        };
+        (bundle, notices, operational, store.stall_facts())
+    };
     let mut host = Vec::new();
     host.extend(crate::disk::gate_room_escalations(record_list(
         &bundle,
@@ -1198,17 +1220,12 @@ fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
         "drain_expiries",
     )?));
     host.extend(digest::model_finals(record_list(&bundle, "model_finals")?));
-    match store.alert_rows_of(&digest::MAIN_NOTICE_KINDS) {
-        Ok(rows) => host.extend(digest::main_advanced_news(&rows)),
-        Err(spawn_core::port::StoreError::Rejected(_)) => {}
-        Err(error) => return Err(format!("alert rows: {error}")),
-    }
-    match store.open_alert_rows_of(&digest::SUPERVISOR_FIRST_ALERT_KINDS) {
-        Ok(rows) => host.extend(digest::supervisor_operational_alerts(&rows, &host)),
-        Err(spawn_core::port::StoreError::Rejected(_)) => {}
-        Err(error) => return Err(format!("open operational alert rows: {error}")),
-    }
-    Ok(host)
+    host.extend(digest::main_advanced_news(&notices));
+    host.extend(digest::supervisor_operational_alerts(&operational, &host));
+    let stalls = stalls.map_err(|e| e.to_string()).and_then(|value| {
+        serde_json::from_value(value).map_err(|error| format!("stall facts: {error}"))
+    });
+    Ok((host, stalls))
 }
 
 type PrefetchedFollowUps = (i64, Timestamp, Vec<follow_up::OpenFollowUp>);
@@ -1244,7 +1261,8 @@ fn read_plan_with_follow_ups(
     let mut lines = Vec::new();
     let now = now_ms();
     let mut host = disk(now);
-    host.extend(record_items(store)?);
+    let (records, stalls) = record_items(store)?;
+    host.extend(records);
     let mut due = collect_plan_timers(&work, &rows, supervised, now);
     let mut soon = |at: i64| {
         if at > now {
@@ -1253,7 +1271,7 @@ fn read_plan_with_follow_ups(
     };
     // A stall read that failed costs this pass its stall items, never its
     // deliveries: the next pass measures the same stalls again.
-    match load_stalls(store) {
+    match stalls {
         Ok(stalls) => {
             host.extend(stall::items(&rows, &work, &stalls, bounds));
             // Stalls and jobs are measured on the database's clock, which
@@ -1444,7 +1462,7 @@ fn cancel_stale_continue_nudges(
     now: i64,
     lines: &mut Vec<String>,
 ) -> bool {
-    let mut cancelled_any = false;
+    let mut targets = Vec::new();
     for facts in rows
         .iter()
         .filter(|f| f.command_state == DispatchCommandState::Open && is_worker(f))
@@ -1465,23 +1483,31 @@ fn cancel_stale_continue_nudges(
         } else {
             continue;
         };
-        let ids = match store.open_continue_commands(&facts.session_id) {
-            Ok(ids) => ids,
-            Err(err) => {
-                lines.push(format!(
-                    "dispatch: open continues on {}: {err}",
-                    facts.session_id
-                ));
-                continue;
-            }
+        targets.push((facts.session_id.as_str(), reason));
+    }
+    if targets.is_empty() {
+        return false;
+    }
+    let sessions: Vec<_> = targets.iter().map(|(id, _)| *id).collect();
+    let mut grouped = store.dispatch_continues(&sessions).ok();
+    let mut cancelled_any = false;
+    for (session, reason) in targets {
+        let ids = match &mut grouped {
+            Some(rows) => rows.remove(session).unwrap_or_default(),
+            None => match store.open_continue_commands(session) {
+                Ok(ids) => ids,
+                Err(err) => {
+                    lines.push(format!("dispatch: open continues on {session}: {err}"));
+                    continue;
+                }
+            },
         };
         for id in ids {
             match store.cancel_open_command(id, reason) {
                 Ok(true) => {
                     cancelled_any = true;
                     lines.push(format!(
-                        "dispatch: cancelled continue #{id} on {}: {reason}",
-                        facts.session_id
+                        "dispatch: cancelled continue #{id} on {session}: {reason}"
                     ));
                 }
                 Ok(false) => {}
