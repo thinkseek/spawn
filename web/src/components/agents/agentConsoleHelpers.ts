@@ -33,6 +33,17 @@ export const FIT_FONT_MIN_PX = 9.5;
 export const FIT_FONT_MAX_PX = 12;
 export const MONO_CHAR_ADVANCE_RATIO = 0.6;
 export const INTERACTIVE_FONT_SIZE_PX = 14;
+/** The terminal's size for the screen header, as `cols×rows`. While the
+ *  live stream is up its grid is the terminal's size as it is drawn now: the
+ *  polled snapshot is read on a timer and can lag a resize by one poll. */
+export function terminalSizeLabel(
+  live: { cols: number; rows: number } | null,
+  snapshot: { cols: number; rows: number },
+): string {
+  const grid = live ?? snapshot;
+  return `${grid.cols}×${grid.rows}`;
+}
+
 export const INTERACTIVE_FONT_MIN_PX = 13;
 export const INTERACTIVE_LINE_HEIGHT = 1.25;
 export const MONO_FONT_STACK =

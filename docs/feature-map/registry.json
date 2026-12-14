@@ -3812,6 +3812,7 @@
         "web/src/components/agents/AgentDiscoverySidebar.tsx",
         "web/src/components/agents/AgentObservabilityCard.tsx",
         "web/src/components/agents/AgentObserveViewport.tsx",
+        "web/src/components/agents/terminalFit.ts",
         "web/src/components/agents/AgentQueueList.tsx",
         "web/src/components/agents/AgentScreenPanel.tsx",
         "web/src/components/agents/AgentsConsoleView.tsx",
@@ -3861,6 +3862,7 @@
         "web/src/components/Sidebar.tsx",
         "web/test/attach.test.ts",
         "web/test/console.test.ts",
+        "web/test/terminalFit.test.ts",
         "web/test/runtime.test.ts",
         "crates/spawn-postgres/tests/dashboard.rs",
         "web/src/components/agents/terminalPrimitives.tsx"

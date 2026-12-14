@@ -21,6 +21,8 @@ import { classifyTokenRole } from "../../token.ts";
 import { FOCUS_RING, cx, useLocale } from "../ui";
 import {
   FIT_FONT_MAX_PX,
+  INTERACTIVE_FONT_MIN_PX,
+  INTERACTIVE_LINE_HEIGHT,
   MONO_CHAR_ADVANCE_RATIO,
   MONO_FONT_STACK,
   computeInteractiveGrid,
@@ -32,6 +34,11 @@ import {
   observePassiveKey,
   type InteractiveGrid,
 } from "./agentConsoleHelpers";
+import {
+  computeTerminalFitGrid,
+  probePinnedTerminal,
+  type TerminalFitWindow,
+} from "./terminalFit";
 import { resolveXtermTheme } from "./xtermTheme";
 
 function cachedLoader<T>(load: () => Promise<T>): () => Promise<T> {
@@ -62,6 +69,10 @@ export interface AgentObserveViewportProps {
   onTerminalExited?: () => void;
   interactive?: boolean;
   controllerRef?: { current: TerminalInputWriter | null };
+  /** The polled snapshot's pane size for `address`, while one is held. An
+   *  interactive terminal that a multiplexer keeps smaller than this viewport
+   *  (a window pinned by a smaller client) is fitted into the panel at it. */
+  paneSize?: { cols: number; rows: number } | null;
 }
 
 interface ViewSession {
@@ -84,6 +95,7 @@ const ACK_COALESCE_BYTES = 8 * 1024;
 const ACK_COALESCE_MS = 60;
 const GRID_RESIZE_DEBOUNCE_MS = 80;
 const INTERACTIVE_FONT_FALLBACK = 14;
+const FIT_PROBE_DELAY_MS = 700;
 
 function readLinkRow(term: XtermTerminal, y: number): TerminalLinkRow | undefined {
   const line = term.buffer.active.getLine(y);
@@ -155,10 +167,14 @@ export function AgentObserveViewport({
   onTerminalExited,
   interactive: interactiveProp,
   controllerRef,
+  paneSize = null,
 }: AgentObserveViewportProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const internalControllerRef = useRef<TerminalInputWriter | null>(null);
   const controllerSink = controllerRef ?? internalControllerRef;
+  const paneSizeRef = useRef(paneSize);
+  // The mounted viewport re-checks the fit whenever a poll reports the pane.
+  const fitProbeRef = useRef<() => void>(() => {});
   const { t } = useLocale();
   const [follow, setFollow] = useState<FollowState>("bottom");
   const jumpToBottomRef = useRef<() => void>(() => {});
@@ -168,6 +184,12 @@ export function AgentObserveViewport({
   const onStateChangeRef = useLatestRef(onStateChange);
   const onTerminalExitedRef = useLatestRef(onTerminalExited);
   const interactive = interactiveProp ?? resolveAutoInteractive(address);
+  paneSizeRef.current = paneSize;
+  const paneCols = paneSize?.cols,
+    paneRows = paneSize?.rows;
+  useEffect(() => {
+    fitProbeRef.current();
+  }, [paneCols, paneRows]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -183,6 +205,13 @@ export function AgentObserveViewport({
     let activeSession: ViewSession | null = null;
     let sessionInteractive = interactive;
     let appliedGrid: InteractiveGrid | null = null;
+    // The window a multiplexer keeps smaller than the viewport, once the live
+    // buffer shows it; while set, the grid is that window and the font scales.
+    let pinnedFit: TerminalFitWindow | null = null;
+    // A fit that shrank the terminal was wrong for this terminal (its window
+    // holds more than the polled pane); do not try again while it is mounted.
+    let fitBlocked = false,
+      fitProbeTimer: number | null = null;
     let followState: FollowState = "bottom";
     const inputWriter = new TerminalInputWriter((chunk) => controller?.sendInput(chunk) ?? false);
 
@@ -246,9 +275,22 @@ export function AgentObserveViewport({
       onStateChangeRef.current?.(state);
     };
 
+    // The interactive grid: the full viewport, or the pinned window while one
+    // is fitted. Called on boot, on ResizeObserver debounce and when a fit
+    // starts or ends.
     const applyInteractiveGrid = (s: ViewSession | null = activeSession, notify = true) => {
       if (!s) return;
-      const grid = measureGrid();
+      const grid: InteractiveGrid = pinnedFit
+        ? computeTerminalFitGrid({
+            cols: pinnedFit.cols,
+            rows: pinnedFit.rows,
+            widthPx: host.clientWidth,
+            heightPx: host.clientHeight,
+            charAdvanceRatio: charRatioRef.current,
+            lineHeight: INTERACTIVE_LINE_HEIGHT,
+            minFontSize: INTERACTIVE_FONT_MIN_PX,
+          })
+        : measureGrid();
       const unchanged =
         appliedGrid !== null &&
         appliedGrid.cols === grid.cols &&
@@ -256,6 +298,7 @@ export function AgentObserveViewport({
         appliedGrid.fontSize === grid.fontSize;
       appliedGrid = grid;
       setDims(grid.cols, grid.rows, grid.fontSize);
+      host.dataset.xtermFit = pinnedFit ? "pinned" : "full";
       if (s.term.options.fontSize !== grid.fontSize) s.term.options.fontSize = grid.fontSize;
       if (s.term.cols !== grid.cols || s.term.rows !== grid.rows) s.term.resize(grid.cols, grid.rows);
       if (notify && !unchanged) controller?.sendResize(grid.cols, grid.rows);
@@ -277,6 +320,52 @@ export function AgentObserveViewport({
       host.dataset.xtermFontSize = String(next);
     };
 
+    // The live terminal's latest screen, cell by cell; blank cells are " ".
+    const readTermCell = (s: ViewSession) => (x: number, y: number): string => {
+      const buf = s.term.buffer.active,
+        line = buf.getLine(buf.baseY + y);
+      if (!line) return "";
+      const cell = line.getCell(x);
+      return !cell || cell.getWidth() === 0 ? "" : cell.getChars() || " ";
+    };
+    // Wait for the stream to redraw the terminal at a new grid before looking
+    // for a window pinned smaller than it.
+    const scheduleFitProbe = (delayMs: number = FIT_PROBE_DELAY_MS) => {
+      fitProbeTimer = clearTimer(fitProbeTimer);
+      fitProbeTimer = window.setTimeout(() => {
+        fitProbeTimer = null;
+        evaluateTerminalFit();
+      }, delayMs);
+    };
+    // Fit the terminal into the panel when a multiplexer keeps its window at
+    // the polled pane's size, smaller than the grid the viewport asked for.
+    // The live buffer must show the window: only its border and fill around
+    // the pane rectangle, never another pane's text.
+    const evaluateTerminalFit = () => {
+      if (disposed) return;
+      const s = activeSession,
+        pane = paneSizeRef.current;
+      if (!s || !sessionInteractive || !pane || fitBlocked) return;
+      if (pinnedFit) {
+        if (pane.cols === pinnedFit.cols && pane.rows === pinnedFit.paneRows) return;
+        // The window no longer has the fitted size. If it got smaller, the
+        // fitted client shrank it: the window holds more than the pane.
+        if (pane.cols < pinnedFit.cols || pane.rows < pinnedFit.paneRows) fitBlocked = true;
+        pinnedFit = null;
+        applyInteractiveGrid();
+        scheduleFitProbe();
+        return;
+      }
+      pinnedFit = probePinnedTerminal({
+        cols: s.term.cols,
+        rows: s.term.rows,
+        paneCols: pane.cols,
+        paneRows: pane.rows,
+        readCell: readTermCell(s),
+      });
+      if (pinnedFit) applyInteractiveGrid();
+    };
+    fitProbeRef.current = evaluateTerminalFit;
     const publishBufferHook = (s: ViewSession | null = activeSession) => {
       bufferHookTimer = clearTimer(bufferHookTimer);
       if (!s) return;
@@ -417,7 +506,9 @@ export function AgentObserveViewport({
             host.dataset.interactive = confirmedInteractive ? "true" : "false";
             if (!confirmedInteractive) {
               appliedGrid = null;
+              pinnedFit = null;
               gridDebounceTimer = clearTimer(gridDebounceTimer);
+              fitProbeTimer = clearTimer(fitProbeTimer);
             }
             setDims(msg.cols, msg.rows);
             if (readyCount === 1 && activeSession && !(interactive && !confirmedInteractive)) {
@@ -442,6 +533,7 @@ export function AgentObserveViewport({
             }
             host.dataset.xtermLive = "1";
             syncLayout();
+            if (confirmedInteractive) scheduleFitProbe();
           },
           onSize: (msg: AttachSizeMessage) => {
             if (disposed || !activeSession) return;
@@ -506,7 +598,11 @@ export function AgentObserveViewport({
           gridDebounceTimer = clearTimer(gridDebounceTimer);
           gridDebounceTimer = window.setTimeout(() => {
             gridDebounceTimer = null;
+            // The panel changed: offer the terminal the full viewport once
+            // more (a fitted window may no longer be pinned), then look again.
+            pinnedFit = null;
             if (!disposed && sessionInteractive) applyInteractiveGrid();
+            scheduleFitProbe();
           }, GRID_RESIZE_DEBOUNCE_MS);
         });
         resizeObserver.observe(host);
@@ -528,6 +624,7 @@ export function AgentObserveViewport({
       disposed = true;
       bufferHookTimer = clearTimer(bufferHookTimer);
       gridDebounceTimer = clearTimer(gridDebounceTimer);
+      fitProbeTimer = clearTimer(fitProbeTimer);
       host.removeEventListener("click", focusActiveTerm);
       host.removeEventListener("scroll", trackHostScroll);
       resizeObserver?.disconnect();
