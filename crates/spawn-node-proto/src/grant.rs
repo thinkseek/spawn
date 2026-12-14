@@ -1,5 +1,4 @@
-//! The grant (section 3.1): pure data model in `spawn_core::node_proto::grant`,
-//! signed envelopes (`SignedGrant` / `open_grant`) here.
+//! Signed work grants (section 3.1).
 
 use crate::codec::b64u;
 use crate::json;
@@ -11,8 +10,7 @@ pub use spawn_core::node_proto::grant::{
     GateInputs, Grant, GrantInputs, JobKind, NODE_OWNED_ENV, grant_signing_input,
 };
 
-/// A grant as an answer carries it: the base64url of its exact JSON bytes
-/// and the primary's signature.
+/// Base64url grant JSON bytes paired with the primary gateway's Ed25519 signature.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SignedGrant {
     /// Unpadded base64url encoding of the exact JSON grant bytes.
@@ -22,7 +20,7 @@ pub struct SignedGrant {
 }
 
 impl SignedGrant {
-    /// The gateway's side: sign `grant` (its exact bytes).
+    /// Sign `grant` bytes using `primary`.
     pub fn sign(primary: &SigningKey, grant: &[u8]) -> Self {
         Self {
             grant: b64u(grant),
@@ -30,13 +28,12 @@ impl SignedGrant {
         }
     }
 
-    /// The grant's bytes, decoded strictly; refused past the 32 KiB cap.
+    /// Strictly decode the grant bytes; refused past the 32 KiB cap.
     pub fn bytes(&self) -> Result<Vec<u8>, Error> {
         decode_grant_bytes(&self.grant)
     }
 
-    /// The node's side: verify, then parse those same bytes, then refuse a
-    /// grant for another node or one that has expired at `now_ms`.
+    /// Decode, verify signature, parse, and validate node binding and expiry.
     pub fn open(
         &self,
         primary: &PublicKey,
@@ -49,8 +46,7 @@ impl SignedGrant {
     }
 }
 
-/// Verifies stored grant bytes and their signature (base64url), then
-/// parses and checks them as [`SignedGrant::open`] does.
+/// Verify stored grant bytes and signature, then parse and validate node/expiry.
 pub fn open_grant(
     primary: &PublicKey,
     bytes: &[u8],
@@ -77,20 +73,17 @@ pub fn open_grant(
 }
 
 fn decode_grant_bytes(text: &str) -> Result<Vec<u8>, Error> {
-    let cap = Limit::Grant.bytes();
-    // 4 characters per 3 bytes, unpadded.
-    if text.len() > cap.div_ceil(3) * 4 {
+    if text.len() > Limit::Grant.bytes().div_ceil(3) * 4 {
         return Err(Error::TooLarge {
             limit: Limit::Grant,
             size: text.len() / 4 * 3,
         });
     }
-    let len = text.len() / 4 * 3
-        + match text.len() % 4 {
-            0 => 0,
-            2 => 1,
-            3 => 2,
-            _ => return Err(Error::Base64),
-        };
-    crate::codec::unb64u(text, len)
+    let rem = match text.len() % 4 {
+        0 => 0,
+        2 => 1,
+        3 => 2,
+        _ => return Err(Error::Base64),
+    };
+    crate::codec::unb64u(text, text.len() / 4 * 3 + rem)
 }

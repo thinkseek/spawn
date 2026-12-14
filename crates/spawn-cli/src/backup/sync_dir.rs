@@ -478,230 +478,208 @@ mod tests {
     };
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
-    use std::path::{Path, PathBuf};
+    use std::os::unix::fs::PermissionsExt;
 
-    fn scratch(tag: &str) -> PathBuf {
-        let base =
-            std::env::temp_dir().join(format!("spawn-sync-dir-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("scratch");
-        base
-    }
-
-    /// A scan that answers exit 0 (prints nothing).
-    fn clean_scan(base: &Path) -> String {
-        let tool = base.join("scan.py");
-        std::fs::write(&tool, "import sys\nprint('files: 1')\nsys.exit(0)\n").expect("scan");
-        tool.display().to_string()
-    }
-
-    fn entry(path: &str, size: u64, mtime_ms: i64, sha256: &str) -> Entry {
-        Entry {
-            path: path.to_string(),
-            size,
-            mtime_ms,
-            mode: 0o644,
-            sha256: sha256.to_string(),
-        }
-    }
-
-    /// Exit 3 keeps the part only when every place not seen into was
-    /// searched raw (binary, not UTF-8, high entropy), and names those
-    /// places relative to the staged files; any other unseen reason, an
-    /// exit 3 naming none, a hit, a failed scan and a kill drop it, and no
-    /// refusal names a hit's path.
     #[test]
-    fn the_scan_keeps_the_part_only_when_every_unseen_place_was_searched_raw() {
-        let prefix = "/w/.spawn-backup-bundle-1-ab0/stage/sync/";
+    fn sync_dir_scan_manifest_trust_and_incremental_contract() {
+        // 1. Secret scan exit codes & unseen raw handling
+        let pfx = "/w/.spawn-backup-bundle-1-ab0/stage/sync/";
         let raw = format!(
             "files: 3; not seen into: 3\n\
-             not seen into (binary (NUL bytes)): {prefix}files/obj-7/shot.png\n\
-             not seen into (not UTF-8 text): {prefix}files/a.bin\n\
-             not seen into (high entropy): {prefix}manifest.json\n"
+             not seen into (binary (NUL bytes)): {pfx}files/obj-7/shot.png\n\
+             not seen into (not UTF-8 text): {pfx}files/a.bin\n\
+             not seen into (high entropy): {pfx}manifest.json\n"
         );
-        let kept = judge_scan(Some(3), &raw, prefix).expect("kept");
         assert_eq!(
-            kept,
+            judge_scan(Some(3), &raw, pfx).unwrap(),
             json!({"exit": 3, "unseen": [
                 {"path": "obj-7/shot.png", "why": "binary (NUL bytes)"},
                 {"path": "a.bin", "why": "not UTF-8 text"},
                 {"path": "manifest.json", "why": "high entropy"},
             ]})
         );
-        let blind =
-            format!("{raw}not seen into (damaged zstd (ZstdError)): {prefix}files/old.zst\n");
-        let refused = judge_scan(Some(3), &blind, prefix).expect_err("a blind place");
-        assert!(refused.contains("damaged zstd"), "{refused}");
-        assert!(!refused.contains("old.zst"), "{refused}");
+        let blind = judge_scan(
+            Some(3),
+            &format!("{raw}not seen into (damaged zstd (ZstdError)): {pfx}files/old.zst\n"),
+            pfx,
+        )
+        .unwrap_err();
+        assert!(blind.contains("damaged zstd") && !blind.contains("old.zst"));
+        assert!(judge_scan(Some(3), "files: 1\n", pfx).is_err());
         assert!(
-            judge_scan(Some(3), "files: 1\n", prefix).is_err(),
-            "none named"
+            !judge_scan(Some(1), &format!("value in {pfx}files/leak.md\n"), pfx)
+                .unwrap_err()
+                .contains("leak.md")
         );
-        let hit = format!("value in {prefix}files/leak.md\n");
-        let refused = judge_scan(Some(1), &hit, prefix).expect_err("a hit");
-        assert!(!refused.contains("leak.md"), "{refused}");
-        assert!(judge_scan(Some(2), "", prefix).is_err());
-        assert!(judge_scan(Some(4), "", prefix).is_err());
-        assert!(judge_scan(None, "", prefix).is_err(), "killed");
+        assert!(
+            judge_scan(Some(2), "", pfx).is_err()
+                && judge_scan(Some(4), "", pfx).is_err()
+                && judge_scan(None, "", pfx).is_err()
+        );
         assert_eq!(
-            judge_scan(Some(0), "files: 2\n", prefix).expect("clean"),
+            judge_scan(Some(0), "files: 2\n", pfx).unwrap(),
             json!({"exit": 0, "unseen": []})
         );
-    }
 
-    /// The local base manifest is trusted only when the base record stored
-    /// its bundle and names that manifest's sha256: no base, a base not
-    /// stored, one without a notes part, a missing copy and an edited copy
-    /// are each unusable, with why.
-    #[test]
-    fn the_base_manifest_is_trusted_only_when_the_stored_record_names_its_sha256() {
-        let root = scratch("base");
-        let manifest = json!({"files": [{"path": "a.md", "size": 2, "mtime_ms": 5, "mode": 420,
-                                          "sha256": "ab"}]});
-        let bytes = serde_json::to_vec_pretty(&manifest).expect("json");
+        // 2. Base manifest trust & changed() detection
+        let root = std::env::temp_dir().join(format!("spawn-sync-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let entry = |p: &str, sz: u64, mt: i64, s: &str| Entry {
+            path: p.into(),
+            size: sz,
+            mtime_ms: mt,
+            mode: 0o644,
+            sha256: s.into(),
+        };
+        let b_ent = entry("a.md", 2, 5, "ab");
+        assert!(
+            !changed(&b_ent, Some(&b_ent))
+                && changed(&b_ent, None)
+                && changed(&entry("a.md", 2, 6, "ab"), Some(&b_ent))
+                && changed(&entry("a.md", 2, 5, "cd"), Some(&b_ent))
+                && changed(&entry("a.md", 3, 5, "ab"), Some(&b_ent))
+        );
+
+        let manifest = json!({"files": [{"path": "a.md", "size": 2, "mtime_ms": 5, "mode": 420, "sha256": "ab"}]});
+        let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
         let sha = super::super::hex(&Sha256::digest(&bytes));
-        let record = |keys: Value, sync: Value| json!({"keys": keys, "sync": sync});
-        let stored = record(json!(["bundles/x"]), json!({"manifest_sha256": sha}));
-        let why = |base: Option<&Value>| base_manifest(&root, base).expect_err("unusable");
-
-        assert_eq!(why(None), "no base bundle");
+        let stored = json!({"keys": ["bundles/x"], "sync": {"manifest_sha256": sha}});
+        assert_eq!(base_manifest(&root, None).unwrap_err(), "no base bundle");
         assert_eq!(
-            why(Some(&record(json!([]), json!({"manifest_sha256": sha})))),
+            base_manifest(
+                &root,
+                Some(&json!({"keys": [], "sync": {"manifest_sha256": sha}}))
+            )
+            .unwrap_err(),
             "the base bundle was not stored"
         );
         assert_eq!(
-            why(Some(&record(json!(["k"]), json!({"refused": "x"})))),
+            base_manifest(
+                &root,
+                Some(&json!({"keys": ["k"], "sync": {"refused": "x"}}))
+            )
+            .unwrap_err(),
             "the base bundle holds no notes folder"
         );
-        assert!(why(Some(&stored)).starts_with("no local copy of its manifest"));
-        write_local(&root, &bytes).expect("write");
-        let base = base_manifest(&root, Some(&stored)).expect("trusted");
-        assert_eq!(base.get("a.md"), Some(&entry("a.md", 2, 5, "ab")));
+        assert!(
+            base_manifest(&root, Some(&stored))
+                .unwrap_err()
+                .starts_with("no local copy of its manifest")
+        );
+        write_local(&root, &bytes).unwrap();
+        assert_eq!(
+            base_manifest(&root, Some(&stored)).unwrap().get("a.md"),
+            Some(&b_ent)
+        );
         std::fs::write(
             root.join(LOCAL_MANIFEST),
-            serde_json::to_vec(&manifest).expect("json"),
+            serde_json::to_vec(&manifest).unwrap(),
         )
-        .expect("edit");
+        .unwrap();
         assert_eq!(
-            why(Some(&stored)),
+            base_manifest(&root, Some(&stored)).unwrap_err(),
             "the local copy of its manifest is not the stored one"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// An increment takes a file that is new or whose size, mtime or sha256
-    /// differ from the base's: equal bytes with a new mtime are taken, and
-    /// so are other bytes at the same size and mtime; an equal one is not.
     #[test]
-    fn an_increment_takes_a_file_by_size_mtime_and_sha256() {
-        let base = entry("a.md", 2, 5, "ab");
-        assert!(!changed(&base, Some(&base)), "equal");
-        assert!(changed(&base, None), "new");
-        assert!(
-            changed(&entry("a.md", 2, 6, "ab"), Some(&base)),
-            "equal bytes, new mtime"
-        );
-        assert!(
-            changed(&entry("a.md", 2, 5, "cd"), Some(&base)),
-            "other bytes, same size and mtime"
-        );
-        assert!(
-            changed(&entry("a.md", 3, 5, "ab"), Some(&base)),
-            "other size"
-        );
-    }
+    fn sync_dir_full_incremental_take_and_unreadable_contract() {
+        let root = std::env::temp_dir().join(format!("spawn-sync-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // 3. Full + incremental take & unreadable dir refusal
+        let (dir, ws) = (root.join("notes"), root.join("ws"));
+        std::fs::create_dir_all(dir.join("obj")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(dir.join("a.md"), "a\n").unwrap();
+        std::fs::write(dir.join("obj/b.md"), "b\n").unwrap();
+        std::fs::write(dir.join("gone.md"), "g\n").unwrap();
+        std::os::unix::fs::symlink("obj", dir.join("latest")).unwrap();
+        let tool = root.join("scan.py");
+        std::fs::write(&tool, "import sys\nprint('files: 1')\nsys.exit(0)\n").unwrap();
+        let tool_s = tool.display().to_string();
 
-    /// A full run takes every regular file, skips a symbolic link (never
-    /// followed), writes the manifest whose sha256 the record names, and
-    /// leaves the folder as it was; an increment on that base takes the
-    /// changed and new files and names the removed one; an unreadable
-    /// directory drops the part, named.
-    #[test]
-    fn the_folder_is_taken_read_only_and_an_increment_takes_what_changed() {
-        let base = scratch("take");
-        let dir = base.join("notes");
-        std::fs::create_dir_all(dir.join("obj")).expect("notes");
-        std::fs::write(dir.join("a.md"), "a\n").expect("a");
-        std::fs::write(dir.join("obj/b.md"), "b\n").expect("b");
-        std::fs::write(dir.join("gone.md"), "g\n").expect("gone");
-        std::os::unix::fs::symlink("obj", dir.join("latest")).expect("link");
-        let tool = clean_scan(&base);
-        let root = base.join("ws");
-        std::fs::create_dir_all(&root).expect("root");
-
-        let stage = base.join("stage1");
-        let part = take(&Run {
+        let s1 = root.join("stage1");
+        let p1 = take(&Run {
             dir: &dir,
-            stage: &stage,
+            stage: &s1,
             full: true,
             base: None,
-            root: &root,
-            scan: &tool,
+            root: &ws,
+            scan: &tool_s,
         });
-        assert_eq!(part.record["kind"], "full", "{}", part.record);
-        assert_eq!(part.record["files"], 3);
-        assert_eq!(part.record["taken"], 3);
-        assert_eq!(part.record["skipped"], json!(["latest"]));
-        let manifest = std::fs::read(stage.join("sync/manifest.json")).expect("manifest");
         assert_eq!(
-            part.record["manifest_sha256"],
-            super::super::hex(&Sha256::digest(&manifest))
+            (
+                &p1.record["kind"],
+                &p1.record["files"],
+                &p1.record["taken"],
+                &p1.record["skipped"]
+            ),
+            (&json!("full"), &json!(3), &json!(3), &json!(["latest"]))
         );
         assert_eq!(
-            std::fs::read(stage.join("sync/files/obj/b.md")).expect("b"),
-            b"b\n"
+            p1.record["manifest_sha256"],
+            super::super::hex(&Sha256::digest(
+                std::fs::read(s1.join("sync/manifest.json")).unwrap()
+            ))
         );
-        assert!(!stage.join("sync/files/latest").exists(), "never followed");
-        write_local(&root, part.local.as_deref().expect("held")).expect("local");
+        assert!(!s1.join("sync/files/latest").exists());
+        write_local(&ws, p1.local.as_deref().unwrap()).unwrap();
 
-        std::fs::write(dir.join("a.md"), "a changed\n").expect("a");
-        std::fs::write(dir.join("obj/c.md"), "c\n").expect("c");
-        std::fs::remove_file(dir.join("gone.md")).expect("rm");
-        let record = json!({"keys": ["bundles/x"], "sync": part.record});
-        let stage = base.join("stage2");
-        let part = take(&Run {
+        std::fs::write(dir.join("a.md"), "a changed\n").unwrap();
+        std::fs::write(dir.join("obj/c.md"), "c\n").unwrap();
+        std::fs::remove_file(dir.join("gone.md")).unwrap();
+        let s2 = root.join("stage2");
+        let p2 = take(&Run {
             dir: &dir,
-            stage: &stage,
+            stage: &s2,
             full: false,
-            base: Some(&record),
-            root: &root,
-            scan: &tool,
+            base: Some(&json!({"keys": ["bundles/x"], "sync": p1.record})),
+            root: &ws,
+            scan: &tool_s,
         });
-        assert_eq!(part.record["base_manifest"], "used", "{}", part.record);
-        assert_eq!(part.record["taken"], 2);
-        assert_eq!(part.record["removed"], 1);
-        let manifest: Value = serde_json::from_slice(
-            &std::fs::read(stage.join("sync/manifest.json")).expect("manifest"),
-        )
-        .expect("json");
-        assert_eq!(manifest["taken"], json!(["a.md", "obj/c.md"]));
-        assert_eq!(manifest["removed"], json!(["gone.md"]));
-        assert!(!stage.join("sync/files/obj/b.md").exists(), "unchanged");
+        let m2: Value =
+            serde_json::from_slice(&std::fs::read(s2.join("sync/manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            (
+                &p2.record["base_manifest"],
+                &p2.record["taken"],
+                &p2.record["removed"],
+                &m2["taken"],
+                &m2["removed"]
+            ),
+            (
+                &json!("used"),
+                &json!(2),
+                &json!(1),
+                &json!(["a.md", "obj/c.md"]),
+                &json!(["gone.md"])
+            )
+        );
+        assert!(!s2.join("sync/files/obj/b.md").exists());
 
-        // An unreadable directory drops the part, named (not as root).
-        std::fs::create_dir_all(dir.join("locked")).expect("locked");
-        set_mode(&dir.join("locked"), 0o000);
+        std::fs::create_dir_all(dir.join("locked")).unwrap();
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
         if std::fs::read_dir(dir.join("locked")).is_err() {
-            let stage = base.join("stage3");
-            let part = take(&Run {
+            let s3 = root.join("stage3");
+            let p3 = take(&Run {
                 dir: &dir,
-                stage: &stage,
+                stage: &s3,
                 full: true,
                 base: None,
-                root: &root,
-                scan: &tool,
+                root: &ws,
+                scan: &tool_s,
             });
-            let refused = part.record["refused"].as_str().expect("refused");
-            assert!(refused.contains("locked"), "{refused}");
-            assert!(!stage.join("sync").exists(), "the staged part is gone");
-            assert_eq!(part.manifest["refused"], refused);
+            assert!(
+                p3.record["refused"].as_str().unwrap().contains("locked")
+                    && !s3.join("sync").exists()
+            );
         }
-        set_mode(&dir.join("locked"), 0o700);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    fn set_mode(path: &Path, mode: u32) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

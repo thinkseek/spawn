@@ -1,12 +1,19 @@
-//! What every language graph does the same way: naming a diagnostic, reading
-//! one source under `catch_unwind`, describing every source file, and the
-//! deterministic finish that orders and dedupes what the builder collected.
+//! Shared graph builder primitives: diagnostics, `catch_unwind` parsing, unit deduplication, finish.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use spawn_core::feature_deps::{
     CodeGraph, Diagnostic, DiagnosticCode, FileClass, FileEdge, FileInfo, Language, Unit,
 };
+
+use super::MAX_REEXPORT_DEPTH;
+use super::paths::join;
+
+pub(super) enum Follow {
+    Found(String, bool),
+    NotFound,
+    TooDeep,
+}
 
 pub(super) fn diagnostic(
     code: DiagnosticCode,
@@ -22,8 +29,6 @@ pub(super) fn diagnostic(
     }
 }
 
-/// The diagnostic for a TOML manifest that could not be read: listed with its
-/// line when it has one, and no unit guessed from it.
 pub(super) fn manifest_unread(path: &str, error: &crate::manifest::TomlError) -> Diagnostic {
     diagnostic(
         DiagnosticCode::ManifestUnsupported,
@@ -33,27 +38,31 @@ pub(super) fn manifest_unread(path: &str, error: &crate::manifest::TomlError) ->
     )
 }
 
-/// One diagnostic per non-literal dynamic import in one file: the import is
-/// counted as external, never guessed at.
+pub(super) fn too_deep_reexport(path: &str, line: u32, name: &str, source: &str) -> Diagnostic {
+    diagnostic(
+        DiagnosticCode::ReexportTooDeep,
+        path,
+        Some(line),
+        format!("{name} from {source}: re-exports past {MAX_REEXPORT_DEPTH} hops, no edge claimed"),
+    )
+}
+
 pub(super) fn dynamic_unresolved(
     diagnostics: &mut Vec<Diagnostic>,
     path: &str,
     lines: &[u32],
     message: &str,
 ) {
-    for line in lines {
+    for &line in lines {
         diagnostics.push(diagnostic(
             DiagnosticCode::DynamicUnresolved,
             path,
-            Some(*line),
+            Some(line),
             message.to_string(),
         ));
     }
 }
 
-/// Read one source with its language's parser under `catch_unwind`, record the
-/// facts it gives, and list the file as `Unparsed` when the parser refused it
-/// or panicked on it: one hostile file never stops the graph.
 pub(super) fn parse_file<T>(
     facts: &mut BTreeMap<String, T>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -63,16 +72,70 @@ pub(super) fn parse_file<T>(
     let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse))
         .unwrap_or_else(|_| Err("the lexer panicked on this file".to_string()));
     match parsed {
-        Ok(parsed_facts) => {
-            facts.insert(path.to_string(), parsed_facts);
+        Ok(f) => {
+            facts.insert(path.to_string(), f);
         }
-        Err(error) => diagnostics.push(diagnostic(DiagnosticCode::Unparsed, path, None, error)),
+        Err(e) => diagnostics.push(diagnostic(DiagnosticCode::Unparsed, path, None, e)),
     }
 }
 
-/// The [`FileInfo`] of every source file: the unit that owns it, its class and
-/// whether it was parsed. Shared by the graphs that classify a file by path
-/// alone, rather than by the module tree.
+#[derive(Clone, Copy)]
+pub(super) struct UnitNaming {
+    pub manifest: &'static str,
+    pub label: &'static str,
+    pub prefix: &'static str,
+}
+
+pub(super) fn assign_unique_units<U>(
+    names: BTreeMap<String, Vec<String>>,
+    naming: UnitNaming,
+    units: &mut BTreeMap<String, U>,
+    by_name: &mut BTreeMap<String, String>,
+    diagnostics: &mut Vec<Diagnostic>,
+    set_id: impl Fn(&mut U, String),
+) {
+    for (name, roots) in names {
+        if let [root] = roots.as_slice() {
+            if let Some(unit) = units.get_mut(root) {
+                set_id(unit, format!("{}{name}", naming.prefix));
+            }
+            by_name.insert(name, root.clone());
+        } else {
+            for root in roots {
+                diagnostics.push(diagnostic(
+                    DiagnosticCode::ManifestUnsupported,
+                    &join(&root, naming.manifest),
+                    None,
+                    format!(
+                        "{} {name} is not unique in the repository: no unit made",
+                        naming.label
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+pub(super) fn declared_prefixed_units(
+    deps: &[String],
+    known_names: &BTreeSet<&str>,
+    prefix: &str,
+    self_id: Option<&str>,
+) -> Vec<String> {
+    deps.iter()
+        .filter(|d| known_names.contains(d.as_str()))
+        .map(|d| format!("{prefix}{d}"))
+        .filter(|id| Some(id.as_str()) != self_id)
+        .collect()
+}
+
+pub(super) fn entry_file_set(units: &[Unit]) -> BTreeSet<&str> {
+    units
+        .iter()
+        .flat_map(|u| u.entry_files.iter().map(String::as_str))
+        .collect()
+}
+
 pub(super) fn file_infos(
     sources: &BTreeMap<String, String>,
     is_source: impl Fn(&str) -> bool,
@@ -86,25 +149,25 @@ pub(super) fn file_infos(
         .keys()
         .filter(|path| is_source(path))
         .map(|path| {
-            let info = FileInfo {
-                language: language(path),
-                unit: unit_of(path),
-                class: if is_test(path) {
-                    FileClass::Test
-                } else {
-                    FileClass::Source
+            (
+                path.clone(),
+                FileInfo {
+                    language: language(path),
+                    unit: unit_of(path),
+                    class: if is_test(path) {
+                        FileClass::Test
+                    } else {
+                        FileClass::Source
+                    },
+                    is_entry: is_entry(path),
+                    in_module_tree: false,
+                    parsed: parsed(path),
                 },
-                is_entry: is_entry(path),
-                in_module_tree: false,
-                parsed: parsed(path),
-            };
-            (path.clone(), info)
+            )
         })
         .collect()
 }
 
-/// Finish a graph: units in id order, edges in set order, diagnostics sorted
-/// and deduped, so the same inputs always give byte-identical output.
 pub(super) fn finish(
     mut units: Vec<Unit>,
     edges: BTreeSet<FileEdge>,

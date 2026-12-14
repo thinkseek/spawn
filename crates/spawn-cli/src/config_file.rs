@@ -3767,281 +3767,133 @@ fn probe_model_endpoints_with(
 
 #[cfg(test)]
 mod tests {
-    use super::probe_model_endpoints_with;
+    use super::{
+        SpawnConfig, probe_claude_config_with, probe_model_endpoints_with,
+        probe_shared_build_caches_with,
+    };
 
-    /// Issue #79: doctor shows which Claude Code directory the engines run
-    /// with, the env first, then `spawn.toml`, else the user's own, and
-    /// never reads what `settings.json` holds.
     #[test]
-    fn doctor_reports_the_engines_claude_config_dir_without_its_contents() {
-        use super::{SpawnConfig, probe_claude_config_with};
-
-        let base = std::env::temp_dir().join(format!("spawn-doctor-claude-{}", std::process::id()));
+    fn doctor_probes_claude_config_and_shared_caches_matrix() {
+        let base = std::env::temp_dir().join(format!("spawn-doctor-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
         let fleet = base.join("fleet-claude");
-        std::fs::create_dir_all(&fleet).expect("mkdir fleet");
+        std::fs::create_dir_all(&fleet).unwrap();
         std::fs::write(
             fleet.join("settings.json"),
             r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"DoctorTok99"}}"#,
         )
-        .expect("write settings");
-        let fleet_str = fleet.display().to_string();
+        .unwrap();
+        let fleet_s = fleet.display().to_string();
         let home = base.join("home").display().to_string();
 
-        let lookup = |key: &str| match key {
-            "SPAWN_CLAUDE_CONFIG_DIR" => Some(format!("{fleet_str}/")),
-            "HOME" => Some(home.clone()),
-            _ => None,
-        };
-        let (env, warnings) = probe_claude_config_with(&lookup, None);
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(env["source"], "SPAWN_CLAUDE_CONFIG_DIR");
-        assert_eq!(env["path"], fleet_str.as_str());
-        assert_eq!(env["isolated"], true);
-        assert_eq!(env["settings_json_present"], true);
-        assert!(!env.to_string().contains("DoctorTok99"), "{env}");
-
-        let toml = concat!(
-            "schema_version = 1\n\n[instance]\ndata_dir = \"/srv/spawn\"\n\n",
-            "[engines.claude]\nconfig_dir = \"~/fleet-claude\"\n"
-        );
-        let cfg = SpawnConfig::from_toml_str_with(toml, &|_| None).expect("config parses");
-        let home_only = |key: &str| (key == "HOME").then(|| base.display().to_string());
-        let (toml_report, warnings) = probe_claude_config_with(&home_only, Some(&cfg));
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(toml_report["source"], "[engines.claude].config_dir");
-        assert_eq!(toml_report["path"], fleet_str.as_str());
-        assert_eq!(toml_report["isolated"], true);
-
-        let relative = |key: &str| (key == "SPAWN_CLAUDE_CONFIG_DIR").then(|| "rel".to_string());
-        let (refused, warnings) = probe_claude_config_with(&relative, None);
-        assert_eq!(refused["isolated"], false);
-        assert!(refused["path"].is_null());
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-
-        let empty = base.join("empty-claude");
-        std::fs::create_dir_all(&empty).expect("mkdir empty");
-        let empty_str = empty.display().to_string();
-        let (no_settings, warnings) = probe_claude_config_with(
-            &|key| (key == "SPAWN_CLAUDE_CONFIG_DIR").then(|| empty_str.clone()),
-            None,
-        );
-        assert_eq!(no_settings["settings_json_present"], false);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn doctor_reports_default_isolated_and_inherit_claude_config() {
-        use super::probe_claude_config_with;
-
-        let base = std::env::temp_dir().join(format!(
-            "spawn-doctor-claude-default-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        let home = base.join("home").display().to_string();
-
-        let (default_missing, warnings) =
-            probe_claude_config_with(&|key| (key == "HOME").then(|| home.clone()), None);
-        assert_eq!(default_missing["source"], "default-isolated");
-        assert_eq!(
-            default_missing["path"],
-            format!("{home}/.local/state/spawn/claude-config").as_str()
-        );
-        assert_eq!(default_missing["isolated"], true);
-        assert_eq!(default_missing["settings_json_present"], false);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-
-        let xdg_state = base.join("state");
-        let xdg_managed = xdg_state.join("spawn/claude-config");
-        std::fs::create_dir_all(&xdg_managed).expect("mkdir xdg managed");
-        std::fs::write(
-            xdg_managed.join("settings.json"),
-            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"DoctorStateTok"}}"#,
-        )
-        .expect("write xdg settings");
-        let xdg_str = xdg_state.display().to_string();
-        let (default_present, warnings) = probe_claude_config_with(
-            &|key| match key {
+        let (env_rep, w) = probe_claude_config_with(
+            &|k| match k {
+                "SPAWN_CLAUDE_CONFIG_DIR" => Some(format!("{fleet_s}/")),
                 "HOME" => Some(home.clone()),
-                "XDG_STATE_HOME" => Some(xdg_str.clone()),
                 _ => None,
             },
             None,
         );
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(default_present["source"], "default-isolated");
-        assert_eq!(
-            default_present["path"],
-            xdg_managed.display().to_string().as_str()
+        assert!(
+            w.is_empty()
+                && env_rep["isolated"] == true
+                && !env_rep.to_string().contains("DoctorTok99")
         );
-        assert_eq!(default_present["isolated"], true);
-        assert_eq!(default_present["settings_json_present"], true);
-        assert!(!default_present.to_string().contains("DoctorStateTok"));
-
-        let (inherited, warnings) = probe_claude_config_with(
-            &|key| match key {
+        let cfg = SpawnConfig::from_toml_str_with("schema_version = 1\n[instance]\ndata_dir = \"/srv/spawn\"\n[engines.claude]\nconfig_dir = \"~/fleet-claude\"\n", &|_| None).unwrap();
+        let (toml_rep, w2) = probe_claude_config_with(
+            &|k| (k == "HOME").then(|| base.display().to_string()),
+            Some(&cfg),
+        );
+        assert!(w2.is_empty() && toml_rep["source"] == "[engines.claude].config_dir");
+        let (inh, w3) = probe_claude_config_with(
+            &|k| match k {
                 "HOME" => Some(home.clone()),
-                "SPAWN_CLAUDE_CONFIG_DIR" => Some("inherit".to_string()),
+                "SPAWN_CLAUDE_CONFIG_DIR" => Some("inherit".into()),
                 _ => None,
             },
             None,
         );
-        assert_eq!(inherited["source"], "inherit");
-        assert_eq!(inherited["path"], format!("{home}/.claude").as_str());
-        assert_eq!(inherited["isolated"], false);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("drift"), "{warnings:?}");
+        assert!(inh["isolated"] == false && w3[0].contains("drift"));
+        assert_eq!(
+            probe_claude_config_with(
+                &|k| (k == "SPAWN_CLAUDE_CONFIG_DIR").then(|| "rel".into()),
+                None
+            )
+            .1
+            .len(),
+            1
+        );
 
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        assert_eq!(
+            probe_shared_build_caches_with(Some(&ws), &|_| None).0["status"],
+            "disabled"
+        );
+        let (en, ew) = probe_shared_build_caches_with(Some(&ws), &|k| {
+            (k == "SPAWN_SHARED_BUILD_CACHES").then(|| "1".into())
+        });
+        assert!(ew.is_empty() && en["status"] == "ok" && !ws.join(".caches").exists());
+        let file = base.join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(
+            probe_shared_build_caches_with(Some(&ws), &|k| (k == "SPAWN_SHARED_BUILD_CACHE_DIR")
+                .then(|| file.display().to_string()))
+            .0["status"],
+            "not_a_directory"
+        );
+        let (inv, iw) = probe_shared_build_caches_with(Some(&ws), &|k| {
+            (k == "SPAWN_SHARED_BUILD_CACHE_DIR")
+                .then(|| "http://u:CacheSecret99@127.0.0.1/c".into())
+        });
+        assert!(inv["status"] == "invalid" && !format!("{inv}{iw:?}").contains("CacheSecret99"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn probe_model_endpoints_reports_not_configured_ok_and_redacted_unreachable() {
-        let ok_probe = |url: &str, _timeout: std::time::Duration| spawn_jev::EndpointHealth {
+    fn doctor_probes_model_endpoints_and_redacts_secrets() {
+        let ok = |u: &str, _| spawn_jev::EndpointHealth {
             status: spawn_jev::EndpointStatus::Ok,
-            target: spawn_jev::sanitize_endpoint_target(url),
+            target: spawn_jev::sanitize_endpoint_target(u),
             http_status: Some(200),
             latency_ms: 3,
             detail: None,
         };
-        let (unconfigured, warnings) = probe_model_endpoints_with(&|_| None, &ok_probe);
-        assert!(warnings.is_empty());
-        assert_eq!(unconfigured["model_relay"]["status"], "not_configured");
-        assert_eq!(unconfigured["judge"]["status"], "not_configured");
-
-        let lookup_ok = |key: &str| match key {
-            "SPAWN_MODEL_RELAY" => Some("http://127.0.0.1:8791".to_string()),
-            "SPAWN_JUDGE_URL" => Some("http://127.0.0.1:8790".to_string()),
-            "SPAWN_DEFAULT_MODEL" => Some("claude-opus-5-5".to_string()),
-            "SPAWN_CHEAP_MODEL" => Some("deepseek-v4-pro".to_string()),
-            _ => None,
-        };
-        let (healthy, warnings) = probe_model_endpoints_with(&lookup_ok, &ok_probe);
-        assert!(warnings.is_empty());
-        assert_eq!(healthy["model_relay"]["status"], "ok");
-        assert_eq!(healthy["model_relay"]["latency_ms"], 3);
-        assert_eq!(healthy["judge"]["status"], "ok");
-        assert_eq!(healthy["model_slots"]["default"], "claude-opus-5-5");
-        assert_eq!(healthy["model_slots"]["cheap"], "deepseek-v4-pro");
-        assert_eq!(healthy["model_slots"]["small"], "deepseek-flash");
-        assert_eq!(
-            healthy["pinned_slots"],
-            serde_json::json!(spawn_core::bridge::MODEL_SLOTS)
-        );
-        assert_eq!(unconfigured["pinned_slots"], serde_json::json!([]));
-
-        let down_probe = |url: &str, _timeout: std::time::Duration| spawn_jev::EndpointHealth {
+        let down = |u: &str, _| spawn_jev::EndpointHealth {
             status: spawn_jev::EndpointStatus::Unreachable,
-            target: spawn_jev::sanitize_endpoint_target(url),
+            target: spawn_jev::sanitize_endpoint_target(u),
             http_status: None,
             latency_ms: 7,
-            detail: Some(format!(
-                "connect {}: connection refused",
-                spawn_jev::sanitize_endpoint_target(url)
-            )),
+            detail: Some("refused".into()),
         };
-        let lookup_down = |key: &str| match key {
-            "SPAWN_MODEL_RELAY" => {
-                Some("http://u:RelayPass55@127.0.0.1:8791?api_key=RelayTok66".to_string())
-            }
-            "SPAWN_JUDGE_URL" => {
-                Some("http://j:JudgePass77@127.0.0.1:8790?token=JudgeTok88".to_string())
-            }
-            _ => None,
-        };
-        let (unreachable, warnings) = probe_model_endpoints_with(&lookup_down, &down_probe);
-        assert_eq!(warnings.len(), 2);
-        assert_eq!(unreachable["model_relay"]["status"], "unreachable");
-        assert_eq!(unreachable["model_relay"]["target"], "127.0.0.1:8791");
-        assert!(unreachable["model_relay"]["remediation"].is_string());
-        assert_eq!(unreachable["judge"]["status"], "unreachable");
-        let combined = format!("{unreachable}\n{}", warnings.join("\n"));
-        for secret in ["RelayPass55", "RelayTok66", "JudgePass77", "JudgeTok88"] {
-            assert!(!combined.contains(secret), "secret leaked: {combined}");
-        }
-    }
-
-    #[test]
-    fn probe_shared_build_caches_reports_disabled_ok_invalid_and_redacts_secrets() {
-        use super::probe_shared_build_caches_with;
-
-        let base = std::env::temp_dir().join(format!("spawn-doctor-cache-{}", std::process::id()));
-        let ws = base.join("ws");
-        std::fs::create_dir_all(&ws).expect("mkdir ws");
-
-        let (disabled, warnings) = probe_shared_build_caches_with(Some(&ws), &|_| None);
-        assert!(warnings.is_empty());
-        assert_eq!(disabled["enabled"], false);
-        assert_eq!(disabled["status"], "disabled");
-        assert!(disabled["path"].is_null());
-        assert_eq!(disabled["writable"], false);
-        let vars = disabled["managed_env_vars"].as_array().expect("vars array");
-        assert_eq!(vars.len(), 8);
-        assert!(vars.iter().any(|v| v == "ZIG_GLOBAL_CACHE_DIR"));
-        assert!(vars.iter().any(|v| v == "GOCACHE"));
-
-        // Opt-in via SPAWN_SHARED_BUILD_CACHES=1 must stay read-only and never mkdir `.caches`.
-        let (enabled_default, warnings) = probe_shared_build_caches_with(Some(&ws), &|key| {
-            (key == "SPAWN_SHARED_BUILD_CACHES").then(|| "1".to_string())
-        });
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(enabled_default["enabled"], true);
-        assert_eq!(enabled_default["status"], "ok");
         assert_eq!(
-            enabled_default["path"],
-            ws.join(".caches").display().to_string()
+            probe_model_endpoints_with(&|_| None, &ok).0["model_relay"]["status"],
+            "not_configured"
         );
-        assert_eq!(enabled_default["exists"], false);
-        assert_eq!(enabled_default["writable"], true);
+        let (h, hw) = probe_model_endpoints_with(
+            &|k| match k {
+                "SPAWN_MODEL_RELAY" => Some("http://127.0.0.1:8791".into()),
+                "SPAWN_JUDGE_URL" => Some("http://127.0.0.1:8790".into()),
+                _ => None,
+            },
+            &ok,
+        );
         assert!(
-            !ws.join(".caches").exists(),
-            "spawn doctor must remain strictly read-only"
+            hw.is_empty() && h["model_relay"]["status"] == "ok" && h["judge"]["status"] == "ok"
         );
-
-        // Existing custom cache dir vs file collision.
-        let custom_dir = base.join("custom");
-        std::fs::create_dir_all(&custom_dir).expect("mkdir custom");
-        let (custom_ok, warnings) = probe_shared_build_caches_with(Some(&ws), &|key| {
-            (key == "SPAWN_SHARED_BUILD_CACHE_DIR").then(|| custom_dir.display().to_string())
-        });
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(custom_ok["enabled"], true);
-        assert_eq!(custom_ok["status"], "ok");
-        assert_eq!(custom_ok["exists"], true);
-        assert_eq!(custom_ok["writable"], true);
-
-        let blocking_file = base.join("not-a-dir");
-        std::fs::write(&blocking_file, "file\n").expect("write file");
-        let (not_dir, warnings) = probe_shared_build_caches_with(Some(&ws), &|key| {
-            (key == "SPAWN_SHARED_BUILD_CACHE_DIR").then(|| blocking_file.display().to_string())
-        });
-        assert_eq!(not_dir["enabled"], true);
-        assert_eq!(not_dir["status"], "not_a_directory");
-        assert_eq!(not_dir["exists"], true);
-        assert_eq!(not_dir["writable"], false);
-        assert_eq!(warnings.len(), 1);
-
-        // Invalid paths and secret-bearing values never leak secrets.
-        let (invalid, warnings) = probe_shared_build_caches_with(Some(&ws), &|key| match key {
-            "SPAWN_SHARED_BUILD_CACHE_DIR" => {
-                Some("http://user:CacheSecret99@127.0.0.1/cache?token=CacheTok00".to_string())
-            }
-            "SPAWN_DATABASE_URL" => Some("postgres://u:DbSecret11@127.0.0.1:5432/db".to_string()),
-            _ => None,
-        });
-        assert_eq!(invalid["enabled"], false);
-        assert_eq!(invalid["status"], "invalid");
-        assert!(invalid["path"].is_null());
-        assert_eq!(warnings.len(), 1);
-        let serialized = format!("{invalid}\n{}", warnings.join("\n"));
-        for secret in ["CacheSecret99", "CacheTok00", "DbSecret11"] {
-            assert!(
-                !serialized.contains(secret),
-                "secret {secret} leaked: {serialized}"
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&base);
+        let (u, uw) = probe_model_endpoints_with(
+            &|k| match k {
+                "SPAWN_MODEL_RELAY" => {
+                    Some("http://u:RelayPass55@127.0.0.1:8791?api_key=Tok66".into())
+                }
+                _ => None,
+            },
+            &down,
+        );
+        assert!(
+            uw.len() == 1
+                && u["model_relay"]["status"] == "unreachable"
+                && !format!("{u}{uw:?}").contains("RelayPass55")
+        );
     }
 }

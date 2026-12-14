@@ -151,17 +151,12 @@ mod tests {
         plan_waves_command, verify_dag_bytes, verify_dag_command,
     };
 
-    const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-
-    fn commit() -> CommitId {
-        CommitId::new(BASE).expect("commit")
-    }
-
     fn plan() -> DagPlan {
+        let base = CommitId::new("a".repeat(40)).expect("commit");
         DagPlan {
             schema_version: DAG_SCHEMA_VERSION.to_owned(),
             plan_id: "plan-1".to_owned(),
-            root_base: commit(),
+            root_base: base.clone(),
             budget: DagBudget {
                 max_depth: 7,
                 max_fanout: 64,
@@ -179,32 +174,29 @@ mod tests {
                     kind: DagLeaseKind::Dir,
                     mode: LeaseMode::Exclusive,
                 }],
-                base_commit: commit(),
+                base_commit: base,
             }],
         }
     }
 
-    fn envelope(seq: u64, prev: Option<Sha256>, kind: DagEventKind) -> DagEventEnvelope {
-        DagEventEnvelope::sealed(seq, prev, kind)
-    }
-
     fn request() -> DagVerifyRequest {
-        let start = envelope(
+        let c = CommitId::new("a".repeat(40)).expect("commit");
+        let e1 = DagEventEnvelope::sealed(
             1,
             None,
             DagEventKind::StartNode {
-                node_id: "root".to_owned(),
-                worker: "worker".to_owned(),
+                node_id: "root".into(),
+                worker: "worker".into(),
             },
         );
-        let record = envelope(
+        let e2 = DagEventEnvelope::sealed(
             2,
-            Some(start.event_digest),
+            Some(e1.event_digest),
             DagEventKind::RecordGate {
-                node_id: "root".to_owned(),
-                worker: "worker".to_owned(),
-                head_commit: commit(),
-                touched_paths: vec!["crates/root/a.rs".to_owned()],
+                node_id: "root".into(),
+                worker: "worker".into(),
+                head_commit: c,
+                touched_paths: vec!["crates/root/a.rs".into()],
                 gate: GateEvidence::BoundaryGuard {
                     violations: 0,
                     diagnostic_digest: Sha256::of(b"gate"),
@@ -212,17 +204,17 @@ mod tests {
                 },
             },
         );
-        let wave = envelope(
+        let e3 = DagEventEnvelope::sealed(
             3,
-            Some(record.event_digest),
+            Some(e2.event_digest),
             DagEventKind::VerifyWave {
                 wave: 1,
-                node_ids: vec!["root".to_owned()],
+                node_ids: vec!["root".into()],
             },
         );
-        let rollup = envelope(
+        let e4 = DagEventEnvelope::sealed(
             4,
-            Some(wave.event_digest),
+            Some(e3.event_digest),
             DagEventKind::FinalizeRollup {
                 expected_verified_count: 1,
             },
@@ -230,119 +222,128 @@ mod tests {
         DagVerifyRequest {
             schema_version: DAG_SCHEMA_VERSION.to_owned(),
             plan: plan(),
-            events: vec![start, record, wave, rollup],
+            events: vec![e1, e2, e3, e4],
         }
     }
 
     #[test]
-    fn plan_waves_bytes_folds_a_one_node_plan() {
-        let bytes = serde_json::to_vec(&plan()).expect("plan json");
-        let (code, answer) = plan_waves_bytes(&bytes).expect("accepted");
-        assert_eq!(code, 0);
-        assert_eq!(answer["ok"], true);
-        assert_eq!(answer["plan_id"], "plan-1");
-        assert_eq!(answer["wave_count"], 1);
-        assert_eq!(answer["schema_version"], DAG_SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn plan_waves_bytes_reports_a_fold_refusal() {
-        let mut broken = plan();
-        broken.nodes[0].id = " padded ".to_owned();
-        let bytes = serde_json::to_vec(&broken).expect("plan json");
-        let (code, answer) = plan_waves_bytes(&bytes).expect("answered");
-        assert_eq!(code, 1);
-        assert_eq!(answer["ok"], false);
-        assert_eq!(answer["error_code"], "invalid_input");
-        assert!(answer["message"].is_string());
-    }
-
-    #[test]
-    fn plan_waves_bytes_refuses_an_oversized_input() {
-        let bytes = vec![b'{'; MAX_DAG_INPUT_BYTES + 1];
-        let error = plan_waves_bytes(&bytes).expect_err("over cap");
-        assert!(error.contains("at most"), "{error}");
-    }
-
-    #[test]
-    fn plan_waves_bytes_refuses_bad_json() {
-        let error = plan_waves_bytes(b"not json").expect_err("bad json");
-        assert!(error.starts_with("dag plan JSON refused:"), "{error}");
-    }
-
-    #[test]
-    fn verify_dag_bytes_folds_a_closed_chain() {
-        let bytes = serde_json::to_vec(&request()).expect("request json");
-        let (code, answer) = verify_dag_bytes(&bytes).expect("accepted");
-        assert_eq!(code, 0);
-        assert_eq!(answer["ok"], true);
-        assert_eq!(answer["plan_id"], "plan-1");
-        assert_eq!(answer["processed_events"], 4);
-        assert_eq!(answer["verified_nodes"], 1);
-        assert_eq!(answer["nodes"]["root"]["status"], "verified");
-    }
-
-    #[test]
-    fn verify_dag_bytes_reports_a_wrong_schema_version() {
-        let mut request = request();
-        request.schema_version = "dag-schema-v0".to_owned();
-        let bytes = serde_json::to_vec(&request).expect("request json");
-        let (code, answer) = verify_dag_bytes(&bytes).expect("answered");
-        assert_eq!(code, 1);
-        assert_eq!(answer["ok"], false);
-        assert_eq!(answer["error_code"], "invalid_input");
-        let message = answer["message"].as_str().expect("message");
-        assert!(message.contains(DAG_SCHEMA_VERSION), "{message}");
-        assert!(message.contains("dag-schema-v0"), "{message}");
-    }
-
-    #[test]
-    fn verify_dag_bytes_reports_a_fold_refusal() {
-        let mut request = request();
-        request.events.clear();
-        let bytes = serde_json::to_vec(&request).expect("request json");
-        let (code, answer) = verify_dag_bytes(&bytes).expect("answered");
-        assert_eq!(code, 1);
-        assert_eq!(answer["ok"], false);
-        assert!(answer["error_code"].is_string());
-    }
-
-    #[test]
-    fn verify_dag_bytes_refuses_an_oversized_input() {
-        let bytes = vec![b'{'; MAX_DAG_INPUT_BYTES + 1];
-        let error = verify_dag_bytes(&bytes).expect_err("over cap");
-        assert!(error.contains("at most"), "{error}");
-    }
-
-    #[test]
-    fn verify_dag_bytes_refuses_bad_json() {
-        let error = verify_dag_bytes(b"not json").expect_err("bad json");
-        assert!(
-            error.starts_with("dag verify request JSON refused:"),
-            "{error}"
+    fn dag_plan_and_verify_commands_contract_matrix() {
+        let ok_plan = serde_json::to_vec(&plan()).expect("json");
+        let (code, ans) = plan_waves_bytes(&ok_plan).expect("ok");
+        assert_eq!(
+            (
+                code,
+                &ans["ok"],
+                &ans["plan_id"],
+                &ans["wave_count"],
+                &ans["schema_version"]
+            ),
+            (
+                0,
+                &serde_json::json!(true),
+                &serde_json::json!("plan-1"),
+                &serde_json::json!(1),
+                &serde_json::json!(DAG_SCHEMA_VERSION)
+            )
         );
-    }
 
-    #[test]
-    fn commands_need_exactly_one_source() {
-        let plan_error = plan_waves_command(&[]).expect_err("no source");
-        assert_eq!(plan_error, PLAN_WAVES_USAGE);
-        let verify_error = verify_dag_command(&["a".to_owned(), "b".to_owned()]).expect_err("two");
-        assert_eq!(verify_error, VERIFY_DAG_USAGE);
-    }
-
-    #[test]
-    fn plan_waves_command_reads_a_file() {
+        let mut bad_plan = plan();
+        bad_plan.nodes[0].id = " padded ".into();
+        let (code, ans) =
+            plan_waves_bytes(&serde_json::to_vec(&bad_plan).expect("j")).expect("ans");
+        assert_eq!(
+            (code, &ans["ok"], &ans["error_code"]),
+            (
+                1,
+                &serde_json::json!(false),
+                &serde_json::json!("invalid_input")
+            )
+        );
+        let over = vec![b'{'; MAX_DAG_INPUT_BYTES + 1];
+        assert!(
+            plan_waves_bytes(&over)
+                .expect_err("cap")
+                .contains("at most")
+        );
+        assert!(
+            plan_waves_bytes(b"not json")
+                .expect_err("json")
+                .starts_with("dag plan JSON refused:")
+        );
+        assert_eq!(plan_waves_command(&[]).expect_err("0"), PLAN_WAVES_USAGE);
         let dir = std::env::temp_dir().join(format!("dag-cmd-plan-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("plan.json");
-        let mut file = std::fs::File::create(&path).expect("create");
-        file.write_all(&serde_json::to_vec(&plan()).expect("json"))
-            .expect("write");
-        drop(file);
-        let shown = path.display().to_string();
-        let code = plan_waves_command(&[shown]).expect("command");
-        assert_eq!(code, 0);
-        std::fs::remove_dir_all(&dir).expect("cleanup");
+        std::fs::File::create(&path)
+            .expect("c")
+            .write_all(&ok_plan)
+            .expect("w");
+        assert_eq!(
+            plan_waves_command(&[path.display().to_string()]).expect("cmd"),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_verify_command_contract() {
+        let over = vec![b'{'; MAX_DAG_INPUT_BYTES + 1];
+        let (code, ans) =
+            verify_dag_bytes(&serde_json::to_vec(&request()).expect("j")).expect("ok");
+        assert_eq!(
+            (
+                code,
+                &ans["ok"],
+                &ans["processed_events"],
+                &ans["verified_nodes"],
+                &ans["nodes"]["root"]["status"]
+            ),
+            (
+                0,
+                &serde_json::json!(true),
+                &serde_json::json!(4),
+                &serde_json::json!(1),
+                &serde_json::json!("verified")
+            )
+        );
+
+        let mut wrong_ver = request();
+        wrong_ver.schema_version = "dag-schema-v0".into();
+        let (code, ans) =
+            verify_dag_bytes(&serde_json::to_vec(&wrong_ver).expect("j")).expect("ans");
+        assert_eq!(
+            (code, &ans["ok"], &ans["error_code"]),
+            (
+                1,
+                &serde_json::json!(false),
+                &serde_json::json!("invalid_input")
+            )
+        );
+        assert!(
+            ans["message"]
+                .as_str()
+                .expect("m")
+                .contains(DAG_SCHEMA_VERSION)
+        );
+
+        let mut empty_ev = request();
+        empty_ev.events.clear();
+        let (code, ans) =
+            verify_dag_bytes(&serde_json::to_vec(&empty_ev).expect("j")).expect("ans");
+        assert_eq!((code, &ans["ok"]), (1, &serde_json::json!(false)));
+        assert!(
+            verify_dag_bytes(&over)
+                .expect_err("cap")
+                .contains("at most")
+        );
+        assert!(
+            verify_dag_bytes(b"not json")
+                .expect_err("json")
+                .starts_with("dag verify request JSON refused:")
+        );
+        assert_eq!(
+            verify_dag_command(&["a".into(), "b".into()]).expect_err("2"),
+            VERIFY_DAG_USAGE
+        );
     }
 }

@@ -1,6 +1,6 @@
-//! Real-binary offline tests for `spawn context preflight` wiring,
-//! `coord_store::dag` workspace impact slicing, lease/protected/`ADR-013`
-//! checks, and `DagPlan` validation/impact slicing.
+//! Real-binary offline tests for `spawn context preflight`, `plan-waves`, and
+//! `verify-dag`: workspace impact slicing, ADR-013 checks, lease/protected/registry
+//! invariants, `DagPlan` validation/impact, chain verification, and malformed/oversize inputs.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,243 +8,91 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
-use spawn_core::coord::LeaseMode;
 use spawn_core::coord::dag::types::{
-    DAG_SCHEMA_VERSION, DagBudget, DagLeaseKind, DagLeaseSpec, DagPlan, NodeKind, NodeSpec,
+    DAG_SCHEMA_VERSION, DagBudget, DagEventEnvelope, DagEventKind, DagLeaseKind, DagLeaseSpec,
+    DagPlan, GateEvidence, NodeKind, NodeSpec,
 };
+use spawn_core::coord::dag::wire_schema::DagVerifyRequest;
+use spawn_core::coord::{LeaseMode, Sha256};
 use spawn_core::id::CommitId;
 
-static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
-
 struct ScratchDir(PathBuf);
-
 impl ScratchDir {
     fn new(tag: &str) -> Self {
-        let seq = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        static SEQ: AtomicU64 = AtomicU64::new(1);
         let dir = std::env::temp_dir().join(format!(
-            "spawn-preflight-{tag}-{}-{seq}",
-            std::process::id()
+            "spawn-preflight-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
-
     fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.0.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent dirs");
+        let p = self.0.join(rel);
+        if let Some(par) = p.parent() {
+            std::fs::create_dir_all(par).unwrap();
         }
-        std::fs::write(&path, bytes).expect("write scratch file");
-        path
+        std::fs::write(&p, bytes).unwrap();
+        p
     }
 }
-
 impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("spawn-cli sits under <repo>/crates/spawn-cli")
-        .to_path_buf()
+fn commit() -> CommitId {
+    CommitId::new("0123456789abcdef0123456789abcdef01234567").unwrap()
 }
 
-fn run_preflight(args: &[&str], stdin_bytes: Option<&[u8]>) -> (i32, Value, String) {
+fn run_ctx(sub: &str, args: &[&str], stdin: Option<&[u8]>, extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_spawn"));
-    cmd.env_clear().args(["context", "preflight"]).args(args);
-    let output: Output = if let Some(input) = stdin_bytes {
-        cmd.stdin(Stdio::piped())
+    cmd.env_clear()
+        .envs(extra_env.iter().copied())
+        .args(["context", sub])
+        .args(args);
+    if let Some(b) = stdin {
+        let mut ch = cmd
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn preflight binary");
-        {
-            let mut pipe = child.stdin.take().expect("stdin handle");
-            pipe.write_all(input).expect("write stdin bytes");
-        }
-        child.wait_with_output().expect("wait preflight binary")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        ch.stdin.take().unwrap().write_all(b).unwrap();
+        ch.wait_with_output().unwrap()
     } else {
-        cmd.output().expect("run preflight binary")
-    };
-    let code = output.status.code().expect("process exit code");
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let parsed: Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|err| panic!("invalid JSON stdout ({err}): {stdout}\nstderr: {stderr}"));
-    (code, parsed, stderr)
+        cmd.output().unwrap()
+    }
 }
 
-fn string_list(value: &Value) -> Vec<String> {
-    value
-        .as_array()
-        .expect("json string array")
+fn preflight(args: &[&str], stdin: Option<&[u8]>, env: &[(&str, &str)]) -> (i32, Value) {
+    let out = run_ctx("preflight", args, stdin, env);
+    (
+        out.status.code().unwrap(),
+        serde_json::from_slice(&out.stdout).expect("json"),
+    )
+}
+
+fn json_out(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).expect("json")
+}
+
+fn strs(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .unwrap()
         .iter()
-        .map(|item| item.as_str().expect("string element").to_owned())
+        .map(|x| x.as_str().unwrap())
         .collect()
 }
 
-fn commit() -> CommitId {
-    CommitId::new("0123456789abcdef0123456789abcdef01234567").expect("commit")
-}
-
-fn leaf_lease(path: &str) -> DagLeaseSpec {
-    DagLeaseSpec {
-        path: path.to_owned(),
-        kind: DagLeaseKind::File,
-        mode: LeaseMode::Exclusive,
-    }
-}
-
-#[test]
-fn preflight_isolated_spawn_cli_touch_is_fast_and_minimal() {
-    let root = repo_root();
-    let root_str = root.to_str().expect("utf8 repo root");
-    let (code, body, stderr) = run_preflight(
-        &[
-            "--touched",
-            "crates/spawn-cli/src/coord_cli/preflight.rs",
-            "--repo-root",
-            root_str,
-        ],
-        None,
-    );
-    assert_eq!(code, 0, "stderr: {stderr}, body: {body}");
-    assert_eq!(body["ok"], true);
-    let elapsed_ms = body["elapsed_ms"].as_u64().expect("elapsed_ms");
-    assert!(elapsed_ms < 500, "elapsed_ms={elapsed_ms}, body={body}");
-    assert_eq!(
-        string_list(&body["workspace_impact"]["impacted_crates"]),
-        ["spawn-cli"]
-    );
-    let unaffected = string_list(&body["workspace_impact"]["unaffected_crates"]);
-    for expected in [
-        "spawn-core",
-        "spawn-postgres",
-        "spawn-host",
-        "spawn-cas",
-        "spawn-kdf",
-    ] {
-        assert!(
-            unaffected.iter().any(|name| name == expected),
-            "expected {expected} unaffected in {unaffected:?}"
-        );
-    }
-}
-
-#[test]
-fn preflight_spawn_core_touch_propagates_downstream_only() {
-    let root = repo_root();
-    let root_str = root.to_str().expect("utf8 repo root");
-    let (code, body, stderr) = run_preflight(
-        &[
-            "--touched",
-            "crates/spawn-core/src/coord/dag/mod.rs",
-            "--repo-root",
-            root_str,
-        ],
-        None,
-    );
-    assert_eq!(code, 0, "stderr: {stderr}, body: {body}");
-    assert_eq!(body["ok"], true);
-    assert_eq!(
-        string_list(&body["workspace_impact"]["direct_crates"]),
-        ["spawn-core"]
-    );
-    let downstream = string_list(&body["workspace_impact"]["downstream_crates"]);
-    for expected in ["spawn-cli", "spawn-postgres"] {
-        assert!(
-            downstream.iter().any(|name| name == expected),
-            "expected {expected} downstream in {downstream:?}"
-        );
-    }
-    let unaffected = string_list(&body["workspace_impact"]["unaffected_crates"]);
-    for expected in ["spawn-cas", "spawn-kdf"] {
-        assert!(
-            unaffected.iter().any(|name| name == expected),
-            "expected {expected} unaffected in {unaffected:?}"
-        );
-    }
-}
-
-#[test]
-fn preflight_rejects_adr013_test_env_in_production() {
-    let scratch = ScratchDir::new("adr013");
-    scratch.write(
-        "src/bad.rs",
-        b"pub fn leak() -> Option<String> { std::env::var(\"SPAWN_FAKE_TEST_OVERRIDE\").ok() }\n",
-    );
-    let root_str = scratch.0.to_str().expect("utf8 tmp root");
-    let (code, body, stderr) =
-        run_preflight(&["--touched", "src/bad.rs", "--repo-root", root_str], None);
-    assert_eq!(code, 1, "stderr: {stderr}, body: {body}");
-    assert_eq!(body["ok"], false);
-    let violations = body["violations"].as_array().expect("violations array");
-    assert!(
-        violations
-            .iter()
-            .any(|v| v["check"] == "adr_013" && v["code"] == "test_env_in_production"),
-        "{body}"
-    );
-}
-
-#[test]
-fn preflight_rejects_out_of_lease_and_protected_paths() {
-    let scratch = ScratchDir::new("scope-prot");
-    let contract_json = serde_json::to_vec(&json!({
-        "goal": "check lease and protected list",
-        "leases": [
-            {
-                "path": { "file": "src/allowed.rs" },
-                "mode": "exclusive"
-            }
-        ]
-    }))
-    .expect("serialize contract");
-    let contract_path = scratch.write("contract.json", &contract_json);
-    let protected_path = scratch.write("protected.txt", b"scripts/\n");
-    scratch.write("scripts/gate.sh", b"#!/bin/sh\necho ok\n");
-    scratch.write("src/other.rs", b"pub fn clean() {}\n");
-
-    let (code, body, stderr) = run_preflight(
-        &[
-            "--contract",
-            contract_path.to_str().expect("utf8 contract"),
-            "--protected",
-            protected_path.to_str().expect("utf8 protected"),
-            "--touched",
-            "scripts/gate.sh,src/other.rs",
-            "--repo-root",
-            scratch.0.to_str().expect("utf8 tmp root"),
-        ],
-        None,
-    );
-    assert_eq!(code, 1, "stderr: {stderr}, body: {body}");
-    assert_eq!(body["ok"], false);
-    let violations = body["violations"].as_array().expect("violations array");
-    assert!(
-        violations
-            .iter()
-            .any(|v| v["code"] == "touched_outside_scope"),
-        "{body}"
-    );
-    assert!(
-        violations
-            .iter()
-            .any(|v| v["code"] == "protected_path_touched"),
-        "{body}"
-    );
-}
-
-const fn test_budget() -> DagBudget {
-    DagBudget {
-        max_depth: 3,
-        max_fanout: 4,
-        max_nodes: 8,
-        max_rework: 1,
-    }
+fn has_code(v: &Value, code: &str) -> bool {
+    v["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["code"] == code)
 }
 
 fn dag_node(
@@ -252,28 +100,109 @@ fn dag_node(
     parent: Option<&str>,
     layer: u32,
     kind: NodeKind,
-    depends_on: &[&str],
-    lease_path: Option<&str>,
+    deps: &[&str],
+    lease: Option<&str>,
 ) -> NodeSpec {
     NodeSpec {
-        id: id.to_owned(),
+        id: id.into(),
         parent: parent.map(str::to_owned),
         layer,
         kind,
-        depends_on: depends_on.iter().map(|dep| (*dep).to_owned()).collect(),
-        leases: lease_path.into_iter().map(leaf_lease).collect(),
+        depends_on: deps.iter().map(|s| (*s).into()).collect(),
+        leases: lease
+            .into_iter()
+            .map(|p| DagLeaseSpec {
+                path: p.into(),
+                kind: DagLeaseKind::File,
+                mode: LeaseMode::Exclusive,
+            })
+            .collect(),
         base_commit: commit(),
     }
 }
 
 #[test]
-fn preflight_rejects_cyclic_dag() {
-    let cyclic = DagPlan {
-        schema_version: DAG_SCHEMA_VERSION.to_owned(),
-        plan_id: "cyclic-preflight".to_owned(),
+fn preflight_workspace_impact_and_dag_plan_contracts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (c1, b1) = preflight(
+        &[
+            "--touched",
+            "crates/spawn-cli/src/coord_cli/preflight.rs",
+            "--repo-root",
+            &root,
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(
+        (
+            c1,
+            &b1["ok"],
+            strs(&b1["workspace_impact"]["impacted_crates"])
+        ),
+        (0, &json!(true), vec!["spawn-cli"])
+    );
+    assert!(b1["elapsed_ms"].as_u64().unwrap() < 500);
+    let un1 = strs(&b1["workspace_impact"]["unaffected_crates"]);
+    for c in [
+        "spawn-core",
+        "spawn-postgres",
+        "spawn-host",
+        "spawn-cas",
+        "spawn-kdf",
+    ] {
+        assert!(un1.contains(&c));
+    }
+
+    let (c2, b2) = preflight(
+        &[
+            "--touched",
+            "crates/spawn-core/src/coord/dag/mod.rs",
+            "--repo-root",
+            &root,
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(
+        (c2, strs(&b2["workspace_impact"]["direct_crates"])),
+        (0, vec!["spawn-core"])
+    );
+    let ds = strs(&b2["workspace_impact"]["downstream_crates"]);
+    let un2 = strs(&b2["workspace_impact"]["unaffected_crates"]);
+    assert!(
+        ds.contains(&"spawn-cli")
+            && ds.contains(&"spawn-postgres")
+            && un2.contains(&"spawn-cas")
+            && un2.contains(&"spawn-kdf")
+    );
+}
+
+#[test]
+fn preflight_dag_plan_cycle_and_slice_contracts() {
+    let budget = DagBudget {
+        max_depth: 3,
+        max_fanout: 4,
+        max_nodes: 8,
+        max_rework: 1,
+    };
+    let mk_plan = |id: &str, nodes| DagPlan {
+        schema_version: DAG_SCHEMA_VERSION.into(),
+        plan_id: id.into(),
         root_base: commit(),
-        budget: test_budget(),
-        nodes: vec![
+        budget: budget.clone(),
+        nodes,
+    };
+    let cyclic = mk_plan(
+        "cyc",
+        vec![
             dag_node("root", None, 0, NodeKind::ContractRoot, &[], None),
             dag_node(
                 "a",
@@ -292,29 +221,24 @@ fn preflight_rejects_cyclic_dag() {
                 Some("src/b.rs"),
             ),
         ],
-    };
-    let cyclic_bytes = serde_json::to_vec(&cyclic).expect("serialize cyclic plan");
-    let (code, body, stderr) = run_preflight(&["--plan", "-"], Some(&cyclic_bytes));
-    assert_eq!(code, 1, "stderr: {stderr}, body: {body}");
-    assert_eq!(body["ok"], false);
-    assert!(
-        body["violations"]
-            .as_array()
-            .expect("violations array")
-            .iter()
-            .any(|v| v["check"] == "dag"),
-        "{body}"
     );
-}
+    let (cc, bc) = preflight(
+        &["--plan", "-"],
+        Some(&serde_json::to_vec(&cyclic).unwrap()),
+        &[],
+    );
+    assert_eq!((cc, &bc["ok"]), (1, &json!(false)));
+    assert!(
+        bc["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["check"] == "dag")
+    );
 
-#[test]
-fn preflight_slices_changed_node_impact() {
-    let sliced = DagPlan {
-        schema_version: DAG_SCHEMA_VERSION.to_owned(),
-        plan_id: "sliced-preflight".to_owned(),
-        root_base: commit(),
-        budget: test_budget(),
-        nodes: vec![
+    let sliced = mk_plan(
+        "slice",
+        vec![
             dag_node("root", None, 0, NodeKind::ContractRoot, &[], None),
             dag_node(
                 "a",
@@ -334,151 +258,324 @@ fn preflight_slices_changed_node_impact() {
                 Some("src/c.rs"),
             ),
         ],
-    };
-    let sliced_bytes = serde_json::to_vec(&sliced).expect("serialize sliced plan");
-    let (code, body, stderr) =
-        run_preflight(&["--plan", "-", "--changed-node", "a"], Some(&sliced_bytes));
-    assert_eq!(code, 0, "stderr: {stderr}, body: {body}");
-    assert_eq!(body["ok"], true);
-    let impacted = string_list(&body["dag_impact"]["impacted"]);
-    assert!(impacted.iter().any(|n| n == "a"), "{body}");
-    assert!(impacted.iter().any(|n| n == "b"), "{body}");
-    let unchanged = string_list(&body["dag_impact"]["unchanged"]);
-    assert!(unchanged.iter().any(|n| n == "c"), "{body}");
+    );
+    let (cs, bs) = preflight(
+        &["--plan", "-", "--changed-node", "a"],
+        Some(&serde_json::to_vec(&sliced).unwrap()),
+        &[],
+    );
+    let imp = strs(&bs["dag_impact"]["impacted"]);
+    assert!(
+        cs == 0
+            && bs["ok"] == true
+            && imp.contains(&"a")
+            && imp.contains(&"b")
+            && strs(&bs["dag_impact"]["unchanged"]).contains(&"c")
+    );
 }
 
 #[test]
-fn preflight_enforces_both_protected_flag_and_contract_protected_and_missing_list() {
-    use spawn_core::coord::Sha256;
+fn preflight_adr013_lease_protected_registry_and_broken_config_matrix() {
+    let sc = ScratchDir::new("matrix");
+    let rs = sc.0.to_str().unwrap();
 
-    let scratch = ScratchDir::new("both-prot");
-    let flag_prot = scratch.write("flag-prot.txt", b"vendor/\n");
-    scratch.write("contract-prot.txt", b"scripts/\n");
-    let contract_bytes = b"scripts/\n";
-    let list_digest = Sha256::of(contract_bytes);
-    let contract_json = serde_json::to_vec(&json!({
-        "goal": "enforce both protected flag and contract protected file",
-        "protected": "contract-prot.txt",
-        "leases": [{ "path": { "dir": "scripts" }, "mode": "exclusive" }],
-        "invariants": [{ "type": "protected_paths_untouched", "list": list_digest.to_string() }]
-    }))
-    .expect("contract json");
-    let contract_path = scratch.write("contract.json", &contract_json);
-    scratch.write("scripts/gate.sh", b"#!/bin/sh\necho hi\n");
+    sc.write(
+        "src/bad.rs",
+        b"pub fn leak() -> Option<String> { std::env::var(\"SPAWN_FAKE_TEST_OVERRIDE\").ok() }\n",
+    );
+    let (c, b) = preflight(&["--touched", "src/bad.rs", "--repo-root", rs], None, &[]);
+    assert_eq!((c, has_code(&b, "test_env_in_production")), (1, true));
 
-    let (code, body, stderr) = run_preflight(
+    let c_lease = sc.write("c-lease.json", serde_json::to_string(&json!({"goal": "g", "leases": [{"path": {"file": "src/allowed.rs"}, "mode": "exclusive"}]})).unwrap().as_bytes());
+    let flag_prot = sc.write("flag-prot.txt", b"scripts/\n");
+    sc.write("scripts/gate.sh", b"#!/bin/sh\n");
+    sc.write("src/other.rs", b"pub fn ok() {}\n");
+    let (c, b) = preflight(
         &[
             "--contract",
-            contract_path.to_str().expect("contract"),
+            c_lease.to_str().unwrap(),
             "--protected",
-            flag_prot.to_str().expect("flag"),
+            flag_prot.to_str().unwrap(),
+            "--touched",
+            "scripts/gate.sh,src/other.rs",
+            "--repo-root",
+            rs,
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(
+        (
+            c,
+            has_code(&b, "touched_outside_scope"),
+            has_code(&b, "protected_path_touched")
+        ),
+        (1, true, true)
+    );
+
+    sc.write("c-prot.txt", b"scripts/\n");
+    let c_both = sc.write("c-both.json", serde_json::to_string(&json!({"goal": "g", "protected": "c-prot.txt", "leases": [{"path": {"dir": "scripts"}, "mode": "exclusive"}], "invariants": [{"type": "protected_paths_untouched", "list": Sha256::of(b"scripts/\n").to_string()}]})).unwrap().as_bytes());
+    let v_prot = sc.write("vendor-prot.txt", b"vendor/\n");
+    let (c, b) = preflight(
+        &[
+            "--contract",
+            c_both.to_str().unwrap(),
+            "--protected",
+            v_prot.to_str().unwrap(),
             "--touched",
             "scripts/gate.sh",
             "--repo-root",
-            scratch.0.to_str().expect("root"),
+            rs,
         ],
         None,
+        &[],
     );
-    assert_eq!(code, 1, "stderr: {stderr}, body: {body}");
-    assert!(
-        body["violations"]
-            .as_array()
-            .expect("violations")
-            .iter()
-            .any(|v| v["code"] == "protected_path_touched"),
-        "{body}"
-    );
+    assert_eq!((c, has_code(&b, "protected_path_touched")), (1, true));
 
-    let missing_contract_json = serde_json::to_vec(&json!({
-        "goal": "missing protected list fails closed",
-        "leases": [{ "path": { "file": "src/a.rs" }, "mode": "exclusive" }],
-        "invariants": [{
-            "type": "protected_paths_untouched",
-            "list": Sha256::of(b"unregistered-list").to_string()
-        }]
-    }))
-    .expect("missing list contract");
-    let missing_contract = scratch.write("missing-list-contract.json", &missing_contract_json);
-    scratch.write("src/a.rs", b"pub fn ok() {}\n");
-    let (m_code, m_body, _) = run_preflight(
+    let c_miss = sc.write("c-miss.json", serde_json::to_string(&json!({"goal": "g", "leases": [{"path": {"file": "src/other.rs"}, "mode": "exclusive"}], "invariants": [{"type": "protected_paths_untouched", "list": Sha256::of(b"unregistered").to_string()}]})).unwrap().as_bytes());
+    let (c, b) = preflight(
         &[
             "--contract",
-            missing_contract.to_str().expect("contract"),
+            c_miss.to_str().unwrap(),
             "--protected",
-            flag_prot.to_str().expect("flag"),
+            v_prot.to_str().unwrap(),
             "--touched",
-            "src/a.rs",
+            "src/other.rs",
             "--repo-root",
-            scratch.0.to_str().expect("root"),
+            rs,
         ],
         None,
+        &[],
     );
-    assert_eq!(m_code, 1, "{m_body}");
-    assert!(
-        m_body["violations"]
-            .as_array()
-            .expect("violations")
-            .iter()
-            .any(|v| v["code"] == "missing_protected_list"),
-        "{m_body}"
-    );
-}
+    assert_eq!((c, has_code(&b, "missing_protected_list")), (1, true));
 
-#[test]
-fn preflight_fails_closed_when_registry_missing_under_invariant() {
-    let scratch = ScratchDir::new("missing-reg");
-    let contract_json = serde_json::to_vec(&json!({
-        "goal": "require registry when invariant is set",
-        "leases": [{ "path": { "file": "src/ok.rs" }, "mode": "exclusive" }],
-        "invariants": [{ "type": "registry_covers_files" }]
-    }))
-    .expect("contract");
-    let contract_path = scratch.write("contract.json", &contract_json);
-    scratch.write("src/ok.rs", b"pub fn ok() {}\n");
-
-    let (code, body, stderr) = run_preflight(
+    let c_reg = sc.write("c-reg.json", serde_json::to_string(&json!({"goal": "g", "leases": [{"path": {"file": "src/other.rs"}, "mode": "exclusive"}], "invariants": [{"type": "registry_covers_files"}]})).unwrap().as_bytes());
+    let (c, b) = preflight(
         &[
             "--contract",
-            contract_path.to_str().expect("contract"),
+            c_reg.to_str().unwrap(),
             "--touched",
-            "src/ok.rs",
+            "src/other.rs",
             "--repo-root",
-            scratch.0.to_str().expect("root"),
+            rs,
         ],
         None,
+        &[],
     );
-    assert_eq!(code, 1, "stderr: {stderr}, body: {body}");
-    assert!(
-        body["violations"]
-            .as_array()
-            .expect("violations")
-            .iter()
-            .any(|v| v["code"] == "missing_feature_registry"),
-        "{body}"
+    assert_eq!((c, has_code(&b, "missing_feature_registry")), (1, true));
+
+    let (c, b) = preflight(
+        &["--touched", "src/other.rs", "--repo-root", rs],
+        None,
+        &[("SPAWN_CONFIG", "/nonexistent/broken.toml")],
     );
+    assert_eq!((c, &b["ok"]), (0, &json!(true)));
+}
+
+fn chain(kinds: Vec<DagEventKind>) -> Vec<DagEventEnvelope> {
+    let mut events = Vec::new();
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let prev = events.last().map(|e: &DagEventEnvelope| e.event_digest);
+        events.push(DagEventEnvelope::sealed(i as u64 + 1, prev, kind));
+    }
+    events
+}
+
+fn start(n: &str, w: &str) -> DagEventKind {
+    DagEventKind::StartNode {
+        node_id: n.into(),
+        worker: w.into(),
+    }
+}
+
+fn gate(n: &str, w: &str, p: &str) -> DagEventKind {
+    DagEventKind::RecordGate {
+        node_id: n.into(),
+        worker: w.into(),
+        head_commit: commit(),
+        touched_paths: vec![p.into()],
+        gate: GateEvidence::FmtClippyTest {
+            clippy_warnings: 0,
+            tests_passed: 1,
+            tests_failed: 0,
+            diagnostic_digest: Sha256::of(b"ok"),
+            reason: None,
+        },
+    }
+}
+
+fn pipe_plan(nodes: Vec<NodeSpec>) -> DagPlan {
+    DagPlan {
+        schema_version: DAG_SCHEMA_VERSION.into(),
+        plan_id: "plan-pipe".into(),
+        root_base: commit(),
+        budget: DagBudget {
+            max_depth: 2,
+            max_fanout: 2,
+            max_nodes: 4,
+            max_rework: 1,
+        },
+        nodes,
+    }
 }
 
 #[test]
-fn preflight_ignores_broken_spawn_config_env() {
-    let scratch = ScratchDir::new("broken-cfg");
-    scratch.write("src/clean.rs", b"pub fn ok() {}\n");
-    let output = Command::new(env!("CARGO_BIN_EXE_spawn"))
-        .env_clear()
-        .env("SPAWN_CONFIG", "/nonexistent/broken-config.toml")
-        .args([
-            "context",
-            "preflight",
-            "--touched",
-            "src/clean.rs",
-            "--repo-root",
-            scratch.0.to_str().expect("root"),
-        ])
-        .output()
-        .expect("run preflight with broken SPAWN_CONFIG");
-    let code = output.status.code().expect("exit code");
-    let stdout = String::from_utf8(output.stdout).expect("utf8");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
-    let body: Value = serde_json::from_str(&stdout).expect("json");
-    assert_eq!(body["ok"], true);
+fn dag_pipe_plan_waves_and_verify_dag_e2e_matrix() {
+    let sc = ScratchDir::new("dag-pipe");
+    let valid_plan = pipe_plan(vec![
+        dag_node(
+            "root",
+            None,
+            0,
+            NodeKind::ContractRoot,
+            &[],
+            Some("root.rs"),
+        ),
+        dag_node(
+            "leaf",
+            Some("root"),
+            1,
+            NodeKind::LeafUnit,
+            &[],
+            Some("leaf.rs"),
+        ),
+    ]);
+    let valid_b = serde_json::to_vec(&valid_plan).unwrap();
+    let s1 = run_ctx("plan-waves", &["-"], Some(&valid_b), &[]);
+    let pf = sc.write("plan.json", &valid_b);
+    let s2 = run_ctx("plan-waves", &[pf.to_str().unwrap()], None, &[]);
+    let b1 = json_out(&s1);
+    assert_eq!(
+        (
+            s1.status.code(),
+            s2.status.code(),
+            &b1["ok"],
+            &b1["wave_count"],
+            &b1["critical_path_len"]
+        ),
+        (Some(0), Some(0), &json!(true), &json!(2), &json!(2))
+    );
+    assert_eq!(json_out(&s2), b1);
+
+    let cyc = pipe_plan(vec![
+        dag_node(
+            "root",
+            None,
+            0,
+            NodeKind::ContractRoot,
+            &["leaf"],
+            Some("root.rs"),
+        ),
+        dag_node(
+            "leaf",
+            Some("root"),
+            1,
+            NodeKind::LeafUnit,
+            &["root"],
+            Some("leaf.rs"),
+        ),
+    ]);
+    let cyc_out = run_ctx(
+        "plan-waves",
+        &["-"],
+        Some(&serde_json::to_vec(&cyc).unwrap()),
+        &[],
+    );
+    assert_eq!(
+        (cyc_out.status.code(), &json_out(&cyc_out)["error_code"]),
+        (Some(1), &json!("cycle_detected"))
+    );
+
+    let verified = DagVerifyRequest {
+        schema_version: DAG_SCHEMA_VERSION.into(),
+        plan: valid_plan.clone(),
+        events: chain(vec![
+            start("root", "wa"),
+            gate("root", "wa", "root.rs"),
+            start("leaf", "wb"),
+            gate("leaf", "wb", "leaf.rs"),
+            DagEventKind::VerifyWave {
+                wave: 1,
+                node_ids: vec!["root".into(), "leaf".into()],
+            },
+            DagEventKind::FinalizeRollup {
+                expected_verified_count: 2,
+            },
+        ]),
+    };
+    let ver_b = serde_json::to_vec(&verified).unwrap();
+    let v1 = run_ctx("verify-dag", &["-"], Some(&ver_b), &[]);
+    let vf = sc.write("ver.json", &ver_b);
+    let v2 = run_ctx("verify-dag", &[vf.to_str().unwrap()], None, &[]);
+    let vb = json_out(&v1);
+    assert_eq!(
+        (
+            v1.status.code(),
+            v2.status.code(),
+            &vb["ok"],
+            &vb["verified_nodes"],
+            &vb["processed_events"]
+        ),
+        (Some(0), Some(0), &json!(true), &json!(2), &json!(6))
+    );
+    assert_eq!(json_out(&v2)["rollup_digest"], vb["rollup_digest"]);
+    verify_bad_dag_and_malformed(&sc, &valid_plan, &verified);
+}
+
+fn verify_bad_dag_and_malformed(
+    sc: &ScratchDir,
+    valid_plan: &DagPlan,
+    verified: &DagVerifyRequest,
+) {
+    let mut bad_seq = verified.clone();
+    bad_seq.events[0].seq = 2;
+    let mut forged = verified.clone();
+    forged.events[0].kind = start("root", "impostor");
+    let lease_bad = DagVerifyRequest {
+        schema_version: DAG_SCHEMA_VERSION.into(),
+        plan: valid_plan.clone(),
+        events: chain(vec![
+            start("root", "wa"),
+            gate("root", "wa", "root.rs"),
+            start("leaf", "wb"),
+            gate("leaf", "wb", "outside.rs"),
+        ]),
+    };
+    for (req, code) in [
+        (&bad_seq, "broken_chain"),
+        (&forged, "broken_chain"),
+        (&lease_bad, "lease_violation"),
+    ] {
+        assert_eq!(
+            json_out(&run_ctx(
+                "verify-dag",
+                &["-"],
+                Some(&serde_json::to_vec(req).unwrap()),
+                &[]
+            ))["error_code"],
+            code
+        );
+    }
+    let over = sc.write("over.json", &vec![b' '; 16 * 1024 * 1024 + 1]);
+    for (verb, sample) in [
+        ("plan-waves", serde_json::to_value(valid_plan).unwrap()),
+        ("verify-dag", serde_json::to_value(verified).unwrap()),
+    ] {
+        let mal = run_ctx(verb, &["-"], Some(b"{not json"), &[]);
+        assert!(mal.status.code() != Some(0) && mal.stdout.is_empty() && !mal.stderr.is_empty());
+        let mut extra = sample;
+        extra
+            .as_object_mut()
+            .unwrap()
+            .insert("smuggled".into(), json!(true));
+        let unk = run_ctx(
+            verb,
+            &["-"],
+            Some(&serde_json::to_vec(&extra).unwrap()),
+            &[],
+        );
+        assert!(unk.status.code() != Some(0) && unk.stdout.is_empty());
+        let ov = run_ctx(verb, &[over.to_str().unwrap()], None, &[]);
+        assert!(!ov.status.success() && String::from_utf8_lossy(&ov.stderr).contains("at most"));
+    }
 }

@@ -516,123 +516,125 @@ pub(crate) fn task_split_command(rest: &[String]) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use spawn_core::coord::{
         BaseRef, FileLockLease, LeaseMode, LeasePath, RepoPath, SplitEdge, TaskContract,
     };
     use spawn_core::id::CommitId;
     use spawn_postgres::testing::TestSchema;
 
-    use super::*;
-
     const CONTRACT_BYTES: &[u8] =
         include_bytes!("../../../spawn-core/testdata/context-v1/task-contract.ctx");
-
-    fn sample_parent_contract(
-        leases: BTreeSet<FileLockLease>,
-        invariants: BTreeSet<Invariant>,
-        split_from: Option<ContractSplitRef>,
-    ) -> TaskContract {
-        let mut contract = TaskContract::decode(CONTRACT_BYTES).expect("golden contract");
-        contract.task = 10;
-        contract.mission = 1;
-        contract.revision = 1;
-        contract.leases = leases;
-        contract.invariants = invariants;
-        contract.split_from = split_from;
-        contract
-    }
 
     fn lease(path: &str, mode: LeaseMode) -> FileLockLease {
         let (root, dir) = path.strip_suffix('/').map_or((path, false), |r| (r, true));
         FileLockLease {
             path: if dir {
-                LeasePath::Dir(RepoPath::new(root).expect("dir"))
+                LeasePath::Dir(RepoPath::new(root).expect("d"))
             } else {
-                LeasePath::File(RepoPath::new(root).expect("file"))
+                LeasePath::File(RepoPath::new(root).expect("f"))
             },
             mode,
         }
     }
-
     fn acc_check() -> Vec<Acceptance> {
         vec![Acceptance::Check {
-            name: Text::new("tests").expect("check"),
+            name: Text::new("tests").expect("c"),
         }]
     }
-
-    fn child_file(
+    fn child(
         goal: &str,
-        leases: BTreeSet<FileLockLease>,
-        invariants: BTreeSet<Invariant>,
-        acceptance: Vec<Acceptance>,
+        ls: BTreeSet<FileLockLease>,
+        inv: BTreeSet<Invariant>,
+        acc: Vec<Acceptance>,
         budget: u64,
     ) -> SplitChildFile {
         SplitChildFile {
             worker: None,
             brief: None,
             model: None,
-            goal: Text::new(goal).expect("goal"),
+            goal: Text::new(goal).expect("g"),
             non_goals: Vec::new(),
-            leases,
-            invariants,
+            leases: ls,
+            invariants: inv,
             protected: None,
-            acceptance,
+            acceptance: acc,
             budget,
         }
     }
-
-    #[test]
-    fn split_spec_parsing_rejects_unknown_fields_and_invalid_json() {
-        let bad = br#"{"parent_budget": 100, "extra": 1, "children": []}"#;
-        assert!(SplitSpecFile::parse(bad).is_err());
-
-        let child_extra = br#"{
-            "children": [{
-                "goal": "a",
-                "leases": [{"path": {"file": "src/a.rs"}, "mode": "exclusive"}],
-                "acceptance": [{"type": "review"}],
-                "budget": 10,
-                "unknown": true
-            }]
-        }"#;
-        assert!(SplitSpecFile::parse(child_extra).is_err());
+    fn parent_contract(
+        ls: BTreeSet<FileLockLease>,
+        inv: BTreeSet<Invariant>,
+        split_from: Option<ContractSplitRef>,
+    ) -> TaskContract {
+        let mut c = TaskContract::decode(CONTRACT_BYTES).expect("c");
+        (
+            c.task,
+            c.mission,
+            c.revision,
+            c.leases,
+            c.invariants,
+            c.split_from,
+        ) = (10, 1, 1, ls, inv, split_from);
+        c
     }
 
     #[test]
-    fn validate_split_spec_enforces_count_depth_and_budget_invariants() {
-        let parent_inv =
-            BTreeSet::from([Invariant::LeasesRespected {}, Invariant::NoBuildTimeCode {}]);
-        let parent = sample_parent_contract(
-            BTreeSet::from([lease("src/", LeaseMode::Exclusive)]),
-            parent_inv.clone(),
+    fn split_spec_parsing_and_validation_contract_matrix() {
+        assert!(
+            SplitSpecFile::parse(br#"{"parent_budget": 100, "extra": 1, "children": []}"#).is_err()
+        );
+        assert!(SplitSpecFile::parse(br#"{"children":[{"goal":"a","leases":[{"path":{"file":"src/a.rs"},"mode":"exclusive"}],"acceptance":[{"type":"review"}],"budget":10,"unknown":true}]}"#).is_err());
+
+        let pinv = BTreeSet::from([Invariant::LeasesRespected {}, Invariant::NoBuildTimeCode {}]);
+        let parent = parent_contract(
+            BTreeSet::from([
+                lease("src/", LeaseMode::Exclusive),
+                lease("docs/", LeaseMode::Shared),
+            ]),
+            pinv.clone(),
             None,
         );
+        let single =
+            |p: &str, m: LeaseMode, inv: BTreeSet<Invariant>, acc: Vec<Acceptance>, b: u64| {
+                SplitSpecFile {
+                    parent_budget: Some(10),
+                    children: vec![child("g0", BTreeSet::from([lease(p, m)]), inv, acc, b)],
+                }
+            };
 
-        let empty = SplitSpecFile {
-            parent_budget: Some(10),
-            children: Vec::new(),
-        };
-        assert!(validate_split_spec(&parent, &empty, &[], None).is_err());
-
+        // Count (0, 5), depth (>0), budget (0, over), lease scope/mode, weak invariants, empty acceptance/leases, sibling conflict.
+        assert!(
+            validate_split_spec(
+                &parent,
+                &SplitSpecFile {
+                    parent_budget: Some(10),
+                    children: vec![]
+                },
+                &[],
+                None
+            )
+            .is_err()
+        );
         let five = SplitSpecFile {
             parent_budget: Some(100),
             children: (0..5)
                 .map(|i| {
-                    child_file(
+                    child(
                         &format!("g{i}"),
                         BTreeSet::from([lease(&format!("src/f{i}.rs"), LeaseMode::Exclusive)]),
-                        parent_inv.clone(),
+                        pinv.clone(),
                         acc_check(),
                         10,
                     )
                 })
                 .collect(),
         };
-        assert!(validate_split_spec(&parent, &five, &vec![None; 5], None).is_err());
-
-        let deep_parent = sample_parent_contract(
+        let five_packs = vec![None; 5];
+        assert!(validate_split_spec(&parent, &five, &five_packs, None).is_err());
+        let deep = parent_contract(
             BTreeSet::from([lease("src/", LeaseMode::Exclusive)]),
-            parent_inv.clone(),
+            pinv.clone(),
             Some(ContractSplitRef {
                 parent_contract: Sha256::of(b"c1"),
                 parent_depth: 1,
@@ -640,100 +642,74 @@ mod tests {
                 allocated_budget: 50,
             }),
         );
-        let one_ok = SplitSpecFile {
-            parent_budget: Some(50),
-            children: vec![child_file(
-                "g0",
-                BTreeSet::from([lease("src/a.rs", LeaseMode::Exclusive)]),
-                parent_inv.clone(),
-                acc_check(),
-                10,
-            )],
-        };
-        assert!(validate_split_spec(&deep_parent, &one_ok, &[None], None).is_err());
-
-        let zero_budget = SplitSpecFile {
-            parent_budget: Some(10),
-            children: vec![child_file(
-                "g0",
-                BTreeSet::from([lease("src/a.rs", LeaseMode::Exclusive)]),
-                parent_inv.clone(),
-                acc_check(),
-                0,
-            )],
-        };
-        assert!(validate_split_spec(&parent, &zero_budget, &[None], None).is_err());
-
-        let over_budget = SplitSpecFile {
-            parent_budget: Some(10),
-            children: vec![
-                child_file(
-                    "g0",
-                    BTreeSet::from([lease("src/a.rs", LeaseMode::Exclusive)]),
-                    parent_inv.clone(),
+        assert!(
+            validate_split_spec(
+                &deep,
+                &single(
+                    "src/a.rs",
+                    LeaseMode::Exclusive,
+                    pinv.clone(),
                     acc_check(),
-                    6,
+                    10
                 ),
-                child_file(
-                    "g1",
-                    BTreeSet::from([lease("src/b.rs", LeaseMode::Exclusive)]),
-                    parent_inv,
-                    acc_check(),
-                    5,
-                ),
-            ],
-        };
-        assert!(validate_split_spec(&parent, &over_budget, &[None, None], None).is_err());
+                &[None],
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn validate_split_spec_enforces_lease_invariant_and_acceptance_rules() {
-        let parent_inv =
-            BTreeSet::from([Invariant::LeasesRespected {}, Invariant::NoBuildTimeCode {}]);
-        let parent = sample_parent_contract(
+    fn split_spec_single_child_invalid_cases_contract() {
+        let pinv = BTreeSet::from([Invariant::LeasesRespected {}, Invariant::NoBuildTimeCode {}]);
+        let parent = parent_contract(
             BTreeSet::from([
                 lease("src/", LeaseMode::Exclusive),
                 lease("docs/", LeaseMode::Shared),
             ]),
-            parent_inv.clone(),
+            pinv.clone(),
             None,
         );
         let single =
-            |p: &str, m: LeaseMode, inv: BTreeSet<Invariant>, acc: Vec<Acceptance>| SplitSpecFile {
-                parent_budget: Some(10),
-                children: vec![child_file("g0", BTreeSet::from([lease(p, m)]), inv, acc, 5)],
+            |p: &str, m: LeaseMode, inv: BTreeSet<Invariant>, acc: Vec<Acceptance>, b: u64| {
+                SplitSpecFile {
+                    parent_budget: Some(10),
+                    children: vec![child("g0", BTreeSet::from([lease(p, m)]), inv, acc, b)],
+                }
             };
-
-        let weak = BTreeSet::from([Invariant::LeasesRespected {}]);
         for bad in [
+            single(
+                "src/a.rs",
+                LeaseMode::Exclusive,
+                pinv.clone(),
+                acc_check(),
+                0,
+            ),
             single(
                 "other/a.rs",
                 LeaseMode::Exclusive,
-                parent_inv.clone(),
+                pinv.clone(),
                 acc_check(),
+                5,
             ),
             single(
                 "docs/a.md",
                 LeaseMode::Exclusive,
-                parent_inv.clone(),
+                pinv.clone(),
                 acc_check(),
+                5,
             ),
-            single("src/a.rs", LeaseMode::Exclusive, weak, acc_check()),
             single(
                 "src/a.rs",
                 LeaseMode::Exclusive,
-                parent_inv.clone(),
-                Vec::new(),
+                BTreeSet::from([Invariant::LeasesRespected {}]),
+                acc_check(),
+                5,
             ),
+            single("src/a.rs", LeaseMode::Exclusive, pinv.clone(), vec![], 5),
             SplitSpecFile {
                 parent_budget: Some(10),
-                children: vec![child_file(
-                    "g0",
-                    BTreeSet::new(),
-                    parent_inv,
-                    acc_check(),
-                    5,
-                )],
+                children: vec![child("g0", BTreeSet::new(), pinv, acc_check(), 5)],
             },
         ] {
             assert!(validate_split_spec(&parent, &bad, &[None], None).is_err());
@@ -741,32 +717,51 @@ mod tests {
     }
 
     #[test]
-    fn validate_split_spec_enforces_sibling_conflicts_and_accepts_valid() {
-        let parent_inv =
-            BTreeSet::from([Invariant::LeasesRespected {}, Invariant::NoBuildTimeCode {}]);
-        let parent = sample_parent_contract(
+    fn split_spec_budget_conflict_and_valid_contract() {
+        let pinv = BTreeSet::from([Invariant::LeasesRespected {}, Invariant::NoBuildTimeCode {}]);
+        let parent = parent_contract(
             BTreeSet::from([
                 lease("src/", LeaseMode::Exclusive),
                 lease("docs/", LeaseMode::Shared),
             ]),
-            parent_inv.clone(),
+            pinv.clone(),
             None,
         );
-        for mode_right in [LeaseMode::Exclusive, LeaseMode::Shared] {
+        let over = SplitSpecFile {
+            parent_budget: Some(10),
+            children: vec![
+                child(
+                    "g0",
+                    BTreeSet::from([lease("src/a.rs", LeaseMode::Exclusive)]),
+                    pinv.clone(),
+                    acc_check(),
+                    6,
+                ),
+                child(
+                    "g1",
+                    BTreeSet::from([lease("src/b.rs", LeaseMode::Exclusive)]),
+                    pinv.clone(),
+                    acc_check(),
+                    5,
+                ),
+            ],
+        };
+        assert!(validate_split_spec(&parent, &over, &[None, None], None).is_err());
+        for right_mode in [LeaseMode::Exclusive, LeaseMode::Shared] {
             let conflict = SplitSpecFile {
                 parent_budget: Some(20),
                 children: vec![
-                    child_file(
+                    child(
                         "g0",
-                        BTreeSet::from([lease("docs/guide.md", LeaseMode::Shared)]),
-                        parent_inv.clone(),
+                        BTreeSet::from([lease("docs/g.md", LeaseMode::Shared)]),
+                        pinv.clone(),
                         acc_check(),
                         10,
                     ),
-                    child_file(
+                    child(
                         "g1",
-                        BTreeSet::from([lease("docs/guide.md", mode_right)]),
-                        parent_inv.clone(),
+                        BTreeSet::from([lease("docs/g.md", right_mode)]),
+                        pinv.clone(),
                         acc_check(),
                         10,
                     ),
@@ -778,23 +773,23 @@ mod tests {
         let valid = SplitSpecFile {
             parent_budget: Some(100),
             children: vec![
-                child_file(
+                child(
                     "g0",
                     BTreeSet::from([lease("src/a.rs", LeaseMode::Exclusive)]),
-                    parent_inv.clone(),
+                    pinv.clone(),
                     acc_check(),
                     60,
                 ),
-                child_file(
+                child(
                     "g1",
                     BTreeSet::from([lease("docs/a.md", LeaseMode::Shared)]),
-                    parent_inv,
+                    pinv,
                     acc_check(),
                     40,
                 ),
             ],
         };
-        let ok = validate_split_spec(&parent, &valid, &[None, None], None).expect("valid split");
+        let ok = validate_split_spec(&parent, &valid, &[None, None], None).expect("valid");
         assert_eq!(
             (ok.parent_depth, ok.parent_budget, ok.children.len()),
             (0, 100, 2)
@@ -805,103 +800,72 @@ mod tests {
     fn execute_split_persists_pg_rows_and_pins_child_contracts_in_context_cas() {
         let schema = TestSchema::new("coord_cli_split_exec");
         let store = schema.store();
-        let source_path = "/tmp/spawn-cli-split-repo";
+        let src = "/tmp/spawn-cli-split-repo";
         let mission = store
-            .mission_add("split exec", &json!([source_path]), "human")
-            .expect("mission");
-        let parent_task = store
+            .mission_add("split exec", &json!([src]), "human")
+            .expect("m");
+        let ptask = store
             .task_assign(mission, "ephemeral", "parent", "parent task", "default")
-            .expect("parent task");
-
-        let mut parent_contract = sample_parent_contract(
+            .expect("pt");
+        let mut pcon = parent_contract(
             BTreeSet::from([lease("src/", LeaseMode::Exclusive)]),
             BTreeSet::from([Invariant::LeasesRespected {}]),
             None,
         );
-        parent_contract.task = parent_task;
-        parent_contract.mission = mission;
-        parent_contract.source = Text::new(source_path).expect("source");
-        parent_contract.base = BaseRef {
-            commit: CommitId::new("a".repeat(40)).expect("commit"),
+        (pcon.task, pcon.mission, pcon.source) = (ptask, mission, Text::new(src).expect("s"));
+        pcon.base = BaseRef {
+            commit: CommitId::new("a".repeat(40)).expect("c"),
             snapshot: Sha256::of(b"base-snap"),
         };
-        store
-            .task_contract(&parent_contract)
-            .expect("parent contract");
-        let parent_digest = parent_contract.digest().expect("parent digest");
+        store.task_contract(&pcon).expect("pc");
+        let pdig = pcon.digest().expect("pd");
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let scratch =
-            std::env::temp_dir().join(format!("spawn-cli-split-{}-{nanos:x}", std::process::id()));
-        let cas = ContextCas::new(spawn_cas::Store::open(scratch.join("cas")).expect("open cas"));
-
+        let scratch = std::env::temp_dir().join(format!(
+            "spawn-cli-split-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let cas = ContextCas::new(spawn_cas::Store::open(scratch.join("cas")).expect("cas"));
         let split_path = scratch.join("split.json");
-        let child_json = |worker: &str, path: &str, budget: u64| {
-            json!({
-                "worker": worker, "goal": format!("implement {worker}"),
-                "leases": [{"path": {"file": path}, "mode": "exclusive"}],
-                "invariants": [{"type": "leases_respected"}],
-                "acceptance": [{"type": "check", "name": "tests"}],
-                "budget": budget
-            })
-        };
-        std::fs::write(
-            &split_path,
-            serde_json::to_vec(&json!({
-                "parent_budget": 100,
-                "children": [child_json("part-a", "src/a.rs", 60), child_json("part-b", "src/b.rs", 40)]
-            }))
-            .expect("json"),
-        )
-        .expect("write split file");
+        let cj = |w: &str, p: &str, b: u64| json!({"worker":w,"goal":format!("impl {w}"),"leases":[{"path":{"file":p},"mode":"exclusive"}],"invariants":[{"type":"leases_respected"}],"acceptance":[{"type":"check","name":"tests"}],"budget":b});
+        std::fs::write(&split_path, serde_json::to_vec(&json!({"parent_budget":100,"children":[cj("part-a","src/a.rs",60),cj("part-b","src/b.rs",40)]})).expect("j")).expect("w");
 
-        let out =
-            execute_split(&store, &cas, parent_task, &split_path, None).expect("execute_split");
+        let out = execute_split(&store, &cas, ptask, &split_path, None).expect("exec");
         assert_eq!(
             (&out["parent_task"], &out["parent_contract"]),
-            (&json!(parent_task), &json!(parent_digest.to_string()))
+            (&json!(ptask), &json!(pdig.to_string()))
         );
-        let edge: SplitEdge =
-            serde_json::from_value(out["split_edge"].clone()).expect("split edge");
+        let edge: SplitEdge = serde_json::from_value(out["split_edge"].clone()).expect("edge");
         assert_eq!(
-            store
-                .get_split_edge_by_parent(&parent_digest)
-                .expect("edge"),
+            store.get_split_edge_by_parent(&pdig).expect("g"),
             Some(edge.clone())
         );
-
-        let children = out["children"].as_array().expect("children array");
-        assert_eq!(children.len(), 2);
-        for (idx, child_entry) in children.iter().enumerate() {
-            let child_task = child_entry["task"].as_i64().expect("child task");
-            let digest: Sha256 = child_entry["digest"]
-                .as_str()
-                .expect("digest")
-                .parse()
-                .expect("sha256");
-            assert_eq!(digest, edge.children[idx]);
-            let cas_bytes = cas
-                .get(&digest)
-                .expect("cas read")
-                .expect("child contract in CAS");
-            let decoded = TaskContract::decode(&cas_bytes).expect("decode CAS");
-            assert_eq!(decoded.task, child_task);
+        for (i, ch) in out["children"].as_array().expect("ch").iter().enumerate() {
+            let (ct, dig): (i64, Sha256) = (
+                ch["task"].as_i64().expect("t"),
+                ch["digest"].as_str().expect("d").parse().expect("s"),
+            );
+            assert_eq!(dig, edge.children[i]);
+            let dec = TaskContract::decode(&cas.get(&dig).expect("r").expect("some")).expect("dec");
             assert_eq!(
-                decoded.split_from,
-                Some(ContractSplitRef {
-                    parent_contract: parent_digest,
-                    parent_depth: 0,
-                    parent_budget: 100,
-                    allocated_budget: edge.child_budgets[idx],
-                })
+                (dec.task, dec.split_from),
+                (
+                    ct,
+                    Some(ContractSplitRef {
+                        parent_contract: pdig,
+                        parent_depth: 0,
+                        parent_budget: 100,
+                        allocated_budget: edge.child_budgets[i]
+                    })
+                )
             );
             assert!(
-                cas.pinned(child_task)
-                    .expect("pins")
+                cas.pinned(ct)
+                    .expect("p")
                     .iter()
-                    .any(|d| d.to_string() == digest.to_string())
+                    .any(|d| d.to_string() == dig.to_string())
             );
         }
         let _ = std::fs::remove_dir_all(&scratch);

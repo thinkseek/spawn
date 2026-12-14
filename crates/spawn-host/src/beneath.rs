@@ -1,37 +1,5 @@
-//! Files below one root, never through a link (objective 175 R7, cc-astra
-//! A81): every file below the root is opened from a descriptor of the root
-//! by `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` (no component
-//! may be a symlink, nor a `/proc` magic link, and nothing resolves above
-//! the root: no `..` out of it, no absolute path). Directories are made one
-//! component at a time (`mkdirat`, then opened the same way); a rename, a
-//! link or an unlink is done between held directory descriptors, so their
-//! last component is never followed; `EAGAIN` (a rename or a mount
-//! elsewhere raced the resolution) is tried again up to 32 times. A link
-//! met is an error "… goes through a link or leaves its root: not
-//! followed". A regular file with more than one hard link is refused the
-//! same way, before a byte is read or written ("`<path>` has `<n>` hard links:
-//! not followed": `cp -al` of a live archive into scratch makes every copy
-//! share its inode with live). Nothing below a root is opened with
-//! `O_TRUNC`, and a temporary file is made new (`O_EXCL`) after removing
-//! any entry at its name.
-//!
-//! A root may be pinned (`Beneath::pinned`, a loop masked by a stand-in
-//! location tool): its deepest existing directory is opened, its canonical
-//! path must name that same directory and lie outside the account's home
-//! (unless the home is a tmpfs here, a gate's sandbox); its device and inode
-//! are kept, and every later call reopens it and refuses when they differ,
-//! so a root swapped for a link after it was judged is refused. The part of
-//! a root not made yet is walked like everything below it.
-//!
-//! It needs `openat2` (Linux 5.6 or later): an older kernel's `ENOSYS`, or a
-//! seccomp filter's `EPERM`, makes every open fail, loudly.
-//!
-//! macOS has no `openat2`: there the same open is `openat` with
-//! `O_NOFOLLOW_ANY` (no component may be a symlink) of a path of plain
-//! components only, which with no link and no `..` cannot resolve above the
-//! directory it starts from. Its refusals read the same. No other platform
-//! has an open here, so the crate does not build for one.
-//! Not stood against: a bind mount below a root, and privileged tampering.
+//! Descriptor-pinned file operations beneath a root (`openat2` `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`
+//! on Linux, `O_NOFOLLOW_ANY` on Apple), refusing symlinks and multi-hard-link files.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -47,12 +15,9 @@ use rustix::io::Errno;
 
 use crate::home::Home;
 
-/// How often an `EAGAIN` from `openat2` is tried again.
 #[cfg(target_os = "linux")]
 const AGAIN: usize = 32;
 
-/// A root's directory as pinned: its canonical path, device and inode, and
-/// the part of the root below it that did not exist when it was pinned.
 #[derive(Debug, Clone)]
 struct Pin {
     base: PathBuf,
@@ -61,38 +26,29 @@ struct Pin {
     rest: PathBuf,
 }
 
-/// Files below `root`, opened as the module says.
+/// Files below `root`, opened strictly beneath `root` without following symlinks or extra hard links.
 #[derive(Debug, Clone)]
 pub struct Beneath {
     root: PathBuf,
     pin: Option<Pin>,
 }
 
-/// One opened directory below the root, and how to name it in an error.
 pub(crate) struct Directory {
     fd: OwnedFd,
     shown: PathBuf,
 }
 
 impl Directory {
-    /// The directory's descriptor.
     #[must_use]
     pub(crate) fn descriptor(&self) -> &OwnedFd {
         &self.fd
     }
 
-    /// Make it durable (after a new entry in it).
-    ///
-    /// # Errors
-    ///
-    /// The sync's failure, naming the directory.
     pub(crate) fn sync(&self) -> Result<(), String> {
-        rustix::fs::fsync(&self.fd)
-            .map_err(|error| format!("sync {}: {error}", self.shown.display()))
+        rustix::fs::fsync(&self.fd).map_err(|e| format!("sync {}: {e}", self.shown.display()))
     }
 }
 
-/// The error of `errno` met at `shown`.
 fn refusal(shown: &Path, what: &str, errno: Errno) -> String {
     if errno == Errno::LOOP || errno == Errno::XDEV {
         format!(
@@ -108,7 +64,6 @@ fn refusal(shown: &Path, what: &str, errno: Errno) -> String {
     }
 }
 
-/// `openat2` below `dir`, never through a link, `EAGAIN` tried again.
 #[cfg(target_os = "linux")]
 fn open_below(dir: &impl AsFd, path: &Path, flags: OFlags, mode: Mode) -> Result<OwnedFd, Errno> {
     use rustix::fs::ResolveFlags;
@@ -127,15 +82,9 @@ fn open_below(dir: &impl AsFd, path: &Path, flags: OFlags, mode: Mode) -> Result
     }
 }
 
-/// `openat` below `dir`, never through a link (`O_NOFOLLOW_ANY`): a path of
-/// plain components that meets no link stays below `dir`, and any other
-/// path is refused as leaving it (`EXDEV`, as `openat2` says it).
 #[cfg(target_vendor = "apple")]
 fn open_below(dir: &impl AsFd, path: &Path, flags: OFlags, mode: Mode) -> Result<OwnedFd, Errno> {
-    if !path
-        .components()
-        .all(|component| matches!(component, Component::Normal(_)))
-    {
+    if !path.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err(Errno::XDEV);
     }
     rustix::fs::openat(
@@ -146,11 +95,10 @@ fn open_below(dir: &impl AsFd, path: &Path, flags: OFlags, mode: Mode) -> Result
     )
 }
 
-/// `relative` as plain components: no root, no `.` or `..`.
 fn plain(relative: &Path) -> Result<(), String> {
     if relative
         .components()
-        .all(|component| matches!(component, Component::Normal(_)))
+        .all(|c| matches!(c, Component::Normal(_)))
     {
         Ok(())
     } else {
@@ -161,26 +109,24 @@ fn plain(relative: &Path) -> Result<(), String> {
     }
 }
 
-/// A file's hard links refused past one.
 fn one_link(file: &File, shown: &Path) -> Result<(), String> {
-    let metadata = file
+    let meta = file
         .metadata()
-        .map_err(|error| format!("stat {}: {error}", shown.display()))?;
-    if !metadata.is_file() {
+        .map_err(|e| format!("stat {}: {e}", shown.display()))?;
+    if !meta.is_file() {
         return Err(format!("{} is not a regular file", shown.display()));
     }
-    if metadata.nlink() > 1 {
+    if meta.nlink() > 1 {
         return Err(format!(
             "{} has {} hard links: not followed",
             shown.display(),
-            metadata.nlink()
+            meta.nlink()
         ));
     }
     Ok(())
 }
 
 impl Beneath {
-    /// Files below `root`, its own path followed as it is at each call.
     #[must_use]
     pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
         Self {
@@ -189,17 +135,9 @@ impl Beneath {
         }
     }
 
-    /// Files below `root`, pinned as the module says; refused when its
-    /// directory is inside the account's `home` (unless a tmpfs), or the
-    /// directory opened is not the one its canonical path names.
-    ///
-    /// # Errors
-    ///
-    /// Why the root may not be pinned: paths only.
     pub(crate) fn pinned(root: impl Into<PathBuf>, home: &Home) -> Result<Self, String> {
         let root = root.into();
-        let mut base = root.clone();
-        let mut rest = Vec::new();
+        let (mut base, mut rest) = (root.clone(), Vec::new());
         while !base.is_dir() {
             let (Some(parent), Some(name)) = (base.parent(), base.file_name()) else {
                 return Err(format!("{} has no directory to pin", root.display()));
@@ -207,15 +145,14 @@ impl Beneath {
             rest.push(name.to_os_string());
             base = parent.to_path_buf();
         }
-        let opened =
-            File::open(&base).map_err(|error| format!("open {}: {error}", base.display()))?;
-        let held = opened
+        let held = File::open(&base)
+            .map_err(|e| format!("open {}: {e}", base.display()))?
             .metadata()
-            .map_err(|error| format!("stat {}: {error}", base.display()))?;
-        let canonical = std::fs::canonicalize(&base)
-            .map_err(|error| format!("resolve {}: {error}", base.display()))?;
+            .map_err(|e| format!("stat {}: {e}", base.display()))?;
+        let canonical =
+            std::fs::canonicalize(&base).map_err(|e| format!("resolve {}: {e}", base.display()))?;
         let named = std::fs::metadata(&canonical)
-            .map_err(|error| format!("stat {}: {error}", canonical.display()))?;
+            .map_err(|e| format!("stat {}: {e}", canonical.display()))?;
         if (named.dev(), named.ino()) != (held.dev(), held.ino()) {
             return Err(format!(
                 "{}: {} was replaced while it was pinned: not followed",
@@ -237,47 +174,40 @@ impl Beneath {
         })
     }
 
-    /// The root as configured.
     #[must_use]
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
 
-    /// `path`, below the root, as a path relative to it; `None` when it is
-    /// not below it.
     #[must_use]
     pub(crate) fn relative<'a>(&self, path: &'a Path) -> Option<&'a Path> {
         path.strip_prefix(&self.root)
             .ok()
-            .filter(|relative| !relative.as_os_str().is_empty())
+            .filter(|r| !r.as_os_str().is_empty())
     }
 
-    /// The directory paths are resolved from, and the part of the root
-    /// below it; `None` when an unpinned root does not exist.
     fn base(&self) -> Result<Option<(OwnedFd, &Path)>, String> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         match &self.pin {
             None => match rustix::fs::open(&self.root, flags, Mode::empty()) {
                 Ok(fd) => Ok(Some((fd, Path::new("")))),
                 Err(Errno::NOENT) => Ok(None),
-                Err(errno) => Err(refusal(&self.root, "open", errno)),
+                Err(e) => Err(refusal(&self.root, "open", e)),
             },
             Some(pin) => {
                 let fd = rustix::fs::open(&pin.base, flags | OFlags::NOFOLLOW, Mode::empty())
-                    .map_err(|errno| {
+                    .map_err(|e| {
                         format!(
                             "{} (the pinned directory of {}) cannot be opened: {}: not followed",
                             pin.base.display(),
                             self.root.display(),
-                            std::io::Error::from(errno)
+                            std::io::Error::from(e)
                         )
                     })?;
-                // The descriptor's own metadata (`fstat`), device and inode
-                // as wide as the pin's on every platform.
                 let held = File::from(fd);
                 let stat = held
                     .metadata()
-                    .map_err(|error| format!("stat {}: {error}", pin.base.display()))?;
+                    .map_err(|e| format!("stat {}: {e}", pin.base.display()))?;
                 let fd = OwnedFd::from(held);
                 if (stat.dev(), stat.ino()) != (pin.device, pin.inode) {
                     return Err(format!(
@@ -295,12 +225,6 @@ impl Beneath {
         self.root.join(relative)
     }
 
-    /// The directory `relative`, opened below the root; `None` when it (or
-    /// the root) does not exist.
-    ///
-    /// # Errors
-    ///
-    /// A link met, or another failure, naming the path.
     pub(crate) fn open_dir(&self, relative: &Path) -> Result<Option<Directory>, String> {
         plain(relative)?;
         let shown = self.shown(relative);
@@ -319,59 +243,43 @@ impl Beneath {
         ) {
             Ok(fd) => Ok(Some(Directory { fd, shown })),
             Err(Errno::NOENT) => Ok(None),
-            Err(errno) => Err(refusal(&shown, "open", errno)),
+            Err(e) => Err(refusal(&shown, "open", e)),
         }
     }
 
-    /// The directory `relative`, made one component at a time where it is
-    /// missing, each new one made durable in its parent.
-    ///
-    /// # Errors
-    ///
-    /// A link met, or another failure, naming the path.
     pub(crate) fn make_dir(&self, relative: &Path) -> Result<Directory, String> {
         plain(relative)?;
         let shown = self.shown(relative);
-        let base = if let Some((base, rest)) = self.base()? {
-            (base, rest.to_path_buf())
+        let (mut dir, rest) = if let Some((b, r)) = self.base()? {
+            (b, r.to_path_buf())
         } else {
             std::fs::create_dir_all(&self.root)
-                .map_err(|error| format!("create {}: {error}", self.root.display()))?;
+                .map_err(|e| format!("create {}: {e}", self.root.display()))?;
             self.base()?
-                .map(|(base, rest)| (base, rest.to_path_buf()))
+                .map(|(b, r)| (b, r.to_path_buf()))
                 .ok_or_else(|| format!("{} is gone", self.root.display()))?
         };
-        let (mut dir, rest) = base;
-        let mut walked = PathBuf::new();
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY;
         for component in rest.join(relative).components() {
-            walked.push(component);
             let name = Path::new(component.as_os_str());
-            let flags = OFlags::RDONLY | OFlags::DIRECTORY;
-            let next = match open_below(&dir, name, flags, Mode::empty()) {
+            dir = match open_below(&dir, name, flags, Mode::empty()) {
                 Ok(fd) => fd,
                 Err(Errno::NOENT) => {
                     match rustix::fs::mkdirat(&dir, name, Mode::from(0o777)) {
                         Ok(()) | Err(Errno::EXIST) => {}
-                        Err(errno) => return Err(refusal(&shown, "create", errno)),
+                        Err(e) => return Err(refusal(&shown, "create", e)),
                     }
                     let made = open_below(&dir, name, flags, Mode::empty())
-                        .map_err(|errno| refusal(&shown, "open", errno))?;
-                    rustix::fs::fsync(&dir).map_err(|errno| refusal(&shown, "sync", errno))?;
+                        .map_err(|e| refusal(&shown, "open", e))?;
+                    rustix::fs::fsync(&dir).map_err(|e| refusal(&shown, "sync", e))?;
                     made
                 }
-                Err(errno) => return Err(refusal(&shown, "open", errno)),
+                Err(e) => return Err(refusal(&shown, "open", e)),
             };
-            dir = next;
         }
         Ok(Directory { fd: dir, shown })
     }
 
-    /// The regular file `relative`, opened to read; `None` when it does not
-    /// exist. One with more than one hard link is refused.
-    ///
-    /// # Errors
-    ///
-    /// A link met, a second hard link, or another failure, naming the path.
     pub(crate) fn open_read(&self, relative: &Path) -> Result<Option<File>, String> {
         plain(relative)?;
         let shown = self.shown(relative);
@@ -390,33 +298,20 @@ impl Beneath {
                 Ok(Some(file))
             }
             Err(Errno::NOENT) => Ok(None),
-            Err(errno) => Err(refusal(&shown, "open", errno)),
+            Err(e) => Err(refusal(&shown, "open", e)),
         }
     }
 
-    /// The whole of the regular file `relative`; `None` when it does not
-    /// exist.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::open_read`], and a failed read.
     pub(crate) fn read(&self, relative: &Path) -> Result<Option<Vec<u8>>, String> {
         let Some(mut file) = self.open_read(relative)? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
-            .map_err(|error| format!("read {}: {error}", self.shown(relative).display()))?;
+            .map_err(|e| format!("read {}: {e}", self.shown(relative).display()))?;
         Ok(Some(bytes))
     }
 
-    /// The file `name` in `dir`, opened to append (made when `create`):
-    /// the file and whether it was made. Never truncated; one with more
-    /// than one hard link is refused.
-    ///
-    /// # Errors
-    ///
-    /// A link met, a second hard link, or another failure, naming the path.
     pub(crate) fn open_append(
         dir: &Directory,
         name: &str,
@@ -426,19 +321,18 @@ impl Beneath {
         let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::NONBLOCK;
         let opened = match open_below(&dir.fd, Path::new(name), flags, Mode::empty()) {
             Ok(fd) => Some((fd, false)),
-            Err(Errno::NOENT) if create => {
-                match open_below(
+            Err(Errno::NOENT) if create => Some((
+                open_below(
                     &dir.fd,
                     Path::new(name),
                     flags | OFlags::CREATE | OFlags::EXCL,
                     Mode::from(0o666),
-                ) {
-                    Ok(fd) => Some((fd, true)),
-                    Err(errno) => return Err(refusal(&shown, "create", errno)),
-                }
-            }
+                )
+                .map_err(|e| refusal(&shown, "create", e))?,
+                true,
+            )),
             Err(Errno::NOENT) => None,
-            Err(errno) => return Err(refusal(&shown, "open", errno)),
+            Err(e) => return Err(refusal(&shown, "open", e)),
         };
         let Some((fd, made)) = opened else {
             return Ok(None);
@@ -448,22 +342,15 @@ impl Beneath {
         Ok(Some((file, made)))
     }
 
-    /// The names in the directory `relative` and whether each is a
-    /// directory (as its entry says, not followed); empty when it does not
-    /// exist.
-    ///
-    /// # Errors
-    ///
-    /// A link met, or another failure, naming the path.
     pub(crate) fn list(&self, relative: &Path) -> Result<Vec<(String, bool)>, String> {
         let Some(dir) = self.open_dir(relative)? else {
             return Ok(Vec::new());
         };
         let mut names = Vec::new();
-        let mut entries = rustix::fs::Dir::read_from(&dir.fd)
-            .map_err(|errno| refusal(&dir.shown, "list", errno))?;
+        let mut entries =
+            rustix::fs::Dir::read_from(&dir.fd).map_err(|e| refusal(&dir.shown, "list", e))?;
         while let Some(entry) = entries.read() {
-            let entry = entry.map_err(|errno| refusal(&dir.shown, "list", errno))?;
+            let entry = entry.map_err(|e| refusal(&dir.shown, "list", e))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name == "." || name == ".." {
                 continue;
@@ -472,8 +359,8 @@ impl Beneath {
                 rustix::fs::FileType::Directory => true,
                 rustix::fs::FileType::Unknown => {
                     rustix::fs::statat(&dir.fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
-                        |stat| {
-                            rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                        |s| {
+                            rustix::fs::FileType::from_raw_mode(s.st_mode)
                                 == rustix::fs::FileType::Directory
                         },
                     )
@@ -485,9 +372,6 @@ impl Beneath {
         Ok(names)
     }
 
-    /// A temporary file beside `name` in `dir`, made new (`O_EXCL`) after
-    /// any entry at its name is removed, with `mode` exactly (else as the
-    /// umask makes it), holding `bytes`, synced when `durable` is true: its name.
     fn temporary(
         dir: &Directory,
         name: &str,
@@ -496,56 +380,47 @@ impl Beneath {
         mode: Option<u32>,
         durable: bool,
     ) -> Result<String, String> {
-        let temporary = format!(".{name}.{}.{what}", std::process::id());
-        let shown = dir.shown.join(&temporary);
-        match rustix::fs::unlinkat(&dir.fd, temporary.as_str(), AtFlags::empty()) {
+        let temp = format!(".{name}.{}.{what}", std::process::id());
+        let shown = dir.shown.join(&temp);
+        match rustix::fs::unlinkat(&dir.fd, temp.as_str(), AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => {}
-            Err(errno) => return Err(refusal(&shown, "remove", errno)),
+            Err(e) => return Err(refusal(&shown, "remove", e)),
         }
         let fd = open_below(
             &dir.fd,
-            Path::new(&temporary),
+            Path::new(&temp),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
-            // Permission bits only (`& 0o7777` where a mode is given): they
-            // fit the platform's `mode_t`, 16 bits wide on macOS.
-            mode.map_or(Mode::from(0o666), |mode| {
-                rustix::fs::RawMode::try_from(mode).map_or(Mode::empty(), Mode::from_bits_truncate)
+            mode.map_or(Mode::from(0o666), |m| {
+                rustix::fs::RawMode::try_from(m).map_or(Mode::empty(), Mode::from_bits_truncate)
             }),
         )
-        .map_err(|errno| refusal(&shown, "create", errno))?;
+        .map_err(|e| refusal(&shown, "create", e))?;
         let mut file = File::from(fd);
         let written = file
             .write_all(bytes)
             .and_then(|()| match mode {
-                Some(mode) => {
-                    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))
-                }
+                Some(m) => file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(m)),
                 None => Ok(()),
             })
             .and_then(|()| if durable { file.sync_all() } else { Ok(()) });
-        if let Err(error) = written {
-            let _ = rustix::fs::unlinkat(&dir.fd, temporary.as_str(), AtFlags::empty());
-            return Err(format!("write {}: {error}", shown.display()));
+        if let Err(e) = written {
+            let _ = rustix::fs::unlinkat(&dir.fd, temp.as_str(), AtFlags::empty());
+            return Err(format!("write {}: {e}", shown.display()));
         }
-        Ok(temporary)
+        Ok(temp)
     }
 
-    /// Replace the file `name` in `dir` whole with `bytes`: a temporary
-    /// file renamed over it; `durable` syncs the file and directory.
-    ///
-    /// # Errors
-    ///
-    /// A link met, or another failure, naming the path.
-    pub(crate) fn replace_whole(
+    fn rename_temp(
         dir: &Directory,
+        temp: &str,
         name: &str,
-        bytes: &[u8],
+        shown: &Path,
+        what: &str,
         durable: bool,
     ) -> Result<(), String> {
-        let temporary = Self::temporary(dir, name, "tmp", bytes, None, durable)?;
-        if let Err(errno) = rustix::fs::renameat(&dir.fd, temporary.as_str(), &dir.fd, name) {
-            let _ = rustix::fs::unlinkat(&dir.fd, temporary.as_str(), AtFlags::empty());
-            return Err(refusal(&dir.shown.join(name), "rename", errno));
+        if let Err(e) = rustix::fs::renameat(&dir.fd, temp, &dir.fd, name) {
+            let _ = rustix::fs::unlinkat(&dir.fd, temp, AtFlags::empty());
+            return Err(refusal(shown, what, e));
         }
         if durable {
             dir.sync()?;
@@ -553,43 +428,38 @@ impl Beneath {
         Ok(())
     }
 
-    /// Make the file `relative` hold `bytes` unless something is there:
-    /// whether it was written. A temporary file is linked into place, which
-    /// never replaces an entry, so the file appears whole or not at all.
-    ///
-    /// # Errors
-    ///
-    /// A link met, or another failure, naming the path.
+    pub(crate) fn replace_whole(
+        dir: &Directory,
+        name: &str,
+        bytes: &[u8],
+        durable: bool,
+    ) -> Result<(), String> {
+        let temp = Self::temporary(dir, name, "tmp", bytes, None, durable)?;
+        Self::rename_temp(dir, &temp, name, &dir.shown.join(name), "rename", durable)
+    }
+
     pub(crate) fn write_new(&self, relative: &Path, bytes: &[u8]) -> Result<bool, String> {
         let (parent, name) = split(relative)?;
         let dir = self.make_dir(parent)?;
-        let temporary = Self::temporary(&dir, &name, "spawn-write", bytes, None, true)?;
+        let temp = Self::temporary(&dir, &name, "spawn-write", bytes, None, true)?;
         let linked = rustix::fs::linkat(
             &dir.fd,
-            temporary.as_str(),
+            temp.as_str(),
             &dir.fd,
             name.as_str(),
             AtFlags::empty(),
         );
-        let _ = rustix::fs::unlinkat(&dir.fd, temporary.as_str(), AtFlags::empty());
+        let _ = rustix::fs::unlinkat(&dir.fd, temp.as_str(), AtFlags::empty());
         match linked {
             Ok(()) => {
                 dir.sync()?;
                 Ok(true)
             }
             Err(Errno::EXIST) => Ok(false),
-            Err(errno) => Err(refusal(&self.shown(relative), "write", errno)),
+            Err(e) => Err(refusal(&self.shown(relative), "write", e)),
         }
     }
 
-    /// Replace the regular file `relative` with `bytes` if it holds exactly
-    /// `current`, never with fewer bytes: whether it was replaced. The
-    /// bytes go to a temporary file beside it with its mode, synced, and a
-    /// rename puts it in place.
-    ///
-    /// # Errors
-    ///
-    /// A link met, a second hard link, or another failure, naming the path.
     pub(crate) fn replace_grown(
         &self,
         relative: &Path,
@@ -606,40 +476,31 @@ impl Beneath {
             ));
         }
         let (parent, name) = split(relative)?;
-        let Some(dir) = self.open_dir(parent)? else {
-            return Ok(false);
-        };
-        let Some(mut file) = self.open_read(relative)? else {
+        let (Some(dir), Some(mut file)) = (self.open_dir(parent)?, self.open_read(relative)?)
+        else {
             return Ok(false);
         };
         let mode = file
             .metadata()
-            .map_err(|error| format!("stat {}: {error}", shown.display()))?
+            .map_err(|e| format!("stat {}: {e}", shown.display()))?
             .mode()
             & 0o7777;
         let mut held = Vec::new();
         file.read_to_end(&mut held)
-            .map_err(|error| format!("read {}: {error}", shown.display()))?;
+            .map_err(|e| format!("read {}: {e}", shown.display()))?;
         if held != current {
             return Ok(false);
         }
-        let temporary = Self::temporary(&dir, &name, "spawn-replace", bytes, Some(mode), true)?;
-        if let Err(errno) =
-            rustix::fs::renameat(&dir.fd, temporary.as_str(), &dir.fd, name.as_str())
-        {
-            let _ = rustix::fs::unlinkat(&dir.fd, temporary.as_str(), AtFlags::empty());
-            return Err(refusal(&shown, "replace", errno));
-        }
-        dir.sync()?;
+        let temp = Self::temporary(&dir, &name, "spawn-replace", bytes, Some(mode), true)?;
+        Self::rename_temp(&dir, &temp, &name, &shown, "replace", true)?;
         Ok(true)
     }
 }
 
-/// `relative`'s directory and file name.
 fn split(relative: &Path) -> Result<(&Path, String), String> {
     plain(relative)?;
     match (relative.parent(), relative.file_name()) {
-        (Some(parent), Some(name)) => Ok((parent, name.to_string_lossy().into_owned())),
+        (Some(p), Some(n)) => Ok((p, n.to_string_lossy().into_owned())),
         _ => Err(format!("{} names no file", relative.display())),
     }
 }

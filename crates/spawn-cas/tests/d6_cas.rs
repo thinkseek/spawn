@@ -32,9 +32,6 @@ impl Scratch {
         fs::create_dir_all(&path).expect("mkdir");
         Self(path)
     }
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -55,10 +52,19 @@ fn splitmix64_bytes(len: usize, mut state: u64) -> Vec<u8> {
     out
 }
 
+fn v1_snap(tree: Digest, msg: &str) -> Snapshot {
+    Snapshot {
+        tree,
+        parents: vec![],
+        commit_body: format!("author a <a@b> 0 +0000\ncommitter a <a@b> 0 +0000\n\n{msg}\n")
+            .into_bytes(),
+    }
+}
+
 #[test]
 fn d6_v1_golden_fastcdc_merkle_mutations_and_git_oid_projection() {
     let s = Scratch::new("v1");
-    let store = Store::open(s.join("cas")).unwrap();
+    let store = Store::open(s.0.join("cas")).unwrap();
     let v1_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/d6-cas-v1");
     let m: serde_json::Value =
         serde_json::from_slice(&fs::read(v1_dir.join("manifest.json")).unwrap()).unwrap();
@@ -123,32 +129,31 @@ fn d6_v1_golden_fastcdc_merkle_mutations_and_git_oid_projection() {
             }],
         )
         .unwrap();
-    let t2 = store
-        .apply_tree_mutations(&t1, &[TreeMutation::Remove { path }])
-        .unwrap();
-    assert_eq!(t2, empty);
+    assert_eq!(
+        store
+            .apply_tree_mutations(&t1, &[TreeMutation::Remove { path }])
+            .unwrap(),
+        empty
+    );
 
     let mut cache = GitOidCache::new();
-    let snap = Snapshot {
-        tree: t1.clone(),
-        parents: vec![],
-        commit_body: b"author a <a@b> 0 +0000\ncommitter a <a@b> 0 +0000\n\ninit\n".to_vec(),
-    };
+    let snap = v1_snap(t1.clone(), "init");
     let _snap_d = store.put_merkle_snapshot(&snap).unwrap();
     assert_eq!(
         project_blob_oid(&store, &b1.digest, 2).unwrap(),
         git_blob_oid_of_bytes(b"v1")
     );
-    let tree_oid = project_tree_oid(&store, &t1, &mut cache).unwrap();
-    let snap_oid = project_snapshot_oid(&store, &snap, &[], &mut cache).unwrap();
-    assert_ne!(tree_oid, snap_oid);
+    assert_ne!(
+        project_tree_oid(&store, &t1, &mut cache).unwrap(),
+        project_snapshot_oid(&store, &snap, &[], &mut cache).unwrap()
+    );
     assert!(store.sync_store().is_ok());
 }
 
 #[test]
 fn d6_v2_commit_golden_dual_decode_and_fail_closed_validation() {
     let s = Scratch::new("v2");
-    let store = Store::open(s.join("cas")).unwrap();
+    let store = Store::open(s.0.join("cas")).unwrap();
     let v2_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/d6-cas-v2");
     let m: serde_json::Value =
         serde_json::from_slice(&fs::read(v2_dir.join("manifest.json")).unwrap()).unwrap();
@@ -168,8 +173,10 @@ fn d6_v2_commit_golden_dual_decode_and_fail_closed_validation() {
         assert_eq!(sha256_of(&raw).to_string(), m[sha_key].as_str().unwrap());
         let obj = CommitObject::decode(&raw).unwrap();
         let v2 = obj.as_v2().unwrap();
-        assert_eq!(v2.encode().unwrap(), raw);
-        assert_eq!(v2.digest().unwrap(), sha256_of(&raw));
+        assert_eq!(
+            (v2.encode().unwrap(), v2.digest().unwrap()),
+            (raw.clone(), sha256_of(&raw))
+        );
     }
 
     let blob = store.put_blob(NS_BLOB, &mut Cursor::new(b"hi")).unwrap();
@@ -177,11 +184,7 @@ fn d6_v2_commit_golden_dual_decode_and_fail_closed_validation() {
         .put_tree(&Tree::from_entries(vec![TreeEntry::file("a.txt", &blob.digest, 2)]).unwrap())
         .unwrap();
     let v1_d = store
-        .put_merkle_snapshot(&Snapshot {
-            tree: tree.clone(),
-            parents: vec![],
-            commit_body: b"author a <a@b> 0 +0000\ncommitter a <a@b> 0 +0000\n\nv1\n".to_vec(),
-        })
+        .put_merkle_snapshot(&v1_snap(tree.clone(), "v1"))
         .unwrap();
     let v2 = CommitV2 {
         tree,
@@ -209,8 +212,8 @@ fn d6_v2_commit_golden_dual_decode_and_fail_closed_validation() {
         store.get_commit_object(&v1_d).unwrap(),
         CommitObject::V1(_)
     ));
-    assert_eq!(store.get_commit_object(&v2_d).unwrap().as_v2(), Some(&v2));
-    assert_eq!(store.get_commit_object(&v2_d).unwrap().parents(), &[v1_d]);
+    let loaded = store.get_commit_object(&v2_d).unwrap();
+    assert_eq!((loaded.as_v2(), loaded.parents()), (Some(&v2), &[v1_d][..]));
 
     let mut bad = v2;
     bad.actor = CommitActor::Agent {
@@ -219,8 +222,7 @@ fn d6_v2_commit_golden_dual_decode_and_fail_closed_validation() {
         model_label: None,
         preset_id: None,
     };
-    assert!(bad.encode().is_err());
-    assert!(CommitV2::decode(b"bad-magic").is_err());
+    assert!(bad.encode().is_err() && CommitV2::decode(b"bad-magic").is_err());
 
     let p = store.object_path(&v2_d);
     fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
@@ -234,11 +236,7 @@ fn put_kept_graph(store: &Store) -> (Digest, Digest) {
         .put_tree(&Tree::from_entries(vec![TreeEntry::file("k", &kept_b.digest, 4)]).unwrap())
         .unwrap();
     let kept_v1 = store
-        .put_merkle_snapshot(&Snapshot {
-            tree: kept_t.clone(),
-            parents: vec![],
-            commit_body: b"author a <a@b> 0 +0000\ncommitter a <a@b> 0 +0000\n\nv1\n".to_vec(),
-        })
+        .put_merkle_snapshot(&v1_snap(kept_t.clone(), "v1"))
         .unwrap();
     let kept_v2 = store
         .put_commit_v2(&CommitV2 {
@@ -271,7 +269,7 @@ fn d6_ref_journal_healing_gc_fence_and_two_round_persistent_gc() {
         let now = Arc::clone(&now);
         Arc::new(move || *now.lock().unwrap())
     };
-    let store = Store::open(s.join("cas")).unwrap().with_clock(clk);
+    let store = Store::open(s.0.join("cas")).unwrap().with_clock(clk);
 
     let e1 = JournalEntry {
         seq: 1,
@@ -298,8 +296,13 @@ fn d6_ref_journal_healing_gc_fence_and_two_round_persistent_gc() {
         ..e1
     };
     store.append_ref_journal(&e2).unwrap();
-    assert_eq!(store.reconcile_entries_after(1).unwrap().len(), 1);
-    assert_eq!(store.reconcile_entries_after(2).unwrap().len(), 0);
+    assert_eq!(
+        (
+            store.reconcile_entries_after(1).unwrap().len(),
+            store.reconcile_entries_after(2).unwrap().len()
+        ),
+        (1, 0)
+    );
 
     let live = GcFenceBinding {
         db_system_id: "sys-1".into(),
@@ -331,19 +334,20 @@ fn d6_ref_journal_healing_gc_fence_and_two_round_persistent_gc() {
     let orphan = store
         .put_blob(NS_BLOB, &mut Cursor::new(b"orphan"))
         .unwrap();
-    let r1 = store
-        .gc_persistent(
-            std::slice::from_ref(&kept_v2),
-            &live,
-            2,
-            Duration::from_secs(0),
-        )
-        .unwrap();
-    assert!(r1.deleted_objects.is_empty());
+    assert!(
+        store
+            .gc_persistent(std::slice::from_ref(&kept_v2), &live, 2, Duration::ZERO)
+            .unwrap()
+            .deleted_objects
+            .is_empty()
+    );
     *now.lock().unwrap() += Duration::from_secs(10);
-    let r2 = store
-        .gc_persistent(&[kept_v2], &live, 2, Duration::from_secs(0))
-        .unwrap();
-    assert!(!r2.deleted_objects.is_empty());
+    assert!(
+        !store
+            .gc_persistent(&[kept_v2], &live, 2, Duration::ZERO)
+            .unwrap()
+            .deleted_objects
+            .is_empty()
+    );
     assert!(store.read(&kept_b).is_ok() && store.read(&orphan.digest).is_err());
 }

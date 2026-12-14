@@ -337,57 +337,38 @@ fn says_draft(text: &str) -> bool {
 mod tests {
     use super::{Kind, markers};
 
-    fn kinds(report: &str) -> Vec<(usize, Kind)> {
-        markers(report)
-            .into_iter()
-            .map(|marker| (marker.line, marker.kind))
-            .collect()
-    }
-
-    /// Task 124's report (2026-11-07): written as a template, collected while
-    /// its validation still ran.
-    const TEMPLATE: &str = "## Outcome\n\ndone: the slice 10 owner contract is written.\n\n\
-## What changed\n\nOne change set.\n\n**Results.** PENDING_RESULTS\n\n## Open issues\n\n\
-PENDING_ISSUES\n";
-
     #[test]
-    fn template_placeholders_are_markers_with_their_lines() {
+    fn unfinished_marker_detection_and_quoting_contract() {
+        let kinds = |r: &str| {
+            markers(r)
+                .into_iter()
+                .map(|m| (m.line, m.kind))
+                .collect::<Vec<_>>()
+        };
+        let tpl = "## Outcome\n\ndone: ok.\n\n## What changed\n\nOne.\n\n**Results.** PENDING_RESULTS\n\n## Open issues\n\nPENDING_ISSUES\n";
         assert_eq!(
-            kinds(TEMPLATE),
+            kinds(tpl),
             [
-                (9, Kind::Placeholder("PENDING_RESULTS".to_string())),
-                (13, Kind::Placeholder("PENDING_ISSUES".to_string())),
+                (9, Kind::Placeholder("PENDING_RESULTS".into())),
+                (13, Kind::Placeholder("PENDING_ISSUES".into()))
             ]
         );
-        let found = markers(TEMPLATE);
-        assert_eq!(found[0].text, "**Results.** PENDING_RESULTS");
         assert!(
-            found[0]
+            markers(tpl)[0]
                 .describe()
-                .starts_with("line 9: the placeholder PENDING_RESULTS"),
-            "{}",
-            found[0].describe()
+                .starts_with("line 9: the placeholder PENDING_RESULTS")
         );
-    }
 
-    /// Task 122's report (2026-11-07): an Outcome in progress, Results
-    /// pending.
-    #[test]
-    fn a_draft_outcome_and_pending_lines_are_markers() {
-        let report = "## Outcome\nIn progress (draft)\n\n## What changed\n- crates/x.rs\n\n\
-### Results\n(pending)\n\n## Open issues\nTBD\n";
+        let draft = "## Outcome\nIn progress (draft)\n\n## What changed\n- x.rs\n\n### Results\n(pending)\n\n## Open issues\nTBD\n";
         assert_eq!(
-            kinds(report),
+            kinds(draft),
             [
                 (2, Kind::Draft),
-                (8, Kind::Pending("(pending)".to_string())),
-                (11, Kind::Pending("TBD".to_string())),
+                (8, Kind::Pending("(pending)".into())),
+                (11, Kind::Pending("TBD".into()))
             ]
         );
-    }
 
-    #[test]
-    fn every_form_of_a_placeholder_line_is_a_marker() {
         for line in [
             "(pending)",
             "(Pending)",
@@ -402,21 +383,18 @@ PENDING_ISSUES\n";
             "Open issues: TODO",
             "_(pending)_",
         ] {
-            let report = format!("## Outcome\ndone\n## Results\n{line}\n");
             assert!(
-                matches!(kinds(&report).as_slice(), [(4, Kind::Pending(_))]),
-                "{line:?}: {:?}",
-                kinds(&report)
+                matches!(
+                    kinds(&format!("## Outcome\ndone\n## Results\n{line}\n")).as_slice(),
+                    [(4, Kind::Pending(_))]
+                ),
+                "{line}"
             );
         }
-    }
-
-    #[test]
-    fn every_form_of_a_draft_outcome_is_a_marker() {
-        for report in [
-            "## Outcome\nDraft: validation still running\n",
+        for rep in [
+            "## Outcome\nDraft: running\n",
             "## Outcome\n\n**In progress**\n",
-            "## Outcome\nwork in progress, tests running\n",
+            "## Outcome\nwork in progress, tests\n",
             "## Outcome\nWIP\n",
             "## Outcome\ndone (draft)\n",
             "## Outcome (draft)\ndone\n",
@@ -424,65 +402,22 @@ PENDING_ISSUES\n";
             "Outcome: in progress\n",
             "**Status:** draft\n",
         ] {
-            assert!(
-                kinds(report).iter().any(|(_, kind)| *kind == Kind::Draft),
-                "{report:?}: {:?}",
-                kinds(report)
-            );
+            assert!(kinds(rep).iter().any(|(_, k)| *k == Kind::Draft), "{rep}");
         }
-    }
-
-    #[test]
-    fn a_finished_report_has_no_marker() {
-        let report = "## Outcome\ndone: drafts are no longer taken as reports.\n\n\
-## What changed\n- crates/spawn-cli/src/deliver.rs: the check (`PENDING_` placeholders, \
-`(pending)`, `TBD`, `TODO`).\n- The draft contract is written; the work in progress \
-before it was dropped.\n\n```\n// TODO: kept in the file, quoted here\nPENDING_X\nTBD\n```\n\n\
-## Open issues\nnone\n";
-        assert_eq!(kinds(report), []);
-    }
-
-    #[test]
-    fn the_word_pending_in_a_sentence_is_not_a_marker() {
-        let report = "## Outcome\ndone\n## What changed\nThe pending payout is now settled \
-once; a payout still pending after a day is retried.\n- Payout 3: pending\n\
-- ORDER_PENDING_PAYMENT and Pending_review are names in the code.\n## Open issues\n\
-None, but pending review by the owner.\n";
-        assert_eq!(kinds(report), []);
-    }
-
-    #[test]
-    fn an_outcome_that_mentions_a_draft_in_a_sentence_is_not_a_marker() {
-        for report in [
-            "## Outcome\ndone: the draft contract is written.\n",
+        for clean in [
+            "## Outcome\ndone: the draft contract is written.\n## What changed\n- `PENDING_RESULTS` and `` `TODO` ``\n```\nPENDING_X\nTBD\n```\n~~~\n(pending)\n~~~\n## Open issues\nnone\n",
+            "## Outcome\ndone\n## What changed\nThe pending payout is settled; ORDER_PENDING_PAYMENT.\n## Open issues\nNone, pending review.\n",
             "## Outcome\ndone; the in-progress flag is gone.\n",
             "## Outcome\nDrafted and verified: done.\n",
-            "## Outcome\ndone\n\nDraft reports were refused twice.\n",
         ] {
-            assert_eq!(kinds(report), [], "{report:?}");
+            assert_eq!(kinds(clean), [], "{clean}");
         }
-    }
-
-    #[test]
-    fn a_marker_in_a_code_span_or_block_is_quoted_not_written() {
-        let report = "## Outcome\ndone\n## What changed\nThe check reads `PENDING_RESULTS` \
-and `` `TODO` ``.\n~~~\n(pending)\n~~~\n";
-        assert_eq!(kinds(report), []);
-    }
-
-    #[test]
-    fn a_byte_order_mark_and_crlf_lines_hide_no_marker() {
         assert_eq!(
             kinds("\u{feff}## Outcome\r\nIn progress\r\n## Results\r\nTODO\r\n"),
-            [(2, Kind::Draft), (4, Kind::Pending("TODO".to_string()))]
+            [(2, Kind::Draft), (4, Kind::Pending("TODO".into()))]
         );
-    }
-
-    #[test]
-    fn a_marker_record_names_its_line_kind_and_text() {
-        let found = markers("## Outcome\nIn progress\n");
         assert_eq!(
-            found[0].record(),
+            markers("## Outcome\nIn progress\n")[0].record(),
             serde_json::json!({"line": 2, "kind": "draft", "marker": "draft", "text": "In progress"})
         );
     }

@@ -1,169 +1,18 @@
-//! What one TypeScript or JavaScript file says: its static imports,
-//! re-exports, `import(...)` and `require(...)` calls, and the names it
-//! exports, read with a hand-written lexer (no JS parser crate: the gate
-//! builds offline).
-//!
-//! The lexer knows line and block comments, single and double quoted
-//! strings, template literals with nested `${ ... }` substitutions (whose
-//! code is read as code), and regular expression literals, told from a
-//! division by the previous significant token. It is iterative: a template
-//! nested past [`MAX_TEMPLATE_DEPTH`] makes the file `unparsed`, never a
-//! deep stack. Statements are then recognised from the token stream.
-//!
-//! Nothing here resolves a specifier: [`crate::resolve`] does that against
-//! the in-scope inventory.
+//! Hand-written iterative lexer and static import/export extractor for JS/TS files.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use spawn_core::feature_deps::{EdgeKind, Language, Scope};
 
 use crate::scaffold::{
-    extension, file_name, is_js_ident_byte as is_ident_byte, is_js_ident_start as is_ident_start,
-    strip_bom,
+    ByteCursor, extension, file_name, has_test_dir, is_js_ident_byte as is_ident_byte,
+    is_js_ident_start as is_ident_start, strip_bom,
 };
 
-/// Template literals nest at most this deep (`${ `${ ... }` }`); a deeper
-/// file is unparsed.
-pub(crate) const MAX_TEMPLATE_DEPTH: usize = 32;
+const MAX_TEMPLATE_DEPTH: usize = 32;
+const MAX_REGEX_RETRIES: usize = 16;
+const CALL_LOOKAHEAD: usize = 64;
 
-/// The extensions read as TypeScript or JavaScript (`.d.ts` ends in `.ts`).
-pub(crate) const SOURCE_EXTENSIONS: [&str; 8] =
-    ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
-
-/// Component files no extractor reads: listed `unsupported`, never guessed.
-pub(crate) const UNSUPPORTED_EXTENSIONS: [&str; 2] = ["vue", "svelte"];
-
-/// A TypeScript or JavaScript source (`.ts`, `.tsx`, `.mts`, `.cts`,
-/// `.js`, `.jsx`, `.mjs`, `.cjs`, `.d.ts`).
-pub(crate) fn is_ecma_source(path: &str) -> bool {
-    extension(path).is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext))
-}
-
-/// A `.vue` or `.svelte` component.
-pub(crate) fn is_unsupported_component(path: &str) -> bool {
-    extension(path).is_some_and(|ext| UNSUPPORTED_EXTENSIONS.contains(&ext))
-}
-
-/// The language `path` is read as.
-pub(crate) fn language_of(path: &str) -> Language {
-    match extension(path) {
-        Some("ts" | "tsx" | "mts" | "cts") => Language::Typescript,
-        _ => Language::Javascript,
-    }
-}
-
-/// A test file: `*.test.*`, `*.spec.*`, or under a `test/`, `tests/` or
-/// `__tests__/` directory.
-pub(crate) fn is_test_path(path: &str) -> bool {
-    let mut parts: Vec<&str> = path.split('/').collect();
-    let name = parts.pop().unwrap_or_default();
-    parts
-        .iter()
-        .any(|dir| matches!(*dir, "test" | "tests" | "__tests__"))
-        || name.contains(".test.")
-        || name.contains(".spec.")
-}
-
-/// The scope of every edge from `path`.
-pub(crate) fn scope_of(path: &str) -> Scope {
-    crate::scaffold::scope(is_test_path(path))
-}
-
-/// `specifier` without its `?query` or `#hash` suffix (`./a.svg?raw`).
-pub(crate) fn strip_query(specifier: &str) -> &str {
-    let cut = specifier
-        .char_indices()
-        .skip(1)
-        .find(|(_, c)| *c == '?' || *c == '#')
-        .map_or(specifier.len(), |(at, _)| at);
-    &specifier[..cut]
-}
-
-/// A file a module specifier resolves to as code: a TypeScript or
-/// JavaScript source, or a `.vue` / `.svelte` component. Any other file an
-/// import reaches (`.css`, `.svg`, `.json`, ...) is an asset.
-pub(crate) fn is_code_file(path: &str) -> bool {
-    is_ecma_source(path) || is_unsupported_component(path)
-}
-
-/// A declaration file (`.d.ts`, `.d.mts`, `.d.cts`): every `import(...)`
-/// in it is a type.
-pub(crate) fn is_declaration_file(path: &str) -> bool {
-    let name = file_name(path);
-    [".d.ts", ".d.mts", ".d.cts"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
-}
-
-/// What one import binds.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Imported {
-    /// `{ name }` or `{ name as local }`: the exported name.
-    Named(String),
-    /// `local` (the default export).
-    Default,
-    /// `* as local`.
-    Namespace,
-}
-
-/// One reference to another module.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ModuleRef {
-    pub specifier: String,
-    /// The statement's kind; the resolver makes it [`EdgeKind::Asset`]
-    /// when the specifier reaches a non-code file.
-    pub kind: EdgeKind,
-    /// 1-based line of the `import` / `export` / `require` keyword.
-    pub line: u32,
-    /// What the statement binds; empty for a side-effect import, a
-    /// re-export, `import(...)` and `require(...)` (all stop at the file
-    /// the specifier names).
-    pub imported: Vec<Imported>,
-}
-
-/// One `export ... from` a barrel makes.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Reexport {
-    /// `export { orig as name } from 'specifier'` (also an imported name
-    /// exported again: `import { A } from './a'; export { A };`).
-    Named {
-        name: String,
-        orig: String,
-        specifier: String,
-    },
-    /// `export * from 'specifier'`.
-    Star { specifier: String },
-}
-
-/// The facts of one file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct EcmaFacts {
-    pub refs: Vec<ModuleRef>,
-    /// Names the file declares and exports itself (`default` included).
-    pub exports: BTreeSet<String>,
-    pub reexports: Vec<Reexport>,
-    /// Lines of `import(expr)` calls whose argument is not a literal.
-    pub dynamic_unresolved: Vec<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Tok {
-    Ident(String),
-    Str(String),
-    /// A template literal; its text when it has no substitution.
-    Template(Option<String>),
-    Punct(u8),
-    /// A number or regular expression literal.
-    Value,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Token {
-    tok: Tok,
-    line: u32,
-}
-
-/// Keywords after which a `/` opens a regular expression.
 const REGEX_AFTER_KEYWORDS: [&str; 15] = [
     "return",
     "typeof",
@@ -182,103 +31,182 @@ const REGEX_AFTER_KEYWORDS: [&str; 15] = [
     "extends",
 ];
 
-struct Lexer<'a> {
-    bytes: &'a [u8],
-    at: usize,
-    line: u32,
-    tokens: Vec<Token>,
-    /// Open `${` substitutions, each with its count of open `{`.
-    templates: Vec<usize>,
-    /// The line of the last failed regular expression scan, and how many
-    /// failed on it: past [`MAX_REGEX_RETRIES`] a `/` on that line is a
-    /// division, so a line of `(/[` repeated stays linear.
-    regex_failures: (u32, usize),
+pub(crate) fn is_ecma_source(path: &str) -> bool {
+    matches!(
+        extension(path),
+        Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
+    )
 }
 
-/// Failed regular expression scans allowed on one line.
-pub(crate) const MAX_REGEX_RETRIES: usize = 16;
+pub(crate) fn is_unsupported_component(path: &str) -> bool {
+    matches!(extension(path), Some("vue" | "svelte"))
+}
 
-/// Tokens looked at after `import('x',` for the call's `)`.
-const CALL_LOOKAHEAD: usize = 64;
+pub(crate) fn language_of(path: &str) -> Language {
+    match extension(path) {
+        Some("ts" | "tsx" | "mts" | "cts") => Language::Typescript,
+        _ => Language::Javascript,
+    }
+}
+
+pub(crate) fn is_test_path(path: &str) -> bool {
+    let name = file_name(path);
+    has_test_dir(path) || name.contains(".test.") || name.contains(".spec.")
+}
+
+pub(crate) fn scope_of(path: &str) -> Scope {
+    crate::scaffold::scope(is_test_path(path))
+}
+
+pub(crate) fn strip_query(specifier: &str) -> &str {
+    let cut = specifier
+        .char_indices()
+        .skip(1)
+        .find(|&(_, c)| c == '?' || c == '#')
+        .map_or(specifier.len(), |(at, _)| at);
+    &specifier[..cut]
+}
+
+pub(crate) fn is_code_file(path: &str) -> bool {
+    is_ecma_source(path) || is_unsupported_component(path)
+}
+
+pub(crate) fn is_declaration_file(path: &str) -> bool {
+    let name = file_name(path);
+    [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|s| name.ends_with(s))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Imported {
+    Named(String),
+    Default,
+    Namespace,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ModuleRef {
+    pub specifier: String,
+    pub kind: EdgeKind,
+    pub line: u32,
+    pub imported: Vec<Imported>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Reexport {
+    Named {
+        name: String,
+        orig: String,
+        specifier: String,
+    },
+    Star {
+        specifier: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EcmaFacts {
+    pub refs: Vec<ModuleRef>,
+    pub exports: BTreeSet<String>,
+    pub reexports: Vec<Reexport>,
+    pub dynamic_unresolved: Vec<u32>,
+}
+
+enum Tok {
+    Ident(String),
+    Str(String),
+    Template(Option<String>),
+    Punct(u8),
+    Value,
+}
+
+struct Token {
+    tok: Tok,
+    line: u32,
+}
+
+struct Lexer<'a> {
+    cur: ByteCursor<'a>,
+    tokens: Vec<Token>,
+    templates: Vec<usize>,
+    regex_failures: (u32, usize),
+}
 
 impl Lexer<'_> {
     fn push(&mut self, tok: Tok, line: u32) {
         self.tokens.push(Token { tok, line });
     }
 
-    fn bump_line(&mut self, byte: u8) {
-        if byte == b'\n' {
-            self.line += 1;
+    fn push_escaped(&mut self, value: &mut Vec<u8>) {
+        self.cur.at += 1;
+        if let Some(next) = self.cur.bump() {
+            value.push(next);
         }
     }
 
-    /// Whether a `/` here starts a regular expression.
     fn regex_allowed(&self) -> bool {
-        match self.tokens.last().map(|token| &token.tok) {
+        match self.tokens.last().map(|t| &t.tok) {
             None => true,
             Some(Tok::Ident(word)) => REGEX_AFTER_KEYWORDS.contains(&word.as_str()),
-            Some(Tok::Punct(punct)) => !matches!(punct, b')' | b']'),
+            Some(Tok::Punct(p)) => !matches!(p, b')' | b']'),
             Some(Tok::Str(_) | Tok::Template(_) | Tok::Value) => false,
         }
     }
 
-    /// Skip a quoted string from after its opening quote; it ends at the
-    /// quote or, unterminated, at the end of the line.
     fn string(&mut self, quote: u8) -> String {
         let mut value = Vec::new();
-        while self.at < self.bytes.len() {
-            let byte = self.bytes[self.at];
+        while let Some(byte) = self.cur.peek() {
             if byte == quote {
-                self.at += 1;
+                self.cur.at += 1;
                 break;
             }
             if byte == b'\n' {
                 break;
             }
             if byte == b'\\' {
-                self.at += 1;
-                if let Some(&next) = self.bytes.get(self.at) {
-                    self.bump_line(next);
-                    value.push(next);
-                    self.at += 1;
-                }
-                continue;
+                self.push_escaped(&mut value);
+            } else {
+                value.push(byte);
+                self.cur.at += 1;
             }
-            value.push(byte);
-            self.at += 1;
         }
         String::from_utf8_lossy(&value).into_owned()
     }
 
-    /// Read template text from after a backtick or a substitution's `}`:
-    /// up to the closing backtick (`Ok(Some(text))`), a `${` (`Ok(None)`,
-    /// the substitution then opened), or the end of the file (`Err`).
-    fn template_text(&mut self) -> Result<Option<String>, String> {
-        let opened = self.line;
+    fn template(&mut self, opening: bool, line: u32) -> Result<(), String> {
+        let opened = self.cur.line;
         let mut value = Vec::new();
-        while self.at < self.bytes.len() {
-            let byte = self.bytes[self.at];
+        while let Some(byte) = self.cur.peek() {
             match byte {
                 b'`' => {
-                    self.at += 1;
-                    return Ok(Some(String::from_utf8_lossy(&value).into_owned()));
-                }
-                b'\\' => {
-                    self.at += 1;
-                    if let Some(&next) = self.bytes.get(self.at) {
-                        self.bump_line(next);
-                        value.push(next);
-                        self.at += 1;
+                    self.cur.at += 1;
+                    if opening {
+                        self.push(
+                            Tok::Template(Some(String::from_utf8_lossy(&value).into_owned())),
+                            line,
+                        );
                     }
+                    return Ok(());
                 }
-                b'$' if self.bytes.get(self.at + 1) == Some(&b'{') => {
-                    self.at += 2;
-                    return Ok(None);
+                b'\\' => self.push_escaped(&mut value),
+                b'$' if self.cur.peek_at(1) == Some(b'{') => {
+                    self.cur.at += 2;
+                    if opening {
+                        self.push(Tok::Template(None), line);
+                    }
+                    if self.templates.len() >= MAX_TEMPLATE_DEPTH {
+                        return Err(format!(
+                            "template literals nest past {MAX_TEMPLATE_DEPTH} levels at line {}",
+                            self.cur.line
+                        ));
+                    }
+                    self.templates.push(0);
+                    return Ok(());
                 }
                 _ => {
-                    self.bump_line(byte);
                     value.push(byte);
-                    self.at += 1;
+                    self.cur.bump();
                 }
             }
         }
@@ -287,37 +215,9 @@ impl Lexer<'_> {
         ))
     }
 
-    /// Continue a template after a backtick or a substitution's `}`.
-    fn template(&mut self, opening: bool, line: u32) -> Result<(), String> {
-        if let Some(text) = self.template_text()? {
-            if opening {
-                self.push(Tok::Template(Some(text)), line);
-            }
-            return Ok(());
-        }
-        if opening {
-            self.push(Tok::Template(None), line);
-        }
-        if self.templates.len() >= MAX_TEMPLATE_DEPTH {
-            return Err(format!(
-                "template literals nest past {MAX_TEMPLATE_DEPTH} levels at line {}",
-                self.line
-            ));
-        }
-        self.templates.push(0);
-        Ok(())
-    }
-
-    fn regex_retry_left(&self) -> bool {
-        self.regex_failures.0 != self.line || self.regex_failures.1 < MAX_REGEX_RETRIES
-    }
-
-    /// Skip a regular expression literal from after its `/`; `false` (and
-    /// nothing consumed) when none ends on this line.
     fn regex(&mut self) -> bool {
-        let mut at = self.at;
-        let mut class = false;
-        while let Some(&byte) = self.bytes.get(at) {
+        let (mut at, mut class) = (self.cur.at, false);
+        while let Some(&byte) = self.cur.bytes.get(at) {
             match byte {
                 b'\n' | b'\r' => return false,
                 b'\\' => at += 1,
@@ -325,10 +225,10 @@ impl Lexer<'_> {
                 b']' => class = false,
                 b'/' if !class => {
                     at += 1;
-                    while self.bytes.get(at).is_some_and(|b| is_ident_byte(*b)) {
+                    while self.cur.bytes.get(at).is_some_and(|&b| is_ident_byte(b)) {
                         at += 1;
                     }
-                    self.at = at;
+                    self.cur.at = at;
                     return true;
                 }
                 _ => {}
@@ -338,92 +238,84 @@ impl Lexer<'_> {
         false
     }
 
-    fn run(mut self) -> Result<Vec<Token>, String> {
-        if self.bytes.starts_with(b"#!") {
-            while self.at < self.bytes.len() && self.bytes[self.at] != b'\n' {
-                self.at += 1;
+    fn step_punct(&mut self, byte: u8, line: u32) -> Result<(), String> {
+        self.cur.at += 1;
+        match byte {
+            b'{' => {
+                if let Some(open) = self.templates.last_mut() {
+                    *open += 1;
+                }
             }
+            b'}' => match self.templates.last_mut() {
+                Some(0) => {
+                    self.templates.pop();
+                    return self.template(false, line);
+                }
+                Some(open) => *open -= 1,
+                None => {}
+            },
+            _ => {}
         }
-        while self.at < self.bytes.len() {
-            let byte = self.bytes[self.at];
-            let line = self.line;
-            let next = self.bytes.get(self.at + 1).copied();
-            if byte == b'/' && next == Some(b'/') {
-                while self.at < self.bytes.len() && self.bytes[self.at] != b'\n' {
-                    self.at += 1;
+        self.push(Tok::Punct(byte), line);
+        Ok(())
+    }
+
+    fn run(mut self) -> Result<Vec<Token>, String> {
+        if self.cur.starts_with(b"#!") {
+            self.cur.skip_until_newline();
+        }
+        while let Some(byte) = self.cur.peek() {
+            let line = self.cur.line;
+            if self.cur.starts_with(b"//") {
+                self.cur.skip_until_newline();
+            } else if self.cur.starts_with(b"/*") {
+                self.cur.at += 2;
+                while self.cur.peek().is_some() && !self.cur.starts_with(b"*/") {
+                    self.cur.bump();
                 }
-            } else if byte == b'/' && next == Some(b'*') {
-                self.at += 2;
-                while self.at < self.bytes.len()
-                    && !(self.bytes[self.at] == b'*' && self.bytes.get(self.at + 1) == Some(&b'/'))
-                {
-                    self.bump_line(self.bytes[self.at]);
-                    self.at += 1;
-                }
-                if self.at >= self.bytes.len() {
+                if self.cur.peek().is_none() {
                     return Err(format!(
                         "a block comment opened at line {line} never closes: the rest of the file would be lost"
                     ));
                 }
-                self.at += 2;
+                self.cur.at += 2;
             } else if byte.is_ascii_whitespace() {
-                self.bump_line(byte);
-                self.at += 1;
-            } else if byte == b'\'' || byte == b'"' {
-                self.at += 1;
+                self.cur.bump();
+            } else if matches!(byte, b'\'' | b'"') {
+                self.cur.at += 1;
                 let value = self.string(byte);
                 self.push(Tok::Str(value), line);
             } else if byte == b'`' {
-                self.at += 1;
+                self.cur.at += 1;
                 self.template(true, line)?;
-            } else if byte == b'/' && self.regex_allowed() && self.regex_retry_left() {
-                self.at += 1;
+            } else if byte == b'/'
+                && self.regex_allowed()
+                && (self.regex_failures.0 != line || self.regex_failures.1 < MAX_REGEX_RETRIES)
+            {
+                self.cur.at += 1;
                 if self.regex() {
                     self.push(Tok::Value, line);
                 } else {
-                    self.regex_failures = if self.regex_failures.0 == line {
-                        (line, self.regex_failures.1 + 1)
-                    } else {
-                        (line, 1)
-                    };
+                    self.regex_failures = (
+                        line,
+                        if self.regex_failures.0 == line {
+                            self.regex_failures.1 + 1
+                        } else {
+                            1
+                        },
+                    );
                     self.push(Tok::Punct(b'/'), line);
                 }
             } else if is_ident_start(byte) {
-                let start = self.at;
-                while self.at < self.bytes.len() && is_ident_byte(self.bytes[self.at]) {
-                    self.at += 1;
-                }
-                let word = String::from_utf8_lossy(&self.bytes[start..self.at]).into_owned();
+                let word = String::from_utf8_lossy(self.cur.eat_while(is_ident_byte)).into_owned();
                 self.push(Tok::Ident(word), line);
             } else if byte.is_ascii_digit()
-                || (byte == b'.' && next.is_some_and(|b| b.is_ascii_digit()))
+                || (byte == b'.' && self.cur.peek_at(1).is_some_and(|b| b.is_ascii_digit()))
             {
-                while self.at < self.bytes.len()
-                    && (is_ident_byte(self.bytes[self.at]) || self.bytes[self.at] == b'.')
-                {
-                    self.at += 1;
-                }
+                self.cur.eat_while(|b| is_ident_byte(b) || b == b'.');
                 self.push(Tok::Value, line);
             } else {
-                self.at += 1;
-                match byte {
-                    b'{' => {
-                        if let Some(open) = self.templates.last_mut() {
-                            *open += 1;
-                        }
-                    }
-                    b'}' => match self.templates.last_mut() {
-                        Some(0) => {
-                            self.templates.pop();
-                            self.template(false, line)?;
-                            continue;
-                        }
-                        Some(open) => *open -= 1,
-                        None => {}
-                    },
-                    _ => {}
-                }
-                self.push(Tok::Punct(byte), line);
+                self.step_punct(byte, line)?;
             }
         }
         if !self.templates.is_empty() {
@@ -436,41 +328,21 @@ impl Lexer<'_> {
     }
 }
 
-fn lex(text: &str) -> Result<Vec<Token>, String> {
-    let text = strip_bom(text);
-    Lexer {
-        bytes: text.as_bytes(),
-        at: 0,
-        line: 1,
-        tokens: Vec::new(),
-        templates: Vec::new(),
-        regex_failures: (0, 0),
-    }
-    .run()
-}
-
-/// What an `import` statement's clause binds, its local names, and whether
-/// every binding is type-only.
-struct Clause {
-    imported: Vec<(Imported, String)>,
-    type_only: bool,
-}
+type BracedSpec = (String, String, bool);
+type ClauseParsed = (Vec<(Imported, String)>, bool, usize);
 
 struct Reader {
     tokens: Vec<Token>,
-    /// A declaration file: every `import(...)` is a type.
     declaration: bool,
     facts: EcmaFacts,
-    /// Local name to (specifier, exported name) of each named import.
     bindings: BTreeMap<String, (String, String)>,
-    /// `export { local as name }` without `from`: (name, local).
     local_exports: Vec<(String, String)>,
 }
 
 impl Reader {
     fn ident(&self, at: usize) -> Option<&str> {
-        match self.tokens.get(at).map(|token| &token.tok) {
-            Some(Tok::Ident(word)) => Some(word),
+        match self.tokens.get(at).map(|t| &t.tok) {
+            Some(Tok::Ident(w)) => Some(w),
             _ => None,
         }
     }
@@ -480,22 +352,24 @@ impl Reader {
     }
 
     fn is_punct(&self, at: usize, punct: u8) -> bool {
-        matches!(self.tokens.get(at).map(|token| &token.tok), Some(Tok::Punct(p)) if *p == punct)
+        matches!(self.tokens.get(at).map(|t| &t.tok), Some(Tok::Punct(p)) if *p == punct)
     }
 
     fn string(&self, at: usize) -> Option<&str> {
-        match self.tokens.get(at).map(|token| &token.tok) {
-            Some(Tok::Str(value) | Tok::Template(Some(value))) => Some(value),
+        match self.tokens.get(at).map(|t| &t.tok) {
+            Some(Tok::Str(v) | Tok::Template(Some(v))) => Some(v),
             _ => None,
         }
     }
 
-    fn line(&self, at: usize) -> u32 {
-        self.tokens.get(at).map_or(0, |token| token.line)
+    fn ident_or_string(&self, at: usize) -> Option<&str> {
+        self.ident(at).or_else(|| self.string(at))
     }
 
-    /// A keyword at `at` that is not a member (`x.import`): a `.` before
-    /// it is a member access unless it ends a spread (`...require('x')`).
+    fn line(&self, at: usize) -> u32 {
+        self.tokens.get(at).map_or(0, |t| t.line)
+    }
+
     fn keyword(&self, at: usize, word: &str) -> bool {
         let member = at > 0
             && self.is_punct(at - 1, b'.')
@@ -504,15 +378,54 @@ impl Reader {
     }
 
     fn add_ref(&mut self, specifier: &str, kind: EdgeKind, line: u32, imported: Vec<Imported>) {
-        if specifier.is_empty() {
-            return;
+        if !specifier.is_empty() {
+            self.facts.refs.push(ModuleRef {
+                specifier: specifier.to_string(),
+                kind,
+                line,
+                imported,
+            });
         }
-        self.facts.refs.push(ModuleRef {
-            specifier: specifier.to_string(),
-            kind,
-            line,
-            imported,
-        });
+    }
+
+    fn parse_braced_specifiers(
+        &self,
+        open: usize,
+        allow_string_alias: bool,
+    ) -> Result<(Vec<BracedSpec>, usize), usize> {
+        let (mut out, mut at) = (Vec::new(), open + 1);
+        while at < self.tokens.len() && !self.is_punct(at, b'}') {
+            let is_type = self.is_ident(at, "type")
+                && self.ident_or_string(at + 1).is_some()
+                && !self.is_ident(at + 1, "as");
+            at += usize::from(is_type);
+            let Some(orig) = self.ident_or_string(at).map(str::to_string) else {
+                return Err(at);
+            };
+            at += 1;
+            let alias = if self.is_ident(at, "as") {
+                at += 2;
+                let target = if allow_string_alias {
+                    self.ident_or_string(at - 1)
+                } else {
+                    self.ident(at - 1)
+                };
+                match target {
+                    Some(a) => a.to_string(),
+                    None if allow_string_alias => orig.clone(),
+                    None => return Err(at),
+                }
+            } else {
+                orig.clone()
+            };
+            out.push((orig, alias, is_type));
+            if self.is_punct(at, b',') {
+                at += 1;
+            } else if !self.is_punct(at, b'}') {
+                return Err(at);
+            }
+        }
+        Ok((out, at + 1))
     }
 
     fn run(mut self) -> EcmaFacts {
@@ -524,10 +437,9 @@ impl Reader {
                 self.export(at)
             } else if self.keyword(at, "require")
                 && self.is_punct(at + 1, b'(')
-                && self.string(at + 2).is_some()
                 && (self.is_punct(at + 3, b')') || self.is_punct(at + 3, b','))
+                && let Some(specifier) = self.string(at + 2).map(str::to_string)
             {
-                let specifier = self.string(at + 2).unwrap_or_default().to_string();
                 self.add_ref(&specifier, EdgeKind::Require, self.line(at), Vec::new());
                 at + 4
             } else {
@@ -548,22 +460,18 @@ impl Reader {
         self.facts
     }
 
-    /// `import(...)`, `import 'x'`, `import ... from 'x'`,
-    /// `import a = require('x')`; returns where to read on.
     fn import(&mut self, at: usize) -> usize {
         let line = self.line(at);
         if self.is_punct(at + 1, b'(') {
             if let Some(specifier) = self.string(at + 2).map(str::to_string)
                 && (self.is_punct(at + 3, b')') || self.is_punct(at + 3, b','))
             {
-                // A type: in a declaration file, after `typeof`, or with a
-                // member other than a promise's (`import('./x').T`).
-                let after_call = self.close_of(at + 3);
+                let after = self.close_of(at + 3);
                 let promise_member = matches!(
-                    after_call.and_then(|after| self.ident(after + 1)),
+                    after.and_then(|i| self.ident(i + 1)),
                     Some("then" | "catch" | "finally")
                 );
-                let member = after_call.is_some_and(|after| self.is_punct(after, b'.'));
+                let member = after.is_some_and(|i| self.is_punct(i, b'.'));
                 let kind = if self.declaration
                     || (at > 0 && self.is_ident(at - 1, "typeof"))
                     || (member && !promise_member)
@@ -586,16 +494,11 @@ impl Reader {
             return at + 2;
         }
         let mut cursor = at + 1;
-        let mut type_only = false;
-        if self.is_ident(cursor, "type")
+        let type_only = self.is_ident(cursor, "type")
             && !self.is_ident(cursor + 1, "from")
             && !self.is_punct(cursor + 1, b',')
-            && !self.is_punct(cursor + 1, b'=')
-        {
-            type_only = true;
-            cursor += 1;
-        }
-        // `import a = require('x')` / `import type a = require('x')`.
+            && !self.is_punct(cursor + 1, b'=');
+        cursor += usize::from(type_only);
         if self.ident(cursor).is_some()
             && self.is_punct(cursor + 1, b'=')
             && self.is_ident(cursor + 2, "require")
@@ -606,7 +509,7 @@ impl Reader {
             }
             return cursor + 5;
         }
-        let Some((clause, next)) = self.clause(cursor) else {
+        let Some((imported, clause_type_only, next)) = self.clause(cursor) else {
             return at + 1;
         };
         if !self.is_ident(next, "from") {
@@ -615,25 +518,26 @@ impl Reader {
         let Some(specifier) = self.string(next + 1).map(str::to_string) else {
             return next + 1;
         };
-        let kind = if type_only || clause.type_only {
+        let kind = if type_only || clause_type_only {
             EdgeKind::ImportType
         } else {
             EdgeKind::Import
         };
-        for (imported, local) in &clause.imported {
-            if let Imported::Named(name) = imported {
+        for (imp, local) in &imported {
+            if let Imported::Named(name) = imp {
                 self.bindings
                     .insert(local.clone(), (specifier.clone(), name.clone()));
             }
         }
-        let imported = clause.imported.into_iter().map(|(i, _)| i).collect();
-        self.add_ref(&specifier, kind, line, imported);
+        self.add_ref(
+            &specifier,
+            kind,
+            line,
+            imported.into_iter().map(|(i, _)| i).collect(),
+        );
         next + 2
     }
 
-    /// The token after the `)` matching the `(` before `at`, looking at
-    /// most [`CALL_LOOKAHEAD`] tokens ahead (so a file of `import('x',`
-    /// stays linear); `None` past that.
     fn close_of(&self, start: usize) -> Option<usize> {
         let mut depth = 1usize;
         for at in start..(start + CALL_LOOKAHEAD).min(self.tokens.len()) {
@@ -649,53 +553,25 @@ impl Reader {
         None
     }
 
-    /// An import clause from `at`: `D`, `* as ns`, `{ a, b as c, type d }`
-    /// and their combinations; `None` when it is not one.
-    fn clause(&self, mut at: usize) -> Option<(Clause, usize)> {
-        let mut imported = Vec::new();
-        let mut named = 0usize;
-        let mut named_types = 0usize;
+    fn clause(&self, mut at: usize) -> Option<ClauseParsed> {
+        let (mut imported, mut named, mut named_types) = (Vec::new(), 0usize, 0usize);
         loop {
             if self.is_punct(at, b'*') && self.is_ident(at + 1, "as") {
-                let local = self.ident(at + 2)?.to_string();
-                imported.push((Imported::Namespace, local));
+                imported.push((Imported::Namespace, self.ident(at + 2)?.to_string()));
                 at += 3;
             } else if self.is_punct(at, b'{') {
-                at += 1;
-                while !self.is_punct(at, b'}') {
-                    let mut entry_type = false;
-                    if self.is_ident(at, "type")
-                        && (self.ident(at + 1).is_some() || self.string(at + 1).is_some())
-                        && !self.is_ident(at + 1, "as")
-                    {
-                        entry_type = true;
-                        at += 1;
-                    }
-                    let name = self.ident(at).or_else(|| self.string(at))?.to_string();
-                    at += 1;
-                    let local = if self.is_ident(at, "as") {
-                        at += 2;
-                        self.ident(at - 1)?.to_string()
-                    } else {
-                        name.clone()
-                    };
+                let (specs, next) = self.parse_braced_specifiers(at, false).ok()?;
+                for (name, local, is_type) in specs {
                     named += 1;
-                    if entry_type {
-                        named_types += 1;
-                    }
+                    named_types += usize::from(is_type);
                     let entry = if name == "default" {
                         Imported::Default
                     } else {
                         Imported::Named(name)
                     };
                     imported.push((entry, local));
-                    if self.is_punct(at, b',') {
-                        at += 1;
-                    } else if !self.is_punct(at, b'}') {
-                        return None;
-                    }
                 }
-                at += 1;
+                at = next;
             } else if let Some(local) = self.ident(at) {
                 if local == "from" && !imported.is_empty() {
                     break;
@@ -712,26 +588,15 @@ impl Reader {
             }
         }
         let type_only = named > 0 && named == named_types && imported.len() == named;
-        Some((
-            Clause {
-                imported,
-                type_only,
-            },
-            at,
-        ))
+        Some((imported, type_only, at))
     }
 
-    /// Every `export` form; returns where to read on.
     fn export(&mut self, at: usize) -> usize {
         let line = self.line(at);
         let mut cursor = at + 1;
-        let mut type_only = false;
-        if self.is_ident(cursor, "type")
-            && (self.is_punct(cursor + 1, b'{') || self.is_punct(cursor + 1, b'*'))
-        {
-            type_only = true;
-            cursor += 1;
-        }
+        let type_only = self.is_ident(cursor, "type")
+            && (self.is_punct(cursor + 1, b'{') || self.is_punct(cursor + 1, b'*'));
+        cursor += usize::from(type_only);
         let kind = if type_only {
             EdgeKind::ImportType
         } else {
@@ -739,14 +604,12 @@ impl Reader {
         };
         if self.is_punct(cursor, b'*') {
             let mut next = cursor + 1;
-            let mut namespace = None;
-            if self.is_ident(next, "as") {
-                namespace = self
-                    .ident(next + 1)
-                    .or_else(|| self.string(next + 1))
-                    .map(str::to_string);
+            let namespace = if self.is_ident(next, "as") {
                 next += 2;
-            }
+                self.ident_or_string(next - 1).map(str::to_string)
+            } else {
+                None
+            };
             if self.is_ident(next, "from")
                 && let Some(specifier) = self.string(next + 1).map(str::to_string)
             {
@@ -764,10 +627,31 @@ impl Reader {
             return next;
         }
         if self.is_punct(cursor, b'{') {
-            return self.export_braces(cursor, kind, line);
+            let (specs, next) = match self.parse_braced_specifiers(cursor, true) {
+                Ok(v) => v,
+                Err(err_at) => return err_at,
+            };
+            let entries: Vec<(String, String)> = specs
+                .into_iter()
+                .map(|(orig, alias, _)| (alias, orig))
+                .collect();
+            if self.is_ident(next, "from")
+                && let Some(specifier) = self.string(next + 1).map(str::to_string)
+            {
+                for (name, orig) in entries {
+                    self.facts.reexports.push(Reexport::Named {
+                        name,
+                        orig,
+                        specifier: specifier.clone(),
+                    });
+                }
+                self.add_ref(&specifier, kind, line, Vec::new());
+                return next + 2;
+            }
+            self.local_exports.extend(entries);
+            return next;
         }
         if self.is_ident(cursor, "import") {
-            // `export import a = require('x')`.
             return cursor;
         }
         if self.is_ident(cursor, "default") {
@@ -795,10 +679,7 @@ impl Reader {
                     | "const"
             )
         ) {
-            cursor += 1;
-            if self.is_punct(cursor, b'*') {
-                cursor += 1;
-            }
+            cursor += 1 + usize::from(self.is_punct(cursor + 1, b'*'));
             if let Some(name) = self.ident(cursor).map(str::to_string) {
                 self.facts.exports.insert(name);
                 return cursor + 1;
@@ -806,67 +687,16 @@ impl Reader {
         }
         cursor
     }
-
-    /// `export { a, b as c } [from 'x']` from its `{`; returns where to
-    /// read on.
-    fn export_braces(&mut self, cursor: usize, kind: EdgeKind, line: u32) -> usize {
-        let mut entries = Vec::new();
-        let mut next = cursor + 1;
-        while next < self.tokens.len() && !self.is_punct(next, b'}') {
-            if self.is_ident(next, "type")
-                && (self.ident(next + 1).is_some() || self.string(next + 1).is_some())
-                && !self.is_ident(next + 1, "as")
-            {
-                next += 1;
-            }
-            let Some(orig) = self
-                .ident(next)
-                .or_else(|| self.string(next))
-                .map(str::to_string)
-            else {
-                return next;
-            };
-            next += 1;
-            let name = if self.is_ident(next, "as") {
-                next += 2;
-                self.ident(next - 1)
-                    .or_else(|| self.string(next - 1))
-                    .map_or_else(|| orig.clone(), str::to_string)
-            } else {
-                orig.clone()
-            };
-            entries.push((name, orig));
-            if self.is_punct(next, b',') {
-                next += 1;
-            } else if !self.is_punct(next, b'}') {
-                return next;
-            }
-        }
-        next += 1;
-        if self.is_ident(next, "from")
-            && let Some(specifier) = self.string(next + 1).map(str::to_string)
-        {
-            for (name, orig) in entries {
-                self.facts.reexports.push(Reexport::Named {
-                    name,
-                    orig,
-                    specifier: specifier.clone(),
-                });
-            }
-            self.add_ref(&specifier, kind, line, Vec::new());
-            return next + 2;
-        }
-        self.local_exports.extend(entries);
-        next
-    }
 }
 
-/// Read one file at `path`. `Err` (an `unparsed` diagnostic) when the lexer
-/// meets a shape past its bounds, or a comment or template literal that never
-/// closes (which would hide the rest of the file); in a declaration file every
-/// `import(...)` is a type.
 pub(crate) fn parse_at(path: &str, text: &str) -> Result<EcmaFacts, String> {
-    let tokens = lex(text)?;
+    let tokens = Lexer {
+        cur: ByteCursor::new(strip_bom(text).as_bytes()),
+        tokens: Vec::new(),
+        templates: Vec::new(),
+        regex_failures: (0, 0),
+    }
+    .run()?;
     Ok(Reader {
         tokens,
         declaration: is_declaration_file(path),

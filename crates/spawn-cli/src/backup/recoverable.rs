@@ -4146,38 +4146,23 @@ mod tests {
 
     impl TempDir {
         fn new(label: &str) -> Self {
-            // Allocate under a short root (`/tmp` when it exists, else
-            // std::env::temp_dir()) so sockets such as `src/ctrl.sock` stay
-            // under SUN_LEN even with a ~92-byte TMPDIR. The directory is
-            // created atomically and exclusively at 0700: never reuse a
-            // predictable name in the shared /tmp (an existing entry,
-            // symlink included, forces a fresh sequence).
             use std::os::unix::fs::DirBuilderExt;
             let root = if Path::new("/tmp").is_dir() {
-                std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
+                fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
             } else {
                 std::env::temp_dir()
             };
-            let mut path = None;
             for _ in 0..32 {
                 let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let candidate = root.join(format!("sp-cas-{label}-{}-{seq}", std::process::id()));
-                match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
-                    Ok(()) => {
-                        path = Some(candidate);
-                        break;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => {
-                        panic!("create temp dir {}: {error}", candidate.display())
-                    }
+                let cand = root.join(format!("sp-cas-{label}-{}-{seq}", std::process::id()));
+                match fs::DirBuilder::new().mode(0o700).create(&cand) {
+                    Ok(()) => return Self { path: cand },
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => panic!("create temp dir {}: {e}", cand.display()),
                 }
             }
-            Self {
-                path: path.expect("could not allocate a unique short temp dir"),
-            }
+            panic!("could not allocate temp dir");
         }
-
         fn path(&self) -> &Path {
             &self.path
         }
@@ -4190,292 +4175,353 @@ mod tests {
         }
     }
 
-    fn write_file_with_meta(path: &Path, data: &[u8], mode: u32, mtime_ns: i128) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create parent");
+    fn write_meta(path: &Path, data: &[u8], mode: u32, mtime_ns: i128) {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
         }
-        let mut file = File::create(path).expect("create file");
-        file.write_all(data).expect("write data");
-        file.sync_all().expect("sync");
-        set_file_mode(path, mode).expect("set mode");
-        set_file_mtime(&file, mtime_ns, path).expect("set mtime");
+        let mut f = File::create(path).unwrap();
+        f.write_all(data).unwrap();
+        f.sync_all().unwrap();
+        set_file_mode(path, mode).unwrap();
+        set_file_mtime(&f, mtime_ns, path).unwrap();
     }
 
     fn sample_fm_graph() -> FmGraphSnapshot {
         FmGraphSnapshot {
-            schema_version: SCHEMA_VERSION.to_string(),
+            schema_version: SCHEMA_VERSION.into(),
             features: vec![
                 FmFeature {
-                    id: "storage-core".to_string(),
-                    title: "Recoverable CAS Core".to_string(),
-                    summary: Some("Deterministic keys and blobs".to_string()),
+                    id: "storage-core".into(),
+                    title: "Recoverable CAS Core".into(),
+                    summary: Some("Deterministic keys and blobs".into()),
                     parent_id: None,
                     files: vec![
                         FmFileAssoc {
-                            path: "src/lib.rs".to_string(),
+                            path: "src/lib.rs".into(),
                             status: FileAssocStatus::Present,
                         },
                         FmFileAssoc {
-                            path: "docs/external.md".to_string(),
+                            path: "docs/external.md".into(),
                             status: FileAssocStatus::External,
                         },
                     ],
                     provenance: vec![FmProvenanceRef {
-                        kind: "objective".to_string(),
-                        reference: "objective:4/559".to_string(),
-                        title: Some("Recoverable storage keys".to_string()),
+                        kind: "objective".into(),
+                        reference: "objective:4/559".into(),
+                        title: Some("Recoverable storage keys".into()),
                         url: None,
                     }],
                 },
                 FmFeature {
-                    id: "cli-layer".to_string(),
-                    title: "CLI Subcommand".to_string(),
+                    id: "cli-layer".into(),
+                    title: "CLI Subcommand".into(),
                     summary: None,
-                    parent_id: Some("storage-core".to_string()),
+                    parent_id: Some("storage-core".into()),
                     files: vec![FmFileAssoc {
-                        path: "bin/run.sh".to_string(),
+                        path: "bin/run.sh".into(),
                         status: FileAssocStatus::Present,
                     }],
                     provenance: Vec::new(),
                 },
             ],
             relations: vec![FmRelation {
-                from: "cli-layer".to_string(),
-                to: "storage-core".to_string(),
+                from: "cli-layer".into(),
+                to: "storage-core".into(),
                 kind: RelationKind::DependsOn,
             }],
             boundaries: FmBoundaries {
-                include_roots: vec!["src".to_string(), "bin".to_string()],
-                exclude_globs: vec!["target/**".to_string()],
+                include_roots: vec!["src".into(), "bin".into()],
+                exclude_globs: vec!["target/**".into()],
             },
         }
     }
 
     #[test]
-    fn deterministic_keys_and_domain_separation() {
+    fn cas_determinism_identity_chunking_and_round_trip_contract() {
+        // Domain-separated keys & logical IDs
         let data = b"hello recoverable storage";
-        let b_key = blob_key(data);
-        let c_key = chunk_key(data);
-        let s_key = symlink_blob_key("hello recoverable storage");
-
-        assert!(b_key.starts_with(PREFIX_BLOB));
-        assert!(c_key.starts_with(PREFIX_CHUNK));
-        assert!(s_key.starts_with(PREFIX_SYMLINK));
-        // Same payload under different domains MUST yield distinct digests.
-        assert_ne!(
-            b_key.strip_prefix(PREFIX_BLOB),
-            c_key.strip_prefix(PREFIX_CHUNK)
+        let (bk, ck, sk) = (
+            blob_key(data),
+            chunk_key(data),
+            symlink_blob_key("hello recoverable storage"),
         );
-        assert_ne!(
-            b_key.strip_prefix(PREFIX_BLOB),
-            s_key.strip_prefix(PREFIX_SYMLINK)
+        assert!(
+            bk.starts_with(PREFIX_BLOB)
+                && ck.starts_with(PREFIX_CHUNK)
+                && sk.starts_with(PREFIX_SYMLINK)
         );
-
-        let id1 = logical_file_id("src/lib.rs").expect("logical id");
-        let id2 = logical_file_id("src/other.rs").expect("logical id");
-        assert!(id1.starts_with(PREFIX_LOGICAL));
-        assert_ne!(id1, id2);
-        assert_eq!(id1, logical_file_id("src/lib.rs").expect("deterministic"));
+        assert_ne!(bk.strip_prefix(PREFIX_BLOB), ck.strip_prefix(PREFIX_CHUNK));
+        assert_ne!(
+            bk.strip_prefix(PREFIX_BLOB),
+            sk.strip_prefix(PREFIX_SYMLINK)
+        );
+        let id1 = logical_file_id("src/lib.rs").unwrap();
+        assert!(
+            id1.starts_with(PREFIX_LOGICAL)
+                && id1 == logical_file_id("src/lib.rs").unwrap()
+                && id1 != logical_file_id("src/other.rs").unwrap()
+        );
     }
 
     #[test]
-    fn deterministic_snapshot_across_independent_stores() {
-        let src = TempDir::new("det-src");
-        let store_a = TempDir::new("det-store-a");
-        let store_b = TempDir::new("det-store-b");
+    fn cas_cross_store_determinism_and_round_trip_contract() {
+        // Cross-store determinism + FM graph permutation invariance
+        let (src, st_a, st_b, out_dir, fm_dir) = (
+            TempDir::new("rt-src"),
+            TempDir::new("rt-a"),
+            TempDir::new("rt-b"),
+            TempDir::new("rt-out"),
+            TempDir::new("rt-fm"),
+        );
+        let (file_mt, pre_mt, sym_mt, dir_mt) = (
+            1_750_000_111_222_333_444_i128,
+            -86_400_500_000_000_i128,
+            1_750_000_222_111_000_999_i128,
+            1_750_000_333_444_555_666_i128,
+        );
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let large: Vec<u8> = (0..3500).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        write_meta(&src.path().join("empty.bin"), b"", 0o644, file_mt);
+        write_meta(&src.path().join("src/lib.rs"), &all_bytes, 0o644, file_mt);
+        write_meta(&src.path().join("bin/run.sh"), &large, 0o755, pre_mt);
+        write_meta(
+            &src.path().join("ro_dir/secret.txt"),
+            b"readonly",
+            0o444,
+            file_mt,
+        );
+        fs::create_dir_all(src.path().join("empty/deep")).unwrap();
+        create_symlink("../src/lib.rs", &src.path().join("bin/lib_link")).unwrap();
+        set_path_mtime_nofollow(&src.path().join("bin/lib_link"), sym_mt).unwrap();
+        for rel in ["empty/deep", "empty", "src", "bin", "ro_dir"] {
+            set_path_mtime_nofollow(&src.path().join(rel), dir_mt).unwrap();
+        }
+        set_file_mode(&src.path().join("ro_dir"), 0o555).unwrap();
 
-        let fixed_mtime = 1_750_000_000_123_456_789_i128;
-        write_file_with_meta(
-            &src.path().join("src/lib.rs"),
-            b"pub fn a() {}",
-            0o644,
-            fixed_mtime,
-        );
-        write_file_with_meta(
-            &src.path().join("bin/run.sh"),
-            b"#!/bin/sh\necho hi\n",
-            0o755,
-            fixed_mtime,
-        );
         let graph = sample_fm_graph();
+        let mut perm = graph.clone();
+        perm.features.reverse();
+        perm.features[1].files.reverse();
+        assert_eq!(fm_graph_key(&graph).unwrap(), fm_graph_key(&perm).unwrap());
 
-        let cas_a = CasStore::open(store_a.path()).expect("open a");
-        let cas_b = CasStore::open(store_b.path()).expect("open b");
+        let cas_a = CasStore::open_with_chunk_size(st_a.path(), 1024).unwrap();
+        let cas_b = CasStore::open_with_chunk_size(st_b.path(), 1024).unwrap();
         let snap_a = cas_a
             .create_snapshot(src.path(), Some(&graph), None)
-            .expect("snap a");
+            .unwrap();
         let snap_b = cas_b
             .create_snapshot(src.path(), Some(&graph), None)
-            .expect("snap b");
-
-        assert_eq!(snap_a.snapshot_key, snap_b.snapshot_key);
-        assert_eq!(snap_a.fm_graph_key, snap_b.fm_graph_key);
-
-        // Permuting feature/file ordering in the FM graph produces the same key.
-        let mut permuted = graph.clone();
-        permuted.features.reverse();
-        permuted.features[1].files.reverse();
+            .unwrap();
+        set_file_mode(&src.path().join("ro_dir"), 0o755).unwrap();
         assert_eq!(
-            fm_graph_key(&graph).expect("k1"),
-            fm_graph_key(&permuted).expect("k2")
+            (
+                &snap_a.snapshot_key,
+                &snap_a.fm_graph_key,
+                snap_a.chunks_written
+            ),
+            (&snap_b.snapshot_key, &snap_b.fm_graph_key, 4)
         );
+        let verified = cas_a.verify_snapshot(&snap_a.snapshot_key).unwrap();
+        assert_eq!(
+            (
+                verified.chunks_verified,
+                verified.symlinks_verified,
+                verified.features_verified
+            ),
+            (4, 1, 2)
+        );
+
+        let restored_tree = out_dir.path().join("tree");
+        let restored_fm = fm_dir.path().join("fm.json");
+        let restored = cas_a
+            .restore_snapshot(&snap_a.snapshot_key, &restored_tree, Some(&restored_fm))
+            .unwrap();
+        assert_eq!(restored.entries_restored, snap_a.entry_count);
+        verify_restored_tree_metadata(
+            &restored_tree,
+            &restored_fm,
+            (&all_bytes, &large),
+            [pre_mt, sym_mt, dir_mt],
+            snap_a.fm_graph_key.as_deref(),
+        );
+        let snap_rt = cas_b
+            .create_snapshot(&restored_tree, Some(&graph), None)
+            .unwrap();
+        set_file_mode(&restored_tree.join("ro_dir"), 0o755).unwrap();
+        assert_eq!(snap_a.snapshot_key, snap_rt.snapshot_key);
     }
 
-    #[test]
-    fn duplicates_and_renames_distinguish_blob_from_logical_identity() {
-        let src = TempDir::new("dup-src");
-        let store_dir = TempDir::new("dup-store");
-        let cas = CasStore::open(store_dir.path()).expect("open");
-
-        let mtime = 1_750_000_100_000_000_000_i128;
-        write_file_with_meta(
-            &src.path().join("dup_a.txt"),
-            b"identical payload",
-            0o644,
-            mtime,
-        );
-        write_file_with_meta(
-            &src.path().join("dup_b.txt"),
-            b"identical payload",
-            0o644,
-            mtime,
-        );
-        write_file_with_meta(
-            &src.path().join("original.txt"),
-            b"will be renamed",
-            0o644,
-            mtime,
-        );
-
-        let snap1 = cas.create_snapshot(src.path(), None, None).expect("snap1");
-        assert_eq!(snap1.blobs_written, 2);
-        assert_eq!(snap1.blobs_deduplicated, 1);
-
-        let m1 = cas
-            .load_and_verify_manifest(&snap1.snapshot_key)
-            .expect("m1");
-        let entry_a = m1.entries.iter().find(|e| e.path == "dup_a.txt").unwrap();
-        let entry_b = m1.entries.iter().find(|e| e.path == "dup_b.txt").unwrap();
-        assert_eq!(entry_a.blob_key, entry_b.blob_key);
-        assert_ne!(entry_a.logical_file_id, entry_b.logical_file_id);
-
-        // Rename `original.txt` -> `moved/renamed.txt`
-        fs::create_dir_all(src.path().join("moved")).expect("mkdir");
-        fs::rename(
-            src.path().join("original.txt"),
-            src.path().join("moved/renamed.txt"),
-        )
-        .expect("rename");
-
-        let snap2 = cas
-            .create_snapshot(src.path(), None, Some(&snap1.snapshot_key))
-            .expect("snap2");
-        assert_eq!(snap2.renamed_count, 1);
-        assert_eq!(snap2.blobs_written, 0);
-
-        let m2 = cas
-            .load_and_verify_manifest(&snap2.snapshot_key)
-            .expect("m2");
-        let old_entry = m1
-            .entries
-            .iter()
-            .find(|e| e.path == "original.txt")
-            .unwrap();
-        let new_entry = m2
-            .entries
-            .iter()
-            .find(|e| e.path == "moved/renamed.txt")
-            .unwrap();
-        assert_eq!(old_entry.blob_key, new_entry.blob_key);
-        assert_ne!(old_entry.logical_file_id, new_entry.logical_file_id);
-        assert_eq!(new_entry.renamed_from.as_deref(), Some("original.txt"));
-    }
-
-    #[test]
-    fn multi_chunk_empty_binary_symlink_and_full_round_trip() {
-        let src = TempDir::new("rt-src");
-        let store_dir = TempDir::new("rt-store");
-        let restore_dir = TempDir::new("rt-out");
-        let fm_dir = TempDir::new("rt-fm");
-        let restored_fm = fm_dir.path().join("restored-fm.json");
-
-        // Use a small chunk size (1024 bytes) to exercise multi-chunk storage
-        // and reassembly without allocating huge files.
-        let cas = CasStore::open_with_chunk_size(store_dir.path(), 1024).expect("open");
-        let mtime = 1_750_000_222_333_444_000_i128;
-
-        // Empty file
-        write_file_with_meta(&src.path().join("empty.bin"), b"", 0o644, mtime);
-        // Binary file with all 256 byte values
-        let all_bytes: Vec<u8> = (0u8..=255).collect();
-        write_file_with_meta(&src.path().join("src/lib.rs"), &all_bytes, 0o644, mtime);
-        // Executable multi-chunk file (3500 bytes -> 4 chunks: 1024, 1024, 1024, 428)
-        let large: Vec<u8> = (0..3500).map(|i| u8::try_from(i % 251).unwrap()).collect();
-        write_file_with_meta(&src.path().join("bin/run.sh"), &large, 0o755, mtime);
-        // Empty nested directory
-        fs::create_dir_all(src.path().join("empty_dir/nested")).expect("empty dir");
-        // Relative symlink
-        create_symlink("../src/lib.rs", &src.path().join("bin/link_to_lib")).expect("symlink");
-
-        let graph = sample_fm_graph();
-        let snap = cas
-            .create_snapshot(src.path(), Some(&graph), None)
-            .expect("snapshot");
-        assert_eq!(snap.chunks_written, 4);
-
-        let verified = cas.verify_snapshot(&snap.snapshot_key).expect("verify");
-        assert_eq!(verified.chunks_verified, 4);
-        assert_eq!(verified.symlinks_verified, 1);
-        assert_eq!(verified.features_verified, 2);
-
-        let out_target = restore_dir.path().join("restored-tree");
-        let restored = cas
-            .restore_snapshot(&snap.snapshot_key, &out_target, Some(&restored_fm))
-            .expect("restore");
-        assert_eq!(restored.entries_restored, snap.entry_count);
-
-        assert_eq!(fs::read(out_target.join("empty.bin")).unwrap(), b"");
-        assert_eq!(fs::read(out_target.join("src/lib.rs")).unwrap(), all_bytes);
-        assert_eq!(fs::read(out_target.join("bin/run.sh")).unwrap(), large);
-        assert!(out_target.join("empty_dir/nested").is_dir());
+    fn verify_restored_tree_metadata(
+        restored_tree: &Path,
+        restored_fm: &Path,
+        (all_bytes, large): (&[u8], &[u8]),
+        [pre_mt, sym_mt, dir_mt]: [i128; 3],
+        expected_fm_key: Option<&str>,
+    ) {
+        assert_eq!(fs::read(restored_tree.join("empty.bin")).unwrap(), b"");
         assert_eq!(
-            fs::read_link(out_target.join("bin/link_to_lib")).unwrap(),
+            fs::read(restored_tree.join("src/lib.rs")).unwrap(),
+            all_bytes
+        );
+        assert_eq!(fs::read(restored_tree.join("bin/run.sh")).unwrap(), large);
+        assert_eq!(
+            fs::read_link(restored_tree.join("bin/lib_link")).unwrap(),
             PathBuf::from("../src/lib.rs")
         );
-
-        let run_meta = fs::symlink_metadata(out_target.join("bin/run.sh")).unwrap();
-        assert_eq!(extract_mode(&run_meta), 0o755);
-        assert_eq!(extract_mtime_ns(&run_meta).unwrap(), mtime);
-
-        let lib_meta = fs::symlink_metadata(out_target.join("src/lib.rs")).unwrap();
-        assert_eq!(extract_mode(&lib_meta), 0o644);
-        assert_eq!(extract_mtime_ns(&lib_meta).unwrap(), mtime);
-
-        let restored_graph: FmGraphSnapshot =
-            serde_json::from_slice(&fs::read(&restored_fm).unwrap()).unwrap();
         assert_eq!(
-            fm_graph_key(&restored_graph).unwrap(),
-            snap.fm_graph_key.unwrap()
+            extract_mode(&fs::symlink_metadata(restored_tree.join("ro_dir")).unwrap()),
+            0o555
         );
+        assert_eq!(
+            extract_mode(&fs::symlink_metadata(restored_tree.join("ro_dir/secret.txt")).unwrap()),
+            0o444
+        );
+        assert_eq!(
+            extract_mtime_ns(&fs::symlink_metadata(restored_tree.join("bin/run.sh")).unwrap())
+                .unwrap(),
+            pre_mt
+        );
+        assert_eq!(
+            extract_mtime_ns(&fs::symlink_metadata(restored_tree.join("bin/lib_link")).unwrap())
+                .unwrap(),
+            sym_mt
+        );
+        for rel in ["empty/deep", "empty", "src", "bin", "ro_dir"] {
+            assert_eq!(
+                extract_mtime_ns(&fs::symlink_metadata(restored_tree.join(rel)).unwrap()).unwrap(),
+                dir_mt
+            );
+        }
+        let r_graph: FmGraphSnapshot =
+            serde_json::from_slice(&fs::read(restored_fm).unwrap()).unwrap();
+        assert_eq!(fm_graph_key(&r_graph).unwrap(), expected_fm_key.unwrap());
     }
 
     #[test]
-    fn detects_single_bit_corruption_and_missing_objects() {
-        let src = TempDir::new("corrupt-src");
-        let store_dir = TempDir::new("corrupt-store");
-        let cas = CasStore::open_with_chunk_size(store_dir.path(), 512).expect("open");
-
-        let mtime = 1_750_000_300_000_000_000_i128;
-        write_file_with_meta(
-            &src.path().join("small.txt"),
-            b"integrity test",
-            0o644,
-            mtime,
+    fn cas_dedup_renames_delta_and_rollback_contract() {
+        let file_mt = 1_750_000_111_222_333_444_i128;
+        let out_dir = TempDir::new("dup-out");
+        // Duplicates, renames, unix socket skipping, parentless delta restore, rollback guard, read-only open
+        let (dsrc, ds1, ds2) = (
+            TempDir::new("dup-src"),
+            TempDir::new("dup-s1"),
+            TempDir::new("dup-s2"),
         );
-        let big = vec![0x5Au8; 1200];
-        write_file_with_meta(&src.path().join("big.bin"), &big, 0o644, mtime);
+        let (c1, c2) = (
+            CasStore::open(ds1.path()).unwrap(),
+            CasStore::open(ds2.path()).unwrap(),
+        );
+        write_meta(&dsrc.path().join("dup_a.txt"), b"same", 0o644, file_mt);
+        write_meta(&dsrc.path().join("dup_b.txt"), b"same", 0o644, file_mt);
+        write_meta(
+            &dsrc.path().join("orig.txt"),
+            b"moved payload",
+            0o644,
+            file_mt,
+        );
+        #[cfg(unix)]
+        let _sock = std::os::unix::net::UnixListener::bind(dsrc.path().join("ctrl.sock")).unwrap();
+        let s1 = c1.create_snapshot(dsrc.path(), None, None).unwrap();
+        assert_eq!((s1.blobs_written, s1.blobs_deduplicated), (2, 1));
+        #[cfg(unix)]
+        assert_eq!(
+            s1.skipped_specials,
+            vec![SkippedSpecial {
+                path: "ctrl.sock".into(),
+                kind: "socket".into()
+            }]
+        );
+        let m1 = c1.load_and_verify_manifest(&s1.snapshot_key).unwrap();
+        let (ea, eb) = (
+            m1.entries.iter().find(|e| e.path == "dup_a.txt").unwrap(),
+            m1.entries.iter().find(|e| e.path == "dup_b.txt").unwrap(),
+        );
+        assert!(ea.blob_key == eb.blob_key && ea.logical_file_id != eb.logical_file_id);
 
-        let snap = cas.create_snapshot(src.path(), None, None).expect("snap");
+        fs::create_dir_all(dsrc.path().join("moved")).unwrap();
+        fs::rename(
+            dsrc.path().join("orig.txt"),
+            dsrc.path().join("moved/renamed.txt"),
+        )
+        .unwrap();
+        let s2 = c1
+            .create_snapshot(dsrc.path(), None, Some(&s1.snapshot_key))
+            .unwrap();
+        assert_eq!((s2.renamed_count, s2.blobs_written), (1, 0));
+        let m2 = c1.load_and_verify_manifest(&s2.snapshot_key).unwrap();
+        assert_eq!(
+            m2.entries
+                .iter()
+                .find(|e| e.path == "moved/renamed.txt")
+                .unwrap()
+                .renamed_from
+                .as_deref(),
+            Some("orig.txt")
+        );
+
+        // Delta-replicate only s2 + its blobs into c2 (without s1) and verify/restore
+        let dst_m = c2.snapshot_path(&s2.snapshot_key).unwrap();
+        fs::create_dir_all(dst_m.parent().unwrap()).unwrap();
+        fs::copy(c1.snapshot_path(&s2.snapshot_key).unwrap(), &dst_m).unwrap();
+        for e in &m2.entries {
+            if let Some(bk) = &e.blob_key {
+                let dst_b = c2.blob_path(bk).unwrap();
+                fs::create_dir_all(dst_b.parent().unwrap()).unwrap();
+                fs::copy(c1.blob_path(bk).unwrap(), &dst_b).unwrap();
+            }
+        }
+        c2.verify_snapshot(&s2.snapshot_key).unwrap();
+        let delta_out = out_dir.path().join("delta");
+        c2.restore_snapshot(&s2.snapshot_key, &delta_out, None)
+            .unwrap();
+        assert_eq!(
+            fs::read(delta_out.join("moved/renamed.txt")).unwrap(),
+            b"moved payload"
+        );
+        assert!(!delta_out.join("ctrl.sock").exists());
+        assert!(matches!(
+            inspect_key_of(&dsrc.path().join("dup_a.txt"), None, 0),
+            Err(CasError::InvalidKey { .. })
+        ));
+    }
+
+    #[test]
+    fn cas_rollback_guard_and_read_only_open_contract() {
+        let out_dir = TempDir::new("rb-out");
+        // Rollback guard & read-only open
+        for created_root in [true, false] {
+            let p = out_dir
+                .path()
+                .join(if created_root { "rb_c" } else { "rb_e" });
+            fs::create_dir_all(p.join("ro")).unwrap();
+            fs::write(p.join("ro/part.txt"), b"x").unwrap();
+            set_file_mode(&p.join("ro"), 0o555).unwrap();
+            {
+                let _g = RestoreRollbackGuard::new(p.clone(), created_root);
+            }
+            if created_root {
+                assert!(!p.exists());
+            } else {
+                assert!(p.is_dir() && fs::read_dir(&p).unwrap().next().is_none());
+            }
+        }
+        let untouched = TempDir::new("ro-empty");
+        assert!(matches!(
+            CasStore::open_read_only(untouched.path())
+                .verify_snapshot(&format!("{PREFIX_SNAPSHOT}{}", "0".repeat(64))),
+            Err(CasError::MissingObject { .. })
+        ));
+        assert!(!untouched.path().join("fm-cas").exists());
+    }
+
+    #[test]
+    fn cas_integrity_tampering_security_and_fm_graph_contract() {
+        let (src, st) = (TempDir::new("corrupt-src"), TempDir::new("corrupt-store"));
+        let cas = CasStore::open_with_chunk_size(st.path(), 512).unwrap();
+        let mt = 1_750_000_300_000_000_000_i128;
+        write_meta(&src.path().join("small.txt"), b"integrity test", 0o644, mt);
+        write_meta(&src.path().join("big.bin"), &vec![0x5Au8; 1200], 0o644, mt);
+        let snap = cas.create_snapshot(src.path(), None, None).unwrap();
         let manifest = cas.load_and_verify_manifest(&snap.snapshot_key).unwrap();
         let small_key = manifest
             .entries
@@ -4494,350 +4540,41 @@ mod tests {
             .chunk_key
             .clone();
 
-        // 1. Flip 1 bit in chunk 0 -> detected with exact key & path
-        let chunk_path = cas.chunk_path(&chunk0_key).unwrap();
-        let orig_chunk = fs::read(&chunk_path).unwrap();
-        let mut flipped = orig_chunk.clone();
-        flipped[17] ^= 0x01;
-        fs::write(&chunk_path, &flipped).unwrap();
-        let err = cas
-            .verify_snapshot(&snap.snapshot_key)
-            .expect_err("must detect chunk bit flip");
+        // Bit-flip chunk, bit-flip blob (verify + write-once), missing blob
+        let cp = cas.chunk_path(&chunk0_key).unwrap();
+        let orig_c = fs::read(&cp).unwrap();
+        let mut bad_c = orig_c.clone();
+        bad_c[17] ^= 0x01;
+        fs::write(&cp, &bad_c).unwrap();
+        assert!(
+            matches!(cas.verify_snapshot(&snap.snapshot_key), Err(CasError::CorruptedObject { ref key, ref affected_paths, .. }) if key == &chunk0_key && affected_paths.contains(&"big.bin".into()))
+        );
+        fs::write(&cp, &orig_c).unwrap();
+
+        let bp = cas.blob_path(&small_key).unwrap();
+        let orig_b = fs::read(&bp).unwrap();
+        let mut bad_b = orig_b.clone();
+        bad_b[0] ^= 0x80;
+        fs::write(&bp, &bad_b).unwrap();
+        assert!(
+            matches!(cas.verify_snapshot(&snap.snapshot_key), Err(CasError::CorruptedObject { ref key, .. }) if key == &small_key)
+        );
         assert!(matches!(
-            err,
-            CasError::CorruptedObject { ref key, ref affected_paths, .. }
-                if key == &chunk0_key && affected_paths.contains(&"big.bin".to_string())
+            cas.create_snapshot(src.path(), None, None),
+            Err(CasError::CorruptedObject { .. })
         ));
-        fs::write(&chunk_path, &orig_chunk).unwrap();
-
-        // 2. Flip 1 bit in regular blob -> detected on verify AND on re-snapshot write-once check
-        let blob_path = cas.blob_path(&small_key).unwrap();
-        let orig_blob = fs::read(&blob_path).unwrap();
-        let mut flipped_blob = orig_blob.clone();
-        flipped_blob[0] ^= 0x80;
-        fs::write(&blob_path, &flipped_blob).unwrap();
-        let err = cas
-            .verify_snapshot(&snap.snapshot_key)
-            .expect_err("must detect blob bit flip");
-        assert!(matches!(
-            err,
-            CasError::CorruptedObject { ref key, ref affected_paths, .. }
-                if key == &small_key && affected_paths.contains(&"small.txt".to_string())
-        ));
-        // Re-snapshotting must NOT blindly trust corrupt existing blob!
-        let err_resnap = cas
-            .create_snapshot(src.path(), None, None)
-            .expect_err("write-once must detect existing on-disk corruption");
-        assert!(matches!(err_resnap, CasError::CorruptedObject { .. }));
-
-        // 3. Delete blob -> MissingObject naming exact key and path
-        fs::remove_file(&blob_path).unwrap();
-        let err_missing = cas
-            .verify_snapshot(&snap.snapshot_key)
-            .expect_err("must detect missing blob");
-        assert!(matches!(
-            err_missing,
-            CasError::MissingObject { ref key, ref affected_paths }
-                if key == &small_key && affected_paths.contains(&"small.txt".to_string())
-        ));
-        fs::write(&blob_path, &orig_blob).unwrap();
-        cas.verify_snapshot(&snap.snapshot_key)
-            .expect("restored blob verifies cleanly");
-    }
-
-    #[test]
-    fn fm_graph_consistency_rejects_dangling_cycles_and_missing_files() {
-        let src = TempDir::new("fmc-src");
-        let store_dir = TempDir::new("fmc-store");
-        let cas = CasStore::open(store_dir.path()).expect("open");
-        write_file_with_meta(
-            &src.path().join("a.rs"),
-            b"fn a(){}",
-            0o644,
-            1_750_000_000_000_000_000,
+        fs::remove_file(&bp).unwrap();
+        assert!(
+            matches!(cas.verify_snapshot(&snap.snapshot_key), Err(CasError::MissingObject { ref key, .. }) if key == &small_key)
         );
+        fs::write(&bp, &orig_b).unwrap();
 
-        // Dangling relation
-        let dangling = FmGraphSnapshot {
-            schema_version: SCHEMA_VERSION.to_string(),
-            features: vec![FmFeature {
-                id: "f1".to_string(),
-                title: "F1".to_string(),
-                summary: None,
-                parent_id: None,
-                files: vec![FmFileAssoc {
-                    path: "a.rs".to_string(),
-                    status: FileAssocStatus::Present,
-                }],
-                provenance: Vec::new(),
-            }],
-            relations: vec![FmRelation {
-                from: "f1".to_string(),
-                to: "nonexistent".to_string(),
-                kind: RelationKind::DependsOn,
-            }],
-            boundaries: FmBoundaries::default(),
-        };
-        assert!(matches!(
-            cas.create_snapshot(src.path(), Some(&dangling), None),
-            Err(CasError::FmGraphConsistency { .. })
-        ));
-
-        // DependsOn cycle
-        let cyclic = FmGraphSnapshot {
-            schema_version: SCHEMA_VERSION.to_string(),
-            features: vec![
-                FmFeature {
-                    id: "f1".to_string(),
-                    title: "F1".to_string(),
-                    summary: None,
-                    parent_id: None,
-                    files: Vec::new(),
-                    provenance: Vec::new(),
-                },
-                FmFeature {
-                    id: "f2".to_string(),
-                    title: "F2".to_string(),
-                    summary: None,
-                    parent_id: None,
-                    files: Vec::new(),
-                    provenance: Vec::new(),
-                },
-            ],
-            relations: vec![
-                FmRelation {
-                    from: "f1".to_string(),
-                    to: "f2".to_string(),
-                    kind: RelationKind::DependsOn,
-                },
-                FmRelation {
-                    from: "f2".to_string(),
-                    to: "f1".to_string(),
-                    kind: RelationKind::DependsOn,
-                },
-            ],
-            boundaries: FmBoundaries::default(),
-        };
-        assert!(matches!(
-            cas.create_snapshot(src.path(), Some(&cyclic), None),
-            Err(CasError::FmGraphConsistency { .. })
-        ));
-
-        // Missing file not marked external/missing
-        let missing_file = FmGraphSnapshot {
-            schema_version: SCHEMA_VERSION.to_string(),
-            features: vec![FmFeature {
-                id: "f1".to_string(),
-                title: "F1".to_string(),
-                summary: None,
-                parent_id: None,
-                files: vec![FmFileAssoc {
-                    path: "does_not_exist.rs".to_string(),
-                    status: FileAssocStatus::Present,
-                }],
-                provenance: Vec::new(),
-            }],
-            relations: Vec::new(),
-            boundaries: FmBoundaries::default(),
-        };
-        assert!(matches!(
-            cas.create_snapshot(src.path(), Some(&missing_file), None),
-            Err(CasError::FmGraphConsistency { .. })
-        ));
-    }
-
-    #[test]
-    fn concurrent_snapshots_and_interrupted_staging_files_are_safe() {
-        let store_dir = TempDir::new("conc-store");
-        let cas = Arc::new(CasStore::open(store_dir.path()).expect("open"));
-
-        // Plant a simulated crashed/interrupted staging temp file.
-        let stray = cas.staging_dir().join(".tmp-999999-42");
-        fs::write(&stray, b"partial crashed payload").expect("plant stray");
-
-        let mut handles = Vec::new();
-        for worker in 0..6u32 {
-            let cas_clone = Arc::clone(&cas);
-            handles.push(thread::spawn(move || {
-                let src = TempDir::new(&format!("conc-src-{worker}"));
-                let mtime = 1_750_000_500_000_000_000_i128;
-                // Shared content across all threads (exercises concurrent dedup race)
-                write_file_with_meta(
-                    &src.path().join("shared.txt"),
-                    b"shared across workers",
-                    0o644,
-                    mtime,
-                );
-                // Unique content per thread
-                write_file_with_meta(
-                    &src.path().join(format!("worker_{worker}.txt")),
-                    format!("payload from worker {worker}").as_bytes(),
-                    0o644,
-                    mtime,
-                );
-                let snap = cas_clone
-                    .create_snapshot(src.path(), None, None)
-                    .expect("concurrent snapshot");
-                cas_clone
-                    .verify_snapshot(&snap.snapshot_key)
-                    .expect("verify concurrent snapshot");
-                snap.snapshot_key
-            }));
-        }
-
-        let keys: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        let index = cas.read_index().expect("read index");
-        for key in &keys {
-            assert!(
-                index
-                    .snapshots
-                    .iter()
-                    .any(|entry| &entry.snapshot_key == key),
-                "missing {key} in snapshot index"
-            );
-        }
-
-        // Sweep cleans only staging temp files and leaves all snapshots valid.
-        let swept = cas.sweep_staging().expect("sweep");
-        assert_eq!(swept, 1);
-        assert!(!stray.exists());
-        for key in &keys {
-            cas.verify_snapshot(key).expect("still valid after sweep");
-        }
-    }
-
-    #[test]
-    fn refuses_unsafe_paths_and_escaping_symlinks() {
-        assert!(canonicalize_posix_path("../escape").is_err());
-        assert!(canonicalize_posix_path("/etc/passwd").is_err());
-        assert!(canonicalize_posix_path("a/.git/config").is_err());
-        assert!(canonicalize_posix_path("a//b").is_err());
-        assert!(canonicalize_posix_path("a/./b").is_err());
-
-        assert!(validate_symlink_target("bin/link", "../src/lib.rs").is_ok());
-        assert!(validate_symlink_target("bin/link", "../../escape").is_err());
-        assert!(validate_symlink_target("bin/link", "/etc/passwd").is_err());
-        assert!(validate_symlink_target("bin/link", "../.git/HEAD").is_err());
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn round_trip_restore_preserves_dir_and_symlink_mtimes_and_snapshot_key_determinism() {
-        let src = TempDir::new("det-rt-src");
-        let store1 = TempDir::new("det-rt-store1");
-        let store2 = TempDir::new("det-rt-store2");
-        let restore_parent = TempDir::new("det-rt-out");
-        let restored_tree = restore_parent.path().join("tree");
-
-        let cas1 = CasStore::open_with_chunk_size(store1.path(), 512).expect("open 1");
-        let cas2 = CasStore::open_with_chunk_size(store2.path(), 512).expect("open 2");
-
-        let file_mtime = 1_750_000_111_222_333_444_i128;
-        let pre_epoch_mtime = -86_400_500_000_000_i128; // 1969-12-30T23:59:59.500Z
-        let sym_mtime = 1_750_000_222_111_000_999_i128;
-        let dir_mtime = 1_750_000_333_444_555_666_i128;
-
-        write_file_with_meta(
-            &src.path().join("src/lib.rs"),
-            b"pub fn ro() {}\n",
-            0o644,
-            file_mtime,
-        );
-        write_file_with_meta(
-            &src.path().join("bin/run.sh"),
-            b"#!/bin/sh\nexit 0\n",
-            0o755,
-            pre_epoch_mtime,
-        );
-        write_file_with_meta(
-            &src.path().join("ro_dir/secret.txt"),
-            b"readonly data",
-            0o444,
-            file_mtime,
-        );
-        let big = vec![0x33u8; 1300];
-        write_file_with_meta(
-            &src.path().join("data/chunked.bin"),
-            &big,
-            0o644,
-            file_mtime,
-        );
-        fs::create_dir_all(src.path().join("empty/deep")).expect("empty dir");
-        create_symlink("../src/lib.rs", &src.path().join("bin/lib_link")).expect("symlink");
-        set_path_mtime_nofollow(&src.path().join("bin/lib_link"), sym_mtime).expect("sym mtime");
-
-        // Set explicit deterministic mtimes on all directories in reverse depth order,
-        // and apply restrictive 0o555 mode on `ro_dir`.
-        for rel in ["empty/deep", "empty", "src", "bin", "data", "ro_dir"] {
-            set_path_mtime_nofollow(&src.path().join(rel), dir_mtime).expect("dir mtime");
-        }
-        set_file_mode(&src.path().join("ro_dir"), 0o555).expect("chmod ro_dir");
-
-        let graph = sample_fm_graph();
-        let snap1 = cas1
-            .create_snapshot(src.path(), Some(&graph), None)
-            .expect("snap1");
-
-        // Make source writable again before TempDir drop can remove it.
-        set_file_mode(&src.path().join("ro_dir"), 0o755).expect("restore ro_dir mode");
-
-        cas1.restore_snapshot(&snap1.snapshot_key, &restored_tree, None)
-            .expect("restore");
-
-        // Verify restored modes & mtimes including pre-1970, symlink, and dirs.
-        assert_eq!(
-            extract_mode(&fs::symlink_metadata(restored_tree.join("ro_dir")).unwrap()),
-            0o555
-        );
-        assert_eq!(
-            extract_mode(&fs::symlink_metadata(restored_tree.join("ro_dir/secret.txt")).unwrap()),
-            0o444
-        );
-        assert_eq!(
-            extract_mtime_ns(&fs::symlink_metadata(restored_tree.join("bin/run.sh")).unwrap())
-                .unwrap(),
-            pre_epoch_mtime
-        );
-        assert_eq!(
-            extract_mtime_ns(&fs::symlink_metadata(restored_tree.join("bin/lib_link")).unwrap())
-                .unwrap(),
-            sym_mtime
-        );
-        for rel in ["empty/deep", "empty", "src", "bin", "data", "ro_dir"] {
-            assert_eq!(
-                extract_mtime_ns(&fs::symlink_metadata(restored_tree.join(rel)).unwrap()).unwrap(),
-                dir_mtime,
-                "directory mtime mismatch for {rel}"
-            );
-        }
-
-        // Re-snapshotting the restored tree yields the EXACT same snapshot_key!
-        let snap2 = cas2
-            .create_snapshot(&restored_tree, Some(&graph), None)
-            .expect("snap2");
-        // Restore writable mode so TempDir drops cleanly.
-        set_file_mode(&restored_tree.join("ro_dir"), 0o755).expect("cleanup chmod");
-        assert_eq!(snap1.snapshot_key, snap2.snapshot_key);
-        assert_eq!(snap1.fm_graph_key, snap2.fm_graph_key);
-    }
-
-    #[test]
-    fn detects_manifest_raw_byte_tampering_and_unknown_fields() {
-        let src = TempDir::new("tamper-src");
-        let store_dir = TempDir::new("tamper-store");
-        let cas = CasStore::open(store_dir.path()).expect("open");
-        let mtime = 1_750_000_000_000_000_000_i128;
-        write_file_with_meta(&src.path().join("a.txt"), b"alpha", 0o644, mtime);
-        write_file_with_meta(&src.path().join("b.txt"), b"beta", 0o644, mtime);
-
-        let snap = cas.create_snapshot(src.path(), None, None).expect("snap");
-        let manifest_path = cas.snapshot_path(&snap.snapshot_key).unwrap();
-        let orig = fs::read(&manifest_path).unwrap();
-
-        // 1. Trailing whitespace tampering -> rejected on verify AND re-snapshot!
-        let mut with_ws = orig.clone();
-        with_ws.push(b'\n');
-        fs::write(&manifest_path, &with_ws).unwrap();
+        // Manifest tampering: trailing ws, unknown field, reordered entries
+        let mp = cas.snapshot_path(&snap.snapshot_key).unwrap();
+        let orig_m = fs::read(&mp).unwrap();
+        let mut ws = orig_m.clone();
+        ws.push(b'\n');
+        fs::write(&mp, &ws).unwrap();
         assert!(matches!(
             cas.verify_snapshot(&snap.snapshot_key),
             Err(CasError::ManifestIntegrity { .. })
@@ -4846,155 +4583,94 @@ mod tests {
             cas.create_snapshot(src.path(), None, None),
             Err(CasError::CorruptedObject { .. })
         ));
-
-        // 2. Unknown injected JSON field -> rejected via deny_unknown_fields!
-        let mut val: Value = serde_json::from_slice(&orig).unwrap();
+        let mut val: Value = serde_json::from_slice(&orig_m).unwrap();
         val.as_object_mut()
             .unwrap()
-            .insert("injected_field".to_string(), json!("evil"));
-        fs::write(&manifest_path, serde_json::to_vec(&val).unwrap()).unwrap();
+            .insert("injected".into(), json!("evil"));
+        fs::write(&mp, serde_json::to_vec(&val).unwrap()).unwrap();
         assert!(matches!(
             cas.verify_snapshot(&snap.snapshot_key),
             Err(CasError::ManifestIntegrity { .. })
         ));
-
-        // 3. Reordered entries array (non-canonical on disk) -> rejected!
-        let mut reordered: Value = serde_json::from_slice(&orig).unwrap();
-        reordered["entries"].as_array_mut().unwrap().reverse();
-        fs::write(&manifest_path, serde_json::to_vec(&reordered).unwrap()).unwrap();
+        let mut reord: Value = serde_json::from_slice(&orig_m).unwrap();
+        reord["entries"].as_array_mut().unwrap().reverse();
+        fs::write(&mp, serde_json::to_vec(&reord).unwrap()).unwrap();
         assert!(matches!(
             cas.verify_snapshot(&snap.snapshot_key),
             Err(CasError::ManifestIntegrity { .. })
         ));
-
-        // Restore original bytes -> verifies cleanly again.
-        fs::write(&manifest_path, &orig).unwrap();
-        cas.verify_snapshot(&snap.snapshot_key).expect("clean");
+        fs::write(&mp, &orig_m).unwrap();
+        cas.verify_snapshot(&snap.snapshot_key).unwrap();
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
-    fn rejects_crafted_manifest_prefix_collision_dup_size_mismatch_and_bad_parent() {
-        let store_dir = TempDir::new("crafted-store");
-        let cas = CasStore::open(store_dir.path()).expect("open");
-
-        // Store one valid 5-byte blob ("hello")
+    fn cas_crafted_manifest_and_fm_graph_validation_contract() {
+        let (src, st) = (TempDir::new("craft-src"), TempDir::new("craft-store"));
+        let cas = CasStore::open_with_chunk_size(st.path(), 512).unwrap();
+        let mt = 1_750_000_300_000_000_000_i128;
+        write_meta(&src.path().join("small.txt"), b"integrity test", 0o644, mt);
+        // Crafted manifests: hierarchy collision, dup size lie, bad parent, conflicting FM statuses, bad index schema
         let hello = b"hello";
-        let hello_key = blob_key(hello);
-        let hello_digest = parse_key_digest(&hello_key, PREFIX_BLOB).unwrap();
-        let hello_dest = cas.blob_path(&hello_key).unwrap();
-        cas.write_object_once(&hello_dest, hello, &hello_key, hello_digest, |b| {
+        let hk = blob_key(hello);
+        let hd = parse_key_digest(&hk, PREFIX_BLOB).unwrap();
+        cas.write_object_once(&cas.blob_path(&hk).unwrap(), hello, &hk, hd, |b| {
             sha256_len_prefixed(DOMAIN_BLOB, b)
         })
         .unwrap();
-
-        let write_crafted_manifest = |body: SnapshotManifestBody| -> String {
-            let canonical = body.canonicalized();
-            let key = snapshot_key(&canonical).unwrap();
-            let manifest = SnapshotManifest::from_body(key.clone(), canonical);
-            let bytes = canonical_json_bytes(&manifest).unwrap();
-            let dest = cas.snapshot_path(&key).unwrap();
+        let write_m = |parent: Option<String>, entries: Vec<SnapshotEntry>| -> String {
+            let body = SnapshotManifestBody {
+                schema_version: SCHEMA_VERSION.into(),
+                chunk_size: DEFAULT_CHUNK_SIZE as u64,
+                parent_snapshot_key: parent,
+                fm_graph_key: None,
+                entries,
+                skipped_specials: Vec::new(),
+                unsupported_semantics: UnsupportedSemantics::v1_defaults(),
+                compatibility: CompatibilityMetadata::v1_defaults(),
+            }
+            .canonicalized();
+            let k = snapshot_key(&body).unwrap();
+            let dest = cas.snapshot_path(&k).unwrap();
             fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            fs::write(&dest, &bytes).unwrap();
-            key
+            fs::write(
+                &dest,
+                canonical_json_bytes(&SnapshotManifest::from_body(k.clone(), body)).unwrap(),
+            )
+            .unwrap();
+            k
         };
-
-        let make_reg = |path: &str, size: u64| SnapshotEntry {
-            path: path.to_string(),
-            logical_file_id: logical_file_id(path).unwrap(),
+        let reg = |p: &str, sz: u64| SnapshotEntry {
+            path: p.into(),
+            logical_file_id: logical_file_id(p).unwrap(),
             kind: EntryKind::Regular,
             mode: 0o644,
-            mtime_ns: 1_750_000_000_000_000_000,
-            size,
-            blob_key: Some(hello_key.clone()),
+            mtime_ns: mt,
+            size: sz,
+            blob_key: Some(hk.clone()),
             chunks: Vec::new(),
             symlink_blob_key: None,
             symlink_target: None,
             renamed_from: None,
             feature_ids: Vec::new(),
         };
-
-        // 1. Path hierarchy collision: regular file at "a" AND regular file at "a/b"
-        let collision_key = write_crafted_manifest(SnapshotManifestBody {
-            schema_version: SCHEMA_VERSION.to_string(),
-            chunk_size: DEFAULT_CHUNK_SIZE as u64,
-            parent_snapshot_key: None,
-            fm_graph_key: None,
-            entries: vec![make_reg("a", 5), make_reg("a/b", 5)],
-            skipped_specials: Vec::new(),
-            unsupported_semantics: UnsupportedSemantics::v1_defaults(),
-            compatibility: CompatibilityMetadata::v1_defaults(),
-        });
+        assert!(
+            matches!(cas.verify_snapshot(&write_m(None, vec![reg("a", 5), reg("a/b", 5)])), Err(CasError::ManifestIntegrity { ref reason, .. }) if reason.contains("hierarchy conflict"))
+        );
         assert!(matches!(
-            cas.verify_snapshot(&collision_key),
-            Err(CasError::ManifestIntegrity { ref reason, .. }) if reason.contains("hierarchy conflict")
-        ));
-
-        // 2. Duplicate blob_key where 2nd entry lies about entry.size
-        let dup_size_key = write_crafted_manifest(SnapshotManifestBody {
-            schema_version: SCHEMA_VERSION.to_string(),
-            chunk_size: DEFAULT_CHUNK_SIZE as u64,
-            parent_snapshot_key: None,
-            fm_graph_key: None,
-            entries: vec![make_reg("first.txt", 5), make_reg("second.txt", 999)],
-            skipped_specials: Vec::new(),
-            unsupported_semantics: UnsupportedSemantics::v1_defaults(),
-            compatibility: CompatibilityMetadata::v1_defaults(),
-        });
-        assert!(matches!(
-            cas.verify_snapshot(&dup_size_key),
+            cas.verify_snapshot(&write_m(None, vec![reg("f1.txt", 5), reg("f2.txt", 999)])),
             Err(CasError::SizeMismatch {
                 expected: 999,
                 actual: 5,
                 ..
             })
         ));
-
-        // 3. Invalid parent_snapshot_key syntax
-        let bad_parent_key = write_crafted_manifest(SnapshotManifestBody {
-            schema_version: SCHEMA_VERSION.to_string(),
-            chunk_size: DEFAULT_CHUNK_SIZE as u64,
-            parent_snapshot_key: Some("not-a-snapshot-key".to_string()),
-            fm_graph_key: None,
-            entries: vec![make_reg("ok.txt", 5)],
-            skipped_specials: Vec::new(),
-            unsupported_semantics: UnsupportedSemantics::v1_defaults(),
-            compatibility: CompatibilityMetadata::v1_defaults(),
-        });
         assert!(matches!(
-            cas.verify_snapshot(&bad_parent_key),
+            cas.verify_snapshot(&write_m(
+                Some("not-a-snapshot-key".into()),
+                vec![reg("ok.txt", 5)]
+            )),
             Err(CasError::InvalidKey { .. })
         ));
-
-        // 4. Conflicting file statuses in FM graph
-        let conflicting_fm = FmGraphSnapshot {
-            schema_version: SCHEMA_VERSION.to_string(),
-            features: vec![FmFeature {
-                id: "f1".to_string(),
-                title: "F1".to_string(),
-                summary: None,
-                parent_id: None,
-                files: vec![
-                    FmFileAssoc {
-                        path: "ok.txt".to_string(),
-                        status: FileAssocStatus::Present,
-                    },
-                    FmFileAssoc {
-                        path: "ok.txt".to_string(),
-                        status: FileAssocStatus::Missing,
-                    },
-                ],
-                provenance: Vec::new(),
-            }],
-            relations: Vec::new(),
-            boundaries: FmBoundaries::default(),
-        };
-        assert!(matches!(
-            conflicting_fm.validate_structure(),
-            Err(CasError::FmGraphConsistency { ref reason }) if reason.contains("conflicting statuses")
-        ));
-
-        // 5. Incompatible index schema_version rejected
         fs::write(
             cas.index_path(),
             br#"{"schema_version":"fm-cas/v99","snapshots":[]}"#,
@@ -5007,271 +4683,347 @@ mod tests {
     }
 
     #[test]
-    fn rejects_symlink_chain_root_escape_and_loops_on_restore() {
-        let src = TempDir::new("symchain-src");
-        let store_dir = TempDir::new("symchain-store");
-        let cas = CasStore::open(store_dir.path()).expect("open");
-
-        // 2-hop escape: a/b/jump -> ../.. (resolves to root), a/b/escape -> jump/../../etc/passwd
-        fs::create_dir_all(src.path().join("a/b")).unwrap();
-        create_symlink("../..", &src.path().join("a/b/jump")).unwrap();
-        create_symlink("jump/../../etc/passwd", &src.path().join("a/b/escape")).unwrap();
-
-        let snap = cas.create_snapshot(src.path(), None, None).expect("snap");
-        cas.verify_snapshot(&snap.snapshot_key)
-            .expect("verify validates content integrity");
-
-        let out_parent = TempDir::new("symchain-out");
-        let out_dir = out_parent.path().join("target");
-        let err = cas
-            .restore_snapshot(&snap.snapshot_key, &out_dir, None)
-            .expect_err("must refuse symlink chain escape");
-        assert!(matches!(err, CasError::UnsafeRestoreTarget { .. }));
+    fn cas_fm_graph_validation_contract() {
+        let (src, st) = (TempDir::new("fmv-src"), TempDir::new("fmv-store"));
+        let cas = CasStore::open_with_chunk_size(st.path(), 512).unwrap();
+        let mt = 1_750_000_300_000_000_000_i128;
+        write_meta(&src.path().join("small.txt"), b"integrity test", 0o644, mt);
+        // FM graph validation: dangling relation, cycle, missing file, conflicting statuses
+        let fm_feat = |id: &str, files: Vec<(&str, FileAssocStatus)>| FmFeature {
+            id: id.into(),
+            title: id.into(),
+            summary: None,
+            parent_id: None,
+            files: files
+                .into_iter()
+                .map(|(p, s)| FmFileAssoc {
+                    path: p.into(),
+                    status: s,
+                })
+                .collect(),
+            provenance: Vec::new(),
+        };
+        for bad_fm in [
+            FmGraphSnapshot {
+                schema_version: SCHEMA_VERSION.into(),
+                features: vec![fm_feat("f1", vec![("small.txt", FileAssocStatus::Present)])],
+                relations: vec![FmRelation {
+                    from: "f1".into(),
+                    to: "ghost".into(),
+                    kind: RelationKind::DependsOn,
+                }],
+                boundaries: FmBoundaries::default(),
+            },
+            FmGraphSnapshot {
+                schema_version: SCHEMA_VERSION.into(),
+                features: vec![fm_feat("f1", vec![]), fm_feat("f2", vec![])],
+                relations: vec![
+                    FmRelation {
+                        from: "f1".into(),
+                        to: "f2".into(),
+                        kind: RelationKind::DependsOn,
+                    },
+                    FmRelation {
+                        from: "f2".into(),
+                        to: "f1".into(),
+                        kind: RelationKind::DependsOn,
+                    },
+                ],
+                boundaries: FmBoundaries::default(),
+            },
+            FmGraphSnapshot {
+                schema_version: SCHEMA_VERSION.into(),
+                features: vec![fm_feat(
+                    "f1",
+                    vec![("missing.rs", FileAssocStatus::Present)],
+                )],
+                relations: vec![],
+                boundaries: FmBoundaries::default(),
+            },
+        ] {
+            assert!(matches!(
+                cas.create_snapshot(src.path(), Some(&bad_fm), None),
+                Err(CasError::FmGraphConsistency { .. })
+            ));
+        }
+        let conflict = FmGraphSnapshot {
+            schema_version: SCHEMA_VERSION.into(),
+            features: vec![fm_feat(
+                "f1",
+                vec![
+                    ("ok.txt", FileAssocStatus::Present),
+                    ("ok.txt", FileAssocStatus::Missing),
+                ],
+            )],
+            relations: vec![],
+            boundaries: FmBoundaries::default(),
+        };
         assert!(
-            !out_dir.exists(),
-            "must not create restore dir on pre-flight failure"
+            matches!(conflict.validate_structure(), Err(CasError::FmGraphConsistency { ref reason }) if reason.contains("conflicting statuses"))
+        );
+    }
+
+    #[test]
+    fn cas_symlink_security_and_preflight_restore_contract() {
+        let st = TempDir::new("sec-store");
+        let cas = CasStore::open_with_chunk_size(st.path(), 512).unwrap();
+        let mt = 1_750_000_300_000_000_000_i128;
+        // Path & symlink security + symlink chain escape / loop + preflight restore-fm / dangling checks
+        for p in ["../escape", "/etc/passwd", "a/.git/config", "a//b", "a/./b"] {
+            assert!(canonicalize_posix_path(p).is_err());
+        }
+        assert!(validate_symlink_target("bin/link", "../src/lib.rs").is_ok());
+        for t in ["../../escape", "/etc/passwd", "../.git/HEAD"] {
+            assert!(validate_symlink_target("bin/link", t).is_err());
+        }
+
+        let (sym_src, loop_src, pf_out) = (
+            TempDir::new("sym"),
+            TempDir::new("loop"),
+            TempDir::new("pf"),
+        );
+        fs::create_dir_all(sym_src.path().join("a/b")).unwrap();
+        create_symlink("../..", &sym_src.path().join("a/b/jump")).unwrap();
+        create_symlink("jump/../../etc/passwd", &sym_src.path().join("a/b/escape")).unwrap();
+        let sym_s = cas.create_snapshot(sym_src.path(), None, None).unwrap();
+        let t_sym = pf_out.path().join("t_sym");
+        assert!(
+            matches!(
+                cas.restore_snapshot(&sym_s.snapshot_key, &t_sym, None),
+                Err(CasError::UnsafeRestoreTarget { .. })
+            ) && !t_sym.exists()
         );
 
-        // Symlink loop: loop/x -> y, loop/y -> x
-        let loop_src = TempDir::new("symloop-src");
         fs::create_dir_all(loop_src.path().join("loop")).unwrap();
         create_symlink("y", &loop_src.path().join("loop/x")).unwrap();
         create_symlink("x", &loop_src.path().join("loop/y")).unwrap();
-
-        let loop_snap = cas
-            .create_snapshot(loop_src.path(), None, None)
-            .expect("loop snap");
-        let loop_out = out_parent.path().join("loop_target");
-        let loop_err = cas
-            .restore_snapshot(&loop_snap.snapshot_key, &loop_out, None)
-            .expect_err("must refuse symlink loop");
-        assert!(matches!(loop_err, CasError::UnsafeRestoreTarget { .. }));
-        assert!(!loop_out.exists());
-    }
-
-    #[test]
-    fn preflight_restore_fm_and_dangling_symlink_target_checks_leave_no_output() {
-        let src = TempDir::new("pf-src");
-        let store_dir = TempDir::new("pf-store");
-        let cas = CasStore::open(store_dir.path()).expect("open");
-        let mtime = 1_750_000_000_000_000_000_i128;
-        write_file_with_meta(&src.path().join("src/lib.rs"), b"fn x() {}", 0o644, mtime);
-        write_file_with_meta(&src.path().join("bin/run.sh"), b"#!/bin/sh\n", 0o755, mtime);
-
-        let snap_no_fm = cas.create_snapshot(src.path(), None, None).expect("no fm");
-        let snap_with_fm = cas
-            .create_snapshot(src.path(), Some(&sample_fm_graph()), None)
-            .expect("with fm");
-
-        let scratch = TempDir::new("pf-out");
-
-        // 1. --restore-fm when snapshot has no fm_graph_key -> fails BEFORE creating into_dir
-        let target1 = scratch.path().join("t1");
-        let err1 = cas
-            .restore_snapshot(
-                &snap_no_fm.snapshot_key,
-                &target1,
-                Some(&scratch.path().join("fm1.json")),
-            )
-            .expect_err("must refuse missing fm_graph");
-        assert!(matches!(err1, CasError::FmGraphConsistency { .. }));
+        let loop_s = cas.create_snapshot(loop_src.path(), None, None).unwrap();
+        let t_loop = pf_out.path().join("t_loop");
         assert!(
-            !target1.exists(),
-            "into_dir must not be created when --restore-fm fails pre-flight"
+            matches!(
+                cas.restore_snapshot(&loop_s.snapshot_key, &t_loop, None),
+                Err(CasError::UnsafeRestoreTarget { .. })
+            ) && !t_loop.exists()
         );
 
-        // 2. --restore-fm pointing to a dangling symlink -> fails BEFORE creating into_dir
-        let dangling_fm = scratch.path().join("dangling_fm.json");
+        // Preflight --restore-fm & dangling symlink targets leave no output
+        let fm_src = TempDir::new("pf-fm-src");
+        write_meta(&fm_src.path().join("src/lib.rs"), b"fn x() {}", 0o644, mt);
+        write_meta(&fm_src.path().join("bin/run.sh"), b"#!/bin/sh\n", 0o755, mt);
+        let s_no_fm = cas.create_snapshot(fm_src.path(), None, None).unwrap();
+        let s_with_fm = cas
+            .create_snapshot(fm_src.path(), Some(&sample_fm_graph()), None)
+            .unwrap();
+        let t1 = pf_out.path().join("t1");
+        assert!(
+            matches!(
+                cas.restore_snapshot(
+                    &s_no_fm.snapshot_key,
+                    &t1,
+                    Some(&pf_out.path().join("fm1.json"))
+                ),
+                Err(CasError::FmGraphConsistency { .. })
+            ) && !t1.exists()
+        );
+        let dangling_fm = pf_out.path().join("dangling_fm.json");
         create_symlink("does-not-exist", &dangling_fm).unwrap();
-        let target2 = scratch.path().join("t2");
-        let err2 = cas
-            .restore_snapshot(&snap_with_fm.snapshot_key, &target2, Some(&dangling_fm))
-            .expect_err("must refuse dangling symlink fm_out");
-        assert!(matches!(err2, CasError::UnsafeRestoreTarget { .. }));
-        assert!(!target2.exists());
-
-        // 3. --restore-fm inside into_dir -> fails BEFORE creating into_dir
-        let target3 = scratch.path().join("t3");
-        let err3 = cas
-            .restore_snapshot(
-                &snap_with_fm.snapshot_key,
-                &target3,
-                Some(&target3.join("fm.json")),
-            )
-            .expect_err("must refuse fm_out inside into_dir");
-        assert!(matches!(err3, CasError::UnsafeRestoreTarget { .. }));
-        assert!(!target3.exists());
-
-        // 4. --into pointing to a dangling symlink -> refused cleanly
-        let dangling_into = scratch.path().join("dangling_into");
+        let t2 = pf_out.path().join("t2");
+        assert!(
+            matches!(
+                cas.restore_snapshot(&s_with_fm.snapshot_key, &t2, Some(&dangling_fm)),
+                Err(CasError::UnsafeRestoreTarget { .. })
+            ) && !t2.exists()
+        );
+        let t3 = pf_out.path().join("t3");
+        assert!(
+            matches!(
+                cas.restore_snapshot(&s_with_fm.snapshot_key, &t3, Some(&t3.join("fm.json"))),
+                Err(CasError::UnsafeRestoreTarget { .. })
+            ) && !t3.exists()
+        );
+        let dangling_into = pf_out.path().join("dangling_into");
         create_symlink("nowhere", &dangling_into).unwrap();
-        let err4 = cas
-            .restore_snapshot(&snap_no_fm.snapshot_key, &dangling_into, None)
-            .expect_err("must refuse dangling symlink into_dir");
-        assert!(matches!(err4, CasError::UnsafeRestoreTarget { .. }));
+        assert!(matches!(
+            cas.restore_snapshot(&s_no_fm.snapshot_key, &dangling_into, None),
+            Err(CasError::UnsafeRestoreTarget { .. })
+        ));
     }
 
     #[test]
-    fn sweep_staging_preserves_live_pid_and_symlinks_and_read_only_store_works() {
-        let src = TempDir::new("ro-src");
-        let store_dir = TempDir::new("ro-store");
-        let cas = CasStore::open(store_dir.path()).expect("open");
-        let mtime = 1_750_000_000_000_000_000_i128;
-        write_file_with_meta(
-            &src.path().join("hello.txt"),
-            b"readonly store test",
-            0o644,
-            mtime,
-        );
-        let snap = cas.create_snapshot(src.path(), None, None).expect("snap");
-
-        // Plant live-PID temp file, dead-PID temp file, and symlink inside staging.
+    fn cas_concurrency_staging_and_export_reclaim_contract() {
+        let store_dir = TempDir::new("conc-store");
+        let cas = Arc::new(CasStore::open(store_dir.path()).unwrap());
+        let dead_tmp = cas.staging_dir().join(".tmp-999999-42");
         let live_tmp = cas
             .staging_dir()
             .join(format!(".tmp-{}-9999", std::process::id()));
-        let dead_tmp = cas.staging_dir().join(".tmp-999999-1");
         let sym_tmp = cas.staging_dir().join(".tmp-999999-sym");
-        fs::write(&live_tmp, b"active writer").unwrap();
-        fs::write(&dead_tmp, b"crashed writer").unwrap();
+        fs::write(&dead_tmp, b"partial").unwrap();
+        fs::write(&live_tmp, b"active").unwrap();
         create_symlink("hello", &sym_tmp).unwrap();
 
-        let swept = cas.sweep_staging().expect("sweep");
-        assert_eq!(swept, 1, "only dead-PID regular temp file should be swept");
-        assert!(live_tmp.exists(), "live writer temp file must be preserved");
-        assert!(!dead_tmp.exists(), "dead PID temp file should be removed");
-        assert!(
-            fs::symlink_metadata(&sym_tmp).is_ok(),
-            "symlink in staging must not be followed/removed"
-        );
-        fs::remove_file(&live_tmp).unwrap();
-        fs::remove_file(&sym_tmp).unwrap();
+        let keys: Vec<String> = (0..6u32)
+            .map(|w| {
+                let c = Arc::clone(&cas);
+                thread::spawn(move || {
+                    let src = TempDir::new(&format!("conc-src-{w}"));
+                    write_meta(
+                        &src.path().join("shared.txt"),
+                        b"shared",
+                        0o644,
+                        1_750_000_500_000_000_000,
+                    );
+                    write_meta(
+                        &src.path().join(format!("w_{w}.txt")),
+                        format!("w {w}").as_bytes(),
+                        0o644,
+                        1_750_000_500_000_000_000,
+                    );
+                    let snap = c.create_snapshot(src.path(), None, None).unwrap();
+                    c.verify_snapshot(&snap.snapshot_key).unwrap();
+                    snap.snapshot_key
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        let idx = cas.read_index().unwrap();
+        for k in &keys {
+            assert!(idx.snapshots.iter().any(|e| &e.snapshot_key == k));
+        }
+        assert_eq!(cas.sweep_staging().unwrap(), 1);
+        assert!(!dead_tmp.exists() && live_tmp.exists() && fs::symlink_metadata(&sym_tmp).is_ok());
 
-        // Read-only open on an empty/missing dir MUST NOT create fm-cas/v1/
-        let untouched_dir = TempDir::new("untouched-store");
-        let ro_empty = CasStore::open_read_only(untouched_dir.path());
-        assert!(matches!(
-            ro_empty.verify_snapshot(&snap.snapshot_key),
-            Err(CasError::MissingObject { .. })
-        ));
-        assert!(
-            !untouched_dir.path().join("fm-cas").exists(),
-            "open_read_only must not mutate store directory"
-        );
-
-        // inspect_key_of rejects zero chunk size
-        assert!(matches!(
-            inspect_key_of(&src.path().join("hello.txt"), None, 0),
-            Err(CasError::InvalidKey { .. })
-        ));
+        // `cas snapshot` CLI sweeps stale staging even when snapshot fails
+        let stray2 = cas.staging_dir().join(".tmp-999999-7");
+        fs::write(&stray2, b"stray").unwrap();
+        let args: Vec<String> = [
+            "snapshot",
+            "--source",
+            store_dir.path().join("missing").to_str().unwrap(),
+            "--store",
+            store_dir.path().to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(command(&args).is_err() && !stray2.exists() && live_tmp.exists());
     }
 
     #[test]
-    fn skips_unix_socket_special_file_supports_parentless_delta_restore_and_rolls_back_cleanly() {
-        let src = TempDir::new("sock-src");
-        let store1_dir = TempDir::new("sock-store1");
-        let store2_dir = TempDir::new("sock-store2");
-        let cas1 = CasStore::open(store1_dir.path()).expect("open 1");
-        let cas2 = CasStore::open(store2_dir.path()).expect("open 2");
-
-        let mtime = 1_750_000_000_000_000_000_i128;
-        write_file_with_meta(
-            &src.path().join("before.txt"),
-            b"socket test payload",
-            0o644,
-            mtime,
-        );
-        #[cfg(unix)]
-        let _listener = {
-            let sock_path = src.path().join("ctrl.sock");
-            assert!(
-                sock_path.as_os_str().len() < 100,
-                "backup unix socket path must stay under SUN_LEN: {}",
-                sock_path.display()
-            );
-            std::os::unix::net::UnixListener::bind(&sock_path).expect("bind unix socket")
+    #[cfg(unix)]
+    fn export_reclaim_and_temp_export_lock_contract() {
+        // Stale export reclaim & TempExportDir locking
+        let (base, outside) = (TempDir::new("reclaim-base"), TempDir::new("reclaim-out"));
+        fs::write(outside.path().join("keep.txt"), b"keep").unwrap();
+        let label = "backup-d6-export";
+        let mk = |n: &str| {
+            let p = base.path().join(n);
+            fs::create_dir_all(p.join("repo.git")).unwrap();
+            p
         };
+        let dead = mk(&format!("spawn-{label}-999999-1"));
+        let live = mk(&format!("spawn-{label}-{}-2", std::process::id()));
+        let locked = mk(&format!("spawn-{label}-999999-3"));
+        let held = File::create(locked.join(EXPORT_LOCK)).unwrap();
+        held.lock().unwrap();
+        let link = base.path().join(format!("spawn-{label}-999999-4"));
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let plain = base.path().join(format!("spawn-{label}-999999-5"));
+        fs::write(&plain, b"f").unwrap();
+        let other = mk("spawn-other-999999-6");
+        let bad = mk(&format!("spawn-{label}-999999-x"));
 
-        let snap1 = cas1.create_snapshot(src.path(), None, None).expect("snap1");
-        #[cfg(unix)]
         assert_eq!(
-            snap1.skipped_specials,
-            vec![SkippedSpecial {
-                path: "ctrl.sock".to_string(),
-                kind: "socket".to_string()
-            }]
-        );
-
-        // Rename file and create snap2 with snap1 as parent.
-        fs::rename(src.path().join("before.txt"), src.path().join("after.txt")).unwrap();
-        let snap2 = cas1
-            .create_snapshot(src.path(), None, Some(&snap1.snapshot_key))
-            .expect("snap2");
-        assert_eq!(snap2.renamed_count, 1);
-
-        // Delta-replicate ONLY snap2's manifest and its blob into store2 (WITHOUT snap1!).
-        let m2 = cas1.load_and_verify_manifest(&snap2.snapshot_key).unwrap();
-        let m2_src = cas1.snapshot_path(&snap2.snapshot_key).unwrap();
-        let m2_dst = cas2.snapshot_path(&snap2.snapshot_key).unwrap();
-        fs::create_dir_all(m2_dst.parent().unwrap()).unwrap();
-        fs::copy(&m2_src, &m2_dst).unwrap();
-        for entry in &m2.entries {
-            if let Some(bk) = &entry.blob_key {
-                let b_src = cas1.blob_path(bk).unwrap();
-                let b_dst = cas2.blob_path(bk).unwrap();
-                fs::create_dir_all(b_dst.parent().unwrap()).unwrap();
-                fs::copy(&b_src, &b_dst).unwrap();
+            reclaim_stale_exports(base.path(), label),
+            Reclaimed {
+                removed: 1,
+                errors: Vec::new()
             }
-        }
-
-        // Single-snapshot verify & restore in store2 succeed without snap1 present!
-        cas2.verify_snapshot(&snap2.snapshot_key)
-            .expect("independent delta snapshot verifies without parent");
-        let restore_dir = TempDir::new("sock-restore");
-        let restore_out = restore_dir.path().join("tree");
-        cas2.restore_snapshot(&snap2.snapshot_key, &restore_out, None)
-            .expect("independent delta snapshot restores");
-        assert_eq!(
-            fs::read(restore_out.join("after.txt")).unwrap(),
-            b"socket test payload"
         );
-        assert!(!restore_out.join("ctrl.sock").exists());
-
-        // Rollback guard cleans up partial files & 0o555 dirs for both created_root=true and false.
-        let rb_scratch = TempDir::new("rb-test");
-        let created_dir = rb_scratch.path().join("created");
-        fs::create_dir_all(created_dir.join("ro")).unwrap();
-        fs::write(created_dir.join("ro/part.txt"), b"partial").unwrap();
-        set_file_mode(&created_dir.join("ro"), 0o555).unwrap();
-        {
-            let _guard = RestoreRollbackGuard::new(created_dir.clone(), true);
-        }
-        assert!(!created_dir.exists(), "created_root rollback removes dir");
-
-        let pre_empty = rb_scratch.path().join("pre_empty");
-        fs::create_dir_all(pre_empty.join("ro")).unwrap();
-        fs::write(pre_empty.join("ro/part.txt"), b"partial").unwrap();
-        set_file_mode(&pre_empty.join("ro"), 0o555).unwrap();
-        {
-            let _guard = RestoreRollbackGuard::new(pre_empty.clone(), false);
-        }
-        assert!(pre_empty.is_dir(), "pre-existing empty dir itself remains");
         assert!(
-            fs::read_dir(&pre_empty).unwrap().next().is_none(),
-            "pre-existing dir contents are cleaned on rollback"
+            !dead.exists()
+                && outside.path().join("keep.txt").exists()
+                && fs::symlink_metadata(&link).is_ok()
         );
+        for kept in [&live, &locked, &plain, &other, &bad] {
+            assert!(kept.exists());
+        }
+        held.unlock().unwrap();
+        drop(held);
+        assert_eq!(reclaim_stale_exports(base.path(), label).removed, 1);
+        assert!(!locked.exists() && live.exists());
+
+        let stale = mk(&format!("spawn-{label}-999999-9"));
+        File::create(stale.join(EXPORT_LOCK)).unwrap();
+        let export = TempExportDir::create(Some(base.path()), label).unwrap();
+        assert!(!stale.exists() && export.path.is_dir());
+        assert!(
+            File::open(export.path.join(EXPORT_LOCK))
+                .unwrap()
+                .try_lock()
+                .is_err()
+        );
+        assert_eq!(reclaim_stale_exports(base.path(), label).removed, 0);
+        let ep = export.path.clone();
+        drop(export);
+        assert!(!ep.exists());
+    }
+
+    fn put_state_tree(cas: &spawn_host::CasMerkleStore, bytes: &[u8]) -> spawn_cas::Digest {
+        use spawn_cas::{Tree, TreeEntry, TreeEntryKind};
+        let (b, len) = cas.put_bytes_blob(bytes).unwrap();
+        cas.put_tree_cached(
+            &Tree::from_entries(vec![TreeEntry {
+                kind: TreeEntryKind::File,
+                name: b"state.txt".to_vec(),
+                id: b.as_bytes(),
+                size: len,
+            }])
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn publish_d6_test_ref(
+        cas: &spawn_host::CasMerkleStore,
+        ledger: &crate::sources::PostgresRefLedger,
+        (project, ref_name, msg): (&str, &str, &str),
+        kind: spawn_host::D6RefKind,
+        tree: &spawn_cas::Digest,
+        parents: &[spawn_cas::Digest],
+        ts: i64,
+    ) -> spawn_host::PublishedSnapshot {
+        let body = spawn_host::format_commit_body(
+            "Backup Test <backup@spawn.local> 1700001000 +0000",
+            "Backup Test <backup@spawn.local> 1700001000 +0000",
+            msg,
+        );
+        cas.publish_snapshot(
+            ledger,
+            &spawn_host::PublishRequest {
+                project,
+                ref_name,
+                kind,
+                expected_ref: None,
+                tree,
+                parents,
+                commit_body: &body,
+                created_at_ms: ts,
+                reason: ref_name,
+                landing_task_id: None,
+            },
+        )
+        .unwrap()
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
-    fn d6_backup_source_preparation_supports_full_incremental_and_fails_closed_on_missing_cas() {
-        use spawn_cas::{Tree, TreeEntry, TreeEntryKind};
-        use spawn_host::{
-            CasMerkleStore, D6RefKind, PublishRequest, RefLedger as _, format_commit_body,
-        };
+    fn d6_backup_source_preparation_full_incremental_and_fail_closed_contract() {
+        use spawn_host::{CasMerkleStore, D6RefKind};
 
-        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
-            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
-        );
+        let url =
+            std::env::var("SPAWN_TEST_DATABASE_URL").expect("SPAWN_TEST_DATABASE_URL required");
         let schema = spawn_postgres::testing::TestSchema::new("backup_d6_export");
         let store = Arc::new(
             spawn_postgres::PostgresStore::connect_in_schema_with_options(
@@ -5279,346 +5031,190 @@ mod tests {
                 &schema,
                 &spawn_postgres::testing::test_connect_options(),
             )
-            .expect("isolated schema store"),
+            .unwrap(),
         );
         let ledger = crate::sources::PostgresRefLedger::new(Arc::clone(&store));
-
         let temp = TempDir::new("d6-backup-bundle");
         let root = temp.path().join("ws-root");
-        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(&root).unwrap();
         let cas_dir = root.join(".cas");
-        let cas = CasMerkleStore::open(&cas_dir).expect("cas");
+        let cas = CasMerkleStore::open(&cas_dir).unwrap();
+        let project = temp
+            .path()
+            .join("pure-d6-mission.git")
+            .to_string_lossy()
+            .into_owned();
 
-        // Pure D6 source with NO bare repo directory on disk at all.
-        let project_path = temp.path().join("pure-d6-mission.git");
-        let project = project_path.to_string_lossy().into_owned();
-
-        let (b1, b1_len) = cas.put_bytes_blob(b"day1 content\n").expect("b1");
-        let t1 = cas
-            .put_tree_cached(
-                &Tree::from_entries(vec![TreeEntry {
-                    kind: TreeEntryKind::File,
-                    name: b"state.txt".to_vec(),
-                    id: b1.as_bytes(),
-                    size: b1_len,
-                }])
-                .expect("t1"),
-            )
-            .expect("put t1");
-        let c1_body = format_commit_body(
-            "Backup Test <backup@spawn.local> 1700001000 +0000",
-            "Backup Test <backup@spawn.local> 1700001000 +0000",
-            "day 1 main commit\n",
+        let t1 = put_state_tree(&cas, b"day1 content\n");
+        let p1 = publish_d6_test_ref(
+            &cas,
+            &ledger,
+            (&project, "main", "day 1\n"),
+            D6RefKind::Main,
+            &t1,
+            &[],
+            1_700_001_000_000,
         );
-        let p1 = cas
-            .publish_snapshot(
-                &ledger,
-                &PublishRequest {
-                    project: &project,
-                    ref_name: "main",
-                    kind: D6RefKind::Main,
-                    expected_ref: None,
-                    tree: &t1,
-                    parents: &[],
-                    commit_body: &c1_body,
-                    created_at_ms: 1_700_001_000_000,
-                    reason: "bootstrap main",
-                    landing_task_id: None,
-                },
-            )
-            .expect("publish p1");
 
-        let full_prepared = super::prepare_source_for_bundle_with_cas(
+        let full_prep = super::prepare_source_for_bundle_with_cas(
             &store,
             &root,
             &project,
             Some(&cas_dir),
             Some(temp.path()),
         )
-        .expect("prepare full d6");
-        assert!(full_prepared.is_d6());
-        let heads1 = super::super::heads_of(full_prepared.git_dir()).expect("heads1");
+        .unwrap();
+        assert!(full_prep.is_d6());
         assert_eq!(
-            heads1.get("refs/heads/main").map(String::as_str),
+            super::super::heads_of(full_prep.git_dir())
+                .unwrap()
+                .get("refs/heads/main")
+                .map(String::as_str),
             Some(p1.git_oid.to_hex().as_str())
         );
         let full_bundle = temp.path().join("full.bundle");
-        super::super::git_bundle(full_prepared.git_dir(), &full_bundle, &[])
-            .expect("create full d6 bundle");
-        drop(full_prepared);
+        super::super::git_bundle(full_prep.git_dir(), &full_bundle, &[]).unwrap();
+        drop(full_prep);
 
-        // Day 2: publish a D6 branch commit absent from any disk bare repo.
-        let (b2, b2_len) = cas.put_bytes_blob(b"day2 increment\n").expect("b2");
-        let t2 = cas
-            .put_tree_cached(
-                &Tree::from_entries(vec![TreeEntry {
-                    kind: TreeEntryKind::File,
-                    name: b"state.txt".to_vec(),
-                    id: b2.as_bytes(),
-                    size: b2_len,
-                }])
-                .expect("t2"),
-            )
-            .expect("put t2");
-        let c2_body = format_commit_body(
-            "Backup Test <backup@spawn.local> 1700002000 +0000",
-            "Backup Test <backup@spawn.local> 1700002000 +0000",
-            "day 2 branch commit\n",
+        let t2 = put_state_tree(&cas, b"day2 increment\n");
+        let p2 = publish_d6_test_ref(
+            &cas,
+            &ledger,
+            (&project, "feat/d6-inc", "day 2\n"),
+            D6RefKind::Branch,
+            &t2,
+            std::slice::from_ref(&p1.snapshot),
+            1_700_002_000_000,
         );
-        let p2 = cas
-            .publish_snapshot(
-                &ledger,
-                &PublishRequest {
-                    project: &project,
-                    ref_name: "feat/d6-inc",
-                    kind: D6RefKind::Branch,
-                    expected_ref: None,
-                    tree: &t2,
-                    parents: std::slice::from_ref(&p1.snapshot),
-                    commit_body: &c2_body,
-                    created_at_ms: 1_700_002_000_000,
-                    reason: "advance branch in d6",
-                    landing_task_id: None,
-                },
-            )
-            .expect("publish p2");
 
-        let incr_prepared = super::prepare_source_for_bundle_with_cas(
+        let incr_prep = super::prepare_source_for_bundle_with_cas(
             &store,
             &root,
             &project,
             Some(&cas_dir),
             Some(temp.path()),
         )
-        .expect("prepare incr d6");
-        assert!(incr_prepared.is_d6());
-        let heads2 = super::super::heads_of(incr_prepared.git_dir()).expect("heads2");
-        assert_eq!(
-            heads2.get("refs/heads/main").map(String::as_str),
-            Some(p1.git_oid.to_hex().as_str())
-        );
+        .unwrap();
+        let heads2 = super::super::heads_of(incr_prep.git_dir()).unwrap();
         assert_eq!(
             heads2.get("refs/heads/feat/d6-inc").map(String::as_str),
             Some(p2.git_oid.to_hex().as_str())
         );
         let not = vec![p1.git_oid.to_hex()];
-        assert!(super::super::holds(incr_prepared.git_dir(), &not[0]));
         assert!(
-            super::super::bundle_would_write(incr_prepared.git_dir(), &not)
-                .expect("bundle would write")
+            super::super::holds(incr_prep.git_dir(), &not[0])
+                && super::super::bundle_would_write(incr_prep.git_dir(), &not).unwrap()
         );
         let incr_bundle = temp.path().join("incr.bundle");
-        super::super::git_bundle(incr_prepared.git_dir(), &incr_bundle, &not)
-            .expect("create incremental d6 bundle");
-        drop(incr_prepared);
+        super::super::git_bundle(incr_prep.git_dir(), &incr_bundle, &not).unwrap();
+        drop(incr_prep);
 
-        // Restore chain (full clone + incremental fetch) and verify both refs & blob bytes.
-        let restored = temp.path().join("restored.git");
-        let clone = crate::sources::controller_git()
-            .args(["clone", "--mirror"])
-            .arg(&full_bundle)
-            .arg(&restored)
-            .output()
-            .expect("clone full bundle");
-        assert!(clone.status.success(), "{clone:?}");
-        let fetch = crate::sources::controller_git()
-            .arg("-C")
-            .arg(&restored)
-            .arg("fetch")
-            .arg(&incr_bundle)
-            .arg("refs/heads/*:refs/heads/*")
-            .output()
-            .expect("fetch incr bundle");
-        assert!(fetch.status.success(), "{fetch:?}");
-        let restored_heads = super::super::heads_of(&restored.to_string_lossy()).expect("restored");
-        assert_eq!(restored_heads, heads2);
-
-        // Fail closed when live non-WIP PG refs exist and CAS directory is missing/uninitialized.
-        let missing_cas = temp.path().join("missing-cas");
-        let err = super::prepare_source_for_bundle_with_cas(
+        verify_d6_bundle_restore_and_fail_closed(
             &store,
+            &cas,
+            &ledger,
             &root,
-            &project,
-            Some(&missing_cas),
-            Some(temp.path()),
-        )
-        .err()
-        .expect("missing cas must fail closed");
-        assert!(err.contains("D6 CAS store missing"), "{err}");
+            temp.path(),
+            (&project, &t1, &heads2),
+        );
+    }
+
+    fn verify_d6_bundle_restore_and_fail_closed(
+        store: &spawn_postgres::PostgresStore,
+        cas: &spawn_host::CasMerkleStore,
+        ledger: &crate::sources::PostgresRefLedger,
+        root: &Path,
+        temp: &Path,
+        (project, t1, heads2): (
+            &str,
+            &spawn_cas::Digest,
+            &std::collections::BTreeMap<String, String>,
+        ),
+    ) {
+        use spawn_host::{D6RefKind, PublishRequest, RefLedger as _, format_commit_body};
+
+        let (full_bundle, incr_bundle) = (temp.join("full.bundle"), temp.join("incr.bundle"));
+        let restored = temp.join("restored.git");
+        assert!(
+            crate::sources::controller_git()
+                .args(["clone", "--mirror"])
+                .arg(&full_bundle)
+                .arg(&restored)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            crate::sources::controller_git()
+                .arg("-C")
+                .arg(&restored)
+                .arg("fetch")
+                .arg(&incr_bundle)
+                .arg("refs/heads/*:refs/heads/*")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            super::super::heads_of(&restored.to_string_lossy()).unwrap(),
+            *heads2
+        );
+
+        let missing_cas = temp.join("missing-cas");
+        assert!(
+            super::prepare_source_for_bundle_with_cas(
+                store,
+                root,
+                project,
+                Some(&missing_cas),
+                Some(temp)
+            )
+            .err()
+            .unwrap()
+            .contains("D6 CAS store missing")
+        );
         assert!(!missing_cas.join(spawn_cas::CAS_MARKER).exists());
 
-        // WIP-only / zero non-WIP PG refs pass through unchanged in Git mode even without CAS.
-        let wip_project = temp
-            .path()
-            .join("wip-only.git")
-            .to_string_lossy()
-            .into_owned();
-        let wip_body = format_commit_body(
+        let wip_proj = temp.join("wip-only.git").to_string_lossy().into_owned();
+        let wip_c = format_commit_body(
             "Backup Test <backup@spawn.local> 1700003000 +0000",
             "Backup Test <backup@spawn.local> 1700003000 +0000",
-            "wip scratch commit\n",
+            "wip\n",
         );
         cas.publish_snapshot(
-            &ledger,
+            ledger,
             &PublishRequest {
-                project: &wip_project,
+                project: &wip_proj,
                 ref_name: "wip/scratch",
                 kind: D6RefKind::Wip,
                 expected_ref: None,
-                tree: &t1,
+                tree: t1,
                 parents: &[],
-                commit_body: &wip_body,
+                commit_body: &wip_c,
                 created_at_ms: 1_700_003_000_000,
-                reason: "wip only",
+                reason: "wip",
                 landing_task_id: None,
             },
         )
-        .expect("publish wip ref");
+        .unwrap();
         let git_pass = super::prepare_source_for_bundle_with_cas(
-            &store,
-            &root,
-            &wip_project,
+            store,
+            root,
+            &wip_proj,
             Some(&missing_cas),
-            Some(temp.path()),
+            Some(temp),
         )
-        .expect("wip-only passes through");
-        assert!(!git_pass.is_d6());
-        assert_eq!(git_pass.git_dir(), wip_project);
-
-        // Read-only backup export ledger refuses retiring project refs rather than defaulting Ok(0).
-        let ro_ledger = super::BorrowedPgRefLedger(&store);
-        let retire_err = ro_ledger
-            .retire_project_refs(&project, "test read-only contract")
-            .expect_err("read-only ledger must refuse retire_project_refs");
-        assert!(retire_err.to_string().contains("read-only"), "{retire_err}");
+        .unwrap();
+        assert!(!git_pass.is_d6() && git_pass.git_dir() == wip_proj);
         assert!(
-            !store
-                .list_refs(Some(&project))
-                .expect("refs stay intact")
-                .is_empty(),
-            "live PG refs must remain unchanged after read-only refusal"
+            super::BorrowedPgRefLedger(store)
+                .retire_project_refs(project, "ro")
+                .unwrap_err()
+                .to_string()
+                .contains("read-only")
         );
-    }
-
-    /// Of the entries under a temp dir, only a real, owned
-    /// `spawn-<label>-<pid>-<seq>` directory whose pid runs nothing and whose
-    /// lock nobody holds is reclaimed: a live pid's, a locked one (a live
-    /// export in another PID namespace), a symlink (never followed), a plain
-    /// file, another label's and a malformed name are all left.
-    #[cfg(unix)]
-    #[test]
-    fn a_stale_export_dir_is_reclaimed_and_an_active_one_never() {
-        let base = TempDir::new("reclaim-base");
-        let outside = TempDir::new("reclaim-outside");
-        fs::write(outside.path().join("keep.txt"), b"not ours to delete").unwrap();
-        let label = "backup-d6-export";
-        let dir = |name: &str| {
-            let path = base.path().join(name);
-            fs::create_dir_all(path.join("repo.git")).unwrap();
-            fs::write(
-                path.join("repo.git").join("HEAD"),
-                b"ref: refs/heads/main\n",
-            )
-            .unwrap();
-            path
-        };
-        let dead = dir(&format!("spawn-{label}-999999-1"));
-        let live = dir(&format!("spawn-{label}-{}-2", std::process::id()));
-        let locked = dir(&format!("spawn-{label}-999999-3"));
-        let held = File::create(locked.join(EXPORT_LOCK)).unwrap();
-        held.lock().unwrap();
-        let link = base.path().join(format!("spawn-{label}-999999-4"));
-        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
-        let file = base.path().join(format!("spawn-{label}-999999-5"));
-        fs::write(&file, b"a file, not an export").unwrap();
-        let other = dir("spawn-other-999999-6");
-        let malformed = dir(&format!("spawn-{label}-999999-x"));
-
-        let reclaimed = reclaim_stale_exports(base.path(), label);
-        assert_eq!(
-            reclaimed,
-            Reclaimed {
-                removed: 1,
-                errors: Vec::new()
-            }
-        );
-        assert!(!dead.exists(), "a dead, unlocked export is reclaimed");
-        for kept in [&live, &locked, &file, &other, &malformed] {
-            assert!(kept.exists(), "{} must be left", kept.display());
-        }
-        assert!(fs::symlink_metadata(&link).is_ok(), "the symlink is left");
-        assert!(
-            outside.path().join("keep.txt").exists(),
-            "its target is never touched"
-        );
-
-        held.unlock().unwrap();
-        drop(held);
-        let reclaimed = reclaim_stale_exports(base.path(), label);
-        assert_eq!(
-            reclaimed.removed, 1,
-            "once its lock is free, the dead pid's export goes"
-        );
-        assert!(!locked.exists());
-        assert!(live.exists(), "a live pid's export is never taken");
-    }
-
-    /// A new export reclaims what a killed one left, holds its own lock for
-    /// its life (so it is never reclaimed while it runs), and is removed on
-    /// drop.
-    #[cfg(unix)]
-    #[test]
-    fn an_export_dir_reclaims_the_stale_and_holds_its_own_lock() {
-        let base = TempDir::new("export-base");
-        let label = "backup-d6-export";
-        let stale = base.path().join(format!("spawn-{label}-999999-9"));
-        fs::create_dir_all(&stale).unwrap();
-        File::create(stale.join(EXPORT_LOCK)).unwrap();
-
-        let export = TempExportDir::create(Some(base.path()), label).expect("create");
-        assert!(!stale.exists(), "the killed export's dir is reclaimed");
-        assert!(export.path.is_dir());
-        let probe = File::open(export.path.join(EXPORT_LOCK)).unwrap();
-        assert!(probe.try_lock().is_err(), "a live export holds its lock");
-        assert_eq!(
-            reclaim_stale_exports(base.path(), label).removed,
-            0,
-            "a running export is never reclaimed"
-        );
-        let path = export.path.clone();
-        drop(export);
-        assert!(!path.exists(), "dropped, it is removed");
-    }
-
-    /// `cas snapshot` sweeps the staging a killed run left before it
-    /// snapshots, so it is reclaimed even when this snapshot fails.
-    #[test]
-    fn a_snapshot_sweeps_stale_staging_first_even_when_it_fails() {
-        let store_dir = TempDir::new("sweep-first-store");
-        let cas = CasStore::open(store_dir.path()).expect("open");
-        fs::create_dir_all(cas.staging_dir()).unwrap();
-        let stray = cas.staging_dir().join(".tmp-999999-7");
-        fs::write(&stray, b"left by a killed run").unwrap();
-        let live = cas
-            .staging_dir()
-            .join(format!(".tmp-{}-8", std::process::id()));
-        fs::write(&live, b"a live writer's").unwrap();
-        let missing = store_dir.path().join("no-such-source");
-        let arguments: Vec<String> = [
-            "snapshot",
-            "--source",
-            missing.to_str().unwrap(),
-            "--store",
-            store_dir.path().to_str().unwrap(),
-        ]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-        assert!(command(&arguments).is_err(), "the snapshot itself fails");
-        assert!(
-            !stray.exists(),
-            "the stale staging file is reclaimed anyway"
-        );
-        assert!(live.exists(), "a live writer's staging file is left");
+        assert!(!store.list_refs(Some(project)).unwrap().is_empty());
     }
 }

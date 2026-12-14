@@ -508,19 +508,18 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
-    use spawn_core::coord::{FileLockLease, LeaseMode, LeasePath, Text};
-
     use super::*;
+    use spawn_core::coord::{FileLockLease, LeaseMode, LeasePath, Text};
 
     #[test]
     fn check_scope_and_protected_ignores_handoff_packet() {
         let contract = ContractInput {
-            goal: Text::new("update api doc").expect("goal"),
+            goal: Text::new("update api doc").expect("g"),
             source: None,
             base: None,
             non_goals: Vec::new(),
             leases: BTreeSet::from([FileLockLease {
-                path: LeasePath::File(RepoPath::new("docs/api.md").expect("lease")),
+                path: LeasePath::File(RepoPath::new("docs/api.md").expect("p")),
                 mode: LeaseMode::Exclusive,
             }]),
             invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
@@ -528,49 +527,38 @@ mod tests {
             acceptance: Vec::new(),
             split_from: None,
         };
-        let protected = ProtectedList::parse(b".spawn/\nsecret.txt\n").expect("protected list");
-        let handoff =
-            RepoPath::new(spawn_core::coord::handoff::HANDOFF_PATH).expect("handoff path");
-        let allowed = RepoPath::new("docs/api.md").expect("allowed path");
-
-        let mut violations = Vec::new();
+        let protected = ProtectedList::parse(b".spawn/\nsecret.txt\n").expect("prot");
+        let handoff = RepoPath::new(spawn_core::coord::handoff::HANDOFF_PATH).expect("hp");
+        let mut vs = Vec::new();
         check_scope_and_protected(
-            &[handoff.clone(), allowed],
+            &[handoff.clone(), RepoPath::new("docs/api.md").expect("p")],
             Some(&contract),
             std::slice::from_ref(&protected),
-            &mut violations,
+            &mut vs,
         );
-        assert!(
-            violations.is_empty(),
-            "handoff must not trigger scope or protected violations: {violations:?}"
-        );
-
-        let outside = RepoPath::new("src/outside.rs").expect("outside path");
-        let secret = RepoPath::new("secret.txt").expect("secret path");
-        let mut violations = Vec::new();
+        assert!(vs.is_empty());
         check_scope_and_protected(
-            &[handoff, outside, secret],
+            &[
+                handoff,
+                RepoPath::new("src/outside.rs").expect("o"),
+                RepoPath::new("secret.txt").expect("s"),
+            ],
             Some(&contract),
             &[protected],
-            &mut violations,
+            &mut vs,
         );
         assert!(
-            !violations
-                .iter()
-                .any(|v| v.path.as_deref() == Some(spawn_core::coord::handoff::HANDOFF_PATH)),
-            "handoff must never appear in preflight violations: {violations:?}"
+            !vs.iter()
+                .any(|v| v.path.as_deref() == Some(spawn_core::coord::handoff::HANDOFF_PATH))
         );
         assert!(
-            violations.iter().any(|v| v.code == "touched_outside_scope"
-                && v.path.as_deref() == Some("src/outside.rs")),
-            "real out-of-scope file must still fail: {violations:?}"
+            vs.iter().any(|v| v.code == "touched_outside_scope"
+                && v.path.as_deref() == Some("src/outside.rs"))
         );
         assert!(
-            violations
-                .iter()
+            vs.iter()
                 .any(|v| v.code == "protected_path_touched"
-                    && v.path.as_deref() == Some("secret.txt")),
-            "real protected file must still fail: {violations:?}"
+                    && v.path.as_deref() == Some("secret.txt"))
         );
     }
 }

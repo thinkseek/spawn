@@ -1,8 +1,4 @@
-//! Enrollment and key pinning (section 2.5). The owner's token is
-//! `sne1.<base64url of 32 random bytes>.<base64url of the first 16 bytes of
-//! SHA-256(primary public key)>`; the store keeps only the SHA-256 of the
-//! whole token string. The daemon accepts the `primary_pubkey` of the
-//! enroll answer only if its SHA-256 starts with the token's 16 bytes.
+//! Enrollment tokens and primary key pinning (section 2.5).
 
 use serde::{Deserialize, Serialize};
 
@@ -11,12 +7,12 @@ use crate::keys::PublicKey;
 use crate::spec::NodeSpec;
 use crate::{Error, VERSION};
 
-/// The token's first part.
+/// Enrollment token prefix (`sne1`).
 pub const TOKEN_PREFIX: &str = "sne1";
-/// How many bytes of the primary key's SHA-256 a token pins.
+/// Number of primary-key SHA-256 bytes pinned in a token.
 pub const PIN_LEN: usize = 16;
 
-/// An enroll token.
+/// Enrollment token (`sne1.<secret>.<pin>`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct EnrollToken {
     text: String,
@@ -25,7 +21,7 @@ pub struct EnrollToken {
 }
 
 impl EnrollToken {
-    /// The token of a 32-byte secret, pinning `primary`.
+    /// Build a token from a 32-byte secret pinning `primary`.
     pub fn new(secret: [u8; 32], primary: &PublicKey) -> Self {
         let mut pin = [0; PIN_LEN];
         pin.copy_from_slice(&primary.fingerprint()[..PIN_LEN]);
@@ -36,7 +32,7 @@ impl EnrollToken {
         }
     }
 
-    /// A token line, exactly (no whitespace).
+    /// Parse an exact token line (no whitespace).
     pub fn parse(text: &str) -> Result<Self, Error> {
         let mut parts = text.split('.');
         let (Some(TOKEN_PREFIX), Some(secret), Some(pin), None) =
@@ -44,72 +40,65 @@ impl EnrollToken {
         else {
             return Err(Error::Token);
         };
-        let secret = unb64u(secret, 32).map_err(|_| Error::Token)?;
-        let pin = unb64u(pin, PIN_LEN).map_err(|_| Error::Token)?;
+        let secret = unb64u(secret, 32)
+            .and_then(|b| b.try_into().map_err(|_| Error::Token))
+            .map_err(|_| Error::Token)?;
+        let pin = unb64u(pin, PIN_LEN)
+            .and_then(|b| b.try_into().map_err(|_| Error::Token))
+            .map_err(|_| Error::Token)?;
         Ok(Self {
             text: text.to_string(),
-            secret: secret.try_into().map_err(|_| Error::Token)?,
-            pin: pin.try_into().map_err(|_| Error::Token)?,
+            secret,
+            pin,
         })
     }
 
-    /// A token file's contents: one line, with or without its final `\n`.
-    pub fn from_file_contents(contents: &str) -> Result<Self, Error> {
-        Self::parse(contents.strip_suffix('\n').unwrap_or(contents))
-    }
-
-    /// Returns the full serialized token string (`sne1.<secret>.<pin>`).
+    /// Full serialized token string (`sne1.<secret>.<pin>`).
     pub fn as_str(&self) -> &str {
         &self.text
     }
 
-    /// Returns the 32-byte raw enrollment secret.
+    /// Raw 32-byte enrollment secret.
     pub fn secret(&self) -> &[u8; 32] {
         &self.secret
     }
 
-    /// Returns the 16-byte primary key fingerprint pin.
+    /// 16-byte primary key fingerprint pin.
     pub fn pin(&self) -> &[u8; PIN_LEN] {
         &self.pin
     }
 
-    /// What the store keeps: the lowercase hex SHA-256 of the token string.
+    /// Lowercase hex SHA-256 of the full token string.
     pub fn sha256(&self) -> String {
         sha256_hex(self.text.as_bytes())
     }
 
-    /// True when `primary`'s SHA-256 starts with the token's pin.
+    /// True when `primary`'s SHA-256 starts with this token's pin.
     pub fn pins(&self, primary: &PublicKey) -> bool {
         primary.fingerprint()[..PIN_LEN] == self.pin
     }
 
-    /// The primary key of an enroll answer, accepted only if the token
-    /// pins it.
+    /// Decode `primary_pubkey_b64u` and accept only if pinned by this token.
     pub fn accept_primary(&self, primary_pubkey_b64u: &str) -> Result<PublicKey, Error> {
         let key = PublicKey::from_b64u(primary_pubkey_b64u)?;
-        if self.pins(&key) {
-            Ok(key)
-        } else {
-            Err(Error::PinMismatch)
-        }
+        self.pins(&key).then_some(key).ok_or(Error::PinMismatch)
     }
 }
 
 impl std::fmt::Debug for EnrollToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the secret.
         f.debug_struct("EnrollToken")
             .field("sha256", &self.sha256())
             .finish_non_exhaustive()
     }
 }
 
-/// `POST /node/v1/enroll`'s body, signed by the new key itself with seq 0.
+/// `POST /node/v1/enroll` request body (signed by the enrolling key with seq 0).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollRequest {
     /// Protocol version (must equal [`VERSION`]).
     pub v: u64,
-    /// Raw serialized enrollment token string (`sne1.<secret>.<pin>`).
+    /// Raw serialized enrollment token string.
     pub token: String,
     /// Base64url-encoded 32-byte Ed25519 public key of the enrolling node.
     pub pubkey: String,
@@ -118,35 +107,32 @@ pub struct EnrollRequest {
 }
 
 impl EnrollRequest {
-    /// The new node's key, which must also sign the request (proof of
-    /// possession).
+    /// Decode the enrolling node's public key.
     pub fn pubkey(&self) -> Result<PublicKey, Error> {
         PublicKey::from_b64u(&self.pubkey)
     }
 
-    /// Parses and validates the request's enrollment token.
+    /// Parse and validate the request's enrollment token.
     pub fn token(&self) -> Result<EnrollToken, Error> {
         EnrollToken::parse(&self.token)
     }
 
-    /// Validates the version, node public key, enrollment token, and spec.
+    /// Validate protocol version, public key, token, and node spec.
     pub fn validate(&self) -> Result<(), Error> {
-        if self.v != VERSION {
-            return Err(Error::Body("v"));
-        }
+        crate::ensure_body(self.v == VERSION, "v")?;
         self.pubkey()?;
         self.token()?;
         self.spec.validate()
     }
 }
 
-/// The part of the enroll answer the daemon pins.
+/// Gateway response to `POST /node/v1/enroll`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollAnswer {
     /// Protocol version (`1`).
     pub v: u64,
     /// Primary gateway clock timestamp in Unix milliseconds.
     pub server_time_ms: u64,
-    /// Base64url-encoded 32-byte Ed25519 verifying key of the primary gateway.
+    /// Base64url-encoded 32-byte Ed25519 public key of the primary gateway.
     pub primary_pubkey: String,
 }

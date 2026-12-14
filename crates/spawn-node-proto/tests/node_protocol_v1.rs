@@ -55,21 +55,25 @@ fn testdata(sub: &str) -> PathBuf {
         .join("testdata")
         .join(sub)
 }
-
 fn read_td(sub: &str, name: &str) -> Vec<u8> {
     std::fs::read(testdata(sub).join(name)).unwrap_or_else(|e| panic!("{sub}/{name}: {e}"))
 }
-
 fn json_td(sub: &str, name: &str) -> Value {
     serde_json::from_slice(&read_td(sub, name)).unwrap()
 }
-
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_else(|| panic!("{key} not str"))
 }
-
 fn seed32(v: &Value, key: &str) -> [u8; 32] {
     unhex(s(v, key), 64).unwrap().try_into().unwrap()
+}
+fn sha_dig(ch: &str) -> String {
+    format!("sha256:{}", ch.repeat(64))
+}
+fn find_hdr<'a, K: AsRef<str>>(hdrs: &'a [(K, String)], name: &str) -> Option<&'a str> {
+    hdrs.iter()
+        .find(|(k, _)| k.as_ref().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
 }
 
 fn check_manifest(sub: &str) {
@@ -132,21 +136,14 @@ fn verify_p6_artifact_grant_result_tree(
         (m.as_str(), t.as_str(), EMPTY_SHA256),
         ("GET", s(v, "artifact_path"), s(v, "empty_sha256"))
     );
-    let digest = Digest::parse(t.rsplit('/').next().unwrap()).unwrap();
-    assert_eq!(artifact_path(&digest), t);
-    check_request(
-        &m,
-        &t,
-        |k| {
-            hdrs.iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case(k))
-                .map(|(_, x)| x.as_str())
-        },
-        &body,
-    )
-    .unwrap()
-    .verify(&node.public_key())
-    .unwrap();
+    assert_eq!(
+        artifact_path(&Digest::parse(t.rsplit('/').next().unwrap()).unwrap()),
+        t
+    );
+    check_request(&m, &t, |k| find_hdr(&hdrs, k), &body)
+        .unwrap()
+        .verify(&node.public_key())
+        .unwrap();
 
     let grant_b = read_td("node-protocol-v1", "grant.json");
     let sg = SignedGrant::sign(primary, &grant_b);
@@ -163,31 +160,22 @@ fn verify_p6_artifact_grant_result_tree(
         grant_b
     );
 
-    let meta_b = read_td("node-protocol-v1", "result.meta.json");
-    let log_b = read_td("node-protocol-v1", "result.log");
+    let (meta_b, log_b) = (
+        read_td("node-protocol-v1", "result.meta.json"),
+        read_td("node-protocol-v1", "result.log"),
+    );
     ResultMeta::parse(&meta_b)
         .unwrap()
         .check_log(&log_b)
         .unwrap();
     let rbody = build_body(&meta_b, &log_b);
+    let rpath = "/node/v1/jobs/gate-0123456789ab-k3x9q2ma/result";
     let rh = signer
-        .sign(
-            Method::Post,
-            "/node/v1/jobs/gate-0123456789ab-k3x9q2ma/result",
-            4,
-            1_795_600_300_000,
-            &meta_b,
-        )
+        .sign(Method::Post, rpath, 4, 1_795_600_300_000, &meta_b)
         .unwrap()
         .to_headers();
     assert_eq!(rh[4].1, s(v, "result_sig"));
-    let rchk = check_request(
-        "POST",
-        "/node/v1/jobs/gate-0123456789ab-k3x9q2ma/result",
-        |k| rh.iter().find(|(n, _)| *n == k).map(|(_, x)| x.as_str()),
-        &rbody,
-    )
-    .unwrap();
+    let rchk = check_request("POST", rpath, |k| find_hdr(&rh, k), &rbody).unwrap();
     assert_eq!((rchk.signed_body, rchk.log), (&meta_b[..], &log_b[..]));
 
     let tree_dir = testdata("node-protocol-v1").join("tree");
@@ -211,10 +199,20 @@ fn p6_golden_vectors_spec_beat_ack_grant_result_and_tree() {
         s(&v, "boot_id"),
     )
     .unwrap();
-    assert_eq!(node.public_key().to_b64u(), s(&v, "node_pubkey_b64u"));
-    assert_eq!(node.public_key().key_id(), s(&v, "node_id"));
-    assert_eq!(primary.public_key().to_b64u(), s(&v, "primary_pubkey_b64u"));
-    assert_eq!(primary.public_key().key_id(), s(&v, "primary_key_id"));
+    assert_eq!(
+        (
+            node.public_key().to_b64u().as_str(),
+            node.public_key().key_id().as_str()
+        ),
+        (s(&v, "node_pubkey_b64u"), s(&v, "node_id"))
+    );
+    assert_eq!(
+        (
+            primary.public_key().to_b64u().as_str(),
+            primary.public_key().key_id().as_str()
+        ),
+        (s(&v, "primary_pubkey_b64u"), s(&v, "primary_key_id"))
+    );
 
     let spec_b = read_td("node-protocol-v1", "spec.json");
     assert_eq!(spec_sha256(&spec_b), s(&v, "spec_sha256"));
@@ -238,8 +236,13 @@ fn p6_golden_vectors_spec_beat_ack_grant_result_and_tree() {
         1_795_600_000_000,
         &beat_b,
     );
-    assert_eq!(sha256_hex(&beat_in), s(&v, "beat_signing_input_sha256"));
-    assert_eq!(node.sign_b64u(&beat_in), s(&v, "beat_sig"));
+    assert_eq!(
+        (
+            sha256_hex(&beat_in).as_str(),
+            node.sign_b64u(&beat_in).as_str()
+        ),
+        (s(&v, "beat_signing_input_sha256"), s(&v, "beat_sig"))
+    );
     let bh = signer
         .sign(
             Method::Post,
@@ -250,13 +253,8 @@ fn p6_golden_vectors_spec_beat_ack_grant_result_and_tree() {
         )
         .unwrap()
         .to_headers();
-    let checked = check_request(
-        "POST",
-        "/node/v1/heartbeat",
-        |k| bh.iter().find(|(n, _)| *n == k).map(|(_, x)| x.as_str()),
-        &beat_b,
-    )
-    .unwrap();
+    let checked =
+        check_request("POST", "/node/v1/heartbeat", |k| find_hdr(&bh, k), &beat_b).unwrap();
     checked.verify(&node.public_key()).unwrap();
     assert_eq!(
         checked.verify(&primary.public_key()).unwrap_err().refusal(),
@@ -336,7 +334,8 @@ fn p6_manifests_enroll_pin_refusals_and_reject_fixtures() {
         let st = u16::try_from(row["status"].as_u64().unwrap()).unwrap();
         let ref_ = Refusal::from_wire(st, s(row, "error")).unwrap();
         seen.insert(format!("{ref_:?}"));
-        let b = RefusalBody::new(ref_, row["server_time_ms"].as_u64().unwrap()).to_bytes();
+        let ts = row["server_time_ms"].as_u64().unwrap();
+        let b = RefusalBody::new(ref_, ts).to_bytes();
         assert_eq!(b, s(row, "body").as_bytes());
         let rq = RequestId {
             node_id: s(row, "node_id"),
@@ -344,14 +343,7 @@ fn p6_manifests_enroll_pin_refusals_and_reject_fixtures() {
             seq: row["seq"].as_u64().unwrap(),
         };
         assert_eq!(
-            sign_response(
-                &primary,
-                st,
-                rq,
-                row["server_time_ms"].as_u64().unwrap(),
-                &b
-            )
-            .sig,
+            sign_response(&primary, st, rq, ts, &b).sig,
             s(row, "primary_sig")
         );
         let _: Reaction = ref_.reaction();
@@ -371,23 +363,13 @@ fn p6_manifests_enroll_pin_refusals_and_reject_fixtures() {
     ] {
         let (m, t, hdrs, body) =
             parse_raw_req(&read_td("node-protocol-v1", &format!("reject/{name}")));
-        let err = check_request(
-            &m,
-            &t,
-            |k| {
-                hdrs.iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(k))
-                    .map(|(_, x)| x.as_str())
-            },
-            &body,
-        )
-        .expect_err(name);
+        let err = check_request(&m, &t, |k| find_hdr(&hdrs, k), &body).expect_err(name);
         assert_eq!(err.refusal(), Refusal::BadRequest, "{name}");
     }
 }
 
 fn verify_agent_context_pack(key: &SigningKey, node_id: &str) {
-    let pack = format!("sha256:{}", "c".repeat(64));
+    let pack = sha_dig("c");
     let mk_agent = |named: Option<&str>, carried: &str| Grant {
         v: 1,
         job_id: "agent-0123456789ab-k3x9q2ma".into(),
@@ -432,7 +414,7 @@ fn verify_agent_context_pack(key: &SigningKey, node_id: &str) {
             .1,
         good_a
     );
-    let wrong_d = format!("sha256:{}", "d".repeat(64));
+    let wrong_d = sha_dig("d");
     for bad in [mk_agent(Some(&pack), &wrong_d), mk_agent(None, &pack)] {
         assert_eq!(
             SignedGrant::sign(key, &bad.to_bytes())
@@ -448,7 +430,7 @@ fn grant_32kib_limit_env_urls_and_context_pack_contract() {
     const NODE: &str = "56475aa75463474c0285df5dbf2bcab73da651358839e9b77481b2eab107708c";
     let key = SigningKey::from_seed(&[7; 32]).unwrap();
     let other = SigningKey::from_seed(&[8; 32]).unwrap();
-
+    let dig_e = sha_dig("e");
     let mk_grant = || Grant {
         v: 1,
         job_id: "gate-0123456789ab-k3x9q2ma".into(),
@@ -474,9 +456,9 @@ fn grant_32kib_limit_env_urls_and_context_pack_contract() {
         }),
         artifact_urls: Some(vec![ArtifactUrl {
             role: ArtifactRole::DeltaBundle,
-            digest: format!("sha256:{}", "e".repeat(64)),
+            digest: dig_e.clone(),
             size: 128,
-            url: format!("/node/v1/artifacts/sha256:{}", "e".repeat(64)),
+            url: format!("/node/v1/artifacts/{dig_e}"),
         }]),
     };
 
@@ -541,12 +523,10 @@ fn grant_32kib_limit_env_urls_and_context_pack_contract() {
 }
 
 fn verify_cas_go_parity_and_heartbeat(da: &str) {
-    let dc = format!("sha256:{}", "c".repeat(64));
     let get = format!("/node/v1/cas/objects/{da}?job_id=job-0001&lease_epoch=12");
-    assert_eq!(CAS_HAVE_PATH, "/node/v1/cas/have");
     assert_eq!(
-        checkpoint_path("job-0001"),
-        "/node/v1/jobs/job-0001/checkpoint"
+        (CAS_HAVE_PATH, checkpoint_path("job-0001").as_str()),
+        ("/node/v1/cas/have", "/node/v1/jobs/job-0001/checkpoint")
     );
     assert_eq!(
         cas_object_path(da, "job-0001", 12, CasObjectKind::ChunkIndex),
@@ -556,8 +536,10 @@ fn verify_cas_go_parity_and_heartbeat(da: &str) {
         Verb::route(Method::Get, &get),
         Ok(Verb::CasObjectGet { .. })
     ));
-    assert!(Verb::route(Method::Get, &format!("{get}&kind=chunk_index")).is_err());
-    assert!(Verb::route(Method::Put, &get).is_err());
+    assert!(
+        Verb::route(Method::Get, &format!("{get}&kind=chunk_index")).is_err()
+            && Verb::route(Method::Put, &get).is_err()
+    );
     assert!(CasObjectQuery::parse_get(Some("lease_epoch=12&job_id=job-0001")).is_ok());
 
     let have_json = format!(r#"{{"job_id":"job-0001","lease_epoch":12,"digests":["{da}"]}}"#);
@@ -605,7 +587,7 @@ fn verify_cas_go_parity_and_heartbeat(da: &str) {
         lease_epoch: 1,
         turn_seq: 1,
         snapshot: da.into(),
-        tree_digest: dc,
+        tree_digest: sha_dig("c"),
         recorded_at_ms: 9,
         dedup: false,
         server_time_ms: 9,
@@ -619,7 +601,6 @@ fn verify_cas_go_parity_and_heartbeat(da: &str) {
 
 #[test]
 fn envelope_routes_cas_go_parity_and_heartbeat_extensions() {
-    // Strict base64url + prefix + clock skew + target grammar + SCB1 batch routes.
     let b64 = b64u(&[0xff; 32]);
     assert_eq!(unb64u(&b64, 32).unwrap(), vec![0xff; 32]);
     assert!(unb64u(&format!("{b64}="), 32).is_err() && unb64u("AB", 1).is_err());
@@ -661,11 +642,9 @@ fn envelope_routes_cas_go_parity_and_heartbeat_extensions() {
         .is_err()
     );
 
-    // Go #34 CAS wire parity.
-    let da = format!("sha256:{}", "a".repeat(64));
+    let da = sha_dig("a");
     verify_cas_go_parity_and_heartbeat(&da);
 
-    // Heartbeat power, upgrade, release, and ack features.
     let mut beat = Beat::parse(&read_td("node-protocol-v1", "heartbeat.req.json")).unwrap();
     beat.power = Some(PowerTelemetry {
         on_ac: false,
@@ -722,8 +701,7 @@ fn envelope_routes_cas_go_parity_and_heartbeat_extensions() {
 fn verify_e2e_v2_and_pkcs8() {
     let ev = json_td("spawn-e2e-v2", "vectors.json");
     let sk = SigningKey::from_seed(&seed32(&ev, "sender_ed25519_seed_hex")).unwrap();
-    let req_e = &ev["request_envelope"];
-    let req_hdr = s(&ev, "request_signing_input");
+    let (req_e, req_hdr) = (&ev["request_envelope"], s(&ev, "request_signing_input"));
     assert_eq!(sk.sign_b64u(req_hdr.as_bytes()), s(req_e, "sig"));
     let shared = unhex(s(&ev, "shared_secret_hex"), 64).unwrap();
     let salt = unb64u(s(req_e, "salt"), 32).unwrap();
@@ -754,8 +732,7 @@ fn verify_e2e_v2_and_pkcs8() {
 
     let pv = json_td("pkcs8-ed25519-v2", "vectors.json");
     let pk = SigningKey::from_seed(&seed32(&pv, "seed_hex")).unwrap();
-    let v2_ring = read_td("pkcs8-ed25519-v2", "key.v2-ring.der");
-    let pair = Ed25519KeyPair::from_pkcs8(&v2_ring).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(&read_td("pkcs8-ed25519-v2", "key.v2-ring.der")).unwrap();
     let msg = s(&pv, "message").as_bytes();
     assert_eq!(b64u(pair.sign(msg).as_ref()), s(&pv, "signature_b64u"));
     UnparsedPublicKey::new(&ED25519, &pk.public_key().0)
@@ -765,14 +742,15 @@ fn verify_e2e_v2_and_pkcs8() {
         .as_array()
         .unwrap()
     {
-        let raw = URL_SAFE_NO_PAD.decode(s(item, "der_b64u")).unwrap();
-        assert!(Ed25519KeyPair::from_pkcs8(&raw).is_err());
+        assert!(
+            Ed25519KeyPair::from_pkcs8(&URL_SAFE_NO_PAD.decode(s(item, "der_b64u")).unwrap())
+                .is_err()
+        );
     }
 }
 
 #[test]
 fn terminal_bridge_and_e2e_v2_pkcs8_contracts() {
-    // Terminal bridge JSON & binary frames + upgrade signature.
     let inv = BridgeFrame::Inventory(TerminalInventoryPush {
         seq: 1,
         terminals: vec![NodeTerminalSummary {

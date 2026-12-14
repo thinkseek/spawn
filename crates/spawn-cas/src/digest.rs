@@ -1,6 +1,4 @@
-//! Algorithm-prefixed content addresses: `sha256:<64 hex>`, lowercase.
-//! An unprefixed digest or any algorithm other than SHA-256 is refused
-//! everywhere (D6 Phase 0 freeze).
+//! Algorithm-prefixed content addresses (`sha256:<64 hex>`, lowercase).
 
 use std::fmt;
 use std::io::{self, Read};
@@ -21,14 +19,14 @@ impl Algo {
     /// Every supported algorithm, in directory order.
     pub const ALL: [Self; 1] = [Self::Sha256];
 
-    /// The prefix and the directory name under `objects/` and `chunk-index/`.
+    /// The prefix and directory name under `objects/` and `chunk-index/`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Sha256 => "sha256",
         }
     }
 
-    /// The algorithm of that exact (lowercase) name.
+    /// The algorithm of that exact lowercase name.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|algo| algo.name() == name)
     }
@@ -42,8 +40,8 @@ impl Algo {
 }
 
 impl fmt::Display for Algo {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.name())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -75,10 +73,11 @@ impl Hasher {
 
 /// Whether `text` is 64 lowercase hex digits.
 pub fn is_hex64(text: &str) -> bool {
-    text.len() == 64
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    text.len() == 64 && text.bytes().all(is_lower_hex)
+}
+
+pub(crate) fn is_lower_hex(byte: u8) -> bool {
+    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
 pub(crate) fn to_hex(bytes: &[u8]) -> String {
@@ -99,16 +98,14 @@ pub(crate) fn decode_hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-pub(crate) fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_hex_exact<const N: usize>(hex: &str) -> Option<[u8; N]> {
     let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
+    if bytes.len() != N * 2 {
         return None;
     }
-    let mut out = [0_u8; 32];
-    for (index, pair) in bytes.chunks_exact(2).enumerate() {
-        let high = decode_hex_nibble(pair[0])?;
-        let low = decode_hex_nibble(pair[1])?;
-        out[index] = (high << 4) | low;
+    let mut out = [0_u8; N];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        *slot = (decode_hex_nibble(pair[0])? << 4) | decode_hex_nibble(pair[1])?;
     }
     Some(out)
 }
@@ -121,7 +118,7 @@ pub struct Digest {
 }
 
 impl Digest {
-    /// Exactly `sha256:<64 hex>`, lowercase.
+    /// Parse `sha256:<64 hex>`, lowercase.
     pub fn parse(text: &str) -> Result<Self, CasError> {
         let bad = |reason| CasError::BadDigest {
             input: text.to_string(),
@@ -153,7 +150,7 @@ impl Digest {
 
     /// Raw 32 digest bytes.
     pub fn as_bytes(&self) -> [u8; 32] {
-        decode_hex_32(&self.hex).expect("Digest always stores 64 lowercase hex digits")
+        decode_hex_exact(&self.hex).expect("Digest always stores 64 lowercase hex digits")
     }
 
     /// The digest of `algo` and `hex` (64 lowercase hex digits).
@@ -183,14 +180,13 @@ impl Digest {
 }
 
 impl fmt::Display for Digest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}:{}", self.algo, self.hex)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.algo, self.hex)
     }
 }
 
 impl FromStr for Digest {
     type Err = CasError;
-
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Self::parse(text)
     }
@@ -204,8 +200,7 @@ impl serde::Serialize for Digest {
 
 impl<'de> serde::Deserialize<'de> for Digest {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Self::parse(&text).map_err(serde::de::Error::custom)
+        Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -244,15 +239,14 @@ fn feed_with_slice(
     loop {
         match reader.read(buffer) {
             Ok(0) => return Ok(()),
-            Ok(read) => hasher.update(&buffer[..read]),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
 }
 
-/// Proof that some bytes hashed to a digest ([`verify_reader`]): what
-/// [`crate::Store::publish`] needs to name an object.
+/// Proof that some bytes hashed to a digest ([`verify_reader`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified(Digest);
 
@@ -263,11 +257,7 @@ impl Verified {
     }
 }
 
-/// Hash everything `reader` yields and compare it with `want`:
-/// [`CasError::Mismatch`] when it differs.
-pub fn verify_reader(reader: &mut impl Read, want: &Digest) -> Result<Verified, CasError> {
-    let mut hasher = want.hasher();
-    feed(&mut hasher, reader)?;
+fn finish_verify(hasher: Hasher, want: &Digest) -> Result<Verified, CasError> {
     let got = hasher.finish_hex();
     if got == want.hex {
         Ok(Verified(want.clone()))
@@ -279,8 +269,14 @@ pub fn verify_reader(reader: &mut impl Read, want: &Digest) -> Result<Verified, 
     }
 }
 
-/// A byte slice paired with its verified SHA-256 [`Digest`],
-/// constructible only by hashing the slice.
+/// Hash everything `reader` yields and compare with `want`.
+pub fn verify_reader(reader: &mut impl Read, want: &Digest) -> Result<Verified, CasError> {
+    let mut hasher = want.hasher();
+    feed(&mut hasher, reader)?;
+    finish_verify(hasher, want)
+}
+
+/// A byte slice paired with its verified SHA-256 [`Digest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashedBytes<'a> {
     bytes: &'a [u8],
@@ -310,18 +306,9 @@ impl<'a> HashedBytes<'a> {
     }
 }
 
-/// Hash in-memory `bytes` directly without a 64 KiB scratch buffer and compare
-/// with `want`: [`CasError::Mismatch`] when it differs.
+/// Hash in-memory `bytes` directly and compare with `want`.
 pub fn verify_bytes(bytes: &[u8], want: &Digest) -> Result<Verified, CasError> {
     let mut hasher = want.hasher();
     hasher.update(bytes);
-    let got = hasher.finish_hex();
-    if got == want.hex {
-        Ok(Verified(want.clone()))
-    } else {
-        Err(CasError::Mismatch {
-            want: want.clone(),
-            got: format!("{}:{got}", want.algo),
-        })
-    }
+    finish_verify(hasher, want)
 }

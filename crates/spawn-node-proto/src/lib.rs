@@ -28,3 +28,7 @@ pub use spawn_core::node_proto::{
 
 pub use envelope::{Checked, Envelope, Method, NodeSigner, Verb, check_request};
 pub use keys::{PublicKey, SigningKey};
+
+pub(crate) fn ensure_body(ok: bool, field: &'static str) -> Result<(), Error> {
+    ok.then_some(()).ok_or(Error::Body(field))
+}

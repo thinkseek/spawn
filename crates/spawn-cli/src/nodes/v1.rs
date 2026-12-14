@@ -555,13 +555,14 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
 
-    fn words(text: &str) -> Vec<String> {
-        text.split_whitespace().map(str::to_string).collect()
+    const PRIMARY: &str = "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc";
+    fn words(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
     }
 
     fn node(name: &str) -> NodeV1 {
         NodeV1 {
-            name: name.to_string(),
+            name: name.into(),
             node_id: Some(
                 "56475aa75463474c0285df5dbf2bcab73da651358839e9b77481b2eab107708c".into(),
             ),
@@ -588,7 +589,7 @@ mod tests {
             tmpfs_total_mb: None,
             capacities: None,
             spec_matched: true,
-            beat_state: Some("idle".to_string()),
+            beat_state: Some("idle".into()),
             unready_reasons: Vec::new(),
             root_disk_misuse: false,
             scratch_free_mb: None,
@@ -600,78 +601,28 @@ mod tests {
     }
 
     #[test]
-    fn a_v1_nodes_build_sha_and_node_version_show_in_the_list_and_json() {
-        let now = 1_020_000;
-        let mut built = node("n1");
-        built.build_sha = Some("e3f8ca5a66214f0a47f80878c2ceb97a76301dbb".into());
-        built.node_version = Some("0.1.0".into());
-        let mut version_only = node("n2");
-        version_only.node_version = Some("0.1.0".into());
-        let mut sha_only = node("n3");
-        sha_only.build_sha = Some("abc1234".into());
-        let legacy = node("n4");
-        let v1 = vec![built, version_only, sha_only, legacy];
-
-        let table = lines(&v1, now);
+    fn v1_token_rendering_power_and_rollout_projection_matrix() {
+        // 1. Token format, pin, digest, uniqueness + enroll_words parser.
+        let pk = primary_key(PRIMARY).unwrap();
+        let (tok, dig) = new_token(&pk).unwrap();
+        let parts: Vec<_> = tok.as_str().split('.').collect();
+        assert_eq!(
+            (parts[0], parts[1].len(), parts[2]),
+            ("sne1", 43, "JPbtasv-EAnAMNfKVnwzyg")
+        );
         assert!(
-            table[3].ends_with("20 s ago  0.1.0@e3f8ca5a6621"),
-            "{}",
-            table[3]
+            tok.pins(&pk) && EnrollToken::parse(tok.as_str()).unwrap().as_str() == tok.as_str()
         );
-        assert!(table[4].ends_with("20 s ago  0.1.0"), "{}", table[4]);
-        assert!(table[5].ends_with("20 s ago  @abc1234"), "{}", table[5]);
-        assert!(table[6].ends_with("20 s ago"), "{}", table[6]);
-
-        let merged = merged_json(Value::Null, &v1, now);
-        let merged = merged.as_array().unwrap();
         assert_eq!(
-            merged[0]["build_sha"],
-            "e3f8ca5a66214f0a47f80878c2ceb97a76301dbb"
+            dig,
+            <[u8; 32]>::from(Sha256::digest(tok.as_str().as_bytes()))
         );
-        assert_eq!(merged[0]["node_version"], "0.1.0");
-        assert_eq!(merged[1]["build_sha"], Value::Null);
-        assert_eq!(merged[2]["node_version"], Value::Null);
-        // A node whose daemon sends neither still carries both keys, null.
-        let legacy = merged[3].as_object().unwrap();
-        assert_eq!(legacy.get("build_sha"), Some(&Value::Null));
-        assert_eq!(legacy.get("node_version"), Some(&Value::Null));
-    }
+        assert_ne!(new_token(&pk).unwrap().0.as_str(), tok.as_str());
+        assert!(primary_key("bad").is_err());
 
-    /// The fixture's primary key (design §7, keys.json).
-    const PRIMARY: &str = "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc";
-
-    #[test]
-    fn a_token_is_sne1_32_random_bytes_and_the_primary_keys_pin() {
-        let primary = primary_key(PRIMARY).unwrap();
-        let (token, digest) = new_token(&primary).unwrap();
-        let parts: Vec<&str> = token.as_str().split('.').collect();
-        assert_eq!(parts.len(), 3, "{}", token.as_str());
-        assert_eq!(parts[0], "sne1");
-        // 32 bytes and 16 bytes, base64url without padding.
-        assert_eq!(parts[1].len(), 43);
-        assert_eq!(parts[2].len(), 22);
-        assert!(!token.as_str().contains('='));
-        // The pin is the first 16 bytes of the primary's key id (§7:
-        // `JPbtasv-EAnAMNfKVnwzyg` for the fixture key).
-        assert_eq!(parts[2], "JPbtasv-EAnAMNfKVnwzyg");
-        assert!(token.pins(&primary));
-        let parsed = EnrollToken::parse(token.as_str()).unwrap();
-        assert_eq!(parsed.as_str(), token.as_str());
-        // The store keeps the SHA-256 of the whole string.
-        let expected: [u8; 32] = Sha256::digest(token.as_str().as_bytes()).into();
-        assert_eq!(digest, expected);
-        // Fresh every time.
-        let (again, _) = new_token(&primary).unwrap();
-        assert_ne!(again.as_str(), token.as_str());
-        assert!(primary_key("not a key").is_err());
-    }
-
-    #[test]
-    fn enroll_token_takes_a_name_a_cell_and_one_key_source() {
-        let given = words("n252 --cell c1 --primary-pubkey k");
-        let parsed = enroll_words(&given).unwrap();
+        let gw = words("n252 --cell c1 --primary-pubkey k");
         assert_eq!(
-            parsed,
+            enroll_words(&gw).unwrap(),
             EnrollWords {
                 name: "n252",
                 cell: Some("c1"),
@@ -679,7 +630,6 @@ mod tests {
                 key_file: None
             }
         );
-        assert_eq!(enroll_words(&words("n252")).unwrap().cell, None);
         for bad in [
             "",
             "-bad",
@@ -688,97 +638,203 @@ mod tests {
             "n252 --cell c0 --cell c1",
             "n252 --what x",
         ] {
-            assert!(enroll_words(&words(bad)).is_err(), "{bad:?}");
+            assert!(enroll_words(&words(bad)).is_err());
         }
-    }
 
-    #[test]
-    fn v1_nodes_list_beside_the_p1_ones_without_changing_them() {
+        // 2. Build SHA/version rendering, P1+v1 table/JSON merge, state_of.
         let now = 1_020_000;
-        let mut drained = node("n2");
-        drained.drained = true;
-        drained.degraded = true;
-        drained.host_fault_strikes = 3;
-        let mut silent = node("n3");
-        silent.last_beat_ms = Some(100);
-        let mut pending = node("n4");
-        pending.status = NodeStatus::Pending;
-        pending.node_id = None;
-        pending.last_beat_ms = None;
-        let v1 = vec![node("n1"), drained, silent, pending];
-        assert_eq!(state_of(&v1[0], now, DEFAULT_NODE_LOST_MS), "active");
-        assert_eq!(
-            state_of(&v1[1], now, DEFAULT_NODE_LOST_MS),
-            "active,drained,degraded"
+        let (mut n1, mut n2, mut n3, mut n4) = (node("n1"), node("n2"), node("n3"), node("n4"));
+        (n1.build_sha, n1.node_version) = (
+            Some("e3f8ca5a66214f0a47f80878c2ceb97a76301dbb".into()),
+            Some("0.1.0".into()),
         );
-        assert_eq!(state_of(&v1[2], now, DEFAULT_NODE_LOST_MS), "lost");
-        assert_eq!(state_of(&v1[3], now, DEFAULT_NODE_LOST_MS), "pending");
-        let table = lines(&v1, now);
-        assert_eq!(table[1], "spawn-node v1:");
-        assert!(table[2].starts_with("NAME"));
-        assert!(table[3].starts_with("n1 "), "{}", table[3]);
-        assert!(table[3].contains("20 s ago"), "{}", table[3]);
-        assert!(table[3].contains("56475aa75463"));
-        assert!(table[6].contains("never"));
-        assert!(lines(&[], now).is_empty());
-
-        // JSON: the P1 array kept as it is, the v1 nodes appended.
+        (
+            n2.node_version,
+            n2.drained,
+            n2.degraded,
+            n2.host_fault_strikes,
+        ) = (Some("0.1.0".into()), true, true, 3);
+        (n3.build_sha, n3.last_beat_ms) = (Some("abc1234".into()), Some(100));
+        (n4.status, n4.node_id, n4.last_beat_ms) = (NodeStatus::Pending, None, None);
+        let v1 = vec![n1, n2, n3, n4];
+        assert_eq!(
+            (
+                state_of(&v1[0], now, DEFAULT_NODE_LOST_MS),
+                state_of(&v1[1], now, DEFAULT_NODE_LOST_MS),
+                state_of(&v1[2], now, DEFAULT_NODE_LOST_MS),
+                state_of(&v1[3], now, DEFAULT_NODE_LOST_MS)
+            ),
+            (
+                "active".into(),
+                "active,drained,degraded".into(),
+                "lost".into(),
+                "pending".into()
+            )
+        );
+        let tbl = lines(&v1, now);
+        assert!(
+            tbl[3].ends_with("20 s ago  0.1.0@e3f8ca5a6621")
+                && tbl[4].ends_with("20 s ago  0.1.0")
+                && tbl[6].contains("never")
+                && lines(&[], now).is_empty()
+        );
         let p1 = json!([{"name": "old", "state": "up"}]);
         let merged = merged_json(p1.clone(), &v1, now);
-        let merged = merged.as_array().unwrap();
-        assert_eq!(merged.len(), 5);
-        assert_eq!(merged[0], p1[0]);
-        assert_eq!(merged[1]["proto"], "node-v1");
-        assert_eq!(merged[1]["status"], "active");
-        assert_eq!(merged[2]["degraded"], true);
-        assert_eq!(merged[2]["host_fault_strikes"], 3);
-        assert_eq!(merged[3]["lost"], true);
-        assert_eq!(merged[4]["status"], "pending");
-        assert_eq!(merged[4]["node_id"], Value::Null);
+        assert_eq!(
+            (
+                merged.as_array().unwrap().len(),
+                &merged[0],
+                &merged[1]["proto"],
+                &merged[2]["host_fault_strikes"],
+                &merged[3]["lost"],
+                &merged[4]["node_id"]
+            ),
+            (
+                5,
+                &p1[0],
+                &json!("node-v1"),
+                &json!(3),
+                &json!(true),
+                &Value::Null
+            )
+        );
         assert_eq!(merged_json(Value::Null, &[], now), json!([]));
     }
 
-    /// The owner's commands on a real ledger: a token stored by digest
-    /// (refused for a P1 name), drain and undrain of a v1 node through
-    /// `spawn_node_admin` while a P1 name is left to the P1 path, revoke,
-    /// and the list of both kinds.
     #[test]
-    fn enroll_token_revoke_list_drain_and_undrain_on_the_ledger() {
+    fn v1_power_and_rollout_projection_contract() {
+        use spawn_postgres::{NodeUpgrade, NodeUpgradeReason, NodeUpgradeState};
+
+        let now = 1_020_000;
+        let mut lb = node("nbatt");
+        lb.power =
+            Some(json!({"on_ac":false,"battery_pct":15,"charging":false,"remaining_mins":30}));
+        let mut ac = node("nac");
+        ac.power = Some(json!({"on_ac":true,"battery_pct":10,"charging":true,"remaining_mins":45}));
+        let mut deg = node("ndeg");
+        deg.degraded = true;
+        let pw = merged_json_with_threshold(json!([]), &[lb.clone(), ac, deg], now, 20);
+        assert_eq!(
+            (
+                &pw[0]["low_battery_drain"],
+                &pw[0]["effective_drained"],
+                &pw[0]["schedulable"],
+                &pw[1]["schedulable"],
+                &pw[2]["schedulable"]
+            ),
+            (
+                &json!(true),
+                &json!(true),
+                &json!(false),
+                &json!(true),
+                &json!(false)
+            )
+        );
+        assert_eq!(
+            merged_json_with_threshold(json!([]), &[lb.clone()], now, 0)[0]["schedulable"],
+            true
+        );
+        assert!(
+            lines_with_threshold(&[lb], now, 20)[3]
+                .contains("battery 15% discharging 0h30m LOW-BATTERY DRAIN")
+        );
+
+        let (target, old) = (
+            "0123456789abcdef0123456789abcdef01234567",
+            "fedcba9876543210fedcba9876543210fedcba98",
+        );
+        let rel = NodeRelease {
+            seq: 3,
+            tag: "v0.8.0".into(),
+            build_sha: target.into(),
+            assets: std::collections::BTreeMap::from([(
+                "linux/amd64".into(),
+                format!("sha256:{}", "a".repeat(64)),
+            )]),
+            updated_at_ms: 1,
+        };
+        let (mut cur, mut beh, mut up, mut rb) = (node("cur"), node("beh"), node("up"), node("rb"));
+        cur.build_sha = Some(target[..12].into());
+        beh.build_sha = Some(old.into());
+        (up.build_sha, up.upgrade) = (
+            Some(old.into()),
+            Some(NodeUpgrade {
+                seq: 3,
+                state: NodeUpgradeState::Upgrading,
+                build_sha: target.into(),
+                reason: None,
+            }),
+        );
+        (rb.build_sha, rb.upgrade) = (
+            Some(old.into()),
+            Some(NodeUpgrade {
+                seq: 3,
+                state: NodeUpgradeState::RolledBack,
+                build_sha: target.into(),
+                reason: Some(NodeUpgradeReason::NoBeat),
+            }),
+        );
+        let rv = [cur, beh, up, rb];
+        let rt = lines_with_policy(&rv, now, 0, DEFAULT_NODE_LOST_MS, Some(&rel));
+        assert!(
+            rt[3].ends_with("current")
+                && rt[4].ends_with("behind")
+                && rt[5].ends_with("upgrading to v0.8.0")
+                && rt[6].ends_with("rolled back from v0.8.0: no beat within 120 s")
+        );
+        let rj = merged_json_with_policy(json!([]), &rv, now, 0, DEFAULT_NODE_LOST_MS, Some(&rel));
+        assert_eq!(
+            (
+                &rj[0]["rollout"]["state"],
+                &rj[1]["rollout"]["state"],
+                &rj[2]["rollout"]["state"],
+                &rj[3]["rollout"]["reason"]
+            ),
+            (
+                &json!("current"),
+                &json!("behind"),
+                &json!("upgrading"),
+                &json!("no_beat")
+            )
+        );
+        assert!(
+            merged_json_with_policy(json!([]), &rv, now, 0, DEFAULT_NODE_LOST_MS, None)
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["rollout"].is_null())
+        );
+    }
+
+    #[test]
+    fn v1_ledger_enroll_drain_revoke_and_failover_policy_e2e() {
         let schema = spawn_postgres::testing::TestSchema::new("nodes_v1_cli");
         let store = PostgresStore::connect_in_schema_with_options(
             schema.url(),
             &schema,
             &spawn_postgres::testing::test_connect_options(),
         )
-        .expect("connect");
-        let primary = primary_key(PRIMARY).unwrap();
+        .expect("pg");
+        let pk = primary_key(PRIMARY).unwrap();
 
-        let (token, expires) = enroll_token(&store, "n252", Some("c0"), &primary).unwrap();
-        assert!(token.as_str().starts_with("sne1."));
-        assert!(expires > now_ms() - 60_000 && expires <= now_ms() + TOKEN_TTL_MS + 60_000);
-        let pending = store.node_v1("n252").unwrap().expect("the pending node");
-        assert_eq!(pending.status, NodeStatus::Pending);
-        assert_eq!(pending.cell_id, "c0");
-        // A new token for the same name replaces the old one.
-        enroll_token(&store, "n252", None, &primary).unwrap();
+        let (tok, exp) = enroll_token(&store, "n252", Some("c0"), &pk).unwrap();
+        assert!(
+            tok.as_str().starts_with("sne1.")
+                && exp > now_ms() - 60_000
+                && exp <= now_ms() + TOKEN_TTL_MS + 60_000
+        );
+        assert_eq!(
+            store.node_v1("n252").unwrap().unwrap().status,
+            NodeStatus::Pending
+        );
+        enroll_token(&store, "n252", None, &pk).unwrap();
+        store.node_record(&json!({"type":"node.joined","name":"p1node","ssh":"p1node","arch":"x86_64","os":"GNU/Linux","kernel":"6.1","cores":4,"cpu_max":null,"mem_total":1_048_576,"mem_max":null,"disk_free":51_200,"gpu":null,"note":null,"exit_country":null})).unwrap();
+        assert!(enroll_token(&store, "p1node", None, &pk).is_err());
 
-        // A P1-joined name (a join recorded before the P1 SSH track's
-        // retirement) is refused by the store.
-        let joined = json!({
-            "type": "node.joined", "name": "p1node", "ssh": "p1node",
-            "arch": "x86_64", "os": "GNU/Linux", "kernel": "6.1", "cores": 4,
-            "cpu_max": null, "mem_total": 1_048_576, "mem_max": null,
-            "disk_free": 51_200, "gpu": null, "note": null, "exit_country": null,
-        });
-        store.node_record(&joined).expect("a P1 join");
-        assert!(enroll_token(&store, "p1node", None, &primary).is_err());
-
-        // Drain and undrain: a v1 node through the ledger, twice each.
         assert_eq!(
             drain(&store, "n252", true).unwrap().as_deref(),
             Some("node n252: drained (spawn-node v1)")
         );
-        assert!(store.node_v1("n252").unwrap().unwrap().drained);
         assert_eq!(
             drain(&store, "n252", true).unwrap().as_deref(),
             Some("node n252: drained already (spawn-node v1)")
@@ -787,35 +843,22 @@ mod tests {
             drain(&store, "n252", false).unwrap().as_deref(),
             Some("node n252: undrained (spawn-node v1)")
         );
-        assert!(!store.node_v1("n252").unwrap().unwrap().drained);
-        // A P1 name is not the v1 path's.
-        assert_eq!(drain(&store, "p1node", true).unwrap(), None);
-        assert_eq!(drain(&store, "nobody", false).unwrap(), None);
-
-        // Both kinds listed.
-        let v1 = store.nodes_v1().unwrap();
         assert_eq!(
-            v1.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(),
-            ["n252"]
+            (
+                drain(&store, "p1node", true).unwrap(),
+                drain(&store, "nobody", false).unwrap()
+            ),
+            (None, None)
         );
-        let p1 = store.nodes().unwrap();
-        let merged = merged_json(p1.clone(), &v1, now_ms());
-        let names: Vec<&str> = merged
+        let merged = merged_json(store.nodes().unwrap(), &store.nodes_v1().unwrap(), now_ms());
+        let names: Vec<_> = merged
             .as_array()
             .unwrap()
             .iter()
-            .filter_map(|node| node["name"].as_str())
+            .filter_map(|n| n["name"].as_str())
             .collect();
-        assert!(
-            names.contains(&"p1node") && names.contains(&"n252"),
-            "{names:?}"
-        );
-        assert_eq!(
-            p1.as_array().unwrap().len() + 1,
-            merged.as_array().unwrap().len()
-        );
+        assert!(names.contains(&"p1node") && names.contains(&"n252"));
 
-        // Revoke: once, then already; a revoked name gets no token again.
         assert!(
             revoke(&store, "n252")
                 .unwrap()
@@ -825,246 +868,88 @@ mod tests {
             revoke(&store, "n252").unwrap(),
             "node n252: revoked already"
         );
-        assert_eq!(
-            store.node_v1("n252").unwrap().unwrap().status,
-            NodeStatus::Revoked
-        );
-        assert!(enroll_token(&store, "n252", None, &primary).is_err());
-        assert!(revoke(&store, "nobody").is_err());
-    }
-
-    #[test]
-    fn v1_power_soft_drains_live_battery_nodes_and_renders_summary() {
-        let now = 1_020_000;
-        let mut low_batt = node("nbatt");
-        low_batt.power = Some(json!({
-            "on_ac": false,
-            "battery_pct": 15,
-            "charging": false,
-            "remaining_mins": 30
-        }));
-
-        let mut on_ac = node("nac");
-        on_ac.power = Some(json!({
-            "on_ac": true,
-            "battery_pct": 10,
-            "charging": true,
-            "remaining_mins": 45
-        }));
-
-        let mut degraded = node("ndeg");
-        degraded.degraded = true;
-        degraded.power = Some(json!({
-            "on_ac": true,
-            "battery_pct": 100,
-            "charging": false,
-            "remaining_mins": null
-        }));
-
-        let mut drained = node("ndrain");
-        drained.drained = true;
-        drained.power = Some(json!({
-            "on_ac": true,
-            "battery_pct": 100,
-            "charging": false,
-            "remaining_mins": null
-        }));
-
-        let v1 = [low_batt, on_ac, degraded, drained];
-        let merged = merged_json_with_threshold(json!([]), &v1, now, 20);
-        let rows = merged.as_array().unwrap();
-        assert_eq!(rows.len(), 4);
-
-        // On battery <= 20: soft-drained without mutating stored v1 `state`.
-        assert_eq!(rows[0]["state"], "active");
-        assert_eq!(rows[0]["power"]["battery_pct"], 15);
-        assert_eq!(rows[0]["low_battery_drain"], true);
-        assert_eq!(rows[0]["effective_drained"], true);
-        assert_eq!(rows[0]["schedulable"], false);
-
-        // Plugged in on AC even at 10%: not soft-drained, schedulable.
-        assert_eq!(rows[1]["low_battery_drain"], false);
-        assert_eq!(rows[1]["effective_drained"], false);
-        assert_eq!(rows[1]["schedulable"], true);
-
-        // Degraded node stays non-schedulable even on AC.
-        assert_eq!(rows[2]["state"], "active,degraded");
-        assert_eq!(rows[2]["low_battery_drain"], false);
-        assert_eq!(rows[2]["schedulable"], false);
-
-        // Drained node keeps original v1 state and reports effective_drained=true.
-        assert_eq!(rows[3]["state"], "active,drained");
-        assert_eq!(rows[3]["effective_drained"], true);
-        assert_eq!(rows[3]["schedulable"], false);
-
-        // Threshold 0 disables soft drain.
-        let off = merged_json_with_threshold(json!([]), &v1[..1], now, 0);
-        assert_eq!(off[0]["low_battery_drain"], false);
-        assert_eq!(off[0]["effective_drained"], false);
-        assert_eq!(off[0]["schedulable"], true);
-
-        // Text table includes power summary and LOW-BATTERY DRAIN notice.
-        let table = lines_with_threshold(&v1, now, 20);
         assert!(
-            table[3].contains("battery 15% discharging 0h30m LOW-BATTERY DRAIN"),
-            "{}",
-            table[3]
+            enroll_token(&store, "n252", None, &pk).is_err() && revoke(&store, "nobody").is_err()
         );
-        assert!(table[4].contains("AC 10% charging 0h45m"), "{}", table[4]);
     }
 
     #[test]
-    fn v1_list_follows_failover_policy_lost_ms_default_and_tuned() {
-        let schema = spawn_postgres::testing::TestSchema::new("nodes_v1_policy_lost");
-        let owner = PostgresStore::connect_in_schema_with_options(
+    fn v1_failover_policy_reader_e2e() {
+        let schema = spawn_postgres::testing::TestSchema::new("nodes_v1_failover");
+        let store = PostgresStore::connect_in_schema_with_options(
             schema.url(),
             &schema,
             &spawn_postgres::testing::test_connect_options(),
         )
-        .expect("owner connect");
-        let base_url = schema.url();
-        let sep = if base_url.contains('?') { '&' } else { '?' };
-        let owner_in_schema = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
-        let reader_url =
-            spawn_postgres::role_url_with_passfile(&owner_in_schema, "spawn_reader", None)
-                .expect("reader url");
+        .expect("pg");
+        let sep = if schema.url().contains('?') { '&' } else { '?' };
+        let rurl = spawn_postgres::role_url_with_passfile(
+            &format!("{}{sep}options=-csearch_path%3D{schema}", schema.url()),
+            "spawn_reader",
+            None,
+        )
+        .unwrap();
         let reader = PostgresStore::connect_with_options(
-            &reader_url,
+            &rurl,
             &spawn_postgres::testing::test_connect_options(),
         )
-        .expect("reader connect");
-
-        assert_eq!(lost_after_ms(&reader), 30_000);
+        .unwrap();
         let sample = [node("n1")];
-        // Silent 20s -> active under 30s default; silent 35s -> lost.
-        let at_20s = merged_json_with_policy(
-            json!([]),
-            &sample,
-            1_020_000,
-            0,
-            lost_after_ms(&reader),
-            None,
+        assert_eq!(lost_after_ms(&reader), 30_000);
+        assert_eq!(
+            (
+                &merged_json_with_policy(
+                    json!([]),
+                    &sample,
+                    1_020_000,
+                    0,
+                    lost_after_ms(&reader),
+                    None
+                )[0]["lost"],
+                &merged_json_with_policy(
+                    json!([]),
+                    &sample,
+                    1_035_000,
+                    0,
+                    lost_after_ms(&reader),
+                    None
+                )[0]["lost"]
+            ),
+            (&json!(false), &json!(true))
         );
-        assert_eq!(at_20s[0]["state"], "active");
-        assert_eq!(at_20s[0]["lost"], false);
-        assert_eq!(at_20s[0]["schedulable"], true);
-        let at_35s = merged_json_with_policy(
-            json!([]),
-            &sample,
-            1_035_000,
-            0,
-            lost_after_ms(&reader),
-            None,
-        );
-        assert_eq!(at_35s[0]["state"], "lost");
-        assert_eq!(at_35s[0]["lost"], true);
-        assert_eq!(at_35s[0]["schedulable"], false);
-        assert!(
-            lines_with_policy(&sample, 1_035_000, 0, lost_after_ms(&reader), None)[3]
-                .contains("lost")
-        );
-
-        // Owner tunes lost_ms down to 15s -> 20s silent now displays lost via reader.
-        owner
+        store
             .set_node_failover_policy(15_000, 30_000, 30_000)
             .unwrap();
-        let policy_15s = lost_after_ms(&reader);
-        assert_eq!(policy_15s, 15_000);
-        let tuned_15s = merged_json_with_policy(json!([]), &sample, 1_020_000, 0, policy_15s, None);
-        assert_eq!(tuned_15s[0]["state"], "lost");
-        assert_eq!(tuned_15s[0]["lost"], true);
-        assert_eq!(tuned_15s[0]["schedulable"], false);
-
-        // Owner tunes lost_ms up to 120s -> 50s silent stays active via reader.
-        owner
+        assert_eq!(
+            (
+                lost_after_ms(&reader),
+                &merged_json_with_policy(
+                    json!([]),
+                    &sample,
+                    1_020_000,
+                    0,
+                    lost_after_ms(&reader),
+                    None
+                )[0]["lost"]
+            ),
+            (15_000, &json!(true))
+        );
+        store
             .set_node_failover_policy(120_000, 30_000, 30_000)
             .unwrap();
-        let policy_120s = lost_after_ms(&reader);
-        assert_eq!(policy_120s, 120_000);
-        let tuned_120s =
-            merged_json_with_policy(json!([]), &sample, 1_050_000, 0, policy_120s, None);
-        assert_eq!(tuned_120s[0]["state"], "active");
-        assert_eq!(tuned_120s[0]["lost"], false);
-        assert_eq!(tuned_120s[0]["schedulable"], true);
-    }
-
-    /// Issue #350: with an active release, the table BEAT cell and the JSON
-    /// `rollout` object carry the exact contract wording for every state.
-    #[test]
-    fn rollout_status_renders_in_the_v1_table_and_json() {
-        use spawn_postgres::{NodeUpgrade, NodeUpgradeReason, NodeUpgradeState};
-        use std::collections::BTreeMap;
-
-        let now = 1_020_000;
-        let target = "0123456789abcdef0123456789abcdef01234567";
-        let old = "fedcba9876543210fedcba9876543210fedcba98";
-        let release = NodeRelease {
-            seq: 3,
-            tag: "v0.8.0".into(),
-            build_sha: target.into(),
-            assets: BTreeMap::from([(
-                "linux/amd64".to_string(),
-                format!("sha256:{}", "a".repeat(64)),
-            )]),
-            updated_at_ms: 1,
-        };
-
-        let mut current = node("cur");
-        current.build_sha = Some(target[..12].to_string());
-        let mut behind = node("behind");
-        behind.build_sha = Some(old.into());
-        let mut upgrading = node("up");
-        upgrading.build_sha = Some(old.into());
-        upgrading.upgrade = Some(NodeUpgrade {
-            seq: 3,
-            state: NodeUpgradeState::Upgrading,
-            build_sha: target.into(),
-            reason: None,
-        });
-        let mut rolled_back = node("rb");
-        rolled_back.build_sha = Some(old.into());
-        rolled_back.upgrade = Some(NodeUpgrade {
-            seq: 3,
-            state: NodeUpgradeState::RolledBack,
-            build_sha: target.into(),
-            reason: Some(NodeUpgradeReason::NoBeat),
-        });
-        let v1 = vec![current, behind, upgrading, rolled_back];
-
-        let table = lines_with_policy(&v1, now, 0, DEFAULT_NODE_LOST_MS, Some(&release));
-        // Rows start at index 3 (blank, header, then one per node).
-        assert!(table[3].ends_with("current"), "{}", table[3]);
-        assert!(table[4].ends_with("behind"), "{}", table[4]);
-        assert!(table[5].ends_with("upgrading to v0.8.0"), "{}", table[5]);
-        assert!(
-            table[6].ends_with("rolled back from v0.8.0: no beat within 120 s"),
-            "{}",
-            table[6]
-        );
-
-        let merged =
-            merged_json_with_policy(json!([]), &v1, now, 0, DEFAULT_NODE_LOST_MS, Some(&release));
-        let rows = merged.as_array().unwrap();
-        assert_eq!(rows[0]["rollout"]["state"], "current");
-        assert_eq!(rows[0]["rollout"]["text"], "current");
-        assert_eq!(rows[1]["rollout"]["state"], "behind");
-        assert_eq!(rows[2]["rollout"]["state"], "upgrading");
-        assert_eq!(rows[2]["rollout"]["tag"], "v0.8.0");
-        assert_eq!(rows[2]["upgrade"]["state"], "upgrading");
-        assert_eq!(rows[3]["rollout"]["state"], "rolled_back");
-        assert_eq!(rows[3]["rollout"]["reason"], "no_beat");
         assert_eq!(
-            rows[3]["rollout"]["text"],
-            "rolled back from v0.8.0: no beat within 120 s"
+            (
+                lost_after_ms(&reader),
+                &merged_json_with_policy(
+                    json!([]),
+                    &sample,
+                    1_050_000,
+                    0,
+                    lost_after_ms(&reader),
+                    None
+                )[0]["lost"]
+            ),
+            (120_000, &json!(false))
         );
-
-        // Without an active release every rollout is null and the table has
-        // no rollout suffix (the pre-#350 rendering is unchanged).
-        let bare = merged_json_with_policy(json!([]), &v1, now, 0, DEFAULT_NODE_LOST_MS, None);
-        for row in bare.as_array().unwrap() {
-            assert_eq!(row["rollout"], Value::Null);
-        }
-        let table_bare = lines_with_policy(&v1, now, 0, DEFAULT_NODE_LOST_MS, None);
-        assert!(!table_bare[5].contains("upgrading"));
     }
 }

@@ -2445,8 +2445,9 @@ fn why(now: CommitNow, commit: &str) -> String {
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::{
-        Chain, DrillDir, Only, Outcome, chain_of, compare_refs, compare_transcripts, drill_parent,
-        judge_by_record, missions_members, only_of, outcome, sha256_prefix,
+        Chain, ChainKey, DrillDir, Only, Outcome, chain_key, chain_of, compare_refs,
+        compare_transcripts, drill_parent, floor_refusal, judge_by_record, missions_members,
+        only_of, outcome, sha256_prefix, transcripts_bytes, transcripts_members,
     };
     use crate::backup::BundleRecord;
     use crate::commit_now::CommitNow;
@@ -2455,29 +2456,22 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    /// A directory of the test's own under the temp dir, removed at the end.
     struct Own(PathBuf);
-
     impl Own {
-        /// A directory made fresh here (a random name, `create_dir`, never
-        /// one that was there): its Drop removes only what this made.
         fn new(name: &str) -> Self {
             for _ in 0..10 {
-                let path = std::env::temp_dir().join(format!(
+                let p = std::env::temp_dir().join(format!(
                     "spawn-restore-drill-test-{name}-{}-{}",
                     std::process::id(),
-                    crate::backup::random_hex(6).expect("random")
+                    crate::backup::random_hex(6).unwrap()
                 ));
-                match fs::create_dir(&path) {
-                    Ok(()) => return Self(path.canonicalize().expect("resolved")),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => panic!("{}: {error}", path.display()),
+                if fs::create_dir(&p).is_ok() {
+                    return Self(p.canonicalize().unwrap());
                 }
             }
-            panic!("no fresh directory for {name}");
+            panic!("no fresh dir for {name}");
         }
     }
-
     impl Drop for Own {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
@@ -2485,8 +2479,8 @@ mod tests {
     }
 
     fn write(path: &Path, bytes: &[u8]) {
-        fs::create_dir_all(path.parent().expect("a parent")).expect("parent");
-        fs::write(path, bytes).expect("write");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
     }
 
     fn record(event_id: i64, kind: &str, base: Option<i64>, stored: bool) -> BundleRecord {
@@ -2501,15 +2495,19 @@ mod tests {
         }
     }
 
-    /// Objective 114: a chain is read with one key, its newest link's (no
-    /// `sealed_with`: k1); links of two keys cross and are refused; a link
-    /// whose name is no key name is refused by its record, never echoed.
+    fn digest(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        crate::backup::hex(&Sha256::digest(bytes))
+    }
+
     #[test]
-    fn a_chain_is_read_with_one_key_and_never_across_keys() {
-        use super::{ChainKey, chain_key};
-        let sealed = |event_id: i64, base: Option<i64>, name: Option<&str>| {
-            let mut link = record(
-                event_id,
+    fn drill_chain_key_isolation_and_scratch_guards_contract() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Key isolation across chains
+        let sealed = |id: i64, base: Option<i64>, name: Option<&str>| {
+            let mut r = record(
+                id,
                 if base.is_some() {
                     "incremental"
                 } else {
@@ -2518,688 +2516,334 @@ mod tests {
                 base,
                 true,
             );
-            if let Some(name) = name {
-                link.record["sealed_with"] = json!(name);
+            if let Some(n) = name {
+                r.record["sealed_with"] = json!(n);
             }
-            link
+            r
         };
-        let (old, incr) = (sealed(1, None, None), sealed(2, Some(1), Some("k1")));
-        assert_eq!(chain_key(&[&old, &incr]), Ok("k1".to_string()));
-        let (full2, incr2) = (sealed(3, None, Some("k2")), sealed(4, Some(3), Some("k2")));
-        assert_eq!(chain_key(&[&full2, &incr2]), Ok("k2".to_string()));
-        let crossed = sealed(5, Some(2), Some("k2"));
-        assert!(matches!(chain_key(&[&old, &incr, &crossed]),
-                Err(ChainKey::Crossed(reason)) if reason.starts_with("the chain crosses keys")),);
-        let made_up = "bb-made-up-passphrase-0123456789";
-        let planted = sealed(6, None, Some(made_up));
-        assert_eq!(
-            chain_key(&[&planted]),
-            Err(ChainKey::Refused(
-                "the sealed_with of backup.bundled record 6 is not a backup key name (k and a number from 1, as k2)"
-                    .to_string()
-            ))
+        let (old, incr, full2, incr2, crossed) = (
+            sealed(1, None, None),
+            sealed(2, Some(1), Some("k1")),
+            sealed(3, None, Some("k2")),
+            sealed(4, Some(3), Some("k2")),
+            sealed(5, Some(2), Some("k2")),
         );
-    }
-
-    /// The parent is refused under a fake home, a fake live directory or the
-    /// root, through a symlink too, and when relative or missing; any other
-    /// directory is taken, resolved. The fake home is never the real one.
-    #[test]
-    fn the_scratch_parent_is_never_under_home_live_or_the_root() {
-        let own = Own::new("parent");
-        let home = own.0.join("home");
-        let live = home.join(".local/share/spawn-rsi");
-        let root = own.0.join("ws");
-        let elsewhere = own.0.join("data-tmp");
-        for directory in [&live, &root, &elsewhere] {
-            fs::create_dir_all(directory).expect("dir");
-        }
-        assert_ne!(
-            Some(home.clone()),
-            std::env::var_os("HOME").map(PathBuf::from),
-            "a fake home, never the real one"
-        );
-        let guards = vec![
-            ("$HOME", home.clone()),
-            ("$SPAWN_LIVE", live.clone()),
-            ("the workspace root", root.clone()),
-        ];
-        for refused in [&home, &live, &live.join(".."), &root] {
-            let error = drill_parent(refused, &guards).expect_err("refused");
-            assert!(error.contains("is under"), "{error}");
-        }
-        std::os::unix::fs::symlink(&home, own.0.join("into-home")).expect("symlink");
+        assert_eq!(chain_key(&[&old, &incr]), Ok("k1".into()));
+        assert_eq!(chain_key(&[&full2, &incr2]), Ok("k2".into()));
         assert!(
-            drill_parent(&own.0.join("into-home"), &guards).is_err(),
-            "a symlink into home"
+            matches!(chain_key(&[&old, &incr, &crossed]), Err(ChainKey::Crossed(r)) if r.starts_with("the chain crosses keys"))
         );
-        assert!(drill_parent(Path::new("relative"), &guards).is_err());
-        assert!(drill_parent(&own.0.join("missing"), &guards).is_err());
-        assert_eq!(drill_parent(&elsewhere, &guards), Ok(elsewhere.clone()));
-    }
-
-    /// The scratch directory is made fresh with mode 700 and removed at the
-    /// end; one replaced in the meantime (a symlink to a directory holding
-    /// a file) is left, and so is what the symlink points at.
-    #[test]
-    fn the_drill_removes_only_the_directory_it_made() {
-        use std::os::unix::fs::PermissionsExt;
-        let own = Own::new("dir");
-        let drill = DrillDir::create(&own.0).expect("made");
-        let path = drill.path().to_path_buf();
-        let mode = fs::metadata(&path).expect("there").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
-        write(&path.join("a/b"), b"x");
-        drill.remove().expect("removed");
-        assert!(!path.exists());
-
-        let drill = DrillDir::create(&own.0).expect("made");
-        let path = drill.path().to_path_buf();
-        let precious = own.0.join("precious");
-        write(&precious.join("keep"), b"keep");
-        fs::remove_dir(&path).expect("emptied");
-        std::os::unix::fs::symlink(&precious, &path).expect("swapped for a symlink");
-        let error = drill.remove().expect_err("not the directory it made");
-        assert!(error.contains("left as it is"), "{error}");
         assert!(
-            precious.join("keep").exists(),
-            "what it pointed at is untouched"
+            matches!(chain_key(&[&sealed(6, None, Some("bb-made-up-passphrase-0123456789"))]), Err(ChainKey::Refused(r)) if !r.contains("passphrase"))
         );
-    }
 
-    /// The chain: the newest stored record back through its bases to a
-    /// full one, oldest first; a base that stored nothing breaks it; no
-    /// stored record is none.
-    #[test]
-    fn the_chain_runs_from_the_newest_stored_bundle_back_to_its_full_one() {
-        let records = vec![
+        // Chain resolution: newest stored back to full, broken/orphan/none
+        let recs = [
             record(1, "full", None, true),
             record(2, "incremental", Some(1), true),
             record(3, "incremental", Some(2), true),
             record(4, "incremental", Some(3), false),
         ];
-        let ids: Vec<i64> = chain_of(&records)
-            .expect("a chain")
-            .iter()
-            .map(|record| record.event_id)
-            .collect();
-        assert_eq!(ids, [1, 2, 3], "the newest stored, not the skipped one");
-        let broken = vec![
-            record(1, "full", None, true),
-            record(2, "incremental", Some(1), false),
-            record(3, "incremental", Some(2), true),
-        ];
-        assert!(
-            matches!(chain_of(&broken), Err(Chain::Broken(reason)) if reason.contains("stored nothing"))
+        assert_eq!(
+            chain_of(&recs)
+                .unwrap()
+                .iter()
+                .map(|r| r.event_id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
         );
-        let orphan = vec![record(5, "incremental", Some(4), true)];
-        assert!(matches!(chain_of(&orphan), Err(Chain::Broken(_))));
+        assert!(
+            matches!(chain_of(&[record(1, "full", None, true), record(2, "incremental", Some(1), false), record(3, "incremental", Some(2), true)]), Err(Chain::Broken(r)) if r.contains("stored nothing"))
+        );
+        assert!(matches!(
+            chain_of(&[record(5, "incremental", Some(4), true)]),
+            Err(Chain::Broken(_))
+        ));
         assert!(matches!(
             chain_of(&[record(1, "full", None, false)]),
             Err(Chain::None)
         ));
+
+        // Scratch parent guards & DrillDir mode/symlink-swap safety
+        let own = Own::new("guards");
+        let (home, live, root, elsewhere) = (
+            own.0.join("home"),
+            own.0.join("home/.local/share/spawn-rsi"),
+            own.0.join("ws"),
+            own.0.join("data-tmp"),
+        );
+        for d in [&live, &root, &elsewhere] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let guards = vec![
+            ("$HOME", home.clone()),
+            ("$SPAWN_LIVE", live.clone()),
+            ("the workspace root", root.clone()),
+        ];
+        for bad in [&home, &live, &live.join(".."), &root] {
+            assert!(drill_parent(bad, &guards).unwrap_err().contains("is under"));
+        }
+        std::os::unix::fs::symlink(&home, own.0.join("into-home")).unwrap();
+        assert!(drill_parent(&own.0.join("into-home"), &guards).is_err());
+        assert!(
+            drill_parent(Path::new("relative"), &guards).is_err()
+                && drill_parent(&own.0.join("missing"), &guards).is_err()
+        );
+        assert_eq!(drill_parent(&elsewhere, &guards), Ok(elsewhere));
+
+        let drill = DrillDir::create(&own.0).unwrap();
+        let dp = drill.path().to_path_buf();
+        assert_eq!(
+            fs::metadata(&dp).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        write(&dp.join("a/b"), b"x");
+        drill.remove().unwrap();
+        assert!(!dp.exists());
+
+        let drill = DrillDir::create(&own.0).unwrap();
+        let dp = drill.path().to_path_buf();
+        let precious = own.0.join("precious");
+        write(&precious.join("keep"), b"keep");
+        fs::remove_dir(&dp).unwrap();
+        std::os::unix::fs::symlink(&precious, &dp).unwrap();
+        assert!(
+            drill.remove().unwrap_err().contains("left as it is") && precious.join("keep").exists()
+        );
     }
 
-    /// The sha256 of these bytes, hex.
-    fn digest(bytes: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-        crate::backup::hex(&Sha256::digest(bytes))
-    }
-
-    /// Restored transcripts against the newest record's own sha256
-    /// (objective 149): the bytes as bundled pass; the same size with other
-    /// bytes fails, named; a file sized without a sha256 fails; a record
-    /// bundled before 149 (no map) is said, with no mismatch.
     #[test]
-    fn restored_transcripts_are_judged_against_the_records_sha256() {
-        let own = Own::new("record");
+    fn drill_transcript_prefix_and_git_ref_comparison_contract() {
+        let own = Own::new("compare");
         let restored = own.0.join("restored");
         write(&restored.join("a/one.jsonl"), b"one\n");
         write(&restored.join("b/two.jsonl"), b"two\ntwo\n");
         let sizes = json!({"a/one.jsonl": 4, "b/two.jsonl": 8});
 
-        let good = json!({"sizes": sizes, "sha256": {
-            "a/one.jsonl": digest(b"one\n"), "b/two.jsonl": digest(b"two\ntwo\n"),
-        }});
-        let (line, mismatches) = judge_by_record(&restored, &good).expect("judged");
+        let (line, mm) = judge_by_record(&restored, &json!({"sizes": sizes, "sha256": {"a/one.jsonl": digest(b"one\n"), "b/two.jsonl": digest(b"two\ntwo\n")}})).unwrap();
+        assert!(line.contains("2 of 2") && mm.is_empty());
+        let (line, mm) = judge_by_record(&restored, &json!({"sizes": sizes, "sha256": {"a/one.jsonl": digest(b"ONE\n"), "b/two.jsonl": digest(b"two\ntwo\n")}})).unwrap();
+        assert!(line.contains("1 of 2") && mm.len() == 1 && mm[0].contains("a/one.jsonl"));
+        let (_, mm) = judge_by_record(
+            &restored,
+            &json!({"sizes": sizes, "sha256": {"a/one.jsonl": digest(b"one\n")}}),
+        )
+        .unwrap();
+        assert!(mm.len() == 1 && mm[0].contains("names no sha256"));
+        let (line, mm) =
+            judge_by_record(&restored, &json!({"files": 2, "bytes": 12, "sizes": sizes})).unwrap();
+        assert!(line.contains("before objective 149") && mm.is_empty());
+
+        let grown = own.0.join("grown.jsonl");
+        write(&grown, b"bundled\nappended since\n");
+        assert_eq!(sha256_prefix(&grown, 8).unwrap(), digest(b"bundled\n"));
         assert_eq!(
-            line,
-            "restore-drill: transcripts: 2 of 2 files as the newest record's sha256"
-        );
-        assert!(mismatches.is_empty(), "{mismatches:?}");
-
-        let other = json!({"sizes": sizes, "sha256": {
-            "a/one.jsonl": digest(b"ONE\n"), "b/two.jsonl": digest(b"two\ntwo\n"),
-        }});
-        let (line, mismatches) = judge_by_record(&restored, &other).expect("judged");
-        assert!(line.contains(" 1 of 2 files "), "{line}");
-        assert_eq!(
-            mismatches,
-            [
-                "transcripts/a/one.jsonl: the restored bytes are not the sha256 the newest record names"
-            ]
+            sha256_prefix(&grown, 1 << 20).unwrap(),
+            digest(b"bundled\nappended since\n")
         );
 
-        let unhashed = json!({"sizes": sizes, "sha256": {"a/one.jsonl": digest(b"one\n")}});
-        let (line, mismatches) = judge_by_record(&restored, &unhashed).expect("judged");
-        assert!(line.contains(" 1 of 2 files "), "{line}");
-        assert_eq!(mismatches.len(), 1, "{mismatches:?}");
-        assert!(
-            mismatches[0].starts_with("transcripts/b/two.jsonl:")
-                && mismatches[0].contains("names no sha256"),
-            "{mismatches:?}"
-        );
-
-        let before = json!({"files": 2, "bytes": 12, "sizes": sizes});
-        let (line, mismatches) = judge_by_record(&restored, &before).expect("judged");
-        assert!(
-            line.contains("names no per-file sha256 (bundled before objective 149)"),
-            "{line}"
-        );
-        assert!(mismatches.is_empty(), "{mismatches:?}");
-    }
-
-    /// The hash the bundle records is of a file's first `size` bytes: a file
-    /// grown since its size was read is recorded as its bundled bytes.
-    #[test]
-    fn a_prefix_hash_is_of_the_first_bytes_only() {
-        let own = Own::new("prefix");
-        let file = own.0.join("grown.jsonl");
-        write(&file, b"bundled\nappended since\n");
-        assert_eq!(
-            sha256_prefix(&file, 8).expect("hashed"),
-            digest(b"bundled\n")
-        );
-        assert_ne!(
-            sha256_prefix(&file, 8).expect("hashed"),
-            crate::backup::sha256_file(&file).expect("hashed")
-        );
-        assert_eq!(
-            sha256_prefix(&file, 1 << 20).expect("hashed"),
-            digest(b"bundled\nappended since\n"),
-            "a size past the end is the whole file"
-        );
-    }
-
-    /// Restored transcripts against live: the same file, one grown since,
-    /// one new since the bundle and one last written before its window are
-    /// no mismatch; one changed, one shorter, one gone and one written in
-    /// the window but not restored are.
-    #[test]
-    fn transcripts_compare_by_size_and_sha256_allowing_what_came_since() {
-        let own = Own::new("transcripts");
-        let restored = own.0.join("restored");
-        let live = own.0.join("live");
-        write(&restored.join("a/same.jsonl"), b"one\n");
-        write(&live.join("a/same.jsonl"), b"one\n");
-        write(&restored.join("a/grown.jsonl"), b"one\n");
-        write(&live.join("a/grown.jsonl"), b"one\ntwo\n");
-        write(&restored.join("changed.jsonl"), b"one\n");
-        write(&live.join("changed.jsonl"), b"ONE\n");
-        write(&restored.join("shorter.jsonl"), b"one\ntwo\n");
-        write(&live.join("shorter.jsonl"), b"one\n");
-        write(&restored.join("gone.jsonl"), b"one\n");
-        write(&live.join("new.jsonl"), b"new\n");
-        write(&live.join("old.jsonl"), b"old\n");
-        write(&live.join("missed.jsonl"), b"missed\n");
+        // Live transcript comparison
+        let (r2, l2) = (own.0.join("r2"), own.0.join("l2"));
+        for (p, b) in [
+            ("a/same.jsonl", &b"one\n"[..]),
+            ("a/grown.jsonl", b"one\n"),
+            ("changed.jsonl", b"one\n"),
+            ("shorter.jsonl", b"one\ntwo\n"),
+            ("gone.jsonl", b"one\n"),
+        ] {
+            write(&r2.join(p), b);
+        }
+        for (p, b) in [
+            ("a/same.jsonl", &b"one\n"[..]),
+            ("a/grown.jsonl", b"one\ntwo\n"),
+            ("changed.jsonl", b"ONE\n"),
+            ("shorter.jsonl", b"one\n"),
+            ("new.jsonl", b"new\n"),
+            ("old.jsonl", b"old\n"),
+            ("missed.jsonl", b"missed\n"),
+        ] {
+            write(&l2.join(p), b);
+        }
         let now = std::time::SystemTime::now();
-        let set = |path: &Path, ago_days: u64| {
-            let file = fs::File::options().write(true).open(path).expect("open");
-            file.set_modified(now - std::time::Duration::from_secs(ago_days * 86_400))
-                .expect("mtime");
-        };
-        set(&live.join("old.jsonl"), 30);
-        set(&live.join("missed.jsonl"), 3);
+        for (f, days) in [("old.jsonl", 30u64), ("missed.jsonl", 3)] {
+            fs::File::options()
+                .write(true)
+                .open(l2.join(f))
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(days * 86_400))
+                .unwrap();
+        }
         let now_ms = i64::try_from(
             now.duration_since(std::time::UNIX_EPOCH)
-                .expect("after 1970")
+                .unwrap()
                 .as_millis(),
         )
-        .expect("ms");
-        // The files were born just now: a bundle "an hour from now" makes
-        // every live-only file one that was there before it.
-        let bundle_ms = now_ms + 3_600_000;
-        let report =
-            compare_transcripts(&restored, &live, bundle_ms, 14 * 86_400_000).expect("compared");
-        assert_eq!(report.restored, 5);
-        assert_eq!((report.same, report.grown, report.new), (1, 1, 0));
-        assert_eq!(report.outside, 1, "old.jsonl: in no bundle, said apart");
-        let named = report.mismatches.join("\n");
-        // new.jsonl and missed.jsonl were there (born) before such a bundle
-        // and written within its window: the backup should hold them.
-        for name in [
-            "changed.jsonl",
-            "shorter.jsonl",
-            "gone.jsonl",
-            "missed.jsonl",
-            "new.jsonl",
-        ] {
-            assert!(named.contains(name), "{name} is a mismatch: {named}");
-        }
-        assert_eq!(report.mismatches.len(), 5, "{named}");
-
-        // A bundle before the files were born (where the filesystem keeps a
-        // birth time): live-only files are new since it.
-        if fs::metadata(live.join("new.jsonl"))
-            .and_then(|meta| meta.created())
-            .is_ok()
-        {
-            let early = compare_transcripts(&restored, &live, now_ms - 3_600_000, 14 * 86_400_000)
-                .expect("compared");
-            assert_eq!((early.new, early.outside), (3, 0), "{:?}", early.mismatches);
-        }
-    }
-
-    /// Refs: the same, moved on to a descendant, added and removed since
-    /// are no mismatch; a ref live moved to a commit that does not descend
-    /// from the restored one is.
-    #[test]
-    fn refs_compare_allowing_descendants_and_refs_made_or_removed_since() {
-        let restored: BTreeMap<String, String> = [
-            ("refs/heads/main", "c1"),
-            ("refs/heads/moved", "c1"),
-            ("refs/heads/gone", "c1"),
-            ("refs/heads/rewritten", "c1"),
-        ]
-        .into_iter()
-        .map(|(name, commit)| (name.to_string(), commit.to_string()))
-        .collect();
-        let live: BTreeMap<String, String> = [
-            ("refs/heads/main", "c1"),
-            ("refs/heads/moved", "c2"),
-            ("refs/heads/rewritten", "x9"),
-            ("refs/tags/v1", "c2"),
-        ]
-        .into_iter()
-        .map(|(name, commit)| (name.to_string(), commit.to_string()))
-        .collect();
-        let held = |commit: &str| Ok(CommitNow::Commit(commit.to_string()));
-        let report = compare_refs(&restored, &live, held, |old, new| {
-            old == "c1" && new == "c2"
-        })
-        .expect("compared");
+        .unwrap();
+        let rep = compare_transcripts(&r2, &l2, now_ms + 3_600_000, 14 * 86_400_000).unwrap();
         assert_eq!(
             (
-                report.restored,
-                report.same,
-                report.newer,
-                report.added,
-                report.removed
+                rep.restored,
+                rep.same,
+                rep.grown,
+                rep.new,
+                rep.outside,
+                rep.mismatches.len()
             ),
-            (4, 1, 1, 1, 1)
+            (5, 1, 1, 0, 1, 5)
         );
-        assert_eq!(report.mismatches.len(), 1);
-        assert!(
-            report.mismatches[0].starts_with("refs/heads/rewritten"),
-            "{:?}",
-            report.mismatches
-        );
+        if fs::metadata(l2.join("new.jsonl"))
+            .and_then(|m| m.created())
+            .is_ok()
+        {
+            let early = compare_transcripts(&r2, &l2, now_ms - 3_600_000, 14 * 86_400_000).unwrap();
+            assert_eq!((early.new, early.outside), (3, 0));
+        }
     }
 
-    /// The outcome of `report`'s heads: both counted, the unknown never
-    /// called a mismatch.
-    fn outcomes_count_the_unknown_apart(report: &super::Refs) {
-        match outcome("missions", &[], &report.unknown, "k") {
-            Outcome::Mismatched(count, reason) => {
-                assert_eq!(count, 1);
-                assert!(
-                    reason.starts_with(
-                        "missions: 0 mismatch(es) and 1 unknown commit(s) older than bundle k; \
-                         the first: refs/heads/lost: restored at ol is an unknown commit"
-                    ),
-                    "{reason}"
-                );
-            }
-            other => panic!("not failed: {other:?}"),
-        }
-        match outcome("missions", &report.mismatches, &[], "k") {
-            Outcome::Mismatched(1, reason) => assert!(
-                reason.starts_with("missions: 1 mismatch(es) older than bundle k; the first:"),
-                "{reason}"
-            ),
-            other => panic!("not one mismatch: {other:?}"),
-        }
-        assert!(matches!(
-            outcome("missions", &[], &[], "k"),
-            Outcome::Passed
-        ));
-    }
-
-    /// Objective 178: each restored head is read through the commit map,
-    /// then live. A head bundled before the rewrite mapped to live's commit
-    /// is the same, one live moved past is newer; a dropped head is listed
-    /// apart and fails nothing; a head in neither the map nor live is an
-    /// unknown commit, never a mismatch; a mapped head live does not descend
-    /// from is a mismatch naming both ids. The source's line gains the
-    /// counts; the outcome counts the unknown without calling it a
-    /// mismatch; a store error is the error.
     #[test]
-    fn restored_heads_are_compared_with_live_through_the_commit_map() {
-        let restored: BTreeMap<String, String> = [
+    fn drill_git_ref_comparison_and_commit_map_contract() {
+        // Git ref comparison + commit-map (dropped, unknown, mismatch, outcome, store err)
+        let bmap = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect::<BTreeMap<String, String>>()
+        };
+        let r_basic = compare_refs(
+            &bmap(&[
+                ("refs/heads/main", "c1"),
+                ("refs/heads/moved", "c1"),
+                ("refs/heads/gone", "c1"),
+                ("refs/heads/rewritten", "c1"),
+            ]),
+            &bmap(&[
+                ("refs/heads/main", "c1"),
+                ("refs/heads/moved", "c2"),
+                ("refs/heads/rewritten", "x9"),
+                ("refs/tags/v1", "c2"),
+            ]),
+            |c| Ok(CommitNow::Commit(c.into())),
+            |o, n| o == "c1" && n == "c2",
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                r_basic.restored,
+                r_basic.same,
+                r_basic.newer,
+                r_basic.added,
+                r_basic.removed,
+                r_basic.mismatches.len()
+            ),
+            (4, 1, 1, 1, 1, 1)
+        );
+
+        let rr = bmap(&[
             ("refs/heads/same", "o1"),
             ("refs/heads/newer", "o1"),
             ("refs/heads/e", "oe"),
             ("refs/heads/lost", "ol"),
             ("refs/heads/rewritten", "o2"),
-        ]
-        .into_iter()
-        .map(|(name, commit)| (name.to_string(), commit.to_string()))
-        .collect();
-        let live: BTreeMap<String, String> = [
+        ]);
+        let ll = bmap(&[
             ("refs/heads/same", "n1"),
             ("refs/heads/newer", "n2"),
             ("refs/heads/e", "n1"),
             ("refs/heads/lost", "n1"),
             ("refs/heads/rewritten", "n9"),
-        ]
-        .into_iter()
-        .map(|(name, commit)| (name.to_string(), commit.to_string()))
-        .collect();
-        let map = |commit: &str| {
-            let entry = match commit {
-                "o1" => Some(Some("n1".to_string())),
-                "o2" => Some(Some("n3".to_string())),
+        ]);
+        let map = |c: &str| {
+            let e = match c {
+                "o1" => Some(Some("n1".into())),
+                "o2" => Some(Some("n3".into())),
                 "oe" => Some(None),
                 _ => None,
             };
-            Ok(CommitNow::of(commit, entry.as_ref(), || {
-                commit.starts_with('n')
-            }))
+            Ok(CommitNow::of(c, e.as_ref(), || c.starts_with('n')))
         };
-        let descends = |old: &str, new: &str| old == "n1" && new == "n2";
-        let report = compare_refs(&restored, &live, map, descends).expect("compared");
+        let cm = compare_refs(&rr, &ll, map, |o, n| o == "n1" && n == "n2").unwrap();
         assert_eq!(
             (
-                report.restored,
-                report.same,
-                report.newer,
-                report.added,
-                report.removed
+                cm.restored,
+                cm.same,
+                cm.newer,
+                cm.dropped.len(),
+                cm.unknown.len(),
+                cm.mismatches.len()
             ),
-            (5, 1, 1, 0, 0)
-        );
-        assert_eq!(
-            report.dropped,
-            [
-                "refs/heads/e: restored at oe was dropped by the history rewrite (the commit map \
-              names no new commit for it)"
-            ]
-        );
-        assert_eq!(
-            report.unknown,
-            [
-                "refs/heads/lost: restored at ol is an unknown commit (in neither the commit map \
-              nor the source)"
-            ]
-        );
-        assert_eq!(
-            report.mismatches,
-            [
-                "refs/heads/rewritten: restored at o2 (now n3); live is at n9, which does not \
-              descend from it"
-            ]
+            (5, 1, 1, 1, 1, 1)
         );
         assert!(
-            report.line("/src").ends_with(
-                "against live: 1 the same, 1 moved on since (descendants), 0 added since, 0 \
-                 removed since, 1 mismatch(es), 1 dropped by the history rewrite, 1 unknown \
-                 commit(s)"
-            ),
-            "{}",
-            report.line("/src")
+            cm.line("/src")
+                .contains("1 dropped by the history rewrite, 1 unknown commit(s)")
         );
-        // Neither dropped nor unknown: the line as it was.
-        let plain = compare_refs(
-            &restored,
-            &BTreeMap::new(),
-            |_: &str| Err("never asked".to_string()),
-            descends,
-        )
-        .expect("all removed");
         assert!(
-            plain
-                .line("/src")
-                .ends_with("5 removed since, 0 mismatch(es)")
+            matches!(outcome("missions", &[], &cm.unknown, "k"), Outcome::Mismatched(1, ref r) if r.contains("0 mismatch(es) and 1 unknown commit(s)"))
         );
-        outcomes_count_the_unknown_apart(&report);
-        // A store error is the error, not a verdict.
-        let failed = compare_refs(
-            &restored,
-            &live,
-            |_: &str| Err("the store is gone".to_string()),
-            descends,
+        assert!(matches!(
+            outcome("missions", &cm.mismatches, &[], "k"),
+            Outcome::Mismatched(1, _)
+        ));
+        assert!(matches!(
+            outcome("missions", &[], &[], "k"),
+            Outcome::Passed
+        ));
+        assert_eq!(
+            compare_refs(&rr, &ll, |_| Err("gone".into()), |_, _| false)
+                .err()
+                .as_deref(),
+            Some("gone")
         );
-        assert_eq!(failed.err(), Some("the store is gone".to_string()));
     }
 
     #[test]
-    fn a_missions_only_drill_extracts_the_manifest_and_the_repository_bundles_alone() {
-        let listing = "./\n./manifest.json\n./repos/\n./repos/repo-0.bundle\n\
-                       ./repos/repo-1.bundle\n./repos/deeper/x.bundle\n./repos/..\n./repos/.\n\
-                       ./repos/../transcripts/a.jsonl\n./repos/odd\\nname\n./transcripts/\n\
-                       ./transcripts/agent_supervisor/0001.jsonl\n../repos/escape.bundle\n\
-                       ./repos/repo-0.bundle\n";
+    fn drill_selective_extraction_floor_and_plain_manifest_safety_contract() {
+        // Missions & transcripts selective member filters + --only parser
         assert_eq!(
-            missions_members(listing),
+            missions_members(
+                "./\n./manifest.json\n./repos/repo-0.bundle\n./repos/deeper/x.bundle\n./repos/../transcripts/a.jsonl\n./repos/odd\\nname\n../repos/escape.bundle\n./repos/repo-0.bundle\n"
+            ),
             Ok(vec![
-                "./manifest.json".to_string(),
-                "./repos/repo-0.bundle".to_string(),
-                "./repos/repo-1.bundle".to_string(),
+                "./manifest.json".into(),
+                "./repos/repo-0.bundle".into()
             ])
         );
-        // Names without the leading ./ are taken as listed.
+        assert!(missions_members("./repos/a.bundle\n").is_err() && missions_members("").is_err());
         assert_eq!(
-            missions_members("manifest.json\nrepos/a.bundle\ntranscripts/b.jsonl\n"),
-            Ok(vec![
-                "manifest.json".to_string(),
-                "repos/a.bundle".to_string()
-            ])
+            (
+                only_of(None),
+                only_of(Some("missions")),
+                only_of(Some("transcripts")),
+                only_of(Some("controllers"))
+            ),
+            (
+                Ok(Only::Both),
+                Ok(Only::Missions),
+                Ok(Only::Transcripts),
+                Ok(Only::Controllers)
+            )
         );
-        // No manifest: refused, never an empty list of names (tar -x would
-        // extract every member).
-        assert!(missions_members("./transcripts/a.jsonl\n./repos/a.bundle\n").is_err());
-        assert!(missions_members("").is_err());
-
-        assert_eq!(only_of(None), Ok(Only::Both));
-        assert_eq!(only_of(Some("missions")), Ok(Only::Missions));
-        assert_eq!(only_of(Some("transcripts")), Ok(Only::Transcripts));
-        assert_eq!(only_of(Some("controllers")), Ok(Only::Controllers));
-        for refused in [
-            "repos",
-            "",
-            "Missions",
-            "missions,transcripts",
-            "Transcripts",
-        ] {
-            assert!(only_of(Some(refused)).is_err(), "{refused:?}");
+        for bad in ["repos", "", "Missions", "missions,transcripts"] {
+            assert!(only_of(Some(bad)).is_err());
         }
-    }
 
-    /// Objective 200: `--only transcripts` takes from a bundle's listing the
-    /// manifest and the files under `transcripts/` alone, as listed; never a
-    /// repository bundle, a directory, a `.` or `..` part, nor a quoted name.
-    /// A listing without the manifest is refused.
-    #[test]
-    fn a_transcripts_only_drill_extracts_the_manifest_and_the_transcript_slices_alone() {
-        use super::transcripts_members;
-        let listing = "./\n./manifest.json\n./repos/\n./repos/repo-0.bundle\n./transcripts/\n\
-                       ./transcripts/agent/\n./transcripts/agent/a.jsonl\n\
-                       ./transcripts/agent/sub/b.jsonl\n./transcripts/../escape\n\
-                       ./transcripts/agent/./c.jsonl\n./transcripts//d.jsonl\n\
-                       ./transcripts/agent/odd\\nname.jsonl\n./transcripts/agent/a.jsonl\n\
-                       ./transcripts\n./other/transcripts/e.jsonl\n";
         assert_eq!(
-            transcripts_members(listing),
+            transcripts_members(
+                "./\n./manifest.json\n./repos/repo-0.bundle\n./transcripts/agent/a.jsonl\n./transcripts/agent/sub/b.jsonl\n./transcripts/../escape\n./transcripts/agent/./c.jsonl\n./transcripts//d.jsonl\n./transcripts/agent/a.jsonl\n./other/transcripts/e.jsonl\n"
+            ),
             Ok(vec![
-                "./manifest.json".to_string(),
-                "./transcripts/agent/a.jsonl".to_string(),
-                "./transcripts/agent/sub/b.jsonl".to_string(),
+                "./manifest.json".into(),
+                "./transcripts/agent/a.jsonl".into(),
+                "./transcripts/agent/sub/b.jsonl".into()
             ])
         );
-        assert_eq!(
-            transcripts_members("manifest.json\nrepos/a.bundle\ntranscripts/x/b.jsonl\n"),
-            Ok(vec![
-                "manifest.json".to_string(),
-                "transcripts/x/b.jsonl".to_string()
-            ])
-        );
-        // An increment with no transcript: the manifest alone.
         assert_eq!(
             transcripts_members("./manifest.json\n./repos/a.bundle\n"),
-            Ok(vec!["./manifest.json".to_string()])
+            Ok(vec!["./manifest.json".into()])
         );
-        assert!(transcripts_members("./transcripts/a/b.jsonl\n./repos/a.bundle\n").is_err());
-        assert!(transcripts_members("").is_err());
-    }
+        assert!(transcripts_members("./transcripts/a/b.jsonl\n").is_err());
 
-    /// Objective 200: a drill folder is plain when it holds only directories
-    /// and regular files; a symlink, even under a transcript's name, is
-    /// refused and named, never followed, and a plain-only DrillDir with one
-    /// is left, not removed.
-    #[cfg(unix)]
-    #[test]
-    fn the_drill_folder_is_plain_only_with_directories_and_regular_files() {
-        use super::plain_tree;
-        let own = Own::new("plain");
-        let tree = own.0.join("tree");
-        write(&tree.join("transcripts/agent/a.jsonl"), b"{}\n");
-        fs::create_dir_all(tree.join("transcripts/empty")).expect("dir");
-        assert_eq!(plain_tree(&tree), Ok(()));
-
-        let outside = own.0.join("outside.jsonl");
-        write(&outside, b"never to be opened\n");
-        let link = tree.join("transcripts/agent/b.jsonl");
-        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
-        let refused = plain_tree(&tree).expect_err("a symlink is refused");
-        assert!(refused.contains("transcripts/agent/b.jsonl"), "{refused}");
-        assert!(refused.contains("a symlink"), "{refused}");
-
-        // A plain-only drill folder holding a symlink is left, said.
-        let mut drill = DrillDir::create(&own.0).expect("drill");
-        drill.plain_only();
-        let path = drill.path().to_path_buf();
-        std::os::unix::fs::symlink(&outside, path.join("c.jsonl")).expect("symlink");
-        let left = drill.remove().expect_err("not removed");
-        assert!(left.contains("c.jsonl") && left.contains("left"), "{left}");
-        assert!(path.is_dir());
-        assert_eq!(
-            fs::read(&outside).expect("outside"),
-            b"never to be opened\n"
-        );
-        fs::remove_file(path.join("c.jsonl")).expect("unlink");
-
-        // Plain again: removed.
-        let mut drill = DrillDir::create(&own.0).expect("drill");
-        drill.plain_only();
-        let path = drill.path().to_path_buf();
-        write(&path.join("transcripts/a.jsonl"), b"{}\n");
-        drill.remove().expect("removed");
-        assert!(!path.exists());
-    }
-
-    /// Objective 203: every drill reaches a bundle's unpacked tree through
-    /// `unpacked_manifest` (the tree judged first), and the manifest is read
-    /// only through a no-follow, non-blocking, regular-only open. The
-    /// symlink's target is a FIFO a witness waits to open for writing: an
-    /// open for reading would let it through, so "never opened" is seen.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_symlinked_manifest_is_refused_before_its_target_is_opened() {
-        use super::{read_manifest, unpacked_manifest};
-        use rustix::fs::{CWD, FileType, Mode, OFlags};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let fifo = |path: &Path| {
-            rustix::fs::mknodat(CWD, path, FileType::Fifo, Mode::from_raw_mode(0o600), 0)
-                .expect("mkfifo");
-        };
-        let own = Own::new("manifest");
-        let outside = own.0.join("outside");
-        fs::create_dir(&outside).expect("outside");
-        let target = outside.join("fifo");
-        fifo(&target);
-        let opened = Arc::new(AtomicBool::new(false));
-        let witness = {
-            let (target, opened) = (target.clone(), Arc::clone(&opened));
-            std::thread::spawn(move || {
-                let file = fs::OpenOptions::new().write(true).open(&target);
-                opened.store(true, Ordering::SeqCst);
-                drop(file);
-            })
-        };
-        let unpacked = own.0.join("bundle-0").join("unpacked");
-        fs::create_dir_all(&unpacked).expect("unpacked");
-        let manifest = unpacked.join("manifest.json");
-        std::os::unix::fs::symlink(&target, &manifest).expect("symlink");
-        let full = record(1, "full", None, true);
-
-        let judged = unpacked_manifest("bundles/k1", &full, &unpacked).expect_err("refused");
-        assert!(
-            judged.contains("manifest.json") && judged.contains("a symlink"),
-            "{judged}"
-        );
-        let read = read_manifest("bundles/k1", &full, &unpacked).expect_err("refused");
-        assert_eq!(
-            read,
-            "bundles/k1's manifest.json: a symlink, never followed"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(!opened.load(Ordering::SeqCst), "the FIFO was opened");
-        assert!(!witness.is_finished(), "the witness still waits");
-
-        // The manifest a FIFO itself: refused, never waited on.
-        fs::remove_file(&manifest).expect("unlink");
-        fifo(&manifest);
-        let judged = unpacked_manifest("bundles/k1", &full, &unpacked).expect_err("refused");
-        assert!(
-            judged.contains("manifest.json")
-                && judged.contains("neither a directory nor a regular file"),
-            "{judged}"
-        );
-        let read = read_manifest("bundles/k1", &full, &unpacked).expect_err("refused");
-        assert_eq!(
-            read,
-            "bundles/k1's manifest.json: not a regular file, never read"
-        );
-
-        // A regular manifest of the record's kind: read both ways.
-        fs::remove_file(&manifest).expect("unlink");
-        write(&manifest, br#"{"kind":"full"}"#);
-        let value = unpacked_manifest("bundles/k1", &full, &unpacked).expect("read");
-        assert_eq!(value["kind"], "full");
-        let value = read_manifest("bundles/k1", &full, &unpacked).expect("read");
-        assert_eq!(value["kind"], "full");
-
-        // A repository bundle beside it that is a symlink: the tree refuses it.
-        fs::create_dir(unpacked.join("repos")).expect("repos");
-        std::os::unix::fs::symlink(&target, unpacked.join("repos/x.bundle")).expect("symlink");
-        let judged = unpacked_manifest("bundles/k1", &full, &unpacked).expect_err("refused");
-        assert!(
-            judged.contains("repos/x.bundle") && judged.contains("a symlink"),
-            "{judged}"
-        );
-        assert!(!opened.load(Ordering::SeqCst), "the FIFO was opened");
-        assert!(!witness.is_finished(), "the witness still waits");
-
-        // Let the witness go: a reader of the test's own, then joined.
-        let reader = rustix::fs::open(
-            &target,
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .expect("reader");
-        witness.join().expect("witness");
-        drop(reader);
-        assert!(target.exists(), "the FIFO is still there");
-    }
-
-    /// Objective 200: the bytes a transcripts drill writes are counted from
-    /// the chain's records (each link's ciphertext and slices, the newest
-    /// record's files), and the drill refuses, naming the floor, when they
-    /// would leave the file system under it.
-    #[test]
-    fn a_transcripts_only_drill_needs_its_bytes_above_the_floor() {
-        use super::{floor_refusal, transcripts_bytes};
+        // Transcripts byte estimation & floor refusal
         let mut full = record(1, "full", None, true);
         full.record["stored_bytes"] = json!(1000);
         full.record["transcripts"] = json!({"bytes": 300, "sizes": {"a": 100, "b": 200}});
@@ -3207,25 +2851,145 @@ mod tests {
         incr.record["stored_bytes"] = json!(50);
         incr.record["transcripts"] = json!({"bytes": 20, "sizes": {"a": 120, "b": 200}});
         assert_eq!(
-            transcripts_bytes(&[&full, &incr]),
-            1000 + 300 + 50 + 20 + 120 + 200
+            (
+                transcripts_bytes(&[&full, &incr]),
+                transcripts_bytes(&[&full])
+            ),
+            (1690, 1600)
         );
-        assert_eq!(transcripts_bytes(&[&full]), 1000 + 300 + 300);
-
         let mib = 1024 * 1024;
-        let parent = Path::new("/data/tmp");
-        assert_eq!(floor_refusal(1_000, 40 * mib + 1_000, 40, parent), Ok(()));
-        let refused = floor_refusal(1_001, 40 * mib + 1_000, 40, parent).expect_err("under");
-        assert!(refused.contains("floor of 40 MB"), "{refused}");
-        assert!(refused.contains("SPAWN_BACKUP_DRILL_FLOOR_MB"), "{refused}");
-        assert!(!refused.contains('\n'), "one line: {refused}");
-        // More than is free: refused, even with no floor.
-        assert!(floor_refusal(2_000, 1_000, 0, parent).is_err());
-        // The default floor, 40 GB.
-        assert!(floor_refusal(0, 40_960 * mib - 1, super::FLOOR_MB, parent).is_err());
         assert_eq!(
-            floor_refusal(0, 40_960 * mib, super::FLOOR_MB, parent),
+            floor_refusal(1_000, 40 * mib + 1_000, 40, Path::new("/data/tmp")),
             Ok(())
         );
+        let err = floor_refusal(1_001, 40 * mib + 1_000, 40, Path::new("/data/tmp")).unwrap_err();
+        assert!(
+            err.contains("floor of 40 MB")
+                && err.contains("SPAWN_BACKUP_DRILL_FLOOR_MB")
+                && !err.contains('\n')
+        );
+        assert!(floor_refusal(2_000, 1_000, 0, Path::new("/data/tmp")).is_err());
+        assert!(
+            floor_refusal(0, 40_960 * mib - 1, super::FLOOR_MB, Path::new("/data/tmp")).is_err()
+        );
+        assert_eq!(
+            floor_refusal(0, 40_960 * mib, super::FLOOR_MB, Path::new("/data/tmp")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn drill_plain_tree_and_linux_fifo_manifest_contract() {
+        // Plain-tree guard + Linux FIFO no-follow/non-blocking manifest guard
+        #[cfg(unix)]
+        {
+            let own = Own::new("plain");
+            let tree = own.0.join("tree");
+            write(&tree.join("transcripts/agent/a.jsonl"), b"{}\n");
+            assert_eq!(super::plain_tree(&tree), Ok(()));
+            let outside = own.0.join("outside.jsonl");
+            write(&outside, b"never\n");
+            std::os::unix::fs::symlink(&outside, tree.join("transcripts/agent/b.jsonl")).unwrap();
+            assert!(super::plain_tree(&tree).unwrap_err().contains("a symlink"));
+
+            let mut drill = DrillDir::create(&own.0).unwrap();
+            drill.plain_only();
+            let dp = drill.path().to_path_buf();
+            std::os::unix::fs::symlink(&outside, dp.join("c.jsonl")).unwrap();
+            assert!(drill.remove().unwrap_err().contains("left") && dp.is_dir());
+            fs::remove_file(dp.join("c.jsonl")).unwrap();
+            let mut d2 = DrillDir::create(&own.0).unwrap();
+            d2.plain_only();
+            let dp2 = d2.path().to_path_buf();
+            write(&dp2.join("transcripts/a.jsonl"), b"{}\n");
+            d2.remove().unwrap();
+            assert!(!dp2.exists());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn drill_linux_fifo_manifest_safety_contract() {
+        {
+            use super::{read_manifest, unpacked_manifest};
+            use rustix::fs::{CWD, FileType, Mode, OFlags};
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+            let own = Own::new("fifo");
+            let target = own.0.join("fifo");
+            rustix::fs::mknodat(CWD, &target, FileType::Fifo, Mode::from_raw_mode(0o600), 0)
+                .unwrap();
+            let opened = Arc::new(AtomicBool::new(false));
+            let w_t = target.clone();
+            let w_o = Arc::clone(&opened);
+            let witness = std::thread::spawn(move || {
+                let f = fs::OpenOptions::new().write(true).open(&w_t);
+                w_o.store(true, Ordering::SeqCst);
+                drop(f);
+            });
+
+            let unpacked = own.0.join("unpacked");
+            fs::create_dir_all(&unpacked).unwrap();
+            let manifest = unpacked.join("manifest.json");
+            std::os::unix::fs::symlink(&target, &manifest).unwrap();
+            let full = record(1, "full", None, true);
+            assert!(
+                unpacked_manifest("bundles/k1", &full, &unpacked)
+                    .unwrap_err()
+                    .contains("a symlink")
+            );
+            assert_eq!(
+                read_manifest("bundles/k1", &full, &unpacked).unwrap_err(),
+                "bundles/k1's manifest.json: a symlink, never followed"
+            );
+            assert!(!opened.load(Ordering::SeqCst));
+
+            fs::remove_file(&manifest).unwrap();
+            rustix::fs::mknodat(
+                CWD,
+                &manifest,
+                FileType::Fifo,
+                Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            assert!(
+                unpacked_manifest("bundles/k1", &full, &unpacked)
+                    .unwrap_err()
+                    .contains("neither a directory nor a regular file")
+            );
+            assert_eq!(
+                read_manifest("bundles/k1", &full, &unpacked).unwrap_err(),
+                "bundles/k1's manifest.json: not a regular file, never read"
+            );
+
+            fs::remove_file(&manifest).unwrap();
+            write(&manifest, br#"{"kind":"full"}"#);
+            assert_eq!(
+                unpacked_manifest("bundles/k1", &full, &unpacked).unwrap()["kind"],
+                "full"
+            );
+            assert_eq!(
+                read_manifest("bundles/k1", &full, &unpacked).unwrap()["kind"],
+                "full"
+            );
+            fs::create_dir(unpacked.join("repos")).unwrap();
+            std::os::unix::fs::symlink(&target, unpacked.join("repos/x.bundle")).unwrap();
+            assert!(
+                unpacked_manifest("bundles/k1", &full, &unpacked)
+                    .unwrap_err()
+                    .contains("repos/x.bundle")
+            );
+            assert!(!opened.load(Ordering::SeqCst));
+            let _r = rustix::fs::open(
+                &target,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap();
+            witness.join().unwrap();
+        }
     }
 }

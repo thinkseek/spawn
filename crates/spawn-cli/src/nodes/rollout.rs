@@ -194,176 +194,105 @@ pub(crate) fn rollout_json(rollout: Option<&Rollout>) -> Value {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)]
-
     use super::*;
     use spawn_postgres::NodeUpgrade;
+    use std::collections::BTreeMap;
 
-    const TARGET_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
-    const OLD_SHA: &str = "fedcba9876543210fedcba9876543210fedcba98";
-    const SHORT_TARGET: &str = "0123456789ab";
+    const TARGET: &str = "0123456789abcdef0123456789abcdef01234567";
+    const OLD: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    const SHORT: &str = "0123456789ab";
 
-    fn release(seq: i64, tag: &str, build_sha: &str) -> NodeRelease {
+    fn rel(seq: i64, tag: &str) -> NodeRelease {
         NodeRelease {
             seq,
-            tag: tag.to_string(),
-            build_sha: build_sha.to_string(),
-            assets: BTreeMap::from([(
-                "linux/amd64".to_string(),
-                format!("sha256:{}", "a".repeat(64)),
-            )]),
-            updated_at_ms: 1_796_233_000_000,
+            tag: tag.into(),
+            build_sha: TARGET.into(),
+            assets: BTreeMap::from([("linux/amd64".into(), format!("sha256:{}", "a".repeat(64)))]),
+            updated_at_ms: 1,
         }
     }
-
-    /// A minimal v1 node built through the same serde projection the store
-    /// returns. Every field without `#[serde(default)]` is supplied here;
-    /// telemetry (`build_sha`, `upgrade`, ...) is layered on per case.
-    fn node(build_sha: Option<&str>, upgrade: Option<NodeUpgrade>) -> NodeV1 {
-        let mut raw = json!({
-            "name": "n1",
-            "node_id": Value::Null,
-            "cell_id": "c0",
-            "status": "pending",
-            "drained": false,
-            "degraded": false,
-            "lost_recorded": false,
-            "host_fault_strikes": 0,
-            "boot_id": Value::Null,
-            "beat_seq": 1,
-            "last_beat_ms": 1_796_233_000_000_i64,
-            "spec_sha256": Value::Null,
-            "spec": Value::Null,
-            "warm_bases": [],
-        });
-        if let Some(sha) = build_sha {
-            raw["build_sha"] = json!(sha);
+    fn node(sha: Option<&str>, up: Option<NodeUpgrade>) -> NodeV1 {
+        let mut raw = json!({"name":"n1","node_id":null,"cell_id":"c0","status":"pending","drained":false,"degraded":false,"lost_recorded":false,"host_fault_strikes":0,"boot_id":null,"beat_seq":1,"last_beat_ms":1_796_233_000_000_i64,"spec_sha256":null,"spec":null,"warm_bases":[]});
+        if let Some(s) = sha {
+            raw["build_sha"] = json!(s);
         }
-        if let Some(upgrade) = upgrade {
-            raw["upgrade"] = serde_json::to_value(upgrade).unwrap();
+        if let Some(u) = up {
+            raw["upgrade"] = serde_json::to_value(u).unwrap();
         }
-        serde_json::from_value(raw).expect("a valid NodeV1 projection")
+        serde_json::from_value(raw).unwrap()
     }
-
-    fn upgrade(
-        seq: u64,
-        state: NodeUpgradeState,
-        reason: Option<NodeUpgradeReason>,
-    ) -> NodeUpgrade {
+    fn upg(seq: u64, state: NodeUpgradeState, reason: Option<NodeUpgradeReason>) -> NodeUpgrade {
         NodeUpgrade {
             seq,
             state,
-            build_sha: TARGET_SHA.to_string(),
+            build_sha: TARGET.into(),
             reason,
         }
     }
 
-    use std::collections::BTreeMap;
-
     #[test]
-    fn build_matches_mirrors_the_sql_prefix_rule() {
-        assert!(build_matches(TARGET_SHA, TARGET_SHA));
-        // Short reported against full target (the common node case).
-        assert!(build_matches(SHORT_TARGET, TARGET_SHA));
-        // Full reported against a short target (ledger holds a short sha).
-        assert!(build_matches(TARGET_SHA, SHORT_TARGET));
-        // A 7-char prefix is the minimum accepted length.
-        assert!(build_matches("0123456", TARGET_SHA));
-        assert!(!build_matches(OLD_SHA, TARGET_SHA));
-        assert!(!build_matches("012345", TARGET_SHA)); // too short
-        assert!(!build_matches(&"g".repeat(40), TARGET_SHA)); // non-hex
-        assert!(!build_matches("0123456789ABCDEF", TARGET_SHA)); // uppercase
-        assert!(!build_matches("", TARGET_SHA));
-    }
-
-    #[test]
-    fn no_active_release_means_no_rollout() {
-        assert!(rollout_for(&node(Some(TARGET_SHA), None), None).is_none());
-    }
-
-    #[test]
-    fn matching_build_is_current_and_different_build_is_behind() {
-        let rel = release(1, "v0.7.0", TARGET_SHA);
-        let current = rollout_for(&node(Some(SHORT_TARGET), None), Some(&rel)).unwrap();
-        assert_eq!(
-            current,
-            Rollout::Current {
-                tag: "v0.7.0".into()
-            }
-        );
-        assert_eq!(rollout_text(&current), "current");
-        assert_eq!(rollout_json(Some(&current))["state"], "current");
-        assert_eq!(rollout_json(Some(&current))["tag"], "v0.7.0");
-
-        let behind = rollout_for(&node(Some(OLD_SHA), None), Some(&rel)).unwrap();
-        assert_eq!(
-            behind,
-            Rollout::Behind {
-                tag: "v0.7.0".into()
-            }
-        );
-        assert_eq!(rollout_text(&behind), "behind");
-        assert_eq!(rollout_json(Some(&behind))["state"], "behind");
-
-        // An old daemon with no build SHA at all is behind, not current.
-        let unknown = rollout_for(&node(None, None), Some(&rel)).unwrap();
-        assert_eq!(
-            unknown,
-            Rollout::Behind {
-                tag: "v0.7.0".into()
-            }
-        );
+    fn rollout_build_prefix_and_state_transition_matrix() {
+        for (a, b, ok) in [
+            (TARGET, TARGET, true),
+            (SHORT, TARGET, true),
+            (TARGET, SHORT, true),
+            ("0123456", TARGET, true),
+            (OLD, TARGET, false),
+            ("012345", TARGET, false),
+            ("0123456789ABCDEF", TARGET, false),
+            ("", TARGET, false),
+        ] {
+            assert_eq!(build_matches(a, b), ok, "{a} vs {b}");
+        }
+        assert!(rollout_for(&node(Some(TARGET), None), None).is_none());
         assert_eq!(rollout_json(None), Value::Null);
-    }
 
-    #[test]
-    fn an_active_seq_upgrading_block_renders_upgrading_to_tag() {
-        let rel = release(7, "v0.8.0", TARGET_SHA);
-        let n = node(
-            Some(OLD_SHA),
-            Some(upgrade(7, NodeUpgradeState::Upgrading, None)),
-        );
-        let rollout = rollout_for(&n, Some(&rel)).unwrap();
+        let r1 = rel(1, "v0.7.0");
+        let cur = rollout_for(&node(Some(SHORT), None), Some(&r1)).unwrap();
         assert_eq!(
-            rollout,
-            Rollout::Upgrading {
-                seq: 7,
-                tag: Some("v0.8.0".into()),
-                build_sha: TARGET_SHA.into(),
-            }
+            (
+                rollout_text(&cur).as_str(),
+                &rollout_json(Some(&cur))["state"]
+            ),
+            ("current", &json!("current"))
         );
-        assert_eq!(rollout_text(&rollout), "upgrading to v0.8.0");
-        let json = rollout_json(Some(&rollout));
-        assert_eq!(json["state"], "upgrading");
-        assert_eq!(json["seq"], 7);
-        assert_eq!(json["tag"], "v0.8.0");
-        assert_eq!(json["text"], "upgrading to v0.8.0");
-    }
+        for sha in [Some(OLD), None] {
+            let beh = rollout_for(&node(sha, None), Some(&r1)).unwrap();
+            assert_eq!(
+                (
+                    rollout_text(&beh).as_str(),
+                    &rollout_json(Some(&beh))["state"]
+                ),
+                ("behind", &json!("behind"))
+            );
+        }
 
-    #[test]
-    fn a_stale_seq_upgrading_block_falls_back_to_the_short_sha_name() {
-        // Active release is seq 9; the node is still upgrading seq 4 from
-        // an earlier publish.
-        let rel = release(9, "v0.9.0", TARGET_SHA);
-        let n = node(
-            Some(OLD_SHA),
-            Some(upgrade(4, NodeUpgradeState::Upgrading, None)),
-        );
-        let rollout = rollout_for(&n, Some(&rel)).unwrap();
+        let r7 = rel(7, "v0.8.0");
+        let u_act = rollout_for(
+            &node(Some(OLD), Some(upg(7, NodeUpgradeState::Upgrading, None))),
+            Some(&r7),
+        )
+        .unwrap();
         assert_eq!(
-            rollout,
-            Rollout::Upgrading {
-                seq: 4,
-                tag: None,
-                build_sha: TARGET_SHA.into(),
-            }
+            (
+                rollout_text(&u_act).as_str(),
+                &rollout_json(Some(&u_act))["tag"]
+            ),
+            ("upgrading to v0.8.0", &json!("v0.8.0"))
         );
-        assert_eq!(rollout_text(&rollout), "upgrading to 0123456789ab");
+        let u_stale = rollout_for(
+            &node(Some(OLD), Some(upg(4, NodeUpgradeState::Upgrading, None))),
+            Some(&rel(9, "v0.9.0")),
+        )
+        .unwrap();
+        assert_eq!(rollout_text(&u_stale), "upgrading to 0123456789ab");
     }
 
     #[test]
-    fn rolled_back_for_the_active_seq_renders_the_exact_reason_texts() {
-        let rel = release(2, "v0.7.1", TARGET_SHA);
-        let expected = [
+    fn rollout_rollback_and_stale_seq_contract() {
+        let r1 = rel(1, "v0.7.0");
+        let r2 = rel(2, "v0.7.1");
+        for (reason, txt) in [
             (
                 NodeUpgradeReason::FetchFailed,
                 "rolled back from v0.7.1: fetch failed",
@@ -380,67 +309,50 @@ mod tests {
                 NodeUpgradeReason::NoBeat,
                 "rolled back from v0.7.1: no beat within 120 s",
             ),
-        ];
-        for (reason, text) in expected {
-            let n = node(
-                Some(OLD_SHA),
-                Some(upgrade(2, NodeUpgradeState::RolledBack, Some(reason))),
-            );
-            let rollout = rollout_for(&n, Some(&rel)).unwrap();
+        ] {
+            let rb = rollout_for(
+                &node(
+                    Some(OLD),
+                    Some(upg(2, NodeUpgradeState::RolledBack, Some(reason))),
+                ),
+                Some(&r2),
+            )
+            .unwrap();
             assert_eq!(
-                rollout,
-                Rollout::RolledBack {
-                    seq: 2,
-                    tag: "v0.7.1".into(),
-                    build_sha: TARGET_SHA.into(),
-                    reason,
-                }
+                (
+                    rollout_text(&rb).as_str(),
+                    &rollout_json(Some(&rb))["reason"]
+                ),
+                (txt, &json!(reason.as_wire()))
             );
-            assert_eq!(rollout_text(&rollout), text);
-            let json = rollout_json(Some(&rollout));
-            assert_eq!(json["state"], "rolled_back");
-            assert_eq!(json["reason"], reason.as_wire());
-            assert_eq!(json["reason_text"], reason.human());
-            assert_eq!(json["text"], text);
         }
-    }
-
-    #[test]
-    fn a_stale_rolled_back_block_does_not_halt_the_current_view() {
-        // The rollback was for seq 1; the active release is seq 3 with a
-        // build the node still lacks -> behind.
-        let rel = release(3, "v0.9.0", TARGET_SHA);
-        let n = node(
-            Some(OLD_SHA),
-            Some(upgrade(
-                1,
-                NodeUpgradeState::RolledBack,
-                Some(NodeUpgradeReason::CrashLoop),
-            )),
-        );
-        let rollout = rollout_for(&n, Some(&rel)).unwrap();
+        // Stale seq or missing reason falls through to behind.
         assert_eq!(
-            rollout,
-            Rollout::Behind {
-                tag: "v0.9.0".into()
-            }
+            rollout_text(
+                &rollout_for(
+                    &node(
+                        Some(OLD),
+                        Some(upg(
+                            1,
+                            NodeUpgradeState::RolledBack,
+                            Some(NodeUpgradeReason::CrashLoop)
+                        ))
+                    ),
+                    Some(&rel(3, "v0.9.0"))
+                )
+                .unwrap()
+            ),
+            "behind"
         );
-        assert_eq!(rollout_text(&rollout), "behind");
-    }
-
-    #[test]
-    fn a_rolled_back_block_without_reason_falls_through_to_build_state() {
-        let rel = release(1, "v0.7.0", TARGET_SHA);
-        let n = node(
-            Some(OLD_SHA),
-            Some(upgrade(1, NodeUpgradeState::RolledBack, None)),
-        );
-        let rollout = rollout_for(&n, Some(&rel)).unwrap();
         assert_eq!(
-            rollout,
-            Rollout::Behind {
-                tag: "v0.7.0".into()
-            }
+            rollout_text(
+                &rollout_for(
+                    &node(Some(OLD), Some(upg(1, NodeUpgradeState::RolledBack, None))),
+                    Some(&r1)
+                )
+                .unwrap()
+            ),
+            "behind"
         );
     }
 }

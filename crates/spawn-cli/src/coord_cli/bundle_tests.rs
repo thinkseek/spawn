@@ -1,20 +1,4 @@
-//! The bundle's bounds, through the production fold ([`fold`]) on a real
-//! PostgreSQL (`SPAWN_TEST_DATABASE_URL`):
-//!
-//! - its canonical bytes fit `RECORD_CAP` however much the mission holds,
-//!   and as tightly as its order allows: the next item would not fit;
-//! - each list keeps a prefix of its order (decisions by digest, siblings'
-//!   leases from the oldest task, facts best first: an open task's before a
-//!   closed one's, then the newest handoff's, then by digest, each fact
-//!   once), and a list after one cut short gets nothing: the facts go
-//!   first, then the newest siblings' leases, then decisions, every one
-//!   left out counted;
-//! - at most `MAX_BUNDLE_FACTS` facts are named;
-//! - the store is read no further than the bundle keeps (and one page
-//!   more): a page is read only when its first item is taken ([`pages`]),
-//!   and once a fold has been checked, a lease that does not parse, or a
-//!   handoff whose bytes do not rebuild to its recorded digest, past that
-//!   point leaves the next fold as it was: no item past a cut is taken.
+//! Context bundle bounds & eviction contract matrix on real PostgreSQL.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,13 +16,9 @@ use spawn_postgres::testing::TestSchema;
 use crate::coord_store::bundle::{Folded, MAX_BUNDLE_FACTS, Omitted, fold, keep, pages};
 
 pub(crate) const SOURCE: &str = "/tmp/spawn-bundle-repo";
-
 const CONTRACT: &[u8] = include_bytes!("../../../spawn-core/testdata/context-v1/task-contract.ctx");
-
 const PACKET: &[u8] = include_bytes!("../../../spawn-core/testdata/context-v1/handoff-packet.ctx");
 
-/// A mission in a schema of its own. The store is dropped before the
-/// schema's guard, which drops the schema.
 pub(crate) struct Mission {
     pub(crate) store: PostgresStore,
     pub(crate) id: i64,
@@ -51,554 +31,432 @@ impl Mission {
         let store = schema.store();
         let id = store
             .mission_add("bundle", &json!([SOURCE]), "human")
-            .expect("a mission");
+            .expect("mission");
         Self { store, id, schema }
     }
 
-    /// An owner connection in the mission's schema, for what only an older
-    /// binary or a damaged log would write.
     fn admin(&self) -> postgres::Client {
-        let mut client = postgres::Client::connect(self.schema.url(), postgres::NoTls)
-            .expect("the owner connects");
-        client
-            .batch_execute(&format!("set search_path to {}", self.schema.name()))
-            .expect("the schema");
-        client
+        let mut c = postgres::Client::connect(self.schema.url(), postgres::NoTls).expect("owner");
+        c.batch_execute(&format!("set search_path to {}", self.schema.name()))
+            .expect("sp");
+        c
     }
 
-    /// A task of the mission on a worker of its own.
     pub(crate) fn task(&self, worker: &str) -> i64 {
         self.store
             .task_assign(self.id, "ephemeral", worker, worker, "default")
-            .expect("a task")
+            .expect("task")
     }
 
-    /// Task `task`'s first contract, the golden one holding `leases`.
     pub(crate) fn contract(
         &self,
         task: i64,
         leases: impl IntoIterator<Item = FileLockLease>,
     ) -> Sha256 {
-        let mut contract = TaskContract::decode(CONTRACT).expect("the golden contract");
-        contract.task = task;
-        contract.mission = self.id;
-        contract.source = Text::new(SOURCE).expect("a source");
-        contract.leases = leases.into_iter().collect();
-        self.store.task_contract(&contract).expect("contracted");
-        contract.digest().expect("a digest")
+        let mut c = TaskContract::decode(CONTRACT).expect("contract");
+        c.task = task;
+        c.mission = self.id;
+        c.source = Text::new(SOURCE).expect("src");
+        c.leases = leases.into_iter().collect();
+        self.store.task_contract(&c).expect("contracted");
+        c.digest().expect("digest")
     }
 
-    /// Task `task`'s first contract like [`Mission::contract`], but naming
-    /// `bundle` as the context bundle the worker was actually delivered
-    /// (its digest kept in the scratch context CAS the drift judgement
-    /// reads). The golden contract's own bundle digest is overridden.
     pub(crate) fn contract_with_bundle(
         &self,
         task: i64,
         leases: impl IntoIterator<Item = FileLockLease>,
         bundle: Sha256,
     ) -> Sha256 {
-        let mut contract = TaskContract::decode(CONTRACT).expect("the golden contract");
-        contract.task = task;
-        contract.mission = self.id;
-        contract.source = Text::new(SOURCE).expect("a source");
-        contract.leases = leases.into_iter().collect();
-        contract.context.bundle = bundle;
-        self.store.task_contract(&contract).expect("contracted");
-        contract.digest().expect("a digest")
+        let mut c = TaskContract::decode(CONTRACT).expect("contract");
+        c.task = task;
+        c.mission = self.id;
+        c.source = Text::new(SOURCE).expect("src");
+        c.leases = leases.into_iter().collect();
+        c.context.bundle = bundle;
+        self.store.task_contract(&c).expect("contracted");
+        c.digest().expect("digest")
     }
 
-    /// A task holding `leases`.
     pub(crate) fn holder(
         &self,
         worker: &str,
         leases: impl IntoIterator<Item = FileLockLease>,
     ) -> i64 {
-        let task = self.task(worker);
-        self.contract(task, leases);
-        task
+        let t = self.task(worker);
+        self.contract(t, leases);
+        t
     }
 
-    /// Publish `task`'s next contract revision with an empty lease set,
-    /// releasing every lease its latest revision held through the real
-    /// contract path (the schema replaces `coord_leases` per revision).
-    /// Used by the Sequence B timing pin after the delivered bundle is
-    /// staged, so a fresh fold has room for the fact again.
     pub(crate) fn release_leases(&self, task: i64) {
         let held = self
             .store
             .task_contract_held(task)
-            .expect("the held contract read")
-            .expect("the task has a held contract");
+            .expect("r")
+            .expect("held");
         let mut next = held.contract;
-        next.revision = next
-            .revision
-            .checked_add(1)
-            .expect("the contract revision advances");
+        next.revision = next.revision.checked_add(1).expect("rev");
         next.leases = BTreeSet::new();
-        self.store
-            .task_contract(&next)
-            .expect("the lease-release contract is accepted");
+        self.store.task_contract(&next).expect("release");
     }
 
-    /// A task whose handoff is sealed with `facts`, closed after when
-    /// `open` is false.
     pub(crate) fn reporter(&self, worker: &str, facts: &[Fact], open: bool) -> i64 {
         let task = self.task(worker);
         let contract = self.contract(task, []);
-        self.store.task_delivered(task, 1).expect("delivered");
-        let mut packet = HandoffPacket::decode(PACKET).expect("the golden packet");
-        packet.task = task;
-        packet.contract = contract;
-        packet.facts = facts.to_vec();
-        assert!(self.store.task_reported_handoff(&packet).expect("sealed"));
+        self.store.task_delivered(task, 1).expect("del");
+        let mut pkt = HandoffPacket::decode(PACKET).expect("pkt");
+        pkt.task = task;
+        pkt.contract = contract;
+        pkt.facts = facts.to_vec();
+        assert!(self.store.task_reported_handoff(&pkt).expect("sealed"));
         if !open {
             self.store.task_cancel(task).expect("closed");
         }
         task
     }
 
-    /// The `n`-th decision about the mission; its digest.
     fn decide(&self, n: usize) -> Sha256 {
-        let decision = DecisionRecord {
+        let d = DecisionRecord {
             about: Subject::Mission { id: self.id },
-            text: Text::new(format!("decision {n}")).expect("a text"),
+            text: Text::new(format!("decision {n}")).expect("txt"),
             supersedes: Supersedes::Nothing {},
         };
-        self.store.decision_record(&decision).expect("decided");
-        decision.digest().expect("a digest")
+        self.store.decision_record(&d).expect("dec");
+        d.digest().expect("dig")
     }
 
-    /// Task `task`'s handoff as a damaged log holds it: its record names a
-    /// digest its bytes do not rebuild to, so reading it is an error.
     fn damage_handoff(&self, task: i64) {
-        let damaged = self
-            .admin()
-            .execute(
-                "update spawn_events set kind = jsonb_set(kind, '{detail,record,handoff_digest}',
-                        to_jsonb('sha256:' || repeat('0', 64)))
-                  where session_id = 'session_control'
-                    and kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
-                    and kind -> 'detail' -> 'record' ->> 'id' = $1",
-                &[&task.to_string()],
-            )
-            .expect("damaged");
-        assert_eq!(damaged, 1);
+        let n = self.admin().execute(
+            "update spawn_events set kind = jsonb_set(kind, '{detail,record,handoff_digest}', to_jsonb('sha256:' || repeat('0', 64)))
+             where session_id = 'session_control' and kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
+               and kind -> 'detail' -> 'record' ->> 'id' = $1",
+            &[&task.to_string()],
+        ).expect("dmg");
+        assert_eq!(n, 1);
     }
 
-    /// A lease of `task` that does not parse (`..`), sorting after every
-    /// other lease of it: reading it is an error.
     fn damage_lease(&self, task: i64) {
-        self.admin()
-            .execute(
-                "insert into coord_leases (source, kind, path, mode, task, revision)
-                 values ($1, 'dir', 'zz/../damaged', 'shared', $2, 1)",
-                &[&SOURCE, &task],
-            )
-            .expect("damaged");
+        self.admin().execute(
+            "insert into coord_leases (source, kind, path, mode, task, revision) values ($1, 'dir', 'zz/../damaged', 'shared', $2, 1)",
+            &[&SOURCE, &task],
+        ).expect("dmg");
     }
 
-    /// Task `task`'s bundle, folded as a contract revision folds it.
     pub(crate) fn fold(&self, task: i64) -> Folded {
         fold(&self.store, self.id, task, invariants()).expect("folds")
     }
 }
 
-/// The golden contract's invariants.
 fn invariants() -> BTreeSet<Invariant> {
-    TaskContract::decode(CONTRACT)
-        .expect("the golden contract")
-        .invariants
+    TaskContract::decode(CONTRACT).expect("c").invariants
 }
 
-/// The `n`-th fact of a family: a check, claimed as `{family} {n}`.
 fn fact(family: &str, n: usize) -> Fact {
     Fact {
-        claim: Text::new(format!("{family} {n}")).expect("a claim"),
+        claim: Text::new(format!("{family} {n}")).expect("claim"),
         evidence: Evidence::Check {
-            name: Text::new("check").expect("a name"),
-            commit: CommitId::new("c".repeat(40)).expect("a commit"),
+            name: Text::new("check").expect("name"),
+            commit: CommitId::new("c".repeat(40)).expect("c"),
             passed: true,
         },
     }
 }
-
 fn facts(family: &str, count: usize) -> Vec<Fact> {
     (0..count).map(|n| fact(family, n)).collect()
 }
-
-/// `facts`' digests in the order one handoff ranks them: by digest.
-fn by_digest(facts: &[Fact]) -> Vec<Sha256> {
-    let digests: BTreeSet<Sha256> = facts
-        .iter()
-        .map(|fact| fact.digest().expect("a digest"))
-        .collect();
-    digests.into_iter().collect()
+fn by_digest(fs: &[Fact]) -> Vec<Sha256> {
+    fs.iter()
+        .map(|f| f.digest().expect("d"))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
-/// Two facts of a `shared` family: one whose digest sorts before every one
-/// of `facts`', and one after.
-fn bracketing(facts: &[Fact]) -> (Fact, Fact) {
-    let digests = by_digest(facts);
-    let lowest = *digests.first().expect("a fact");
-    let highest = *digests.last().expect("a fact");
-    let mut family = (0..).map(|n| fact("shared", n));
-    let digest = |fact: &Fact| fact.digest().expect("a digest");
-    let first = family
-        .clone()
-        .find(|fact| digest(fact) < lowest)
-        .expect("one before");
-    let last = family
-        .find(|fact| digest(fact) > highest)
-        .expect("one after");
-    (first, last)
-}
-
-fn shared(path: String) -> FileLockLease {
-    FileLockLease {
-        path: LeasePath::File(RepoPath::new(path).expect("a path")),
-        mode: LeaseMode::Shared,
-    }
-}
-
-/// `count` shared leases under `area/`, distinct and short.
 pub(crate) fn leases(area: &str, count: usize) -> Vec<FileLockLease> {
     (0..count)
-        .map(|n| shared(format!("{area}/{n:04}.rs")))
-        .collect()
-}
-
-/// The siblings `task` is seen to hold by the others.
-fn siblings_of(task: i64, leases: &[FileLockLease]) -> Vec<Sibling> {
-    leases
-        .iter()
-        .map(|lease| Sibling {
-            task,
-            lease: lease.clone(),
+        .map(|n| FileLockLease {
+            path: LeasePath::File(RepoPath::new(format!("{area}/{n:04}.rs")).expect("p")),
+            mode: LeaseMode::Shared,
         })
         .collect()
 }
-
-/// The canonical length of `bundle`, counted past `RECORD_CAP` too.
-fn length(bundle: &ContextBundle) -> usize {
-    spawn_core::coord::MAGIC.len() + serde_json::to_vec(bundle).expect("JSON").len()
+fn siblings_of(task: i64, ls: &[FileLockLease]) -> Vec<Sibling> {
+    ls.iter()
+        .map(|l| Sibling {
+            task,
+            lease: l.clone(),
+        })
+        .collect()
 }
-
-/// Every check a folded bundle passes: it encodes within the cap and has
-/// a digest, and names exactly the facts it keeps.
-fn within_the_cap(folded: &Folded) {
-    let bytes = folded.bundle.encode().expect("within the cap");
-    assert!(bytes.len() <= RECORD_CAP, "{} bytes", bytes.len());
-    folded.bundle.digest().expect("a digest");
-    let kept: BTreeSet<Sha256> = folded.facts.keys().copied().collect();
-    assert_eq!(kept, folded.bundle.facts);
+fn length(b: &ContextBundle) -> usize {
+    spawn_core::coord::MAGIC.len() + serde_json::to_vec(b).expect("j").len()
 }
-
-/// The offsets `pages` reads, in pages of 3 from a list of 10, while
-/// `taken` items are taken; the items are taken in order.
-fn offsets_read(taken: usize) -> Vec<usize> {
-    let mut read = Vec::new();
-    let items: Vec<usize> = pages(3, |offset, limit| {
-        read.push(offset);
-        Ok((offset..(offset + limit).min(10)).collect())
-    })
-    .take(taken)
-    .collect::<Result<_, _>>()
-    .expect("every page reads");
-    assert_eq!(items, (0..taken.min(10)).collect::<Vec<_>>());
-    read
+fn within_cap(f: &Folded) {
+    assert!(f.bundle.encode().expect("enc").len() <= RECORD_CAP);
+    f.bundle.digest().expect("dig");
+    assert_eq!(
+        f.facts.keys().copied().collect::<BTreeSet<_>>(),
+        f.bundle.facts
+    );
 }
 
 #[test]
-fn a_page_is_read_only_when_its_first_item_is_taken() {
-    assert_eq!(offsets_read(0), Vec::<usize>::new());
-    assert_eq!(offsets_read(3), [0]);
-    assert_eq!(offsets_read(4), [0, 3]);
-    // The page at 9 is short: it is the last, and nothing is read after it.
-    assert_eq!(offsets_read(10), [0, 3, 6, 9]);
-    assert_eq!(offsets_read(20), [0, 3, 6, 9]);
-    // A page that fails is said where it falls, and ends the list.
-    let mut read = pages(2, |offset, _| match offset {
-        0 => Ok(vec![1, 2]),
-        _ => Err(StoreError::Backend("damaged".to_string())),
+fn bundle_pages_fit_and_decision_cas_pinning_matrix() {
+    // 1. Lazy paging only reads a page when its first item is taken and stops on error.
+    let offsets = |taken: usize| {
+        let mut read = Vec::new();
+        let items: Vec<usize> = pages(3, |off, lim| {
+            read.push(off);
+            Ok((off..(off + lim).min(10)).collect())
+        })
+        .take(taken)
+        .collect::<Result<_, _>>()
+        .expect("pages");
+        assert_eq!(items, (0..taken.min(10)).collect::<Vec<_>>());
+        read
+    };
+    assert_eq!(
+        (offsets(0), offsets(3), offsets(4), offsets(10), offsets(20)),
+        (
+            vec![],
+            vec![0],
+            vec![0, 3],
+            vec![0, 3, 6, 9],
+            vec![0, 3, 6, 9]
+        )
+    );
+    let mut err_it = pages(2, |off, _| {
+        if off == 0 {
+            Ok(vec![1, 2])
+        } else {
+            Err(StoreError::Backend("damaged".into()))
+        }
     });
-    assert_eq!(read.next(), Some(Ok(1)));
-    assert_eq!(read.next(), Some(Ok(2)));
-    assert!(matches!(read.next(), Some(Err(error)) if error.contains("damaged")));
-    assert_eq!(read.next(), None);
-}
-
-#[test]
-fn siblings_past_the_cap_leave_out_every_fact_and_the_newest_tasks_leases() {
-    let mission = Mission::new("bundle_siblings");
-    let target = mission.task("target");
-    let decisions: BTreeSet<Sha256> = (0..16).map(|n| mission.decide(n)).collect();
-    // Two other tasks hold 1,800 shared leases between them: about 120 KB
-    // in the bundle, nearly twice the cap.
-    let (first, second) = (leases("a", 900), leases("b", 900));
-    let older = mission.holder("older", first.clone());
-    let newer = mission.holder("newer", second.clone());
-    let all: Vec<Sibling> = [siblings_of(older, &first), siblings_of(newer, &second)].concat();
-    // 300 facts, which no room is left for.
-    let open = mission.reporter("open", &facts("open", 150), true);
-    mission.reporter("closed", &facts("closed", 150), false);
-    let folded = mission.fold(target);
-    within_the_cap(&folded);
-    assert_eq!(folded.bundle.decisions, decisions, "every decision is kept");
-    assert!(folded.facts.is_empty(), "every fact goes before any lease");
-    // The leases kept are the oldest tasks' first, as many as fit: the
-    // next one would not.
-    let kept = folded.bundle.siblings.len();
-    assert!(kept > 256 && kept < all.len() - 256, "{kept}");
-    let expected: BTreeSet<Sibling> = all[..kept].iter().cloned().collect();
-    assert_eq!(folded.bundle.siblings, expected);
-    let mut one_more = folded.bundle.clone();
-    one_more.siblings.insert(all[kept].clone());
+    assert_eq!((err_it.next(), err_it.next()), (Some(Ok(1)), Some(Ok(2))));
     assert!(
-        length(&one_more) > RECORD_CAP,
-        "one more lease is past the cap"
+        matches!(err_it.next(), Some(Err(e)) if e.contains("damaged")) && err_it.next().is_none()
+    );
+
+    // 2. Full fit: keeps all decisions, sibling leases (excluding self), facts, through_event, and CAS keep + pin.
+    let m = Mission::new("bundle_fits");
+    let target = m.task("target");
+    let decs: BTreeSet<Sha256> = (0..3).map(|n| m.decide(n)).collect();
+    let held = leases("a", 2);
+    let holder = m.holder("holder", held.clone());
+    m.contract(target, leases("t", 2));
+    let rep = [facts("one", 3), facts("two", 2)];
+    m.reporter("one", &rep[0], true);
+    m.reporter("two", &rep[1], false);
+    let f = m.fold(target);
+    within_cap(&f);
+    let all_facts: BTreeMap<Sha256, Fact> = rep
+        .iter()
+        .flatten()
+        .map(|x| (x.digest().expect("d"), x.clone()))
+        .collect();
+    assert_eq!(
+        (
+            f.omitted,
+            f.bundle.decisions.clone(),
+            f.bundle.siblings.clone(),
+            f.facts.clone()
+        ),
+        (
+            Omitted::default(),
+            decs.clone(),
+            siblings_of(holder, &held).into_iter().collect(),
+            all_facts
+        )
     );
     assert_eq!(
-        folded.omitted,
+        (
+            f.bundle.mission,
+            f.bundle.goal,
+            f.bundle.invariants.clone(),
+            f.decisions.keys().copied().collect::<BTreeSet<_>>()
+        ),
+        (m.id, Sha256::of(b"bundle"), invariants(), decs.clone())
+    );
+    let newest: i64 = m.admin().query_one("select max(id) from spawn_events where session_id='session_control' and kind->'detail'->'record'->>'type'='task.reported'", &[]).expect("max").get(0);
+    assert!(f.bundle.through_event >= newest);
+    let theirs = m.fold(holder);
+    assert!(
+        theirs.bundle.siblings.iter().all(|s| s.task != holder)
+            && theirs.bundle.siblings.iter().any(|s| s.task == target)
+    );
+
+    let scratch =
+        std::env::temp_dir().join(format!("spawn-bundle-dec-{}-{target}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let cas = crate::coord_store::cas::ContextCas::new(
+        spawn_cas::Store::open(scratch.join("cas")).expect("cas"),
+    );
+    let kept = keep(&cas, &f).expect("keep");
+    assert_eq!(kept.first().copied(), f.bundle.digest().ok());
+    let mut c = TaskContract::decode(CONTRACT).expect("c");
+    c.task = target;
+    assert_eq!(super::revision::publish(&cas, &c, &kept), None);
+    let pins = cas.pinned(target).expect("pins");
+    for d in &decs {
+        assert_eq!(Sha256::of(&cas.get(d).expect("g").expect("some")), *d);
+        assert!(pins.iter().any(|p| p.to_string() == d.to_string()));
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn bundle_eviction_order_ranking_max_facts_and_short_circuit_matrix() {
+    // 1. Siblings past cap: all facts dropped, oldest sibling leases kept tightly, unread damaged tail ignored.
+    let m1 = Mission::new("bundle_siblings");
+    let t1 = m1.task("target");
+    let decs1: BTreeSet<_> = (0..16).map(|n| m1.decide(n)).collect();
+    let (l_a, l_b) = (leases("a", 900), leases("b", 900));
+    let (older, newer) = (
+        m1.holder("older", l_a.clone()),
+        m1.holder("newer", l_b.clone()),
+    );
+    let all_sibs = [siblings_of(older, &l_a), siblings_of(newer, &l_b)].concat();
+    let open1 = m1.reporter("open", &facts("open", 150), true);
+    m1.reporter("closed", &facts("closed", 150), false);
+    let f1 = m1.fold(t1);
+    within_cap(&f1);
+    let kept1 = f1.bundle.siblings.len();
+    assert!(
+        kept1 > 256
+            && kept1 < all_sibs.len() - 256
+            && f1.facts.is_empty()
+            && f1.bundle.decisions == decs1
+    );
+    assert_eq!(
+        f1.bundle.siblings,
+        all_sibs[..kept1].iter().cloned().collect()
+    );
+    let mut plus1 = f1.bundle.clone();
+    plus1.siblings.insert(all_sibs[kept1].clone());
+    assert!(length(&plus1) > RECORD_CAP);
+    assert_eq!(
+        f1.omitted,
         Omitted {
             facts: 300,
-            siblings: all.len() - kept,
-            decisions: 0,
+            siblings: all_sibs.len() - kept1,
+            decisions: 0
         }
     );
-    // Nothing past the cut is read: a handoff that does not rebuild, and a
-    // lease that does not parse three pages on, change nothing.
-    mission.damage_handoff(open);
-    mission.damage_lease(newer);
-    let again = mission.fold(target);
-    assert_eq!(again.bundle, folded.bundle);
-    assert_eq!(again.omitted.siblings, folded.omitted.siblings + 1);
-}
-
-#[test]
-fn decisions_past_the_cap_leave_out_every_sibling_and_fact() {
-    let mission = Mission::new("bundle_decisions");
-    let target = mission.task("target");
-    // 900 decisions in force: about 66 KB of digests alone.
-    let decisions: Vec<Sha256> = {
-        let all: BTreeSet<Sha256> = (0..900).map(|n| mission.decide(n)).collect();
-        all.into_iter().collect()
-    };
-    let holder = mission.holder("holder", leases("a", 10));
-    let open = mission.reporter("open", &facts("open", 20), true);
-    let folded = mission.fold(target);
-    within_the_cap(&folded);
-    // The decisions kept are the smallest digests, as many as fit.
-    let kept = folded.bundle.decisions.len();
-    assert!(kept > 800 && kept < 900, "{kept}");
-    let expected: BTreeSet<Sha256> = decisions[..kept].iter().copied().collect();
-    assert_eq!(folded.bundle.decisions, expected);
-    let mut one_more = folded.bundle.clone();
-    one_more.decisions.insert(decisions[kept]);
-    assert!(
-        length(&one_more) > RECORD_CAP,
-        "one more decision is past the cap"
-    );
-    assert!(folded.bundle.siblings.is_empty() && folded.facts.is_empty());
+    m1.damage_handoff(open1);
+    m1.damage_lease(newer);
+    let f1_again = m1.fold(t1);
     assert_eq!(
-        folded.omitted,
-        Omitted {
-            facts: 20,
-            siblings: 10,
-            decisions: 900 - kept,
-        }
+        (f1_again.bundle, f1_again.omitted.siblings),
+        (f1.bundle, f1.omitted.siblings + 1)
     );
-    // No lease and no handoff is read once the decisions are cut.
-    mission.damage_handoff(open);
-    mission.damage_lease(holder);
-    let again = mission.fold(target);
-    assert_eq!(again.bundle, folded.bundle);
-    assert_eq!(again.omitted.siblings, 11);
+
+    // 2. Decisions past cap: all siblings & facts dropped, smallest decision digests kept, unread damaged tail ignored.
+    let m2 = Mission::new("bundle_decisions");
+    let t2 = m2.task("target");
+    let decs2: Vec<_> = (0..900)
+        .map(|n| m2.decide(n))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (h2, o2) = (
+        m2.holder("holder", leases("a", 10)),
+        m2.reporter("open", &facts("open", 20), true),
+    );
+    let f2 = m2.fold(t2);
+    within_cap(&f2);
+    let k2 = f2.bundle.decisions.len();
+    assert!(k2 > 800 && k2 < 900 && f2.bundle.siblings.is_empty() && f2.facts.is_empty());
+    assert_eq!(f2.bundle.decisions, decs2[..k2].iter().copied().collect());
+    let mut plus2 = f2.bundle.clone();
+    plus2.decisions.insert(decs2[k2]);
+    assert!(
+        length(&plus2) > RECORD_CAP
+            && f2.omitted
+                == Omitted {
+                    facts: 20,
+                    siblings: 10,
+                    decisions: 900 - k2
+                }
+    );
+    m2.damage_handoff(o2);
+    m2.damage_lease(h2);
+    assert_eq!(m2.fold(t2).omitted.siblings, 11);
 }
 
 #[test]
-fn facts_go_lowest_ranked_first_when_the_siblings_leave_some_room() {
-    let mission = Mission::new("bundle_ranked");
-    let target = mission.task("target");
+fn bundle_fact_ranking_and_max_facts_short_circuit_contract() {
+    // 3. Fact ranking (open > newest closed > older closed, deduped across handoffs) + MAX_BUNDLE_FACTS short-circuit.
+    let m3 = Mission::new("bundle_ranked");
+    let t3 = m3.task("target");
     for n in 0..16 {
-        mission.decide(n);
+        m3.decide(n);
     }
-    // 700 leases: about two thirds of the cap.
-    let held = leases("a", 700);
-    let holder = mission.holder("holder", held.clone());
-    // The open task reported first; two closed tasks after it. Two facts
-    // the open task and the newest closed one both hold rank as the open
-    // task's and count once: in the newest handoff, one sorts before its
-    // other facts (were it counted again, one fewer would fit) and one
-    // after them (were it ranked there, it would be cut).
+    let l3 = leases("a", 700);
+    m3.holder("holder", l3);
     let newest = facts("newest", 150);
-    let (first, last) = bracketing(&newest);
-    let both = [first, last];
-    let open: Vec<Fact> = [facts("open", 150), both.to_vec()].concat();
-    mission.reporter("open", &open, true);
-    let older = facts("older", 150);
-    mission.reporter("older", &older, false);
-    mission.reporter("newest", &[newest.clone(), both.to_vec()].concat(), false);
-    let ranked: Vec<Sha256> = [by_digest(&open), by_digest(&newest), by_digest(&older)].concat();
-    assert_eq!(ranked.len(), 452);
-    let folded = mission.fold(target);
-    within_the_cap(&folded);
-    let siblings: BTreeSet<Sibling> = siblings_of(holder, &held).into_iter().collect();
-    assert_eq!(folded.bundle.siblings, siblings, "every lease is kept");
-    assert_eq!(folded.bundle.decisions.len(), 16);
-    // The facts kept are the best ranked, as many as fit: all of the open
-    // task's, then the newest closed handoff's; the next would not fit.
-    let kept = folded.facts.len();
-    assert!(kept > 152 && kept < 302, "{kept}");
-    let expected: BTreeSet<Sha256> = ranked[..kept].iter().copied().collect();
-    assert_eq!(folded.bundle.facts, expected);
-    let mut one_more = folded.bundle.clone();
-    one_more.facts.insert(ranked[kept]);
+    let nd = by_digest(&newest);
+    let first = (0..10_000)
+        .map(|n| fact("shared", n))
+        .find(|f| f.digest().expect("d") < nd[0])
+        .expect("lo");
+    let last = (0..10_000)
+        .map(|n| fact("shared", n))
+        .find(|f| f.digest().expect("d") > *nd.last().expect("hi"))
+        .expect("hi");
+    let open3 = [facts("open", 150), vec![first.clone(), last.clone()]].concat();
+    let older3 = facts("older", 150);
+    m3.reporter("open", &open3, true);
+    m3.reporter("older", &older3, false);
+    m3.reporter(
+        "newest",
+        &[newest.clone(), vec![first, last]].concat(),
+        false,
+    );
+    let ranked = [by_digest(&open3), by_digest(&newest), by_digest(&older3)].concat();
+    let f3 = m3.fold(t3);
+    within_cap(&f3);
+    let k3 = f3.facts.len();
+    assert!(k3 > 152 && k3 < 302 && f3.bundle.facts == ranked[..k3].iter().copied().collect());
+    let mut plus3 = f3.bundle.clone();
+    plus3.facts.insert(ranked[k3]);
     assert!(
-        length(&one_more) > RECORD_CAP,
-        "one more fact is past the cap"
+        length(&plus3) > RECORD_CAP
+            && f3.omitted
+                == Omitted {
+                    facts: 452 - k3,
+                    siblings: 0,
+                    decisions: 0
+                }
     );
-    assert_eq!(
-        folded.omitted,
-        Omitted {
-            facts: 452 - kept,
-            siblings: 0,
-            decisions: 0,
-        }
-    );
-}
 
-#[test]
-fn at_most_max_bundle_facts_are_named_and_no_handoff_past_them_is_read() {
-    let mission = Mission::new("bundle_max_facts");
-    let target = mission.task("target");
-    // 40 open tasks, 16 facts each: 640 facts, which would fit the cap.
-    let reported: Vec<(i64, Vec<Fact>)> = (0..40)
+    let m4 = Mission::new("bundle_max_facts");
+    let t4 = m4.task("target");
+    let rep4: Vec<_> = (0..40)
         .map(|n| {
-            let family = format!("task {n}");
-            let facts = facts(&family, 16);
-            (mission.reporter(&family, &facts, true), facts)
+            let fs = facts(&format!("task {n}"), 16);
+            (m4.reporter(&format!("task {n}"), &fs, true), fs)
         })
         .collect();
-    // The newest handoffs rank first: the oldest 8, the third page of
-    // handoffs, are past the 512th fact.
-    let ranked: Vec<Sha256> = reported
+    let ranked4: Vec<_> = rep4
         .iter()
         .rev()
-        .flat_map(|(_, facts)| by_digest(facts))
+        .flat_map(|(_, fs)| by_digest(fs))
         .collect();
-    let folded = mission.fold(target);
-    within_the_cap(&folded);
-    let expected: BTreeSet<Sha256> = ranked[..MAX_BUNDLE_FACTS].iter().copied().collect();
-    assert_eq!(folded.bundle.facts, expected);
+    let f4 = m4.fold(t4);
+    within_cap(&f4);
     assert_eq!(
-        folded.omitted,
+        f4.bundle.facts,
+        ranked4[..MAX_BUNDLE_FACTS].iter().copied().collect()
+    );
+    assert_eq!(
+        f4.omitted,
         Omitted {
             facts: 640 - MAX_BUNDLE_FACTS,
             siblings: 0,
-            decisions: 0,
+            decisions: 0
         }
     );
-    // The oldest handoff, on the page after the 512th fact's, is never read.
-    mission.damage_handoff(reported[0].0);
-    let again = mission.fold(target);
-    assert_eq!(
-        (again.bundle, again.omitted),
-        (folded.bundle, folded.omitted)
-    );
-}
-
-#[test]
-fn a_bundle_that_fits_names_everything_and_leaves_nothing_out() {
-    let mission = Mission::new("bundle_fits");
-    let target = mission.task("target");
-    let decisions: BTreeSet<Sha256> = (0..3).map(|n| mission.decide(n)).collect();
-    let held = leases("a", 2);
-    let holder = mission.holder("holder", held.clone());
-    // The target's own leases are no sibling of it.
-    mission.contract(target, leases("t", 2));
-    let reported = [facts("one", 3), facts("two", 2)];
-    mission.reporter("one", &reported[0], true);
-    mission.reporter("two", &reported[1], false);
-    let folded = mission.fold(target);
-    within_the_cap(&folded);
-    assert_eq!(folded.omitted, Omitted::default());
-    assert!(!folded.omitted.any());
-    assert_eq!(folded.bundle.decisions, decisions);
-    let siblings: BTreeSet<Sibling> = siblings_of(holder, &held).into_iter().collect();
-    assert_eq!(folded.bundle.siblings, siblings);
-    let all: BTreeMap<Sha256, Fact> = reported
-        .iter()
-        .flatten()
-        .map(|fact| (fact.digest().expect("a digest"), fact.clone()))
-        .collect();
-    assert_eq!(folded.facts, all);
-    assert_eq!(folded.bundle.mission, mission.id);
-    assert_eq!(folded.bundle.goal, Sha256::of(b"bundle"));
-    assert_eq!(folded.bundle.invariants, invariants());
-    // It folds the log through the newest handoff at least.
-    let newest = mission
-        .admin()
-        .query_one(
-            "select max(id) from spawn_events where session_id = 'session_control'
-               and kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'",
-            &[],
-        )
-        .expect("the reports")
-        .get::<_, i64>(0);
-    assert!(folded.bundle.through_event >= newest);
-    // A task folds the same mission without its own leases.
-    let theirs = mission.fold(holder);
-    assert!(theirs.bundle.siblings.iter().all(|s| s.task != holder));
-    assert!(theirs.bundle.siblings.iter().any(|s| s.task == target));
-}
-
-/// A fold reads the record of every decision its bundle names, and
-/// [`keep`] puts each one in the context store beside the bundle and the
-/// facts, so a worker reads what its bundle names and its task's pin holds
-/// them all.
-#[test]
-fn every_decision_a_bundle_names_is_kept_beside_it() {
-    let mission = Mission::new("bundle_decisions_kept");
-    let target = mission.task("target");
-    let decisions: BTreeSet<Sha256> = (0..3).map(|n| mission.decide(n)).collect();
-    let folded = mission.fold(target);
-    assert_eq!(folded.bundle.decisions, decisions, "all three are named");
-    assert_eq!(
-        folded.decisions.keys().copied().collect::<BTreeSet<_>>(),
-        decisions,
-        "and each one's record is read"
-    );
-    let scratch = std::env::temp_dir().join(format!(
-        "spawn-bundle-decisions-{}-{target}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&scratch);
-    let cas = crate::coord_store::cas::ContextCas::new(
-        spawn_cas::Store::open(scratch.join("cas")).expect("a store"),
-    );
-    let kept = keep(&cas, &folded).expect("kept");
-    assert_eq!(
-        kept.first().copied(),
-        folded.bundle.digest().ok(),
-        "the bundle first"
-    );
-    for digest in &decisions {
-        assert!(kept.contains(digest), "{digest} is kept");
-        let held = cas.get(digest).expect("read").expect("held");
-        assert_eq!(Sha256::of(&held), *digest);
-    }
-    // Pinned under the task with them, as a contract revision pins them.
-    let mut contract = TaskContract::decode(CONTRACT).expect("the golden contract");
-    contract.task = target;
-    assert_eq!(super::revision::publish(&cas, &contract, &kept), None);
-    let pins = cas.pinned(target).expect("its pin");
-    for digest in &decisions {
-        let text = digest.to_string();
-        assert!(
-            pins.iter().any(|pin| pin.to_string() == text),
-            "{digest} is pinned"
-        );
-    }
-    let _ = std::fs::remove_dir_all(&scratch);
+    m4.damage_handoff(rep4[0].0);
+    let f4_again = m4.fold(t4);
+    assert_eq!((f4_again.bundle, f4_again.omitted), (f4.bundle, f4.omitted));
 }

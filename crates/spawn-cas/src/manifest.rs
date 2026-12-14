@@ -1,84 +1,42 @@
-//! manifest-v1: a data snapshot's manifest, and the snapshot pins of
-//! `spawn prov snapshot` (PV3b, docs/provenance.md).
-//!
-//! # The format
-//!
-//! manifest-v1 **is** the `tree_sha256_v1` line list (spawn-node v1,
-//! section 7): one line per regular file under the snapshot's root,
-//!
-//! ```text
-//! <64 lowercase hex: SHA-256 of the file>  <path relative to the root>\n
-//! ```
-//!
-//! sorted bytewise by path, each path once. Only regular files are listed:
-//! a directory is its files, a symbolic link is never followed (one that
-//! points outside the root is refused, [`CasError::SymlinkEscape`]), and
-//! other special files are left out. The snapshot's identity is the SHA-256
-//! of those bytes, algorithm-prefixed: `sha256:<tree_sha256_v1>`. File sizes
-//! are not part of it (they go in provenance entries).
-//!
-//! # Snapshot pins
-//!
-//! `pins/prov/<ref>` keeps the file bytes of the [`KEEP_SNAPSHOTS`] newest
-//! snapshots of a data ref: for each, newest first, a `# snapshot <digest>`
-//! line (a comment: [`Store::pinned`] reads only lines that are digests)
-//! followed by the manifest's digest and every file's. Then a `# manifests`
-//! line and the manifest of every snapshot the ref ever had: manifests are
-//! pinned forever (decision D3, class A), only file bytes are capped. A pin
-//! file is replaced whole (temporary file and `rename`, no fsync:
-//! crash-only), under the pin/GC lock. The file objects of a snapshot that
-//! leaves the newest three, which no pin names any more and which no
-//! namespace but `data` records, are removed right away
-//! ([`Store::keep_snapshots`]); its manifest stays.
+//! manifest-v1: data snapshot manifests and `pins/prov/<ref>` retention pins.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::store::{check_name, open_nofollow, plain_dir, remove_missing_ok, unique_suffix};
+use crate::store::{check_name, open_nofollow, open_plain_file};
 use crate::{Algo, CasError, Digest, NS_DATA, Store, is_hex64, sha256_of, sha256_reader};
 
-/// The format's name.
 pub(crate) const MANIFEST_V1: &str = "manifest-v1";
-
-/// The pin owner of the data snapshots: `pins/prov/<ref>`.
+/// The pin owner of data snapshots (`pins/prov/<ref>`).
 pub const PROV_PIN_OWNER: &str = "prov";
-
-/// How many snapshots of a data ref its pin keeps, newest first.
+/// How many snapshots of a data ref its pin keeps whole, newest first.
 pub const KEEP_SNAPSHOTS: usize = 3;
 
-/// The comment line that opens a snapshot in a pin file.
 const SNAPSHOT_LINE: &str = "# snapshot ";
-
-/// The comment line that opens the manifests section of a pin file.
 const MANIFESTS_LINE: &str = "# manifests";
 
-/// A data ref's pin, as read back.
 #[derive(Debug, Default)]
 struct SnapshotPin {
-    /// The kept snapshots, newest first, each with what is pinned for it.
     snapshots: Vec<(Digest, Vec<Digest>)>,
-    /// Every manifest pinned forever.
     manifests: Vec<Digest>,
 }
 
 /// One regular file of a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestEntry {
-    /// Its path relative to the root, as the file system spells it.
+    /// Path relative to the snapshot root.
     pub path: Vec<u8>,
-    /// The SHA-256 of its bytes.
+    /// SHA-256 digest of the file's bytes.
     pub digest: Digest,
-    /// Its size when it was read ([`Manifest::build`]); `None` from a
-    /// parsed manifest (sizes are not part of the format).
+    /// File size when built; `None` when parsed.
     pub size: Option<u64>,
 }
 
-/// A manifest-v1: the files of a snapshot, sorted bytewise, each once.
+/// A manifest-v1: regular files of a snapshot, sorted bytewise, each once.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Manifest {
     entries: Vec<ManifestEntry>,
@@ -88,34 +46,29 @@ fn bad(line: usize, reason: &'static str) -> CasError {
     CasError::BadManifest { line, reason }
 }
 
-/// Whether `path` may be a manifest path: not empty, relative, no empty,
-/// `.` or `..` component, and no newline (one line per file).
 fn valid_path(path: &[u8]) -> Result<(), &'static str> {
     if path.is_empty() {
-        return Err("an empty path");
+        Err("an empty path")
+    } else if path.contains(&b'\n') {
+        Err("a path with a newline")
+    } else if path.contains(&0) {
+        Err("a path with a NUL byte")
+    } else if path
+        .split(|&b| b == b'/')
+        .any(|p| matches!(p, b"" | b"." | b".."))
+    {
+        Err("not a plain relative path")
+    } else {
+        Ok(())
     }
-    if path.contains(&b'\n') {
-        return Err("a path with a newline");
-    }
-    if path.contains(&0) {
-        return Err("a path with a NUL byte");
-    }
-    if path.split(|&byte| byte == b'/').any(|part| {
-        let part: &[u8] = part;
-        part.is_empty() || part == b"." || part == b".."
-    }) {
-        return Err("not a plain relative path");
-    }
-    Ok(())
 }
 
 impl Manifest {
-    /// The manifest of `entries`, sorted; a path twice, or one that is not
-    /// a plain relative path, is refused.
+    /// Build a manifest from `entries`, validating paths and rejecting duplicates.
     pub fn from_entries(mut entries: Vec<ManifestEntry>) -> Result<Self, CasError> {
-        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        entries.sort_by(|l, r| l.path.cmp(&r.path));
         for (at, entry) in entries.iter().enumerate() {
-            valid_path(&entry.path).map_err(|reason| bad(at + 1, reason))?;
+            valid_path(&entry.path).map_err(|r| bad(at + 1, r))?;
             if entry.digest.algo() != Algo::Sha256 {
                 return Err(bad(at + 1, "a manifest-v1 digest is SHA-256"));
             }
@@ -126,12 +79,7 @@ impl Manifest {
         Ok(Self { entries })
     }
 
-    /// The manifest of the directory `root` (module doc): every regular file
-    /// under it, hashed, with its size. Symbolic links are never followed;
-    /// one whose target (read as a path, whether or not it exists) is
-    /// outside `root` is refused ([`CasError::SymlinkEscape`]). Files are
-    /// opened `O_NOFOLLOW | O_NONBLOCK`, so a file swapped for a link or a
-    /// FIFO while the walk runs is refused, never followed or waited on.
+    /// Walk `root` and hash every regular file without following symlinks.
     pub fn build(root: &Path) -> Result<Self, CasError> {
         let root = fs::canonicalize(root)?;
         if !fs::symlink_metadata(&root)?.is_dir() {
@@ -142,9 +90,7 @@ impl Manifest {
         Self::from_entries(entries)
     }
 
-    /// Parse manifest-v1 bytes: every line `<64 hex>  <path>\n`, sorted
-    /// strictly bytewise, the last one ended too. Anything else is refused
-    /// ([`CasError::BadManifest`], with the line).
+    /// Parse manifest-v1 bytes (`<64 hex>  <path>\n`, strictly sorted bytewise).
     pub fn parse(bytes: &[u8]) -> Result<Self, CasError> {
         let mut entries: Vec<ManifestEntry> = Vec::new();
         if bytes.is_empty() {
@@ -152,11 +98,11 @@ impl Manifest {
         }
         let Some(body) = bytes.strip_suffix(b"\n") else {
             return Err(bad(
-                bytes.split(|&byte| byte == b'\n').count(),
+                bytes.split(|&b| b == b'\n').count(),
                 "the last line is not ended",
             ));
         };
-        for (at, line) in body.split(|&byte| byte == b'\n').enumerate() {
+        for (at, line) in body.split(|&b| b == b'\n').enumerate() {
             let number = at + 1;
             if line.len() < 67 || &line[64..66] != b"  " {
                 return Err(bad(number, "not <64 hex>  <path>"));
@@ -166,10 +112,8 @@ impl Manifest {
                 return Err(bad(number, "not 64 lowercase hex digits"));
             }
             let path = line[66..].to_vec();
-            valid_path(&path).map_err(|reason| bad(number, reason))?;
-            if let Some(last) = entries.last()
-                && last.path >= path
-            {
+            valid_path(&path).map_err(|r| bad(number, r))?;
+            if entries.last().is_some_and(|last| last.path >= path) {
                 return Err(bad(number, "not sorted bytewise, or a path twice"));
             }
             entries.push(ManifestEntry {
@@ -186,17 +130,17 @@ impl Manifest {
         &self.entries
     }
 
-    /// How many files.
+    /// Number of files.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Whether it lists no file.
+    /// Whether the manifest lists no file.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// The bytes: the `tree_sha256_v1` line list.
+    /// Canonical `tree_sha256_v1` line list bytes.
     pub fn text(&self) -> Vec<u8> {
         let mut text = Vec::with_capacity(self.entries.len() * 100);
         for entry in &self.entries {
@@ -208,55 +152,46 @@ impl Manifest {
         text
     }
 
-    /// The snapshot's identity: `sha256:<tree_sha256_v1>`.
+    /// The snapshot's identity (`sha256:<tree_sha256_v1>`).
     pub fn digest(&self) -> Digest {
         sha256_of(&self.text())
     }
 
-    /// The bytes the files hold, by their sizes (0 for a parsed manifest).
+    /// Total bytes across entries (`0` for a parsed manifest).
     pub fn bytes(&self) -> u64 {
-        self.entries.iter().filter_map(|entry| entry.size).sum()
+        self.entries.iter().filter_map(|e| e.size).sum()
     }
 
-    /// The files under the top-level directory `top`, their paths relative
-    /// to it (a directory's own manifest).
+    /// Entries under top-level directory `top`, with paths relative to it.
     #[must_use]
     pub fn subtree(&self, top: &[u8]) -> Self {
         let mut prefix = top.to_vec();
         prefix.push(b'/');
-        // Sorted bytewise, the paths under `top/` are one run: found by a
-        // binary search, so every directory's subtree together costs one
-        // pass over the manifest (O(log N + k) each).
         let from = self
             .entries
-            .partition_point(|entry| entry.path.as_slice() < prefix.as_slice());
+            .partition_point(|e| e.path.as_slice() < prefix.as_slice());
         Self {
             entries: self.entries[from..]
                 .iter()
-                .map_while(|entry| {
-                    entry
-                        .path
+                .map_while(|e| {
+                    e.path
                         .strip_prefix(prefix.as_slice())
                         .map(|rest| ManifestEntry {
                             path: rest.to_vec(),
-                            digest: entry.digest.clone(),
-                            size: entry.size,
+                            digest: e.digest.clone(),
+                            size: e.size,
                         })
                 })
                 .collect(),
         }
     }
 
-    /// The distinct digests of the files.
+    /// Distinct file digests listed in this manifest.
     pub fn object_digests(&self) -> BTreeSet<Digest> {
-        self.entries
-            .iter()
-            .map(|entry| entry.digest.clone())
-            .collect()
+        self.entries.iter().map(|e| e.digest.clone()).collect()
     }
 }
 
-/// `path` with its `.` and `..` components resolved by text alone.
 fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -271,25 +206,20 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// `path` as the kernel resolves it: its longest existing prefix through
-/// every link (`canonicalize`), the rest by text. A link loop resolves to
-/// nothing and is outside.
 fn resolved(path: &Path) -> PathBuf {
     let mut existing = path.to_path_buf();
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut rest = Vec::new();
     loop {
         match fs::canonicalize(&existing) {
-            Ok(real) => {
-                let mut out = real;
+            Ok(mut real) => {
                 for part in rest.iter().rev() {
-                    out.push(part);
+                    real.push(part);
                 }
-                return lexical(&out);
+                return lexical(&real);
             }
-            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return PathBuf::new(),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return PathBuf::new(),
             Err(_) => {
                 let Some(name) = existing.file_name().map(OsStr::to_os_string) else {
-                    // `..` or the root: fall back to the text.
                     return lexical(path);
                 };
                 rest.push(name);
@@ -309,19 +239,16 @@ fn walk(
 ) -> Result<(), CasError> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
-        let name = entry.file_name();
         let kind = entry.file_type()?;
         let path = entry.path();
         let before = relative.len();
         if !relative.is_empty() {
             relative.push(b'/');
         }
-        relative.extend_from_slice(name.as_bytes());
+        relative.extend_from_slice(entry.file_name().as_bytes());
         if kind.is_symlink() {
             let target = fs::read_link(&path)?;
             let pointed = directory.join(&target);
-            // By text, and as the kernel would resolve it (through the
-            // links on the way, `dirlink/../outside` included).
             if !lexical(&pointed).starts_with(root) || !resolved(&pointed).starts_with(root) {
                 return Err(CasError::SymlinkEscape {
                     link: PathBuf::from(OsStr::from_bytes(relative)),
@@ -331,22 +258,13 @@ fn walk(
         } else if kind.is_dir() {
             walk(root, &path, relative, entries)?;
         } else if kind.is_file() {
-            let mut file = open_nofollow(&path).map_err(|error| {
-                if error.raw_os_error() == Some(libc::ELOOP) {
-                    CasError::NotPlain(path.clone())
-                } else {
-                    error.into()
-                }
-            })?;
-            let meta = file.metadata()?;
-            if !meta.is_file() {
-                return Err(CasError::NotPlain(path));
-            }
+            let mut file = open_plain_file(&path)?;
+            let size = file.metadata()?.len();
             let digest = sha256_reader(&mut file)?;
             entries.push(ManifestEntry {
                 path: relative.clone(),
                 digest,
-                size: Some(meta.len()),
+                size: Some(size),
             });
         }
         relative.truncate(before);
@@ -354,34 +272,19 @@ fn walk(
     Ok(())
 }
 
-/// A new file at `path` (never an existing one, never through a link).
-fn create_new(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-}
-
 /// What [`Store::keep_snapshots`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeepReport {
-    /// The snapshots the pin keeps, newest first.
+    /// Snapshots kept whole, newest first.
     pub kept: Vec<Digest>,
-    /// The snapshots that left the pin.
+    /// Snapshots dropped from the pin.
     pub dropped: Vec<Digest>,
-    /// Objects removed: no pin named them and only `data` recorded them.
+    /// Unpinned data-only file objects removed.
     pub removed: usize,
 }
 
 impl Store {
-    /// Store the snapshot `manifest` of `root` in the `data` namespace: its
-    /// manifest object, and every file's object unless `digest_only`. Each
-    /// file is verified on the way in: one that changed since the manifest
-    /// was built is [`CasError::Mismatch`]. An object already there is kept.
-    /// Safe to run again (a run killed midway leaves only whole objects).
-    /// The snapshot's digest.
+    /// Store `manifest` (and its file objects unless `digest_only`) in `data`.
     pub fn put_snapshot(
         &self,
         root: &Path,
@@ -398,32 +301,25 @@ impl Store {
                     self.touch(NS_DATA, &entry.digest)?;
                     continue;
                 }
-                let path = root.join(OsStr::from_bytes(&entry.path));
-                let mut file = open_nofollow(&path)?;
-                if !file.metadata()?.is_file() {
-                    return Err(CasError::NotPlain(path));
-                }
+                let mut file = open_plain_file(&root.join(OsStr::from_bytes(&entry.path)))?;
                 self.put(NS_DATA, &mut file, &entry.digest)?;
             }
         }
         self.put_bytes(NS_DATA, &manifest.text())
     }
 
-    /// The manifest of the snapshot `snapshot`, read verified from the
-    /// store and parsed.
+    /// Read, verify, and parse `snapshot`'s manifest.
     pub fn snapshot_manifest(&self, snapshot: &Digest) -> Result<Manifest, CasError> {
         Manifest::parse(&self.read(snapshot)?)
     }
 
-    /// The files of `snapshot` its store lacks (none: every byte is here).
-    /// Objects are checked for presence, not re-hashed
-    /// ([`Store::verify_snapshot`] re-hashes).
+    /// Digests referenced by `snapshot` missing from this store.
     pub fn snapshot_missing(&self, snapshot: &Digest) -> Result<Vec<Digest>, CasError> {
-        let manifest = self.snapshot_manifest(snapshot)?;
-        Ok(manifest
+        Ok(self
+            .snapshot_manifest(snapshot)?
             .object_digests()
             .into_iter()
-            .filter(|digest| !self.has(digest))
+            .filter(|d| !self.has(d))
             .collect())
     }
 
@@ -436,160 +332,111 @@ impl Store {
         Ok(manifest)
     }
 
-    /// The snapshots `pins/prov/<name>` keeps whole (their manifests and
-    /// their files' bytes), newest first: at most [`KEEP_SNAPSHOTS`].
+    /// Snapshots `pins/prov/<name>` keeps whole, newest first.
     pub fn kept_snapshots(&self, name: &str) -> Result<Vec<Digest>, CasError> {
         Ok(self
             .snapshot_pin(name)?
             .snapshots
             .into_iter()
-            .map(|(snapshot, _)| snapshot)
+            .map(|(s, _)| s)
             .collect())
     }
 
-    /// Every manifest `pins/prov/<name>` pins: the manifest of every
-    /// snapshot the ref ever kept, pinned forever (D3), sorted.
+    /// Every manifest pinned forever under `pins/prov/<name>`, sorted.
     pub fn kept_manifests(&self, name: &str) -> Result<Vec<Digest>, CasError> {
         let pin = self.snapshot_pin(name)?;
         let mut manifests: BTreeSet<Digest> = pin.manifests.into_iter().collect();
-        manifests.extend(pin.snapshots.into_iter().map(|(snapshot, _)| snapshot));
+        manifests.extend(pin.snapshots.into_iter().map(|(s, _)| s));
         Ok(manifests.into_iter().collect())
     }
 
-    /// The pin of `name`: each kept snapshot with every digest pinned for
-    /// it, and the manifests section.
     fn snapshot_pin(&self, name: &str) -> Result<SnapshotPin, CasError> {
         check_name("pin name", name)?;
         let path = self.root().join("pins").join(PROV_PIN_OWNER).join(name);
         let mut text = String::new();
         let mut pin = SnapshotPin::default();
-        match open_nofollow(&path).and_then(|mut file| file.read_to_string(&mut text)) {
+        match open_nofollow(&path).and_then(|mut f| f.read_to_string(&mut text)) {
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(pin),
-            Err(error) => return Err(error.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(pin),
+            Err(e) => return Err(e.into()),
         }
         let mut in_manifests = false;
         for line in text.lines() {
             if line == MANIFESTS_LINE {
                 in_manifests = true;
-            } else if let Some(snapshot) = line.strip_prefix(SNAPSHOT_LINE) {
+            } else if let Some(s) = line.strip_prefix(SNAPSHOT_LINE) {
                 in_manifests = false;
-                pin.snapshots
-                    .push((Digest::parse(snapshot.trim())?, Vec::new()));
-            } else if let Ok(digest) = Digest::parse(line.trim()) {
+                pin.snapshots.push((Digest::parse(s.trim())?, Vec::new()));
+            } else if let Ok(d) = Digest::parse(line.trim()) {
                 if in_manifests {
-                    pin.manifests.push(digest);
+                    pin.manifests.push(d);
                 } else if let Some((_, digests)) = pin.snapshots.last_mut() {
-                    digests.push(digest);
+                    digests.push(d);
                 }
             }
         }
         Ok(pin)
     }
 
-    /// Make `pins/prov/<name>` keep the [`KEEP_SNAPSHOTS`] first of
-    /// `snapshots` (newest first; a digest twice counts once) whole: each
-    /// one's manifest and, when its manifest is here, its files. Every
-    /// manifest the pin ever named, and every one of `snapshots`, stays
-    /// pinned forever in its manifests section (D3: a manifest is class A;
-    /// only file bytes are capped). The pin is replaced whole under the
-    /// pin/GC lock. Then the file objects of the snapshots that left the
-    /// newest [`KEEP_SNAPSHOTS`], which no pin names any more and which no
-    /// namespace but `data` records, are removed (object first, record
-    /// second); their manifests stay. A run killed at any instant leaves
-    /// the old pin or the new one, and at worst objects no pin names (a
-    /// later run with a `data` quota, [`Store::gc`], collects them).
+    /// Update `pins/prov/<name>` to keep the newest [`KEEP_SNAPSHOTS`] whole and prune dropped files.
     pub fn keep_snapshots(&self, name: &str, snapshots: &[Digest]) -> Result<KeepReport, CasError> {
+        use std::fmt::Write as _;
         check_name("pin name", name)?;
-        let mut kept: Vec<Digest> = Vec::new();
-        for snapshot in snapshots {
-            if kept.len() == KEEP_SNAPSHOTS {
-                break;
-            }
-            if !kept.contains(snapshot) {
-                kept.push(snapshot.clone());
+        let mut kept = Vec::new();
+        for s in snapshots {
+            if kept.len() < KEEP_SNAPSHOTS && !kept.contains(s) {
+                kept.push(s.clone());
             }
         }
-        let lock = self.lock_gc()?;
+        let _lock = self.lock_gc()?;
         let before = self.snapshot_pin(name)?;
-        let mut manifests: BTreeSet<Digest> = before.manifests.iter().cloned().collect();
-        manifests.extend(
-            before
-                .snapshots
-                .iter()
-                .map(|(snapshot, _)| snapshot.clone()),
-        );
+        let mut manifests: BTreeSet<Digest> = before.manifests.into_iter().collect();
+        manifests.extend(before.snapshots.iter().map(|(s, _)| s.clone()));
         manifests.extend(snapshots.iter().cloned());
+
         let mut text = format!("# {MANIFEST_V1} snapshots of {name}, newest first\n");
-        let mut pinned_now: BTreeSet<Digest> = manifests.clone();
-        for snapshot in &kept {
-            text.push_str(SNAPSHOT_LINE);
-            text.push_str(&snapshot.to_string());
-            text.push('\n');
-            text.push_str(&snapshot.to_string());
-            text.push('\n');
-            let objects = match self.snapshot_manifest(snapshot) {
-                Ok(manifest) => manifest.object_digests(),
-                Err(error) if error.is_not_found() => BTreeSet::new(),
-                Err(error) => return Err(error),
+        let mut pinned_now = manifests.clone();
+        for s in &kept {
+            let _ = writeln!(text, "{SNAPSHOT_LINE}{s}\n{s}");
+            let objects = match self.snapshot_manifest(s) {
+                Ok(m) => m.object_digests(),
+                Err(e) if e.is_not_found() => BTreeSet::new(),
+                Err(e) => return Err(e),
             };
-            for digest in objects {
-                text.push_str(&digest.to_string());
-                text.push('\n');
-                pinned_now.insert(digest);
+            for d in objects {
+                let _ = writeln!(text, "{d}");
+                pinned_now.insert(d);
             }
         }
-        text.push_str(MANIFESTS_LINE);
-        text.push('\n');
-        for manifest in &manifests {
-            text.push_str(&manifest.to_string());
-            text.push('\n');
+        let _ = writeln!(text, "{MANIFESTS_LINE}");
+        for m in &manifests {
+            let _ = writeln!(text, "{m}");
         }
-        let directory = self.root().join("pins").join(PROV_PIN_OWNER);
-        plain_dir(&directory)?;
-        let (mut file, staged) = loop {
-            let staged = directory.join(format!(".pin-{}", unique_suffix()));
-            match create_new(&staged) {
-                Ok(file) => break (file, staged),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-        };
-        let written = file.write_all(text.as_bytes());
-        drop(file);
-        if let Err(error) = written.and_then(|()| fs::rename(&staged, directory.join(name))) {
-            remove_missing_ok(&staged)?;
-            return Err(error.into());
-        }
+        self.write_pin_text(PROV_PIN_OWNER, name, &text)?;
+
         let mut report = KeepReport {
             kept: kept.clone(),
             ..KeepReport::default()
         };
-        // Only file objects are candidates: a manifest is never removed.
-        let mut candidates: BTreeSet<Digest> = BTreeSet::new();
-        for (snapshot, digests) in before.snapshots {
-            if kept.contains(&snapshot) {
-                continue;
+        let mut candidates = BTreeSet::new();
+        for (s, digests) in before.snapshots {
+            if !kept.contains(&s) {
+                report.dropped.push(s.clone());
+                candidates.extend(digests.into_iter().filter(|d| *d != s));
             }
-            report.dropped.push(snapshot.clone());
-            candidates.extend(digests.into_iter().filter(|digest| *digest != snapshot));
         }
         if !candidates.is_empty() {
             let pinned = self.pinned()?;
-            for digest in candidates {
-                if pinned.contains(&digest) || pinned_now.contains(&digest) {
-                    continue;
-                }
-                let namespaces = self.namespaces_of(&digest)?;
-                if namespaces.iter().any(|namespace| namespace != NS_DATA) {
-                    continue;
-                }
-                if self.remove_object(&digest)? {
+            for d in candidates {
+                if !pinned.contains(&d)
+                    && !pinned_now.contains(&d)
+                    && !self.namespaces_of(&d)?.iter().any(|ns| ns != NS_DATA)
+                    && self.remove_object(&d)?
+                {
                     report.removed += 1;
                 }
             }
         }
-        drop(lock);
         Ok(report)
     }
 }

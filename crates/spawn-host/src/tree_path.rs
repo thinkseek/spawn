@@ -1,9 +1,4 @@
-//! Paths in a git tree, as bytes.
-//!
-//! git keeps a file name as the bytes the file system gave it, which need
-//! not be UTF-8 and may hold a newline. A path read from git stays bytes on
-//! its way back to git (a pathspec, `<tree>:<path>`) and to the file system
-//! (a workspace file); it is converted, lossily, only to be shown.
+//! Raw byte paths in a git/CAS tree.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -13,71 +8,63 @@ use std::fmt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
-/// A `/`-separated path relative to the top of a tree, exactly as git holds
-/// it.
+/// A `/`-separated tree-relative byte path.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TreePath(Vec<u8>);
 
 impl TreePath {
-    /// The path of these bytes.
+    /// Construct from raw path bytes.
     pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Self {
         Self(bytes.into())
     }
 
-    /// The bytes git holds.
+    /// Underlying path bytes.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
-    /// The path for the file system, relative to a workspace.
+    /// View as a relative filesystem [`Path`].
     pub fn as_path(&self) -> &Path {
         Path::new(OsStr::from_bytes(&self.0))
     }
 
-    /// The path for display only: bytes that are not UTF-8 are replaced.
+    /// Lossy UTF-8 string for display.
     pub fn shown(&self) -> String {
         String::from_utf8_lossy(&self.0).into_owned()
     }
 
-    /// The path as a UTF-8 string, when it is one.
+    /// UTF-8 view when valid.
     pub fn as_str(&self) -> Option<&str> {
         std::str::from_utf8(&self.0).ok()
     }
 
-    /// A pathspec that matches this path and nothing else: `:(<magic>)`
-    /// followed by the bytes, `magic` holding `literal` (a file named `*`
-    /// or `:/` must not match others).
+    /// Build a `:(<magic>)<bytes>` git pathspec.
     pub fn pathspec(&self, magic: &str) -> OsString {
         let mut spec = format!(":({magic})").into_bytes();
         spec.extend_from_slice(&self.0);
         OsString::from_vec(spec)
     }
 
-    /// The path's components, split at `/`.
+    /// Path components split on `/`.
     pub fn components(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
-        self.0.split(|byte| *byte == b'/')
+        self.0.split(|&b| b == b'/')
     }
 
-    /// The file name: the last component.
+    /// Final path component.
     pub fn file_name(&self) -> &[u8] {
         self.components().next_back().unwrap_or_default()
     }
 
-    /// Every leading path of this one, then the path itself: `a`, `a/b`,
-    /// `a/b/c` for `a/b/c`.
+    /// Every path prefix up to and including `self`.
     pub fn prefixes(&self) -> impl Iterator<Item = TreePath> + '_ {
         self.0
             .iter()
             .enumerate()
-            .filter(|(_, byte)| **byte == b'/')
-            .map(|(at, _)| at)
+            .filter_map(|(at, &b)| (b == b'/').then_some(at))
             .chain([self.0.len()])
             .map(|end| Self(self.0[..end].to_vec()))
     }
 
-    /// A relative path of real names only: not empty, no NUL, no empty
-    /// component (a leading, doubled or trailing `/`), no `.`, `..` or
-    /// `.git` component. Anything else never reaches a workspace.
     pub(crate) fn is_safe(&self) -> bool {
         !self.0.is_empty()
             && !self.0.contains(&0)
@@ -94,20 +81,17 @@ impl From<&str> for TreePath {
 }
 
 impl fmt::Debug for TreePath {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.shown(), formatter)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.shown(), f)
     }
 }
 
 impl fmt::Display for TreePath {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.shown())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.shown())
     }
 }
 
-/// The fields of a NUL-separated (`-z`) listing, the empty end dropped.
 pub(crate) fn nul_fields(listing: &[u8]) -> impl Iterator<Item = &[u8]> {
-    listing
-        .split(|byte| *byte == 0)
-        .filter(|field| !field.is_empty())
+    listing.split(|&b| b == 0).filter(|f| !f.is_empty())
 }

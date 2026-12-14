@@ -1,15 +1,6 @@
 //! Embedded `herdr-core` adapter (`SPAWN_TERMINAL_BACKEND=herdr`, default engine `spawn-hc`).
-//!
-//! Communicates with an out-of-process, detached `spawn-hc` (`herdr-core`) daemon
-//! over its session Unix domain socket using JSON-RPC 2.0 while running agent
-//! detection outside any sandbox via [`crate::herdr_witness`].
-//!
-//! Because `spawn-hc serve` and `spawn-hc hold` run in their own session/service
-//! independently of `spawn-loop`, killing or restarting `spawn-loop` leaves live
-//! Agent PTYs and screens intact.
 
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -27,29 +18,30 @@ use spawn_core::port::{
 };
 use spawn_core::tui::{KeyChordSequence, TuiSnapshot};
 
-use crate::herdr_global::HerdrGlobalClient;
+use crate::herdr_global::{HerdrGlobalClient, RpcFailure, rpc_call_raw};
 use crate::herdr_witness;
 use crate::process::ProcessId;
 use crate::terminal_support::{
-    HANGUP_WAIT, KILL_WAIT, TerminalHostEnv, launch_script, no_listener, peer_server, private,
+    HANGUP_WAIT, KILL_WAIT, TerminalHostEnv, delegate_terminal_host_file_ops,
+    delegate_terminal_host_terminal_ops, launch_script, no_listener, peer_server, private,
     remove_scrubbed_env, valid_session,
 };
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Default Herdr session name used when `SPAWN_HERDR_SESSION` is unset.
 pub const DEFAULT_SESSION: &str = "spawn";
-
 /// Maximum number of embedded `herdr-core` shards managed by [`HerdrPool`].
 pub const MAX_SHARDS: usize = 64;
-
 /// OpenRPC / wire generation expected from `spawn-hc`.
 pub const EXPECTED_GENERATION: u32 = 1;
 
-/// Fixed 8-character holder socket discriminator (`<session>.holder.<id>.sock` in `herdr-core`).
 const HOLDER_ID: usize = 8;
-
-/// Linux `sockaddr_un::sun_path` max path length excluding trailing NUL.
 const MAX_SOCKET_PATH: usize = 107;
-
 const CALL_LIMIT: Duration = Duration::from_secs(10);
 const CAPTURE_LIMIT: Duration = Duration::from_secs(15);
 const SEND_LIMIT: Duration = Duration::from_secs(20);
@@ -70,7 +62,6 @@ struct CorePaths {
     config: PathBuf,
     runtime: PathBuf,
     socket: PathBuf,
-    holder_socket: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,21 +80,13 @@ struct AgentCache {
 
 #[derive(Debug, Default)]
 struct Agents {
-    /// `herdr-core` address (`"t1"`) -> Spawn terminal name.
     addresses: HashMap<String, TerminalName>,
-    /// Bumped when `addresses` changes.
     generation: u64,
-    /// Terminals with pending agent changes to return from `agent_changes()`.
     changed: Vec<TerminalName>,
-    /// Last witness reading per terminal, for monotonic `seq` and diff emission.
     last_readings: HashMap<TerminalName, AgentCache>,
-    /// Whether the event subscriber thread has been started.
     subscribed: bool,
-    /// Server identity already handshaken and swept.
     checked: Option<TerminalServer>,
-    /// Set on `HerdrCoreHost::drop` so event subscription shuts down promptly.
     stopped: bool,
-    /// Active blocking event-subscription stream shut down on host drop.
     active_stream: Option<std::os::unix::net::UnixStream>,
 }
 
@@ -128,10 +111,8 @@ impl Agents {
     }
 }
 
-fn lock(agents: &Mutex<Agents>) -> std::sync::MutexGuard<'_, Agents> {
-    agents
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn json_pid(value: &Value) -> Option<u32> {
+    value["pid"].as_u64().and_then(|p| u32::try_from(p).ok())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,11 +172,11 @@ impl Call {
     }
 
     fn gone(&self) -> bool {
-        match self {
-            Self::NoServer => true,
-            Self::Refused { kind, .. } => matches!(kind.as_str(), "not_found" | "finished"),
-            Self::Failed(_) => false,
-        }
+        matches!(self, Self::NoServer)
+            || matches!(
+                self,
+                Self::Refused { kind, .. } if matches!(kind.as_str(), "not_found" | "finished")
+            )
     }
 }
 
@@ -228,8 +209,7 @@ impl Drop for HerdrCoreHost {
 }
 
 impl HerdrCoreHost {
-    /// Creates a host talking to `session` through the `spawn-hc` executable at `program`,
-    /// configured with explicit process environment [`TerminalHostEnv`].
+    /// Creates a host talking to `session` through `program` with explicit [`TerminalHostEnv`].
     pub fn on_session(
         program: &str,
         session: &str,
@@ -251,11 +231,6 @@ impl HerdrCoreHost {
             }),
             events: Arc::new(EventState::default()),
         };
-        // Validate the EFFECTIVE socket paths at construction. `runtime_base`
-        // is part of `TerminalHostEnv`, so the short scratch base a caller
-        // supplies is already in force here; a deep `HOME` with no short
-        // runtime base (or an over-long `runtime_base` itself) fails cleanly
-        // instead of aborting later inside the spawned daemon.
         let _ = host.core_paths()?;
         Ok(host)
     }
@@ -284,8 +259,7 @@ impl HerdrCoreHost {
         &self.core.program
     }
 
-    /// Read-only `hello` and `server.status` facts for `/api/capabilities`.
-    /// Never starts a daemon.
+    /// Read-only `hello` and `server.status` facts for `/api/capabilities`. Never starts a daemon.
     pub fn server_facts(&self) -> Result<Value, TerminalError> {
         let hello = self
             .call(
@@ -293,19 +267,16 @@ impl HerdrCoreHost {
                 &json!({ "generation": EXPECTED_GENERATION, "framed": false }),
                 CALL_LIMIT,
             )
-            .map_err(|call| call.into_error("hello"))?;
+            .map_err(|c| c.into_error("hello"))?;
         let status = self
             .call("server.status", &json!({}), CALL_LIMIT)
-            .map_err(|call| call.into_error("server.status"))?;
-        let pid = status["pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok());
+            .map_err(|c| c.into_error("server.status"))?;
         Ok(json!({
             "engine": "herdr-core",
             "generation": hello["generation"],
             "expected_generation": EXPECTED_GENERATION,
             "version": status["version"],
-            "build": pid.map_or_else(|| "unknown".to_string(), server_build),
+            "build": json_pid(&status).map_or_else(|| "unknown".to_string(), server_build),
             "pid": status["pid"],
             "uptime_ms": status["uptime_ms"],
             "live": status["live"],
@@ -316,87 +287,56 @@ impl HerdrCoreHost {
     }
 
     fn core_paths(&self) -> Result<CorePaths, TerminalError> {
-        // An explicit runtime base must be absolute. An empty `PathBuf`
-        // (`PathBuf::new()`) or a relative path would be resolved against the
-        // spawned daemon's working directory, so the socket tree could land
-        // outside the short, controlled base the caller chose (and a deep
-        // relative base could still trip sun_path). Reject both eagerly at
-        // construction, for the single host and every pool shard.
-        if let Some(base) = &self.core.host_env.runtime_base
-            && !base.is_absolute()
-        {
-            return Err(TerminalError(format!(
-                "herdr-core runtime_base must be an absolute path, got {}",
-                base.display()
-            )));
-        }
-        let paths = if let Some(base) = &self.core.host_env.runtime_base {
-            let state = base.join("hcs").join("herdr-core").join(&self.core.session);
-            let config = base.join("hcc").join("herdr-core").join("config.toml");
-            let runtime = base.join("hcr");
-            let socket = runtime.join(format!("{}.sock", self.core.session));
-            let holder_socket = runtime.join(format!("{}.holder.sock", self.core.session));
-            CorePaths {
-                state,
-                config,
-                runtime,
-                socket,
-                holder_socket,
+        let env = &self.core.host_env;
+        let non_empty = |opt: &Option<PathBuf>| opt.clone().filter(|v| !v.as_os_str().is_empty());
+        let (state, config, runtime) = if let Some(base) = &env.runtime_base {
+            if !base.is_absolute() {
+                return Err(TerminalError(format!(
+                    "herdr-core runtime_base must be an absolute path, got {}",
+                    base.display()
+                )));
             }
+            (
+                base.join("hcs").join("herdr-core").join(&self.core.session),
+                base.join("hcc").join("herdr-core").join("config.toml"),
+                base.join("hcr"),
+            )
         } else {
-            let home = self
-                .core
-                .host_env
-                .home
-                .clone()
-                .filter(|v| !v.as_os_str().is_empty())
-                .unwrap_or_else(|| PathBuf::from("/"));
-            let state_home = self
-                .core
-                .host_env
-                .xdg_state_home
-                .clone()
-                .filter(|v| !v.as_os_str().is_empty())
-                .unwrap_or_else(|| home.join(".local/state"));
-            let config_home = self
-                .core
-                .host_env
-                .xdg_config_home
-                .clone()
-                .filter(|v| !v.as_os_str().is_empty())
-                .unwrap_or_else(|| home.join(".config"));
-            let state = state_home.join("herdr-core").join(&self.core.session);
-            let config = config_home.join("herdr-core").join("config.toml");
-            let runtime = self
-                .core
-                .host_env
-                .xdg_runtime_dir
-                .clone()
-                .filter(|v| !v.as_os_str().is_empty())
+            let home = non_empty(&env.home).unwrap_or_else(|| PathBuf::from("/"));
+            let state = non_empty(&env.xdg_state_home)
+                .unwrap_or_else(|| home.join(".local/state"))
+                .join("herdr-core")
+                .join(&self.core.session);
+            let config = non_empty(&env.xdg_config_home)
+                .unwrap_or_else(|| home.join(".config"))
+                .join("herdr-core")
+                .join("config.toml");
+            let runtime = non_empty(&env.xdg_runtime_dir)
                 .or_else(|| {
                     let run_user = PathBuf::from(format!("/run/user/{}", crate::current_uid()));
                     run_user.is_dir().then_some(run_user)
                 })
                 .map_or_else(|| state.clone(), |run| run.join("herdr-core"));
-            let socket = runtime.join(format!("{}.sock", self.core.session));
-            let holder_socket = runtime.join(format!("{}.holder.sock", self.core.session));
-            CorePaths {
-                state,
-                config,
-                runtime,
-                socket,
-                holder_socket,
-            }
+            (state, config, runtime)
         };
-        let longest_holder = paths.holder_socket.as_os_str().len() + 1 + HOLDER_ID;
-        let longest = paths.socket.as_os_str().len().max(longest_holder);
+        let socket = runtime.join(format!("{}.sock", self.core.session));
+        let holder_socket = runtime.join(format!("{}.holder.sock", self.core.session));
+        let longest = socket
+            .as_os_str()
+            .len()
+            .max(holder_socket.as_os_str().len() + 1 + HOLDER_ID);
         if longest > MAX_SOCKET_PATH {
             return Err(TerminalError(format!(
                 "herdr-core socket path for session {:?} exceeds {MAX_SOCKET_PATH} bytes ({longest} bytes)",
                 self.core.session
             )));
         }
-        Ok(paths)
+        Ok(CorePaths {
+            state,
+            config,
+            runtime,
+            socket,
+        })
     }
 
     fn state_levels(&self) -> Result<(PathBuf, PathBuf, PathBuf), TerminalError> {
@@ -418,13 +358,12 @@ impl HerdrCoreHost {
                         .to_string(),
                 )
             })?;
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for word in [self.core.program.as_str(), self.core.session.as_str()] {
-            for byte in word.bytes().chain([0]) {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        }
+        let mut key = Vec::with_capacity(self.core.program.len() + self.core.session.len() + 2);
+        key.extend_from_slice(self.core.program.as_bytes());
+        key.push(0);
+        key.extend_from_slice(self.core.session.as_bytes());
+        key.push(0);
+        let hash = fnv1a_64(&key);
         let user = base.join(format!("spawn-hc-{}", crate::process::current_uid()));
         let directory = user.join(format!("{hash:016x}"));
         Ok((base, user, directory))
@@ -447,10 +386,8 @@ impl HerdrCoreHost {
         private(&base)?;
         for level in [&user, &directory] {
             match std::fs::symlink_metadata(level) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => {
-                    return Err(TerminalError(format!("read {}: {error}", level.display())));
-                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(TerminalError(format!("read {}: {err}", level.display()))),
                 Ok(_) => private(level)?,
             }
         }
@@ -480,7 +417,7 @@ impl HerdrCoreHost {
         };
         match std::os::unix::net::UnixStream::connect(&paths.socket) {
             Ok(stream) => ServerSeen::Answers(peer_server(&stream)),
-            Err(error) if no_listener(&error) => ServerSeen::Gone,
+            Err(err) if no_listener(&err) => ServerSeen::Gone,
             Err(_) => ServerSeen::Answers(None),
         }
     }
@@ -509,22 +446,22 @@ impl HerdrCoreHost {
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)
-                .map_err(|error| {
-                    TerminalError(format!("create {} for herdr-core: {error}", dir.display()))
+                .map_err(|err| {
+                    TerminalError(format!("create {} for herdr-core: {err}", dir.display()))
                 })?;
         }
-
-        let mut command = self.hc_command(&["server", "start"])?;
-        command
+        let mut child = self
+            .hc_command(&["server", "start"])?
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| {
-            TerminalError(format!(
-                "start {} server start for session {}: {error}",
-                self.core.program, self.core.session
-            ))
-        })?;
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
+                TerminalError(format!(
+                    "start {} server start for session {}: {err}",
+                    self.core.program, self.core.session
+                ))
+            })?;
         let deadline = Instant::now() + SERVER_START_LIMIT;
         let stderr = loop {
             match child.try_wait() {
@@ -553,9 +490,9 @@ impl HerdrCoreHost {
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Err(error) => {
+                Err(err) => {
                     return Err(TerminalError(format!(
-                        "wait for {} server start: {error}",
+                        "wait for {} server start: {err}",
                         self.core.program
                     )));
                 }
@@ -572,7 +509,11 @@ impl HerdrCoreHost {
 
     fn call(&self, method: &str, params: &Value, limit: Duration) -> Result<Value, Call> {
         let paths = self.core_paths().map_err(|e| Call::Failed(e.0))?;
-        call_at(&paths.socket, method, params, limit)
+        rpc_call_raw(&paths.socket, method, params, limit).map_err(|err| match err {
+            RpcFailure::ConnectUnreachable(_) | RpcFailure::EmptyReply(_) => Call::NoServer,
+            RpcFailure::Refused { kind, message } => Call::Refused { kind, message },
+            RpcFailure::Other(e) => Call::Failed(e.message),
+        })
     }
 
     fn checked(&self, server: TerminalServer) -> Result<(), TerminalError> {
@@ -585,7 +526,7 @@ impl HerdrCoreHost {
                 &json!({ "generation": EXPECTED_GENERATION, "framed": false }),
                 CALL_LIMIT,
             )
-            .map_err(|call| call.into_error("hello"))?;
+            .map_err(|c| c.into_error("hello"))?;
         let spoken = hello["generation"].as_u64();
         if spoken != Some(u64::from(EXPECTED_GENERATION)) {
             return Err(TerminalError(format!(
@@ -606,23 +547,8 @@ impl HerdrCoreHost {
                 &json!({ "all": false, "labels": { OWNER_LABEL: self.core.session } }),
                 CALL_LIMIT,
             )
-            .map_err(|call| call.into_error("terminal.list"))?;
+            .map_err(|c| c.into_error("terminal.list"))?;
         let state = self.state()?;
-        let ours = |terminal: &TerminalName, address: &str, pid: Option<u32>| {
-            state.as_deref().is_some_and(|state| {
-                Self::record_in(state, terminal)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|record| {
-                        record.address == address
-                            && (record.server == server
-                                || (record.leader.pid > 1
-                                    && pid == Some(record.leader.pid)
-                                    && record.leader.alive()))
-                    })
-                    || Self::pending_in(state, terminal) == Some(server)
-            })
-        };
         for item in listed["terminals"].as_array().into_iter().flatten() {
             let (Some(address), Some(label)) = (
                 item["address"].as_str(),
@@ -630,7 +556,6 @@ impl HerdrCoreHost {
             ) else {
                 continue;
             };
-            let pid = item["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
             let Some(terminal) = label
                 .starts_with("spawn-")
                 .then(|| TerminalName::new(label).ok())
@@ -638,10 +563,23 @@ impl HerdrCoreHost {
             else {
                 continue;
             };
-            if ours(&terminal, address, pid) {
-                continue;
+            let pid = json_pid(item);
+            let ours = state.as_deref().is_some_and(|st| {
+                Self::record_in(st, &terminal)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| {
+                        r.address == address
+                            && (r.server == server
+                                || (r.leader.pid > 1
+                                    && pid == Some(r.leader.pid)
+                                    && r.leader.alive()))
+                    })
+                    || Self::pending_in(st, &terminal) == Some(server)
+            });
+            if !ours {
+                self.kill_and_remove(address)?;
             }
-            self.kill_and_remove(address)?;
         }
         Ok(())
     }
@@ -665,25 +603,23 @@ impl HerdrCoreHost {
     }
 
     fn record(&self, terminal: &TerminalName) -> Result<Option<Record>, TerminalError> {
-        match self.state()? {
-            None => Ok(None),
-            Some(state) => Self::record_in(&state, terminal),
-        }
+        self.state()?
+            .map_or(Ok(None), |st| Self::record_in(&st, terminal))
     }
 
     fn record_in(state: &Path, terminal: &TerminalName) -> Result<Option<Record>, TerminalError> {
         let path = Self::record_path(state, terminal);
         match std::fs::read_to_string(&path) {
             Ok(text) => Ok(Record::parse(&text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(TerminalError(format!("read {}: {error}", path.display()))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(TerminalError(format!("read {}: {err}", path.display()))),
         }
     }
 
     fn pending_in(state: &Path, terminal: &TerminalName) -> Option<TerminalServer> {
         std::fs::read_to_string(Self::record_path(state, terminal))
             .ok()
-            .and_then(|text| Record::pending_server(&text))
+            .and_then(|t| Record::pending_server(&t))
     }
 
     fn close_labelled(&self, terminal: &TerminalName) -> Result<(), TerminalError> {
@@ -691,10 +627,7 @@ impl HerdrCoreHost {
             "terminal.list",
             &json!({
                 "all": false,
-                "labels": {
-                    OWNER_LABEL: self.core.session,
-                    TERMINAL_LABEL: terminal.as_str(),
-                }
+                "labels": { OWNER_LABEL: self.core.session, TERMINAL_LABEL: terminal.as_str() }
             }),
             CALL_LIMIT,
         ) {
@@ -702,10 +635,13 @@ impl HerdrCoreHost {
             Err(call) if call.gone() => return Ok(()),
             Err(call) => return Err(call.into_error("terminal.list")),
         };
-        for item in listed["terminals"].as_array().into_iter().flatten() {
-            if let Some(address) = item["address"].as_str() {
-                self.kill_and_remove(address)?;
-            }
+        for addr in listed["terminals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["address"].as_str())
+        {
+            self.kill_and_remove(addr)?;
         }
         Ok(())
     }
@@ -742,12 +678,11 @@ impl HerdrCoreHost {
             Err(call) if call.gone() => return Ok(None),
             Err(call) => return Err(call.into_error("terminal.get")),
         };
-        let matches_terminal = info["state"].as_str() == Some("live")
+        let matches = info["state"].as_str() == Some("live")
             && info["labels"][OWNER_LABEL].as_str() == Some(self.core.session.as_str())
             && info["labels"][TERMINAL_LABEL].as_str() == Some(terminal.as_str())
-            && (record.leader.pid <= 1
-                || info["pid"].as_u64() == Some(u64::from(record.leader.pid)));
-        Ok(matches_terminal.then_some((server, record, info)))
+            && (record.leader.pid <= 1 || json_pid(&info) == Some(record.leader.pid));
+        Ok(matches.then_some((server, record, info)))
     }
 
     fn live_record(&self, terminal: &TerminalName) -> Result<Option<Record>, TerminalError> {
@@ -782,27 +717,21 @@ impl HerdrCoreHost {
         };
         let session = self.core.session.clone();
         let events = Arc::downgrade(&self.events);
-        let spawned = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("spawn-hc-events".to_string())
-            .spawn(move || subscribe(&paths.socket, &session, &events));
-        if spawned.is_err() {
+            .spawn(move || subscribe(&paths.socket, &session, &events))
+            .is_err()
+        {
             lock(&self.events.agents).subscribed = false;
         }
     }
 
     fn unfollow(&self, terminal: &TerminalName) {
         let mut agents = lock(&self.events.agents);
-        let addrs: Vec<String> = agents
-            .addresses
-            .iter()
-            .filter(|(_, known)| *known == terminal)
-            .map(|(addr, _)| addr.clone())
-            .collect();
-        for addr in &addrs {
-            agents.addresses.remove(addr);
-        }
+        let before = agents.addresses.len();
+        agents.addresses.retain(|_, known| known != terminal);
         agents.last_readings.remove(terminal);
-        if !addrs.is_empty() {
+        if agents.addresses.len() != before {
             agents.generation = agents.generation.wrapping_add(1);
         }
     }
@@ -819,7 +748,7 @@ impl HerdrCoreHost {
             launch.terminal.as_str(),
             &Record::pending_text(server),
         )
-        .map_err(|error| TerminalError(format!("record {}: {error}", launch.terminal)))?;
+        .map_err(|err| TerminalError(format!("record {}: {err}", launch.terminal)))?;
 
         let started = self
             .call(
@@ -845,14 +774,12 @@ impl HerdrCoreHost {
                 let _ = std::fs::remove_file(Self::record_path(state, &launch.terminal));
                 call.into_error("terminal.run")
             })?;
-
         let Some(address) = started["address"].as_str().map(str::to_string) else {
             let _ = std::fs::remove_file(Self::record_path(state, &launch.terminal));
             return Err(TerminalError(format!(
                 "terminal.run returned no address: {started}"
             )));
         };
-
         let result = (|| {
             let pid = self.resolve_started_pid(&address, &started)?;
             let record = Record {
@@ -865,11 +792,13 @@ impl HerdrCoreHost {
                 launch.terminal.as_str(),
                 &record.to_text(),
             )
-            .map_err(|error| TerminalError(format!("record {}: {error}", launch.terminal)))?;
-            await_script_removed(script);
+            .map_err(|err| TerminalError(format!("record {}: {err}", launch.terminal)))?;
+            let deadline = Instant::now() + LAUNCH_CLEAR_LIMIT;
+            while script.exists() && Instant::now() < deadline {
+                std::thread::sleep(LAUNCH_CLEAR_POLL);
+            }
             Ok(record)
         })();
-
         if result.is_err() {
             let _ = self.kill_and_remove(&address);
             let _ = std::fs::remove_file(Self::record_path(state, &launch.terminal));
@@ -878,14 +807,14 @@ impl HerdrCoreHost {
     }
 
     fn resolve_started_pid(&self, address: &str, initial: &Value) -> Result<u32, TerminalError> {
-        if let Some(pid) = initial["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) {
+        if let Some(pid) = json_pid(initial) {
             return Ok(pid);
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match self.call("terminal.get", &json!({ "terminal": address }), CALL_LIMIT) {
                 Ok(info) => {
-                    if let Some(pid) = info["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) {
+                    if let Some(pid) = json_pid(&info) {
                         return Ok(pid);
                     }
                     if info["state"].as_str() == Some("finished") {
@@ -922,17 +851,17 @@ impl TerminalHost for HerdrCoreHost {
             "the launch",
             &launch_script(launch)?,
         )?;
-        let launched = self.launch_terminal(&state, launch, server, &script);
-        match &launched {
+        match self.launch_terminal(&state, launch, server, &script) {
             Ok(record) => {
                 self.unfollow(&launch.terminal);
                 self.follow(&record.address, &launch.terminal);
+                Ok(())
             }
-            Err(_) => {
+            Err(err) => {
                 let _ = std::fs::remove_file(&script);
+                Err(err)
             }
         }
-        launched.map(|_| ())
     }
 
     fn stage_text(
@@ -956,7 +885,7 @@ impl TerminalHost for HerdrCoreHost {
             )));
         }
         crate::process::write_private(&state.join("staged"), terminal.as_str(), text)
-            .map_err(|error| TerminalError(format!("stage the text for {terminal}: {error}")))
+            .map_err(|err| TerminalError(format!("stage the text for {terminal}: {err}")))
     }
 
     fn submit_staged(
@@ -967,7 +896,7 @@ impl TerminalHost for HerdrCoreHost {
         let state = self.state_directory(false)?;
         let staged = Self::staged_path(&state, terminal);
         let text = std::fs::read_to_string(&staged)
-            .map_err(|error| TerminalError(format!("nothing staged for {terminal}: {error}")))?;
+            .map_err(|err| TerminalError(format!("nothing staged for {terminal}: {err}")))?;
         let record = self.require_live_record(terminal)?;
         if text.is_empty() {
             let _ = std::fs::remove_file(&staged);
@@ -978,16 +907,11 @@ impl TerminalHost for HerdrCoreHost {
                     CALL_LIMIT,
                 )
                 .map(|_| ())
-                .map_err(|call| call.into_error("terminal.keys"));
+                .map_err(|c| c.into_error("terminal.keys"));
         }
         match self.call(
             "terminal.send",
-            &json!({
-                "terminal": record.address,
-                "text": text,
-                "force": false,
-                "wait": false,
-            }),
+            &json!({ "terminal": record.address, "text": text, "force": false, "wait": false }),
             SEND_LIMIT,
         ) {
             Ok(_) => {
@@ -997,7 +921,7 @@ impl TerminalHost for HerdrCoreHost {
             Err(Call::Refused { ref kind, .. }) if kind == "blocked" => {
                 Err(TerminalError(format!(
                     "herdr-core refused before typing (blocked): the agent in {terminal} is \
-                     blocked on a dialog; nothing was typed"
+                 blocked on a dialog; nothing was typed"
                 )))
             }
             Err(call) => {
@@ -1013,20 +937,16 @@ impl TerminalHost for HerdrCoreHost {
         _workspace: &WorkspaceId,
         keys: &[&str],
     ) -> Result<(), TerminalError> {
-        let translated: Vec<String> = keys
-            .iter()
-            .map(|key| hc_key(key))
-            .collect::<Result<Vec<_>, _>>()?;
+        let translated: Vec<String> = keys.iter().map(|k| hc_key(k)).collect::<Result<_, _>>()?;
         let record = self.require_live_record(terminal)?;
-        if translated.is_empty() {
-            return Ok(());
+        if !translated.is_empty() {
+            self.call(
+                "terminal.keys",
+                &json!({ "terminal": record.address, "keys": translated }),
+                CALL_LIMIT,
+            )
+            .map_err(|c| c.into_error("terminal.keys"))?;
         }
-        self.call(
-            "terminal.keys",
-            &json!({ "terminal": record.address, "keys": translated }),
-            CALL_LIMIT,
-        )
-        .map_err(|call| call.into_error("terminal.keys"))?;
         Ok(())
     }
 
@@ -1076,10 +996,9 @@ impl TerminalHost for HerdrCoreHost {
         terminal: &TerminalName,
         _workspace: &WorkspaceId,
     ) -> Result<Runner, TerminalError> {
-        Ok(match self.live_record(terminal)? {
-            None => Runner::Gone,
-            Some(record) => runner_of(terminal, &record),
-        })
+        Ok(self
+            .live_record(terminal)?
+            .map_or(Runner::Gone, |r| runner_of(terminal, &r)))
     }
 
     fn runners(
@@ -1090,12 +1009,12 @@ impl TerminalHost for HerdrCoreHost {
         let gone = || {
             terminals
                 .iter()
-                .map(|(terminal, _)| (terminal.clone(), Runner::Gone))
+                .map(|(t, _)| (t.clone(), Runner::Gone))
                 .collect()
         };
         let server = match self.identity() {
             ServerSeen::Gone => return Ok(gone()),
-            ServerSeen::Answers(Some(server)) => server,
+            ServerSeen::Answers(Some(s)) => s,
             ServerSeen::Answers(None) => {
                 return Err(TerminalError(
                     "cannot tell which herdr-core server answers".to_string(),
@@ -1117,10 +1036,10 @@ impl TerminalHost for HerdrCoreHost {
             .flatten()
             .filter(|t| t["state"].as_str() == Some("live"))
             .filter_map(|t| {
-                let addr = t["address"].as_str()?;
-                let label = t["labels"][TERMINAL_LABEL].as_str();
-                let pid = t["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
-                Some((addr, (label, pid)))
+                Some((
+                    t["address"].as_str()?,
+                    (t["labels"][TERMINAL_LABEL].as_str(), json_pid(t)),
+                ))
             })
             .collect();
         let Some(state) = state else {
@@ -1130,18 +1049,16 @@ impl TerminalHost for HerdrCoreHost {
             .iter()
             .map(|(terminal, _)| {
                 let runner = match Self::record_in(&state, terminal)? {
-                    Some(record) => match live.get(record.address.as_str()) {
-                        Some(&(label, pid))
-                            if label == Some(terminal.as_str())
-                                && (record.server == server
-                                    || (record.leader.pid > 1
-                                        && pid == Some(record.leader.pid))) =>
-                        {
-                            runner_of(terminal, &record)
-                        }
-                        _ => Runner::Gone,
-                    },
-                    None => Runner::Gone,
+                    Some(r)
+                        if live.get(r.address.as_str()).is_some_and(|&(label, pid)| {
+                            label == Some(terminal.as_str())
+                                && (r.server == server
+                                    || (r.leader.pid > 1 && pid == Some(r.leader.pid)))
+                        }) =>
+                    {
+                        runner_of(terminal, &r)
+                    }
+                    _ => Runner::Gone,
                 };
                 Ok((terminal.clone(), runner))
             })
@@ -1161,7 +1078,7 @@ impl TerminalHost for HerdrCoreHost {
                 &json!({ "terminal": record.address, "lines": lines }),
                 CAPTURE_LIMIT,
             )
-            .map_err(|call| call.into_error("terminal.read"))?;
+            .map_err(|c| c.into_error("terminal.read"))?;
         read["text"]
             .as_str()
             .map(str::to_string)
@@ -1184,11 +1101,12 @@ impl TerminalHost for HerdrCoreHost {
             }
             return Ok(());
         };
-        let leaders: Vec<u32> = if record.leader.leads_its_session() {
-            vec![record.leader.pid]
-        } else {
-            Vec::new()
-        };
+        let leaders: Vec<u32> = record
+            .leader
+            .leads_its_session()
+            .then_some(record.leader.pid)
+            .into_iter()
+            .collect();
         let mut killed_by_server = false;
         if let ServerSeen::Answers(Some(server)) = self.identity() {
             let owned_by_label = server != record.server
@@ -1239,10 +1157,7 @@ impl TerminalHost for HerdrCoreHost {
         };
         self.checked(server)?;
         self.follow(&record.address, terminal);
-        let pid = info["pid"]
-            .as_u64()
-            .and_then(|p| u32::try_from(p).ok())
-            .or((record.leader.pid > 1).then_some(record.leader.pid));
+        let pid = json_pid(&info).or((record.leader.pid > 1).then_some(record.leader.pid));
         let osc_status = herdr_witness::OscStatus::from_json(&info["status"]);
         let screen = match self.call(
             "terminal.read",
@@ -1261,7 +1176,7 @@ impl TerminalHost for HerdrCoreHost {
             blocker_visible: reading.blocker_visible,
         };
         let mut agents = lock(&self.events.agents);
-        let next_seq = match agents.last_readings.get(terminal) {
+        reading.seq = match agents.last_readings.get(terminal) {
             Some(prev) if prev.key == key => prev.seq,
             prev => {
                 let had_prev = prev.is_some();
@@ -1275,7 +1190,6 @@ impl TerminalHost for HerdrCoreHost {
                 seq
             }
         };
-        reading.seq = next_seq;
         Ok(Some(reading))
     }
 
@@ -1343,34 +1257,19 @@ impl TerminalHost for HerdrCoreHost {
     }
 }
 
-/// Deterministic 64-bit FNV-1a hash used to assign terminals to shards
-/// identically across `spawn loop`, `spawn serve`, and restarts.
 fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
-    }
-    hash
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
-/// Sharded pool of embedded `spawn-hc` (`herdr-core`) daemons
-/// (`<session>-s0`, `<session>-s1`, ...) distributing terminals deterministically
-/// by terminal name so high-concurrency fleets avoid saturating a single server.
+/// Sharded pool of embedded `spawn-hc` (`herdr-core`) daemons (`<session>-s0`, ...).
 pub struct HerdrPool {
     shards: Vec<HerdrCoreHost>,
 }
 
 impl HerdrPool {
     /// Open a pool of `shards` independent embedded `herdr-core` sessions (`1..=MAX_SHARDS`).
-    ///
-    /// With `shards == 1`, runs `spawn-hc` on `base_session` directly; with
-    /// `shards > 1`, runs on `{base_session}-s0` through `{base_session}-s{shards - 1}`.
-    ///
-    /// # Errors
-    ///
-    /// When `shards` is outside `1..=MAX_SHARDS`, or `base_session` cannot name
-    /// a `herdr-core` session.
     pub fn on_core_session(
         program: &str,
         base_session: &str,
@@ -1382,37 +1281,24 @@ impl HerdrPool {
                 "herdr shard count must be between 1 and {MAX_SHARDS}, not {shards}"
             )));
         }
-        let hosts = if shards == 1 {
-            vec![HerdrCoreHost::on_session(
-                program,
-                base_session,
-                host_env.clone(),
-            )?]
-        } else {
-            let mut list = Vec::with_capacity(shards);
-            for index in 0..shards {
-                let session = format!("{base_session}-s{index}");
-                list.push(HerdrCoreHost::on_session(
-                    program,
-                    &session,
-                    host_env.clone(),
-                )?);
-            }
-            list
-        };
+        let hosts = (0..shards)
+            .map(|i| {
+                let session = if shards == 1 {
+                    base_session.to_string()
+                } else {
+                    format!("{base_session}-s{i}")
+                };
+                HerdrCoreHost::on_session(program, &session, host_env.clone())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { shards: hosts })
     }
 
-    /// Pin host-side transcript and project file operations beneath `projects`
-    /// (handled on shard 0 because file access is host-local).
+    /// Pin host-side transcript and project file operations beneath `projects` on shard 0.
     #[must_use]
     pub fn with_files_beneath(mut self, projects: crate::beneath::Beneath) -> Self {
-        let mut iter = std::mem::take(&mut self.shards).into_iter();
-        if let Some(first) = iter.next() {
-            let mut updated = Vec::with_capacity(1 + iter.len());
-            updated.push(first.with_files_beneath(projects));
-            updated.extend(iter);
-            self.shards = updated;
+        if let Some(first) = self.shards.first_mut() {
+            first.core.beneath = Some(projects);
         }
         self
     }
@@ -1423,22 +1309,10 @@ impl HerdrPool {
         self.shards.len()
     }
 
-    /// Whether this pool wraps embedded `herdr-core` shards (`spawn-hc`).
-    #[must_use]
-    pub const fn is_core(&self) -> bool {
-        true
-    }
-
     /// Primary embedded `herdr-core` shard (`s0`).
     #[must_use]
     pub fn primary_core(&self) -> Option<&HerdrCoreHost> {
         self.shards.first()
-    }
-
-    /// Session names of every shard in index order.
-    #[must_use]
-    pub fn shard_sessions(&self) -> Vec<&str> {
-        self.shards.iter().map(HerdrCoreHost::session).collect()
     }
 
     /// Deterministic shard index for `terminal`.
@@ -1454,71 +1328,8 @@ impl HerdrPool {
 }
 
 impl TerminalHost for HerdrPool {
-    fn start(&self, launch: &Launch) -> Result<(), TerminalError> {
-        self.shard(&launch.terminal).start(launch)
-    }
-
-    fn stage_text(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        text: &str,
-    ) -> Result<(), TerminalError> {
-        self.shard(terminal).stage_text(terminal, workspace, text)
-    }
-
-    fn submit_staged(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<(), TerminalError> {
-        self.shard(terminal).submit_staged(terminal, workspace)
-    }
-
-    fn submit_text(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        text: &str,
-    ) -> Result<(), TerminalError> {
-        self.shard(terminal).submit_text(terminal, workspace, text)
-    }
-
-    fn send_keys(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        keys: &[&str],
-    ) -> Result<(), TerminalError> {
-        self.shard(terminal).send_keys(terminal, workspace, keys)
-    }
-
-    fn capture_snapshot(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<Option<TuiSnapshot>, TerminalError> {
-        self.shard(terminal).capture_snapshot(terminal, workspace)
-    }
-
-    fn send_key_chords(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        keys: &KeyChordSequence,
-        expected_guard: Option<KeyGuard>,
-    ) -> Result<(), KeySendError> {
-        self.shard(terminal)
-            .send_key_chords(terminal, workspace, keys, expected_guard)
-    }
-
-    fn is_alive(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<bool, TerminalError> {
-        self.shard(terminal).is_alive(terminal, workspace)
-    }
+    delegate_terminal_host_terminal_ops!(|self, terminal| self.shard(terminal));
+    delegate_terminal_host_file_ops!(|self| self.shards[0]);
 
     fn server(&self) -> ServerSeen {
         if self.shards.len() == 1 {
@@ -1527,20 +1338,12 @@ impl TerminalHost for HerdrPool {
         if self
             .shards
             .iter()
-            .any(|shard| !matches!(shard.server(), ServerSeen::Gone))
+            .any(|s| !matches!(s.server(), ServerSeen::Gone))
         {
             ServerSeen::Answers(None)
         } else {
             ServerSeen::Gone
         }
-    }
-
-    fn runner(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<Runner, TerminalError> {
-        self.shard(terminal).runner(terminal, workspace)
     }
 
     fn runners(
@@ -1555,132 +1358,55 @@ impl TerminalHost for HerdrPool {
         }
         let mut buckets: Vec<Vec<(usize, TerminalName, WorkspaceId)>> =
             vec![Vec::new(); self.shards.len()];
-        for (orig_idx, (terminal, workspace)) in terminals.iter().enumerate() {
-            let shard_idx = self.shard_index(terminal);
-            buckets[shard_idx].push((orig_idx, terminal.clone(), workspace.clone()));
+        for (orig_idx, (t, w)) in terminals.iter().enumerate() {
+            buckets[self.shard_index(t)].push((orig_idx, t.clone(), w.clone()));
         }
-        let mut collected: Vec<(usize, TerminalName, Runner)> = Vec::with_capacity(terminals.len());
+        let mut collected = Vec::with_capacity(terminals.len());
         std::thread::scope(|scope| -> Result<(), TerminalError> {
-            let mut handles = Vec::new();
-            for (shard_idx, items) in buckets.into_iter().enumerate() {
-                if items.is_empty() {
-                    continue;
-                }
-                let shard = &self.shards[shard_idx];
-                handles.push(scope.spawn(move || {
-                    let query: Vec<(TerminalName, WorkspaceId)> = items
-                        .iter()
-                        .map(|(_, terminal, workspace)| (terminal.clone(), workspace.clone()))
-                        .collect();
-                    let results = shard.runners(&query)?;
-                    let mapped: Vec<(usize, TerminalName, Runner)> = items
-                        .into_iter()
-                        .zip(results)
-                        .map(|((orig_idx, _, _), (terminal, runner))| (orig_idx, terminal, runner))
-                        .collect();
-                    Ok::<_, TerminalError>(mapped)
-                }));
-            }
+            let handles: Vec<_> = buckets
+                .into_iter()
+                .enumerate()
+                .filter(|(_, items)| !items.is_empty())
+                .map(|(shard_idx, items)| {
+                    let shard = &self.shards[shard_idx];
+                    scope.spawn(move || {
+                        let query: Vec<_> = items
+                            .iter()
+                            .map(|(_, t, w)| (t.clone(), w.clone()))
+                            .collect();
+                        let results = shard.runners(&query)?;
+                        Ok::<_, TerminalError>(
+                            items
+                                .into_iter()
+                                .zip(results)
+                                .map(|((idx, _, _), (t, r))| (idx, t, r))
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                })
+                .collect();
             for handle in handles {
-                let part = handle.join().map_err(|_| {
-                    TerminalError("herdr pool runners thread panicked".to_string())
-                })??;
-                collected.extend(part);
+                collected.extend(
+                    handle.join().map_err(|_| {
+                        TerminalError("herdr pool runners thread panicked".into())
+                    })??,
+                );
             }
             Ok(())
         })?;
-        collected.sort_by_key(|(orig_idx, _, _)| *orig_idx);
-        Ok(collected
-            .into_iter()
-            .map(|(_, terminal, runner)| (terminal, runner))
-            .collect())
-    }
-
-    fn capture_tail(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-        lines: usize,
-    ) -> Result<String, TerminalError> {
-        self.shard(terminal)
-            .capture_tail(terminal, workspace, lines)
-    }
-
-    fn terminate(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<(), TerminalError> {
-        self.shard(terminal).terminate(terminal, workspace)
+        collected.sort_by_key(|(idx, _, _)| *idx);
+        Ok(collected.into_iter().map(|(_, t, r)| (t, r)).collect())
     }
 
     fn terminate_waits(&self) -> bool {
         true
     }
 
-    fn agent(
-        &self,
-        terminal: &TerminalName,
-        workspace: &WorkspaceId,
-    ) -> Result<Option<AgentReading>, TerminalError> {
-        self.shard(terminal).agent(terminal, workspace)
-    }
-
     fn agent_changes(&self) -> Vec<TerminalName> {
-        let mut changed = Vec::new();
-        for shard in &self.shards {
-            changed.extend(shard.agent_changes());
-        }
-        changed
-    }
-
-    fn read_from(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-        offset: u64,
-    ) -> Result<Option<Vec<u8>>, TerminalError> {
-        self.shards[0].read_from(workspace, path, offset)
-    }
-
-    fn file_length(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-    ) -> Result<Option<u64>, TerminalError> {
-        self.shards[0].file_length(workspace, path)
-    }
-
-    fn list_dirs(&self, workspace: &WorkspaceId, dir: &str) -> Result<Vec<String>, TerminalError> {
-        self.shards[0].list_dirs(workspace, dir)
-    }
-
-    fn list_dirs_up_to(
-        &self,
-        workspace: &WorkspaceId,
-        dir: &str,
-        limit: usize,
-    ) -> Result<Vec<String>, TerminalError> {
-        self.shards[0].list_dirs_up_to(workspace, dir, limit)
-    }
-
-    fn write_new(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-        bytes: &[u8],
-    ) -> Result<bool, TerminalError> {
-        self.shards[0].write_new(workspace, path, bytes)
-    }
-
-    fn replace_grown(
-        &self,
-        workspace: &WorkspaceId,
-        path: &str,
-        bytes: &[u8],
-        current: &[u8],
-    ) -> Result<bool, TerminalError> {
-        self.shards[0].replace_grown(workspace, path, bytes, current)
+        self.shards
+            .iter()
+            .flat_map(HerdrCoreHost::agent_changes)
+            .collect()
     }
 }
 
@@ -1696,47 +1422,51 @@ fn runner_of(terminal: &TerminalName, record: &Record) -> Runner {
     }
 }
 
-fn await_script_removed(script: &Path) {
-    let deadline = Instant::now() + LAUNCH_CLEAR_LIMIT;
-    while script.exists() && Instant::now() < deadline {
-        std::thread::sleep(LAUNCH_CLEAR_POLL);
-    }
-}
-
-/// Translates a Spawn key name into a `herdr-core` `terminal.keys` key name.
 fn hc_key(key: &str) -> Result<String, TerminalError> {
-    let named = match key {
-        "Enter" | "KPEnter" => Some("enter"),
-        "Escape" => Some("esc"),
-        "Tab" => Some("tab"),
-        "BTab" => Some("shift+tab"),
-        "BSpace" => Some("backspace"),
-        "Space" | " " => Some("space"),
-        "DC" => Some("delete"),
-        "IC" => Some("insert"),
-        "Home" => Some("home"),
-        "End" => Some("end"),
-        "PPage" => Some("pageup"),
-        "NPage" => Some("pagedown"),
-        "Up" => Some("up"),
-        "Down" => Some("down"),
-        "Left" => Some("left"),
-        "Right" => Some("right"),
-        _ => None,
-    };
-    if let Some(named) = named {
-        return Ok(named.to_string());
+    const NAMED: &[(&str, &str)] = &[
+        ("Enter", "enter"),
+        ("KPEnter", "enter"),
+        ("Escape", "esc"),
+        ("Tab", "tab"),
+        ("BTab", "shift+tab"),
+        ("BSpace", "backspace"),
+        ("Space", "space"),
+        (" ", "space"),
+        ("DC", "delete"),
+        ("IC", "insert"),
+        ("Home", "home"),
+        ("End", "end"),
+        ("PPage", "pageup"),
+        ("NPage", "pagedown"),
+        ("Up", "up"),
+        ("Down", "down"),
+        ("Left", "left"),
+        ("Right", "right"),
+    ];
+    if let Some(&(_, mapped)) = NAMED.iter().find(|&&(k, _)| k == key) {
+        return Ok(mapped.to_string());
     }
     let unknown = || TerminalError(format!("herdr-core has no key for the tmux key {key:?}"));
-    if let Some(rest) = key.strip_prefix('F')
-        && let Ok(number) = rest.parse::<u8>()
-        && (1..=12).contains(&number)
+    if let Some(n) = key
+        .strip_prefix('F')
+        .and_then(|r| r.parse::<u8>().ok())
+        .filter(|n| (1..=12).contains(n))
     {
-        return Ok(format!("f{number}"));
+        return Ok(format!("f{n}"));
     }
     for (prefix, modifier) in [("C-", "ctrl"), ("M-", "alt")] {
         if let Some(rest) = key.strip_prefix(prefix) {
-            let base = hc_modified_target(rest).ok_or_else(unknown)?;
+            let base = if matches!(rest, "\\" | "backslash") {
+                "backslash".to_string()
+            } else {
+                let mut cs = rest.chars();
+                match (cs.next(), cs.next()) {
+                    (Some(ch), None) if is_hc_literal_key(ch) || ch.is_ascii_uppercase() => {
+                        ch.to_ascii_lowercase().to_string()
+                    }
+                    _ => return Err(unknown()),
+                }
+            };
             return Ok(format!("{modifier}+{base}"));
         }
     }
@@ -1750,19 +1480,6 @@ fn hc_key(key: &str) -> Result<String, TerminalError> {
     }
 }
 
-fn hc_modified_target(target: &str) -> Option<String> {
-    if target == "\\" || target == "backslash" {
-        return Some("backslash".to_string());
-    }
-    let mut chars = target.chars();
-    match (chars.next(), chars.next()) {
-        (Some(ch), None) if is_hc_literal_key(ch) || ch.is_ascii_uppercase() => {
-            Some(ch.to_ascii_lowercase().to_string())
-        }
-        _ => None,
-    }
-}
-
 fn is_hc_literal_key(ch: char) -> bool {
     ch.is_ascii_lowercase()
         || ch.is_ascii_digit()
@@ -1772,54 +1489,10 @@ fn is_hc_literal_key(ch: char) -> bool {
         )
 }
 
-fn call_at(socket: &Path, method: &str, params: &Value, limit: Duration) -> Result<Value, Call> {
-    let stream = match std::os::unix::net::UnixStream::connect(socket) {
-        Ok(stream) => stream,
-        Err(error) if no_listener(&error) => return Err(Call::NoServer),
-        Err(error) => {
-            return Err(Call::Failed(format!(
-                "connect to {}: {error}",
-                socket.display()
-            )));
-        }
-    };
-    let failed = |error: std::io::Error| Call::Failed(format!("herdr-core {method}: {error}"));
-    stream.set_read_timeout(Some(limit)).map_err(failed)?;
-    stream.set_write_timeout(Some(limit)).map_err(failed)?;
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params,
-    });
-    let mut line = request.to_string();
-    line.push('\n');
-    (&stream).write_all(line.as_bytes()).map_err(failed)?;
-    let mut answer = String::new();
-    std::io::BufReader::new(&stream)
-        .read_line(&mut answer)
-        .map_err(failed)?;
-    if answer.is_empty() {
-        return Err(Call::NoServer);
-    }
-    let parsed: Value = serde_json::from_str(&answer)
-        .map_err(|error| Call::Failed(format!("herdr-core {method} invalid JSON: {error}")))?;
-    if let Some(error) = parsed.get("error") {
-        let kind = error["data"]["kind"]
-            .as_str()
-            .unwrap_or("internal")
-            .to_string();
-        let message = error["message"].as_str().unwrap_or_default().to_string();
-        return Err(Call::Refused { kind, message });
-    }
-    Ok(parsed["result"].clone())
-}
-
 fn wait_reconnect(shared: &EventState, backoff: &mut Duration) -> bool {
-    let guard = lock(&shared.agents);
     let (guard, _) = shared
         .wake
-        .wait_timeout_while(guard, *backoff, |agents| !agents.stopped)
+        .wait_timeout_while(lock(&shared.agents), *backoff, |a| !a.stopped)
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let stopped = guard.stopped;
     *backoff = (*backoff * 2).min(RECONNECT_MAX);
@@ -1834,28 +1507,24 @@ fn open_event_stream(
     std::os::unix::net::UnixStream,
 )> {
     let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "events.subscribe",
-        "params": { "labels": { OWNER_LABEL: session } },
-    });
-    let mut req_line = request.to_string();
-    req_line.push('\n');
-    if stream.set_read_timeout(Some(CALL_LIMIT)).is_err()
-        || stream.set_write_timeout(Some(CALL_LIMIT)).is_err()
-        || (&stream).write_all(req_line.as_bytes()).is_err()
-    {
-        return None;
-    }
+    let req_line = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "events.subscribe",
+            "params": { "labels": { OWNER_LABEL: session } },
+        })
+    );
+    stream.set_read_timeout(Some(CALL_LIMIT)).ok()?;
+    stream.set_write_timeout(Some(CALL_LIMIT)).ok()?;
+    (&stream).write_all(req_line.as_bytes()).ok()?;
     let mut reader = std::io::BufReader::new(stream);
     let mut first = String::new();
-    if reader.read_line(&mut first).is_err() || first.is_empty() {
+    if reader.read_line(&mut first).ok()? == 0 {
         return None;
     }
-    if reader.get_ref().set_read_timeout(None).is_err() {
-        return None;
-    }
+    reader.get_ref().set_read_timeout(None).ok()?;
     let shutdown_handle = reader.get_ref().try_clone().ok()?;
     Some((reader, shutdown_handle))
 }
@@ -1932,31 +1601,25 @@ fn handle_event_line(agents: &mut Agents, line: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return false;
     };
-    let method = value["method"].as_str().unwrap_or_default();
-    if method == "missed" {
-        agents.mark_all();
-        return true;
+    match value["method"].as_str().unwrap_or_default() {
+        "missed" => {
+            agents.mark_all();
+            true
+        }
+        "event" => {
+            if let Some(addr) = value["params"]["terminal"].as_str() {
+                if let Some(terminal) = agents.addresses.get(addr).cloned() {
+                    agents.mark(&terminal);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
     }
-    if method != "event" {
-        return false;
-    }
-    let Some(address) = value["params"]["terminal"].as_str() else {
-        return false;
-    };
-    if let Some(terminal) = agents.addresses.get(address).cloned() {
-        agents.mark(&terminal);
-    }
-    true
 }
 
-/// The build identifier of the executable the serving process at `pid` runs.
-///
-/// Read from `/proc/<pid>/exe`, never from the `program` path on disk: a deploy
-/// replaces that path while an older server keeps running the old inode, so
-/// both can report the same `hc` version from different builds. The identifier
-/// is the linker's GNU build-id, read the way `herdr-core` reads its own
-/// (`elf:<hex>`), and `unknown` when the running binary has none or the
-/// process cannot be read (another user, a non-Linux host).
 #[cfg(target_os = "linux")]
 fn server_build(pid: u32) -> String {
     use std::io::Read as _;
@@ -1973,13 +1636,15 @@ fn server_build(_: u32) -> String {
     "unknown".to_string()
 }
 
-/// The GNU build-id note of a 64-bit little-endian ELF, from its first bytes.
-/// `None` for anything else, including a binary whose linker stamped no id.
 #[cfg(target_os = "linux")]
 fn elf_build_id(elf: &[u8]) -> Option<String> {
     let int = |at: usize, len: usize| {
-        let bytes = elf.get(at..at.checked_add(len)?)?;
-        Some(bytes.iter().rev().fold(0usize, |n, &b| n << 8 | b as usize))
+        Some(
+            elf.get(at..at.checked_add(len)?)?
+                .iter()
+                .rev()
+                .fold(0usize, |n, &b| n << 8 | b as usize),
+        )
     };
     if elf.get(..6)? != b"\x7fELF\x02\x01" {
         return None;
@@ -1988,7 +1653,7 @@ fn elf_build_id(elf: &[u8]) -> Option<String> {
     (0..int(0x38, 2)?).find_map(|i| {
         let header = table.checked_add(i.checked_mul(size)?)?;
         if int(header, 4)? != 4 {
-            return None; // not PT_NOTE
+            return None;
         }
         let mut at = int(header + 8, 8)?;
         let end = at.checked_add(int(header + 0x20, 8)?)?;
@@ -1999,8 +1664,8 @@ fn elf_build_id(elf: &[u8]) -> Option<String> {
                 use std::fmt::Write as _;
                 let id = elf.get(desc_at..desc_at.checked_add(desc)?)?;
                 let mut hex = String::with_capacity(desc * 2);
-                for byte in id {
-                    let _ = write!(hex, "{byte:02x}");
+                for b in id {
+                    let _ = write!(hex, "{b:02x}");
                 }
                 return Some(hex);
             }

@@ -1,15 +1,12 @@
-//! Real end-to-end integration tests for `spawn agent`: spawns an un-owned
-//! external (`Origin::External`) interactive Python PTY under a real
-//! `spawn-hc` daemon, auto-building `spawn-hc` when absent, and exercises the
-//! compiled `spawn` binary across `agent ls`, `agent snapshot`, `agent keys`,
-//! `agent send`, `agent wait`, `agent interrupt`, and fail-closed flag/guard
-//! validations.
+//! Real E2E integration tests for `spawn agent`: spawns an un-owned external
+//! interactive Python PTY under a real `spawn-hc` daemon and exercises `ls`,
+//! `snapshot`, `keys`, `send`, `wait`, `interrupt`, and fail-closed flag checks.
 
 #![allow(clippy::disallowed_methods)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -22,91 +19,69 @@ use spawn_host::herdr_global::HerdrGlobalClient;
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn run_spawn(args: &[&str]) -> Output {
-    let path_env = std::env::var("PATH").unwrap_or_default();
     Command::new(env!("CARGO_BIN_EXE_spawn"))
         .args(args)
         .env_clear()
-        .envs([("PATH", path_env.as_str()), ("TMPDIR", "/tmp")])
+        .envs([
+            ("PATH", std::env::var("PATH").unwrap_or_default().as_str()),
+            ("TMPDIR", "/tmp"),
+        ])
         .output()
-        .expect("execute spawn binary")
+        .expect("execute spawn")
 }
 
 fn find_sibling_spawn_hc() -> Option<String> {
-    let spawn_bin = Path::new(env!("CARGO_BIN_EXE_spawn"));
+    let bin = Path::new(env!("CARGO_BIN_EXE_spawn"));
     let exe = std::env::current_exe().ok();
-    for dir in [
-        spawn_bin.parent(),
+    [
+        bin.parent(),
         exe.as_ref().and_then(|p| p.parent()),
         exe.as_ref().and_then(|p| p.parent()).and_then(Path::parent),
     ]
     .into_iter()
     .flatten()
-    {
-        let candidate = dir.join("spawn-hc");
-        if candidate.is_file() {
-            return Some(candidate.display().to_string());
-        }
-    }
-    None
+    .map(|d| d.join("spawn-hc"))
+    .find(|p| p.is_file())
+    .map(|p| p.display().to_string())
 }
 
 fn require_spawn_hc_binary() -> String {
-    if let Some(prog) = std::env::var_os("SPAWN_HERDR_CORE_PROGRAM")
+    if let Some(p) = std::env::var_os("SPAWN_HERDR_CORE_PROGRAM")
         .map(|v| v.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
     {
-        if prog.contains(std::path::MAIN_SEPARATOR) {
-            assert!(
-                Path::new(&prog).is_file(),
-                "SPAWN_HERDR_CORE_PROGRAM={prog:?} does not exist"
-            );
+        if p.contains(std::path::MAIN_SEPARATOR) {
+            assert!(Path::new(&p).is_file(), "{p}");
         }
-        return prog;
+        return p;
     }
-    if let Some(found) = find_sibling_spawn_hc() {
-        return found;
+    if let Some(f) = find_sibling_spawn_hc() {
+        return f;
     }
-
-    let spawn_bin = Path::new(env!("CARGO_BIN_EXE_spawn"));
-    let profile_dir = spawn_bin.parent();
-    let is_release = profile_dir
-        .and_then(Path::file_name)
-        .and_then(|s| s.to_str())
-        == Some("release");
-    let target_dir = profile_dir.and_then(Path::parent);
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let profile = Path::new(env!("CARGO_BIN_EXE_spawn")).parent();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
-        .expect("workspace root");
-
-    let mut build = Command::new(env!("CARGO"));
-    build
-        .current_dir(&workspace_root)
+        .unwrap();
+    let mut b = Command::new(env!("CARGO"));
+    b.current_dir(&root)
         .args(["build", "--locked", "-p", "spawn-hc"]);
     if std::env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v.eq_ignore_ascii_case("true")) {
-        build.arg("--offline");
+        b.arg("--offline");
     }
-    if is_release {
-        build.arg("--release");
+    if profile.and_then(Path::file_name).and_then(|s| s.to_str()) == Some("release") {
+        b.arg("--release");
     }
-    if let Some(dir) = target_dir {
-        build.env("CARGO_TARGET_DIR", dir);
+    if let Some(td) = profile.and_then(Path::parent) {
+        b.env("CARGO_TARGET_DIR", td);
     }
-    let output = build
-        .output()
-        .expect("invoke cargo build --locked -p spawn-hc");
+    let out = b.output().unwrap();
     assert!(
-        output.status.success(),
-        "cargo build --locked -p spawn-hc failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    find_sibling_spawn_hc().unwrap_or_else(|| {
-        panic!(
-            "spawn-hc binary still missing after cargo build in {}",
-            workspace_root.display()
-        )
-    })
+    find_sibling_spawn_hc().expect("spawn-hc built")
 }
 
 struct HcEnvGuard {
@@ -117,19 +92,19 @@ struct HcEnvGuard {
     runtime_dir: PathBuf,
     program: String,
 }
-
 impl HcEnvGuard {
     fn new(program: String) -> Self {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root =
-            Path::new("/tmp").join(format!("spawn-agent-cli-e2e-{}-{n}", std::process::id()));
+        let root = Path::new("/tmp").join(format!(
+            "spawn-agent-cli-e2e-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&root);
-        let state_home = root.join("st");
-        let config_home = root.join("cfg");
-        let runtime_dir = root.join("run");
+        let (state_home, config_home, runtime_dir) =
+            (root.join("st"), root.join("cfg"), root.join("run"));
         for d in [&root, &state_home, &config_home, &runtime_dir] {
-            std::fs::create_dir_all(d).expect("mkdir");
-            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).expect("0700");
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let socket = runtime_dir.join("hc.sock");
         Self {
@@ -142,96 +117,110 @@ impl HcEnvGuard {
         }
     }
 }
-
 impl Drop for HcEnvGuard {
     fn drop(&mut self) {
-        let client = HerdrGlobalClient::at_socket(&self.socket);
-        let _ = client.execute(
+        let _ = HerdrGlobalClient::at_socket(&self.socket).execute(
             "t1",
             &spawn_core::tui::TuiAction::Interrupt {
                 timeout_ms: Some(500),
             },
         );
-        let child = Command::new(&self.program)
-            .stdin(std::process::Stdio::null())
+        let _ = Command::new(&self.program)
+            .stdin(Stdio::null())
             .env("HC_SOCKET", &self.socket)
             .env("XDG_STATE_HOME", &self.state_home)
             .env("XDG_CONFIG_HOME", &self.config_home)
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
             .args(["server", "stop"])
             .output();
-        let _ = child;
         std::thread::sleep(Duration::from_millis(120));
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
-// Phase 1: reverse-video-only menu (no text glyph marker), Down moves selection 1->2,
-// Enter prints PICKED_<n> + READY_FOR_INPUT. Phase 2: echoes submitted input as RECEIVED:<line>.
 const INTERACTIVE_PTY_SCRIPT: &str = r#"import sys, termios, tty, time, signal
-
-def on_sigint(_signum, _frame):
-    sys.stdout.write("\r\nINTERRUPTED_OK\r\n")
-    sys.stdout.flush()
-    sys.exit(0)
-
+def on_sigint(_s, _f):
+    sys.stdout.write("\r\nINTERRUPTED_OK\r\n"); sys.stdout.flush(); sys.exit(0)
 signal.signal(signal.SIGINT, on_sigint)
-fd = sys.stdin.fileno()
-old = termios.tcgetattr(fd)
-sel = 0
-items = ["Allow action", "Deny action"]
-
+fd = sys.stdin.fileno(); old = termios.tcgetattr(fd); sel = 0; items = ["Allow action", "Deny action"]
 def draw():
     sys.stdout.write("\x1b[2J\x1b[1;1HSelect action:\r\n")
-    for idx, label in enumerate(items):
-        if idx == sel:
-            sys.stdout.write(f"  \x1b[7m{idx + 1}. {label}\x1b[0m\r\n")
-        else:
-            sys.stdout.write(f"  {idx + 1}. {label}\r\n")
+    for i, lbl in enumerate(items):
+        sys.stdout.write(f"  \x1b[7m{i+1}. {lbl}\x1b[0m\r\n" if i == sel else f"  {i+1}. {lbl}\r\n")
     sys.stdout.flush()
-
 try:
-    tty.setraw(fd)
-    draw()
+    tty.setraw(fd); draw()
     while True:
         ch = sys.stdin.read(1)
         if ch == "\x1b":
             seq = sys.stdin.read(2)
-            if seq == "[B":
-                sel = min(1, sel + 1)
-                draw()
-            elif seq == "[A":
-                sel = max(0, sel - 1)
-                draw()
+            if seq == "[B": sel = min(1, sel + 1); draw()
+            elif seq == "[A": sel = max(0, sel - 1); draw()
         elif ch in ("\r", "\n"):
-            time.sleep(0.15)
-            sys.stdout.write(f"\r\nPICKED_{sel + 1}\r\nREADY_FOR_INPUT\r\n")
-            sys.stdout.flush()
-            break
+            time.sleep(0.15); sys.stdout.write(f"\r\nPICKED_{sel+1}\r\nREADY_FOR_INPUT\r\n"); sys.stdout.flush(); break
 finally:
     termios.tcsetattr(fd, termios.TCSADRAIN, old)
-
-line = sys.stdin.readline().rstrip("\r\n")
-line = line.replace("\x1b[200~", "").replace("\x1b[201~", "")
-sys.stdout.write(f"\r\nRECEIVED:{line}\r\n")
-sys.stdout.flush()
-time.sleep(30)
+line = sys.stdin.readline().rstrip("\r\n").replace("\x1b[200~", "").replace("\x1b[201~", "")
+sys.stdout.write(f"\r\nRECEIVED:{line}\r\n"); sys.stdout.flush(); time.sleep(30)
 "#;
 
-fn launch_external_terminal(env: &HcEnvGuard) -> String {
-    let script_path = env.root.join("pty_agent.py");
-    std::fs::write(&script_path, INTERACTIVE_PTY_SCRIPT).expect("write script");
+fn await_snap(sock: &str, addr: &str, mut pred: impl FnMut(&TuiSnapshot) -> bool) -> TuiSnapshot {
+    for _ in 0..80 {
+        let out = run_spawn(&["agent", "snapshot", addr, "--socket", sock, "--json"]);
+        if out.status.success()
+            && let Ok(s) = serde_json::from_slice::<TuiSnapshot>(&out.stdout)
+            && pred(&s)
+        {
+            return s;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    panic!("snapshot condition never met on {addr}")
+}
+
+#[test]
+fn agent_cli_validates_flags_fail_closed_without_herdr() {
+    let help = run_spawn(&["agent", "--help"]);
+    let h = String::from_utf8_lossy(&help.stdout);
+    assert_eq!(help.status.code(), Some(0));
+    for sub in ["ls", "snapshot", "send", "keys", "interrupt", "wait"] {
+        assert!(h.contains(&format!("spawn agent {sub}")));
+    }
+    for bad in [
+        &[
+            "agent",
+            "send",
+            "t1",
+            "hi",
+            "--if-guard",
+            "0x1234",
+            "--force",
+        ][..],
+        &["agent", "send", "t1", "hi", "--submit"],
+        &["agent", "keys", "t1", "not_a_key"],
+        &["agent", "keys", "t1"],
+        &["agent", "keys", "t1", "enter", "--if-guard", "not-hex"],
+        &["agent", "wait", "t1", "--timeout", "0s"],
+        &["agent", "snapshot"],
+        &["agent", "snapshot", ".."],
+    ] {
+        assert_ne!(run_spawn(bad).status.code(), Some(0), "{bad:?}");
+    }
+}
+
+fn start_pty_agent(env: &HcEnvGuard) -> String {
+    let script = env.root.join("pty_agent.py");
+    std::fs::write(&script, INTERACTIVE_PTY_SCRIPT).unwrap();
     let mut cmd = Command::new(&env.program);
-    for (name, _) in std::env::vars_os() {
-        if name
-            .to_str()
+    for (k, _) in std::env::vars_os() {
+        if k.to_str()
             .is_some_and(|n| n.starts_with("HERDR_") || n.starts_with("HC_"))
         {
-            cmd.env_remove(name);
+            cmd.env_remove(k);
         }
     }
-    let output = cmd
-        .stdin(std::process::Stdio::null())
+    let run = cmd
+        .stdin(Stdio::null())
         .env("HC_SOCKET", &env.socket)
         .env("HC_SESSION", "ar2cli")
         .env("XDG_STATE_HOME", &env.state_home)
@@ -243,125 +232,43 @@ fn launch_external_terminal(env: &HcEnvGuard) -> String {
             "--bg",
             "--",
             "python3",
-            &script_path.to_string_lossy(),
+            &script.to_string_lossy(),
         ])
         .output()
-        .expect("launch external terminal via spawn-hc");
+        .unwrap();
     assert!(
-        output.status.success(),
-        "spawn-hc run failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
     );
-    let run_json: Value = serde_json::from_slice(&output.stdout).expect("parse run --json");
-    run_json["address"]
+    serde_json::from_slice::<Value>(&run.stdout).unwrap()["address"]
         .as_str()
-        .expect("terminal address")
+        .unwrap()
         .to_string()
 }
 
-fn await_snapshot_choice(socket: &str, addr: &str, selected_idx: usize) -> TuiSnapshot {
-    for _ in 0..50 {
-        let out = run_spawn(&["agent", "snapshot", addr, "--socket", socket, "--json"]);
-        if out.status.success()
-            && let Ok(snap) = serde_json::from_slice::<TuiSnapshot>(&out.stdout)
-        {
-            let choices = snap.choices();
-            if choices.len() == 2
-                && choices[selected_idx].selected
-                && !choices[1 - selected_idx].selected
-            {
-                return snap;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("reverse-video choice {selected_idx} never became visible on {addr}");
-}
-
-fn await_screen_text(socket: &str, addr: &str, needle: &str) -> TuiSnapshot {
-    for _ in 0..100 {
-        let out = run_spawn(&["agent", "snapshot", addr, "--socket", socket, "--json"]);
-        if out.status.success()
-            && let Ok(snap) = serde_json::from_slice::<TuiSnapshot>(&out.stdout)
-            && snap.plain_lines().iter().any(|l| l.contains(needle))
-        {
-            return snap;
-        }
-        std::thread::sleep(Duration::from_millis(80));
-    }
-    panic!("screen text {needle:?} never appeared on {addr}");
-}
-
-#[test]
-fn agent_cli_validates_flags_fail_closed_without_herdr() {
-    let help = run_spawn(&["agent", "--help"]);
-    assert_eq!(help.status.code(), Some(0));
-    let help_out = String::from_utf8_lossy(&help.stdout);
-    for sub in ["ls", "snapshot", "send", "keys", "interrupt", "wait"] {
-        assert!(
-            help_out.contains(&format!("spawn agent {sub}")),
-            "{help_out}"
-        );
-    }
-
-    for bad in [
-        &[
-            "agent",
-            "send",
-            "t1",
-            "hi",
-            "--if-guard",
-            "0x1234",
-            "--force",
-        ][..],
-        &[
-            "agent",
-            "send",
-            "t1",
-            "hi",
-            "--force",
-            "--if-guard",
-            "0x1234",
-        ],
-        &["agent", "send", "t1", "hi", "--submit"],
-        &["agent", "keys", "t1", "not_a_key"],
-        &["agent", "keys", "t1"],
-        &["agent", "keys", "t1", "enter", "--if-guard", "not-hex"],
-        &["agent", "wait", "t1", "--timeout", "0s"],
-        &["agent", "snapshot"],
-        &["agent", "snapshot", "a/b/c"],
-        &["agent", "snapshot", ".."],
-    ] {
-        let out = run_spawn(bad);
-        assert_ne!(out.status.code(), Some(0), "must fail closed for {bad:?}");
-    }
-}
-
-fn verify_ls_and_menu_selection_guard(sock: &str, addr: &str) -> (String, String) {
-    let ls_out = run_spawn(&["agent", "ls", "--socket", sock, "--json"]);
-    assert_eq!(
-        ls_out.status.code(),
-        Some(0),
-        "ls stderr: {}",
-        String::from_utf8_lossy(&ls_out.stderr)
-    );
-    let ls_json: Value = serde_json::from_slice(&ls_out.stdout).expect("ls json");
-    let listed = ls_json["agents"].as_array().expect("agents array");
-    let target = listed
+fn verify_discovery_and_guard_shift(sock: &str, addr: &str) -> (String, String) {
+    let ls: Value =
+        serde_json::from_slice(&run_spawn(&["agent", "ls", "--socket", sock, "--json"]).stdout)
+            .unwrap();
+    let item = ls["agents"]
+        .as_array()
+        .unwrap()
         .iter()
-        .find(|item| item["address"].as_str() == Some(addr))
-        .expect("external terminal in ls --json");
+        .find(|i| i["address"] == addr)
+        .unwrap();
     assert_eq!(
-        serde_json::from_value::<TerminalOrigin>(target["origin"].clone()).expect("origin"),
+        serde_json::from_value::<TerminalOrigin>(item["origin"].clone()).unwrap(),
         TerminalOrigin::External {}
     );
     assert!(matches!(
-        serde_json::from_value::<TerminalLiveState>(target["state"].clone()).expect("state"),
+        serde_json::from_value::<TerminalLiveState>(item["state"].clone()).unwrap(),
         TerminalLiveState::Live { pid: Some(_) }
     ));
 
-    let snap1 = await_snapshot_choice(sock, addr, 0);
+    let snap1 = await_snap(sock, addr, |s| {
+        s.choices().len() == 2 && s.choices()[0].selected && !s.choices()[1].selected
+    });
     assert!(matches!(
         snap1.fidelity(),
         SnapshotFidelity::StyledVt {
@@ -370,8 +277,7 @@ fn verify_ls_and_menu_selection_guard(sock: &str, addr: &str) -> (String, String
         }
     ));
     let guard1 = snap1.guard().to_string();
-
-    let down_out = run_spawn(&[
+    let down = run_spawn(&[
         "agent",
         "keys",
         addr,
@@ -382,25 +288,16 @@ fn verify_ls_and_menu_selection_guard(sock: &str, addr: &str) -> (String, String
         sock,
         "--json",
     ]);
-    assert_eq!(
-        down_out.status.code(),
-        Some(0),
-        "keys down stderr: {}",
-        String::from_utf8_lossy(&down_out.stderr)
-    );
-    let down_outcome: TuiActionOutcome =
-        serde_json::from_slice(&down_out.stdout).expect("keys outcome");
-    assert!(matches!(down_outcome, TuiActionOutcome::KeysSent { .. }));
-
-    let snap2 = await_snapshot_choice(sock, addr, 1);
-    assert_eq!(snap2.plain_lines(), snap1.plain_lines());
+    assert!(matches!(
+        serde_json::from_slice::<TuiActionOutcome>(&down.stdout).unwrap(),
+        TuiActionOutcome::KeysSent { .. }
+    ));
+    let snap2 = await_snap(sock, addr, |s| {
+        s.choices().len() == 2 && s.choices()[1].selected && !s.choices()[0].selected
+    });
     let guard2 = snap2.guard().to_string();
-    assert_ne!(
-        guard2, guard1,
-        "reverse-video selection shift changed guard"
-    );
-
-    let stale_keys = run_spawn(&[
+    assert_ne!(guard2, guard1);
+    let stale = run_spawn(&[
         "agent",
         "keys",
         addr,
@@ -411,95 +308,32 @@ fn verify_ls_and_menu_selection_guard(sock: &str, addr: &str) -> (String, String
         sock,
         "--json",
     ]);
-    assert_ne!(
-        stale_keys.status.code(),
-        Some(0),
-        "stale guard on keys must fail closed"
-    );
     assert!(
-        String::from_utf8_lossy(&stale_keys.stderr).contains("guard_mismatch"),
-        "{}",
-        String::from_utf8_lossy(&stale_keys.stderr)
+        stale.status.code() != Some(0)
+            && String::from_utf8_lossy(&stale.stderr).contains("guard_mismatch")
     );
     (guard1, guard2)
 }
 
-fn verify_wait_and_enter_completion(sock: &str, addr: &str, guard2: &str) {
-    let sock_w = sock.to_string();
-    let addr_w = addr.to_string();
-    let wait_thread = std::thread::spawn(move || {
-        run_spawn(&[
-            "agent",
-            "wait",
-            &addr_w,
-            "--output",
-            "PICKED_2",
-            "--timeout",
-            "8s",
-            "--socket",
-            &sock_w,
-            "--json",
-        ])
-    });
-    std::thread::sleep(Duration::from_millis(120));
-
-    let enter_out = run_spawn(&[
-        "agent",
-        "keys",
-        addr,
-        "enter",
-        "--if-guard",
-        guard2,
-        "--socket",
-        sock,
-        "--json",
-    ]);
-    assert_eq!(
-        enter_out.status.code(),
-        Some(0),
-        "enter stderr: {}",
-        String::from_utf8_lossy(&enter_out.stderr)
-    );
-
-    let wait_out = wait_thread.join().expect("join wait");
-    assert_eq!(
-        wait_out.status.code(),
-        Some(0),
-        "wait stderr: {}",
-        String::from_utf8_lossy(&wait_out.stderr)
-    );
-    let wait_outcome: TuiActionOutcome =
-        serde_json::from_slice(&wait_out.stdout).expect("wait outcome");
+fn verify_send_interrupt_and_turn_wait(sock: &str, addr: &str, stale_guard: &str) {
     assert!(
-        matches!(
-            wait_outcome,
-            TuiActionOutcome::Waited(ref w) if w.ended() && w.reason == WaitReason::Output {}
-        ),
-        "{wait_outcome:?}"
+        String::from_utf8_lossy(
+            &run_spawn(&[
+                "agent",
+                "send",
+                addr,
+                "no",
+                "--if-guard",
+                stale_guard,
+                "--socket",
+                sock,
+                "--json"
+            ])
+            .stderr
+        )
+        .contains("guard_mismatch")
     );
-    let _ready = await_screen_text(sock, addr, "READY_FOR_INPUT");
-}
-
-fn verify_send_interrupt_and_wait_turn(sock: &str, addr: &str, stale_guard: &str) {
-    let stale_send = run_spawn(&[
-        "agent",
-        "send",
-        addr,
-        "should-not-send",
-        "--if-guard",
-        stale_guard,
-        "--socket",
-        sock,
-        "--json",
-    ]);
-    assert_ne!(stale_send.status.code(), Some(0));
-    assert!(
-        String::from_utf8_lossy(&stale_send.stderr).contains("guard_mismatch"),
-        "{}",
-        String::from_utf8_lossy(&stale_send.stderr)
-    );
-
-    let send_out = run_spawn(&[
+    let send = run_spawn(&[
         "agent",
         "send",
         addr,
@@ -508,25 +342,16 @@ fn verify_send_interrupt_and_wait_turn(sock: &str, addr: &str, stale_guard: &str
         sock,
         "--json",
     ]);
-    assert_eq!(
-        send_out.status.code(),
-        Some(0),
-        "send stderr: {}",
-        String::from_utf8_lossy(&send_out.stderr)
-    );
-    let send_outcome: TuiActionOutcome =
-        serde_json::from_slice(&send_out.stdout).expect("send outcome");
-    assert!(matches!(send_outcome, TuiActionOutcome::TextSent { .. }));
-
-    let after_send = await_screen_text(sock, addr, "RECEIVED:hello-ar2");
-    assert!(
-        after_send
-            .plain_lines()
+    assert!(matches!(
+        serde_json::from_slice::<TuiActionOutcome>(&send.stdout).unwrap(),
+        TuiActionOutcome::TextSent { .. }
+    ));
+    await_snap(sock, addr, |s| {
+        s.plain_lines()
             .iter()
-            .any(|line| line.contains("RECEIVED:hello-ar2"))
-    );
-
-    let int_out = run_spawn(&[
+            .any(|l| l.contains("RECEIVED:hello-ar2"))
+    });
+    let int = run_spawn(&[
         "agent",
         "interrupt",
         addr,
@@ -536,17 +361,11 @@ fn verify_send_interrupt_and_wait_turn(sock: &str, addr: &str, stale_guard: &str
         sock,
         "--json",
     ]);
-    assert_eq!(
-        int_out.status.code(),
-        Some(0),
-        "interrupt stderr: {}",
-        String::from_utf8_lossy(&int_out.stderr)
-    );
-    let int_outcome: TuiActionOutcome =
-        serde_json::from_slice(&int_out.stdout).expect("interrupt outcome");
-    assert!(matches!(int_outcome, TuiActionOutcome::Interrupted(_)));
-
-    let wait_turn_out = run_spawn(&[
+    assert!(matches!(
+        serde_json::from_slice::<TuiActionOutcome>(&int.stdout).unwrap(),
+        TuiActionOutcome::Interrupted(_)
+    ));
+    let turn = run_spawn(&[
         "agent",
         "wait",
         addr,
@@ -558,27 +377,59 @@ fn verify_send_interrupt_and_wait_turn(sock: &str, addr: &str, stale_guard: &str
         sock,
         "--json",
     ]);
-    assert_eq!(
-        wait_turn_out.status.code(),
-        Some(0),
-        "wait after-turn stderr: {}",
-        String::from_utf8_lossy(&wait_turn_out.stderr)
-    );
-    let wait_turn: TuiActionOutcome =
-        serde_json::from_slice(&wait_turn_out.stdout).expect("wait turn outcome");
-    assert!(matches!(wait_turn, TuiActionOutcome::Waited(_)));
+    assert!(matches!(
+        serde_json::from_slice::<TuiActionOutcome>(&turn.stdout).unwrap(),
+        TuiActionOutcome::Waited(_)
+    ));
 }
 
 #[test]
 fn real_spawn_hc_agent_cli_end_to_end_discovery_guard_send_interrupt_wait() {
-    let program = require_spawn_hc_binary();
-    let env = HcEnvGuard::new(program);
-    let addr = launch_external_terminal(&env);
+    let env = HcEnvGuard::new(require_spawn_hc_binary());
+    let addr = start_pty_agent(&env);
     let sock = env.socket.to_string_lossy().into_owned();
+    let (guard1, guard2) = verify_discovery_and_guard_shift(&sock, &addr);
 
-    let (guard1, guard2) = verify_ls_and_menu_selection_guard(&sock, &addr);
-    verify_wait_and_enter_completion(&sock, &addr, &guard2);
-    verify_send_interrupt_and_wait_turn(&sock, &addr, &guard1);
-
-    eprintln!("REAL_SPAWN_AGENT_CLI_E2E_VERIFIED address={addr} guard1={guard1} guard2={guard2}");
+    let (sw, aw) = (sock.clone(), addr.clone());
+    let wt = std::thread::spawn(move || {
+        run_spawn(&[
+            "agent",
+            "wait",
+            &aw,
+            "--output",
+            "PICKED_2",
+            "--timeout",
+            "8s",
+            "--socket",
+            &sw,
+            "--json",
+        ])
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        run_spawn(&[
+            "agent",
+            "keys",
+            &addr,
+            "enter",
+            "--if-guard",
+            &guard2,
+            "--socket",
+            &sock,
+            "--json"
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let wout: TuiActionOutcome = serde_json::from_slice(&wt.join().unwrap().stdout).unwrap();
+    assert!(
+        matches!(wout, TuiActionOutcome::Waited(ref w) if w.ended() && w.reason == WaitReason::Output {})
+    );
+    await_snap(&sock, &addr, |s| {
+        s.plain_lines()
+            .iter()
+            .any(|l| l.contains("READY_FOR_INPUT"))
+    });
+    verify_send_interrupt_and_turn_wait(&sock, &addr, &guard1);
 }

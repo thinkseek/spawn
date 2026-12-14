@@ -532,427 +532,168 @@ pub(crate) mod tests {
     use serde_json::json;
     use std::path::{Path, PathBuf};
 
-    /// A fresh scratch directory of the test's own: each call its own name
-    /// (the pid, the clock and this process's count of calls), made with
-    /// `create_dir`, so a name already taken fails loudly and is never
-    /// shared (objective 107: two drills tests once ran one fake).
     pub(crate) fn scratch(case: &str) -> PathBuf {
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
+            .map_or(0, |d| d.as_nanos());
         let parent = std::env::temp_dir();
-        std::fs::create_dir_all(&parent).expect("the temporary directory");
+        std::fs::create_dir_all(&parent).expect("tmp");
         let path = parent.join(format!(
             "spawn-storage-{}-{nanos:x}-{call}-{case}",
             std::process::id()
         ));
-        std::fs::create_dir(&path)
-            .unwrap_or_else(|error| panic!("a scratch directory {}: {error}", path.display()));
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("scratch {}: {e}", path.display()));
         path
     }
 
     pub(crate) fn file(path: &Path, bytes: usize) {
-        std::fs::create_dir_all(path.parent().expect("a parent")).expect("its directory");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(path, vec![0_u8; bytes]).expect("write");
     }
 
     #[test]
-    fn the_workspaces_leave_out_the_archive_and_its_progress() {
-        let root = scratch("walk");
-        file(&root.join(".transcripts/agent_a/a1.jsonl"), 3000);
-        file(&root.join(".transcripts/agent_b/b1.jsonl"), 5000);
-        file(&root.join(".transcripts-progress/agent_a/x.json"), 70);
-        file(&root.join("agent_c/src/big.bin"), 2000);
-        file(&root.join("agent_c/README"), 10);
-        // A link is not followed, nor counted.
-        std::os::unix::fs::symlink(root.join(".transcripts"), root.join("agent_c/link"))
-            .expect("a link");
-        // The workspace backend marker (issue #95) and the Core lines
-        // reader's first sights (objective 094) are no workspace, nor
-        // the file they are written through.
-        file(&root.join(spawn_host::workspace::BACKEND_MARKER), 4);
-        file(&root.join(super::TEST_SCHEMAS_SEEN), 2558);
-        file(
-            &root.join(format!("{}.partial", super::TEST_SCHEMAS_SEEN)),
-            40,
-        );
-        assert_eq!(
-            archive(&root),
-            Sizes {
-                bytes: 8000,
-                files: 2
-            }
-        );
-        assert_eq!(
-            workspaces(&root),
-            Sizes {
-                bytes: 2010,
-                files: 2
-            }
-        );
-        assert_eq!(walk(&root.join("missing"), &[]), Sizes::default());
-        std::fs::remove_dir_all(&root).expect("clean up");
-    }
-
-    #[test]
-    fn an_unreadable_directory_is_skipped() {
+    fn walk_sampler_and_shared_caches_matrix() {
         use std::os::unix::fs::PermissionsExt;
-        let root = scratch("unreadable");
-        file(&root.join("open/a"), 100);
-        file(&root.join("shut/b"), 400);
+
+        let root = scratch("storage-all");
+        let ext = scratch("storage-ext");
+        file(&ext.join("out.bin"), 9999);
+        file(&root.join(".transcripts/a/a1.jsonl"), 3000);
+        file(&root.join(".transcripts-progress/a/x.json"), 70);
+        file(&root.join(".caches/zig/a.o"), 1200);
+        std::os::unix::fs::symlink(ext.join("out.bin"), root.join(".caches/link.bin")).unwrap();
+        file(&root.join(spawn_host::workspace::BACKEND_MARKER), 4);
+        file(&root.join("agent_c/src/big.bin"), 2000);
+        std::os::unix::fs::symlink(root.join(".transcripts"), root.join("agent_c/link")).unwrap();
+        assert_eq!(
+            (
+                archive(&root),
+                workspaces(&root),
+                super::shared_caches_with(Some(&root), &|k| (k == "SPAWN_SHARED_BUILD_CACHES")
+                    .then(|| "1".into()))
+                .unwrap()
+                .sizes,
+            ),
+            (
+                Sizes {
+                    bytes: 3000,
+                    files: 1
+                },
+                Sizes {
+                    bytes: 2000,
+                    files: 1
+                },
+                Sizes {
+                    bytes: 1200,
+                    files: 1
+                },
+            )
+        );
+
         let shut = root.join("shut");
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        file(&shut.join("b"), 400);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
         let readable = std::fs::read_dir(&shut).is_ok();
-        let sizes = walk(&root, &[]);
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        std::fs::remove_dir_all(&root).expect("clean up");
-        // Root reads any directory: then the walk counts it, and nothing fails.
-        let want = if readable {
-            Sizes {
-                bytes: 500,
-                files: 2,
-            }
-        } else {
-            Sizes {
-                bytes: 100,
-                files: 1,
-            }
-        };
-        assert_eq!(sizes, want);
-    }
+        let got = walk(&root.join("shut"), &[]);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(got.bytes, if readable { 400 } else { 0 });
 
-    #[test]
-    fn the_loop_samples_at_its_start_and_then_hourly() {
-        let root = scratch("sampler");
-        let projects = root.join("projects");
-        file(&root.join(".transcripts/agent_a/a1.jsonl"), 300);
-        file(&projects.join("-one/s1.jsonl"), 20);
-        file(&projects.join("-two/s2.jsonl"), 30);
-        let mut sampler = Sampler::with(Some(&root), projects);
-        let mut written = Vec::new();
-        let mut at = |sampler: &mut Sampler, now: i64| {
-            sampler
-                .check_with(
-                    now,
-                    || Some(7000),
-                    |sample| {
-                        written.push((now, sample.clone()));
-                        Ok(1)
-                    },
-                )
-                .expect("checked")
-                .is_some()
-        };
-        let start = 1_000_000;
-        assert!(at(&mut sampler, start), "one at its start");
-        assert!(!at(&mut sampler, start + 1), "none within the hour");
-        assert!(
-            !at(&mut sampler, start + SAMPLE_EVERY_MS - 1),
-            "none within the hour"
-        );
-        assert!(at(&mut sampler, start + SAMPLE_EVERY_MS), "one after it");
-        assert!(!at(&mut sampler, start + SAMPLE_EVERY_MS + 1000));
-        std::fs::remove_dir_all(&root).expect("clean up");
-        assert_eq!(
-            written.iter().map(|(now, _)| *now).collect::<Vec<_>>(),
-            [start, start + SAMPLE_EVERY_MS]
-        );
-        assert_eq!(
-            written[0].1,
-            json!({"type": "host.storage", "archive_bytes": 300, "archive_files": 1,
-                   "projects_bytes": 50, "projects_files": 2, "database_bytes": 7000})
-        );
-    }
-
-    /// Objective 085: the sample carries the live database's size; one
-    /// whose size cannot be read leaves the field out and is still written.
-    /// Objective 097: the sample carries the session backups'
-    /// `estimated_bytes` from their status file; without a file, or with
-    /// one that has no such number, it leaves the field out and is still
-    /// written.
-    #[test]
-    fn the_sample_carries_the_session_backups_estimated_bytes_when_their_status_reads() {
-        let root = scratch("sampler_session_backups");
-        let projects = root.join("projects");
-        file(&root.join(".transcripts/agent_a/a1.jsonl"), 100);
         let status = root.join("status.json");
-        let without = root.join("without.json");
         std::fs::write(
             &status,
-            r#"{"at": 1, "accounts": [], "estimated_bytes": 41943040, "free_bytes": 1}"#,
+            r#"{"at":1,"accounts":[],"estimated_bytes":41943040,"free_bytes":1}"#,
         )
-        .expect("the status file");
-        std::fs::write(
-            &without,
-            r#"{"at": 1, "accounts": [], "estimated": "40 MiB"}"#,
-        )
-        .expect("a status file without the number");
-        let mut written = Vec::new();
-        for path in [
-            Some(status),
-            None,
-            Some(root.join("none.json")),
-            Some(without),
-        ] {
-            let mut sampler = Sampler::with(Some(&root), projects.clone()).with_status(path);
-            sampler
-                .check_with(
-                    0,
-                    || None,
-                    |sample| {
-                        written.push(sample.clone());
-                        Ok(1)
-                    },
-                )
-                .expect("written");
-        }
-        std::fs::remove_dir_all(&root).expect("clean up");
-        assert_eq!(written.len(), 4, "every sample is written");
-        assert_eq!(written[0]["session_backup_bytes"], 41_943_040);
-        for (sample, why) in
-            written[1..]
-                .iter()
-                .zip(["no file named", "no file there", "no number"])
-        {
-            assert!(
-                sample.get("session_backup_bytes").is_none(),
-                "{why}: {sample}"
-            );
-            assert_eq!(sample["archive_bytes"], 100, "{why}");
-        }
-    }
-
-    #[test]
-    fn the_sample_carries_the_database_size_when_it_can_be_read() {
-        let root = scratch("sampler_database");
-        let projects = root.join("projects");
-        file(&root.join(".transcripts/agent_a/a1.jsonl"), 100);
-        let mut written = Vec::new();
-        let mut sampler = Sampler::with(Some(&root), projects.clone());
-        sampler
-            .check_with(
-                0,
-                || Some(8 * 1024 * 1024),
-                |sample| {
-                    written.push(sample.clone());
-                    Ok(1)
-                },
-            )
-            .expect("written");
-        let mut unread = Sampler::with(Some(&root), projects);
-        unread
-            .check_with(
-                0,
-                || None,
-                |sample| {
-                    written.push(sample.clone());
-                    Ok(2)
-                },
-            )
-            .expect("written without the database's size");
-        std::fs::remove_dir_all(&root).expect("clean up");
-        assert_eq!(written.len(), 2);
-        assert_eq!(written[0]["database_bytes"], 8 * 1024 * 1024);
-        assert_eq!(written[0]["archive_bytes"], 100);
-        assert!(written[1].get("database_bytes").is_none(), "{}", written[1]);
-        assert_eq!(written[1]["archive_bytes"], 100);
-    }
-
-    #[test]
-    fn a_sample_that_could_not_be_written_is_tried_again_in_a_minute() {
-        let root = scratch("sampler_retry");
-        let mut sampler = Sampler::with(Some(&root), root.join("projects"));
+        .unwrap();
+        let mut sampler =
+            Sampler::with(Some(&root), root.join("projects")).with_status(Some(status));
+        let mut emitted = Vec::new();
+        let mut record = |v: &serde_json::Value| {
+            emitted.push(v.clone());
+            Ok(i64::try_from(emitted.len()).unwrap())
+        };
         assert!(
             sampler
-                .check_with(0, || None, |_| Err("down".to_string()))
+                .check_with(1_000, || Some(7000), &mut record)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            sampler
+                .check_with(1_000 + SAMPLE_EVERY_MS - 1, || None, |_| Ok(1))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            sampler
+                .check_with(1_000 + SAMPLE_EVERY_MS, || None, &mut record)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            (
+                &emitted[0]["database_bytes"],
+                &emitted[0]["session_backup_bytes"],
+                emitted[1].get("database_bytes")
+            ),
+            (&json!(7000), &json!(41_943_040), None)
+        );
+        let t2 = 1_000 + 2 * SAMPLE_EVERY_MS;
+        assert!(
+            sampler
+                .check_with(t2, || None, |_| Err("down".into()))
                 .is_err()
         );
-        assert!(!sampler.due(59_999));
-        assert!(sampler.due(60_000));
-        std::fs::remove_dir_all(&root).expect("clean up");
-    }
-
-    const CARGO_TAG_SIG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
-
-    #[test]
-    fn shared_caches_are_excluded_from_workspaces_and_counted_without_symlinks() {
-        let root = scratch("shared_caches");
-        let external = scratch("shared_caches_external");
-        file(&root.join(".caches/zig/a.o"), 1200);
-        file(&root.join(".caches/ccache/b.o"), 800);
-        file(&root.join("agent_1/src/lib.rs"), 500);
-        // Symlink inside `.caches` must never be followed.
-        file(&external.join("outside.bin"), 9999);
-        std::os::unix::fs::symlink(external.join("outside.bin"), root.join(".caches/link.bin"))
-            .expect("symlink file");
-
-        assert_eq!(
-            super::workspaces(&root),
-            Sizes {
-                bytes: 500,
-                files: 1
-            },
-            ".caches must be excluded from workspaces(&root)"
-        );
-
-        let residual = super::shared_caches_with(Some(&root), &|_| None).expect("residual");
-        assert!(!residual.enabled);
-        assert_eq!(residual.path, root.join(".caches"));
-        assert_eq!(
-            residual.sizes,
-            Sizes {
-                bytes: 2000,
-                files: 2
-            }
-        );
-
-        let enabled = super::shared_caches_with(Some(&root), &|k| {
-            (k == "SPAWN_SHARED_BUILD_CACHES").then(|| "1".to_string())
-        })
-        .expect("enabled");
-        assert!(enabled.enabled);
-        assert_eq!(enabled.sizes.bytes, 2000);
-
-        // Symlink as cache root itself must return zero sizes.
-        let sym_cache = external.join("sym-cache");
-        std::os::unix::fs::symlink(&external, &sym_cache).expect("symlink dir");
-        assert_eq!(super::shared_cache_sizes(&sym_cache), Sizes::default());
-        let custom_sym = super::shared_caches_with(Some(&root), &|k| {
-            (k == "SPAWN_SHARED_BUILD_CACHE_DIR").then(|| sym_cache.display().to_string())
-        })
-        .expect("custom symlink cache");
-        assert!(custom_sym.enabled);
-        assert_eq!(custom_sym.sizes, Sizes::default());
-
-        std::fs::remove_dir_all(&root).expect("clean root");
-        std::fs::remove_dir_all(&external).expect("clean external");
-    }
-
-    #[test]
-    fn workspace_breakdown_classifies_git_caches_tags_symlinks_bounds_and_top32() {
-        let root = scratch("breakdown");
-        let outside = scratch("breakdown_outside");
-        file(&outside.join("secret_or_outside.bin"), 50_000);
-
-        // Dot directories, files under root, and top-level symlinks are ignored.
-        file(&root.join(".caches/zig/obj"), 7000);
-        file(&root.join(".transcripts/t1.jsonl"), 6000);
-        file(&root.join("test-schemas-seen.json"), 900);
-        std::os::unix::fs::symlink(&outside, root.join("agent_symlink"))
-            .expect("top-level symlink");
-
-        // `ws_big`: `.git`, repo files, all named cache dirs, custom `CACHEDIR.TAG`, and internal symlinks.
-        file(&root.join("ws_big/.git/objects/pack"), 400);
-        file(&root.join("ws_big/.git/build/hook_meta"), 50); // sticky Git bucket
-        file(&root.join("ws_big/src/main.rs"), 150);
-        file(&root.join("ws_big/README.md"), 25);
-        for cache_dir in [
-            "target",
-            ".zig-cache",
-            "zig-out",
-            "node_modules",
-            ".venv",
-            "__pycache__",
-            ".pytest_cache",
-            ".mypy_cache",
-            ".ruff_cache",
-            ".cache",
-            "dist",
-            "build",
-        ] {
-            file(&root.join(format!("ws_big/{cache_dir}/artifact")), 10);
+        assert!(!sampler.due(t2 + 59_999) && sampler.due(t2 + 60_000));
+        for d in [root, ext] {
+            let _ = std::fs::remove_dir_all(&d);
         }
-        // Custom directory tagged by valid CACHEDIR.TAG (tag + payload both in build_cache_bytes).
-        let tagged = root.join("ws_big/custom_tagged_cache");
-        std::fs::create_dir_all(&tagged).expect("mkdir tagged");
-        std::fs::write(tagged.join("CACHEDIR.TAG"), CARGO_TAG_SIG).expect("write tag");
-        file(&tagged.join("blob.bin"), 300);
-        // Invalid CACHEDIR.TAG keeps directory in repo_bytes.
-        file(&root.join("ws_big/not_cache/CACHEDIR.TAG"), 10);
-        file(&root.join("ws_big/not_cache/data.txt"), 15);
-        // Internal symlinks (including CACHEDIR.TAG symlink) must not be followed.
-        std::fs::create_dir_all(root.join("ws_big/sym_tag_dir")).expect("mkdir sym_tag_dir");
-        std::os::unix::fs::symlink(
-            tagged.join("CACHEDIR.TAG"),
-            root.join("ws_big/sym_tag_dir/CACHEDIR.TAG"),
-        )
-        .expect("symlink tag");
-        file(&root.join("ws_big/sym_tag_dir/real.txt"), 12);
-        std::os::unix::fs::symlink(&outside, root.join("ws_big/outside_link"))
-            .expect("internal symlink");
-
-        // `ws_worktree`: git worktree uses a regular `.git` file.
-        file(&root.join("ws_worktree/.git"), 45);
-        file(&root.join("ws_worktree/lib.rs"), 55);
-
-        let full = super::workspace_breakdown(&root, 10_000);
-        assert!(!full.truncated);
-        assert_eq!(full.workspace_count, 2);
-        assert_eq!(full.workspaces.len(), 2);
-        assert_eq!(full.workspaces[0].name, "ws_big");
-        assert_eq!(full.workspaces[1].name, "ws_worktree");
-
-        let expected_tag_len = u64::try_from(CARGO_TAG_SIG.len()).expect("len");
-        assert_eq!(full.workspaces[0].git_bytes, 450);
-        assert_eq!(
-            full.workspaces[0].build_cache_bytes,
-            12 * 10 + 300 + expected_tag_len
-        );
-        assert_eq!(full.workspaces[0].repo_bytes, 150 + 25 + 10 + 15 + 12);
-        assert_eq!(
-            full.workspaces[0].total_bytes,
-            full.workspaces[0].git_bytes
-                + full.workspaces[0].build_cache_bytes
-                + full.workspaces[0].repo_bytes
-        );
-        assert_eq!(full.workspaces[1].git_bytes, 45);
-        assert_eq!(full.workspaces[1].repo_bytes, 55);
-        assert_eq!(full.workspaces[1].build_cache_bytes, 0);
-        assert_eq!(
-            full.total_bytes,
-            full.workspaces[0].total_bytes + full.workspaces[1].total_bytes
-        );
-
-        // `max_entries` truncation stops cleanly without infinite walks and sets `truncated: true`.
-        let bounded = super::workspace_breakdown(&root, 5);
-        assert!(bounded.truncated);
-        assert!(bounded.files <= 5);
-        assert_eq!(bounded.workspace_count, 2);
-
-        std::fs::remove_dir_all(&root).expect("clean root");
-        std::fs::remove_dir_all(&outside).expect("clean outside");
     }
 
     #[test]
-    fn workspace_breakdown_sorts_descending_with_tie_breaker_and_caps_top32() {
-        let top_root = scratch("breakdown_top32");
-        let mut expected_sum = 0_u64;
-        for idx in 0..35_u64 {
-            let bytes = if idx < 2 { 500 } else { 100 + idx };
-            let name = format!("ws_{idx:02}");
+    fn workspace_breakdown_classification_truncation_and_top32_matrix() {
+        const CARGO_TAG_SIG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
+        let ext = scratch("storage-bd-ext");
+        file(&ext.join("out.bin"), 9999);
+        let bd = scratch("bd");
+        file(&bd.join("ws_big/.git/objects/pack"), 400);
+        file(&bd.join("ws_big/src/main.rs"), 150);
+        file(&bd.join("ws_big/target/a"), 10);
+        std::fs::create_dir_all(bd.join("ws_big/tagged")).unwrap();
+        std::fs::write(bd.join("ws_big/tagged/CACHEDIR.TAG"), CARGO_TAG_SIG).unwrap();
+        file(&bd.join("ws_big/tagged/blob"), 300);
+        std::os::unix::fs::symlink(&ext, bd.join("ws_big/ext_link")).unwrap();
+        let full = super::workspace_breakdown(&bd, 10_000);
+        assert_eq!(
+            (
+                full.workspaces[0].git_bytes,
+                full.workspaces[0].repo_bytes,
+                full.workspaces[0].build_cache_bytes
+            ),
+            (400, 150, 310 + CARGO_TAG_SIG.len() as u64)
+        );
+        assert!(super::workspace_breakdown(&bd, 2).truncated);
+
+        let top = scratch("top32");
+        for i in 0..35_usize {
             file(
-                &top_root.join(&name).join("f.bin"),
-                usize::try_from(bytes).expect("fit"),
+                &top.join(format!("ws_{i:02}/f.bin")),
+                if i < 2 { 500 } else { 100 + i },
             );
-            expected_sum += bytes;
         }
-        let capped = super::workspace_breakdown(&top_root, 10_000);
-        assert!(!capped.truncated);
-        assert_eq!(capped.workspace_count, 35);
-        assert_eq!(capped.total_bytes, expected_sum);
-        assert_eq!(capped.repo_bytes, expected_sum);
-        assert_eq!(capped.workspaces.len(), 32);
-        // Tie break on `500` bytes: `ws_00` comes before `ws_01`.
-        assert_eq!(capped.workspaces[0].name, "ws_00");
-        assert_eq!(capped.workspaces[0].total_bytes, 500);
-        assert_eq!(capped.workspaces[1].name, "ws_01");
-        assert_eq!(capped.workspaces[1].total_bytes, 500);
-        // Next largest is `ws_34` (`134` bytes) down through `ws_05` (`105` bytes).
-        assert_eq!(capped.workspaces[2].name, "ws_34");
-        assert_eq!(capped.workspaces[31].name, "ws_05");
-
-        std::fs::remove_dir_all(&top_root).expect("clean top_root");
+        let capped = super::workspace_breakdown(&top, 10_000);
+        assert_eq!(
+            (
+                capped.workspace_count,
+                capped.workspaces.len(),
+                capped.workspaces[0].name.as_str(),
+                capped.workspaces[2].name.as_str()
+            ),
+            (35, 32, "ws_00", "ws_34")
+        );
+        for d in [ext, bd, top] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }

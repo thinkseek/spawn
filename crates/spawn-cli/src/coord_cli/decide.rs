@@ -154,99 +154,90 @@ mod tests {
     use crate::coord_store::cas::ContextCas;
     use spawn_core::coord::{Canonical, DECISION_CAP, DecisionRecord, Subject, Supersedes, Text};
 
-    fn sample_decision() -> DecisionRecord {
-        DecisionRecord {
-            about: Subject::Fleet {},
-            text: Text::<DECISION_CAP>::new("keep bwrap CAS mounts read-only")
-                .expect("valid decision text"),
-            supersedes: Supersedes::Nothing {},
+    #[test]
+    fn decide_cas_mode_required_and_best_effort_matrix() {
+        for (gw, explicit, want) in [
+            (None, false, CasMode::Required),
+            (Some("0"), false, CasMode::Required),
+            (Some("1"), true, CasMode::Required),
+            (Some("1"), false, CasMode::BestEffort),
+        ] {
+            assert_eq!(CasMode::for_invocation(gw, explicit), want);
         }
-    }
+        let dec = DecisionRecord {
+            about: Subject::Fleet {},
+            text: Text::<DECISION_CAP>::new("keep bwrap CAS mounts read-only").expect("txt"),
+            supersedes: Supersedes::Nothing {},
+        };
+        let want_dig = dec.digest().expect("dig");
 
-    #[test]
-    fn cas_mode_selects_best_effort_only_for_gateway_without_explicit_cas_dir() {
-        assert_eq!(CasMode::for_invocation(None, false), CasMode::Required);
-        assert_eq!(CasMode::for_invocation(Some("0"), false), CasMode::Required);
-        assert_eq!(CasMode::for_invocation(Some("1"), true), CasMode::Required);
+        // Required fails before store write when CAS unavailable.
+        let called = Cell::new(false);
         assert_eq!(
-            CasMode::for_invocation(Some("1"), false),
-            CasMode::BestEffort
+            record_decision(
+                &dec,
+                CasMode::Required,
+                || Err("read-only cas".into()),
+                |_| {
+                    called.set(true);
+                    Ok(42)
+                }
+            ),
+            Err("read-only cas".into())
         );
-    }
+        assert!(!called.get());
 
-    #[test]
-    fn required_mode_fails_before_store_record_when_cas_unavailable() {
-        let decision = sample_decision();
-        let store_called = Cell::new(false);
-        let result = record_decision(
-            &decision,
-            CasMode::Required,
-            || Err("read-only cas".to_string()),
-            |_| {
-                store_called.set(true);
-                Ok(42)
-            },
+        // BestEffort succeeds without CAS, caches when writable, and ignores read-only put failure.
+        assert_eq!(
+            record_decision(
+                &dec,
+                CasMode::BestEffort,
+                || Err("no cas".into()),
+                |_| Ok(101)
+            )
+            .expect("no cas"),
+            (want_dig, 101)
         );
-        assert!(matches!(result, Err(ref msg) if msg == "read-only cas"));
-        assert!(!store_called.get());
-    }
-
-    #[test]
-    fn best_effort_mode_succeeds_without_writable_cas_and_writes_when_writable() {
-        let decision = sample_decision();
-        let expected_digest = decision.digest().expect("digest");
-
-        // Missing/unopenable CAS inside bwrap succeeds with canonical digest.
-        let (digest, event) = record_decision(
-            &decision,
-            CasMode::BestEffort,
-            || Err("no cas mount".to_string()),
-            |_| Ok(101),
-        )
-        .expect("gateway decide without CAS");
-        assert_eq!(digest, expected_digest);
-        assert_eq!(event, 101);
-
-        // Writable scratch CAS gets populated best-effort.
         let scratch = std::env::temp_dir().join(format!(
-            "spawn-decide-gateway-{}-{}",
+            "spawn-decide-gw-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.subsec_nanos())
+                .map_or(0, |d| d.subsec_nanos())
         ));
         let _ = std::fs::remove_dir_all(&scratch);
-        let cas_dir = scratch.join("rw");
-        let _ = spawn_cas::Store::open(&cas_dir).expect("init rw CAS");
-        let (digest, event) = record_decision(
-            &decision,
-            CasMode::BestEffort,
-            || ContextCas::open(&cas_dir),
-            |_| Ok(202),
-        )
-        .expect("gateway decide with writable CAS");
-        assert_eq!(digest, expected_digest);
-        assert_eq!(event, 202);
-        let cas = ContextCas::open(&cas_dir).expect("open scratch CAS");
-        assert!(cas.get(&digest).expect("read cached decision").is_some());
+        let (rw, ro) = (scratch.join("rw"), scratch.join("ro"));
+        let _ = spawn_cas::Store::open(&rw).expect("rw");
+        assert_eq!(
+            record_decision(
+                &dec,
+                CasMode::BestEffort,
+                || ContextCas::open(&rw),
+                |_| Ok(202)
+            )
+            .expect("rw"),
+            (want_dig, 202)
+        );
+        assert!(
+            ContextCas::open(&rw)
+                .expect("open")
+                .get(&want_dig)
+                .expect("g")
+                .is_some()
+        );
 
-        // Read-only CAS dir failing during `put` still succeeds in BestEffort mode.
-        let ro_root = scratch.join("ro");
-        let _ = spawn_cas::Store::open(&ro_root).expect("init ro CAS");
-        let ro_cas = ContextCas::open(&ro_root).expect("open ro CAS");
+        let _ = spawn_cas::Store::open(&ro).expect("ro");
+        let ro_cas = ContextCas::open(&ro).expect("open ro");
         for sub in ["tmp", "objects", "access"] {
-            std::fs::set_permissions(ro_root.join(sub), std::fs::Permissions::from_mode(0o555))
-                .expect("chmod ro");
+            std::fs::set_permissions(ro.join(sub), std::fs::Permissions::from_mode(0o555))
+                .expect("ro");
         }
-        let (digest, event) =
-            record_decision(&decision, CasMode::BestEffort, || Ok(ro_cas), |_| Ok(303))
-                .expect("gateway decide ignores CAS put failure");
-        assert_eq!(digest, expected_digest);
-        assert_eq!(event, 303);
-
+        assert_eq!(
+            record_decision(&dec, CasMode::BestEffort, || Ok(ro_cas), |_| Ok(303)).expect("ro"),
+            (want_dig, 303)
+        );
         for sub in ["tmp", "objects", "access"] {
-            let _ =
-                std::fs::set_permissions(ro_root.join(sub), std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(ro.join(sub), std::fs::Permissions::from_mode(0o755));
         }
         let _ = std::fs::remove_dir_all(&scratch);
     }

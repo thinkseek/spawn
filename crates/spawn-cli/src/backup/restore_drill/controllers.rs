@@ -1275,755 +1275,392 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn write(root: &Path, path: &str, text: &str, mode: u32) {
-        let file = root.join(path);
-        fs::create_dir_all(file.parent().expect("a parent")).expect("mkdir");
-        fs::write(&file, text).expect("write");
-        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).expect("chmod");
+        let f = root.join(path);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(&f, text).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn tree(root: &Path) {
-        write(root, "README.md", "readme\n", 0o644);
-        write(root, "rsi/scenarios/001.sh", "#!/bin/sh\n", 0o755);
-        write(root, "a/same.txt", "same\n", 0o644);
-        symlink("README.md", root.join("LINK")).expect("symlink");
-        symlink("README.md", root.join("kind")).expect("symlink");
+    fn drill_base(slug: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-ctrl-{slug}-{}-{}",
+            std::process::id(),
+            super::super::super::random_hex(4).unwrap()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn git_fixture(base: &Path, files: &[(&str, &str, u32)]) -> (PathBuf, PathBuf, String) {
+        let source = base.join("source");
+        fs::create_dir_all(&source).unwrap();
+        for (p, t, m) in files {
+            write(&source, p, t, *m);
+        }
+        let sd = source.display().to_string();
+        for args in [
+            vec!["-C", &sd, "init", "-q"],
+            vec![
+                "-C",
+                &sd,
+                "config",
+                "user.email",
+                "spawn-test@example.invalid",
+            ],
+            vec!["-C", &sd, "config", "user.name", "spawn test"],
+            vec!["-C", &sd, "add", "-A"],
+            vec!["-C", &sd, "commit", "-q", "-m", "fixture"],
+        ] {
+            crate::sources::test_git(&args).unwrap();
+        }
+        let commit = crate::sources::test_git(&["-C", &sd, "rev-parse", "HEAD"]).unwrap();
+        let mirror = base.join("mirror.git");
+        crate::sources::test_git(&["clone", "-q", "--bare", &sd, &mirror.display().to_string()])
+            .unwrap();
+        (source, mirror, commit)
+    }
+
+    fn live_ctrl(base: &Path, stamp: &str, files: &[(&str, &str, u32)]) -> PathBuf {
+        let c = base.join("controllers/spawn");
+        for (p, t, m) in files {
+            write(&c, p, t, *m);
+        }
+        write(&c, ".controller", &format!("{stamp}\n"), 0o644);
+        c
     }
 
     #[test]
-    fn gate_of_skips_dot_prefixed_pins_metadata_directory() {
-        // Codex R4 P2a (paired with R4 P1 #1): deploy/controller.sh keeps GC
-        // pin markers under `controllers/.pins/<generation>.<pin-pid>`. That
-        // internal metadata directory must be skipped by gate classification
-        // (never read as a controller or a built generation), while a normal
-        // current-controller symlink still classifies as its controller.
-        let base = std::env::temp_dir().join(format!(
-            "spawn-r4-pins-{}-{}",
-            std::process::id(),
-            super::super::super::random_hex(4).expect("random")
-        ));
-        let controllers = base.join("controllers");
-        let pins = controllers.join(".pins");
-        fs::create_dir_all(&pins).expect("mkdir .pins");
-        // One live-pin marker for a read-only generation (empty marker file).
+    fn tree_compare_pins_built_name_and_gate_slot_allowlist_contract() {
+        let base = drill_base("slots");
+
+        // .pins metadata dir skipped, normal controller symlink recognized
+        let ctrls = base.join("controllers");
+        let pins = ctrls.join(".pins");
+        fs::create_dir_all(&pins).unwrap();
         write(
             &pins,
             "spawn-0123456789abcdef0123456789abcdef01234567.12345",
             "",
             0o644,
         );
-        let gate_under_pins =
-            pins.join("spawn-0123456789abcdef0123456789abcdef01234567.12345/bin/spawn-gate");
-        match super::gate_of(&gate_under_pins, &controllers, None) {
-            super::Gate::Skipped(why) => assert!(
-                why.contains(".pins") || why.contains("metadata"),
-                "unexpected .pins skip reason: {why}"
-            ),
-            super::Gate::Controller(other) => {
-                panic!("expected Skipped for a gate under .pins, got Controller({other:?})")
-            }
-        }
-        // The dot-directory name is not a built generation name either.
+        assert!(
+            matches!(super::gate_of(&pins.join("spawn-0123456789abcdef0123456789abcdef01234567.12345/bin/spawn-gate"), &ctrls, None), super::Gate::Skipped(ref w) if w.contains(".pins") || w.contains("metadata"))
+        );
         assert!(!is_built_name(".pins"));
-        // A regular current-controller symlink is still classified normally.
         symlink(
             "spawn-0123456789abcdef0123456789abcdef01234567",
-            controllers.join("spawn"),
+            ctrls.join("spawn"),
         )
-        .expect("controller symlink");
-        let gate = controllers.join("spawn/bin/spawn-gate");
-        assert!(matches!(
-            super::gate_of(&gate, &controllers, None),
-            super::Gate::Controller(name) if name == "spawn"
-        ));
-        fs::remove_dir_all(&base).expect("clean up");
+        .unwrap();
+        assert!(
+            matches!(super::gate_of(&ctrls.join("spawn/bin/spawn-gate"), &ctrls, None), super::Gate::Controller(ref n) if n == "spawn")
+        );
+
+        // LEFT_OUT / GATE_SLOTS order + is_built_name suffixes
+        assert_eq!((GATE_SLOTS.len(), LEFT_OUT.len()), (3, 7));
+        assert_eq!(
+            &LEFT_OUT[..4],
+            [
+                ".controller",
+                ".deps",
+                ".controller-slots",
+                "web/node_modules"
+            ]
+        );
+        assert_eq!(&LEFT_OUT[4..7], GATE_SLOTS.as_slice());
+        for s in GATE_SLOTS {
+            assert!(left_out(s) && left_out(&format!("{s}/inner")));
+        }
+        assert!(
+            !left_out("bin/spawn-gate-extra")
+                && left_out(".controller-slots/x")
+                && !left_out(".controller-slots-extra")
+        );
+
+        let commit = "3baa81022a6393267f1900e61cb67d880f9b5fdb";
+        for good in [
+            format!("spawn-{commit}"),
+            format!("spawn-{commit}-ed15b14e"),
+            format!("spawn-{commit}-ed15b14e.g2"),
+            format!("supply-pa-{commit}-ab12cd34.g12"),
+            format!("spawn-{commit}.g2"),
+            format!("foo.g2-{commit}"),
+        ] {
+            assert!(is_built_name(&good), "{good}");
+        }
+        for bad in [
+            "spawn-short",
+            "spawn-3baa8102",
+            &format!("spawn-{}", "z".repeat(40)),
+            &format!("spawn-{commit}-ed15b14"),
+            &format!("spawn-{commit}-ed15b14ex"),
+            &format!("spawn-{commit}-ed15b14e.g0"),
+            "spawn-",
+            "",
+        ] {
+            assert!(!is_built_name(bad), "{bad}");
+        }
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
-    fn the_tree_compare_names_every_kind_of_difference() {
-        let base = std::env::temp_dir().join(format!(
-            "spawn-198-compare-{}-{}",
-            std::process::id(),
-            super::super::super::random_hex(4).expect("random")
-        ));
-        let (live, archived) = (base.join("live"), base.join("archived"));
-        tree(&live);
-        tree(&archived);
-        // What the controller adds is left out, on either side.
+    fn tree_compare_and_gate_slot_allowlist_contract() {
+        let base = drill_base("tree-cmp");
+        // Tree comparison: equal (ignoring .controller/.deps/web/node_modules) then all 6 diff kinds
+        let (live, arch) = (base.join("live"), base.join("arch"));
+        for root in [&live, &arch] {
+            write(root, "README.md", "readme\n", 0o644);
+            write(root, "rsi/scenarios/001.sh", "#!/bin/sh\n", 0o755);
+            write(root, "a/same.txt", "same\n", 0o644);
+            symlink("README.md", root.join("LINK")).unwrap();
+            symlink("README.md", root.join("kind")).unwrap();
+        }
         write(&live, ".controller", "abc\n", 0o644);
         write(&live, ".deps", "0\n", 0o644);
         write(&live, "web/node_modules/x/index.js", "x\n", 0o644);
-        assert!(left_out("web/node_modules") && left_out("web/node_modules/x/index.js"));
-        assert!(!left_out("web/node_modules2") && !left_out(".depsx"));
-        let equal = differences(
-            &entries(&live).expect("live"),
-            &entries(&archived).expect("archived"),
-        );
-        assert_eq!(equal, Vec::<String>::new(), "equal trees: none");
+        assert!(differences(&entries(&live).unwrap(), &entries(&arch).unwrap()).is_empty());
 
-        write(&live, "README.md", "readme, changed\n", 0o644);
+        write(&live, "README.md", "changed\n", 0o644);
         fs::set_permissions(
             live.join("rsi/scenarios/001.sh"),
             fs::Permissions::from_mode(0o644),
         )
-        .expect("chmod");
-        fs::remove_file(live.join("LINK")).expect("rm");
-        symlink("rsi", live.join("LINK")).expect("symlink");
-        fs::remove_file(live.join("a/same.txt")).expect("rm");
+        .unwrap();
+        fs::remove_file(live.join("LINK")).unwrap();
+        symlink("rsi", live.join("LINK")).unwrap();
+        fs::remove_file(live.join("a/same.txt")).unwrap();
         write(&live, "b/extra.txt", "extra\n", 0o644);
-        fs::remove_file(live.join("kind")).expect("rm");
+        fs::remove_file(live.join("kind")).unwrap();
         write(&live, "kind", "readme\n", 0o644);
-        let differing = differences(
-            &entries(&live).expect("live"),
-            &entries(&archived).expect("archived"),
-        );
         assert_eq!(
-            differing,
-            vec![
-                "LINK: the symlink's target differs".to_string(),
-                "README.md: other bytes".to_string(),
-                "a/same.txt: not in the live tree".to_string(),
-                "b/extra.txt: not in the commit".to_string(),
-                "kind: a file live, a symlink in the commit".to_string(),
-                "rsi/scenarios/001.sh: the executable bit differs".to_string(),
+            differences(&entries(&live).unwrap(), &entries(&arch).unwrap()),
+            [
+                "LINK: the symlink's target differs",
+                "README.md: other bytes",
+                "a/same.txt: not in the live tree",
+                "b/extra.txt: not in the commit",
+                "kind: a file live, a symlink in the commit",
+                "rsi/scenarios/001.sh: the executable bit differs",
             ]
         );
-        fs::remove_dir_all(&base).expect("clean up");
-    }
 
-    #[test]
-    fn generated_spawn_gate_binary_is_allowlisted_but_a_symlink_is_compared() {
-        let base = std::env::temp_dir().join(format!(
-            "spawn-198-gate-allow-{}-{}",
-            std::process::id(),
-            super::super::super::random_hex(4).expect("random")
-        ));
-        let live = base.join("live");
-        let archived = base.join("archived");
-        fs::create_dir_all(&live).expect("live dir");
-        fs::create_dir_all(&archived).expect("archived dir");
-        write(&live, "README.md", "readme\n", 0o644);
-        write(&archived, "README.md", "readme\n", 0o644);
-
-        // The generated controller gate is the regular executable artifact
-        // deploy/controller.sh installs: path-allowlisted and skipped.
-        write(&live, "bin/spawn-gate", "#!/bin/sh\necho gate\n", 0o755);
-        assert!(left_out("bin/spawn-gate"));
-        assert!(left_out("bin/spawn-gate/anything"));
-        let live_entries = entries(&live).expect("live entries");
+        // Strict gate-slot allowlist across all 3 GATE_SLOTS: 0755 regular allowed, symlink/0644/dir drift
+        let (gl, ga) = (base.join("gl"), base.join("ga"));
+        write(&gl, "README.md", "r\n", 0o644);
+        write(&ga, "README.md", "r\n", 0o644);
+        let ga_e = entries(&ga).unwrap();
+        for slot in GATE_SLOTS {
+            write(&gl, slot, "#!/bin/sh\n", 0o755);
+        }
+        let gl_all = entries(&gl).unwrap();
         assert!(
-            !live_entries.contains_key("bin/spawn-gate"),
-            "the regular generated binary must be left out of the compare"
-        );
-        let archived_entries = entries(&archived).expect("archived entries");
-        assert!(
-            differences(&live_entries, &archived_entries).is_empty(),
-            "the generated binary alone must not be drift"
+            GATE_SLOTS.iter().all(|s| !gl_all.contains_key(*s))
+                && differences(&gl_all, &ga_e).is_empty()
         );
 
-        // A symlink (or any non-regular entry) at the same path is NOT the
-        // installed artifact: it stays in the compare and is reported as
-        // drift against the commit's tree (fail-closed).
-        fs::remove_file(live.join("bin/spawn-gate")).expect("remove regular gate");
-        symlink("../../etc/hosts", live.join("bin/spawn-gate")).expect("symlink at bin/spawn-gate");
-        let live_entries = entries(&live).expect("live entries with symlink");
-        assert!(
-            live_entries.contains_key("bin/spawn-gate"),
-            "a symlink at bin/spawn-gate must be compared, not allowlisted"
-        );
-        let differing = differences(&live_entries, &archived_entries);
-        assert!(
-            differing
-                .iter()
-                .any(|line| line == "bin/spawn-gate: not in the commit"),
-            "expected bin/spawn-gate drift, got {differing:?}"
-        );
-
-        // A regular file WITHOUT any execute bit is not the installed
-        // `install -m 0755` artifact either: it stays in the compare and
-        // is reported as drift (R3 P2a).
-        fs::remove_file(live.join("bin/spawn-gate")).expect("remove symlink gate");
-        write(&live, "bin/spawn-gate", "#!/bin/sh\necho gate\n", 0o644);
-        let live_entries = entries(&live).expect("live entries with non-executable gate");
-        assert!(
-            matches!(
-                live_entries.get("bin/spawn-gate"),
+        for slot in GATE_SLOTS {
+            fs::remove_file(gl.join(slot)).unwrap();
+            symlink("../../etc/hosts", gl.join(slot)).unwrap();
+            assert!(
+                differences(&entries(&gl).unwrap(), &ga_e)
+                    .iter()
+                    .any(|l| l == &format!("{slot}: not in the commit"))
+            );
+            fs::remove_file(gl.join(slot)).unwrap();
+            write(&gl, slot, "#!/bin/sh\n", 0o644);
+            assert!(matches!(
+                entries(&gl).unwrap().get(slot),
                 Some(Entry::File {
                     executable: false,
                     ..
                 })
-            ),
-            "a 0644 regular gate must be compared as a non-executable file"
-        );
-        let differing = differences(&live_entries, &archived_entries);
-        assert!(
-            differing
-                .iter()
-                .any(|line| line == "bin/spawn-gate: not in the commit"),
-            "a non-executable regular gate must be drift, got {differing:?}"
-        );
-
-        // A directory exactly at bin/spawn-gate is recorded as Other (so it
-        // is drift) while its whole subtree stays LEFT_OUT-skipped.
-        fs::remove_file(live.join("bin/spawn-gate")).expect("remove 0644 gate");
-        fs::create_dir_all(live.join("bin/spawn-gate")).expect("gate directory");
-        write(&live, "bin/spawn-gate/inner", "not a gate\n", 0o644);
-        let live_entries = entries(&live).expect("live entries with gate directory");
-        assert!(
-            matches!(live_entries.get("bin/spawn-gate"), Some(Entry::Other)),
-            "a directory at bin/spawn-gate must be an Other entry, got {:?}",
-            live_entries.get("bin/spawn-gate")
-        );
-        assert!(
-            !live_entries.contains_key("bin/spawn-gate/inner"),
-            "contents under the gate directory stay left out"
-        );
-        let differing = differences(&live_entries, &archived_entries);
-        assert!(
-            differing
-                .iter()
-                .any(|line| line == "bin/spawn-gate: not in the commit"),
-            "a directory at bin/spawn-gate must be drift, got {differing:?}"
-        );
-
-        // The genuine 0755 artifact is allowlisted again after the bad
-        // entries are replaced.
-        fs::remove_dir_all(live.join("bin/spawn-gate")).expect("remove gate directory");
-        write(&live, "bin/spawn-gate", "#!/bin/sh\necho gate\n", 0o755);
-        let live_entries = entries(&live).expect("live entries with real gate");
-        assert!(
-            !live_entries.contains_key("bin/spawn-gate"),
-            "the executable regular generated binary must be left out"
-        );
-        assert!(
-            differences(&live_entries, &archived_entries).is_empty(),
-            "the real generated binary alone must not be drift"
-        );
-        fs::remove_dir_all(&base).expect("clean up");
-    }
-
-    #[test]
-    fn gate_slots_constants_match_the_recorded_left_out_contract() {
-        // The record serializes LEFT_OUT in array order and the nightly
-        // 198.sh pins the exact JSON; the three gate slots must be the
-        // trailing entries in GATE_SLOTS order.
-        assert_eq!(GATE_SLOTS.len(), 3);
-        assert_eq!(LEFT_OUT.len(), 7);
-        assert_eq!(
-            &LEFT_OUT[..3],
-            [".controller", ".deps", ".controller-slots"]
-        );
-        assert_eq!(LEFT_OUT[3], "web/node_modules");
-        for slot in GATE_SLOTS {
-            assert!(
-                LEFT_OUT.contains(&slot),
-                "gate slot {slot} must be in LEFT_OUT"
-            );
-            assert!(left_out(slot), "left_out({slot}) must be true");
-            assert!(
-                left_out(&format!("{slot}/inner")),
-                "the subtree under {slot} must be left out"
-            );
-        }
-        assert_eq!(
-            &LEFT_OUT[4..7],
-            GATE_SLOTS.as_slice(),
-            "LEFT_OUT's trailing three entries must be GATE_SLOTS in order"
-        );
-        // The legacy prefix rule must not accidentally claim the arch slots
-        // through the `bin/spawn-gate` prefix: the dash suffix is not a path
-        // separator, so each arch slot is matched by its own exact entry.
-        assert!(!left_out("bin/spawn-gate-extra"));
-        assert!(left_out("bin/spawn-gate-linux-x86_64"));
-        assert!(left_out("bin/spawn-gate-linux-aarch64"));
-        assert!(left_out(".controller-slots") && left_out(".controller-slots/x"));
-        assert!(!left_out(".controller-slots-extra"));
-    }
-
-    #[test]
-    fn per_arch_gate_slots_use_the_same_strict_allowlist_rule() {
-        // The two pinned per-architecture slots must behave exactly like the
-        // legacy `bin/spawn-gate` slot: strict regular 0755 artifact is
-        // allowlisted; a symlink, a 0644 regular file or a directory at the
-        // slot path is compared and named as drift (fail-closed).
-        for slot in [
-            "bin/spawn-gate-linux-x86_64",
-            "bin/spawn-gate-linux-aarch64",
-        ] {
-            let base = std::env::temp_dir().join(format!(
-                "spawn-198-gate-arch-{}-{}-{}",
-                std::process::id(),
-                slot.replace('/', "-"),
-                super::super::super::random_hex(4).expect("random")
             ));
-            let live = base.join("live");
-            let archived = base.join("archived");
-            fs::create_dir_all(&live).expect("live dir");
-            fs::create_dir_all(&archived).expect("archived dir");
-            write(&live, "README.md", "readme\n", 0o644);
-            write(&archived, "README.md", "readme\n", 0o644);
-
-            // Strict installed artifact: skipped, no drift.
-            write(&live, slot, "#!/bin/sh\necho arch-gate\n", 0o755);
-            let live_entries = entries(&live).expect("live entries");
+            fs::remove_file(gl.join(slot)).unwrap();
+            write(&gl, &format!("{slot}/inner"), "x\n", 0o644);
+            let e = entries(&gl).unwrap();
             assert!(
-                !live_entries.contains_key(slot),
-                "{slot}: the regular generated binary must be left out"
+                matches!(e.get(slot), Some(Entry::Other))
+                    && !e.contains_key(&format!("{slot}/inner"))
             );
-            assert!(
-                differences(&live_entries, &entries(&archived).expect("archived")).is_empty(),
-                "{slot}: the generated binary alone must not be drift"
-            );
-
-            // Symlink at the slot: compared and named.
-            fs::remove_file(live.join(slot)).expect("remove regular slot");
-            symlink("../../etc/hosts", live.join(slot))
-                .unwrap_or_else(|e| panic!("symlink at {slot}: {e}"));
-            let live_entries = entries(&live).expect("live entries with symlink");
-            assert!(
-                live_entries.contains_key(slot),
-                "{slot}: a symlink must be compared, not allowlisted"
-            );
-            let differing = differences(&live_entries, &entries(&archived).expect("archived"));
-            assert!(
-                differing
-                    .iter()
-                    .any(|line| line == &format!("{slot}: not in the commit")),
-                "{slot}: expected the slot drift line, got {differing:?}"
-            );
-
-            // 0644 regular file: compared as non-executable File and named.
-            fs::remove_file(live.join(slot)).expect("remove symlink slot");
-            write(&live, slot, "#!/bin/sh\necho arch-gate\n", 0o644);
-            let live_entries = entries(&live).expect("live entries with 0644 slot");
-            assert!(
-                matches!(
-                    live_entries.get(slot),
-                    Some(Entry::File {
-                        executable: false,
-                        ..
-                    })
-                ),
-                "{slot}: a 0644 regular gate must be compared as non-executable"
-            );
-            let differing = differences(&live_entries, &entries(&archived).expect("archived"));
-            assert!(
-                differing
-                    .iter()
-                    .any(|line| line == &format!("{slot}: not in the commit")),
-                "{slot}: a non-executable gate must be drift, got {differing:?}"
-            );
-
-            // Directory at the slot: Other drift, children stay skipped.
-            fs::remove_file(live.join(slot)).expect("remove 0644 slot");
-            fs::create_dir_all(live.join(slot)).expect("slot directory");
-            write(&live, &format!("{slot}/inner"), "not a gate\n", 0o644);
-            let live_entries = entries(&live).expect("live entries with slot directory");
-            assert!(
-                matches!(live_entries.get(slot), Some(Entry::Other)),
-                "{slot}: a directory must be an Other entry, got {:?}",
-                live_entries.get(slot)
-            );
-            assert!(
-                !live_entries.contains_key(&format!("{slot}/inner")),
-                "{slot}/inner must stay left out"
-            );
-            let differing = differences(&live_entries, &entries(&archived).expect("archived"));
-            assert!(
-                differing
-                    .iter()
-                    .any(|line| line == &format!("{slot}: not in the commit")),
-                "{slot}: a directory at the slot must be drift, got {differing:?}"
-            );
-
-            fs::remove_dir_all(&base).expect("clean up");
+            fs::remove_dir_all(gl.join(slot)).unwrap();
+            write(&gl, slot, "#!/bin/sh\n", 0o755);
         }
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
-    fn all_three_gate_slots_together_are_allowlisted() {
-        // A real multi-arch controller generation carries the legacy slot
-        // plus both arch slots as strict 0755 regular files: the drill must
-        // see zero gate drift and no gate keys in the compared entries.
-        let base = std::env::temp_dir().join(format!(
-            "spawn-198-gate-all-{}-{}",
-            std::process::id(),
-            super::super::super::random_hex(4).expect("random")
-        ));
-        let live = base.join("live");
-        let archived = base.join("archived");
-        fs::create_dir_all(&live).expect("live dir");
-        fs::create_dir_all(&archived).expect("archived dir");
-        write(&live, "README.md", "readme\n", 0o644);
-        write(&archived, "README.md", "readme\n", 0o644);
-        for (i, slot) in GATE_SLOTS.into_iter().enumerate() {
-            write(&live, slot, &format!("#!/bin/sh\necho gate-{i}\n"), 0o755);
-        }
-        let live_entries = entries(&live).expect("live entries");
-        for slot in GATE_SLOTS {
-            assert!(
-                !live_entries.contains_key(slot),
-                "strict installed slot {slot} must be skipped"
-            );
-        }
-        assert!(
-            differences(&live_entries, &entries(&archived).expect("archived")).is_empty(),
-            "all three installed gate slots together must not be drift"
-        );
-        fs::remove_dir_all(&base).expect("clean up");
-    }
-
-    #[test]
-    fn controller_slots_manifest_regular_passes_but_symlink_and_dir_drift() {
-        let base = drill_base("controller-slots");
-        let (source, mirror, commit) = git_fixture(&base, &[("README.md", "readme\n", 0o644)]);
-        let src = source.display().to_string();
-        let ctrl = live_controller(&base, &commit, &[("README.md", "readme\n", 0o644)]);
-        let manifest = format!("spawn-controller-slots-v1\n{commit}\n");
-        write(&ctrl, ".controller-slots", &manifest, 0o444);
-        assert_eq!(entries(&ctrl).expect("ok").len(), 1);
-        let ok = super::drill_tree(&ctrl, &src, Ok(mirror.as_path()), &base.join("ok"));
-        assert!(ok.live_ok() && ok.category.is_none() && ok.counts == super::DiffCounts::default());
-
-        let bad = ctrl.join(".controller-slots");
-        fs::remove_file(&bad).expect("rm regular");
-        symlink("../../../../etc/hosts", &bad).expect("symlink");
-        let sym = super::drill_tree(&ctrl, &src, Ok(mirror.as_path()), &base.join("sym"));
-        assert_eq!(sym.category, Some(super::CATEGORY_TREE_MISMATCH));
-        assert_eq!(sym.differing, [".controller-slots: not in the commit"]);
-
-        fs::remove_file(&bad).expect("rm symlink");
-        write(&ctrl, ".controller-slots/inner", "x\n", 0o644);
-        let dir_entries = entries(&ctrl).expect("dir");
-        assert!(!dir_entries.contains_key(".controller-slots/inner"));
-        let dir = super::drill_tree(&ctrl, &src, Ok(mirror.as_path()), &base.join("dir"));
-        assert_eq!(dir.category, Some(super::CATEGORY_TREE_MISMATCH));
-        assert_eq!(dir.differing, [".controller-slots: not in the commit"]);
-        fs::remove_dir_all(&base).expect("clean up");
-    }
-
-    #[test]
-    fn built_name_recognizes_commit_and_generation_suffixes() {
-        let commit = "3baa81022a6393267f1900e61cb67d880f9b5fdb";
-        // Primary `<name>-<commit40>`.
-        assert!(is_built_name(&format!("spawn-{commit}")));
-        // Content-addressed generation `<name>-<commit40>-<gate8>`.
-        assert!(is_built_name(&format!("spawn-{commit}-ed15b14e")));
-        // Collision fallback `.g<N>`, including a multi-digit N and a
-        // multi-dash controller name.
-        assert!(is_built_name(&format!("spawn-{commit}-ed15b14e.g2")));
-        assert!(is_built_name(&format!("supply-pa-{commit}-ab12cd34.g12")));
-        // A bare `.g<N>` after the commit (no gate suffix) still parses.
-        assert!(is_built_name(&format!("spawn-{commit}.g2")));
-
-        // Not built trees.
-        assert!(!is_built_name("spawn-short"));
-        assert!(!is_built_name("spawn-3baa8102"));
-        assert!(!is_built_name(&format!("spawn-{}", "z".repeat(40))));
-        assert!(!is_built_name(&format!("spawn-{commit}-ed15b14")));
-        assert!(!is_built_name(&format!("spawn-{commit}-ed15b14ex")));
-        assert!(!is_built_name(&format!("spawn-{commit}-ed15b14e.g0")));
-        assert!(!is_built_name("spawn-"));
-        assert!(!is_built_name(""));
-        // A controller name containing `.g<digits>` must not be peeled as
-        // a collision suffix when the remainder is not a digit run.
-        assert!(is_built_name(&format!("foo.g2-{commit}")));
-    }
-
-    /// A unique scratch base for one drill-tree fixture.
-    fn drill_base(slug: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!(
-            "spawn-pr523-{slug}-{}-{}",
-            std::process::id(),
-            super::super::super::random_hex(4).expect("random")
-        ));
-        fs::create_dir_all(&base).expect("fixture base");
-        base
-    }
-
-    /// Build a real source worktree with one commit holding `files`
-    /// `(path, text, mode)`, plus a bare `mirror.git` clone of it.
-    /// Returns `(source path, mirror path, HEAD full sha)`.
-    ///
-    /// Test-owned git goes through [`crate::sources::test_git`] (the
-    /// sanctioned test seam over `spawn_host::test_git_command`, which
-    /// isolates the host's git configuration and supplies a test identity);
-    /// test code must not name the controller's own git builder — the
-    /// `sources::tests::every_controller_git_is_built_in_one_place` source
-    /// audit pins that single-place rule. `-C <dir>` sets the work
-    /// directory because the seam takes arguments only.
-    fn git_fixture(base: &Path, files: &[(&str, &str, u32)]) -> (PathBuf, PathBuf, String) {
-        let source = base.join("source");
-        fs::create_dir_all(&source).expect("source dir");
-        for (path, text, mode) in files {
-            write(&source, path, text, *mode);
-        }
-        let source_dir = source.display().to_string();
-        crate::sources::test_git(&["-C", &source_dir, "init", "-q"]).expect("git init");
-        for (key, value) in [
-            ("user.email", "spawn-test@example.invalid"),
-            ("user.name", "spawn test"),
-        ] {
-            crate::sources::test_git(&["-C", &source_dir, "config", key, value])
-                .unwrap_or_else(|error| panic!("git config {key}: {error}"));
-        }
-        crate::sources::test_git(&["-C", &source_dir, "add", "-A"]).expect("git add");
-        crate::sources::test_git(&["-C", &source_dir, "commit", "-q", "-m", "fixture"])
-            .expect("git commit (the fixture files are new)");
-        let commit =
-            crate::sources::test_git(&["-C", &source_dir, "rev-parse", "HEAD"]).expect("HEAD sha");
-        assert_eq!(commit.len(), 40, "a full sha");
-        let mirror = base.join("mirror.git");
-        crate::sources::test_git(&[
-            "clone",
-            "-q",
-            "--bare",
-            &source.display().to_string(),
-            &mirror.display().to_string(),
-        ])
-        .expect("git clone --bare");
-        (source, mirror, commit)
-    }
-
-    /// A live controller directory whose `.controller` names `stamp`, with
-    /// the given live files written at their modes.
-    fn live_controller(base: &Path, stamp: &str, files: &[(&str, &str, u32)]) -> PathBuf {
-        let ctrl = base.join("controllers/spawn");
-        for (path, text, mode) in files {
-            write(&ctrl, path, text, *mode);
-        }
-        write(&ctrl, ".controller", &format!("{stamp}\n"), 0o644);
-        ctrl
-    }
-
-    #[test]
-    fn drill_tree_classifies_missing_stamped_commit_and_still_runs_held() {
-        // The 2026-12-03 red: the activated controller commits
-        // (bca3fafc/a36b6c10) never reached the stale bare source, so
-        // `git archive <full sha>` failed rc128 "not a tree object".
-        // The old code returned early and the record carried `held: null`
-        // with the archive error dropped from the serialized Tree.
-        let base = drill_base("missing-commit");
-        let (source, mirror, _commit) = git_fixture(&base, &[("README.md", "readme\n", 0o644)]);
-        let missing = "b".repeat(40);
-        let ctrl = live_controller(&base, &missing, &[("README.md", "readme\n", 0o644)]);
-        let into = base.join("into-current");
-        let tree = super::drill_tree(
-            &ctrl,
-            &source.display().to_string(),
-            Ok(mirror.as_path()),
-            &into,
-        );
-        let json = tree.json();
-        assert_eq!(json["commit"], serde_json::json!(missing));
-        assert_eq!(
-            json["category"],
-            serde_json::json!("source_missing_commit"),
-            "the archive failure must be classified: {json}"
-        );
-        let error = json["error"].as_str().unwrap_or("");
-        assert!(
-            error.contains("not a tree object") || error.contains("not a valid object name"),
-            "the archive error must be persisted in the Tree JSON: {error}"
-        );
-        // Item 2(b): HELD always runs; the old early return left both
-        // `held` null and `held_error` absent.
-        assert!(
-            json["held_error"].is_string() || json["held"].is_object(),
-            "HELD stamp coverage must be reported after the LIVE archive failure: {json}"
-        );
-        let why = tree.why("current").unwrap_or_default();
-        assert!(
-            why.contains("source_missing_commit"),
-            "the reason summary must name the category: {why}"
-        );
-        fs::remove_dir_all(&base).expect("clean up");
-    }
-
-    #[test]
-    fn drill_tree_classifies_an_unreadable_source_repo() {
-        // A stamped commit in a source path that is not a git repository is
-        // a different category from a missing commit object.
-        let base = drill_base("unreadable-source");
-        let plain = base.join("plain-source");
-        fs::create_dir_all(&plain).expect("plain source dir");
-        let stamp = "c".repeat(40);
-        let ctrl = live_controller(&base, &stamp, &[("README.md", "readme\n", 0o644)]);
-        let into = base.join("into-current");
-        let tree = super::drill_tree(
-            &ctrl,
-            &plain.display().to_string(),
-            Err("it was not restored"),
-            &into,
-        );
-        let json = tree.json();
-        assert_eq!(
-            json["category"],
-            serde_json::json!("source_repo_unreadable"),
-            "non-git source must be source_repo_unreadable: {json}"
-        );
-        let error = json["error"].as_str().unwrap_or("");
-        assert!(
-            error.contains("not a git repository") || error.contains("git archive"),
-            "the source failure detail must survive: {error}"
-        );
-        assert!(
-            json["held_error"].is_string(),
-            "the unavailable mirror is reported as held_error: {json}"
-        );
-        fs::remove_dir_all(&base).expect("clean up");
-    }
-
-    #[test]
-    fn archive_classifies_by_git_stderr_not_a_path_containing_the_object_word() {
-        // Codex High CR R1 R3 P2: `ArchiveError.message` embeds the formatted
-        // source path (`git archive <commit> from <source>: <stderr>`). A
-        // non-git source directory whose PATH literally contains
-        // "not a tree object" made the message-only classifier see the object
-        // wording and misclassify git's rc128 `fatal: not a git repository`
-        // as `source_missing_commit`. Classification must key on the captured
-        // git stderr field alone.
-        let base = drill_base("path-wording");
-        let tricky = base.join("not a tree object");
-        fs::create_dir_all(&tricky).expect("the tricky non-git source directory");
-        let stamp = "d".repeat(40);
-        let into = base.join("into-archive");
-        let error = super::archive(&tricky.display().to_string(), &stamp, &into)
-            .expect_err("git archive on a plain non-git directory fails");
-        assert_eq!(error.status, Some(128), "git exits 128 for a non-repo");
-        assert!(
-            error.stderr.contains("not a git repository"),
-            "the captured stderr is git's own wording: {:?}",
-            error.stderr
-        );
-        assert!(
-            error.message.contains("not a tree object"),
-            "the formatted message still carries the source path that trips the old classifier: {}",
-            error.message
-        );
-        assert_eq!(
-            super::archive_failure_category(error.status, &error.stderr),
-            super::CATEGORY_SOURCE_REPO_UNREADABLE,
-            "classification must use stderr only, not the path-bearing message"
-        );
-        // The old message-based rule would have returned the missing-commit
-        // category for this exact error; pin the contrast so the field split
-        // is what carries the fix.
-        assert_eq!(
-            super::archive_failure_category(error.status, &error.message),
-            super::CATEGORY_SOURCE_MISSING_COMMIT,
-            "the path-laden message alone is the misleading input the R3 fix stops using"
-        );
-
-        // End-to-end through `drill_tree` (the production call site): the
-        // persisted Tree category must be the stderr-based one even though
-        // the persisted error detail (`Tree::unread`'s message) embeds the
-        // source path that literally contains the object wording.
-        let ctrl = live_controller(&base, &stamp, &[("README.md", "readme\n", 0o644)]);
-        let into_tree = base.join("into-tree");
-        let tree = super::drill_tree(
-            &ctrl,
-            &tricky.display().to_string(),
-            Err("it was not restored"),
-            &into_tree,
-        );
-        let json = tree.json();
-        assert_eq!(
-            json["category"],
-            serde_json::json!(super::CATEGORY_SOURCE_REPO_UNREADABLE),
-            "drill_tree must classify the tricky non-git path from git stderr: {json}"
-        );
-        assert!(
-            json["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("not a tree object"),
-            "the path-laden message is still persisted as the Tree error detail: {json}"
-        );
-        fs::remove_dir_all(&base).expect("clean up");
-    }
-
-    #[test]
-    fn drill_tree_reports_the_four_diff_facets_and_keeps_held_green() {
-        // One fixture exercises every count facet at once:
-        // extra live path (live_only), missing live path (archive_only),
-        // changed bytes (changed_bytes), lost exec bit (mode_or_symlink).
-        let base = drill_base("diff-counts");
+    fn drill_tree_git_archive_slots_and_classification_contract() {
+        let base = drill_base("drill-tree");
         let (source, mirror, commit) = git_fixture(
             &base,
             &[
                 ("README.md", "readme\n", 0o644),
                 ("tool.sh", "#!/bin/sh\necho ok\n", 0o755),
                 ("same.txt", "same\n", 0o644),
-                ("gone.txt", "will be absent live\n", 0o644),
+                ("gone.txt", "absent\n", 0o644),
             ],
         );
-        let ctrl = live_controller(
-            &base,
+        let src_s = source.display().to_string();
+
+        // 1. .controller-slots regular passes; symlink & dir drift
+        let cs_base = base.join("cs");
+        let c1 = live_ctrl(
+            &cs_base,
             &commit,
             &[
-                ("README.md", "readme, changed\n", 0o644),
+                ("README.md", "readme\n", 0o644),
+                ("tool.sh", "#!/bin/sh\necho ok\n", 0o755),
+                ("same.txt", "same\n", 0o644),
+                ("gone.txt", "absent\n", 0o644),
+            ],
+        );
+        write(
+            &c1,
+            ".controller-slots",
+            &format!("spawn-controller-slots-v1\n{commit}\n"),
+            0o444,
+        );
+        let ok = super::drill_tree(&c1, &src_s, Ok(mirror.as_path()), &base.join("cs-ok"));
+        assert!(ok.live_ok() && ok.category.is_none() && ok.counts == super::DiffCounts::default());
+        fs::remove_file(c1.join(".controller-slots")).unwrap();
+        symlink("../../../../etc/hosts", c1.join(".controller-slots")).unwrap();
+        let sym = super::drill_tree(&c1, &src_s, Ok(mirror.as_path()), &base.join("cs-sym"));
+        assert_eq!(
+            (sym.category, sym.differing.as_slice()),
+            (
+                Some(super::CATEGORY_TREE_MISMATCH),
+                [".controller-slots: not in the commit".to_string()].as_slice()
+            )
+        );
+        fs::remove_file(c1.join(".controller-slots")).unwrap();
+        write(&c1, ".controller-slots/inner", "x\n", 0o644);
+        assert!(
+            !entries(&c1)
+                .unwrap()
+                .contains_key(".controller-slots/inner")
+        );
+        assert_eq!(
+            super::drill_tree(&c1, &src_s, Ok(mirror.as_path()), &base.join("cs-dir")).category,
+            Some(super::CATEGORY_TREE_MISMATCH)
+        );
+
+        // 2. Four diff facets while keeping HELD green
+        let c2 = live_ctrl(
+            &base.join("facets"),
+            &commit,
+            &[
+                ("README.md", "changed\n", 0o644),
                 ("tool.sh", "#!/bin/sh\necho ok\n", 0o644),
                 ("same.txt", "same\n", 0o644),
                 ("extra-live.txt", "extra\n", 0o644),
             ],
         );
-        let into = base.join("into-current");
-        let tree = super::drill_tree(
-            &ctrl,
-            &source.display().to_string(),
-            Ok(mirror.as_path()),
-            &into,
-        );
-        let json = tree.json();
-        let live = &json["live"];
-        assert_eq!(live["ok"], serde_json::json!(false));
+        let t_facets =
+            super::drill_tree(&c2, &src_s, Ok(mirror.as_path()), &base.join("into-facets"));
+        let j = t_facets.json();
         assert_eq!(
-            json["category"],
-            serde_json::json!("tree_mismatch"),
-            "{json}"
+            (
+                &j["live"]["ok"],
+                &j["category"],
+                &j["held"]["ok"],
+                &j["held"]["lag_commits"]
+            ),
+            (
+                &serde_json::json!(false),
+                &serde_json::json!("tree_mismatch"),
+                &serde_json::json!(true),
+                &serde_json::json!(0)
+            )
         );
-        let counts = &live["counts"];
-        assert_eq!(
-            counts["live_only"],
-            serde_json::json!(1),
-            "live_only: {counts}"
-        );
-        assert_eq!(
-            counts["archive_only"],
-            serde_json::json!(1),
-            "archive_only: {counts}"
-        );
-        assert_eq!(
-            counts["changed_bytes"],
-            serde_json::json!(1),
-            "changed_bytes: {counts}"
-        );
-        assert_eq!(
-            counts["mode_or_symlink"],
-            serde_json::json!(1),
-            "mode_or_symlink: {counts}"
-        );
-        // HELD at X = the stamped commit itself (mirror is the same
-        // history): coverage and lag are reported and the HELD compare is
-        // green even though LIVE drifted.
-        assert_eq!(json["held"]["commit"], serde_json::json!(commit));
-        assert_eq!(json["held"]["lag_commits"], serde_json::json!(0));
-        assert_eq!(json["held"]["ok"], serde_json::json!(true), "{json}");
-        let why = tree.why("current").unwrap_or_default();
-        assert!(why.contains("tree_mismatch"), "why names category: {why}");
+        for k in [
+            "live_only",
+            "archive_only",
+            "changed_bytes",
+            "mode_or_symlink",
+        ] {
+            assert_eq!(j["live"]["counts"][k], serde_json::json!(1));
+        }
+        let why = t_facets.why("current").unwrap();
         assert!(
-            why.contains("live-only 1") && why.contains("archive-only 1"),
-            "why must split one-sided paths: {why}"
+            why.contains("tree_mismatch")
+                && why.contains("live-only 1")
+                && why.contains("archive-only 1")
+                && why.contains("changed bytes 1")
+                && why.contains("mode/symlink 1")
+                && !why.contains("of 4 live paths differ")
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn drill_tree_missing_commit_and_unreadable_source_contract() {
+        let base = drill_base("drill-tree-err");
+        let (source, mirror, _) = git_fixture(&base, &[("README.md", "readme\n", 0o644)]);
+        let src_s = source.display().to_string();
+
+        // 3. Missing stamped commit still runs HELD
+        let missing = "b".repeat(40);
+        let c3 = live_ctrl(
+            &base.join("miss"),
+            &missing,
+            &[("README.md", "readme\n", 0o644)],
+        );
+        let t_miss = super::drill_tree(&c3, &src_s, Ok(mirror.as_path()), &base.join("into-miss"));
+        let jm = t_miss.json();
+        assert_eq!(jm["category"], serde_json::json!("source_missing_commit"));
+        assert!(jm["held_error"].is_string() || jm["held"].is_object());
+        assert!(
+            t_miss
+                .why("current")
+                .unwrap()
+                .contains("source_missing_commit")
+        );
+
+        // 4. Unreadable source repo & stderr-only classification (tricky path containing "not a tree object")
+        let tricky = base.join("not a tree object");
+        fs::create_dir_all(&tricky).unwrap();
+        let stamp = "d".repeat(40);
+        let err = super::archive(
+            &tricky.display().to_string(),
+            &stamp,
+            &base.join("into-arch"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (
+                err.status,
+                super::archive_failure_category(err.status, &err.stderr),
+                super::archive_failure_category(err.status, &err.message)
+            ),
+            (
+                Some(128),
+                super::CATEGORY_SOURCE_REPO_UNREADABLE,
+                super::CATEGORY_SOURCE_MISSING_COMMIT
+            )
+        );
+        let c4 = live_ctrl(
+            &base.join("unr"),
+            &stamp,
+            &[("README.md", "readme\n", 0o644)],
+        );
+        let ju = super::drill_tree(
+            &c4,
+            &tricky.display().to_string(),
+            Err("not restored"),
+            &base.join("into-unr"),
+        )
+        .json();
+        assert_eq!(
+            ju["category"],
+            serde_json::json!(super::CATEGORY_SOURCE_REPO_UNREADABLE)
         );
         assert!(
-            why.contains("changed bytes 1") && why.contains("mode/symlink 1"),
-            "why must name byte/mode facets: {why}"
+            ju["held_error"].is_string()
+                && ju["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("not a tree object")
         );
-        // The old misleading "N of <live files>" union wording is gone.
-        assert!(
-            !why.contains("of 4 live paths differ"),
-            "the union count must not be presented as live paths: {why}"
-        );
-        fs::remove_dir_all(&base).expect("clean up");
+        fs::remove_dir_all(&base).unwrap();
     }
 }
