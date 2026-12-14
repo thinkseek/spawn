@@ -168,6 +168,14 @@ for bu in spawn-backup-verify.service spawn-backup-restore-drill.service \
 done
 check "#348 pg-client-check.sh regular executable" bash -c '[ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ]' _ "$here/deploy/backup/pg-client-check.sh"
 
+# Control-plane user units carry namespace-free kernel hardening compatible
+# with systemd 241..255 user instances (no PrivateTmp/RestrictSUIDSGID).
+for cp_unit in spawn-serve.service spawn-core.service spawn-node-gateway.service \
+  spawn-node-edge.service spawn-node-gw.service spawn-node-out.service; do
+  check "control-plane $cp_unit sets NoNewPrivileges=yes and LockPersonality=yes" bash -c '
+    grep -qxF "NoNewPrivileges=yes" "$1/$2" && grep -qxF "LockPersonality=yes" "$1/$2"' _ "$repo_units" "$cp_unit"
+done
+
 echo "sync-units: $passed passed, $failures failed"
 [ "$failures" -eq 0 ] && echo "sync-units: all cases pass"
 [ "$failures" -eq 0 ]

@@ -54,6 +54,8 @@ RestartPreventExitStatus=78 243
 # cannot exhaust the host; the gateway fails requests under pressure instead
 # of taking the machine down.
 MemoryMax=256M
+NoNewPrivileges=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=default.target

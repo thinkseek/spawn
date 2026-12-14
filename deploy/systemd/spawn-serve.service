@@ -45,6 +45,8 @@ RestartSec=3
 # 78/243 = Keep LoadCredential file missing or invalid (Wave K4), or the
 # socket systemd passed is not on SPAWN_SERVE_ADDRESS: do not retry-loop.
 RestartPreventExitStatus=78 243
+NoNewPrivileges=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=default.target

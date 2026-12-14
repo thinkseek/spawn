@@ -17,6 +17,8 @@ EnvironmentFile=-%h/.config/spawn/node-out.env
 ExecStart=%h/.local/share/spawn-rsi/bin/spawn-node front --serve outbound --out-sock %t/spawn/out.sock
 Restart=always
 RestartSec=3
+NoNewPrivileges=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=default.target
