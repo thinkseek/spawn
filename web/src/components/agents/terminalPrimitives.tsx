@@ -429,6 +429,7 @@ export function AgentObserveViewportLayer(p: {
   controllerRef: { current: TerminalInputWriter | null };
   onStateChange: (state: AttachConnectionState) => void;
   onTerminalExited?: () => void;
+  paneSize?: { cols: number; rows: number } | null;
   layerRef?: RefObject<HTMLDivElement | null>;
   dataInteractive?: boolean;
   allowIdle?: boolean;
@@ -453,6 +454,7 @@ export function AgentObserveViewportLayer(p: {
         controllerRef={p.controllerRef}
         onStateChange={p.onStateChange}
         onTerminalExited={p.onTerminalExited}
+        paneSize={p.paneSize}
       />
     </div>
   );

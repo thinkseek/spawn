@@ -490,6 +490,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
                 controllerRef={attachControllerRef}
                 onStateChange={setAttachState}
                 onTerminalExited={() => setRefreshSeq((s) => s + 1)}
+                paneSize={snapshot ? { cols: snapshot.cols, rows: snapshot.rows } : null}
               />
             )}
           </div>

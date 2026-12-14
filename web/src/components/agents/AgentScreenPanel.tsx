@@ -36,6 +36,7 @@ import {
   measureCharAdvanceRatio,
   shouldUseInteractiveAttach,
   terminalInputMode,
+  terminalSizeLabel,
   type AgentStatusPill,
   type TerminalInputMode,
 } from "./agentConsoleHelpers";
@@ -128,6 +129,14 @@ export function AgentScreenPanel(p: AgentScreenPanelProps) {
   const interactiveAttach =
     !capabilities.terminalExited &&
     shouldUseInteractiveAttach(!p.isReadOnly, isObserveOnlyTerminal(selectedSummary));
+  // The live stream's grid, once the stream is up.
+  const liveGrid =
+    effectiveLive &&
+    effectiveAttach.kind === "live" &&
+    typeof effectiveAttach.cols === "number" &&
+    typeof effectiveAttach.rows === "number"
+      ? { cols: effectiveAttach.cols, rows: effectiveAttach.rows }
+      : null;
   const inputMode = terminalInputMode({
     closed: capabilities.terminalExited,
     liveAddress: xtermGateOpen ? selectedAddress : null,
@@ -207,13 +216,25 @@ export function AgentScreenPanel(p: AgentScreenPanelProps) {
           </div>
           {activeSnapshot ? (
             <div className="tnum flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-micro text-muted-foreground">
-              {[
-                activeSnapshot.agent,
-                `${activeSnapshot.cols}×${activeSnapshot.rows}`,
-                selectedSummary ? `T${selectedSummary.turn}` : null,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
+              {activeSnapshot.agent && (
+                <>
+                  <span>{activeSnapshot.agent}</span>
+                  <span aria-hidden="true" className="text-faint-foreground">
+                    ·
+                  </span>
+                </>
+              )}
+              <span data-terminal-size={liveGrid ? "live" : "snapshot"}>
+                {terminalSizeLabel(liveGrid, activeSnapshot)}
+              </span>
+              {selectedSummary && (
+                <>
+                  <span aria-hidden="true" className="text-faint-foreground">
+                    ·
+                  </span>
+                  <span>T{selectedSummary.turn}</span>
+                </>
+              )}
             </div>
           ) : (
             <span className="text-caption text-muted-foreground">{t("加载中…", "Loading…")}</span>
@@ -439,6 +460,7 @@ export function AgentScreenPanel(p: AgentScreenPanelProps) {
               controllerRef={attachControllerRef}
               onStateChange={setAttachState}
               onTerminalExited={p.onAttachTerminalExited}
+              paneSize={activeSnapshot ? { cols: activeSnapshot.cols, rows: activeSnapshot.rows } : null}
             />
           )}
         </div>

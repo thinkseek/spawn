@@ -20,6 +20,7 @@ const {
   matchesSearch,
   isObserveOnlyTerminal,
   preferredDefaultTerminal,
+  terminalSizeLabel,
   SNAPSHOT_POLL_MS,
   SNAPSHOT_POLL_LIVE_MS,
 } = await import("../src/components/agents/agentConsoleHelpers.ts");
@@ -47,6 +48,13 @@ test("font fit clamps into [9.5,12] and estimates columns", () => {
   assert.equal(utf8ByteLength("hé"), 3);
   assert.equal(SNAPSHOT_POLL_MS, 2000);
   assert.equal(SNAPSHOT_POLL_LIVE_MS, 5000);
+});
+
+test("the screen header's size is the live stream's grid while live, and the snapshot's otherwise", () => {
+  // A resize reaches the terminal at once; the polled snapshot of 80×24 is up
+  // to one poll behind it.
+  assert.equal(terminalSizeLabel({ cols: 133, rows: 35 }, { cols: 80, rows: 24 }), "133×35");
+  assert.equal(terminalSizeLabel(null, { cols: 80, rows: 24 }), "80×24");
 });
 
 test("observe passive key only forwards copy chords with selection", () => {
