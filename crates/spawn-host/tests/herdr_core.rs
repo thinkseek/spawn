@@ -71,7 +71,7 @@ fn herdr_core_launch_capture_and_terminate_contract() {
     .unwrap()
     .with_terminate_waits(Duration::from_secs(3), Duration::from_secs(2));
 
-    let term = TerminalName::new("smoke-1").unwrap();
+    let term = TerminalName::new("spawn-smoke-1").unwrap();
     let ws = WorkspaceId::new(format!("agent:{}", cwd.display())).unwrap();
     host.start(&Launch {
         terminal: term.clone(),

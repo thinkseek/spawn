@@ -68,9 +68,14 @@ fn assert_prefix_and_pkcs8_contract(h: &CoreHarness, beat: &[u8]) {
     let pkcs8_dir = fixtures().join("../pkcs8-ed25519-v2");
     let vecs: Value =
         serde_json::from_slice(&std::fs::read(pkcs8_dir.join("vectors.json")).unwrap()).unwrap();
-    assert!(load_or_create(&pkcs8_dir.join("key.v2-ring.der")).is_err());
     let key_copy = h.root.join("primary.der");
     std::fs::copy(pkcs8_dir.join("key.v2-ring.der"), &key_copy).unwrap();
+    std::fs::set_permissions(
+        &key_copy,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(load_or_create(&key_copy).is_err());
     std::fs::set_permissions(
         &key_copy,
         std::os::unix::fs::PermissionsExt::from_mode(0o600),
