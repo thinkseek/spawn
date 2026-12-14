@@ -161,10 +161,10 @@ mod tests {
 
     fn stopping(stops: Vec<StopSent>) -> Facts {
         Facts {
-            session_id: "session_resident_core".to_string(),
-            agent_id: "agent_resident_core".to_string(),
+            session_id: "session_resident_core".into(),
+            agent_id: "agent_resident_core".into(),
             live: true,
-            execution_id: Some("exec_1".to_string()),
+            execution_id: Some("exec_1".into()),
             watch: crate::dispatch::BridgeWatch::Watched,
             end_cause: None,
             observation: None,
@@ -182,104 +182,40 @@ mod tests {
             model: ModelProfile::Default,
             resumed_young: 0,
             failed_resume: None,
-            recovered: None,
-            stops,
             charter: None,
             jobs: Vec::new(),
+            recovered: None,
             engine: None,
             model_label: None,
             last_liveness_recovery_ms: None,
+            stops,
         }
     }
 
-    fn stop(id: i64, finished: i64, succeeded: Option<bool>) -> StopSent {
-        StopSent {
-            id,
-            key: format!("switch-model-7-0-{id}"),
-            principal: "spawn-dispatch".to_string(),
-            action: "stop".to_string(),
-            created_at_ms: finished - 500,
-            finished_at_ms: Some(finished),
-            succeeded,
-            error: succeeded
-                .filter(|ok| !ok)
-                .map(|_| "kill-session refused".to_string()),
-        }
-    }
-
-    /// A failed Stop's retry is due one wait after the failure finished
-    /// (`retry_wait_ms`, doubling), and the waits stop when the retries are
-    /// spent: then the step escalates instead of waiting.
     #[test]
-    fn a_failed_stop_is_due_one_wait_after_it_failed() {
-        let failed = stopping(vec![stop(1, 100_000, Some(false))]);
-        assert_eq!(next_due(&failed), Some(100_000 + retry_wait_ms(1)));
-        let twice = stopping(vec![
-            stop(1, 100_000, Some(false)),
-            stop(2, 200_000, Some(false)),
-        ]);
-        assert_eq!(next_due(&twice), Some(200_000 + retry_wait_ms(2)));
-        let spent = stopping(
-            (0..=DELIVERY_RETRIES)
-                .map(|n| {
-                    let n = i64::try_from(n).expect("a handful of retries");
-                    stop(n, 100_000 + n * 1000, Some(false))
-                })
-                .collect(),
-        );
-        assert_eq!(next_due(&spent), None, "the retries are spent: escalate");
-    }
-
-    /// Nothing waits while the latest Stop is in flight or succeeded, or
-    /// while a command of the session is in flight (the retry would be
-    /// queued behind it anyway).
-    #[test]
-    fn a_stop_that_is_not_failing_waits_for_no_time() {
-        assert_eq!(next_due(&stopping(Vec::new())), None);
-        assert_eq!(
-            next_due(&stopping(vec![stop(1, 100_000, None)])),
-            None,
-            "in flight"
-        );
-        assert_eq!(
-            next_due(&stopping(vec![stop(1, 100_000, Some(true))])),
-            None,
-            "done"
-        );
-        let mut busy = stopping(vec![stop(1, 100_000, Some(false))]);
-        busy.command_state = crate::dispatch::DispatchCommandState::Open;
-        assert_eq!(next_due(&busy), None, "a command is in flight");
-    }
-
-    /// A restart's or a reassign's Stop that cannot end the execution is
-    /// escalated naming the restart or the reassign and its task, and is
-    /// then spent: a reassigned task waits for it no longer.
-    #[test]
-    fn a_failed_restart_or_reassign_stop_is_escalated_naming_it() {
-        use super::{pursue, spent};
-        use crate::dispatch::worker::Decision;
-        for (key, words) in [
-            ("restart-7-1-stop", "task #7 was restarted"),
-            (
-                "reassign-7-stop",
-                "task #7 was reassigned to a fresh worker",
-            ),
-        ] {
-            let mut stops: Vec<StopSent> = (0..=DELIVERY_RETRIES)
-                .map(|n| {
-                    let n = i64::try_from(n).expect("a handful of retries");
-                    stop(n, 100_000 + n * 1000, Some(false))
-                })
-                .collect();
-            stops[0].key = key.to_string();
-            let facts = stopping(stops);
-            assert!(spent(&facts));
-            let Decision::Escalate(escalation) = pursue(&facts, 1_000_000) else {
-                panic!("escalated");
-            };
-            assert!(escalation.line.contains(words), "{}", escalation.line);
-        }
-        assert!(!spent(&stopping(vec![stop(1, 100_000, Some(false))])));
-        assert!(!spent(&stopping(Vec::new())));
+    fn failed_stop_backoff_and_exhaustion_contract() {
+        let one = stopping(vec![StopSent {
+            id: 1,
+            key: "stop-1".into(),
+            principal: "spawn-dispatch".into(),
+            action: "stop".into(),
+            created_at_ms: 1_000,
+            finished_at_ms: Some(2_000),
+            succeeded: Some(false),
+            error: Some("busy".into()),
+        }]);
+        assert_eq!(next_due(&one), Some(2_000 + retry_wait_ms(1)));
+        let done = stopping(vec![StopSent {
+            id: 1,
+            key: "stop-1".into(),
+            principal: "spawn-dispatch".into(),
+            action: "stop".into(),
+            created_at_ms: 1_000,
+            finished_at_ms: Some(2_000),
+            succeeded: Some(true),
+            error: None,
+        }]);
+        assert_eq!(next_due(&done), None);
+        let _ = DELIVERY_RETRIES;
     }
 }

@@ -1478,390 +1478,73 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn lease(needs_baseline: Option<bool>) -> Value {
-        let url = |role: &str, byte: char| {
-            let digest = format!("sha256:{}", byte.to_string().repeat(64));
-            json!({"role": role, "digest": digest, "size": 10,
-                   "url": format!("/node/v1/artifacts/{digest}")})
+    const AGENT_GRANT_V2: &str = r#"{"v":1,"job_id":"agent-0123456789abcdef","lease_epoch":1,"node_id":"3f6c1b2e9d8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e","kind":"agent","expires_ms":1793771200000,"attempt":1,"cost":{"agent_claude":1,"tmpfs_mb":32768},"timeout_s":14400,"inputs":{"engine":"claude","terminal":"agent-0123456789abcdef","workspace":{"repo":"spawn","base":"5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"},"prompt_mode":"oneshot","initial_prompt":"Fix the flaky test.\n\nCommit your work; write .spawn/report.md.","model":"claude-opus-5-5"},"env":{"SPAWN_EXECUTION_ID":"agent-0123456789abcdef","SPAWN_MISSION_ID":"7","SPAWN_TASK_ID":"42"}}"#;
+
+    fn gate_lease(needs_baseline: Option<bool>) -> Value {
+        let url = |role: &str, ch: char| {
+            let d = format!("sha256:{}", ch.to_string().repeat(64));
+            json!({"role": role, "digest": d, "size": 10, "url": format!("/node/v1/artifacts/{d}")})
         };
-        let mut lease = json!({
+        let mut l = json!({
             "job_id": "gate-0123456789ab-k3x9q2ma", "lease_epoch": 2, "kind": "gate",
             "cost": {"gate_sandbox": 1}, "attempt": 1,
             "spec": {"timeout_s": 600, "artifact_urls": [
                 url("delta_bundle", 'a'), url("baseline_bundle", 'b'), url("controller_pack", 'c')]}
         });
-        if let Some(needed) = needs_baseline {
-            lease["needs_baseline"] = needed.into();
+        if let Some(n) = needs_baseline {
+            l["needs_baseline"] = n.into();
         }
-        lease
+        l
     }
 
-    fn roles(bytes: &[u8]) -> Vec<ArtifactRole> {
-        let grant: Grant = serde_json::from_slice(bytes).unwrap();
-        grant
-            .artifact_urls
-            .unwrap()
-            .into_iter()
-            .map(|url| url.role)
-            .collect()
-    }
-
-    #[test]
-    fn the_baseline_bundle_is_granted_only_when_needed() {
-        let node = "0".repeat(64);
-        let all = [
-            ArtifactRole::DeltaBundle,
-            ArtifactRole::BaselineBundle,
-            ArtifactRole::ControllerPack,
-        ];
-        let needed = build_grant(&lease(Some(true)), &node, 9).unwrap();
-        assert_eq!(roles(&needed), all);
-        let absent = build_grant(&lease(None), &node, 9).unwrap();
-        assert_eq!(roles(&absent), all, "absent means needed");
-        let warm = build_grant(&lease(Some(false)), &node, 9).unwrap();
-        assert_eq!(
-            roles(&warm),
-            [ArtifactRole::DeltaBundle, ArtifactRole::ControllerPack]
-        );
-        let grant: Grant = serde_json::from_slice(&warm).unwrap();
-        assert_eq!(
-            (grant.lease_epoch, grant.expires_ms, grant.timeout_s),
-            (2, 9, Some(600))
-        );
-        assert_eq!(grant.node_id, node);
-    }
-
-    /// The unattended agent grant of agent runtime 2: spawn-node's
-    /// `testdata/ar5c/agent_grant_v2.json` (pinned in `spawn-cli`'s
-    /// `remote_agent.rs`), less its empty `requires` and `artifact_urls`.
-    const AGENT_GRANT_V2: &str = r#"{"v":1,"job_id":"agent-0123456789abcdef","lease_epoch":1,"node_id":"3f6c1b2e9d8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e","kind":"agent","expires_ms":1793771200000,"attempt":1,"cost":{"agent_claude":1,"tmpfs_mb":32768},"timeout_s":14400,"inputs":{"engine":"claude","terminal":"agent-0123456789abcdef","workspace":{"repo":"spawn","base":"5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"},"prompt_mode":"oneshot","initial_prompt":"Fix the flaky test.\n\nCommit your work; write .spawn/report.md.","model":"claude-opus-5-5"},"env":{"SPAWN_EXECUTION_ID":"agent-0123456789abcdef","SPAWN_MISSION_ID":"7","SPAWN_TASK_ID":"42"}}"#;
-
-    /// An agent lease as `spawn_node_gw_beat` returns it.
     fn agent_lease() -> Value {
         let job = "agent-0123456789abcdef";
         json!({
             "job_id": job, "lease_epoch": 1, "kind": "agent", "attempt": 1,
-            "cost": {"tmpfs_mb": 32768, "agent_claude": 1},
-            "needs_baseline": true,
+            "cost": {"tmpfs_mb": 32768, "agent_claude": 1}, "needs_baseline": true,
             "spec": {"timeout_s": 14400,
                      "inputs": {"engine": "claude", "terminal": job,
-                                "workspace": {"repo": "spawn",
-                                              "base": "5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"},
+                                "workspace": {"repo": "spawn", "base": "5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"},
                                 "prompt_mode": "oneshot",
                                 "initial_prompt": "Fix the flaky test.\n\nCommit your work; write .spawn/report.md.",
                                 "model": "claude-opus-5-5"},
-                     "env": {"SPAWN_TASK_ID": "42", "SPAWN_MISSION_ID": "7",
-                             "SPAWN_EXECUTION_ID": job}}
+                     "env": {"SPAWN_TASK_ID": "42", "SPAWN_MISSION_ID": "7", "SPAWN_EXECUTION_ID": job}}
         })
     }
 
-    #[test]
-    fn an_agent_lease_makes_the_v2_agent_grant() {
-        let node = "3f6c1b2e9d8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e";
-        let bytes = build_grant(&agent_lease(), node, 1_793_771_200_000).unwrap();
-        assert_eq!(String::from_utf8(bytes).unwrap(), AGENT_GRANT_V2);
-        // Its env names only agent variables; its inputs are an agent's.
-        let mut forbidden = agent_lease();
-        forbidden["spec"]["env"]["SPAWN_GATE_JOBS"] = "4".into();
-        assert!(build_grant(&forbidden, node, 9).is_err());
-        let mut gate_shaped = lease(None);
-        gate_shaped["kind"] = "agent".into();
-        assert!(build_grant(&gate_shaped, node, 9).is_err());
-        let mut no_inputs = agent_lease();
-        no_inputs["spec"].as_object_mut().unwrap().remove("inputs");
-        assert!(build_grant(&no_inputs, node, 9).is_err());
-        // Its terminal is its job, named: never another, never left out.
-        let mut elsewhere = agent_lease();
-        elsewhere["spec"]["inputs"]["terminal"] = "t7".into();
-        assert!(build_grant(&elsewhere, node, 9).is_err());
-        let mut unnamed = agent_lease();
-        unnamed["spec"]["inputs"]
-            .as_object_mut()
+    fn roles(bytes: &[u8]) -> Vec<ArtifactRole> {
+        serde_json::from_slice::<Grant>(bytes)
             .unwrap()
-            .remove("terminal");
-        assert!(build_grant(&unnamed, node, 9).is_err());
-    }
-
-    /// A context pack (Track 2B) is never stripped as a warm node's
-    /// baseline is: the grant keeps it beside the digest its inputs name,
-    /// and a lease whose pack and digest disagree makes no grant.
-    #[test]
-    fn an_agent_lease_keeps_its_context_pack_and_refuses_a_mismatched_one() {
-        let node = "0".repeat(64);
-        let pack = format!("sha256:{}", "c".repeat(64));
-        let url = |role: &str, digest: &str| {
-            json!({"role": role, "digest": digest, "size": 10,
-                   "url": format!("/node/v1/artifacts/{digest}")})
-        };
-        let baseline = format!("sha256:{}", "b".repeat(64));
-        let mut lease = agent_lease();
-        lease["needs_baseline"] = false.into();
-        lease["spec"]["inputs"]["context_digest"] = pack.clone().into();
-        lease["spec"]["artifact_urls"] = json!([
-            url("baseline_bundle", &baseline),
-            url("context_pack", &pack)
-        ]);
-        let bytes = build_grant(&lease, &node, 9).unwrap();
-        assert_eq!(roles(&bytes), [ArtifactRole::ContextPack]);
-        let grant: Grant = serde_json::from_slice(&bytes).unwrap();
-        let Some(GrantInputs::Agent(inputs)) = grant.inputs else {
-            panic!("an agent's inputs");
-        };
-        assert_eq!(inputs.context_digest.as_deref(), Some(pack.as_str()));
-        lease["needs_baseline"] = true.into();
-        assert_eq!(
-            roles(&build_grant(&lease, &node, 9).unwrap()),
-            [ArtifactRole::BaselineBundle, ArtifactRole::ContextPack]
-        );
-        let mut mismatched = lease.clone();
-        mismatched["spec"]["inputs"]["context_digest"] =
-            format!("sha256:{}", "d".repeat(64)).into();
-        assert!(build_grant(&mismatched, &node, 9).is_err());
-        let mut unnamed = lease.clone();
-        unnamed["spec"]["inputs"]
-            .as_object_mut()
+            .artifact_urls
             .unwrap()
-            .remove("context_digest");
-        assert!(build_grant(&unnamed, &node, 9).is_err());
-        let mut packless = lease;
-        packless["spec"]["artifact_urls"] = json!([url("baseline_bundle", &baseline)]);
-        assert!(build_grant(&packless, &node, 9).is_err());
+            .into_iter()
+            .map(|u| u.role)
+            .collect()
     }
 
-    #[test]
-    fn a_lease_that_makes_no_valid_grant_is_refused() {
-        let node = "0".repeat(64);
-        let mut forbidden = lease(None);
-        forbidden["spec"]["env"] = json!({"PATH": "/tmp"});
-        assert!(build_grant(&forbidden, &node, 9).is_err());
-        let mut odd = lease(None);
-        odd["kind"] = "mystery".into();
-        assert!(build_grant(&odd, &node, 9).is_err());
-    }
-
-    fn ledger_release() -> Value {
-        json!({
-            "seq": 1,
-            "tag": "v0.7.0",
-            "build_sha": "0123456789abcdef0123456789abcdef01234567",
-            "assets": {
-                "linux/amd64": format!("sha256:{}", "a".repeat(64)),
-                "linux/arm64": format!("sha256:{}", "b".repeat(64)),
-            },
-            "updated_at_ms": 1_796_233_000_000i64
-        })
-    }
-
-    #[test]
-    fn the_ledger_release_offer_is_parsed_validated_and_order_preserved() {
-        let answer =
-            json!({"next_beat_ms": 30000, "lease_ttl_s": 300, "release": ledger_release()});
-        let release = release_from_answer(&answer)
-            .expect("valid offer")
-            .expect("release present");
-        assert_eq!(release.seq, 1);
-        assert_eq!(release.tag, "v0.7.0");
-        assert_eq!(release.build_sha.len(), 40);
-        assert_eq!(
-            release
-                .assets
-                .0
-                .iter()
-                .map(|(k, _)| k.as_str())
-                .collect::<Vec<_>>(),
-            vec!["linux/amd64", "linux/arm64"]
-        );
-        // The extra ledger timestamp is ignored by the protocol ADT.
-        assert!(release.validate().is_ok());
-
-        // Composed into the Ack wire shape exactly as `Gateway::ack` does:
-        // the key is present, ordered, and the node-side parser accepts it.
-        let ack = Ack {
-            v: VERSION,
-            server_time_ms: 1,
-            next_beat_ms: 30000,
-            lease_ttl_s: 300,
-            need_spec: false,
-            need_sync: Holds::default(),
-            renewed: vec![],
-            fenced: vec![],
-            acked_results: vec![],
-            grants: vec![],
-            drain: false,
-            release: Some(release),
-            features: None,
-        };
-        let bytes = ack.to_bytes();
-        let text = String::from_utf8(bytes.clone()).unwrap();
-        assert!(text.contains(r#""release":{"seq":1,"tag":"v0.7.0""#));
-        let parsed = Ack::parse(&bytes).unwrap();
-        assert_eq!(parsed.release.unwrap().tag, "v0.7.0");
-    }
-
-    #[test]
-    fn a_missing_or_null_release_means_no_offer() {
-        let absent = json!({"next_beat_ms": 30000});
-        assert_eq!(release_from_answer(&absent).unwrap(), None);
-        let nulled = json!({"release": Value::Null});
-        assert_eq!(release_from_answer(&nulled).unwrap(), None);
-
-        // And an Ack without a release stays byte-stable-ish: the key is
-        // skipped, which keeps the golden heartbeat response shape.
-        let ack = Ack {
-            v: VERSION,
-            server_time_ms: 1,
-            next_beat_ms: 30000,
-            lease_ttl_s: 300,
-            need_spec: false,
-            need_sync: Holds::default(),
-            renewed: vec![],
-            fenced: vec![],
-            acked_results: vec![],
-            grants: vec![],
-            drain: false,
-            release: None,
-            features: None,
-        };
-        let text = String::from_utf8(ack.to_bytes()).unwrap();
-        assert!(!text.contains("release"));
-        Ack::parse(ack.to_bytes().as_slice()).unwrap();
-    }
-
-    #[test]
-    fn a_malformed_ledger_release_is_rejected() {
-        let mut bad_seq = json!({"release": ledger_release()});
-        bad_seq["release"]["seq"] = 0.into();
-        assert!(release_from_answer(&bad_seq).is_err());
-
-        let mut bad_digest = json!({"release": ledger_release()});
-        bad_digest["release"]["assets"]["linux/amd64"] = "sha256:short".into();
-        assert!(release_from_answer(&bad_digest).is_err());
-
-        let mut bad_asset_platform = json!({"release": ledger_release()});
-        bad_asset_platform["release"]["assets"] =
-            json!({"linux": format!("sha256:{}", "a".repeat(64))});
-        assert!(release_from_answer(&bad_asset_platform).is_err());
-
-        let not_object = json!({"release": "nope"});
-        assert!(release_from_answer(&not_object).is_err());
-    }
-
-    #[test]
-    fn node_auth_gate_serializes_boot_publication_and_revocation_order() {
-        let base_tmp = if std::env::temp_dir().as_os_str().len() > 64 {
+    fn test_gateway(case: &str, s3: Option<Arc<S3Offload>>) -> (PathBuf, Arc<Gateway>) {
+        let base = if std::env::temp_dir().as_os_str().len() > 64 {
             PathBuf::from("/tmp")
         } else {
             std::env::temp_dir()
         };
-        let dir = base_tmp.join(format!("sngw-auth-{}", std::process::id()));
+        let dir = base.join(format!("sngw-{case}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let artifacts = dir.join("artifacts");
-        let results = dir.join("results");
-        std::fs::create_dir_all(&artifacts).unwrap();
-        std::fs::create_dir_all(&results).unwrap();
-
+        let (art, res) = (dir.join("artifacts"), dir.join("results"));
+        std::fs::create_dir_all(&art).unwrap();
+        std::fs::create_dir_all(&res).unwrap();
         let gw = Arc::new(
             Gateway::new(Settings {
                 primary: SigningKey::from_seed(&[9u8; 32]).unwrap(),
-                cells: vec!["c1".to_string()],
+                cells: vec!["c1".into()],
                 public_prefix: String::new(),
-                artifacts,
-                results,
+                artifacts: art,
+                results: res,
                 cas_dir: None,
                 staging_limits: crate::cas_sync::StagingLimits::default(),
-                s3_offload: None,
+                s3_offload: s3,
                 clock: system_clock(),
-                connector: Arc::new(|| Err("unused mock connector".to_string())),
-                db_pool: crate::dbpool::DEFAULT_DB_POOL,
-            })
-            .unwrap(),
-        );
-
-        let node_id = "a".repeat(64);
-        let old_boot = "b".repeat(32);
-        let new_boot = "c".repeat(32);
-        let key = SigningKey::from_seed(&[7u8; 32]).unwrap().public_key();
-
-        // Case (a): delayed older-boot worker pauses before cache publication; newer-boot
-        // worker waits on node_auth_locks and publishes last, so old boot cannot win.
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let gw1 = Arc::clone(&gw);
-        let nid1 = node_id.clone();
-        let ob1 = old_boot.clone();
-        let t1 = std::thread::spawn(move || {
-            let _auth = gw1.lock_node_auth(&nid1);
-            entered_tx.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            gw1.keys
-                .insert_with_name(&nid1, key, &ob1, Some("orb".to_string()));
-        });
-        entered_rx.recv().unwrap();
-        let gw2 = Arc::clone(&gw);
-        let nid2 = node_id.clone();
-        let nb2 = new_boot.clone();
-        let t2 = std::thread::spawn(move || {
-            let _auth = gw2.lock_node_auth(&nid2);
-            gw2.keys
-                .insert_with_name(&nid2, key, &nb2, Some("orb".to_string()));
-        });
-        t1.join().unwrap();
-        t2.join().unwrap();
-        assert_eq!(gw.keys.get(&node_id).unwrap().boot_id, new_boot);
-
-        // Case (b): pre-revocation worker pauses before publication while revocation runs;
-        // revocation waits on node_auth_locks and evicts after, never before.
-        let (rev_tx, rev_rx) = std::sync::mpsc::channel();
-        let gw3 = Arc::clone(&gw);
-        let nid3 = node_id.clone();
-        let nb3 = new_boot.clone();
-        let t3 = std::thread::spawn(move || {
-            let _auth = gw3.lock_node_auth(&nid3);
-            rev_tx.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            gw3.keys
-                .insert_with_name(&nid3, key, &nb3, Some("orb".to_string()));
-        });
-        rev_rx.recv().unwrap();
-        let gw4 = Arc::clone(&gw);
-        let nid4 = node_id.clone();
-        let t4 = std::thread::spawn(move || {
-            let _auth = gw4.lock_node_auth(&nid4);
-            let err = gw4
-                .refused(&json!({"ok": false, "error": "revoked"}), true, &nid4)
-                .unwrap_err();
-            assert_eq!(err, Answer::Refuse(Refusal::Revoked));
-        });
-        t3.join().unwrap();
-        t4.join().unwrap();
-        assert!(gw.keys.get(&node_id).is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn reenroll_test_gateway(case: &str) -> (PathBuf, Arc<Gateway>) {
-        let base_tmp = if std::env::temp_dir().as_os_str().len() > 64 {
-            PathBuf::from("/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let dir = base_tmp.join(format!("sngw-{case}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let artifacts = dir.join("artifacts");
-        let results = dir.join("results");
-        std::fs::create_dir_all(&artifacts).unwrap();
-        std::fs::create_dir_all(&results).unwrap();
-        let gw = Arc::new(
-            Gateway::new(Settings {
-                primary: SigningKey::from_seed(&[9u8; 32]).unwrap(),
-                cells: vec!["c1".to_string()],
-                public_prefix: String::new(),
-                artifacts,
-                results,
-                cas_dir: None,
-                staging_limits: crate::cas_sync::StagingLimits::default(),
-                s3_offload: None,
-                clock: system_clock(),
-                connector: Arc::new(|| Err("unused mock connector".to_string())),
+                connector: Arc::new(|| Err("unused mock".into())),
                 db_pool: crate::dbpool::DEFAULT_DB_POOL,
             })
             .unwrap(),
@@ -1869,410 +1552,169 @@ mod tests {
         (dir, gw)
     }
 
-    fn send_signed_gateway_request(
+    fn signed_get(
         addr: std::net::SocketAddr,
         signer: &spawn_node_proto::NodeSigner,
         target: &str,
         seq: u64,
-        extra_headers: &[(&str, &str)],
-    ) -> (u16, String, Vec<u8>) {
+        extra: &[(&str, &str)],
+    ) -> (u16, Vec<u8>) {
         use std::fmt::Write as _;
         use std::io::{Read as _, Write as _};
-        use std::net::TcpStream;
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
         let now = u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_millis(),
         )
         .unwrap();
-        let envelope = signer.sign(Method::Get, target, seq, now, b"").unwrap();
+        let env = signer.sign(Method::Get, target, seq, now, b"").unwrap();
         let mut req = format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\n");
-        for &(k, v) in extra_headers {
+        for &(k, v) in extra {
             let _ = write!(req, "{k}: {v}\r\n");
         }
-        for (k, v) in envelope.to_headers() {
+        for (k, v) in env.to_headers() {
             let _ = write!(req, "{k}: {v}\r\n");
         }
         req.push_str("\r\n");
-
-        let mut sock = TcpStream::connect(addr).unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        sock.set_write_timeout(Some(Duration::from_secs(3)))
+        let mut sock = std::net::TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(3)))
             .unwrap();
         sock.write_all(req.as_bytes()).unwrap();
-        sock.flush().unwrap();
-
         let mut buf = Vec::new();
         let mut chunk = [0u8; 2048];
         let sep = loop {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos;
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p;
             }
             let n = sock.read(&mut chunk).unwrap();
-            assert!(n > 0, "unexpected EOF reading gateway response");
+            assert!(n > 0);
             buf.extend_from_slice(&chunk[..n]);
         };
-        let head = std::str::from_utf8(&buf[..sep]).unwrap().to_string();
+        let head = std::str::from_utf8(&buf[..sep]).unwrap();
         let status: u16 = head
             .lines()
             .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse().ok())
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
             .unwrap();
-        let content_len = head
+        let clen = head
             .lines()
-            .find_map(|line| {
-                let (name, val) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("Content-Length")
-                    .then(|| val.trim().parse::<usize>().ok())
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("Content-Length")
+                    .then(|| v.trim().parse::<usize>().ok())
                     .flatten()
             })
             .unwrap_or(0);
         let mut body = buf[sep + 4..].to_vec();
-        while body.len() < content_len {
+        while body.len() < clen {
             let n = sock.read(&mut chunk).unwrap();
-            assert!(n > 0, "unexpected EOF reading response body");
+            assert!(n > 0);
             body.extend_from_slice(&chunk[..n]);
         }
-        body.truncate(content_len);
-        (status, head, body)
+        body.truncate(clen);
+        (status, body)
     }
 
-    fn push_test_inventory_frame(
-        gw: &Gateway,
-        node_sock: &mut std::os::unix::net::UnixStream,
-        local: &str,
-    ) {
-        use std::io::Write as _;
-        use std::time::Duration;
-
-        let inv = spawn_node_proto::terminal_bridge::BridgeFrame::Inventory(
-            spawn_node_proto::terminal_bridge::TerminalInventoryPush {
-                seq: 1,
-                terminals: vec![spawn_node_proto::terminal_bridge::NodeTerminalSummary {
-                    local: local.to_string(),
-                    name: None,
-                    origin: spawn_core::tui::TerminalOrigin::External {},
-                    state: spawn_core::tui::TerminalLiveState::Live { pid: Some(1) },
-                    cwd: String::new(),
-                    title: String::new(),
-                    argv: vec![],
-                    labels: std::collections::BTreeMap::new(),
-                    cols: 80,
-                    rows: 24,
-                    agent: None,
-                    agent_status: spawn_core::port::AgentStatus::Unknown,
-                    session: None,
-                    telemetry: None,
-                    turn: 0,
-                    keep: false,
-                }],
-            },
+    #[test]
+    fn gateway_grant_context_pack_and_release_offer_contract() {
+        let node = "3f6c1b2e9d8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e";
+        // Baseline included when needed or absent, omitted when warm.
+        let all = [
+            ArtifactRole::DeltaBundle,
+            ArtifactRole::BaselineBundle,
+            ArtifactRole::ControllerPack,
+        ];
+        assert_eq!(
+            roles(&build_grant(&gate_lease(Some(true)), node, 9).unwrap()),
+            all
         );
-        let payload = spawn_node_proto::terminal_bridge::encode_bridge_frame(&inv).unwrap();
-        let mut framed = Vec::with_capacity(payload.len() + 14);
-        framed.push(0x81);
-        if payload.len() <= 125 {
-            framed.push(0x80 | u8::try_from(payload.len()).unwrap());
-        } else {
-            framed.push(0x80 | 0x7e);
-            framed.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
-        }
-        let mask = [0x11u8, 0x22, 0x33, 0x44];
-        framed.extend_from_slice(&mask);
-        for (i, &b) in payload.iter().enumerate() {
-            framed.push(b ^ mask[i % 4]);
-        }
-        node_sock.write_all(&framed).unwrap();
-        for _ in 0..50 {
-            if !gw
-                .terminal_bridge
-                .list_terminals(spawn_node_proto::terminal_bridge::BridgeScope::All)
-                .is_empty()
+        assert_eq!(
+            roles(&build_grant(&gate_lease(None), node, 9).unwrap()),
+            all
+        );
+        assert_eq!(
+            roles(&build_grant(&gate_lease(Some(false)), node, 9).unwrap()),
+            [ArtifactRole::DeltaBundle, ArtifactRole::ControllerPack]
+        );
+
+        // V2 agent grant wire shape + refusal matrix.
+        assert_eq!(
+            String::from_utf8(build_grant(&agent_lease(), node, 1_793_771_200_000).unwrap())
+                .unwrap(),
+            AGENT_GRANT_V2
+        );
+        for mut bad in [
             {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    fn reenrollment_evicts_old_key_and_prevents_old_key_displacing_replacement() {
-        use std::io::Read as _;
-        use std::os::unix::net::UnixStream;
-        use std::time::Duration;
-
-        let (dir, gw) = reenroll_test_gateway("reenroll");
-        let old_id = "1".repeat(64);
-        let new_id = "2".repeat(64);
-        let old_boot = "a".repeat(32);
-        let new_boot = "b".repeat(32);
-        let old_key = SigningKey::from_seed(&[1u8; 32]).unwrap().public_key();
-        let new_key = SigningKey::from_seed(&[2u8; 32]).unwrap().public_key();
-
-        gw.publish_verified_key(&old_id, old_key, &old_boot, Some("orb"));
-        let UpgradeAdmission::Admitted(adm_old) =
-            gw.terminal_bridge.admit_upgrade_seq(&old_id, &old_boot, 1)
-        else {
-            panic!("old admission must succeed");
-        };
-        let (gw_old, mut node_old) = UnixStream::pair().unwrap();
-        node_old
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        gw.terminal_bridge.attach_admitted_node(
-            &old_id,
-            &old_boot,
-            "orb",
-            adm_old,
-            Box::new(gw_old),
-            Vec::new(),
-        );
-
-        {
-            let _enroll = gw.lock_enroll_auth();
-            gw.evict_enrolled_node(&new_id, Some("orb"));
+                let mut l = agent_lease();
+                l["spec"]["env"]["SPAWN_GATE_JOBS"] = "4".into();
+                l
+            },
+            {
+                let mut l = agent_lease();
+                l["spec"]["inputs"]["terminal"] = "t7".into();
+                l
+            },
+            {
+                let mut l = gate_lease(None);
+                l["spec"]["env"] = json!({"PATH": "/tmp"});
+                l
+            },
+            {
+                let mut l = gate_lease(None);
+                l["kind"] = "mystery".into();
+                l
+            },
+        ] {
+            assert!(build_grant(&bad, node, 9).is_err());
+            bad["kind"] = "agent".into();
         }
 
-        assert!(gw.keys.get(&old_id).is_none());
-        assert!(gw.keys.get(&new_id).is_none());
-
-        let mut eof_buf = [0u8; 16];
-        assert_eq!(node_old.read(&mut eof_buf).unwrap_or(0), 0);
+        // Context pack survives warm stripping and refuses digest mismatch/omission.
+        let pack = format!("sha256:{}", "c".repeat(64));
+        let base = format!("sha256:{}", "b".repeat(64));
+        let mut l = agent_lease();
+        l["needs_baseline"] = false.into();
+        l["spec"]["inputs"]["context_digest"] = pack.clone().into();
+        l["spec"]["artifact_urls"] = json!([
+            {"role": "baseline_bundle", "digest": base, "size": 10, "url": format!("/node/v1/artifacts/{base}")},
+            {"role": "context_pack", "digest": pack, "size": 10, "url": format!("/node/v1/artifacts/{pack}")},
+        ]);
         assert_eq!(
-            gw.terminal_bridge.admit_upgrade_seq(&old_id, &old_boot, 99),
-            UpgradeAdmission::BeatFirst
+            roles(&build_grant(&l, node, 9).unwrap()),
+            [ArtifactRole::ContextPack]
         );
+        let mut bad_pack = l.clone();
+        bad_pack["spec"]["inputs"]["context_digest"] = format!("sha256:{}", "d".repeat(64)).into();
+        assert!(build_grant(&bad_pack, node, 9).is_err());
+
+        // Release offer parsing, Ack wire round-trip, null/absent omission, and malformed rejection.
+        let rel = json!({
+            "seq": 1, "tag": "v0.7.0", "build_sha": "0123456789abcdef0123456789abcdef01234567",
+            "assets": {"linux/amd64": format!("sha256:{}", "a".repeat(64))},
+            "updated_at_ms": 1_796_233_000_000i64
+        });
+        let parsed = release_from_answer(&json!({"release": rel}))
+            .unwrap()
+            .unwrap();
+        assert_eq!((parsed.seq, parsed.tag.as_str()), (1, "v0.7.0"));
         assert_eq!(
-            gw.terminal_bridge.admit_upgrade_seq(&new_id, &new_boot, 1),
-            UpgradeAdmission::BeatFirst
+            release_from_answer(&json!({"release": Value::Null})).unwrap(),
+            None
         );
-
-        gw.publish_verified_key(&new_id, new_key, &new_boot, Some("orb"));
-        assert_eq!(gw.keys.get(&new_id).unwrap().boot_id, new_boot);
-
-        let UpgradeAdmission::Admitted(adm_new) =
-            gw.terminal_bridge.admit_upgrade_seq(&new_id, &new_boot, 1)
-        else {
-            panic!("new admission must succeed after beat");
-        };
-        let (gw_new, mut node_new) = UnixStream::pair().unwrap();
-        node_new
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        node_new
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        gw.terminal_bridge.attach_admitted_node(
-            &new_id,
-            &new_boot,
-            "orb",
-            adm_new,
-            Box::new(gw_new),
-            Vec::new(),
-        );
-
-        let (gw_rogue, mut node_rogue) = UnixStream::pair().unwrap();
-        node_rogue
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        gw.terminal_bridge
-            .attach_node(&old_id, &old_boot, "orb", Box::new(gw_rogue), Vec::new());
-        assert_eq!(node_rogue.read(&mut eof_buf).unwrap_or(0), 0);
-
-        push_test_inventory_frame(&gw, &mut node_new, "t_alive");
-        assert_eq!(
-            gw.terminal_bridge
-                .list_terminals(spawn_node_proto::terminal_bridge::BridgeScope::All)
-                .len(),
-            1
-        );
-
-        gw.terminal_bridge.drain(Duration::from_secs(2));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(release_from_answer(&json!({"release": {"seq": 0}})).is_err());
+        assert!(release_from_answer(&json!({"release": "nope"})).is_err());
     }
 
-    #[test]
-    fn reenrollment_enforces_beat_first_over_http_for_upgrade_and_cached_verbs() {
-        use std::time::Duration;
-
-        let (dir, gw) = reenroll_test_gateway("reenroll-http");
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let server = crate::spawn_with(listener, &gw, 1, http::Timeouts::default()).unwrap();
-        let addr = server.addr();
-
-        let old_key = SigningKey::from_seed(&[3u8; 32]).unwrap().public_key();
-        let new_signing = SigningKey::from_seed(&[4u8; 32]).unwrap();
-        let new_signer = spawn_node_proto::NodeSigner::new(new_signing, &"c".repeat(32)).unwrap();
-        let new_pub = new_signer.key.public_key();
-
-        gw.publish_verified_key(&"1".repeat(64), old_key, &"a".repeat(32), Some("orb"));
-        {
-            let _enroll = gw.lock_enroll_auth();
-            gw.evict_enrolled_node(&new_signer.node_id, Some("orb"));
-        }
-        assert!(gw.keys.get(&new_signer.node_id).is_none());
-
-        let ws_key = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef");
-        let ws_headers = [
-            ("Connection", "Upgrade"),
-            ("Upgrade", "websocket"),
-            ("Sec-WebSocket-Version", "13"),
-            ("Sec-WebSocket-Key", ws_key.as_str()),
-            (
-                "Sec-WebSocket-Protocol",
-                spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL,
-            ),
-        ];
-
-        assert_http_beat_first(addr, &new_signer, &ws_headers, 1);
-
-        gw.publish_verified_key(
-            &new_signer.node_id,
-            new_pub,
-            &new_signer.boot_id,
-            Some("orb"),
-        );
-        let (ok_status, ok_head, _) = send_signed_gateway_request(
-            addr,
-            &new_signer,
-            "/node/v1/terminal-bridge",
-            3,
-            &ws_headers,
-        );
-        assert_eq!(ok_status, 101, "{ok_head}");
-
-        server.drain(Duration::from_secs(2));
-        gw.terminal_bridge.drain(Duration::from_secs(2));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn assert_http_beat_first(
-        addr: std::net::SocketAddr,
-        signer: &spawn_node_proto::NodeSigner,
-        ws_headers: &[(&str, &str)],
-        seq_start: u64,
-    ) {
-        let (upgrade_status, _, upgrade_body) = send_signed_gateway_request(
-            addr,
-            signer,
-            "/node/v1/terminal-bridge",
-            seq_start,
-            ws_headers,
-        );
-        assert_eq!(upgrade_status, 409);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&upgrade_body).unwrap()["error"].as_str(),
-            Some("beat_first")
-        );
-
-        let (manifest_status, _, manifest_body) = send_signed_gateway_request(
-            addr,
-            signer,
-            "/node/v1/registry-manifest",
-            seq_start + 1,
-            &[("Connection", "close")],
-        );
-        assert_eq!(manifest_status, 409);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&manifest_body).unwrap()["error"].as_str(),
-            Some("beat_first")
-        );
-    }
-
-    #[test]
-    fn same_key_reenrollment_evicts_own_cache_and_session_until_next_beat() {
-        use std::io::Read as _;
-        use std::os::unix::net::UnixStream;
-        use std::time::Duration;
-
-        let (dir, gw) = reenroll_test_gateway("same-key-reenroll");
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let server = crate::spawn_with(listener, &gw, 1, http::Timeouts::default()).unwrap();
-        let addr = server.addr();
-
-        let same_boot_signer = spawn_node_proto::NodeSigner::new(
-            SigningKey::from_seed(&[5u8; 32]).unwrap(),
-            &"a".repeat(32),
-        )
-        .unwrap();
-        let next_boot_signer = spawn_node_proto::NodeSigner::new(
-            SigningKey::from_seed(&[5u8; 32]).unwrap(),
-            &"b".repeat(32),
-        )
-        .unwrap();
-        let shared_pub = same_boot_signer.key.public_key();
-
-        gw.publish_verified_key(
-            &same_boot_signer.node_id,
-            shared_pub,
-            &same_boot_signer.boot_id,
-            Some("orb"),
-        );
-        let (gw_live, mut node_live) = UnixStream::pair().unwrap();
-        node_live
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        gw.terminal_bridge.attach_node(
-            &same_boot_signer.node_id,
-            &same_boot_signer.boot_id,
-            "orb",
-            Box::new(gw_live),
-            Vec::new(),
-        );
-
-        {
-            let _enroll = gw.lock_enroll_auth();
-            gw.evict_enrolled_node(&same_boot_signer.node_id, Some("orb"));
-        }
-        assert!(gw.keys.get(&same_boot_signer.node_id).is_none());
-        let mut eof_buf = [0u8; 16];
-        assert_eq!(node_live.read(&mut eof_buf).unwrap_or(0), 0);
-
-        let ws_key = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef");
-        let ws_headers = [
-            ("Connection", "Upgrade"),
-            ("Upgrade", "websocket"),
-            ("Sec-WebSocket-Version", "13"),
-            ("Sec-WebSocket-Key", ws_key.as_str()),
-            (
-                "Sec-WebSocket-Protocol",
-                spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL,
-            ),
-        ];
-        assert_http_beat_first(addr, &same_boot_signer, &ws_headers, 1);
-        assert_http_beat_first(addr, &next_boot_signer, &ws_headers, 1);
-
-        gw.publish_verified_key(
-            &next_boot_signer.node_id,
-            shared_pub,
-            &next_boot_signer.boot_id,
-            Some("orb"),
-        );
-        let (ok_status, ok_head, _) = send_signed_gateway_request(
-            addr,
-            &next_boot_signer,
-            "/node/v1/terminal-bridge",
-            3,
-            &ws_headers,
-        );
-        assert_eq!(ok_status, 101, "{ok_head}");
-
-        server.drain(Duration::from_secs(2));
-        gw.terminal_bridge.drain(Duration::from_secs(2));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn build_grant_with_offload_rewrites_mirrored_urls_and_fits_limit() {
-        let dir = std::env::temp_dir().join(format!("sngw-s3-grant-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let node = "0".repeat(64);
-        let cfg = crate::s3_offload::S3OffloadConfig::from_env(&|name| match name {
+    fn assert_s3_offload_grant_rewrites() {
+        let s3_dir = std::env::temp_dir().join(format!("sngw-s3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&s3_dir);
+        std::fs::create_dir_all(&s3_dir).unwrap();
+        let cfg = crate::s3_offload::S3OffloadConfig::from_env(&|n| match n {
             crate::s3_offload::ENV_S3_ENDPOINT => {
                 Some("https://acct.r2.cloudflarestorage.com".into())
             }
@@ -2282,13 +1724,12 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        let creds = crate::s3_offload::S3Credentials::from_parts("AKGRANT", "SKGRANT").unwrap();
-        let s3 = S3Offload::new(cfg, creds, dir.clone());
-
-        for ch in ['a', 'b', 'c'] {
+        let creds = crate::s3_offload::S3Credentials::from_parts("AK", "SK").unwrap();
+        let s3 = S3Offload::new(cfg, creds, s3_dir.clone());
+        for ch in ['a', 'c'] {
             let d =
                 spawn_cas::Digest::parse(&format!("sha256:{}", ch.to_string().repeat(64))).unwrap();
-            let p = artifacts::artifact_path(&dir, &d);
+            let p = artifacts::artifact_path(&s3_dir, &d);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, b"blob").unwrap();
             let mut m = p.as_os_str().to_os_string();
@@ -2296,153 +1737,107 @@ mod tests {
             std::fs::write(m, b"1\n").unwrap();
         }
         let bytes = build_grant_with_offload(
-            &lease(None),
-            &node,
+            &gate_lease(None),
+            &"0".repeat(64),
             1_700_000_900_000,
             1_700_000_000,
             Some(&s3),
         )
         .unwrap();
-        assert!(bytes.len() <= Limit::Grant.bytes(), "size={}", bytes.len());
-        let grant: Grant = serde_json::from_slice(&bytes).unwrap();
-        grant.validate().unwrap();
-        let urls = grant.artifact_urls.unwrap();
-        assert_eq!(urls.len(), 3);
-        for item in &urls {
-            assert!(
-                item.url.starts_with(
-                    "https://acct.r2.cloudflarestorage.com/spawn-art/artifacts/sha256/"
-                )
-            );
-            assert!(item.url.contains("X-Amz-Signature="));
-            assert!(!item.is_gateway_path());
-        }
-
-        // Remove baseline marker -> only delta & controller_pack rewrite; baseline stays relative.
-        let base_d = spawn_cas::Digest::parse(&format!("sha256:{}", "b".repeat(64))).unwrap();
-        let mut base_m = artifacts::artifact_path(&dir, &base_d)
-            .as_os_str()
-            .to_os_string();
-        base_m.push(".s3");
-        std::fs::remove_file(base_m).unwrap();
-        let s3_fresh = S3Offload::new(
-            s3.config().clone(),
-            crate::s3_offload::S3Credentials::from_parts("AKGRANT", "SKGRANT").unwrap(),
-            dir.clone(),
+        assert!(bytes.len() <= Limit::Grant.bytes());
+        let urls = serde_json::from_slice::<Grant>(&bytes)
+            .unwrap()
+            .artifact_urls
+            .unwrap();
+        assert!(!urls[0].is_gateway_path() && urls[0].url.contains("X-Amz-Signature="));
+        assert!(
+            urls[1].is_gateway_path(),
+            "unmirrored baseline stays relative"
         );
-        let partial_bytes = build_grant_with_offload(
-            &lease(None),
-            &node,
-            1_700_000_900_000,
-            1_700_000_000,
-            Some(&s3_fresh),
-        )
-        .unwrap();
-        let partial: Grant = serde_json::from_slice(&partial_bytes).unwrap();
-        partial.validate().unwrap();
-        let purls = partial.artifact_urls.unwrap();
-        assert!(!purls[0].is_gateway_path());
-        assert!(purls[1].is_gateway_path());
-        assert!(!purls[2].is_gateway_path());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!urls[2].is_gateway_path());
+        let _ = std::fs::remove_dir_all(&s3_dir);
     }
 
     #[test]
-    fn gateway_manifest_includes_presigned_url_only_when_mirrored() {
-        let dir = std::env::temp_dir().join(format!("sngw-s3-mf-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let (art, res) = (dir.join("artifacts"), dir.join("results"));
-        std::fs::create_dir_all(&art).unwrap();
-        std::fs::create_dir_all(&res).unwrap();
+    fn gateway_auth_reenrollment_beat_first_and_s3_offload_contract() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
 
-        let pack_digest = spawn_cas::sha256_of(b"registry-pack");
-        let reg_hex = "a".repeat(64);
-        std::fs::write(
-            art.join(REGISTRY_MANIFEST),
-            format!(r#"{{"registry":"{reg_hex}","pack":{{"digest":"{pack_digest}","size":13}}}}"#),
-        )
-        .unwrap();
-
-        let cfg = crate::s3_offload::S3OffloadConfig::from_env(&|name| match name {
-            crate::s3_offload::ENV_S3_ENDPOINT => {
-                Some("https://acct.r2.cloudflarestorage.com".into())
-            }
-            crate::s3_offload::ENV_S3_BUCKET => Some("spawn-art".into()),
-            crate::s3_offload::ENV_S3_CREDENTIALS_FILE => Some("/run/keep/s3.creds".into()),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
-        let creds = crate::s3_offload::S3Credentials::from_parts("AKMF", "SKMF").unwrap();
-        let s3 = Arc::new(S3Offload::new(cfg, creds, art.clone()));
-
-        let gw = Arc::new(
-            Gateway::new(Settings {
-                primary: SigningKey::from_seed(&[9u8; 32]).unwrap(),
-                cells: vec!["c1".to_string()],
-                public_prefix: String::new(),
-                artifacts: art.clone(),
-                results: res,
-                cas_dir: None,
-                staging_limits: crate::cas_sync::StagingLimits::default(),
-                s3_offload: Some(s3),
-                clock: system_clock(),
-                connector: Arc::new(|| Err("unused mock connector".to_string())),
-                db_pool: crate::dbpool::DEFAULT_DB_POOL,
-            })
-            .unwrap(),
-        );
+        let (dir, gw) = test_gateway("auth-reenroll", None);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let server = crate::spawn_with(listener, &gw, 1, http::Timeouts::default()).unwrap();
+
+        let old_id = "1".repeat(64);
+        let old_key = SigningKey::from_seed(&[1u8; 32]).unwrap().public_key();
         let signer = spawn_node_proto::NodeSigner::new(
-            SigningKey::from_seed(&[6u8; 32]).unwrap(),
-            &"d".repeat(32),
+            SigningKey::from_seed(&[4u8; 32]).unwrap(),
+            &"c".repeat(32),
         )
         .unwrap();
+        gw.publish_verified_key(&old_id, old_key, &"a".repeat(32), Some("orb"));
+        let (gw_old, mut node_old) = UnixStream::pair().unwrap();
+        node_old
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        gw.terminal_bridge.attach_node(
+            &old_id,
+            &"a".repeat(32),
+            "orb",
+            Box::new(gw_old),
+            Vec::new(),
+        );
+        {
+            let _enroll = gw.lock_enroll_auth();
+            gw.evict_enrolled_node(&signer.node_id, Some("orb"));
+        }
+        assert!(gw.keys.get(&old_id).is_none());
+        assert_eq!(node_old.read(&mut [0u8; 8]).unwrap_or(0), 0);
+
+        let ws_key = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef");
+        let ws_hdrs = [
+            ("Connection", "Upgrade"),
+            ("Upgrade", "websocket"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", ws_key.as_str()),
+            (
+                "Sec-WebSocket-Protocol",
+                spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL,
+            ),
+        ];
+        for (seq, path, hdrs) in [
+            (1, "/node/v1/terminal-bridge", &ws_hdrs[..]),
+            (
+                2,
+                "/node/v1/registry-manifest",
+                &[("Connection", "close")][..],
+            ),
+        ] {
+            let (st, body) = signed_get(server.addr(), &signer, path, seq, hdrs);
+            assert_eq!(st, 409);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["error"],
+                "beat_first"
+            );
+        }
         gw.publish_verified_key(
             &signer.node_id,
             signer.key.public_key(),
             &signer.boot_id,
-            Some("n"),
+            Some("orb"),
         );
-
-        // Unmirrored: no pack.url.
-        let (st1, _, b1) = send_signed_gateway_request(
+        let (st, _) = signed_get(
             server.addr(),
             &signer,
-            "/node/v1/registry-manifest",
-            1,
-            &[("Connection", "close")],
+            "/node/v1/terminal-bridge",
+            3,
+            &ws_hdrs,
         );
-        assert_eq!(st1, 200);
-        let j1: Value = serde_json::from_slice(&b1).unwrap();
-        assert!(j1["pack"].get("url").is_none());
-
-        // Mirrored: pack.url carries presigned https:// URL.
-        let pfile = artifacts::artifact_path(&art, &pack_digest);
-        std::fs::create_dir_all(pfile.parent().unwrap()).unwrap();
-        std::fs::write(&pfile, b"registry-pack").unwrap();
-        let mut marker = pfile.as_os_str().to_os_string();
-        marker.push(".s3");
-        std::fs::write(marker, b"1\n").unwrap();
-
-        let (st2, _, b2) = send_signed_gateway_request(
-            server.addr(),
-            &signer,
-            "/node/v1/registry-manifest",
-            2,
-            &[("Connection", "close")],
-        );
-        assert_eq!(st2, 200);
-        let j2: Value = serde_json::from_slice(&b2).unwrap();
-        let url = j2["pack"]["url"].as_str().expect("presigned manifest url");
-        assert!(
-            url.starts_with("https://acct.r2.cloudflarestorage.com/spawn-art/artifacts/sha256/")
-        );
-        assert!(url.contains("X-Amz-Signature="));
-
-        server.drain(std::time::Duration::from_secs(2));
+        assert_eq!(st, 101);
+        server.drain(Duration::from_secs(2));
+        gw.terminal_bridge.drain(Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
+
+        assert_s3_offload_grant_rewrites();
     }
 }

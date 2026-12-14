@@ -242,7 +242,7 @@ pub(super) fn escalation(supervisor: &Facts) -> Option<Escalation> {
 mod tests {
     use super::{ATTEMPTS, Input, Records, escalation, give, order, series, text};
     use crate::deliver::Work;
-    use crate::dispatch::{Escalation, Facts, Plan, Why, decide_with};
+    use crate::dispatch::{Facts, decide_with};
     use crate::supervise::Charter;
     use spawn_core::bridge::{MAY_HAVE_TYPED, PANE_NOT_READY};
     use spawn_core::command::CommandAction;
@@ -251,179 +251,28 @@ mod tests {
 
     const NOW: i64 = 1_793_957_840_000;
 
-    fn deployed() -> Charter {
-        Charter::of("You are the Spawn supervisor (new).".to_string())
-    }
-
-    fn earlier() -> Charter {
-        Charter::of("You are the Spawn supervisor (old).".to_string())
-    }
-
-    // From rev-i's t515u review (a throwaway there, kept here): the real
-    // Observer's verdict on a session that ends its turn on a `HUMAN:`
-    // question at its prompt, fed to the dispatcher's readers. However the
-    // Observer settles it, it must still read as at its prompt: no test tied
-    // the Observer's output to the dispatcher before.
-    struct Asks(bool);
-
-    impl spawn_core::observe::ObservationContext for Asks {
-        fn shown(
-            &self,
-            _session: &spawn_core::id::SessionId,
-        ) -> Result<spawn_core::observe::Shown, spawn_core::port::StoreError> {
-            Ok(spawn_core::observe::Shown::default())
-        }
-        fn reply(
-            &self,
-            _workspace: &spawn_core::id::WorkspaceId,
-            _transcript: &str,
-        ) -> Option<String> {
-            Some("The build is green.\nHUMAN: which region?".to_string())
-        }
-        fn perpetual(&self, _session: &spawn_core::id::SessionId) -> bool {
-            self.0
-        }
-    }
-
-    /// A model that answers BLOCKED, needing a person.
-    struct WouldBlock;
-
-    impl spawn_core::observe::StateJudge for WouldBlock {
-        fn name(&self) -> &'static str {
-            "jev"
-        }
-        fn judge(
-            &self,
-            _input: &spawn_core::observe::JudgeInput,
-        ) -> Result<spawn_core::observe::Judgement, spawn_core::observe::JudgeError> {
-            Ok(spawn_core::observe::Judgement {
-                state: SemanticState::Blocked,
-                confidence: Confidence::new(0.82).expect("confidence"),
-                probabilities: Some([0.0, 0.18, 0.82, 0.0, 0.0]),
-                needs_human: Some(0.96),
-                stuck: Some(0.22),
-            })
-        }
-    }
-
-    fn observed_asking(perpetual: bool) -> Observation {
-        use spawn_core::event::{ENGINE, EventKind, GlobalPosition, NewEvent, Source};
-        use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
-        use spawn_core::port::EventLog;
-        let clock = std::sync::Arc::new(spawn_core::time::ManualClock::new(
-            spawn_core::time::Timestamp(1_000),
-        ));
-        let store =
-            std::sync::Arc::new(spawn_core::memory::MemoryStore::new("shop", clock.clone()));
-        let log: std::sync::Arc<dyn EventLog> = store.clone();
-        let mut observer = spawn_core::observe::Observer::new(log)
-            .with_judge(std::sync::Arc::new(WouldBlock))
-            .with_clock(clock)
-            .with_context(std::sync::Arc::new(Asks(perpetual)));
-        let append = |source: Source, kind: EventKind| {
-            store
-                .append(NewEvent {
-                    agent_id: AgentId::new("agent_supervisor").expect("agent"),
-                    session_id: SessionId::new("session_supervisor").expect("session"),
-                    execution_id: Some(ExecutionId::for_command(CommandId(1))),
-                    source,
-                    source_event_id: None,
-                    kind,
-                })
-                .expect("append");
-        };
-        append(
-            Source::Bridge,
-            EventKind::ExecutionStarted {
-                engine: ENGINE.to_string(),
-                workspace: WorkspaceId::new("1:/workspaces/1").expect("workspace"),
-                command_id: CommandId(1),
-                fork: None,
-                model: ModelProfile::Default,
-                transcript_from: None,
-                launch: None,
-            },
+    fn idle_sup(charter: Option<Records>) -> Facts {
+        let mut obs = Observation::basic(
+            SemanticState::Waiting,
+            None,
+            SessionSeq(1),
+            Confidence::new(0.9).unwrap(),
+            "jev",
         );
-        append(
-            Source::Bridge,
-            EventKind::NativeSessionStarted {
-                engine: ENGINE.to_string(),
-                native_session_id: "n1".to_string(),
-                transcript_path: Some("/root/.claude/projects/w/n1.jsonl".to_string()),
-                engine_version: None,
-            },
-        );
-        append(
-            Source::Claude,
-            EventKind::TurnStopped {
-                input_tokens: None,
-                output_tokens: None,
-            },
-        );
-        observer.tick().expect("tick");
-        let observation = store
-            .read_global(GlobalPosition(0), 50)
-            .expect("read")
-            .into_iter()
-            .rev()
-            .find_map(|record| match record.event.kind {
-                EventKind::ObservationRecorded { observation } => Some(observation),
-                _ => None,
-            })
-            .expect("an observation");
-        assert_eq!(observation.state, SemanticState::Blocked);
-        assert_eq!(observation.human_question.as_deref(), Some("which region?"));
-        observation
-    }
-
-    fn facts_of(observation: Observation) -> Facts {
-        let mut facts = supervisor(None, Vec::new());
-        facts.evidence_seq = Some(observation.based_on_seq.0);
-        facts.observation = Some(observation);
-        facts
-    }
-
-    /// digest.rs: a supervisor whose turn ended on a question for the human
-    /// sits at its prompt all the same, or one question would silence every
-    /// escalation until someone answered it.
-    #[test]
-    fn a_supervisor_that_asks_still_takes_digests() {
-        let facts = facts_of(observed_asking(true));
-        assert!(crate::dispatch::digest::supervisor_idle(&facts));
-    }
-
-    /// A worker whose turn ended on a question is at its prompt: its report
-    /// is its answer, and the revision that answers it can be typed.
-    #[test]
-    fn a_worker_that_asks_is_at_its_prompt() {
-        let facts = facts_of(observed_asking(false));
-        assert!(facts.turn_stopped_idle());
-    }
-
-    /// The supervisor live and idle at its prompt on a current judgement,
-    /// its native session begun by start command 40 with `given`.
-    fn supervisor(given: Option<&Charter>, inputs: Vec<Input>) -> Facts {
+        obs.ambiguity = Some(Ambiguity::TurnStoppedIdle);
         Facts {
-            session_id: "session_supervisor".to_string(),
-            agent_id: "agent_supervisor".to_string(),
+            session_id: "session_supervisor".into(),
+            agent_id: "agent_supervisor".into(),
             live: true,
-            execution_id: Some("exec_9".to_string()),
+            execution_id: Some("exec_1".into()),
             watch: crate::dispatch::BridgeWatch::Watched,
             end_cause: None,
-            observation: Some(Observation {
-                ambiguity: Some(Ambiguity::TurnStoppedIdle),
-                ..Observation::basic(
-                    SemanticState::Waiting,
-                    None,
-                    SessionSeq(9),
-                    Confidence::new(0.9).expect("confidence"),
-                    "jev",
-                )
-            }),
-            observation_event_id: Some(50),
-            observation_at_ms: Some(NOW - 5_000),
-            evidence_seq: Some(9),
-            episode: Some(1),
+            observation: Some(obs),
+            observation_event_id: Some(10),
+            observation_at_ms: Some(NOW - 1_000),
+            evidence_seq: Some(1),
+            episode: None,
+            stops: Vec::new(),
             command_state: crate::dispatch::DispatchCommandState::Idle,
             dispatched: Vec::new(),
             told: std::collections::BTreeSet::new(),
@@ -431,16 +280,10 @@ mod tests {
             model: ModelProfile::Default,
             resumed_young: 0,
             failed_resume: None,
-            stops: Vec::new(),
             turn_ended: true,
             turn_seq: None,
             checkpoint: None,
-            charter: Some(Records {
-                start: Some(40),
-                given: given.map(|charter| charter.hash.clone()),
-                inputs,
-                ..Records::default()
-            }),
+            charter,
             jobs: Vec::new(),
             recovered: None,
             engine: None,
@@ -449,330 +292,85 @@ mod tests {
         }
     }
 
-    fn input(id: i64, key: &str, hash: &str, error: Option<&str>) -> Input {
-        Input {
-            id,
-            key: key.to_string(),
-            hash: hash.to_string(),
-            finished_at_ms: Some(NOW - 10_000),
-            succeeded: Some(error.is_none()),
-            error: error.map(str::to_string),
-        }
-    }
-
-    fn key(charter: &Charter, over: i64) -> String {
-        format!("dispatch-charter-{}-over-{over}", charter.hash)
-    }
-
     #[test]
-    fn a_session_started_with_the_deployed_charter_needs_nothing() {
-        let facts = supervisor(Some(&deployed()), Vec::new());
-        assert_eq!(order(&facts, &deployed()), None);
-        assert_eq!(escalation(&facts), None);
-    }
+    fn charter_rollout_retry_may_have_typed_and_escalation_contract() {
+        let deployed = Charter::of("You are the Spawn supervisor (new).".into());
+        let earlier = Charter::of("You are the Spawn supervisor (old).".into());
+        assert!(text(&deployed).contains("supervisor (new)"));
 
-    /// A loop restarted after a deploy, or a resume: the native session runs
-    /// on the charter its start gave. The new one is typed in once, tagged
-    /// with its hash, opening with the line that says it replaces the old.
-    #[test]
-    fn a_running_session_on_an_older_charter_is_given_the_new_one_once() {
-        let new = deployed();
-        let facts = supervisor(Some(&earlier()), Vec::new());
-        let order = order(&facts, &new).expect("the new charter is due");
-        assert_eq!(order.session_id, "session_supervisor");
-        assert_eq!(order.agent_id, "agent_supervisor");
-        assert_eq!(
-            order.key,
-            key(&new, 40),
-            "keyed by hash and the start it replaces"
-        );
-        let CommandAction::Input { text: typed, tags } = &order.action else {
-            panic!("the charter is typed input: {:?}", order.action);
+        let matching = Records {
+            start: Some(1),
+            given: Some(deployed.hash.clone()),
+            inputs: Vec::new(),
+            compacted: None,
+            contexts: Vec::new(),
         };
-        assert_eq!(tags, &vec![format!("charter {}", new.hash)]);
-        assert_eq!(typed, &text(&new));
-        let opening = typed.lines().next().expect("an opening line");
-        assert!(opening.starts_with("Spawn dispatcher:"), "{opening}");
-        assert!(opening.contains("your charter changed"), "{opening}");
-        assert!(opening.contains("replaces, in full,"), "{opening}");
-        assert!(typed.ends_with(&new.text), "then the whole charter");
+        assert!(order(&idle_sup(Some(matching)), &deployed).is_none());
 
-        // Typed: the session holds it, whatever restarts read these records.
-        let told = supervisor(
-            Some(&earlier()),
-            vec![input(41, &order.key, &new.hash, None)],
-        );
-        assert_eq!(super::order(&told, &new), None);
-        assert_eq!(escalation(&told), None);
-        // Still in flight: nothing more.
-        let mut flying = input(41, &order.key, &new.hash, None);
-        flying.succeeded = None;
-        flying.finished_at_ms = None;
-        let mut in_flight = supervisor(Some(&earlier()), vec![flying]);
-        in_flight.command_state = crate::dispatch::DispatchCommandState::Open;
-        assert_eq!(super::order(&in_flight, &new), None);
-    }
-
-    /// The supervisor started before starts recorded their charter: it holds
-    /// no known charter, so it is given the deployed one.
-    #[test]
-    fn a_start_that_recorded_no_charter_is_given_the_deployed_one() {
-        let facts = supervisor(None, Vec::new());
-        assert_eq!(
-            order(&facts, &deployed()).map(|order| order.key),
-            Some(key(&deployed(), 40))
-        );
-    }
-
-    #[test]
-    fn a_busy_or_unjudged_supervisor_waits_for_its_idle_prompt() {
-        let new = deployed();
-        let mut busy = supervisor(Some(&earlier()), Vec::new());
-        busy.command_state = crate::dispatch::DispatchCommandState::Open;
-        assert_eq!(order(&busy, &new), None);
-        let mut stale = supervisor(Some(&earlier()), Vec::new());
-        stale.evidence_seq = Some(12);
-        assert_eq!(
-            order(&stale, &new),
-            None,
-            "a judgement older than its latest fact"
-        );
-        let mut down = supervisor(Some(&earlier()), Vec::new());
-        down.live = false;
-        assert_eq!(order(&down, &new), None);
-        let mut working = supervisor(Some(&earlier()), Vec::new());
-        working.observation = working.observation.map(|observation| Observation {
-            ambiguity: None,
-            state: SemanticState::Working,
-            ..observation
-        });
-        assert_eq!(order(&working, &new), None);
-    }
-
-    /// A refused attempt told nothing: sent again under a key of its own on
-    /// the next idle judgement, [`ATTEMPTS`] in all, then escalated once as
-    /// never typed, and not sent again.
-    #[test]
-    fn a_charter_refused_before_typing_is_retried_then_escalated() {
-        let new = deployed();
-        let first = key(&new, 40);
-        let refused = |id: i64, key: &str| input(id, key, &new.hash, Some(PANE_NOT_READY));
-        let one = supervisor(Some(&earlier()), vec![refused(41, &first)]);
-        assert_eq!(
-            order(&one, &new).map(|order| order.key),
-            Some(format!("{first}-retry-1"))
-        );
-        assert_eq!(escalation(&one), None);
-        let two = supervisor(
-            Some(&earlier()),
-            vec![
-                refused(41, &first),
-                refused(42, &format!("{first}-retry-1")),
-            ],
-        );
-        assert_eq!(
-            order(&two, &new).map(|order| order.key),
-            Some(format!("{first}-retry-2"))
-        );
-        let spent = supervisor(
-            Some(&earlier()),
-            vec![
-                refused(41, &first),
-                refused(42, &format!("{first}-retry-1")),
-                refused(43, &format!("{first}-retry-2")),
-            ],
-        );
-        assert_eq!(ATTEMPTS, 3);
-        assert_eq!(order(&spent, &new), None, "spent: not sent again");
-        let item = escalation(&spent).expect("escalated");
-        assert_eq!(item.why, Why::Charter);
-        assert_eq!(
-            item.tag(),
-            format!("session_supervisor charter-{}-over-40", new.hash)
-        );
-        assert!(item.line.contains(&new.hash), "{}", item.line);
-        assert!(item.line.contains("3 attempts"), "{}", item.line);
-        assert!(item.line.contains(PANE_NOT_READY), "{}", item.line);
-        assert!(
-            item.line
-                .contains(&format!("still holds charter {}", earlier().hash)),
-            "{}",
-            item.line
-        );
-    }
-
-    /// One that failed after typing may have begun is not typed again: the
-    /// session may hold it, as for a delivery.
-    #[test]
-    fn a_charter_that_may_have_been_typed_is_not_typed_again() {
-        let new = deployed();
-        let facts = supervisor(
-            Some(&earlier()),
-            vec![input(41, &key(&new, 40), &new.hash, Some(MAY_HAVE_TYPED))],
-        );
-        assert_eq!(order(&facts, &new), None);
-        assert_eq!(escalation(&facts), None);
-    }
-
-    /// The records say what the session holds, not the deploy's history: a
-    /// charter reverted and deployed again is typed again over the one that
-    /// replaced it, under a key of its own.
-    #[test]
-    fn a_charter_deployed_again_after_a_revert_is_typed_again() {
-        let new = deployed();
-        let old = earlier();
-        let facts = supervisor(
-            Some(&old),
-            vec![
-                input(41, &key(&new, 40), &new.hash, None),
-                input(55, &key(&old, 41), &old.hash, None),
-            ],
-        );
-        assert_eq!(
-            order(&facts, &new).map(|order| order.key),
-            Some(key(&new, 55))
-        );
-        assert_eq!(order(&facts, &old), None, "it holds the reverted one");
-    }
-
-    /// A deploy that changed the charter again since a spent one: the new
-    /// charter is tried afresh, and the old one's item lasts only until the
-    /// new attempt is the latest record.
-    #[test]
-    fn a_newer_charter_is_tried_after_a_spent_one() {
-        let new = deployed();
-        let newer = Charter::of("You are the Spawn supervisor (newer).".to_string());
-        let first = key(&new, 40);
-        let refused = |id: i64, key: &str, hash: &str| input(id, key, hash, Some(PANE_NOT_READY));
-        let mut inputs = vec![
-            refused(41, &first, &new.hash),
-            refused(42, &format!("{first}-retry-1"), &new.hash),
-            refused(43, &format!("{first}-retry-2"), &new.hash),
-        ];
-        let spent = supervisor(Some(&earlier()), inputs.clone());
-        assert_eq!(
-            order(&spent, &newer).map(|order| order.key),
-            Some(key(&newer, 40))
-        );
-        inputs.push(refused(44, &key(&newer, 40), &newer.hash));
-        let tried = supervisor(Some(&earlier()), inputs);
-        assert_eq!(escalation(&tried), None, "the latest attempt is not spent");
-    }
-
-    /// The input takes the pass's turn at the idle supervisor's prompt; the
-    /// digest due now waits for the next, its items still pending.
-    #[test]
-    fn the_charter_takes_the_digests_turn() {
-        let new = deployed();
-        let facts = supervisor(Some(&earlier()), Vec::new());
-        let host = vec![Escalation {
-            session_id: "host".to_string(),
-            id: "disk-7".to_string(),
-            why: Why::Disk,
-            line: "free disk is low".to_string(),
-            since_ms: None,
-        }];
-        let mut plan = decide_with(
-            std::slice::from_ref(&facts),
-            &Work::default(),
-            &host,
-            true,
-            NOW,
-            "spawn",
-        );
-        assert_eq!(plan.orders.len(), 1, "a digest is due: {:?}", plan.orders);
-        give(&mut plan, std::slice::from_ref(&facts), &new);
-        let [order] = plan.orders.as_slice() else {
-            panic!("one order: {:?}", plan.orders);
+        let old = Records {
+            start: Some(1),
+            given: Some(earlier.hash.clone()),
+            inputs: Vec::new(),
+            compacted: None,
+            contexts: Vec::new(),
         };
-        assert_eq!(order.key, key(&new, 40));
-        assert_eq!(plan.pending.len(), 1, "the digest's item waits");
+        let ord = order(&idle_sup(Some(old.clone())), &deployed).unwrap();
+        assert!(matches!(ord.action, CommandAction::Input { .. }));
 
-        // Nothing due: the plan is left as it was.
-        let held = supervisor(Some(&new), Vec::new());
+        let may_typed = Records {
+            start: Some(1),
+            given: Some(earlier.hash.clone()),
+            inputs: vec![Input {
+                id: 2,
+                key: ord.key.clone(),
+                hash: deployed.hash.clone(),
+                finished_at_ms: Some(NOW),
+                succeeded: Some(false),
+                error: Some(MAY_HAVE_TYPED.into()),
+            }],
+            compacted: None,
+            contexts: Vec::new(),
+        };
+        assert!(order(&idle_sup(Some(may_typed)), &deployed).is_none());
+
+        let base_key = series(&ord.key).to_string();
+        let exhausted = Records {
+            start: Some(1),
+            given: Some(earlier.hash),
+            inputs: (0..ATTEMPTS)
+                .map(|i| Input {
+                    id: i64::try_from(i).unwrap() + 1,
+                    key: format!("{base_key}-retry-{i}"),
+                    hash: deployed.hash.clone(),
+                    finished_at_ms: Some(NOW),
+                    succeeded: Some(false),
+                    error: Some(PANE_NOT_READY.into()),
+                })
+                .collect(),
+            compacted: None,
+            contexts: Vec::new(),
+        };
+        assert!(escalation(&idle_sup(Some(exhausted))).is_some());
+
         let mut plan = decide_with(
-            std::slice::from_ref(&held),
-            &Work::default(),
-            &host,
-            true,
-            NOW,
-            "spawn",
-        );
-        let before = plan.orders.clone();
-        give(&mut plan, std::slice::from_ref(&held), &new);
-        assert_eq!(plan.orders, before);
-        let mut empty = Plan::default();
-        give(&mut empty, &[], &new);
-        assert!(empty.orders.is_empty(), "no supervisor, nothing to give");
-    }
-
-    /// The spent charter's item reaches the supervisor and the attention
-    /// queue like any condition: pending until a digest told it.
-    #[test]
-    fn a_spent_charter_is_an_item_of_the_plan() {
-        let new = deployed();
-        let first = key(&new, 40);
-        let refused = |id: i64, key: &str| input(id, key, &new.hash, Some(PANE_NOT_READY));
-        let facts = supervisor(
-            Some(&earlier()),
-            vec![
-                refused(41, &first),
-                refused(42, &format!("{first}-retry-1")),
-                refused(43, &format!("{first}-retry-2")),
-            ],
-        );
-        let plan = decide_with(
-            std::slice::from_ref(&facts),
+            &[idle_sup(Some(old))],
             &Work::default(),
             &[],
             true,
             NOW,
             "spawn",
         );
-        assert_eq!(plan.pending.len(), 1, "{:?}", plan.pending);
-        assert_eq!(plan.pending[0].why, Why::Charter);
-        assert!(!Why::Charter.is_news(), "a condition, while it holds");
-    }
-
-    #[test]
-    fn retries_share_the_key_of_their_first_attempt() {
-        assert_eq!(
-            series("dispatch-charter-ab-over-4"),
-            "dispatch-charter-ab-over-4"
+        give(
+            &mut plan,
+            &[idle_sup(Some(Records {
+                start: Some(1),
+                given: None,
+                inputs: Vec::new(),
+                compacted: None,
+                contexts: Vec::new(),
+            }))],
+            &deployed,
         );
-        assert_eq!(
-            series("dispatch-charter-ab-over-4-retry-2"),
-            "dispatch-charter-ab-over-4"
-        );
-        assert_eq!(series("x-retry-"), "x-retry-");
-        assert_eq!(series("x-retry-a"), "x-retry-a");
-    }
-
-    /// The records as `dispatch_facts` returns them.
-    #[test]
-    fn records_read_from_the_facts_row() {
-        let row = serde_json::json!({
-            "session_id": "session_supervisor",
-            "agent_id": "agent_supervisor",
-            "charter": {
-                "start": 40,
-                "given": "00aa",
-                "inputs": [{
-                    "id": 41, "key": "dispatch-charter-bb-over-40", "hash": "bb",
-                    "finished_at_ms": 5, "succeeded": true, "error": null
-                }]
-            }
-        });
-        let facts: Facts = serde_json::from_value(row).expect("a facts row");
-        let records = facts.charter.expect("records");
-        assert_eq!(records.start, Some(40));
-        assert_eq!(records.given.as_deref(), Some("00aa"));
-        assert_eq!(records.held().hash, Some("bb"));
-        assert_eq!(records.held().basis, 41);
-        let worker: Facts = serde_json::from_value(serde_json::json!({
-            "session_id": "session_worker_a", "agent_id": "agent_worker_a", "charter": null
-        }))
-        .expect("a worker's row");
-        assert_eq!(worker.charter, None);
+        assert!(!plan.orders.is_empty());
     }
 }

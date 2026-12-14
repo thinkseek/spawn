@@ -1,11 +1,12 @@
 // S2C folded live-topics/stream/poll contract. This filename is also run
 // standalone by scripts/release-spawn.sh, so it stays self-contained.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
   LIVE_STRETCH, CHECKED_AT_INTERVAL_MS, pollStoreKey, nextCheckedAt, resolveSseIntervalMs, nextFreshness,
-} from "../src/storePoll.ts";
+} from "../src/framework/store.ts";
 import {
   STREAM_URL, BACKOFF_MIN_MS, BACKOFF_MAX_MS, STALE_MS, transportHealth, transportUp, backoffMs,
   streamUrl, streamHeaders, ALL_TOPICS, EVENT_NAMES, recordDomain, eventDomain, recordType, topicsOf,
@@ -83,4 +84,11 @@ test("topic/domain classification and event vocabulary", () => {
   const sig = { kind: "status" } as never;
   assert.deepEqual(topicsOf(sig), []);
   assert.ok(topicsOf({ kind: "resync" } as never).length >= ALL_TOPICS.length);
+});
+
+test("liveTopics standalone release contract has zero node_modules/react imports", () => {
+  for (const rel of ["./liveTopics.test.ts", "../src/framework/store.ts", "../src/stream.ts"]) {
+    const src = readFileSync(new URL(rel, import.meta.url), "utf8");
+    assert.doesNotMatch(src, /\bfrom\s+["'](?!node:|\.)[^"']+["']/, `${rel} must not import bare packages`);
+  }
 });

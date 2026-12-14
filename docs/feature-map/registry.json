@@ -3605,6 +3605,7 @@
         "deploy/systemd/system/spawn-session-backup-drill.timer",
         "deploy/systemd/system/spawn-session-backup.service",
         "deploy/systemd/system/spawn-session-backup.timer",
+        "deploy/test-common.sh",
         "deploy/test-controller.sh",
         "deploy/test-deploy.sh",
         "deploy/test-docker-boundary.sh",

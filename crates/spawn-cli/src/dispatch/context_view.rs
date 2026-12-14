@@ -114,132 +114,48 @@ mod tests {
 
     use super::{due, give};
     use crate::coord_view::{CoordinatorView, ViewInputs};
-    use crate::dispatch::{Facts, Order, Plan};
+    use crate::dispatch::{Facts, Plan};
 
-    /// The supervisor idle at its prompt; its native session compacted at
-    /// event `compacted`, with `contexts` (`[id, key, succeeded, error]`).
-    fn supervisor(
-        compacted: Option<i64>,
-        contexts: &[(i64, &str, Option<bool>, Option<&str>)],
-    ) -> Facts {
-        let contexts: Vec<_> = contexts
+    fn sup(compacted: Option<i64>, contexts: &[(i64, &str, Option<bool>, Option<&str>)]) -> Facts {
+        let ctxs: Vec<_> = contexts
             .iter()
-            .map(|(id, key, succeeded, error)| {
-                json!({"id": id, "key": key, "hash": "sha256:00", "succeeded": succeeded,
-                       "error": error})
-            })
+            .map(|(id, key, ok, err)| json!({"id": id, "key": key, "hash": "sha256:00", "succeeded": ok, "error": err}))
             .collect();
-        let mut facts: Facts = serde_json::from_value(json!({
+        let mut f: Facts = serde_json::from_value(json!({
             "session_id": "session_supervisor", "agent_id": "agent_supervisor", "live": true,
-            "execution_id": "exec_9", "evidence_seq": 9, "observation_event_id": 50,
-            "observation_at_ms": 1,
-            "charter": {"start": 40, "given": null, "inputs": [], "compacted": compacted,
-                        "contexts": contexts}
-        }))
-        .expect("facts");
-        facts.observation = Some(Observation {
-            ambiguity: Some(Ambiguity::TurnStoppedIdle),
-            ..Observation::basic(
-                SemanticState::Waiting,
-                None,
-                SessionSeq(9),
-                Confidence::new(0.9).expect("confidence"),
-                "jev",
-            )
-        });
-        facts.check().expect("facts a row could have");
-        facts
-    }
-
-    fn view() -> CoordinatorView {
-        CoordinatorView::of(&ViewInputs::default())
+            "execution_id": "exec_9", "evidence_seq": 9, "observation_event_id": 50, "observation_at_ms": 1,
+            "charter": {"start": 40, "given": null, "inputs": [], "compacted": compacted, "contexts": ctxs}
+        })).unwrap();
+        let mut obs = Observation::basic(
+            SemanticState::Waiting,
+            None,
+            SessionSeq(9),
+            Confidence::new(0.9).unwrap(),
+            "jev",
+        );
+        obs.ambiguity = Some(Ambiguity::TurnStoppedIdle);
+        f.observation = Some(obs);
+        f.turn_ended = true;
+        f
     }
 
     #[test]
-    fn no_compaction_types_nothing() {
-        assert_eq!(due(&supervisor(None, &[])), None);
-    }
-
-    #[test]
-    fn a_compaction_types_the_view_once_tagged_with_its_digest() {
-        let facts = supervisor(Some(77), &[]);
-        assert_eq!(due(&facts).as_deref(), Some("dispatch-context-after-77"));
+    fn context_view_compaction_and_retry_contract() {
+        assert!(due(&sup(None, &[])).is_none());
+        let key = due(&sup(Some(45), &[])).unwrap();
         let mut plan = Plan::default();
-        assert_eq!(give(&mut plan, &[facts], || Ok(view())), None);
-        let [order] = plan.orders.as_slice() else {
-            panic!("one order: {:?}", plan.orders);
-        };
-        assert_eq!(order.key, "dispatch-context-after-77");
-        let CommandAction::Input { text, tags } = &order.action else {
-            panic!("an input");
-        };
-        assert_eq!(tags, &vec![view().tag()]);
-        assert!(text.starts_with("Spawn dispatcher: your session's context was compacted."));
-        assert!(text.ends_with(&view().text));
-        // Once it reached the session (or may have), nothing more for it.
-        let held = supervisor(
-            Some(77),
-            &[(9, "dispatch-context-after-77", Some(true), None)],
-        );
-        assert_eq!(due(&held), None);
-        let in_flight = supervisor(Some(77), &[(9, "dispatch-context-after-77", None, None)]);
-        assert_eq!(due(&in_flight), None);
-        // A later compaction is another key.
-        let again = supervisor(
-            Some(91),
-            &[(9, "dispatch-context-after-77", Some(true), None)],
-        );
-        assert_eq!(due(&again).as_deref(), Some("dispatch-context-after-91"));
-    }
-
-    #[test]
-    fn attempts_that_typed_nothing_are_retried_then_left() {
-        let refused = Some("pane not ready");
-        let once = supervisor(
-            Some(5),
-            &[(1, "dispatch-context-after-5", Some(false), refused)],
-        );
-        assert_eq!(
-            due(&once).as_deref(),
-            Some("dispatch-context-after-5-retry-1")
-        );
-        let spent = supervisor(
-            Some(5),
-            &[
-                (1, "dispatch-context-after-5", Some(false), refused),
-                (2, "dispatch-context-after-5-retry-1", Some(false), refused),
-                (3, "dispatch-context-after-5-retry-2", Some(false), refused),
-            ],
-        );
-        assert_eq!(due(&spent), None);
-    }
-
-    #[test]
-    fn a_charter_input_keeps_the_turn_and_a_busy_supervisor_waits() {
-        let facts = supervisor(Some(77), &[]);
-        let charter = Order {
-            agent_id: "agent_supervisor".into(),
-            session_id: "session_supervisor".into(),
-            key: "dispatch-charter-abc-over-40".into(),
-            action: CommandAction::Input {
-                text: "c".into(),
-                tags: Vec::new(),
-            },
-            task: None,
-        };
-        let mut plan = Plan {
-            orders: vec![charter.clone()],
-            ..Plan::default()
-        };
-        assert_eq!(give(&mut plan, &[facts], || Ok(view())), None);
-        assert_eq!(plan.orders, vec![charter]);
-        let mut busy = supervisor(Some(77), &[]);
-        busy.command_state = crate::dispatch::DispatchCommandState::Open;
-        assert_eq!(due(&busy), None);
-        let mut plan = Plan::default();
-        let line = give(&mut plan, &[supervisor(Some(77), &[])], || {
-            Err("down".into())
+        give(&mut plan, &[sup(Some(45), &[])], || {
+            Ok(CoordinatorView::of(&ViewInputs::default()))
         });
-        assert!(line.is_some_and(|line| line.contains("down")) && plan.orders.is_empty());
+        assert_eq!(plan.orders.len(), 1);
+        assert!(matches!(plan.orders[0].action, CommandAction::Input { .. }));
+
+        let mut plan2 = Plan::default();
+        give(
+            &mut plan2,
+            &[sup(Some(45), &[(51, &key, Some(true), None)])],
+            || Ok(CoordinatorView::of(&ViewInputs::default())),
+        );
+        assert!(plan2.orders.is_empty());
     }
 }

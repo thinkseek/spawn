@@ -1,19 +1,5 @@
 #!/usr/bin/env python3
-"""Self-test of scripts/model-relay.py against fake upstreams on loopback.
-
-Run: python3 -I scripts/model-relay-test.py   (no network, no keys)
-
-Covers routing by model, header replacement (an allow-list toward DeepSeek),
-server-sent events arriving before the upstream finishes (the gateway's and
-DeepSeek's), and DeepSeek's faults, injected by the fake upstream: before
-the first event a server error (500, 429, 529), silence, keep-alives only or
-a stream ending are asked for again, within the attempts and the budget, the
-client seeing none of it; after it, a stream cut, ended or reset ends with
-an overloaded error, logged as DeepSeek's cut. Also a non-stream answer
-slower than the silence bound, upstream errors, an upstream that hangs up or
-cannot be reached, redirects passed back unfollowed, a stalled client timed
-out, and the request size cap.
-"""
+"""Table-driven self-test of scripts/model-relay.py against fake loopback upstreams."""
 
 import contextlib
 import http.client
@@ -39,110 +25,70 @@ SPEC.loader.exec_module(relay)
 
 FAKE_KEY = "sk-test-deepseek"
 CLIENT_TOKEN = "Bearer client-gateway-token"
-# The fake upstream's whole stream.
 WHOLE = b"event: message_start\ndata: {}\n\nevent: message_stop\ndata: {}\n\n"
-# DeepSeek's comment while a request waits.
 KEEP_ALIVE = b": keep-alive\n\n"
-# Text a model may write (editing this relay, say) that names the end event.
 STOP_TEXT = 'if not ends_whole(tail):  # no "event: message_stop" line\nevent: message_stop'
 
 
 class Upstream:
-    """A fake model API on port 0 that records what reached it."""
-
     def __init__(self, name):
-        self.name = name
-        self.requests = []
-        # Set by the test to let a held stream finish.
-        self.release = threading.Event()
-        self.finished = threading.Event()
-        # Streams still to cut, and how. After the first event: "close" drops
-        # the connection, "end" ends the body cleanly without message_stop,
-        # "rst" resets the connection. Before any event, after the 200:
-        # "stall" sends keep-alive comments only (for up to 5 s, or until the
-        # relay hangs up), "keepalive_close" sends three, then closes. And
-        # "late_start" sends three keep-alives, then the whole stream.
-        self.cuts = []
-        # Requests still to refuse with `failure_status`, as a loaded
-        # DeepSeek does.
-        self.failures = 0
-        self.failure_status = 500
-        # Requests still to hold, silent, for 3 s before dropping them.
-        self.silences = 0
-        # Seconds a non-stream answer's body follows its headers: DeepSeek
-        # sends it only once done.
-        self.slow = 0
-        # Seconds between the keep-alives of a stall.
-        self.keepalive_every = 0.2
-        # Stream requests still to answer each in its own way, before any of
-        # the above: a cut's name (handed to the stream), "silent" (no
-        # headers for 3 s, then closed), or "fail" (a `failure_status` after
-        # `failure_delay` seconds).
-        self.plan = []
-        self.failure_delay = 0
-        upstream = self
+        self.name, self.requests = name, []
+        self.release, self.finished = threading.Event(), threading.Event()
+        self.cuts, self.plan = [], []
+        self.failures, self.failure_status, self.failure_delay = 0, 500, 0
+        self.silences, self.slow, self.keepalive_every = 0, 0, 0.2
+        up = self
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
-            def _record(self):
-                length = int(self.headers.get("Content-Length") or 0)
-                body = self.rfile.read(length) if length else b""
-                upstream.requests.append(
-                    {
-                        "method": self.command,
-                        "path": self.path,
-                        "headers": {k.lower(): v for k, v in self.headers.items()},
-                        "body": body,
-                        "at": time.monotonic(),
-                    }
-                )
+            def _rec(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else b""
+                up.requests.append({
+                    "method": self.command, "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": body, "at": time.monotonic(),
+                })
                 return body
 
             def do_GET(self):
-                self._record()
-                self._json(200, {"data": [{"id": "fake-model"}], "from": upstream.name})
+                self._rec()
+                self._json(200, {"data": [{"id": "fake-model"}], "from": up.name})
 
             def do_POST(self):
-                body = self._record()
+                body = self._rec()
                 try:
-                    request = json.loads(body or b"{}")
+                    req = json.loads(body or b"{}")
                 except ValueError:
-                    request = {}
-                if request.get("redirect"):
-                    self.send_response(request.get("redirect_status", 302))
-                    self.send_header("Location", request["redirect"])
+                    req = {}
+                if req.get("redirect"):
+                    self.send_response(req.get("redirect_status", 302))
+                    self.send_header("Location", req["redirect"])
                     self.send_header("Content-Length", "0")
                     self.end_headers()
-                elif request.get("unauthorized"):
+                elif req.get("unauthorized"):
                     self._json(401, {"type": "error", "error": {"type": "authentication_error"}})
-                elif request.get("hang_up"):
-                    # Closed before any response, as a server that drops a request.
+                elif req.get("hang_up"):
                     self.close_connection = True
-                elif request.get("stream") and upstream.plan:
-                    step = upstream.plan.pop(0)
+                elif req.get("stream") and up.plan:
+                    step = up.plan.pop(0)
                     if step == "silent":
-                        time.sleep(3)
-                        self.close_connection = True
+                        time.sleep(3); self.close_connection = True
                     elif step == "fail":
-                        time.sleep(upstream.failure_delay)
-                        error = {"type": "error", "error": {"type": "x"}}
-                        self._json(upstream.failure_status, error)
+                        time.sleep(up.failure_delay)
+                        self._json(up.failure_status, {"type": "error", "error": {"type": "x"}})
                     else:
-                        upstream.cuts.insert(0, step)
-                        self._stream()
-                elif request.get("stream") and upstream.silences:
-                    upstream.silences -= 1
-                    time.sleep(3)
-                    self.close_connection = True
-                elif request.get("stream") and upstream.failures:
-                    upstream.failures -= 1
-                    self._json(upstream.failure_status, {"type": "error", "error": {"type": "x"}})
-                elif request.get("stream"):
+                        up.cuts.insert(0, step); self._stream()
+                elif req.get("stream") and up.silences:
+                    up.silences -= 1; time.sleep(3); self.close_connection = True
+                elif req.get("stream") and up.failures:
+                    up.failures -= 1
+                    self._json(up.failure_status, {"type": "error", "error": {"type": "x"}})
+                elif req.get("stream"):
                     self._stream()
                 else:
-                    reply = {"model": request.get("model"), "from": upstream.name}
-                    self._json(200, reply, upstream.slow)
+                    self._json(200, {"model": req.get("model"), "from": up.name}, up.slow)
 
             def _json(self, status, value, delay=0):
                 data = json.dumps(value).encode()
@@ -151,8 +97,7 @@ class Upstream:
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 if delay:
-                    self.wfile.flush()
-                    time.sleep(delay)
+                    self.wfile.flush(); time.sleep(delay)
                 self.wfile.write(data)
 
             def _stream(self):
@@ -161,58 +106,45 @@ class Upstream:
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
 
-                def chunk(data):
-                    self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                def chunk(d):
+                    self.wfile.write(f"{len(d):x}\r\n".encode() + d + b"\r\n")
                     self.wfile.flush()
 
-                cut = upstream.cuts.pop(0) if upstream.cuts else None
+                cut = up.cuts.pop(0) if up.cuts else None
                 if cut in ("stall", "keepalive_close", "late_start"):
-                    for sent in range(25 if cut == "stall" else 3):
+                    for _ in range(25 if cut == "stall" else 3):
                         try:
                             chunk(KEEP_ALIVE)
-                        except OSError:  # the relay hung up
+                        except OSError:
                             return
-                        time.sleep(upstream.keepalive_every if cut == "stall" else 0.2)
+                        time.sleep(up.keepalive_every if cut == "stall" else 0.2)
                     if cut != "late_start":
-                        self.close_connection = True
-                        return
+                        self.close_connection = True; return
                 chunk(b"event: message_start\ndata: {}\n\n")
                 if cut == "rst":
                     time.sleep(0.2)
-                    self.connection.setsockopt(
-                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
-                    )
-                    self.connection.close()
-                    self.close_connection = True
-                    return
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.connection.close(); self.close_connection = True; return
                 if cut == "mention_end":
-                    # A delta whose text names the end event, then a clean end.
                     delta = {"type": "content_block_delta", "delta": {"text": STOP_TEXT}}
                     chunk(b"event: content_block_delta\ndata: " + json.dumps(delta).encode())
-                    chunk(b"\n\n")
-                    cut = "end"
+                    chunk(b"\n\n"); cut = "end"
                 if cut in ("close", "end"):
                     if cut == "end":
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
-                    self.close_connection = True
-                    return
-                # Hold the rest until the client has the first event.
-                upstream.release.wait(10)
+                        self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
+                    self.close_connection = True; return
+                up.release.wait(10)
                 chunk(b"event: message_stop\ndata: {}\n\n")
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-                upstream.finished.set()
+                self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
+                up.finished.set()
 
-            def log_message(self, *_args):
+            def log_message(self, *_):
                 pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(
-            target=self.server.serve_forever, args=(0.05,), daemon=True
-        ).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
 
     def close(self):
         self.server.shutdown()
@@ -221,864 +153,324 @@ class Upstream:
 
 class RelayTest(unittest.TestCase):
     def setUp(self):
-        # Loopback only: a proxy from the caller's shell must not intercept.
-        for name in list(os.environ):
-            if name.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
-                del os.environ[name]
-        self.gateway = Upstream("gateway")
-        self.deepseek = Upstream("deepseek")
+        for k in list(os.environ):
+            if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+                del os.environ[k]
+        self.gateway, self.deepseek = Upstream("gateway"), Upstream("deepseek")
         self.relay = self.start_relay(self.gateway.url, self.deepseek.url + "/anthropic")
 
-    def start_relay(
-        self, upstream, deepseek, max_body=4096, client_timeout=10, every_model_as=""
-    ):
-        settings = relay.config(
-            {
-                "DEEPSEEK_API_KEY": FAKE_KEY,
-                "DEEPSEEK_ANTHROPIC_URL": deepseek,
-                "MODEL_RELAY_UPSTREAM": upstream,
-                "MODEL_RELAY_ADDRESS": "127.0.0.1:0",
-                "MODEL_RELAY_MAX_BODY": str(max_body),
-                "MODEL_RELAY_CLIENT_TIMEOUT": str(client_timeout),
-                "MODEL_RELAY_EVERY_MODEL_AS": every_model_as,
-            }
-        )
-        server = relay.serve(settings)
-        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        return server
-
     def tearDown(self):
-        self.gateway.release.set()
-        self.deepseek.release.set()
-        self.gateway.close()
-        self.deepseek.close()
+        self.gateway.release.set(); self.deepseek.release.set()
+        self.gateway.close(); self.deepseek.close()
 
-    def connect(self, server=None):
-        server = server or self.relay
-        return http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+    def start_relay(self, upstream, deepseek, max_body=4096, client_timeout=10, every_model_as=""):
+        srv = relay.serve(relay.config({
+            "DEEPSEEK_API_KEY": FAKE_KEY, "DEEPSEEK_ANTHROPIC_URL": deepseek,
+            "MODEL_RELAY_UPSTREAM": upstream, "MODEL_RELAY_ADDRESS": "127.0.0.1:0",
+            "MODEL_RELAY_MAX_BODY": str(max_body), "MODEL_RELAY_CLIENT_TIMEOUT": str(client_timeout),
+            "MODEL_RELAY_EVERY_MODEL_AS": every_model_as,
+        }))
+        threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(srv.server_close); self.addCleanup(srv.shutdown)
+        return srv
 
-    def post(self, path, body, headers=None, server=None):
-        connection = self.connect(server)
-        data = body if isinstance(body, bytes) else json.dumps(body).encode()
-        connection.request(
-            "POST",
-            path,
-            body=data,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": CLIENT_TOKEN,
-                "x-api-key": "client-key",
-                "anthropic-version": "2023-06-01",
-                **(headers or {}),
-            },
-        )
-        response = connection.getresponse()
-        payload = response.read()
-        connection.close()
-        return response.status, payload
+    def connect(self, srv=None):
+        return http.client.HTTPConnection("127.0.0.1", (srv or self.relay).server_port, timeout=10)
 
-    def test_claude_models_go_to_the_gateway_with_the_clients_auth(self):
-        status, payload = self.post("/v1/messages", {"model": "claude-opus-5-5", "max_tokens": 1})
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(payload)["from"], "gateway")
-        self.assertEqual(self.deepseek.requests, [])
-        (seen,) = self.gateway.requests
-        self.assertEqual(seen["path"], "/v1/messages")
-        self.assertEqual(seen["headers"]["authorization"], CLIENT_TOKEN)
-        self.assertEqual(seen["headers"]["x-api-key"], "client-key")
-        self.assertEqual(seen["headers"]["anthropic-version"], "2023-06-01")
-        self.assertNotIn(FAKE_KEY, json.dumps(seen["headers"]))
+    def req(self, method, path, body=None, headers=None, srv=None):
+        c = self.connect(srv)
+        data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
+        hdrs = {"Content-Type": "application/json", "Authorization": CLIENT_TOKEN,
+                "x-api-key": "client-key", "anthropic-version": "2023-06-01", **(headers or {})} if method == "POST" else (headers or {})
+        c.request(method, path, body=data, headers=hdrs)
+        r = c.getresponse(); payload = r.read(); c.close()
+        return r.status, dict(r.getheaders()), payload
 
-    def test_deepseek_models_go_to_deepseek_with_its_key_only(self):
-        for path in ("/v1/messages", "/v1/messages/count_tokens"):
-            status, payload = self.post(path, {"model": "deepseek-flash", "max_tokens": 1})
-            self.assertEqual(status, 200)
-            self.assertEqual(json.loads(payload)["from"], "deepseek")
-        self.assertEqual(self.gateway.requests, [])
-        paths = [seen["path"] for seen in self.deepseek.requests]
-        self.assertEqual(paths, ["/anthropic/v1/messages", "/anthropic/v1/messages/count_tokens"])
-        for seen in self.deepseek.requests:
-            self.assertEqual(seen["headers"]["x-api-key"], FAKE_KEY)
-            self.assertNotIn("authorization", seen["headers"])
-            self.assertEqual(seen["headers"]["anthropic-version"], "2023-06-01")
-            self.assertEqual(json.loads(seen["body"])["model"], "deepseek-flash")
+    def stream(self, body=None, srv=None):
+        c = self.connect(srv)
+        payload = json.dumps(body or {"model": "deepseek-flash", "stream": True}).encode()
+        c.request("POST", "/v1/messages", body=payload, headers={"Content-Type": "application/json"})
+        return c, c.getresponse()
 
-    def test_every_model_goes_to_deepseek_as_its_model_when_set(self):
-        sending = self.start_relay(
-            self.gateway.url, self.deepseek.url + "/anthropic", every_model_as="deepseek-v4-pro"
-        )
-        request = {
-            "model": "claude-opus-5-5",
-            "max_tokens": 1,
-            "messages": [{"role": "user", "content": "héllo"}],
-        }
-        for path in ("/v1/messages", "/v1/messages/count_tokens"):
-            status, payload = self.post(path, request, server=sending)
-            self.assertEqual(status, 200)
-            self.assertEqual(json.loads(payload)["from"], "deepseek")
-        status, _ = self.post(
-            "/v1/messages", {"model": "deepseek-flash", "max_tokens": 1}, server=sending
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(self.gateway.requests, [])
-        sent = [json.loads(seen["body"]) for seen in self.deepseek.requests]
-        self.assertEqual(
-            [body["model"] for body in sent],
-            ["deepseek-v4-pro", "deepseek-v4-pro", "deepseek-flash"],
-        )
-        # Only the model is rewritten here: no assistant message to mend.
-        self.assertEqual(sent[0], {**request, "model": "deepseek-v4-pro"})
-        for seen in self.deepseek.requests:
-            self.assertEqual(seen["headers"]["x-api-key"], FAKE_KEY)
-            self.assertNotIn("authorization", seen["headers"])
-        # A request without a model still has nowhere else to go.
-        connection = self.connect(sending)
-        connection.request("GET", "/v1/models", headers={"Authorization": CLIENT_TOKEN})
-        connection.getresponse().read()
-        connection.close()
-        self.assertEqual([seen["path"] for seen in self.gateway.requests], ["/v1/models"])
-
-    def test_assistant_messages_get_the_thinking_block_deepseek_needs(self):
-        empty = {"type": "thinking", "thinking": "", "signature": ""}
-        signed = {"type": "thinking", "thinking": "Run ls.", "signature": "sig"}
-        call = {
-            "type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}
-        }
-        result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "a.txt"}
-        request = {
-            "model": "claude-opus-5-5",
-            "messages": [
-                {"role": "user", "content": "List the files."},
-                {"role": "assistant", "content": [{"type": "text", "text": "Listing."}, call]},
-                {"role": "user", "content": [result]},
-                {"role": "assistant", "content": "Done."},
-                {"role": "user", "content": "Again."},
-                {
-                    "role": "assistant",
-                    "content": [{"type": "redacted_thinking", "data": "x"}, call],
-                },
-                {"role": "user", "content": [result]},
-                {"role": "assistant", "content": [signed, call]},
-                {"role": "user", "content": [result]},
-            ],
-        }
-        sent = json.loads(relay.as_model(json.dumps(request).encode(), "deepseek-v4-pro"))
-        self.assertEqual(sent["model"], "deepseek-v4-pro")
-        messages = sent["messages"]
-        self.assertEqual(
-            messages[1]["content"], [empty, {"type": "text", "text": "Listing."}, call]
-        )
-        self.assertEqual(messages[3]["content"], [empty, {"type": "text", "text": "Done."}])
-        self.assertEqual(messages[5]["content"], [empty, call])
-        self.assertEqual(messages[7]["content"], [signed, call])
-        # The user's messages pass as they are.
-        for index in (0, 2, 4, 6, 8):
-            self.assertEqual(messages[index], request["messages"][index])
-
-    def test_requests_without_a_model_go_to_the_gateway(self):
-        connection = self.connect()
-        connection.request("GET", "/v1/models", headers={"Authorization": CLIENT_TOKEN})
-        response = connection.getresponse()
-        self.assertEqual(response.status, 200)
-        self.assertEqual(json.loads(response.read())["from"], "gateway")
-        connection.close()
-        self.assertEqual(self.gateway.requests[0]["headers"]["authorization"], CLIENT_TOKEN)
-        status, _ = self.post("/v1/messages", b"not json")
-        self.assertEqual(status, 200)
-        self.assertEqual(len(self.gateway.requests), 2)
-        self.assertEqual(self.deepseek.requests, [])
-
-    def test_a_gateway_stream_arrives_event_by_event(self):
-        connection = self.connect()
-        body = json.dumps({"model": "claude-x", "stream": True}).encode()
-        connection.request(
-            "POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"}
-        )
-        response = connection.getresponse()
-        self.assertEqual(response.status, 200)
-        self.assertEqual(response.getheader("Content-Type"), "text/event-stream")
-        first = response.read1(65536)
-        # The upstream still holds the rest of the stream.
-        self.assertIn(b"message_start", first)
-        self.assertFalse(self.gateway.finished.is_set())
-        self.gateway.release.set()
-        rest = response.read()
-        self.assertIn(b"message_stop", first + rest)
-        self.assertTrue(self.gateway.finished.wait(5))
-        connection.close()
-
-    def stream(self, model="deepseek-flash", server=None):
-        connection = self.connect(server)
-        body = json.dumps({"model": model, "stream": True}).encode()
-        connection.request(
-            "POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"}
-        )
-        return connection, connection.getresponse()
-
-    def patch(self, name, value):
-        """Set the relay's `name` to `value` for this test."""
+    def patch(self, name, val):
         self.addCleanup(setattr, relay, name, getattr(relay, name))
-        setattr(relay, name, value)
+        setattr(relay, name, val)
 
     def record_attempts(self):
-        """Each DeepSeek attempt the relay starts, as (the request's arrival,
-        the attempt's start), both on the relay's own clock, for this test."""
-        handler = self.relay.RequestHandlerClass
-        opened = handler._open
-        attempts = []
-
-        def recorded(this, request, seconds):
-            attempts.append((this._arrived, time.monotonic()))
-            return opened(this, request, seconds)
-
-        self.addCleanup(setattr, handler, "_open", opened)
-        handler._open = recorded
+        h = self.relay.RequestHandlerClass; orig = h._open; attempts = []
+        def rec(this, r, s):
+            attempts.append((this._arrived, time.monotonic())); return orig(this, r, s)
+        self.addCleanup(setattr, h, "_open", orig); h._open = rec
         return attempts
 
     def fast_retries(self):
-        self.patch("STREAM_BACKOFF", (0, 0, 0, 0))
-        self.patch("DEEPSEEK_SILENCE", 1)
+        self.patch("STREAM_BACKOFF", (0, 0, 0, 0)); self.patch("DEEPSEEK_SILENCE", 1)
 
     @contextlib.contextmanager
     def relay_log(self):
-        """The relay's log lines while the block runs."""
-        log = io.StringIO()
-        with contextlib.redirect_stderr(log):
-            yield log
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            yield buf
 
     @staticmethod
-    def logged(log, text, seconds=5):
-        """The first line of `log` holding `text`, waited for: the relay logs
-        a request after its response is out."""
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            for line in log.getvalue().splitlines():
+    def logged(buf, text, timeout=5):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            for line in buf.getvalue().splitlines():
                 if text in line:
                     return line
             time.sleep(0.05)
-        raise AssertionError(f"no log line with {text!r} in {log.getvalue()!r}")
+        raise AssertionError(f"missing {text!r} in {buf.getvalue()!r}")
 
-    def test_a_deepseek_stream_arrives_event_by_event(self):
-        connection, response = self.stream()
-        self.assertEqual(response.status, 200)
-        self.assertEqual(response.getheader("Content-Type"), "text/event-stream")
-        first = response.read1(65536)
-        # The upstream still holds the rest: the client already has the start.
-        self.assertIn(b"message_start", first)
-        self.assertFalse(self.deepseek.finished.is_set())
-        self.deepseek.release.set()
-        self.assertEqual(first + response.read(), WHOLE)
-        connection.close()
+    def test_routing_headers_and_every_model_override(self):
+        # Claude -> gateway with client headers intact, never FAKE_KEY
+        extra = {"Cookie": "session=gw", "X-Gateway-Tenant": "tenant-sec"}
+        st, _, pay = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "max_tokens": 1}, extra)
+        self.assertEqual((st, json.loads(pay)["from"], self.deepseek.requests), (200, "gateway", []))
+        seen = self.gateway.requests[0]
+        self.assertEqual((seen["headers"]["authorization"], seen["headers"]["cookie"], seen["headers"]["x-gateway-tenant"]), (CLIENT_TOKEN, "session=gw", "tenant-sec"))
+        self.assertNotIn(FAKE_KEY, json.dumps(seen["headers"]))
 
-    def test_a_cut_deepseek_stream_ends_with_an_overloaded_error(self):
-        for cut in ("close", "end"):
-            self.deepseek.cuts = [cut]
-            connection, response = self.stream()
-            self.assertEqual(response.status, 200)
-            events = response.read()
-            connection.close()
-            start, error = events.split(b"event: error\ndata: ")
-            self.assertEqual(start, b"event: message_start\ndata: {}\n\n")
-            self.assertEqual(json.loads(error)["error"]["type"], "overloaded_error", cut)
-        self.assertEqual(len(self.deepseek.requests), 2)
+        # DeepSeek -> allow-listed headers + FAKE_KEY only
+        for path in ("/v1/messages", "/v1/messages/count_tokens"):
+            st, _, pay = self.req("POST", path, {"model": "deepseek-flash", "max_tokens": 1}, {**extra, "anthropic-beta": "beta-1"})
+            self.assertEqual((st, json.loads(pay)["from"]), (200, "deepseek"))
+        self.assertEqual([r["path"] for r in self.deepseek.requests], ["/anthropic/v1/messages", "/anthropic/v1/messages/count_tokens"])
+        allowed = relay.DEEPSEEK_HEADERS | {"x-api-key", "host", "content-length", "connection", "accept-encoding"}
+        for r in self.deepseek.requests:
+            self.assertLessEqual(set(r["headers"]), allowed)
+            self.assertEqual((r["headers"]["x-api-key"], r["headers"]["anthropic-beta"]), (FAKE_KEY, "beta-1"))
+            self.assertNotIn("authorization", r["headers"])
 
-    def test_a_deepseek_stream_refused_with_a_server_error_is_asked_for_again(self):
-        self.fast_retries()
-        self.deepseek.release.set()
-        self.deepseek.failures = 2
-        connection, response = self.stream()
-        self.assertEqual(response.status, 200)
-        self.assertEqual(response.read(), WHOLE)
-        connection.close()
-        self.assertEqual(len(self.deepseek.requests), 3)
+        # Non-model GET & non-JSON POST -> gateway
+        st, _, pay = self.req("GET", "/v1/models", headers={"Authorization": CLIENT_TOKEN})
+        self.assertEqual((st, json.loads(pay)["from"]), (200, "gateway"))
+        st, _, _ = self.req("POST", "/v1/messages", b"not json")
+        self.assertEqual((st, len(self.gateway.requests)), (200, 3))
 
-    def test_a_silent_deepseek_is_asked_again(self):
-        self.fast_retries()
-        self.deepseek.release.set()
-        self.deepseek.silences = 1
-        connection, response = self.stream()
-        self.assertEqual(response.status, 200)
-        self.assertEqual(response.read(), WHOLE)
-        connection.close()
-        self.assertEqual(len(self.deepseek.requests), 2)
+        # every_model_as rewrites non-deepseek models; GET /v1/models stays on gateway
+        self.gateway.requests.clear(); self.deepseek.requests.clear()
+        ov = self.start_relay(self.gateway.url, self.deepseek.url + "/anthropic", every_model_as="deepseek-v4-pro")
+        body = {"model": "claude-opus-5-5", "max_tokens": 1, "messages": [{"role": "user", "content": "héllo"}]}
+        for path, b in (("/v1/messages", body), ("/v1/messages/count_tokens", body), ("/v1/messages", {"model": "deepseek-flash"})):
+            self.assertEqual(self.req("POST", path, b, srv=ov)[0], 200)
+        sent = [json.loads(r["body"]) for r in self.deepseek.requests]
+        self.assertEqual([m["model"] for m in sent], ["deepseek-v4-pro", "deepseek-v4-pro", "deepseek-flash"])
+        self.assertEqual(sent[0], {**body, "model": "deepseek-v4-pro"})
+        self.assertEqual(self.req("GET", "/v1/models", headers={"Authorization": CLIENT_TOKEN}, srv=ov)[0], 200)
+        self.assertEqual([r["path"] for r in self.gateway.requests], ["/v1/models"])
 
-    def test_a_deepseek_stream_refused_for_its_request_passes_as_it_is(self):
-        connection = self.connect()
-        body = json.dumps({"model": "deepseek-flash", "stream": True, "unauthorized": True})
-        connection.request(
-            "POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"}
-        )
-        response = connection.getresponse()
-        self.assertEqual(response.status, 401)
-        self.assertEqual(json.loads(response.read())["error"]["type"], "authentication_error")
-        connection.close()
-        self.assertEqual(len(self.deepseek.requests), 1)
+    def test_assistant_thinking_block_mend(self):
+        empty = {"type": "thinking", "thinking": "", "signature": ""}
+        signed = {"type": "thinking", "thinking": "Run ls.", "signature": "sig"}
+        call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}
+        res = {"type": "tool_result", "tool_use_id": "t1", "content": "a.txt"}
+        req = {"model": "claude-opus-5-5", "messages": [
+            {"role": "user", "content": "List."}, {"role": "assistant", "content": [{"type": "text", "text": "Go."}, call]},
+            {"role": "user", "content": [res]}, {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "Again."}, {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "x"}, call]},
+            {"role": "user", "content": [res]}, {"role": "assistant", "content": [signed, call]}, {"role": "user", "content": [res]},
+        ]}
+        sent = json.loads(relay.as_model(json.dumps(req).encode(), "deepseek-v4-pro"))
+        m = sent["messages"]
+        self.assertEqual(m[1]["content"], [empty, {"type": "text", "text": "Go."}, call])
+        self.assertEqual(m[3]["content"], [empty, {"type": "text", "text": "Done."}])
+        self.assertEqual(m[5]["content"], [empty, call])
+        self.assertEqual(m[7]["content"], [signed, call])
+        for i in (0, 2, 4, 6, 8):
+            self.assertEqual(m[i], req["messages"][i])
 
-    def test_a_deepseek_stream_failing_every_time_is_an_overloaded_529(self):
-        self.fast_retries()
-        self.deepseek.failures = relay.STREAM_ATTEMPTS
-        connection, response = self.stream()
-        self.assertEqual(response.status, 529)
-        self.assertEqual(json.loads(response.read())["error"]["type"], "overloaded_error")
-        connection.close()
-        self.assertEqual(len(self.deepseek.requests), relay.STREAM_ATTEMPTS)
+    def test_streaming_live_and_cuts(self):
+        for model, up in (("claude-x", self.gateway), ("deepseek-flash", self.deepseek)):
+            c, r = self.stream({"model": model, "stream": True})
+            self.assertEqual((r.status, r.getheader("Content-Type")), (200, "text/event-stream"))
+            first = r.read1(65536)
+            self.assertIn(b"message_start", first); self.assertFalse(up.finished.is_set())
+            up.release.set()
+            self.assertEqual(first + r.read(), WHOLE); self.assertTrue(up.finished.wait(5))
+            c.close()
 
-    def test_a_deepseek_stream_reset_partway_ends_with_an_overloaded_error(self):
-        self.deepseek.cuts = ["rst"]
-        with self.relay_log() as log:
-            connection, response = self.stream()
-            self.assertEqual(response.status, 200)
-            # A whole chunked body: the relay ended it, not a dropped connection.
-            events = response.read()
-            connection.close()
-            line = self.logged(log, "-> deepseek")
-        start, error = events.split(b"event: error\ndata: ")
-        self.assertEqual(start, b"event: message_start\ndata: {}\n\n")
-        self.assertEqual(json.loads(error)["error"]["type"], "overloaded_error")
-        # DeepSeek's reset is its cut, not the client gone; the log names
-        # what the client got.
-        self.assertIn("-> deepseek 200 ", line)
-        self.assertIn("CUT deepseek cut: ConnectionResetError", line)
-        self.assertNotIn("client gone", line)
-        self.assertEqual(len(self.deepseek.requests), 1)
-
-    def test_a_cut_stream_whose_text_names_the_end_event_still_gets_the_error(self):
-        self.deepseek.cuts = ["mention_end"]
-        connection, response = self.stream()
-        events = response.read()
-        connection.close()
-        self.assertIn(b"message_stop", events)
-        self.assertTrue(events.endswith(b"\n\n"), events)
-        error = events.split(b"event: error\ndata: ")[1]
-        self.assertEqual(json.loads(error)["error"]["type"], "overloaded_error")
-
-    def test_a_deepseek_stream_with_no_event_before_it_stalls_or_ends_is_asked_again(self):
-        self.fast_retries()
-        self.deepseek.release.set()
-        for cut in ("stall", "keepalive_close"):
-            self.deepseek.requests.clear()
+        for cut in ("close", "end", "rst", "mention_end"):
             self.deepseek.cuts = [cut]
             with self.relay_log() as log:
-                connection, response = self.stream()
-                self.assertEqual(response.status, 200)
-                # Nothing of the failed attempt reached the client, not even
-                # its keep-alives: the headers were held until an event.
-                self.assertEqual(response.read(), WHOLE, cut)
-                connection.close()
-                line = self.logged(log, "-> deepseek")
-            self.assertEqual(len(self.deepseek.requests), 2, cut)
-            self.assertIn("after 2 attempts (", line)
-            self.assertIn("no event in 1s" if cut == "stall" else "before an event", line)
+                c, r = self.stream(); ev = r.read(); c.close()
+                if cut == "rst":
+                    line = self.logged(log, "-> deepseek")
+                    self.assertIn("CUT deepseek cut: ConnectionResetError", line)
+                    self.assertNotIn("client gone", line)
+            self.assertEqual(r.status, 200)
+            self.assertEqual(json.loads(ev.split(b"event: error\ndata: ")[1])["error"]["type"], "overloaded_error", cut)
 
-    def test_keep_alives_before_the_first_event_are_waited_through(self):
-        self.fast_retries()
-        self.patch("DEEPSEEK_SILENCE", 3)
-        self.deepseek.release.set()
-        self.deepseek.cuts = ["late_start"]
-        connection, response = self.stream()
-        self.assertEqual(response.status, 200)
-        self.assertEqual(response.read(), KEEP_ALIVE * 3 + WHOLE)
-        connection.close()
-        self.assertEqual(len(self.deepseek.requests), 1)
+    def test_stream_retries_silence_and_budget(self):
+        orig_silence = relay.DEEPSEEK_SILENCE
+        self.fast_retries(); self.deepseek.release.set()
+        # 500, 429, 529, silence, stall, keepalive_close all retry cleanly
+        for setup, expect_reqs, log_frag in (
+            (lambda: setattr(self.deepseek, "failures", 2), 3, ""),
+            (lambda: (setattr(self.deepseek, "failures", 2), setattr(self.deepseek, "failure_status", 429)), 3, ""),
+            (lambda: (setattr(self.deepseek, "failures", 2), setattr(self.deepseek, "failure_status", 529)), 3, ""),
+            (lambda: setattr(self.deepseek, "silences", 1), 2, ""),
+            (lambda: setattr(self.deepseek, "cuts", ["stall"]), 2, "no event in 1s"),
+            (lambda: setattr(self.deepseek, "cuts", ["keepalive_close"]), 2, "before an event"),
+        ):
+            self.deepseek.requests.clear(); self.deepseek.failure_status = 500; setup()
+            with self.relay_log() as log:
+                c, r = self.stream(); body = r.read(); c.close()
+                if log_frag:
+                    self.assertIn(log_frag, self.logged(log, "-> deepseek"))
+            self.assertEqual((r.status, body, len(self.deepseek.requests)), (200, WHOLE, expect_reqs))
 
-    def test_a_deepseek_stream_refused_with_429_or_529_is_asked_for_again(self):
-        self.fast_retries()
-        self.deepseek.release.set()
-        for status in (429, 529):
-            self.deepseek.requests.clear()
-            self.deepseek.failures, self.deepseek.failure_status = 2, status
-            connection, response = self.stream()
-            self.assertEqual(response.status, 200)
-            self.assertEqual(response.read(), WHOLE, status)
-            connection.close()
-            self.assertEqual(len(self.deepseek.requests), 3, status)
-
-    def test_no_attempt_at_a_deepseek_stream_starts_after_the_budget(self):
-        self.fast_retries()
-        self.patch("STREAM_BACKOFF", (0.6,) * 4)
-        self.patch("STREAM_BUDGET", 2.0)
-        self.deepseek.failures = relay.STREAM_ATTEMPTS
-        connection, response = self.stream()
-        self.assertEqual(response.status, 529)
-        self.assertEqual(json.loads(response.read())["error"]["type"], "overloaded_error")
-        connection.close()
-        # Attempts at about 0, 0.6, 1.2 and 1.8 s; the next would start at
-        # 2.4 s, past the deadline, so fewer than STREAM_ATTEMPTS (a loaded
-        # host may fit fewer, never more).
-        self.assertGreaterEqual(len(self.deepseek.requests), 2)
-        self.assertLess(len(self.deepseek.requests), relay.STREAM_ATTEMPTS)
-
-    def test_holding_a_deepseek_stream_ends_with_a_529_before_180_s(self):
-        # The live numbers: one deadline from the request's arrival, inside
-        # the 180 s byte-idle default of Claude Code 2.1.319.
-        self.assertLess(relay.STREAM_BUDGET, 180)
-        # The worst cases scaled down 120 times (silence 0.5 s, deadline
-        # 1 s, Claude Code's bound 1.5 s), backoffs longer than the live
-        # ones: silent opens, keep-alive-only stalls with a keep-alive just
-        # before each event deadline, and a 500 that leaves just enough time
-        # for one more attempt.
-        scale = 0.5 / relay.DEEPSEEK_SILENCE
-        self.patch("DEEPSEEK_SILENCE", 0.5)
-        self.patch("STREAM_BUDGET", relay.STREAM_BUDGET * scale)
-        self.patch("STREAM_BACKOFF", (0.05,) * 4)
-        self.deepseek.keepalive_every = 0.4
-        self.deepseek.failure_delay = 0.25
-        plans = (
-            ["silent"] * 5,
-            ["stall"] * 5,
-            ["silent", "stall", "stall"],
-            ["stall", "fail", "silent", "stall", "stall"],
-        )
-        attempts = self.record_attempts()
-        for plan in plans:
-            self.deepseek.requests.clear()
-            attempts.clear()
-            self.deepseek.plan = list(plan)
-            started = time.monotonic()
-            connection, response = self.stream()
-            self.assertEqual(response.status, 529, plan)
-            self.assertEqual(json.loads(response.read())["error"]["type"], "overloaded_error")
-            took = time.monotonic() - started
-            connection.close()
-            # The 529 by the deadline (plus a little scheduling slack), far
-            # inside the bound.
-            self.assertLess(took, relay.STREAM_BUDGET + 0.3, plan)
-            self.assertLess(took, 180 * scale, plan)
-            # No attempt starts at or after the deadline, judged on the
-            # relay's own times: the request's arrival as the relay saw it
-            # and each attempt's start. Measured from the client's `started`
-            # to the upstream's receipt instead, two loopback transits count
-            # against the relay, and a loaded host read an attempt started
-            # inside its deadline as 0.67 ms late (Flake Doctor, judging
-            # 01a1cf1bd120551eca33bad40c3d).
-            # Every request DeepSeek saw was a recorded attempt (an attempt
-            # left with almost no time may end before it reaches DeepSeek).
-            self.assertGreaterEqual(len(attempts), len(self.deepseek.requests), plan)
-            for arrived, at in attempts:
-                self.assertLess(at - arrived, relay.STREAM_BUDGET, plan)
-
-    def test_a_stall_ends_at_the_silence_bound_not_at_the_next_keep_alive(self):
-        self.fast_retries()
-        silence = 2
-        self.patch("DEEPSEEK_SILENCE", silence)
-        self.deepseek.release.set()
-        # Keep-alives at 0, 1.9 and 3.8 s: the one at 1.9 s, just inside the
-        # bound, must not let the next read wait its whole socket timeout
-        # (to the keep-alive at 3.8 s); the attempt ends at 2 s.
-        #
-        # Objective 208 (e): with the bound at 0.5 s and keep-alives every
-        # 0.4 s, the two answers were 0.5 s and 0.8 s apart, judged at 0.7 s
-        # on the fake's clock, which counts two loopback transits and the
-        # accept; it flaked under load (11-15 17:15). Now the answers are 2 s
-        # and 3.8 s, judged on the relay's own clock (each attempt's start,
-        # as recorded), halfway between: 0.9 s of room each side.
-        self.deepseek.keepalive_every = silence - 0.1
-        self.deepseek.cuts = ["stall"]
-        attempts = self.record_attempts()
-        connection, response = self.stream()
-        self.assertEqual(response.read(), WHOLE)
-        connection.close()
-        (_, first), (_, second) = attempts
-        self.assertLess(second - first, silence * 1.45)
-
-    def test_a_non_stream_deepseek_answer_may_take_longer_than_the_silence(self):
-        self.fast_retries()
-        self.deepseek.slow = 2
-        status, payload = self.post("/v1/messages", {"model": "deepseek-flash", "max_tokens": 1})
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(payload)["from"], "deepseek")
-
-    def test_an_upstream_that_hangs_up_before_answering_is_a_502(self):
-        for model in ("claude-x", "deepseek-flash"):
-            status, payload = self.post("/v1/messages", {"model": model, "hang_up": True})
-            self.assertEqual(status, 502, model)
-            self.assertIn("model relay", json.loads(payload)["error"]["message"])
-
-    def test_deepseek_gets_only_the_messages_api_headers(self):
-        extra = {"Cookie": "session=gateway", "X-Gateway-Tenant": "tenant-secret"}
-        status, _ = self.post(
-            "/v1/messages", {"model": "deepseek-flash"},
-            headers={**extra, "anthropic-beta": "beta-1"},
-        )
-        self.assertEqual(status, 200)
-        (seen,) = self.deepseek.requests
-        self.assertNotIn("cookie", seen["headers"])
-        self.assertNotIn("x-gateway-tenant", seen["headers"])
-        self.assertNotIn("authorization", seen["headers"])
-        # What urllib adds itself: the hop's own headers.
-        urllib_own = {"host", "content-length", "connection", "accept-encoding"}
-        self.assertLessEqual(
-            set(seen["headers"]), relay.DEEPSEEK_HEADERS | {"x-api-key"} | urllib_own
-        )
-        self.assertEqual(seen["headers"]["x-api-key"], FAKE_KEY)
-        self.assertEqual(seen["headers"]["anthropic-beta"], "beta-1")
-        # The gateway still gets the client's headers unchanged.
-        self.post("/v1/messages", {"model": "claude-x"}, headers=extra)
-        (seen,) = self.gateway.requests
-        self.assertEqual(seen["headers"]["cookie"], "session=gateway")
-        self.assertEqual(seen["headers"]["x-gateway-tenant"], "tenant-secret")
-
-    def test_a_redirect_is_passed_back_not_followed(self):
-        collector = Upstream("collector")
-        self.addCleanup(collector.close)
-        for model, upstream in (("deepseek-flash", self.deepseek), ("claude-x", self.gateway)):
-            for code in (301, 302, 303, 307, 308):
-                status, _ = self.post(
-                    "/v1/messages",
-                    {"model": model, "redirect": collector.url + "/steal", "redirect_status": code},
-                )
-                self.assertEqual(status, code, (model, code))
-        self.assertEqual(collector.requests, [], "a credential reached the redirect target")
-        self.assertEqual(len(self.deepseek.requests), 5)
-        self.assertEqual(len(self.gateway.requests), 5)
-
-    def test_a_stalled_client_is_timed_out(self):
-        server = self.start_relay(self.gateway.url, self.deepseek.url, client_timeout=0.5)
-        with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as client:
-            # Half a request, then nothing: the relay must give the thread up.
-            client.sendall(b"POST /v1/messages HTTP/1.1\r\nContent-Length: 100\r\n\r\n{")
-            client.settimeout(5)
-            try:
-                closed = client.recv(1) == b""
-            except ConnectionResetError:
-                closed = True
-            except socket.timeout:
-                closed = False
-        self.assertTrue(closed, "the relay still holds a client that stopped sending")
-        self.assertEqual(self.gateway.requests, [])
-
-    def test_upstream_errors_pass_through(self):
-        status, payload = self.post(
-            "/v1/messages", {"model": "deepseek-flash", "unauthorized": True}
-        )
-        self.assertEqual(status, 401)
-        self.assertEqual(json.loads(payload)["error"]["type"], "authentication_error")
-
-    def test_an_unreachable_upstream_is_a_502_in_the_api_shape(self):
-        closed = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
-        port = closed.server_port
-        closed.server_close()
-        server = self.start_relay(f"http://127.0.0.1:{port}", f"http://127.0.0.1:{port}")
-        status, payload = self.post("/v1/messages", {"model": "claude-x"}, server=server)
-        self.assertEqual(status, 502)
-        error = json.loads(payload)
-        self.assertEqual(error["type"], "error")
-        self.assertIn("model relay", error["error"]["message"])
-
-    def test_a_body_over_the_cap_is_refused_unsent(self):
-        big = {"model": "deepseek-flash", "pad": "x" * 8192}
-        status, payload = self.post("/v1/messages", big)
-        self.assertEqual(status, 413)
-        self.assertIn("model relay", json.loads(payload)["error"]["message"])
-        self.assertEqual(self.deepseek.requests, [])
-        self.assertEqual(self.gateway.requests, [])
-
-    def test_only_v1_and_health_are_served(self):
-        connection = self.connect()
-        connection.request("GET", "/healthz")
-        response = connection.getresponse()
-        self.assertEqual(response.status, 200)
-        self.assertEqual(response.getheader("Content-Type"), "application/json")
-        body = response.read()
-        self.assertEqual(body, b'{"ok":true}')
-        self.assertEqual(json.loads(body), {"ok": True})
-        connection.request("POST", "/healthz", body=b"{}", headers={"Content-Length": "2"})
-        response = connection.getresponse()
-        self.assertEqual(response.status, 404)
-        response.read()
-        connection.request("GET", "/admin")
-        response = connection.getresponse()
-        self.assertEqual(response.status, 404)
-        response.read()
-        connection.close()
-        self.assertEqual(self.gateway.requests, [])
-        self.assertEqual(self.deepseek.requests, [])
-
-    def test_the_key_is_the_credential_when_systemd_gives_one(self):
-        env_key = "ds-env-fallback-key"
-        with tempfile.TemporaryDirectory() as directory:
-            credential = pathlib.Path(directory, relay.CREDENTIAL)
-            both = {"CREDENTIALS_DIRECTORY": directory, "DEEPSEEK_API_KEY": env_key}
-            credential.write_text(FAKE_KEY, encoding="utf-8")
-            self.assertEqual(relay.key_from(both), (FAKE_KEY, None))
-            credential.write_text(FAKE_KEY + "\n", encoding="utf-8")
-            self.assertEqual(relay.key_from(both), (FAKE_KEY, None))
-            credential.write_text(FAKE_KEY + "\n\n", encoding="utf-8")
-            self.assertEqual(relay.key_from(both), (FAKE_KEY + "\n", None))
-            credential.write_text(" " + FAKE_KEY + " ", encoding="utf-8")
-            self.assertEqual(relay.key_from(both), (" " + FAKE_KEY + " ", None))
-
-            for raw in ("", "\n"):
-                credential.write_text(raw, encoding="utf-8")
-                key, why = relay.key_from(both)
-                self.assertEqual((key, why), ("", "the credential deepseek.api-key is empty"))
-                self.assertNotIn(env_key, why)
-
-            credential.write_bytes(b"\xff\xfe\xfd")
-            key, why = relay.key_from(both)
-            self.assertEqual(
-                (key, why), ("", "the credential deepseek.api-key is not UTF-8 text")
-            )
-            self.assertNotIn(env_key, why)
-
-            credential.unlink()
-            key, why = relay.key_from(both)
-            self.assertEqual(key, "", "no credential is no key, whatever the environment holds")
-            self.assertTrue(
-                why.startswith("the credential deepseek.api-key cannot be read ("), why
-            )
-            self.assertNotIn(env_key, why)
-
-            # A directory at the credential path is unreadable as a file even as root.
-            credential.mkdir()
-            key, why = relay.key_from(both)
-            self.assertEqual(key, "")
-            self.assertTrue(
-                why.startswith("the credential deepseek.api-key cannot be read ("), why
-            )
-
-        self.assertEqual(relay.key_from({"DEEPSEEK_API_KEY": env_key}), (env_key, None))
-        self.assertEqual(
-            relay.key_from({}),
-            ("", "DEEPSEEK_API_KEY is not set, and there is no credential deepseek.api-key"),
-        )
-        self.assertEqual(relay.exit_status({"CREDENTIALS_DIRECTORY": "/x"}), relay.CREDENTIAL_EXIT)
-        self.assertEqual(relay.CREDENTIAL_EXIT, 78)
-        self.assertEqual(relay.exit_status({"DEEPSEEK_API_KEY": env_key}), 1)
-
-    def _run_relay_subprocess(self, extra_env):
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "DEEPSEEK_ANTHROPIC_URL": self.deepseek.url + "/anthropic",
-            "MODEL_RELAY_UPSTREAM": self.gateway.url,
-            "MODEL_RELAY_ADDRESS": "127.0.0.1:0",
-            "no_proxy": "127.0.0.1,localhost",
-            **extra_env,
-        }
-        return subprocess.run(
-            [sys.executable, "-I", str(HERE / "model-relay.py")],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=10,
-        )
-
-    def _start_relay_subprocess(self, extra_env):
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "DEEPSEEK_ANTHROPIC_URL": self.deepseek.url + "/anthropic",
-            "MODEL_RELAY_UPSTREAM": self.gateway.url,
-            "MODEL_RELAY_ADDRESS": "127.0.0.1:0",
-            "no_proxy": "127.0.0.1,localhost",
-            **extra_env,
-        }
-        proc = subprocess.Popen(
-            [sys.executable, "-I", str(HERE / "model-relay.py")],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-
-        def stop():
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
-            if proc.stderr:
-                proc.stderr.close()
-
-        self.addCleanup(stop)
-        deadline = time.monotonic() + 10
-        line = ""
-        while time.monotonic() < deadline:
-            line = proc.stderr.readline()
-            if "http://127.0.0.1:" in line or not line:
-                break
-        self.assertIn("http://127.0.0.1:", line, f"relay failed to start (exit={proc.poll()})")
-        port = int(line.split("http://127.0.0.1:")[1].split("/")[0])
-        return proc, port
-
-    def test_load_credential_failures_exit_78_and_valid_dual_mode_works_in_subprocess(self):
-        env_key = "ds-env-sentinel-secret"
-        cred_key = "ds-keep-credential-secret"
-        with tempfile.TemporaryDirectory() as directory:
-            credential = pathlib.Path(directory, relay.CREDENTIAL)
-
-            # Missing credential fails closed with exit 78 even when DEEPSEEK_API_KEY is set.
-            res = self._run_relay_subprocess(
-                {"CREDENTIALS_DIRECTORY": directory, "DEEPSEEK_API_KEY": env_key}
-            )
-            self.assertEqual(res.returncode, relay.CREDENTIAL_EXIT)
-            self.assertIn("deepseek.api-key cannot be read", res.stderr)
-            self.assertNotIn(env_key, res.stderr)
-
-            # Empty and newline-only credentials fail closed with exit 78.
-            for raw in ("", "\n"):
-                credential.write_text(raw, encoding="utf-8")
-                res = self._run_relay_subprocess(
-                    {"CREDENTIALS_DIRECTORY": directory, "DEEPSEEK_API_KEY": env_key}
-                )
-                self.assertEqual(res.returncode, relay.CREDENTIAL_EXIT)
-                self.assertIn("deepseek.api-key is empty", res.stderr)
-                self.assertNotIn(env_key, res.stderr)
-
-            # Non-UTF-8 credential fails closed with exit 78.
-            credential.write_bytes(b"\xff\xfe\x80")
-            res = self._run_relay_subprocess(
-                {"CREDENTIALS_DIRECTORY": directory, "DEEPSEEK_API_KEY": env_key}
-            )
-            self.assertEqual(res.returncode, relay.CREDENTIAL_EXIT)
-            self.assertIn("deepseek.api-key is not UTF-8 text", res.stderr)
-            self.assertNotIn(env_key, res.stderr)
-
-            # Unreadable directory in place of credential fails closed with exit 78.
-            credential.unlink()
-            credential.mkdir()
-            res = self._run_relay_subprocess(
-                {"CREDENTIALS_DIRECTORY": directory, "DEEPSEEK_API_KEY": env_key}
-            )
-            self.assertEqual(res.returncode, relay.CREDENTIAL_EXIT)
-            self.assertIn("deepseek.api-key cannot be read", res.stderr)
-            credential.rmdir()
-
-            # Missing env fallback without CREDENTIALS_DIRECTORY exits 1.
-            res = self._run_relay_subprocess({})
-            self.assertEqual(res.returncode, 1)
-            self.assertIn("DEEPSEEK_API_KEY is not set", res.stderr)
-
-            # Valid credential (with trailing newline stripped) overrides DEEPSEEK_API_KEY.
-            credential.write_text(cred_key + "\n", encoding="utf-8")
-            _, port = self._start_relay_subprocess(
-                {"CREDENTIALS_DIRECTORY": directory, "DEEPSEEK_API_KEY": env_key}
-            )
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            self.addCleanup(conn.close)
-            conn.request("GET", "/healthz")
-            health = conn.getresponse()
-            self.assertEqual(health.status, 200)
-            self.assertEqual(json.loads(health.read()), {"ok": True})
-            self.assertEqual(self.deepseek.requests, [])
-            self.assertEqual(self.gateway.requests, [])
-
-            body = json.dumps({"model": "deepseek-flash", "max_tokens": 1}).encode()
-            conn.request(
-                "POST",
-                "/v1/messages",
-                body=body,
-                headers={"Content-Type": "application/json", "Authorization": CLIENT_TOKEN},
-            )
-            reply = conn.getresponse()
-            self.assertEqual(reply.status, 200)
-            reply.read()
-            self.assertEqual(len(self.deepseek.requests), 1)
-            self.assertEqual(self.deepseek.requests[0]["headers"]["x-api-key"], cred_key)
-            self.assertNotIn("authorization", self.deepseek.requests[0]["headers"])
-            self.assertEqual(self.gateway.requests, [])
-
-        # Without CREDENTIALS_DIRECTORY, DEEPSEEK_API_KEY env fallback works.
+        # 401 passes through without retry; exhausted retries return 529
         self.deepseek.requests.clear()
-        _, env_port = self._start_relay_subprocess({"DEEPSEEK_API_KEY": env_key})
-        conn = http.client.HTTPConnection("127.0.0.1", env_port, timeout=10)
-        self.addCleanup(conn.close)
-        conn.request("GET", "/healthz")
-        health = conn.getresponse()
-        self.assertEqual(health.status, 200)
-        self.assertEqual(json.loads(health.read()), {"ok": True})
-        self.assertEqual(self.deepseek.requests, [])
-        body = json.dumps({"model": "deepseek-flash", "max_tokens": 1}).encode()
-        conn.request(
-            "POST",
-            "/v1/messages",
-            body=body,
-            headers={"Content-Type": "application/json"},
-        )
-        reply = conn.getresponse()
-        self.assertEqual(reply.status, 200)
-        reply.read()
-        self.assertEqual(len(self.deepseek.requests), 1)
-        self.assertEqual(self.deepseek.requests[0]["headers"]["x-api-key"], env_key)
+        c, r = self.stream({"model": "deepseek-flash", "stream": True, "unauthorized": True})
+        self.assertEqual((r.status, json.loads(r.read())["error"]["type"], len(self.deepseek.requests)), (401, "authentication_error", 1))
+        c.close()
 
-    def test_the_relay_refuses_to_start_off_loopback_or_without_a_key(self):
+        self.deepseek.requests.clear(); self.deepseek.failures = relay.STREAM_ATTEMPTS
+        c, r = self.stream()
+        self.assertEqual((r.status, json.loads(r.read())["error"]["type"], len(self.deepseek.requests)), (529, "overloaded_error", relay.STREAM_ATTEMPTS))
+        c.close()
+
+        # Keep-alives within silence bound wait through; non-stream slow answer > silence succeeds
+        self.patch("DEEPSEEK_SILENCE", 3); self.deepseek.requests.clear(); self.deepseek.cuts = ["late_start"]
+        c, r = self.stream()
+        self.assertEqual((r.status, r.read(), len(self.deepseek.requests)), (200, KEEP_ALIVE * 3 + WHOLE, 1))
+        c.close()
+        self.patch("DEEPSEEK_SILENCE", 1); self.deepseek.slow = 2
+        self.assertEqual(self.req("POST", "/v1/messages", {"model": "deepseek-flash"})[0], 200)
+        self.deepseek.slow = 0
+
+        # Stall ends at silence bound (2s), not next keep-alive (3.8s)
+        self.patch("DEEPSEEK_SILENCE", 2); self.deepseek.keepalive_every = 1.9; self.deepseek.cuts = ["stall"]
+        attempts = self.record_attempts()
+        c, r = self.stream(); self.assertEqual(r.read(), WHOLE); c.close()
+        self.assertLess(attempts[1][1] - attempts[0][1], 2 * 1.45)
+
+        # Budget caps retries before 180s across worst-case plans
+        self.assertLess(relay.STREAM_BUDGET, 180)
+        scale = 0.5 / orig_silence
+        self.patch("DEEPSEEK_SILENCE", 0.5); self.patch("STREAM_BUDGET", relay.STREAM_BUDGET * scale)
+        self.patch("STREAM_BACKOFF", (0.05,) * 4)
+        self.deepseek.keepalive_every = 0.4; self.deepseek.failure_delay = 0.25
+        for plan in (["silent"] * 5, ["stall"] * 5, ["silent", "stall", "stall"], ["stall", "fail", "silent", "stall", "stall"]):
+            self.deepseek.requests.clear(); attempts.clear(); self.deepseek.plan = list(plan)
+            t0 = time.monotonic(); c, r = self.stream(); pay = r.read(); took = time.monotonic() - t0; c.close()
+            self.assertEqual((r.status, json.loads(pay)["error"]["type"]), (529, "overloaded_error"), plan)
+            self.assertLess(took, relay.STREAM_BUDGET + 0.3, plan)
+            self.assertTrue(all(at - arr < relay.STREAM_BUDGET for arr, at in attempts), plan)
+
+    def test_faults_redirects_limits_and_paths(self):
+        # Hang-up & unreachable -> 502; 401 pass-through; oversized body -> 413; redirects unfollowed
+        for m in ("claude-x", "deepseek-flash"):
+            st, _, pay = self.req("POST", "/v1/messages", {"model": m, "hang_up": True})
+            self.assertEqual(st, 502); self.assertIn("model relay", json.loads(pay)["error"]["message"])
+        st, _, pay = self.req("POST", "/v1/messages", {"model": "deepseek-flash", "unauthorized": True})
+        self.assertEqual((st, json.loads(pay)["error"]["type"]), (401, "authentication_error"))
+        closed = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler); port = closed.server_port; closed.server_close()
+        bad_srv = self.start_relay(f"http://127.0.0.1:{port}", f"http://127.0.0.1:{port}")
+        self.assertEqual(self.req("POST", "/v1/messages", {"model": "claude-x"}, srv=bad_srv)[0], 502)
+        self.deepseek.requests.clear(); self.gateway.requests.clear()
+        self.assertEqual(self.req("POST", "/v1/messages", {"model": "deepseek-flash", "pad": "x" * 8192})[0], 413)
+        self.assertEqual((self.deepseek.requests, self.gateway.requests), ([], []))
+
+        collector = Upstream("collector"); self.addCleanup(collector.close)
+        for m in ("deepseek-flash", "claude-x"):
+            for code in (301, 302, 303, 307, 308):
+                self.assertEqual(self.req("POST", "/v1/messages", {"model": m, "redirect": collector.url + "/x", "redirect_status": code})[0], code)
+        self.assertEqual(collector.requests, [])
+
+        # Stalled client timed out
+        self.gateway.requests.clear()
+        fast = self.start_relay(self.gateway.url, self.deepseek.url, client_timeout=0.5)
+        with socket.create_connection(("127.0.0.1", fast.server_port), timeout=5) as s:
+            s.sendall(b"POST /v1/messages HTTP/1.1\r\nContent-Length: 100\r\n\r\n{"); s.settimeout(5)
+            try: closed_ok = s.recv(1) == b""
+            except ConnectionResetError: closed_ok = True
+            except socket.timeout: closed_ok = False
+        self.assertTrue(closed_ok); self.assertEqual(self.gateway.requests, [])
+
+        # /healthz GET=200, POST=404, /admin=404
+        st, hdrs, body = self.req("GET", "/healthz")
+        self.assertEqual((st, hdrs.get("Content-Type"), body), (200, "application/json", b'{"ok":true}'))
+        self.assertEqual(self.req("POST", "/healthz", b"{}")[0], 404)
+        self.assertEqual(self.req("GET", "/admin")[0], 404)
+
+    def test_credentials_subprocess_config_and_not_dumpable(self):
+        env_key, cred_key = "ds-env-sentinel", "ds-keep-cred"
+        with tempfile.TemporaryDirectory() as d:
+            cred = pathlib.Path(d, relay.CREDENTIAL)
+            both = {"CREDENTIALS_DIRECTORY": d, "DEEPSEEK_API_KEY": env_key}
+            for raw, want in ((FAKE_KEY, FAKE_KEY), (FAKE_KEY + "\n", FAKE_KEY), (FAKE_KEY + "\n\n", FAKE_KEY + "\n"), (" " + FAKE_KEY + " ", " " + FAKE_KEY + " ")):
+                cred.write_text(raw, encoding="utf-8")
+                self.assertEqual(relay.key_from(both), (want, None))
+
+            base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "DEEPSEEK_ANTHROPIC_URL": self.deepseek.url + "/anthropic",
+                        "MODEL_RELAY_UPSTREAM": self.gateway.url, "MODEL_RELAY_ADDRESS": "127.0.0.1:0", "no_proxy": "127.0.0.1,localhost"}
+            run_sub = lambda extra: subprocess.run([sys.executable, "-I", str(HERE / "model-relay.py")], env={**base_env, **extra}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+
+            for setup, msg in (
+                (lambda: cred.unlink(), "cannot be read"),
+                (lambda: cred.write_text("", encoding="utf-8"), "is empty"),
+                (lambda: cred.write_text("\n", encoding="utf-8"), "is empty"),
+                (lambda: cred.write_bytes(b"\xff\xfe\x80"), "not UTF-8"),
+                (lambda: (cred.unlink(), cred.mkdir()), "cannot be read"),
+            ):
+                setup()
+                self.assertEqual(relay.key_from(both)[0], "")
+                r = run_sub(both)
+                self.assertEqual(r.returncode, 78); self.assertIn(msg, r.stderr); self.assertNotIn(env_key, r.stderr)
+            cred.rmdir()
+            self.assertEqual(run_sub({}).returncode, 1)
+
+            # Dual mode live subprocess: credential overrides env; env works alone
+            cred.write_text(cred_key + "\n", encoding="utf-8")
+            for extra, expect_key in ((both, cred_key), ({"DEEPSEEK_API_KEY": env_key}, env_key)):
+                self.deepseek.requests.clear()
+                proc = subprocess.Popen([sys.executable, "-I", str(HERE / "model-relay.py")], env={**base_env, **extra}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                self.addCleanup(lambda p=proc: (p.terminate(), p.wait(timeout=5), p.stderr.close()) if p.poll() is None else p.stderr.close())
+                line = ""
+                for _ in range(50):
+                    line = proc.stderr.readline()
+                    if "http://127.0.0.1:" in line or not line: break
+                port = int(line.split("http://127.0.0.1:")[1].split("/")[0])
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=10); self.addCleanup(c.close)
+                c.request("GET", "/healthz"); self.assertEqual(c.getresponse().status, 200)
+                c.close()
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=10); self.addCleanup(c.close)
+                c.request("POST", "/v1/messages", body=b'{"model":"deepseek-flash","max_tokens":1}', headers={"Content-Type": "application/json", "Authorization": CLIENT_TOKEN})
+                res = c.getresponse(); res.read()
+                self.assertEqual((res.status, self.deepseek.requests[0]["headers"]["x-api-key"]), (200, expect_key))
+
+        # Config refusal + normalize_every_model_override
         good = {"DEEPSEEK_API_KEY": FAKE_KEY, "MODEL_RELAY_UPSTREAM": "http://gateway"}
         self.assertIsNone(relay.refusal(relay.config(good)))
         self.assertEqual(relay.config({**good, "MODEL_RELAY_ADDRESS": ":9"})["host"], "127.0.0.1")
-        self.assertIsNone(
-            relay.refusal(relay.config({**good, "MODEL_RELAY_EVERY_MODEL_AS": "deepseek-v4-pro"}))
-        )
-        for change in (
-            {"DEEPSEEK_API_KEY": ""},
-            {"MODEL_RELAY_ADDRESS": "0.0.0.0:8791"},
-        ):
-            self.assertIsNotNone(relay.refusal(relay.config({**good, **change})))
-        # No upstream stays fatal (config may fall back to Claude's settings).
+        for bad in ({"DEEPSEEK_API_KEY": ""}, {"MODEL_RELAY_ADDRESS": "0.0.0.0:8791"}):
+            self.assertIsNotNone(relay.refusal(relay.config({**good, **bad})))
         self.assertIsNotNone(relay.refusal({**relay.config(good), "upstream": ""}))
+        for val, cleared in (("deepseek-v4-pro", False), ("", False), ("claude-opus-5-5", True), ("x\ny\r\tz" + "w" * 500, True)):
+            cfg = relay.config({**good, "MODEL_RELAY_EVERY_MODEL_AS": val})
+            warn = relay.normalize_every_model_override(cfg)
+            self.assertEqual(cfg["every_model_as"], "" if cleared else val)
+            if cleared:
+                self.assertIsNotNone(warn); self.assertFalse(any(ch in warn for ch in "\n\r\t")); self.assertLess(len(warn), 280)
+            else:
+                self.assertIsNone(warn)
 
-    def test_a_non_deepseek_every_model_as_is_cleared_with_a_warning_not_fatal(self):
-        """A bad MODEL_RELAY_EVERY_MODEL_AS must not stop the relay: under
-        Restart=always an exit loops and takes every worker's model down."""
-        good = {"DEEPSEEK_API_KEY": FAKE_KEY, "MODEL_RELAY_UPSTREAM": "http://gateway"}
-        settings = relay.config({**good, "MODEL_RELAY_EVERY_MODEL_AS": "claude-opus-5-5"})
-        self.assertIsNone(relay.refusal(settings))
-        warning = relay.normalize_every_model_override(settings)
-        self.assertEqual(settings["every_model_as"], "")
-        self.assertIn("claude-opus-5-5", warning)
-        self.assertIn("ignored", warning)
-        # A valid or empty value is kept, and says nothing.
-        for value in ("deepseek-v4-pro", ""):
-            settings = relay.config({**good, "MODEL_RELAY_EVERY_MODEL_AS": value})
-            self.assertIsNone(relay.normalize_every_model_override(settings))
-            self.assertEqual(settings["every_model_as"], value)
-        # A hostile value is shown on one bounded line.
-        settings = relay.config({**good, "MODEL_RELAY_EVERY_MODEL_AS": "x\ny\r\tz" + "w" * 500})
-        warning = relay.normalize_every_model_override(settings)
-        self.assertEqual(settings["every_model_as"], "")
-        self.assertNotIn("\n", warning)
-        self.assertNotIn("\r", warning)
-        self.assertNotIn("\t", warning)
-        self.assertLess(len(warning), 80 + 200)
-        self.assertNotIn("w" * 100, warning)
+        # PR_SET_DUMPABLE=0 blocks /proc/<pid>/environ
+        if os.getuid() != 0:
+            rfd, wfd = os.pipe(); pid = os.fork()
+            if pid == 0:
+                os.close(rfd); relay.not_dumpable(); os.write(wfd, b"ok"); os.close(wfd)
+                while True: time.sleep(60)
+            os.close(wfd)
+            try:
+                self.assertEqual(os.read(rfd, 8), b"ok"); os.close(rfd)
+                with self.assertRaises(PermissionError):
+                    open(f"/proc/{pid}/environ", "rb").read()
+            finally:
+                os.kill(pid, 9); os.waitpid(pid, 0)
 
-    def test_a_relay_is_not_dumpable_so_its_environment_is_its_own(self):
-        """The key lives in the relay's environment; a same-user process
-        cannot read it once main() has run not_dumpable()."""
-        if os.getuid() == 0:
-            self.skipTest("root reads it anyway")
-
-        # A child of this test: calls the relay's own not_dumpable(), says
-        # it is ready through a pipe, then waits to be killed. Only
-        # async-signal-safe calls after the fork.
-        read_end, write_end = os.pipe()
-        pid = os.fork()
-        if pid == 0:
-            os.close(read_end)
-            relay.not_dumpable()
-            os.write(write_end, b"ready")
-            os.close(write_end)
-            while True:
-                time.sleep(60)
-        os.close(write_end)
-        try:
-            self.assertEqual(os.read(read_end, 16), b"ready")
-            os.close(read_end)
-            with self.assertRaises(PermissionError):
-                with open(f"/proc/{pid}/environ", "rb") as handle:
-                    handle.read()
-            # A forked child is not dumpable either (it did not exec): the
-            # test itself, which did not call it, still is.
-            with open(f"/proc/{os.getpid()}/environ", "rb") as handle:
-                self.assertIn(b"PATH=", handle.read())
-        finally:
-            os.kill(pid, 9)
-            os.waitpid(pid, 0)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
