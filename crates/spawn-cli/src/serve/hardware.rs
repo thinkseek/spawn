@@ -1777,7 +1777,10 @@ mod tests {
             ),
             Some((1000, 840))
         );
-        assert_eq!(compute_proc_stat_delta((1000, 800), (1200, 920)), Some(40.0));
+        assert_eq!(
+            compute_proc_stat_delta((1000, 800), (1200, 920)),
+            Some(40.0)
+        );
         assert_eq!(compute_proc_stat_delta((1000, 800), (1000, 800)), None);
 
         let mut small = card_from_v1(&sample_v1("vultr"), 1_000_000, 30_000, 20, None);
@@ -1790,7 +1793,10 @@ mod tests {
         let cards = [small, big];
         let visible: Vec<&NodeHardwareCard> = cards.iter().collect();
         // (100*1 + 10*192) / 193 = 10.466... -> 10.5 (not unweighted 55.0).
-        assert_eq!(compute_summary(&cards, &[], &visible)["current_cpu_pct"], json!(10.5));
+        assert_eq!(
+            compute_summary(&cards, &[], &visible)["current_cpu_pct"],
+            json!(10.5)
+        );
 
         // When no cards report cores, fall back to unweighted average.
         let mut a = card_from_v1(&sample_v1("a"), 1_000_000, 30_000, 20, None);
