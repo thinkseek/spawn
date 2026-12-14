@@ -163,6 +163,7 @@ export interface GraphValidationIssue {
 }
 
 export interface PositionedMindMapNode {
+  compact?: boolean;
   id: string;
   node: MindMapTreeNode;
   x: number;
@@ -198,6 +199,8 @@ export interface MindMapRelationEdge {
 }
 
 export interface MindMapLayout {
+  /** The cards alone, excluding routed arcs and the scene margin. */
+  bounds: { x: number; y: number; width: number; height: number };
   nodes: PositionedMindMapNode[];
   nodeMap: Record<string, PositionedMindMapNode>;
   hierarchyEdges: MindMapHierarchyEdge[];
@@ -217,6 +220,7 @@ export interface BuildTreeOptions {
 }
 
 export interface LayoutOptions {
+  portrait?: boolean;
   expandedIds: Set<string>;
   searchQuery?: string;
   activeRelationKinds?: Set<RelationKind>;

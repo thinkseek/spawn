@@ -6,6 +6,7 @@ import {
   CircleDashed,
   FileCode,
   Link2,
+  Network,
   Maximize2,
   Minimize2,
   Minus,
@@ -90,6 +91,7 @@ export interface FeatureMindMapProps {
   /** A floating layer over the canvas (the fullscreen inspector drawer): it
    * covers the canvas without shrinking it. */
   canvasOverlay?: ReactNode;
+  detailsButton: ReactNode;
 }
 
 function canvasPoint(canvas: HTMLElement, event: { clientX: number; clientY: number }): CanvasPoint {
@@ -126,6 +128,7 @@ export function FeatureMindMap({
   fullscreen,
   onToggleFullscreen,
   canvasOverlay,
+  detailsButton,
 }: FeatureMindMapProps) {
   const { locale } = useLocale();
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -200,34 +203,37 @@ export function FeatureMindMap({
     });
   }, [selectedNodeId, tree]);
 
+  const [portrait, setPortrait] = useState(false);
   const layout = useMemo(
     () =>
       layoutMindMap(tree, {
+        portrait,
         expandedIds,
         searchQuery,
         activeRelationKinds: activeRelations,
         relationIndex,
       }),
-    [tree, expandedIds, searchQuery, activeRelations, relationIndex],
+    [tree, expandedIds, searchQuery, activeRelations, relationIndex, portrait],
   );
 
-  // Keep latest layout dimensions in a ref so `fitToView` has a stable identity
-  // and does NOT re-run on single-branch expand/collapse, search, or live polls.
-  const layoutSizeRef = useRef({ width: layout.width, height: layout.height });
-  layoutSizeRef.current = { width: layout.width, height: layout.height };
-
+  // Fit the cards, without reserving space for invisible relation arcs.
+  const { bounds } = layout;
+  const layoutSizeRef = useRef(bounds);
+  layoutSizeRef.current = showAllRelations ? { ...bounds, width: layout.width - bounds.x } : bounds;
+  const compactOverview = layout.nodes.some((node) => node.compact);
   const fitToView = useCallback(() => {
     const el = viewportRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    const { width, height } = layoutSizeRef.current;
-    const pad = 28;
-    const scaleX = (rect.width - pad * 2) / Math.max(width, 1);
-    const scaleY = (rect.height - pad * 2) / Math.max(height, 1);
-    const scale = Math.min(1, Math.max(MIND_MAP_MIN_ZOOM, Math.min(scaleX, scaleY)));
-    const x = Math.max(pad, (rect.width - width * scale) / 2);
-    const y = Math.max(pad, (rect.height - height * scale) / 2);
+    setPortrait(rect.width < rect.height * 1.35);
+    const { x: left, y: top, width, height } = layoutSizeRef.current;
+    const legend = el.querySelector("[data-mindmap-truth-legend]")?.clientHeight ?? 0;
+    const scaleX = (rect.width - 32) / width;
+    const scaleY = (rect.height - legend - 52) / height;
+    const scale = Math.max(MIND_MAP_MIN_ZOOM, Math.min(1.25, scaleX, scaleY));
+    const x = Math.max(16, (rect.width - width * scale) / 2) - left * scale;
+    const y = Math.max(16, (rect.height - legend - height * scale) / 2) - top * scale;
     setViewport({ x, y, scale });
   }, [setViewport]);
 
@@ -245,9 +251,7 @@ export function FeatureMindMap({
     setFitRequest((n) => n + 1);
   }, [fullscreen]);
 
-  // The canvas changes size when the inspector opens or closes, the window
-  // resizes, or fullscreen toggles: refit (one frame later, once layout has
-  // settled) unless the user has zoomed or panned by hand.
+  // Refit on resize unless the user has zoomed or panned by hand.
   useEffect(() => {
     const el = viewportRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
@@ -271,17 +275,15 @@ export function FeatureMindMap({
     };
   }, [fitToView]);
 
-  // Run auto-fit ONLY when `fitRequest` is explicitly incremented (initial
-  // mount, real graph identity change, Expand all / Collapse to branches, or
-  // inspector toggle before manual pan/zoom). Skip if an explicit node focus
-  // jump already claimed the viewport.
+  // Fit on explicit requests and when the two-column overview changes
+  // into a deep tree or back. Manual pan/zoom and focus jumps take priority.
   useEffect(() => {
     if (fitRequest === 0) return;
     const raf = window.requestAnimationFrame(() => {
       if (!userTransformedRef.current) fitToView();
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [fitRequest, fitToView]);
+  }, [fitRequest, fitToView, compactOverview]);
 
   // The part of the canvas the inspector overlay leaves in view.
   const visibleRect = useCallback(() => {
@@ -627,17 +629,10 @@ export function FeatureMindMap({
     <div
       data-mindmap-root="true"
       data-mindmap-fullscreen={fullscreen ? "true" : "false"}
-      className={cx(
-        "flex min-w-0 flex-1 flex-col overflow-hidden bg-surface",
-        fullscreen
-          ? "min-h-0"
-          : "min-h-min rounded-card border border-surface-border shadow-card",
-      )}
+      className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface"
     >
-      {/* Top control bar */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-page-canvas px-3 py-2">
-        {/* Search */}
-        <div className="relative flex min-w-[200px] flex-1 basis-full items-center sm:basis-auto sm:max-w-xs">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface px-3 py-2">
+        <div className="relative flex min-w-0 flex-1 basis-32 items-center lg:max-w-xs">
           <Search
             size={13}
             className="pointer-events-none absolute left-2.5 text-faint-foreground"
@@ -678,10 +673,12 @@ export function FeatureMindMap({
           </span>
         )}
 
-        {/* Tool row: one horizontally scrollable line on phones, wrapping on wider screens. */}
+        {detailsButton}
+
+        {/* Keep the canvas controls on one line even in narrow project panes. */}
         <div
           data-mindmap-toolrow="true"
-          className="flex min-w-0 flex-1 basis-full flex-nowrap items-center gap-2 overflow-x-auto [scrollbar-width:none] sm:basis-auto sm:flex-wrap sm:overflow-visible"
+          className="flex min-w-0 flex-1 basis-full flex-nowrap items-center gap-1 overflow-x-auto p-0.5 [scrollbar-width:none] sm:gap-2 xl:basis-[36rem]"
         >
         {/* Grouping selector (useful for flat/dense missions) */}
         {!tree.hasExplicitHierarchy && mission.features.length > 12 && (
@@ -712,11 +709,12 @@ export function FeatureMindMap({
         <button
           type="button"
           onClick={handleToggleExpandAll}
+          title={fullyExpanded ? tr(locale, "收起分支", "Collapse") : tr(locale, "全部展开", "Expand all")}
           aria-pressed={fullyExpanded}
           className={cx(toolButton, "shrink-0", FOCUS_RING)}
         >
           {fullyExpanded ? <ChevronsDownUp size={12} aria-hidden="true" /> : <ChevronsUpDown size={12} aria-hidden="true" />}
-          {fullyExpanded ? tr(locale, "收起分支", "Collapse") : tr(locale, "全部展开", "Expand all")}
+          <span className="max-sm:sr-only">{fullyExpanded ? tr(locale, "收起分支", "Collapse") : tr(locale, "全部展开", "Expand all")}</span>
         </button>
 
         {presentRelationKinds.length > 0 && (
@@ -752,7 +750,8 @@ export function FeatureMindMap({
             }
             className={cx(toolButton, "shrink-0", showAllRelations && "bg-info-tint text-info hover:text-info", FOCUS_RING)}
           >
-            {showAllRelations ? tr(locale, "仅看所选依赖", "Selected links") : tr(locale, "显示全部依赖", "All links")}
+            <Network size={14} className="sm:hidden" />
+            <span className="max-sm:sr-only">{showAllRelations ? tr(locale, "仅看所选依赖", "Selected links") : tr(locale, "显示全部依赖", "All links")}</span>
           </button>
         )}
 
@@ -771,7 +770,7 @@ export function FeatureMindMap({
             <Minus size={13} />
           </button>
           <span
-            className="tnum w-11 text-center text-micro text-muted-foreground"
+            className="tnum w-9 sm:w-11 text-center text-micro text-muted-foreground"
             title={tr(locale, "当前缩放比例", "Current zoom")}
           >
             {Math.round(transform.scale * 100)}%
@@ -794,7 +793,7 @@ export function FeatureMindMap({
             title={tr(locale, "缩放到完整显示导图", "Fit map to viewport")}
             className={cx(toolButton, FOCUS_RING)}
           >
-            <ScanSearch size={12} /> {tr(locale, "自适应", "Fit")}
+            <ScanSearch size={14} /> <span className="max-sm:sr-only">{tr(locale, "自适应", "Fit")}</span>
           </button>
           <button
             type="button"
@@ -813,7 +812,7 @@ export function FeatureMindMap({
             )}
           >
             {fullscreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
-            {fullscreen ? tr(locale, "退出全屏", "Exit fullscreen") : tr(locale, "全屏", "Fullscreen")}
+            <span className="max-sm:sr-only">{fullscreen ? tr(locale, "退出全屏", "Exit fullscreen") : tr(locale, "全屏", "Fullscreen")}</span>
           </button>
         </div>
         </div>
@@ -821,12 +820,7 @@ export function FeatureMindMap({
 
       {/* Interactive pan/zoom canvas, with an optional floating overlay beside it
           (a sibling, so the overlay scrolls and receives clicks on its own). */}
-      <div
-        className={cx(
-          "relative flex min-w-0 flex-1",
-          fullscreen ? "min-h-0" : "min-h-[max(520px,62dvh)]",
-        )}
-      >
+      <div className={cx("relative flex min-w-0 flex-1", fullscreen ? "min-h-0" : "min-h-[16rem]")}>
       <div
         ref={viewportRef}
         data-mindmap-canvas="true"
@@ -1068,10 +1062,10 @@ const MindMapScene = memo(function MindMapScene({
                 key={edge.id}
                 d={edge.path}
                 fill="none"
-                stroke={highlighted ? "var(--accent-ink)" : "var(--line-strong)"}
+                stroke="var(--accent-ink)"
                 strokeWidth={highlighted ? 2 : 1.25}
                 strokeLinecap="round"
-                opacity={activeFocusId && !highlighted ? 0.35 : 0.8}
+                opacity={highlighted ? 1 : activeFocusId ? 0.2 : 0.5}
               />
             );
           })}
@@ -1246,6 +1240,7 @@ function MindMapNodeCard({
 }) {
   const { node } = positioned;
   const feature = node.feature;
+  const isRoot = node.nodeKind === "mission";
 
   const linkSummary = feature
     ? summarizeFeatureLinks(feature.id, tree, relationIndex)
@@ -1298,9 +1293,7 @@ function MindMapNodeCard({
       }}
       className={cx(
         "absolute flex items-stretch rounded-card border shadow-card transition-[box-shadow,opacity,border-color]",
-        // Tiers read apart: the mission and its branches sit on the inset
-        // tone, capabilities on the card surface with a state strip.
-        node.nodeKind === "feature" ? "bg-surface" : "bg-inset",
+        isRoot ? "bg-primary text-primary-foreground" : feature ? "bg-surface" : "bg-inset",
         selected
           ? "border-accent-ink ring-2 ring-accent-ink/30 shadow-raised z-20"
           : positioned.isMatch
@@ -1321,7 +1314,22 @@ function MindMapNodeCard({
           FOCUS_RING,
         )}
       >
-        {node.nodeKind === "feature" && feature ? (
+        {isRoot ? (
+          <>
+            <span className="line-clamp-2 text-body font-semibold leading-snug" title={hoverTitle}>
+              {displayTitle}
+            </span>
+            <span className="tnum flex items-center gap-1.5 text-caption">
+              <Network size={14} />
+              {tr(locale, `${node.totalFeatures} 项能力`, `${node.totalFeatures} capabilities`)}
+              {node.totalFiles > 0 && (
+                <span className="ml-auto inline-flex items-center gap-1">
+                  <FileCode size={13} /> {node.totalFiles}
+                </span>
+              )}
+            </span>
+          </>
+        ) : feature ? (
           <>
             <div className="flex min-w-0 items-center gap-1.5">
               <span
@@ -1367,12 +1375,15 @@ function MindMapNodeCard({
 
             <div className="min-w-0">
               <div
-                className="truncate text-label font-semibold text-foreground"
+                className={cx(
+                  "font-semibold text-foreground",
+                  positioned.compact ? "line-clamp-2 text-body leading-tight" : "truncate text-label",
+                )}
                 title={hoverTitle}
               >
                 {displayTitle}
               </div>
-              {(summaryText || fallbackSubtitle) && (
+              {!positioned.compact && (summaryText || fallbackSubtitle) && (
                 <div
                   className="mt-0.5 line-clamp-2 text-micro leading-[1.35] text-muted-foreground"
                   title={summaryText ?? fallbackSubtitle ?? undefined}
@@ -1382,7 +1393,7 @@ function MindMapNodeCard({
               )}
             </div>
 
-            <div className="flex min-w-0 items-center gap-2 text-micro text-faint-foreground">
+            <div hidden={positioned.compact} className="flex min-w-0 items-center gap-2 text-micro text-faint-foreground">
               {positioned.hasChildren ? (
                 <span className="flex min-w-0 items-center gap-1.5">
                   <TruthMiniBar counts={node.truthCounts} total={node.totalFeatures} />
@@ -1513,7 +1524,10 @@ function MindMapNodeCard({
                 )
           }
           className={cx(
-            "flex w-9 shrink-0 flex-col items-center justify-center gap-0.5 rounded-r-card border-l border-surface-border bg-page-canvas/70 text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
+            "flex w-9 shrink-0 flex-col items-center justify-center gap-0.5 rounded-r-card border-l transition-colors",
+            isRoot
+              ? "border-current/20 hover:bg-white/10"
+              : "border-surface-border bg-page-canvas/70 text-muted-foreground hover:bg-surface-hover hover:text-foreground",
             FOCUS_RING,
           )}
         >

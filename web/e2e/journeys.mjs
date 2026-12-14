@@ -1280,6 +1280,39 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
       });
     });
 
+    test("J-UI-03 Dense mind map keeps the overview visible while details open on demand", async () => {
+      await journey("J-UI-03-overview", viewport, "remote-operator", "#/features", async (page) => {
+        await page.click({ text: "导图", selector: "button" });
+        await page.waitForElement("[data-mindmap-node]");
+        await page.frames(6);
+        const canvas = await page.rect("[data-mindmap-canvas]");
+        const cards = await page.evaluate(() =>
+          [...document.querySelectorAll("[data-mindmap-node]")].map((el) => el.getBoundingClientRect().toJSON()),
+        );
+        assert.equal(cards.length, 11);
+        assert.ok(canvas.height > viewport.height * 0.6 && canvas.bottom <= viewport.height);
+        assert.ok(cards.every((card) => inside(card, canvas) && card.width >= viewport.width * (mobile ? 0.4 : 0.18)));
+        assert.equal(await page.exists("[data-root-intent]"), false);
+        const branch = '[data-mindmap-node] button[aria-label*="Branch 0"]';
+        await page.click(branch);
+        await page.waitFor(() => document.querySelectorAll("[data-mindmap-node]").length > 11);
+        await page.frames(4);
+        await page.click(branch);
+        await page.frames(5);
+        assert.equal(await page.evaluate(() => document.querySelectorAll("[data-mindmap-node]").length), 11);
+        await page.click("[data-mindmap-details]");
+        await page.waitForElement("[data-root-intent]");
+        await page.waitForText("187 个目标尚未映射");
+        await page.press("Escape");
+        await page.frames(3);
+        assert.deepEqual(await page.rect("[data-mindmap-canvas]"), canvas);
+        await page.click("[data-mindmap-details]");
+        await page.click("[data-root-intent-clause]");
+        await page.waitForElement("[data-mindmap-overlay-drawer]");
+        assert.equal(await page.exists("[data-root-intent]"), false);
+      }, { prepare: (state) => { state.denseMap = true; } });
+    });
+
     test("J-UI-03 Feature mind map: a deep child keeps the canvas, the scroll and its place; links only on focus", async () => {
       await journey("J-UI-03", viewport, "remote-operator", "#/features", async (page) => {
         await page.click({ text: "导图", selector: "button" });

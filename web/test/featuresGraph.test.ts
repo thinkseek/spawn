@@ -1588,7 +1588,7 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
   assert.match(mindmapShell, /overflow-x-hidden overflow-y-auto/);
 
   // The canvas keeps a real height outside fullscreen and refits on resize.
-  assert.match(mindMap, /min-h-\[max\(520px,62dvh\)\]/);
+  assert.match(mindMap, /min-h-\[16rem\]/);
   // Touch reaches the canvas instead of scrolling the page (without
   // `touch-action: none` the browser cancels a finger's pointer after a few
   // moves), a drag may begin on a card, and a pan or zoom leaves the
