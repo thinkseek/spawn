@@ -1,7 +1,7 @@
 //! The whole answer of `GET /api/features` ([`feature_map`]): one store's
 //! records read once, and one single-truth row per mission.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 use spawn_postgres::SourceMovedEdge;
@@ -448,65 +448,89 @@ fn blocker_for_mission(blocker: &Value, mission: &Value, anchor: Option<&Value>)
     None
 }
 
-fn source_linked(source: &Source, mission: &Value, deployments: &[Value]) -> bool {
-    match &source.native {
-        None | Some(Native::Verification { .. }) => false,
-        Some(Native::Objective { objective, .. }) => mission["objectives"]
+struct MissionIndex<'a> {
+    objectives: HashMap<u64, &'a Value>,
+    tasks: HashMap<i64, &'a Value>,
+    deploys: HashMap<i64, &'a Value>,
+}
+
+impl<'a> MissionIndex<'a> {
+    fn new(mission: &'a Value, deployments: &'a [Value]) -> Self {
+        let objectives = mission["objectives"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|row| row["id"].as_u64() == Some(u64::from(*objective))),
-        Some(Native::Mission(id)) => mission["id"].as_i64() == Some(*id),
-        Some(Native::Task(task)) => mission["tasks"]
+            .filter_map(|row| row["id"].as_u64().map(|id| (id, row)))
+            .collect();
+        let tasks = mission["tasks"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|row| row["id"].as_i64() == Some(*task)),
-        Some(Native::Deploy(event)) => deployments
+            .filter_map(|row| row["id"].as_i64().map(|id| (id, row)))
+            .collect();
+        let deploys = deployments
             .iter()
-            .any(|deploy| deploy["event"].as_i64() == Some(*event)),
+            .filter_map(|deploy| deploy["event"].as_i64().map(|id| (id, deploy)))
+            .collect();
+        Self {
+            objectives,
+            tasks,
+            deploys,
+        }
     }
 }
 
-fn native_title(native: Option<&Native>, mission: &Value, deployments: &[Value]) -> Option<String> {
+fn source_linked(source: &Source, mission: &Value, index: &MissionIndex<'_>) -> bool {
+    match &source.native {
+        None | Some(Native::Verification { .. }) => false,
+        Some(Native::Objective { objective, .. }) => {
+            index.objectives.contains_key(&u64::from(*objective))
+        }
+        Some(Native::Mission(id)) => mission["id"].as_i64() == Some(*id),
+        Some(Native::Task(task)) => index.tasks.contains_key(task),
+        Some(Native::Deploy(event)) => index.deploys.contains_key(event),
+    }
+}
+
+fn native_title(
+    native: Option<&Native>,
+    mission: &Value,
+    index: &MissionIndex<'_>,
+) -> Option<String> {
     match native? {
-        Native::Objective { objective, .. } => mission["objectives"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|row| row["id"].as_u64() == Some(u64::from(*objective)))
+        Native::Objective { objective, .. } => index
+            .objectives
+            .get(&u64::from(*objective))
             .and_then(|row| row["title"].as_str())
             .map(str::to_string),
         Native::Mission(id) if mission["id"].as_i64() == Some(*id) => {
             Some(first_line(mission["text"].as_str().unwrap_or_default()))
         }
         Native::Mission(id) => Some(format!("mission {id}")),
-        Native::Task(task) => mission["tasks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|row| row["id"].as_i64() == Some(*task))
+        Native::Task(task) => index
+            .tasks
+            .get(task)
             .map(|row| first_line(row["brief"].as_str().unwrap_or_default())),
         Native::Verification { .. } => None,
-        Native::Deploy(event) => deployments
-            .iter()
-            .find(|deploy| deploy["event"].as_i64() == Some(*event))
+        Native::Deploy(event) => index
+            .deploys
+            .get(event)
             .map(|deploy| format!("deploys {}", short_commit(&deploy["head"]))),
     }
 }
 
-fn sources_json(spec: &Spec, mission: &Value, deployments: &[Value]) -> Vec<Value> {
+fn sources_json(spec: &Spec, mission: &Value, index: &MissionIndex<'_>) -> Vec<Value> {
     let mut out = Vec::with_capacity(spec.sources.len());
     let mut seen = BTreeSet::new();
     for source in &spec.sources {
-        if !seen.insert(source.reference.clone()) {
+        if !seen.insert(source.reference.as_str()) {
             continue;
         }
-        let linked = source_linked(source, mission, deployments);
+        let linked = source_linked(source, mission, index);
         let title = source
             .title
             .clone()
-            .or_else(|| native_title(source.native.as_ref(), mission, deployments));
+            .or_else(|| native_title(source.native.as_ref(), mission, index));
         out.push(json!({
             "kind": source.kind,
             "ref": source.reference,
@@ -522,17 +546,11 @@ fn sources_json(spec: &Spec, mission: &Value, deployments: &[Value]) -> Vec<Valu
 /// A capability's `objective_rows`: each objective it names, bound to the
 /// mission's row for it when the backlog holds one, and a row of nulls when
 /// it does not (a stale id or a backlog this host cannot read).
-fn objective_rows(spec: &Spec, mission: &Value) -> Vec<Value> {
-    let by_id: BTreeMap<u64, &Value> = mission["objectives"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|row| row["id"].as_u64().map(|id| (id, row)))
-        .collect();
+fn objective_rows(spec: &Spec, index: &MissionIndex<'_>) -> Vec<Value> {
     spec.objectives
         .iter()
         .map(|id| {
-            let row = by_id.get(&u64::from(*id));
+            let row = index.objectives.get(&u64::from(*id)).copied();
             let field = |name: &str| {
                 row.and_then(|row| row.get(name))
                     .cloned()
@@ -548,7 +566,7 @@ fn objective_rows(spec: &Spec, mission: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn spec_row(spec: &Spec, mission: &Value, deployments: &[Value]) -> Value {
+fn spec_row(spec: &Spec, mission: &Value, index: &MissionIndex<'_>) -> Value {
     json!({
         "id": spec.id,
         "title": spec.title,
@@ -563,8 +581,8 @@ fn spec_row(spec: &Spec, mission: &Value, deployments: &[Value]) -> Value {
             "label": rel.label,
         })).collect::<Vec<_>>(),
         "objectives": spec.objectives,
-        "objective_rows": objective_rows(spec, mission),
-        "sources": sources_json(spec, mission, deployments),
+        "objective_rows": objective_rows(spec, index),
+        "sources": sources_json(spec, mission, index),
         "verification": spec.verification,
         "derives_from": spec.derives_from,
     })
@@ -582,30 +600,21 @@ fn mission_row(
     let id = mission["id"].as_i64().unwrap_or_default();
     let (specs, intent, mapping) = specs_for_with_fallback(mission, fallback);
     let truth_supported = mapping.get("kind").and_then(Value::as_str) == Some("file");
+    let index = MissionIndex::new(mission, deployments);
     let mut features: Vec<Value> = specs
         .iter()
-        .map(|spec| spec_row(spec, mission, deployments))
+        .map(|spec| spec_row(spec, mission, &index))
         .collect();
     let default_ctx = SingleTruthContext::default();
     let truth_ctx = single_truth_by_mission.get(&id).unwrap_or(&default_ctx);
     let single_truth_summary = attach_single_truth(&specs, anchor, truth_ctx, &mut features);
 
-    features.sort_by(|left, right| {
-        truth_rank(&left["single_truth"]["kind"])
-            .cmp(&truth_rank(&right["single_truth"]["kind"]))
-            .then_with(|| {
-                left["title"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_lowercase()
-                    .cmp(&right["title"].as_str().unwrap_or_default().to_lowercase())
-            })
-            .then_with(|| {
-                left["id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .cmp(right["id"].as_str().unwrap_or_default())
-            })
+    features.sort_by_cached_key(|item| {
+        (
+            truth_rank(&item["single_truth"]["kind"]),
+            item["title"].as_str().unwrap_or_default().to_lowercase(),
+            item["id"].as_str().unwrap_or_default().to_string(),
+        )
     });
 
     let covered: BTreeSet<u32> = specs

@@ -168,6 +168,15 @@ pub(super) fn attention(freshness: super::Freshness) -> Result<Value, String> {
     // still answers.
     let disk = super::host_disk(freshness)?;
     let labels = super::label_context(freshness);
+    attention_with(&disk, labels)
+}
+
+/// [`attention`] reusing `disk` and `labels` already read by `/api/home` so a
+/// fresh Home request never runs `LABEL_FACTS` or `host_disk` twice.
+pub(super) fn attention_with(
+    disk: &Value,
+    labels: Result<super::labels::Context, String>,
+) -> Result<Value, String> {
     let store = super::open_store()?;
     let (bounds, _) = dispatch::Bounds::from_env();
     let (waits, _) = crate::deliver::Waits::from_env();

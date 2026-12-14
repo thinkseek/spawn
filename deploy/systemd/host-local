@@ -43,3 +43,8 @@ spawn-backup-restore-drill-controllers.service.d/50-pg17-client.conf
 spawn-backup-restore-drill-missions.service.d/50-pg17-client.conf
 spawn-backup-restore-drill-sync.service.d/50-pg17-client.conf
 spawn-backup-restore-drill-transcripts.service.d/50-pg17-client.conf
+
+# Split control-plane / bridge-only role override for hosts running
+# spawn-loop.service with SPAWN_LOCAL_BRIDGE=0 (control-plane host, e.g.
+# gcp-edge) or SPAWN_CONTROL_PLANE=0 (local Bridge host, e.g. orb).
+spawn-loop.service.d/50-loop-role.conf

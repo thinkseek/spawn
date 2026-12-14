@@ -436,7 +436,16 @@ pub(crate) const ALERTS: &str = "select coalesce(jsonb_agg(jsonb_build_object( \
     'cleared_evidence', a.cleared_evidence, 'text', a.text, 'verdict', a.verdict, 'judged_at_ms', a.judged_at_ms, \
     'outcome', case when a.verdict is not null then a.verdict when a.state = 'cleared' then 'cleared' end, \
     'scored_at_ms', (select s.scored_at_ms from spawn_alert_scores s where s.key = a.key)) order by a.fired_at_ms, a.key), '[]'::jsonb) \
-    from spawn_alerts a where a.state = 'open' or a.fired_at_ms >= $1 or coalesce(a.cleared_at_ms, 0) >= $1";
+    from spawn_alerts a where a.state = 'open' or a.fired_at_ms >= $1 or $1 <= 0 or a.cleared_at_ms >= $1";
+
+pub(crate) const ACTIVE_ALERTS: &str = "select coalesce(jsonb_agg(jsonb_build_object( \
+    'key', a.key, 'kind', a.kind, 'subject', a.subject, 'state', a.state, \
+    'fired_event_id', a.fired_event_id, 'fired_at_ms', a.fired_at_ms, 'evidence', a.evidence, \
+    'cleared_event_id', a.cleared_event_id, 'cleared_at_ms', a.cleared_at_ms, \
+    'cleared_evidence', a.cleared_evidence, 'text', a.text, 'verdict', a.verdict, 'judged_at_ms', a.judged_at_ms, \
+    'outcome', case when a.verdict is not null then a.verdict when a.state = 'cleared' then 'cleared' end, \
+    'scored_at_ms', (select s.scored_at_ms from spawn_alert_scores s where s.key = a.key)) order by a.fired_at_ms, a.key), '[]'::jsonb) \
+    from spawn_alerts a where a.state = 'open' or (a.state <> 'cleared' and ($1 <= 0 or a.fired_at_ms >= $1))";
 
 pub(crate) const NEEDS_JUDGED: &str = "select jsonb_build_object( \
     'fired', count(*), 'judged', count(a.verdict), 'right', count(*) filter (where a.verdict = 'right')) \
@@ -609,6 +618,8 @@ impl PostgresStore {
         pub fn alert_controllers(&self) -> Result<Value, StoreError> { query_json(CONTROLLERS) }
         /// Alerts visible in the window since `since_ms`.
         pub fn alerts(&self, since_ms: i64) -> Result<Value, StoreError> { query_json(ALERTS, &since_ms) }
+        /// Active (non-cleared) alerts visible in the window since `since_ms`.
+        pub fn active_alerts(&self, since_ms: i64) -> Result<Value, StoreError> { query_json(ACTIVE_ALERTS, &since_ms) }
         /// Remote gate jobs enqueued since `since_ms`.
         pub fn alert_gate_jobs(&self, since_ms: i64) -> Result<Value, StoreError> { query_json(GATE_JOBS, &since_ms) }
         /// Needs fired/judged/right counts since `since_ms`.

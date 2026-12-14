@@ -166,26 +166,26 @@ impl TranslateService {
         let mut seen_pending: HashSet<String> = HashSet::new();
         let mut stats = EnrichStats::default();
 
-        let snapshot: HashMap<String, TranslationEntry> = self
-            .inner
-            .entries
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-
         let Some(missions) = answer.get_mut("missions").and_then(Value::as_array_mut) else {
             return;
         };
 
-        for mission in missions {
-            if let Some(mission_obj) = mission.as_object_mut() {
-                enrich_mission(
-                    mission_obj,
-                    &snapshot,
-                    &mut pending,
-                    &mut seen_pending,
-                    &mut stats,
-                );
+        {
+            let entries = self
+                .inner
+                .entries
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for mission in missions {
+                if let Some(mission_obj) = mission.as_object_mut() {
+                    enrich_mission(
+                        mission_obj,
+                        &entries,
+                        &mut pending,
+                        &mut seen_pending,
+                        &mut stats,
+                    );
+                }
             }
         }
 

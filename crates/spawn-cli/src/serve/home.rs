@@ -375,7 +375,7 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
         disk,
         memory: crate::memory::report(),
         nodes: super::nodes().map(|mut answer| answer["nodes"].take()),
-        attention: super::attention::attention(freshness),
+        attention: super::attention::attention_with(&disk_raw, Ok(label_ctx)),
         missions,
         home_facts: Some(home_facts),
         alerts: super::alerts("active=1"),

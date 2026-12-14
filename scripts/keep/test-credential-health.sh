@@ -157,7 +157,7 @@ st=$?
 [ "$st" = 0 ] && [ ! -e "$scratch/alerts" ] && jq -e '
   .go_units_pg_isolation.checked == true and .go_units_pg_isolation.ok == true and
   (.counts.total == .counts.keep_managed + .counts.no_secrets + .counts.pending_migration) and
-  (.counts.keep_managed == 3 and .counts.no_secrets == 4 and .counts.pending_migration == 22) and
+  (.counts.keep_managed == 3 and .counts.no_secrets == 4 and .counts.pending_migration == 24) and
   (.backup_units.total == 8 and .backup_units.restart_guard_ready == 8) and
   (.core_daemon_units.total == 6 and .core_daemon_units.keep_managed == 2 and .core_daemon_units.restart_guard_ready == 6) and
   (.staged_path_units.total == 4 and .staged_path_units.ok == true) and

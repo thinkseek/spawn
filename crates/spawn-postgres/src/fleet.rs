@@ -24,12 +24,16 @@ from (
     s.started_at_ms,
     s.ended_at_ms,
     s.launch,
-    (select jsonb_build_object('cause', x.cause, 'exit_code', x.exit_code,
-                               'signal', x.signal, 'evidence', x.evidence)
-       from agent_executions x
-      where x.session_id = s.session_id and x.execution_id = s.execution_id
-        and x.ended_at_ms is not null
-      limit 1) as ended,
+    (select jsonb_build_object(
+              'cause', x.kind -> 'detail' ->> 'cause',
+              'exit_code', (x.kind -> 'detail' ->> 'exit_code')::integer,
+              'signal', (x.kind -> 'detail' ->> 'signal')::integer,
+              'evidence', x.kind -> 'detail' ->> 'evidence')
+       from spawn_events x
+      where s.execution_id is not null
+        and x.session_id = s.session_id and x.execution_id = s.execution_id
+        and x.event_name = 'execution.ended' and x.source = 'bridge'
+      order by x.id limit 1) as ended,
     (select max(e.recorded_at_ms) from spawn_events e
       where s.live and e.session_id = s.session_id
         and e.event_name = 'execution.end_stalled' and e.execution_id = s.execution_id)
@@ -106,7 +110,8 @@ from (
       'event_count', coalesce(p.event_count, 0),
       'tool_calls', (select count(*) from spawn_events e
                       where e.session_id = s.session_id and e.event_name = 'tool.started'),
-      'executions', (select count(*) from agent_executions x where x.session_id = s.session_id)
+      'executions', (select count(*) from spawn_events e
+                      where e.session_id = s.session_id and e.event_name = 'execution.started')
     ) as activity
   from spawn_agent_runtime s
   left join spawn_session_state p on p.session_id = s.session_id and s.remote_job_id is null
@@ -291,9 +296,12 @@ from (
        from spawn_commands c
       where s.live and c.session_id = s.session_id
         and c.action ->> 'type' in ('stop', 'discard')
-        and c.id > (select x.command_id from agent_executions x
-                     where x.session_id = s.session_id
-                       and x.execution_id = s.execution_id)) as stops,
+        and c.id > (select (e.kind -> 'detail' ->> 'command_id')::bigint
+                      from spawn_events e
+                     where e.session_id = s.session_id
+                       and e.execution_id = s.execution_id
+                       and e.event_name = 'execution.started'
+                     order by e.id limit 1)) as stops,
     case when s.session_id = 'session_supervisor' then
       (select coalesce(jsonb_agg(distinct tag), '[]'::jsonb)
          from spawn_commands c, jsonb_array_elements_text(c.action -> 'tags') tag
@@ -393,43 +401,52 @@ from (
       order by x.started_at_ms desc, x.execution_id desc limit 1) else null end as failed_resume
   from spawn_agent_runtime s
   left join spawn_session_state p on p.session_id = s.session_id and s.remote_job_id is null
-  left join (
-    select distinct on (x.session_id) x.session_id, x.cause
-      from agent_executions x
-     order by x.session_id, x.started_at_ms desc, x.execution_id desc) ec
-    on ec.session_id = s.session_id and s.remote_job_id is null
-  left join (
-    select e.session_id, max(e.session_seq) as evidence_seq
+  left join lateral (
+    select (select x.kind -> 'detail' ->> 'cause'
+              from spawn_events x
+             where x.session_id = st.session_id
+               and x.execution_id = st.execution_id
+               and x.event_name = 'execution.ended' and x.source = 'bridge'
+             order by x.id limit 1) as cause
+      from spawn_events st
+     where s.remote_job_id is null
+       and st.session_id = s.session_id
+       and st.event_name = 'execution.started'
+     order by st.recorded_at_ms desc, st.execution_id desc limit 1) ec on true
+  left join lateral (
+    select e.session_seq as evidence_seq
       from spawn_events e
-     where e.source <> 'observer'
+     where e.session_id = s.session_id
+       and e.source <> 'observer'
        and e.event_name not in ('artifact.committed', 'artifact.branch_recreated',
                                 'merge.conflicted', 'message.acted',
                                 'archive.failed', 'archive.resumed')
        and coalesce(e.kind -> 'detail' ->> 'step', '') <> 'waiting'
-     group by e.session_id) ev on ev.session_id = s.session_id
-  left join (
-    select distinct on (e.session_id, e.execution_id)
-           e.session_id, e.execution_id,
-           e.event_name in ('turn.stopped', 'turn.failed') as ended,
+     order by e.session_seq desc limit 1) ev on true
+  left join lateral (
+    select e.event_name in ('turn.stopped', 'turn.failed') as ended,
            e.session_seq as seq
       from spawn_events e
-     where e.event_name in ('message.received', 'turn.stopped', 'turn.failed')
-     order by e.session_id, e.execution_id, e.session_seq desc) tn
-    on tn.session_id = s.session_id and tn.execution_id = s.execution_id
-  left join (
-    select distinct on (e.agent_id) e.agent_id,
-           e.kind -> 'detail' -> 'artifact' ->> 'commit' as commit
+     where s.execution_id is not null
+       and e.session_id = s.session_id
+       and e.execution_id = s.execution_id
+       and e.event_name in ('message.received', 'turn.stopped', 'turn.failed')
+     order by e.session_seq desc limit 1) tn on true
+  left join lateral (
+    select e.kind -> 'detail' -> 'artifact' ->> 'commit' as commit
       from spawn_events e
-     where e.event_name = 'artifact.committed'
-     order by e.agent_id, e.id desc) ck on ck.agent_id = s.agent_id
-  left join (
-    select distinct on (e.session_id) e.session_id,
-           e.kind -> 'detail' ->> 'model' as model,
+     where e.agent_id = s.agent_id
+       and e.event_name = 'artifact.committed'
+     order by e.id desc limit 1) ck on true
+  left join lateral (
+    select e.kind -> 'detail' ->> 'model' as model,
            e.kind -> 'detail' ->> 'engine' as engine,
            e.kind -> 'detail' -> 'launch' ->> 'model' as launch_model
       from spawn_events e
-     where e.event_name = 'execution.started'
-     order by e.session_id, e.session_seq desc) mo on mo.session_id = s.session_id and s.remote_job_id is null
+     where s.remote_job_id is null
+       and e.session_id = s.session_id
+       and e.event_name = 'execution.started'
+     order by e.session_seq desc limit 1) mo on true
   left join (
     select j.session_id, j.execution_id,
            jsonb_agg(jsonb_build_object(

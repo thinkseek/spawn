@@ -1,9 +1,12 @@
 //! A mission's capabilities ([`specs_for_with_fallback`]): its mapping file,
 //! the control-plane registry fallback, or one per backlog objective.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use spawn_core::feature_coverage::IntentClause;
 
 use super::ControlPlaneFallback;
@@ -262,17 +265,57 @@ fn mirror_specs(
     }
 }
 
+const MAPPING_CACHE_CAP: usize = 32;
+
+#[derive(Hash, PartialEq, Eq)]
+struct MappingCacheKey {
+    mission_id: i64,
+    text_sha256: [u8; 32],
+    declared: Declared,
+}
+
+type MappingCacheValue = (Vec<Spec>, Vec<IntentClause>);
+
+fn mapping_cache() -> &'static Mutex<HashMap<MappingCacheKey, MappingCacheValue>> {
+    static CACHE: OnceLock<Mutex<HashMap<MappingCacheKey, MappingCacheValue>>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
 /// A mapping's text, `at` naming where it was read: parsed and checked,
 /// with what the mission's own objectives declare of it ([`Declared`]).
+/// Successful parses are cached by `(mission_id, sha256(text), declared)` so
+/// multi-mission `/api/features` reads do not re-parse the same registry JSON
+/// on every request.
 fn parse_mapping_text(
     text: &str,
     at: &str,
     mission_id: i64,
     declared: &Declared,
 ) -> Result<(Vec<Spec>, Vec<IntentClause>), String> {
+    let key = MappingCacheKey {
+        mission_id,
+        text_sha256: Sha256::digest(text.as_bytes()).into(),
+        declared: declared.clone(),
+    };
+    if let Some(hit) = mapping_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return Ok(hit);
+    }
     let value: Value =
         serde_json::from_str(text).map_err(|error| format!("parse {at}: {error}"))?;
-    parse_mapping_parts_declared(&value, mission_id, declared)
+    let parsed = parse_mapping_parts_declared(&value, mission_id, declared)?;
+    let mut cache = mapping_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= MAPPING_CACHE_CAP && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, parsed.clone());
+    Ok(parsed)
 }
 
 /// `given` against the mission's backlog: an absolute path as it is, a

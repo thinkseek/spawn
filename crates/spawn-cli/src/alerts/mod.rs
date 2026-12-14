@@ -564,7 +564,7 @@ mod tasks;
 mod time;
 mod unverified;
 
-pub(crate) use cli::{JUDGE_USAGE, USAGE, alert, command, window};
+pub(crate) use cli::{JUDGE_USAGE, USAGE, active_window, alert, command, window};
 pub(crate) use scrub::scrub;
 pub(crate) use settings::test_database_urls;
 pub(crate) use state::{Event, Monitor};

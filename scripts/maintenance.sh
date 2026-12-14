@@ -1,6 +1,8 @@
 #!/bin/sh
 # Hourly cleanup of Spawn-owned state: (1) gate scratch dirs, (2) pre-deploy dumps,
-# (3) gate base cache, (4) gate-pg server templates, (5) test database catalogs.
+# (3) gate base cache, (4) gate-pg server templates, (5) test database catalogs,
+# (6) stale workspace archives (ws-archive-*, archive/ws-*) and idle worker dirs
+# (agent_worker_*) older than SPAWN_MAINTENANCE_WORKSPACE_AGE_DAYS (default 7).
 # Runs every step even if an earlier one fails; exits 1 if any fails.
 # SPAWN_MAINTENANCE_DRY_RUN=1 prints planned removals without deleting.
 set -u
@@ -119,5 +121,91 @@ for catalogs_url_var in SPAWN_FLEET_TEST_DATABASE_URL SPAWN_TEST_DATABASE_URL; d
     *) fail "catalogs: the step failed or was refused for $catalogs_url_var (above)" ;;
     esac
 done
+
+# safe_rmtree <allowed_root> <target>: remove a single direct child directory
+# of <allowed_root> via Python shutil.rmtree after verifying realpath parent
+# containment, non-symlink status, and strict basename allowlist.
+safe_rmtree() {
+    python3 -I - "$1" "$2" <<'PY'
+import os, re, shutil, stat, sys
+
+allowed_root, target = sys.argv[1], sys.argv[2]
+if os.path.islink(target) or not os.path.isdir(target):
+    sys.exit(2)
+root_real = os.path.realpath(allowed_root)
+target_real = os.path.realpath(target)
+if not root_real or root_real == "/" or os.path.dirname(target_real) != root_real:
+    sys.exit(3)
+name = os.path.basename(target_real)
+if name == "agent_supervisor" or name.startswith("agent_resident_"):
+    sys.exit(4)
+if not re.match(r"^(ws-archive-.+|ws-.+|agent_worker_.+)$", name):
+    sys.exit(5)
+
+def on_err(func, path, _exc):
+    try:
+        os.chmod(path, stat.S_IRWXU)
+    except OSError:
+        pass
+    try:
+        os.chmod(os.path.dirname(path), stat.S_IRWXU)
+    except OSError:
+        pass
+    func(path)
+
+shutil.rmtree(target_real, onerror=on_err)
+PY
+}
+
+# 6. stale workspace archives and idle worker directories
+ws_root=${SPAWN_WORKSPACE_ROOT:-}
+ws_days=${SPAWN_MAINTENANCE_WORKSPACE_AGE_DAYS:-7}
+if [ -z "$ws_root" ]; then
+    say "workspaces: skipped: SPAWN_WORKSPACE_ROOT is not set"
+elif whole SPAWN_MAINTENANCE_WORKSPACE_AGE_DAYS "$ws_days" && [ -d "$ws_root" ] && [ ! -L "$ws_root" ]; then
+    ws_removed=0
+    ws_kept_busy=0
+    ws_parent=$(dirname "$ws_root")
+    ws_uid=$(id -u)
+
+    prune_ws_matches() {
+        # $1=root_dir $2=find_pattern $3=check_inner_mtime(0|1)
+        p_root=$1
+        p_pat=$2
+        p_inner=$3
+        [ -d "$p_root" ] && [ ! -L "$p_root" ] || return 0
+        for dir in $(find "$p_root" -mindepth 1 -maxdepth 1 -type d -user "$ws_uid" \
+            -name "$p_pat" -mtime +"$ws_days" | sort); do
+            [ ! -L "$dir" ] || continue
+            base=${dir##*/}
+            case "$base" in
+            agent_supervisor | agent_resident_*) continue ;;
+            esac
+            if [ "$p_inner" = 1 ] && [ -n "$(find "$dir" -mtime -"$ws_days" -print -quit 2>/dev/null)" ]; then
+                continue
+            fi
+            if scratch_in_use "$dir"; then
+                ws_kept_busy=$((ws_kept_busy + 1))
+                say "workspaces: kept $dir: a process still uses it (or /proc cannot tell)"
+                continue
+            fi
+            if [ "$dry" = 1 ]; then
+                say "workspaces: would remove $dir"
+                continue
+            fi
+            if safe_rmtree "$p_root" "$dir"; then
+                ws_removed=$((ws_removed + 1))
+            else
+                fail "workspaces: could not remove $dir"
+            fi
+        done
+    }
+
+    prune_ws_matches "$ws_parent" 'ws-archive-*' 0
+    prune_ws_matches "$ws_parent/archive" 'ws-*' 0
+    prune_ws_matches "$ws_root/archive" 'ws-*' 0
+    prune_ws_matches "$ws_root" 'agent_worker_*' 1
+    say "workspaces: removed $ws_removed stale archive/worker director$([ "$ws_removed" = 1 ] && echo y || echo ies) older than $ws_days days (kept $ws_kept_busy in use)$note"
+fi
 
 exit "$failed"

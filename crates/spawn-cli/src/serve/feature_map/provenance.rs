@@ -54,7 +54,7 @@ pub(super) enum ObjectiveMissionBinding {
 /// [`ObjectiveMissionBinding::Rebound`] would claim another mission's
 /// objectives as this one's), and a native claim on a capability the
 /// declaring objective does not name counts for nothing.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Declared {
     /// Each capability's declaring objectives, with their titles, by
     /// objective number.
