@@ -216,52 +216,12 @@ bb_scenario_kill_pid() {
     wait "$1" 2>/dev/null || true
 }
 
-# Remove WORK exactly as the inline tail did.
-bb_scenario_remove_work() {
-    rm -rf "$WORK"
-}
-
 # Some scenarios create read-only files/directories under WORK; the
 # chmod makes the recursive removal succeed. The chmod is best-effort and
 # the rm still runs, matching the inline block.
 bb_scenario_remove_work_writable() {
     chmod -R u+rwX "$WORK" 2>/dev/null || true
     rm -rf "$WORK"
-}
-
-# The recurring "scratch HOME plus a Claude Code projects dir" block. It
-# must capture the real HOME first (the caller has not yet overridden it),
-# exactly as the inline block did, so the safety comparison below is valid.
-bb_scenario_home_projects() {
-    real_home=$HOME
-    HOME=$WORK/home
-    SPAWN_CLAUDE_PROJECTS=$WORK/home/projects
-    export HOME SPAWN_CLAUDE_PROJECTS
-    mkdir -p "$SPAWN_CLAUDE_PROJECTS" || harness "mkdir $SPAWN_CLAUDE_PROJECTS failed"
-    [ "$HOME" != "$real_home" ] && [ "${HOME#"$WORK"/}" != "$HOME" ] ||
-        harness "HOME is not a scratch directory under WORK: $HOME"
-}
-
-# Standard cleanup tail: drop this run's database and remove WORK.
-bb_scenario_cleanup_db_work() {
-    bb_scenario_database_drop
-    bb_scenario_remove_work
-}
-
-# Standard cleanup tail for scenarios that need the read-only-tree chmod.
-bb_scenario_cleanup_db_work_writable() {
-    bb_scenario_database_drop
-    bb_scenario_remove_work_writable
-}
-
-# The thin finish wrapper every scenario without extra diagnostics used:
-# capture the triggering status first, disarm EXIT re-entry, relax errexit
-# for the policy call, then apply the shared exit policy.
-bb_default_finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    bb_scenario_finish "$rc" "$BB_SCENARIO_ID"
 }
 
 # Install the database-liveness-aware `fail` after scripts/blackbox/
@@ -430,27 +390,6 @@ bb_start_serve_web() { # <web-dir>
     base="http://127.0.0.1:$port"
 }
 
-# start_serve variant that empties the log first (append redirect) and then
-# proves the named port answers GET / with 200 before proceeding.
-bb_start_serve_ready() { # <web-dir>
-    : >"$WORK/serve.log"
-    "$SPAWN_BIN" serve --address "127.0.0.1:0" --web "$1" >>"$WORK/serve.log" 2>&1 &
-    serve_pid=$!
-    port=""
-    i=0
-    while [ "$i" -lt 100 ]; do
-        i=$((i + 1))
-        port=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$WORK/serve.log" 2>/dev/null | head -n 1)
-        [ -n "$port" ] && break
-        sleep 0.1
-    done
-    [ -n "$port" ] || harness "serve did not start: $(head -c 400 "$WORK/serve.log")"
-    base="http://127.0.0.1:$port"
-    # This launch answers on the port it named.
-    ready=$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' "$base/" 2>"$WORK/ready.err") || true
-    [ "$ready" = 200 ] || harness "serve (pid $serve_pid) named port $port and GET / there answered [$ready]: $(head -c 300 "$WORK/ready.err")"
-}
-
 # Canonical `spawn loop` launcher for the simple loop family.
 if ! command -v start_loop >/dev/null 2>&1; then
     start_loop() {
@@ -465,30 +404,6 @@ if ! command -v stop_loop >/dev/null 2>&1; then
         bb_scenario_stop_loop
     }
 fi
-
-# Transcript-line builders for the fake engines. They reproduce the inline
-# `line()` blocks verbatim and share the caller's count/native/transcript
-# globals. Three uuid/timestamp shapes occur across the scenarios:
-#   bb_line_date2   uuid <exec>-<count>, UTC timestamp now, rest in $1
-#   bb_line_arg2    same uuid, caller-supplied timestamp $1 and rest $2
-#   bb_line_date3   uuid <exec>-$$-<count>, UTC timestamp now, rest in $1
-bb_line_date2() {
-    count=$((count + 1))
-    printf '{"uuid":"%s-%s","timestamp":"%s","sessionId":"%s",%s}\n' \
-        "$SPAWN_EXECUTION_ID" "$count" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$native" "$1" >>"$transcript"
-}
-
-bb_line_arg2() {
-    count=$((count + 1))
-    printf '{"uuid":"%s-%s","timestamp":"%s","sessionId":"%s",%s}\n' \
-        "$SPAWN_EXECUTION_ID" "$count" "$1" "$native" "$2" >>"$transcript"
-}
-
-bb_line_date3() {
-    count=$((count + 1))
-    printf '{"uuid":"%s-%s-%s","timestamp":"%s","sessionId":"%s",%s}\n' \
-        "$SPAWN_EXECUTION_ID" "$$" "$count" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$native" "$1" >>"$transcript"
-}
 
 # The `run-loop` wrapper family: start a scenario-written loop script and wait
 # for its pid file, and stop it with the bounded TERM/KILL escalation. The
@@ -524,28 +439,167 @@ bb_run_loop_stop() {
     wrapper_pid=""
 }
 
-# The recurring `answer()` that serves the core-lines endpoint from a
-# scenario-specific database (<db-name>) and records the JSON in
-# WORK/api.json. Mirrors the inline block, including the per-call harness
-# label (<what>) and the inline SPAWN_TEST_DATABASE_URL override.
-bb_answer_core_lines() { # <what> <db-name>
-    bb_ac_what=$1
-    bb_ac_db=$2
-    rm -f "$WORK/serve.log" "$WORK/api.json"
-    SPAWN_TEST_DATABASE_URL="$server_url/$bb_ac_db" \
-        "$SPAWN_BIN" serve --address "127.0.0.1:0" --web "$WORK/web" >"$WORK/serve.log" 2>&1 &
-    serve_pid=$!
-    port=""
-    i=0
-    while [ "$i" -lt 100 ]; do
-        i=$((i + 1))
-        port=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$WORK/serve.log" 2>/dev/null | head -n 1)
-        [ -n "$port" ] && break
-        sleep 0.1
+# ===========================================================================
+# Wave S2B: shared helpers for domain-matrix and tightened journey scenarios.
+# ===========================================================================
+
+# Unset inherited Spawn/Claude runtime overrides so every scenario starts from
+# a deterministic environment.
+bb_clear_spawn_env() {
+    for bb_env_name in SPAWN_PROGRAM SPAWN_JUDGE_URL SPAWN_JUDGE_MODEL \
+        SPAWN_MODEL_RELAY SPAWN_GATE SPAWN_DISPATCH SPAWN_SUPERVISOR \
+        CLAUDE_CONFIG_DIR SPAWN_SERVE_TOKEN SPAWN_SERVE_DATABASE_URL \
+        SPAWN_FLEET_TEST_DATABASE_URL SPAWN_INTEGRATE_WARM SPAWN_MISSION_FILE; do
+        unset "$bb_env_name" 2>/dev/null || true
     done
-    [ -n "$port" ] || harness "serve did not start ($bb_ac_what): $(head -c 400 "$WORK/serve.log")"
-    code=$(curl -s --noproxy '*' -o "$WORK/api.json" -w '%{http_code}' \
-        "http://127.0.0.1:$port/api/core-lines" 2>/dev/null) || code=000
-    [ "$code" = 200 ] || harness "GET /api/core-lines answered $code ($bb_ac_what): $(head -c 400 "$WORK/api.json")"
-    stop_serve
+}
+
+# Create a minimal static index.html for `spawn serve --web`.
+bb_make_stub_web() { # [dir]
+    bb_web_dir=${1:-$WORK/web}
+    mkdir -p "$bb_web_dir"
+    printf '<!doctype html><title>spawn</title>\n' >"$bb_web_dir/index.html"
+}
+
+# Verify the caller is running from the repository tree containing web/src.
+bb_require_web_tree() {
+    tree=$(pwd)
+    [ -f "$tree/web/package.json" ] && [ -d "$tree/web/src" ] ||
+        harness "run from the tree under test: no web/src under $tree"
+}
+
+# One-call setup for database + serve contract matrix scenarios.
+bb_init_serve_world() { # <id> <db_prefix> [tools...]
+    bb_isw_id=$1
+    bb_isw_prefix=$2
+    shift 2
+    bb_scenario_bootstrap "$bb_isw_id" "$bb_isw_prefix" "$@"
+    SPAWN_CLAUDE_PROJECTS=$WORK/home/projects
+    mkdir -p "$SPAWN_CLAUDE_PROJECTS"
+    export SPAWN_CLAUDE_PROJECTS
+    serve_pid=""
+    loop_pid=""
+    cleanup() {
+        bb_scenario_kill_pid "$serve_pid"
+        bb_scenario_stop_loop
+        bb_scenario_database_drop
+        bb_scenario_remove_work_writable
+    }
+    scenario_diagnostics() {
+        if [ -s "$WORK/api.json" ]; then
+            echo "$BB_SCENARIO_ID: last API answer (first 40 lines):" >&2
+            head -n 40 "$WORK/api.json" >&2
+        fi
+        if [ -s "$WORK/serve.log" ]; then
+            echo "$BB_SCENARIO_ID: serve.log tail:" >&2
+            tail -n 15 "$WORK/serve.log" >&2
+        fi
+    }
+    finish() { bb_scenario_finish_hook scenario_diagnostics; }
+    trap finish EXIT
+    trap 'exit 130' INT TERM
+    bb_scenario_database_create
+    # shellcheck source=scripts/blackbox/assertions.sh
+    . "$controller/scripts/blackbox/assertions.sh"
+    bb_scenario_install_db_fail
+    : >"$WORK/failures"
+    bb_clear_spawn_env
+    SPAWN_DATABASE_URL="$server_url/$SPAWN_DB_NAME"
+    SPAWN_WORKSPACE_ROOT=$WORK/ws
+    export SPAWN_DATABASE_URL SPAWN_WORKSPACE_ROOT
+    mkdir -p "$SPAWN_WORKSPACE_ROOT"
+    bb_scenario_init_db
+    bb_make_stub_web "$WORK/web"
+}
+
+# Current database clock in epoch milliseconds.
+bb_db_now_ms() {
+    bb_now=$(scalar "select (floor(extract(epoch from clock_timestamp()) * 1000))::bigint")
+    case "$bb_now" in '' | *[!0-9]*) harness "no time from database: [$bb_now]" ;; esac
+    printf '%s\n' "$bb_now"
+}
+
+# Reset all runtime event/control/cost tables between matrix cases in one DB.
+bb_db_reset() {
+    psql -d "$SPAWN_DB_NAME" -q -v ON_ERROR_STOP=1 <<'SQL' >/dev/null || harness "bb_db_reset failed"
+truncate table
+    spawn_events,
+    spawn_commands,
+    spawn_session_state,
+    spawn_agent_sessions,
+    spawn_cost_messages,
+    spawn_cost_archive_files,
+    spawn_cost_session_messages,
+    spawn_cost_session_files,
+    spawn_follow_ups,
+    spawn_session_fold_snapshots,
+    spawn_attention_triage,
+    spawn_agent_queue
+restart identity cascade;
+select spawn_control_refold();
+SQL
+}
+
+# Emit reusable pg_temp SQL seed helpers anchored to <now_ms>.
+bb_sql_seed_preamble() { # <now_ms>
+    cat <<SQL
+\\set ON_ERROR_STOP 1
+begin;
+create function pg_temp.ms(h numeric) returns bigint language sql as \$\$
+    select $1::bigint + round(h * 3600000)::bigint \$\$;
+create temp sequence seed_seq start 100000;
+create function pg_temp.rec(at bigint, r jsonb) returns void language sql as \$\$
+    insert into spawn_events (agent_id, session_id, execution_id, source, source_event_id,
+                              kind, session_seq, recorded_at_ms)
+    values ('agent_control', 'session_control', null, 'control', null,
+            jsonb_build_object('name', 'control.recorded', 'detail', jsonb_build_object('record', r)),
+            nextval('seed_seq'), at) \$\$;
+create function pg_temp.rec_h(h numeric, r jsonb) returns void language sql as \$\$
+    select pg_temp.rec(pg_temp.ms(h), r) \$\$;
+SQL
+}
+
+# Execute a prepared SQL seed file against the scenario database.
+bb_seed_sql() { # <sql-file>
+    capture psql -d "$SPAWN_DB_NAME" -q -v ON_ERROR_STOP=1 -f "$1"
+    [ "$status" -eq 0 ] || harness "seeding $1 failed: $(err)"
+}
+
+# GET <path> from the running serve instance and require HTTP 200.
+bb_api_get() { # <path> [out-file]
+    bb_ag_out=${2:-$WORK/api.json}
+    bb_ag_code=$(curl -sS --noproxy '*' -o "$bb_ag_out" -w '%{http_code}' "$base$1" 2>/dev/null) || bb_ag_code=000
+    [ "$bb_ag_code" = 200 ] || harness "GET $1 answered $bb_ag_code: $(head -c 300 "$bb_ag_out" 2>/dev/null)"
+}
+
+# POST JSON <body_json> to <path> with same-origin header and print HTTP status.
+bb_api_post() { # <path> <json> [out-file]
+    bb_ap_out=${3:-$WORK/api.json}
+    curl -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+        -H "Origin: $base" -d "$2" -o "$bb_ap_out" -w '%{http_code}' \
+        "$base$1" 2>/dev/null || printf '000'
+}
+
+# Initialize a bare git repo on main plus a seed checkout with one commit.
+bb_git_bare_repo() { # <bare-dir> <seed-dir> [file] [content]
+    bb_gr_bare=$1
+    bb_gr_seed=$2
+    bb_gr_file=${3:-README.md}
+    bb_gr_body=${4:-seed}
+    git init -q --bare --initial-branch=main "$bb_gr_bare"
+    git init -q --initial-branch=main "$bb_gr_seed"
+    printf '%s\n' "$bb_gr_body" >"$bb_gr_seed/$bb_gr_file"
+    git -C "$bb_gr_seed" add "$bb_gr_file"
+    git -C "$bb_gr_seed" commit -q -m "initial seed"
+    git -C "$bb_gr_seed" remote add origin "$bb_gr_bare"
+    git -C "$bb_gr_seed" push -q origin main
+    git -C "$bb_gr_seed" rev-parse HEAD
+}
+
+# Fail the collecting scenario cleanly if any check recorded a failure.
+bb_expect_failures_empty() {
+    if [ -s "$WORK/failures" ]; then
+        asserted=1
+        exit 1
+    fi
 }

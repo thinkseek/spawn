@@ -39,49 +39,11 @@ set -eu
 asserted=""
 BB_SCENARIO_ID=211
 controller=$(cd "$(dirname "$0")/../.." && pwd)
+[ -f "$controller/rsi/scenarios/lib/blackbox-common.sh" ] ||
+    controller=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
-bb_scenario_bootstrap 211 bb_211_activity psql jq od curl sed grep cut awk
 
-real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
-HOME=$WORK/home
-SPAWN_CLAUDE_PROJECTS=$WORK/home/projects
-export HOME SPAWN_CLAUDE_PROJECTS
-mkdir -p "$SPAWN_CLAUDE_PROJECTS" || harness "mkdir $SPAWN_CLAUDE_PROJECTS failed"
-[ "${HOME#"$WORK"/}" != "$HOME" ] || harness "HOME is not a scratch directory under WORK: $HOME"
-[ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home" ;; esac
-database_made=""
-serve_pid=""
-cleanup() {
-    bb_scenario_kill_pid "$serve_pid"
-    bb_scenario_database_drop
-    bb_scenario_remove_work
-}
-scenario_diagnostics() {
-if [ -s "$WORK/board.json" ]; then
-    echo "211: the last answer (first 60 lines):" >&2
-    head -n 60 "$WORK/board.json" >&2
-fi
-}
-finish() { bb_scenario_finish_hook scenario_diagnostics; }
-trap finish EXIT
-trap 'exit 130' INT TERM
-
-bb_scenario_database_create
-
-. "$controller/scripts/blackbox/assertions.sh"
-
-: >"$WORK/failures"
-
-for name in SPAWN_PROGRAM SPAWN_JUDGE_URL SPAWN_JUDGE_MODEL SPAWN_MODEL_RELAY SPAWN_GATE \
-    SPAWN_DISPATCH SPAWN_SUPERVISOR CLAUDE_CONFIG_DIR SPAWN_SERVE_TOKEN SPAWN_SERVE_DATABASE_URL; do
-    unset "$name" 2>/dev/null || true
-done
-SPAWN_DATABASE_URL="$server_url/$SPAWN_DB_NAME"
-SPAWN_WORKSPACE_ROOT=$WORK/ws
-export SPAWN_DATABASE_URL SPAWN_WORKSPACE_ROOT
-mkdir -p "$SPAWN_WORKSPACE_ROOT"
-
-bb_scenario_init_db
+bb_init_serve_world 211 bb_211_activity psql jq od curl sed grep cut awk
 
 
 expect_eq() { # <got> <want> <what>

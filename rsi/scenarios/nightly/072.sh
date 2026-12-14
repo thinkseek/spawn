@@ -38,57 +38,12 @@ set -eu
 asserted=""
 BB_SCENARIO_ID=072
 controller=$(cd "$(dirname "$0")/../.." && pwd)
+[ -f "$controller/rsi/scenarios/lib/blackbox-common.sh" ] ||
+    controller=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$controller/rsi/scenarios/lib/blackbox-common.sh"
 
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
-tree=$(pwd)
-[ -f "$tree/web/package.json" ] && [ -d "$tree/web/src" ] ||
-    harness "run from the tree under test: no web/src under $tree"
-bb_scenario_require_assertions
-bb_scenario_require_tools psql jq od curl sed grep sha1sum cut node
-
-WORK=$(mktemp -d) || harness "mktemp failed"
-bb_scenario_db_name "bb_072_lastland"
-bb_scenario_psql_env
-bb_scenario_home_projects
-
-bb_scenario_pg_url
-
-database_made=""
-serve_pid=""
-cleanup() {
-    bb_scenario_kill_pid "$serve_pid"
-    bb_scenario_database_drop
-    bb_scenario_remove_work
-}
-scenario_diagnostics() {
-if [ -s "$WORK/api.json" ]; then
-    echo "072: the last answer (first 60 lines):" >&2
-    head -n 60 "$WORK/api.json" >&2
-fi
-}
-finish() { bb_scenario_finish_hook scenario_diagnostics; }
-trap finish EXIT
-trap 'exit 130' INT TERM
-
-bb_scenario_database_create
-
-. "$controller/scripts/blackbox/assertions.sh"
-
-: >"$WORK/failures"
-
-for name in SPAWN_PROGRAM SPAWN_JUDGE_URL SPAWN_JUDGE_MODEL SPAWN_MODEL_RELAY SPAWN_GATE \
-    SPAWN_DISPATCH SPAWN_SUPERVISOR CLAUDE_CONFIG_DIR SPAWN_SERVE_TOKEN SPAWN_SERVE_DATABASE_URL; do
-    unset "$name" 2>/dev/null || true
-done
-SPAWN_DATABASE_URL="$server_url/$SPAWN_DB_NAME"
-SPAWN_WORKSPACE_ROOT=$WORK/ws
-export SPAWN_DATABASE_URL SPAWN_WORKSPACE_ROOT
-mkdir -p "$SPAWN_WORKSPACE_ROOT"
-
-bb_scenario_init_db
+bb_init_serve_world 072 bb_072_lastland psql jq od curl sed grep sha1sum cut node
+bb_require_web_tree
 
 
 
