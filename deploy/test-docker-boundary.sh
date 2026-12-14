@@ -1,97 +1,58 @@
 #!/usr/bin/env bash
-# Contract tests for the optional-container isolation state (three-state
-# boundary, task feat/node-balance-hc-isolation, Workstream 3).
-#
-# The container state's boundary is the outer container plus the mount plan
-# deploy/docker/run-inherit.sh builds. These tests pin, without a docker
-# daemon (the launcher supports --dry-run):
-#   - the image builds the real `spawn-hc` workspace crate (the stale
-#     `spawn-herdr-core` package name made the image build fail);
-#   - the launcher mounts only the dedicated data/workspace dirs writable,
-#     the config and host toolchains read-only, and never the live
-#     spawn-rsi/spawn-node state, the immutable CAS store, ~/.ssh or the
-#     node key;
-#   - the image runs non-root and selects the container view.
+# Contract tests for optional-container isolation (Dockerfile + run-inherit.sh --dry-run).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 dockerfile=$here/deploy/docker/Dockerfile
 runner=$here/deploy/docker/run-inherit.sh
+# shellcheck source=deploy/test-common.sh
+. "$here/deploy/test-common.sh"
 
-failures=0
-passed=0
-check() { # check <description> <command...>
-  local what=$1
-  shift
-  if "$@" >/dev/null 2>&1; then
-    printf 'ok   %s\n' "$what"
-    passed=$((passed + 1))
-  else
-    printf 'FAIL %s\n' "$what"
-    failures=$((failures + 1))
-  fi
+run_plan() {
+  local home_dir=$1; shift
+  env -i PATH="$PATH" HOME="$home_dir" TMPDIR="${TMPDIR:-/tmp}" \
+    bash "$runner" --data-dir "$data" "$@" --dry-run
 }
 
-check "Dockerfile is a regular file" [ -f "$dockerfile" ]
-check "Dockerfile builds the spawn-hc workspace crate" \
-  bash -c 'grep -qE "^[[:space:]]*-p spawn-hc --bin spawn-hc[[:space:]]*$" "$1"' _ "$dockerfile"
-check "Dockerfile build no longer selects the stale spawn-herdr-core package" \
-  bash -c '! grep -qE "(^|[[:space:]])-p[[:space:]]+spawn-herdr-core([[:space:]]|$)" "$1"' _ "$dockerfile"
-check "Dockerfile copies the spawn-hc release binary" \
-  grep -q "COPY --from=builder /src/target/release/spawn-hc /usr/local/bin/spawn-hc" "$dockerfile"
-check "Dockerfile runs as the non-root spawn user" grep -qE '^USER spawn$' "$dockerfile"
-check "Dockerfile selects SPAWN_ENGINE_VIEW=container" \
-  grep -q 'SPAWN_ENGINE_VIEW=container' "$dockerfile"
+no_match() { ! grep -qE "$1" "$2"; }
+
+check "Dockerfile is a regular file" test -f "$dockerfile"
+check "Dockerfile builds spawn-hc" grep -qE '^[[:space:]]*-p spawn-hc --bin spawn-hc[[:space:]]*$' "$dockerfile"
+check "Dockerfile omits stale spawn-herdr-core" \
+  no_match '(^|[[:space:]])-p[[:space:]]+spawn-herdr-core([[:space:]]|$)' "$dockerfile"
+assert_grep "Dockerfile copies spawn-hc release binary" \
+  "COPY --from=builder /src/target/release/spawn-hc /usr/local/bin/spawn-hc" "$dockerfile"
+check "Dockerfile runs as non-root spawn user" grep -qE '^USER spawn$' "$dockerfile"
+assert_grep "Dockerfile selects SPAWN_ENGINE_VIEW=container" "SPAWN_ENGINE_VIEW=container" "$dockerfile"
 check "run-inherit.sh passes bash syntax" bash -n "$runner"
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/test-docker-boundary.XXXXXX")
-trap 'chmod -R u+w "$scratch" 2>/dev/null || true; rm -rf "$scratch"' EXIT
+trap 'chmod -R u+w "$scratch" 2>/dev/null || true; rm_tree "$scratch"' EXIT
 
-data=$scratch/data
-repo=$scratch/repo
-cfg=$scratch/spawn.toml
-home=$scratch/home
+data=$scratch/data repo=$scratch/repo cfg=$scratch/spawn.toml home=$scratch/home
 mkdir -p "$data" "$repo" "$home"
 printf '[spawn]\n' >"$cfg"
 
-# Empty HOME: no host toolchain/gitconfig mounts are auto-added, so the
-# plan is the deterministic minimal contract. `env -i` also drops proxy
-# variables that could add unrelated -e tokens.
-plan=$(env -i PATH="$PATH" HOME="$home" TMPDIR="${TMPDIR:-/tmp}" \
-  bash "$runner" --data-dir "$data" --repo "$repo" --config "$cfg" --dry-run)
-printf '%s\n' "$plan" >"$scratch/plan.txt"
+run_plan "$home" --repo "$repo" --config "$cfg" >"$scratch/plan.txt"
+assert_grep "dry-run plans a docker run" "docker run --rm -i" "$scratch/plan.txt"
+assert_grep "data dir mounted rw at /var/lib/spawn" "$data:/var/lib/spawn:rw" "$scratch/plan.txt"
+assert_grep "workspace repo mounted rw at /repo" "$repo:/repo:rw" "$scratch/plan.txt"
+assert_grep "config mounted read-only" "$cfg:/etc/spawn/spawn.toml:ro" "$scratch/plan.txt"
+assert_grep "plan sets SPAWN_ENGINE_VIEW=container" "SPAWN_ENGINE_VIEW=container" "$scratch/plan.txt"
+check "plan never mounts live spawn state, CAS, ssh or node key" \
+  no_match 'spawn-rsi|\.spawn-node|/cas([/:]|$)|\.ssh|node\.key' "$scratch/plan.txt"
 
-check "dry-run plans a docker run" \
-  bash -c 'grep -q "docker run --rm -i" "$1"' _ "$scratch/plan.txt"
-check "dedicated data dir is mounted rw at /var/lib/spawn" \
-  bash -c 'grep -Fq "$1:/var/lib/spawn:rw" "$2"' _ "$data" "$scratch/plan.txt"
-check "isolated workspace repo is mounted rw at /repo" \
-  bash -c 'grep -Fq "$1:/repo:rw" "$2"' _ "$repo" "$scratch/plan.txt"
-check "config file is mounted read-only" \
-  bash -c 'grep -Fq "$1:/etc/spawn/spawn.toml:ro" "$2"' _ "$cfg" "$scratch/plan.txt"
-check "plan sets SPAWN_ENGINE_VIEW=container" \
-  bash -c 'grep -q "SPAWN_ENGINE_VIEW=container" "$1"' _ "$scratch/plan.txt"
-check "plan never mounts live spawn state, CAS, ssh or the node key" \
-  bash -c '! grep -E "spawn-rsi|\.spawn-node|/cas([/:]|$)|\.ssh|node\.key" "$1"' _ "$scratch/plan.txt"
+run_plan "$home" >"$scratch/minimal.txt"
+assert_grep "minimal plan mounts data dir rw" "$data:/var/lib/spawn:rw" "$scratch/minimal.txt"
+assert_not_grep "minimal plan omits /repo" "/repo" "$scratch/minimal.txt"
+assert_not_grep "minimal plan omits spawn.toml" "spawn.toml" "$scratch/minimal.txt"
 
-# Minimal invocation without --repo/--config: only the data mount.
-minimal=$(env -i PATH="$PATH" HOME="$home" TMPDIR="${TMPDIR:-/tmp}" \
-  bash "$runner" --data-dir "$data" --dry-run)
-check "minimal plan mounts the data dir rw and adds no repo/config mount" \
-  bash -c 'echo "$2" | grep -Fq "$1:/var/lib/spawn:rw" && ! echo "$2" | grep -q "/repo" && ! echo "$2" | grep -q "spawn.toml"' \
-  _ "$data" "$minimal"
-
-# The host toolchain inheritance, when a populated HOME is given, is always
-# read-only (the script's loop appends `:ro` for every toolchain path).
 toolhome=$scratch/toolhome
 mkdir -p "$toolhome/.rustup" "$toolhome/.local/bin"
-toolplan=$(env -i PATH="$PATH" HOME="$toolhome" TMPDIR="${TMPDIR:-/tmp}" \
-  bash "$runner" --data-dir "$data" --dry-run)
-check "inherited host toolchains are mounted read-only" \
-  bash -c 'echo "$2" | grep -Fq "$1/.rustup:/home/spawn/.rustup:ro"' \
-  _ "$toolhome" "$toolplan"
-check "toolchain inheritance never mounts a writable host home" \
-  bash -c '! echo "$1" | grep -E "\.rustup:[^ ]*:rw|\.local/bin:[^ ]*:rw"' _ "$toolplan"
+run_plan "$toolhome" >"$scratch/toolplan.txt"
+assert_grep "inherited host toolchains mounted read-only" \
+  "$toolhome/.rustup:/home/spawn/.rustup:ro" "$scratch/toolplan.txt"
+check "toolchain inheritance never mounts writable host home" \
+  no_match '\.rustup:[^ ]*:rw|\.local/bin:[^ ]*:rw' "$scratch/toolplan.txt"
 
-echo "docker-boundary: $passed passed, $failures failed"
-[ "$failures" = 0 ]
+finish_suite "docker-boundary"

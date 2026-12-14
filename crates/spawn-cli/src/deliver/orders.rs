@@ -1,31 +1,38 @@
-//! The delivery orders for the current facts ([`orders`], pure): a
-//! task's delivery or its retry, restarts, and when the next step is due.
+//! Delivery orders, supervisor news digest, stall status, contract bindings, and Bridge start hook.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use spawn_core::command::CommandAction;
+use serde::Deserialize;
+use spawn_core::command::{Claimed, CommandAction};
+use spawn_core::coord::{Blocker, Failure, Outcome, Sha256};
+use spawn_core::id::CommandId;
 use spawn_core::mission::TaskState;
+use spawn_core::observation::Ambiguity;
+use spawn_core::port::StartWorkspaceHook;
+use spawn_postgres::{HeldContract, PostgresStore};
 
-use super::attempts::{Attempts, attempts, moved_attempt, reissue_due};
-use super::cancel::cancel_order;
-use super::engines::{Engines, Runs, delivery_runs, switches_engine};
-use super::pause::pause_orders;
-use super::prompts::{restart_prompt, resume_prompt, task_prompt, typed};
-use super::rows::{
-    Predecessor, Restart, TaskPlacement, TaskRow, reassign_stop_key, restart_key, restart_stop_key,
+use super::prompts::{
+    CONTRACT_FILE, Delivery, HANDOFF, binding, claimed_binding, contracted, one_line,
+    restart_prompt, resume_prompt, task_prompt, typed,
 };
-use super::unfinished_note::notes;
-use super::waits::{NOT_READY_FREE, retry_wait_ms};
-use super::work::{Work, duplicate_in_flight};
-use crate::dispatch::{Facts, Order};
+use super::reports::{materialize_held, notes, verify_records_present};
+use super::state::{
+    Attempt, Attempts, Engines, NOT_READY_FREE, Predecessor, Restart, Runs, TaskPlacement, TaskRow,
+    Work, attempt_records, attempts, cancel_order, delivery_attempts, delivery_of, delivery_runs,
+    duplicate_in_flight, engine_unavailable, moved_attempt, not_ready_streak_diagnostic,
+    pause_orders, reassign_stop_key, reissue_due, restart_key, restart_stop_key, retry_wait_ms,
+    switches_engine, waiting_attempts,
+};
+use super::{Mount, REPORT};
+use crate::coord_store::cas::ContextCas;
+use crate::dispatch::{Escalation, Facts, Order, Why};
 
-/// Which waiting task of each session gets its one delivery: a task sent
-/// back goes first (it is the one the worker has in mind), then the oldest
-/// new task. Tasks are offered in row order.
+// --- Delivery Orders ---
+
 struct Turns<'a> {
-    /// Sessions with a revision not offered yet.
     revisions: BTreeSet<&'a str>,
-    /// Sessions whose turn is taken, by a revision or a new task.
     taken: BTreeSet<&'a str>,
 }
 
@@ -38,7 +45,6 @@ impl<'a> Turns<'a> {
         }
     }
 
-    /// Whether `task` is the one its session delivers now.
     fn take(&mut self, task: &'a TaskRow) -> bool {
         let session = task.session_id.as_str();
         if task.is_revision() {
@@ -49,31 +55,14 @@ impl<'a> Turns<'a> {
     }
 }
 
-/// Whether the last task typed into `facts`' session is closed. A question
-/// the worker asked at the end of it (judged BLOCKED) is then settled by
-/// the close, and new work may be typed in. The last task typed in is the
-/// last delivery that reached the worker or may have
-/// ([`Facts::last_delivery`]): a delivery refused before typing, such as a
-/// waiting task's own first attempt, told the worker nothing, so it neither
-/// is the question nor holds back its own retry.
 pub(super) fn last_delivery_closed(work: &Work, facts: &Facts) -> bool {
-    // Not `dispatched`, which holds only the last day: a worker blocked
-    // over a quiet weekend would never take new work.
     facts
         .last_delivery
         .as_deref()
         .and_then(|key| key.split('-').nth(1)?.parse::<i64>().ok())
-        // Open tasks are always among the rows; a closed resident task is not.
-        .is_some_and(|id| {
-            !work
-                .tasks
-                .iter()
-                .any(|task| task.id == id && !task.is_finished())
-        })
+        .is_some_and(|id| !work.tasks.iter().any(|t| t.id == id && !t.is_finished()))
 }
 
-/// How a waiting task reaches its worker, given the worker's facts.
-/// `settled`: the worker's last task is closed (see [`last_delivery_closed`]).
 fn delivery(
     task: &TaskRow,
     found: Option<&Facts>,
@@ -82,44 +71,31 @@ fn delivery(
     engines: &Engines,
 ) -> Option<Order> {
     let model = Some(task.model);
-    // An engine this host cannot run makes no command at all (the task
-    // waits; `engine_unavailable` says why), never one on Claude Code.
     let Runs::On(engine, model_label) = delivery_runs(task, found, engines) else {
         return None;
     };
     match found {
-        // A worker whose stop is under way (a model switch's included) gets
-        // nothing typed: the stop is pursued, and escalated if it keeps
-        // failing ([`crate::dispatch`]), whatever its judgement says.
-        Some(facts) if facts.has_open_command() || facts.stopping() => None,
-        // A revision answers the worker's own report, which may have asked
-        // a question (judged BLOCKED): a stopped turn is enough. New work
-        // waits for a worker that is not blocked, unless what it asked about
-        // is a task that has closed since.
-        Some(facts) if facts.live => {
+        Some(f) if f.has_open_command() || f.stopping() => None,
+        Some(f) if f.live => {
             let ready = if task.is_revision() {
-                facts.turn_stopped_idle()
+                f.turn_stopped_idle()
             } else {
-                facts.idle_at_prompt() || (settled && facts.turn_stopped_idle())
+                f.idle_at_prompt() || (settled && f.turn_stopped_idle())
             };
             if !ready {
                 return None;
             }
-            if facts.model != task.model {
-                // Stopped at the same moment typing would be safe. The stop
-                // does not carry the task, which stays waiting: once the
-                // stop has finished the worker is no longer live, and a
-                // later pass resumes it, context kept, on the task's models,
-                // with the resume that delivers the task.
-                let key = format!("switch-model-{}-{}", task.id, task.revisions);
-                return Some(task.command(key, CommandAction::Stop {}));
+            if f.model != task.model {
+                return Some(task.command(
+                    format!("switch-model-{}-{}", task.id, task.revisions),
+                    CommandAction::Stop {},
+                ));
             }
             if switches_engine(task, found, engines) {
-                // An ephemeral worker on another engine: stopped, then
-                // started afresh on the task's, which a later pass does
-                // once it no longer runs (a resume would keep the old one).
-                let key = format!("switch-engine-{}-{}", task.id, task.revisions);
-                return Some(task.command(key, CommandAction::Stop {}));
+                return Some(task.command(
+                    format!("switch-engine-{}-{}", task.id, task.revisions),
+                    CommandAction::Stop {},
+                ));
             }
             Some(task.delivery(
                 key,
@@ -129,9 +105,7 @@ fn delivery(
                 },
             ))
         }
-        // Ran before: resume, so a resident keeps its context (and its
-        // engine).
-        Some(facts) if facts.execution_id.is_some() && !switches_engine(task, found, engines) => {
+        Some(f) if f.execution_id.is_some() && !switches_engine(task, found, engines) => {
             Some(task.delivery(
                 key,
                 CommandAction::Resume {
@@ -155,24 +129,12 @@ fn delivery(
     }
 }
 
-/// When the mission layer's next step is due, from the rows and facts this
-/// pass decided with: the earliest retry that is not due yet
-/// ([`Attempts::Retry`]), a cancelled resident's notice after its wait
-/// ([`cancel_order`]), or a report note refused before typing
-/// ([`note_retry`](super::unfinished_note::note_retry)). On this host's clock, the one those waits are compared
-/// against. `None`: nothing here waits for a clock.
 pub(crate) fn next_due(work: &Work, rows: &[Facts], now_ms: i64) -> Option<i64> {
-    let facts: BTreeMap<&str, &Facts> = rows
-        .iter()
-        .map(|facts| (facts.session_id.as_str(), facts))
-        .collect();
+    let facts: BTreeMap<&str, &Facts> = rows.iter().map(|f| (f.session_id.as_str(), f)).collect();
     let mut due: Option<i64> = None;
-    // A time already reached is not a wait: this pass either acted on it or
-    // found the worker not ready for it, and either way the records that
-    // change that are what moves the watermark.
     let mut soon = |at: i64| {
         if at > now_ms {
-            due = Some(due.map_or(at, |known: i64| known.min(at)));
+            due = Some(due.map_or(at, |k| k.min(at)));
         }
     };
     let next = next_up(work);
@@ -183,14 +145,13 @@ pub(crate) fn next_due(work: &Work, rows: &[Facts], now_ms: i64) -> Option<i64> 
         {
             continue;
         }
-        let Some(found) = facts.get(task.session_id.as_str()).copied() else {
-            continue;
-        };
-        if let Attempts::Retry { due_ms, .. } = attempts(&work.waits, task, found) {
+        if let Some(found) = facts.get(task.session_id.as_str()).copied()
+            && let Attempts::Retry { due_ms, .. } = attempts(&work.waits, task, found)
+        {
             soon(due_ms);
         }
     }
-    for cancelled in work.cancelled.iter().filter(|cancelled| !cancelled.told) {
+    for cancelled in work.cancelled.iter().filter(|c| !c.told) {
         let Some(found) = facts.get(cancelled.session_id.as_str()).copied() else {
             continue;
         };
@@ -198,10 +159,10 @@ pub(crate) fn next_due(work: &Work, rows: &[Facts], now_ms: i64) -> Option<i64> 
             continue;
         }
         let prefix = cancelled.notice_prefix();
-        let tries: Vec<&crate::dispatch::Sent> = found
+        let tries: Vec<_> = found
             .dispatched
             .iter()
-            .filter(|sent| sent.key.starts_with(&prefix))
+            .filter(|s| s.key.starts_with(&prefix))
             .collect();
         if let Some(last) = tries.last()
             && last.succeeded == Some(false)
@@ -227,43 +188,26 @@ pub(crate) fn next_due(work: &Work, rows: &[Facts], now_ms: i64) -> Option<i64> 
     due
 }
 
-/// The waiting tasks (assigned, or sent back) that are their session's
-/// turn ([`Turns`]: a revision first, then the oldest new task) with no
-/// open task of the session holding it ([`Work::blocked`]): the ones
-/// delivery tries now. Every other waiting task is queued behind one. A
-/// task a node works is none of them: its mission places it on one
-/// (Phase 3), or its revision is a node's ([`TaskRow::is_a_nodes_work`]),
-/// and either way it is delivered to a node, never here.
 pub(crate) fn next_up(work: &Work) -> BTreeSet<i64> {
     let blocked = work.blocked();
     let mut turns = Turns::new(work);
     let mut eligible: BTreeSet<i64> = work
         .tasks
         .iter()
-        .filter(|task| matches!(task.state, TaskState::Assigned | TaskState::Revise))
-        // Placed on a node by its mission (Phase 3): its first delivery is
-        // a node's, dispatched by the integrator, never one of these.
-        .filter(|task| task.placement == TaskPlacement::Local)
-        // Sent back from a node's work (AR-5C): its revision is a node's
-        // too, delivered by `spawn task remote`, never here.
-        .filter(|task| !(task.state == TaskState::Revise && task.remote_job.is_some()))
-        .filter(|task| turns.take(task) && !blocked.contains(task.session_id.as_str()))
-        // A paused mission's task waits for the owner's resume.
-        .filter(|task| !work.paused(task.mission_id))
-        .map(|task| task.id)
+        .filter(|t| matches!(t.state, TaskState::Assigned | TaskState::Revise))
+        .filter(|t| t.placement == TaskPlacement::Local)
+        .filter(|t| !(t.state == TaskState::Revise && t.remote_job.is_some()))
+        .filter(|t| turns.take(t) && !blocked.contains(t.session_id.as_str()))
+        .filter(|t| !work.paused(t.mission_id))
+        .map(|t| t.id)
         .collect();
-
     filter_contracted_wave_frontier(work, &mut eligible);
     eligible
 }
 
-/// Gate ready `Assigned` contracted tasks through `coord_store::dag::wave_ready_assigned`
-/// so only conflict-free wave-0 tasks enter delivery together per source.
 fn filter_contracted_wave_frontier(work: &Work, eligible: &mut BTreeSet<i64>) {
-    let mut active_and_waiting: Vec<(&TaskRow, Vec<spawn_core::coord::FileLockLease>, bool, bool)> =
-        Vec::new();
+    let mut active_and_waiting = Vec::new();
     let mut has_assigned_candidate = false;
-
     for task in &work.tasks {
         let Some(held) = &task.contract else {
             continue;
@@ -276,52 +220,40 @@ fn filter_contracted_wave_frontier(work: &Work, eligible: &mut BTreeSet<i64>) {
         if !in_flight && !candidate_assigned {
             continue;
         }
-        if candidate_assigned {
-            has_assigned_candidate = true;
-        }
-        let leases = held.contract.leases.iter().cloned().collect();
-        active_and_waiting.push((task, leases, in_flight, candidate_assigned));
+        has_assigned_candidate |= candidate_assigned;
+        let leases: Vec<_> = held.contract.leases.iter().cloned().collect();
+        active_and_waiting.push((task, held, leases, in_flight, candidate_assigned));
     }
-
     if !has_assigned_candidate {
         return;
     }
-
-    let wave_items: Vec<crate::coord_store::dag::WaveCandidate<'_>> = active_and_waiting
+    let wave_items: Vec<_> = active_and_waiting
         .iter()
-        .filter_map(|(task, leases, in_flight, candidate_assigned)| {
-            let held = task.contract.as_ref()?;
-            Some(crate::coord_store::dag::WaveCandidate {
+        .map(|(task, held, leases, in_flight, candidate_assigned)| {
+            crate::coord_store::dag::WaveCandidate {
                 id: task.id,
                 source: held.contract.source.as_str(),
                 base_commit: &held.contract.base.commit,
                 leases,
                 in_flight: *in_flight,
                 candidate_assigned: *candidate_assigned,
-            })
+            }
         })
         .collect();
     let allowed = crate::coord_store::dag::wave_ready_assigned(&wave_items);
-    for (task, _, _, candidate_assigned) in &active_and_waiting {
+    for (task, _, _, _, candidate_assigned) in &active_and_waiting {
         if *candidate_assigned && !allowed.contains(&task.id) {
             eligible.remove(&task.id);
         }
     }
 }
 
-/// Delivery orders for the current facts: a task's delivery, its retry
-/// once due ([`attempts`]), or the one more attempt a deploy gives a spent
-/// delivery ([`moved_attempt`]) unless it is re-issued now ([`reissues`](super::attempts::reissues)).
 pub(crate) fn orders(work: &Work, rows: &[Facts], now_ms: i64) -> Vec<Order> {
-    let facts: BTreeMap<&str, &Facts> = rows
-        .iter()
-        .map(|facts| (facts.session_id.as_str(), facts))
-        .collect();
+    let facts: BTreeMap<&str, &Facts> = rows.iter().map(|f| (f.session_id.as_str(), f)).collect();
     let next = next_up(work);
     let mut orders = Vec::new();
     for task in &work.tasks {
-        let session = task.session_id.as_str();
-        let found = facts.get(session).copied();
+        let found = facts.get(task.session_id.as_str()).copied();
         match task.state {
             TaskState::Assigned | TaskState::Revise => {
                 if !next.contains(&task.id)
@@ -330,106 +262,81 @@ pub(crate) fn orders(work: &Work, rows: &[Facts], now_ms: i64) -> Vec<Order> {
                 {
                     continue;
                 }
-                let attempts =
-                    found.map_or(Attempts::None, |facts| attempts(&work.waits, task, facts));
-                let key = match attempts {
+                let att = found.map_or(Attempts::None, |f| attempts(&work.waits, task, f));
+                let key = match att {
                     Attempts::None => task.delivery_key(),
                     Attempts::Retry { number, due_ms } if now_ms >= due_ms => {
                         format!("{}-retry-{number}", task.delivery_key())
                     }
-                    // Spent: after a deploy, tried once more, at once.
                     Attempts::Failed {
                         spent: true,
                         last_ms,
                         ..
-                    } if !reissue_due(work, task, attempts, now_ms) => {
-                        match found.and_then(|facts| moved_attempt(work, task, facts, last_ms)) {
-                            Some(key) => key,
-                            None => continue,
-                        }
+                    } if !reissue_due(work, task, att, now_ms) => {
+                        let Some(key) = found.and_then(|f| moved_attempt(work, task, f, last_ms))
+                        else {
+                            continue;
+                        };
+                        key
                     }
-                    Attempts::Retry { .. }
-                    | Attempts::Open
-                    | Attempts::Delivered(_)
-                    | Attempts::Failed { .. } => continue,
+                    _ => continue,
                 };
-                let settled = found.is_some_and(|facts| last_delivery_closed(work, facts));
+                let settled = found.is_some_and(|f| last_delivery_closed(work, f));
                 orders.extend(delivery(task, found, settled, key, &work.engines));
             }
             TaskState::Delivered => {
-                // A paused mission's worker is not resumed by a restart.
-                if let (Some(restart), Some(facts)) = (&task.restart, found)
+                if let (Some(restart), Some(f)) = (&task.restart, found)
                     && !work.paused(task.mission_id)
                 {
-                    orders.extend(restart_order(task, restart, facts));
+                    orders.extend(restart_order(task, restart, f));
                 }
             }
-            // A finished ephemeral worker is stopped, once: a stop that
-            // fails is pursued from then on ([`crate::dispatch`]). A
-            // reassigned task's worker is stopped under the reassign's key,
-            // so the recovery records its end `reassigned`. One delivered to
-            // a node had no worker here (AR-5C).
             _ if task.retires_its_worker_here()
-                && found.is_some_and(|facts| facts.live_and_free() && !facts.stopping()) =>
+                && found.is_some_and(|f| f.live_and_free() && !f.stopping()) =>
             {
-                let key = match task.reassigned_as {
-                    Some(_) => reassign_stop_key(task.id),
-                    None => format!("retire-task-{}", task.id),
+                let key = if task.reassigned_as.is_some() {
+                    reassign_stop_key(task.id)
+                } else {
+                    format!("retire-task-{}", task.id)
                 };
                 orders.push(task.command(key, CommandAction::Stop {}));
             }
-            TaskState::Accepted
-            | TaskState::Cancelled
-            | TaskState::Reported
-            | TaskState::Landing
-            | TaskState::Landed => {}
+            _ => {}
         }
     }
-    for cancelled in work.cancelled.iter().filter(|cancelled| !cancelled.told) {
-        if let Some(facts) = facts.get(cancelled.session_id.as_str()) {
-            // A paused mission's resident is stopped, and told only once
-            // the mission is resumed.
-            orders.extend(cancel_order(cancelled, facts, now_ms).filter(|order| {
-                !work.paused(cancelled.mission_id) || order.action == CommandAction::Stop {}
+    for cancelled in work.cancelled.iter().filter(|c| !c.told) {
+        if let Some(f) = facts.get(cancelled.session_id.as_str()) {
+            orders.extend(cancel_order(cancelled, f, now_ms).filter(|o| {
+                !work.paused(cancelled.mission_id) || o.action == CommandAction::Stop {}
             }));
         }
     }
     for (agent, session) in &work.retired {
-        if let Some(facts) = facts.get(session.as_str())
-            && facts.live_and_free()
-            && !facts.stopping()
+        if let Some(f) = facts.get(session.as_str())
+            && f.live_and_free()
+            && !f.stopping()
         {
             orders.push(Order {
                 agent_id: agent.clone(),
                 session_id: session.clone(),
                 key: format!(
                     "retire-{session}-{}",
-                    facts.execution_id.as_deref().unwrap_or("none")
+                    f.execution_id.as_deref().unwrap_or("none")
                 ),
                 action: CommandAction::Stop {},
                 task: None,
             });
         }
     }
-    let ordered: BTreeSet<String> = orders
-        .iter()
-        .map(|order| order.session_id.clone())
-        .collect();
+    let ordered: BTreeSet<String> = orders.iter().map(|o| o.session_id.clone()).collect();
     orders.extend(
         pause_orders(work, &facts)
             .into_iter()
-            .filter(|order| !ordered.contains(&order.session_id)),
+            .filter(|o| !ordered.contains(&o.session_id)),
     );
     orders
 }
 
-/// Whether the reassigned task `task` waits for the worker of the task it
-/// takes over: that worker still runs, and its Stop is not spent (a Stop
-/// pursued and escalated after its retries, `dispatch::stops`, holds the
-/// new task no longer: it starts from the old worker's last recorded
-/// checkpoint, so the task is never left with nobody carrying it). A task
-/// taken over from a node's work (AR-5C) waits for nothing here: no worker
-/// here ran it, and none is stopped for it.
 pub(super) fn reassign_held(task: &TaskRow, facts: &BTreeMap<&str, &Facts>) -> bool {
     if task.reassign_from_job.is_some() {
         return false;
@@ -446,15 +353,6 @@ pub(super) fn reassign_held(task: &TaskRow, facts: &BTreeMap<&str, &Facts>) -> b
         .is_some_and(|old| old.live && !crate::dispatch::stop_spent(old))
 }
 
-/// The next step of a delivered task's latest restart ([`Restart`]), its
-/// worker's facts given: the running execution is stopped
-/// ([`restart_stop_key`], once; a Stop that fails is pursued and escalated
-/// by `dispatch::stops`), and once it has ended and the recovery has
-/// recorded that end, the same native session is resumed
-/// ([`restart_key`], once) with a prompt naming the restart and its reason.
-/// A worker that no longer ran when the restart was asked for is resumed at
-/// once. A task a node works ([`TaskRow::is_a_nodes_work`]) gets neither,
-/// whatever restart it records: no session here runs it.
 fn restart_order(task: &TaskRow, restart: &Restart, facts: &Facts) -> Option<Order> {
     let resume = restart_key(task.id, restart.n);
     if task.is_a_nodes_work() || facts.sent(&resume).is_some() || facts.has_open_command() {
@@ -462,18 +360,12 @@ fn restart_order(task: &TaskRow, restart: &Restart, facts: &Facts) -> Option<Ord
     }
     if facts.live {
         let stop = restart_stop_key(task.id, restart.n);
-        // Under way (pursued if it failed), or done and the worker runs
-        // again by someone else's command: nothing more here.
         if facts.stopping() || facts.sent(&stop).is_some() {
             return None;
         }
-        // An execution that started after the restart was asked for (a
-        // worker that did not run then, resumed since) is not stopped.
         restart.execution_id.as_ref()?;
         return Some(task.command(stop, CommandAction::Stop {}));
     }
-    // The stopped execution's end is the recovery's to record first: it
-    // reads only a session's latest execution.
     if restart.execution_id.is_some()
         && restart.execution_id == facts.execution_id
         && facts.recovered.is_none()
@@ -488,4 +380,694 @@ fn restart_order(task: &TaskRow, restart: &Restart, facts: &Facts) -> Option<Ord
             model: Some(task.model),
         },
     ))
+}
+
+// --- Supervisor News ---
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct MissionNote {
+    pub(crate) id: i64,
+    pub(crate) text: String,
+    pub(crate) origin: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ReportNote {
+    pub(crate) id: i64,
+    pub(crate) mission_id: i64,
+    pub(crate) kind: String,
+    pub(crate) session_id: String,
+    #[serde(default)]
+    pub(crate) revisions: i32,
+    pub(crate) report: String,
+    #[serde(default)]
+    pub(crate) handoff: Option<HandoffNote>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct HandoffNote {
+    pub(crate) digest: Sha256,
+    pub(crate) outcome: Outcome,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ApprovedNote {
+    pub(crate) name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct HumanNote {
+    pub(crate) command_id: i64,
+    pub(crate) session_id: String,
+    #[serde(default)]
+    pub(crate) action: String,
+    #[serde(default)]
+    pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) succeeded: Option<bool>,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct News {
+    #[serde(default)]
+    pub(crate) missions: Vec<MissionNote>,
+    #[serde(default)]
+    pub(crate) reports: Vec<ReportNote>,
+    #[serde(default)]
+    pub(crate) approved: Vec<ApprovedNote>,
+    #[serde(default)]
+    pub(crate) human: Vec<HumanNote>,
+}
+
+fn outcome_line(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Done {} => "done".to_string(),
+        Outcome::Blocked { on } => {
+            let first = match on.first() {
+                Some(Blocker::Decision { question }) => {
+                    format!("a decision: {}", one_line(question.as_str(), 160))
+                }
+                Some(Blocker::Lease { paths }) => format!("{} leased path(s)", paths.len()),
+                Some(Blocker::Dependency { task }) => format!("task #{task}"),
+                Some(Blocker::Environment { what }) => {
+                    format!("the environment: {}", one_line(what.as_str(), 160))
+                }
+                None => "nothing named".to_string(),
+            };
+            format!("blocked ({} blocker(s), first {first})", on.len())
+        }
+        Outcome::Failed { failure } => match failure {
+            Failure::Infeasible { why } => {
+                format!("failed, infeasible: {}", one_line(why.as_str(), 200))
+            }
+            Failure::Budget {} => "failed, out of budget".to_string(),
+            Failure::Engine { error } => {
+                format!("failed, engine: {}", one_line(error.as_str(), 160))
+            }
+        },
+    }
+}
+
+pub(crate) fn report_line(report: &ReportNote) -> String {
+    let review = format!(
+        "task #{id} revision {rev} ({}, mission #{}): `task accept --id {id} --revision \
+         {rev}` or `task reject --id {id} --revision {rev} --note ...`",
+        report.kind,
+        report.mission_id,
+        id = report.id,
+        rev = report.revisions,
+    );
+    match &report.handoff {
+        None => format!(
+            "{review}; the worker's report, quoted: «{}»",
+            one_line(&report.report, 400)
+        ),
+        Some(h) => format!(
+            "{review}; outcome {}; handoff {} (`spawn context show {}` for its \
+             summary, facts and artifacts)",
+            outcome_line(&h.outcome),
+            h.digest,
+            h.digest,
+        ),
+    }
+}
+
+impl HumanNote {
+    fn line(&self) -> String {
+        let text = one_line(&self.text, 200);
+        if self.succeeded == Some(true) {
+            return format!("a human told it: {text}");
+        }
+        let error = one_line(self.error.as_deref().unwrap_or("no error recorded"), 200);
+        if self.action == "input" {
+            format!("a human's message could not be delivered ({error}): {text}")
+        } else {
+            format!("a human's `{}` failed ({error})", self.action)
+        }
+    }
+}
+
+pub(crate) fn news_items(work: &Work, rows: &[Facts]) -> Vec<Escalation> {
+    let news = &work.news;
+    let esc = |session_id: String, id: String, why: Why, line: String| Escalation {
+        session_id,
+        id,
+        why,
+        line,
+        since_ms: None,
+    };
+    let mut items = Vec::new();
+    for m in &news.missions {
+        items.push(esc(
+            "missions".to_string(),
+            format!("mission-{}", m.id),
+            Why::Mission,
+            format!("#{} from {}: {}", m.id, m.origin, one_line(&m.text, 300)),
+        ));
+    }
+    for r in &news.reports {
+        items.push(esc(
+            r.session_id.clone(),
+            format!("report-{}-{}", r.id, r.revisions),
+            Why::Report,
+            report_line(r),
+        ));
+    }
+    for r in &news.approved {
+        items.push(esc(
+            format!("session_resident_{}", r.name),
+            format!("approved-{}", r.name),
+            Why::Approved,
+            format!(
+                "a human approved resident `{}`; assign it tasks with --kind resident --worker {}",
+                r.name, r.name
+            ),
+        ));
+    }
+    for h in &news.human {
+        items.push(esc(
+            h.session_id.clone(),
+            format!("human-{}", h.command_id),
+            Why::Human,
+            h.line(),
+        ));
+    }
+    items.extend(engine_unavailable(work, rows));
+    for task in &work.tasks {
+        if task.state == TaskState::Assigned
+            && !work.paused(task.mission_id)
+            && let Some(ex) = duplicate_in_flight(work, task)
+        {
+            items.push(esc(
+                task.session_id.clone(),
+                format!("duplicate-brief-{}-{}", task.id, ex.id),
+                Why::DeliveryFailed,
+                format!(
+                    "task #{} (mission #{}) held: duplicate brief is already delivered and in \
+                     flight on task #{} ({}); inspect task #{} or cancel the duplicate",
+                    task.id, task.mission_id, ex.id, ex.session_id, ex.id
+                ),
+            ));
+        }
+    }
+    for (task, facts, att) in waiting_attempts(work, rows) {
+        let Attempts::Failed { why, spent, .. } = att else {
+            continue;
+        };
+        if spent && task.reissuable() {
+            continue;
+        }
+        let line = match task.predecessor() {
+            Ok(Some(Predecessor::Reissue {
+                of,
+                attempts: before,
+            })) if spent => {
+                let own = attempt_records(task, facts);
+                format!(
+                    "task #{id} (a re-issue of task #{of}) never reached its worker; nor did task #{of} \
+                     before it, so nothing was typed and the host likely refuses it. Task #{id}'s attempts: \
+                     {}; task #{of}'s: {}. Fix the host: a deploy (`spawn mission moved`) tries it once \
+                     more; or cancel it",
+                    attempts_line(&own),
+                    attempts_line(before),
+                    id = task.id,
+                )
+            }
+            _ => format!("task #{} {why}", task.id),
+        };
+        items.push(esc(
+            task.session_id.clone(),
+            task.delivery_key(),
+            Why::DeliveryFailed,
+            line,
+        ));
+    }
+    items
+}
+
+fn attempts_line(attempts: &[Attempt]) -> String {
+    if attempts.is_empty() {
+        return "none recorded".to_string();
+    }
+    let mut runs: Vec<(&Attempt, &Attempt, usize)> = Vec::new();
+    for att in attempts {
+        match runs.last_mut() {
+            Some((_, last, count)) if last.error == att.error => {
+                *last = att;
+                *count += 1;
+            }
+            _ => runs.push((att, att, 1)),
+        }
+    }
+    runs.iter()
+        .map(|(first, last, count)| {
+            let error = one_line(first.error.as_deref().unwrap_or("no error recorded"), 160);
+            if *count == 1 {
+                format!("`{}` failed ({error})", first.key)
+            } else {
+                format!(
+                    "`{}` to `{}` ({count} attempts) failed ({error})",
+                    first.key, last.key
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+// --- Delivery Status ---
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeliveryStatus {
+    pub(crate) given_up: bool,
+    pub(crate) line: String,
+}
+
+fn held_reason(task: &TaskRow, found: Option<&Facts>, settled: bool) -> Option<String> {
+    let facts = found?;
+    if facts.has_open_command() {
+        return Some("a command is in flight in its session".to_string());
+    }
+    if facts.stopping() {
+        return Some("its worker's stop is under way".to_string());
+    }
+    if !facts.live {
+        return None;
+    }
+    let ready = if task.is_revision() {
+        facts.turn_stopped_idle()
+    } else {
+        facts.idle_at_prompt() || (settled && facts.turn_stopped_idle())
+    };
+    if ready {
+        return None;
+    }
+    Some(match (facts.current_observation(), facts.observation.as_ref()) {
+        (None, Some(latest)) => format!(
+            "its worker has no judgement covering its latest fact (the latest, {}, is older)",
+            latest.state.key()
+        ),
+        (None, None) => "its worker has no judgement yet".to_string(),
+        (Some(cur), _) if cur.waits_on_own_job() => {
+            "its worker waits on a background job of its own and the task it last got is still open"
+                .to_string()
+        }
+        (Some(cur), _) if cur.ambiguity != Some(Ambiguity::TurnStoppedIdle) => {
+            format!("its worker is not idle at its prompt (judged {})", cur.state.key())
+        }
+        (Some(cur), _) => format!(
+            "its worker stopped at its prompt judged {} and the task it last got is still open",
+            cur.state.key()
+        ),
+    })
+}
+
+pub(crate) fn delivery_status(
+    work: &Work,
+    task: &TaskRow,
+    found: Option<&Facts>,
+    now_ms: i64,
+) -> DeliveryStatus {
+    let sent = found
+        .map(|f| delivery_attempts(task, f))
+        .unwrap_or_default();
+    let (mut parts, mut last_error) = (Vec::new(), None::<&str>);
+    for att in &sent {
+        parts.push(match att.succeeded {
+            None => format!("`{}` in flight", att.key),
+            Some(true) => format!("`{}` succeeded", att.key),
+            Some(false) => {
+                let err = att.error.as_deref().unwrap_or("no error recorded");
+                let said = if last_error == Some(err) {
+                    "the same error".to_string()
+                } else {
+                    one_line(err, 200)
+                };
+                last_error = Some(err);
+                format!("`{}` failed ({said})", att.key)
+            }
+        });
+    }
+    let tried = if parts.is_empty() {
+        "nothing sent yet".to_string()
+    } else {
+        format!("attempts: {}", parts.join("; "))
+    };
+    if let Some(ex) = duplicate_in_flight(work, task) {
+        return DeliveryStatus {
+            given_up: true,
+            line: format!(
+                "{tried}; held: duplicate brief already delivered and in flight on task #{} ({})",
+                ex.id, ex.session_id
+            ),
+        };
+    }
+    let settled = found.is_some_and(|f| last_delivery_closed(work, f));
+    let mut given_up = false;
+    let next = match found.map_or(Attempts::None, |f| attempts(&work.waits, task, f)) {
+        Attempts::None => held_reason(task, found, settled).map_or_else(
+            || "its first attempt goes on the next pass".to_string(),
+            |why| format!("its first attempt is held: {why}"),
+        ),
+        Attempts::Open => "an attempt is in flight".to_string(),
+        Attempts::Delivered(_) => {
+            "the last attempt succeeded; the task is marked delivered on the next pass".to_string()
+        }
+        Attempts::Retry { number, due_ms } => {
+            let key = format!("{}-retry-{number}", task.delivery_key());
+            if now_ms < due_ms {
+                format!(
+                    "retry `{key}` due in {}s",
+                    (due_ms - now_ms).saturating_add(999) / 1000
+                )
+            } else {
+                held_reason(task, found, settled).map_or_else(
+                    || format!("retry `{key}` due now"),
+                    |why| format!("retry `{key}` due and held: {why}"),
+                )
+            }
+        }
+        Attempts::Failed {
+            spent: true,
+            last_ms,
+            ..
+        } if task.reissuable() => {
+            given_up = true;
+            let due = last_ms.saturating_add(work.waits.reissue_after_ms);
+            let when = if now_ms < due {
+                format!("in {}s", (due - now_ms).saturating_add(999) / 1000)
+            } else {
+                "now".to_string()
+            };
+            format!(
+                "not tried again: its retries are spent and nothing was typed; it is re-issued \
+                 (cancelled and assigned again) {when}"
+            )
+        }
+        Attempts::Failed { why, spent, .. } => {
+            given_up = spent;
+            format!("not tried again: it {why} (escalated as delivery failed)")
+        }
+    };
+    let mut line = format!("{tried}; {next}");
+    if !given_up && let Some(diag) = not_ready_streak_diagnostic(&task.session_id, &sent) {
+        line.push_str("; ");
+        line.push_str(&diag);
+    }
+    DeliveryStatus { given_up, line }
+}
+
+// --- Contract Bindings, Before-Send & Bridge Start Hook ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Launched {
+    Task(i64),
+    Session,
+}
+
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn delivered_task(key: &str) -> Option<i64> {
+    let delivery = match key.rsplit_once("-moved-") {
+        Some((d, ev)) if digits(ev) => d,
+        Some(_) => return None,
+        None => key,
+    };
+    delivery_of(delivery).map(|(task, _)| task)
+}
+
+pub(crate) fn launched(key: &str) -> Launched {
+    delivered_task(key)
+        .or_else(|| {
+            let (task, n) = key.strip_prefix("restart-")?.split_once('-')?;
+            (digits(task) && digits(n))
+                .then(|| task.parse().ok())
+                .flatten()
+        })
+        .map_or(Launched::Session, Launched::Task)
+}
+
+pub(crate) fn check(
+    command: CommandId,
+    text: Option<&str>,
+    task: i64,
+    held: &HeldContract,
+) -> Result<(), String> {
+    let line = binding(task, held.contract.mission, held);
+    if text.and_then(claimed_binding) == Some(line.as_str()) {
+        return Ok(());
+    }
+    Err(format!(
+        "command {command} was rendered under another contract than task #{task}'s latest \
+         (revision {}, {}), or none: nothing is written, and it is not sent on",
+        held.revision, held.digest
+    ))
+}
+
+pub(crate) fn revival_header(task: i64, held: &HeldContract) -> String {
+    format!(
+        "{}\nYour context was written again before this engine started: read `{CONTRACT_FILE}` \
+         before you go on (its sha256 is that digest); it is the task. When it is done, hand off \
+         through `{HANDOFF}` as it says, never `{REPORT}`.",
+        binding(task, held.contract.mission, held)
+    )
+}
+
+pub(crate) fn under_held_contract(
+    store: &PostgresStore,
+    session: &str,
+    action: CommandAction,
+) -> Result<CommandAction, String> {
+    if !matches!(
+        action,
+        CommandAction::Start { .. } | CommandAction::Resume { .. }
+    ) {
+        return Ok(action);
+    }
+    let tasks = store
+        .contracted_tasks_held(session)
+        .map_err(|e| format!("the tasks {session} holds: {e}"))?;
+    let [task] = tasks.as_slice() else {
+        return Ok(action);
+    };
+    let Some(held) = store
+        .task_contract_held(*task)
+        .map_err(|e| format!("task #{task}'s contract: {e}"))?
+    else {
+        return Ok(action);
+    };
+    Ok(opened(action, &revival_header(*task, &held)))
+}
+
+pub(crate) fn opened(mut action: CommandAction, header: &str) -> CommandAction {
+    match &mut action {
+        CommandAction::Start { prompt, .. } if claimed_binding(prompt).is_none() => {
+            *prompt = format!("{header}\n\n{prompt}");
+        }
+        CommandAction::Resume { prompt, .. }
+            if prompt.as_deref().and_then(claimed_binding).is_none() =>
+        {
+            let rest = prompt
+                .take()
+                .map_or_else(String::new, |t| format!("\n\n{t}"));
+            *prompt = Some(format!("{header}{rest}"));
+        }
+        _ => {}
+    }
+    action
+}
+
+pub(super) fn text_of(action: &CommandAction) -> Option<&str> {
+    match action {
+        CommandAction::Start { prompt, .. } => Some(prompt.as_str()),
+        CommandAction::Resume { prompt, .. } => prompt.as_deref(),
+        CommandAction::Input { text, .. } => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+pub(crate) fn text_len(action: &CommandAction) -> usize {
+    text_of(action).map_or(0, str::len)
+}
+
+pub(crate) fn prepare(
+    store: Option<&PostgresStore>,
+    work: &Work,
+    task: Option<i64>,
+    action: &mut CommandAction,
+    appended_from: usize,
+    mount: &Mount,
+    cas: impl FnOnce() -> Result<ContextCas, String>,
+) -> Result<Option<String>, String> {
+    let Some(task) = task.and_then(|id| work.tasks.iter().find(|t| t.id == id)) else {
+        return Ok(None);
+    };
+    let Some(held) = &task.contract else {
+        return Ok(None);
+    };
+    let delivery = match action {
+        CommandAction::Start { .. } => Delivery::Start,
+        CommandAction::Resume { .. } => Delivery::Resume,
+        CommandAction::Input { .. } => Delivery::Typed,
+        _ => return Ok(None),
+    };
+    let written = match (mount, delivery) {
+        (Mount::At(workspace), _) => {
+            materialize_held(workspace, task.id, held, &cas()?, store)?;
+            true
+        }
+        (Mount::Absent, Delivery::Typed) => {
+            return Err(format!(
+                "{}'s workspace is mounted nowhere on this host: task #{} is typed into it only \
+                 once its context can be written there",
+                task.agent_id, task.id
+            ));
+        }
+        (Mount::Absent, Delivery::Start | Delivery::Resume) => {
+            verify_records_present(task.id, held, &cas()?, store)?;
+            false
+        }
+        (Mount::Unknown, _) => false,
+    };
+    let appended = text_of(action)
+        .and_then(|t| t.get(appended_from..))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let notes: Vec<&str> = (!appended.is_empty())
+        .then_some(appended.as_str())
+        .into_iter()
+        .collect();
+    let rendered = contracted(task, held, delivery, &notes);
+    match action {
+        CommandAction::Start { prompt, .. } => *prompt = rendered,
+        CommandAction::Resume { prompt, .. } => *prompt = Some(rendered),
+        CommandAction::Input { text, .. } => *text = rendered,
+        _ => {}
+    }
+    Ok(written.then(|| format!("deliver: task #{} context written", task.id)))
+}
+
+pub(crate) struct ContextStartHook {
+    store: Arc<PostgresStore>,
+    cas_dir: PathBuf,
+    trusted: &'static [&'static str],
+}
+
+pub(crate) const fn context_start_hook(
+    store: Arc<PostgresStore>,
+    cas_dir: PathBuf,
+    trusted: &'static [&'static str],
+) -> ContextStartHook {
+    ContextStartHook {
+        store,
+        cas_dir,
+        trusted,
+    }
+}
+
+impl ContextStartHook {
+    fn held(&self, task: i64) -> Result<Option<HeldContract>, String> {
+        self.store
+            .task_contract_held(task)
+            .map_err(|e| format!("task #{task}'s contract: {e}"))
+    }
+
+    fn launched(&self, claimed: &Claimed) -> Result<Launched, String> {
+        let key = self
+            .store
+            .command_idempotency_key(claimed.command_id)
+            .map_err(|e| format!("the key of command {}: {e}", claimed.command_id))?;
+        Ok(key.as_deref().map_or(Launched::Session, launched))
+    }
+
+    fn started(
+        &self,
+        claimed: &Claimed,
+        text: Option<&str>,
+    ) -> Result<Option<(i64, HeldContract)>, String> {
+        match self.launched(claimed)? {
+            Launched::Task(task) => {
+                let Some(held) = self.held(task)? else {
+                    return Ok(None);
+                };
+                check(claimed.command_id, text, task, &held)?;
+                Ok(Some((task, held)))
+            }
+            Launched::Session => {
+                let session = claimed.session_id.as_str();
+                let tasks = self
+                    .store
+                    .contracted_tasks_held(session)
+                    .map_err(|e| format!("the tasks {session} holds: {e}"))?;
+                let task = match tasks.as_slice() {
+                    [] => return Ok(None),
+                    [task] => *task,
+                    many => {
+                        return Err(format!(
+                            "{session} holds contracted tasks {many:?}: no context is written, \
+                             and it does not start"
+                        ));
+                    }
+                };
+                let Some(held) = self.held(task)? else {
+                    return Ok(None);
+                };
+                if text.and_then(claimed_binding).is_some() {
+                    check(claimed.command_id, text, task, &held)?;
+                }
+                Ok(Some((task, held)))
+            }
+        }
+    }
+
+    fn write(&self, workspace: &Path, task: i64, held: &HeldContract) -> Result<(), String> {
+        let cas = ContextCas::open(&self.cas_dir)
+            .map_err(|e| format!("task #{task}'s context store: {e}"))?;
+        materialize_held(workspace, task, held, &cas, Some(self.store.as_ref()))
+            .map_err(|e| format!("task #{task}'s context is not written: {e}"))
+    }
+}
+
+fn claimed_text(claimed: &Claimed) -> Result<Option<String>, String> {
+    let action: CommandAction = claimed
+        .action()
+        .map_err(|e| format!("command {}'s action: {e}", claimed.command_id))?;
+    Ok(text_of(&action).map(str::to_string))
+}
+
+impl StartWorkspaceHook for ContextStartHook {
+    fn before_launch(&self, claimed: &Claimed, workspace: &Path) -> Result<(), String> {
+        if !self.trusted.contains(&claimed.principal.as_str()) {
+            return Ok(());
+        }
+        let text = claimed_text(claimed)?;
+        if let Some((task, held)) = self.started(claimed, text.as_deref())? {
+            self.write(workspace, task, &held)?;
+        }
+        Ok(())
+    }
+
+    fn before_input(&self, claimed: &Claimed, workspace: &Path) -> Result<(), String> {
+        if !self.trusted.contains(&claimed.principal.as_str()) {
+            return Ok(());
+        }
+        let Launched::Task(task) = self.launched(claimed)? else {
+            return Ok(());
+        };
+        let Some(held) = self.held(task)? else {
+            return Ok(());
+        };
+        check(
+            claimed.command_id,
+            claimed_text(claimed)?.as_deref(),
+            task,
+            &held,
+        )?;
+        self.write(workspace, task, &held)
+    }
 }

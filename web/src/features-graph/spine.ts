@@ -8,38 +8,16 @@ import {
 import { firstLine, objectiveOrderKey } from "./edges.ts";
 import type { MindMapTreeNode, RelationIndex } from "./types.ts";
 
+interface SpineTaskRef {
+  taskId: number | null;
+  agentId: string | null;
+  sessionId: string | null;
+}
+
 export type SpineWorkSignal =
-  | {
-      kind: "blocked";
-      blockerKind: string;
-      reason: string | null;
-      taskId: number | null;
-      agentId: string | null;
-      sessionId: string | null;
-    }
-  | {
-      kind: "active_owner";
-      taskId: number | null;
-      agentId: string | null;
-      sessionId: string | null;
-      taskState: string;
-      activeTaskCount: number;
-    }
-  | {
-      kind: "active_tasks";
-      taskId: number | null;
-      agentId: string | null;
-      sessionId: string | null;
-      taskState: string;
-      activeTaskCount: number;
-    }
-  | {
-      kind: "recent_owner";
-      taskId: number | null;
-      agentId: string | null;
-      sessionId: string | null;
-      taskState: string;
-    }
+  | (SpineTaskRef & { kind: "blocked"; blockerKind: string; reason: string | null })
+  | (SpineTaskRef & { kind: "active_owner" | "active_tasks"; taskState: string; activeTaskCount: number })
+  | (SpineTaskRef & { kind: "recent_owner"; taskState: string })
   | { kind: "unowned" }
   | { kind: "idle" };
 
@@ -125,22 +103,23 @@ function deriveSpineWorkSignal(f: Feature): SpineWorkSignal {
   const active = [...f.evidence.tasks]
     .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0) || (b.id ?? 0) - (a.id ?? 0))
     .filter((t) => !TERMINAL_TASK_STATES.has(t.state.trim().toLowerCase()));
+  const refOf = (taskId: number | null, agentId: string | null, sessionId: string | null): SpineTaskRef => ({
+    taskId,
+    agentId,
+    sessionId: sessionForTask(f, taskId, sessionId),
+  });
   if (f.blocked) {
     return {
       kind: "blocked",
       blockerKind: f.blocked.kind,
       reason: f.blocked.reason,
-      taskId: f.blocked.task,
-      agentId: f.blocked.agent_id,
-      sessionId: sessionForTask(f, f.blocked.task, f.blocked.session_id),
+      ...refOf(f.blocked.task, f.blocked.agent_id, f.blocked.session_id),
     };
   }
   if (f.owner) {
     return {
       kind: "active_owner",
-      taskId: f.owner.task,
-      agentId: f.owner.agent_id,
-      sessionId: sessionForTask(f, f.owner.task, f.owner.session_id),
+      ...refOf(f.owner.task, f.owner.agent_id, f.owner.session_id),
       taskState: f.owner.state,
       activeTaskCount: Math.max(1, active.length),
     };
@@ -158,9 +137,7 @@ function deriveSpineWorkSignal(f: Feature): SpineWorkSignal {
   if (f.last_owner) {
     return {
       kind: "recent_owner",
-      taskId: f.last_owner.task,
-      agentId: f.last_owner.agent_id,
-      sessionId: sessionForTask(f, f.last_owner.task, f.last_owner.session_id),
+      ...refOf(f.last_owner.task, f.last_owner.agent_id, f.last_owner.session_id),
       taskState: f.last_owner.state,
     };
   }

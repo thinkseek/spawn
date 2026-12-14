@@ -1,7 +1,4 @@
-//! Offline sub-50ms coordination preflight: validates a [`DagPlan`], slices
-//! changed DAG nodes, checks contract leases, protected paths, `ADR-013`, and
-//! optional feature-registry coverage, and computes impacted workspace crates
-//! with zero database, Cargo subprocess, or environment reads.
+//! Offline sub-50ms coordination preflight (zero DB, Cargo, or env reads).
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -20,11 +17,10 @@ use spawn_core::feature_coverage::{FeatureRegistry, InventoryEntry, scan_coverag
 use spawn_host::agent_files::read_regular;
 use spawn_host::tree_path::TreePath;
 
+use super::revision::ContractInput;
+use super::{print_json, read_capped, read_source_capped};
 use crate::coord_store::dag::{WorkspaceImpact, compute_workspace_impact};
 
-use super::input::{ContractInput, read_capped};
-
-/// Usage text for `spawn context preflight`.
 pub(crate) const PREFLIGHT_USAGE: &str = "usage: spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>]
       (offline coordination and crate-impact preflight with zero DB, Cargo, or env reads;
        emits {ok, elapsed_ms, elapsed_us, dag, dag_impact, workspace_impact, violations}
@@ -70,6 +66,22 @@ struct PreflightViolation {
     message: String,
 }
 
+impl PreflightViolation {
+    fn new(
+        check: &'static str,
+        code: impl Into<String>,
+        path: Option<&str>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            check,
+            code: code.into(),
+            path: path.map(str::to_owned),
+            message: message.into(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct PreflightResponse {
     ok: bool,
@@ -81,31 +93,13 @@ struct PreflightResponse {
     violations: Vec<PreflightViolation>,
 }
 
-fn take_flag_value(
-    rest: &[String],
-    index: &mut usize,
-    flag: &str,
-    slot: &mut Option<String>,
-) -> Result<(), String> {
-    if slot.is_some() {
-        return Err(format!("duplicate {flag} flag\n{PREFLIGHT_USAGE}"));
-    }
-    let Some(val) = rest.get(*index + 1) else {
-        return Err(format!("missing value for {flag}\n{PREFLIGHT_USAGE}"));
-    };
-    *slot = Some(val.clone());
-    *index += 2;
-    Ok(())
-}
-
 fn parse_touched_list(raw: &str) -> Result<Vec<RepoPath>, String> {
     if raw.trim().is_empty() {
         return Err(format!(
             "--touched must name at least one path\n{PREFLIGHT_USAGE}"
         ));
     }
-    let mut seen = BTreeSet::new();
-    let mut paths = Vec::new();
+    let (mut seen, mut paths) = (BTreeSet::new(), Vec::new());
     for segment in raw.split(',') {
         let trimmed = segment.trim();
         let repo_path = RepoPath::new(trimmed)
@@ -118,42 +112,45 @@ fn parse_touched_list(raw: &str) -> Result<Vec<RepoPath>, String> {
 }
 
 fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
-    let mut args = PreflightArgs::default();
-    let mut plan = None;
-    let mut changed_node = None;
-    let mut contract = None;
-    let mut protected = None;
-    let mut touched_raw = None;
-    let mut repo_root = None;
-    let mut index = 0usize;
-
+    let (mut plan, mut changed_node, mut contract, mut protected, mut touched_raw, mut repo_root) =
+        (None, None, None, None, None, None);
+    let mut index = 0;
     while index < rest.len() {
         let arg = rest[index].as_str();
-        match arg {
+        let slot = match arg {
             "-h" | "--help" => return Err(PREFLIGHT_USAGE.to_string()),
-            "--plan" => take_flag_value(rest, &mut index, "--plan", &mut plan)?,
-            "--changed-node" => {
-                take_flag_value(rest, &mut index, "--changed-node", &mut changed_node)?;
-            }
-            "--contract" => take_flag_value(rest, &mut index, "--contract", &mut contract)?,
-            "--protected" => take_flag_value(rest, &mut index, "--protected", &mut protected)?,
-            "--touched" => take_flag_value(rest, &mut index, "--touched", &mut touched_raw)?,
-            "--repo-root" => take_flag_value(rest, &mut index, "--repo-root", &mut repo_root)?,
+            "--plan" => &mut plan,
+            "--changed-node" => &mut changed_node,
+            "--contract" => &mut contract,
+            "--protected" => &mut protected,
+            "--touched" => &mut touched_raw,
+            "--repo-root" => &mut repo_root,
             _ => return Err(format!("unexpected argument {arg:?}\n{PREFLIGHT_USAGE}")),
+        };
+        if slot.is_some() {
+            return Err(format!("duplicate {arg} flag\n{PREFLIGHT_USAGE}"));
         }
+        let val = rest
+            .get(index + 1)
+            .ok_or_else(|| format!("missing value for {arg}\n{PREFLIGHT_USAGE}"))?;
+        *slot = Some(val.clone());
+        index += 2;
     }
-
     if changed_node.is_some() && plan.is_none() {
         return Err(format!("--changed-node requires --plan\n{PREFLIGHT_USAGE}"));
     }
-    args.plan = plan;
-    args.changed_node = changed_node;
-    args.contract = contract.map(PathBuf::from);
-    args.protected = protected.map(PathBuf::from);
-    if let Some(raw) = touched_raw {
-        args.touched = parse_touched_list(&raw)?;
-    }
-    args.repo_root = repo_root.map(PathBuf::from);
+    let args = PreflightArgs {
+        plan,
+        changed_node,
+        contract: contract.map(PathBuf::from),
+        protected: protected.map(PathBuf::from),
+        touched: touched_raw
+            .as_deref()
+            .map(parse_touched_list)
+            .transpose()?
+            .unwrap_or_default(),
+        repo_root: repo_root.map(PathBuf::from),
+    };
     if args.plan.is_none()
         && args.contract.is_none()
         && args.protected.is_none()
@@ -164,32 +161,23 @@ fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
     Ok(args)
 }
 
-fn read_source(source: &str, cap: usize, what: &str) -> Result<Vec<u8>, String> {
-    if source == "-" {
-        read_capped(std::io::stdin().lock(), cap, what)
-    } else {
-        let file = File::open(source).map_err(|error| format!("read {source}: {error}"))?;
-        read_capped(file, cap, what)
-    }
-}
-
 fn evaluate_dag(
     source: &str,
     changed_node: Option<&str>,
     violations: &mut Vec<PreflightViolation>,
 ) -> Result<(Option<DagPreflightSummary>, Option<DagImpactSummary>), String> {
-    let bytes = read_source(source, MAX_DAG_BYTES, "a dag plan")?;
+    let bytes = read_source_capped(source, MAX_DAG_BYTES, "a dag plan")?;
     let plan: DagPlan = serde_json::from_slice(&bytes)
         .map_err(|error| format!("dag plan JSON refused: {error}"))?;
     let schedule = match plan_waves(&plan) {
-        Ok(schedule) => schedule,
+        Ok(s) => s,
         Err(err) => {
-            violations.push(PreflightViolation {
-                check: "dag",
-                code: err.wire_code().to_owned(),
-                path: None,
-                message: err.to_string(),
-            });
+            violations.push(PreflightViolation::new(
+                "dag",
+                err.wire_code(),
+                None,
+                err.to_string(),
+            ));
             return Ok((None, None));
         }
     };
@@ -204,94 +192,55 @@ fn evaluate_dag(
         critical_path: critical.bottleneck_path,
         lease_conflict_count: leases.conflicting_pairs.len(),
     };
-    let impact = match changed_node {
-        Some(node) => match impacted_nodes(&plan, node) {
-            Ok(sliced) => {
-                let mut impacted = vec![sliced.origin.clone()];
-                impacted.extend(sliced.downstream);
-                Some(DagImpactSummary {
-                    origin: sliced.origin,
-                    impacted,
-                    unchanged: sliced.unaffected,
-                })
-            }
-            Err(err) => {
-                violations.push(PreflightViolation {
-                    check: "dag_impact",
-                    code: err.wire_code().to_owned(),
-                    path: None,
-                    message: err.to_string(),
-                });
-                None
-            }
-        },
-        None => None,
-    };
+    let impact = changed_node.and_then(|node| match impacted_nodes(&plan, node) {
+        Ok(sliced) => {
+            let mut impacted = vec![sliced.origin.clone()];
+            impacted.extend(sliced.downstream);
+            Some(DagImpactSummary {
+                origin: sliced.origin,
+                impacted,
+                unchanged: sliced.unaffected,
+            })
+        }
+        Err(err) => {
+            violations.push(PreflightViolation::new(
+                "dag_impact",
+                err.wire_code(),
+                None,
+                err.to_string(),
+            ));
+            None
+        }
+    });
     Ok((Some(summary), impact))
 }
 
-struct LoadedContractContext {
-    contract: Option<ContractInput>,
-    protected_lists: Vec<ProtectedList>,
-    loaded_digests: BTreeSet<Sha256>,
-}
+type LoadedInputs = (Option<ContractInput>, Vec<ProtectedList>, BTreeSet<Sha256>);
 
 fn load_contract_and_protected(
     contract_path: Option<&Path>,
     protected_path: Option<&Path>,
-) -> Result<LoadedContractContext, String> {
-    let contract = match contract_path {
-        Some(path) => Some(ContractInput::read(path)?),
-        None => None,
-    };
-    let mut lists = Vec::new();
-    let mut loaded_digests = BTreeSet::new();
+) -> Result<LoadedInputs, String> {
+    let contract = contract_path.map(ContractInput::read).transpose()?;
+    let (mut lists, mut loaded_digests) = (Vec::new(), BTreeSet::new());
     if let Some(path) = protected_path {
-        let file = File::open(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+        let file = File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let bytes = read_capped(file, RECORD_CAP, "a protected list")
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         loaded_digests.insert(Sha256::of(&bytes));
         lists.push(ProtectedList::parse(&bytes)?);
     }
     if let (Some(c_path), Some(c)) = (contract_path, contract.as_ref()) {
         let dir = c_path
             .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
+            .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        if let Some(protected_bytes) = c.protected_bytes(dir)? {
-            loaded_digests.insert(protected_bytes.digest);
-            lists.push(ProtectedList::parse(&protected_bytes.bytes)?);
+        if let Some(pb) = c.protected_bytes(dir)? {
+            loaded_digests.insert(pb.digest);
+            lists.push(ProtectedList::parse(&pb.bytes)?);
         }
     }
-    Ok(LoadedContractContext {
-        contract,
-        protected_lists: lists,
-        loaded_digests,
-    })
-}
-
-fn check_required_protected_lists(
-    contract: Option<&ContractInput>,
-    loaded_digests: &BTreeSet<Sha256>,
-    violations: &mut Vec<PreflightViolation>,
-) {
-    let Some(contract) = contract else {
-        return;
-    };
-    for invariant in &contract.invariants {
-        if let Invariant::ProtectedPathsUntouched { list } = invariant
-            && !loaded_digests.contains(list)
-        {
-            violations.push(PreflightViolation {
-                check: "protected_paths_untouched",
-                code: "missing_protected_list".to_owned(),
-                path: None,
-                message: format!(
-                    "contract declares protected_paths_untouched ({list}) but matching protected list bytes were not supplied"
-                ),
-            });
-        }
-    }
+    Ok((contract, lists, loaded_digests))
 }
 
 fn check_scope_and_protected(
@@ -300,39 +249,31 @@ fn check_scope_and_protected(
     protected_lists: &[ProtectedList],
     violations: &mut Vec<PreflightViolation>,
 ) {
-    if let Some(contract) = contract {
-        let enforce_leases = !contract.leases.is_empty()
-            || contract.invariants.contains(&Invariant::LeasesRespected {});
-        if enforce_leases {
-            for path in touched {
-                if path.as_str() == spawn_core::coord::handoff::HANDOFF_PATH {
-                    continue;
-                }
-                if !contract.leases.iter().any(|lease| lease.path.covers(path)) {
-                    violations.push(PreflightViolation {
-                        check: "leases_respected",
-                        code: "touched_outside_scope".to_owned(),
-                        path: Some(path.as_str().to_owned()),
-                        message: format!("touched {} outside contract leases", path.as_str()),
-                    });
-                }
-            }
-        }
-    }
+    let enforce_leases = contract.is_some_and(|c| {
+        !c.leases.is_empty() || c.invariants.contains(&Invariant::LeasesRespected {})
+    });
     for path in touched {
         if path.as_str() == spawn_core::coord::handoff::HANDOFF_PATH {
             continue;
         }
-        if protected_lists
-            .iter()
-            .any(|protected| protected.protects(path.as_str()))
+        if enforce_leases
+            && let Some(c) = contract
+            && !c.leases.iter().any(|l| l.path.covers(path))
         {
-            violations.push(PreflightViolation {
-                check: "protected_paths_untouched",
-                code: "protected_path_touched".to_owned(),
-                path: Some(path.as_str().to_owned()),
-                message: format!("touched protected path {}", path.as_str()),
-            });
+            violations.push(PreflightViolation::new(
+                "leases_respected",
+                "touched_outside_scope",
+                Some(path.as_str()),
+                format!("touched {} outside contract leases", path.as_str()),
+            ));
+        }
+        if protected_lists.iter().any(|p| p.protects(path.as_str())) {
+            violations.push(PreflightViolation::new(
+                "protected_paths_untouched",
+                "protected_path_touched",
+                Some(path.as_str()),
+                format!("touched protected path {}", path.as_str()),
+            ));
         }
     }
 }
@@ -345,8 +286,7 @@ fn scan_touched_sources(
     let mut inventory = Vec::new();
     let limit = u64::try_from(MAX_SOURCE_BYTES).unwrap_or(u64::MAX);
     for path in touched {
-        let tree_path = TreePath::from(path.as_str());
-        match read_regular(repo_root, &tree_path, limit) {
+        match read_regular(repo_root, &TreePath::from(path.as_str()), limit) {
             Ok(None) => {}
             Ok(Some((bytes, meta, more))) => {
                 inventory.push(InventoryEntry {
@@ -359,39 +299,35 @@ fn scan_touched_sources(
                     continue;
                 }
                 if more {
-                    violations.push(PreflightViolation {
-                        check: "adr_013",
-                        code: "source_too_large".to_owned(),
-                        path: Some(path.as_str().to_owned()),
-                        message: format!(
+                    violations.push(PreflightViolation::new(
+                        "adr_013",
+                        "source_too_large",
+                        Some(path.as_str()),
+                        format!(
                             "production source {} exceeds {MAX_SOURCE_BYTES} bytes",
                             path.as_str()
                         ),
-                    });
-                    continue;
-                }
-                if let Ok(text) = std::str::from_utf8(&bytes)
-                    && let Some(variable) = find_test_env_in_production(path, text)
+                    ));
+                } else if let Ok(text) = std::str::from_utf8(&bytes)
+                    && let Some(var) = find_test_env_in_production(path, text)
                 {
-                    violations.push(PreflightViolation {
-                        check: "adr_013",
-                        code: "test_env_in_production".to_owned(),
-                        path: Some(path.as_str().to_owned()),
-                        message: format!(
-                            "production source {} references test env {variable} (ADR-013)",
+                    violations.push(PreflightViolation::new(
+                        "adr_013",
+                        "test_env_in_production",
+                        Some(path.as_str()),
+                        format!(
+                            "production source {} references test env {var} (ADR-013)",
                             path.as_str()
                         ),
-                    });
+                    ));
                 }
             }
-            Err(error) => {
-                violations.push(PreflightViolation {
-                    check: "source_read",
-                    code: "unsafe_or_unreadable_path".to_owned(),
-                    path: Some(path.as_str().to_owned()),
-                    message: error.to_string(),
-                });
-            }
+            Err(error) => violations.push(PreflightViolation::new(
+                "source_read",
+                "unsafe_or_unreadable_path",
+                Some(path.as_str()),
+                error.to_string(),
+            )),
         }
     }
     inventory
@@ -403,73 +339,67 @@ fn check_registry_coverage(
     inventory: &[InventoryEntry],
     violations: &mut Vec<PreflightViolation>,
 ) -> Result<(), String> {
-    let Some(contract) = contract else {
-        return Ok(());
-    };
-    if !contract
-        .invariants
-        .contains(&Invariant::RegistryCoversFiles {})
-    {
+    if !contract.is_some_and(|c| c.invariants.contains(&Invariant::RegistryCoversFiles {})) {
         return Ok(());
     }
+    let rel = "docs/feature-map/registry.json";
     let reg_limit = u64::try_from(MAX_REGISTRY_BYTES).unwrap_or(u64::MAX);
-    let Some((bytes, _, more)) = read_regular(
-        repo_root,
-        &TreePath::from("docs/feature-map/registry.json"),
-        reg_limit,
-    )
-    .map_err(|error| format!("read docs/feature-map/registry.json: {error}"))?
+    let Some((bytes, _, more)) = read_regular(repo_root, &TreePath::from(rel), reg_limit)
+        .map_err(|e| format!("read {rel}: {e}"))?
     else {
-        violations.push(PreflightViolation {
-            check: "registry_covers_files",
-            code: "missing_feature_registry".to_owned(),
-            path: Some("docs/feature-map/registry.json".to_owned()),
-            message:
-                "contract declares registry_covers_files but docs/feature-map/registry.json is missing"
-                    .to_owned(),
-        });
+        violations.push(PreflightViolation::new(
+            "registry_covers_files",
+            "missing_feature_registry",
+            Some(rel),
+            "contract declares registry_covers_files but docs/feature-map/registry.json is missing",
+        ));
         return Ok(());
     };
     if more {
-        return Err(format!(
-            "docs/feature-map/registry.json exceeds {MAX_REGISTRY_BYTES} bytes"
-        ));
+        return Err(format!("{rel} exceeds {MAX_REGISTRY_BYTES} bytes"));
     }
-    let registry: FeatureRegistry = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("parse docs/feature-map/registry.json: {error}"))?;
-    if inventory.is_empty() {
-        return Ok(());
-    }
-    let report = scan_coverage(&registry, inventory, 0);
-    for finding in report.unassociated_files {
-        violations.push(PreflightViolation {
-            check: "registry_covers_files",
-            code: "unregistered_file".to_owned(),
-            path: Some(finding.path),
-            message: finding.reason,
-        });
+    let registry: FeatureRegistry =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse {rel}: {e}"))?;
+    if !inventory.is_empty() {
+        for finding in scan_coverage(&registry, inventory, 0).unassociated_files {
+            violations.push(PreflightViolation::new(
+                "registry_covers_files",
+                "unregistered_file",
+                Some(&finding.path),
+                finding.reason,
+            ));
+        }
     }
     Ok(())
 }
 
-/// Execute `spawn context preflight ...`.
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     let args = parse_args(rest)?;
     let started = Instant::now();
     let repo_root = args.repo_root.as_deref().unwrap_or_else(|| Path::new("."));
     let mut violations = Vec::new();
-
     let (dag, dag_impact) = match args.plan.as_deref() {
         Some(source) => evaluate_dag(source, args.changed_node.as_deref(), &mut violations)?,
         None => (None, None),
     };
-    let LoadedContractContext {
-        contract,
-        protected_lists,
-        loaded_digests,
-    } = load_contract_and_protected(args.contract.as_deref(), args.protected.as_deref())?;
-    check_required_protected_lists(contract.as_ref(), &loaded_digests, &mut violations);
-
+    let (contract, protected_lists, loaded_digests) =
+        load_contract_and_protected(args.contract.as_deref(), args.protected.as_deref())?;
+    if let Some(c) = &contract {
+        for inv in &c.invariants {
+            if let Invariant::ProtectedPathsUntouched { list } = inv
+                && !loaded_digests.contains(list)
+            {
+                violations.push(PreflightViolation::new(
+                    "protected_paths_untouched",
+                    "missing_protected_list",
+                    None,
+                    format!(
+                        "contract declares protected_paths_untouched ({list}) but matching protected list bytes were not supplied"
+                    ),
+                ));
+            }
+        }
+    }
     let workspace_impact = if args.touched.is_empty() {
         None
     } else {
@@ -481,13 +411,12 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         );
         let inventory = scan_touched_sources(repo_root, &args.touched, &mut violations);
         check_registry_coverage(repo_root, contract.as_ref(), &inventory, &mut violations)?;
-        if repo_root.join("Cargo.toml").is_file() {
-            compute_workspace_impact(repo_root, &args.touched).ok()
-        } else {
-            None
-        }
+        repo_root
+            .join("Cargo.toml")
+            .is_file()
+            .then(|| compute_workspace_impact(repo_root, &args.touched).ok())
+            .flatten()
     };
-
     let elapsed = started.elapsed();
     let response = PreflightResponse {
         ok: violations.is_empty(),
@@ -499,10 +428,7 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         violations,
     };
     let code = i32::from(!response.ok);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&response).unwrap_or_default()
-    );
+    print_json(&response);
     Ok(code)
 }
 

@@ -5,45 +5,12 @@ use spawn_core::port::StoreError;
 
 use crate::PostgresStore;
 
-pub(crate) const TASK_ACTIVITY: &str = r"
-select coalesce(jsonb_object_agg(t.id::text, jsonb_build_object(
-         'since_ms', d.recorded_at_ms, 'at_ms', o.recorded_at_ms, 'event', o.event_name,
-         'tool_calls', c.calls + r.calls)), '{}'::jsonb)
-  from mission_tasks t
- cross join lateral (
-       select e.id, e.recorded_at_ms, e.kind -> 'detail' -> 'record' ->> 'remote_job' as remote_job
-         from spawn_events e
-        where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-          and e.kind -> 'detail' -> 'record' ->> 'id' = t.id::text
-          and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
-        order by e.session_seq desc limit 1) d
-  left join lateral (
-       select u.id, u.recorded_at_ms, u.event_name
-         from (select l.id, l.recorded_at_ms, l.event_name
-                 from unnest(array['model.usage', 'tool.started', 'tool.completed', 'tool.failed',
-                                   'turn.stopped', 'turn.failed', 'job.started', 'job.ended']) n(name)
-                cross join lateral (
-                      select e.id, e.recorded_at_ms, e.event_name from spawn_events e
-                       where e.session_id = t.session_id and e.event_name = n.name
-                         and e.id > d.id and e.source = 'claude'
-                       order by e.id desc limit 1) l
-               union all
-               select x.id, x.recorded_at_ms, x.event_name
-                 from (select e.id, e.recorded_at_ms, e.event_name from spawn_events e
-                        where e.execution_id = 'exec_' || d.remote_job and e.id > d.id
-                          and (e.source = 'usage' or e.event_name = 'agent.observed')
-                        order by e.id desc limit 1) x) u
-        order by u.id desc limit 1) o on true
- cross join lateral (
-       select count(*) as calls from spawn_events e
-        where e.session_id = t.session_id and e.event_name = 'tool.started'
-          and e.id > d.id and e.source = 'claude') c
- cross join lateral (
-       select count(*) as calls from spawn_events e
-        where e.execution_id = 'exec_' || d.remote_job and e.id > d.id
-          and (e.source = 'usage' or e.event_name = 'agent.observed')
-          and e.event_name = 'agent.observed'
-          and e.kind -> 'detail' ->> 'event_kind' = 'tool_started') r
+pub(crate) const TASK_ACTIVITY: &str = "select coalesce(jsonb_object_agg(t.id::text, jsonb_build_object('since_ms', d.recorded_at_ms, 'at_ms', o.recorded_at_ms, 'event', o.event_name, 'tool_calls', c.calls + r.calls)), '{}'::jsonb) \
+  from mission_tasks t \
+ cross join lateral (select e.id, e.recorded_at_ms, e.kind -> 'detail' -> 'record' ->> 'remote_job' as remote_job from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'id' = t.id::text and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered' order by e.session_seq desc limit 1) d \
+ left join lateral (select u.id, u.recorded_at_ms, u.event_name from (select l.id, l.recorded_at_ms, l.event_name from unnest(array['model.usage', 'tool.started', 'tool.completed', 'tool.failed', 'turn.stopped', 'turn.failed', 'job.started', 'job.ended']) n(name) cross join lateral (select e.id, e.recorded_at_ms, e.event_name from spawn_events e where e.session_id = t.session_id and e.event_name = n.name and e.id > d.id and e.source = 'claude' order by e.id desc limit 1) l union all select x.id, x.recorded_at_ms, x.event_name from (select e.id, e.recorded_at_ms, e.event_name from spawn_events e where e.execution_id = 'exec_' || d.remote_job and e.id > d.id and (e.source = 'usage' or e.event_name = 'agent.observed') order by e.id desc limit 1) x) u order by u.id desc limit 1) o on true \
+ cross join lateral (select count(*) as calls from spawn_events e where e.session_id = t.session_id and e.event_name = 'tool.started' and e.id > d.id and e.source = 'claude') c \
+ cross join lateral (select count(*) as calls from spawn_events e where e.execution_id = 'exec_' || d.remote_job and e.id > d.id and (e.source = 'usage' or e.event_name = 'agent.observed') and e.event_name = 'agent.observed' and e.kind -> 'detail' ->> 'event_kind' = 'tool_started') r \
  where t.state = 'delivered'";
 
 /// Persisted `agent.observed` row read from `spawn_events`.

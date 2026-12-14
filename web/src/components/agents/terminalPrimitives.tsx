@@ -41,7 +41,7 @@ import type { TerminalInputWriter } from "../../terminalInput.ts";
 import type { SessionRole } from "../../token.ts";
 import { useStorePoll } from "../../storePoll.ts";
 import { pageHidden } from "../../validated.ts";
-import { BTN_PRIMARY, CopyTextButton, FOCUS_RING, TONE_CHIP, cx, tr } from "../ui";
+import { BTN_PRIMARY, CopyTextButton, FOCUS_RING, TONE_CHIP, cx, tr, trKey } from "../ui";
 import { Badge } from "../ui/badge";
 import { spanClassName } from "./agentConsoleHelpers";
 import { AgentObserveViewport, loadXterm } from "./AgentObserveViewport";
@@ -86,7 +86,7 @@ const AGENT_ERR_COPY: Record<AgentHttpError["kind"], [string, string]> = {
 };
 
 export const classifyAgentErrorText = (error: AgentHttpError, locale: Locale): string =>
-  tr(locale, AGENT_ERR_COPY[error.kind][0], AGENT_ERR_COPY[error.kind][1]);
+  trKey(locale, AGENT_ERR_COPY, error.kind);
 
 export function useXtermPreload(): void {
   useEffect(() => {

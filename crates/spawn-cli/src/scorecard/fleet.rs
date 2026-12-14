@@ -1,31 +1,21 @@
-//! `/api/scorecard/fleet?window=24h|7d|30d|90d[&until=<RFC 3339>]`: how the
-//! fleet decides over `[until − window, until)` (objective 043; docs/
-//! fleet-architecture.md §4 "Experience"): the decision ladder, human
-//! decisions per agent-hour, escalations, interventions, outcomes, tasks
-//! landed per day, the window's judgements and each open mission's idle
-//! hours, from the experience views (spawn-postgres, `experience_window`).
-//! Ratios and hours to 3 decimals, rounded as the scorecard rounds
-//! ([`ratio_milli`]); a mission's open hours as throughput counts them
-//! ([`union_ms`]).
+//! `/api/scorecard/fleet?window=24h|7d|30d|90d[&until=<RFC 3339>]`.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 use spawn_postgres::PostgresStore;
 
-use super::Failure;
-use super::measure::{Number, Window, ratio_milli, union_ms};
-use super::time::{DAY_MS, HOUR_MS, parse_rfc3339};
+use super::interventions::{KINDS, milli, per_agent_hour};
+use super::measure::{Window, union_ms};
+use super::time::{DAY_MS, HOUR_MS};
+use super::{Failure, named_window};
 
-/// The windows this answer knows, by name.
 pub(crate) const WINDOWS: [(&str, i64); 4] = [
     ("24h", DAY_MS),
     ("7d", 7 * DAY_MS),
     ("30d", 30 * DAY_MS),
     ("90d", 90 * DAY_MS),
 ];
-
-/// The ladder's known tiers, cheapest first; any other is `ladder_extra`.
 const TIERS: [&str; 6] = [
     "rules",
     "model",
@@ -34,106 +24,56 @@ const TIERS: [&str; 6] = [
     "human",
     "liveness",
 ];
-const KINDS: [&str; 4] = ["command", "resume", "owner_task", "cancel_reassign"];
 const OUTCOMES: [&str; 5] = ["landed", "accepted", "cancelled", "aborted", "over_budget"];
 
-/// The window `window` (24h when absent) ending at `until` (an RFC 3339
-/// instant; `now` when absent).
 pub(crate) fn window_of(
     window: Option<&str>,
     until: Option<&str>,
     now: impl FnOnce() -> Result<i64, Failure>,
 ) -> Result<(&'static str, Window), Failure> {
-    let asked = window.unwrap_or("24h");
-    let (name, length) = WINDOWS
-        .iter()
-        .find(|(name, _)| *name == asked)
-        .copied()
-        .ok_or_else(|| Failure::Request(format!("window {asked}: not one of 24h, 7d, 30d, 90d")))?;
-    let until = match until {
-        Some(text) => parse_rfc3339(text).ok_or_else(|| {
-            Failure::Request(format!(
-                "until {text}: not an RFC 3339 time (2026-10-31T00:00:00Z)"
-            ))
-        })?,
-        None => now()?,
-    };
-    Ok((
-        name,
-        Window {
-            since: until.saturating_sub(length),
-            until,
-        },
-    ))
+    named_window(&WINDOWS, window, until, now)
 }
 
-fn count(value: &Value) -> i64 {
-    value.as_i64().unwrap_or(0)
+fn count(v: &Value) -> i64 {
+    v.as_i64().unwrap_or(0)
 }
 
-fn milli(numerator: i64, denominator: i64) -> Value {
-    ratio_milli(i128::from(numerator), i128::from(denominator))
-        .map_or(Value::Null, |value| Number::Milli(value).json())
+fn count_map(src: &Value, keys: &[&str]) -> Map<String, Value> {
+    keys.iter()
+        .map(|k| ((*k).to_string(), json!(count(&src[k]))))
+        .collect()
 }
 
-/// The answer for `window` (named `name`) from the store.
 pub(crate) fn measure(store: &PostgresStore, name: &str, window: Window) -> Result<Value, Failure> {
     let counts = store
         .experience_window(window.since, window.until)
-        .map_err(|error| Failure::Record(error.to_string()))?;
+        .map_err(|e| Failure::Record(e.to_string()))?;
     Ok(answer(&counts, name, window))
 }
 
-/// The answer from the store's counts of `window`.
 pub(crate) fn answer(counts: &Value, name: &str, window: Window) -> Value {
-    let ladder_counts = counts["ladder"].as_object().cloned().unwrap_or_default();
-    let mut ladder = Map::new();
-    for tier in TIERS {
-        ladder.insert(
-            tier.to_string(),
-            json!(ladder_counts.get(tier).map_or(0, count)),
-        );
-    }
-    let extra: BTreeMap<&String, i64> = ladder_counts
-        .iter()
-        .filter(|(tier, _)| !TIERS.contains(&tier.as_str()))
-        .map(|(tier, n)| (tier, count(n)))
-        .collect();
-    let ladder_extra: Vec<Value> = extra
+    let ladder = count_map(&counts["ladder"], &TIERS);
+    let extra: BTreeMap<_, _> = counts["ladder"]
+        .as_object()
         .into_iter()
-        .map(|(tier, n)| json!([tier, n]))
+        .flatten()
+        .filter(|(t, _)| !TIERS.contains(&t.as_str()))
+        .map(|(t, n)| (t, count(n)))
         .collect();
+    let ladder_extra: Vec<Value> = extra.into_iter().map(|(t, n)| json!([t, n])).collect();
     let agent_ms = count(&counts["agent_ms"]);
-    let human = count(&ladder["human"]);
-    let by_kind: Map<String, Value> = KINDS
-        .iter()
-        .map(|kind| {
-            (
-                (*kind).to_string(),
-                json!(count(&counts["interventions"][kind])),
-            )
-        })
-        .collect();
+    let by_kind = count_map(&counts["interventions"], &KINDS);
     let interventions: i64 = counts["interventions"]
         .as_object()
-        .map_or(0, |kinds| kinds.values().map(count).sum());
-    let outcomes: Map<String, Value> = OUTCOMES
-        .iter()
-        .map(|outcome| {
-            (
-                (*outcome).to_string(),
-                json!(count(&counts["outcomes"][outcome])),
-            )
-        })
-        .collect();
+        .map_or(0, |m| m.values().map(count).sum());
+    let outcomes = count_map(&counts["outcomes"], &OUTCOMES);
     let landings = count(&outcomes["landed"]) + count(&outcomes["accepted"]);
-    let length = window.until - window.since;
-    let judgements = &counts["judgements"];
+    let j = &counts["judgements"];
     let missions: Vec<Value> = counts["missions"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|mission| idle(mission, window))
+        .map(|m| idle(m, window))
         .collect();
     json!({
         "window": name,
@@ -142,67 +82,48 @@ pub(crate) fn answer(counts: &Value, name: &str, window: Window) -> Value {
         "ladder": ladder,
         "ladder_extra": ladder_extra,
         "agent_hours": milli(agent_ms, HOUR_MS),
-        "human_per_agent_hour": if agent_ms > 0 {
-            milli(human.saturating_mul(HOUR_MS), agent_ms)
-        } else {
-            Value::Null
-        },
+        "human_per_agent_hour": per_agent_hour(count(&ladder["human"]), agent_ms),
         "escalations": count(&counts["escalations"]),
         "interventions": { "total": interventions, "by_kind": by_kind },
         "outcomes": outcomes,
-        "landed_per_day": milli(landings.saturating_mul(DAY_MS), length),
+        "landed_per_day": milli(landings.saturating_mul(DAY_MS), window.until - window.since),
         "judgements": {
-            "total": count(&judgements["total"]),
-            "by_judge": judgements["by_judge"].as_object().cloned().unwrap_or_default(),
-            "judge_unavailable": count(&judgements["judge_unavailable"]),
-            "disagreements": count(&judgements["disagreements"]),
-            "model_latency_p50_ms": judgements["model_latency_p50_ms"]
-                .as_f64()
-                .map_or(Value::Null, |ms| json!(ms.round())),
+            "total": count(&j["total"]),
+            "by_judge": j["by_judge"].as_object().cloned().unwrap_or_default(),
+            "judge_unavailable": count(&j["judge_unavailable"]),
+            "disagreements": count(&j["disagreements"]),
+            "model_latency_p50_ms": j["model_latency_p50_ms"].as_f64().map_or(Value::Null, |m| json!(m.round())),
         },
         "missions": missions,
     })
 }
 
-/// The `[start, end]` pairs of `value` (an open end is `None`).
 fn intervals(value: &Value) -> Vec<(i64, Option<i64>)> {
     value
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|pair| Some((pair[0].as_i64()?, pair[1].as_i64())))
+        .filter_map(|p| Some((p[0].as_i64()?, p[1].as_i64())))
         .collect()
 }
 
-/// One mission's span in the window, its paused hours (the owner's pauses
-/// within the span, objective 099), its idle hours (the span less the union
-/// of its tasks' open intervals and its pauses: a paused hour is the
-/// owner's choice, not idle), whether it is owner work (no objective
-/// backlog) and whether it sat idle more than half of its span less its
-/// paused time, which an owner-work mission never is, nor one paused at the
-/// window's end.
 fn idle(mission: &Value, window: Window) -> Value {
-    let opened = count(&mission["opened_at_ms"]);
     let span = Window {
-        since: opened.max(window.since),
+        since: count(&mission["opened_at_ms"]).max(window.since),
         until: mission["closed_at_ms"]
             .as_i64()
-            .map_or(window.until, |closed| closed.min(window.until)),
+            .map_or(window.until, |c| c.min(window.until)),
     };
     let span_ms = (span.until - span.since).max(0);
-    let tasks = intervals(&mission["tasks"]);
-    let pauses = intervals(&mission["pauses"]);
+    let (tasks, pauses) = (intervals(&mission["tasks"]), intervals(&mission["pauses"]));
     let (busy_ms, paused_ms) = if span_ms > 0 {
-        let both: Vec<(i64, Option<i64>)> = tasks.iter().chain(&pauses).copied().collect();
+        let both: Vec<_> = tasks.iter().chain(&pauses).copied().collect();
         (union_ms(&both, span), union_ms(&pauses, span))
     } else {
         (0, 0)
     };
     let idle_ms = span_ms - busy_ms;
-    // A mission with no objective backlog takes its work from the owner: an
-    // hour without a task there is no loss, so it is never flagged idle.
     let owner_work = mission["owner_work"].as_bool().unwrap_or(false);
-    // Paused at the window's end: the owner holds it now.
     let paused_now = pauses.iter().any(|(_, end)| end.is_none());
     json!({
         "mission": mission["mission"],

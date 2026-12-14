@@ -1,109 +1,5 @@
-//! `spawn backup`: the fleet's record off this host.
-//!
-//! The owner chose local hot recovery plus a remote backup (2026-11-06). One
-//! `pg-backup.sh` run a day left a host lost at noon with a copy twelve hours
-//! old, nothing carried the mission sources or the transcript archive, and
-//! the restore drill was run by hand and compared with the live database.
-//! This module is the binary's part of the replacement (docs/storage.md,
-//! "Where state lives"); the timers and the bucket rules are the owner's,
-//! in deploy/backup.
-//!
-//! - `spawn backup dump`, every hour: one `pg_dump -Fc` of the database it
-//!   records into, its `spawn_events` rows and highest id counted in the
-//!   archive itself, checked for plausibility against the newest good
-//!   `backup.dumped` record (fewer events, or under half its size, goes to
-//!   `postgres/suspect/` and exits 3), encrypted with the passphrase in
-//!   `SPAWN_BACKUP_KEY_FILE` and decrypted back to compare its sha256, then
-//!   stored under `postgres/hourly/spawn-<YYYYMMDD-HHMMSS>.dump.gpg`, and
-//!   also under `postgres/daily/` (and `postgres/weekly/`) when the records
-//!   say this is the UTC day's (or the ISO week's) first good dump. Each
-//!   PUT's ETag is checked against the MD5 sent and carries
-//!   `x-amz-meta-sha256` and `x-amz-meta-spawn-events`.
-//! - `spawn backup bundle`, every day: one encrypted tar holding
-//!   `manifest.json` and the bundle's contents, full (the first of an ISO
-//!   week, or none full within 7 days, from the records) or incremental (its
-//!   base the newest `backup.bundled` record): a git bundle of every mission
-//!   source's branches and tags — exactly the refs the record names, never a
-//!   remote-tracking ref a mirror clone left (the live `supply-pa.git` has
-//!   `refs/remotes/github/main`) nor a pending `refs/spawn-owner/` push; a
-//!   source with no branches and no tags is recorded `empty`, and an
-//!   increment whose refs all point into its base records the `delta` that
-//!   changed (a tag added at a held commit, a branch removed), both with no
-//!   file in the archive; an increment's entry also names the refs its
-//!   bundle holds (`bundled`), since `--not` leaves out a ref the base has
-//!   — whole or `--not` its base's heads, and the transcript archive's
-//!   files modified
-//!   within `SPAWN_BACKUP_TRANSCRIPT_DAYS` (default 14), whole or the bytes
-//!   appended since the base's sizes; the record names every window file's
-//!   size (`transcripts.sizes`) and the sha256 of its first size bytes
-//!   (`transcripts.sha256`, objective 149). The record is a true description of the
-//!   archive: verify refuses a bundle that lists a ref its manifest does not
-//!   name, so the bundle may hold only what the manifest holds.
-//! - `spawn backup verify`, every day: the newest good dump fetched,
-//!   decrypted and checked against its record's sha256, restored into a
-//!   database of its own on `SPAWN_BACKUP_DRILL_DATABASE_URL` (never the
-//!   source, never one it did not create), its `spawn_events` and highest id
-//!   compared with the record's, and the database dropped again; then the
-//!   newest `backup.bundled` object fetched, decrypted, decompressed by its
-//!   magic and unpacked, its `manifest.json`, transcript files and every
-//!   repo's `git bundle` (heads listed; a full one verified alone) compared
-//!   with its record, so the sources and transcripts are proven to open too:
-//!   exit 0 when both pass, 1 when either does not, 2 when it cannot run.
-//! - `spawn backup restore-drill`, by hand until objective 149b (core (ii)):
-//!   the newest stored
-//!   bundle and its chain back to a full one restored into a scratch
-//!   directory of its own (mode 700, never under `$HOME`, `$SPAWN_LIVE` or
-//!   the root), the transcript archive and every mission source, judged
-//!   against the newest record's sha256 and compared with live, read only
-//!   ([`restore_drill`]). `--only missions` (objective 186, daily from
-//!   its own timer) drills the mission repositories alone: the bundles
-//!   decrypted in a pipe, only their manifests and repository bundles
-//!   unpacked, never a transcript, and `backup.drilled.missions` recorded
-//!   alone. `--only controllers` (objective 198) checks each live
-//!   controller, current and previous, against `git archive` of its commit
-//!   from the live source, and records one `backup.drilled.controllers` per
-//!   controller. `--only transcripts` (objective 200, daily from its own timer)
-//!   drills the transcript archive alone the same way: only the manifests
-//!   and the transcript slices unpacked, restored into the drill's own
-//!   folder and judged by the newest record's sizes and sha256, nothing
-//!   live read, refused under `SPAWN_BACKUP_DRILL_FLOOR_MB` (default 40960)
-//!   of free space left, and `backup.drilled.transcripts` recorded alone.
-//!
-//! The bucket stays inside R2's free tier: `SPAWN_BACKUP_R2_LIMIT_MB`
-//! (default 10000) is 10,000,000,000 bytes, and nothing is ever written
-//! past it — every run lists the whole bucket under `<root>/.backup.lock`
-//! and writes no copy whose bytes would pass the limit, the hourly copy
-//! included (a dump whose hourly copy was skipped exits 4, so the timer's
-//! unit fails and a person sees it). `SPAWN_BACKUP_R2_ALERT_MB` (default
-//! 8000) is the alert: the record says `over_alert` and the run says it on
-//! its output; objective 030 raises its own alert from the record.
-//!
-//! With `SPAWN_BACKUP_SYNC_DIR` set (objective 216; the bundle unit sets
-//! `/var/tmp/spawn/sync`), the bundle also takes the fleet's notes folder,
-//! read only: every file in a full, the new or changed ones (size, mtime,
-//! sha256) in an increment, and a manifest of the whole folder inside the
-//! bundle (`sync/files`, `sync/manifest.json`), the part scanned for
-//! credential values first; a hit, a place the scan could not search, a
-//! failed scan or a file the run cannot read drops that part only
-//! ([`sync_dir`]). Its scratch is then a hidden directory in the workspace
-//! root, never in TMPDIR. Unset, the bundle is as it was. A bundle's PUT is
-//! given 600 s plus its size at 100 KB/s ([`bundle_put_seconds`]).
-//!
-//! The bundle's tar is compressed before it is encrypted — zstd (`-3`) when
-//! the host has it, gzip when it does not, plain otherwise — and the key
-//! names what it holds (`<...>.tar.zst.gpg`, `.tar.gz.gpg`, `.tar.gpg`): on
-//! 2026-11-08 a real full bundle of 426 MB of transcripts and two sources
-//! was 90 MB as zstd and 437 MB as a plain tar. `SPAWN_BACKUP_PREFIX`
-//! (empty in the fleet) puts every object under a prefix, so a measurement
-//! or a test writes to a scratch place (`locktest/`) and never over a real
-//! backup; the records name the stored key, prefix included.
-//!
-//! Secrets come from files the owner made mode 600 and are never on a
-//! command line, in the output or in a record: the passphrase file goes to
-//! gpg by path, the R2 credentials to curl on stdin (`--config -`), and the
-//! database password to libpq through `PGPASSWORD`. A drop the plausibility
-//! check doubts is accepted once by the owner with
-//! `SPAWN_BACKUP_ACCEPT_DROP=1`, which still records the drop (`accepted`).
+//! `spawn backup`: hourly PG dumps, daily full/incremental source+transcript+sync bundles,
+//! restore verification, restore drills (`restore_drill`), and recoverable CAS (`recoverable`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -127,28 +23,24 @@ mod restore_drill;
 mod store;
 mod sync_dir;
 
-/// The default limits, in decimal megabytes (1,000,000 bytes each): R2's
-/// free tier is 10 GB-month of storage, and the owner's alert is at 8 GB.
 const DEFAULT_LIMIT_MB: u64 = 10_000;
 const DEFAULT_ALERT_MB: u64 = 8_000;
-
-/// A byte count per `SPAWN_BACKUP_R2_*` megabyte.
 const MB: u64 = 1_000_000;
-
-/// Keep `LoadCredential=` filename for R2 bucket endpoint, bucket name, and S3 keys.
 const CRED_R2: &str = "r2.credentials";
-/// Keep `LoadCredential=` default k1 encryption passphrase filename.
 const CRED_BACKUP_KEY: &str = "backup.encryption-key";
-/// Keep `LoadCredential=` filename for the disposable restore-drill database URL.
 const CRED_DRILL_DB_URL: &str = "spawn.backup-drill-database-url";
+const PAYLOAD_HASH_HEADER: &str = "x-amz-content-sha256: UNSIGNED-PAYLOAD";
+const BUNDLE_SCRATCH: &str = ".spawn-backup-bundle";
+const GET_ATTEMPTS: u32 = 6;
+const GET_STALL_BYTES: u64 = 4096;
+const GET_STALL_SECS: u64 = 60;
+const GET_FLOOR_BYTES_PER_SEC: u64 = 64 * 1024;
 
-/// The usage of `spawn backup`, the only copy (main's help reads it).
 pub(crate) const USAGE: &str = "usage: spawn backup dump|bundle|verify [--root <dir>]\n       spawn backup restore-drill [--root <dir>] [--into <dir>] [--keep] [--only missions|controllers|transcripts|sync]\n       spawn backup cas snapshot|restore|verify|key-of [...]";
+pub(crate) const KEY_NAME_RULE: &str = "is not a backup key name (k and a number from 1, as k2)";
+pub(crate) const CAS_USAGE: &str = recoverable::CAS_USAGE;
+pub(crate) const STORE_USAGE: &str = store::USAGE;
 
-/// One `postgres://` URL, read the way libpq reads it (scripts/pg-url.sh):
-/// user and password percent-decoded, an IPv6 host in brackets, a socket
-/// directory percent-encoded, and `host=`, `port=`, `user=`, `password=` and
-/// `dbname=` parameters overriding the authority's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PgUrl {
     pub(crate) user: String,
@@ -160,21 +52,20 @@ pub(crate) struct PgUrl {
 
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && let Some(byte) = text
-                .get(index + 1..index + 3)
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-            && byte != 0
+    let (mut out, mut i) = (Vec::with_capacity(bytes.len()), 0);
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(b) = text
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            && b != 0
         {
-            out.push(byte);
-            index += 3;
+            out.push(b);
+            i += 3;
             continue;
         }
-        out.push(bytes[index]);
-        index += 1;
+        out.push(bytes[i]);
+        i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -182,10 +73,9 @@ fn percent_decode(text: &str) -> String {
 pub(crate) fn parse_pg_url(url: &str) -> Result<PgUrl, String> {
     let (scheme, rest) = url
         .split_once("://")
+        .filter(|(s, _)| *s == "postgres" || *s == "postgresql")
         .ok_or_else(|| format!("{url:?} is not a postgres:// URL"))?;
-    if scheme != "postgres" && scheme != "postgresql" {
-        return Err(format!("{url:?} is not a postgres:// URL"));
-    }
+    let _ = scheme;
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (authority, database) = rest.split_once('/').unwrap_or((rest, ""));
     if authority.contains(',') {
@@ -193,11 +83,11 @@ pub(crate) fn parse_pg_url(url: &str) -> Result<PgUrl, String> {
     }
     let (userinfo, hostport) = authority.rsplit_once('@').unwrap_or(("", authority));
     let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
-    let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
-        let (host, rest) = rest
+    let (host, port) = if let Some(r) = hostport.strip_prefix('[') {
+        let (h, r) = r
             .split_once(']')
             .ok_or_else(|| "an unterminated IPv6 host".to_string())?;
-        (host, rest.strip_prefix(':').unwrap_or(""))
+        (h, r.strip_prefix(':').unwrap_or(""))
     } else {
         hostport.split_once(':').unwrap_or((hostport, ""))
     };
@@ -208,15 +98,15 @@ pub(crate) fn parse_pg_url(url: &str) -> Result<PgUrl, String> {
         port: port.to_string(),
         database: percent_decode(database),
     };
-    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let value = percent_decode(value);
+        let val = percent_decode(value);
         match name {
-            "host" => parsed.host = value,
-            "port" => parsed.port = value,
-            "user" => parsed.user = value,
-            "password" => parsed.password = value,
-            "dbname" => parsed.database = value,
+            "host" => parsed.host = val,
+            "port" => parsed.port = val,
+            "user" => parsed.user = val,
+            "password" => parsed.password = val,
+            "dbname" => parsed.database = val,
             _ => {}
         }
     }
@@ -227,8 +117,6 @@ pub(crate) fn parse_pg_url(url: &str) -> Result<PgUrl, String> {
 }
 
 impl PgUrl {
-    /// The name of the server, for a record: host:port or a socket
-    /// directory, never a password.
     fn server(&self) -> String {
         if self.host.is_empty() {
             "localhost".to_string()
@@ -239,35 +127,28 @@ impl PgUrl {
         }
     }
 
-    /// The connection settings libpq reads from the environment, so a
-    /// password is never on a command line.
     fn env(&self) -> Vec<(&'static str, String)> {
-        let mut env = vec![("PGCONNECT_TIMEOUT", "20".to_string())];
-        if !self.host.is_empty() {
-            env.push(("PGHOST", self.host.clone()));
-        }
-        env.push(("PGPORT", self.port.clone()));
-        if !self.user.is_empty() {
-            env.push(("PGUSER", self.user.clone()));
-        }
-        if !self.password.is_empty() {
-            env.push(("PGPASSWORD", self.password.clone()));
+        let mut env = vec![
+            ("PGCONNECT_TIMEOUT", "20".to_string()),
+            ("PGPORT", self.port.clone()),
+        ];
+        for (k, v) in [
+            ("PGHOST", &self.host),
+            ("PGUSER", &self.user),
+            ("PGPASSWORD", &self.password),
+        ] {
+            if !v.is_empty() {
+                env.push((k, v.clone()));
+            }
         }
         env
     }
 }
 
-/// The settings a run works with: the owner's files, checked (mode 600, not
-/// empty), and the numbers parsed.
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
     pub(crate) root: PathBuf,
-    /// The file the store seals with ([`seal`]): the sealing key's when it
-    /// is required (the store), else k1's as a stand-in nothing seals with.
     pub(crate) key_file: PathBuf,
-    /// The key new dumps and bundles are sealed with, or why there is none
-    /// ([`sealing_key`]): a run that seals refuses on the reason; a reader
-    /// never needs it.
     pub(crate) seal: Result<Key, String>,
     pub(crate) r2: R2,
     pub(crate) pg_bin: Option<PathBuf>,
@@ -275,15 +156,10 @@ pub(crate) struct Settings {
     pub(crate) transcript_days: i64,
     pub(crate) limit_bytes: u64,
     pub(crate) alert_bytes: u64,
-    /// `SPAWN_BACKUP_PREFIX`: prepended to every object's key, for a run
-    /// that must not touch a real backup (a test writes under `locktest/`).
-    /// Empty in the fleet. The records name the stored key — prefix included
-    /// — so a restore reads exactly the object the run wrote.
     pub(crate) prefix: String,
     pub(crate) drill_url: Option<String>,
 }
 
-/// The bucket and the credentials curl signs with.
 #[derive(Debug, Clone)]
 pub(crate) struct R2 {
     pub(crate) endpoint: String,
@@ -303,7 +179,6 @@ impl R2 {
     }
 }
 
-/// The mode of a file, or `None` where the platform has none.
 fn mode_of(path: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
@@ -317,104 +192,91 @@ fn mode_of(path: &Path) -> Option<u32> {
     }
 }
 
-/// A file the owner made mode 600 and did not leave empty: a passphrase or
-/// an environment. Its content is never printed.
+fn path_err(path: &Path, err: impl std::fmt::Display) -> String {
+    format!("{}: {err}", path.display())
+}
+
+fn ensure_ok(cond: bool, msg: impl FnOnce() -> String) -> Result<(), String> {
+    if cond { Ok(()) } else { Err(msg()) }
+}
+
 fn private_file(path: &Path, what: &str) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|error| format!("{what} {}: {error}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{what} {} is not a file", path.display()));
-    }
-    if meta.len() == 0 {
-        return Err(format!("{what} {} is empty", path.display()));
-    }
-    if let Some(mode) = mode_of(path)
-        && mode & 0o077 != 0
-    {
-        return Err(format!(
-            "{what} {} has mode {mode:o}: it must be 600",
-            path.display()
-        ));
+    let meta = fs::metadata(path).map_err(|e| format!("{what} {}: {e}", path.display()))?;
+    ensure_ok(meta.is_file(), || {
+        format!("{what} {} is not a file", path.display())
+    })?;
+    ensure_ok(meta.len() > 0, || {
+        format!("{what} {} is empty", path.display())
+    })?;
+    if let Some(mode) = mode_of(path) {
+        ensure_ok(mode.trailing_zeros() >= 6, || {
+            format!(
+                "{what} {} has mode {mode:o}: it must be 600",
+                path.display()
+            )
+        })?;
     }
     Ok(())
 }
 
-/// What a value that is not a backup key name is refused with: the rule
-/// alone. The value is never echoed: it may hold anything, a key's content
-/// included (cc-astra A53). Each caller puts the source before it.
-pub(crate) const KEY_NAME_RULE: &str = "is not a backup key name (k and a number from 1, as k2)";
-
-/// The one place that holds the default key (objective 114): `None` gives
-/// `k1`; a name `k` and a number from 1 (`^k[1-9][0-9]*$`) gives itself;
-/// anything else is refused with [`KEY_NAME_RULE`].
 pub(crate) fn key_name(named: Option<&str>) -> Result<String, String> {
     let Some(name) = named else {
         return Ok("k1".to_string());
     };
     let mut digits = name.strip_prefix('k').unwrap_or("").bytes();
-    let well_formed = digits
-        .next()
-        .is_some_and(|first| (b'1'..=b'9').contains(&first))
-        && digits.all(|digit| digit.is_ascii_digit());
-    if well_formed {
+    if digits.next().is_some_and(|b| (b'1'..=b'9').contains(&b))
+        && digits.all(|b| b.is_ascii_digit())
+    {
         Ok(name.to_string())
     } else {
         Err(KEY_NAME_RULE.to_string())
     }
 }
 
-/// A backup key: its name and the file that holds its passphrase (given to
-/// gpg by path; its content is never read here).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Key {
     pub(crate) name: String,
     pub(crate) file: PathBuf,
 }
 
-/// Where the key files are: `SPAWN_BACKUP_KEY_DIR`, else `~/.config/spawn`.
 fn key_dir() -> PathBuf {
     env_value("SPAWN_BACKUP_KEY_DIR").map_or_else(|| home().join(".config/spawn"), PathBuf::from)
 }
 
-/// The file of the key `name` (a name [`key_name`] gave) in `dir`, or the
-/// path the lookup would use, in words, when there is none. k1's is
-/// `explicit` (`SPAWN_BACKUP_KEY_FILE`) when set, else `backup.key.k1`, else
-/// the old `backup.key`; every other key's is only `backup.key.<name>`.
 fn find_key(name: &str, explicit: Option<PathBuf>, dir: &Path) -> Result<Key, String> {
-    let found = |file: PathBuf| Key {
+    let mk = |file: PathBuf| Key {
         name: name.to_string(),
         file,
     };
     let named = dir.join(format!("backup.key.{name}"));
     if name != "k1" {
         return if named.exists() {
-            Ok(found(named))
+            Ok(mk(named))
         } else {
             Err(named.display().to_string())
         };
     }
     if let Some(file) = explicit {
         return if file.exists() {
-            Ok(found(file))
+            Ok(mk(file))
         } else {
             Err(file.display().to_string())
         };
     }
     let old = dir.join("backup.key");
     if named.exists() {
-        Ok(found(named))
+        Ok(mk(named))
     } else if old.exists() {
-        Ok(found(old))
+        Ok(mk(old))
     } else {
         Err(format!("{} (or backup.key)", named.display()))
     }
 }
 
-/// Whether an error came from a Keep `$CREDENTIALS_DIRECTORY/<id>` validation failure.
 pub(super) fn is_credential_error(reason: &str) -> bool {
     reason.starts_with("credential ")
 }
 
-/// Configuration refusal exit code: `78` (`EX_CONFIG`) on Keep credential errors, `2` otherwise.
 pub(super) fn config_exit_code(reason: &str) -> i32 {
     if is_credential_error(reason) {
         CREDENTIAL_EXIT_CODE
@@ -423,8 +285,6 @@ pub(super) fn config_exit_code(reason: &str) -> i32 {
     }
 }
 
-/// Resolve the disposable restore-drill PostgreSQL URL, preferring Keep's
-/// `$CREDENTIALS_DIRECTORY/spawn.backup-drill-database-url` when present.
 fn drill_database_url() -> Result<Option<String>, String> {
     if let Some(url) = crate::config::credential_secret(CRED_DRILL_DB_URL)? {
         return Ok(Some(url.into_inner()));
@@ -432,9 +292,6 @@ fn drill_database_url() -> Result<Option<String>, String> {
     Ok(env_value("SPAWN_BACKUP_DRILL_DATABASE_URL"))
 }
 
-/// Like [`find_key`], but prefers validated files under `cred_dir` (`$CREDENTIALS_DIRECTORY`)
-/// when delivered (`backup.key.<name>`, or `backup.encryption-key` for `k1`). Fails closed on
-/// malformed or symlinked credential files in `cred_dir`.
 fn find_key_with_credentials(
     name: &str,
     cred_dir: Option<&Path>,
@@ -443,25 +300,24 @@ fn find_key_with_credentials(
 ) -> Result<Key, String> {
     if let Some(cdir) = cred_dir {
         let named = format!("backup.key.{name}");
-        if let Some(file) = crate::config::load_credential_file(Some(cdir), &named)? {
-            return Ok(Key {
-                name: name.to_string(),
-                file,
-            });
-        }
-        if name == "k1"
-            && let Some(file) = crate::config::load_credential_file(Some(cdir), CRED_BACKUP_KEY)?
+        for candidate in [
+            Some(named.as_str()),
+            (name == "k1").then_some(CRED_BACKUP_KEY),
+        ]
+        .into_iter()
+        .flatten()
         {
-            return Ok(Key {
-                name: name.to_string(),
-                file,
-            });
+            if let Some(file) = crate::config::load_credential_file(Some(cdir), candidate)? {
+                return Ok(Key {
+                    name: name.to_string(),
+                    file,
+                });
+            }
         }
     }
     find_key(name, explicit, dir)
 }
 
-/// [`find_key_with_credentials`] in `$CREDENTIALS_DIRECTORY` and this host's key directory.
 fn key_on_host(name: &str) -> Result<Key, String> {
     find_key_with_credentials(
         name,
@@ -471,38 +327,28 @@ fn key_on_host(name: &str) -> Result<Key, String> {
     )
 }
 
-/// The key that reads what `what` names ("the dump", "the bundle", "the
-/// bundle chain"), sealed with `name`: its file on this host, mode 600.
-fn reading_key(name: &str, what: &str) -> Result<Key, String> {
+fn host_private_key(name: &str, missing_prefix: &str) -> Result<Key, String> {
     let key = key_on_host(name).map_err(|err| {
         if is_credential_error(&err) {
             err
         } else {
-            format!("{what} is sealed with {name}; its key file {err} is not on this host")
+            format!("{missing_prefix} its key file {err} is not on this host")
         }
     })?;
     private_file(&key.file, "the backup key")?;
     Ok(key)
 }
 
-/// The key every new dump and bundle is sealed with: `SPAWN_BACKUP_SEAL_KEY`
-/// (unset: k1), its file present and mode 600. Never k1 in its place.
+fn reading_key(name: &str, what: &str) -> Result<Key, String> {
+    host_private_key(name, &format!("{what} is sealed with {name};"))
+}
+
 fn sealing_key() -> Result<Key, String> {
     let name = key_name(env_value("SPAWN_BACKUP_SEAL_KEY").as_deref())
         .map_err(|rule| format!("SPAWN_BACKUP_SEAL_KEY {rule}"))?;
-    let key = key_on_host(&name).map_err(|err| {
-        if is_credential_error(&err) {
-            err
-        } else {
-            format!("the sealing key {name}: its key file {err} is not on this host")
-        }
-    })?;
-    private_file(&key.file, "the backup key")?;
-    Ok(key)
+    host_private_key(&name, &format!("the sealing key {name}:"))
 }
 
-/// The key a `backup.dumped` or `backup.bundled` record says sealed it: its
-/// `sealed_with` (absent: k1, as every record before objective 114).
 fn record_key(record_type: &str, event_id: i64, record: &Value) -> Result<String, String> {
     let refused =
         |rule: String| format!("the sealed_with of {record_type} record {event_id} {rule}");
@@ -513,26 +359,17 @@ fn record_key(record_type: &str, event_id: i64, record: &Value) -> Result<String
     }
 }
 
-/// The key an object says sealed it: its `x-amz-meta-spawn-seal` (absent:
-/// k1, as every object before objective 114).
 fn object_key(object: &str, headers: &str) -> Result<String, String> {
     key_name(header_value(headers, "x-amz-meta-spawn-seal").as_deref())
         .map_err(|rule| format!("the x-amz-meta-spawn-seal of {object} {rule}"))
 }
 
-/// The record's key and its object's, which must be one.
 fn same_key(record: &str, object: &str) -> Result<(), String> {
-    if record == object {
-        Ok(())
-    } else {
-        Err(format!("record says {record}, object says {object}"))
-    }
+    (record == object)
+        .then_some(())
+        .ok_or_else(|| format!("record says {record}, object says {object}"))
 }
 
-/// The store's key file: the sealing key's, which a run that `required` it
-/// cannot do without (a bad name or a missing file refuses it, never k1's
-/// file in its place); not required, the sealing key's when there is one,
-/// else k1's (`stand_in`), which nothing seals with.
 fn store_key_file(
     seal: &Result<Key, String>,
     required: bool,
@@ -545,48 +382,37 @@ fn store_key_file(
     }
 }
 
-/// The `NAME=value` lines of an environment file, parsed, never sourced.
 fn parse_env_file(text: &str) -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
-    for line in text.lines() {
-        let line = line.trim();
+    for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let line = line.strip_prefix("export ").unwrap_or(line);
         if let Some((name, value)) = line.split_once('=') {
-            let value = value.trim();
-            let value = value
+            let v = value.trim();
+            let v = v
                 .strip_prefix('"')
-                .and_then(|rest| rest.strip_suffix('"'))
-                .or_else(|| {
-                    value
-                        .strip_prefix('\'')
-                        .and_then(|rest| rest.strip_suffix('\''))
-                })
-                .unwrap_or(value);
-            vars.insert(name.trim().to_string(), value.to_string());
+                .and_then(|r| r.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
+                .unwrap_or(v);
+            vars.insert(name.trim().to_string(), v.to_string());
         }
     }
     vars
 }
 
-/// A number of megabytes from the environment: unset is the default, and
-/// what does not parse is refused (with the line that says why).
 fn megabytes(name: &str, default: u64) -> Result<u64, String> {
     match env_value(name) {
         None => Ok(default.saturating_mul(MB)),
         Some(text) => text
             .trim()
             .parse::<u64>()
-            .map(|value| value.saturating_mul(MB))
+            .map(|v| v.saturating_mul(MB))
             .map_err(|_| format!("{name}: {text:?} is not a number of megabytes")),
     }
 }
 
-/// `SPAWN_BACKUP_PREFIX` as a key prefix: empty, or letters, digits, `.`,
-/// `_`, `-` and `/` ending in `/`; nothing that could leave the bucket's
-/// namespace (`..`, a leading `/`).
 fn prefix_value(text: Option<String>) -> Result<String, String> {
     let Some(text) = text else {
         return Ok(String::new());
@@ -595,99 +421,74 @@ fn prefix_value(text: Option<String>) -> Result<String, String> {
     if text.is_empty() {
         return Ok(String::new());
     }
-    if text.starts_with('/')
+    let bad = text.starts_with('/')
+        || !text.ends_with('/')
         || !text
             .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
         || text
             .trim_end_matches('/')
             .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-        || !text.ends_with('/')
-    {
+            .any(|p| p.is_empty() || p == "." || p == "..");
+    if bad {
         return Err(format!(
-            "SPAWN_BACKUP_PREFIX: {text:?} is not a key prefix (letters, digits, '.', '_', \
-             '-' and '/', ending in '/')"
+            "SPAWN_BACKUP_PREFIX: {text:?} is not a key prefix (letters, digits, '.', '_', '-' and '/', ending in '/')"
         ));
     }
     Ok(text.to_string())
 }
 
-/// Resolve R2 endpoint, bucket, and S3 keys, preferring Keep's `$CREDENTIALS_DIRECTORY/r2.credentials`
-/// (fail-closed on bad mode, symlink, empty file, or missing S3 keys without falling back to env/r2.env)
-/// and falling back to `SPAWN_R2_ENV_FILE` / `~/.config/spawn/r2.env` when Keep has not delivered it.
 fn resolve_backup_r2(
     cred_dir: Option<&Path>,
     explicit_env_file: Option<PathBuf>,
     home: &Path,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<R2, String> {
-    if let Some(cred_file) = crate::config::load_credential_file(cred_dir, CRED_R2)? {
-        let vars = parse_env_file(
-            &fs::read_to_string(&cred_file)
-                .map_err(|error| format!("credential {CRED_R2}: {error}"))?,
-        );
-        let secret_needed = |name: &str| -> Result<String, String> {
-            vars.get(name)
-                .filter(|value| !value.trim().is_empty())
-                .cloned()
-                .ok_or_else(|| format!("credential {CRED_R2} is missing {name}"))
+    let (vars, is_cred, label) =
+        if let Some(f) = crate::config::load_credential_file(cred_dir, CRED_R2)? {
+            let txt = fs::read_to_string(&f).map_err(|e| format!("credential {CRED_R2}: {e}"))?;
+            (parse_env_file(&txt), true, format!("credential {CRED_R2}"))
+        } else {
+            let f = explicit_env_file.unwrap_or_else(|| home.join(".config/spawn/r2.env"));
+            private_file(&f, "the R2 environment")?;
+            let txt = fs::read_to_string(&f)
+                .map_err(|e| format!("the R2 environment {}: {e}", f.display()))?;
+            (parse_env_file(&txt), false, f.display().to_string())
         };
-        let setting_needed = |name: &str| -> Result<String, String> {
-            vars.get(name)
-                .filter(|value| !value.trim().is_empty())
-                .cloned()
-                .or_else(|| env_lookup(name))
-                .ok_or_else(|| format!("credential {CRED_R2} is missing {name}"))
-        };
-        let r2 = R2 {
-            endpoint: setting_needed("SPAWN_R2_ENDPOINT")?,
-            bucket: setting_needed("SPAWN_R2_BUCKET")?,
-            access_key: secret_needed("SPAWN_R2_ACCESS_KEY_ID")?,
-            secret_key: secret_needed("SPAWN_R2_SECRET_ACCESS_KEY")?,
-        };
-        not_locked_forever(&r2.bucket)?;
-        return Ok(r2);
-    }
-    let env_file = explicit_env_file.unwrap_or_else(|| home.join(".config/spawn/r2.env"));
-    private_file(&env_file, "the R2 environment")?;
-    let vars = parse_env_file(
-        &fs::read_to_string(&env_file)
-            .map_err(|error| format!("the R2 environment {}: {error}", env_file.display()))?,
-    );
-    let needed = |name: &str| -> Result<String, String> {
-        vars.get(name)
-            .cloned()
-            .or_else(|| env_lookup(name))
-            .ok_or_else(|| format!("{name} is not set in {}", env_file.display()))
+    let get = |name: &str, allow_env: bool| -> Result<String, String> {
+        let from_file = vars
+            .get(name)
+            .filter(|v| !is_cred || !v.trim().is_empty())
+            .cloned();
+        from_file
+            .or_else(|| allow_env.then(|| env_lookup(name)).flatten())
+            .ok_or_else(|| {
+                if is_cred {
+                    format!("{label} is missing {name}")
+                } else {
+                    format!("{name} is not set in {label}")
+                }
+            })
     };
     let r2 = R2 {
-        endpoint: needed("SPAWN_R2_ENDPOINT")?,
-        bucket: needed("SPAWN_R2_BUCKET")?,
-        access_key: needed("SPAWN_R2_ACCESS_KEY_ID")?,
-        secret_key: needed("SPAWN_R2_SECRET_ACCESS_KEY")?,
+        endpoint: get("SPAWN_R2_ENDPOINT", true)?,
+        bucket: get("SPAWN_R2_BUCKET", true)?,
+        access_key: get("SPAWN_R2_ACCESS_KEY_ID", !is_cred)?,
+        secret_key: get("SPAWN_R2_SECRET_ACCESS_KEY", !is_cred)?,
     };
     not_locked_forever(&r2.bucket)?;
     Ok(r2)
 }
 
 impl Settings {
-    /// `key` as it is stored: under `SPAWN_BACKUP_PREFIX`, or as given.
     fn stored(&self, key: &str) -> String {
         format!("{}{key}", self.prefix)
     }
 
-    /// `spawn backup`'s settings: its bucket and credentials from Keep or r2.env
-    /// ([`Self::backup_r2`]), never the keep bucket.
-    /// It needs no key file: a reader reads each record with the key it
-    /// names, and a run that seals takes [`Self::seal`].
     pub(crate) fn from_env(flags: &Flags) -> Result<Self, String> {
         Self::build(flags, Self::backup_r2, false)
     }
 
-    /// The bucket and credentials `spawn backup` works with: Keep's
-    /// `$CREDENTIALS_DIRECTORY/r2.credentials` when present, else r2.env's
-    /// (`SPAWN_R2_ENV_FILE`), never allowing the keep bucket.
     fn backup_r2() -> Result<R2, String> {
         resolve_backup_r2(
             env_value("CREDENTIALS_DIRECTORY").as_deref().map(Path::new),
@@ -697,9 +498,6 @@ impl Settings {
         )
     }
 
-    /// The settings with the bucket and credentials `r2` gives (the store
-    /// passes its own credential's, so it never needs r2.env). The store
-    /// seals with the sealing key's file, so it requires it.
     pub(crate) fn with_r2(
         flags: &Flags,
         r2: impl FnOnce() -> Result<R2, String>,
@@ -717,7 +515,7 @@ impl Settings {
             .ok_or_else(|| "--root or SPAWN_WORKSPACE_ROOT is required".to_string())?;
         let seal = sealing_key();
         let key_file = store_key_file(&seal, key_required, || {
-            key_on_host("k1").map_or_else(|_| key_dir().join("backup.key.k1"), |key| key.file)
+            key_on_host("k1").map_or_else(|_| key_dir().join("backup.key.k1"), |k| k.file)
         })?;
         let r2 = r2()?;
         let prefix = prefix_value(env_value("SPAWN_BACKUP_PREFIX"))?;
@@ -725,14 +523,13 @@ impl Settings {
         let alert_bytes = megabytes("SPAWN_BACKUP_R2_ALERT_MB", DEFAULT_ALERT_MB)?;
         if alert_bytes > limit_bytes {
             return Err(format!(
-                "SPAWN_BACKUP_R2_ALERT_MB ({alert_bytes} bytes) is above \
-SPAWN_BACKUP_R2_LIMIT_MB ({limit_bytes} bytes)"
+                "SPAWN_BACKUP_R2_ALERT_MB ({alert_bytes} bytes) is above SPAWN_BACKUP_R2_LIMIT_MB ({limit_bytes} bytes)"
             ));
         }
         let transcript_days = match env_value("SPAWN_BACKUP_TRANSCRIPT_DAYS") {
             None => 14,
-            Some(text) => text.trim().parse::<i64>().map_err(|_| {
-                format!("SPAWN_BACKUP_TRANSCRIPT_DAYS: {text:?} is not a number of days")
+            Some(t) => t.trim().parse::<i64>().map_err(|_| {
+                format!("SPAWN_BACKUP_TRANSCRIPT_DAYS: {t:?} is not a number of days")
             })?,
         };
         Ok(Self {
@@ -750,45 +547,32 @@ SPAWN_BACKUP_R2_LIMIT_MB ({limit_bytes} bytes)"
         })
     }
 
-    /// A tool's path: `SPAWN_BACKUP_PG_BIN`'s directory for the PostgreSQL
-    /// tools, else the name on `PATH`.
     fn pg_tool(&self, name: &str) -> PathBuf {
-        match &self.pg_bin {
-            Some(directory) => directory.join(name),
-            None => PathBuf::from(name),
-        }
+        self.pg_bin
+            .as_ref()
+            .map_or_else(|| PathBuf::from(name), |dir| dir.join(name))
     }
 }
 
-/// Whether `name`, exactly as given (never trimmed or folded), is an R2
-/// bucket name: 3 to 63 of lower-case letters, digits and `-`, a letter or
-/// digit at each end.
 fn r2_bucket_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    let inner = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    (3..=63).contains(&bytes.len())
-        && bytes.first().is_some_and(inner)
-        && bytes.last().is_some_and(inner)
-        && bytes.iter().all(|b| inner(b) || *b == b'-')
+    let b = name.as_bytes();
+    let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    (3..=63).contains(&b.len())
+        && b.first().is_some_and(inner)
+        && b.last().is_some_and(inner)
+        && b.iter().all(|c| inner(c) || *c == b'-')
 }
 
-/// `spawn backup` writes only to a bucket whose name is an R2 bucket name
-/// as given (rev-g F5: "X-KEEP" or "x-keep " would pass a suffix test and
-/// might still reach the keep bucket), and never to the bucket locked for
-/// good (the keep bucket, [`store::locked_forever`]). Both before any
-/// request; the name is never in the message.
 fn not_locked_forever(bucket: &str) -> Result<(), String> {
     if !r2_bucket_name(bucket) {
         return Err(
-            "refused: SPAWN_R2_BUCKET is not an R2 bucket name as given (3 to 63 lower-case \
-letters, digits and -, no space): nothing is sent"
+            "refused: SPAWN_R2_BUCKET is not an R2 bucket name as given (3 to 63 lower-case letters, digits and -, no space): nothing is sent"
                 .to_string(),
         );
     }
     if store::locked_forever(bucket) {
         return Err(
-            "refused: SPAWN_R2_BUCKET names the keep bucket (locked for good); spawn backup \
-never writes there, only spawn store does"
+            "refused: SPAWN_R2_BUCKET names the keep bucket (locked for good); spawn backup never writes there, only spawn store does"
                 .to_string(),
         );
     }
@@ -799,10 +583,7 @@ fn home() -> PathBuf {
     env_value("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
-/// An exclusive lock held for a run's whole life: `<root>/.backup.lock`.
-struct Lock {
-    file: File,
-}
+struct Lock(File);
 
 impl Lock {
     fn acquire(root: &Path) -> Result<Self, String> {
@@ -812,20 +593,18 @@ impl Lock {
             .truncate(false)
             .write(true)
             .open(&path)
-            .map_err(|error| format!("the lock {}: {error}", path.display()))?;
-        file.lock()
-            .map_err(|error| format!("the lock {}: {error}", path.display()))?;
-        Ok(Self { file })
+            .and_then(|f| f.lock().map(|()| f))
+            .map_err(|e| format!("the lock {}: {e}", path.display()))?;
+        Ok(Self(file))
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        let _ = self.0.unlock();
     }
 }
 
-/// A scratch directory removed when the run ends.
 struct Scratch {
     path: PathBuf,
 }
@@ -835,7 +614,6 @@ impl Scratch {
         Self::new_in(&std::env::temp_dir(), &format!("spawn-{what}"))
     }
 
-    /// A scratch directory `<parent>/<name>-<pid>-<random>`.
     fn new_in(parent: &Path, name: &str) -> Result<Self, String> {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -851,8 +629,8 @@ impl Scratch {
             ));
             match builder.create(&path) {
                 Ok(()) => return Ok(Self { path }),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(format!("{}: {error}", path.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", path.display())),
             }
         }
         Err("cannot make a scratch directory".to_string())
@@ -869,43 +647,64 @@ impl Drop for Scratch {
     }
 }
 
-/// Bytes as lower-case hex digits.
 #[allow(clippy::format_collect)]
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Hex digits from the system's random device.
 fn random_hex(bytes: usize) -> Result<String, String> {
-    let mut buffer = vec![0u8; bytes];
+    let mut buf = vec![0u8; bytes];
     File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut buffer))
-        .map_err(|error| format!("/dev/urandom: {error}"))?;
-    Ok(hex(&buffer))
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|e| format!("/dev/urandom: {e}"))?;
+    Ok(hex(&buf))
 }
 
-/// sha256 of a file.
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+fn file_len(path: &Path) -> Result<u64, String> {
+    fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub(super) fn stream_sha256(
+    path: &Path,
+    mut copy: Option<&mut File>,
+    limit: Option<u64>,
+) -> std::io::Result<(String, u64)> {
+    let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
     loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        if read == 0 {
+        let max_read = limit.map_or(buf.len(), |l| {
+            usize::try_from(l.saturating_sub(total).min(buf.len() as u64)).unwrap_or(buf.len())
+        });
+        if max_read == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        let n = file.read(&mut buf[..max_read])?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        if let Some(dst) = copy.as_deref_mut() {
+            dst.write_all(&buf[..n])?;
+        }
+        total += n as u64;
     }
-    Ok(hex(&hasher.finalize()))
+    Ok((hex(&hasher.finalize()), total))
 }
 
-/// The MD5 of a file, as S3's ETag spells it: computed here so no tool or
-/// crate is needed for it.
+fn sha256_file(path: &Path) -> Result<String, String> {
+    stream_sha256(path, None, None)
+        .map(|(h, _)| h)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn md5_file(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(md5_hex(&bytes))
+    fs::read(path)
+        .map(|b| md5_hex(&b))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[allow(clippy::unreadable_literal, clippy::many_single_char_names)]
@@ -927,52 +726,49 @@ pub(crate) fn md5_hex(bytes: &[u8]) -> String {
         0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
         0xeb86d391,
     ];
-    let mut message = bytes.to_vec();
-    let bits = (bytes.len() as u64).wrapping_mul(8);
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
+    let mut msg = bytes.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
     }
-    message.extend_from_slice(&bits.to_le_bytes());
-    let (mut a0, mut b0, mut c0, mut d0) =
-        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
-    for chunk in message.chunks(64) {
+    msg.extend_from_slice(&(bytes.len() as u64).wrapping_mul(8).to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
+        (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
+    for chunk in msg.chunks(64) {
         let mut m = [0u32; 16];
-        for (index, word) in chunk.chunks(4).enumerate() {
-            m[index] = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        for (i, w) in chunk.chunks_exact(4).enumerate() {
+            m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
         }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for index in 0..64 {
-            let (f, g) = match index / 16 {
-                0 => ((b & c) | (!b & d), index),
-                1 => ((d & b) | (!d & c), (5 * index + 1) % 16),
-                2 => (b ^ c ^ d, (3 * index + 5) % 16),
-                _ => (c ^ (b | !d), (7 * index) % 16),
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
             };
-            let temp = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(
+            let next_b = b.wrapping_add(
                 a.wrapping_add(f)
-                    .wrapping_add(K[index])
+                    .wrapping_add(K[i])
                     .wrapping_add(m[g])
-                    .rotate_left(S[index]),
+                    .rotate_left(S[i]),
             );
-            a = temp;
+            (a, b, c, d) = (d, next_b, b, c);
         }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
+        (a0, b0, c0, d0) = (
+            a0.wrapping_add(a),
+            b0.wrapping_add(b),
+            c0.wrapping_add(c),
+            d0.wrapping_add(d),
+        );
     }
-    let mut bytes = [0u8; 16];
-    for (index, word) in [a0, b0, c0, d0].into_iter().enumerate() {
-        bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    let mut out = [0u8; 16];
+    for (i, w) in [a0, b0, c0, d0].into_iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
-    hex(&bytes)
+    hex(&out)
 }
 
-/// A UTC time as `YYYYMMDD-HHMMSS` and the fields a tier decision needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stamp {
     pub(crate) day: i64,
@@ -981,13 +777,12 @@ pub(crate) struct Stamp {
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = year - era * 400;
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
     let mp = if month > 2 { month - 3 } else { month + 9 };
     let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
 
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
@@ -995,38 +790,33 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if month <= 2 { year + 1 } else { year }, month, day)
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
 }
 
 impl Stamp {
-    /// The UTC stamp of an epoch in ms.
     pub(crate) fn at(ms: i64) -> Self {
-        let seconds = ms.div_euclid(1000);
-        let day = seconds.div_euclid(86_400);
-        let rest = seconds.rem_euclid(86_400);
-        let (year, month, date) = civil_from_days(day);
-        let text = format!(
-            "{year:04}{month:02}{date:02}-{:02}{:02}{:02}",
+        let secs = ms.div_euclid(1000);
+        let day = secs.div_euclid(86_400);
+        let rest = secs.rem_euclid(86_400);
+        let (y, m, d) = civil_from_days(day);
+        let s = format!(
+            "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
             rest / 3600,
             rest % 3600 / 60,
             rest % 60
         );
-        let mut chars = ['0'; 15];
-        for (at, c) in text.chars().enumerate() {
-            if at < 15 {
-                chars[at] = c;
-            }
+        let mut text = ['0'; 15];
+        for (slot, c) in text.iter_mut().zip(s.chars()) {
+            *slot = c;
         }
         Self {
             day,
-            // The Monday of the ISO week: 1970-01-01 was a Thursday.
             monday: day - (day + 3).rem_euclid(7),
-            text: chars,
+            text,
         }
     }
 
@@ -1034,24 +824,17 @@ impl Stamp {
         self.text.iter().collect()
     }
 
-    /// The stamp a key or a name spells, `YYYYMMDD-HHMMSS` anywhere inside.
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        let bytes = text.as_bytes();
-        for start in 0..bytes.len().saturating_sub(14) {
-            let candidate = &text[start..start + 15];
-            let bytes = candidate.as_bytes();
-            if bytes[8] != b'-' || !bytes[..8].iter().chain(&bytes[9..]).all(u8::is_ascii_digit) {
+        for start in 0..text.len().saturating_sub(14) {
+            let cand = &text[start..start + 15];
+            let b = cand.as_bytes();
+            if b[8] != b'-' || !b[..8].iter().chain(&b[9..]).all(u8::is_ascii_digit) {
                 continue;
             }
-            let number = |a: usize, b: usize| -> i64 {
-                candidate
-                    .get(a..b)
-                    .and_then(|part| part.parse().ok())
-                    .unwrap_or(0)
-            };
-            let day = days_from_civil(number(0, 4), number(4, 6), number(6, 8));
-            let seconds = number(9, 11) * 3600 + number(11, 13) * 60 + number(13, 15);
-            let ms = (day * 86_400 + seconds) * 1000;
+            let num = |a, z| cand.get(a..z).and_then(|p| p.parse().ok()).unwrap_or(0);
+            let day = days_from_civil(num(0, 4), num(4, 6), num(6, 8));
+            let secs = num(9, 11) * 3600 + num(11, 13) * 60 + num(13, 15);
+            let ms = (day * 86_400 + secs) * 1000;
             if ms >= 0 {
                 return Some(Self::at(ms));
             }
@@ -1060,14 +843,6 @@ impl Stamp {
     }
 }
 
-/// A bundle's object name (objective 167):
-/// `bundles/<tier>/spawn-bundle-YYYYMMDD-HHMMSS-mmm-<random>.<extension>.gpg`,
-/// the UTC second, the millisecond in three digits and `random` (4 bytes of
-/// /dev/urandom as hex). Two bundles in one second (a by-hand one beside the
-/// timer's) no longer name one object, which the bucket's lock refuses
-/// (409); the names still sort, by byte, as the bundles ran (the second,
-/// then the fixed-width millisecond; the random part only parts two of one
-/// millisecond), and [`Stamp::parse`] still reads the second from them.
 pub(crate) fn bundle_name(tier: &str, now_ms: i64, extension: &str, random: &str) -> String {
     format!(
         "bundles/{tier}/spawn-bundle-{}-{:03}-{random}.{extension}.gpg",
@@ -1076,14 +851,10 @@ pub(crate) fn bundle_name(tier: &str, now_ms: i64, extension: &str, random: &str
     )
 }
 
-/// Whether a dump's copy may be written: the bucket's bytes, the copies this
-/// run already wrote and this one together stay within the limit.
 pub(crate) fn within_limit(held: u64, written: u64, copy: u64, limit: u64) -> bool {
     held.saturating_add(written).saturating_add(copy) <= limit
 }
 
-/// The tier of a dump besides hourly: the UTC day's first good dump goes to
-/// `daily/`, the ISO week's first to `weekly/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tier {
     Hourly,
@@ -1105,58 +876,40 @@ impl Tier {
     }
 }
 
-/// The tiers a new dump gets, from the earlier good dumps' records: hourly
-/// always; daily when no earlier good dump shares the UTC day; weekly when
-/// none shares the ISO week.
 pub(crate) fn tiers_for(now: Stamp, earlier: &[Stamp]) -> Vec<Tier> {
     let mut tiers = vec![Tier::Hourly];
-    if !earlier.iter().any(|stamp| stamp.day == now.day) {
+    if !earlier.iter().any(|s| s.day == now.day) {
         tiers.push(Tier::Daily);
     }
-    if !earlier.iter().any(|stamp| stamp.monday == now.monday) {
+    if !earlier.iter().any(|s| s.monday == now.monday) {
         tiers.push(Tier::Weekly);
     }
     tiers
 }
 
-/// Whether a bundle is a full one: the first of an ISO week, or no full
-/// bundle recorded within the last seven days.
 pub(crate) fn full_bundle(now: Stamp, earlier: &[(Stamp, bool, i64)], now_ms: i64) -> bool {
-    let fresh = earlier
+    let fresh = earlier.iter().any(|(s, f, _)| *f && s.monday == now.monday);
+    let recent = earlier
         .iter()
-        .any(|(stamp, full, _)| *full && stamp.monday == now.monday);
-    let recent_full = earlier
-        .iter()
-        .any(|(_, full, at)| *full && now_ms.saturating_sub(*at) < 7 * 86_400_000);
-    !fresh || !recent_full
+        .any(|(_, f, at)| *f && now_ms.saturating_sub(*at) < 7 * 86_400_000);
+    !fresh || !recent
 }
 
-/// Where an increment writes a transcript file: from the base record's size
-/// when it names the file and the file did not shrink, else whole.
 pub(crate) fn transcript_offset(base: Option<u64>, size: u64) -> u64 {
-    match base {
-        Some(base) if size >= base => base,
-        _ => 0,
-    }
+    base.filter(|&b| size >= b).unwrap_or(0)
 }
 
-/// The event count and the highest id in a `pg_restore -a -t spawn_events`
-/// output (`COPY ... (id, ...) FROM stdin;` and its tab-separated rows).
 pub(crate) fn copy_events(text: &str) -> (i64, i64) {
-    let mut inside = false;
-    let mut column = 0usize;
-    let mut rows = 0i64;
-    let mut max = 0i64;
+    let (mut inside, mut col, mut rows, mut max) = (false, 0usize, 0i64, 0i64);
     for line in text.lines() {
         if !inside {
             if line.starts_with("COPY ") && line.contains("spawn_events") {
-                let columns = line
+                col = line
                     .split_once('(')
-                    .and_then(|(_, rest)| rest.split_once(')'))
-                    .map_or("", |(inner, _)| inner);
-                column = columns
+                    .and_then(|(_, r)| r.split_once(')'))
+                    .map_or("", |(i, _)| i)
                     .split(',')
-                    .position(|name| name.trim() == "id")
+                    .position(|n| n.trim() == "id")
                     .unwrap_or(0);
                 inside = true;
             }
@@ -1166,47 +919,41 @@ pub(crate) fn copy_events(text: &str) -> (i64, i64) {
             break;
         }
         rows += 1;
-        if let Some(field) = line.split('\t').nth(column)
-            && let Ok(id) = field.trim().parse::<i64>()
-            && id > max
+        if let Some(id) = line
+            .split('\t')
+            .nth(col)
+            .and_then(|f| f.trim().parse::<i64>().ok())
         {
-            max = id;
+            max = max.max(id);
         }
     }
     (rows, max)
 }
 
-/// The plausibility check: a dump holding fewer events than the newest good
-/// one, or under half its size, is suspect.
 pub(crate) fn suspect(events: i64, bytes: u64, previous: Option<(i64, u64)>) -> Option<String> {
-    let (events_before, bytes_before) = previous?;
-    if events < events_before {
+    let (prev_events, prev_bytes) = previous?;
+    if events < prev_events {
         return Some(format!(
-            "it holds {events} events, fewer than the newest good dump's {events_before}"
+            "it holds {events} events, fewer than the newest good dump's {prev_events}"
         ));
     }
-    if bytes.saturating_mul(2) < bytes_before {
+    if bytes.saturating_mul(2) < prev_bytes {
         return Some(format!(
-            "it is {bytes} bytes, under half the newest good dump's {bytes_before}"
+            "it is {bytes} bytes, under half the newest good dump's {prev_bytes}"
         ));
     }
     None
 }
 
-/// The keys and sizes of one ListObjectsV2 page, and whether more follow.
+#[cfg(test)]
 pub(crate) fn parse_listing(xml: &str) -> (Vec<(String, u64)>, Option<String>) {
     let (entries, token) = parse_listing_tagged(xml);
     (
-        entries
-            .into_iter()
-            .map(|listed| (listed.key, listed.size))
-            .collect(),
+        entries.into_iter().map(|l| (l.key, l.size)).collect(),
         token,
     )
 }
 
-/// A listing page's keys with their size and ETag (unquoted, lower case:
-/// the XML spells the quotes `&quot;` or as they are).
 pub(crate) fn parse_listing_tagged(xml: &str) -> (Vec<store::Listed>, Option<String>) {
     let mut entries = Vec::new();
     let mut rest = xml;
@@ -1218,7 +965,7 @@ pub(crate) fn parse_listing_tagged(xml: &str) -> (Vec<store::Listed>, Option<Str
         let body = &block[..end];
         let key = between(body, "<Key>", "</Key>").unwrap_or_default();
         let size = between(body, "<Size>", "</Size>")
-            .and_then(|text| text.trim().parse::<u64>().ok())
+            .and_then(|t| t.trim().parse().ok())
             .unwrap_or(0);
         let etag = between(body, "<ETag>", "</ETag>")
             .unwrap_or_default()
@@ -1231,29 +978,22 @@ pub(crate) fn parse_listing_tagged(xml: &str) -> (Vec<store::Listed>, Option<Str
         }
         rest = &block[end + "</Contents>".len()..];
     }
-    let truncated = between(xml, "<IsTruncated>", "</IsTruncated>").as_deref() == Some("true");
-    let token = if truncated {
-        between(xml, "<NextContinuationToken>", "</NextContinuationToken>")
-    } else {
-        None
-    };
+    let token = (between(xml, "<IsTruncated>", "</IsTruncated>").as_deref() == Some("true"))
+        .then(|| between(xml, "<NextContinuationToken>", "</NextContinuationToken>"))
+        .flatten();
     (entries, token)
 }
 
 fn between(text: &str, open: &str, close: &str) -> Option<String> {
-    let start = text.find(open)? + open.len();
-    let rest = &text[start..];
-    let end = rest.find(close)?;
-    Some(rest[..end].to_string())
+    let rest = &text[text.find(open)? + open.len()..];
+    Some(rest[..rest.find(close)?].to_string())
 }
 
-/// Run a command, returning its stdout and status; stderr is kept for the
-/// error.
 fn output(mut command: Command, what: &str) -> Result<(bool, String, String), String> {
     let out = command
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| format!("{what}: {error}"))?;
+        .map_err(|e| format!("{what}: {e}"))?;
     Ok((
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -1261,26 +1001,26 @@ fn output(mut command: Command, what: &str) -> Result<(bool, String, String), St
     ))
 }
 
-/// The usage of `spawn backup cas` ([`recoverable`]), for main's help.
-pub(crate) const CAS_USAGE: &str = recoverable::CAS_USAGE;
+fn run_ok(command: Command, what: &str, err_prefix: &str) -> Result<String, String> {
+    let (ok, stdout, stderr) = output(command, what)?;
+    if ok {
+        Ok(stdout)
+    } else {
+        Err(format!("{err_prefix}: {}", stderr.trim()))
+    }
+}
 
-/// The usage of `spawn store` ([`store`]), for main's help.
-pub(crate) const STORE_USAGE: &str = store::USAGE;
-
-/// `spawn store put|plan|get|list|verify` (the off-host copy's layer,
-/// [`store`]).
 pub(crate) fn store_command(arguments: &[String]) -> Result<i32, String> {
-    store::command(arguments).or_else(|error| {
-        if is_credential_error(&error) {
-            eprintln!("spawn store: {error}");
+    store::command(arguments).or_else(|e| {
+        if is_credential_error(&e) {
+            eprintln!("spawn store: {e}");
             Ok(CREDENTIAL_EXIT_CODE)
         } else {
-            Err(error)
+            Err(e)
         }
     })
 }
 
-/// The entry point: `spawn backup dump|bundle|verify|restore-drill|cas [...]`.
 pub(crate) fn command(arguments: &[String]) -> Result<i32, String> {
     let Some(verb) = arguments.first() else {
         return Err(USAGE.to_string());
@@ -1288,14 +1028,13 @@ pub(crate) fn command(arguments: &[String]) -> Result<i32, String> {
     if verb == "cas" {
         return recoverable::command(&arguments[1..]);
     }
-    let rest: Vec<String> = arguments[1..].to_vec();
     let switches: &[&str] = if verb == "restore-drill" {
         &["keep"]
     } else {
         &[]
     };
-    let flags =
-        Flags::parse_with_switches(&rest, switches).map_err(|error| format!("{error}\n{USAGE}"))?;
+    let flags = Flags::parse_with_switches(&arguments[1..], switches)
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
     match verb.as_str() {
         "dump" => dump(&flags),
         "bundle" => bundle(&flags),
@@ -1303,171 +1042,57 @@ pub(crate) fn command(arguments: &[String]) -> Result<i32, String> {
         "restore-drill" => restore_drill::restore_drill(&flags),
         other => return Err(format!("unknown backup command {other}\n{USAGE}")),
     }
-    .or_else(|error| {
-        if is_credential_error(&error) {
-            eprintln!("spawn backup {verb}: {error}");
+    .or_else(|e| {
+        if is_credential_error(&e) {
+            eprintln!("spawn backup {verb}: {e}");
             Ok(CREDENTIAL_EXIT_CODE)
         } else {
-            Err(error)
+            Err(e)
         }
     })
 }
 
-/// `spawn backup dump`: one encrypted copy of the log, now.
-#[allow(clippy::too_many_lines)]
-fn dump(flags: &Flags) -> Result<i32, String> {
-    let started = Instant::now();
-    let settings = match Settings::from_env(flags) {
-        Ok(settings) => settings,
-        Err(error) => {
-            eprintln!("spawn backup dump: {error}");
-            record_refusal("dump", &error);
-            return Ok(config_exit_code(&error));
-        }
+fn load_sealing_settings(flags: &Flags, verb: &str) -> Result<(Settings, Key), i32> {
+    let refuse = |reason: String| {
+        eprintln!("spawn backup {verb}: {reason}");
+        record_refusal(verb, &reason);
+        config_exit_code(&reason)
     };
-    // Sealed with SPAWN_BACKUP_SEAL_KEY's key, never k1 in its place.
-    let seal = match settings.seal.clone() {
-        Ok(seal) => seal,
-        Err(reason) => {
-            eprintln!("spawn backup dump: {reason}");
-            record_refusal("dump", &reason);
-            return Ok(config_exit_code(&reason));
-        }
-    };
-    let _lock = Lock::acquire(&settings.root)?;
-    let store = open_store()?;
-    let url = parse_pg_url(database_url_secret()?.expose_secret())?;
-    let now_ms = store.now_ms().map_err(|error| error.to_string())?;
-    let now = Stamp::at(now_ms);
-    let previous = dump_records(&store, &settings.prefix, now_ms)?;
-    let prior: Vec<(Stamp, i64, u64, bool)> = previous
-        .iter()
-        .filter_map(|entry| {
-            let record = &entry.record;
-            let key = record["keys"].as_array()?.first()?.as_str()?;
-            let stamp = Stamp::parse(key)?;
-            Some((
-                stamp,
-                record["events"].as_i64()?,
-                record["bytes"].as_u64()?,
-                record["suspect"].as_bool().unwrap_or(false),
-            ))
-        })
-        .collect();
-    let earlier: Vec<Stamp> = prior
-        .iter()
-        .filter(|(_, _, _, suspect)| !suspect)
-        .map(|(stamp, _, _, _)| *stamp)
-        .collect();
-    let newest_good = prior
-        .iter()
-        .rfind(|(_, _, _, suspect)| !suspect)
-        .map(|(_, events, bytes, _)| (*events, *bytes));
+    let settings = Settings::from_env(flags).map_err(refuse)?;
+    let seal = settings.seal.clone().map_err(refuse)?;
+    Ok((settings, seal))
+}
 
-    let scratch = Scratch::new("backup-dump")?;
-    let raw = scratch.join("dump");
-    let dump_started = Instant::now();
-    pg_dump(&settings, &url, &raw)?;
-    let dump_ms = i64::try_from(dump_started.elapsed().as_millis()).unwrap_or(i64::MAX);
-    let bytes = fs::metadata(&raw)
-        .map_err(|error| format!("{}: {error}", raw.display()))?
-        .len();
-    let (events, max_event_id) = count_events(&settings, &scratch, &raw)?;
-    let sha256 = sha256_file(&raw)?;
-
-    let mut keys: Vec<String> = Vec::new();
-    let mut tiers: Vec<String> = Vec::new();
-    let mut skipped: Vec<Value> = Vec::new();
-    let mut suspect_reason: Option<String> = None;
-    let encrypted = scratch.join("dump.gpg");
-    encrypt_with(&seal, &raw, &encrypted)?;
-    let stored_bytes = fs::metadata(&encrypted)
-        .map_err(|error| format!("{}: {error}", encrypted.display()))?
-        .len();
-    // The bytes leave the host encrypted, and decrypt back to what was
-    // counted: a copy that does not is not a copy.
-    let back = scratch.join("dump.back");
-    decrypt_with(&seal, &encrypted, &back)?;
-    if sha256_file(&back)? != sha256 {
-        return Err("the encrypted copy does not decrypt to the dump".to_string());
+fn encrypt_and_verify(
+    seal: &Key,
+    raw: &Path,
+    encrypted: &Path,
+    back: &Path,
+    expected_sha: &str,
+    mismatch_err: &str,
+) -> Result<u64, String> {
+    encrypt_with(seal, raw, encrypted)?;
+    let stored_bytes = file_len(encrypted)?;
+    decrypt_with(seal, encrypted, back)?;
+    if sha256_file(back)? != expected_sha {
+        return Err(mismatch_err.to_string());
     }
-    drop(back);
+    Ok(stored_bytes)
+}
 
-    let held = list_bucket(&settings)?.0;
-    let mut written = 0u64;
-    let upload_started = Instant::now();
-    // An intended drop (data deliberately removed) is accepted once by the
-    // owner, as `pg-backup.sh --accept-drop` did: the record still names the
-    // drop, under `accepted`, and the dump is stored as a good one.
-    let dropped = suspect(events, bytes, newest_good);
-    let accepted = dropped.is_some() && env_or("SPAWN_BACKUP_ACCEPT_DROP", "0") == "1";
-    match dropped.clone().filter(|_| !accepted) {
-        Some(reason) => {
-            let key = settings.stored(&format!("postgres/suspect/spawn-{}.dump.gpg", now.text()));
-            if within_limit(held, written, stored_bytes, settings.limit_bytes) {
-                put_object(&settings, &key, &encrypted, &sha256, events, &seal.name)?;
-                written = written.saturating_add(stored_bytes);
-                keys.push(key);
-            } else {
-                skipped.push(skip("suspect", held, written, stored_bytes, &settings));
-            }
-            suspect_reason = Some(reason);
-        }
-        None => {
-            for tier in tiers_for(now, &earlier) {
-                let key = settings.stored(&tier.key(&now.text()));
-                if !within_limit(held, written, stored_bytes, settings.limit_bytes) {
-                    skipped.push(skip(tier.name(), held, written, stored_bytes, &settings));
-                    continue;
-                }
-                put_object(&settings, &key, &encrypted, &sha256, events, &seal.name)?;
-                written = written.saturating_add(stored_bytes);
-                keys.push(key);
-                tiers.push(tier.name().to_string());
-            }
-        }
-    }
-    let upload_ms = i64::try_from(upload_started.elapsed().as_millis()).unwrap_or(i64::MAX);
+fn elapsed_ms(started: Instant) -> i64 {
+    i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
+type UploadOutcome = (Vec<String>, Vec<String>, Vec<Value>, u64);
+
+fn print_alert_and_keys(
+    settings: &Settings,
+    held: u64,
+    written: u64,
+    keys: &[String],
+) -> (bool, String) {
     let over_alert = held.saturating_add(written) > settings.alert_bytes;
-    let mut record = json!({
-        "type": "backup.dumped",
-        "sealed_with": seal.name,
-        "keys": keys,
-        "tiers": tiers,
-        "skipped": skipped,
-        "sha256": sha256,
-        "bytes": bytes,
-        "stored_bytes": stored_bytes,
-        "events": events,
-        "max_event_id": max_event_id,
-        "held_bytes": held,
-        "written_bytes": written,
-        "alert_bytes": settings.alert_bytes,
-        "limit_bytes": settings.limit_bytes,
-        "over_alert": over_alert,
-        "dump_ms": dump_ms,
-        "upload_ms": upload_ms,
-        "duration_ms": i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-    });
-    if accepted {
-        eprintln!(
-            "spawn backup dump: accepted by SPAWN_BACKUP_ACCEPT_DROP: {}",
-            dropped.as_deref().unwrap_or_default()
-        );
-        suspect_reason = None;
-    }
-    if let Some(reason) = &suspect_reason {
-        record["suspect"] = json!(reason);
-    }
-    if accepted && let Some(target) = record.as_object_mut() {
-        target.insert(
-            "accepted".to_string(),
-            dropped.clone().map_or(Value::Null, Value::String),
-        );
-    }
-    store
-        .backup_record(&record)
-        .map_err(|error| format!("backup.dumped: {error}"))?;
     if over_alert {
         println!(
             "R2 holds {} bytes, over the alert at {}",
@@ -1475,41 +1100,169 @@ fn dump(flags: &Flags) -> Result<i32, String> {
             settings.alert_bytes
         );
     }
-    println!(
-        "spawn backup dump: {events} events (max id {max_event_id}), {bytes} bytes, {} stored",
-        if keys.is_empty() {
-            "nothing".to_string()
-        } else {
-            keys.join(", ")
-        }
-    );
-    if suspect_reason.is_some() {
-        return Ok(3);
-    }
-    if !keys
-        .iter()
-        .any(|key| key.starts_with(&settings.stored("postgres/hourly/")))
-    {
-        return Ok(4);
-    }
-    Ok(0)
+    let stored_list = if keys.is_empty() {
+        "nothing".to_string()
+    } else {
+        keys.join(", ")
+    };
+    (over_alert, stored_list)
 }
 
-/// Why a copy was not written.
+fn upload_dump_tiers(
+    settings: &Settings,
+    seal: &Key,
+    encrypted: &Path,
+    sha256: &str,
+    (events, stored_bytes, held): (i64, u64, u64),
+    plan: Vec<(String, Option<&str>, &str)>,
+) -> Result<UploadOutcome, String> {
+    let (mut keys, mut tiers, mut skipped, mut written) =
+        (Vec::new(), Vec::new(), Vec::new(), 0u64);
+    for (key, tier_out, skip_label) in plan {
+        if !within_limit(held, written, stored_bytes, settings.limit_bytes) {
+            skipped.push(skip(skip_label, held, written, stored_bytes, settings));
+            continue;
+        }
+        put_object(settings, &key, encrypted, sha256, events, &seal.name)?;
+        written = written.saturating_add(stored_bytes);
+        keys.push(key);
+        if let Some(t) = tier_out {
+            tiers.push(t.to_string());
+        }
+    }
+    Ok((keys, tiers, skipped, written))
+}
+
+type PriorDumps = (Vec<Stamp>, Option<(i64, u64)>);
+
+fn dump_prior_history(
+    store: &PostgresStore,
+    prefix: &str,
+    now_ms: i64,
+) -> Result<PriorDumps, String> {
+    let prior: Vec<(Stamp, i64, u64, bool)> = dump_records(store, prefix, now_ms)?
+        .iter()
+        .filter_map(|e| {
+            let r = &e.record;
+            Some((
+                Stamp::parse(r["keys"].as_array()?.first()?.as_str()?)?,
+                r["events"].as_i64()?,
+                r["bytes"].as_u64()?,
+                r["suspect"].as_bool().unwrap_or(false),
+            ))
+        })
+        .collect();
+    let earlier = prior.iter().filter(|x| !x.3).map(|x| x.0).collect();
+    let newest_good = prior.iter().rfind(|x| !x.3).map(|x| (x.1, x.2));
+    Ok((earlier, newest_good))
+}
+
+fn dump(flags: &Flags) -> Result<i32, String> {
+    let started = Instant::now();
+    let (settings, seal) = match load_sealing_settings(flags, "dump") {
+        Ok(pair) => pair,
+        Err(code) => return Ok(code),
+    };
+    let _lock = Lock::acquire(&settings.root)?;
+    let store = open_store()?;
+    let url = parse_pg_url(database_url_secret()?.expose_secret())?;
+    let now_ms = store.now_ms().map_err(|e| e.to_string())?;
+    let now = Stamp::at(now_ms);
+    let (earlier, newest_good) = dump_prior_history(&store, &settings.prefix, now_ms)?;
+    let scratch = Scratch::new("backup-dump")?;
+    let (raw, encrypted) = (scratch.join("dump"), scratch.join("dump.gpg"));
+    let dump_started = Instant::now();
+    pg_dump(&settings, &url, &raw)?;
+    let dump_ms = elapsed_ms(dump_started);
+    let bytes = file_len(&raw)?;
+    let (events, max_event_id) = count_events(&settings, &scratch, &raw)?;
+    let sha256 = sha256_file(&raw)?;
+    let stored_bytes = encrypt_and_verify(
+        &seal,
+        &raw,
+        &encrypted,
+        &scratch.join("dump.back"),
+        &sha256,
+        "the encrypted copy does not decrypt to the dump",
+    )?;
+    let held = list_bucket(&settings)?.0;
+    let upload_started = Instant::now();
+    let dropped = suspect(events, bytes, newest_good);
+    let accepted = dropped.is_some() && env_or("SPAWN_BACKUP_ACCEPT_DROP", "0") == "1";
+    let suspect_reason = dropped.clone().filter(|_| !accepted);
+    let upload_plan: Vec<(String, Option<&str>, &str)> = if suspect_reason.is_some() {
+        vec![(
+            settings.stored(&format!("postgres/suspect/spawn-{}.dump.gpg", now.text())),
+            None,
+            "suspect",
+        )]
+    } else {
+        tiers_for(now, &earlier)
+            .into_iter()
+            .map(|t| {
+                (
+                    settings.stored(&t.key(&now.text())),
+                    Some(t.name()),
+                    t.name(),
+                )
+            })
+            .collect()
+    };
+    let (keys, tiers, skipped, written) = upload_dump_tiers(
+        &settings,
+        &seal,
+        &encrypted,
+        &sha256,
+        (events, stored_bytes, held),
+        upload_plan,
+    )?;
+    let over_alert = held.saturating_add(written) > settings.alert_bytes;
+    let mut record = json!({
+        "type": "backup.dumped", "sealed_with": seal.name, "keys": keys, "tiers": tiers,
+        "skipped": skipped, "sha256": sha256, "bytes": bytes, "stored_bytes": stored_bytes,
+        "events": events, "max_event_id": max_event_id, "held_bytes": held,
+        "written_bytes": written, "alert_bytes": settings.alert_bytes,
+        "limit_bytes": settings.limit_bytes, "over_alert": over_alert,
+        "dump_ms": dump_ms, "upload_ms": elapsed_ms(upload_started), "duration_ms": elapsed_ms(started),
+    });
+    if accepted {
+        eprintln!(
+            "spawn backup dump: accepted by SPAWN_BACKUP_ACCEPT_DROP: {}",
+            dropped.as_deref().unwrap_or_default()
+        );
+        record["accepted"] = dropped.map_or(Value::Null, Value::String);
+    } else if let Some(reason) = &suspect_reason {
+        record["suspect"] = json!(reason);
+    }
+    store
+        .backup_record(&record)
+        .map_err(|e| format!("backup.dumped: {e}"))?;
+    let (_, stored_list) = print_alert_and_keys(&settings, held, written, &keys);
+    println!(
+        "spawn backup dump: {events} events (max id {max_event_id}), {bytes} bytes, {stored_list} stored"
+    );
+    if suspect_reason.is_some() {
+        Ok(3)
+    } else if !keys
+        .iter()
+        .any(|k| k.starts_with(&settings.stored("postgres/hourly/")))
+    {
+        Ok(4)
+    } else {
+        Ok(0)
+    }
+}
+
 fn skip(tier: &str, held: u64, written: u64, copy: u64, settings: &Settings) -> Value {
     json!({
         "tier": tier,
         "reason": format!(
-            "the limit: {} held, {} written by this run and {} for this copy pass {} bytes",
-            held, written, copy, settings.limit_bytes
+            "the limit: {held} held, {written} written by this run and {copy} for this copy pass {} bytes",
+            settings.limit_bytes
         ),
     })
 }
 
-/// Record a refusal with its reason, so the failure is a record and not an
-/// absence (best effort: the store may be what is broken). A refused dump is
-/// recorded as one that stored nothing, its hourly tier skipped for the
-/// reason; a refused bundle likewise.
 fn record_refusal(verb: &str, reason: &str) {
     let Ok(store) = open_store() else {
         return;
@@ -1520,8 +1273,8 @@ fn record_refusal(verb: &str, reason: &str) {
             "keys": [], "tiers": [], "skipped": [{"tier": "incr", "reason": reason}],
             "sha256": "", "bytes": 0, "stored_bytes": 0, "repos": [], "missing": [],
             "transcripts": {"files": 0, "bytes": 0, "sizes": {}},
-            "held_bytes": 0, "written_bytes": 0,
-            "alert_bytes": 0, "limit_bytes": 0, "over_alert": false, "duration_ms": 0,
+            "held_bytes": 0, "written_bytes": 0, "alert_bytes": 0, "limit_bytes": 0,
+            "over_alert": false, "duration_ms": 0,
         })
     } else {
         json!({
@@ -1535,29 +1288,32 @@ fn record_refusal(verb: &str, reason: &str) {
     let _ = store.backup_record(&record);
 }
 
-/// Whether `record` (a `backup.dumped` or `backup.bundled`) is this run's
-/// to read: every key it names, with this run's `SPAWN_BACKUP_PREFIX`
-/// stripped, is in the backup namespace (`postgres/` or `bundles/`). A
-/// record from another prefix is not — a measurement's `locktest/...` never
-/// becomes the fleet's bundle base or the drill's subject, and the fleet's
-/// records never chain onto one. With no prefix, a record whose keys are
-/// not in the namespace is another prefix's and is left out.
 fn our_record(prefix: &str, record: &Value) -> bool {
-    let Some(keys) = record["keys"].as_array() else {
-        return false;
-    };
-    !keys.is_empty()
-        && keys.iter().all(|key| {
-            key.as_str()
-                .and_then(|key| key.strip_prefix(prefix))
-                .is_some_and(|key| key.starts_with("postgres/") || key.starts_with("bundles/"))
-        })
+    record["keys"].as_array().is_some_and(|keys| {
+        !keys.is_empty()
+            && keys.iter().all(|k| {
+                k.as_str()
+                    .and_then(|k| k.strip_prefix(prefix))
+                    .is_some_and(|k| k.starts_with("postgres/") || k.starts_with("bundles/"))
+            })
+    })
 }
 
-/// The earlier `backup.dumped` records, oldest first, with their event ids.
 struct DumpRecord {
     event_id: i64,
     record: Value,
+}
+
+struct BundleRecord {
+    event_id: i64,
+    at_ms: i64,
+    record: Value,
+}
+
+fn fetch_records(store: &PostgresStore, kind: &str, now_ms: i64) -> Result<Value, String> {
+    store
+        .backup_records(kind, now_ms.saturating_sub(400 * 86_400_000), 10_000)
+        .map_err(|e| e.to_string())
 }
 
 fn dump_records(
@@ -1565,88 +1321,84 @@ fn dump_records(
     prefix: &str,
     now_ms: i64,
 ) -> Result<Vec<DumpRecord>, String> {
-    let records = store
-        .backup_records(
-            "backup.dumped",
-            now_ms.saturating_sub(400 * 86_400_000),
-            10_000,
-        )
-        .map_err(|error| error.to_string())?;
-    Ok(read_dump_records(prefix, &records))
+    Ok(read_dump_records(
+        prefix,
+        &fetch_records(store, "backup.dumped", now_ms)?,
+    ))
 }
 
-/// The store's answer as this run reads it: its own prefix's records only,
-/// oldest first. Excludes `{event_id, record}` rows of other prefixes.
 fn read_dump_records(prefix: &str, records: &Value) -> Vec<DumpRecord> {
     records
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|entry| our_record(prefix, &entry["record"]))
-        .map(|entry| DumpRecord {
-            event_id: entry["event_id"].as_i64().unwrap_or_default(),
-            record: entry["record"].clone(),
+        .filter(|e| our_record(prefix, &e["record"]))
+        .map(|e| DumpRecord {
+            event_id: e["event_id"].as_i64().unwrap_or_default(),
+            record: e["record"].clone(),
         })
         .collect()
 }
 
-/// `pg_dump -Fc` of the database, its password in the environment.
+fn bundle_records(
+    store: &PostgresStore,
+    prefix: &str,
+    now_ms: i64,
+) -> Result<Vec<BundleRecord>, String> {
+    Ok(read_bundle_records(
+        prefix,
+        &fetch_records(store, "backup.bundled", now_ms)?,
+    ))
+}
+
+fn read_bundle_records(prefix: &str, records: &Value) -> Vec<BundleRecord> {
+    records
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| our_record(prefix, &e["record"]))
+        .map(|e| BundleRecord {
+            event_id: e["event_id"].as_i64().unwrap_or_default(),
+            at_ms: e["at_ms"].as_i64().unwrap_or_default(),
+            record: e["record"].clone(),
+        })
+        .collect()
+}
+
 fn pg_dump(settings: &Settings, url: &PgUrl, out: &Path) -> Result<(), String> {
-    let mut command = Command::new(settings.pg_tool("pg_dump"));
-    command.arg("-Fc").arg("--no-owner").arg("--no-acl");
+    let mut cmd = Command::new(settings.pg_tool("pg_dump"));
+    cmd.args(["-Fc", "--no-owner", "--no-acl"]);
     if !settings.compress.trim().is_empty() {
-        command.arg("-Z").arg(&settings.compress);
+        cmd.arg("-Z").arg(&settings.compress);
     }
-    command
-        .arg("-d")
+    cmd.arg("-d")
         .arg(if url.database.is_empty() {
             "postgres"
         } else {
             &url.database
         })
         .arg("-f")
-        .arg(out);
-    for (name, value) in url.env() {
-        command.env(name, value);
-    }
-    let (ok, _stdout, stderr) = output(command, "pg_dump")?;
-    if !ok {
-        return Err(format!("pg_dump: {}", stderr.trim()));
-    }
+        .arg(out)
+        .envs(url.env());
+    run_ok(cmd, "pg_dump", "pg_dump")?;
     Ok(())
 }
 
-/// The events and highest id of the dump's `spawn_events`, counted in the
-/// archive itself: `pg_restore -a -t spawn_events -f -`.
 fn count_events(settings: &Settings, scratch: &Scratch, dump: &Path) -> Result<(i64, i64), String> {
-    let mut command = Command::new(settings.pg_tool("pg_restore"));
-    command
-        .arg("-a")
-        .arg("-t")
-        .arg("spawn_events")
-        .arg("-f")
-        .arg(scratch.join("events.sql"))
+    let sql_path = scratch.join("events.sql");
+    let mut cmd = Command::new(settings.pg_tool("pg_restore"));
+    cmd.args(["-a", "-t", "spawn_events", "-f"])
+        .arg(&sql_path)
         .arg(dump);
-    let (ok, _stdout, stderr) = output(command, "pg_restore")?;
-    if !ok {
-        return Err(format!(
-            "pg_restore (to count the archive): {}",
-            stderr.trim()
-        ));
-    }
-    let text = fs::read_to_string(scratch.join("events.sql"))
-        .map_err(|error| format!("the archive's events: {error}"))?;
+    run_ok(cmd, "pg_restore", "pg_restore (to count the archive)")?;
+    let text = fs::read_to_string(&sql_path).map_err(|e| format!("the archive's events: {e}"))?;
     Ok(copy_events(&text))
 }
 
-/// gpg: AES256, no compression (the archive is compressed), the passphrase
-/// from its file.
 fn gpg(settings: &Settings, decrypting: bool, input: &Path, out: &Path) -> Result<(), String> {
     gpg_with(&settings.key_file, decrypting, "none", input, out)
 }
 
-/// gpg with the backup key; `compress` is its --compress-algo when it
-/// encrypts (the dumps and bundles are compressed before: `none`).
 fn gpg_with(
     key_file: &Path,
     decrypting: bool,
@@ -1654,81 +1406,55 @@ fn gpg_with(
     input: &Path,
     out: &Path,
 ) -> Result<(), String> {
-    let mut command = Command::new("gpg");
-    command
-        .args([
-            "--batch",
-            "--yes",
-            "--quiet",
-            "--no-tty",
-            "--pinentry-mode",
-            "loopback",
-            "--no-symkey-cache",
-        ])
-        .arg("--passphrase-file")
-        .arg(key_file);
+    let mut cmd = Command::new("gpg");
+    cmd.args([
+        "--batch",
+        "--yes",
+        "--quiet",
+        "--no-tty",
+        "--pinentry-mode",
+        "loopback",
+        "--no-symkey-cache",
+    ])
+    .arg("--passphrase-file")
+    .arg(key_file);
     if decrypting {
-        command.arg("--output").arg(out).arg("--decrypt").arg(input);
+        cmd.arg("--output").arg(out).arg("--decrypt").arg(input);
     } else {
-        command
-            .args([
-                "--symmetric",
-                "--cipher-algo",
-                "AES256",
-                "--compress-algo",
-                compress,
-            ])
-            .arg("--output")
-            .arg(out)
-            .arg(input);
+        cmd.args([
+            "--symmetric",
+            "--cipher-algo",
+            "AES256",
+            "--compress-algo",
+            compress,
+        ])
+        .arg("--output")
+        .arg(out)
+        .arg(input);
     }
-    let (ok, _stdout, stderr) = output(command, "gpg")?;
-    if !ok {
-        return Err(format!("gpg: {}", stderr.trim()));
-    }
+    run_ok(cmd, "gpg", "gpg")?;
     Ok(())
 }
 
-/// An object opened with the store's key file (`spawn store`, which seals
-/// with the sealing key's file and reads with it until objective 116).
 fn decrypt(settings: &Settings, input: &Path, out: &Path) -> Result<(), String> {
     gpg(settings, true, input, out)
 }
-
-/// A dump or a bundle sealed with `key` (objective 114).
 fn encrypt_with(key: &Key, input: &Path, out: &Path) -> Result<(), String> {
     gpg_with(&key.file, false, "none", input, out)
 }
-
-/// An object opened with `key`, the one its record names.
 fn decrypt_with(key: &Key, input: &Path, out: &Path) -> Result<(), String> {
     gpg_with(&key.file, true, "none", input, out)
 }
-
-/// A store object sealed: compressed (zlib) and encrypted with the backup
-/// key, as one gpg step (`spawn backup store`).
 fn seal(settings: &Settings, input: &Path, out: &Path) -> Result<(), String> {
     gpg_with(&settings.key_file, false, "zlib", input, out)
 }
 
-/// One exchange with the bucket. `options` is curl config (headers, the
-/// file to upload); the credentials are added here, on stdin, never argv.
 struct Response {
     status: u16,
     body: Vec<u8>,
     headers: String,
 }
 
-/// The payload hash every request names: R2 refuses an s3 request without
-/// `x-amz-content-sha256`, and a curl older than 8.x (7.88, Debian 12's)
-/// does not add it itself; a curl that does takes this one. Unsigned: an
-/// upload is streamed, never read twice to hash it, and R2 and S3 accept it
-/// for GET, HEAD, ListObjectsV2 and PUT (a conditional one included).
-const PAYLOAD_HASH_HEADER: &str = "x-amz-content-sha256: UNSIGNED-PAYLOAD";
-
-/// The whole curl config of one request, as curl reads it on stdin: the
-/// credentials and SigV4, the payload hash next to it (before the call's
-/// own headers), then the URL, the files and `options`.
 fn curl_config(
     settings: &Settings,
     url: &str,
@@ -1739,20 +1465,18 @@ fn curl_config(
     format!(
         "silent\nshow-error\nuser = \"{}:{}\"\naws-sigv4 = \"aws:amz:auto:s3\"\n\
 header = \"{PAYLOAD_HASH_HEADER}\"\nmax-time = \"600\"\nconnect-timeout = \"20\"\n\
-url = \"{}\"\noutput = \"{}\"\ndump-header = \"{}\"\nwrite-out = \"%{{http_code}}\"\n{}",
+url = \"{}\"\noutput = \"{}\"\ndump-header = \"{}\"\nwrite-out = \"%{{http_code}}\"\n{options}",
         escape_config(&settings.r2.access_key),
         escape_config(&settings.r2.secret_key),
         escape_config(url),
         body_file.display(),
         headers_file.display(),
-        options
     )
 }
 
 fn bucket_request(settings: &Settings, url: &str, options: &str) -> Result<Response, String> {
     let scratch = Scratch::new("curl")?;
-    let body_file = scratch.join("body");
-    let headers_file = scratch.join("headers");
+    let (body_file, headers_file) = (scratch.join("body"), scratch.join("headers"));
     let status = run_curl(settings, url, options, &body_file, &headers_file)?;
     Ok(Response {
         status,
@@ -1761,9 +1485,6 @@ fn bucket_request(settings: &Settings, url: &str, options: &str) -> Result<Respo
     })
 }
 
-/// One curl run for `url` with the signed config on its stdin (never on its
-/// command line), the body to `body_file` and the headers to `headers_file`:
-/// the HTTP status, or curl's own error (its exit and message).
 fn run_curl(
     settings: &Settings,
     url: &str,
@@ -1772,28 +1493,24 @@ fn run_curl(
     headers_file: &Path,
 ) -> Result<u16, String> {
     let secret = curl_config(settings, url, options, body_file, headers_file);
-    let mut command = Command::new("curl");
-    command
-        .arg("--config")
-        .arg("-")
+    let mut child = Command::new("curl")
+        .args(["--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| format!("curl: {error}"))?;
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(secret.as_bytes())
-            .map_err(|error| format!("curl: {error}"))?;
+            .map_err(|e| format!("curl: {e}"))?;
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|error| format!("curl: {error}"))?;
+    let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
             "curl: exit {}: {}",
             out.status.code().unwrap_or(-1),
-            stderr.trim()
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1801,7 +1518,7 @@ fn run_curl(
         .trim()
         .lines()
         .last()
-        .and_then(|line| line.trim().parse::<u16>().ok())
+        .and_then(|l| l.trim().parse::<u16>().ok())
         .ok_or_else(|| format!("curl: no status in its output ({})", stdout.trim()))
 }
 
@@ -1809,48 +1526,64 @@ fn escape_config(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// A response header's value, lower-cased name, trimmed.
 fn header_value(headers: &str, name: &str) -> Option<String> {
     headers.lines().find_map(|line| {
-        let (header, value) = line.split_once(':')?;
-        (header.trim().eq_ignore_ascii_case(name)).then(|| value.trim().to_string())
+        let (h, v) = line.split_once(':')?;
+        h.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().to_string())
     })
 }
 
-/// The whole bucket: every key with its size (every listing page), and the
-/// bytes they add up to.
-fn list_bucket(settings: &Settings) -> Result<(u64, Vec<(String, u64)>), String> {
-    let mut total = 0u64;
+fn list_objects(
+    settings: &Settings,
+    prefix: Option<&str>,
+    max_pages: usize,
+) -> Result<Vec<store::Listed>, String> {
     let mut keys = Vec::new();
     let mut token: Option<String> = None;
-    for _ in 0..10_000 {
-        let url = settings.r2.url(&listing_query(None, token.as_deref()));
+    for _ in 0..max_pages {
+        let url = settings.r2.url(&listing_query(prefix, token.as_deref()));
         let response = bucket_request(settings, &url, "")?;
         if response.status != 200 {
+            let label = prefix.map_or_else(
+                || "ListObjectsV2".to_string(),
+                |p| format!("ListObjectsV2 {p}"),
+            );
             return Err(format!(
-                "ListObjectsV2 answered {}: {}",
+                "{label} answered {}: {}",
                 response.status,
                 first_line(&String::from_utf8_lossy(&response.body))
             ));
         }
-        let text = String::from_utf8_lossy(&response.body).into_owned();
-        let (page, next) = parse_listing(&text);
-        for (key, size) in &page {
-            total = total.saturating_add(*size);
-            keys.push((key.clone(), *size));
-        }
+        let (page, next) = parse_listing_tagged(&String::from_utf8_lossy(&response.body));
+        keys.extend(
+            page.into_iter()
+                .filter(|l| prefix.is_none_or(|p| l.key.starts_with(p))),
+        );
         match next {
             Some(next) => token = Some(next),
-            None => return Ok((total, keys)),
+            None => return Ok(keys),
         }
     }
     Err("ListObjectsV2 did not end".to_string())
 }
 
-/// A ListObjectsV2 query, its parameters sorted by name as SigV4 signs
-/// them (a curl that signs the query as written, 7.88, signs what the
-/// bucket checks only so): the token on a later page only, the prefix when
-/// there is one, each value percent-encoded.
+fn list_bucket(settings: &Settings) -> Result<(u64, Vec<(String, u64)>), String> {
+    let entries = list_objects(settings, None, 10_000)?;
+    let total = entries
+        .iter()
+        .fold(0u64, |acc, l| acc.saturating_add(l.size));
+    Ok((
+        total,
+        entries.into_iter().map(|l| (l.key, l.size)).collect(),
+    ))
+}
+
+fn list_prefix(settings: &Settings, prefix: &str) -> Result<Vec<store::Listed>, String> {
+    list_objects(settings, Some(prefix), 100_000)
+}
+
 fn listing_query(prefix: Option<&str>, token: Option<&str>) -> String {
     let mut query = String::from("?");
     if let Some(token) = token {
@@ -1874,56 +1607,47 @@ fn first_line(text: &str) -> String {
 
 fn percent_encode(text: &str) -> String {
     let mut out = String::new();
-    for byte in text.bytes() {
-        let c = byte as char;
+    for b in text.bytes() {
+        let c = b as char;
         if c.is_ascii_alphanumeric() || "-_.~".contains(c) {
             out.push(c);
         } else {
-            let _ = write!(out, "%{byte:02X}");
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
 }
 
-/// Store one object, its ETag checked against the MD5 sent and its metadata
-/// naming the plaintext's sha256 and event count.
-/// The tar as it is stored: compressed with zstd when the host has it,
-/// else gzip, else as it is; and the extension that says which.
 fn compress_bundle(scratch: &Path, tar: &Path) -> Result<(PathBuf, &'static str), String> {
-    for (program, arguments, extension) in [
-        ("zstd", vec!["-q", "-3", "-f", "-o"], "tar.zst"),
-        ("gzip", vec!["-6", "-c", "-n"], "tar.gz"),
+    for (program, args, ext) in [
+        ("zstd", &["-q", "-3", "-f", "-o"][..], "tar.zst"),
+        ("gzip", &["-6", "-c", "-n"][..], "tar.gz"),
     ] {
-        let out = scratch.join(extension);
-        let mut command = Command::new(program);
+        let out = scratch.join(ext);
+        let mut cmd = Command::new(program);
         if program == "gzip" {
-            // gzip writes to stdout.
-            let file = File::create(&out).map_err(|error| format!("{}: {error}", out.display()))?;
-            command.args(&arguments).arg(tar).stdout(Stdio::from(file));
+            let file = File::create(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+            cmd.args(args).arg(tar).stdout(Stdio::from(file));
         } else {
-            command.args(&arguments).arg(&out).arg(tar);
+            cmd.args(args).arg(&out).arg(tar);
         }
-        match command.output() {
-            Ok(run) if run.status.success() => return Ok((out, extension)),
-            // Not installed: the next one.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        match cmd.output() {
+            Ok(run) if run.status.success() => return Ok((out, ext)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Ok(run) => {
                 return Err(format!(
                     "{program}: {}",
                     String::from_utf8_lossy(&run.stderr).trim()
                 ));
             }
-            Err(error) => return Err(format!("{program}: {error}")),
+            Err(e) => return Err(format!("{program}: {e}")),
         }
     }
     let plain = scratch.join("tar");
-    fs::copy(tar, &plain).map_err(|error| format!("{}: {error}", plain.display()))?;
+    fs::copy(tar, &plain).map_err(|e| format!("{}: {e}", plain.display()))?;
     Ok((plain, "tar"))
 }
 
-/// What the first bytes of a stored bundle say it is: `gzip`, `zstd`, or
-/// `plain` (the tar itself). The key's extension says the same; a restore
-/// trusts the magic.
 fn bundle_compression(magic: &[u8]) -> &'static str {
     match magic {
         [0x1f, 0x8b, ..] => "gzip",
@@ -1932,38 +1656,25 @@ fn bundle_compression(magic: &[u8]) -> &'static str {
     }
 }
 
-/// `archive` decompressed back to the tar it was made from, by its magic:
-/// what `compress_bundle` did, undone.
 fn decompress_bundle(scratch: &Path, archive: &Path) -> Result<(PathBuf, &'static str), String> {
     let mut magic = Vec::with_capacity(4);
-    let file = File::open(archive).map_err(|error| format!("{}: {error}", archive.display()))?;
-    file.take(4)
-        .read_to_end(&mut magic)
-        .map_err(|error| format!("{}: {error}", archive.display()))?;
+    File::open(archive)
+        .and_then(|f| f.take(4).read_to_end(&mut magic))
+        .map_err(|e| format!("{}: {e}", archive.display()))?;
     let compression = bundle_compression(&magic);
     let tar = scratch.join("bundle.tar");
-    let program = match compression {
-        "gzip" => Some(("gzip", vec!["-dc"])),
-        "zstd" => Some(("zstd", vec!["-q", "-dc"])),
+    let Some((program, args)) = (match compression {
+        "gzip" => Some(("gzip", &["-dc"][..])),
+        "zstd" => Some(("zstd", &["-q", "-dc"][..])),
         _ => None,
-    };
-    let Some((program, arguments)) = program else {
-        fs::copy(archive, &tar).map_err(|error| format!("{}: {error}", tar.display()))?;
+    }) else {
+        fs::copy(archive, &tar).map_err(|e| format!("{}: {e}", tar.display()))?;
         return Ok((tar, compression));
     };
-    let out = File::create(&tar).map_err(|error| format!("{}: {error}", tar.display()))?;
-    let run = Command::new(program)
-        .args(&arguments)
-        .arg(archive)
-        .stdout(Stdio::from(out))
-        .output()
-        .map_err(|error| format!("{program}: {error}"))?;
-    if !run.status.success() {
-        return Err(format!(
-            "{program}: {}",
-            String::from_utf8_lossy(&run.stderr).trim()
-        ));
-    }
+    let out = File::create(&tar).map_err(|e| format!("{}: {e}", tar.display()))?;
+    let mut cmd = Command::new(program);
+    cmd.args(args).arg(archive).stdout(Stdio::from(out));
+    run_ok(cmd, program, program)?;
     Ok((tar, compression))
 }
 
@@ -1978,38 +1689,24 @@ fn put_object(
     put_object_with(settings, key, file, sha256, (events, sealed_with), "")
 }
 
-/// The scratch directories of the bundle in the workspace root, when it
-/// takes the notes folder: `<root>/.spawn-backup-bundle-<pid>-<random>`.
-const BUNDLE_SCRATCH: &str = ".spawn-backup-bundle";
-
-/// Remove the bundle scratch directories a killed run left in `root`
-/// (SIGKILL runs no cleanup). Called under the backup lock, so no other
-/// run is using one.
 fn sweep_bundle_scratch(root: &Path) {
     let Ok(listing) = fs::read_dir(root) else {
         return;
     };
+    let prefix = format!("{BUNDLE_SCRATCH}-");
     for entry in listing.flatten() {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(&format!("{BUNDLE_SCRATCH}-"))
-            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        if entry.file_name().to_string_lossy().starts_with(&prefix)
+            && entry.file_type().is_ok_and(|k| k.is_dir())
         {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
 
-/// A bundle's PUT may take 600 s plus its size at 100 KB/s (objective 216):
-/// a backstop sized to the object, not a speed relied on. Given as the last
-/// `max-time` of its curl config, which curl takes.
 pub(crate) fn bundle_put_seconds(bytes: u64) -> u64 {
     600 + bytes / 100_000
 }
 
-/// [`put_object`] with `extra` appended to its curl config (`events` and
-/// the sealing key's name as its metadata).
 fn put_object_with(
     settings: &Settings,
     key: &str,
@@ -2018,18 +1715,13 @@ fn put_object_with(
     (events, sealed_with): (i64, &str),
     extra: &str,
 ) -> Result<(), String> {
-    // Again at the PUT itself, before any request (settings are checked
-    // when read; this holds whatever built them).
     not_locked_forever(&settings.r2.bucket)?;
     let md5 = md5_file(file)?;
     let options = format!(
         "upload-file = \"{}\"\nheader = \"Content-Type: application/octet-stream\"\n\
-header = \"x-amz-meta-sha256: {}\"\nheader = \"x-amz-meta-spawn-events: {}\"\n\
-header = \"x-amz-meta-spawn-seal: {}\"\n{extra}",
+header = \"x-amz-meta-sha256: {sha256}\"\nheader = \"x-amz-meta-spawn-events: {events}\"\n\
+header = \"x-amz-meta-spawn-seal: {sealed_with}\"\n{extra}",
         escape_config(&file.display().to_string()),
-        sha256,
-        events,
-        sealed_with
     );
     let response = bucket_request(settings, &settings.r2.url(key), &options)?;
     if response.status != 200 {
@@ -2039,8 +1731,10 @@ header = \"x-amz-meta-spawn-seal: {}\"\n{extra}",
             first_line(&String::from_utf8_lossy(&response.body))
         ));
     }
-    let etag = header_value(&response.headers, "etag").unwrap_or_default();
-    let etag = etag.trim_matches('"').to_ascii_lowercase();
+    let etag = header_value(&response.headers, "etag")
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_ascii_lowercase();
     if etag != md5 {
         return Err(format!(
             "PUT {key}: the ETag {etag:?} is not the MD5 sent {md5:?}"
@@ -2049,18 +1743,17 @@ header = \"x-amz-meta-spawn-seal: {}\"\n{extra}",
     Ok(())
 }
 
-/// Write `file` at `key` only when no object is there (`If-None-Match: *`:
-/// the bucket answers 412 to a key that exists), with `sha256` (the sealed
-/// file's, never a plaintext's) as metadata (`spawn backup store`). Never an
-/// overwrite.
 fn put_new_object(
     settings: &Settings,
     key: &str,
     file: &Path,
     sha256: &str,
 ) -> Result<store::Put, String> {
-    let options = put_new_options(settings, file, sha256);
-    let response = bucket_request(settings, &settings.r2.url(key), &options)?;
+    let response = bucket_request(
+        settings,
+        &settings.r2.url(key),
+        &put_new_options(settings, file, sha256),
+    )?;
     match response.status {
         200 => Ok(store::Put::Written),
         412 => Ok(store::Put::Existed),
@@ -2071,30 +1764,24 @@ fn put_new_object(
     }
 }
 
-/// A conditional PUT's own curl config: the file and its headers.
 fn put_new_options(settings: &Settings, file: &Path, sha256: &str) -> String {
     format!(
         "upload-file = \"{}\"\nheader = \"Content-Type: application/octet-stream\"\n\
-header = \"If-None-Match: *\"\nheader = \"x-amz-meta-sha256: {}\"\n{}",
+header = \"If-None-Match: *\"\nheader = \"x-amz-meta-sha256: {sha256}\"\n{}",
         escape_config(&file.display().to_string()),
-        sha256,
-        // The sealing key's name, the key the store's seal is made with: an
-        // object without it reads as k1's everywhere.
         settings.seal.as_ref().map_or_else(
             |_| String::new(),
-            |key| format!("header = \"x-amz-meta-spawn-seal: {}\"\n", key.name)
+            |k| format!("header = \"x-amz-meta-spawn-seal: {}\"\n", k.name)
         )
     )
 }
 
-/// An object's length, ETag (lower case, unquoted) and sha256 metadata, as
-/// HEAD reads them; `None` when there is no such key.
 fn head_object(settings: &Settings, key: &str) -> Result<Option<store::Head>, String> {
     let response = bucket_request(settings, &settings.r2.url(key), "head\n")?;
     match response.status {
         200 => Ok(Some(store::Head {
             length: header_value(&response.headers, "content-length")
-                .and_then(|text| text.parse().ok())
+                .and_then(|t| t.parse().ok())
                 .unwrap_or(0),
             etag: header_value(&response.headers, "etag")
                 .unwrap_or_default()
@@ -2107,192 +1794,91 @@ fn head_object(settings: &Settings, key: &str) -> Result<Option<store::Head>, St
     }
 }
 
-/// Every key under `prefix`, with its size and ETag (every listing page).
-fn list_prefix(settings: &Settings, prefix: &str) -> Result<Vec<store::Listed>, String> {
-    let mut keys = Vec::new();
-    let mut token: Option<String> = None;
-    for _ in 0..100_000 {
-        let query = listing_query(Some(prefix), token.as_deref());
-        let response = bucket_request(settings, &settings.r2.url(&query), "")?;
-        if response.status != 200 {
-            return Err(format!(
-                "ListObjectsV2 {prefix} answered {}: {}",
-                response.status,
-                first_line(&String::from_utf8_lossy(&response.body))
-            ));
-        }
-        let (page, next) = parse_listing_tagged(&String::from_utf8_lossy(&response.body));
-        keys.extend(
-            page.into_iter()
-                .filter(|listed| listed.key.starts_with(prefix)),
-        );
-        match next {
-            Some(next) => token = Some(next),
-            None => return Ok(keys),
-        }
-    }
-    Err("ListObjectsV2 did not end".to_string())
-}
-
-/// `spawn backup dump`'s body is above; `bundle` and `verify` follow.
-///
-/// One `backup.bundled` record, as the run reads the earlier ones.
-struct BundleRecord {
-    event_id: i64,
-    at_ms: i64,
-    record: Value,
-}
-
-fn bundle_records(
-    store: &PostgresStore,
-    prefix: &str,
-    now_ms: i64,
-) -> Result<Vec<BundleRecord>, String> {
-    let records = store
-        .backup_records(
-            "backup.bundled",
-            now_ms.saturating_sub(400 * 86_400_000),
-            10_000,
-        )
-        .map_err(|error| error.to_string())?;
-    Ok(read_bundle_records(prefix, &records))
-}
-
-/// The store's answer as this run reads it: its own prefix's records only,
-/// oldest first — so a measurement's full bundle under `SPAWN_BACKUP_PREFIX`
-/// is never the fleet's base, and the fleet's never a measurement's.
-fn read_bundle_records(prefix: &str, records: &Value) -> Vec<BundleRecord> {
-    records
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|entry| our_record(prefix, &entry["record"]))
-        .map(|entry| BundleRecord {
-            event_id: entry["event_id"].as_i64().unwrap_or_default(),
-            at_ms: entry["at_ms"].as_i64().unwrap_or_default(),
-            record: entry["record"].clone(),
-        })
-        .collect()
-}
-
-/// The earlier bundles a new bundle sealed with `seal` builds on: those
-/// sealed with it (objective 114; a record without `sealed_with` is k1's, a
-/// record whose name is refused is no one's). With none yet, the bundle is
-/// full and has no base, whatever bundle of another key this week holds.
-/// Here and not in [`bundle_records`], which verify and the drill share.
 fn sealed_alike(earlier: Vec<BundleRecord>, seal: &str) -> Vec<BundleRecord> {
     earlier
         .into_iter()
-        .filter(|entry| {
-            record_key("backup.bundled", entry.event_id, &entry.record)
-                .is_ok_and(|name| name == seal)
+        .filter(|e| {
+            record_key("backup.bundled", e.event_id, &e.record).is_ok_and(|name| name == seal)
         })
         .collect()
 }
 
-/// The earlier bundles as the full/increment decision reads them: when each
-/// ran, whether it was full, and its week's stamp from its own key.
 fn bundle_stamps(earlier: &[BundleRecord]) -> Vec<(Stamp, bool, i64)> {
     earlier
         .iter()
-        .filter_map(|entry| {
-            let key = entry.record["keys"].as_array()?.first()?.as_str()?;
-            let kind = entry.record["kind"].as_str()?;
-            Some((Stamp::parse(key)?, kind == "full", entry.at_ms))
+        .filter_map(|e| {
+            let key = e.record["keys"].as_array()?.first()?.as_str()?;
+            Some((
+                Stamp::parse(key)?,
+                e.record["kind"].as_str()? == "full",
+                e.at_ms,
+            ))
         })
         .collect()
 }
 
-/// The files of the transcript archive modified within `days` days, relative
-/// to the archive root, with their sizes, sorted.
 fn window_files(archive: &Path, now_ms: i64, days: i64) -> Result<Vec<(String, u64)>, String> {
     let cutoff = now_ms.saturating_sub(days.saturating_mul(86_400_000));
-    let mut files = Vec::new();
-    let mut stack = vec![archive.to_path_buf()];
-    while let Some(directory) = stack.pop() {
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("{}: {error}", directory.display())),
+    let (mut files, mut stack) = (Vec::new(), vec![archive.to_path_buf()]);
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
+            let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() {
                 stack.push(path);
-                continue;
+            } else if meta.is_file()
+                && let Ok(modified) = meta.modified()
+                && let at_ms = modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+                && at_ms >= cutoff
+                && let Ok(rel) = path.strip_prefix(archive)
+            {
+                files.push((rel.display().to_string().replace('\\', "/"), meta.len()));
             }
-            if !meta.is_file() {
-                continue;
-            }
-            let Ok(modified) = meta.modified() else {
-                continue;
-            };
-            let at_ms = modified
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| {
-                    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-                });
-            if at_ms < cutoff {
-                continue;
-            }
-            let Ok(relative) = path.strip_prefix(archive) else {
-                continue;
-            };
-            files.push((
-                relative.display().to_string().replace('\\', "/"),
-                meta.len(),
-            ));
         }
     }
     files.sort();
     Ok(files)
 }
 
-/// A source's refs and their commits (`refs/heads` and `refs/tags`).
 fn heads_of(source: &str) -> Result<BTreeMap<String, String>, String> {
-    let (ok, stdout, stderr) = output(
-        {
-            let mut command = crate::sources::controller_git();
-            command.args([
-                "-C",
-                source,
-                "for-each-ref",
-                "--format=%(objectname) %(refname)",
-                "refs/heads",
-                "refs/tags",
-            ]);
-            command
-        },
-        "git for-each-ref",
-    )?;
+    let mut cmd = crate::sources::controller_git();
+    cmd.args([
+        "-C",
+        source,
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        "refs/heads",
+        "refs/tags",
+    ]);
+    let (ok, stdout, stderr) = output(cmd, "git for-each-ref")?;
     if !ok {
         return Err(stderr.trim().to_string());
     }
-    let mut heads = BTreeMap::new();
-    for line in stdout.lines() {
-        if let Some((commit, name)) = line.split_once(' ') {
-            heads.insert(name.to_string(), commit.to_string());
-        }
-    }
-    Ok(heads)
+    Ok(stdout
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(c, n)| (n.to_string(), c.to_string()))
+        .collect())
 }
 
-/// Whether the source still holds a commit (`git cat-file -e`).
 fn holds(source: &str, commit: &str) -> bool {
     crate::sources::controller_git()
         .args(["-C", source, "cat-file", "-e", commit])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .is_ok_and(|s| s.success())
 }
 
-/// A file name for a source: its last path component, safe for a tar.
 fn source_name(source: &str, taken: &mut BTreeSet<String>, index: usize) -> String {
-    let base = source
+    let base: String = source
         .trim_end_matches('/')
         .rsplit('/')
         .next()
@@ -2305,7 +1891,7 @@ fn source_name(source: &str, taken: &mut BTreeSet<String>, index: usize) -> Stri
                 '_'
             }
         })
-        .collect::<String>();
+        .collect();
     let base = if base.is_empty() {
         format!("source-{index}")
     } else {
@@ -2320,79 +1906,34 @@ fn source_name(source: &str, taken: &mut BTreeSet<String>, index: usize) -> Stri
     name
 }
 
-/// `spawn backup bundle`: the mission sources and the transcript archive, a
-/// full bundle or an increment of its base.
-#[allow(clippy::too_many_lines)]
-fn bundle(flags: &Flags) -> Result<i32, String> {
-    let started = Instant::now();
-    let settings = match Settings::from_env(flags) {
-        Ok(settings) => settings,
-        Err(error) => {
-            eprintln!("spawn backup bundle: {error}");
-            record_refusal("bundle", &error);
-            return Ok(config_exit_code(&error));
-        }
-    };
-    let seal = match settings.seal.clone() {
-        Ok(seal) => seal,
-        Err(reason) => {
-            eprintln!("spawn backup bundle: {reason}");
-            record_refusal("bundle", &reason);
-            return Ok(config_exit_code(&reason));
-        }
-    };
-    let _lock = Lock::acquire(&settings.root)?;
-    let store = open_store()?;
-    let now_ms = store.now_ms().map_err(|error| error.to_string())?;
-    let now = Stamp::at(now_ms);
-    let earlier = sealed_alike(
-        bundle_records(&store, &settings.prefix, now_ms)?,
-        &seal.name,
-    );
-    let base = earlier.last();
-    let stamps = bundle_stamps(&earlier);
-    let full = full_bundle(now, &stamps, now_ms);
-    let sources = store
-        .mission_sources()
-        .map_err(|error| error.to_string())?
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let archive = settings.root.join(".transcripts");
-    let window = window_files(&archive, now_ms, settings.transcript_days)?;
-    // With the notes folder (objective 216) the scratch (its staged files,
-    // the tar and its compressed, encrypted and decrypted-back copies) is on
-    // the workspace's disk beside the lock, never in TMPDIR, which may be
-    // memory; a scratch a killed run left there goes first (the lock says no
-    // other run is using one). Unset, it stays where it was.
-    let sync_dir = env_value("SPAWN_BACKUP_SYNC_DIR").filter(|dir| !dir.trim().is_empty());
-    let scratch = if sync_dir.is_some() {
-        sweep_bundle_scratch(&settings.root);
-        Scratch::new_in(&settings.root, BUNDLE_SCRATCH)?
-    } else {
-        Scratch::new("backup-bundle")?
-    };
-    let staging = scratch.join("stage");
-    fs::create_dir_all(staging.join("repos"))
-        .map_err(|error| format!("{}: {error}", staging.display()))?;
-    fs::create_dir_all(staging.join("transcripts"))
-        .map_err(|error| format!("{}: {error}", staging.display()))?;
+struct StagedTranscripts {
+    entries: Vec<Value>,
+    bytes: u64,
+    sizes: serde_json::Map<String, Value>,
+    hashes: serde_json::Map<String, Value>,
+}
 
-    let mut transcript_entries: Vec<Value> = Vec::new();
-    let mut transp_bytes = 0u64;
-    let mut sizes = serde_json::Map::new();
-    // Each file's sha256 as bundled (objective 149): of its first `size`
-    // bytes, unchanged files too, so the newest record alone names every
-    // file a restore must give back, and a restore drill judges it.
-    let mut hashes = serde_json::Map::new();
-    for (path, size) in &window {
-        sizes.insert(path.clone(), json!(size));
-        hashes.insert(
+fn stage_transcripts(
+    archive: &Path,
+    staging: &Path,
+    window: &[(String, u64)],
+    full: bool,
+    base: Option<&BundleRecord>,
+) -> Result<StagedTranscripts, String> {
+    let mut out = StagedTranscripts {
+        entries: Vec::new(),
+        bytes: 0,
+        sizes: serde_json::Map::new(),
+        hashes: serde_json::Map::new(),
+    };
+    for (path, size) in window {
+        out.sizes.insert(path.clone(), json!(size));
+        out.hashes.insert(
             path.clone(),
             json!(restore_drill::sha256_prefix(&archive.join(path), *size)?),
         );
         let base_size = base
-            .and_then(|base| base.record["transcripts"]["sizes"].get(path))
+            .and_then(|b| b.record["transcripts"]["sizes"].get(path))
             .and_then(Value::as_u64);
         let offset = if full {
             0
@@ -2404,59 +1945,59 @@ fn bundle(flags: &Flags) -> Result<i32, String> {
         }
         let target = staging.join("transcripts").join(path);
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         append_slice(&archive.join(path), &target, offset, *size)?;
-        transcript_entries.push(json!({
-            "path": path, "offset": offset, "bytes": size - offset, "size": size,
-        }));
-        transp_bytes = transp_bytes.saturating_add(size - offset);
+        out.entries
+            .push(json!({"path": path, "offset": offset, "bytes": size - offset, "size": size}));
+        out.bytes = out.bytes.saturating_add(size - offset);
     }
+    Ok(out)
+}
 
-    let mut repos_record: Vec<Value> = Vec::new();
-    let mut repos_manifest: Vec<Value> = Vec::new();
-    let mut missing: Vec<String> = Vec::new();
+type StagedRepos = (Vec<Value>, Vec<Value>, Vec<String>);
+
+fn stage_repos(
+    store: &PostgresStore,
+    settings: &Settings,
+    scratch: &Scratch,
+    staging: &Path,
+    sources: &[Value],
+    full: bool,
+    base: Option<&BundleRecord>,
+) -> Result<StagedRepos, String> {
+    let (mut repos_record, mut repos_manifest, mut missing) = (Vec::new(), Vec::new(), Vec::new());
     let mut taken = BTreeSet::new();
+    let base_repos = base
+        .and_then(|b| b.record["repos"].as_array().cloned())
+        .unwrap_or_default();
+
     for (index, source) in sources.iter().enumerate() {
         let Some(source) = source.as_str() else {
             continue;
         };
-        let prepared = recoverable::prepare_source_for_bundle(&store, &settings.root, source)?;
+        let prepared = recoverable::prepare_source_for_bundle(store, &settings.root, source)?;
         let git_dir = prepared.git_dir();
         let heads = match heads_of(git_dir) {
-            Ok(heads) => heads,
-            Err(error) => {
+            Ok(h) => h,
+            Err(e) => {
                 if prepared.is_d6() {
-                    return Err(format!("read exported D6 refs for {source}: {error}"));
+                    return Err(format!("read exported D6 refs for {source}: {e}"));
                 }
                 missing.push(source.to_string());
                 continue;
             }
         };
-        // A source with no branches and no tags has nothing of the mission in
-        // the archive, and `git bundle create` refuses to make an empty one:
-        // the record says so by name (`empty`) and the manifest names no file,
-        // so nothing is left to a git error, and a restore of it makes an
-        // empty repository.
         if heads.is_empty() {
-            repos_record.push(json!({
-                "source": source, "file": Value::Null, "heads": {}, "refs": 0, "bytes": 0,
-                "unchanged": false, "empty": true,
-            }));
-            repos_manifest.push(json!({
-                "source": source, "file": Value::Null, "heads": {},
-                "unchanged": false, "empty": true,
-            }));
+            repos_record.push(json!({"source": source, "file": Value::Null, "heads": {}, "refs": 0, "bytes": 0, "unchanged": false, "empty": true}));
+            repos_manifest.push(json!({"source": source, "file": Value::Null, "heads": {}, "unchanged": false, "empty": true}));
             continue;
         }
         let refs = heads.len();
-        let base_repos = base
-            .and_then(|base| base.record["repos"].as_array().cloned())
-            .unwrap_or_default();
         let base_heads = base_repos
             .iter()
-            .find(|repo| repo["source"].as_str() == Some(source))
-            .and_then(|repo| repo["heads"].as_object().cloned())
+            .find(|r| r["source"].as_str() == Some(source))
+            .and_then(|r| r["heads"].as_object().cloned())
             .unwrap_or_default();
         let not: Vec<String> = if full {
             Vec::new()
@@ -2464,355 +2005,319 @@ fn bundle(flags: &Flags) -> Result<i32, String> {
             base_heads
                 .values()
                 .filter_map(Value::as_str)
-                .filter(|commit| holds(git_dir, commit))
+                .filter(|c| holds(git_dir, c))
                 .map(str::to_string)
                 .collect()
         };
-        // What changed against the base, by ref name: `added` (a ref the
-        // base did not have), `moved` (one both have at different commits)
-        // and `removed` (one the base had). An increment's record says it, so
-        // a reader need not diff two records to see what the day did; its
-        // `bundled` list says which of them the archive actually holds.
-        let delta = json!({
-            "added": heads
-                .keys()
-                .filter(|name| !base_heads.contains_key(name.as_str()))
-                .cloned()
-                .collect::<Vec<String>>(),
-            "moved": heads
-                .iter()
-                .filter(|(name, commit)| {
-                    base_heads
-                        .get(name.as_str())
-                        .and_then(Value::as_str)
-                        .is_some_and(|held| held != commit.as_str())
-                })
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<String>>(),
-            "removed": base_heads
-                .keys()
-                .filter(|name| !heads.contains_key(name.as_str()))
-                .cloned()
-                .collect::<Vec<String>>(),
-        });
         let unchanged = !full
             && base.is_some()
             && base_heads.len() == heads.len()
-            && heads.iter().all(|(name, commit)| {
-                base_heads.get(name).and_then(Value::as_str) == Some(commit.as_str())
-            });
+            && heads
+                .iter()
+                .all(|(n, c)| base_heads.get(n).and_then(Value::as_str) == Some(c.as_str()));
         if unchanged {
-            repos_record.push(json!({
-                "source": source, "file": Value::Null, "heads": heads, "refs": refs,
-                "bytes": 0, "unchanged": true,
-            }));
-            repos_manifest.push(json!({
-                "source": source, "file": Value::Null, "heads": heads, "unchanged": true,
-            }));
+            repos_record.push(json!({"source": source, "file": Value::Null, "heads": heads, "refs": refs, "bytes": 0, "unchanged": true}));
+            repos_manifest.push(
+                json!({"source": source, "file": Value::Null, "heads": heads, "unchanged": true}),
+            );
             continue;
         }
-        // An increment whose refs all point into the base — a tag added at a
-        // commit the base already holds, a branch removed — would write no
-        // bytes, and `git bundle create` refuses to make an empty one. The
-        // run says it by name instead: the entry names the refs that changed
-        // (the delta) and no file, so a reader can tell "the source moved in
-        // a way that needs no bytes" from "the bundle failed".
+        let delta = repo_delta(&heads, &base_heads);
         if !full && !bundle_would_write(git_dir, &not)? {
-            repos_record.push(json!({
-                "source": source, "file": Value::Null, "heads": heads, "refs": refs,
-                "bytes": 0, "unchanged": false, "delta": delta, "bundled": [],
-            }));
-            repos_manifest.push(json!({
-                "source": source, "file": Value::Null, "heads": heads, "unchanged": false,
-                "delta": delta, "bundled": [],
-            }));
+            repos_record.push(json!({"source": source, "file": Value::Null, "heads": heads, "refs": refs, "bytes": 0, "unchanged": false, "delta": delta, "bundled": []}));
+            repos_manifest.push(json!({"source": source, "file": Value::Null, "heads": heads, "unchanged": false, "delta": delta, "bundled": []}));
             continue;
         }
         let name = source_name(source, &mut taken, index);
         let file = scratch.join(format!("{name}.bundle"));
         git_bundle(git_dir, &file, &not)?;
-        // What the bundle actually holds. An increment says it by name:
-        // `--not` leaves out a ref whose tip the base has, so the manifest's
-        // `heads` is not the same as its ref list, and the drill compares the
-        // bundle with this rather than inferring it from the base.
         let bundled: Vec<Value> = if full {
             Vec::new()
         } else {
             bundle_refs(&file)?
                 .into_iter()
-                .map(|(commit, name)| json!({"commit": commit, "ref": name}))
+                .map(|(commit, r)| json!({"commit": commit, "ref": r}))
                 .collect()
         };
-        let bytes = fs::metadata(&file)
-            .map_err(|error| format!("{}: {error}", file.display()))?
-            .len();
-        let relative = format!("repos/{name}.bundle");
-        fs::copy(&file, staging.join(&relative))
-            .map_err(|error| format!("{}: {error}", file.display()))?;
-        // A full bundle holds every head, so its entry needs no `bundled`;
-        // an increment's holds a subset and says which.
-        if full {
-            repos_record.push(json!({
-                "source": source, "file": relative, "heads": heads, "refs": refs,
-                "bytes": bytes, "unchanged": false,
-            }));
-            repos_manifest.push(json!({
-                "source": source, "file": relative, "heads": heads, "unchanged": false,
-            }));
-        } else {
-            repos_record.push(json!({
-                "source": source, "file": relative, "heads": heads, "refs": refs,
-                "bytes": bytes, "unchanged": false, "delta": delta, "bundled": bundled,
-            }));
-            repos_manifest.push(json!({
-                "source": source, "file": relative, "heads": heads, "unchanged": false,
-                "delta": delta, "bundled": bundled,
-            }));
+        let bytes = file_len(&file)?;
+        let rel = format!("repos/{name}.bundle");
+        fs::copy(&file, staging.join(&rel)).map_err(|e| format!("{}: {e}", file.display()))?;
+        let mut rec = json!({"source": source, "file": rel, "heads": heads, "refs": refs, "bytes": bytes, "unchanged": false});
+        let mut man = json!({"source": source, "file": rel, "heads": heads, "unchanged": false});
+        if !full {
+            rec["delta"] = delta.clone();
+            rec["bundled"] = json!(bundled);
+            man["delta"] = delta;
+            man["bundled"] = json!(bundled);
         }
+        repos_record.push(rec);
+        repos_manifest.push(man);
     }
+    Ok((repos_record, repos_manifest, missing))
+}
 
-    let sync = sync_dir.as_deref().map(|dir| {
-        let scan = env_value("SPAWN_BACKUP_SYNC_SCAN")
-            .filter(|tool| !tool.trim().is_empty())
-            .unwrap_or_else(|| sync_dir::DEFAULT_SCAN.to_string());
-        sync_dir::take(&sync_dir::Run {
-            dir: Path::new(dir),
-            stage: &staging,
-            full,
-            base: base.map(|base| &base.record),
-            root: &settings.root,
-            scan: &scan,
-        })
-    });
-    let mut manifest = json!({
-        "kind": if full { "full" } else { "incremental" },
-        "base_event_id": base.map(|base| base.event_id),
-        "transcripts": transcript_entries,
-        "repos": repos_manifest,
-        "created_at_ms": now_ms,
-    });
-    if let Some(sync) = &sync {
-        manifest["sync"] = sync.manifest.clone();
-    }
+fn repo_delta(
+    heads: &BTreeMap<String, String>,
+    base_heads: &serde_json::Map<String, Value>,
+) -> Value {
+    json!({
+        "added": heads.keys().filter(|n| !base_heads.contains_key(n.as_str())).cloned().collect::<Vec<_>>(),
+        "moved": heads.iter().filter(|(n, c)| base_heads.get(n.as_str()).and_then(Value::as_str).is_some_and(|h| h != c.as_str())).map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        "removed": base_heads.keys().filter(|n| !heads.contains_key(n.as_str())).cloned().collect::<Vec<_>>(),
+    })
+}
+
+fn pack_and_encrypt_bundle(
+    scratch: &Scratch,
+    staging: &Path,
+    manifest: &Value,
+    seal: &Key,
+) -> Result<(PathBuf, &'static str, u64, String, u64), String> {
     fs::write(
         staging.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?,
+        serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?,
     )
-    .map_err(|error| format!("manifest.json: {error}"))?;
+    .map_err(|e| format!("manifest.json: {e}"))?;
     let tar = scratch.join("bundle.tar");
-    let (ok, _stdout, stderr) = output(
-        {
-            let mut command = Command::new("tar");
-            command
-                .arg("-C")
-                .arg(&staging)
-                .arg("-cf")
-                .arg(&tar)
-                .arg(".");
-            command
-        },
-        "tar",
-    )?;
-    if !ok {
-        return Err(format!("tar: {}", stderr.trim()));
-    }
-    // A tar of transcripts is mostly text: zstd (fast, and what the drill's
-    // other copies use) or gzip when there is no zstd; plain when neither.
-    // The stored key names what it holds, and a restore sniffs the magic
-    // anyway (objective 031's contract: plain, gzip or zstd).
-    let (archive, extension) = compress_bundle(&scratch.join(""), &tar)?;
-    let bytes = fs::metadata(&archive)
-        .map_err(|error| format!("{}: {error}", archive.display()))?
-        .len();
-    let sha256 = sha256_file(&archive)?;
+    let mut tar_cmd = Command::new("tar");
+    tar_cmd.arg("-C").arg(staging).arg("-cf").arg(&tar).arg(".");
+    run_ok(tar_cmd, "tar", "tar")?;
+    let (compressed, extension) = compress_bundle(&scratch.join(""), &tar)?;
+    let bytes = file_len(&compressed)?;
+    let sha256 = sha256_file(&compressed)?;
     let encrypted = scratch.join("bundle.gpg");
-    encrypt_with(&seal, &archive, &encrypted)?;
-    let stored_bytes = fs::metadata(&encrypted)
-        .map_err(|error| format!("{}: {error}", encrypted.display()))?
-        .len();
-    let back = scratch.join("bundle.back");
-    decrypt_with(&seal, &encrypted, &back)?;
-    if sha256_file(&back)? != sha256 {
-        return Err("the encrypted bundle does not decrypt to the archive".to_string());
-    }
+    let stored_bytes = encrypt_and_verify(
+        seal,
+        &compressed,
+        &encrypted,
+        &scratch.join("bundle.back"),
+        &sha256,
+        "the encrypted bundle does not decrypt to the archive",
+    )?;
+    Ok((encrypted, extension, bytes, sha256, stored_bytes))
+}
 
-    let held = list_bucket(&settings)?.0;
-    let tier = if full { "full" } else { "incr" };
+fn finish_bundle_output(
+    settings: &Settings,
+    sync: Option<&sync_dir::Part>,
+    keys: &[String],
+    (held, written): (u64, u64),
+    (kind, bytes): (&str, u64),
+    transcripts: &StagedTranscripts,
+) {
+    if let Some(local) = sync.and_then(|s| s.local.as_deref())
+        && !keys.is_empty()
+        && let Err(e) = sync_dir::write_local(&settings.root, local)
+    {
+        eprintln!("spawn backup bundle: the notes manifest's local copy: {e}");
+    }
+    if let Some(s) = sync {
+        match s.record["refused"].as_str() {
+            Some(r) => println!("spawn backup bundle: the notes folder was left out: {r}"),
+            None => println!(
+                "spawn backup bundle: the notes folder: {} files, {} taken ({} bytes)",
+                s.record["files"], s.record["taken"], s.record["taken_bytes"]
+            ),
+        }
+    }
+    let (_, stored_list) = print_alert_and_keys(settings, held, written, keys);
+    println!(
+        "spawn backup bundle: {kind} {bytes} bytes for {} transcript files ({} bytes), {stored_list} stored",
+        transcripts.entries.len(),
+        transcripts.bytes
+    );
+}
+
+fn upload_bundle(
+    settings: &Settings,
+    seal: &Key,
+    tier: &str,
+    now_ms: i64,
+    (encrypted, extension, sha256, stored_bytes): (&Path, &str, &str, u64),
+) -> Result<(u64, Vec<String>, Vec<Value>, u64), String> {
+    let held = list_bucket(settings)?.0;
     let key = settings.stored(&bundle_name(tier, now_ms, extension, &random_hex(4)?));
-    let mut keys: Vec<String> = Vec::new();
-    let mut skipped: Vec<Value> = Vec::new();
-    let mut written = 0u64;
+    let (mut keys, mut skipped, mut written) = (Vec::new(), Vec::new(), 0u64);
     if within_limit(held, written, stored_bytes, settings.limit_bytes) {
         put_object_with(
-            &settings,
+            settings,
             &key,
-            &encrypted,
-            &sha256,
+            encrypted,
+            sha256,
             (0, &seal.name),
             &format!("max-time = \"{}\"\n", bundle_put_seconds(stored_bytes)),
         )?;
         written = written.saturating_add(stored_bytes);
         keys.push(key);
     } else {
-        skipped.push(skip(tier, held, written, stored_bytes, &settings));
+        skipped.push(skip(tier, held, written, stored_bytes, settings));
     }
+    Ok((held, keys, skipped, written))
+}
+
+fn bundle(flags: &Flags) -> Result<i32, String> {
+    let started = Instant::now();
+    let (settings, seal) = match load_sealing_settings(flags, "bundle") {
+        Ok(pair) => pair,
+        Err(code) => return Ok(code),
+    };
+    let _lock = Lock::acquire(&settings.root)?;
+    let store = open_store()?;
+    let now_ms = store.now_ms().map_err(|e| e.to_string())?;
+    let earlier = sealed_alike(
+        bundle_records(&store, &settings.prefix, now_ms)?,
+        &seal.name,
+    );
+    let base = earlier.last();
+    let full = full_bundle(Stamp::at(now_ms), &bundle_stamps(&earlier), now_ms);
+    let sources = store
+        .mission_sources()
+        .map_err(|e| e.to_string())?
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let archive = settings.root.join(".transcripts");
+    let window = window_files(&archive, now_ms, settings.transcript_days)?;
+    let sync_dir = env_value("SPAWN_BACKUP_SYNC_DIR").filter(|d| !d.trim().is_empty());
+    let scratch = if sync_dir.is_some() {
+        sweep_bundle_scratch(&settings.root);
+        Scratch::new_in(&settings.root, BUNDLE_SCRATCH)?
+    } else {
+        Scratch::new("backup-bundle")?
+    };
+    let staging = scratch.join("stage");
+    for sub in ["repos", "transcripts"] {
+        fs::create_dir_all(staging.join(sub)).map_err(|e| path_err(&staging, e))?;
+    }
+    let transcripts = stage_transcripts(&archive, &staging, &window, full, base)?;
+    let (repos_record, repos_manifest, missing) =
+        stage_repos(&store, &settings, &scratch, &staging, &sources, full, base)?;
+    let sync = sync_dir.as_deref().map(|dir| {
+        let scan = env_value("SPAWN_BACKUP_SYNC_SCAN")
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| sync_dir::DEFAULT_SCAN.to_string());
+        sync_dir::take(&sync_dir::Run {
+            dir: Path::new(dir),
+            stage: &staging,
+            full,
+            base: base.map(|b| &b.record),
+            root: &settings.root,
+            scan: &scan,
+        })
+    });
+    let (kind, tier) = if full {
+        ("full", "full")
+    } else {
+        ("incremental", "incr")
+    };
+    let mut manifest = json!({
+        "kind": kind, "base_event_id": base.map(|b| b.event_id),
+        "transcripts": transcripts.entries, "repos": repos_manifest, "created_at_ms": now_ms,
+    });
+    if let Some(s) = &sync {
+        manifest["sync"] = s.manifest.clone();
+    }
+    let (encrypted, ext, bytes, sha256, stored_bytes) =
+        pack_and_encrypt_bundle(&scratch, &staging, &manifest, &seal)?;
+    let (held, keys, skipped, written) = upload_bundle(
+        &settings,
+        &seal,
+        tier,
+        now_ms,
+        (&encrypted, ext, &sha256, stored_bytes),
+    )?;
     let over_alert = held.saturating_add(written) > settings.alert_bytes;
     let mut record = json!({
-        "type": "backup.bundled",
-        "sealed_with": seal.name,
-        "kind": if full { "full" } else { "incremental" },
-        "base_event_id": base.map(|base| base.event_id),
-        "keys": keys,
-        "tiers": [tier],
-        "skipped": skipped,
-        "sha256": sha256,
-        "bytes": bytes,
-        "stored_bytes": stored_bytes,
-        "repos": repos_record,
-        "missing": missing,
-        "transcripts": {
-            "files": transcript_entries.len(),
-            "bytes": transp_bytes,
-            "sizes": sizes,
-            "sha256": hashes,
-        },
-        "held_bytes": held,
-        "written_bytes": written,
-        "alert_bytes": settings.alert_bytes,
-        "limit_bytes": settings.limit_bytes,
-        "over_alert": over_alert,
-        "duration_ms": i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        "type": "backup.bundled", "sealed_with": seal.name, "kind": kind,
+        "base_event_id": base.map(|b| b.event_id), "keys": keys, "tiers": [tier],
+        "skipped": skipped, "sha256": sha256, "bytes": bytes, "stored_bytes": stored_bytes,
+        "repos": repos_record, "missing": missing,
+        "transcripts": { "files": transcripts.entries.len(), "bytes": transcripts.bytes, "sizes": transcripts.sizes, "sha256": transcripts.hashes },
+        "held_bytes": held, "written_bytes": written, "alert_bytes": settings.alert_bytes,
+        "limit_bytes": settings.limit_bytes, "over_alert": over_alert, "duration_ms": elapsed_ms(started),
     });
-    if let Some(sync) = &sync {
-        record["sync"] = sync.record.clone();
+    if let Some(s) = &sync {
+        record["sync"] = s.record.clone();
     }
     store
         .backup_record(&record)
-        .map_err(|error| format!("backup.bundled: {error}"))?;
-    // The next increment's base: the manifest of a stored bundle that holds
-    // the notes folder, vouched for by this record's manifest_sha256.
-    if let Some(local) = sync.as_ref().and_then(|sync| sync.local.as_deref())
-        && !keys.is_empty()
-        && let Err(error) = sync_dir::write_local(&settings.root, local)
-    {
-        eprintln!("spawn backup bundle: the notes manifest's local copy: {error}");
-    }
-    if let Some(sync) = &sync {
-        match sync.record["refused"].as_str() {
-            Some(reason) => {
-                println!("spawn backup bundle: the notes folder was left out: {reason}");
-            }
-            None => println!(
-                "spawn backup bundle: the notes folder: {} files, {} taken ({} bytes)",
-                sync.record["files"], sync.record["taken"], sync.record["taken_bytes"]
-            ),
-        }
-    }
-    if over_alert {
-        println!(
-            "R2 holds {} bytes, over the alert at {}",
-            held.saturating_add(written),
-            settings.alert_bytes
-        );
-    }
-    println!(
-        "spawn backup bundle: {} {} bytes for {} transcript files ({} bytes), {} stored",
-        if full { "full" } else { "incremental" },
-        bytes,
-        transcript_entries.len(),
-        transp_bytes,
-        if keys.is_empty() {
-            "nothing".to_string()
-        } else {
-            keys.join(", ")
-        }
+        .map_err(|e| format!("backup.bundled: {e}"))?;
+    finish_bundle_output(
+        &settings,
+        sync.as_ref(),
+        &keys,
+        (held, written),
+        (kind, bytes),
+        &transcripts,
     );
     Ok(0)
 }
 
-/// Copy `size - offset` bytes from `offset` of `source` to `target`.
 fn append_slice(source: &Path, target: &Path, offset: u64, size: u64) -> Result<(), String> {
-    let mut file = File::open(source).map_err(|error| format!("{}: {error}", source.display()))?;
-    let mut out = File::create(target).map_err(|error| format!("{}: {error}", target.display()))?;
+    let mut file = File::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
+    let mut out = File::create(target).map_err(|e| format!("{}: {e}", target.display()))?;
     if offset > 0 {
         use std::io::{Seek, SeekFrom};
         file.seek(SeekFrom::Start(offset))
-            .map_err(|error| format!("{}: {error}", source.display()))?;
+            .map_err(|e| format!("{}: {e}", source.display()))?;
     }
     let mut left = size.saturating_sub(offset);
-    let mut buffer = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     while left > 0 {
-        let want = usize::try_from(left.min(buffer.len() as u64)).unwrap_or(buffer.len());
-        let read = file
-            .read(&mut buffer[..want])
-            .map_err(|error| format!("{}: {error}", source.display()))?;
-        if read == 0 {
+        let want = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
+        let n = file
+            .read(&mut buf[..want])
+            .map_err(|e| format!("{}: {e}", source.display()))?;
+        if n == 0 {
             break;
         }
-        out.write_all(&buffer[..read])
-            .map_err(|error| format!("{}: {error}", target.display()))?;
-        left -= read as u64;
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("{}: {e}", target.display()))?;
+        left -= n as u64;
     }
     Ok(())
 }
 
-/// A git bundle of `source`'s branches and tags, but not `not`'s commits:
-/// exactly the refs `heads_of` puts in the record, so the record describes
-/// everything the archive holds (and nothing else, which `verify` refuses).
-/// `--all` would also carry refs/remotes/* (live `supply-pa.git` has
-/// `refs/remotes/github/main` from the mirror clone it was seeded as) and any
-/// `refs/spawn-owner/*` request: neither is the mission's history, and a
-/// record that names neither could not describe a bundle that holds them.
+fn append_not_args(cmd: &mut Command, not: &[String]) {
+    if !not.is_empty() {
+        cmd.arg("--not");
+        cmd.args(not);
+    }
+}
+
 fn git_bundle(source: &str, file: &Path, not: &[String]) -> Result<(), String> {
-    let mut command = crate::sources::controller_git();
-    command
-        .args(["-C", source, "bundle", "create"])
+    let mut cmd = crate::sources::controller_git();
+    cmd.args(["-C", source, "bundle", "create"])
         .arg(file)
         .args(["--branches", "--tags"]);
-    if !not.is_empty() {
-        command.arg("--not");
-        for commit in not {
-            command.arg(commit);
-        }
-    }
-    let (ok, _stdout, stderr) = output(command, "git bundle create")?;
-    if !ok {
-        return Err(format!("git bundle create {source}: {}", stderr.trim()));
-    }
+    append_not_args(&mut cmd, not);
+    run_ok(
+        cmd,
+        "git bundle create",
+        &format!("git bundle create {source}"),
+    )?;
     Ok(())
 }
 
-/// The refs a bundle file lists, `(commit, ref)` and no `HEAD`: what an
-/// increment's manifest records as `bundled`, so the archive says which refs
-/// it holds instead of a reader inferring them from the base.
 fn bundle_refs(file: &Path) -> Result<Vec<(String, String)>, String> {
-    let mut command = crate::sources::controller_git();
-    command.args(["bundle", "list-heads"]).arg(file);
-    let (ok, stdout, stderr) = output(command, "git bundle list-heads")?;
-    if !ok {
-        return Err(format!(
-            "git bundle list-heads {}: {}",
-            file.display(),
-            stderr.trim()
-        ));
-    }
+    let mut cmd = crate::sources::controller_git();
+    cmd.args(["bundle", "list-heads"]).arg(file);
+    let stdout = run_ok(
+        cmd,
+        "git bundle list-heads",
+        &format!("git bundle list-heads {}", file.display()),
+    )?;
     Ok(stdout
         .lines()
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(_, name)| *name != "HEAD")
-        .map(|(commit, name)| (commit.to_string(), name.to_string()))
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(_, n)| *n != "HEAD")
+        .map(|(c, n)| (c.to_string(), n.to_string()))
         .collect())
 }
 
-/// Whether a bundle of `source`'s branches and tags, but not `not`'s, would
-/// carry anything at all: when it would not (every ref points into the base)
-/// `git bundle create` refuses to make an empty bundle, and an increment says
-/// so by name before it asks (`bundle`). The object listing, not a commit
-/// count: an annotated tag at a commit the base already holds is an object
-/// outside it, and a bundle of just that tag is not empty.
 fn bundle_would_write(source: &str, not: &[String]) -> Result<bool, String> {
-    let mut command = crate::sources::controller_git();
-    command.args([
+    let mut cmd = crate::sources::controller_git();
+    cmd.args([
         "-C",
         source,
         "rev-list",
@@ -2821,23 +2326,15 @@ fn bundle_would_write(source: &str, not: &[String]) -> Result<bool, String> {
         "--branches",
         "--tags",
     ]);
-    if !not.is_empty() {
-        command.arg("--not");
-        for commit in not {
-            command.arg(commit);
-        }
-    }
-    let (ok, stdout, stderr) = output(command, "git rev-list --objects")?;
-    if !ok {
-        return Err(format!(
-            "git rev-list --objects {source}: {}",
-            stderr.trim()
-        ));
-    }
+    append_not_args(&mut cmd, not);
+    let stdout = run_ok(
+        cmd,
+        "git rev-list --objects",
+        &format!("git rev-list --objects {source}"),
+    )?;
     Ok(stdout.lines().next().is_some())
 }
 
-/// What the drill restored and where, for its record.
 #[derive(Debug, Default, Clone)]
 struct Drilled {
     database: Option<String>,
@@ -2845,51 +2342,34 @@ struct Drilled {
     max_event_id: Option<i64>,
 }
 
-/// `spawn backup verify`: the newest good dump restored into a database of
-/// its own and compared with its record, then the newest bundle opened and
-/// compared with its own.
-#[allow(clippy::too_many_lines)]
 fn verify(flags: &Flags) -> Result<i32, String> {
     let started = Instant::now();
     let settings = match Settings::from_env(flags) {
-        Ok(settings) => settings,
-        Err(error) => {
-            eprintln!("spawn backup verify: {error}");
-            record_verified(
-                None,
-                false,
-                &error,
-                &json!({}),
-                &Drilled::default(),
-                started,
-            );
-            return Ok(config_exit_code(&error));
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("spawn backup verify: {e}");
+            record_verified(None, false, &e, &json!({}), &Drilled::default(), started);
+            return Ok(config_exit_code(&e));
         }
     };
     let _lock = Lock::acquire(&settings.root)?;
     let store = open_store()?;
     let Some(drill_url) = settings.drill_url.clone() else {
-        let reason =
-            "SPAWN_BACKUP_DRILL_DATABASE_URL is not set: the drill has no server to restore into";
         record_verified(
             Some(&store),
             false,
-            reason,
+            "SPAWN_BACKUP_DRILL_DATABASE_URL is not set: the drill has no server to restore into",
             &json!({}),
             &Drilled::default(),
             started,
         );
         return Ok(2);
     };
-    let now_ms = store.now_ms().map_err(|error| error.to_string())?;
+    let now_ms = store.now_ms().map_err(|e| e.to_string())?;
     let dumps = dump_records(&store, &settings.prefix, now_ms)?;
-    let latest = dumps.iter().rev().find(|entry| {
-        entry.record["suspect"].is_null()
-            && entry.record["keys"]
-                .as_array()
-                .is_some_and(|keys| !keys.is_empty())
-    });
-    let Some(latest) = latest else {
+    let Some(latest) = dumps.iter().rev().find(|e| {
+        e.record["suspect"].is_null() && e.record["keys"].as_array().is_some_and(|k| !k.is_empty())
+    }) else {
         record_verified(
             Some(&store),
             false,
@@ -2904,176 +2384,158 @@ fn verify(flags: &Flags) -> Result<i32, String> {
         .as_str()
         .unwrap_or_default()
         .to_string();
-    let expected_sha = latest.record["sha256"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let expected = json!({
-        "events": latest.record["events"],
-        "max_event_id": latest.record["max_event_id"],
-    });
-    let naming = json!({
-        "key": key,
-        "sha256": expected_sha,
-        "dumped_event_id": latest.event_id,
-        "expected": expected,
-    });
-    // Read with the key its record names (objective 114).
     let sealed_with = record_key("backup.dumped", latest.event_id, &latest.record);
-    let outcome = match &sealed_with {
-        Ok(name) => restore_and_compare(&settings, &drill_url, latest, name),
-        Err(reason) => Err(RestoreError {
-            reason: reason.clone(),
-            drilled: Drilled::default(),
-        }),
+    let (mut ok, mut reason, drilled) = match &sealed_with {
+        Ok(name) => match restore_and_compare(&settings, &drill_url, latest, name) {
+            Ok(d) => (true, String::new(), d),
+            Err(RestoreError { reason, drilled }) => (false, reason, drilled),
+        },
+        Err(reason) => (false, reason.clone(), Drilled::default()),
     };
-    let (mut ok, mut reason, drilled) = match outcome {
-        Ok(drilled) => (true, String::new(), drilled),
-        Err(RestoreError { reason, drilled }) => (false, reason, drilled),
-    };
-    let mut record = naming;
+    let mut record = json!({
+        "key": key,
+        "sha256": latest.record["sha256"].as_str().unwrap_or_default(),
+        "dumped_event_id": latest.event_id,
+        "expected": {"events": latest.record["events"], "max_event_id": latest.record["max_event_id"]},
+        "events": drilled.events,
+        "max_event_id": drilled.max_event_id,
+        "server": parse_pg_url(&drill_url).map(|u| u.server()).unwrap_or_default(),
+    });
     if let Ok(name) = &sealed_with {
         record["sealed_with"] = json!(name);
     }
-    record["events"] = json!(drilled.events);
-    record["max_event_id"] = json!(drilled.max_event_id);
-    record["server"] = json!(
-        parse_pg_url(&drill_url)
-            .map(|url| url.server())
-            .unwrap_or_default()
-    );
-    // The dump proves the database restores. The bundle — the sources and the
-    // transcripts — is the other half of what leaves the host, and the newest
-    // one is opened the same way: fetched, decrypted, decompressed by its
-    // magic, unpacked, its manifest and every repo's bundle opened, every
-    // transcript file it names counted. Checked only when the dump restored:
-    // a failed drill is already the day's verdict, and the reason names it.
     if ok {
         match verify_bundle(&settings, &store, now_ms) {
             Ok(check) => record["bundle"] = check,
-            Err(error) => {
-                // A failed check says so itself: a reader that greps `.bundle.checked` alone must not
-                // read this as a pass (the record's top-level ok is false too).
-                record["bundle"] = json!({"checked": true, "ok": false, "reason": error.clone()});
+            Err(e) => {
+                record["bundle"] = json!({"checked": true, "ok": false, "reason": e});
                 ok = false;
-                reason = error;
+                reason = e;
             }
         }
     }
-    let code = if ok {
-        record_verified(Some(&store), true, "", &record, &drilled, started);
-        0
-    } else {
-        record_verified(Some(&store), false, &reason, &record, &drilled, started);
-        1
-    };
+    record_verified(Some(&store), ok, &reason, &record, &drilled, started);
     if ok {
+        let bundle_msg = match record["bundle"]["checked"].as_bool() {
+            Some(true) => format!(
+                "the bundle {} opens ({} repos, {} transcript files)",
+                record["bundle"]["key"].as_str().unwrap_or_default(),
+                record["bundle"]["repos"].as_i64().unwrap_or_default(),
+                record["bundle"]["transcripts"]["files"]
+                    .as_i64()
+                    .unwrap_or_default()
+            ),
+            _ => "no bundle to open yet".to_string(),
+        };
         println!(
-            "spawn backup verify: {} restored to its record ({} events, max id {}) into {}; {}",
-            key,
+            "spawn backup verify: {key} restored to its record ({} events, max id {}) into {}; {bundle_msg}",
             record["events"],
             record["max_event_id"],
             drilled.database.as_deref().unwrap_or("a scratch database"),
-            match record["bundle"]["checked"].as_bool() {
-                Some(true) => format!(
-                    "the bundle {} opens ({} repos, {} transcript files)",
-                    record["bundle"]["key"].as_str().unwrap_or_default(),
-                    record["bundle"]["repos"].as_i64().unwrap_or_default(),
-                    record["bundle"]["transcripts"]["files"]
-                        .as_i64()
-                        .unwrap_or_default()
-                ),
-                _ => String::from("no bundle to open yet"),
-            }
         );
+        Ok(0)
     } else {
         eprintln!("spawn backup verify: {reason}");
+        Ok(1)
     }
-    Ok(code)
 }
 
-/// The bundle half of the drill: the newest `backup.bundled` record with a
-/// key, fetched, checked against its record's sha256, decrypted,
-/// decompressed by its magic and unpacked; its `manifest.json` compared with
-/// the record (kind, transcript file count and bytes), every transcript file
-/// it names found at its recorded size, and every repo's `git bundle`
-/// opened — its heads listed, and for a full bundle verified alone (an
-/// increment's prerequisites are the base's commits, which a drill does not
-/// fetch). A store with no bundle yet says so and passes: there is nothing
-/// to open.
-#[allow(clippy::too_many_lines)]
+fn fetch_and_decrypt_verified(
+    settings: &Settings,
+    key: &str,
+    expected_sha: &str,
+    sealed_with: &str,
+    kind_label: &str,
+    scratch: &Scratch,
+    out_raw: &Path,
+) -> Result<(), String> {
+    let Some((bytes, headers)) = get_object_bytes(settings, key)? else {
+        return Err(if kind_label == "bundle" {
+            format!("the bucket does not hold the bundle {key}")
+        } else {
+            format!("the bucket does not hold {key}")
+        });
+    };
+    if let Some(meta) = header_value(&headers, "x-amz-meta-sha256")
+        && meta != expected_sha
+    {
+        let subj = if kind_label == "bundle" {
+            "the bundle's"
+        } else {
+            "the object's"
+        };
+        return Err(format!(
+            "{subj} x-amz-meta-sha256 {meta} is not the record's {expected_sha}"
+        ));
+    }
+    same_key(sealed_with, &object_key(key, &headers)?)?;
+    let seal = reading_key(sealed_with, &format!("the {kind_label}"))?;
+    let encrypted = scratch.join(format!("{kind_label}.gpg"));
+    fs::write(&encrypted, &bytes).map_err(|e| format!("{}: {e}", encrypted.display()))?;
+    decrypt_with(&seal, &encrypted, out_raw).map_err(|e| {
+        if kind_label == "bundle" {
+            e
+        } else {
+            format!("the object does not decrypt: {e}")
+        }
+    })?;
+    let found = sha256_file(out_raw)?;
+    if found != expected_sha {
+        return Err(format!(
+            "the {kind_label}'s sha256 {found} is not the record's {expected_sha}"
+        ));
+    }
+    Ok(())
+}
+
 fn verify_bundle(settings: &Settings, store: &PostgresStore, now_ms: i64) -> Result<Value, String> {
     let earlier = bundle_records(store, &settings.prefix, now_ms)?;
-    let Some(latest) = earlier.iter().rev().find(|entry| {
-        entry.record["keys"]
-            .as_array()
-            .is_some_and(|keys| !keys.is_empty())
-    }) else {
+    let Some(latest) = earlier
+        .iter()
+        .rev()
+        .find(|e| e.record["keys"].as_array().is_some_and(|k| !k.is_empty()))
+    else {
         return Ok(json!({"checked": false, "reason": "no backup.bundled record with a key"}));
     };
     let key = latest.record["keys"][0].as_str().unwrap_or_default();
     let expected_sha = latest.record["sha256"].as_str().unwrap_or_default();
     let kind = latest.record["kind"].as_str().unwrap_or_default();
-    let Some((bytes, headers)) = get_object_bytes(settings, key)? else {
-        return Err(format!("the bucket does not hold the bundle {key}"));
-    };
-    if let Some(meta) = header_value(&headers, "x-amz-meta-sha256")
-        && meta != expected_sha
-    {
-        return Err(format!(
-            "the bundle's x-amz-meta-sha256 {meta} is not the record's {expected_sha}"
-        ));
-    }
-    // Read with the key its record names, which its object must say too.
     let sealed_with = record_key("backup.bundled", latest.event_id, &latest.record)?;
-    same_key(&sealed_with, &object_key(key, &headers)?)?;
-    let seal = reading_key(&sealed_with, "the bundle")?;
+
     let scratch = Scratch::new("verify-bundle")?;
-    let encrypted = scratch.join("bundle.gpg");
-    fs::write(&encrypted, &bytes).map_err(|error| format!("{}: {error}", encrypted.display()))?;
     let raw = scratch.join("bundle.raw");
-    decrypt_with(&seal, &encrypted, &raw)?;
-    let found = sha256_file(&raw)?;
-    if found != expected_sha {
-        return Err(format!(
-            "the bundle's sha256 {found} is not the record's {expected_sha}"
-        ));
-    }
+    fetch_and_decrypt_verified(
+        settings,
+        key,
+        expected_sha,
+        &sealed_with,
+        "bundle",
+        &scratch,
+        &raw,
+    )?;
     let (tar, compression) = decompress_bundle(&scratch.join(""), &raw)?;
     let unpacked = scratch.join("unpacked");
-    fs::create_dir_all(&unpacked).map_err(|error| format!("{}: {error}", unpacked.display()))?;
-    let (ok, _stdout, stderr) = output(
-        {
-            let mut command = Command::new("tar");
-            command.arg("-xf").arg(&tar).arg("-C").arg(&unpacked);
-            command
-        },
+    fs::create_dir_all(&unpacked).map_err(|e| format!("{}: {e}", unpacked.display()))?;
+    let mut tar_cmd = Command::new("tar");
+    tar_cmd.arg("-xf").arg(&tar).arg("-C").arg(&unpacked);
+    run_ok(
+        tar_cmd,
         "tar -xf",
+        &format!("the bundle {key} is no tar archive ({compression})"),
     )?;
-    if !ok {
-        return Err(format!(
-            "the bundle {key} is no tar archive ({compression}): {}",
-            stderr.trim()
-        ));
-    }
-    let manifest_path = unpacked.join("manifest.json");
-    let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).map_err(|error| {
-        format!("the bundle {key} holds no manifest.json ({compression}): {error}")
-    })?)
-    .map_err(|error| format!("the bundle's manifest.json: {error}"))?;
+    let manifest_bytes = fs::read(unpacked.join("manifest.json"))
+        .map_err(|e| format!("the bundle {key} holds no manifest.json ({compression}): {e}"))?;
+    let manifest: Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("the bundle's manifest.json: {e}"))?;
     let manifest_kind = manifest["kind"].as_str().unwrap_or_default();
     if manifest_kind != kind {
         return Err(format!(
             "the bundle's manifest says {manifest_kind:?}; its record says {kind:?}"
         ));
     }
-    let entries = manifest["transcripts"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let mut files = 0i64;
-    let mut held = 0u64;
-    for entry in &entries {
+
+    let (mut files, mut held) = (0i64, 0u64);
+    for entry in manifest["transcripts"].as_array().into_iter().flatten() {
         let path = entry["path"].as_str().unwrap_or_default();
         let want = entry["bytes"].as_u64().unwrap_or(0);
         let size = fs::metadata(unpacked.join("transcripts").join(path))
@@ -3094,178 +2556,151 @@ fn verify_bundle(settings: &Settings, store: &PostgresStore, now_ms: i64) -> Res
             "the bundle holds {files} transcript files ({held} bytes); its record says {want_files} ({want_bytes})"
         ));
     }
-    let mut repos = 0i64;
-    let mut alone: Vec<String> = Vec::new();
-    // A full bundle carries everything it needs: an empty repository verifies
-    // it. An increment's prerequisites are its base's commits, which the
-    // drill does not fetch, so only its heads are opened.
-    let empty = scratch.join("empty.git");
-    if kind == "full" {
-        let (ok, _stdout, stderr) = output(
-            {
-                let mut command = crate::sources::controller_git();
-                command.args(["init", "-q", "--bare"]).arg(&empty);
-                command
-            },
-            "git init --bare",
-        )?;
-        if !ok {
-            return Err(format!("git init --bare: {}", stderr.trim()));
-        }
-    }
-    for repo in manifest["repos"].as_array().cloned().unwrap_or_default() {
-        let Some(file) = repo["file"].as_str() else {
-            continue; // unchanged since the base: nothing of it is in this bundle
-        };
-        let source = repo["source"].as_str().unwrap_or_default();
-        let named: Vec<(String, String)> = repo["heads"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(name, commit)| {
-                (
-                    commit.as_str().unwrap_or_default().to_string(),
-                    name.clone(),
-                )
-            })
-            .collect();
-        let bundle = unpacked.join(file);
-        let (ok, stdout, stderr) = output(
-            {
-                let mut command = crate::sources::controller_git();
-                command.args(["bundle", "list-heads"]).arg(&bundle);
-                command
-            },
-            "git bundle list-heads",
-        )?;
-        if !ok {
-            return Err(format!(
-                "{source}'s bundle in {key} does not open: {}",
-                stderr.trim()
-            ));
-        }
-        // `git bundle list-heads` prints the full refname, as the manifest
-        // records it (`refs/heads/...`, `refs/tags/...`), and HEAD beside it.
-        let listed: BTreeSet<(String, String)> = stdout
-            .lines()
-            .filter_map(|line| line.split_once(' '))
-            .filter(|(_, name)| *name != "HEAD")
-            .map(|(commit, name)| (commit.to_string(), name.to_string()))
-            .collect();
-        let unknown: Vec<String> = listed
-            .iter()
-            .filter(|pair| !named.contains(*pair))
-            .map(|(commit, name)| format!("{name} at {commit}"))
-            .collect();
-        if !unknown.is_empty() {
-            return Err(format!(
-                "{source}'s bundle in {key} lists {} the manifest does not name",
-                unknown.join(", ")
-            ));
-        }
-        // A full bundle names every head. An increment's bundle lists only
-        // the refs whose tips the base does not hold (`--not` drops a ref
-        // that did not move, and one whose new commit the base already has),
-        // so its manifest says which refs it holds (`bundled`) and the bundle
-        // must list exactly those — not what a reader, or this drill, would
-        // infer from the base.
-        let mut required: Vec<(String, String)> = Vec::new();
-        if kind == "full" {
-            required.clone_from(&named);
-        } else {
-            required.extend(
-                repo["bundled"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|entry| {
-                        Some((
-                            entry["commit"].as_str()?.to_string(),
-                            entry["ref"].as_str()?.to_string(),
-                        ))
-                    }),
-            );
-            // `bundled` is a subset of `heads`: a ref the bundle holds is one
-            // the source has, at the same commit.
-            let inconsistent: Vec<String> = required
-                .iter()
-                .filter(|pair| !named.contains(*pair))
-                .map(|(commit, name)| format!("{name} at {commit}"))
-                .collect();
-            if !inconsistent.is_empty() {
-                return Err(format!(
-                    "{source}'s manifest records as bundled {} not among its heads",
-                    inconsistent.join(", ")
-                ));
-            }
-            if required.is_empty() {
-                return Err(format!(
-                    "{source}'s bundle in {key} is an increment that holds no ref"
-                ));
-            }
-        }
-        let missing: Vec<String> = required
-            .iter()
-            .filter(|pair| !listed.contains(*pair))
-            .map(|(commit, name)| format!("{name} at {commit}"))
-            .collect();
-        if !missing.is_empty() || (listed.is_empty() && kind != "full") {
-            return Err(format!(
-                "{source}'s bundle in {key} does not list {}",
-                if missing.is_empty() {
-                    String::from("any head (an empty bundle)")
-                } else {
-                    missing.join(", ")
-                }
-            ));
-        }
-        if kind == "full" {
-            let (ok, _stdout, stderr) = output(
-                {
-                    let mut command = crate::sources::controller_git();
-                    command
-                        .arg("--git-dir")
-                        .arg(&empty)
-                        .args(["bundle", "verify", "-q"])
-                        .arg(&bundle);
-                    command
-                },
-                "git bundle verify",
-            )?;
-            if !ok {
-                return Err(format!(
-                    "{source}'s full bundle in {key} does not verify alone: {}",
-                    stderr.trim()
-                ));
-            }
-            alone.push(source.to_string());
-        }
-        repos += 1;
-    }
+    let (repos, alone) = verify_bundle_repos(&scratch, &unpacked, &manifest, key, kind)?;
     Ok(json!({
-        "checked": true,
-        "ok": true,
-        "key": key,
-        "sealed_with": sealed_with,
-        "bundled_event_id": latest.event_id,
-        "kind": kind,
-        "sha256": expected_sha,
-        "compression": compression,
-        "repos": repos,
-        "verified_alone": alone,
+        "checked": true, "ok": true, "key": key, "sealed_with": sealed_with,
+        "bundled_event_id": latest.event_id, "kind": kind, "sha256": expected_sha,
+        "compression": compression, "repos": repos, "verified_alone": alone,
         "transcripts": {"files": files, "bytes": held},
     }))
 }
 
-/// A drill that failed, with what it had made when it did.
+fn fmt_ref_pairs(pairs: &[(String, String)]) -> String {
+    pairs
+        .iter()
+        .map(|(c, n)| format!("{n} at {c}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn verify_one_bundle_repo(
+    unpacked: &Path,
+    empty: &Path,
+    repo: &Value,
+    key: &str,
+    kind: &str,
+) -> Result<Option<String>, String> {
+    let Some(file) = repo["file"].as_str() else {
+        return Ok(None);
+    };
+    let source = repo["source"].as_str().unwrap_or_default();
+    let named: Vec<(String, String)> = repo["heads"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(n, c)| (c.as_str().unwrap_or_default().to_string(), n.clone()))
+        .collect();
+    let bundle_path = unpacked.join(file);
+    let listed: BTreeSet<(String, String)> = bundle_refs(&bundle_path)
+        .map_err(|e| {
+            let msg = e.split_once(": ").map_or(e.as_str(), |(_, m)| m);
+            format!("{source}'s bundle in {key} does not open: {msg}")
+        })?
+        .into_iter()
+        .collect();
+    let unknown: Vec<_> = listed
+        .iter()
+        .filter(|p| !named.contains(*p))
+        .cloned()
+        .collect();
+    ensure_ok(unknown.is_empty(), || {
+        format!(
+            "{source}'s bundle in {key} lists {} the manifest does not name",
+            fmt_ref_pairs(&unknown)
+        )
+    })?;
+    let required: Vec<(String, String)> = if kind == "full" {
+        named
+    } else {
+        let req: Vec<_> = repo["bundled"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                Some((
+                    e["commit"].as_str()?.to_string(),
+                    e["ref"].as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        let bad: Vec<_> = req
+            .iter()
+            .filter(|p| !named.contains(*p))
+            .cloned()
+            .collect();
+        ensure_ok(bad.is_empty(), || {
+            format!(
+                "{source}'s manifest records as bundled {} not among its heads",
+                fmt_ref_pairs(&bad)
+            )
+        })?;
+        ensure_ok(!req.is_empty(), || {
+            format!("{source}'s bundle in {key} is an increment that holds no ref")
+        })?;
+        req
+    };
+    let missing: Vec<_> = required
+        .iter()
+        .filter(|p| !listed.contains(*p))
+        .cloned()
+        .collect();
+    ensure_ok(
+        missing.is_empty() && !(listed.is_empty() && kind != "full"),
+        || {
+            let detail = if missing.is_empty() {
+                "any head (an empty bundle)".to_string()
+            } else {
+                fmt_ref_pairs(&missing)
+            };
+            format!("{source}'s bundle in {key} does not list {detail}")
+        },
+    )?;
+    if kind == "full" {
+        let mut vcmd = crate::sources::controller_git();
+        vcmd.arg("--git-dir")
+            .arg(empty)
+            .args(["bundle", "verify", "-q"])
+            .arg(&bundle_path);
+        run_ok(
+            vcmd,
+            "git bundle verify",
+            &format!("{source}'s full bundle in {key} does not verify alone"),
+        )?;
+        return Ok(Some(source.to_string()));
+    }
+    Ok(Some(String::new()))
+}
+
+fn verify_bundle_repos(
+    scratch: &Scratch,
+    unpacked: &Path,
+    manifest: &Value,
+    key: &str,
+    kind: &str,
+) -> Result<(i64, Vec<String>), String> {
+    let empty = scratch.join("empty.git");
+    if kind == "full" {
+        let mut cmd = crate::sources::controller_git();
+        cmd.args(["init", "-q", "--bare"]).arg(&empty);
+        run_ok(cmd, "git init --bare", "git init --bare")?;
+    }
+    let (mut repos, mut alone) = (0i64, Vec::new());
+    for repo in manifest["repos"].as_array().into_iter().flatten() {
+        if let Some(src) = verify_one_bundle_repo(unpacked, &empty, repo, key, kind)? {
+            repos += 1;
+            if !src.is_empty() {
+                alone.push(src);
+            }
+        }
+    }
+    Ok((repos, alone))
+}
+
 struct RestoreError {
     reason: String,
     drilled: Drilled,
 }
 
-/// Fetch, check, restore, compare; the scratch database is dropped on every
-/// path after it was made.
-#[allow(clippy::too_many_lines)]
 fn restore_and_compare(
     settings: &Settings,
     drill_url: &str,
@@ -3276,82 +2711,36 @@ fn restore_and_compare(
     let fail = |reason: String, drilled: Drilled| RestoreError { reason, drilled };
     let key = latest.record["keys"][0].as_str().unwrap_or_default();
     let expected_sha = latest.record["sha256"].as_str().unwrap_or_default();
-    let Some((bytes, headers)) =
-        get_object_bytes(settings, key).map_err(|error| fail(error, drilled.clone()))?
-    else {
-        return Err(RestoreError {
-            reason: format!("the bucket does not hold {key}"),
-            drilled,
-        });
-    };
-    if let Some(meta) = header_value(&headers, "x-amz-meta-sha256")
-        && meta != expected_sha
-    {
-        return Err(RestoreError {
-            reason: format!(
-                "the object's x-amz-meta-sha256 {meta} is not the record's {expected_sha}"
-            ),
-            drilled,
-        });
-    }
-    // The object's own word on its key must be its record's, and the key's
-    // file must be on this host.
-    let seal = object_key(key, &headers)
-        .and_then(|said| same_key(sealed_with, &said))
-        .and_then(|()| reading_key(sealed_with, "the dump"))
-        .map_err(|reason| fail(reason, drilled.clone()))?;
-    let scratch = Scratch::new("drill").map_err(|error| fail(error, drilled.clone()))?;
-    let encrypted = scratch.join("dump.gpg");
-    fs::write(&encrypted, &bytes)
-        .map_err(|error| fail(format!("{}: {error}", encrypted.display()), drilled.clone()))?;
+    let scratch = Scratch::new("drill").map_err(|e| fail(e, drilled.clone()))?;
     let raw = scratch.join("dump");
-    if let Err(error) = decrypt_with(&seal, &encrypted, &raw) {
-        return Err(RestoreError {
-            reason: format!("the object does not decrypt: {error}"),
-            drilled,
-        });
-    }
-    match sha256_file(&raw) {
-        Ok(found) if found == expected_sha => {}
-        Ok(found) => {
-            return Err(RestoreError {
-                reason: format!("the dump's sha256 {found} is not the record's {expected_sha}"),
-                drilled,
-            });
-        }
-        Err(error) => {
-            return Err(RestoreError {
-                reason: error,
-                drilled,
-            });
-        }
-    }
-    let url = parse_pg_url(drill_url).map_err(|error| fail(error, drilled.clone()))?;
+    fetch_and_decrypt_verified(
+        settings,
+        key,
+        expected_sha,
+        sealed_with,
+        "dump",
+        &scratch,
+        &raw,
+    )
+    .map_err(|e| fail(e, drilled.clone()))?;
+    let url = parse_pg_url(drill_url).map_err(|e| fail(e, drilled.clone()))?;
     let base = if url.database.is_empty() {
-        "postgres".to_string()
+        "postgres"
     } else {
-        url.database.clone()
+        &url.database
     };
     let database = format!(
         "spawn_drill_{}_{}",
         spawn_unix_seconds(),
         random_hex(4).unwrap_or_default()
     );
-    if let Err(error) = create_database(settings, &url, &base, &database) {
-        return Err(RestoreError {
-            reason: error,
-            drilled,
-        });
-    }
+    create_database(settings, &url, base, &database).map_err(|e| fail(e, drilled.clone()))?;
     drilled.database = Some(database.clone());
-    let outcome = restore_into(settings, &url, &base, &database, &raw, &scratch).and_then(
-        |(events, max_event_id)| {
-            verify_restored_events(drill_url, &database)?;
-            Ok((events, max_event_id))
-        },
-    );
-    // The database the drill made goes on every path.
-    let dropped = drop_database(settings, &url, &base, &database);
+    let outcome = restore_into(settings, &url, base, &database, &raw, &scratch).and_then(|res| {
+        verify_restored_events(drill_url, &database)?;
+        Ok(res)
+    });
+    let dropped = drop_database(settings, &url, base, &database);
     match outcome {
         Ok((events, max_event_id)) => {
             drilled.events = Some(events);
@@ -3359,64 +2748,35 @@ fn restore_and_compare(
             let want_events = latest.record["events"].as_i64().unwrap_or(-1);
             let want_max = latest.record["max_event_id"].as_i64().unwrap_or(-1);
             if events != want_events || max_event_id != want_max {
-                return Err(RestoreError {
-                    reason: format!(
-                        "the restore holds {events} events (max id {max_event_id}); its record says \
-{want_events} (max id {want_max})"
+                return Err(fail(
+                    format!(
+                        "the restore holds {events} events (max id {max_event_id}); its record says {want_events} (max id {want_max})"
                     ),
                     drilled,
-                });
+                ));
             }
-            if let Err(error) = dropped {
-                return Err(RestoreError {
-                    reason: format!(
-                        "the scratch database {database} could not be dropped: {error}"
-                    ),
+            if let Err(e) = dropped {
+                return Err(fail(
+                    format!("the scratch database {database} could not be dropped: {e}"),
                     drilled,
-                });
+                ));
             }
             Ok(drilled)
         }
-        Err(error) => Err(RestoreError {
-            reason: match dropped {
-                Ok(()) => error,
-                Err(drop) => format!("{error}; and {drop}"),
+        Err(e) => Err(fail(
+            match dropped {
+                Ok(()) => e,
+                Err(d) => format!("{e}; and {d}"),
             },
             drilled,
-        }),
+        )),
     }
 }
 
-/// Attempts of one whole-object GET before it fails (t494u).
-const GET_ATTEMPTS: u32 = 6;
-/// A transfer slower than this many bytes a second for [`GET_STALL_SECS`]
-/// is cut and resumed, not waited out.
-const GET_STALL_BYTES: u64 = 4096;
-const GET_STALL_SECS: u64 = 60;
-/// The per-attempt time cap is a backstop only: 600 s plus the bytes still
-/// to come at this rate.
-const GET_FLOOR_BYTES_PER_SEC: u64 = 64 * 1024;
-
-/// The object's bytes, as they are (not through a String), and its headers.
-///
-/// Robust to a slow or cut transfer (t494u: the controllers drill of 11-17
-/// 16:31 lost a 146 MB bundle to one 600 s attempt at ~155 KB/s): the body
-/// goes to a scratch file, and each attempt resumes from the bytes already
-/// there (`continue-at`, an HTTP Range), cuts a stalled transfer
-/// ([`GET_STALL_BYTES`] for [`GET_STALL_SECS`]) instead of waiting for a
-/// fixed cap, and has a cap that grows with the bytes still to come
-/// ([`get_options`]). Up to [`GET_ATTEMPTS`] attempts, apart by
-/// [`get_pause_secs`]. It returns only a body whose length is the object's
-/// (Content-Range or Content-Length) and, when it was joined from more than
-/// one answer and the ETag is a plain MD5 (one PUT), whose MD5 is the ETag.
-/// A body from one whole answer is what the server sent; callers check it
-/// as before: the `x-amz-meta-sha256` and, after decryption, the record's
-/// sha256 (scenario 186 (7) asserts that last check names the failure).
 fn get_object_bytes(settings: &Settings, key: &str) -> Result<Option<(Vec<u8>, String)>, String> {
     get_object_with(settings, key, get_pause_secs)
 }
 
-/// [`get_object_bytes`] with its pause schedule given (tests pass none).
 fn get_object_with(
     settings: &Settings,
     key: &str,
@@ -3424,16 +2784,10 @@ fn get_object_with(
 ) -> Result<Option<(Vec<u8>, String)>, String> {
     let url = settings.r2.url(key);
     let scratch = Scratch::new("get")?;
-    let body = scratch.join("body");
-    let headers_file = scratch.join("headers");
-    let size = |path: &Path| fs::metadata(path).map_or(0, |meta| meta.len());
-    let mut total: Option<u64> = None;
-    let mut headers = String::new();
-    let mut errors: Vec<String> = Vec::new();
-    // Whether the body was joined from more than one answer (an attempt
-    // that resumed after bytes already there): only such a join is checked
-    // against the ETag, the one thing a splice can get wrong.
-    let mut joined = false;
+    let (body, headers_file) = (scratch.join("body"), scratch.join("headers"));
+    let size = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+    let (mut total, mut headers, mut errors, mut joined) =
+        (None::<u64>, String::new(), Vec::new(), false);
     for attempt in 0..GET_ATTEMPTS {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_secs(pause(attempt)));
@@ -3442,12 +2796,8 @@ fn get_object_with(
         if total == Some(have) {
             break;
         }
-        if have > 0 {
-            joined = true;
-        }
-        let mut options = get_options(have, total.map(|total| total.saturating_sub(have)));
-        // A resumed attempt asks for the same object only (rev-b n3): an
-        // object rewritten between attempts answers 412, never a splice.
+        joined |= have > 0;
+        let mut options = get_options(have, total.map(|t| t.saturating_sub(have)));
         if have > 0
             && let Some(etag) = header_value(&headers, "etag")
         {
@@ -3456,23 +2806,21 @@ fn get_object_with(
         let _ = fs::remove_file(&headers_file);
         let result = run_curl(settings, &url, &options, &body, &headers_file);
         let these = fs::read_to_string(&headers_file).unwrap_or_default();
-        // The answer's head is read even when curl failed part way (a cut
-        // or a stall after the headers came): its length is learned then
-        // too, so the next attempt's cap is the object's (rev-b n1, n2).
-        let status = match &result {
-            Ok(status) => Some(*status),
-            Err(_) => last_status(&these),
-        };
+        let status = result
+            .as_ref()
+            .ok()
+            .copied()
+            .or_else(|| last_status(&these));
         match status {
-            Some(200 | 206) => {
-                if let Some(length) = object_length(status.unwrap_or(0), &these) {
-                    total = Some(length);
+            Some(s @ (200 | 206)) => {
+                if let Some(len) = object_length(s, &these) {
+                    total = Some(len);
                 }
                 headers = these;
             }
             Some(416) => {
-                if let Some(length) = unsatisfiable_length(&these) {
-                    total = Some(length);
+                if let Some(len) = unsatisfiable_length(&these) {
+                    total = Some(len);
                 }
             }
             _ => {}
@@ -3480,20 +2828,18 @@ fn get_object_with(
         match result {
             Ok(200 | 206) => {}
             Ok(404) => return Ok(None),
-            // Asked from the end of a body already whole.
             Ok(416) if total == Some(have) => break,
             Ok(412) => {
                 return Err(format!(
                     "GET {key}: the object changed between attempts (If-Match answered 412)"
                 ));
             }
-            Ok(status) => return Err(format!("GET {key} answered {status}")),
-            Err(error) => {
-                // curl 33: the server ignored the Range; start again whole.
-                if error.contains("exit 33:") {
+            Ok(s) => return Err(format!("GET {key} answered {s}")),
+            Err(e) => {
+                if e.contains("exit 33:") {
                     let _ = fs::remove_file(&body);
                 }
-                errors.push(format!("attempt {}: {error}", attempt + 1));
+                errors.push(format!("attempt {}: {e}", attempt + 1));
             }
         }
         if total == Some(size(&body)) {
@@ -3501,13 +2847,10 @@ fn get_object_with(
         }
     }
     let have = size(&body);
-    let Some(total) = total.filter(|total| *total == have) else {
+    let Some(total) = total.filter(|&t| t == have) else {
         return Err(format!(
             "GET {key}: {have} of {} bytes after {GET_ATTEMPTS} attempts ({})",
-            total.map_or_else(
-                || "an unknown number of".to_string(),
-                |total| total.to_string()
-            ),
+            total.map_or_else(|| "an unknown number of".to_string(), |t| t.to_string()),
             errors.join("; ")
         ));
     };
@@ -3523,17 +2866,14 @@ fn get_object_with(
             ));
         }
     }
-    let bytes = fs::read(&body).map_err(|error| format!("{}: {error}", body.display()))?;
-    Ok(Some((bytes, headers)))
+    Ok(Some((
+        fs::read(&body).map_err(|e| format!("{}: {e}", body.display()))?,
+        headers,
+    )))
 }
 
-/// The curl options of one GET attempt: resume after `have` bytes, cut a
-/// stall, and a time cap of 600 s plus the bytes still to come at
-/// [`GET_FLOOR_BYTES_PER_SEC`] (unknown before the first answer: 600 s plus
-/// 256 MiB at that rate). The last `max-time` of a config wins.
 pub(crate) fn get_options(have: u64, remaining: Option<u64>) -> String {
-    let remaining = remaining.unwrap_or(256 * 1024 * 1024);
-    let cap = 600 + remaining / GET_FLOOR_BYTES_PER_SEC;
+    let cap = 600 + remaining.unwrap_or(256 * 1024 * 1024) / GET_FLOOR_BYTES_PER_SEC;
     let mut options = format!(
         "max-time = \"{cap}\"\nspeed-limit = \"{GET_STALL_BYTES}\"\nspeed-time = \"{GET_STALL_SECS}\"\n"
     );
@@ -3543,68 +2883,45 @@ pub(crate) fn get_options(have: u64, remaining: Option<u64>) -> String {
     options
 }
 
-/// Seconds before attempt `attempt` (1-based retries): 5, 15, 30, 60, 120.
 pub(crate) fn get_pause_secs(attempt: u32) -> u64 {
-    match attempt {
-        0 => 0,
-        1 => 5,
-        2 => 15,
-        3 => 30,
-        4 => 60,
-        _ => 120,
-    }
+    [0, 5, 15, 30, 60, 120][usize::try_from(attempt).unwrap_or(5).min(5)]
 }
 
-/// The whole object's length from one answer: a 206's Content-Range
-/// `bytes a-b/total`, or a 200's Content-Length.
 pub(crate) fn object_length(status: u16, headers: &str) -> Option<u64> {
     match status {
         206 => header_value(headers, "content-range")
-            .and_then(|range| {
-                range
-                    .rsplit_once('/')
-                    .map(|(_, total)| total.trim().to_string())
-            })
-            .and_then(|total| total.parse().ok()),
-        200 => header_value(headers, "content-length").and_then(|text| text.parse().ok()),
+            .and_then(|r| r.rsplit_once('/').map(|(_, t)| t.trim().to_string()))
+            .and_then(|t| t.parse().ok()),
+        200 => header_value(headers, "content-length").and_then(|t| t.parse().ok()),
         _ => None,
     }
 }
 
-/// An ETag that is one PUT's MD5 (32 hex), not a multipart one (`…-n`).
 pub(crate) fn is_plain_md5(etag: &str) -> bool {
-    etag.len() == 32 && etag.bytes().all(|byte| byte.is_ascii_hexdigit())
+    etag.len() == 32 && etag.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The status of the last HTTP head in a dumped header file, if any.
 pub(crate) fn last_status(headers: &str) -> Option<u16> {
     headers
         .lines()
         .rev()
-        .find(|line| line.starts_with("HTTP/"))
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
+        .find(|l| l.starts_with("HTTP/"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
 }
 
-/// A 416's whole length: `Content-Range: bytes */<total>`.
 pub(crate) fn unsatisfiable_length(headers: &str) -> Option<u64> {
     header_value(headers, "content-range")
-        .and_then(|range| {
-            range
-                .strip_prefix("bytes */")
-                .map(|total| total.trim().to_string())
-        })
-        .and_then(|total| total.parse().ok())
+        .and_then(|r| r.strip_prefix("bytes */").map(|t| t.trim().to_string()))
+        .and_then(|t| t.parse().ok())
 }
 
 fn spawn_unix_seconds() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0))
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
-/// A psql run: `-X -q -tA`, its connection settings in the environment, and
-/// `ON_ERROR_STOP` when it is given SQL to run.
 fn psql(
     settings: &Settings,
     url: &PgUrl,
@@ -3612,21 +2929,35 @@ fn psql(
     sql: Option<&str>,
     file: Option<&Path>,
 ) -> Result<(bool, String, String), String> {
-    let mut command = Command::new(settings.pg_tool("psql"));
-    command.args(["-X", "-q", "-tA", "-d", database]);
+    let mut cmd = Command::new(settings.pg_tool("psql"));
+    cmd.args(["-X", "-q", "-tA", "-d", database]);
     if file.is_some() {
-        command.args(["-v", "ON_ERROR_STOP=1", "--single-transaction"]);
+        cmd.args(["-v", "ON_ERROR_STOP=1", "--single-transaction"]);
     }
     if let Some(sql) = sql {
-        command.args(["-v", "ON_ERROR_STOP=1", "-c", sql]);
+        cmd.args(["-v", "ON_ERROR_STOP=1", "-c", sql]);
     }
     if let Some(file) = file {
-        command.arg("-f").arg(file);
+        cmd.arg("-f").arg(file);
     }
-    for (name, value) in url.env() {
-        command.env(name, value);
+    cmd.envs(url.env());
+    output(cmd, "psql")
+}
+
+fn psql_ok(
+    settings: &Settings,
+    url: &PgUrl,
+    database: &str,
+    sql: Option<&str>,
+    file: Option<&Path>,
+    err_prefix: &str,
+) -> Result<String, String> {
+    let (ok, stdout, stderr) = psql(settings, url, database, sql, file)?;
+    if ok {
+        Ok(stdout)
+    } else {
+        Err(format!("{err_prefix}: {}", stderr.trim()))
     }
-    output(command, "psql")
 }
 
 fn create_database(
@@ -3643,7 +2974,7 @@ fn create_database(
             "the scratch database name {database:?} is not a plain identifier"
         ));
     }
-    let (ok, found, stderr) = psql(
+    let found = psql_ok(
         settings,
         url,
         base,
@@ -3651,25 +2982,21 @@ fn create_database(
             "select 1 from pg_database where datname = '{database}'"
         )),
         None,
+        "the drill server",
     )?;
-    if !ok {
-        return Err(format!("the drill server: {}", stderr.trim()));
-    }
     if !found.trim().is_empty() {
         return Err(format!(
             "the database {database} already exists: the drill makes its own"
         ));
     }
-    let (ok, _stdout, stderr) = psql(
+    psql_ok(
         settings,
         url,
         base,
         Some(&format!("create database \"{database}\"")),
         None,
+        &format!("create database {database}"),
     )?;
-    if !ok {
-        return Err(format!("create database {database}: {}", stderr.trim()));
-    }
     Ok(())
 }
 
@@ -3679,7 +3006,7 @@ fn drop_database(
     base: &str,
     database: &str,
 ) -> Result<(), String> {
-    let (ok, _stdout, stderr) = psql(
+    psql_ok(
         settings,
         url,
         base,
@@ -3687,27 +3014,20 @@ fn drop_database(
             "drop database if exists \"{database}\" with (force)"
         )),
         None,
+        &format!("drop database {database}"),
     )?;
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("drop database {database}: {}", stderr.trim()))
-    }
+    Ok(())
 }
 
-/// The server's major version, so a newer `pg_restore`'s `SET
-/// transaction_timeout = 0;` is left out for a server that predates it.
 pub(crate) fn server_major(version: &str) -> u32 {
     version
         .trim()
         .split(['.', ' '])
         .next()
-        .and_then(|major| major.parse().ok())
+        .and_then(|m| m.parse().ok())
         .unwrap_or(0)
 }
 
-/// Drop `SET transaction_timeout = 0;` from a restore script, for a server
-/// older than 17 that does not know the parameter.
 pub(crate) fn without_transaction_timeout(sql: &str, major: u32) -> String {
     if major >= 17 {
         return sql.to_string();
@@ -3729,58 +3049,50 @@ fn restore_into(
     dump: &Path,
     scratch: &Scratch,
 ) -> Result<(i64, i64), String> {
-    let (ok, version, stderr) = psql(settings, url, base, Some("show server_version"), None)?;
-    if !ok {
-        return Err(format!("the drill server: {}", stderr.trim()));
-    }
-    let major = server_major(&version);
-    let script = scratch.join("restore.sql");
-    let (ok, _stdout, stderr) = output(
-        {
-            let mut command = Command::new(settings.pg_tool("pg_restore"));
-            command
-                .args(["--no-owner", "--no-acl", "-f"])
-                .arg(&script)
-                .arg(dump);
-            command
-        },
-        "pg_restore",
+    let version = psql_ok(
+        settings,
+        url,
+        base,
+        Some("show server_version"),
+        None,
+        "the drill server",
     )?;
-    if !ok {
-        return Err(format!("pg_restore: {}", stderr.trim()));
-    }
-    let sql =
-        fs::read_to_string(&script).map_err(|error| format!("{}: {error}", script.display()))?;
+    let script = scratch.join("restore.sql");
+    let mut cmd = Command::new(settings.pg_tool("pg_restore"));
+    cmd.args(["--no-owner", "--no-acl", "-f"])
+        .arg(&script)
+        .arg(dump);
+    run_ok(cmd, "pg_restore", "pg_restore")?;
+    let sql = fs::read_to_string(&script).map_err(|e| format!("{}: {e}", script.display()))?;
     let filtered = scratch.join("restore.filtered.sql");
-    fs::write(&filtered, without_transaction_timeout(&sql, major))
-        .map_err(|error| format!("{}: {error}", filtered.display()))?;
-    let (ok, _stdout, stderr) = psql(settings, url, database, None, Some(&filtered))?;
-    if !ok {
-        return Err(format!("the restore failed: {}", stderr.trim()));
-    }
-    let (ok, counts, stderr) = psql(
+    fs::write(
+        &filtered,
+        without_transaction_timeout(&sql, server_major(&version)),
+    )
+    .map_err(|e| format!("{}: {e}", filtered.display()))?;
+    psql_ok(
+        settings,
+        url,
+        database,
+        None,
+        Some(&filtered),
+        "the restore failed",
+    )?;
+    let counts = psql_ok(
         settings,
         url,
         database,
         Some("select count(*) || ' ' || coalesce(max(id), 0) from spawn_events"),
         None,
+        "the restored database",
     )?;
-    if !ok {
-        return Err(format!("the restored database: {}", stderr.trim()));
-    }
     let mut parts = counts.split_whitespace();
-    let events = parts
-        .next()
-        .and_then(|part| part.parse().ok())
-        .unwrap_or(-1);
-    let max = parts
-        .next()
-        .and_then(|part| part.parse().ok())
-        .unwrap_or(-1);
-    Ok((events, max))
+    Ok((
+        parts.next().and_then(|p| p.parse().ok()).unwrap_or(-1),
+        parts.next().and_then(|p| p.parse().ok()).unwrap_or(-1),
+    ))
 }
 
-/// Record one drill, ok or not, with what it restored and where.
 fn record_verified(
     store: Option<&PostgresStore>,
     ok: bool,
@@ -3789,26 +3101,15 @@ fn record_verified(
     drilled: &Drilled,
     started: Instant,
 ) {
-    let Some(store) = store else {
-        return;
-    };
+    let Some(store) = store else { return };
+    let field = |k: &str| naming.get(k).cloned().unwrap_or(Value::Null);
     let mut record = json!({
-        "type": "backup.verified",
-        "ok": ok,
-        "reason": reason,
-        "key": naming.get("key").cloned().unwrap_or(Value::Null),
-        "sha256": naming.get("sha256").cloned().unwrap_or(Value::Null),
-        "dumped_event_id": naming.get("dumped_event_id").cloned().unwrap_or(Value::Null),
-        // The key the dump's record names (objective 114); the bundle's is
-        // under `bundle`.
-        "sealed_with": naming.get("sealed_with").cloned().unwrap_or(Value::Null),
-        "expected": naming.get("expected").cloned().unwrap_or(Value::Null),
-        "events": drilled.events,
-        "max_event_id": drilled.max_event_id,
-        "database": drilled.database,
-        "server": naming.get("server").cloned().unwrap_or(Value::Null),
-        "bundle": naming.get("bundle").cloned().unwrap_or(Value::Null),
-        "duration_ms": i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        "type": "backup.verified", "ok": ok, "reason": reason,
+        "key": field("key"), "sha256": field("sha256"), "dumped_event_id": field("dumped_event_id"),
+        "sealed_with": field("sealed_with"), "expected": field("expected"),
+        "events": drilled.events, "max_event_id": drilled.max_event_id,
+        "database": drilled.database, "server": field("server"), "bundle": field("bundle"),
+        "duration_ms": elapsed_ms(started),
     });
     if record["server"].is_null()
         && let Ok(Some(drilled_url)) = drill_database_url()
@@ -3819,61 +3120,46 @@ fn record_verified(
     let _ = store.backup_record(&record);
 }
 
-/// Rewrite `drill_url` (`postgres://...` or `postgresql://...`) so its target
-/// database is `database` while keeping host, port, credentials and other query
-/// options intact. Error text never echoes the URL because it carries the
-/// password.
 pub(crate) fn url_for_database(drill_url: &str, database: &str) -> Result<String, String> {
     let (scheme, rest) = drill_url
         .split_once("://")
+        .filter(|(s, _)| *s == "postgres" || *s == "postgresql")
         .ok_or_else(|| "the drill database URL is not a postgres:// URL".to_string())?;
-    if scheme != "postgres" && scheme != "postgresql" {
-        return Err("the drill database URL is not a postgres:// URL".to_string());
-    }
     let (head, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let authority = head.split_once('/').map_or(head, |(auth, _)| auth);
-    let kept_query: Vec<&str> = query
+    let authority = head.split_once('/').map_or(head, |(a, _)| a);
+    let kept: Vec<&str> = query
         .split('&')
-        .filter(|pair| !pair.is_empty() && !pair.starts_with("dbname="))
+        .filter(|p| !p.is_empty() && !p.starts_with("dbname="))
         .collect();
-    if kept_query.is_empty() {
+    if kept.is_empty() {
         Ok(format!("{scheme}://{authority}/{database}"))
     } else {
         Ok(format!(
             "{scheme}://{authority}/{database}?{}",
-            kept_query.join("&")
+            kept.join("&")
         ))
     }
 }
 
-/// Decode every row of `spawn_events` in the restored scratch database through
-/// `PostgresStore` so schema or payload corruption is caught before the scratch
-/// database is dropped.
 pub(crate) fn verify_restored_events(drill_url: &str, database: &str) -> Result<usize, String> {
     let url = url_for_database(drill_url, database)?;
     let store = PostgresStore::connect_with_options(&url, &crate::config::pg_connect_options(None))
-        .map_err(|error| format!("connect restored database {database}: {error}"))?;
+        .map_err(|e| format!("connect restored database {database}: {e}"))?;
     verify_store_events(&store, 1000)
 }
 
-/// Read every global event batch from `store`, failing on the first corrupt row.
 pub(crate) fn verify_store_events(
     store: &dyn spawn_core::port::EventLog,
     batch_size: usize,
 ) -> Result<usize, String> {
     use spawn_core::event::GlobalPosition;
-
-    let mut after = GlobalPosition(0);
-    let mut decoded = 0usize;
+    let (mut after, mut decoded) = (GlobalPosition(0), 0usize);
     loop {
         let batch = store
             .read_global(after, batch_size)
-            .map_err(|error| format!("decode restored spawn_events: {error}"))?;
+            .map_err(|e| format!("decode restored spawn_events: {e}"))?;
         decoded += batch.len();
-        if batch.len() < batch_size {
-            return Ok(decoded);
-        }
-        let Some(last) = batch.last() else {
+        let Some(last) = (batch.len() >= batch_size).then(|| batch.last()).flatten() else {
             return Ok(decoded);
         };
         if last.position <= after {

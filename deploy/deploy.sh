@@ -25,22 +25,12 @@ cd "$repo"
 . "$repo/deploy/detach.sh"
 
 say() { printf 'deploy: %s\n' "$*"; }
-rm_tree() {
-  python3 -I -c 'import os, shutil, sys
-for p in sys.argv[1:]:
-    if os.path.isdir(p) and not os.path.islink(p): shutil.rmtree(p, ignore_errors=True)
-    elif os.path.lexists(p):
-        try: os.unlink(p)
-        except OSError: pass' "$@" 2>/dev/null || true
-}
+die_hold() { die "$*; nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"; }
 
 validate_edge_mode() {
   case $edge_mode in
   legacy | go-uds) ;;
-  *)
-    die "SPAWN_DEPLOY_EDGE_MODE must be 'legacy' or 'go-uds', not '$edge_mode'; nothing was done, \
-and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
-    ;;
+  *) die_hold "SPAWN_DEPLOY_EDGE_MODE must be 'legacy' or 'go-uds', not '$edge_mode'" ;;
   esac
   [[ $core_sock_timeout_secs =~ ^[1-9][0-9]*$ ]] && [ "${#core_sock_timeout_secs}" -le 3 ] && [ "$core_sock_timeout_secs" -le 300 ] ||
     die "SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS must be a whole number of seconds from 1 to 300, not '$core_sock_timeout_secs'"
@@ -725,11 +715,9 @@ fi
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
 [[ $drain_secs =~ ^[1-9][0-9]*$ ]] && [ "${#drain_secs}" -le 5 ] && [ "$drain_secs" -le 86400 ] ||
-  die "SPAWN_DEPLOY_DRAIN_SECS must be a whole number of seconds from 1 to 86400, not '$drain_secs'; \
-nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
+  die_hold "SPAWN_DEPLOY_DRAIN_SECS must be a whole number of seconds from 1 to 86400, not '$drain_secs'"
 [[ $mirror_secs =~ ^[1-9][0-9]?$ ]] && [ "$mirror_secs" -le 60 ] ||
-  die "SPAWN_DEPLOY_MIRROR_SECS must be a whole number of seconds from 1 to 60, not '$mirror_secs'; \
-nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
+  die_hold "SPAWN_DEPLOY_MIRROR_SECS must be a whole number of seconds from 1 to 60, not '$mirror_secs'"
 
 [ -d "$live" ] || die "no live directory $live"
 exec 9>>"$live/deploy.lock"
@@ -745,7 +733,7 @@ die() {
 check_env_file() {
   local file=$1 line number=0 name value why
   local hold="Nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
-  [ -f "$file" ] || die "no $file; nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
+  [ -f "$file" ] || die_hold "no $file"
   while IFS= read -r line || [ -n "$line" ]; do
     number=$((number + 1))
     why=

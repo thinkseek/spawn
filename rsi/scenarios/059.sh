@@ -21,31 +21,15 @@ diag_059() {
 bb_init_loop_world 059 bb_059_cost bb-059 diag_059 psql git jq od bash sed grep awk curl node
 bb_require_web_tree
 
-bb_engine >"$WORK/claude" <<'ENGINE'
-#!/usr/bin/env bash
-[ -n "${BB_PATH-}" ] && PATH=$BB_PATH && export PATH
-native=
-while [ $# -gt 0 ]; do
-  case "$1" in --resume | --session-id) native=${2-}; shift ;; esac
-  shift
-done
+bb_claude_engine >"$WORK/claude" <<'ENGINE'
 agent=$SPAWN_AGENT_ID
-dir=$BB_PROJECTS/$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
-mkdir -p "$dir"
-transcript=$dir/$native.jsonl
-count=0
 stamp() { date -u -d "@$(( $(date +%s) - $1 ))" +%Y-%m-%dT%H:%M:%S.000Z; }
-line() {
-  count=$((count + 1))
-  printf '{"uuid":"%s-%s","timestamp":"%s","sessionId":"%s",%s}\n' \
-    "$SPAWN_EXECUTION_ID" "$count" "$1" "$native" "$2" >>"$transcript"
-}
 message() {
   id="msg_${SPAWN_EXECUTION_ID}_$count"
   at=$(stamp "$6")
   usage="\"usage\":{\"input_tokens\":$2,\"cache_creation_input_tokens\":$4,\"cache_read_input_tokens\":$5,\"output_tokens\":$3}"
   for block in first second; do
-    line "$at" "\"type\":\"assistant\",\"message\":{\"id\":\"$id\",\"model\":\"$1\",\"role\":\"assistant\",\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"$block block\"}],$usage}"
+    line_at "$at" "\"type\":\"assistant\",\"message\":{\"id\":\"$id\",\"model\":\"$1\",\"role\":\"assistant\",\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"$block block\"}],$usage}"
   done
 }
 turn() {
@@ -53,7 +37,7 @@ turn() {
   typed_all=
   plan=$BB_WORK/ctl/$name.plan
   if [ -z "$name" ] || [ ! -f "$plan" ]; then
-    line "$(stamp 0)" '"type":"system","subtype":"turn_duration","durationMs":1'
+    line_at "$(stamp 0)" '"type":"system","subtype":"turn_duration","durationMs":1'
     printf '\nidle\n❯ '
     return
   fi
@@ -62,13 +46,13 @@ turn() {
     message "$model" "$in" "$out" "$cw" "$cr" "$age"
   done <"$plan"
   id="toolu_${SPAWN_EXECUTION_ID}_$count"
-  line "$(stamp 0)" "\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"Bash\",\"input\":{}}],\"stop_reason\":\"tool_use\"}"
+  line_at "$(stamp 0)" "\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"Bash\",\"input\":{}}],\"stop_reason\":\"tool_use\"}"
   printf 'done\n' >result.txt
   sleep 0.3
-  line "$(stamp 0)" "\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"content\":\"ok\"}]}"
+  line_at "$(stamp 0)" "\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"content\":\"ok\"}]}"
   mkdir -p .spawn
   printf '## Outcome\ndone\n## What changed\nresult.txt\n## Open issues\nnone\n' >.spawn/report.md
-  line "$(stamp 0)" '"type":"system","subtype":"turn_duration","durationMs":1'
+  line_at "$(stamp 0)" '"type":"system","subtype":"turn_duration","durationMs":1'
   printf '%s %s %s %s\n' "$(date +%s%3N)" "$agent" "$SPAWN_EXECUTION_ID" "$name" >>"$BB_WORK/turns.log"
   printf '\nidle\n❯ '
 }
@@ -79,7 +63,7 @@ while :; do
   if bb_read_line typed; then
     printf 'you: %s\n' "$typed"
     typed_all="$typed_all $typed"
-    if [ "$pending" = 0 ]; then line "$(stamp 0)" '"type":"user","message":{"role":"user","content":"prompt"}'; fi
+    if [ "$pending" = 0 ]; then line_at "$(stamp 0)" '"type":"user","message":{"role":"user","content":"prompt"}'; fi
     pending=1
   elif [ "$pending" = 1 ]; then
     pending=0

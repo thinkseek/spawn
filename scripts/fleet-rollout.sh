@@ -5,17 +5,10 @@
 # Exit codes: 0 aligned/dry-run, 1 phase failed closed, 2 usage error.
 set -euo pipefail
 
-if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
-  echo "fleet-rollout: bash >= 4.4 is required" >&2
-  exit 1
-fi
-
-prog=fleet-rollout
-say() { printf '%s: %s\n' "$prog" "$*"; }
-warn() { printf '%s: %s\n' "$prog" "$*" >&2; }
-die() { warn "$*"; exit 1; }
-die_usage() { warn "$*"; exit 2; }
-usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
+prog=fleet-rollout die_prefix="" usage_src=${BASH_SOURCE[0]}
+# shellcheck source=scripts/lib-common.sh
+. "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/lib-common.sh"
+require_bash44 "$prog"
 
 tag=""
 gcp_host=${SPAWN_FLEET_GCP_HOST:-gcp-edge}
@@ -40,36 +33,32 @@ worker_settle_secs=${SPAWN_FLEET_WORKER_SETTLE:-5}
 probe_retries=${SPAWN_FLEET_PROBE_RETRIES:-3}
 probe_interval=${SPAWN_FLEET_PROBE_INTERVAL:-1}
 
-need_val() { [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 requires a non-empty value"; }
+declare -A val_flags=(
+  [--gcp-host]=gcp_host [--orb-host]=orb_host [--ssh]=ssh_bin [--repo-dir]=repo_dir
+  [--rsi-dir]=rsi_dir [--gcp-token-file]=gcp_token_file [--truth-url]=truth_url
+  [--release-base-url]=release_base_url [--artifact-dir]=artifact_dir [--anchor]=anchor
+  [--missions-git]=missions_git [--missions-source]=missions_source
+  [--controller-dir]=controller_dir [--controller-git-dir]=controller_git_dir
+  [--controller-name]=controller_name [--nodes-expected]=nodes_expected
+  [--worker-settle-secs]=worker_settle_secs [--probe-retries]=probe_retries
+  [--probe-interval]=probe_interval
+)
 while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --gcp-host) need_val "$@"; gcp_host=$2; shift 2 ;;
-    --orb-host) need_val "$@"; orb_host=$2; shift 2 ;;
-    --dry-run) dry_run=1; shift ;;
-    --skip-backup) skip_backup=1; shift ;;
-    --ssh) need_val "$@"; ssh_bin=$2; shift 2 ;;
-    --ssh-opt) need_val "$@"; ssh_opts+=("$2"); shift 2 ;;
-    --repo-dir) need_val "$@"; repo_dir=$2; shift 2 ;;
-    --rsi-dir) need_val "$@"; rsi_dir=$2; shift 2 ;;
-    --gcp-token-file) need_val "$@"; gcp_token_file=$2; shift 2 ;;
-    --truth-url) need_val "$@"; truth_url=$2; shift 2 ;;
-    --release-base-url) need_val "$@"; release_base_url=$2; shift 2 ;;
-    --artifact-dir) need_val "$@"; artifact_dir=$2; shift 2 ;;
-    --anchor) need_val "$@"; anchor=$2; shift 2 ;;
-    --missions-git) need_val "$@"; missions_git=$2; shift 2 ;;
-    --missions-source) need_val "$@"; missions_source=$2; shift 2 ;;
-    --controller-dir) need_val "$@"; controller_dir=$2; shift 2 ;;
-    --controller-git-dir) need_val "$@"; controller_git_dir=$2; shift 2 ;;
-    --controller-name) need_val "$@"; controller_name=$2; shift 2 ;;
-    --nodes-expected) need_val "$@"; nodes_expected=$2; shift 2 ;;
-    --worker-settle-secs) need_val "$@"; worker_settle_secs=$2; shift 2 ;;
-    --probe-retries) need_val "$@"; probe_retries=$2; shift 2 ;;
-    --probe-interval) need_val "$@"; probe_interval=$2; shift 2 ;;
-    -h | --help) usage ;;
-    --) shift; break ;;
-    -*) die_usage "unknown argument: $1" ;;
-    *) [ -z "$tag" ] && tag=$1 || die_usage "unexpected argument: $1"; shift ;;
-  esac
+  if [ -n "${val_flags[$1]+x}" ]; then
+    [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 requires a non-empty value"
+    printf -v "${val_flags[$1]}" '%s' "$2"
+    shift 2
+  else
+    case "$1" in
+      --dry-run) dry_run=1; shift ;;
+      --skip-backup) skip_backup=1; shift ;;
+      --ssh-opt) [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 requires a non-empty value"; ssh_opts+=("$2"); shift 2 ;;
+      -h | --help) usage ;;
+      --) shift; break ;;
+      -*) die_usage "unknown argument: $1" ;;
+      *) [ -z "$tag" ] && tag=$1 || die_usage "unexpected argument: $1"; shift ;;
+    esac
+  fi
 done
 
 [ -n "$gcp_token_file" ] || gcp_token_file="$rsi_dir/spawn.env"

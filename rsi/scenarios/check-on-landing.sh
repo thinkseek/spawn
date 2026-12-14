@@ -3,22 +3,14 @@
 # SPAWN_BIN and SPAWN_TEST_DATABASE_URL whenever landing paths differ from base.
 # Exit: 0 pass/skipped, 1 fail, 2 harness failure.
 set -eu
-base=${SPAWN_BASELINE_TREE-}
-if [ -n "$base" ] && [ -d "$base" ]; then
-    same=1
-    for path in deploy/on-landing.sh deploy/test-on-landing.sh deploy/backup/lib.sh \
-        crates/spawn-cli/src/main.rs crates/spawn-cli/src/missions.rs crates/spawn-cli/src/integrate.rs \
-        crates/spawn-cli/src/integrate crates/spawn-postgres/src crates/spawn-postgres/sql \
-        rsi/scenarios/check-on-landing.sh; do
-        if [ -e "$path" ] || [ -e "$base/$path" ]; then
-            diff -rq -- "$base/$path" "$path" >/dev/null 2>&1 || { same=""; echo "changed against the base: $path"; }
-        fi
-    done
-    if [ -n "$same" ]; then
-        echo "check-on-landing: on-landing, its test and the commands it drives are the base's: not run"
-        exit 0
-    fi
-fi
+controller=$(cd "$(dirname "$0")/../.." && pwd) || { echo "check-on-landing: harness: no controller above $0" >&2; exit 2; }
+# shellcheck source=scripts/blackbox/assertions.sh
+. "$controller/scripts/blackbox/assertions.sh"
+bb_skip_if_unchanged "check-on-landing: on-landing, its test and the commands it drives are the base's: not run" \
+    deploy/on-landing.sh deploy/test-on-landing.sh deploy/backup/lib.sh \
+    crates/spawn-cli/src/main.rs crates/spawn-cli/src/missions.rs crates/spawn-cli/src/integrate.rs \
+    crates/spawn-cli/src/integrate crates/spawn-postgres/src crates/spawn-postgres/sql \
+    rsi/scenarios/check-on-landing.sh
 
 asserted=""
 harness() { echo "check-on-landing: harness: $*" >&2; exit 2; }
@@ -31,7 +23,6 @@ done
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is not set"
 tree=$(pwd)
 [ -d "$tree/deploy" ] || harness "run from the tree under test: no deploy/ under $tree"
-controller=$(cd "$(dirname "$0")/../.." && pwd) || harness "no controller above $0"
 [ -f "$controller/scripts/pg-url.sh" ] || harness "no scripts/pg-url.sh in $controller"
 # shellcheck source=scripts/pg-url.sh
 . "$controller/scripts/pg-url.sh"

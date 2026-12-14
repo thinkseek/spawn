@@ -50,53 +50,19 @@ pub struct PendingDrift {
     pub merged: bool,
 }
 
-const DRIFT_TARGETS: &str = r"
-select coalesce(jsonb_agg(jsonb_build_object(
-         'task', k.id, 'mission', k.mission_id, 'session_id', k.session_id,
-         'head', h.commit, 'head_event', h.id,
-         'held', jsonb_build_object('revision', c.revision, 'digest', c.digest, 'contract', c.contract))
-       order by k.id), '[]'::jsonb)
-  from mission_tasks k
-  cross join lateral (select l.revision, l.digest, l.contract, l.source from coord_contracts l
-                       where l.task = k.id order by l.revision desc limit 1) c
-  left join lateral (select e.id, e.kind -> 'detail' -> 'artifact' ->> 'commit' as commit
-                       from spawn_events e
-                      where e.session_id = k.session_id and e.event_name = 'artifact.committed'
-                        and e.id > coalesce((select min(a.id) from spawn_events a
-                              where a.session_id = 'session_control' and a.event_name = 'control.recorded'
-                                and a.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
-                                and a.kind -> 'detail' -> 'record' ->> 'type' = 'task.assigned'), 0)
-                      order by e.id desc limit 1) h on true
- where ($1::text is null or c.source = $1) and k.id is distinct from $2::bigint
-   and spawn_coord_task_open(k.id)";
+const DRIFT_TARGETS: &str = "select coalesce(jsonb_agg(jsonb_build_object('task', k.id, 'mission', k.mission_id, 'session_id', k.session_id, 'head', h.commit, 'head_event', h.id, 'held', jsonb_build_object('revision', c.revision, 'digest', c.digest, 'contract', c.contract)) order by k.id), '[]'::jsonb) \
+  from mission_tasks k \
+  cross join lateral (select l.revision, l.digest, l.contract, l.source from coord_contracts l where l.task = k.id order by l.revision desc limit 1) c \
+  left join lateral (select e.id, e.kind -> 'detail' -> 'artifact' ->> 'commit' as commit from spawn_events e where e.session_id = k.session_id and e.event_name = 'artifact.committed' and e.id > coalesce((select min(a.id) from spawn_events a where a.session_id = 'session_control' and a.event_name = 'control.recorded' and a.kind -> 'detail' -> 'record' ->> 'id' = k.id::text and a.kind -> 'detail' -> 'record' ->> 'type' = 'task.assigned'), 0) order by e.id desc limit 1) h on true \
+ where ($1::text is null or c.source = $1) and k.id is distinct from $2::bigint and spawn_coord_task_open(k.id)";
 
-const LEASE_HOLDERS: &str = r"
-select coalesce(jsonb_agg(jsonb_build_object(
-         'task', l.task, 'kind', l.kind, 'path', l.path, 'mode', l.mode)
-       order by l.task, l.kind, l.path), '[]'::jsonb)
-  from coord_leases l where l.source = $1 and l.task <> $2";
+const LEASE_HOLDERS: &str = "select coalesce(jsonb_agg(jsonb_build_object('task', l.task, 'kind', l.kind, 'path', l.path, 'mode', l.mode) order by l.task, l.kind, l.path), '[]'::jsonb) from coord_leases l where l.source = $1 and l.task <> $2";
 
-const PENDING_DRIFTS: &str = r"
-select coalesce(jsonb_agg(jsonb_build_object(
-         'task', k.id, 'mission', k.mission_id, 'agent_id', k.agent_id,
-         'session_id', k.session_id, 'event', e.id,
-         'cause', e.kind -> 'detail' -> 'record' -> 'cause',
-         'action', e.kind -> 'detail' -> 'record' -> 'action',
-         'merged', exists (select 1 from spawn_events m
-                            where m.session_id = k.session_id and m.id > e.id
-                              and (m.event_name = 'merge.conflicted'
-                                   or (m.event_name = 'artifact.committed'
-                                       and m.kind -> 'detail' ->> 'reason' = 'base_merged'))))
-       order by k.id, e.id), '[]'::jsonb)
-  from spawn_events e
-  join mission_tasks k on k.id = spawn_record_id(e.kind -> 'detail' -> 'record' ->> 'id')
-  cross join lateral (select spawn_coord_held_digests(l.task, l.revision) as valid_digests
-                        from (select c.task, c.revision from coord_contracts c where c.task = k.id
-                               order by c.revision desc limit 1) l) c
- where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.drifted'
-   and e.kind -> 'detail' -> 'record' ->> 'contract' = any(c.valid_digests)
-   and spawn_coord_task_open(k.id)";
+const PENDING_DRIFTS: &str = "select coalesce(jsonb_agg(jsonb_build_object('task', k.id, 'mission', k.mission_id, 'agent_id', k.agent_id, 'session_id', k.session_id, 'event', e.id, 'cause', e.kind -> 'detail' -> 'record' -> 'cause', 'action', e.kind -> 'detail' -> 'record' -> 'action', \
+  'merged', exists (select 1 from spawn_events m where m.session_id = k.session_id and m.id > e.id and (m.event_name = 'merge.conflicted' or (m.event_name = 'artifact.committed' and m.kind -> 'detail' ->> 'reason' = 'base_merged')))) order by k.id, e.id), '[]'::jsonb) \
+  from spawn_events e join mission_tasks k on k.id = spawn_record_id(e.kind -> 'detail' -> 'record' ->> 'id') \
+  cross join lateral (select spawn_coord_held_digests(l.task, l.revision) as valid_digests from (select c.task, c.revision from coord_contracts c where c.task = k.id order by c.revision desc limit 1) l) c \
+ where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.drifted' and e.kind -> 'detail' -> 'record' ->> 'contract' = any(c.valid_digests) and spawn_coord_task_open(k.id)";
 
 impl PostgresStore {
     /// Open contracted tasks on `source` (or all sources) excluding `except`, digest-verified.

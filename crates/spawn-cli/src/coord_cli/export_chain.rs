@@ -1,10 +1,7 @@
-//! `spawn context export-chain --tasks <id1[,id2,...]> [--cas-dir <dir>]`:
-//! assemble a verifiable [`ChainBundle`] JSON directly from persisted
-//! PostgreSQL coordination records (`coord_contracts`, `spawn_events`,
-//! `spawn_snapshots`) and D6 CAS trees for consumption by
-//! `spawn context verify-chain --trust-anchors <file> -`.
+//! `spawn context export-chain` and runtime/thin chain verification against Ed25519 trust anchors.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
 
 use spawn_core::coord::{
     BaseRef, Canonical, ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation,
@@ -14,22 +11,18 @@ use spawn_core::coord::{
 };
 use spawn_postgres::{PostgresStore, TaskAcceptanceEvidence, TaskChainEvidence};
 
-use super::verify_chain::MAX_CHAIN_BUNDLE_BYTES;
+use super::MAX_CHAIN_BUNDLE_BYTES;
 use crate::coord_store::cas::ContextCas;
 use crate::coord_store::keys::{
     compute_d6_merkle_changes, open_existing_d6_cas, read_d6_production_sources,
 };
 
-/// Usage text for `spawn context export-chain`.
 pub(crate) const EXPORT_CHAIN_USAGE: &str =
     "usage: spawn context export-chain --tasks <id1[,id2,...]> [--cas-dir <dir>]
       (assembles a self-contained ChainBundle JSON from persisted PG contracts, sealed
        handoffs, signed acceptance records, D6 Merkle diffs/sources, and protected lists
        for `spawn context verify-chain --trust-anchors <file> -`)";
 
-/// Assemble a [`ChainBundle`] from persisted [`TaskChainEvidence`] slices,
-/// base-to-result Merkle diffs, D6 production source snapshots, digest-verified
-/// protected-path lists, non-link parent/sibling contracts, and [`SplitEdge`]s.
 pub(crate) fn build_bundle(
     evidences: &[TaskChainEvidence],
     merkle_by_task: &[Vec<MerkleFileChange>],
@@ -55,7 +48,7 @@ pub(crate) fn build_bundle(
     {
         let task = evidence.held.contract.task;
         let producer = Text::new(&evidence.producer)
-            .map_err(|error| format!("task {task} producer {:?}: {error}", evidence.producer))?;
+            .map_err(|e| format!("task {task} producer {:?}: {e}", evidence.producer))?;
         let attestation = attestation_for(evidence)?;
         let result = BaseRef {
             commit: evidence.result_commit.clone(),
@@ -72,7 +65,7 @@ pub(crate) fn build_bundle(
             merkle_changes,
             sources,
         })
-        .map_err(|error| format!("task {task} proof digest: {error}"))?;
+        .map_err(|e| format!("task {task} proof digest: {e}"))?;
         links.push(ChainLink {
             contract: evidence.held.contract.clone(),
             handoff: evidence.handoff.clone(),
@@ -85,7 +78,7 @@ pub(crate) fn build_bundle(
             touched_production_sources: sources.clone(),
         });
     }
-    let links = NonEmpty::new(links).map_err(|error| format!("chain links: {error}"))?;
+    let links = NonEmpty::new(links).map_err(|e| format!("chain links: {e}"))?;
     Ok(ChainBundle {
         anchor: links[0].judged_base().clone(),
         links,
@@ -98,16 +91,17 @@ pub(crate) fn build_bundle(
 
 fn merge_binding_for(evidence: &TaskChainEvidence) -> Result<ResultMerge, String> {
     if evidence.result_commit == evidence.handoff.commit {
-        if evidence.judged_base == evidence.held.contract.base {
-            return Ok(ResultMerge::Direct {});
-        }
-        return Ok(ResultMerge::Rebased {
-            judged_base: evidence.judged_base.clone(),
+        return Ok(if evidence.judged_base == evidence.held.contract.base {
+            ResultMerge::Direct {}
+        } else {
+            ResultMerge::Rebased {
+                judged_base: evidence.judged_base.clone(),
+            }
         });
     }
-    let result_parents = NonEmpty::new(evidence.result_parents.clone()).map_err(|error| {
+    let result_parents = NonEmpty::new(evidence.result_parents.clone()).map_err(|e| {
         format!(
-            "task {} merge result parents: {error}",
+            "task {} merge result parents: {e}",
             evidence.held.contract.task
         )
     })?;
@@ -121,6 +115,9 @@ fn merge_binding_for(evidence: &TaskChainEvidence) -> Result<ResultMerge, String
 }
 
 fn attestation_for(evidence: &TaskChainEvidence) -> Result<ChainAttestation, String> {
+    fn txt<const N: usize>(task: i64, val: &str, label: &str) -> Result<Text<N>, String> {
+        Text::new(val).map_err(|e| format!("task {task} {label}: {e}"))
+    }
     let task = evidence.held.contract.task;
     match &evidence.acceptance {
         TaskAcceptanceEvidence::Unverified => Ok(ChainAttestation::Unverified {}),
@@ -130,23 +127,19 @@ fn attestation_for(evidence: &TaskChainEvidence) -> Result<ChainAttestation, Str
             evidence_digest,
             signature,
         } => Ok(ChainAttestation::Gate {
-            verifier: Text::new(verifier)
-                .map_err(|error| format!("task {task} verifier {verifier:?}: {error}"))?,
+            verifier: txt(task, verifier, &format!("verifier {verifier:?}"))?,
             verifier_digest: *verifier_digest,
             evidence_digest: *evidence_digest,
-            signature: Text::new(signature)
-                .map_err(|error| format!("task {task} gate signature: {error}"))?,
+            signature: txt(task, signature, "gate signature")?,
         }),
         TaskAcceptanceEvidence::Review {
             reviewer,
             evidence_digest,
             signature,
         } => Ok(ChainAttestation::Review {
-            reviewer: Text::new(reviewer)
-                .map_err(|error| format!("task {task} reviewer {reviewer:?}: {error}"))?,
+            reviewer: txt(task, reviewer, &format!("reviewer {reviewer:?}"))?,
             evidence_digest: *evidence_digest,
-            signature: Text::new(signature)
-                .map_err(|error| format!("task {task} review signature: {error}"))?,
+            signature: txt(task, signature, "review signature")?,
         }),
         TaskAcceptanceEvidence::GateAndReview {
             verifier,
@@ -157,27 +150,22 @@ fn attestation_for(evidence: &TaskChainEvidence) -> Result<ChainAttestation, Str
             review_evidence_digest,
             review_signature,
         } => Ok(ChainAttestation::GateAndReview {
-            verifier: Text::new(verifier)
-                .map_err(|error| format!("task {task} verifier {verifier:?}: {error}"))?,
+            verifier: txt(task, verifier, &format!("verifier {verifier:?}"))?,
             verifier_digest: *verifier_digest,
             gate_evidence_digest: *gate_evidence_digest,
-            gate_signature: Text::new(gate_signature)
-                .map_err(|error| format!("task {task} gate signature: {error}"))?,
-            reviewer: Text::new(reviewer)
-                .map_err(|error| format!("task {task} reviewer {reviewer:?}: {error}"))?,
+            gate_signature: txt(task, gate_signature, "gate signature")?,
+            reviewer: txt(task, reviewer, &format!("reviewer {reviewer:?}"))?,
             review_evidence_digest: *review_evidence_digest,
-            review_signature: Text::new(review_signature)
-                .map_err(|error| format!("task {task} review signature: {error}"))?,
+            review_signature: txt(task, review_signature, "review signature")?,
         }),
     }
 }
 
 fn parse_tasks(raw: &str) -> Result<Vec<i64>, String> {
-    let mut seen = HashSet::new();
-    let mut ids = Vec::new();
+    let (mut seen, mut ids) = (HashSet::new(), Vec::new());
     for part in raw.split(',') {
-        let trimmed = part.trim();
-        let id: i64 = trimmed
+        let id: i64 = part
+            .trim()
             .parse()
             .ok()
             .filter(|id| *id > 0)
@@ -200,8 +188,8 @@ fn load_protected_lists(
     let mut out = BTreeMap::new();
     for evidence in evidences {
         let task = evidence.held.contract.task;
-        for invariant in &evidence.held.contract.invariants {
-            let Invariant::ProtectedPathsUntouched { list } = invariant else {
+        for inv in &evidence.held.contract.invariants {
+            let Invariant::ProtectedPathsUntouched { list } = inv else {
                 continue;
             };
             if out.contains_key(list) {
@@ -217,7 +205,7 @@ fn load_protected_lists(
                 ));
             }
             let _ = ProtectedList::parse(&bytes)
-                .map_err(|error| format!("protected list {list} invalid: {error}"))?;
+                .map_err(|e| format!("protected list {list} invalid: {e}"))?;
             let text = String::from_utf8(bytes)
                 .map_err(|_| format!("protected list {list} is not valid UTF-8"))?;
             out.insert(*list, text);
@@ -226,14 +214,47 @@ fn load_protected_lists(
     Ok(out)
 }
 
+fn assemble_cas_bundle(
+    cas_dir: &Path,
+    ordered_task_ids: &[i64],
+    evidences: &[TaskChainEvidence],
+    parent_contracts: Vec<TaskContract>,
+    splits: Vec<SplitEdge>,
+) -> Result<ChainBundle, String> {
+    let cas_merkle = open_existing_d6_cas(cas_dir)?;
+    let context_cas = ContextCas::open(cas_dir)?;
+    let (mut merkle_by_task, mut sources_by_task) = (
+        Vec::with_capacity(evidences.len()),
+        Vec::with_capacity(evidences.len()),
+    );
+    for (&task_id, evidence) in ordered_task_ids.iter().zip(evidences) {
+        let merkle = compute_d6_merkle_changes(
+            &cas_merkle,
+            &evidence.judged_base_tree,
+            &evidence.result_tree,
+        )?;
+        let sources =
+            read_d6_production_sources(&cas_merkle, task_id, &evidence.result_tree, &merkle)?;
+        merkle_by_task.push(merkle);
+        sources_by_task.push(sources);
+    }
+    let protected_lists = load_protected_lists(&context_cas, evidences)?;
+    build_bundle(
+        evidences,
+        &merkle_by_task,
+        &sources_by_task,
+        protected_lists,
+        parent_contracts,
+        splits,
+    )
+}
+
 #[cfg(test)]
 std::thread_local! {
     static TEST_TRUST_POLICY: std::cell::RefCell<Option<TrustPolicy>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Temporarily bind `trust` as the current thread's trust policy in unit tests,
-/// avoiding process-wide `env::set_var` (which is forbidden unsafe code).
 #[cfg(test)]
 pub(crate) fn with_test_trust_policy<T>(trust: &TrustPolicy, f: impl FnOnce() -> T) -> T {
     struct Reset(Option<TrustPolicy>);
@@ -247,8 +268,6 @@ pub(crate) fn with_test_trust_policy<T>(trust: &TrustPolicy, f: impl FnOnce() ->
     f()
 }
 
-/// Derive a 32-byte Ed25519 public key from `seed` for unit tests outside `coord_cli`
-/// (e.g. `integrate::landing` which cannot reference `spawn_node_proto`).
 #[cfg(test)]
 pub(crate) fn test_ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
     spawn_node_proto::SigningKey::from_seed(seed)
@@ -257,7 +276,6 @@ pub(crate) fn test_ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
         .0
 }
 
-/// Sign `msg` with the Ed25519 key derived from `seed`, returning unpadded base64url.
 #[cfg(test)]
 pub(crate) fn test_ed25519_sign_b64u(seed: &[u8; 32], msg: &[u8]) -> String {
     spawn_node_proto::SigningKey::from_seed(seed)
@@ -265,9 +283,6 @@ pub(crate) fn test_ed25519_sign_b64u(seed: &[u8; 32], msg: &[u8]) -> String {
         .sign_b64u(msg)
 }
 
-/// Load the out-of-bundle Ed25519 trust policy from `SPAWN_TRUST_ANCHORS_FILE`
-/// when configured. Returns `Ok(None)` when unset; fails closed on unreadable
-/// or invalid trust policy files.
 pub(crate) fn configured_trust_policy() -> Result<Option<TrustPolicy>, String> {
     #[cfg(test)]
     if let Some(trust) = TEST_TRUST_POLICY.with(|slot| slot.borrow().clone()) {
@@ -280,7 +295,7 @@ pub(crate) fn configured_trust_policy() -> Result<Option<TrustPolicy>, String> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    crate::coord_store::keys::load_trust_policy(std::path::Path::new(trimmed)).map(Some)
+    crate::coord_store::keys::load_trust_policy(Path::new(trimmed)).map(Some)
 }
 
 fn format_chain_violations(violations: &[ChainViolation]) -> String {
@@ -288,9 +303,7 @@ fn format_chain_violations(violations: &[ChainViolation]) -> String {
     let shown: Vec<String> = violations
         .iter()
         .take(MAX_SHOWN)
-        .map(|violation| {
-            serde_json::to_string(violation).unwrap_or_else(|_| format!("{violation:?}"))
-        })
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| format!("{v:?}")))
         .collect();
     if violations.len() > MAX_SHOWN {
         format!(
@@ -303,10 +316,6 @@ fn format_chain_violations(violations: &[ChainViolation]) -> String {
     }
 }
 
-/// Classification of a coordination chain verification failure: cryptographic
-/// policy/signature/merkle rejections are deterministic for a fixed
-/// `(task, contract, handoff, verifier, gate, trust, cas_dir)` tuple, whereas
-/// database and CAS storage I/O failures are transient and never cached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskChainVerifyError {
     Cryptographic(String),
@@ -351,7 +360,7 @@ fn cross_bind_link(
     let contract_digest = link
         .contract
         .digest()
-        .map_err(|error| crypto_refuse(task_id, format!("persisted contract digest: {error}")))?;
+        .map_err(|e| crypto_refuse(task_id, format!("persisted contract digest: {e}")))?;
     if contract_digest != evidence.held.digest {
         return Err(crypto_refuse(
             task_id,
@@ -364,7 +373,7 @@ fn cross_bind_link(
     let handoff_digest = link
         .handoff
         .digest()
-        .map_err(|error| crypto_refuse(task_id, format!("persisted handoff digest: {error}")))?;
+        .map_err(|e| crypto_refuse(task_id, format!("persisted handoff digest: {e}")))?;
     if handoff_digest != evidence.handoff_digest {
         return Err(crypto_refuse(
             task_id,
@@ -388,9 +397,7 @@ fn cross_bind_link(
             ),
         ));
     }
-    let expected_merge =
-        merge_binding_for(evidence).map_err(|error| crypto_refuse(task_id, error))?;
-    if link.result_merge != expected_merge {
+    if link.result_merge != merge_binding_for(evidence).map_err(|e| crypto_refuse(task_id, e))? {
         return Err(crypto_refuse(
             task_id,
             "persisted result_merge does not match live PG evidence",
@@ -406,9 +413,7 @@ fn cross_bind_link(
             ),
         ));
     }
-    let expected_attestation =
-        attestation_for(evidence).map_err(|error| crypto_refuse(task_id, error))?;
-    if link.attestation != expected_attestation {
+    if link.attestation != attestation_for(evidence).map_err(|e| crypto_refuse(task_id, e))? {
         return Err(crypto_refuse(
             task_id,
             "persisted attestation does not match live PG evidence",
@@ -423,7 +428,7 @@ fn cross_bind_split_provenance(
     expected_parents: &[TaskContract],
     expected_splits: &[SplitEdge],
 ) -> Result<(), TaskChainVerifyError> {
-    let mut actual_splits: BTreeMap<Sha256, &SplitEdge> = BTreeMap::new();
+    let mut actual_splits = BTreeMap::new();
     for edge in &bundle.splits {
         if actual_splits.insert(edge.parent_contract, edge).is_some() {
             return Err(crypto_refuse(
@@ -435,61 +440,52 @@ fn cross_bind_split_provenance(
             ));
         }
     }
-    let mut exp_splits: BTreeMap<Sha256, &SplitEdge> = BTreeMap::new();
-    for edge in expected_splits {
-        exp_splits.insert(edge.parent_contract, edge);
-    }
-    if actual_splits.len() != exp_splits.len()
-        || actual_splits
-            .iter()
-            .any(|(parent, edge)| exp_splits.get(parent) != Some(edge))
-    {
+    let exp_splits: BTreeMap<_, _> = expected_splits
+        .iter()
+        .map(|e| (e.parent_contract, e))
+        .collect();
+    if actual_splits != exp_splits {
         return Err(crypto_refuse(
             task_id,
             "persisted ChainBundle splits do not match live PG coord_splits",
         ));
     }
-
-    let mut link_digests = BTreeSet::new();
-    for link in bundle.links.iter() {
-        let digest = link.contract.digest().map_err(|error| {
-            crypto_refuse(task_id, format!("persisted link contract digest: {error}"))
+    let link_digests: BTreeSet<Sha256> = bundle
+        .links
+        .iter()
+        .map(|l| {
+            l.contract
+                .digest()
+                .map_err(|e| crypto_refuse(task_id, format!("persisted link contract digest: {e}")))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut actual_parents = BTreeMap::new();
+    for c in &bundle.parent_contracts {
+        let d = c.digest().map_err(|e| {
+            crypto_refuse(task_id, format!("persisted parent contract digest: {e}"))
         })?;
-        link_digests.insert(digest);
-    }
-    let mut actual_parents: BTreeMap<Sha256, &TaskContract> = BTreeMap::new();
-    for contract in &bundle.parent_contracts {
-        let digest = contract.digest().map_err(|error| {
-            crypto_refuse(
-                task_id,
-                format!("persisted parent contract digest: {error}"),
-            )
-        })?;
-        if link_digests.contains(&digest) {
+        if link_digests.contains(&d) {
             return Err(crypto_refuse(
                 task_id,
-                format!("persisted ChainBundle parent_contracts duplicates link {digest}"),
+                format!("persisted ChainBundle parent_contracts duplicates link {d}"),
             ));
         }
-        if actual_parents.insert(digest, contract).is_some() {
+        if actual_parents.insert(d, c).is_some() {
             return Err(crypto_refuse(
                 task_id,
-                format!("persisted ChainBundle parent_contracts duplicates {digest}"),
+                format!("persisted ChainBundle parent_contracts duplicates {d}"),
             ));
         }
     }
-    let mut exp_parents: BTreeMap<Sha256, &TaskContract> = BTreeMap::new();
-    for contract in expected_parents {
-        let digest = contract.digest().map_err(|error| {
-            crypto_refuse(task_id, format!("PG parent contract digest: {error}"))
-        })?;
-        exp_parents.insert(digest, contract);
-    }
-    if actual_parents.len() != exp_parents.len()
-        || actual_parents
-            .iter()
-            .any(|(digest, contract)| exp_parents.get(digest) != Some(contract))
-    {
+    let exp_parents: BTreeMap<_, _> = expected_parents
+        .iter()
+        .map(|c| {
+            c.digest()
+                .map(|d| (d, c))
+                .map_err(|e| crypto_refuse(task_id, format!("PG parent contract digest: {e}")))
+        })
+        .collect::<Result<_, _>>()?;
+    if actual_parents != exp_parents {
         return Err(crypto_refuse(
             task_id,
             "persisted ChainBundle parent_contracts do not match live PG coord_contracts",
@@ -522,12 +518,8 @@ fn decode_persisted_bundle(
     task_id: i64,
     raw_bundle: &serde_json::Value,
 ) -> Result<ChainBundle, TaskChainVerifyError> {
-    let raw_bytes = serde_json::to_vec(raw_bundle).map_err(|error| {
-        crypto_refuse(
-            task_id,
-            format!("persisted ChainBundle serialization: {error}"),
-        )
-    })?;
+    let raw_bytes = serde_json::to_vec(raw_bundle)
+        .map_err(|e| crypto_refuse(task_id, format!("persisted ChainBundle serialization: {e}")))?;
     if raw_bytes.len() > MAX_CHAIN_BUNDLE_BYTES {
         return Err(crypto_refuse(
             task_id,
@@ -537,12 +529,10 @@ fn decode_persisted_bundle(
             ),
         ));
     }
-    serde_json::from_slice(&raw_bytes).map_err(|error| {
-        crypto_refuse(task_id, format!("malformed persisted ChainBundle: {error}"))
-    })
+    serde_json::from_slice(&raw_bytes)
+        .map_err(|e| crypto_refuse(task_id, format!("malformed persisted ChainBundle: {e}")))
 }
 
-#[cfg(test)]
 fn verify_persisted_bundle_against_evidence(
     task_id: i64,
     evidence: &TaskChainEvidence,
@@ -560,6 +550,12 @@ fn verify_persisted_bundle_against_evidence(
         expected_splits,
         &bundle,
     )?;
+    let _: Sha256 = persisted_digest.parse().map_err(|e| {
+        crypto_refuse(
+            task_id,
+            format!("invalid persisted chain_digest {persisted_digest:?}: {e}"),
+        )
+    })?;
     let receipt = verify_bundle_against_trust(task_id, &bundle, trust)?;
     if receipt.chain_digest.to_string() != persisted_digest {
         return Err(crypto_refuse(
@@ -573,8 +569,6 @@ fn verify_persisted_bundle_against_evidence(
     Ok((bundle, receipt))
 }
 
-/// Serialize `bundle` within [`MAX_CHAIN_BUNDLE_BYTES`] and upsert it in
-/// `coord_chain_bundles` for thin control-plane verification.
 pub(crate) fn persist_verified_chain_bundle(
     store: &PostgresStore,
     task_id: i64,
@@ -582,7 +576,7 @@ pub(crate) fn persist_verified_chain_bundle(
     receipt: &ChainReceipt,
 ) -> Result<(), String> {
     let bytes = serde_json::to_vec(bundle)
-        .map_err(|error| format!("serialize chain bundle for task #{task_id}: {error}"))?;
+        .map_err(|e| format!("serialize chain bundle for task #{task_id}: {e}"))?;
     if bytes.len() > MAX_CHAIN_BUNDLE_BYTES {
         return Err(format!(
             "chain bundle for task #{task_id} is {} bytes, exceeding the {MAX_CHAIN_BUNDLE_BYTES}-byte limit",
@@ -590,13 +584,89 @@ pub(crate) fn persist_verified_chain_bundle(
         ));
     }
     let bundle_val: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("decode chain bundle JSON for task #{task_id}: {error}"))?;
+        .map_err(|e| format!("decode chain bundle JSON for task #{task_id}: {e}"))?;
     store
         .save_chain_bundle(task_id, &receipt.chain_digest.to_string(), &bundle_val)
-        .map_err(|error| format!("persist chain bundle for task #{task_id}: {error}"))
+        .map_err(|e| format!("persist chain bundle for task #{task_id}: {e}"))
 }
 
-fn validate_ordered_task_ids(ordered_task_ids: &[i64]) -> Result<(), TaskChainVerifyError> {
+fn verify_mission_chain_thin(
+    store: &PostgresStore,
+    ordered_task_ids: &[i64],
+    evidences: &[TaskChainEvidence],
+    expected_parents: Vec<TaskContract>,
+    expected_splits: Vec<SplitEdge>,
+    trust: &TrustPolicy,
+) -> Result<(ChainBundle, ChainReceipt), TaskChainVerifyError> {
+    let mut links = Vec::with_capacity(ordered_task_ids.len());
+    let (mut protected_paths_set, mut protected_lists): (
+        BTreeSet<RepoPath>,
+        BTreeMap<Sha256, String>,
+    ) = (BTreeSet::new(), BTreeMap::new());
+    for (&task_id, evidence) in ordered_task_ids.iter().zip(evidences) {
+        let (persisted_digest, raw_bundle) = store
+            .get_chain_bundle(task_id)
+            .map_err(|e| TaskChainVerifyError::Transient(format!("chain bundle query for task #{task_id}: {e}")))?
+            .ok_or_else(|| {
+                TaskChainVerifyError::Transient(format!(
+                    "task #{task_id} has no persisted ChainBundle for thin control-plane verification"
+                ))
+            })?;
+        let (task_parents, task_splits) = store
+            .get_split_provenance_for_contracts(&[evidence.held.digest])
+            .map_err(|e| {
+                TaskChainVerifyError::Transient(format!(
+                    "split provenance query for task #{task_id}: {e}"
+                ))
+            })?;
+        let (single_bundle, single_receipt) = verify_persisted_bundle_against_evidence(
+            task_id,
+            evidence,
+            &task_parents,
+            &task_splits,
+            &persisted_digest,
+            &raw_bundle,
+            trust,
+        )?;
+        if ordered_task_ids.len() == 1 {
+            return Ok((single_bundle, single_receipt));
+        }
+        protected_paths_set.extend(single_bundle.protected_paths);
+        for (list_digest, list_body) in single_bundle.protected_lists {
+            if protected_lists
+                .get(&list_digest)
+                .is_some_and(|e| e != &list_body)
+            {
+                return Err(crypto_refuse(
+                    task_id,
+                    format!("conflicting protected_lists payload for {list_digest}"),
+                ));
+            }
+            protected_lists.insert(list_digest, list_body);
+        }
+        links.push(single_bundle.links[0].clone());
+    }
+    let links = NonEmpty::new(links)
+        .map_err(|e| crypto_refuse(ordered_task_ids[0], format!("chain links: {e}")))?;
+    let combined = ChainBundle {
+        anchor: links[0].judged_base().clone(),
+        links,
+        parent_contracts: expected_parents,
+        splits: expected_splits,
+        protected_paths: protected_paths_set.into_iter().collect(),
+        protected_lists,
+    };
+    let receipt = verify_bundle_against_trust(ordered_task_ids[0], &combined, trust)?;
+    Ok((combined, receipt))
+}
+
+fn verify_mission_chain_inner(
+    store: &PostgresStore,
+    cas_dir: Option<&Path>,
+    ordered_task_ids: &[i64],
+    expected_single_candidate: Option<&str>,
+    trust: &TrustPolicy,
+) -> Result<(ChainBundle, ChainReceipt), TaskChainVerifyError> {
     if ordered_task_ids.is_empty() {
         return Err(TaskChainVerifyError::Cryptographic(
             "verify_mission_chain requires at least one task id".to_string(),
@@ -614,162 +684,20 @@ fn validate_ordered_task_ids(ordered_task_ids: &[i64]) -> Result<(), TaskChainVe
             ));
         }
     }
-    Ok(())
-}
-
-fn verify_mission_chain_cas(
-    cas_dir: &std::path::Path,
-    ordered_task_ids: &[i64],
-    evidences: &[TaskChainEvidence],
-    expected_parents: Vec<TaskContract>,
-    expected_splits: Vec<SplitEdge>,
-    trust: &TrustPolicy,
-) -> Result<(ChainBundle, ChainReceipt), TaskChainVerifyError> {
-    let cas_merkle = open_existing_d6_cas(cas_dir).map_err(TaskChainVerifyError::Transient)?;
-    let context_cas = ContextCas::open(cas_dir).map_err(TaskChainVerifyError::Transient)?;
-    let mut merkle_by_task = Vec::with_capacity(evidences.len());
-    let mut sources_by_task = Vec::with_capacity(evidences.len());
-    for (&task_id, evidence) in ordered_task_ids.iter().zip(evidences) {
-        let merkle_changes = compute_d6_merkle_changes(
-            &cas_merkle,
-            &evidence.judged_base_tree,
-            &evidence.result_tree,
-        )
-        .map_err(TaskChainVerifyError::Transient)?;
-        let sources = read_d6_production_sources(
-            &cas_merkle,
-            task_id,
-            &evidence.result_tree,
-            &merkle_changes,
-        )
-        .map_err(TaskChainVerifyError::Transient)?;
-        merkle_by_task.push(merkle_changes);
-        sources_by_task.push(sources);
-    }
-    let protected_lists =
-        load_protected_lists(&context_cas, evidences).map_err(TaskChainVerifyError::Transient)?;
-    let bundle = build_bundle(
-        evidences,
-        &merkle_by_task,
-        &sources_by_task,
-        protected_lists,
-        expected_parents,
-        expected_splits,
-    )
-    .map_err(TaskChainVerifyError::Transient)?;
-    let receipt = verify_bundle_against_trust(ordered_task_ids[0], &bundle, trust)?;
-    Ok((bundle, receipt))
-}
-
-fn verify_mission_chain_thin(
-    store: &PostgresStore,
-    ordered_task_ids: &[i64],
-    evidences: &[TaskChainEvidence],
-    expected_parents: Vec<TaskContract>,
-    expected_splits: Vec<SplitEdge>,
-    trust: &TrustPolicy,
-) -> Result<(ChainBundle, ChainReceipt), TaskChainVerifyError> {
-    let mut links = Vec::with_capacity(ordered_task_ids.len());
-    let mut protected_paths_set: BTreeSet<RepoPath> = BTreeSet::new();
-    let mut protected_lists: BTreeMap<Sha256, String> = BTreeMap::new();
-    for (&task_id, evidence) in ordered_task_ids.iter().zip(evidences) {
-        let (persisted_digest, raw_bundle) = store
-            .get_chain_bundle(task_id)
-            .map_err(|error| {
-                TaskChainVerifyError::Transient(format!(
-                    "chain bundle query for task #{task_id}: {error}"
-                ))
-            })?
-            .ok_or_else(|| {
-                TaskChainVerifyError::Transient(format!(
-                    "task #{task_id} has no persisted ChainBundle for thin control-plane verification"
-                ))
-            })?;
-        let (task_parents, task_splits) = store
-            .get_split_provenance_for_contracts(&[evidence.held.digest])
-            .map_err(|error| {
-                TaskChainVerifyError::Transient(format!(
-                    "split provenance query for task #{task_id}: {error}"
-                ))
-            })?;
-        let single_bundle = decode_persisted_bundle(task_id, &raw_bundle)?;
-        cross_bind_persisted_bundle(
-            task_id,
-            evidence,
-            &task_parents,
-            &task_splits,
-            &single_bundle,
-        )?;
-        let _: Sha256 = persisted_digest.parse().map_err(|error| {
-            crypto_refuse(
-                task_id,
-                format!("invalid persisted chain_digest {persisted_digest:?}: {error}"),
-            )
-        })?;
-        let single_receipt = verify_bundle_against_trust(task_id, &single_bundle, trust)?;
-        if single_receipt.chain_digest.to_string() != persisted_digest {
-            return Err(crypto_refuse(
-                task_id,
-                format!(
-                    "persisted chain_digest {persisted_digest} does not match verified {}",
-                    single_receipt.chain_digest
-                ),
-            ));
-        }
-        if ordered_task_ids.len() == 1 {
-            return Ok((single_bundle, single_receipt));
-        }
-        protected_paths_set.extend(single_bundle.protected_paths);
-        for (list_digest, list_body) in single_bundle.protected_lists {
-            if let Some(existing) = protected_lists.get(&list_digest)
-                && existing != &list_body
-            {
-                return Err(crypto_refuse(
-                    task_id,
-                    format!("conflicting protected_lists payload for {list_digest}"),
-                ));
-            }
-            protected_lists.insert(list_digest, list_body);
-        }
-        links.push(single_bundle.links[0].clone());
-    }
-
-    let links = NonEmpty::new(links)
-        .map_err(|error| crypto_refuse(ordered_task_ids[0], format!("chain links: {error}")))?;
-    let combined = ChainBundle {
-        anchor: links[0].judged_base().clone(),
-        links,
-        parent_contracts: expected_parents,
-        splits: expected_splits,
-        protected_paths: protected_paths_set.into_iter().collect(),
-        protected_lists,
-    };
-    let receipt = verify_bundle_against_trust(ordered_task_ids[0], &combined, trust)?;
-    Ok((combined, receipt))
-}
-
-fn verify_mission_chain_inner(
-    store: &PostgresStore,
-    cas_dir: Option<&std::path::Path>,
-    ordered_task_ids: &[i64],
-    expected_single_candidate: Option<&str>,
-    trust: &TrustPolicy,
-) -> Result<(ChainBundle, ChainReceipt), TaskChainVerifyError> {
-    validate_ordered_task_ids(ordered_task_ids)?;
     let maybe_evidences = store
         .task_chain_evidences(ordered_task_ids)
-        .map_err(|error| {
-            TaskChainVerifyError::Transient(format!("chain evidence query: {error}"))
-        })?;
-    let mut evidences = Vec::with_capacity(ordered_task_ids.len());
-    for (&task_id, opt_ev) in ordered_task_ids.iter().zip(maybe_evidences) {
-        let ev = opt_ev.ok_or_else(|| {
-            TaskChainVerifyError::Transient(format!(
-                "task #{task_id} has no contract or sealed handoff"
-            ))
-        })?;
-        evidences.push(ev);
-    }
+        .map_err(|e| TaskChainVerifyError::Transient(format!("chain evidence query: {e}")))?;
+    let evidences: Vec<TaskChainEvidence> = ordered_task_ids
+        .iter()
+        .zip(maybe_evidences)
+        .map(|(&id, ev)| {
+            ev.ok_or_else(|| {
+                TaskChainVerifyError::Transient(format!(
+                    "task #{id} has no contract or sealed handoff"
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
     if let Some(cand) = expected_single_candidate
         && ordered_task_ids.len() == 1
         && evidences[0].result_commit.as_str() != cand
@@ -782,23 +710,21 @@ fn verify_mission_chain_inner(
             ),
         ));
     }
-
     let link_digests: Vec<Sha256> = evidences.iter().map(|ev| ev.held.digest).collect();
     let (expected_parents, expected_splits) = store
         .get_split_provenance_for_contracts(&link_digests)
-        .map_err(|error| {
-            TaskChainVerifyError::Transient(format!("split provenance query: {error}"))
-        })?;
-
+        .map_err(|e| TaskChainVerifyError::Transient(format!("split provenance query: {e}")))?;
     if let Some(dir) = cas_dir.filter(|d| d.join(spawn_cas::CAS_MARKER).is_file()) {
-        return verify_mission_chain_cas(
+        let bundle = assemble_cas_bundle(
             dir,
             ordered_task_ids,
             &evidences,
             expected_parents,
             expected_splits,
-            trust,
-        );
+        )
+        .map_err(TaskChainVerifyError::Transient)?;
+        let receipt = verify_bundle_against_trust(ordered_task_ids[0], &bundle, trust)?;
+        return Ok((bundle, receipt));
     }
     verify_mission_chain_thin(
         store,
@@ -810,27 +736,18 @@ fn verify_mission_chain_inner(
     )
 }
 
-/// Assemble (from PG + local D6 CAS) or load (from PG `coord_chain_bundles` on
-/// a thin control plane without local D6 CAS) and cryptographically verify an
-/// ordered multi-link mission chain `[0..n]` in ONE [`spawn_core::coord::verify_chain`]
-/// call so any continuity break, split tampering, or snapshot equivocation
-/// fails closed.
 pub(crate) fn verify_mission_chain_classified(
     store: &PostgresStore,
-    cas_dir: Option<&std::path::Path>,
+    cas_dir: Option<&Path>,
     ordered_task_ids: &[i64],
     trust: &TrustPolicy,
 ) -> Result<(ChainBundle, ChainReceipt), TaskChainVerifyError> {
     verify_mission_chain_inner(store, cas_dir, ordered_task_ids, None, trust)
 }
 
-/// Assemble (from PG + local D6 CAS) or load (from PG `coord_chain_bundles` on
-/// a thin control plane without local D6 CAS) and cryptographically verify
-/// `task_id`'s coordination chain against `trust`, distinguishing deterministic
-/// cryptographic rejections from transient PG/CAS I/O errors.
 pub(crate) fn verify_task_chain_classified(
     store: &PostgresStore,
-    cas_dir: Option<&std::path::Path>,
+    cas_dir: Option<&Path>,
     task_id: i64,
     expected_candidate: Option<&str>,
     trust: &TrustPolicy,
@@ -838,12 +755,9 @@ pub(crate) fn verify_task_chain_classified(
     verify_mission_chain_inner(store, cas_dir, &[task_id], expected_candidate, trust)
 }
 
-/// Assemble or load and cryptographically verify `task_id`'s coordination chain
-/// against `trust`. Refuses candidate mismatches or any
-/// `spawn_core::coord::verify_chain` violation fail-closed.
 pub(crate) fn verify_task_chain(
     store: &PostgresStore,
-    cas_dir: Option<&std::path::Path>,
+    cas_dir: Option<&Path>,
     task_id: i64,
     expected_candidate: Option<&str>,
     trust: &TrustPolicy,
@@ -852,7 +766,6 @@ pub(crate) fn verify_task_chain(
         .map_err(TaskChainVerifyError::into_message)
 }
 
-/// Execute `spawn context export-chain --tasks ...`.
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     let flags = crate::Flags::parse(rest)?;
     for name in flags.names() {
@@ -865,43 +778,21 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         .ok_or_else(|| format!("--tasks is required\n{EXPORT_CHAIN_USAGE}"))?;
     let task_ids = parse_tasks(&raw_tasks)?;
     let cas_dir = ContextCas::locate(flags.get("cas-dir").as_deref())?;
-    let cas_merkle = open_existing_d6_cas(&cas_dir)?;
-    let context_cas = ContextCas::open(&cas_dir)?;
     let store = crate::open_store()?;
     let maybe_evidences = store
         .task_chain_evidences(&task_ids)
-        .map_err(|error| format!("chain evidence query: {error}"))?;
-    let mut evidences = Vec::with_capacity(task_ids.len());
-    let mut merkle_by_task = Vec::with_capacity(task_ids.len());
-    let mut sources_by_task = Vec::with_capacity(task_ids.len());
-    for (id, opt_ev) in task_ids.into_iter().zip(maybe_evidences) {
-        let evidence =
-            opt_ev.ok_or_else(|| format!("task {id} has no contract or sealed handoff"))?;
-        let merkle_changes = compute_d6_merkle_changes(
-            &cas_merkle,
-            &evidence.judged_base_tree,
-            &evidence.result_tree,
-        )?;
-        let sources =
-            read_d6_production_sources(&cas_merkle, id, &evidence.result_tree, &merkle_changes)?;
-        evidences.push(evidence);
-        merkle_by_task.push(merkle_changes);
-        sources_by_task.push(sources);
-    }
-    let protected_lists = load_protected_lists(&context_cas, &evidences)?;
+        .map_err(|e| format!("chain evidence query: {e}"))?;
+    let evidences: Vec<TaskChainEvidence> = task_ids
+        .iter()
+        .zip(maybe_evidences)
+        .map(|(&id, ev)| ev.ok_or_else(|| format!("task {id} has no contract or sealed handoff")))
+        .collect::<Result<_, _>>()?;
     let link_digests: Vec<Sha256> = evidences.iter().map(|ev| ev.held.digest).collect();
     let (parent_contracts, splits) = store
         .get_split_provenance_for_contracts(&link_digests)
-        .map_err(|error| format!("split provenance query: {error}"))?;
-    let bundle = build_bundle(
-        &evidences,
-        &merkle_by_task,
-        &sources_by_task,
-        protected_lists,
-        parent_contracts,
-        splits,
-    )?;
-    let json = serde_json::to_string_pretty(&bundle).map_err(|error| error.to_string())?;
+        .map_err(|e| format!("split provenance query: {e}"))?;
+    let bundle = assemble_cas_bundle(&cas_dir, &task_ids, &evidences, parent_contracts, splits)?;
+    let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
     if json.len() + 1 > MAX_CHAIN_BUNDLE_BYTES {
         return Err(format!(
             "exported chain bundle is {} bytes, exceeding the {MAX_CHAIN_BUNDLE_BYTES}-byte limit",

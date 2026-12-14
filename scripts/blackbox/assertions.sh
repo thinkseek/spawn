@@ -146,3 +146,73 @@ bb_read_line() {
 READ
     cat
 }
+
+# bb_skip_if_unchanged <skip-message> <paths...>
+# Exits 0 if SPAWN_BASELINE_TREE is set and none of <paths...> differ from it.
+bb_skip_if_unchanged() {
+    bb_siu_msg=$1; shift
+    bb_siu_base=${SPAWN_BASELINE_TREE-}
+    [ -n "$bb_siu_base" ] && [ -d "$bb_siu_base" ] || return 0
+    bb_siu_same=1
+    for bb_siu_p in "$@"; do
+        if [ -e "$bb_siu_p" ] || [ -e "$bb_siu_base/$bb_siu_p" ]; then
+            diff -rq -- "$bb_siu_base/$bb_siu_p" "$bb_siu_p" >/dev/null 2>&1 || {
+                bb_siu_same=""
+                echo "changed against the base: $bb_siu_p"
+            }
+        fi
+    done
+    if [ -n "$bb_siu_same" ]; then echo "$bb_siu_msg"; exit 0; fi
+}
+
+# bb_poll_http <url> <out-file> -> sets $code (up to 50 x 0.1s)
+bb_poll_http() {
+    code="" bb_ph_i=0
+    while [ "$bb_ph_i" -lt 50 ]; do
+        bb_ph_i=$((bb_ph_i + 1))
+        code=$(curl -s -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || code=""
+        [ -n "$code" ] && [ "$code" != 000 ] && break
+        sleep 0.1
+    done
+}
+
+bb_must_spawn() { capture "$SPAWN_BIN" "$@"; [ "$status" -eq 0 ] || harness "spawn $*: $(err)"; }
+bb_task_state() { q "select state from mission_tasks where id = $1"; }
+bb_record_id_agg() {
+    q "select $1(e.id) from spawn_events e where e.session_id = 'session_control'
+         and e.kind -> 'detail' -> 'record' ->> 'type' = '$2'
+         and e.kind -> 'detail' -> 'record' ->> 'id' = '$3'"
+}
+
+# bb_claude_engine: wraps stdin (without shebang) with bb_engine + shared fake-Claude transcript preamble.
+bb_claude_engine() {
+    {
+        cat <<'PREAMBLE'
+#!/usr/bin/env bash
+[ -n "${BB_PATH-}" ] && PATH=$BB_PATH && export PATH
+native= start=new
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --resume) native=${2-} start=resume; shift ;;
+  --session-id) native=${2-}; shift ;;
+  esac
+  shift
+done
+dir=$BB_PROJECTS/$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
+mkdir -p "$dir"
+transcript=$dir/$native.jsonl
+count=0
+line() {
+  count=$((count + 1))
+  printf '{"uuid":"%s-%s","timestamp":"%s","sessionId":"%s",%s}\n' \
+    "$SPAWN_EXECUTION_ID" "$count" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$native" "$1" >>"$transcript"
+}
+line_at() {
+  count=$((count + 1))
+  printf '{"uuid":"%s-%s","timestamp":"%s","sessionId":"%s",%s}\n' \
+    "$SPAWN_EXECUTION_ID" "$count" "$1" "$native" "$2" >>"$transcript"
+}
+PREAMBLE
+        cat
+    } | bb_engine
+}

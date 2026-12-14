@@ -1,67 +1,4 @@
-//! The `spawn` binary: assembles stores, host adapters and the Bridge.
-//!
-//! Subcommands, one row each of [`COMMANDS`] (`spawn <command> --help` prints
-//! a command's verbs and flags, from its module's own usage):
-//!
-//! - `init-db` installs the SQL schema.
-//! - `status` prints a single-command fleet/task/alert overview (`--json` for JSON).
-//! - `say` sends human intervention input to an agent with auto-resolved session and key.
-//! - `submit` writes one command to the queue; `ack` answers one from inside
-//!   an agent's pane.
-//! - `tick` runs one Bridge and Observer pass.
-//! - `loop` runs the fleet until killed: Bridge, Observer, dispatcher and
-//!   the supervisor's liveness rule.
-//! - `mission`, `task`, `resident` manage the mission layer; `project up`
-//!   makes one resident and one objective mission per FeatureMap domain of
-//!   a source (Phase 3); `objective`
-//!   retires an objective; `verify` records an objective's verification
-//!   after its landing and lists what is landed and not verified.
-//! - `follow-up` sets, lists and cancels the dispatcher's scheduled
-//!   one-shot reminders (issue #418).
-//! - `integrate` lands gated missions' work and assigns objectives (RSI).
-//! - `serve` serves the dashboard and the HTTP API: reads, and a person's
-//!   writes (docs/api.md lists every route).
-//! - `scorecard` measures every dimension of the fleet at once, from the
-//!   record alone (docs/design.md §15).
-//! - `fleet` prints every session with its judgement; `tail` one session's
-//!   judgement, events, judgements and commands.
-//! - `node` joins, lists, drains and removes the machines Spawn may use
-//!   (docs/fleet-architecture.md, "Runtime layer: nodes").
-//! - `alerts` prints the alerts Spawn raised, once or as they are recorded;
-//!   `alert` records the owner's judgement of one, or an alert itself
-//!   (docs/fleet-architecture.md, "Alerts").
-//! - `backup` dumps, bundles and drills the fleet's record off this host
-//!   (docs/storage.md, "Where state lives"); `store` puts the transcript
-//!   archive and the native sessions in the off-host object store.
-//! - `mask` and `mask-hook` replace known secret values in what a program
-//!   prints.
-//! - `commit-map` loads a map of rewritten commit ids.
-//! - `features` scans and checks the feature registry
-//!   (docs/feature-map/registry.json) and associates files with it.
-//! - `grade` keeps the grading catalog (docs/agent-grading.md).
-//! - `prov` indexes the Git history into file provenance and reads it back
-//!   (docs/provenance.md).
-//! - `scratch` claims, renews, releases and sweeps scratch directories.
-//! - `run` starts the engine inside the terminal, records its exit, and
-//!   forwards its exit code.
-//! - `auth` manages unified decoupled auth profiles (`relay`, `native_login`,
-//!   `cloud_iam`, `local`) across engines without storing plaintext secrets.
-//! - `agent` discovers and inspects global Herdr terminals and executes
-//!   screen-guarded TUI controls (`ls`, `snapshot`, `send`, `keys`, `interrupt`, `wait`).
-//! - `decide` records a decision of the supervisor or the owner; `context`
-//!   shows a coordination record by its digest (the shared context plane,
-//!   `spawn_core::coord`).
-//! - `version` prints `spawn <version>` (plus `(<build sha>)` when stamped).
-//!
-//! The nouns are as in docs/glossary.md.
-//!
-//! Configuration is environment first, so a terminal started by the Bridge
-//! carries everything its runner needs.
-//!
-//! This file only looks the command word up in [`COMMANDS`] and hands off,
-//! or prints the help the table holds: command bodies live
-//! in [`commands`], environment and store access in [`config`], and the
-//! Bridge/Observer assembly in [`runtime`].
+//! The `spawn` binary: subcommand dispatch and help index.
 
 #![forbid(unsafe_code)]
 
@@ -132,20 +69,12 @@ mod text_util;
 mod toml_parser;
 mod verify;
 
-// Re-exported at the crate root, where the command modules import them.
 pub(crate) use config::{Flags, env_or, env_value, open_store};
 
 use commands::{engine, inspect, loops, queue};
 
-/// The contract's line of commands, read verbatim by the operator scenario
-/// (rsi/scenarios/check-j05-operator.sh) and by tests/help.rs: it never
-/// changes, and the commands after it are on lines of their own.
 const USAGE: &str = "usage: spawn <init-db|submit|tick|loop|mission|task|resident|integrate|serve|fleet|tail|run|version>";
 
-/// The commands the contract's line does not hold, each on a line of its own
-/// after it. A hand copy: each line is its command's own usage line, or a
-/// summary of its verbs (`spawn grade a|b|c ...`), as the tests below hold
-/// it to [`COMMANDS`].
 const MORE_USAGE: &str = concat!(
     "       spawn scorecard [--mission N] [--since <time>] [--until <time>] [--json] [--root <dir>]\n       \
      spawn node list [--json]\n       \
@@ -225,331 +154,144 @@ const MORE_USAGE: &str = concat!(
     agent_cmd::agent_usage_body!("       "),
 );
 
-/// What the whole usage says last, after the commands.
 const HELP_HINT: &str =
     "       spawn <command> --help, or spawn help <command>: that command's verbs and flags";
-
-/// `spawn init-db`'s usage.
 const INIT_DB_USAGE: &str = "usage: spawn init-db\n      \
                              (installs or updates the SQL schema; safe to run again)";
-
-/// `spawn version`'s usage.
 const VERSION_USAGE: &str = "usage: spawn version   (also spawn --version or spawn -V)";
 
-/// One command: its canonical name, its other spellings, its usage and what
-/// runs it.
+type CmdFn = fn(&[String]) -> Result<i32, String>;
+
 struct Command {
-    /// The word `dispatch` matches, and help shows.
     name: &'static str,
-    /// Other words for the same row: one implementation, two spellings, so
-    /// an alias can never grow a code path of its own.
     aliases: &'static [&'static str],
-    /// The module's own usage constants, the only copies: a command's help
-    /// is the lines of them that name it ([`own_entries`]).
     usage: &'static [&'static str],
-    /// The command, given the words after its name.
-    run: fn(&[String]) -> Result<i32, String>,
+    run: CmdFn,
 }
 
-/// Every command, in one table: [`dispatch`] looks the first word up in it,
-/// and help reads each command's usage from it. None of the retired words
-/// (`judge`, `hook`, `dispatch`, `charter`, `corpus`) is a name or
-/// an alias here, so each stays an unknown command.
+const fn cmd(name: &'static str, usage: &'static [&'static str], run: CmdFn) -> Command {
+    Command {
+        name,
+        aliases: &[],
+        usage,
+        run,
+    }
+}
+
 const COMMANDS: &[Command] = &[
-    Command {
-        name: "init-db",
-        aliases: &[],
-        usage: &[INIT_DB_USAGE],
-        run: init_db,
-    },
-    Command {
-        name: "status",
-        aliases: &[],
-        usage: &[inspect::STATUS_USAGE],
-        run: |rest| inspect::status(&Flags::parse_with_switches(rest, &["json", "all"])?),
-    },
-    Command {
-        name: "say",
-        aliases: &[],
-        usage: &[queue::SAY_USAGE],
-        run: queue::say,
-    },
-    Command {
-        name: "submit",
-        aliases: &[],
-        usage: &[queue::USAGE],
-        run: |rest| queue::submit(&Flags::parse(rest)?),
-    },
-    Command {
-        name: "tick",
-        aliases: &[],
-        usage: &[loops::TICK_USAGE],
-        run: |rest| loops::tick(&Flags::parse(rest)?),
-    },
-    Command {
-        name: "loop",
-        aliases: &[],
-        usage: &[loops::LOOP_USAGE],
-        run: |rest| {
-            long_lived();
-            loops::resident_loop(&Flags::parse_with_switches(
-                rest,
-                &["no-local-bridge", "bridge-only"],
-            )?)
-        },
-    },
-    Command {
-        name: "serve",
-        aliases: &[],
-        usage: &[serve::USAGE],
-        run: |rest| {
-            long_lived();
-            serve::command(rest)
-        },
-    },
-    Command {
-        name: "scorecard",
-        aliases: &[],
-        usage: &[scorecard::USAGE],
-        run: scorecard::command,
-    },
-    Command {
-        name: "integrate",
-        aliases: &[],
-        usage: &[integrate::USAGE],
-        run: |rest| {
-            long_lived();
-            integrate::integrate(rest, serve::feature_map::read_map)
-        },
-    },
-    Command {
-        name: "mission",
-        aliases: &[],
-        usage: &[missions::USAGE],
-        run: missions::mission,
-    },
-    Command {
-        name: "task",
-        aliases: &[],
-        usage: &[missions::USAGE],
-        run: missions::task,
-    },
-    Command {
-        name: "resident",
-        aliases: &[],
-        usage: &[missions::USAGE],
-        run: missions::resident,
-    },
-    Command {
-        name: "node",
-        aliases: &[],
-        usage: &[nodes::USAGE],
-        run: nodes::command,
-    },
-    Command {
-        name: "remote-agent",
-        aliases: &[],
-        usage: &[remote_agent::USAGE],
-        run: remote_agent::command,
-    },
-    Command {
-        name: "fleet",
-        aliases: &[],
-        usage: &[inspect::FLEET_USAGE],
-        run: |_| inspect::fleet(),
-    },
-    Command {
-        name: "alerts",
-        aliases: &[],
-        usage: &[alerts::USAGE],
-        run: alerts::command,
-    },
-    Command {
-        name: "alert",
-        aliases: &[],
-        usage: &[alerts::JUDGE_USAGE],
-        run: alerts::alert,
-    },
-    Command {
-        name: "backup",
-        aliases: &[],
-        usage: &[backup::USAGE, backup::CAS_USAGE],
-        run: backup::command,
-    },
-    Command {
-        name: "store",
-        aliases: &[],
-        usage: &[backup::STORE_USAGE],
-        run: backup::store_command,
-    },
-    Command {
-        name: "storage",
-        aliases: &[],
-        usage: &[storage::USAGE, disk::USAGE],
-        run: storage::command,
-    },
-    Command {
-        name: "ack",
-        aliases: &[],
-        usage: &[ack::USAGE],
-        run: ack::command,
-    },
-    Command {
-        name: "agent",
-        aliases: &[],
-        usage: &[agent_cmd::USAGE],
-        run: agent_cmd::command,
-    },
-    Command {
-        name: "mask",
-        aliases: &[],
-        usage: &[mask::MASK_USAGE],
-        run: mask::mask_command,
-    },
-    Command {
-        name: "mask-hook",
-        aliases: &[],
-        usage: &[mask::HOOK_USAGE],
-        run: mask::hook_command,
-    },
-    Command {
-        name: "verify",
-        aliases: &[],
-        usage: &[verify::USAGE],
-        run: verify::command,
-    },
-    Command {
-        name: "decide",
-        aliases: &[],
-        usage: &[coord_cli::DECIDE_USAGE],
-        run: coord_cli::decide_command,
-    },
-    Command {
-        name: "context",
-        aliases: &[],
-        usage: &[coord_cli::CONTEXT_USAGE],
-        run: coord_cli::context_command,
-    },
-    Command {
-        name: "handoff",
-        aliases: &[],
-        usage: &[deliver::HANDOFF_USAGE],
-        run: deliver::handoff_command,
-    },
-    Command {
-        name: "objective",
-        aliases: &[],
-        usage: &[objectives::RETIRE_USAGE],
-        run: objectives::command,
-    },
-    Command {
-        name: "project",
-        aliases: &[],
-        usage: &[objectives::project::USAGE],
-        run: |rest| objectives::project::command(rest, serve::feature_map::read_map),
-    },
-    Command {
-        name: "follow-up",
-        aliases: &[],
-        usage: &[follow_up_cli::USAGE],
-        run: follow_up_cli::command,
-    },
-    Command {
-        name: "automation",
-        aliases: &[],
-        usage: &[automations_cli::USAGE],
-        run: automations_cli::command,
-    },
-    Command {
-        name: "commit-map",
-        aliases: &[],
-        usage: &[commit_map::USAGE],
-        run: commit_map::command,
-    },
-    Command {
-        name: "features",
-        aliases: &[],
-        usage: &[feature_inventory::USAGE],
-        run: feature_inventory::command,
-    },
-    Command {
-        name: "cost",
-        aliases: &[],
-        usage: &[cost::USAGE],
-        run: cost::command,
-    },
-    Command {
-        name: "policy",
-        aliases: &[],
-        usage: &[admission::USAGE],
-        run: admission::command,
-    },
-    Command {
-        name: "grade",
-        aliases: &[],
-        usage: &[grading::USAGE],
-        run: grading::command,
-    },
-    Command {
-        name: "friction",
-        aliases: &[],
-        usage: &[friction_analyst::USAGE],
-        run: friction_analyst::command,
-    },
-    Command {
-        name: "prov",
-        aliases: &[],
-        usage: &[provenance::USAGE],
-        run: provenance::command,
-    },
-    Command {
-        name: "source",
-        aliases: &[],
-        usage: &[managed_sources::USAGE],
-        run: managed_sources::command,
-    },
-    Command {
-        name: "scratch",
-        aliases: &[],
-        usage: &[scratch_owner::USAGE],
-        run: scratch_owner::command,
-    },
-    Command {
-        name: "tail",
-        aliases: &[],
-        usage: &[inspect::TAIL_USAGE],
-        run: |rest| inspect::tail(&Flags::parse(rest)?),
-    },
-    Command {
-        name: "run",
-        aliases: &[],
-        usage: &[engine::USAGE],
-        run: engine::run,
-    },
-    Command {
-        name: "config",
-        aliases: &[],
-        usage: &[config_file::CONFIG_USAGE],
-        run: |rest| config_file::config_command(None, rest, &config::process_env_for_config),
-    },
-    Command {
-        name: "doctor",
-        aliases: &[],
-        usage: &[config_file::DOCTOR_USAGE],
-        run: |rest| config_file::doctor_command(None, rest, &config::process_env_for_config),
-    },
-    Command {
-        name: "auth",
-        aliases: &[],
-        usage: &[auth::USAGE],
-        run: auth::command,
-    },
-    Command {
-        name: "gc",
-        aliases: &[],
-        usage: &[gc::USAGE],
-        run: gc::command,
-    },
+    cmd("init-db", &[INIT_DB_USAGE], init_db),
+    cmd("status", &[inspect::STATUS_USAGE], |r| {
+        inspect::status(&Flags::parse_with_switches(r, &["json", "all"])?)
+    }),
+    cmd("say", &[queue::SAY_USAGE], queue::say),
+    cmd("submit", &[queue::USAGE], |r| {
+        queue::submit(&Flags::parse(r)?)
+    }),
+    cmd("tick", &[loops::TICK_USAGE], |r| {
+        loops::tick(&Flags::parse(r)?)
+    }),
+    cmd("loop", &[loops::LOOP_USAGE], |r| {
+        long_lived();
+        loops::resident_loop(&Flags::parse_with_switches(
+            r,
+            &["no-local-bridge", "bridge-only"],
+        )?)
+    }),
+    cmd("serve", &[serve::USAGE], |r| {
+        long_lived();
+        serve::command(r)
+    }),
+    cmd("scorecard", &[scorecard::USAGE], scorecard::command),
+    cmd("integrate", &[integrate::USAGE], |r| {
+        long_lived();
+        integrate::integrate(r, serve::feature_map::read_map)
+    }),
+    cmd("mission", &[missions::USAGE], missions::mission),
+    cmd("task", &[missions::USAGE], missions::task),
+    cmd("resident", &[missions::USAGE], missions::resident),
+    cmd("node", &[nodes::USAGE], nodes::command),
+    cmd(
+        "remote-agent",
+        &[remote_agent::USAGE],
+        remote_agent::command,
+    ),
+    cmd("fleet", &[inspect::FLEET_USAGE], |_| inspect::fleet()),
+    cmd("alerts", &[alerts::USAGE], alerts::command),
+    cmd("alert", &[alerts::JUDGE_USAGE], alerts::alert),
+    cmd(
+        "backup",
+        &[backup::USAGE, backup::CAS_USAGE],
+        backup::command,
+    ),
+    cmd("store", &[backup::STORE_USAGE], backup::store_command),
+    cmd("storage", &[storage::USAGE, disk::USAGE], storage::command),
+    cmd("ack", &[ack::USAGE], ack::command),
+    cmd("agent", &[agent_cmd::USAGE], agent_cmd::command),
+    cmd("mask", &[mask::MASK_USAGE], mask::mask_command),
+    cmd("mask-hook", &[mask::HOOK_USAGE], mask::hook_command),
+    cmd("verify", &[verify::USAGE], verify::command),
+    cmd(
+        "decide",
+        &[coord_cli::DECIDE_USAGE],
+        coord_cli::decide_command,
+    ),
+    cmd(
+        "context",
+        &[coord_cli::CONTEXT_USAGE],
+        coord_cli::context_command,
+    ),
+    cmd(
+        "handoff",
+        &[deliver::HANDOFF_USAGE],
+        deliver::handoff_command,
+    ),
+    cmd(
+        "objective",
+        &[objectives::RETIRE_USAGE],
+        objectives::command,
+    ),
+    cmd("project", &[objectives::project::USAGE], |r| {
+        objectives::project::command(r, serve::feature_map::read_map)
+    }),
+    cmd("follow-up", &[follow_up_cli::USAGE], follow_up_cli::command),
+    cmd(
+        "automation",
+        &[automations_cli::USAGE],
+        automations_cli::command,
+    ),
+    cmd("commit-map", &[commit_map::USAGE], commit_map::command),
+    cmd(
+        "features",
+        &[feature_inventory::USAGE],
+        feature_inventory::command,
+    ),
+    cmd("cost", &[cost::USAGE], cost::command),
+    cmd("policy", &[admission::USAGE], admission::command),
+    cmd("grade", &[grading::USAGE], grading::command),
+    cmd(
+        "friction",
+        &[friction_analyst::USAGE],
+        friction_analyst::command,
+    ),
+    cmd("prov", &[provenance::USAGE], provenance::command),
+    cmd(
+        "source",
+        &[managed_sources::USAGE],
+        managed_sources::command,
+    ),
+    cmd("scratch", &[scratch_owner::USAGE], scratch_owner::command),
+    cmd("tail", &[inspect::TAIL_USAGE], |r| {
+        inspect::tail(&Flags::parse(r)?)
+    }),
+    cmd("run", &[engine::USAGE], engine::run),
+    cmd("config", &[config_file::CONFIG_USAGE], |r| {
+        config_file::config_command(None, r, &config::process_env_for_config)
+    }),
+    cmd("doctor", &[config_file::DOCTOR_USAGE], |r| {
+        config_file::doctor_command(None, r, &config::process_env_for_config)
+    }),
+    cmd("auth", &[auth::USAGE], auth::command),
+    cmd("gc", &[gc::USAGE], gc::command),
     Command {
         name: "version",
         aliases: &["--version", "-V"],
@@ -559,10 +301,6 @@ const COMMANDS: &[Command] = &[
 ];
 
 fn main() {
-    // Issue #444: install the redacted server-error spool sink and the panic
-    // note hook before any subcommand runs. Capture is a no-op until a serve
-    // boundary calls `capture_http`/`capture_panic`; the resolved path is the
-    // shared `SPAWN_SERVER_ERRORS_LOG` or the per-user spawn-rsi state file.
     spawn_core::server_error::register_compiled_build_sha(option_env!("SPAWN_BUILD_SHA"));
     spawn_core::server_error::register_compiled_build_version(option_env!("SPAWN_BUILD_VERSION"));
     spawn_core::server_error::install_default();
@@ -576,27 +314,18 @@ fn main() {
     std::process::exit(code);
 }
 
-/// What a long-lived process (`loop`, `serve`, `integrate`) does first: it
-/// holds the owner's database URL and tokens in its environment, and the
-/// engines run as the same user, so it makes itself not dumpable
-/// ([`spawn_host::undumpable`]): its `/proc/<pid>/environ` is then
-/// unreadable to them. The programs it starts (engines, gates, git) are
-/// dumpable again from their exec. Where the kernel refuses, it says so and
-/// goes on.
 fn long_lived() {
-    if let Err(error) = spawn_host::undumpable() {
-        eprintln!("spawn: {error}; this process's environment stays readable to its user");
+    if let Err(e) = spawn_host::undumpable() {
+        eprintln!("spawn: {e}; this process's environment stays readable to its user");
     }
 }
 
-/// `spawn init-db`: install or update the schema.
 fn init_db(_rest: &[String]) -> Result<i32, String> {
-    open_store()?.migrate().map_err(|error| error.to_string())?;
+    open_store()?.migrate().map_err(|e| e.to_string())?;
     println!("spawn: schema installed");
     Ok(0)
 }
 
-/// `spawn version`, `spawn --version`, `spawn -V`.
 fn version(rest: &[String]) -> Result<i32, String> {
     if let Some(word) = rest.first() {
         return Err(format!("unexpected argument {word}"));
@@ -609,99 +338,83 @@ fn version(rest: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-/// `spawn <ver>`, plus ` (<sha>)` when a non-blank build SHA was stamped.
 fn format_version(ver: &str, sha: Option<&str>) -> String {
-    match sha.map(str::trim).filter(|sha| !sha.is_empty()) {
+    match sha.map(str::trim).filter(|s| !s.is_empty()) {
         Some(sha) => format!("spawn {ver} ({sha})"),
         None => format!("spawn {ver}"),
     }
 }
 
-/// The row a word names, by its name or an alias.
 fn find(word: &str) -> Option<&'static Command> {
     COMMANDS
         .iter()
-        .find(|command| command.name == word || command.aliases.contains(&word))
+        .find(|c| c.name == word || c.aliases.contains(&word))
 }
 
-/// The commands of the contract's line, in its order.
 fn contract_commands() -> impl Iterator<Item = &'static str> {
     USAGE
         .split_once('<')
-        .and_then(|(_, rest)| rest.strip_suffix('>'))
+        .and_then(|(_, r)| r.strip_suffix('>'))
         .unwrap_or_default()
         .split('|')
 }
 
-/// One invocation in a usage text: its synopsis (`spawn <command> ...`,
-/// without `usage:`) and the lines after it that explain it.
 struct Entry {
     synopsis: &'static str,
     notes: Vec<&'static str>,
 }
 
-/// The invocations of a usage text, in its order.
 fn entries(usage: &'static str) -> Vec<Entry> {
-    let mut entries: Vec<Entry> = Vec::new();
+    let mut out: Vec<Entry> = Vec::new();
     for line in usage.lines() {
         let text = line.trim_start();
         let text = text.strip_prefix("usage:").map_or(text, str::trim_start);
         if text.starts_with("spawn ") {
-            entries.push(Entry {
+            out.push(Entry {
                 synopsis: text,
                 notes: Vec::new(),
             });
-        } else if let Some(entry) = entries.last_mut()
+        } else if let Some(entry) = out.last_mut()
             && !text.is_empty()
         {
             entry.notes.push(line);
         }
     }
-    entries
+    out
 }
 
-/// The command a synopsis names: its second word.
 fn command_of(synopsis: &str) -> Option<&str> {
     synopsis.split_whitespace().nth(1)
 }
 
-/// The verbs a synopsis names: the word after the command, split at `|`,
-/// unless that word is a flag, a placeholder or a note (`--once`, `<id>`,
-/// `NAME`, `(also ...`).
 fn verbs(synopsis: &str) -> Vec<&str> {
     match synopsis.split_whitespace().nth(2) {
-        Some(word) if word.starts_with(|c: char| c.is_ascii_lowercase()) => {
-            word.split('|').collect()
-        }
+        Some(w) if w.starts_with(|c: char| c.is_ascii_lowercase()) => w.split('|').collect(),
         _ => Vec::new(),
     }
 }
 
-/// The invocations of a command's own usage that name it: a usage shared by
-/// several commands (`mission`, `task`, `resident`) shows each its own.
 fn own_entries(command: &Command) -> Vec<Entry> {
     command
         .usage
         .iter()
-        .flat_map(|usage| entries(usage))
-        .filter(|entry| command_of(entry.synopsis) == Some(command.name))
+        .flat_map(|u| entries(u))
+        .filter(|e| command_of(e.synopsis) == Some(command.name))
         .collect()
 }
 
-/// Each verb a command's own usage names, once, in its order.
 fn own_verbs(command: &Command) -> Vec<&'static str> {
-    let mut all: Vec<&'static str> = Vec::new();
+    let mut all = Vec::new();
     for entry in own_entries(command) {
-        for verb in verbs(entry.synopsis) {
-            if !all.contains(&verb) {
-                all.push(verb);
+        for v in verbs(entry.synopsis) {
+            if !all.contains(&v) {
+                all.push(v);
             }
         }
     }
     all
 }
 
-/// Where the database setting comes from (GitHub #63, part 3).
 fn database_note() -> String {
     format!(
         "Most commands need SPAWN_DATABASE_URL; {}.",
@@ -709,26 +422,17 @@ fn database_note() -> String {
     )
 }
 
-/// One line per command of the contract's line: its one synopsis, or the
-/// verbs it takes.
 fn contract_index() -> String {
     contract_commands()
         .filter_map(find)
-        .map(|command| match own_entries(command).as_slice() {
+        .map(|c| match own_entries(c).as_slice() {
             [one] => format!("       {}", one.synopsis),
-            _ => format!(
-                "       spawn {} {} ...",
-                command.name,
-                own_verbs(command).join("|")
-            ),
+            _ => format!("       spawn {} {} ...", c.name, own_verbs(c).join("|")),
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// The whole usage: the contract's line, a line for each of its commands,
-/// the other commands, where each command's own help is, and where the
-/// database setting comes from.
 fn full_usage() -> String {
     format!(
         "{USAGE}\n{}\n{MORE_USAGE}\n{HELP_HINT}\n\n{}",
@@ -737,20 +441,15 @@ fn full_usage() -> String {
     )
 }
 
-/// One command's help: the contract's line, then the command's own usage,
-/// then where the database setting comes from.
 fn command_usage(command: &Command) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for entry in own_entries(command) {
-        lines.push(format!("  {}", entry.synopsis));
-        lines.extend(entry.notes.iter().map(|note| (*note).to_string()));
+    let mut lines = Vec::new();
+    for e in own_entries(command) {
+        lines.push(format!("  {}", e.synopsis));
+        lines.extend(e.notes.iter().map(|n| (*n).to_string()));
     }
     format!("{USAGE}\n\n{}\n\n{}", lines.join("\n"), database_note())
 }
 
-/// The help the words ask for: `spawn help <command>` and `spawn <command>
-/// ... --help` print that command's; `spawn --help`, `spawn -h`, `spawn
-/// help`, and help for a word that is no command, the whole usage.
 fn help(command: &str, rest: &[String]) -> String {
     let named = match command {
         "help" => rest.first().map(String::as_str),
@@ -760,23 +459,16 @@ fn help(command: &str, rest: &[String]) -> String {
     named.and_then(find).map_or_else(full_usage, command_usage)
 }
 
-/// Whether the words ask for the usage: `spawn --help`, `spawn -h`, `spawn
-/// help`, or `spawn <command> ... --help` (before a `--`, past which the
-/// words are a program's). `spawn run` hands its words to the program it
-/// starts, and `spawn ack` joins the words after its outcome into a free
-/// why (`spawn ack 7 declined see --help`), so only their first word asks:
-/// `spawn run --help`, `spawn ack --help`. Every other free text (a brief,
-/// a reason, a note) is one flag value, a single word.
 fn help_requested(command: &str, rest: &[String]) -> bool {
     if matches!(command, "--help" | "-h" | "help") {
         return true;
     }
     if matches!(command, "run" | "ack") {
-        return rest.first().is_some_and(|word| word == "--help");
+        return rest.first().is_some_and(|w| w == "--help");
     }
     rest.iter()
-        .take_while(|word| word.as_str() != "--")
-        .any(|word| word == "--help")
+        .take_while(|w| w.as_str() != "--")
+        .any(|w| w == "--help")
 }
 
 const CONFIG_APPLIED_ENV: &str = "__SPAWN_CONFIG_APPLIED";
@@ -784,28 +476,26 @@ const CONFIG_APPLIED_ENV: &str = "__SPAWN_CONFIG_APPLIED";
 fn parse_global_config(
     arguments: &mut std::iter::Peekable<impl Iterator<Item = String>>,
 ) -> Result<Option<String>, String> {
-    let mut cli_config: Option<String> = None;
+    let mut cli_config = None;
     while let Some(arg) = arguments.peek() {
         if arg == "--config" || arg == "-c" {
             let flag = arguments.next().expect("peeked");
-            let Some(value) = arguments.next() else {
+            let val = arguments
+                .next()
+                .ok_or_else(|| format!("{flag} needs a value"))?;
+            if val.starts_with('-') && val != "-" {
+                return Err(format!("{flag} needs a value, found {val}"));
+            }
+            cli_config = Some(val);
+        } else if let Some((flag, val)) = arg
+            .strip_prefix("--config=")
+            .map(|v| ("--config", v))
+            .or_else(|| arg.strip_prefix("-c=").map(|v| ("-c", v)))
+        {
+            if val.is_empty() {
                 return Err(format!("{flag} needs a value"));
-            };
-            if value.starts_with('-') && value != "-" {
-                return Err(format!("{flag} needs a value, found {value}"));
             }
-            cli_config = Some(value);
-        } else if let Some(value) = arg.strip_prefix("--config=") {
-            if value.is_empty() {
-                return Err("--config needs a value".to_string());
-            }
-            cli_config = Some(value.to_string());
-            arguments.next();
-        } else if let Some(value) = arg.strip_prefix("-c=") {
-            if value.is_empty() {
-                return Err("-c needs a value".to_string());
-            }
-            cli_config = Some(value.to_string());
+            cli_config = Some(val.to_string());
             arguments.next();
         } else {
             break;
@@ -821,63 +511,59 @@ pub(crate) fn dispatch() -> Result<i32, String> {
         return Err(full_usage());
     };
     let rest: Vec<String> = arguments.collect();
-    // The usage asked for is printed, opening no store.
     if help_requested(&command, &rest) {
         println!("{}", help(&command, &rest));
         return Ok(0);
     }
-    match find(&command) {
-        Some(row) => {
-            if row.name == "config" {
-                return config_file::config_command(
-                    cli_config.as_deref(),
-                    &rest,
-                    &config::process_env_for_config,
-                );
-            }
-            if row.name == "doctor" {
-                return config_file::doctor_command(
-                    cli_config.as_deref(),
-                    &rest,
-                    &config::process_env_for_config,
-                );
-            }
-            if row.name == "auth" {
-                return auth::command_with_config(cli_config.as_deref(), &rest);
-            }
-            let stateless_context_subcmd = row.name == "context"
-                && rest.first().is_some_and(|sub| {
-                    matches!(
-                        sub.as_str(),
-                        "preflight" | "plan-waves" | "verify-dag" | "verify-chain"
-                    )
-                });
-            let effective_config = cli_config.or_else(|| {
-                if stateless_context_subcmd {
-                    None
-                } else {
-                    env_value("SPAWN_CONFIG")
-                }
-            });
-            if let Some(config_path) = effective_config
-                && !matches!(
-                    row.name,
-                    "version" | "run" | "ack" | "mask" | "mask-hook" | "handoff"
-                )
-                && env_value(CONFIG_APPLIED_ENV).as_deref() != Some(config_path.as_str())
-            {
-                return config_file::exec_with_config(
-                    std::path::Path::new(&config_path),
-                    &command,
-                    &rest,
-                    CONFIG_APPLIED_ENV,
-                    &config::process_env_for_config,
-                );
-            }
-            (row.run)(&rest)
+    let Some(row) = find(&command) else {
+        return Err(format!("unknown command {command}"));
+    };
+    match row.name {
+        "config" => {
+            return config_file::config_command(
+                cli_config.as_deref(),
+                &rest,
+                &config::process_env_for_config,
+            );
         }
-        None => Err(format!("unknown command {command}")),
+        "doctor" => {
+            return config_file::doctor_command(
+                cli_config.as_deref(),
+                &rest,
+                &config::process_env_for_config,
+            );
+        }
+        "auth" => return auth::command_with_config(cli_config.as_deref(), &rest),
+        _ => {}
     }
+    let stateless_ctx = row.name == "context"
+        && rest.first().is_some_and(|s| {
+            matches!(
+                s.as_str(),
+                "preflight" | "plan-waves" | "verify-dag" | "verify-chain"
+            )
+        });
+    let effective = cli_config.or_else(|| {
+        (!stateless_ctx)
+            .then(|| env_value("SPAWN_CONFIG"))
+            .flatten()
+    });
+    if let Some(config_path) = effective
+        && !matches!(
+            row.name,
+            "version" | "run" | "ack" | "mask" | "mask-hook" | "handoff"
+        )
+        && env_value(CONFIG_APPLIED_ENV).as_deref() != Some(config_path.as_str())
+    {
+        return config_file::exec_with_config(
+            std::path::Path::new(&config_path),
+            &command,
+            &rest,
+            CONFIG_APPLIED_ENV,
+            &config::process_env_for_config,
+        );
+    }
+    (row.run)(&rest)
 }
 
 #[cfg(test)]

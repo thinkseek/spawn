@@ -8,26 +8,13 @@
 # Exit codes: 0 ok, 1 build/validation/publish failure, 2 usage error.
 set -euo pipefail
 
-if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
-  echo "release-spawn: bash >= 4.4 is required" >&2
-  exit 1
-fi
-
-prog=release-spawn
-say() { printf '%s: %s\n' "$prog" "$*"; }
-warn() { printf '%s: %s\n' "$prog" "$*" >&2; }
-die() { warn "error: $*"; exit 1; }
-die_usage() { warn "$*"; exit 2; }
-usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
-now_ms() { python3 -c 'import time; print(int(time.monotonic() * 1000))'; }
-rmtree() { python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$1"; }
-redact_url() {
-  printf '%s' "$1" | sed -E \
-    -e 's#(://)[^/@[:space:]]+@#\1<redacted>@#g' \
-    -e 's#([A-Za-z][A-Za-z0-9+.-]*://[^[:space:]?#]+)[?#][^[:space:]]*#\1#g'
-}
-
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+prog=release-spawn die_prefix="error: " usage_src=${BASH_SOURCE[0]}
+# shellcheck source=scripts/lib-common.sh
+. "$script_dir/lib-common.sh"
+require_bash44 "$prog"
+rmtree() { rm_tree "$@"; }
+
 source_repo=$(cd -- "$script_dir/.." && pwd -P)
 sha_arg="HEAD" tag="" out_dir="" mode="fast" targets_csv="" spawn_bin_override=""
 jobs="" offline=0 no_proxy=0 publish=0 gh_repo="" notes="" dry_run=0
@@ -105,19 +92,7 @@ else
 fi
 source_repo_safe=$(redact_url "$source_repo")
 
-if command -v sha256sum >/dev/null 2>&1; then
-  sha256_of() { sha256sum -- "$1" | cut -d' ' -f1; }
-  sha256_check_strict() {
-    if sha256sum --help 2>&1 | grep -q -- '--strict'; then sha256sum -c --strict -- "$1"
-    else sha256sum -c -- "$1"
-    fi
-  }
-elif command -v shasum >/dev/null 2>&1; then
-  sha256_of() { shasum -a 256 -- "$1" | cut -d' ' -f1; }
-  sha256_check_strict() { shasum -a 256 -c -- "$1"; }
-else
-  die "neither sha256sum nor shasum is installed"
-fi
+init_sha256_tools
 
 if [ -z "$jobs" ]; then
   avail_cores=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)

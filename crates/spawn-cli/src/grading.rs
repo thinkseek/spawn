@@ -1,12 +1,4 @@
-//! `spawn grade`: the grading catalog (docs/agent-grading.md).
-//!
-//! A person (the owner's login) registers each graded preset a task may be
-//! routed to, onboards it with the offline exam suite (`evals/onboarding/`),
-//! locks or unlocks its grade, enables or disables it, and runs calibration
-//! over its recent outcomes. Every change is one `grading.recorded` event
-//! (`spawn_grading_record`). The rules are `spawn_core::grading`'s; routing
-//! a task to a preset happens in `spawn task assign` and `spawn task
-//! reject` (crate::missions).
+//! `spawn grade`: grading catalog, onboarding exams, calibration, and upkeep.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -95,13 +87,22 @@ pub(crate) const USAGE: &str = "usage:
        first-pass rate, delivery time quantiles, incremental spend, sample coverage, and isolated
        counterfactual estimates)";
 
-/// The onboarding suite's place in a Spawn tree.
 const SUITE: &str = "evals/onboarding";
-
-/// The longest one exam check may run.
 const CASE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `spawn grade ...`
+fn err_str(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+fn check_model_label(flag: &str, label: &str) -> Result<(), String> {
+    if !spawn_core::command::is_model_label(label) {
+        return Err(format!(
+            "{flag} {label:?} is not a model label: 1 to 128 letters, digits, '.', '-', '_', ':' or '/', not starting with '-'"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     let Some((verb, rest)) = rest.split_first() else {
         return Err(USAGE.to_string());
@@ -110,42 +111,77 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         "list" => {
             let flags = Flags::parse_with_switches(rest, &["json"])?;
             only(&flags, &[])?;
-            let catalog = open_store()?
-                .grading_catalog()
-                .map_err(|error| error.to_string())?;
+            let catalog = open_store()?.grading_catalog().map_err(err_str)?;
             if flags.switch("json") {
                 print(&json!(catalog));
             } else {
                 println!("{}", table(&catalog));
             }
         }
-        "calibrate" => {
+        "calibrate" | "upkeep" => {
             let flags = Flags::parse_with_switches(rest, &["json", "apply"])?;
             only(&flags, &[])?;
             let store = open_store()?;
-            let decided = calibrate(&store, flags.switch("apply"))?;
-            if flags.switch("json") {
-                print(&decided);
+            let apply = flags.switch("apply");
+            if verb == "calibrate" {
+                let decided = calibrate(&store, apply)?;
+                if flags.switch("json") {
+                    print(&decided);
+                } else {
+                    for l in decided.as_array().into_iter().flatten() {
+                        println!("{}", calibration_line(l));
+                    }
+                }
             } else {
-                for line in decided.as_array().into_iter().flatten() {
-                    println!("{}", calibration_line(line));
+                let report = upkeep(&store, apply, now_ms(), reprobe_interval_ms())?;
+                if flags.switch("json") {
+                    print(&report);
+                } else {
+                    for l in report["calibration"].as_array().into_iter().flatten() {
+                        println!("{}", calibration_line(l));
+                    }
+                    println!(
+                        "{}",
+                        upkeep_line(&report)
+                            .unwrap_or_else(|| "grading upkeep: nothing due".to_string())
+                    );
                 }
             }
-            if flags.switch("apply") {
+            if apply {
                 warn_if_default_uncovered(&store);
             }
         }
-        "upkeep" => upkeep_command(rest)?,
-        "init-topdown" => init_topdown_command(rest)?,
-        "status" => status_command(rest)?,
+        "init-topdown" => {
+            let flags = Flags::parse_with_switches(rest, &["with-l1", "json"])?;
+            let (with_l1, l1_model) = validate_init_topdown_flags(rest)?;
+            let answer = init_topdown(&open_store()?, with_l1, l1_model.as_deref())?;
+            if flags.switch("json") {
+                print(&answer);
+            } else {
+                println!("{}", init_topdown_summary(&answer));
+            }
+        }
+        "status" => {
+            let flags = Flags::parse_with_switches(rest, &["json"])?;
+            only(&flags, &[])?;
+            let report = status(&open_store()?, now_ms(), reprobe_interval_ms())?;
+            if flags.switch("json") {
+                print(&report);
+            } else {
+                println!("{}", status_text(&report));
+            }
+        }
         "route" => resource_routing::route_command(rest)?,
         "replay" => resource_routing::replay_command(rest)?,
         "exam" => {
             let flags = Flags::parse(rest)?;
             only(&flags, &["workspaces", "suite"])?;
             let suite = PathBuf::from(flags.get("suite").unwrap_or_else(|| SUITE.to_string()));
-            let workspaces = PathBuf::from(flags.required("workspaces")?);
-            print(&exam(&suite, &workspaces, CASE_TIMEOUT)?);
+            print(&exam(
+                &suite,
+                &PathBuf::from(flags.required("workspaces")?),
+                CASE_TIMEOUT,
+            )?);
         }
         verb @ ("register" | "onboard" | "lock-grade" | "unlock-grade" | "enable" | "disable") => {
             record_command(verb, rest)?;
@@ -155,7 +191,6 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-/// Handles `spawn grade register|onboard|lock-grade|unlock-grade|enable|disable`.
 fn record_command(verb: &str, rest: &[String]) -> Result<(), String> {
     let Some((preset_id, rest)) = rest.split_first() else {
         return Err(format!("spawn grade {verb} needs a preset id\n{USAGE}"));
@@ -171,10 +206,10 @@ fn record_command(verb: &str, rest: &[String]) -> Result<(), String> {
         Flags::parse(rest)?
     };
     let store = open_store()?;
-    let record = if verb == "register" {
+    let mut record = if verb == "register" {
         registered(preset_id, &flags)?
     } else {
-        let catalog = store.grading_catalog().map_err(|e| e.to_string())?;
+        let catalog = store.grading_catalog().map_err(err_str)?;
         let preset = catalog
             .iter()
             .find(|p| p.preset_id == *preset_id)
@@ -183,8 +218,8 @@ fn record_command(verb: &str, rest: &[String]) -> Result<(), String> {
             "onboard" => {
                 only(&flags, &["results"])?;
                 let path = flags.required("results")?;
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|error| format!("read {path}: {error}"))?;
+                let text =
+                    std::fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
                 onboarded(preset, &text)?
             }
             "lock-grade" => {
@@ -212,78 +247,30 @@ fn record_command(verb: &str, rest: &[String]) -> Result<(), String> {
                 &declaration(&flags)?,
                 Some(&record),
             )
-            .map_err(|e| e.to_string())?
+            .map_err(err_str)?
             .0
             .ok_or("missing registration event")?
     } else {
-        store.grading_record(&record).map_err(|e| e.to_string())?
+        store.grading_record(&record).map_err(err_str)?
     };
-    let mut answer = record;
-    if let Some(map) = answer.as_object_mut() {
+    if let Some(map) = record.as_object_mut() {
         map.insert("event".to_string(), json!(event));
     }
-    print(&answer);
+    print(&record);
     if matches!(verb, "disable" | "unlock-grade" | "onboard") {
         warn_if_default_uncovered(&store);
     }
     Ok(())
 }
 
-/// `spawn grade upkeep [--apply] [--json]`.
-fn upkeep_command(rest: &[String]) -> Result<(), String> {
-    let flags = Flags::parse_with_switches(rest, &["json", "apply"])?;
-    only(&flags, &[])?;
-    let store = open_store()?;
-    let report = upkeep(
-        &store,
-        flags.switch("apply"),
-        now_ms(),
-        reprobe_interval_ms(),
-    )?;
-    if flags.switch("json") {
-        print(&report);
-    } else {
-        for line in report["calibration"].as_array().into_iter().flatten() {
-            println!("{}", calibration_line(line));
-        }
-        println!(
-            "{}",
-            upkeep_line(&report).unwrap_or_else(|| "grading upkeep: nothing due".to_string())
-        );
-    }
-    if flags.switch("apply") {
-        warn_if_default_uncovered(&store);
-    }
-    Ok(())
-}
-
-/// `spawn grade status [--json]`.
-fn status_command(rest: &[String]) -> Result<(), String> {
-    let flags = Flags::parse_with_switches(rest, &["json"])?;
-    only(&flags, &[])?;
-    let store = open_store()?;
-    let report = status(&store, now_ms(), reprobe_interval_ms())?;
-    if flags.switch("json") {
-        print(&report);
-    } else {
-        println!("{}", status_text(&report));
-    }
-    Ok(())
-}
-
-/// Read-only grading catalog and PV5 28-day calibration window readiness snapshot.
 pub(crate) fn status(
     store: &PostgresStore,
     now_ms: i64,
     interval_ms: i64,
 ) -> Result<Value, String> {
-    let catalog = store.grading_catalog().map_err(|error| error.to_string())?;
-    let activity = store
-        .grading_activity()
-        .map_err(|error| error.to_string())?;
-    let samples = store
-        .grading_pv5_samples()
-        .map_err(|error| error.to_string())?;
+    let catalog = store.grading_catalog().map_err(err_str)?;
+    let activity = store.grading_activity().map_err(err_str)?;
+    let samples = store.grading_pv5_samples().map_err(err_str)?;
     let friction = system_friction(store, &catalog)?;
     Ok(api_catalog_with_samples(
         &catalog,
@@ -295,33 +282,22 @@ pub(crate) fn status(
     ))
 }
 
-/// The fleet's system friction book (objective 680), read from the record
-/// at or after the catalog's earliest calibration window start: what the
-/// system cost, beside what the agents' own book says and never mixed into
-/// it. A catalog with no routable preset names no window, so nothing is
-/// read and the book is empty.
 pub(crate) fn system_friction(
     store: &PostgresStore,
     catalog: &[GradedPreset],
 ) -> Result<FrictionSummary, String> {
     let Some(since) = catalog
         .iter()
-        .filter(|preset| preset.is_routable())
-        .map(|preset| preset.window_start_ms)
+        .filter(|p| p.is_routable())
+        .map(|p| p.window_start_ms)
         .min()
     else {
         return Ok(FrictionSummary::default());
     };
-    let frictions = store
-        .grading_frictions(since)
-        .map_err(|error| error.to_string())?;
-    let judged = store
-        .grading_judged_tasks(since)
-        .map_err(|error| error.to_string())?;
+    let frictions = store.grading_frictions(since).map_err(err_str)?;
+    let judged = store.grading_judged_tasks(since).map_err(err_str)?;
     Ok(FrictionSummary::from_incidents(
-        frictions
-            .iter()
-            .map(|row| (row.task_id, row.incident, row.judged)),
+        frictions.iter().map(|r| (r.task_id, r.incident, r.judged)),
         judged,
         FRICTION_TOP_N,
     ))
@@ -330,59 +306,33 @@ pub(crate) fn system_friction(
 fn validate_init_topdown_flags(rest: &[String]) -> Result<(bool, Option<String>), String> {
     let flags = Flags::parse_with_switches(rest, &["with-l1", "json"])?;
     only(&flags, &["l1-model"])?;
-    let with_l1 = flags.switch("with-l1");
-    let l1_model = flags.get("l1-model");
+    let (with_l1, l1_model) = (flags.switch("with-l1"), flags.get("l1-model"));
     if l1_model.is_some() && !with_l1 {
         return Err("--l1-model requires --with-l1".to_string());
     }
-    if let Some(label) = l1_model.as_deref()
-        && !spawn_core::command::is_model_label(label)
-    {
-        return Err(format!(
-            "--l1-model {label:?} is not a model label: 1 to 128 letters, digits, '.', '-', '_', ':' or '/', not starting with '-'"
-        ));
+    if let Some(label) = l1_model.as_deref() {
+        check_model_label("--l1-model", label)?;
     }
     Ok((with_l1, l1_model))
 }
 
-/// `spawn grade init-topdown [--with-l1] [--l1-model <label>] [--json]`.
-fn init_topdown_command(rest: &[String]) -> Result<(), String> {
-    let flags = Flags::parse_with_switches(rest, &["with-l1", "json"])?;
-    let (with_l1, l1_model) = validate_init_topdown_flags(rest)?;
-    let store = open_store()?;
-    let answer = init_topdown(&store, with_l1, l1_model.as_deref())?;
-    if flags.switch("json") {
-        print(&answer);
-    } else {
-        println!("{}", init_topdown_summary(&answer));
-    }
-    Ok(())
-}
-
-/// Idempotently seed the top-down 3-tier default presets (`T3` Fable 5.2,
-/// `T2` Neon mainline, and optional `T1` mechanical offload).
 pub(crate) fn init_topdown(
     store: &PostgresStore,
     with_l1: bool,
     l1_model: Option<&str>,
 ) -> Result<Value, String> {
-    if let Some(label) = l1_model
-        && !spawn_core::command::is_model_label(label)
-    {
-        return Err(format!(
-            "--l1-model {label:?} is not a model label: 1 to 128 letters, digits, '.', '-', '_', ':' or '/', not starting with '-'"
-        ));
+    if let Some(label) = l1_model {
+        check_model_label("--l1-model", label)?;
     }
-    let existing = store.grading_catalog().map_err(|error| error.to_string())?;
+    let existing = store.grading_catalog().map_err(err_str)?;
     let specs = topdown_default_stack(with_l1, l1_model);
     let prices = Prices::from_env()?;
-    let present = |id: &str| existing.iter().any(|preset| preset.preset_id == id);
-    let lookup = |model: &str, record: Option<&Value>| {
+    let present = |id: &str| existing.iter().any(|p| p.preset_id == id);
+    let lookup = |model: &str, rec: Option<&Value>| {
         store
-            .cost_price(prices.as_value(), model, &ModelPrice::Lookup {}, record)
-            .map_err(|e| e.to_string())
+            .cost_price(prices.as_value(), model, &ModelPrice::Lookup {}, rec)
+            .map_err(err_str)
     };
-    // Reject an unknown optional model before seeding either built-in tier.
     if let Some(l1) = specs
         .iter()
         .find(|s| s.preset_id == spawn_core::grading::TOPDOWN_L1_PRESET_ID)
@@ -390,90 +340,62 @@ pub(crate) fn init_topdown(
     {
         lookup(&l1.model_label, None)?;
     }
-    let mut created = Vec::new();
-    let mut already_present = Vec::new();
-
+    let (mut created, mut already_present) = (Vec::new(), Vec::new());
     for spec in specs {
         if present(spec.preset_id) {
-            already_present.push(json!({
-                "preset_id": spec.preset_id,
-                "tier": spec.tier.as_str(),
-            }));
+            already_present.push(json!({"preset_id": spec.preset_id, "tier": spec.tier.as_str()}));
             continue;
         }
         let reg = json!({
-            "type": "preset.registered",
-            "preset_id": spec.preset_id,
-            "engine_label": spec.engine_label,
-            "model_label": spec.model_label,
-            "model_profile": spec.model_profile,
-            "cost_rank": spec.cost_rank,
+            "type": "preset.registered", "preset_id": spec.preset_id,
+            "engine_label": spec.engine_label, "model_label": spec.model_label,
+            "model_profile": spec.model_profile, "cost_rank": spec.cost_rank,
             "execution_profile": spec.execution_profile,
         });
         lookup(&spec.model_label, Some(&reg))?;
         let find_preset = || -> Result<GradedPreset, String> {
             store
                 .grading_catalog()
-                .map_err(|error| error.to_string())?
+                .map_err(err_str)?
                 .into_iter()
-                .find(|preset| preset.preset_id == spec.preset_id)
+                .find(|p| p.preset_id == spec.preset_id)
                 .ok_or_else(|| {
                     format!("preset {} missing right after registration", spec.preset_id)
                 })
         };
-        let registered_preset = find_preset()?;
+        let p = find_preset()?;
         if spec.lock_initial_grade {
-            let locked_record = grade_locked(&registered_preset, Some(spec.initial_grade))?;
             store
-                .grading_record(&locked_record)
-                .map_err(|error| error.to_string())?;
-            let after_lock = find_preset()?;
-            let enabled_record = state_change(&after_lock, true)?;
+                .grading_record(&grade_locked(&p, Some(spec.initial_grade))?)
+                .map_err(err_str)?;
             store
-                .grading_record(&enabled_record)
-                .map_err(|error| error.to_string())?;
+                .grading_record(&state_change(&find_preset()?, true)?)
+                .map_err(err_str)?;
         } else {
-            let seed_results = json!({
-                "suite": "topdown-seed",
-                "cases": [{
-                    "case_id": "l1-seed",
-                    "grade": spec.initial_grade.as_str(),
-                    "passed": true,
-                }],
-            })
-            .to_string();
-            let onboard_record = onboarded(&registered_preset, &seed_results)?;
+            let seed = json!({"suite": "topdown-seed", "cases": [{"case_id": "l1-seed", "grade": spec.initial_grade.as_str(), "passed": true}]}).to_string();
             store
-                .grading_record(&onboard_record)
-                .map_err(|error| error.to_string())?;
+                .grading_record(&onboarded(&p, &seed)?)
+                .map_err(err_str)?;
         }
         created.push(json!({
-            "preset_id": spec.preset_id,
-            "tier": spec.tier.as_str(),
-            "grade": spec.initial_grade,
-            "locked": spec.lock_initial_grade,
-            "engine_label": spec.engine_label,
-            "model_label": spec.model_label,
-            "model_profile": spec.model_profile,
+            "preset_id": spec.preset_id, "tier": spec.tier.as_str(), "grade": spec.initial_grade,
+            "locked": spec.lock_initial_grade, "engine_label": spec.engine_label,
+            "model_label": spec.model_label, "model_profile": spec.model_profile,
             "execution_profile": spec.execution_profile,
         }));
     }
-
-    let catalog = store.grading_catalog().map_err(|error| error.to_string())?;
     Ok(json!({
-        "stack": "top-down-3-tier",
-        "with_l1": with_l1,
-        "created": created,
-        "already_present": already_present,
-        "catalog": catalog,
+        "stack": "top-down-3-tier", "with_l1": with_l1,
+        "created": created, "already_present": already_present,
+        "catalog": store.grading_catalog().map_err(err_str)?,
     }))
 }
 
 fn init_topdown_summary(answer: &Value) -> String {
-    let created = answer["created"].as_array().map_or(0, Vec::len);
-    let skipped = answer["already_present"].as_array().map_or(0, Vec::len);
     format!(
-        "top-down catalog initialized (created {created}, already present {skipped}, with_l1={})",
+        "top-down catalog initialized (created {}, already present {}, with_l1={})",
+        answer["created"].as_array().map_or(0, Vec::len),
+        answer["already_present"].as_array().map_or(0, Vec::len),
         answer["with_l1"].as_bool().unwrap_or(false)
     )
 }
@@ -485,18 +407,13 @@ fn print(value: &Value) {
     );
 }
 
-/// Refuse any flag not in `allowed`.
 fn only(flags: &Flags, allowed: &[&str]) -> Result<(), String> {
-    match flags.names().find(|name| !allowed.contains(name)) {
+    match flags.names().find(|n| !allowed.contains(n)) {
         Some(other) => Err(format!("unknown flag --{other}\n{USAGE}")),
         None => Ok(()),
     }
 }
 
-/// Say on stderr when the catalog holds presets but none routable is
-/// graded for the default difficulty: unflagged assignments then fall back
-/// to `--model default` (crate::missions `placement`), which an operator
-/// should notice without the fleet stopping.
 fn warn_if_default_uncovered(store: &PostgresStore) {
     let default = TaskDifficulty::default();
     if let Ok(catalog) = store.grading_catalog()
@@ -511,7 +428,6 @@ fn warn_if_default_uncovered(store: &PostgresStore) {
     }
 }
 
-/// The `preset.registered` record `spawn grade register` asks for.
 fn registered(preset_id: &str, flags: &Flags) -> Result<Value, String> {
     only(
         flags,
@@ -525,18 +441,16 @@ fn registered(preset_id: &str, flags: &Flags) -> Result<Value, String> {
             "execution-profile",
         ],
     )?;
-    let engine_label = flags.required("engine-label")?;
-    let model_label = flags.required("model-label")?;
-    if !spawn_core::command::is_model_label(&model_label) {
-        return Err(format!(
-            "--model-label {model_label:?} is not a model label: 1 to 128 letters, digits, '.', '-', '_', ':' or '/', not starting with '-'"
-        ));
-    }
+    let (engine_label, model_label) = (
+        flags.required("engine-label")?,
+        flags.required("model-label")?,
+    );
+    check_model_label("--model-label", &model_label)?;
     let rank_text = flags.required("cost-rank")?;
     let cost_rank: u32 = rank_text
         .parse()
         .ok()
-        .filter(|rank| *rank <= 1_000_000)
+        .filter(|&r| r <= 1_000_000)
         .ok_or_else(|| {
             format!("--cost-rank is a whole number from 0 to 1000000, not {rank_text}")
         })?;
@@ -544,19 +458,16 @@ fn registered(preset_id: &str, flags: &Flags) -> Result<Value, String> {
         flags.get("model-profile").as_deref(),
         flags.get("execution-profile").as_deref(),
     )?;
-    let mut record = json!({"type": "preset.registered", "preset_id": preset_id,
-                            "engine_label": engine_label, "model_label": model_label,
-                            "model_profile": model_profile, "cost_rank": cost_rank});
-    // Phase 2: named only when it is one, so a phase-1 registration's
-    // record is as it was.
+    let mut record = json!({
+        "type": "preset.registered", "preset_id": preset_id, "engine_label": engine_label,
+        "model_label": model_label, "model_profile": model_profile, "cost_rank": cost_rank,
+    });
     if let Some(profile) = execution_profile {
         record["execution_profile"] = json!(profile);
     }
     Ok(record)
 }
 
-/// Exam results as a file holds them: `{suite, cases: [...]}` (what
-/// `spawn grade exam` prints) or the bare list of cases.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Results {
@@ -568,9 +479,6 @@ enum Results {
     Cases(Vec<ExamCaseResult>),
 }
 
-/// The `preset.onboarded` record exam results `text` decide for `preset`
-/// ([`evaluate_onboarding`]). A preset disabled with a grade (by a person
-/// or by calibration) is enabled first: onboarding never overrides that.
 fn onboarded(preset: &GradedPreset, text: &str) -> Result<Value, String> {
     if preset.state == PresetState::Disabled
         && (preset.onboarded_grade.is_some()
@@ -585,40 +493,29 @@ fn onboarded(preset: &GradedPreset, text: &str) -> Result<Value, String> {
     let (suite, cases) = match serde_json::from_str::<Results>(text) {
         Ok(Results::Suite { suite, cases }) => (suite, cases),
         Ok(Results::Cases(cases)) => (None, cases),
-        Err(error) => {
+        Err(e) => {
             return Err(format!(
-                "exam results are {{suite, cases: [{{case_id, grade, passed}}...]}} or that list: {error}"
+                "exam results are {{suite, cases: [{{case_id, grade, passed}}...]}} or that list: {e}"
             ));
         }
     };
     let mut seen = std::collections::BTreeSet::new();
-    if let Some(case) = cases
-        .iter()
-        .find(|case| !seen.insert(case.case_id.as_str()))
-    {
-        return Err(format!("exam case {} is named twice", case.case_id));
+    if let Some(c) = cases.iter().find(|c| !seen.insert(c.case_id.as_str())) {
+        return Err(format!("exam case {} is named twice", c.case_id));
     }
-    let verdict = evaluate_onboarding(&cases);
-    Ok(
-        json!({"type": "preset.onboarded", "preset_id": preset.preset_id,
-              "from_state": preset.state, "to_state": verdict.state,
-              "to_grade": verdict.onboarded_grade,
-              "passed": verdict.passed, "total": verdict.total,
-              "failed_cases": verdict.failed_cases,
-              "suite": suite.unwrap_or_else(|| SUITE.to_string())}),
-    )
+    let v = evaluate_onboarding(&cases);
+    Ok(json!({
+        "type": "preset.onboarded", "preset_id": preset.preset_id,
+        "from_state": preset.state, "to_state": v.state, "to_grade": v.onboarded_grade,
+        "passed": v.passed, "total": v.total, "failed_cases": v.failed_cases,
+        "suite": suite.unwrap_or_else(|| SUITE.to_string()),
+    }))
 }
 
-/// The `preset.grade_locked` record that locks `preset` at `grade`, or
-/// unlocks it (none). Unlocking the only grade of a routed preset leaves
-/// it unexamined.
 fn grade_locked(preset: &GradedPreset, grade: Option<SkillGrade>) -> Result<Value, String> {
     if grade == preset.locked_grade {
         return Err(match grade {
-            Some(grade) => format!(
-                "preset {} has locked grade {grade} already",
-                preset.preset_id
-            ),
+            Some(g) => format!("preset {} has locked grade {g} already", preset.preset_id),
             None => format!("preset {} has no locked grade", preset.preset_id),
         });
     }
@@ -628,14 +525,13 @@ fn grade_locked(preset: &GradedPreset, grade: Option<SkillGrade>) -> Result<Valu
         } else {
             preset.state
         };
-    Ok(
-        json!({"type": "preset.grade_locked", "preset_id": preset.preset_id,
-              "from_grade": preset.locked_grade, "to_grade": grade,
-              "from_state": preset.state, "to_state": to_state}),
-    )
+    Ok(json!({
+        "type": "preset.grade_locked", "preset_id": preset.preset_id,
+        "from_grade": preset.locked_grade, "to_grade": grade,
+        "from_state": preset.state, "to_state": to_state,
+    }))
 }
 
-/// The `preset.state_changed` record that enables or disables `preset`.
 fn state_change(preset: &GradedPreset, enable: bool) -> Result<Value, String> {
     let to = if !enable {
         PresetState::Disabled
@@ -654,19 +550,13 @@ fn state_change(preset: &GradedPreset, enable: bool) -> Result<Value, String> {
         return Err(format!("preset {} is {to} already", preset.preset_id));
     }
     Ok(
-        json!({"type": "preset.state_changed", "preset_id": preset.preset_id,
-              "from_state": preset.state, "to_state": to}),
+        json!({"type": "preset.state_changed", "preset_id": preset.preset_id, "from_state": preset.state, "to_state": to}),
     )
 }
 
-/// Calibrate every preset in the catalog: its decision and the window it
-/// read; with `apply`, each decision that is not a hold recorded
-/// (`preset.regraded`). A refusal part way names the presets already
-/// recorded.
 fn calibrate(store: &PostgresStore, apply: bool) -> Result<Value, String> {
-    let catalog = store.grading_catalog().map_err(|error| error.to_string())?;
-    let mut decided = Vec::new();
-    let mut recorded: Vec<&str> = Vec::new();
+    let catalog = store.grading_catalog().map_err(err_str)?;
+    let (mut decided, mut recorded) = (Vec::new(), Vec::new());
     for preset in &catalog {
         let outcomes = match preset.calibrated_grade {
             Some(grade) if preset.locked_grade.is_none() && preset.state.is_routable() => store
@@ -675,18 +565,17 @@ fn calibrate(store: &PostgresStore, apply: bool) -> Result<Value, String> {
                     grade.difficulty(),
                     preset.window_start_ms,
                 )
-                .map_err(|error| error.to_string())?,
+                .map_err(err_str)?,
             _ => Vec::new(),
         };
         let decision = calibrate_preset(preset, &outcomes);
-        let event = match (&decision, apply) {
-            (CalibrationDecision::Hold { .. }, _) | (_, false) => None,
-            (decision, true) => Some(
-                store
-                    .grading_record(&regraded_record(preset, decision))
-                    .map_err(|error| {
+        let event =
+            match (&decision, apply) {
+                (CalibrationDecision::Hold { .. }, _) | (_, false) => None,
+                (d, true) => Some(store.grading_record(&regraded_record(preset, d)).map_err(
+                    |e| {
                         format!(
-                            "calibration stopped at preset {}: {error} (recorded before it: {})",
+                            "calibration stopped at preset {}: {e} (recorded before it: {})",
                             preset.preset_id,
                             if recorded.is_empty() {
                                 "none".to_string()
@@ -694,15 +583,13 @@ fn calibrate(store: &PostgresStore, apply: bool) -> Result<Value, String> {
                                 recorded.join(", ")
                             }
                         )
-                    })?,
-            ),
-        };
+                    },
+                )?),
+            };
         if event.is_some() {
-            recorded.push(&preset.preset_id);
+            recorded.push(preset.preset_id.as_str());
         }
-        let mut line = json!({"preset_id": preset.preset_id,
-                              "window": outcomes.len(), "applied": event.is_some(),
-                              "event": event});
+        let mut line = json!({"preset_id": preset.preset_id, "window": outcomes.len(), "applied": event.is_some(), "event": event});
         if let (Some(map), Value::Object(fields)) = (
             line.as_object_mut(),
             serde_json::to_value(&decision).unwrap_or_default(),
@@ -714,7 +601,6 @@ fn calibrate(store: &PostgresStore, apply: bool) -> Result<Value, String> {
     Ok(Value::Array(decided))
 }
 
-/// The `preset.regraded` record of a calibration decision (never a hold).
 fn regraded_record(preset: &GradedPreset, decision: &CalibrationDecision) -> Value {
     let (name, from_grade, first_pass, total) = match decision {
         CalibrationDecision::Demote {
@@ -739,20 +625,22 @@ fn regraded_record(preset: &GradedPreset, decision: &CalibrationDecision) -> Val
     let (to_grade, to_state) = decision
         .outcome(preset)
         .unwrap_or((*from_grade, preset.state));
-    json!({"type": "preset.regraded", "preset_id": preset.preset_id, "decision": name,
-           "from_grade": from_grade, "to_grade": to_grade, "from_state": preset.state,
-           "to_state": to_state, "first_pass": first_pass, "total": total})
+    json!({
+        "type": "preset.regraded", "preset_id": preset.preset_id, "decision": name,
+        "from_grade": from_grade, "to_grade": to_grade, "from_state": preset.state,
+        "to_state": to_state, "first_pass": first_pass, "total": total,
+    })
 }
 
 fn calibration_line(line: &Value) -> String {
-    let text = |key: &str| line[key].as_str().unwrap_or("-").to_string();
+    let text = |k: &str| line[k].as_str().unwrap_or("-");
     let detail = match line["decision"].as_str() {
         Some("hold") => format!("hold ({})", text("reason")),
-        Some(decision) => format!(
-            "{decision} {} -> {} ({}/{} first pass){}",
+        Some(d) => format!(
+            "{d} {} -> {} ({}/{} first pass){}",
             text("from_grade"),
-            if decision == "disable" {
-                "off".to_string()
+            if d == "disable" {
+                "off"
             } else {
                 text("to_grade")
             },
@@ -769,19 +657,15 @@ fn calibration_line(line: &Value) -> String {
     format!("{}: {detail}", text("preset_id"))
 }
 
-/// This host's clock in epoch milliseconds.
 pub(crate) fn now_ms() -> i64 {
     spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0
 }
 
-/// The anti-starvation re-probe's interval (`SPAWN_GRADING_REPROBE_SECS`,
-/// whole seconds, default off [`i64::MAX`]; `0`: never), in ms, and the
-/// warning a setting that is no whole number of seconds gets.
 fn reprobe_interval_from(text: Option<&str>) -> (i64, Option<String>) {
-    let Some(text) = text else {
+    let Some(t) = text else {
         return (i64::MAX, None);
     };
-    match text.trim().parse::<u64>() {
+    match t.trim().parse::<u64>() {
         Ok(0) => (i64::MAX, None),
         Ok(secs) => (
             i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX),
@@ -790,49 +674,34 @@ fn reprobe_interval_from(text: Option<&str>) -> (i64, Option<String>) {
         Err(_) => (
             i64::MAX,
             Some(format!(
-                "SPAWN_GRADING_REPROBE_SECS: {text:?} is not a whole number of seconds; keeping re-probe off"
+                "SPAWN_GRADING_REPROBE_SECS: {t:?} is not a whole number of seconds; keeping re-probe off"
             )),
         ),
     }
 }
 
-/// [`reprobe_interval_from`] the environment, saying on stderr (once a
-/// process) when the setting is no whole number of seconds (the default is
-/// used), as the loop says of `SPAWN_GRADING_UPKEEP_SECS`.
 pub(crate) fn reprobe_interval_ms() -> i64 {
-    // Once a process: `spawn serve` reads it on every `/api/grading`.
     static WARNED: std::sync::Once = std::sync::Once::new();
     let (ms, warning) =
         reprobe_interval_from(crate::config::env_value("SPAWN_GRADING_REPROBE_SECS").as_deref());
-    if let Some(warning) = warning {
-        WARNED.call_once(|| eprintln!("spawn: agent grading: {warning}"));
+    if let Some(w) = warning {
+        WARNED.call_once(|| eprintln!("spawn: agent grading: {w}"));
     }
     ms
 }
 
-/// What `task.assigned` records of the difficulty classifier
-/// (`classification`): its decision, its rules and their evidence, the
-/// line a person reads, and the difficulty the task was routed at when
-/// the catalog could not take the classified one.
 pub(crate) fn classification_record(
     classified: &DifficultyClassification,
     decision: &RoutingDecision,
 ) -> Value {
-    let mut record = json!(classified);
-    record["rationale"] = json!(classified.rationale());
+    let mut rec = json!(classified);
+    rec["rationale"] = json!(classified.rationale());
     if decision.difficulty != classified.difficulty {
-        record["routed_at"] = json!(decision.difficulty);
+        rec["routed_at"] = json!(decision.difficulty);
     }
-    record
+    rec
 }
 
-/// The step-up a gate's verdict on `task` gives its rework, if any: only a
-/// quality rejection ([`is_quality_rejection`], `rejected`) of a task
-/// routed through the catalog whose stepped-up difficulty its preset no
-/// longer takes, judged in a state a gate judges (`reported`, or
-/// `accepted` before its gate). The same rule as `spawn task reject`
-/// (crate::missions `quality_reroute`); the integrator records it in the
-/// verdict's own statement.
 pub(crate) fn gate_reroute(
     store: &PostgresStore,
     task: i64,
@@ -844,39 +713,23 @@ pub(crate) fn gate_reroute(
     crate::missions::quality_reroute(store, task, &["reported", "accepted"])
 }
 
-/// The fleet loop's grading upkeep (`SPAWN_GRADING_UPKEEP_SECS`): on its
-/// own clock, [`upkeep`] with `--apply`. Bounded: one run a period, each a
-/// read of the catalog and one window per routed preset, and at most one
-/// record per preset; idempotent: a regraded preset's window starts afresh,
-/// so the next run holds it, and a re-probe is a fact of the tasks, not a
-/// record. A failed run is tried again a minute later; it never fails a
-/// pass.
 pub(crate) struct Upkeep {
-    /// The period, in ms; `0`: never.
     every_ms: i64,
-    /// When the next run is due.
     due_ms: i64,
 }
 
-/// The default period of the grading upkeep: 6 hours.
 pub(crate) const UPKEEP_EVERY_SECS: u64 = 6 * 60 * 60;
-
-/// The retry of a failed upkeep run.
 const UPKEEP_RETRY_MS: i64 = 60_000;
 
 impl Upkeep {
-    /// The upkeep `text` (`SPAWN_GRADING_UPKEEP_SECS`) sets, first due at
-    /// `now_ms`, and the warning a setting that is no whole number of
-    /// seconds gets.
     pub(crate) fn from_setting(text: Option<&str>, now_ms: i64) -> (Self, Option<String>) {
-        let (secs, warning) = match text.map(|text| (text, text.trim().parse::<u64>())) {
+        let (secs, warning) = match text.map(|t| (t, t.trim().parse::<u64>())) {
             None => (UPKEEP_EVERY_SECS, None),
-            Some((_, Ok(secs))) => (secs, None),
-            Some((text, Err(_))) => (
+            Some((_, Ok(s))) => (s, None),
+            Some((t, Err(_))) => (
                 UPKEEP_EVERY_SECS,
                 Some(format!(
-                    "SPAWN_GRADING_UPKEEP_SECS: {text:?} is not a whole number of seconds; \
-                     using {UPKEEP_EVERY_SECS}"
+                    "SPAWN_GRADING_UPKEEP_SECS: {t:?} is not a whole number of seconds; using {UPKEEP_EVERY_SECS}"
                 )),
             ),
         };
@@ -889,7 +742,6 @@ impl Upkeep {
         )
     }
 
-    /// [`Self::from_setting`] the environment.
     pub(crate) fn from_env() -> (Self, Option<String>) {
         Self::from_setting(
             crate::config::env_value("SPAWN_GRADING_UPKEEP_SECS").as_deref(),
@@ -897,13 +749,10 @@ impl Upkeep {
         )
     }
 
-    /// Whether a run is due at `now_ms`.
     pub(crate) fn due(&self, now_ms: i64) -> bool {
         self.every_ms > 0 && now_ms >= self.due_ms
     }
 
-    /// Run [`upkeep`] when due: its line when it changed something or
-    /// found a preset due a re-probe, none otherwise.
     pub(crate) fn check(
         &mut self,
         store: &PostgresStore,
@@ -917,39 +766,31 @@ impl Upkeep {
                 self.due_ms = now_ms.saturating_add(self.every_ms);
                 Ok(upkeep_line(&report))
             }
-            Err(error) => {
+            Err(e) => {
                 self.due_ms = now_ms.saturating_add(UPKEEP_RETRY_MS.min(self.every_ms));
-                Err(format!("grading upkeep: {error}"))
+                Err(format!("grading upkeep: {e}"))
             }
         }
     }
 }
 
-/// Calibrate the catalog (recording each decision with `apply`) and list
-/// the presets due a re-probe at `now_ms` after it
-/// (`spawn_core::grading::reprobe_plan`): `{calibration, reprobe_due,
-/// uncovered}`, `uncovered` true when the catalog holds presets but none
-/// routable is graded for the default difficulty. An empty catalog is one
-/// read.
 pub(crate) fn upkeep(
     store: &PostgresStore,
     apply: bool,
     now_ms: i64,
     interval_ms: i64,
 ) -> Result<Value, String> {
-    let catalog = store.grading_catalog().map_err(|error| error.to_string())?;
+    let catalog = store.grading_catalog().map_err(err_str)?;
     if catalog.is_empty() {
         return Ok(json!({"calibration": [], "reprobe_due": [], "uncovered": false}));
     }
     let calibration = calibrate(store, apply)?;
     let catalog = if apply {
-        store.grading_catalog().map_err(|error| error.to_string())?
+        store.grading_catalog().map_err(err_str)?
     } else {
         catalog
     };
-    let activity = store
-        .grading_activity()
-        .map_err(|error| error.to_string())?;
+    let activity = store.grading_activity().map_err(err_str)?;
     Ok(json!({
         "calibration": calibration,
         "reprobe_due": reprobe_plan(&catalog, &activity, now_ms, interval_ms),
@@ -957,17 +798,15 @@ pub(crate) fn upkeep(
     }))
 }
 
-/// One line of an [`upkeep`] report: what calibration applied, the presets
-/// due a re-probe and an uncovered default; none when it says nothing.
 fn upkeep_line(report: &Value) -> Option<String> {
-    let applied: Vec<String> = report["calibration"]
+    let applied: Vec<_> = report["calibration"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|line| line["applied"] == json!(true))
+        .filter(|l| l["applied"] == json!(true))
         .map(calibration_line)
         .collect();
-    let due: Vec<&str> = report["reprobe_due"]
+    let due: Vec<_> = report["reprobe_due"]
         .as_array()
         .into_iter()
         .flatten()
@@ -989,14 +828,6 @@ fn upkeep_line(report: &Value) -> Option<String> {
     (!parts.is_empty()).then(|| format!("grading upkeep: {}", parts.join("; ")))
 }
 
-/// The catalog as `/api/grading` answers it: `{presets, profiles,
-/// calibration_window}`, each preset as [`GradedPreset`] serializes (so every
-/// phase-1 field is there as it was) with `routing_grade`, `profile` (its
-/// [`GradedPreset::profile_name`]), `driver` and `label_only` (its
-/// [`GradedPreset::driver_id`]: the engine its worker runs, and whether its
-/// labels are for people only), `tier_role` and `reprobe_due` at `now_ms`;
-/// every profile name the catalog runs as, sorted, once; and strictly additive
-/// read-only PV5 28-day calibration window readiness metrics.
 #[cfg(test)]
 pub(crate) fn api_catalog(
     catalog: &[GradedPreset],
@@ -1014,8 +845,6 @@ pub(crate) fn api_catalog(
     )
 }
 
-/// [`api_catalog`] populated with persisted PV5 window outcome summaries from
-/// `mission_tasks` and the fleet's system friction book (objective 680).
 pub(crate) fn api_catalog_with_samples(
     catalog: &[GradedPreset],
     activity: &[PresetActivity],
@@ -1026,123 +855,90 @@ pub(crate) fn api_catalog_with_samples(
 ) -> Value {
     let presets: Vec<Value> = catalog
         .iter()
-        .map(|preset| {
-            let mut value = json!(preset);
-            value["routing_grade"] = json!(preset.routing_grade());
-            value["profile"] = json!(preset.profile_name());
-            let driver = preset.driver_id();
-            value["driver"] = json!(driver.driver);
-            value["label_only"] = json!(driver.label_only);
-            value["tier_role"] = json!(tier_role(preset.routing_grade()));
-            value["reprobe_due"] = json!(spawn_core::grading::reprobe_due(
-                preset,
+        .map(|p| {
+            let mut v = json!(p);
+            let d = p.driver_id();
+            v["routing_grade"] = json!(p.routing_grade());
+            v["profile"] = json!(p.profile_name());
+            v["driver"] = json!(d.driver);
+            v["label_only"] = json!(d.label_only);
+            v["tier_role"] = json!(tier_role(p.routing_grade()));
+            v["reprobe_due"] = json!(spawn_core::grading::reprobe_due(
+                p,
                 activity,
                 now_ms,
                 interval_ms
             ));
-            value
+            v
         })
         .collect();
     let profiles: std::collections::BTreeSet<&str> =
         catalog.iter().map(GradedPreset::profile_name).collect();
-    let calibration_window = evaluate_pv5_window(catalog, samples, now_ms);
     json!({
         "presets": presets,
         "profiles": profiles,
-        "calibration_window": calibration_window,
-        // Objective 680: the system's own book, strictly additive and never
-        // folded into a preset's grade or calibration window.
+        "calibration_window": evaluate_pv5_window(catalog, samples, now_ms),
         "system_friction": friction_json(friction),
     })
 }
 
-/// A [`FrictionSummary`] as `/api/grading` and `spawn grade status --json`
-/// publish it: the tax (affected judged tasks over judged tasks, in
-/// thousandths as a ratio), what it cost, and its Top-N buckets.
-fn friction_json(friction: &FrictionSummary) -> Value {
-    let top: Vec<Value> = friction
+fn friction_json(f: &FrictionSummary) -> Value {
+    let top: Vec<_> = f
         .top
         .iter()
-        .map(|total| {
-            json!({
-                "bucket": total.bucket.as_str(),
-                "incidents": total.incidents,
-                "affected_tasks": total.affected_tasks,
-                "wasted_secs": total.wasted_secs,
-            })
-        })
+        .map(|t| json!({"bucket": t.bucket.as_str(), "incidents": t.incidents, "affected_tasks": t.affected_tasks, "wasted_secs": t.wasted_secs}))
         .collect();
     json!({
-        "incidents": friction.incidents,
-        "affected_tasks": friction.affected_tasks,
-        "judged_affected_tasks": friction.judged_affected_tasks,
-        "wasted_secs": friction.wasted_secs,
-        "judged_tasks": friction.judged_tasks,
-        "tax": friction
-            .tax_milli()
-            .map_or(Value::Null, |milli| json!(f64::from(i32::try_from(milli).unwrap_or(0)) / 1000.0)),
+        "incidents": f.incidents,
+        "affected_tasks": f.affected_tasks,
+        "judged_affected_tasks": f.judged_affected_tasks,
+        "wasted_secs": f.wasted_secs,
+        "judged_tasks": f.judged_tasks,
+        "tax": f.tax_milli().map_or(Value::Null, |m| json!(f64::from(i32::try_from(m).unwrap_or(0)) / 1000.0)),
         "top": top,
     })
 }
 
-/// The system friction book in words, the same numbers `--json` carries:
-/// "system friction: tax 33.3% of 3 judged tasks; 2 incident(s) hit 1
-/// task(s), 40 s wasted; top: controller host fault 2".
-fn friction_text(friction: &Value) -> String {
-    let count = |key: &str| friction[key].as_u64().unwrap_or(0);
-    let tax = friction["tax"].as_f64().map_or_else(
+fn friction_text(f: &Value) -> String {
+    let u = |k: &str| f[k].as_u64().unwrap_or(0);
+    let tax = f["tax"].as_f64().map_or_else(
         || "no judged task".to_string(),
-        |tax| {
-            format!(
-                "{:.1}% of {} judged tasks",
-                tax * 100.0,
-                count("judged_tasks")
-            )
-        },
+        |t| format!("{:.1}% of {} judged tasks", t * 100.0, u("judged_tasks")),
     );
-    let top: Vec<String> = friction["top"]
+    let top: Vec<_> = f["top"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|total| {
+        .map(|t| {
             format!(
                 "{} {}",
-                total["bucket"].as_str().unwrap_or("?").replace('_', " "),
-                total["incidents"].as_u64().unwrap_or(0)
+                t["bucket"].as_str().unwrap_or("?").replace('_', " "),
+                t["incidents"].as_u64().unwrap_or(0)
             )
         })
         .collect();
+    let suffix = if top.is_empty() {
+        String::new()
+    } else {
+        format!("; top: {}", top.join(", "))
+    };
     format!(
-        "system friction: tax {tax}; {} incident(s) hit {} task(s), {} s wasted{}",
-        count("incidents"),
-        count("affected_tasks"),
-        count("wasted_secs"),
-        if top.is_empty() {
-            String::new()
-        } else {
-            format!("; top: {}", top.join(", "))
-        }
+        "system friction: tax {tax}; {} incident(s) hit {} task(s), {} s wasted{suffix}",
+        u("incidents"),
+        u("affected_tasks"),
+        u("wasted_secs")
     )
 }
 
-/// Human-readable formatting of `spawn grade status`.
 fn status_text(report: &Value) -> String {
-    let window = &report["calibration_window"];
-    let ready = if window["ready_to_calibrate"] == json!(true) {
+    let w = &report["calibration_window"];
+    let ready = if w["ready_to_calibrate"] == json!(true) {
         "ready"
     } else {
         "not ready"
     };
-    let days = window["window_days_elapsed"].as_u64().unwrap_or(0);
-    let min_days = window["min_window_days"].as_u64().unwrap_or(28);
-    let samples = window["samples_collected"].as_u64().unwrap_or(0);
-    let min_samples = window["min_samples"].as_u64().unwrap_or(5);
-    let tiers = &window["tier_samples"];
-    let l1 = tiers["l1"].as_u64().unwrap_or(0);
-    let l2 = tiers["l2"].as_u64().unwrap_or(0);
-    let l3 = tiers["l3"].as_u64().unwrap_or(0);
-    let presets = report["presets"].as_array().map_or(0, Vec::len);
-    let profiles: Vec<&str> = report["profiles"]
+    let t = &w["tier_samples"];
+    let profiles: Vec<_> = report["profiles"]
         .as_array()
         .into_iter()
         .flatten()
@@ -1150,7 +946,8 @@ fn status_text(report: &Value) -> String {
         .collect();
     let mut lines = vec![
         format!(
-            "grading catalog: {presets} preset(s), profiles: {}",
+            "grading catalog: {} preset(s), profiles: {}",
+            report["presets"].as_array().map_or(0, Vec::len),
             if profiles.is_empty() {
                 "-".to_string()
             } else {
@@ -1158,27 +955,32 @@ fn status_text(report: &Value) -> String {
             }
         ),
         format!(
-            "pv5 calibration window: {ready} ({days}/{min_days} days elapsed, \
-             {samples}/{min_samples} samples collected; tiers: l1={l1} l2={l2} l3={l3})"
+            "pv5 calibration window: {ready} ({}/{} days elapsed, {}/{} samples collected; tiers: l1={} l2={} l3={})",
+            w["window_days_elapsed"].as_u64().unwrap_or(0),
+            w["min_window_days"].as_u64().unwrap_or(28),
+            w["samples_collected"].as_u64().unwrap_or(0),
+            w["min_samples"].as_u64().unwrap_or(5),
+            t["l1"].as_u64().unwrap_or(0),
+            t["l2"].as_u64().unwrap_or(0),
+            t["l3"].as_u64().unwrap_or(0),
         ),
         friction_text(&report["system_friction"]),
     ];
-    for entry in window["per_preset"].as_array().into_iter().flatten() {
+    for e in w["per_preset"].as_array().into_iter().flatten() {
         lines.push(format!(
             "  {:<24} {:<2} ({:<18}) {}/{} first_pass",
-            entry["preset_id"].as_str().unwrap_or("-"),
-            entry["difficulty"].as_str().unwrap_or("-"),
-            entry["tier_role"].as_str().unwrap_or("-"),
-            entry["first_pass"].as_u64().unwrap_or(0),
-            entry["total"].as_u64().unwrap_or(0),
+            e["preset_id"].as_str().unwrap_or("-"),
+            e["difficulty"].as_str().unwrap_or("-"),
+            e["tier_role"].as_str().unwrap_or("-"),
+            e["first_pass"].as_u64().unwrap_or(0),
+            e["total"].as_u64().unwrap_or(0),
         ));
     }
     lines.join("\n")
 }
 
-/// The catalog as a table.
 fn table(catalog: &[GradedPreset]) -> String {
-    let grade = |grade: Option<SkillGrade>| grade.map_or("-", SkillGrade::as_str);
+    let g = |grade: Option<SkillGrade>| grade.map_or("-", SkillGrade::as_str);
     let mut lines = vec![format!(
         "{:<24} {:<10} {:<7} {:<16} {:>4} {:<5} {:<5} {:<5} {:<5} {}",
         "PRESET",
@@ -1200,10 +1002,10 @@ fn table(catalog: &[GradedPreset]) -> String {
             p.model_profile.as_str(),
             p.profile_name(),
             p.cost_rank,
-            grade(p.onboarded_grade),
-            grade(p.calibrated_grade),
-            grade(p.locked_grade),
-            grade(p.routing_grade()),
+            g(p.onboarded_grade),
+            g(p.calibrated_grade),
+            g(p.locked_grade),
+            g(p.routing_grade()),
             p.engine_label,
             p.model_label
         ));
@@ -1214,21 +1016,16 @@ fn table(catalog: &[GradedPreset]) -> String {
     lines.join("\n")
 }
 
-/// The onboarding suite's cases: each directory of `suite` named
-/// `l<n>-<name>` holding a `check.sh`, by name, with the grade it
-/// examines.
 fn exam_cases(suite: &Path) -> Result<Vec<(String, SkillGrade, PathBuf)>, String> {
-    let entries =
-        std::fs::read_dir(suite).map_err(|error| format!("read {}: {error}", suite.display()))?;
+    let entries = std::fs::read_dir(suite).map_err(|e| format!("read {}: {e}", suite.display()))?;
     let mut cases = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|error| error.to_string())?;
+        let entry = entry.map_err(err_str)?;
         let name = entry.file_name().to_string_lossy().to_string();
         let check = entry.path().join("check.sh");
-        let Some(grade) = name.split('-').next().and_then(SkillGrade::parse) else {
-            continue;
-        };
-        if check.is_file() {
+        if let Some(grade) = name.split('-').next().and_then(SkillGrade::parse)
+            && check.is_file()
+        {
             cases.push((name, grade, check));
         }
     }
@@ -1242,11 +1039,6 @@ fn exam_cases(suite: &Path) -> Result<Vec<(String, SkillGrade, PathBuf)>, String
     Ok(cases)
 }
 
-/// Run one check, `sh <check> <workspace>`, in a bare environment, in a
-/// process group of its own, for at most `timeout`: its exit code, or why
-/// it has none (a signal, the time limit). The whole group is killed when
-/// it ends however it ends, so nothing a candidate's script started
-/// outlives the case.
 fn run_check(check: &Path, workspace: &Path, timeout: Duration) -> Result<i32, String> {
     use std::os::unix::process::CommandExt as _;
     let deadline = Instant::now() + timeout;
@@ -1261,7 +1053,7 @@ fn run_check(check: &Path, workspace: &Path, timeout: Duration) -> Result<i32, S
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .map_err(|error| format!("run {}: {error}", check.display()))?;
+        .map_err(|e| format!("run {}: {e}", check.display()))?;
     let group = rustix::process::Pid::from_child(&child);
     let ended = loop {
         match child.try_wait() {
@@ -1270,7 +1062,7 @@ fn run_check(check: &Path, workspace: &Path, timeout: Duration) -> Result<i32, S
                 break Err(format!("ran past {} s", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(error) => break Err(format!("wait: {error}")),
+            Err(e) => break Err(format!("wait: {e}")),
         }
     };
     let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
@@ -1279,11 +1071,6 @@ fn run_check(check: &Path, workspace: &Path, timeout: Duration) -> Result<i32, S
     ended?.code().ok_or_else(|| "ended by a signal".to_string())
 }
 
-/// Run every case of `suite` against `workspaces/<case_id>`, each check at
-/// most `timeout` ([`run_check`]): exit 0 passes, 1 fails. Anything else (2,
-/// the checks' harness fault; a signal; the time limit) is a harness fault,
-/// not the preset's: the exam stops with an error and grades nothing.
-/// Prints `{suite, cases: [{case_id, grade, passed, exit_code}]}`.
 pub(crate) fn exam(suite: &Path, workspaces: &Path, timeout: Duration) -> Result<Value, String> {
     if !workspaces.is_dir() {
         return Err(format!(
@@ -1303,8 +1090,8 @@ pub(crate) fn exam(suite: &Path, workspaces: &Path, timeout: Duration) -> Result
             1 => false,
             other => return Err(fault(format!("exited {other}"))),
         };
-        results.push(json!({"case_id": case_id, "grade": grade, "passed": passed,
-                            "exit_code": code}));
+        results
+            .push(json!({"case_id": case_id, "grade": grade, "passed": passed, "exit_code": code}));
     }
     Ok(json!({"suite": suite.display().to_string(), "cases": results}))
 }

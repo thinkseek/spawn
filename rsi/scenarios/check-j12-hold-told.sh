@@ -91,25 +91,9 @@ echo '{"verdict":"accepted"}'
 EOF
 chmod 755 "$WORK/fake-gate.sh"
 
-bb_engine >"$WORK/claude" <<'ENGINE'
-#!/usr/bin/env bash
-[ -n "${BB_PATH-}" ] && PATH=$BB_PATH && export PATH
-native=
-while [ $# -gt 0 ]; do
-  case "$1" in --resume | --session-id) native=$2 ;; esac
-  shift
-done
-dir=$BB_PROJECTS/$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
-mkdir -p "$dir"
-transcript=$dir/$native.jsonl
+bb_claude_engine >"$WORK/claude" <<'ENGINE'
 name=${SPAWN_SESSION_ID#session_resident_}
 agent=agent_resident_$name
-count=0
-line() {
-  count=$((count + 1))
-  printf '{"uuid":"%s-%s","timestamp":"%s","sessionId":"%s",%s}\n' \
-    "$SPAWN_EXECUTION_ID" "$count" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$native" "$1" >>"$transcript"
-}
 turn_ends() {
   printf '\n%s\n❯ ' "$1"
   sleep 1
@@ -269,21 +253,16 @@ bb_scenario_init_db
 
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
 event_at() { q "select recorded_at_ms from spawn_events where id = $1"; }
-record_id_agg() {
-    q "select $1(e.id) from spawn_events e where e.session_id = 'session_control'
-         and e.kind -> 'detail' -> 'record' ->> 'type' = '$2'
-         and e.kind -> 'detail' -> 'record' ->> 'id' = '$3'"
-}
-record_id() { record_id_agg min "$1" "$2"; }
-max_record_id() { record_id_agg max "$1" "$2"; }
-task_state() { q "select state from mission_tasks where id = $1"; }
+record_id() { bb_record_id_agg min "$1" "$2"; }
+max_record_id() { bb_record_id_agg max "$1" "$2"; }
+task_state() { bb_task_state "$1"; }
 halted() { q "select coalesce(halted, '') from mission_missions where id = $mission"; }
 append_record() {
     q "select out_id from spawn_append_trusted('agent_control', 'session_control', null,
          'control', null, jsonb_build_object('name', 'control.recorded',
          'detail', jsonb_build_object('record', \$j\$$1\$j\$::jsonb)))"
 }
-must_spawn() { capture "$SPAWN_BIN" "$@"; [ "$status" -eq 0 ] || harness "spawn $*: $(err)"; }
+must_spawn() { bb_must_spawn "$@"; }
 start_loop_env() {
     env "$@" "$SPAWN_BIN" loop --repo "$repo" --root "$SPAWN_WORKSPACE_ROOT" >>"$WORK/loop.log" 2>&1 &
     loop_pid=$!
@@ -364,17 +343,7 @@ must_spawn mission configure --id "$mission" --gate "$gate" --accept gate
 
 bb_make_stub_web "$WORK/web"
 start_serve
-api() {
-    code=""
-    i=0
-    while [ "$i" -lt 50 ]; do
-        i=$((i + 1))
-        code=$(curl -s -o "$WORK/api.json" -w '%{http_code}' "$base/api/alerts" 2>/dev/null) || code=""
-        [ -n "$code" ] && [ "$code" != 000 ] && break
-        sleep 0.1
-    done
-    printf '%s' "$code"
-}
+api() { bb_poll_http "$base/api/alerts" "$WORK/api.json"; printf '%s' "$code"; }
 "$SPAWN_BIN" alerts --follow --json >"$WORK/follow.jsonl" 2>"$WORK/follow.err" &
 follow_pid=$!
 

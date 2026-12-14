@@ -5,84 +5,31 @@ use spawn_core::port::StoreError;
 
 use crate::PostgresStore;
 
-const FACTS: &str = r"
-select jsonb_build_object(
-  'landings', coalesce((
-    select jsonb_agg(jsonb_build_object('mission', l.mission_id, 'objective', l.objective,
-                                        'task', l.task, 'landed_ms', l.at_ms,
-                                        'event', l.event, 'brief', l.brief)
-                     order by l.mission_id, l.objective)
-      from (select distinct on (t.mission_id, t.objective)
-                   t.mission_id, t.objective, t.id as task, e.id as event,
-                   e.recorded_at_ms as at_ms, t.brief
-              from spawn_events e
-              join mission_tasks t on t.id = (e.kind -> 'detail' -> 'record' ->> 'id')::bigint
-              join mission_missions m on m.id = t.mission_id
-             where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-               and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed'
-               and t.objective is not null and m.state <> 'dropped'
-             order by t.mission_id, t.objective, e.recorded_at_ms desc, e.id desc) l), '[]'),
-  'verifications', coalesce((
-    select jsonb_agg(jsonb_build_object('mission', r -> 'mission', 'objective', r -> 'objective',
-                                        'result', r -> 'result', 'by', r -> 'by',
-                                        'how', r -> 'how', 'at_ms', e.recorded_at_ms,
-                                        'event', e.id)
-                     order by e.recorded_at_ms, e.id)
-      from spawn_events e
-      cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
-     where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-       and e.kind -> 'detail' -> 'record' ->> 'type' = 'objective.verified'), '[]'),
-  'deploy', (
-    select jsonb_build_object('at_ms', e.recorded_at_ms,
-                              'head', e.kind -> 'detail' -> 'record' -> 'head',
-                              'ok', e.kind -> 'detail' -> 'record' -> 'ok',
-                              'reason', e.kind -> 'detail' -> 'record' -> 'reason')
-      from spawn_events e
-     where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-       and e.kind -> 'detail' -> 'record' ->> 'type' = 'deploy.finished'
-     order by e.recorded_at_ms desc, e.id desc limit 1))";
+const FACTS: &str = "select jsonb_build_object(\
+  'landings', coalesce((select jsonb_agg(jsonb_build_object('mission', l.mission_id, 'objective', l.objective, 'task', l.task, 'landed_ms', l.at_ms, 'event', l.event, 'brief', l.brief) order by l.mission_id, l.objective) \
+    from (select distinct on (t.mission_id, t.objective) t.mission_id, t.objective, t.id as task, e.id as event, e.recorded_at_ms as at_ms, t.brief \
+            from spawn_events e join mission_tasks t on t.id = (e.kind -> 'detail' -> 'record' ->> 'id')::bigint join mission_missions m on m.id = t.mission_id \
+           where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed' and t.objective is not null and m.state <> 'dropped' \
+           order by t.mission_id, t.objective, e.recorded_at_ms desc, e.id desc) l), '[]'), \
+  'verifications', coalesce((select jsonb_agg(jsonb_build_object('mission', r -> 'mission', 'objective', r -> 'objective', 'result', r -> 'result', 'by', r -> 'by', 'how', r -> 'how', 'at_ms', e.recorded_at_ms, 'event', e.id) order by e.recorded_at_ms, e.id) \
+    from spawn_events e cross join lateral (select e.kind -> 'detail' -> 'record' as r) x \
+   where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = 'objective.verified'), '[]'), \
+  'deploy', (select jsonb_build_object('at_ms', e.recorded_at_ms, 'head', e.kind -> 'detail' -> 'record' -> 'head', 'ok', e.kind -> 'detail' -> 'record' -> 'ok', 'reason', e.kind -> 'detail' -> 'record' -> 'reason') \
+    from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = 'deploy.finished' order by e.recorded_at_ms desc, e.id desc limit 1))";
 
-const UNVERIFIED: &str = r"
-with landed as (
-  select distinct on (t.mission_id, t.objective)
-         t.mission_id, t.objective, e.recorded_at_ms as at_ms
-    from spawn_events e
-    join mission_tasks t on t.id = (e.kind -> 'detail' -> 'record' ->> 'id')::bigint
-    join mission_missions m on m.id = t.mission_id
-   where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-     and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed'
-     and e.recorded_at_ms >= $1 and t.objective is not null and m.state <> 'dropped'
-   order by t.mission_id, t.objective, e.recorded_at_ms desc, e.id desc
-), verified as materialized (
-  select (e.kind -> 'detail' -> 'record' ->> 'mission')::bigint as mission_id,
-         (e.kind -> 'detail' -> 'record' ->> 'objective')::integer as objective,
-         e.kind -> 'detail' -> 'record' ->> 'result' as result,
-         e.recorded_at_ms as at_ms, e.id
-    from spawn_events e
-   where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-     and e.kind -> 'detail' -> 'record' ->> 'type' = 'objective.verified'
-     and e.recorded_at_ms >= $1
-), unverified as (
-  select l.at_ms from landed l
-   where coalesce((select v.result from verified v
-                    where v.mission_id = l.mission_id and v.objective = l.objective
-                      and v.at_ms > l.at_ms
-                    order by v.at_ms desc, v.id desc limit 1), '') <> 'pass'
-)
-select jsonb_build_object(
-  'unverified', count(*),
-  'old', count(*) filter (where at_ms <= $2),
-  'newest_old_ms', max(at_ms) filter (where at_ms <= $2))
-  from unverified";
+const UNVERIFIED: &str = "with landed as (select distinct on (t.mission_id, t.objective) t.mission_id, t.objective, e.recorded_at_ms as at_ms \
+    from spawn_events e join mission_tasks t on t.id = (e.kind -> 'detail' -> 'record' ->> 'id')::bigint join mission_missions m on m.id = t.mission_id \
+   where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed' and e.recorded_at_ms >= $1 and t.objective is not null and m.state <> 'dropped' \
+   order by t.mission_id, t.objective, e.recorded_at_ms desc, e.id desc), \
+ verified as materialized (select (e.kind -> 'detail' -> 'record' ->> 'mission')::bigint as mission_id, (e.kind -> 'detail' -> 'record' ->> 'objective')::integer as objective, e.kind -> 'detail' -> 'record' ->> 'result' as result, e.recorded_at_ms as at_ms, e.id \
+    from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = 'objective.verified' and e.recorded_at_ms >= $1), \
+ unverified as (select l.at_ms from landed l where coalesce((select v.result from verified v where v.mission_id = l.mission_id and v.objective = l.objective and v.at_ms > l.at_ms order by v.at_ms desc, v.id desc limit 1), '') <> 'pass') \
+ select jsonb_build_object('unverified', count(*), 'old', count(*) filter (where at_ms <= $2), 'newest_old_ms', max(at_ms) filter (where at_ms <= $2)) from unverified";
 
-const CLAIMED_LANDED: &str = r"
-select distinct t.mission_id, t.objective
-  from spawn_events e
-  join mission_tasks t on t.id = (e.kind -> 'detail' -> 'record' ->> 'id')::bigint
- where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed'
-   and (t.mission_id, t.objective) in
-       (select c.mission_id, c.objective from unnest($1::bigint[], $2::integer[]) as c(mission_id, objective))
+const CLAIMED_LANDED: &str = "select distinct t.mission_id, t.objective from spawn_events e \
+  join mission_tasks t on t.id = (e.kind -> 'detail' -> 'record' ->> 'id')::bigint \
+ where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed' \
+   and (t.mission_id, t.objective) in (select c.mission_id, c.objective from unnest($1::bigint[], $2::integer[]) as c(mission_id, objective)) \
  order by t.mission_id, t.objective";
 
 #[must_use]

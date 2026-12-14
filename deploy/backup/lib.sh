@@ -23,8 +23,12 @@ log() { echo "$PROG: $*"; }
 warn() { echo "$PROG: warning: $*" >&2; }
 
 rm_tree() {
-  [ -e "$1" ] || [ -L "$1" ] || return 0
-  python3 -I -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$1"
+  python3 -I -c 'import os, shutil, sys
+for p in sys.argv[1:]:
+    if os.path.isdir(p) and not os.path.islink(p): shutil.rmtree(p, ignore_errors=True)
+    elif os.path.lexists(p):
+        try: os.unlink(p)
+        except OSError: pass' "$@" 2>/dev/null || true
 }
 
 need_tools() {
@@ -88,25 +92,20 @@ env_value() {
 }
 
 load_r2() {
-  local r2_file
-  if r2_file=$(keep_cred_path r2.credentials); then
-    check_private_credential "$r2_file"
-    R2_ENDPOINT=$(env_value "$r2_file" SPAWN_R2_ENDPOINT) || R2_ENDPOINT=${SPAWN_R2_ENDPOINT-}
-    R2_BUCKET=$(env_value "$r2_file" SPAWN_R2_BUCKET) || R2_BUCKET=${SPAWN_R2_BUCKET-}
-    [ -n "$R2_ENDPOINT" ] || die "SPAWN_R2_ENDPOINT not in $r2_file"
-    [ -n "$R2_BUCKET" ] || die "SPAWN_R2_BUCKET not in $r2_file"
-    R2_ACCESS_KEY_ID=$(env_value "$r2_file" SPAWN_R2_ACCESS_KEY_ID) || die "SPAWN_R2_ACCESS_KEY_ID not in $r2_file"
-    R2_SECRET_ACCESS_KEY=$(env_value "$r2_file" SPAWN_R2_SECRET_ACCESS_KEY) || die "SPAWN_R2_SECRET_ACCESS_KEY not in $r2_file"
-    [ -n "$R2_ACCESS_KEY_ID" ] || die "SPAWN_R2_ACCESS_KEY_ID is empty in $r2_file"
-    [ -n "$R2_SECRET_ACCESS_KEY" ] || die "SPAWN_R2_SECRET_ACCESS_KEY is empty in $r2_file"
-    R2_ENDPOINT=${R2_ENDPOINT%/}
-    return 0
-  fi
-  check_private "$SPAWN_R2_ENV_FILE"
-  R2_ENDPOINT=$(env_value "$SPAWN_R2_ENV_FILE" SPAWN_R2_ENDPOINT) || die "SPAWN_R2_ENDPOINT not in $SPAWN_R2_ENV_FILE"
-  R2_BUCKET=$(env_value "$SPAWN_R2_ENV_FILE" SPAWN_R2_BUCKET) || die "SPAWN_R2_BUCKET not in $SPAWN_R2_ENV_FILE"
-  R2_ACCESS_KEY_ID=$(env_value "$SPAWN_R2_ENV_FILE" SPAWN_R2_ACCESS_KEY_ID) || die "SPAWN_R2_ACCESS_KEY_ID not in $SPAWN_R2_ENV_FILE"
-  R2_SECRET_ACCESS_KEY=$(env_value "$SPAWN_R2_ENV_FILE" SPAWN_R2_SECRET_ACCESS_KEY) || die "SPAWN_R2_SECRET_ACCESS_KEY not in $SPAWN_R2_ENV_FILE"
+  local r2_file is_keep=0 k var
+  if r2_file=$(keep_cred_path r2.credentials); then check_private_credential "$r2_file"; is_keep=1
+  else r2_file=$SPAWN_R2_ENV_FILE; check_private "$r2_file"; fi
+  for k in ENDPOINT BUCKET ACCESS_KEY_ID SECRET_ACCESS_KEY; do
+    var=R2_$k
+    if ! printf -v "$var" '%s' "$(env_value "$r2_file" "SPAWN_R2_$k")"; then
+      if [ "$is_keep" = 1 ] && { [ "$k" = ENDPOINT ] || [ "$k" = BUCKET ]; }; then
+        local ev="SPAWN_R2_$k"; printf -v "$var" '%s' "${!ev-}"
+      else die "SPAWN_R2_$k not in $r2_file"; fi
+    fi
+    if [ "$is_keep" = 1 ] && [ -z "${!var}" ]; then
+      case $k in ENDPOINT | BUCKET) die "SPAWN_R2_$k not in $r2_file" ;; *) die "SPAWN_R2_$k is empty in $r2_file" ;; esac
+    fi
+  done
   R2_ENDPOINT=${R2_ENDPOINT%/}
 }
 

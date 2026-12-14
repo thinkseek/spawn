@@ -44,19 +44,15 @@ done
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
+# shellcheck source=scripts/lib-common.sh
+. "$SCRIPT_DIR/lib-common.sh"
 
-if [ -f /data00/spawn-toolchain/env ]; then
+[ ! -f /data00/spawn-toolchain/env ] || {
     # shellcheck disable=SC1091
     source /data00/spawn-toolchain/env
-fi
-if [ -d /data00/spawn-toolchain/bin-m2-pg ]; then
-    export PATH="/data00/spawn-toolchain/bin-m2-pg:$PATH"
-fi
-command -v python3 >/dev/null 2>&1 || { echo "bench-always-on: python3 is required" >&2; exit 2; }
-
-rm_tree() {
-    python3 -I -c 'import shutil, sys; [shutil.rmtree(p, ignore_errors=True) for p in sys.argv[1:] if p]' "$@"
 }
+[ ! -d /data00/spawn-toolchain/bin-m2-pg ] || export PATH="/data00/spawn-toolchain/bin-m2-pg:$PATH"
+command -v python3 >/dev/null 2>&1 || { echo "bench-always-on: python3 is required" >&2; exit 2; }
 
 run_scorer_python() {
     python3 - "$@" <<'PY'
@@ -501,18 +497,15 @@ PY
 
 validate_docker_cgroup_limits() {
     local nano_cpus="$1" mem_bytes="$2" mem_swap="$3"
-    if ! [[ "$nano_cpus" =~ ^[0-9]+$ ]] || [ "$nano_cpus" -le 0 ] || [ "$nano_cpus" -gt 1000000000 ]; then
-        echo "bench-always-on: docker NanoCpus limit missing/exceeded ($nano_cpus)" >&2
-        return 1
-    fi
-    if ! [[ "$mem_bytes" =~ ^[0-9]+$ ]] || [ "$mem_bytes" -le 0 ] || [ "$mem_bytes" -gt 1073741824 ]; then
-        echo "bench-always-on: docker Memory limit missing/exceeded ($mem_bytes)" >&2
-        return 1
-    fi
-    if ! [[ "$mem_swap" =~ ^-?[0-9]+$ ]] || [ "$mem_swap" -ne "$mem_bytes" ]; then
-        echo "bench-always-on: docker MemorySwap limit missing/exceeded ($mem_swap != $mem_bytes)" >&2
-        return 1
-    fi
+    [[ "$nano_cpus" =~ ^[0-9]+$ ]] && [ "$nano_cpus" -gt 0 ] && [ "$nano_cpus" -le 1000000000 ] || {
+        echo "bench-always-on: docker NanoCpus limit missing/exceeded ($nano_cpus)" >&2; return 1
+    }
+    [[ "$mem_bytes" =~ ^[0-9]+$ ]] && [ "$mem_bytes" -gt 0 ] && [ "$mem_bytes" -le 1073741824 ] || {
+        echo "bench-always-on: docker Memory limit missing/exceeded ($mem_bytes)" >&2; return 1
+    }
+    [[ "$mem_swap" =~ ^-?[0-9]+$ ]] && [ "$mem_swap" -eq "$mem_bytes" ] || {
+        echo "bench-always-on: docker MemorySwap limit missing/exceeded ($mem_swap != $mem_bytes)" >&2; return 1
+    }
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -582,6 +575,13 @@ stop_monitor() {
     fi
 }
 
+stop_scope_unit() {
+    if [ -n "$PG_SCOPE_UNIT" ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl --user stop "$PG_SCOPE_UNIT" >/dev/null 2>&1 || true
+        PG_SCOPE_UNIT=""
+    fi
+}
+
 cleanup() {
     set +e
     stop_monitor
@@ -596,9 +596,7 @@ cleanup() {
         wait "$PG_PID" 2>/dev/null || true
     fi
     [ "$PG_MODE" != "docker" ] || docker rm -f -v "$PG_DOCKER_NAME" >/dev/null 2>&1 || true
-    if [ -n "$PG_SCOPE_UNIT" ] && command -v systemctl >/dev/null 2>&1; then
-        systemctl --user stop "$PG_SCOPE_UNIT" >/dev/null 2>&1 || true
-    fi
+    stop_scope_unit
     rm_tree "$KEPT_D6_SCRATCH" "$WORK_TMP" "$TMPFS_8" "$TMPFS_16"
 }
 trap cleanup EXIT INT TERM
@@ -746,10 +744,7 @@ stop_postgres_preserve_pgdata() {
     else
         pg_ctl -D "$WORK_TMP/pgdata" -m fast stop >/dev/null
         if [ -n "$PG_PID" ]; then wait "$PG_PID" 2>/dev/null || true; PG_PID=""; fi
-        if [ -n "$PG_SCOPE_UNIT" ] && command -v systemctl >/dev/null 2>&1; then
-            systemctl --user stop "$PG_SCOPE_UNIT" >/dev/null 2>&1 || true
-            PG_SCOPE_UNIT=""
-        fi
+        stop_scope_unit
     fi
 }
 

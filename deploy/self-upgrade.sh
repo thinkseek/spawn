@@ -287,13 +287,13 @@ verify_release() {
   _TMP_SUMS=""
 
   local bin entry base
-  [ -n "${seen_paths[spawn]+x}" ] || die_refuse "SHA256SUMS missing required entry 'spawn'"
-  [ -x "$release_dir/spawn" ] || die_refuse "release binary not executable: $release_dir/spawn"
+  require_release_bin() {
+    [ -n "${seen_paths[$1]+x}" ] || die_refuse "SHA256SUMS missing required $2 '$1'"
+    [ -x "$release_dir/$1" ] || die_refuse "release binary not executable: $release_dir/$1"
+  }
+  require_release_bin spawn "entry"
   if role_has_control_plane "$check_role"; then
-    [ -n "${seen_paths[spawn-node-gateway]+x}" ] ||
-      die_refuse "SHA256SUMS missing required control-plane binary 'spawn-node-gateway'"
-    [ -x "$release_dir/spawn-node-gateway" ] ||
-      die_refuse "release binary not executable: $release_dir/spawn-node-gateway"
+    require_release_bin spawn-node-gateway "control-plane binary"
   fi
   for bin in spawn-node-gateway spawn-hc spawn-node; do
     path_exists "$release_dir/$bin" || continue
@@ -919,24 +919,21 @@ rollback_stop_and_restart_units() {
   local prev_tag=$1 target_role=$2 unit sock path state stop_sock stop_path rc
   shift 2
   local -a stop=()
+  inspect_dep_unit() {
+    rc=0; state=$(unit_installed_state "$1") || rc=$?
+    if [ "$rc" -ge 2 ]; then
+      LAST_PROBE_REASON="cannot inspect $1 (systemctl show LoadState/ActiveState failed); $unit not restarted"
+      return 1
+    fi
+  }
   for unit in "$@"; do
     stop=() stop_sock=0 stop_path=0
     if sock=$(socket_unit_for_service "$unit"); then
-      rc=0
-      state=$(unit_installed_state "$sock") || rc=$?
-      if [ "$rc" -ge 2 ]; then
-        LAST_PROBE_REASON="cannot inspect $sock (systemctl show LoadState/ActiveState failed); $unit not restarted"
-        return 1
-      fi
+      inspect_dep_unit "$sock" || return 1
       if [ "$rc" -eq 0 ]; then
         [ "$state" = inactive ] || stop_sock=1
         if path=$(path_unit_for_service "$unit"); then
-          rc=0
-          state=$(unit_installed_state "$path") || rc=$?
-          if [ "$rc" -ge 2 ]; then
-            LAST_PROBE_REASON="cannot inspect $path (systemctl show LoadState/ActiveState failed); $unit not restarted"
-            return 1
-          fi
+          inspect_dep_unit "$path" || return 1
           [ "$rc" -ne 0 ] || [ "$state" = inactive ] || stop_path=1
         fi
         if [ "$stop_sock" = 1 ] || [ "$stop_path" = 1 ]; then
@@ -946,18 +943,17 @@ rollback_stop_and_restart_units() {
       fi
     fi
     if [ "${#stop[@]}" -gt 0 ]; then
-      if [ "$stop_path" = 1 ]; then
-        warn "rollback: stopping $path and $sock with $unit so $prev_tag can bind its listener itself; \
-both stay stopped: a credential written while $path watches, a plain restart of $unit (Wants=$sock) or a reboot \
-starts $sock again, which a release older than socket activation cannot share: mask $sock until a release that \
-takes the socket is back, then start $path again (deploy/systemd/README.md, \"Socket activation\"), or hand $sock \
-the port again now if $prev_tag takes it"
-      else
-        warn "rollback: stopping $sock with $unit so $prev_tag can bind its listener itself; \
-$sock stays stopped, but a plain restart of $unit (Wants=$sock) or a reboot starts it again, which a release older \
-than socket activation cannot share: mask it until a release that takes the socket is back \
+      local what=$sock note="$sock stays stopped, but a plain restart"
+      local mask_tail="mask it until a release that takes the socket is back \
 (deploy/systemd/README.md, \"Socket activation\"), or hand it the port again now if $prev_tag takes it"
+      if [ "$stop_path" = 1 ]; then
+        what="$path and $sock"
+        note="both stay stopped: a credential written while $path watches, a plain restart"
+        mask_tail="mask $sock until a release that takes the socket is back, then start $path again \
+(deploy/systemd/README.md, \"Socket activation\"), or hand $sock the port again now if $prev_tag takes it"
       fi
+      warn "rollback: stopping $what with $unit so $prev_tag can bind its listener itself; \
+$note of $unit (Wants=$sock) or a reboot starts $sock again, which a release older than socket activation cannot share: $mask_tail"
       stop_unit_tracked "$target_role" "$unit" "${stop[@]}" || return 1
     fi
     restart_one_unit "$target_role" "$unit" || return 1
@@ -1060,9 +1056,13 @@ probe_feature_contract() {
   body_tmp=$(mktemp "${TMPDIR:-/tmp}/spawn-feature-contract.XXXXXX")
   chmod 0600 "$body_tmp"
   contract_fail() { LAST_PROBE_REASON="feature contract: $1"; rm -f -- "$body_tmp"; return 1; }
+  contract_get_200() {
+    : >"$body_tmp"
+    code=$(feature_http_get "$base$1" "$body_tmp") || { contract_fail "GET $1 transport failed"; return 1; }
+    [ "$code" = "200" ] || { contract_fail "GET $1 returned HTTP $code (expected 200)"; return 1; }
+  }
 
-  code=$(feature_http_get "$base/api/features" "$body_tmp") || { contract_fail "GET /api/features transport failed"; return 1; }
-  [ "$code" = "200" ] || { contract_fail "GET /api/features returned HTTP $code (expected 200)"; return 1; }
+  contract_get_200 /api/features || return 1
   IFS=$'\t' read -r head_field release_head < <(jq -r '
     if ((.server_build_head | type) == "string" and (.server_build_head | length) > 0)
     then ["server_build_head", .server_build_head]
@@ -1080,9 +1080,7 @@ probe_feature_contract() {
     "$body_tmp" >/dev/null 2>&1 || {
     contract_fail "/api/features mission graph.single_truth_counts is missing or invalid"; return 1
   }
-  : >"$body_tmp"
-  code=$(feature_http_get "$base/api/features/truth" "$body_tmp") || { contract_fail "GET /api/features/truth transport failed"; return 1; }
-  [ "$code" = "200" ] || { contract_fail "GET /api/features/truth returned HTTP $code (expected 200)"; return 1; }
+  contract_get_200 /api/features/truth || return 1
   snap_head=$(jq -r '.snapshot_head // empty' "$body_tmp" 2>/dev/null) || snap_head=""
   purity_clean=$(jq -r '.purity.clean // empty' "$body_tmp" 2>/dev/null) || purity_clean=""
   [ "$snap_head" = "$expected_head" ] || { contract_fail "truth snapshot_head=${snap_head:0:12} does not match release head ${expected_head:0:12}"; return 1; }
@@ -1418,12 +1416,13 @@ parse_self_upgrade_args() {
   [ "$rollback" -eq 1 ] || [ -n "$version" ] || die_usage "give either --version <tag> or --rollback"
   [ -z "$update_id" ] || [[ "$update_id" =~ ^[A-Za-z0-9._-]{1,64}$ ]] ||
     die_usage "--update-id must be 1-64 characters of [A-Za-z0-9._-]"
-  require_nonneg_int "--drain-timeout" "$drain_timeout" 1
-  require_nonneg_int "--probe-retries" "$probe_retries" 1
-  require_nonneg_int "--probe-interval" "$probe_interval" 0
-  require_nonneg_int "--probe-timeout" "$probe_timeout" 1
-  require_nonneg_int "--worker-settle-secs" "$worker_settle_secs" 0
-  require_nonneg_int "--watch-window-secs" "$watch_window_secs" 0
+  local spec
+  for spec in \
+    "--drain-timeout:$drain_timeout:1" "--probe-retries:$probe_retries:1" "--probe-interval:$probe_interval:0" \
+    "--probe-timeout:$probe_timeout:1" "--worker-settle-secs:$worker_settle_secs:0" "--watch-window-secs:$watch_window_secs:0"; do
+    IFS=':' read -r f v m <<<"$spec"
+    require_nonneg_int "$f" "$v" "$m"
+  done
 }
 
 read_state_units_if_available() {

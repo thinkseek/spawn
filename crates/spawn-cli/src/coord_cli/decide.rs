@@ -1,7 +1,4 @@
-//! `spawn decide`: a decision of the supervisor or the owner, recorded
-//! (`decision.recorded`, through `spawn_decision_record`) instead of left as
-//! a transcript line, and its canonical bytes put in the context store so a
-//! worker or a node reads it by digest.
+//! `spawn decide`: record a decision in Postgres and store its canonical bytes in context CAS.
 
 use std::io::Read;
 
@@ -10,12 +7,11 @@ use spawn_core::coord::{
     Canonical, DECISION_CAP, DecisionRecord, RECORD_CAP, Sha256, Subject, Supersedes, Text,
 };
 
-use super::contracted::open_cas;
-use super::input::read_capped;
+use super::revision::open_cas;
+use super::{print_json, read_capped};
 use crate::Flags;
 use crate::coord_store::cas::ContextCas;
 
-/// What `--about` names: `mission:N`, `task:N` or `fleet`.
 pub(crate) fn subject(text: &str) -> Result<Subject, String> {
     let id = |raw: &str| {
         raw.parse::<i64>()
@@ -29,7 +25,6 @@ pub(crate) fn subject(text: &str) -> Result<Subject, String> {
     }
 }
 
-/// What `--supersedes` names: nothing, or a recorded decision's digest.
 pub(crate) fn supersedes(text: Option<&str>) -> Result<Supersedes, String> {
     text.map_or(Ok(Supersedes::Nothing {}), |raw| {
         raw.parse::<Sha256>()
@@ -38,14 +33,15 @@ pub(crate) fn supersedes(text: Option<&str>) -> Result<Supersedes, String> {
     })
 }
 
-/// The decision `flags` describe, its text read from `--text` (`-`: from
-/// `stdin`) or `--text-file`.
 pub(crate) fn decision(flags: &Flags, stdin: &mut impl Read) -> Result<DecisionRecord, String> {
     let about = subject(
         &flags
             .get("about")
             .ok_or("--about mission:N|task:N|fleet is required")?,
     )?;
+    let utf8 = |bytes: Vec<u8>| {
+        String::from_utf8(bytes).map_err(|e| format!("a decision's text is not UTF-8: {e}"))
+    };
     let text = match (flags.get("text"), flags.get("text-file")) {
         (Some(_), Some(_)) => return Err("use either --text or --text-file, not both".to_string()),
         (Some(text), None) if text == "-" => utf8(read_capped(stdin, RECORD_CAP, "--text -")?)?,
@@ -66,18 +62,9 @@ pub(crate) fn decision(flags: &Flags, stdin: &mut impl Read) -> Result<DecisionR
     })
 }
 
-/// A decision's text from its bytes.
-fn utf8(bytes: Vec<u8>) -> Result<String, String> {
-    String::from_utf8(bytes).map_err(|error| format!("a decision's text is not UTF-8: {error}"))
-}
-
-/// Whether writing `decision` to local CAS is mandatory or best-effort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CasMode {
-    /// Non-gateway invocations and explicit `--cas-dir` require local CAS.
     Required,
-    /// `SPAWN_GATEWAY=1` inside `bwrap` without `--cas-dir` treats Postgres as
-    /// authoritative and ignores unavailable or read-only local CAS.
     BestEffort,
 }
 
@@ -91,8 +78,6 @@ impl CasMode {
     }
 }
 
-/// Record `decision` in Postgres and store its canonical bytes in local CAS
-/// according to `mode`, returning `(digest, event_id)`.
 pub(crate) fn record_decision(
     decision: &DecisionRecord,
     mode: CasMode,
@@ -103,8 +88,7 @@ pub(crate) fn record_decision(
         CasMode::Required => {
             let cas = open_local_cas()?;
             let event = record_in_store(decision)?;
-            let digest = cas.put(decision)?;
-            Ok((digest, event))
+            Ok((cas.put(decision)?, event))
         }
         CasMode::BestEffort => {
             let digest = decision.digest().map_err(|error| error.to_string())?;
@@ -117,8 +101,6 @@ pub(crate) fn record_decision(
     }
 }
 
-/// `spawn decide --about ... (--text <text|-> | --text-file <path>)
-/// [--supersedes <digest>] [--cas-dir <dir>]`: prints `{digest, event}`.
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     let flags = Flags::parse(rest)?;
     let decision = decision(&flags, &mut std::io::stdin().lock())?;
@@ -137,11 +119,7 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
                 .map_err(|error| format!("decide: {error}"))
         },
     )?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({ "digest": digest.to_string(), "event": event }))
-            .unwrap_or_default()
-    );
+    print_json(&json!({ "digest": digest.to_string(), "event": event }));
     Ok(0)
 }
 

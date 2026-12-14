@@ -5,44 +5,35 @@
 # Exit codes: 0 built, 1 refused, 2 usage.
 set -euo pipefail
 
-if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
-  echo "fleet-build-manifest: bash >= 4.4 is required" >&2
-  exit 1
-fi
-
 prog=fleet-build-manifest
-say() { printf '%s: %s\n' "$prog" "$*"; }
-warn() { printf '%s: %s\n' "$prog" "$*" >&2; }
-die() { warn "refused: $*"; exit 1; }
-die_usage() { warn "$*"; exit 2; }
-usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
+# shellcheck source=scripts/lib-common.sh
+. "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/lib-common.sh"
+require_bash44 "$prog"
 
 mode=node
 spawn_sha="" node_sha="" bin_dir="" web_dir="" out_dir="" artifacts_url=""
 feature_root="" feature_registry="" feature_coverage="" feature_landings="" feature_truth=""
 spawn_bin="" scanned_at_ms=""
 
-need_arg() { [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 needs a value"; }
+declare -A val_flags=(
+  [--spawn-sha]=spawn_sha [--node-sha]=node_sha [--bin-dir]=bin_dir [--web-dir]=web_dir
+  [--out-dir]=out_dir [--artifacts-url]=artifacts_url [--feature-root]=feature_root
+  [--feature-registry]=feature_registry [--feature-coverage]=feature_coverage
+  [--feature-landings]=feature_landings [--feature-truth]=feature_truth
+  [--spawn-bin]=spawn_bin [--scanned-at-ms]=scanned_at_ms [--mode]=mode
+)
 while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --spawn-sha) need_arg "$@"; spawn_sha=$2; shift ;;
-    --node-sha) need_arg "$@"; node_sha=$2; shift ;;
-    --bin-dir) need_arg "$@"; bin_dir=$2; shift ;;
-    --web-dir) need_arg "$@"; web_dir=$2; shift ;;
-    --out-dir) need_arg "$@"; out_dir=$2; shift ;;
-    --artifacts-url) need_arg "$@"; artifacts_url=$2; shift ;;
-    --feature-root) need_arg "$@"; feature_root=$2; shift ;;
-    --feature-registry) need_arg "$@"; feature_registry=$2; shift ;;
-    --feature-coverage) need_arg "$@"; feature_coverage=$2; shift ;;
-    --feature-landings) need_arg "$@"; feature_landings=$2; shift ;;
-    --feature-truth) need_arg "$@"; feature_truth=$2; shift ;;
-    --spawn-bin) need_arg "$@"; spawn_bin=$2; shift ;;
-    --scanned-at-ms) need_arg "$@"; scanned_at_ms=$2; shift ;;
-    --mode) need_arg "$@"; mode=$2; shift ;;
-    -h | --help) usage ;;
-    *) die_usage "unknown argument: $1" ;;
-  esac
-  shift
+  if [ -n "${val_flags[$1]+x}" ]; then
+    [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 needs a value"
+    printf -v "${val_flags[$1]}" '%s' "$2"
+    shift 2
+  else
+    case "$1" in
+      -h | --help) usage ;;
+      *) die_usage "unknown argument: $1" ;;
+    esac
+    shift
+  fi
 done
 
 case "$mode" in node | full | control-plane) ;; *) die_usage "--mode must be node, full, or control-plane" ;; esac
@@ -113,10 +104,7 @@ else
 fi
 [ "$mode" = node ] || [ -n "$(ls -A -- "$web_dir")" ] || die "--web-dir is empty: $web_dir"
 
-if command -v sha256sum >/dev/null 2>&1; then sha256_of() { sha256sum -- "$1" | cut -d' ' -f1; }
-elif command -v shasum >/dev/null 2>&1; then sha256_of() { shasum -a 256 -- "$1" | cut -d' ' -f1; }
-else die "neither sha256sum nor shasum is installed"
-fi
+init_sha256_tools
 
 mkdir -p -- "$out_dir"
 out_dir=$(cd -- "$out_dir" && pwd -P)

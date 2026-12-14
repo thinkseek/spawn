@@ -1,7 +1,4 @@
-//! `spawn task split <parent-task-id> --split-file <path> [--parent-budget <u64>] [--cas-dir <dir>]`:
-//! atomically cancel an open contracted parent task, release its `coord_leases`,
-//! assign 1..=4 child tasks with scoped revision-1 contracts binding `split_from`,
-//! and persist the resulting `SplitEdge` in `coord_splits`.
+//! `spawn task split`: atomically cancel a contracted parent task and assign 1..=4 scoped child tasks.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -15,15 +12,15 @@ use spawn_core::coord::{
 };
 use spawn_postgres::{PostgresStore, SplitChildSpec};
 
-use super::input::{ProtectedBytes, read_capped, read_protected_bytes};
-use super::revision::{Refusal, keep_checked, publish};
+use super::revision::{
+    ProtectedBytes, Refusal, keep_checked, open_cas, publish, read_protected_bytes,
+};
+use super::{print_json, read_capped};
 use crate::Flags;
 use crate::coord_store::cas::ContextCas;
 
-/// Usage line for `spawn task split`.
 pub(crate) const SPLIT_USAGE: &str = "usage: spawn task split <parent-task-id> --split-file <path> [--parent-budget <u64>] [--cas-dir <dir>]";
 
-/// Strict JSON proposal accepted by `spawn task split --split-file`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SplitSpecFile {
@@ -32,7 +29,6 @@ pub(crate) struct SplitSpecFile {
     pub(crate) children: Vec<SplitChildFile>,
 }
 
-/// One proposed child task inside [`SplitSpecFile`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SplitChildFile {
@@ -103,7 +99,7 @@ fn validate_split_depth_and_budgets(
 ) -> Result<(u8, u64), String> {
     let parent_depth = match &parent.split_from {
         None => 0u8,
-        Some(split_ref) => split_ref
+        Some(sr) => sr
             .parent_depth
             .checked_add(1)
             .ok_or_else(|| "parent fission depth overflows u8".to_string())?,
@@ -116,8 +112,7 @@ fn validate_split_depth_and_budgets(
             "fission depth limit exceeded: parent depth {parent_depth} + 1 > {MAX_FISSION_DEPTH}"
         ));
     }
-
-    let mut total_child_budget: u64 = 0;
+    let mut total_child_budget = 0u64;
     for (idx, child) in children.iter().enumerate() {
         if child.budget == 0 {
             return Err(format!("split child {idx} budget must be positive (> 0)"));
@@ -132,15 +127,9 @@ fn validate_split_depth_and_budgets(
             .checked_add(child.budget)
             .ok_or_else(|| "split child budget sum overflows u64".to_string())?;
     }
-
     let parent_budget = cli_parent_budget
         .or(spec_parent_budget)
-        .or_else(|| {
-            parent
-                .split_from
-                .as_ref()
-                .map(|split_ref| split_ref.allocated_budget)
-        })
+        .or_else(|| parent.split_from.as_ref().map(|sr| sr.allocated_budget))
         .unwrap_or(total_child_budget);
     if parent_budget == 0 || i64::try_from(parent_budget).is_err() {
         return Err(format!(
@@ -148,12 +137,12 @@ fn validate_split_depth_and_budgets(
             i64::MAX
         ));
     }
-    if let Some(split_ref) = &parent.split_from
-        && parent_budget > split_ref.allocated_budget
+    if let Some(sr) = &parent.split_from
+        && parent_budget > sr.allocated_budget
     {
         return Err(format!(
             "parent_budget {parent_budget} exceeds parent contract allocated_budget {}",
-            split_ref.allocated_budget
+            sr.allocated_budget
         ));
     }
     if total_child_budget > parent_budget {
@@ -186,40 +175,34 @@ fn validate_split_child(
             "split child {idx} model {model:?} must be 'default' or 'cheap'"
         ));
     }
-    for lease in &child.leases {
-        if !parent
-            .leases
-            .iter()
-            .any(|parent_lease| lease_subset_of(lease, parent_lease))
-        {
-            return Err(format!(
-                "split child {idx} lease {lease:?} is not contained inside any parent lease"
-            ));
-        }
+    if let Some(lease) = child
+        .leases
+        .iter()
+        .find(|l| !parent.leases.iter().any(|pl| lease_subset_of(l, pl)))
+    {
+        return Err(format!(
+            "split child {idx} lease {lease:?} is not contained inside any parent lease"
+        ));
     }
     let mut invariants = child.invariants.clone();
     if let Some(list) = protected {
         invariants.insert(Invariant::ProtectedPathsUntouched { list: list.digest });
     }
-    for required in &parent.invariants {
-        if !invariants.contains(required) {
-            return Err(format!(
-                "split child {idx} drops required parent invariant {required:?}"
-            ));
-        }
+    if let Some(required) = parent.invariants.iter().find(|r| !invariants.contains(r)) {
+        return Err(format!(
+            "split child {idx} drops required parent invariant {required:?}"
+        ));
     }
-    let worker = child.worker.as_ref().map_or_else(
-        || format!("split-{}-{}", parent.task, idx + 1),
-        |text| text.as_str().to_string(),
-    );
-    let brief = child
-        .brief
-        .as_ref()
-        .map_or_else(|| child.goal.as_str(), Text::as_str)
-        .to_string();
     Ok(ValidatedChild {
-        worker,
-        brief,
+        worker: child.worker.as_ref().map_or_else(
+            || format!("split-{}-{}", parent.task, idx + 1),
+            |t| t.as_str().to_string(),
+        ),
+        brief: child
+            .brief
+            .as_ref()
+            .map_or_else(|| child.goal.as_str(), Text::as_str)
+            .to_string(),
         model,
         goal: child.goal.clone(),
         non_goals: child.non_goals.clone(),
@@ -231,31 +214,6 @@ fn validate_split_child(
     })
 }
 
-fn validate_sibling_leases(children: &[ValidatedChild]) -> Result<(), String> {
-    for left in 0..children.len() {
-        for right in (left + 1)..children.len() {
-            for left_lease in &children[left].leases {
-                for right_lease in &children[right].leases {
-                    if leases_conflict(left_lease, right_lease) {
-                        return Err(format!(
-                            "sibling lease conflict between child {left} and child {right}: {left_lease:?} vs {right_lease:?}"
-                        ));
-                    }
-                    if left_lease.path.overlaps(&right_lease.path) {
-                        return Err(format!(
-                            "sibling lease paths overlap between child {left} and child {right}: {:?} vs {:?}",
-                            left_lease.path, right_lease.path
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Validate all Axiom-2 fission invariants for `spec` against `parent` before
-/// touching the database or context store.
 pub(crate) fn validate_split_spec(
     parent: &TaskContract,
     spec: &SplitSpecFile,
@@ -281,7 +239,6 @@ pub(crate) fn validate_split_spec(
             parent.task
         ));
     }
-
     let (parent_depth, parent_budget) = validate_split_depth_and_budgets(
         parent,
         &spec.children,
@@ -293,12 +250,27 @@ pub(crate) fn validate_split_spec(
         .iter()
         .zip(protected_by_child)
         .enumerate()
-        .map(|(idx, (child, protected))| {
-            validate_split_child(idx, parent, child, protected.as_ref())
-        })
+        .map(|(i, (c, p))| validate_split_child(i, parent, c, p.as_ref()))
         .collect::<Result<Vec<_>, String>>()?;
-    validate_sibling_leases(&children)?;
-
+    for left in 0..children.len() {
+        for right in (left + 1)..children.len() {
+            for ll in &children[left].leases {
+                for rl in &children[right].leases {
+                    if leases_conflict(ll, rl) {
+                        return Err(format!(
+                            "sibling lease conflict between child {left} and child {right}: {ll:?} vs {rl:?}"
+                        ));
+                    }
+                    if ll.path.overlaps(&rl.path) {
+                        return Err(format!(
+                            "sibling lease paths overlap between child {left} and child {right}: {:?} vs {:?}",
+                            ll.path, rl.path
+                        ));
+                    }
+                }
+            }
+        }
+    }
     Ok(ValidatedSplit {
         parent_depth,
         parent_budget,
@@ -313,8 +285,10 @@ fn stage_split_children(
     parent_digest: Sha256,
     validated: &ValidatedSplit,
 ) -> Result<(Vec<SplitChildSpec>, Vec<Vec<Sha256>>), String> {
-    let mut specs = Vec::with_capacity(validated.children.len());
-    let mut kept_by_child = Vec::with_capacity(validated.children.len());
+    let (mut specs, mut kept_by_child) = (
+        Vec::with_capacity(validated.children.len()),
+        Vec::with_capacity(validated.children.len()),
+    );
     for (idx, child) in validated.children.iter().enumerate() {
         let folded = crate::coord_store::bundle::fold(
             store,
@@ -322,17 +296,15 @@ fn stage_split_children(
             parent.task,
             child.invariants.clone(),
         )?;
-        let bundle_digest = folded.bundle.digest().map_err(|error| error.to_string())?;
         let context = ContextRef {
-            bundle: bundle_digest,
+            bundle: folded.bundle.digest().map_err(|e| e.to_string())?,
             through_event: folded.bundle.through_event,
         };
-        let provisional_task = parent
-            .task
-            .saturating_add(i64::try_from(idx).unwrap_or(0))
-            .saturating_add(1);
         let provisional = TaskContract {
-            task: provisional_task,
+            task: parent
+                .task
+                .saturating_add(i64::try_from(idx).unwrap_or(0))
+                .saturating_add(1),
             revision: 1,
             mission: parent.mission,
             source: parent.source.clone(),
@@ -376,8 +348,6 @@ fn stage_split_children(
     Ok((specs, kept_by_child))
 }
 
-/// Execute `spawn task split` end-to-end against `store` and `cas`, returning
-/// the JSON output payload.
 pub(crate) fn execute_split(
     store: &PostgresStore,
     cas: &ContextCas,
@@ -388,23 +358,22 @@ pub(crate) fn execute_split(
     let spec = SplitSpecFile::read(split_file_path)?;
     let spec_dir = split_file_path
         .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
+        .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let held = store
         .task_contract_held(parent_task)
-        .map_err(|error| error.to_string())?
+        .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("task {parent_task} has no held contract"))?;
-
-    let mut protected_by_child = Vec::with_capacity(spec.children.len());
-    for child in &spec.children {
-        let protected = child
-            .protected
-            .as_deref()
-            .map(|path| read_protected_bytes(spec_dir, path))
-            .transpose()?;
-        protected_by_child.push(protected);
-    }
-
+    let protected_by_child = spec
+        .children
+        .iter()
+        .map(|c| {
+            c.protected
+                .as_deref()
+                .map(|p| read_protected_bytes(spec_dir, p))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let validated = validate_split_spec(
         &held.contract,
         &spec,
@@ -413,7 +382,6 @@ pub(crate) fn execute_split(
     )?;
     let (specs, kept_by_child) =
         stage_split_children(store, cas, &held.contract, held.digest, &validated)?;
-
     let recorded = store
         .task_split_contracted(parent_task, validated.parent_budget, &specs)
         .map_err(|error| {
@@ -424,30 +392,27 @@ pub(crate) fn execute_split(
                 text
             }
         })?;
-
-    let mut children_json = Vec::with_capacity(recorded.children.len());
-    for (recorded_child, kept) in recorded.children.iter().zip(&kept_by_child) {
-        let unkept = publish(cas, &recorded_child.contract, kept);
-        let mut entry = json!({
-            "task": recorded_child.task,
-            "event": recorded_child.event,
-            "digest": recorded_child.digest.to_string(),
-            "bundle": recorded_child.contract.context.bundle.to_string(),
-            "allocated_budget": recorded_child
-                .contract
-                .split_from
-                .as_ref()
-                .map(|sr| sr.allocated_budget),
-        });
-        if let Some(why) = unkept {
-            entry["context_store"] = json!(format!(
-                "not kept ({why}); run `spawn task contract {}` to put and pin it again",
-                recorded_child.task
-            ));
-        }
-        children_json.push(entry);
-    }
-
+    let children_json: Vec<Value> = recorded
+        .children
+        .iter()
+        .zip(&kept_by_child)
+        .map(|(rc, kept)| {
+            let mut entry = json!({
+                "task": rc.task,
+                "event": rc.event,
+                "digest": rc.digest.to_string(),
+                "bundle": rc.contract.context.bundle.to_string(),
+                "allocated_budget": rc.contract.split_from.as_ref().map(|sr| sr.allocated_budget),
+            });
+            if let Some(why) = publish(cas, &rc.contract, kept) {
+                entry["context_store"] = json!(format!(
+                    "not kept ({why}); run `spawn task contract {}` to put and pin it again",
+                    rc.task
+                ));
+            }
+            entry
+        })
+        .collect();
     Ok(json!({
         "parent_task": recorded.parent_task,
         "mission": recorded.mission,
@@ -457,21 +422,6 @@ pub(crate) fn execute_split(
     }))
 }
 
-fn parse_positive_u64(raw: &str, flag: &str) -> Result<u64, String> {
-    let val: u64 = raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("--{flag} must be a positive integer, not {raw:?}"))?;
-    if val == 0 || i64::try_from(val).is_err() {
-        return Err(format!(
-            "--{flag} must be within 1..={}, not {val}",
-            i64::MAX
-        ));
-    }
-    Ok(val)
-}
-
-/// CLI entrypoint for `spawn task split <parent-task-id> --split-file <path> [--parent-budget <u64>] [--cas-dir <dir>]`.
 pub(crate) fn task_split_command(rest: &[String]) -> Result<i32, String> {
     let Some((word, tail)) = rest.split_first() else {
         return Err(SPLIT_USAGE.to_string());
@@ -481,7 +431,7 @@ pub(crate) fn task_split_command(rest: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     let parent_task: i64 =
-        word.parse().ok().filter(|task| *task > 0).ok_or_else(|| {
+        word.parse().ok().filter(|t| *t > 0).ok_or_else(|| {
             format!("spawn task split: <parent-task-id> is a task id, not {word}")
         })?;
     let flags = Flags::parse(tail)?;
@@ -492,14 +442,26 @@ pub(crate) fn task_split_command(rest: &[String]) -> Result<i32, String> {
     }
     let split_file = flags
         .get("split-file")
-        .filter(|raw| !raw.trim().is_empty())
+        .filter(|r| !r.trim().is_empty())
         .ok_or_else(|| format!("--split-file is required\n{SPLIT_USAGE}"))?;
     let cli_parent_budget = flags
         .get("parent-budget")
-        .map(|raw| parse_positive_u64(&raw, "parent-budget"))
+        .map(|raw| {
+            let val: u64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("--parent-budget must be a positive integer, not {raw:?}"))?;
+            if val == 0 || i64::try_from(val).is_err() {
+                return Err(format!(
+                    "--parent-budget must be within 1..={}, not {val}",
+                    i64::MAX
+                ));
+            }
+            Ok(val)
+        })
         .transpose()?;
     let store = crate::open_store()?;
-    let cas = super::contracted::open_cas(&flags)?;
+    let cas = open_cas(&flags)?;
     let answer = execute_split(
         &store,
         &cas,
@@ -507,10 +469,7 @@ pub(crate) fn task_split_command(rest: &[String]) -> Result<i32, String> {
         Path::new(&split_file),
         cli_parent_budget,
     )?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&answer).unwrap_or_default()
-    );
+    print_json(&answer);
     Ok(0)
 }
 

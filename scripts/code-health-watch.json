@@ -1,25 +1,25 @@
 {
   "headroom_lines": 1000,
   "large_files": {
-    "crates/spawn-cli/src/agent_cmd.rs": 2610,
+    "crates/spawn-cli/src/agent_cmd.rs": 2036,
     "crates/spawn-cli/src/agent_jobs.rs": 2953,
     "crates/spawn-cli/src/agent_jobs/tests.rs": 176,
     "crates/spawn-cli/src/alerts/guardrails.rs": 767,
     "crates/spawn-cli/src/alerts/tests/mod.rs": 204,
     "crates/spawn-cli/src/alerts/tests/through_the_store.rs": 106,
-    "crates/spawn-cli/src/auth.rs": 3319,
-    "crates/spawn-cli/src/backup.rs": 4983,
-    "crates/spawn-cli/src/backup/recoverable.rs": 5220,
-    "crates/spawn-cli/src/backup/restore_drill.rs": 2995,
-    "crates/spawn-cli/src/backup/restore_drill/controllers.rs": 1666,
+    "crates/spawn-cli/src/auth.rs": 2670,
+    "crates/spawn-cli/src/backup.rs": 4269,
+    "crates/spawn-cli/src/backup/recoverable.rs": 4496,
+    "crates/spawn-cli/src/backup/restore_drill.rs": 2428,
+    "crates/spawn-cli/src/backup/restore_drill/controllers.rs": 1308,
     "crates/spawn-cli/src/commands/loops.rs": 2324,
-    "crates/spawn-cli/src/config.rs": 2065,
-    "crates/spawn-cli/src/config_file.rs": 3899,
+    "crates/spawn-cli/src/config.rs": 1721,
+    "crates/spawn-cli/src/config_file.rs": 2904,
     "crates/spawn-cli/src/dispatch.rs": 1876,
     "crates/spawn-cli/src/dispatch/digest.rs": 1923,
-    "crates/spawn-cli/src/feature_inventory.rs": 3683,
-    "crates/spawn-cli/src/follow_up_files.rs": 1324,
-    "crates/spawn-cli/src/grading.rs": 1870,
+    "crates/spawn-cli/src/feature_inventory.rs": 2996,
+    "crates/spawn-cli/src/follow_up_files.rs": 963,
+    "crates/spawn-cli/src/grading.rs": 1657,
     "crates/spawn-cli/src/integrate.rs": 7775,
     "crates/spawn-cli/src/integrate/database_tests.rs": 1252,
     "crates/spawn-cli/src/integrate/owner.rs": 1786,
@@ -27,13 +27,13 @@
     "crates/spawn-cli/src/integrate/remote_primary_tests.rs": 1092,
     "crates/spawn-cli/src/integrate/tests.rs": 935,
     "crates/spawn-cli/src/main_merge.rs": 1749,
-    "crates/spawn-cli/src/missions.rs": 5071,
-    "crates/spawn-cli/src/nodes/release.rs": 1598,
-    "crates/spawn-cli/src/objectives.rs": 2207,
-    "crates/spawn-cli/src/provenance/index.rs": 2936,
+    "crates/spawn-cli/src/missions.rs": 4901,
+    "crates/spawn-cli/src/nodes/release.rs": 1353,
+    "crates/spawn-cli/src/objectives.rs": 1704,
+    "crates/spawn-cli/src/provenance/index.rs": 2616,
     "crates/spawn-cli/src/remote_agent.rs": 1523,
     "crates/spawn-cli/src/remote_main_sync.rs": 2174,
-    "crates/spawn-cli/src/runtime.rs": 2334,
+    "crates/spawn-cli/src/runtime.rs": 1924,
     "crates/spawn-cli/src/scorecard/tests.rs": 972,
     "crates/spawn-cli/src/serve.rs": 9657,
     "crates/spawn-cli/src/serve/answers.rs": 1511,
@@ -47,7 +47,7 @@
     "crates/spawn-cli/src/serve/transport.rs": 4276,
     "crates/spawn-cli/src/serve/transport/tests.rs": 511,
     "crates/spawn-cli/src/sources.rs": 3708,
-    "crates/spawn-cli/src/supervise.rs": 2021,
+    "crates/spawn-cli/src/supervise.rs": 1947,
     "crates/spawn-codegraph/src/manifest.rs": 1348,
     "crates/spawn-core/src/agent_events.rs": 2246,
     "crates/spawn-core/src/coord/chain.rs": 3445,
@@ -59,7 +59,7 @@
     "crates/spawn-core/src/grading.rs": 1856,
     "crates/spawn-core/src/redact.rs": 1107,
     "crates/spawn-core/src/server_error.rs": 1216,
-    "crates/spawn-core/src/tui.rs": 2527,
+    "crates/spawn-core/src/tui.rs": 2466,
     "crates/spawn-core/tests/api.rs": 2276,
     "crates/spawn-host/examples/always_on_control_plane_bench.rs": 1439,
     "crates/spawn-host/examples/storage_benchmark.rs": 2454,
@@ -78,9 +78,9 @@
     "crates/spawn-node-gateway/src/terminal_bridge.rs": 2748,
     "crates/spawn-node-gateway/tests/cas_sync.rs": 654,
     "crates/spawn-postgres/sql/schema.sql": 19426,
-    "crates/spawn-postgres/src/lib.rs": 2648,
+    "crates/spawn-postgres/src/lib.rs": 2577,
     "crates/spawn-postgres/src/missions.rs": 3527,
-    "crates/spawn-postgres/src/remote_jobs.rs": 2908,
+    "crates/spawn-postgres/src/remote_jobs.rs": 2759,
     "crates/spawn-postgres/tests/api.rs": 408,
     "crates/spawn-postgres/tests/control.rs": 431,
     "crates/spawn-postgres/tests/cost.rs": 902,
@@ -88,8 +88,8 @@
     "crates/spawn-postgres/tests/grading.rs": 455,
     "crates/spawn-postgres/tests/lock_order_guard.rs": 3386,
     "crates/spawn-postgres/tests/remote_jobs.rs": 941,
-    "deploy/deploy.sh": 1366,
-    "deploy/self-upgrade.sh": 1565,
+    "deploy/deploy.sh": 1354,
+    "deploy/self-upgrade.sh": 1564,
     "deploy/test-controller.sh": 313,
     "deploy/test-deploy.sh": 369,
     "deploy/test-self-upgrade.sh": 434,
@@ -100,10 +100,10 @@
   },
   "rust_ratchets": {
     "dead_or_unused": 0,
-    "too_many_lines": 41,
+    "too_many_lines": 28,
     "too_many_arguments": 22,
     "tagged_unit_variant": 0,
-    "bool_cartesian_struct": 7
+    "bool_cartesian_struct": 5
   },
   "shell_libs": [
     "deploy/backup/lib.sh",
@@ -126,22 +126,9 @@
     "deploy/session-backup.sh": [
       "shell-rm-rf-unsafe"
     ],
-    "deploy/test-docker-boundary.sh": [
-      "shell-rm-rf-unsafe"
-    ],
     "deploy/test-session-backup.sh": [
       "shell-rm-rf-unsafe",
       "shell-world-writable"
-    ],
-    "scripts/blackbox/test-e2e-stub.sh": [
-      "shell-rm-rf-unsafe"
-    ],
-    "scripts/test-e2e-waits.sh": [
-      "shell-rm-rf-unsafe"
-    ],
-    "scripts/test-fleet-sync-node.sh": [
-      "shell-eval",
-      "shell-rm-rf-unsafe"
     ]
   }
 }

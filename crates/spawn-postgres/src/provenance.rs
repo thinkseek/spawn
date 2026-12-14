@@ -5,7 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use postgres::Row;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use spawn_core::port::StoreError;
 
 use crate::PostgresStore;
@@ -13,40 +13,25 @@ use crate::PostgresStore;
 macro_rules! text_enum {
     ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident => $text:literal),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum $name {
-            $($(#[$vmeta])* $variant),+
-        }
-
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { $($(#[$vmeta])* $variant),+ }
         impl $name {
             /// Every value, in the schema's order.
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
-
             /// The value as stored.
             #[must_use]
-            pub fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $text),+
-                }
-            }
+            pub fn as_str(self) -> &'static str { match self { $(Self::$variant => $text),+ } }
         }
-
         impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.as_str())
-            }
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
         }
-
         impl FromStr for $name {
             type Err = StoreError;
-
             fn from_str(text: &str) -> Result<Self, StoreError> {
                 match text {
                     $($text => Ok(Self::$variant),)+
-                    other => Err(StoreError::Backend(format!(
-                        concat!("an unknown ", stringify!($name), ": {:?}"),
-                        other
-                    ))),
+                    other => Err(StoreError::Backend(format!(concat!("an unknown ", stringify!($name), ": {:?}"), other))),
                 }
             }
         }
@@ -126,7 +111,7 @@ text_enum! {
 }
 
 /// One change to record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProvChangeInput {
     /// Stable external identifier for the change (commit OID or logical change id).
     pub change_id: String,
@@ -161,7 +146,7 @@ pub struct ProvChangeInput {
 }
 
 /// One path a change touched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProvEntryInput {
     /// Domain-relative path touched by the change.
     pub path: String,
@@ -178,7 +163,7 @@ pub struct ProvEntryInput {
 }
 
 /// One edge from the change being recorded to what it names.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ProvEdgeInput {
     /// Relationship kind (`used`, `includes`, `supersedes`, `redacts`).
     pub kind: ProvEdgeKind,
@@ -187,6 +172,7 @@ pub struct ProvEdgeInput {
     /// Free-form detail (`{}` when there is none).
     pub detail: Value,
     /// When; `None`: the change's own `at_ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub at_ms: Option<i64>,
 }
 
@@ -325,82 +311,19 @@ fn change_record(row: &Row) -> Result<ProvChangeRecord, StoreError> {
     })
 }
 
-fn change_json(change: &ProvChangeInput) -> Value {
-    json!({
-        "change_id": change.change_id,
-        "rev": change.rev,
-        "kind": change.kind.as_str(),
-        "domain": change.domain,
-        "agent_id": change.agent_id,
-        "execution_id": change.execution_id,
-        "task_id": change.task_id,
-        "preset_id": change.preset_id,
-        "model_label": change.model_label,
-        "transcript_ref": change.transcript_ref,
-        "attributed": change.attributed.as_str(),
-        "base": change.base,
-        "result": change.result,
-        "boundary": change.boundary.as_str(),
-        "at_ms": change.at_ms,
-    })
-}
+const STEP_FORWARD: &str = "with f(id) as (select unnest($1::bigint[])), links(src, dst, via) as (\
+  select f.id, e.src, e.kind from f join prov_changes w on w.id = f.id join prov_edges e on e.dst = w.change_id \
+  union all select f.id, e.src, e.kind from f join prov_changes w on w.id = f.id join prov_edges e on e.dst = w.result \
+  union all select f.id, e.src, e.kind from f join prov_entries n on n.change = f.id and n.after is not null join prov_edges e on e.dst = n.after \
+  union all select f.id, n.change, 'origin' from f join prov_entries n on n.origin = f.id) \
+  select distinct on (dst) src, dst, via from links order by dst, src, via";
 
-fn entry_json(entry: &ProvEntryInput) -> Value {
-    json!({
-        "path": entry.path,
-        "before": entry.before,
-        "after": entry.after,
-        "size": entry.size,
-        "class": entry.class.as_str(),
-        "origin": entry.origin,
-    })
-}
-
-fn edge_json(edge: &ProvEdgeInput) -> Value {
-    let mut object = Map::new();
-    object.insert("kind".into(), edge.kind.as_str().into());
-    object.insert("dst".into(), edge.dst.clone().into());
-    object.insert("detail".into(), edge.detail.clone());
-    if let Some(at_ms) = edge.at_ms {
-        object.insert("at_ms".into(), at_ms.into());
-    }
-    Value::Object(object)
-}
-
-const STEP_FORWARD: &str = "\
-with f(id) as (select unnest($1::bigint[])),
-links(src, dst, via) as (
-    select f.id, e.src, e.kind
-      from f join prov_changes w on w.id = f.id join prov_edges e on e.dst = w.change_id
-    union all
-    select f.id, e.src, e.kind
-      from f join prov_changes w on w.id = f.id join prov_edges e on e.dst = w.result
-    union all
-    select f.id, e.src, e.kind
-      from f join prov_entries n on n.change = f.id and n.after is not null
-      join prov_edges e on e.dst = n.after
-    union all
-    select f.id, n.change, 'origin'
-      from f join prov_entries n on n.origin = f.id
-)
-select distinct on (dst) src, dst, via from links order by dst, src, via";
-
-const STEP_BACKWARD: &str = "\
-with f(id) as (select unnest($1::bigint[])),
-links(src, dst, via) as (
-    select f.id, c.id, e.kind
-      from f join prov_edges e on e.src = f.id join prov_changes c on c.change_id = e.dst
-    union all
-    select f.id, c.id, e.kind
-      from f join prov_edges e on e.src = f.id join prov_changes c on c.result = e.dst
-    union all
-    select f.id, n.change, e.kind
-      from f join prov_edges e on e.src = f.id join prov_entries n on n.after = e.dst
-    union all
-    select f.id, n.origin, 'origin'
-      from f join prov_entries n on n.change = f.id and n.origin is not null
-)
-select distinct on (dst) src, dst, via from links order by dst, src, via";
+const STEP_BACKWARD: &str = "with f(id) as (select unnest($1::bigint[])), links(src, dst, via) as (\
+  select f.id, c.id, e.kind from f join prov_edges e on e.src = f.id join prov_changes c on c.change_id = e.dst \
+  union all select f.id, c.id, e.kind from f join prov_edges e on e.src = f.id join prov_changes c on c.result = e.dst \
+  union all select f.id, n.change, e.kind from f join prov_edges e on e.src = f.id join prov_entries n on n.after = e.dst \
+  union all select f.id, n.origin, 'origin' from f join prov_entries n on n.change = f.id and n.origin is not null) \
+  select distinct on (dst) src, dst, via from links order by dst, src, via";
 
 struct Reached {
     depth: i32,
@@ -465,12 +388,14 @@ impl PostgresStore {
         entries: &[ProvEntryInput],
         edges: &[ProvEdgeInput],
     ) -> Result<i64, StoreError> {
-        let entries = Value::Array(entries.iter().map(entry_json).collect());
-        let edges = Value::Array(edges.iter().map(edge_json).collect());
-        self.query_scalar(
-            "select spawn_prov_record_change($1, $2, $3)",
-            &[&change_json(change), &entries, &edges],
-        )
+        let to_v =
+            |v: Result<Value, serde_json::Error>| v.map_err(|e| StoreError::Backend(e.to_string()));
+        let (c, e, g) = (
+            to_v(serde_json::to_value(change))?,
+            to_v(serde_json::to_value(entries))?,
+            to_v(serde_json::to_value(edges))?,
+        );
+        self.query_scalar("select spawn_prov_record_change($1, $2, $3)", &[&c, &e, &g])
     }
 
     /// Change recorded as `(change_id, rev)`.

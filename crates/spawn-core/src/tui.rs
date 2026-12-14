@@ -106,31 +106,34 @@ pub enum FunctionKey {
 }
 
 impl FunctionKey {
-    const TABLE: [(Self, &'static str); 12] = [
-        (Self::F1, "f1"),
-        (Self::F2, "f2"),
-        (Self::F3, "f3"),
-        (Self::F4, "f4"),
-        (Self::F5, "f5"),
-        (Self::F6, "f6"),
-        (Self::F7, "f7"),
-        (Self::F8, "f8"),
-        (Self::F9, "f9"),
-        (Self::F10, "f10"),
-        (Self::F11, "f11"),
-        (Self::F12, "f12"),
+    const NAMES: [&'static str; 12] = [
+        "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+    ];
+    const ALL: [Self; 12] = [
+        Self::F1,
+        Self::F2,
+        Self::F3,
+        Self::F4,
+        Self::F5,
+        Self::F6,
+        Self::F7,
+        Self::F8,
+        Self::F9,
+        Self::F10,
+        Self::F11,
+        Self::F12,
     ];
 
     /// Canonical lowercase key specification string (`"f1"`..=`"f12"`).
     pub const fn as_str(self) -> &'static str {
-        Self::TABLE[self as usize].1
+        Self::NAMES[self as usize]
     }
 
     fn from_lower_token(lower: &str) -> Option<Self> {
-        Self::TABLE
+        Self::NAMES
             .iter()
-            .find(|&&(_, s)| s == lower)
-            .map(|&(k, _)| k)
+            .position(|&s| s == lower)
+            .map(|i| Self::ALL[i])
     }
 }
 
@@ -193,17 +196,49 @@ pub enum KeyCode {
     Char(KeyChar),
 }
 
+const SPECIAL_KEYS: [(KeyCode, &str, &str, &str); 15] = [
+    (KeyCode::Escape, "esc", "escape", "Escape"),
+    (KeyCode::Enter, "enter", "return", "Enter"),
+    (KeyCode::Tab, "tab", "", "Tab"),
+    (KeyCode::Backspace, "backspace", "bspace", "BSpace"),
+    (KeyCode::Space, "space", "", "Space"),
+    (KeyCode::Delete, "delete", "del", "DC"),
+    (KeyCode::Insert, "insert", "", "IC"),
+    (KeyCode::Home, "home", "", "Home"),
+    (KeyCode::End, "end", "", "End"),
+    (KeyCode::PageUp, "pageup", "pgup", "PPage"),
+    (KeyCode::PageDown, "pagedown", "pgdn", "NPage"),
+    (KeyCode::Up, "up", "", "Up"),
+    (KeyCode::Down, "down", "", "Down"),
+    (KeyCode::Left, "left", "", "Left"),
+    (KeyCode::Right, "right", "", "Right"),
+];
+
+const NAMED_KEY_PAIRS: [(NamedKey, KeyCode); 17] = [
+    (NamedKey::Escape, KeyCode::Escape),
+    (NamedKey::Up, KeyCode::Up),
+    (NamedKey::Down, KeyCode::Down),
+    (NamedKey::Left, KeyCode::Left),
+    (NamedKey::Right, KeyCode::Right),
+    (NamedKey::Enter, KeyCode::Enter),
+    (NamedKey::Y, KeyCode::Char(KeyChar('y'))),
+    (NamedKey::N, KeyCode::Char(KeyChar('n'))),
+    (NamedKey::Digit1, KeyCode::Char(KeyChar('1'))),
+    (NamedKey::Digit2, KeyCode::Char(KeyChar('2'))),
+    (NamedKey::Digit3, KeyCode::Char(KeyChar('3'))),
+    (NamedKey::Digit4, KeyCode::Char(KeyChar('4'))),
+    (NamedKey::Digit5, KeyCode::Char(KeyChar('5'))),
+    (NamedKey::Digit6, KeyCode::Char(KeyChar('6'))),
+    (NamedKey::Digit7, KeyCode::Char(KeyChar('7'))),
+    (NamedKey::Digit8, KeyCode::Char(KeyChar('8'))),
+    (NamedKey::Digit9, KeyCode::Char(KeyChar('9'))),
+];
+
 impl KeyCode {
     fn from_token(token: &str) -> Result<Self, String> {
         let lower = token.to_ascii_lowercase();
-        let single_char = {
-            let mut chars = lower.chars();
-            match (chars.next(), chars.next()) {
-                (Some(ch), None) => Some(ch),
-                _ => None,
-            }
-        };
-        if let Some(ch) = single_char
+        let mut chars = lower.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
             && let Ok(key_char) = KeyChar::new(ch)
         {
             return Ok(Self::Char(key_char));
@@ -211,54 +246,32 @@ impl KeyCode {
         if let Some(fkey) = FunctionKey::from_lower_token(&lower) {
             return Ok(Self::Function(fkey));
         }
-        match lower.as_str() {
-            "esc" | "escape" => Ok(Self::Escape),
-            "enter" | "return" => Ok(Self::Enter),
-            "tab" => Ok(Self::Tab),
-            "backspace" => Ok(Self::Backspace),
-            "space" => Ok(Self::Space),
-            "delete" | "del" => Ok(Self::Delete),
-            "insert" => Ok(Self::Insert),
-            "home" => Ok(Self::Home),
-            "end" => Ok(Self::End),
-            "pageup" | "pgup" => Ok(Self::PageUp),
-            "pagedown" | "pgdn" => Ok(Self::PageDown),
-            "up" => Ok(Self::Up),
-            "down" => Ok(Self::Down),
-            "left" => Ok(Self::Left),
-            "right" => Ok(Self::Right),
-            "backslash" => Ok(Self::Char(KeyChar('\\'))),
-            d if d.starts_with("digit") && d.len() == 6 => {
-                let ch = d.as_bytes()[5] as char;
-                if ch.is_ascii_digit() {
-                    Ok(Self::Char(KeyChar(ch)))
-                } else {
-                    Err(format!("unsupported digit key {token:?}"))
-                }
-            }
-            _ => Err(format!("unsupported VT key {token:?}")),
+        if let Some(&(code, _, _, _)) = SPECIAL_KEYS.iter().find(|&&(_, herdr, alias, _)| {
+            lower == herdr || (!alias.is_empty() && lower == alias && alias != "bspace")
+        }) {
+            return Ok(code);
         }
+        if lower == "backslash" {
+            return Ok(Self::Char(KeyChar('\\')));
+        }
+        if lower.starts_with("digit") && lower.len() == 6 {
+            let ch = lower.as_bytes()[5] as char;
+            return if ch.is_ascii_digit() {
+                Ok(Self::Char(KeyChar(ch)))
+            } else {
+                Err(format!("unsupported digit key {token:?}"))
+            };
+        }
+        Err(format!("unsupported VT key {token:?}"))
     }
 
     fn push_herdr_name(self, out: &mut String) {
-        match self {
-            Self::Escape => out.push_str("esc"),
-            Self::Enter => out.push_str("enter"),
-            Self::Tab => out.push_str("tab"),
-            Self::Backspace => out.push_str("backspace"),
-            Self::Space => out.push_str("space"),
-            Self::Delete => out.push_str("delete"),
-            Self::Insert => out.push_str("insert"),
-            Self::Home => out.push_str("home"),
-            Self::End => out.push_str("end"),
-            Self::PageUp => out.push_str("pageup"),
-            Self::PageDown => out.push_str("pagedown"),
-            Self::Up => out.push_str("up"),
-            Self::Down => out.push_str("down"),
-            Self::Left => out.push_str("left"),
-            Self::Right => out.push_str("right"),
-            Self::Function(fkey) => out.push_str(fkey.as_str()),
-            Self::Char(ch) => out.push(ch.as_char()),
+        if let Some(&(_, herdr, _, _)) = SPECIAL_KEYS.iter().find(|&&(k, _, _, _)| k == self) {
+            out.push_str(herdr);
+        } else if let Self::Function(fkey) = self {
+            out.push_str(fkey.as_str());
+        } else if let Self::Char(ch) = self {
+            out.push(ch.as_char());
         }
     }
 }
@@ -387,29 +400,25 @@ impl KeyChord {
         if !self.modifiers.is_empty() {
             return None;
         }
-        match self.code {
-            KeyCode::Escape => Some(NamedKey::Escape),
-            KeyCode::Up => Some(NamedKey::Up),
-            KeyCode::Down => Some(NamedKey::Down),
-            KeyCode::Left => Some(NamedKey::Left),
-            KeyCode::Right => Some(NamedKey::Right),
-            KeyCode::Enter => Some(NamedKey::Enter),
-            KeyCode::Char(ch) => match ch.as_char() {
-                'y' => Some(NamedKey::Y),
-                'n' => Some(NamedKey::N),
-                '1' => Some(NamedKey::Digit1),
-                '2' => Some(NamedKey::Digit2),
-                '3' => Some(NamedKey::Digit3),
-                '4' => Some(NamedKey::Digit4),
-                '5' => Some(NamedKey::Digit5),
-                '6' => Some(NamedKey::Digit6),
-                '7' => Some(NamedKey::Digit7),
-                '8' => Some(NamedKey::Digit8),
-                '9' => Some(NamedKey::Digit9),
-                _ => None,
-            },
-            _ => None,
+        let mut i = 0;
+        while i < NAMED_KEY_PAIRS.len() {
+            let (named, code) = NAMED_KEY_PAIRS[i];
+            let matched = match (self.code, code) {
+                (KeyCode::Escape, KeyCode::Escape)
+                | (KeyCode::Up, KeyCode::Up)
+                | (KeyCode::Down, KeyCode::Down)
+                | (KeyCode::Left, KeyCode::Left)
+                | (KeyCode::Right, KeyCode::Right)
+                | (KeyCode::Enter, KeyCode::Enter) => true,
+                (KeyCode::Char(a), KeyCode::Char(b)) => a.as_char() == b.as_char(),
+                _ => false,
+            };
+            if matched {
+                return Some(named);
+            }
+            i += 1;
         }
+        None
     }
 
     /// Converts this chord into a legacy tmux key name for fallback adapters.
@@ -418,36 +427,22 @@ impl KeyChord {
             return "BTab".to_string();
         }
         let mut out = String::new();
-        if self.modifiers.ctrl() {
-            out.push_str("C-");
-        }
-        if self.modifiers.alt() {
-            out.push_str("M-");
-        }
-        if self.modifiers.shift() {
-            out.push_str("S-");
-        }
-        match self.code {
-            KeyCode::Escape => out.push_str("Escape"),
-            KeyCode::Enter => out.push_str("Enter"),
-            KeyCode::Tab => out.push_str("Tab"),
-            KeyCode::Backspace => out.push_str("BSpace"),
-            KeyCode::Space => out.push_str("Space"),
-            KeyCode::Delete => out.push_str("DC"),
-            KeyCode::Insert => out.push_str("IC"),
-            KeyCode::Home => out.push_str("Home"),
-            KeyCode::End => out.push_str("End"),
-            KeyCode::PageUp => out.push_str("PPage"),
-            KeyCode::PageDown => out.push_str("NPage"),
-            KeyCode::Up => out.push_str("Up"),
-            KeyCode::Down => out.push_str("Down"),
-            KeyCode::Left => out.push_str("Left"),
-            KeyCode::Right => out.push_str("Right"),
-            KeyCode::Function(fkey) => {
-                out.push('F');
-                out.push_str(&fkey.as_str()[1..]);
+        for (active, prefix) in [
+            (self.modifiers.ctrl(), "C-"),
+            (self.modifiers.alt(), "M-"),
+            (self.modifiers.shift(), "S-"),
+        ] {
+            if active {
+                out.push_str(prefix);
             }
-            KeyCode::Char(ch) => out.push(ch.as_char()),
+        }
+        if let Some(&(_, _, _, tmux)) = SPECIAL_KEYS.iter().find(|&&(k, _, _, _)| k == self.code) {
+            out.push_str(tmux);
+        } else if let KeyCode::Function(fkey) = self.code {
+            out.push('F');
+            out.push_str(&fkey.as_str()[1..]);
+        } else if let KeyCode::Char(ch) = self.code {
+            out.push(ch.as_char());
         }
         out
     }
@@ -455,25 +450,10 @@ impl KeyChord {
 
 impl From<NamedKey> for KeyChord {
     fn from(key: NamedKey) -> Self {
-        let code = match key {
-            NamedKey::Escape => KeyCode::Escape,
-            NamedKey::Up => KeyCode::Up,
-            NamedKey::Down => KeyCode::Down,
-            NamedKey::Left => KeyCode::Left,
-            NamedKey::Right => KeyCode::Right,
-            NamedKey::Enter => KeyCode::Enter,
-            NamedKey::Y => KeyCode::Char(KeyChar('y')),
-            NamedKey::N => KeyCode::Char(KeyChar('n')),
-            NamedKey::Digit1 => KeyCode::Char(KeyChar('1')),
-            NamedKey::Digit2 => KeyCode::Char(KeyChar('2')),
-            NamedKey::Digit3 => KeyCode::Char(KeyChar('3')),
-            NamedKey::Digit4 => KeyCode::Char(KeyChar('4')),
-            NamedKey::Digit5 => KeyCode::Char(KeyChar('5')),
-            NamedKey::Digit6 => KeyCode::Char(KeyChar('6')),
-            NamedKey::Digit7 => KeyCode::Char(KeyChar('7')),
-            NamedKey::Digit8 => KeyCode::Char(KeyChar('8')),
-            NamedKey::Digit9 => KeyCode::Char(KeyChar('9')),
-        };
+        let code = NAMED_KEY_PAIRS
+            .iter()
+            .find(|&&(k, _)| k == key)
+            .map_or(KeyCode::Escape, |&(_, c)| c);
         Self::plain(code)
     }
 }
@@ -2201,8 +2181,8 @@ pub enum StatusPrecondition {
 }
 
 /// Non-contradictory delivery precondition passed to `terminal.send`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SendPolicy {
     /// Send unless the agent status is currently `blocked`.
     WhenUnblocked {},
@@ -2225,47 +2205,6 @@ pub enum SendPolicy {
 impl Default for SendPolicy {
     fn default() -> Self {
         Self::WhenUnblocked {}
-    }
-}
-
-impl<'de> Deserialize<'de> for SendPolicy {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        enum Kind {
-            WhenUnblocked,
-            ForceEvenIfBlocked,
-            OnlyIf,
-            OnlyIfIdle,
-            OnlyIfWorking,
-        }
-
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            kind: Kind,
-            expected_guard: Option<ScreenGuard>,
-            status: Option<StatusPrecondition>,
-        }
-
-        let wire = Wire::deserialize(deserializer)?;
-        match (wire.kind, wire.expected_guard, wire.status) {
-            (Kind::WhenUnblocked, None, None) => Ok(Self::WhenUnblocked {}),
-            (Kind::ForceEvenIfBlocked, None, None) => Ok(Self::ForceEvenIfBlocked {}),
-            (Kind::OnlyIf, Some(expected_guard), status) => Ok(Self::OnlyIf {
-                expected_guard,
-                status,
-            }),
-            (Kind::OnlyIf, None, _) => Err(DeError::missing_field("expected_guard")),
-            (Kind::OnlyIfIdle, None, None) => Ok(Self::OnlyIfIdle {}),
-            (Kind::OnlyIfWorking, None, None) => Ok(Self::OnlyIfWorking {}),
-            (_, Some(_), _) => Err(DeError::custom(
-                "expected_guard is only valid with send policy kind=\"only_if\"",
-            )),
-            (_, None, Some(_)) => Err(DeError::custom(
-                "status is only valid with send policy kind=\"only_if\"",
-            )),
-        }
     }
 }
 

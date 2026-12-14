@@ -1,60 +1,17 @@
-//! The fleet's notes folder in the daily bundle (objective 216):
-//! `SPAWN_BACKUP_SYNC_DIR` (the bundle unit sets `/var/tmp/spawn/sync`).
-//!
-//! The folder is walked read only: regular files are taken, a symbolic link
-//! or a special file is listed in `skipped`, never followed, and nothing is
-//! ever written to or cleaned in it. Each file is hashed in 64 KiB reads
-//! (never held whole), and a file the run takes is copied, hashed again and
-//! statted again; a file that changed while it was read is read once more,
-//! then listed in `changed_during_read` and left out of the manifest, never
-//! mixed.
-//!
-//! Inside the bundle: `sync/files` (a full: every file; an increment: the
-//! files whose size, mtime or sha256 differ from the base bundle's
-//! manifest, and the new ones) and `sync/manifest.json` (every file's path,
-//! size, mtime_ms, mode and sha256; `taken`, `removed`, `skipped`,
-//! `changed_during_read`). The base manifest is a local copy
-//! ([`LOCAL_MANIFEST`] in the workspace root) written after each stored
-//! bundle that holds the part, trusted only when its sha256 is the base
-//! record's `sync.manifest_sha256` and that record stored its bundle;
-//! otherwise the run takes every file and says why (`base_manifest:
-//! "unusable: <why>"`).
-//!
-//! Before the tar, the staged part goes through the value scan
-//! (`SPAWN_BACKUP_SYNC_SCAN`, default [`DEFAULT_SCAN`]), run as `python3 -I
-//! <tool> <staged dir>`, its stderr dropped and its output read for places
-//! only ([`judge_scan`]). A hit, a place it could not search (other than
-//! one whose bytes it searched raw), a failed, killed or missing scan, or a
-//! file or directory the run cannot read drops the part, and only it: the
-//! rest of the bundle is stored as before. The record carries counts and a
-//! hash, never the file list, a value or the path of a hit.
+//! Fleet notes folder in the daily bundle (`SPAWN_BACKUP_SYNC_DIR`, objective 216).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// The local copy of the newest stored bundle's notes manifest, in the
-/// workspace root: an increment's base, when the base record vouches for
-/// it ([`base_manifest`]).
 pub(super) const LOCAL_MANIFEST: &str = ".backup-sync-manifest.json";
-
-/// The scan the fleet installs (`deploy/redact`), loading secret-values.py.
 pub(super) const DEFAULT_SCAN: &str = "/usr/local/lib/spawn/redact/secret-scan-files.py";
-
-/// Why a place was not seen into whose bytes the scan searched raw all the
-/// same (secret-scan-files.py's own words): a part with only these places
-/// unseen is kept, and the record names them.
 const SEARCHED_RAW: [&str; 3] = ["binary (NUL bytes)", "not UTF-8 text", "high entropy"];
 
-/// One read of a file: 64 KiB, so no file is ever held whole.
-const CHUNK: usize = 64 * 1024;
-
-/// One file of the folder as a run read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Entry {
     pub(super) path: String,
@@ -66,36 +23,26 @@ pub(super) struct Entry {
 
 impl Entry {
     fn json(&self) -> Value {
-        json!({
-            "path": self.path, "size": self.size, "mtime_ms": self.mtime_ms,
-            "mode": self.mode, "sha256": self.sha256,
-        })
+        json!({"path": self.path, "size": self.size, "mtime_ms": self.mtime_ms, "mode": self.mode, "sha256": self.sha256})
     }
 
-    fn from_json(value: &Value) -> Option<Self> {
+    fn from_json(v: &Value) -> Option<Self> {
         Some(Self {
-            path: value["path"].as_str()?.to_string(),
-            size: value["size"].as_u64()?,
-            mtime_ms: value["mtime_ms"].as_i64()?,
-            mode: u32::try_from(value["mode"].as_u64()?).ok()?,
-            sha256: value["sha256"].as_str()?.to_string(),
+            path: v["path"].as_str()?.to_string(),
+            size: v["size"].as_u64()?,
+            mtime_ms: v["mtime_ms"].as_i64()?,
+            mode: u32::try_from(v["mode"].as_u64()?).ok()?,
+            sha256: v["sha256"].as_str()?.to_string(),
         })
     }
 }
 
-/// What the notes folder gave the bundle: its record part (`sync`), its
-/// entry in the bundle's manifest, and, when the part is held, the bytes of
-/// its manifest, written as the local copy once the bundle is stored.
 pub(super) struct Part {
     pub(super) record: Value,
     pub(super) manifest: Value,
     pub(super) local: Option<Vec<u8>>,
 }
 
-/// The settings of one run: the folder, the staging folder the bundle tars
-/// (the part goes in its `sync/`), whether the bundle is a full one, the
-/// base bundle's record, the workspace root (the local manifest) and the
-/// scan tool.
 pub(super) struct Run<'a> {
     pub(super) dir: &'a Path,
     pub(super) stage: &'a Path,
@@ -105,16 +52,13 @@ pub(super) struct Run<'a> {
     pub(super) scan: &'a str,
 }
 
-/// Take the notes folder into `run.stage`'s `sync/`, or drop the part with
-/// the reason (the staged part removed): never an error of the bundle.
 pub(super) fn take(run: &Run) -> Part {
-    let dir = run.dir.display().to_string();
     match take_part(run) {
         Ok(part) => part,
         Err(reason) => {
             let _ = fs::remove_dir_all(run.stage.join("sync"));
             Part {
-                record: json!({"dir": dir, "refused": reason}),
+                record: json!({"dir": run.dir.display().to_string(), "refused": reason}),
                 manifest: json!({"refused": reason}),
                 local: None,
             }
@@ -122,53 +66,49 @@ pub(super) fn take(run: &Run) -> Part {
     }
 }
 
-/// Write `bytes` as the local copy of the base manifest, atomically.
 pub(super) fn write_local(root: &Path, bytes: &[u8]) -> Result<(), String> {
     let path = root.join(LOCAL_MANIFEST);
     let part = root.join(format!("{LOCAL_MANIFEST}.part"));
     fs::write(&part, bytes)
         .and_then(|()| fs::rename(&part, &path))
-        .map_err(|error| format!("{}: {error}", path.display()))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// What the folder holds, read only: its regular files (relative path,
-/// real path), in path order, and what was skipped (a symbolic link, a
-/// special file), relative. A directory the run cannot read is an error
-/// naming it.
-/// What [`walk`] found: the regular files (relative path, real path) and
-/// what was skipped (relative).
 type Walked = (Vec<(String, PathBuf)>, Vec<String>);
 
 fn walk(dir: &Path) -> Result<Walked, String> {
-    let mut files = Vec::new();
-    let mut skipped = Vec::new();
-    let mut pending = vec![(String::new(), dir.to_path_buf())];
+    let (mut files, mut skipped, mut pending) = (
+        Vec::new(),
+        Vec::new(),
+        vec![(String::new(), dir.to_path_buf())],
+    );
     while let Some((relative, path)) = pending.pop() {
         let shown = if relative.is_empty() { "." } else { &relative };
-        let listing =
-            fs::read_dir(&path).map_err(|error| format!("cannot read {shown}: {error}"))?;
-        let mut names: Vec<_> = Vec::new();
-        for entry in listing {
-            let entry = entry.map_err(|error| format!("cannot read {shown}: {error}"))?;
-            names.push(entry.file_name());
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&path).map_err(|e| format!("cannot read {shown}: {e}"))? {
+            names.push(
+                entry
+                    .map_err(|e| format!("cannot read {shown}: {e}"))?
+                    .file_name(),
+            );
         }
         names.sort();
-        for name in names.into_iter().rev() {
-            let inner = path.join(&name);
-            let name = name.to_string_lossy();
-            let inner_relative = if relative.is_empty() {
-                name.to_string()
+        for entry_name in names.into_iter().rev() {
+            let inner = path.join(&entry_name);
+            let text = entry_name.to_string_lossy();
+            let inner_rel = if relative.is_empty() {
+                text.to_string()
             } else {
-                format!("{relative}/{name}")
+                format!("{relative}/{text}")
             };
             let meta = fs::symlink_metadata(&inner)
-                .map_err(|error| format!("cannot read {inner_relative}: {error}"))?;
+                .map_err(|e| format!("cannot read {inner_rel}: {e}"))?;
             if meta.is_dir() {
-                pending.push((inner_relative, inner));
+                pending.push((inner_rel, inner));
             } else if meta.is_file() {
-                files.push((inner_relative, inner));
+                files.push((inner_rel, inner));
             } else {
-                skipped.push(inner_relative);
+                skipped.push(inner_rel);
             }
         }
     }
@@ -177,8 +117,6 @@ fn walk(dir: &Path) -> Result<Walked, String> {
     Ok((files, skipped))
 }
 
-/// What a stat says of a file: its size, mtime (ms) and mode, or `None`
-/// when it is no regular file now.
 fn stat(path: &Path) -> std::io::Result<Option<(u64, i64, u32)>> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(path)?;
@@ -192,57 +130,31 @@ fn stat(path: &Path) -> std::io::Result<Option<(u64, i64, u32)>> {
     Ok(Some((meta.len(), mtime_ms, meta.mode() & 0o7777)))
 }
 
-/// Read `path` in [`CHUNK`]s: its sha256 and length, each chunk also
-/// written to `copy` when given.
-fn read_file(path: &Path, mut copy: Option<&mut File>) -> std::io::Result<(String, u64)> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; CHUNK];
-    let mut length = 0u64;
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        if let Some(copy) = copy.as_deref_mut() {
-            copy.write_all(&buffer[..read])?;
-        }
-        length += read as u64;
-    }
-    Ok((super::hex(&hasher.finalize()), length))
-}
-
-/// One file read so that its bytes, size, mtime and mode belong together:
-/// statted, hashed (and copied to `target`, then hashed again), statted
-/// again; a file that changed meanwhile is read once more. `None`: it
-/// changed both times (or stopped being a regular file). An error: it
-/// cannot be read (named by `relative`).
 fn read_stable(
     relative: &str,
     path: &Path,
     target: Option<&Path>,
 ) -> Result<Option<Entry>, String> {
-    let cannot = |error: std::io::Error| format!("cannot read {relative}: {error}");
+    let cannot = |e: std::io::Error| format!("cannot read {relative}: {e}");
     for _ in 0..2 {
         let Some(before) = stat(path).map_err(cannot)? else {
             return Ok(None);
         };
         let (sha256, length) = match target {
             Some(target) => {
-                let mut copy = File::create(target)
-                    .map_err(|error| format!("{}: {error}", target.display()))?;
-                let (copied, length) = read_file(path, Some(&mut copy)).map_err(cannot)?;
-                let (again, _) = read_file(path, None).map_err(cannot)?;
+                let mut copy =
+                    File::create(target).map_err(|e| format!("{}: {e}", target.display()))?;
+                let (copied, length) =
+                    super::stream_sha256(path, Some(&mut copy), None).map_err(cannot)?;
+                let (again, _) = super::stream_sha256(path, None, None).map_err(cannot)?;
                 if again != copied {
                     continue;
                 }
                 (copied, length)
             }
-            None => read_file(path, None).map_err(cannot)?,
+            None => super::stream_sha256(path, None, None).map_err(cannot)?,
         };
-        let after = stat(path).map_err(cannot)?;
-        if after == Some(before) && length == before.0 {
+        if stat(path).map_err(cannot)? == Some(before) && length == before.0 {
             return Ok(Some(Entry {
                 path: relative.to_string(),
                 size: before.0,
@@ -258,9 +170,6 @@ fn read_stable(
     Ok(None)
 }
 
-/// The base bundle's manifest, by path, when it can be trusted: the base
-/// record stored its bundle and names a notes manifest whose sha256 is the
-/// local copy's ([`LOCAL_MANIFEST`]). Otherwise why not.
 pub(super) fn base_manifest(
     root: &Path,
     base: Option<&Value>,
@@ -272,35 +181,29 @@ pub(super) fn base_manifest(
     let want = base["sync"]["manifest_sha256"]
         .as_str()
         .ok_or("the base bundle holds no notes folder")?;
-    let path = root.join(LOCAL_MANIFEST);
-    let bytes =
-        fs::read(&path).map_err(|error| format!("no local copy of its manifest: {error}"))?;
+    let bytes = fs::read(root.join(LOCAL_MANIFEST))
+        .map_err(|e| format!("no local copy of its manifest: {e}"))?;
     if super::hex(&Sha256::digest(&bytes)) != want {
         return Err("the local copy of its manifest is not the stored one".to_string());
     }
-    let manifest: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("its manifest does not read: {error}"))?;
+    let manifest: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("its manifest does not read: {e}"))?;
     manifest["files"]
         .as_array()
         .ok_or("its manifest names no files")?
         .iter()
-        .map(|entry| {
-            Entry::from_json(entry)
-                .map(|entry| (entry.path.clone(), entry))
+        .map(|e| {
+            Entry::from_json(e)
+                .map(|e| (e.path.clone(), e))
                 .ok_or_else(|| "its manifest holds an entry it cannot read".to_string())
         })
         .collect()
 }
 
-/// Whether an increment takes `now`: new, or its size, mtime or sha256
-/// differ from the base's entry.
 pub(super) fn changed(now: &Entry, base: Option<&Entry>) -> bool {
-    base.is_none_or(|base| {
-        base.size != now.size || base.mtime_ms != now.mtime_ms || base.sha256 != now.sha256
-    })
+    base.is_none_or(|b| b.size != now.size || b.mtime_ms != now.mtime_ms || b.sha256 != now.sha256)
 }
 
-/// The part, or the reason it is dropped.
 fn take_part(run: &Run) -> Result<Part, String> {
     let (files, skipped) = walk(run.dir)?;
     let (base, base_manifest) = if run.full {
@@ -313,23 +216,19 @@ fn take_part(run: &Run) -> Result<Part, String> {
     };
     let sync = run.stage.join("sync");
     let staged_files = sync.join("files");
-    fs::create_dir_all(&staged_files)
-        .map_err(|error| format!("{}: {error}", staged_files.display()))?;
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut taken: Vec<String> = Vec::new();
-    let mut changed_during_read: Vec<String> = Vec::new();
+    fs::create_dir_all(&staged_files).map_err(|e| format!("{}: {e}", staged_files.display()))?;
+    let (mut entries, mut taken, mut changed_during_read) = (Vec::new(), Vec::new(), Vec::new());
     let (mut bytes, mut taken_bytes) = (0u64, 0u64);
     for (relative, path) in &files {
         let Some(read) = read_stable(relative, path, None)? else {
             changed_during_read.push(relative.clone());
             continue;
         };
-        let held = base.as_ref().and_then(|base| base.get(relative));
-        let entry = if base.is_none() || changed(&read, held) {
+        let entry = if base.is_none() || changed(&read, base.as_ref().and_then(|b| b.get(relative)))
+        {
             let target = staged_files.join(relative);
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|error| format!("{}: {error}", parent.display()))?;
+                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
             }
             let Some(copied) = read_stable(relative, path, Some(&target))? else {
                 changed_during_read.push(relative.clone());
@@ -344,91 +243,64 @@ fn take_part(run: &Run) -> Result<Part, String> {
         bytes += entry.size;
         entries.push(entry);
     }
-    let present: BTreeSet<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+    let present: BTreeSet<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
     let removed: Vec<String> = base
         .as_ref()
-        .map(|base| {
-            base.keys()
-                .filter(|path| !present.contains(path.as_str()))
+        .map(|b| {
+            b.keys()
+                .filter(|p| !present.contains(p.as_str()))
                 .cloned()
                 .collect()
         })
         .unwrap_or_default();
-    let manifest = json!({
+    let manifest_bytes = serde_json::to_vec_pretty(&json!({
         "files": entries.iter().map(Entry::json).collect::<Vec<_>>(),
-        "taken": taken,
-        "removed": removed,
-        "skipped": skipped,
+        "taken": taken, "removed": removed, "skipped": skipped,
         "changed_during_read": changed_during_read,
-    });
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
+    }))
+    .map_err(|e| e.to_string())?;
     fs::write(sync.join("manifest.json"), &manifest_bytes)
-        .map_err(|error| format!("sync/manifest.json: {error}"))?;
+        .map_err(|e| format!("sync/manifest.json: {e}"))?;
     let manifest_sha256 = super::hex(&Sha256::digest(&manifest_bytes));
     let scan = scan(run.scan, &sync)?;
     let kind = if run.full { "full" } else { "incremental" };
     Ok(Part {
         record: json!({
-            "dir": run.dir.display().to_string(),
-            "kind": kind,
-            "base_manifest": base_manifest,
-            "files": entries.len(),
-            "bytes": bytes,
-            "taken": taken.len(),
-            "taken_bytes": taken_bytes,
-            "removed": removed.len(),
-            "skipped": skipped,
-            "changed_during_read": changed_during_read,
-            "manifest_sha256": manifest_sha256,
+            "dir": run.dir.display().to_string(), "kind": kind, "base_manifest": base_manifest,
+            "files": entries.len(), "bytes": bytes, "taken": taken.len(),
+            "taken_bytes": taken_bytes, "removed": removed.len(), "skipped": skipped,
+            "changed_during_read": changed_during_read, "manifest_sha256": manifest_sha256,
             "scan": scan,
         }),
-        manifest: json!({
-            "kind": kind,
-            "files": "sync/files",
-            "manifest": "sync/manifest.json",
-            "manifest_sha256": manifest_sha256,
-        }),
+        manifest: json!({"kind": kind, "files": "sync/files", "manifest": "sync/manifest.json", "manifest_sha256": manifest_sha256}),
         local: Some(manifest_bytes),
     })
 }
 
-/// Run the value scan over the staged part `staged`: `python3 -I <tool>
-/// <staged>`, stderr dropped, stdout read for places only. Its record
-/// (`{exit, unseen: [{path, why}]}`) when the part is kept ([`judge_scan`]),
-/// else why it is dropped.
 fn scan(tool: &str, staged: &Path) -> Result<Value, String> {
     if !Path::new(tool).is_file() {
         return Err(format!("the value scan {tool} is missing"));
     }
-    let output = Command::new("python3")
-        .arg("-I")
-        .arg(tool)
+    let out = Command::new("python3")
+        .args(["-I", tool])
         .arg(staged)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
-        .map_err(|error| format!("the value scan did not run: {error}"))?;
-    let prefix = format!("{}/", staged.display());
+        .map_err(|e| format!("the value scan did not run: {e}"))?;
     judge_scan(
-        output.status.code(),
-        &String::from_utf8_lossy(&output.stdout),
-        &prefix,
+        out.status.code(),
+        &String::from_utf8_lossy(&out.stdout),
+        &format!("{}/", staged.display()),
     )
 }
 
-/// The scan's answer read (its exit code, `None` when it was killed, and
-/// its output; `prefix` the staged folder's path with its slash): exit 0
-/// keeps the part; exit 3 keeps it only when every place not seen into was
-/// searched raw ([`SEARCHED_RAW`]), naming those places (relative to the
-/// staged files); exit 1 (a value or a key block), 2, any other code or a
-/// kill drops it. A refusal never names the path of a hit.
 pub(super) fn judge_scan(code: Option<i32>, stdout: &str, prefix: &str) -> Result<Value, String> {
     let unseen: Vec<(String, String)> = stdout
         .lines()
         .filter_map(|line| {
-            let rest = line.strip_prefix("not seen into (")?;
-            let (why, path) = rest.split_once("): ")?;
+            let (why, path) = line.strip_prefix("not seen into (")?.split_once("): ")?;
             let path = path
                 .strip_prefix(&format!("{prefix}files/"))
                 .or_else(|| path.strip_prefix(prefix))
@@ -436,12 +308,6 @@ pub(super) fn judge_scan(code: Option<i32>, stdout: &str, prefix: &str) -> Resul
             Some((path.to_string(), why.to_string()))
         })
         .collect();
-    let places = || -> Vec<Value> {
-        unseen
-            .iter()
-            .map(|(path, why)| json!({"path": path, "why": why}))
-            .collect()
-    };
     match code {
         Some(0) => Ok(json!({"exit": 0, "unseen": []})),
         Some(1) => {
@@ -450,8 +316,8 @@ pub(super) fn judge_scan(code: Option<i32>, stdout: &str, prefix: &str) -> Resul
         Some(3) => {
             let blind: BTreeSet<&str> = unseen
                 .iter()
-                .map(|(_, why)| why.as_str())
-                .filter(|why| !SEARCHED_RAW.contains(why))
+                .map(|(_, w)| w.as_str())
+                .filter(|w| !SEARCHED_RAW.contains(w))
                 .collect();
             if unseen.is_empty() || !blind.is_empty() {
                 let whys = if blind.is_empty() {
@@ -464,7 +330,11 @@ pub(super) fn judge_scan(code: Option<i32>, stdout: &str, prefix: &str) -> Resul
                     unseen.len()
                 ));
             }
-            Ok(json!({"exit": 3, "unseen": places()}))
+            let places: Vec<Value> = unseen
+                .iter()
+                .map(|(path, why)| json!({"path": path, "why": why}))
+                .collect();
+            Ok(json!({"exit": 3, "unseen": places}))
         }
         Some(code) => Err(format!("the value scan failed (exit {code})")),
         None => Err("the value scan was killed".to_string()),

@@ -15,218 +15,49 @@ use spawn_core::mission::WorkspaceKind;
 use spawn_core::port::StoreError;
 use spawn_postgres::{Assignment, PostgresStore};
 
+use crate::sources::StrErr as _;
 use crate::{Flags, open_store};
 
 pub(crate) const USAGE: &str = "usage:
   spawn mission add --text <mission> [--kind code|media|factory|general] [--source <git repo path or URL>] [<settings>]
-  spawn mission configure --id N [<settings>] [<clearing switches>]   (owner only)
-      changes only the settings it is given and keeps every other as the mission has it;
-      the database merges them under its lock, checks the result and records it whole.
-      A setting is cleared only by its own switch, which takes no value: --no-gate,
-      --no-budget (every field), --no-minutes, --no-tool-calls, --no-daily-usd, --no-objectives,
-      --no-workers (back to the default 1), --no-features, --no-model, --no-placement,
-      --no-node-labels; a switch and a value for the same setting are refused. Prints
-      {mission, before, after}; with nothing given it changes nothing.
-      Clearing the gate, or moving accept away from gate, waits while a task is landing.
-      settings: --gate <scenarios dir> [--accept review|gate] [--minutes N] [--tool-calls N]
-                [--daily-usd <US dollars above 0>] [--node-labels <label[,label,...]>]
-                [--backlog <dir> --resident <name> [--workers N] [--features <file>] [--model default|cheap]
-                 [--placement local|remote]]
-                (with add, all of them at once, and --backlog, --resident, --workers,
-                --features, --model and --placement need --gate: an objective lands only through a gate;
-                with configure, any of them alone, and --backlog with --resident for a
-                mission without objectives)
-                (--backlog: a directory of the mission's source, relative to its root
-                (docs/feature-map/backlog/langlogic), or an absolute directory on this host)
-                (--features: the mission's feature map, a JSON file of capabilities and
-                their provenance sources; identities and links only, never a status)
-                (--workers: objective tasks in flight at once, 1 to 128, default 1: the
-                resident takes one, per-task workers the rest)
-                (--model: explicit model profile override for an objective mission's
-                assignments, bypassing the grading catalog)
-                (--placement: where the mission's resident and objective workers run: local, a
-                terminal on this host, or remote, dispatched to nodes; default local)
-                (--daily-usd: what the mission's model calls may cost in a UTC day; the
-                loop raises one cost_budget alert the day it is reached)
-                (--node-labels: the labels a node must advertise to run the mission's agent
-                and gate jobs, at most 16, each ^[a-z0-9][a-z0-9._:-]{0,63}$; none: any node)
+  spawn mission configure --id N [<settings>] [<clearing switches>]
+      settings: --gate <dir> [--accept review|gate] [--minutes N] [--tool-calls N] [--daily-usd N] [--node-labels <l,...>]
+                [--backlog <dir> --resident <name> [--workers N] [--features <file>] [--model default|cheap] [--placement local|remote]]
+      clearing: --no-gate --no-budget --no-minutes --no-tool-calls --no-daily-usd --no-objectives --no-workers --no-features --no-model --no-placement --no-node-labels
   spawn mission objectives [--mission N]
-      the backlog of every objective mission (--mission: that one): the fleet's open
-      objectives and separately the owner-judged ones (the backlog field `owner_judged`:
-      the owner judges those outside the gate, and the fleet never assigns them),
-      each with its title, plus the counts of solved and met
-  spawn mission pause --id N [--reason <text>]   (owner, a human: holds the mission, objective 099)
-      (records mission.paused {id, reason}: no objective is assigned to it and nothing is
-       delivered to its workers; its resident is stopped by a Stop (its final checkpoint on its
-       branch, its native session kept) and nothing revives it while the pause lasts; no
-       mission_idle alert, and its paused time is not idle on the Scorecard. Its state stays
-       as it is; a halt stays too. A closed or already paused mission is refused, nothing
-       recorded. --reason: at most 500 characters. Prints {mission, paused})
+  spawn mission pause --id N [--reason <text>]
   spawn mission resume --id N
-      (a paused mission: records mission.unpaused {id, pause_event} and nothing else, and its
-       resident is resumed in its own native session; a halt it is in stays, for a second
-       resume. A halted mission that is not paused: the halt is cleared, mission.resumed)
-  spawn mission push --source <path> --commit <commit> [--repo <dir>] [--wait <seconds>]
-                     [--gated] [--urgent] [--reason <text>]
+  spawn mission push --source <path> --commit <commit> [--repo <dir>] [--wait <seconds>] [--gated] [--urgent] [--reason <text>]
   spawn mission push --withdraw <request>
-      (owner: land a commit on a mission source's main. <commit> is resolved in the git
-       repository of the current directory (--repo: another), or is already in the source;
-       it is put in the source at refs/spawn-owner/<hash>, no branch moves, and the request
-       is recorded (source.push_requested): prints {request, source, commit}. The running
-       integrator applies it between its own steps (on a held source too: a hold stops task
-       landings, not the owner's), never while a gate of the source runs (it waits for
-       that gate), under the landing lock: main moves to the commit (a fast-forward) or to
-       a merge of it, and one source.moved naming the request moves the baselines; a
-       conflict is source.push_refused. Nothing halts, and spawn-integrate is never
-       stopped for it. --gated: the source's gate judges the landing first, as a judging of
-       its own taken before the source's next task, with the commit's own scenarios: moved
-       when accepted, source.push_refused (with the gate's reason and log) when rejected,
-       pending again after a host fault or no room, and refused when it ends with no
-       verdict twice in a row for the same reason (no room is never one). --urgent: a judging of a task in flight
-       on the source is stopped and recorded as discarded by this request (stale, counted
-       nowhere; the task is judged again on the new main), for a fix of a red main.
-       --reason: the owner's words, on the record. --wait: wait that long for
-       the outcome and print it; exit 0 applied, 1 refused, 3 still pending.
-       --withdraw: the pending request <request> (waiting, backing off or being judged: its
-       gate is stopped and whatever it judged is discarded) ends refused, source.push_refused
-       with the reason \"withdrawn by the owner\", and nothing of it lands: prints {request,
-       state, outcome}. A request that ended already, or that does not exist, is an error
-       and records nothing; so is --withdraw with any other flag of a push)
   spawn mission pushes --source <path> [--commit <hash or prefix>] [--limit N]
-      (the source's owner landing requests, newest first (default 20, at most 1000), pending
-       and decided: each {request, source, commit, ref, at_ms, gated, urgent, reason, state,
-       outcome}, state pending, applied or refused as push --wait says it and outcome its
-       record (null while pending); --commit: that commit's requests only. <path> as the
-       request named it. Records nothing)
-  spawn mission moved --source <path> --from <commit> --to <commit>   (owner: a deploy moved main)
-      (recorded as source.moved for every deploy, also when no mission's baseline moves;
-       after it every delivery whose retries are spent, having typed nothing, is tried once more)
-  spawn mission landing --source <path> [--deployed <commit>]   (owner: what deploy-on-landing
-      decides on, #54: {source, main, landing, first_undeployed_ms, last_deploy, hold, now_ms}. main is the
-      source's main now; landing the newest gate-accepted landing of exactly that commit on the
-      source (a task.landed of a task of a mission on it, or a source.moved with verdict
-      accepted), {record, event, at_ms, task, request}, or null; first_undeployed_ms when the
-      first such landing after the one that moved main to --deployed was recorded; hold the
-      source's hold or null; last_deploy the newest deploy.finished. Records nothing)
+  spawn mission moved --source <path> --from <commit> --to <commit>
+  spawn mission landing --source <path> [--deployed <commit>]
   spawn mission deployed --head <commit> --ok true|false --by landing|owner [--reason <text>]
-      (owner: how a deploy ended, recorded as deploy.finished: a failure raises the
-       deploy_failed alert, the next success clears it. --reason: at most 500 characters)
-  spawn mission hold --source <path> [--reason <text>]   (owner: no task lands on the source until
-      a record ends the hold: its release, or its expiry SPAWN_SOURCE_HOLD_SECS after it (1 to
-      86400, default 10800); its gates still run and its accepted tasks wait; a hold on a held
-      source renews it. Prints the hold and the main it was taken at: gate against that main)
-  spawn mission release --source <path>   (owner: the waiting tasks land at the next pass; with
-      no hold it records nothing and prints `released` null)
-  spawn mission list [--limit N] [--json | --table]   (every task with its stages and grading: JSON by default, --table for a readable summary)
+  spawn mission hold --source <path> [--reason <text>]
+  spawn mission release --source <path>
+  spawn mission list [--limit N] [--json | --table]
   spawn mission show --id N [--root <workspace root>] [--json]
-      (one mission by id, including one outside list's window: its workspace (kind and summary)
-      and gate hint, resolved source and mirror, actual landing repository, gate and backlog
-      paths, per-open-task delivery/report/gate diagnostics, and shell-quoted read-only checks.
-      Prints JSON and creates nothing)
-      (also: spawn mission episodes [--mission N] [--strict] [--verify-parity] [--json]:
-       replay session_control into typed TaskEpisodes and optionally verify 100% parity
-       against mission_tasks SQL projections; --verify-parity exits 0 on match, 1 on drift)
+      (also: spawn mission episodes [--mission N] [--strict] [--verify-parity] [--json])
   spawn mission close --id N --state done|dropped [--summary <text>]
   spawn task assign --mission N --kind ephemeral|resident --worker <label|resident> (--brief <text|-> | --brief-file <path>)
                     [--model default|cheap] [--engine <claude|agy|codex|gemini>] [--model-label <label>] [--again] [--pin]
-                    [--difficulty l1|l2|l3] [--preset <preset_id>] [--policy auto|subscription-first|quality-first|speed-first] [(--contract-file <path> | --feature <id> [--registry <path>]) [--cas-dir <dir>]]
-                    [--placement local|remote]
-      (--placement: where an ephemeral task runs, over its mission's placement; the owner or the
-       supervisor. remote: no session here delivers it, the integrator dispatches it to a node
-       from the source's main (a mission with a source); refused for a resident)
-      (--contract-file: the task's contract, JSON: goal, and optionally source, base
-       {commit, snapshot}, non_goals, leases [{path: {file|dir: ...}, mode: exclusive|shared}],
-       invariants, protected (a gate-format protected list file) and acceptance (a review when
-       none). Its first revision is written right after the task (task.contracted), with the
-       mission's context bundle, the base the source's main is at (unless named) and the brief
-       its goal (unless --brief is given); its canonical bytes go into the D6 store's context
-       namespace (--cas-dir), pinned while the task is open. A lease that collides with one
-       another open task holds on the source is refused (23P01, naming the holders) and the
-       task is cancelled again. Prints the task's answer with its contract {revision, digest,
-       bundle, base, event}.
-       --brief - reads the brief from stdin; --brief-file reads it from a file cleanly off the
-       command line. The supervisor's brief that a task of the mission in flight already has,
-       trimmed of space, tab, CR and LF, is refused, naming that task; --again assigns it on
-       purpose. Every duplicate assigned names the task it repeats in its record: duplicate_of.
-       --pin keeps the task with its worker: it is never stolen.
-       --engine selects an enabled engine directly (bypassing grading catalog routing);
-       --model-label sets that engine's launch model label (e.g. gemini-pro-orchestrator-neon for agy).
-       Agent grading (docs/agent-grading.md): --difficulty or --preset routes the task
-       through the grading catalog (spawn grade): to --preset, or to the cheapest routable
-       active preset graded for the difficulty (l2 unless given), on that preset's --model profile;
-       no such preset is an error. Without either, an ephemeral task's difficulty is
-       classified from its brief (brief-v3: security, architecture or migration work, many files or
-       crates, many steps: l3; strictly deterministic low-risk mechanical work: l1; otherwise l2;
-       the rules and their evidence are recorded on task.assigned as classification, and answered
-       when any matched) and routed top-down: at l3/l2 when covered, and at l1 when an active l1
-       preset exists, else falling back upward to l2 (never downgrading l3 to l2); an opt-in
-       anti-starvation re-probe runs only when SPAWN_GRADING_REPROBE_SECS is set > 0 (default 0:
-       off). With nothing covering it, it is assigned on --model default, saying so
-       (routing_fallback); a resident task, or one made from an objective, stays on --model.
-       --model keeps the catalog out, and is refused with --difficulty or --preset)
+                    [--difficulty l1|l2|l3] [--preset <preset_id>] [--policy auto|subscription-first|quality-first|speed-first]
+                    [(--contract-file <path> | --feature <id> [--registry <path>]) [--cas-dir <dir>]] [--placement local|remote]
   spawn task accept --id N [--revision R] [--by <name>] [--signing-key <path>] [--cas-dir <dir>]
   spawn task reject --id N [--revision R] --note <what to fix>
-      (R: the report's revision as read; refused once the task has moved on. A task routed
-       through the grading catalog whose rework steps up past its preset's grade (an l1 task
-       at its 1st and 3rd quality rejection, an l2 task at its 2nd; a gate's conflict is no
-       quality rejection) is rerouted to the preset graded for it, in the same transaction:
-       task.rerouted. A gate's rejected verdict steps rework up the same way, in the
-       statement that records it; a conflict, an incompatible head, a host fault or a
-       timeout never does)
   spawn task cancel --id N
-      (a delivered task's resident is stopped at once, its work set aside on its branch,
-       and it is told before its next task; an ephemeral worker is stopped)
   spawn task abort-landing --id N [--reason <text>]
-      (owner only: aborts a task stuck in `landing` while respecting the L1 landing lock
-       non-blocking, clearing `held_by` and releasing its leases without incrementing `gate_aborts`;
-       prints {task, aborted_landing, reason})
   spawn task release --id N --reason <text> [--by <name>]
-      (a task the integrator parked, load-sensitive twice on one pushed commit, is judged again)
   spawn task restart --id N [--reason <text>]
-      (a delivered task's worker gets a fresh execution: its running one is stopped, its final
-       checkpoint kept, and its native session resumed on its workspace. Prints the task and
-       worker that carry the work; any task not delivered is refused, naming its state)
   spawn task reassign --id N [--reason <text|-> | --reason-file <path>]
-      (a delivered task moves to a fresh ephemeral worker whose branch starts from the old
-       worker's last checkpoint: the task is cancelled, a new one assigned, the old worker
-       stopped. Prints the new task and its worker; any task not delivered is refused)
   spawn task steal --id N --to <resident> [--reason <text>]
-      (owner: a queued, unstarted task of a busy resident moves to an idle resident of the
-       same pool, recorded as task.stolen; refused, naming the rule, otherwise)
-  spawn task remote --id N [--engine claude] [--model M] [--attended-on <node>] [--timeout-s 14400]
-                     [--root <dir>]
-      (owner, AR-5C: an assigned task, or one sent back, delivered to an agent on a node instead
-       of a session on this host. It starts from the source's main, or for a revision from the
-       head of its spawn/<worker>; that base is published for the gateway (SPAWN_NODE_ARTIFACTS,
-       or its admin bridge) from the mirror under --root (SPAWN_WORKSPACE_ROOT). The brief is the
-       session's prompt, inline only: more than 6 KiB with its footer is refused. --model takes a
-       model, or a profile (cheap: SPAWN_CHEAP_MODEL, small: SPAWN_SMALL_MODEL, default:
-       SPAWN_DEFAULT_MODEL or the engine's own). Unattended (no --attended-on) it runs `oneshot`
-       on a jailed node, taking an engine slot and 32 GiB of L0; attended, `interactive` on that
-       node only. The job is queued and task.delivered recorded naming it, in one transaction.
-       The integrator collects its return: the commits pushed to spawn/<worker>, the report
-       recorded as task.reported. A job that ends dead-lettered raises an alert and is never
-       run on this host. Prints {task, delivered, remote_job, base, engine, model, attended_on,
-       prompt_mode})
-  spawn task stages --id N   (each stage with its verdict, time, and how long since the one before)
+  spawn task remote --id N [--engine claude] [--model M] [--attended-on <node>] [--timeout-s 14400] [--root <dir>]
+  spawn task stages --id N
   spawn task commits <id> [--json]
-      (lists commits ahead of main on the task's preserved ref, distinguishing author vs
-       synthetic checkpoint commits; readable table by default, stable JSON with --json)
   spawn task diff <id> [--stat]
-      (shows git diff main...<resolved_ref> in the mission bare repository; --stat for summary)
   spawn task land <id> [--ff-only | --squash] [--dry-run] [--json]
-      (lands the task's preserved ref onto refs/heads/main in the mission bare repository;
-       defaults to --ff-only, --squash creates one clean commit without checkpoint history,
-       --dry-run validates without updating refs/heads/main; a D6 ledger's main moves only on an
-       accepted gate verdict, and without one the land is refused naming the next commands)
   spawn task contract <id> [--contract-file <path>] [--cas-dir <dir>]
-      (the task's latest contract {task, revision, digest, contract}, written back into the
-       context namespace and pinned for the task; with --contract-file its next revision is
-       written first, keeping the source and base unless the file names its own, the bundle
-       folded again. Lease collisions are refused as with assign)
   spawn task split <parent-task-id> --split-file <path> [--parent-budget <u64>] [--cas-dir <dir>]
-      (atomically cancels the open contracted parent task, releases its leases, assigns
-       1..=4 child tasks with scoped contracts binding split_from, and records SplitEdge)
   spawn resident propose --name <name> --charter <text> [--pool <pool>]
   spawn resident approve --name <name>
   spawn resident retire --name <name>";
@@ -263,16 +94,6 @@ const CLEARING: [(&str, &str, Option<&str>); 11] = [
     ("no-placement", "objectives", Some("placement")),
     ("no-node-labels", "node_labels", None),
 ];
-
-trait StrErr<T> {
-    fn se(self) -> Result<T, String>;
-}
-
-impl<T, E: std::fmt::Display> StrErr<T> for Result<T, E> {
-    fn se(self) -> Result<T, String> {
-        self.map_err(|e| e.to_string())
-    }
-}
 
 fn hold_bound(text: Option<&str>) -> Result<i32, String> {
     let Some(text) = text else {
@@ -338,7 +159,7 @@ fn deployed(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
 }
 
 fn is_commit(text: &str) -> bool {
-    text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    crate::sources::is_lower_hex(text, 40)
 }
 
 fn hold(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
@@ -1697,42 +1518,61 @@ fn change(flags: &Flags) -> Result<Value, String> {
             }
         }
     };
-    if let Some(v) = directory(flags, "gate")? {
-        part("gate", None, json!(v));
-    }
-    if let Some(v) = flags.get("accept") {
-        part("accept", None, json!(v));
-    }
-    if let Some(v) = parse_setting_i64(flags, "minutes", true)? {
-        part("budget", Some("minutes"), json!(v));
-    }
-    if let Some(v) = parse_setting_i64(flags, "tool-calls", true)? {
-        part("budget", Some("tool_calls"), json!(v));
-    }
-    if let Some(v) = dollars(flags)? {
-        part("budget", Some("daily_usd"), json!(v));
-    }
-    if let Some(v) = backlog_flag(flags)? {
-        part("objectives", Some("backlog"), json!(v));
-    }
-    if let Some(v) = flags.get("resident") {
-        part("objectives", Some("resident"), json!(v));
-    }
-    if let Some(v) = parse_setting_i64(flags, "workers", true)? {
-        part("objectives", Some("workers"), json!(v));
-    }
     let mission = flags.get("id").and_then(|s| s.parse().ok()).unwrap_or(0);
-    if let Some(v) = features_file(flags, "features", mission)? {
-        part("objectives", Some("features"), json!(v));
-    }
-    if let Some(v) = parse_model_opt(flags)? {
-        part("objectives", Some("model"), json!(v.as_str()));
-    }
-    if let Some(v) = placement_flag(flags)? {
-        part("objectives", Some("placement"), json!(v));
-    }
-    if let Some(v) = node_labels(flags)? {
-        part("node_labels", None, json!(v));
+    let entries: [(&str, Option<&str>, Option<Value>); 12] = [
+        ("gate", None, directory(flags, "gate")?.map(|v| json!(v))),
+        ("accept", None, flags.get("accept").map(|v| json!(v))),
+        (
+            "budget",
+            Some("minutes"),
+            parse_setting_i64(flags, "minutes", true)?.map(|v| json!(v)),
+        ),
+        (
+            "budget",
+            Some("tool_calls"),
+            parse_setting_i64(flags, "tool-calls", true)?.map(|v| json!(v)),
+        ),
+        (
+            "budget",
+            Some("daily_usd"),
+            dollars(flags)?.map(|v| json!(v)),
+        ),
+        (
+            "objectives",
+            Some("backlog"),
+            backlog_flag(flags)?.map(|v| json!(v)),
+        ),
+        (
+            "objectives",
+            Some("resident"),
+            flags.get("resident").map(|v| json!(v)),
+        ),
+        (
+            "objectives",
+            Some("workers"),
+            parse_setting_i64(flags, "workers", true)?.map(|v| json!(v)),
+        ),
+        (
+            "objectives",
+            Some("features"),
+            features_file(flags, "features", mission)?.map(|v| json!(v)),
+        ),
+        (
+            "objectives",
+            Some("model"),
+            parse_model_opt(flags)?.map(|v| json!(v.as_str())),
+        ),
+        (
+            "objectives",
+            Some("placement"),
+            placement_flag(flags)?.map(|v| json!(v)),
+        ),
+        ("node_labels", None, node_labels(flags)?.map(|v| json!(v))),
+    ];
+    for (setting, key, val) in entries {
+        if let Some(v) = val {
+            part(setting, key, v);
+        }
     }
     for (switch, setting, key) in CLEARING {
         if !flags.switch(switch) {
@@ -2278,28 +2118,31 @@ fn withdrawn(flags: &Flags) -> Result<Option<i64>, String> {
     id(flags, "withdraw").map(Some)
 }
 
-fn put_in_source(source: &str, repo: &str, wanted: &str) -> Result<(String, String), String> {
-    use crate::integrate::owner::{full_hash, owner_ref};
-    use crate::sources::controller_git;
+fn rev_parse_commit_at(place: &[&str], rev: &str) -> Result<Option<String>, String> {
+    let output = crate::sources::controller_git()
+        .args(place)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ])
+        .output()
+        .map_err(|e| format!("run git rev-parse: {e}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(is_commit(&sha).then_some(sha))
+}
 
-    let resolve = |place: &[&str]| -> Option<String> {
-        let output = controller_git()
-            .args(place)
-            .args([
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-                &format!("{wanted}^{{commit}}"),
-            ])
-            .output()
-            .ok()?;
-        let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (output.status.success() && full_hash(&hash)).then_some(hash)
-    };
-    if let Some(commit) = resolve(&["-C", repo]) {
+fn put_in_source(source: &str, repo: &str, wanted: &str) -> Result<(String, String), String> {
+    use crate::integrate::owner::owner_ref;
+
+    if let Some(commit) = rev_parse_commit_at(&["-C", repo], wanted).ok().flatten() {
         let reference = owner_ref(&commit);
-        let pushed = controller_git()
+        let pushed = crate::sources::controller_git()
             .args([
                 "-C",
                 repo,
@@ -2319,7 +2162,10 @@ fn put_in_source(source: &str, repo: &str, wanted: &str) -> Result<(String, Stri
         }
         return Ok((commit, reference));
     }
-    let Some(commit) = resolve(&["--git-dir", source]) else {
+    let Some(commit) = rev_parse_commit_at(&["--git-dir", source], wanted)
+        .ok()
+        .flatten()
+    else {
         return Err(format!(
             "{wanted} is not a commit in {repo} nor in the source {source}"
         ));
@@ -2700,21 +2546,33 @@ fn parse_task_land_args(rest: &[String]) -> Result<TaskLandArgs, String> {
     })
 }
 
-fn run_git_raw(git_dir: &Path, args: &[&str], context: &str) -> Result<String, String> {
-    let output = crate::sources::controller_git()
-        .arg("--git-dir")
-        .arg(git_dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("run git {context}: {e}"))?;
+fn run_git_cmd(
+    dir_flag: &str,
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    context: &str,
+    in_dir_err: bool,
+) -> Result<String, String> {
+    let mut cmd = crate::sources::controller_git();
+    cmd.arg(dir_flag).arg(dir).args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().ctx(format_args!("run git {context}"))?;
     if !output.status.success() {
-        return Err(format!(
-            "git {context} in {}: {}",
-            git_dir.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(if in_dir_err {
+            format!("git {context} in {}: {}", dir.display(), stderr.trim())
+        } else {
+            format!("git {context}: {}", stderr.trim())
+        });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn run_git_raw(git_dir: &Path, args: &[&str], context: &str) -> Result<String, String> {
+    run_git_cmd("--git-dir", git_dir, args, &[], context, true)
 }
 
 fn run_work_git(
@@ -2723,21 +2581,9 @@ fn run_work_git(
     envs: &[(&str, &str)],
     context: &str,
 ) -> Result<String, String> {
-    let mut cmd = crate::sources::controller_git();
-    cmd.arg("-C").arg(work_dir).args(args);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("run git {context}: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {context}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(run_git_cmd("-C", work_dir, args, envs, context, false)?
+        .trim()
+        .to_string())
 }
 
 fn verify_bare_repo(path: &Path) -> Result<bool, String> {
@@ -3183,23 +3029,7 @@ fn materialize_review_repo(
 }
 
 fn rev_parse_commit(git_dir: &Path, rev: &str) -> Result<Option<String>, String> {
-    let output = crate::sources::controller_git()
-        .arg("--git-dir")
-        .arg(git_dir)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &format!("{rev}^{{commit}}"),
-        ])
-        .output()
-        .map_err(|e| format!("run git rev-parse: {e}"))?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok(is_commit(&sha).then_some(sha))
+    rev_parse_commit_at(&["--git-dir", &git_dir.to_string_lossy()], rev)
 }
 
 fn resolve_preserved_ref(
