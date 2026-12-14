@@ -1,18 +1,4 @@
-/** Five-entry navigation taxonomy and hash routing for the Spawn web console.
- *
- * Daily work lives in five primary entries:
- *   1. Home (`home` → `fleet`)
- *   2. Projects (`projects` → `missions`, `features`)
- *   3. Chat (`chat` → `agents`, `sessions`, `terminal`)
- *   4. Automation (`automation` → real task lines & run records)
- *   5. Settings (`settings` → subscriptions, policies, `cost`, `hardware`)
- *
- * Every legacy hash (`#/fleet`, `#/missions`, `#/features`, `#/agents`,
- * `#/sessions`, `#/cost`, `#/hardware`, `#/scorecard`, `#/grading`, plus
- * retired hashes `#/rsi`, `#/coverage`, `#/alerts`, `#/storage`) and deep
- * link (`?mission=`, `?task=`, `?node=`, `?from=`) continues to resolve to
- * its original object cleanly. Show (`#/show?present`) stays unlisted. */
-
+// Five-entry navigation taxonomy and hash routing for the Spawn web console.
 import type { Locale } from "./i18n.ts";
 
 export type NavView =
@@ -30,7 +16,6 @@ export type NavView =
   | "terminal"
   | "show";
 
-/** The five daily-work top-level navigation entries (issue #738). */
 export type PrimaryEntryId = "home" | "projects" | "chat" | "automation" | "settings";
 
 export interface PrimaryNavEntry {
@@ -40,7 +25,6 @@ export interface PrimaryNavEntry {
   description: Record<Locale, string>;
 }
 
-/** Ordered five-entry sidebar / drawer taxonomy. */
 export const FIVE_ENTRIES: readonly PrimaryNavEntry[] = [
   {
     id: "home",
@@ -89,26 +73,16 @@ export const FIVE_ENTRIES: readonly PrimaryNavEntry[] = [
   },
 ];
 
-/** Settings sub-tabs. `subscriptions` is answered by the dedicated
- * SubscriptionsView (mounted under the Settings primary entry); `policies`
- * is the SettingsView access/project-policy page. */
 export type SettingsTab = "subscriptions" | "policies";
 export const SETTINGS_TABS: readonly SettingsTab[] = ["subscriptions", "policies"];
 
-/** Which of the five top-level entries owns `view` (`show` is unlisted). */
-export function primaryEntryOf(view: NavView): PrimaryEntryId | null {
-  const hit = FIVE_ENTRIES.find((entry) => entry.views.includes(view));
-  return hit ? hit.id : null;
-}
+export const primaryEntryOf = (view: NavView): PrimaryEntryId | null =>
+  FIVE_ENTRIES.find((e) => e.views.includes(view))?.id ?? null;
 
-/** All navigable views listed in CommandPalette, derived directly from FIVE_ENTRIES. */
-export const ALL_NAV_VIEWS: readonly NavView[] = FIVE_ENTRIES.flatMap((entry) =>
-  entry.views.filter((view) => view !== "terminal"),
+export const ALL_NAV_VIEWS: readonly NavView[] = FIVE_ENTRIES.flatMap((e) =>
+  e.views.filter((v) => v !== "terminal"),
 );
 
-/** A retired route's hash and the live view (and sub-path) that answers it
- * now; `#/rsi` lives on in Missions, `#/coverage` in the Feature Map's
- * Coverage tab, `#/alerts` on Home, `#/storage` in Hardware. */
 export const RETIRED_ROUTES: ReadonlyArray<{ hash: string; view: NavView; detail: string | null }> =
   [
     { hash: "#/rsi", view: "missions", detail: null },
@@ -117,27 +91,19 @@ export const RETIRED_ROUTES: ReadonlyArray<{ hash: string; view: NavView; detail
     { hash: "#/storage", view: "hardware", detail: null },
   ];
 
-/** The live route a retired hash answers to, or null for any other hash. */
-export function retiredRoute(hash: string): { view: NavView; detail: string | null } | null {
+export function retiredRoute(hash: string): Route | null {
   const hit = RETIRED_ROUTES.find(
-    (entry) =>
-      hash === entry.hash || hash.startsWith(`${entry.hash}/`) || hash.startsWith(`${entry.hash}?`),
+    (e) => hash === e.hash || hash.startsWith(`${e.hash}/`) || hash.startsWith(`${e.hash}?`),
   );
   return hit ? { view: hit.view, detail: hit.detail } : null;
 }
 
-/** Where the page is: a view and its sub-path (the agent open on Overview,
- * the terminal address on Agents, the session on Sessions, `coverage` on the
- * Feature Map, `subscriptions`/`policies` on Settings). */
 export interface Route {
   view: NavView;
   detail: string | null;
 }
 
-/** Views whose route carries no sub-path. */
 const PLAIN_VIEWS = ["missions", "automation", "cost", "scorecard", "grading", "show"] as const;
-
-/** The Feature Map's tabs a route may name (`#/features/<tab>`). */
 export const FEATURE_TABS = ["coverage"] as const;
 
 function decoded(part: string): string | null {
@@ -153,59 +119,46 @@ function queryParam(hash: string, key: string): string | null {
   if (qIdx < 0) return null;
   try {
     const raw = new URLSearchParams(hash.slice(qIdx + 1)).get(key);
-    return raw && raw.trim() ? raw.trim() : null;
+    return raw?.trim() || null;
   } catch {
     return null;
   }
 }
 
-/** A positive integer query param, or null when absent/malformed. */
 function positiveIdParam(hash: string, key: string): number | null {
   const raw = queryParam(hash, key);
-  if (raw === null) return null;
-  const value = Number(raw.trim());
+  const value = raw === null ? NaN : Number(raw);
   return Number.isInteger(value) && value > 0 ? value : null;
 }
 
-/** Accept only internal `#/...` hashes for back-path links (never external URLs). */
 function safeInternalHash(raw: string | null): string | null {
-  if (raw === null) return null;
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("#/") || trimmed.length > 512) return null;
-  if (/[\r\n\0]/.test(trimmed)) return null;
-  return trimmed;
+  const trimmed = raw?.trim() ?? "";
+  return trimmed.startsWith("#/") && trimmed.length <= 512 && !/[\r\n\0]/.test(trimmed)
+    ? trimmed
+    : null;
 }
 
-/** Project context and return path carried across views in hash query params. */
 export interface RouteContext {
   missionId: number | null;
   taskId: number | null;
   from: string | null;
 }
-
-/** The mission/task target a Missions hash query names. */
 export interface MissionTarget {
   missionId: number | null;
   taskId: number | null;
 }
 
-/** Parse `?mission=`, `?task=`, and safe `?from=` from a hash string. */
-export function routeContextFromHash(hash: string): RouteContext {
-  return {
-    missionId: positiveIdParam(hash, "mission"),
-    taskId: positiveIdParam(hash, "task"),
-    from: safeInternalHash(queryParam(hash, "from")),
-  };
-}
+export const routeContextFromHash = (hash: string): RouteContext => ({
+  missionId: positiveIdParam(hash, "mission"),
+  taskId: positiveIdParam(hash, "task"),
+  from: safeInternalHash(queryParam(hash, "from")),
+});
 
-/** The mission/task target a Missions hash query names (`#/missions?mission=1`, `#/missions?task=4`). */
 export function missionTargetFromHash(hash: string): MissionTarget {
-  const ctx = routeContextFromHash(hash);
-  return { missionId: ctx.missionId, taskId: ctx.taskId };
+  const { missionId, taskId } = routeContextFromHash(hash);
+  return { missionId, taskId };
 }
 
-/** Intercept an unmodified primary-button click on an internal `#/...` link
- * and delegate to `onNavigate` (leaving modified/middle clicks to the browser). */
 export function handleHashLinkClick(
   event: {
     metaKey: boolean;
@@ -231,25 +184,18 @@ export function handleHashLinkClick(
   onNavigate(hash);
 }
 
-/** Attach non-null project context / back-path query params to a canonical `#/...` hash. */
+const setPositiveParam = (params: URLSearchParams, key: string, value: number | null | undefined) => {
+  if (value === undefined) return;
+  if (value !== null && Number.isInteger(value) && value > 0) params.set(key, String(value));
+  else params.delete(key);
+};
+
 export function withRouteContext(baseHash: string, ctx: Partial<RouteContext>): string {
   const qIdx = baseHash.indexOf("?");
   const path = qIdx >= 0 ? baseHash.slice(0, qIdx) : baseHash;
   const params = new URLSearchParams(qIdx >= 0 ? baseHash.slice(qIdx + 1) : "");
-  if (ctx.missionId !== undefined) {
-    if (ctx.missionId !== null && Number.isInteger(ctx.missionId) && ctx.missionId > 0) {
-      params.set("mission", String(ctx.missionId));
-    } else {
-      params.delete("mission");
-    }
-  }
-  if (ctx.taskId !== undefined) {
-    if (ctx.taskId !== null && Number.isInteger(ctx.taskId) && ctx.taskId > 0) {
-      params.set("task", String(ctx.taskId));
-    } else {
-      params.delete("task");
-    }
-  }
+  setPositiveParam(params, "mission", ctx.missionId);
+  setPositiveParam(params, "task", ctx.taskId);
   if (ctx.from !== undefined) {
     const safe = safeInternalHash(ctx.from);
     if (safe) params.set("from", safe);
@@ -259,9 +205,6 @@ export function withRouteContext(baseHash: string, ctx: Partial<RouteContext>): 
   return qs ? `${path}?${qs}` : path;
 }
 
-/** The route a location hash names; a retired or semantic alias route lands
- * on its live view, anything unknown on Home (`fleet`). Sub-paths are
- * URI-decoded; one that does not decode, or names no valid tab, is dropped. */
 export function routeFromHash(hash: string): Route {
   const retired = retiredRoute(hash);
   if (retired) return retired;
@@ -276,20 +219,16 @@ export function routeFromHash(hash: string): Route {
       return { view: "missions", detail: null };
     case "chat":
       if (detail === "sessions") return { view: "sessions", detail: null };
-      if (detail && detail.startsWith("sessions/")) {
-        const sid = detail.slice("sessions/".length);
-        return { view: "sessions", detail: sid || null };
-      }
-      if (detail === "agents") return { view: "agents", detail: null };
-      return { view: "agents", detail };
+      if (detail?.startsWith("sessions/"))
+        return { view: "sessions", detail: detail.slice(9) || null };
+      return { view: "agents", detail: detail === "agents" ? null : detail };
     case "subscriptions":
-      return { view: "settings", detail: "subscriptions" };
     case "policies":
-      return { view: "settings", detail: "policies" };
+      return { view: "settings", detail: head };
     case "settings":
       if (detail === "cost") return { view: "cost", detail: null };
       if (detail === "hardware") return { view: "hardware", detail: queryParam(hash, "node") };
-      return { view: "settings", detail: SETTINGS_TABS.find((tab) => tab === detail) ?? null };
+      return { view: "settings", detail: SETTINGS_TABS.find((t) => t === detail) ?? null };
     case "fleet":
     case "agents":
     case "sessions":
@@ -298,18 +237,14 @@ export function routeFromHash(hash: string): Route {
     case "hardware":
       return { view: "hardware", detail: queryParam(hash, "node") ?? detail };
     case "features":
-      return { view: "features", detail: FEATURE_TABS.find((tab) => tab === detail) ?? null };
+      return { view: "features", detail: FEATURE_TABS.find((t) => t === detail) ?? null };
     default: {
-      const view = PLAIN_VIEWS.find((entry) => entry === head);
-      return view ? { view, detail: null } : { view: "fleet", detail: null };
+      const view = PLAIN_VIEWS.find((v) => v === head);
+      return { view: view ?? "fleet", detail: null };
     }
   }
 }
 
-/** The hash a route is written as, every view named (an exhaustive
- * switch); a sub-path is URI-encoded. `current` keeps the Show view's
- * options (`?present`, `?replay`) and preserves valid deep-link query params
- * (`?mission=`, `?task=`, `?from=`) for the same route across refresh. */
 export function hashFor(route: Route, current = ""): string {
   let base: string;
   switch (route.view) {
@@ -346,6 +281,7 @@ export function hashFor(route: Route, current = ""): string {
   }
   if (!current) return base;
   const parsed = routeFromHash(current);
-  if (parsed.view !== route.view || parsed.detail !== route.detail) return base;
-  return withRouteContext(base, routeContextFromHash(current));
+  return parsed.view === route.view && parsed.detail === route.detail
+    ? withRouteContext(base, routeContextFromHash(current))
+    : base;
 }

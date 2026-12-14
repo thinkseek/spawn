@@ -1,9 +1,16 @@
 import type { Locale } from "./i18n.ts";
 
-/** Format an epoch-millisecond time as a short age: "2m ago" / "2分钟前".
- * English by default, so pure callers and their tests read the same. */
+export const formatDecimal = (value: number | null, digits = 3): string =>
+  value === null || !Number.isFinite(value)
+    ? "—"
+    : value.toLocaleString("en-US", { maximumFractionDigits: digits });
+
+const pad2 = (value: number) => String(value).padStart(2, "0");
+const validTs = (ms: number | null | undefined): ms is number =>
+  ms != null && Number.isFinite(ms) && ms > 0;
+
 export function relativeTime(ms: number | null | undefined, locale: Locale = "en", now = Date.now()): string {
-  if (ms == null || !Number.isFinite(ms) || ms <= 0) return "—";
+  if (!validTs(ms)) return "—";
   const zh = locale === "zh";
   const seconds = Math.floor(Math.max(0, now - ms) / 1000);
   if (seconds < 1) return zh ? "刚刚" : "just now";
@@ -16,21 +23,17 @@ export function relativeTime(ms: number | null | undefined, locale: Locale = "en
   return zh ? `${days}天前` : `${days}d ago`;
 }
 
-/** The age without its "ago": "12m" / "12分钟", a duration up to now. */
 export function sinceText(ms: number | null | undefined, locale: Locale = "en"): string {
   const said = relativeTime(ms, locale);
   return locale === "zh" ? said.replace(/前$/, "") : said.replace(/ ago$/, "");
 }
 
-/** Format an epoch-millisecond time as a local wall clock. */
 export function clockTime(ms: number | null | undefined): string {
-  if (ms == null || !Number.isFinite(ms) || ms <= 0) return "—";
-  const date = new Date(ms);
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  if (!validTs(ms)) return "—";
+  const d = new Date(ms);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
-/** Format an execution duration. */
 export function formatDuration(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms)) return "—";
   if (ms < 1_000) return `${Math.round(ms)}ms`;
@@ -41,8 +44,6 @@ export function formatDuration(ms: number | null | undefined): string {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
-/** Format the time a stage took, as "+8m 16s": seconds below ten minutes,
- * whole minutes below an hour, then hours and minutes. */
 export function stageDuration(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
   const seconds = Math.round(ms / 1_000);
@@ -54,43 +55,30 @@ export function stageDuration(ms: number | null | undefined): string {
   return minutes % 60 === 0 ? `+${hours}h` : `+${hours}h ${minutes % 60}m`;
 }
 
-const pad2 = (value: number) => String(value).padStart(2, "0");
-
-/** A time as the local wall clock with its date: `2026-11-06 17:37`. */
 export function localDateTime(ms: number | null | undefined, seconds = false): string {
-  if (ms == null || !Number.isFinite(ms) || ms <= 0) return "—";
-  const date = new Date(ms);
-  const day = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
-  const time = `${pad2(date.getHours())}:${pad2(date.getMinutes())}${seconds ? `:${pad2(date.getSeconds())}` : ""}`;
+  if (!validTs(ms)) return "—";
+  const d = new Date(ms);
+  const day = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const time = `${pad2(d.getHours())}:${pad2(d.getMinutes())}${seconds ? `:${pad2(d.getSeconds())}` : ""}`;
   return `${day} ${time}`;
 }
 
-/** The same moment in UTC: `2026-11-06 09:37:22 UTC`. */
 export function utcDateTime(ms: number | null | undefined): string {
-  if (ms == null || !Number.isFinite(ms) || ms <= 0) return "—";
+  if (!validTs(ms)) return "—";
   return `${new Date(ms).toISOString().slice(0, 19).replace("T", " ")} UTC`;
 }
 
-/** The tooltip of a relative or local time: the local time to the second,
- * then UTC. Undefined when there is no time, so no empty tooltip shows. */
 export function absoluteTitle(ms: number | null | undefined, locale: Locale = "en"): string | undefined {
-  if (ms == null || !Number.isFinite(ms) || ms <= 0) return undefined;
+  if (!validTs(ms)) return undefined;
   return `${localDateTime(ms, true)} ${locale === "zh" ? "本地" : "local"} · ${utcDateTime(ms)}`;
 }
 
-/** Token counts and other large counts, in decimal units (K = 10^3, M =
- * 10^6, B = 10^9; counts, not bytes). Moved here from cost.ts (t505u P4)
- * so every page shows a count the same way. */
-/** A count's step: its divisor and its letter. */
 const STEPS: ReadonlyArray<[number, string]> = [
   [1e3, "K"],
   [1e6, "M"],
   [1e9, "B"],
 ];
 
-/** A count made compact: "950", "55K", "1.1M", "17M", "485M", "1.5B"; one
- * decimal under 10, whole from 10, K, M or B by thousands. It is rounded
- * first and the step picked after, so 9,960 is "10K" and 999,600 "1.0M". */
 export function compactCount(value: number): string {
   const n = Number.isFinite(value) ? Math.abs(value) : 0;
   const sign = Number.isFinite(value) && value < 0 ? "-" : "";

@@ -138,56 +138,49 @@ export interface AutomationsBoard {
   summary: OvernightSummary;
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function asNum(value: unknown, fallback = 0): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
+import { readList, readNumber, readObject } from "./wire.ts";
 
 /** Normalize the `GET /api/automations` payload fail-safely. */
 export function normalizeAutomationsBoard(raw: unknown): AutomationsBoard {
-  const obj = asRecord(raw);
-  const automations = Array.isArray(obj.automations) ? (obj.automations as AutomationItem[]) : [];
-  const timeline = Array.isArray(obj.timeline) ? (obj.timeline as TimelineRunItem[]) : [];
-  const s = asRecord(obj.summary);
-  const summary: OvernightSummary = {
-    total_runs: asNum(s.total_runs, timeline.length),
-    completed_runs: asNum(s.completed_runs),
-    blocked_runs: asNum(s.blocked_runs),
-    cancelled_runs: asNum(s.cancelled_runs),
-    total_cost_usd_micros: asNum(s.total_cost_usd_micros),
-    paid_cost_usd_micros: asNum(s.paid_cost_usd_micros),
-    deliverables: Array.isArray(s.deliverables) ? (s.deliverables as DeliverableLinkItem[]) : [],
-    decisions_needed: Array.isArray(s.decisions_needed)
-      ? (s.decisions_needed as DecisionNeededItem[])
-      : [],
+  const obj = readObject(raw);
+  const automations = readList(obj.automations) as AutomationItem[];
+  const timeline = readList(obj.timeline) as TimelineRunItem[];
+  const s = readObject(obj.summary);
+  return {
+    automations,
+    timeline,
+    summary: {
+      total_runs: readNumber(s.total_runs, timeline.length),
+      completed_runs: readNumber(s.completed_runs),
+      blocked_runs: readNumber(s.blocked_runs),
+      cancelled_runs: readNumber(s.cancelled_runs),
+      total_cost_usd_micros: readNumber(s.total_cost_usd_micros),
+      paid_cost_usd_micros: readNumber(s.paid_cost_usd_micros),
+      deliverables: readList(s.deliverables) as DeliverableLinkItem[],
+      decisions_needed: readList(s.decisions_needed) as DecisionNeededItem[],
+    },
   };
-  return { automations, timeline, summary };
 }
 
-/** Format micro-USD (`1_000_000` = `$1.00`) concisely for timeline and caps. */
-export function formatUsdMicros(micros: number): string {
-  const safe = Number.isFinite(micros) ? micros : 0;
-  return `$${(safe / 1_000_000).toFixed(4)}`;
-}
+export const formatUsdMicros = (micros: number): string =>
+  `$${((Number.isFinite(micros) ? micros : 0) / 1_000_000).toFixed(4)}`;
 
-/** True when a decision-needed item is an awaiting-publish draft with a concrete run_id. */
 export function isDraftAwaitingPublishDecision(
   item: DecisionNeededItem,
 ): item is DecisionNeededItem & { run_id: number } {
-  return item.category === "draft_awaiting_publish" && typeof item.run_id === "number" && Number.isInteger(item.run_id) && item.run_id > 0;
+  return (
+    item.category === "draft_awaiting_publish" &&
+    typeof item.run_id === "number" &&
+    Number.isInteger(item.run_id) &&
+    item.run_id > 0
+  );
 }
 
-/** Exact `POST /api/automations/act` payload for `approve_publish`. */
-export function approvePublishPayload(runId: number): { op: "approve_publish"; run_id: number } {
-  return { op: "approve_publish", run_id: runId };
-}
+export const approvePublishPayload = (runId: number): { op: "approve_publish"; run_id: number } => ({
+  op: "approve_publish",
+  run_id: runId,
+});
 
-/** Human-readable summary of a trigger specification. */
 export function describeTrigger(spec: TriggerSpec): string {
   switch (spec.kind) {
     case "schedule":

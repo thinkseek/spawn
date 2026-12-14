@@ -8,6 +8,7 @@ import {
   RotateCcw,
   Trash2,
 } from "lucide-react";
+import { useEffect, useState } from "react";
 import {
   computeReorderTargetBeforeId,
   describeQueueLease,
@@ -21,7 +22,7 @@ import {
 } from "../../agentRuntime.ts";
 import { relativeTime } from "../../format";
 import type { Locale } from "../../i18n.ts";
-import { FOCUS_RING, chip, cx, tr } from "../ui";
+import { FOCUS_RING, NoticeBanner, chip, cx, tr } from "../ui";
 import { Badge } from "../ui/badge";
 import { queueModeLabel, utf8ByteLength } from "./agentConsoleHelpers";
 
@@ -43,8 +44,6 @@ export interface AgentQueueListProps {
   onEditingDraftTextChange: (text: string) => void;
   onCancelEdit: () => void;
   onSaveEdit: (id: number) => void;
-  requeueConfirmItemId: number | null;
-  onCancelRequeueConfirm: () => void;
   onRequeue: (id: number) => void;
   onDrain: () => void;
   onReorder: (id: number, direction: ReorderDirection) => void;
@@ -52,23 +51,26 @@ export interface AgentQueueListProps {
   onCancelItem: (id: number) => void;
 }
 
-const SMALL_BUTTON =
-  "inline-flex h-7 items-center gap-1 rounded-control bg-surface px-2 text-micro text-foreground hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:h-10";
+const SMALL_BTN = cx(
+  "inline-flex h-7 items-center gap-1 rounded-control bg-surface px-2 text-micro text-foreground",
+  "hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:h-10",
+  FOCUS_RING,
+);
 
 export function AgentQueueList(props: AgentQueueListProps) {
-  const {
-    locale,
-    isReadOnly,
-    capabilities,
-    open,
-    onOpenChange,
-    includeClosed,
-    onIncludeClosedChange,
-    queueSubmitting,
-    scopedQueueState,
-    queueData,
-    onDrain,
-  } = props;
+  const { locale, isReadOnly, capabilities, open, includeClosed, scopedQueueState, queueData } = props;
+  const t = (zh: string, en: string) => tr(locale, zh, en);
+  const [confirmRequeueId, setConfirmRequeueId] = useState<number | null>(null);
+  useEffect(() => {
+    if (confirmRequeueId === null) return;
+    const timer = window.setTimeout(() => setConfirmRequeueId(null), 6_000);
+    return () => window.clearTimeout(timer);
+  }, [confirmRequeueId]);
+  const activeConfirmId =
+    confirmRequeueId !== null &&
+    queueData?.items.some((i) => i.id === confirmRequeueId && (i.status === "delivering" || i.status === "failed"))
+      ? confirmRequeueId
+      : null;
   const waiting = queueData?.queued_count ?? 0;
   const failed =
     scopedQueueState.kind === "forbidden_external" ||
@@ -81,10 +83,11 @@ export function AgentQueueList(props: AgentQueueListProps) {
       <div className="flex min-w-0 flex-wrap items-center gap-2 px-3.5 py-2">
         <button
           type="button"
-          onClick={() => onOpenChange(!open)}
+          onClick={() => props.onOpenChange(!open)}
           aria-expanded={open}
           className={cx(
-            "inline-flex min-h-7 items-center gap-1.5 rounded-control text-caption font-medium text-foreground hover:text-foreground/80 pointer-coarse:min-h-10",
+            "inline-flex min-h-7 items-center gap-1.5 rounded-control text-caption font-medium",
+            "text-foreground hover:text-foreground/80 pointer-coarse:min-h-10",
             FOCUS_RING,
           )}
         >
@@ -93,33 +96,33 @@ export function AgentQueueList(props: AgentQueueListProps) {
             aria-hidden="true"
             className={cx("text-muted-foreground transition-transform", !open && "-rotate-90")}
           />
-          {tr(locale, "等待队列", "Queue")}
+          {t("等待队列", "Queue")}
           <Badge tone={waiting > 0 ? "info" : "neutral"} count={waiting} />
         </button>
         {!open && waiting === 0 && !failed && (
-          <span className="text-micro text-faint-foreground">{tr(locale, "空", "empty")}</span>
+          <span className="text-micro text-faint-foreground">{t("空", "empty")}</span>
         )}
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
           {open && (
             <button
               type="button"
-              onClick={() => onIncludeClosedChange(!includeClosed)}
+              onClick={() => props.onIncludeClosedChange(!includeClosed)}
               aria-pressed={includeClosed}
               className={cx(chip(includeClosed), "pointer-coarse:h-10", FOCUS_RING)}
             >
-              {tr(locale, "含已完成", "Show finished")}
+              {t("含已完成", "Show finished")}
             </button>
           )}
           {!isReadOnly && waiting > 0 && (
             <button
               type="button"
-              disabled={queueSubmitting || capabilities.terminalExited}
-              onClick={onDrain}
-              title={tr(locale, "把排在最前的一条立即送达", "Deliver the first waiting item now")}
-              className={cx(SMALL_BUTTON, "bg-inset font-medium shadow-hairline", FOCUS_RING)}
+              disabled={props.queueSubmitting || capabilities.terminalExited}
+              onClick={props.onDrain}
+              title={t("把排在最前的一条立即送达", "Deliver the first waiting item now")}
+              className={cx(SMALL_BTN, "bg-inset font-medium shadow-hairline")}
             >
               <Play size={11} />
-              {tr(locale, "立即发送下一条", "Send next now")}
+              {t("立即发送下一条", "Send next now")}
             </button>
           )}
         </div>
@@ -128,30 +131,37 @@ export function AgentQueueList(props: AgentQueueListProps) {
       {open && (
         <div className="space-y-2 px-3.5 pb-3 text-caption">
           {failed ? (
-            <div className="rounded-control bg-fail-tint px-3 py-2.5 text-destructive">
+            <NoticeBanner tone="fail">
               {"message" in scopedQueueState ? scopedQueueState.message : null}
-            </div>
+            </NoticeBanner>
           ) : !queueData ? (
             <div className="py-3 text-center text-faint-foreground">
-              {tr(locale, "正在加载队列…", "Loading queue…")}
+              {t("正在加载队列…", "Loading queue…")}
             </div>
           ) : (
             <>
               {scopedQueueState.kind === "error" && (
-                <div className="rounded-control bg-wait-tint px-3 py-2 text-micro text-warning">
+                <NoticeBanner tone="warn" className="text-micro">
                   {scopedQueueState.message}
-                </div>
+                </NoticeBanner>
               )}
               {queueData.items.length === 0 ? (
                 <div className="rounded-control bg-inset px-3 py-3 text-center text-muted-foreground">
                   {includeClosed
-                    ? tr(locale, "这个终端还没有队列记录", "No queue history for this terminal")
-                    : tr(locale, "没有等待中的指令", "Nothing is waiting")}
+                    ? t("这个终端还没有队列记录", "No queue history for this terminal")
+                    : t("没有等待中的指令", "Nothing is waiting")}
                 </div>
               ) : (
                 <ul className="space-y-1.5">
                   {queueData.items.map((item) => (
-                    <QueueRow key={item.id} item={item} items={queueData.items} {...props} />
+                    <QueueRow
+                      key={item.id}
+                      item={item}
+                      items={queueData.items}
+                      confirmRequeueId={activeConfirmId}
+                      onSetConfirmRequeueId={setConfirmRequeueId}
+                      {...props}
+                    />
                   ))}
                 </ul>
               )}
@@ -163,37 +173,25 @@ export function AgentQueueList(props: AgentQueueListProps) {
   );
 }
 
-function QueueRow({
-  item,
-  items,
-  locale,
-  isReadOnly,
-  capabilities,
-  queueSubmitting,
-  queueNowMs,
-  editingItemId,
-  editingDraftText,
-  onStartEdit,
-  onEditingDraftTextChange,
-  onCancelEdit,
-  onSaveEdit,
-  requeueConfirmItemId,
-  onCancelRequeueConfirm,
-  onRequeue,
-  onReorder,
-  onPromote,
-  onCancelItem,
-}: AgentQueueListProps & { item: AgentQueueItem; items: readonly AgentQueueItem[] }) {
-  const editing = !isReadOnly && editingItemId === item.id && item.status === "queued";
-  const confirmingRequeue = !isReadOnly && requeueConfirmItemId === item.id;
+function QueueRow(
+  props: AgentQueueListProps & {
+    item: AgentQueueItem;
+    items: readonly AgentQueueItem[];
+    confirmRequeueId: number | null;
+    onSetConfirmRequeueId: (id: number | null) => void;
+  },
+) {
+  const { item, items, locale, isReadOnly, capabilities, queueSubmitting, editingDraftText } = props;
+  const t = (zh: string, en: string) => tr(locale, zh, en);
+  const editing = !isReadOnly && props.editingItemId === item.id && item.status === "queued";
+  const confirmingRequeue = !isReadOnly && props.confirmRequeueId === item.id;
   const status = describeQueueStatus(item.status, locale);
-  const lease = describeQueueLease(item, queueNowMs, locale);
-  const can = (dir: ReorderDirection) => computeReorderTargetBeforeId(items, item.id, dir).ok;
+  const lease = describeQueueLease(item, props.queueNowMs, locale);
   const overLimit = utf8ByteLength(editingDraftText) > MAX_QUEUE_TEXT_BYTES;
-  const moveButtons: [ReorderDirection, typeof ChevronsUp, string, string, string, string][] = [
-    ["top", ChevronsUp, "移到最前", "Move to top", `置顶 #${item.id}`, `Move #${item.id} to top`],
-    ["up", ArrowUp, "上移", "Move up", `上移 #${item.id}`, `Move up #${item.id}`],
-    ["down", ArrowDown, "下移", "Move down", `下移 #${item.id}`, `Move down #${item.id}`],
+  const moves: [ReorderDirection, typeof ChevronsUp, string, string][] = [
+    ["top", ChevronsUp, t("移到最前", "Move to top"), t(`置顶 #${item.id}`, `Move #${item.id} to top`)],
+    ["up", ArrowUp, t("上移", "Move up"), t(`上移 #${item.id}`, `Move up #${item.id}`)],
+    ["down", ArrowDown, t("下移", "Move down"), t(`下移 #${item.id}`, `Move down #${item.id}`)],
   ];
 
   return (
@@ -217,10 +215,11 @@ function QueueRow({
           <textarea
             rows={2}
             value={editingDraftText}
-            onChange={(e) => onEditingDraftTextChange(e.target.value)}
-            aria-label={tr(locale, `编辑队列项 #${item.id}`, `Edit queue item #${item.id}`)}
+            onChange={(e) => props.onEditingDraftTextChange(e.target.value)}
+            aria-label={t(`编辑队列项 #${item.id}`, `Edit queue item #${item.id}`)}
             className={cx(
-              "w-full resize-y rounded-control border border-surface-border bg-surface px-2.5 py-1.5 text-label text-foreground",
+              "w-full resize-y rounded-control border border-surface-border bg-surface",
+              "px-2.5 py-1.5 text-label text-foreground",
               FOCUS_RING,
             )}
           />
@@ -230,32 +229,22 @@ function QueueRow({
                 {utf8ByteLength(editingDraftText)}/{MAX_QUEUE_TEXT_BYTES} B
               </span>
             )}
-            <button
-              type="button"
-              onClick={onCancelEdit}
-              className={cx(SMALL_BUTTON, "text-muted-foreground", FOCUS_RING)}
-            >
-              {tr(locale, "放弃", "Discard")}
+            <button type="button" onClick={props.onCancelEdit} className={cx(SMALL_BTN, "text-muted-foreground")}>
+              {t("放弃", "Discard")}
             </button>
             <button
               type="button"
               disabled={queueSubmitting || !editingDraftText.length || overLimit}
-              onClick={() => onSaveEdit(item.id)}
-              className={cx(
-                SMALL_BUTTON,
-                "bg-primary font-semibold text-primary-foreground hover:bg-primary hover:opacity-90",
-                FOCUS_RING,
-              )}
+              onClick={() => props.onSaveEdit(item.id)}
+              className={cx(SMALL_BTN, "bg-primary font-semibold text-primary-foreground hover:bg-primary hover:opacity-90")}
             >
-              {tr(locale, "保存", "Save")}
+              {t("保存", "Save")}
             </button>
           </div>
         </div>
       ) : (
         <p className="line-clamp-3 whitespace-pre-wrap break-words text-label text-foreground">
-          {item.text.length > 0
-            ? item.text
-            : tr(locale, "（仅中断，无文本）", "(interrupt only, no text)")}
+          {item.text.length > 0 ? item.text : t("（仅中断，无文本）", "(interrupt only, no text)")}
         </p>
       )}
 
@@ -266,40 +255,37 @@ function QueueRow({
       )}
 
       {confirmingRequeue && (
-        <div
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-warning/40 bg-wait-tint px-2.5 py-2 text-micro text-warning"
-        >
-          <span className="min-w-0 flex-1">
-            {tr(
-              locale,
-              "上一次投递可能仍在进行：重新排队可能让代理收到两次同一条指令。",
-              "The earlier delivery may still be running: requeuing can deliver the same instruction twice.",
-            )}
-          </span>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={onCancelRequeueConfirm}
-              className="rounded px-2 py-1 text-micro underline hover:opacity-80"
-            >
-              {tr(locale, "取消", "Cancel")}
-            </button>
-            <button
-              type="button"
-              disabled={queueSubmitting}
-              onClick={() => onRequeue(item.id)}
-              className={cx(
-                SMALL_BUTTON,
-                "border border-warning/50 font-semibold text-warning",
-                FOCUS_RING,
+        <NoticeBanner tone="warn" role="alert" className="text-micro">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 flex-1">
+              {t(
+                "上一次投递可能仍在进行：重新排队可能让代理收到两次同一条指令。",
+                "The earlier delivery may still be running: requeuing can deliver the same instruction twice.",
               )}
-            >
-              <RotateCcw size={11} />
-              {tr(locale, "确认重新排队", "Confirm requeue")}
-            </button>
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => props.onSetConfirmRequeueId(null)}
+                className="rounded px-2 py-1 text-micro underline hover:opacity-80"
+              >
+                {t("取消", "Cancel")}
+              </button>
+              <button
+                type="button"
+                disabled={queueSubmitting}
+                onClick={() => {
+                  props.onSetConfirmRequeueId(null);
+                  props.onRequeue(item.id);
+                }}
+                className={cx(SMALL_BTN, "border border-warning/50 font-semibold text-warning")}
+              >
+                <RotateCcw size={11} />
+                {t("确认重新排队", "Confirm requeue")}
+              </button>
+            </div>
           </div>
-        </div>
+        </NoticeBanner>
       )}
 
       {!isReadOnly &&
@@ -308,76 +294,67 @@ function QueueRow({
           <div className="flex flex-wrap items-center gap-1">
             {item.status === "queued" ? (
               <>
-                {moveButtons.map(([dir, Icon, zt, et, za, ea]) => (
+                {moves.map(([dir, Icon, title, label]) => (
                   <button
                     key={dir}
                     type="button"
-                    disabled={queueSubmitting || !can(dir)}
-                    onClick={() => onReorder(item.id, dir)}
-                    title={tr(locale, zt, et)}
-                    aria-label={tr(locale, za, ea)}
-                    className={cx(SMALL_BUTTON, "w-7 justify-center px-0", FOCUS_RING)}
+                    disabled={queueSubmitting || !computeReorderTargetBeforeId(items, item.id, dir).ok}
+                    onClick={() => props.onReorder(item.id, dir)}
+                    title={title}
+                    aria-label={label}
+                    className={cx(SMALL_BTN, "w-7 justify-center px-0")}
                   >
                     <Icon size={12} />
                   </button>
                 ))}
-                <button
-                  type="button"
-                  disabled={queueSubmitting}
-                  onClick={() => onStartEdit(item)}
-                  className={cx(SMALL_BUTTON, FOCUS_RING)}
-                >
+                <button type="button" disabled={queueSubmitting} onClick={() => props.onStartEdit(item)} className={SMALL_BTN}>
                   <Pencil size={11} />
-                  {tr(locale, "编辑", "Edit")}
+                  {t("编辑", "Edit")}
                 </button>
                 <button
                   type="button"
                   disabled={queueSubmitting || capabilities.terminalExited}
-                  onClick={() => onPromote(item.id)}
-                  title={tr(locale, "插到最前并立即送达", "Move to the front and deliver now")}
-                  className={cx(SMALL_BUTTON, "font-medium", FOCUS_RING)}
+                  onClick={() => props.onPromote(item.id)}
+                  title={t("插到最前并立即送达", "Move to the front and deliver now")}
+                  className={cx(SMALL_BTN, "font-medium")}
                 >
                   <Play size={11} />
-                  {tr(locale, "立即发送", "Send now")}
+                  {t("立即发送", "Send now")}
                 </button>
                 <button
                   type="button"
                   disabled={queueSubmitting}
-                  onClick={() => onCancelItem(item.id)}
-                  className={cx(
-                    SMALL_BUTTON,
-                    "ml-auto text-destructive hover:bg-fail-tint",
-                    FOCUS_RING,
-                  )}
+                  onClick={() => props.onCancelItem(item.id)}
+                  className={cx(SMALL_BTN, "ml-auto text-destructive hover:bg-fail-tint")}
                 >
                   <Trash2 size={11} />
-                  {tr(locale, "取消", "Cancel")}
+                  {t("取消", "Cancel")}
                 </button>
               </>
             ) : (
               <button
                 type="button"
                 disabled={queueSubmitting}
-                onClick={() => onRequeue(item.id)}
+                onClick={() => {
+                  if (props.confirmRequeueId !== item.id) props.onSetConfirmRequeueId(item.id);
+                  else {
+                    props.onSetConfirmRequeueId(null);
+                    props.onRequeue(item.id);
+                  }
+                }}
                 title={
                   lease && !lease.expired
-                    ? tr(
-                        locale,
-                        "投递仍在进行，重新排队可能重复送达",
-                        "Delivery still running; requeuing may deliver twice",
-                      )
-                    : tr(locale, "重新排队，再送一次", "Put it back in the queue")
+                    ? t("投递仍在进行，重新排队可能重复送达", "Delivery still running; requeuing may deliver twice")
+                    : t("重新排队，再送一次", "Put it back in the queue")
                 }
                 className={cx(
-                  SMALL_BUTTON,
+                  SMALL_BTN,
                   "font-medium",
-                  (lease?.expired || item.status === "failed") &&
-                    "bg-wait-tint text-warning hover:bg-wait-tint",
-                  FOCUS_RING,
+                  (lease?.expired || item.status === "failed") && "bg-wait-tint text-warning hover:bg-wait-tint",
                 )}
               >
                 <RotateCcw size={11} />
-                {tr(locale, "重新排队", "Requeue")}
+                {t("重新排队", "Requeue")}
               </button>
             )}
           </div>

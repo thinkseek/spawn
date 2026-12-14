@@ -11,6 +11,9 @@ import {
   writeStoredJson,
   type KeyValueStore,
 } from "./browserStorage.ts";
+import { scopeHash } from "./snapshotCache.ts";
+import { utf8Bytes } from "./validated.ts";
+import { isRecord } from "./wire.ts";
 
 export type FollowUpRoute = { readonly kind: "default_auto" } | { readonly kind: "opposite_steer" };
 export type ComposerBlock = { readonly kind: "inline_text"; readonly text: string } | FoldedPaste;
@@ -145,7 +148,7 @@ export function resolveComposerKey(chord: KeyChord, ctx: ComposerKeyContext): Co
 export const routeQueueMode = (route: FollowUpRoute, terminalExited: boolean): AgentQueueMode =>
   terminalExited ? "queue" : route.kind === "opposite_steer" ? "steer" : "auto";
 
-export const utf8Bytes = (text: string): number => new TextEncoder().encode(text).length;
+export { utf8Bytes };
 export const formatBytes = (bytes: number): string =>
   bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KiB`;
 
@@ -197,13 +200,16 @@ export const pushStash = (
 export const removeStash = (stash: readonly PromptStashEntry[], id: string): PromptStashEntry[] =>
   stash.filter((e) => e.id !== id);
 
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
+const QUEUE_MODES = new Set<string>(["auto", "queue", "steer", "interrupt"]);
 const isQueueMode = (v: unknown): v is AgentQueueMode =>
-  v === "auto" || v === "queue" || v === "steer" || v === "interrupt";
+  typeof v === "string" && QUEUE_MODES.has(v);
+const isOptStr = (v: unknown): v is string | null => v === null || typeof v === "string";
+const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const matchesScope = (r: Record<string, unknown>, s: DraftScope): boolean =>
+  r.identity === s.identity && r.project === s.project && r.session === s.session;
 
 function isBlock(raw: unknown): raw is ComposerBlock {
-  if (!isObj(raw)) return false;
+  if (!isRecord(raw)) return false;
   if (raw.kind === "inline_text") return typeof raw.text === "string";
   return (
     raw.kind === "folded_paste" &&
@@ -229,24 +235,24 @@ export function parseStash(raw: string | null): PromptStashEntry[] {
   if (!Array.isArray(data)) return [];
   const out: PromptStashEntry[] = [];
   for (const e of data) {
-    if (!isObj(e)) continue;
     if (
-      typeof e.id === "string" &&
-      (e.sessionScope === null || typeof e.sessionScope === "string") &&
-      typeof e.createdAtMs === "number" &&
-      Array.isArray(e.blocks) &&
-      e.blocks.every(isBlock)
-    ) {
-      out.push({
-        id: e.id,
-        ...(e.sentMode === "auto" || e.sentMode === "queue" || e.sentMode === "steer"
-          ? { sentMode: e.sentMode }
-          : {}),
-        sessionScope: e.sessionScope,
-        blocks: e.blocks,
-        createdAtMs: e.createdAtMs,
-      });
-    }
+      !isRecord(e) ||
+      typeof e.id !== "string" ||
+      !isOptStr(e.sessionScope) ||
+      typeof e.createdAtMs !== "number" ||
+      !Array.isArray(e.blocks) ||
+      !e.blocks.every(isBlock)
+    )
+      continue;
+    out.push({
+      id: e.id,
+      ...(e.sentMode === "auto" || e.sentMode === "queue" || e.sentMode === "steer"
+        ? { sentMode: e.sentMode }
+        : {}),
+      sessionScope: e.sessionScope,
+      blocks: e.blocks,
+      createdAtMs: e.createdAtMs,
+    });
   }
   return out.slice(0, PROMPT_STASH_LIMIT);
 }
@@ -286,16 +292,7 @@ export const releaseSendGuard = (track: PrimaryActionTrack): PrimaryActionTrack 
 export const sendClickGuarded = (track: PrimaryActionTrack, nowMs: number): boolean =>
   track.role === "send" && nowMs - track.sendAfterStopMs < STOP_SEND_GUARD_MS;
 
-export function scopeHash(input: string): string {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x050c5d1f;
-  for (let i = 0; i < input.length; i += 1) {
-    const code = input.charCodeAt(i);
-    h1 = Math.imul(h1 ^ code, 0x01000193);
-    h2 = Math.imul(h2 ^ ((code + i) & 0xffff), 0x01000193);
-  }
-  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
-}
+export { scopeHash };
 
 export function draftIdentityScope(
   token: string | null,
@@ -339,10 +336,12 @@ export function terminalProjectScope(
   return fromTerminal ? `${host}|${fromTerminal}` : host;
 }
 
+const scopedKey = (prefix: string, scope: DraftScope): string =>
+  `${prefix}${scope.identity}:${scopeHash(scope.project)}:${scopeHash(scope.session)}`;
 export const draftStorageKey = (scope: DraftScope): string =>
-  `${DRAFT_STORAGE_PREFIX}${scope.identity}:${scopeHash(scope.project)}:${scopeHash(scope.session)}`;
+  scopedKey(DRAFT_STORAGE_PREFIX, scope);
 export const agentOutboxStorageKey = (scope: DraftScope): string =>
-  `${AGENT_OUTBOX_STORAGE_PREFIX}${scope.identity}:${scopeHash(scope.project)}:${scopeHash(scope.session)}`;
+  scopedKey(AGENT_OUTBOX_STORAGE_PREFIX, scope);
 export const promptStashStorageKey = (identity: string, project: string): string =>
   `${PROMPT_STASH_SCOPED_PREFIX}${identity}:${scopeHash(project)}`;
 
@@ -351,16 +350,13 @@ export function parseScopedDraft(
   expected: DraftScope,
 ): ScopedDraftRecord | null {
   const r = parseJsonSafe(raw);
-  if (!isObj(r)) return null;
   if (
+    !isRecord(r) ||
     r.version !== 2 ||
     typeof r.id !== "string" ||
     !r.id ||
-    r.identity !== expected.identity ||
-    r.project !== expected.project ||
-    r.session !== expected.session ||
-    typeof r.updatedAtMs !== "number" ||
-    !Number.isFinite(r.updatedAtMs) ||
+    !matchesScope(r, expected) ||
+    !isFiniteNum(r.updatedAtMs) ||
     !Array.isArray(r.blocks) ||
     !r.blocks.every(isBlock)
   )
@@ -368,9 +364,7 @@ export function parseScopedDraft(
   return {
     version: 2,
     id: r.id,
-    identity: r.identity,
-    project: r.project,
-    session: r.session,
+    ...expected,
     ...(isQueueMode(r.sentMode) ? { sentMode: r.sentMode } : {}),
     blocks: r.blocks,
     updatedAtMs: r.updatedAtMs,
@@ -393,7 +387,7 @@ export const writeScopedDraft = (
 };
 
 function parsePendingAgentState(raw: unknown): PendingAgentState | null {
-  if (!isObj(raw)) return null;
+  if (!isRecord(raw)) return null;
   if (raw.kind === "pending") return { kind: "pending" };
   if (
     (raw.kind === "blocked_target" || raw.kind === "blocked_auth" || raw.kind === "refused") &&
@@ -412,33 +406,27 @@ export function parsePendingAgentEntries(
   if (!Array.isArray(data)) return [];
   const out: PendingAgentEntry[] = [];
   for (const r of data) {
-    if (!isObj(r)) continue;
+    if (!isRecord(r)) continue;
     const state = parsePendingAgentState(r.state);
     if (
       !state ||
       typeof r.key !== "string" ||
       !r.key ||
-      r.identity !== expected.identity ||
-      r.project !== expected.project ||
-      r.session !== expected.session ||
-      (r.ownerSession !== null && typeof r.ownerSession !== "string") ||
-      (r.expectedPrincipal !== null && typeof r.expectedPrincipal !== "string") ||
+      !matchesScope(r, expected) ||
+      !isOptStr(r.ownerSession) ||
+      !isOptStr(r.expectedPrincipal) ||
       !isQueueMode(r.mode) ||
       typeof r.text !== "string" ||
-      typeof r.createdAtMs !== "number" ||
-      !Number.isFinite(r.createdAtMs) ||
-      typeof r.attempts !== "number" ||
-      !Number.isFinite(r.attempts) ||
-      (r.lastError !== null && typeof r.lastError !== "string") ||
+      !isFiniteNum(r.createdAtMs) ||
+      !isFiniteNum(r.attempts) ||
+      !isOptStr(r.lastError) ||
       !Array.isArray(r.blocks) ||
       !r.blocks.every(isBlock)
     )
       continue;
     out.push({
       key: r.key,
-      identity: r.identity,
-      project: r.project,
-      session: r.session,
+      ...expected,
       ownerSession: r.ownerSession,
       expectedPrincipal: r.expectedPrincipal,
       mode: r.mode,
@@ -470,40 +458,28 @@ export const writePendingAgentEntries = (
     : writeStoredJson(store, key, entries.slice(0, MAX_PENDING_AGENT_ENTRIES));
 };
 
+const blocked = (
+  kind: "blocked_target" | "blocked_auth",
+  why: string,
+): TargetDeliveryCheck => ({
+  ok: false,
+  kind,
+  reason: `${why}，已阻止自动发送；可找回或复制原文。`,
+});
+
 export function checkAgentDeliveryTarget(
   entry: PendingAgentEntry,
   currentScope: DraftScope,
   currentOwnerSession: string | null,
   terminalPresent: boolean,
 ): TargetDeliveryCheck {
-  if (entry.identity !== currentScope.identity) {
-    return {
-      ok: false,
-      kind: "blocked_auth",
-      reason: "当前登录身份或权限已变化，已阻止自动发送；可找回或复制原文。",
-    };
-  }
-  if (entry.project !== currentScope.project || entry.session !== currentScope.session) {
-    return {
-      ok: false,
-      kind: "blocked_target",
-      reason: "目标项目或会话已切换，已阻止自动发送；可找回或复制原文。",
-    };
-  }
-  if (!terminalPresent) {
-    return {
-      ok: false,
-      kind: "blocked_target",
-      reason: "目标终端已不存在，已阻止自动发送；可找回或复制原文。",
-    };
-  }
-  if (entry.ownerSession !== null && currentOwnerSession !== entry.ownerSession) {
-    return {
-      ok: false,
-      kind: "blocked_target",
-      reason: "目标终端所属会话已变化，已阻止自动发送；可找回或复制原文。",
-    };
-  }
+  if (entry.identity !== currentScope.identity)
+    return blocked("blocked_auth", "当前登录身份或权限已变化");
+  if (entry.project !== currentScope.project || entry.session !== currentScope.session)
+    return blocked("blocked_target", "目标项目或会话已切换");
+  if (!terminalPresent) return blocked("blocked_target", "目标终端已不存在");
+  if (entry.ownerSession !== null && currentOwnerSession !== entry.ownerSession)
+    return blocked("blocked_target", "目标终端所属会话已变化");
   return { ok: true };
 }
 

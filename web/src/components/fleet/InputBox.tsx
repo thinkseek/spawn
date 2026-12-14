@@ -14,22 +14,10 @@ import { fetchCommands } from "../../fleet";
 import { clockTime } from "../../format";
 import { COMPOSER_QUOTE_EVENT, takeComposerQuote } from "../../sideChat";
 import {
-  keepsKey,
-  newKey,
-  probeVerdict,
-  progress,
-  sendAnswer,
-  serialPoll,
-  settled,
-  textProblem,
-  withOutcomes,
-  withSent,
-  type CommandState,
-  type Progress,
-  type Sent,
-  type Writable,
+  keepsKey, newKey, probeVerdict, progress, sendAnswer, serialPoll, settled, textProblem,
+  withOutcomes, withSent, type CommandState, type Progress, type Sent, type Writable,
 } from "../../input";
-import { cx, tr, useLocale, type Locale } from "../ui";
+import { FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
 
 export const busyAgentHint = (locale: Locale): string =>
   tr(
@@ -40,14 +28,7 @@ export const busyAgentHint = (locale: Locale): string =>
 
 const MAX_HEIGHT = 200;
 
-export function InputBox({
-  sessionId,
-  to,
-  closed = null,
-  commands: shared,
-  className,
-  autoFocus = false,
-}: {
+export function InputBox(p: {
   sessionId: string;
   to: string;
   closed?: string | null;
@@ -55,7 +36,8 @@ export function InputBox({
   className?: string;
   autoFocus?: boolean;
 }) {
-  const { locale } = useLocale();
+  const { sessionId, to, closed = null, commands: shared, className, autoFocus = false } = p;
+  const { t } = useLocale();
   const writable = useWritable(sessionId);
   const [refusedBy, setRefusedBy] = useState<string | null>(null);
   const [text, setText] = useState("");
@@ -112,8 +94,8 @@ export function InputBox({
 
   const send = async () => {
     if (sending || !ready) return;
-    const body = text,
-      wrong = textProblem(body);
+    const body = text;
+    const wrong = textProblem(body);
     setProblem(wrong);
     if (wrong) return;
     const key = retry?.text === body ? retry.key : newKey();
@@ -140,16 +122,15 @@ export function InputBox({
 
   const placeholder =
     state.state === "checking"
-      ? tr(locale, "正在检查输入权限…", "Checking whether this page may type…")
+      ? t("正在检查输入权限…", "Checking whether this page may type…")
       : ready
-        ? tr(
-            locale,
+        ? t(
             `发消息给 ${to}… Enter 发送，Shift+Enter 换行`,
             `Message ${to}… Enter sends, Shift+Enter for a new line`,
           )
         : closed !== null
-          ? tr(locale, `现在发不到 ${to}`, `Nothing reaches ${to} now`)
-          : tr(locale, "此处只读", "Read-only here");
+          ? t(`现在发不到 ${to}`, `Nothing reaches ${to} now`)
+          : t("此处只读", "Read-only here");
 
   return (
     <div className={cx("min-w-0", className)}>
@@ -160,7 +141,7 @@ export function InputBox({
           rows={1}
           value={text}
           disabled={!ready || sending}
-          aria-label={tr(locale, `发消息给 ${to}`, `Message ${to}`)}
+          aria-label={t(`发消息给 ${to}`, `Message ${to}`)}
           placeholder={placeholder}
           onChange={(e) => {
             setText(e.target.value);
@@ -178,32 +159,32 @@ export function InputBox({
             }
           }}
           style={{ maxHeight: MAX_HEIGHT }}
-          className={[
+          className={cx(
             "min-h-8 min-w-0 flex-1 resize-none overflow-y-auto rounded-md border",
             "border-surface-border bg-background px-3 py-1.5 text-label leading-5 text-foreground",
             "placeholder:text-faint-foreground focus-visible:border-border-strong",
-            "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
             "disabled:cursor-not-allowed disabled:opacity-60",
-          ].join(" ")}
+            FOCUS_RING,
+          )}
         />
         <button
           type="button"
           onClick={() => void send()}
           disabled={!ready || sending || text.trim() === ""}
-          title={ready ? tr(locale, `发送给 ${to} (Enter)`, `Send to ${to} (Enter)`) : undefined}
-          className={[
+          title={ready ? t(`发送给 ${to} (Enter)`, `Send to ${to} (Enter)`) : undefined}
+          className={cx(
             "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-border-strong",
             "bg-surface-raised px-3 text-caption font-medium text-foreground transition-colors",
-            "hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-1",
-            "focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50",
-          ].join(" ")}
+            "hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50",
+            FOCUS_RING,
+          )}
         >
           {sending ? (
             <LoaderCircle size={13} className="animate-spin" />
           ) : (
             <SendHorizontal size={13} />
           )}
-          {tr(locale, "发送", "Send")}
+          {t("发送", "Send")}
         </button>
       </div>
       {state.state === "no" && (
@@ -214,7 +195,7 @@ export function InputBox({
       )}
       {problem && <p className="mt-1 text-caption text-destructive">{problem}</p>}
       {sent.length > 0 && (
-        <ul className="mt-1.5 space-y-1" aria-label={tr(locale, `已发送给 ${to}`, `Sent to ${to}`)}>
+        <ul className="mt-1.5 space-y-1" aria-label={t(`已发送给 ${to}`, `Sent to ${to}`)}>
           {sent.map((e) => (
             <SentRow key={e.key} entry={e} state={progress(e, commands)} />
           ))}
@@ -273,37 +254,26 @@ function useCommandsWhile(
 }
 
 function SentRow({ entry, state }: { entry: Sent; state: Progress }) {
-  const { locale } = useLocale();
-  const [icon, label, tone]: [ReactNode, string, string] =
-    state.stage === "sending"
-      ? [
-          <LoaderCircle size={12} className="animate-spin" />,
-          tr(locale, "发送中", "Sending"),
-          "text-muted-foreground",
-        ]
-      : state.stage === "queued"
-        ? [<Clock size={12} />, tr(locale, "已发送", "Sent"), "text-muted-foreground"]
-        : state.stage === "waiting"
-          ? [<Hourglass size={12} />, tr(locale, "排队中", "Queued"), "text-warning"]
-          : state.stage === "typed"
-            ? [
-                <CircleCheck size={12} />,
-                state.at_ms
-                  ? tr(
-                      locale,
-                      `已送达 ${clockTime(state.at_ms)}`,
-                      `Delivered ${clockTime(state.at_ms)}`,
-                    )
-                  : tr(locale, "已送达", "Delivered"),
-                "text-success",
-              ]
-            : state.stage === "failed"
-              ? [
-                  <CircleAlert size={12} />,
-                  tr(locale, "未送达", "Not delivered"),
-                  "text-destructive",
-                ]
-              : [<CircleAlert size={12} />, tr(locale, "未发送", "Not sent"), "text-destructive"];
+  const { locale, t } = useLocale();
+  const stageMeta: Record<Progress["stage"], [ReactNode, string, string]> = {
+    sending: [
+      <LoaderCircle size={12} className="animate-spin" />,
+      t("发送中", "Sending"),
+      "text-muted-foreground",
+    ],
+    queued: [<Clock size={12} />, t("已发送", "Sent"), "text-muted-foreground"],
+    waiting: [<Hourglass size={12} />, t("排队中", "Queued"), "text-warning"],
+    typed: [
+      <CircleCheck size={12} />,
+      state.stage === "typed" && state.at_ms
+        ? t(`已送达 ${clockTime(state.at_ms)}`, `Delivered ${clockTime(state.at_ms)}`)
+        : t("已送达", "Delivered"),
+      "text-success",
+    ],
+    failed: [<CircleAlert size={12} />, t("未送达", "Not delivered"), "text-destructive"],
+    refused: [<CircleAlert size={12} />, t("未发送", "Not sent"), "text-destructive"],
+  };
+  const [icon, label, tone] = stageMeta[state.stage];
   const error = state.stage === "failed" || state.stage === "refused" ? state.error : null;
   const id = "command_id" in state ? state.command_id : null;
   return (
@@ -315,7 +285,7 @@ function SentRow({ entry, state }: { entry: Sent; state: Progress }) {
             state.stage === "waiting"
               ? busyAgentHint(locale)
               : state.stage === "queued"
-                ? tr(locale, "已接收，尚未处理", "Received; not handled yet")
+                ? t("已接收，尚未处理", "Received; not handled yet")
                 : undefined
           }
         >
@@ -336,7 +306,7 @@ function SentRow({ entry, state }: { entry: Sent; state: Progress }) {
           {error}
           {state.stage === "refused" &&
             error.startsWith("Cannot reach") &&
-            tr(locale, " 可原样重发，不会重复提交。", " Send it again unchanged; it goes in once.")}
+            t(" 可原样重发，不会重复提交。", " Send it again unchanged; it goes in once.")}
         </p>
       )}
     </li>

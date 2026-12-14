@@ -1,8 +1,11 @@
 // Read model for `/api/grading` (pure, no DOM or fetch imports).
 import {
   isRecord as isObject,
+  readMapped,
+  readNonNegInt as readNum,
   readOptionalText as optionalText,
-  readOptionalNumber as optionalNumber,
+  wObj,
+  wOptObj,
 } from "./wire.ts";
 import {
   emptySystemFriction,
@@ -22,181 +25,6 @@ export const ROUTING_POLICIES: readonly RoutingPolicyId[] = [
   "speed-first",
 ];
 export type BadgeTone = "neutral" | "info" | "success" | "warning" | "danger" | "purple";
-
-export interface DeliveryTimeBreakdown {
-  queue_secs: number;
-  prep_secs: number;
-  exec_secs: number;
-  verify_secs: number;
-  expected_rework_secs: number;
-  total_expected_secs: number;
-}
-export interface DeliveryCostBreakdown {
-  per_pass_cash_micro_usd: number;
-  incremental_cash_micro_usd: number;
-  subscription_opportunity_micro_usd: number;
-  auto_objective_micro_usd: number;
-}
-export interface ResourceCandidateEstimate {
-  first_pass_bps: number;
-  expected_passes_bps: number;
-  time: DeliveryTimeBreakdown;
-  cost: DeliveryCostBreakdown;
-}
-export interface ResourceCandidateView {
-  candidate_id: string;
-  preset_id: string;
-  engine: string;
-  model_label: string;
-  routing_grade: SkillGrade;
-  node_name: string;
-  billing_mode: "subscription" | "pay_per_use" | "paid_overflow";
-  quota_status: "fresh" | "unknown" | "exhausted" | "not_applicable";
-  estimate: ResourceCandidateEstimate;
-}
-export interface SelectedResourceView extends ResourceCandidateView {
-  reasons: string[];
-}
-export interface AlternativeResourceView extends ResourceCandidateView {
-  not_chosen_reason: string;
-}
-export interface RejectedResourceView {
-  candidate_id: string;
-  preset_id: string;
-  node_name: string;
-  summary: string;
-}
-export interface ResourceSelectionView {
-  policy: RoutingPolicyId;
-  difficulty: SkillGrade;
-  routed_difficulty: SkillGrade;
-  required_grade: SkillGrade;
-  evidence_mode: "empirical_peer_evidence" | "trusted_grading_fallback";
-  selected: SelectedResourceView | null;
-  alternatives: AlternativeResourceView[];
-  rejected: RejectedResourceView[];
-  zero_candidate_reason: string | null;
-}
-export interface TimeQuantilesView {
-  count: number;
-  p50_secs: number;
-  p90_secs: number;
-  p95_secs: number;
-}
-export interface ObservedMetricsView {
-  judged_count: number;
-  first_pass_count: number;
-  first_pass_bps: number | null;
-  delivery_time_quantiles: TimeQuantilesView | null;
-  total_incremental_cash_micro_usd: number;
-  measured_spend_count: number;
-}
-export interface ReplayPolicyView {
-  policy: RoutingPolicyId;
-  coverage: {
-    total_records: number;
-    judged_records: number;
-    infra_fault_excluded: number;
-    evaluable_records: number;
-    same_choice_records: number;
-    switched_choice_records: number;
-    coverage_bps: number;
-  };
-  baseline_observed: ObservedMetricsView;
-  router_matched_observed: ObservedMetricsView;
-  counterfactual_estimates: {
-    disclaimer: string;
-    switched_count: number;
-    estimated_switched_first_pass_bps: number | null;
-    estimated_switched_delivery_quantiles: TimeQuantilesView | null;
-    estimated_switched_incremental_cash_micro_usd: number;
-    estimated_switched_opportunity_micro_usd: number;
-    counterfactual_share_bps: number;
-  };
-}
-export interface ResourceRoutingCatalog {
-  decisions: Record<SkillGrade, Partial<Record<RoutingPolicyId, ResourceSelectionView>>>;
-  replay: Partial<Record<RoutingPolicyId, ReplayPolicyView>>;
-}
-export interface GradingPreset {
-  preset_id: string;
-  engine_label: string | null;
-  model_label: string;
-  model_profile: string;
-  execution_profile: string | null;
-  profile: string;
-  driver: string | null;
-  label_only: boolean;
-  cost_rank: number;
-  state: PresetState;
-  raw_state: string | null;
-  onboarded_grade: SkillGrade | null;
-  calibrated_grade: SkillGrade | null;
-  locked_grade: SkillGrade | null;
-  routing_grade: SkillGrade | null;
-  tier_role: TierRole | null;
-  reprobe_due: boolean;
-  window_start_ms: number | null;
-}
-export interface GradingCatalog {
-  presets: GradingPreset[];
-  profiles: string[];
-  systemFriction: SystemFriction;
-  resourceRouting?: ResourceRoutingCatalog;
-}
-export interface TopDownTierGroup {
-  id: TopDownTierId;
-  grade: SkillGrade | null;
-  tierRole: TierRole | null;
-  presets: GradingPreset[];
-}
-export interface TaskReworkStepUp {
-  quality_rejections: number;
-  from_difficulty: SkillGrade | null;
-  routed_difficulty: SkillGrade | null;
-  stepped_up: boolean;
-  first_preset_id: string | null;
-  preset_id: string | null;
-}
-export interface TaskGradingInput {
-  difficulty?: SkillGrade | null;
-  routed_difficulty?: SkillGrade | null;
-  preset_id?: string | null;
-  first_preset_id?: string | null;
-  tier_role?: TierRole | null;
-  quality_rejections?: number | null;
-  engine_label?: string | null;
-  model_label?: string | null;
-  served_model?: string | null;
-  launch_engine?: string | null;
-  launch_model?: string | null;
-  execution_profile?: string | null;
-  rework_step_up?: TaskReworkStepUp | null;
-}
-export interface TaskGradingSummary {
-  difficulty: SkillGrade | null;
-  routedDifficulty: SkillGrade | null;
-  steppedUp: boolean;
-  tierRole: TierRole | null;
-  presetId: string | null;
-  firstPresetId: string | null;
-  rerouted: boolean;
-  qualityRejections: number;
-  engineLabel: string | null;
-  modelLabel: string | null;
-  servedModel: string | null;
-  launchEngine: string | null;
-  launchModel: string | null;
-  executionProfile: string | null;
-  reworkStepUp: TaskReworkStepUp | null;
-}
-
-export const presetEngineModelLabel = (
-  preset: Pick<GradingPreset, "engine_label" | "driver" | "model_label">,
-): string => {
-  const engine = preset.engine_label ?? preset.driver;
-  return engine ? `${engine}/${preset.model_label}` : preset.model_label;
-};
 
 export const normalizeSkillGrade = (v: unknown): SkillGrade | null => {
   const k = typeof v === "string" ? v.toLowerCase() : "";
@@ -224,79 +52,34 @@ const normalizeState = (v: unknown): PresetState => {
     : "unknown";
 };
 
-const readNum = (v: unknown, fallback = 0): number => {
-  const n = optionalNumber(v);
-  return n !== null && n >= 0 ? Math.trunc(n) : fallback;
-};
+const readTimeBreakdown = wObj({
+  queue_secs: "i+",
+  prep_secs: "i+",
+  exec_secs: "i+",
+  verify_secs: "i+",
+  expected_rework_secs: "i+",
+  total_expected_secs: "i+",
+});
 
-function normalizePreset(value: unknown): GradingPreset | null {
-  if (!isObject(value)) return null;
-  const preset_id = optionalText(value.preset_id);
-  if (preset_id === null) return null;
-  const state = normalizeState(value.state);
-  const onboarded_grade = normalizeSkillGrade(value.onboarded_grade);
-  const calibrated_grade = normalizeSkillGrade(value.calibrated_grade);
-  const locked_grade = normalizeSkillGrade(value.locked_grade);
-  const routing_grade =
-    "routing_grade" in value
-      ? normalizeSkillGrade(value.routing_grade)
-      : state === "active" || state === "demoted"
-        ? (locked_grade ?? calibrated_grade)
-        : null;
-  const rawDriver = optionalText(value.driver);
-  const rawEngine = optionalText(value.engine_label);
-  const model_profile = optionalText(value.model_profile) ?? "default";
-  const execution_profile = optionalText(value.execution_profile);
-  return {
-    preset_id,
-    engine_label: rawEngine ?? rawDriver,
-    model_label: optionalText(value.model_label) ?? preset_id,
-    model_profile,
-    execution_profile,
-    profile: optionalText(value.profile) ?? execution_profile ?? model_profile,
-    driver: rawDriver ?? rawEngine,
-    label_only: value.label_only === true,
-    cost_rank: readNum(value.cost_rank),
-    state,
-    raw_state: optionalText(value.state),
-    onboarded_grade,
-    calibrated_grade,
-    locked_grade,
-    routing_grade,
-    tier_role: normalizeTierRole(value.tier_role) ?? tierRoleForGrade(routing_grade),
-    reprobe_due: value.reprobe_due === true,
-    window_start_ms: optionalNumber(value.window_start_ms),
-  };
-}
+const readCostBreakdown = wObj({
+  per_pass_cash_micro_usd: "i+",
+  incremental_cash_micro_usd: "i+",
+  subscription_opportunity_micro_usd: "i+",
+  auto_objective_micro_usd: "i+",
+});
 
-export function normalizeGrading(raw: unknown): GradingCatalog {
-  const obj = isObject(raw) ? raw : {};
-  const presets = (Array.isArray(obj.presets) ? obj.presets : [])
-    .map(normalizePreset)
-    .filter((p): p is GradingPreset => p !== null);
-  const rawProfiles = Array.isArray(obj.profiles)
-    ? obj.profiles.filter((e): e is string => typeof e === "string" && e !== "")
-    : [];
-  const profiles = [
-    ...new Set(rawProfiles.length > 0 ? rawProfiles : presets.map((p) => p.profile)),
-  ].sort();
-  const systemFriction =
-    "system_friction" in obj ? normalizeSystemFriction(obj.system_friction) : emptySystemFriction();
-  const resourceRouting =
-    "resource_routing" in obj ? normalizeResourceRouting(obj.resource_routing) : undefined;
-  return resourceRouting
-    ? { presets, profiles, systemFriction, resourceRouting }
-    : { presets, profiles, systemFriction };
-}
+const readEstimate = wObj({
+  first_pass_bps: "i+",
+  expected_passes_bps: (v) => readNum(v, 10_000),
+  time: readTimeBreakdown,
+  cost: readCostBreakdown,
+});
 
-function normalizeCandidateView(value: unknown): ResourceCandidateView | null {
+function normalizeCandidateView(value: unknown) {
   if (!isObject(value)) return null;
   const candidate_id = optionalText(value.candidate_id);
   const preset_id = optionalText(value.preset_id);
   if (!candidate_id || !preset_id) return null;
-  const est = isObject(value.estimate) ? value.estimate : {};
-  const time = isObject(est.time) ? est.time : {};
-  const cost = isObject(est.cost) ? est.cost : {};
   const rawBilling = isObject(value.billing) ? optionalText(value.billing.mode) : null;
   const rawQuota = isObject(value.quota) ? optionalText(value.quota.status) : null;
   return {
@@ -304,135 +87,111 @@ function normalizeCandidateView(value: unknown): ResourceCandidateView | null {
     preset_id,
     engine: optionalText(value.engine) ?? "",
     model_label: optionalText(value.model_label) ?? preset_id,
-    routing_grade: normalizeSkillGrade(value.routing_grade) ?? "l2",
+    routing_grade: normalizeSkillGrade(value.routing_grade) ?? ("l2" as SkillGrade),
     node_name: optionalText(value.node_name) ?? "local",
-    billing_mode:
-      rawBilling === "subscription" || rawBilling === "paid_overflow" ? rawBilling : "pay_per_use",
-    quota_status:
-      rawQuota === "fresh" || rawQuota === "unknown" || rawQuota === "exhausted"
-        ? rawQuota
-        : "not_applicable",
-    estimate: {
-      first_pass_bps: readNum(est.first_pass_bps),
-      expected_passes_bps: readNum(est.expected_passes_bps, 10_000),
-      time: {
-        queue_secs: readNum(time.queue_secs),
-        prep_secs: readNum(time.prep_secs),
-        exec_secs: readNum(time.exec_secs),
-        verify_secs: readNum(time.verify_secs),
-        expected_rework_secs: readNum(time.expected_rework_secs),
-        total_expected_secs: readNum(time.total_expected_secs),
-      },
-      cost: {
-        per_pass_cash_micro_usd: readNum(cost.per_pass_cash_micro_usd),
-        incremental_cash_micro_usd: readNum(cost.incremental_cash_micro_usd),
-        subscription_opportunity_micro_usd: readNum(cost.subscription_opportunity_micro_usd),
-        auto_objective_micro_usd: readNum(cost.auto_objective_micro_usd),
-      },
-    },
+    billing_mode: (rawBilling === "subscription" || rawBilling === "paid_overflow"
+      ? rawBilling
+      : "pay_per_use") as "subscription" | "pay_per_use" | "paid_overflow",
+    quota_status: (rawQuota === "fresh" || rawQuota === "unknown" || rawQuota === "exhausted"
+      ? rawQuota
+      : "not_applicable") as "fresh" | "unknown" | "exhausted" | "not_applicable",
+    estimate: readEstimate(value.estimate),
   };
 }
+export type ResourceCandidateView = NonNullable<ReturnType<typeof normalizeCandidateView>>;
+export type SelectedResourceView = ResourceCandidateView & { reasons: string[] };
+export type AlternativeResourceView = ResourceCandidateView & { not_chosen_reason: string };
 
-function normalizeSelection(policy: RoutingPolicyId, value: unknown): ResourceSelectionView | null {
+const readRejected = wObj({
+  candidate_id: "s",
+  preset_id: "s",
+  node_name: (v) => optionalText(v) ?? "local",
+  summary: (v) => optionalText(v) ?? "",
+});
+const normalizeRejected = (v: unknown) =>
+  isObject(v) && optionalText(v.candidate_id) && optionalText(v.preset_id) ? readRejected(v) : null;
+
+function normalizeSelection(policy: RoutingPolicyId, value: unknown) {
   if (!isObject(value)) return null;
   const selObj = isObject(value.selected) ? normalizeCandidateView(value.selected) : null;
   const selReasons =
     isObject(value.selected) && Array.isArray(value.selected.reasons)
       ? value.selected.reasons.filter((r): r is string => typeof r === "string")
       : [];
-  const alternatives = (Array.isArray(value.alternatives) ? value.alternatives : [])
-    .map((item) => {
-      const base = normalizeCandidateView(item);
-      return base && isObject(item)
-        ? { ...base, not_chosen_reason: optionalText(item.not_chosen_reason) ?? "" }
-        : null;
-    })
-    .filter((x): x is AlternativeResourceView => x !== null);
-  const rejected = (Array.isArray(value.rejected) ? value.rejected : [])
-    .map((item) => {
-      if (!isObject(item)) return null;
-      const candidate_id = optionalText(item.candidate_id);
-      const preset_id = optionalText(item.preset_id);
-      return candidate_id && preset_id
-        ? {
-            candidate_id,
-            preset_id,
-            node_name: optionalText(item.node_name) ?? "local",
-            summary: optionalText(item.summary) ?? "",
-          }
-        : null;
-    })
-    .filter((x): x is RejectedResourceView => x !== null);
+  const alternatives = readMapped(value.alternatives, (item): AlternativeResourceView | null => {
+    const base = normalizeCandidateView(item);
+    return base && isObject(item)
+      ? { ...base, not_chosen_reason: optionalText(item.not_chosen_reason) ?? "" }
+      : null;
+  });
   const evMode = isObject(value.evidence_mode) ? optionalText(value.evidence_mode.mode) : null;
   return {
     policy,
-    difficulty: normalizeSkillGrade(value.difficulty) ?? "l2",
-    routed_difficulty: normalizeSkillGrade(value.routed_difficulty) ?? "l2",
-    required_grade: normalizeSkillGrade(value.required_grade) ?? "l2",
-    evidence_mode:
-      evMode === "empirical_peer_evidence" ? "empirical_peer_evidence" : "trusted_grading_fallback",
-    selected: selObj ? { ...selObj, reasons: selReasons } : null,
+    difficulty: normalizeSkillGrade(value.difficulty) ?? ("l2" as SkillGrade),
+    routed_difficulty: normalizeSkillGrade(value.routed_difficulty) ?? ("l2" as SkillGrade),
+    required_grade: normalizeSkillGrade(value.required_grade) ?? ("l2" as SkillGrade),
+    evidence_mode: (evMode === "empirical_peer_evidence"
+      ? "empirical_peer_evidence"
+      : "trusted_grading_fallback") as "empirical_peer_evidence" | "trusted_grading_fallback",
+    selected: selObj ? ({ ...selObj, reasons: selReasons } as SelectedResourceView) : null,
     alternatives,
-    rejected,
+    rejected: readMapped(value.rejected, normalizeRejected),
     zero_candidate_reason: optionalText(value.zero_candidate_reason),
   };
 }
+export type ResourceSelectionView = NonNullable<ReturnType<typeof normalizeSelection>>;
 
-const normalizeQuantiles = (v: unknown): TimeQuantilesView | null =>
-  isObject(v)
+const normalizeQuantiles = wOptObj({
+  count: "i+",
+  p50_secs: "i+",
+  p90_secs: "i+",
+  p95_secs: "i+",
+});
+
+const normalizeObserved = wObj({
+  judged_count: "i+",
+  first_pass_count: "i+",
+  first_pass_bps: "n?",
+  delivery_time_quantiles: normalizeQuantiles,
+  total_incremental_cash_micro_usd: "i+",
+  measured_spend_count: "i+",
+});
+
+const readCoverage = wObj({
+  total_records: "i+",
+  judged_records: "i+",
+  infra_fault_excluded: "i+",
+  evaluable_records: "i+",
+  same_choice_records: "i+",
+  switched_choice_records: "i+",
+  coverage_bps: "i+",
+});
+
+const readCounterfactual = wObj({
+  disclaimer: (v) => optionalText(v) ?? "",
+  switched_count: "i+",
+  estimated_switched_first_pass_bps: "n?",
+  estimated_switched_delivery_quantiles: normalizeQuantiles,
+  estimated_switched_incremental_cash_micro_usd: "i+",
+  estimated_switched_opportunity_micro_usd: "i+",
+  counterfactual_share_bps: "i+",
+});
+
+const normalizeReplay = (policy: RoutingPolicyId, value: unknown) =>
+  isObject(value)
     ? {
-        count: readNum(v.count),
-        p50_secs: readNum(v.p50_secs),
-        p90_secs: readNum(v.p90_secs),
-        p95_secs: readNum(v.p95_secs),
+        policy,
+        coverage: readCoverage(value.sample_coverage),
+        baseline_observed: normalizeObserved(value.baseline_observed),
+        router_matched_observed: normalizeObserved(value.router_matched_observed),
+        counterfactual_estimates: readCounterfactual(value.counterfactual_estimates),
       }
     : null;
+export type ReplayPolicyView = NonNullable<ReturnType<typeof normalizeReplay>>;
 
-const normalizeObserved = (v: unknown): ObservedMetricsView => {
-  const o = isObject(v) ? v : {};
-  return {
-    judged_count: readNum(o.judged_count),
-    first_pass_count: readNum(o.first_pass_count),
-    first_pass_bps: optionalNumber(o.first_pass_bps),
-    delivery_time_quantiles: normalizeQuantiles(o.delivery_time_quantiles),
-    total_incremental_cash_micro_usd: readNum(o.total_incremental_cash_micro_usd),
-    measured_spend_count: readNum(o.measured_spend_count),
-  };
-};
-
-function normalizeReplay(policy: RoutingPolicyId, value: unknown): ReplayPolicyView | null {
-  if (!isObject(value)) return null;
-  const cov = isObject(value.sample_coverage) ? value.sample_coverage : {};
-  const cf = isObject(value.counterfactual_estimates) ? value.counterfactual_estimates : {};
-  return {
-    policy,
-    coverage: {
-      total_records: readNum(cov.total_records),
-      judged_records: readNum(cov.judged_records),
-      infra_fault_excluded: readNum(cov.infra_fault_excluded),
-      evaluable_records: readNum(cov.evaluable_records),
-      same_choice_records: readNum(cov.same_choice_records),
-      switched_choice_records: readNum(cov.switched_choice_records),
-      coverage_bps: readNum(cov.coverage_bps),
-    },
-    baseline_observed: normalizeObserved(value.baseline_observed),
-    router_matched_observed: normalizeObserved(value.router_matched_observed),
-    counterfactual_estimates: {
-      disclaimer: optionalText(cf.disclaimer) ?? "",
-      switched_count: readNum(cf.switched_count),
-      estimated_switched_first_pass_bps: optionalNumber(cf.estimated_switched_first_pass_bps),
-      estimated_switched_delivery_quantiles: normalizeQuantiles(
-        cf.estimated_switched_delivery_quantiles,
-      ),
-      estimated_switched_incremental_cash_micro_usd: readNum(
-        cf.estimated_switched_incremental_cash_micro_usd,
-      ),
-      estimated_switched_opportunity_micro_usd: readNum(
-        cf.estimated_switched_opportunity_micro_usd,
-      ),
-      counterfactual_share_bps: readNum(cf.counterfactual_share_bps),
-    },
-  };
+export interface ResourceRoutingCatalog {
+  decisions: Record<SkillGrade, Partial<Record<RoutingPolicyId, ResourceSelectionView>>>;
+  replay: Partial<Record<RoutingPolicyId, ReplayPolicyView>>;
 }
 
 function normalizeResourceRouting(value: unknown): ResourceRoutingCatalog | undefined {
@@ -466,6 +225,81 @@ function normalizeResourceRouting(value: unknown): ResourceRoutingCatalog | unde
   return hasAny ? { decisions, replay } : undefined;
 }
 
+const readPresetBase = wObj({
+  label_only: "b",
+  cost_rank: "i+",
+  onboarded_grade: normalizeSkillGrade,
+  calibrated_grade: normalizeSkillGrade,
+  locked_grade: normalizeSkillGrade,
+  reprobe_due: "b",
+  window_start_ms: "n?",
+});
+
+function normalizePreset(value: unknown) {
+  if (!isObject(value)) return null;
+  const preset_id = optionalText(value.preset_id);
+  if (preset_id === null) return null;
+  const base = readPresetBase(value);
+  const state = normalizeState(value.state);
+  const routing_grade =
+    "routing_grade" in value
+      ? normalizeSkillGrade(value.routing_grade)
+      : state === "active" || state === "demoted"
+        ? (base.locked_grade ?? base.calibrated_grade)
+        : null;
+  const rawDriver = optionalText(value.driver);
+  const rawEngine = optionalText(value.engine_label);
+  const model_profile = optionalText(value.model_profile) ?? "default";
+  const execution_profile = optionalText(value.execution_profile);
+  return {
+    ...base,
+    preset_id,
+    engine_label: rawEngine ?? rawDriver,
+    model_label: optionalText(value.model_label) ?? preset_id,
+    model_profile,
+    execution_profile,
+    profile: optionalText(value.profile) ?? execution_profile ?? model_profile,
+    driver: rawDriver ?? rawEngine,
+    state,
+    raw_state: optionalText(value.state),
+    routing_grade,
+    tier_role: normalizeTierRole(value.tier_role) ?? tierRoleForGrade(routing_grade),
+  };
+}
+export type GradingPreset = NonNullable<ReturnType<typeof normalizePreset>>;
+
+export interface GradingCatalog {
+  presets: GradingPreset[];
+  profiles: string[];
+  systemFriction: SystemFriction;
+  resourceRouting?: ResourceRoutingCatalog;
+}
+
+export function normalizeGrading(raw: unknown): GradingCatalog {
+  const obj = isObject(raw) ? raw : {};
+  const presets = readMapped(obj.presets, normalizePreset);
+  const rawProfiles = Array.isArray(obj.profiles)
+    ? obj.profiles.filter((e): e is string => typeof e === "string" && e !== "")
+    : [];
+  const profiles = [
+    ...new Set(rawProfiles.length > 0 ? rawProfiles : presets.map((p) => p.profile)),
+  ].sort();
+  const systemFriction =
+    "system_friction" in obj ? normalizeSystemFriction(obj.system_friction) : emptySystemFriction();
+  const resourceRouting =
+    "resource_routing" in obj ? normalizeResourceRouting(obj.resource_routing) : undefined;
+  return resourceRouting
+    ? { presets, profiles, systemFriction, resourceRouting }
+    : { presets, profiles, systemFriction };
+}
+
+export const presetEngineModelLabel = (
+  preset: Pick<GradingPreset, "engine_label" | "driver" | "model_label">,
+): string => {
+  const engine = preset.engine_label ?? preset.driver;
+  return engine ? `${engine}/${preset.model_label}` : preset.model_label;
+};
+
 export const formatMicroUsd = (microUsd: number): string => `$${(microUsd / 1_000_000).toFixed(4)}`;
 export const formatBpsPercent = (bps: number | null): string =>
   bps === null ? "—" : `${(bps / 100).toFixed(1)}%`;
@@ -485,6 +319,13 @@ const sortPresets = (presets: GradingPreset[]): GradingPreset[] =>
       a.preset_id.localeCompare(b.preset_id),
   );
 
+export interface TopDownTierGroup {
+  id: TopDownTierId;
+  grade: SkillGrade | null;
+  tierRole: TierRole | null;
+  presets: GradingPreset[];
+}
+
 export function groupByTopDownTier(presets: ReadonlyArray<GradingPreset>): TopDownTierGroup[] {
   const buckets: Record<TopDownTierId, GradingPreset[]> = { t3: [], t2: [], t1: [], ungraded: [] };
   for (const p of presets) {
@@ -499,13 +340,9 @@ export function groupByTopDownTier(presets: ReadonlyArray<GradingPreset>): TopDo
     { id: "t2", grade: "l2", tierRole: "mainline", presets: sortPresets(buckets.t2) },
     { id: "t1", grade: "l1", tierRole: "mechanical-offload", presets: sortPresets(buckets.t1) },
   ];
-  if (buckets.ungraded.length > 0)
-    groups.push({
-      id: "ungraded",
-      grade: null,
-      tierRole: null,
-      presets: sortPresets(buckets.ungraded),
-    });
+  if (buckets.ungraded.length > 0) {
+    groups.push({ id: "ungraded", grade: null, tierRole: null, presets: sortPresets(buckets.ungraded) });
+  }
   return groups;
 }
 
@@ -521,7 +358,7 @@ export const presetStateTone = (state: PresetState): BadgeTone =>
         ? "danger"
         : "neutral";
 
-export function normalizeTaskReworkStepUp(value: unknown): TaskReworkStepUp | null {
+export function normalizeTaskReworkStepUp(value: unknown) {
   if (!isObject(value)) return null;
   const from_difficulty = normalizeSkillGrade(value.from_difficulty);
   const routed_difficulty = normalizeSkillGrade(value.routed_difficulty);
@@ -538,8 +375,25 @@ export function normalizeTaskReworkStepUp(value: unknown): TaskReworkStepUp | nu
     preset_id: optionalText(value.preset_id),
   };
 }
+export type TaskReworkStepUp = NonNullable<ReturnType<typeof normalizeTaskReworkStepUp>>;
 
-export function taskGradingSummary(task: TaskGradingInput): TaskGradingSummary | null {
+export interface TaskGradingInput {
+  difficulty?: SkillGrade | null;
+  routed_difficulty?: SkillGrade | null;
+  preset_id?: string | null;
+  first_preset_id?: string | null;
+  tier_role?: TierRole | null;
+  quality_rejections?: number | null;
+  engine_label?: string | null;
+  model_label?: string | null;
+  served_model?: string | null;
+  launch_engine?: string | null;
+  launch_model?: string | null;
+  execution_profile?: string | null;
+  rework_step_up?: TaskReworkStepUp | null;
+}
+
+export function taskGradingSummary(task: TaskGradingInput) {
   const reworkStepUp = normalizeTaskReworkStepUp(task.rework_step_up);
   const difficulty = normalizeSkillGrade(task.difficulty) ?? reworkStepUp?.from_difficulty ?? null;
   const routedDifficulty =
@@ -564,12 +418,13 @@ export function taskGradingSummary(task: TaskGradingInput): TaskGradingSummary |
     engineLabel !== null ||
     modelLabel !== null ||
     servedModel !== null;
-  if (!hasExtras && difficulty === "l2" && (routedDifficulty === null || routedDifficulty === "l2"))
+  if (!hasExtras && difficulty === "l2" && (routedDifficulty === null || routedDifficulty === "l2")) {
     return null;
+  }
   const tierRole = rawTierRole ?? tierRoleForGrade(routedDifficulty ?? difficulty);
-  if (!hasExtras && difficulty === null && routedDifficulty === null && tierRole === null)
+  if (!hasExtras && difficulty === null && routedDifficulty === null && tierRole === null) {
     return null;
-
+  }
   return {
     difficulty,
     routedDifficulty,

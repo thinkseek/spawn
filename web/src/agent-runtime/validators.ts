@@ -1,4 +1,5 @@
-// Fail-closed validators and wire parsers for Agent Runtime payloads.
+// Fail-closed validators and strict schema parsers for Agent Runtime payloads.
+import { isRecord, strictSchema, type JsonObject } from "../wire.ts";
 import {
   AFTER_KEY_CONTROL_RE,
   ASCII_CONTROL_OR_SPACE_RE,
@@ -11,48 +12,6 @@ import {
   TERMINAL_ADDRESS_FORBIDDEN_RE,
   UTF8_ENCODER,
 } from "./constants.ts";
-import type {
-  AgentHealth,
-  AgentLedgerSyncSummary,
-  AgentObservabilitySummary,
-  AgentQueueDispatchOutcome,
-  AgentQueueDrainOutcome,
-  AgentQueueItem,
-  AgentQueueList,
-  AgentQueueMode,
-  AgentQueueReorderResult,
-  AgentQueueStatus,
-  AgentStatus,
-  AgentsListResponse,
-  CursorPos,
-  DiscoveredTerminal,
-  DiscoveryConfidence,
-  EventFidelity,
-  EventOrigin,
-  ExitCause,
-  FusedAgentEvent,
-  FusedEventKind,
-  FusedEventsReport,
-  InFlightTool,
-  InterruptOutcome,
-  ObservabilitySource,
-  ProcessNode,
-  ProcessTreeTelemetry,
-  ReadMode,
-  SessionAttachment,
-  SessionDiscoveryMethod,
-  SessionDiscoveryStatus,
-  SessionFileFormat,
-  SnapshotFidelity,
-  TerminalLiveState,
-  TerminalOrigin,
-  TerminalTelemetrySummary,
-  TuiActionOutcome,
-  TuiChoice,
-  TuiSnapshot,
-  UsageTotals,
-  WaitReason,
-} from "./types.ts";
 
 export function validateTerminalAddress(raw: string): boolean {
   if (
@@ -91,9 +50,8 @@ export function validateQueueText(
       message: `消息体不得超过 ${MAX_QUEUE_TEXT_BYTES} 字节（当前 ${byteLen} 字节）`,
     };
   }
-  if (QUEUE_TEXT_FORBIDDEN_CONTROL_RE.test(text)) {
+  if (QUEUE_TEXT_FORBIDDEN_CONTROL_RE.test(text))
     return { ok: false, message: "消息中不能包含除 Tab/换行之外的控制字符" };
-  }
   return { ok: true };
 }
 
@@ -119,629 +77,480 @@ export function generateQueueIdempotencyKey(prefix = "webq"): string {
     .padStart(8, "0")}`;
 }
 
-export type JsonObj = Record<string, unknown>;
+export type JsonObj = JsonObject;
 
-function reqObj(v: unknown, label: string): JsonObj {
-  if (v === null || typeof v !== "object" || Array.isArray(v))
-    throw new Error(`expected object for ${label}`);
-  return v as JsonObj;
-}
-
-const oneOf =
-  <const T extends readonly string[]>(name: string, vals: T) =>
-  (v: unknown, label: string): T[number] => {
-    if (typeof v === "string" && (vals as readonly string[]).includes(v)) return v as T[number];
-    throw new Error(`unexpected ${name} at ${label}: ${String(v)}`);
+const S = strictSchema();
+const R = S.reader;
+const sAddr = (v: unknown, p: string): string => {
+  if (typeof v !== "string" || !validateTerminalAddress(v))
+    throw new Error(`invalid ${p}: ${String(v)}`);
+  return v;
+};
+const sGuard = (v: unknown, p: string): string => {
+  if (typeof v !== "string" || !isValidScreenGuard(v))
+    throw new Error(`invalid ${p}: ${String(v)}`);
+  return v;
+};
+const sOptBoolDefault =
+  (fallback: boolean) =>
+  (v: unknown, p: string): boolean => {
+    if (v == null) return fallback;
+    if (typeof v !== "boolean") throw new Error(`expected a boolean at ${p}`);
+    return v;
   };
 
-function R(v: unknown, label: string) {
-  const o = reqObj(v, label);
-  const str = (k: string): string => {
-    if (typeof o[k] !== "string") throw new Error(`expected string ${label}.${k}`);
-    return o[k] as string;
-  };
-  const optStr = (k: string): string | null => {
-    const val = o[k];
-    if (val === undefined || val === null) return null;
-    if (typeof val !== "string") throw new Error(`expected string|null ${label}.${k}`);
-    return val;
-  };
-  const num = (k: string): number => {
-    const val = o[k];
-    if (typeof val !== "number" || !Number.isFinite(val))
-      throw new Error(`expected finite number ${label}.${k}`);
-    return val;
-  };
-  const optNum = (k: string): number | null => {
-    const val = o[k];
-    if (val === undefined || val === null) return null;
-    if (typeof val !== "number" || !Number.isFinite(val))
-      throw new Error(`expected number|null ${label}.${k}`);
-    return val;
-  };
-  const bool = (k: string): boolean => {
-    if (typeof o[k] !== "boolean") throw new Error(`expected boolean ${label}.${k}`);
-    return o[k] as boolean;
-  };
-  const strArr = (k: string): string[] => {
-    const val = o[k];
-    if (!Array.isArray(val)) throw new Error(`expected array ${label}.${k}`);
-    for (let i = 0; i < val.length; i++)
-      if (typeof val[i] !== "string") throw new Error(`expected string at ${label}.${k}[${i}]`);
-    return val as string[];
-  };
-  const arr = <T>(k: string, parse: (e: unknown, l: string) => T, fallback?: unknown[]): T[] => {
-    const val = fallback !== undefined && o[k] === undefined ? fallback : o[k];
-    if (!Array.isArray(val)) throw new Error(`expected array ${label}.${k}`);
-    return val.map((e, i) => parse(e, `${label}.${k}[${i}]`));
-  };
-  const opt = <T>(k: string, parse: (e: unknown, l: string) => T): T | null =>
-    o[k] === undefined || o[k] === null ? null : parse(o[k], `${label}.${k}`);
-  const addr = (k = "address"): string => {
-    const a = str(k);
-    if (!validateTerminalAddress(a)) throw new Error(`invalid ${label}.${k}: ${a}`);
-    return a;
-  };
-  return { o, str, optStr, num, optNum, bool, strArr, arr, opt, addr };
-}
-
-const parseAgentStatus = oneOf<readonly AgentStatus[]>("AgentStatus", [
-  "idle",
-  "working",
-  "blocked",
-  "unknown",
-]);
-const parseSessionFileFormat = oneOf<readonly SessionFileFormat[]>("SessionFileFormat", [
+const AGENT_STATUSES = ["idle", "working", "blocked", "unknown"] as const;
+const FILE_FORMATS = [
   "claude_jsonl",
   "codex_rollout_jsonl",
   "agy_full_jsonl",
   "opencode_jsonl",
   "generic_jsonl",
-]);
-const parseDiscoveryMethod = oneOf<readonly SessionDiscoveryMethod[]>("SessionDiscoveryMethod", [
-  "process_open_fd",
-  "process_env_and_cwd",
-  "driver_hint",
-]);
-const parseDiscoveryConfidence = oneOf<readonly DiscoveryConfidence[]>("DiscoveryConfidence", [
-  "exact_fd",
-  "matched_metadata",
-  "heuristic_recent",
-]);
-const parseEventOrigin = oneOf<readonly EventOrigin[]>("EventOrigin", [
-  "herdr_pty",
-  "native_session",
-  "spawn_control",
-]);
-const parseEventFidelity = oneOf<readonly EventFidelity[]>("EventFidelity", [
-  "screen_only",
-  "control_only",
-  "session_enriched",
-]);
-const parseObsSource = oneOf<readonly ObservabilitySource[]>("ObservabilitySource", [
+] as const;
+const DISCOVERY_METHODS = ["process_open_fd", "process_env_and_cwd", "driver_hint"] as const;
+const DISCOVERY_CONFIDENCES = ["exact_fd", "matched_metadata", "heuristic_recent"] as const;
+const EVENT_FIDELITIES = ["screen_only", "control_only", "session_enriched"] as const;
+const EVENT_ORIGINS = ["herdr_pty", "native_session", "spawn_control"] as const;
+const OBS_SOURCES = [
   "herdr_pty",
   "native_session",
   "spawn_control",
   "proc_tree",
   "osc7501",
-]);
-const parseQueueMode = oneOf<readonly AgentQueueMode[]>("AgentQueueMode", [
-  "auto",
-  "steer",
-  "queue",
-  "interrupt",
-]);
-const parseQueueStatus = oneOf<readonly AgentQueueStatus[]>("AgentQueueStatus", [
-  "queued",
-  "delivering",
-  "delivered",
-  "cancelled",
-  "failed",
-]);
+] as const;
+const QUEUE_MODES = ["auto", "steer", "queue", "interrupt"] as const;
+const QUEUE_STATUSES = ["queued", "delivering", "delivered", "cancelled", "failed"] as const;
 
-function parseTerminalOrigin(v: unknown, label: string): TerminalOrigin {
-  const r = R(v, label),
-    kind = r.str("kind");
+export const parseTerminalOrigin = (v: unknown, label: string) => {
+  const r = R(v, label);
+  const kind = r.oneOf("kind", ["external", "spawn_managed"] as const);
   if (kind === "external") return { kind };
-  if (kind === "spawn_managed") {
-    return {
-      kind,
-      owner_session: r.str("owner_session"),
-      terminal_name: r.str("terminal_name"),
-      workspace: r.optStr("workspace"),
-    };
-  }
-  throw new Error(`unexpected TerminalOrigin kind at ${label}: ${kind}`);
-}
+  return { kind, ...r.fields({ owner_session: "s", terminal_name: "s", workspace: "s?" }) };
+};
 
-function parseExitCause(v: unknown, label: string): ExitCause {
-  const r = R(v, label),
-    kind = r.str("kind");
+export const parseExitCause = (v: unknown, label: string) => {
+  const r = R(v, label);
+  const kind = r.oneOf("kind", ["code", "signal", "lost"] as const);
   if (kind === "code") return { kind, code: r.num("code") };
   if (kind === "signal") return { kind, signal: r.num("signal") };
-  if (kind === "lost") return { kind, reason: r.optStr("reason") };
-  throw new Error(`unexpected ExitCause kind at ${label}: ${kind}`);
-}
+  return { kind, reason: r.optStr("reason") };
+};
 
-function parseLiveState(v: unknown, label: string): TerminalLiveState {
-  const r = R(v, label),
-    state = r.str("state");
+export const parseLiveState = (v: unknown, label: string) => {
+  const r = R(v, label);
+  const state = r.oneOf("state", ["live", "exited"] as const);
   if (state === "live") return { state, pid: r.optNum("pid") };
-  if (state === "exited") return { state, cause: parseExitCause(r.o.cause, `${label}.cause`) };
-  throw new Error(`unexpected TerminalLiveState at ${label}: ${state}`);
-}
+  return { state, cause: parseExitCause(r.o.cause, `${label}.cause`) };
+};
 
 function parseLabels(v: unknown, label: string): Record<string, string> {
-  const obj = reqObj(v, label),
-    out: Record<string, string> = {};
-  for (const [k, val] of Object.entries(obj)) {
+  if (!isRecord(v)) throw new Error(`expected object for ${label}`);
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(v)) {
     if (typeof val !== "string") throw new Error(`expected string label at ${label}.${k}`);
     out[k] = val;
   }
   return out;
 }
 
-function parseSessionAttachment(v: unknown, label: string): SessionAttachment {
-  const r = R(v, label);
-  return {
-    path: r.str("path"),
-    format: parseSessionFileFormat(r.o.format, `${label}.format`),
-    method: parseDiscoveryMethod(r.o.method, `${label}.method`),
-    confidence: parseDiscoveryConfidence(r.o.confidence, `${label}.confidence`),
-    native_session_id: r.optStr("native_session_id"),
-    cwd: r.optStr("cwd"),
-  };
-}
+export const parseSessionAttachment = S.obj({
+  path: "s",
+  format: S.oneOf(FILE_FORMATS),
+  method: S.oneOf(DISCOVERY_METHODS),
+  confidence: S.oneOf(DISCOVERY_CONFIDENCES),
+  native_session_id: "s?",
+  cwd: "s?",
+});
 
-function parseDiscoveryStatus(v: unknown, label: string): SessionDiscoveryStatus {
-  const r = R(v, label),
-    status = r.str("status");
+export const parseDiscoveryStatus = (v: unknown, label: string) => {
+  const r = R(v, label);
+  const status = r.oneOf("status", [
+    "attached",
+    "no_live_pid",
+    "remote_terminal_unscanned",
+    "no_matching_session_file",
+    "read_failed",
+  ] as const);
   if (status === "attached") {
     return {
       status,
-      method: parseDiscoveryMethod(r.o.method, `${label}.method`),
-      confidence: parseDiscoveryConfidence(r.o.confidence, `${label}.confidence`),
+      method: r.oneOf("method", DISCOVERY_METHODS),
+      confidence: r.oneOf("confidence", DISCOVERY_CONFIDENCES),
     };
   }
-  if (status === "no_live_pid" || status === "remote_terminal_unscanned") return { status };
-  if (status === "no_matching_session_file")
-    return { status, scanned_roots: r.num("scanned_roots") };
-  if (status === "read_failed") return { status, reason: r.str("reason") };
-  throw new Error(`unexpected SessionDiscoveryStatus at ${label}: ${status}`);
-}
+  if (status === "no_live_pid") return { status };
+  if (status === "remote_terminal_unscanned") return { status };
+  if (status === "no_matching_session_file") return { status, scanned_roots: r.num("scanned_roots") };
+  return { status, reason: r.str("reason") };
+};
 
-function parseTelemetrySummary(v: unknown, label: string): TerminalTelemetrySummary {
-  const r = R(v, label);
-  return {
-    process_count: r.num("process_count"),
-    child_count: r.num("child_count"),
-    total_rss_kib: r.num("total_rss_kib"),
-    active_command: r.optStr("active_command"),
-    discovery_status: parseDiscoveryStatus(r.o.discovery_status, `${label}.discovery_status`),
-    session_bytes: r.optNum("session_bytes"),
-    session_mtime_ms: r.optNum("session_mtime_ms"),
-  };
-}
+export const parseTelemetrySummary = S.obj({
+  process_count: "n",
+  child_count: "n",
+  total_rss_kib: "n",
+  active_command: "s?",
+  discovery_status: parseDiscoveryStatus,
+  session_bytes: "n?",
+  session_mtime_ms: "n?",
+});
 
-function parseDiscoveredTerminal(v: unknown, label: string): DiscoveredTerminal {
+const parseTerminalBase = S.obj({
+  address: sAddr,
+  machine: "s?",
+  name: "s?",
+  origin: parseTerminalOrigin,
+  state: parseLiveState,
+  cwd: "s",
+  title: "s",
+  argv: "s[]",
+  labels: parseLabels,
+  cols: "n",
+  rows: "n",
+  agent: "s?",
+  agent_status: S.oneOf(AGENT_STATUSES),
+  turn: "n",
+  keep: "b",
+});
+
+type DiscoveredTerminalParsed = ReturnType<typeof parseTerminalBase> & {
+  session?: ReturnType<typeof parseSessionAttachment> | null;
+  telemetry?: ReturnType<typeof parseTelemetrySummary> | null;
+};
+
+export function parseDiscoveredTerminal(v: unknown, label: string): DiscoveredTerminalParsed {
   const r = R(v, label);
-  const parsed: DiscoveredTerminal = {
-    address: r.addr(),
-    machine: r.optStr("machine"),
-    name: r.optStr("name"),
-    origin: parseTerminalOrigin(r.o.origin, `${label}.origin`),
-    state: parseLiveState(r.o.state, `${label}.state`),
-    cwd: r.str("cwd"),
-    title: r.str("title"),
-    argv: r.strArr("argv"),
-    labels: parseLabels(r.o.labels, `${label}.labels`),
-    cols: r.num("cols"),
-    rows: r.num("rows"),
-    agent: r.optStr("agent"),
-    agent_status: parseAgentStatus(r.o.agent_status, `${label}.agent_status`),
-    turn: r.num("turn"),
-    keep: r.bool("keep"),
-  };
   const session = r.opt("session", parseSessionAttachment);
-  if (session) parsed.session = session;
   const telemetry = r.opt("telemetry", parseTelemetrySummary);
-  if (telemetry) parsed.telemetry = telemetry;
-  return parsed;
+  return {
+    ...parseTerminalBase(v, label),
+    ...(session ? { session } : {}),
+    ...(telemetry ? { telemetry } : {}),
+  };
 }
 
-export function parseAgentsListResponse(raw: unknown): AgentsListResponse {
-  const r = R(raw, "AgentsListResponse");
-  return { agents: r.arr("agents", parseDiscoveredTerminal), count: r.num("count") };
-}
+const parseAgentsList = S.obj({ agents: S.arr(parseDiscoveredTerminal), count: "n" });
+export const parseAgentsListResponse = (raw: unknown) => parseAgentsList(raw, "AgentsListResponse");
 
-function parseReadMode(v: unknown, label: string): ReadMode {
-  const r = R(v, label),
-    mode = r.str("mode");
-  if (mode === "screen" || mode === "history" || mode === "stitched") return { mode };
-  if (mode === "other") return { mode, detail: r.str("detail") };
-  throw new Error(`unexpected ReadMode at ${label}: ${mode}`);
-}
-
-function parseCursorPos(v: unknown, label: string): CursorPos {
+export const parseReadMode = (v: unknown, label: string) => {
   const r = R(v, label);
-  return { row: r.num("row"), col: r.num("col") };
-}
+  const mode = r.oneOf("mode", ["screen", "history", "stitched", "other"] as const);
+  if (mode === "screen") return { mode };
+  if (mode === "history") return { mode };
+  if (mode === "stitched") return { mode };
+  return { mode, detail: r.str("detail") };
+};
 
-function parseSnapshotFidelity(v: unknown, label: string): SnapshotFidelity {
-  const r = R(v, label),
-    fidelity = r.str("fidelity");
+const parseCursorPos = S.obj({ row: "n", col: "n" });
+
+export const parseSnapshotFidelity = (v: unknown, label: string) => {
+  const r = R(v, label);
+  const fidelity = r.oneOf("fidelity", ["styled_vt", "plain_text_only"] as const);
   if (fidelity === "styled_vt") {
     return {
       fidelity,
-      cursor: r.opt("cursor", parseCursorPos),
-      alt_screen: r.bool("alt_screen"),
-      styled_lines: r.strArr("styled_lines"),
+      ...r.fields({ cursor: S.opt(parseCursorPos), alt_screen: "b", styled_lines: "s[]" }),
     };
   }
-  if (fidelity === "plain_text_only") {
-    return {
-      fidelity,
-      read_mode: parseReadMode(r.o.read_mode, `${label}.read_mode`),
-      complete: r.bool("complete"),
-      why: r.optStr("why"),
-    };
-  }
-  throw new Error(`unexpected SnapshotFidelity at ${label}: ${fidelity}`);
-}
+  return {
+    fidelity,
+    ...r.fields({ read_mode: parseReadMode, complete: "b", why: "s?" }),
+  };
+};
 
-function parseTuiChoice(v: unknown, label: string): TuiChoice {
+const parseTuiChoice = S.obj({ index: "n?", label: "s", selected: "b", line_index: "n" });
+const parseSnapshotSchema = S.obj({
+  address: sAddr,
+  cols: "n",
+  rows: "n",
+  live_state: parseLiveState,
+  title: "s?",
+  fidelity: parseSnapshotFidelity,
+  plain_lines: "s[]",
+  agent: "s?",
+  agent_status: S.oneOf(AGENT_STATUSES),
+  rule: "s?",
+  blocker_visible: "b",
+  choices: S.arr(parseTuiChoice),
+  guard: sGuard,
+});
+export const parseTuiSnapshot = (raw: unknown) => parseSnapshotSchema(raw, "TuiSnapshot");
+
+export const parseInterruptOutcome = (v: unknown, label: string) => {
   const r = R(v, label);
-  return {
-    index: r.optNum("index"),
-    label: r.str("label"),
-    selected: r.bool("selected"),
-    line_index: r.num("line_index"),
-  };
-}
+  const outcome = r.oneOf("outcome", ["stopped", "exited", "still_working", "unreported", "other"] as const);
+  if (outcome === "stopped") return { outcome };
+  if (outcome === "exited") return { outcome };
+  if (outcome === "still_working") return { outcome };
+  if (outcome === "unreported") return { outcome };
+  return { outcome, raw: r.str("raw") };
+};
 
-export function parseTuiSnapshot(raw: unknown): TuiSnapshot {
-  const r = R(raw, "TuiSnapshot");
-  const address = r.addr();
-  const guard = r.str("guard");
-  if (!isValidScreenGuard(guard)) throw new Error(`invalid TuiSnapshot.guard: ${guard}`);
-  return {
-    address,
-    cols: r.num("cols"),
-    rows: r.num("rows"),
-    live_state: parseLiveState(r.o.live_state, "TuiSnapshot.live_state"),
-    title: r.optStr("title"),
-    fidelity: parseSnapshotFidelity(r.o.fidelity, "TuiSnapshot.fidelity"),
-    plain_lines: r.strArr("plain_lines"),
-    agent: r.optStr("agent"),
-    agent_status: parseAgentStatus(r.o.agent_status, "TuiSnapshot.agent_status"),
-    rule: r.optStr("rule"),
-    blocker_visible: r.bool("blocker_visible"),
-    choices: r.arr("choices", parseTuiChoice),
-    guard,
-  };
-}
-
-function parseInterruptOutcome(v: unknown, label: string): InterruptOutcome {
-  const r = R(v, label),
-    outcome = r.str("outcome");
-  if (
-    outcome === "stopped" ||
-    outcome === "exited" ||
-    outcome === "still_working" ||
-    outcome === "unreported"
-  )
-    return { outcome };
-  if (outcome === "other") return { outcome, raw: r.str("raw") };
-  throw new Error(`unexpected InterruptOutcome at ${label}: ${outcome}`);
-}
-
-function parseWaitReason(v: unknown, label: string): WaitReason {
-  const r = R(v, label),
-    kind = r.str("kind");
-  if (
-    kind === "status" ||
-    kind === "output" ||
-    kind === "timeout" ||
-    kind === "not_started" ||
-    kind === "children"
-  )
-    return { kind };
+export const parseWaitReason = (v: unknown, label: string) => {
+  const r = R(v, label);
+  const kind = r.oneOf("kind", [
+    "status",
+    "output",
+    "timeout",
+    "not_started",
+    "children",
+    "exit",
+    "message",
+    "other",
+  ] as const);
+  if (kind === "status") return { kind };
+  if (kind === "output") return { kind };
+  if (kind === "timeout") return { kind };
+  if (kind === "not_started") return { kind };
+  if (kind === "children") return { kind };
   if (kind === "exit") return { kind, cause: parseExitCause(r.o.cause, `${label}.cause`) };
   if (kind === "message") return { kind, from: r.optStr("from") };
-  if (kind === "other") return { kind, raw: r.str("raw"), ended: r.bool("ended") };
-  throw new Error(`unexpected WaitReason at ${label}: ${kind}`);
-}
+  return { kind, ...r.fields({ raw: "s", ended: "b" }) };
+};
 
-export function parseTuiActionOutcome(raw: unknown): TuiActionOutcome {
-  const r = R(raw, "TuiActionOutcome"),
-    kind = r.str("outcome_kind");
-  if (kind === "text_sent") {
-    const s = r.o.started;
-    if (s !== undefined && s !== null && typeof s !== "boolean")
-      throw new Error("expected boolean|null TuiActionOutcome.started");
-    return {
-      outcome_kind: kind,
-      status: r.optStr("status"),
-      turn: r.num("turn"),
-      started: s ?? null,
-    };
-  }
+export function parseTuiActionOutcome(raw: unknown) {
+  const r = R(raw, "TuiActionOutcome");
+  const kind = r.oneOf("outcome_kind", ["text_sent", "keys_sent", "interrupted", "waited"] as const);
+  if (kind === "text_sent")
+    return { outcome_kind: kind, ...r.fields({ status: "s?", turn: "n", started: "b?" }) };
   if (kind === "keys_sent")
-    return { outcome_kind: kind, status: r.optStr("status"), turn: r.num("turn") };
-  if (kind === "interrupted")
+    return { outcome_kind: kind, ...r.fields({ status: "s?", turn: "n" }) };
+  if (kind === "interrupted") {
     return {
       outcome_kind: kind,
       outcome: parseInterruptOutcome(r.o.outcome, "TuiActionOutcome.outcome"),
       key_sent: r.optStr("key_sent"),
     };
-  if (kind === "waited") {
-    return {
-      outcome_kind: kind,
-      terminal: r.str("terminal"),
-      reason: parseWaitReason(r.o.reason, "TuiActionOutcome.reason"),
-      status: r.optStr("status"),
-      turn: r.num("turn"),
-    };
   }
-  throw new Error(`unexpected TuiActionOutcome kind: ${kind}`);
-}
-
-function parseProcessNode(v: unknown, label: string): ProcessNode {
-  const r = R(v, label);
   return {
-    pid: r.num("pid"),
-    ppid: r.num("ppid"),
-    comm: r.str("comm"),
-    state: r.str("state"),
-    rss_kib: r.num("rss_kib"),
-    command: r.str("command"),
+    outcome_kind: kind,
+    ...r.fields({ terminal: "s", status: "s?", turn: "n" }),
+    reason: parseWaitReason(r.o.reason, "TuiActionOutcome.reason"),
   };
 }
 
-function parseProcessTree(v: unknown, label: string): ProcessTreeTelemetry {
+const parseProcessNode = S.obj({
+  pid: "n",
+  ppid: "n",
+  comm: "s",
+  state: "s",
+  rss_kib: "n",
+  command: "s",
+});
+
+export const parseProcessTree = (v: unknown, label: string) => {
   const r = R(v, label);
   return {
-    leader_pid: r.num("leader_pid"),
-    process_count: r.num("process_count"),
-    child_count: r.num("child_count"),
-    total_rss_kib: r.num("total_rss_kib"),
-    active_leaf_command: r.optStr("active_leaf_command"),
+    ...r.fields({
+      leader_pid: "n",
+      process_count: "n",
+      child_count: "n",
+      total_rss_kib: "n",
+      active_leaf_command: "s?",
+    }),
     processes: r.arr("processes", parseProcessNode, []),
   };
-}
+};
 
-function parseInFlightTool(v: unknown, label: string): InFlightTool {
+export const parseAgentHealth = (v: unknown, label: string) => {
   const r = R(v, label);
-  return {
-    tool_call_id: r.optStr("tool_call_id"),
-    tool_name: r.str("tool_name"),
-    summary: r.str("summary"),
-    started_at_ms: r.optNum("started_at_ms"),
-  };
-}
-
-function parseUsageTotals(v: unknown, label: string): UsageTotals {
-  const r = R(v, label);
-  return {
-    last_model: r.optStr("last_model"),
-    input_tokens: r.num("input_tokens"),
-    output_tokens: r.num("output_tokens"),
-    cache_read_tokens: r.num("cache_read_tokens"),
-    cache_write_tokens: r.num("cache_write_tokens"),
-  };
-}
-
-function parseAgentHealth(v: unknown, label: string): AgentHealth {
-  const r = R(v, label),
-    health = r.str("health");
-  if (health === "healthy" || health === "busy" || health === "exited") return { health };
+  const health = r.oneOf("health", [
+    "healthy",
+    "busy",
+    "exited",
+    "blocked",
+    "stalled",
+    "erroring",
+    "degraded",
+  ] as const);
+  if (health === "healthy") return { health };
+  if (health === "busy") return { health };
+  if (health === "exited") return { health };
   if (health === "blocked") return { health, rule: r.str("rule") };
   if (health === "stalled") return { health, silent_ms: r.num("silent_ms") };
   if (health === "erroring") return { health, error_count: r.num("error_count") };
-  if (health === "degraded") return { health, reason: r.str("reason") };
-  throw new Error(`unexpected AgentHealth at ${label}: ${health}`);
-}
+  return { health, reason: r.str("reason") };
+};
 
-function parseObservabilitySummary(v: unknown, label: string): AgentObservabilitySummary {
+const parseInFlightTool = S.obj({
+  tool_call_id: "s?",
+  tool_name: "s",
+  summary: "s",
+  started_at_ms: "n?",
+});
+
+const parseUsageTotals = S.obj({
+  last_model: "s?",
+  input_tokens: "n",
+  output_tokens: "n",
+  cache_read_tokens: "n",
+  cache_write_tokens: "n",
+});
+
+export const parseObservabilitySummary = (v: unknown, label: string) => {
   const r = R(v, label);
   return {
-    health: parseAgentHealth(r.o.health, `${label}.health`),
-    discovery_status: parseDiscoveryStatus(r.o.discovery_status, `${label}.discovery_status`),
-    sources_observed: r.arr("sources_observed", parseObsSource),
-    turn_count: r.num("turn_count"),
-    tool_call_count: r.num("tool_call_count"),
-    tool_error_count: r.num("tool_error_count"),
-    error_count: r.num("error_count"),
-    blocked_count: r.num("blocked_count"),
+    ...r.fields({
+      health: parseAgentHealth,
+      discovery_status: parseDiscoveryStatus,
+      sources_observed: S.arr(S.oneOf(OBS_SOURCES)),
+      turn_count: "n",
+      tool_call_count: "n",
+      tool_error_count: "n",
+      error_count: "n",
+      blocked_count: "n",
+      usage_totals: parseUsageTotals,
+      first_event_at_ms: "n?",
+      last_event_at_ms: "n?",
+      last_tool_name: "s?",
+      last_error: "s?",
+    }),
     in_flight_tools: r.arr("in_flight_tools", parseInFlightTool, []),
-    usage_totals: parseUsageTotals(r.o.usage_totals, `${label}.usage_totals`),
-    first_event_at_ms: r.optNum("first_event_at_ms"),
-    last_event_at_ms: r.optNum("last_event_at_ms"),
-    last_tool_name: r.optStr("last_tool_name"),
-    last_error: r.optStr("last_error"),
   };
-}
+};
 
-function parseFusedEventKind(v: unknown, label: string): FusedEventKind {
-  const r = R(v, label),
-    kind = r.str("kind");
+export function parseFusedEventKind(v: unknown, label: string) {
+  const r = R(v, label);
+  const kind = r.oneOf("kind", [
+    "session_meta",
+    "turn_started",
+    "turn_completed",
+    "user_input",
+    "assistant_message",
+    "thinking",
+    "tool_started",
+    "tool_completed",
+    "usage_recorded",
+    "prompt_blocked",
+    "process_state",
+    "error_observed",
+  ] as const);
   switch (kind) {
     case "session_meta":
-      return {
-        kind,
-        engine: r.optStr("engine"),
-        cli_version: r.optStr("cli_version"),
-        cwd: r.optStr("cwd"),
-        model: r.optStr("model"),
-      };
+      return { kind, ...r.fields({ engine: "s?", cli_version: "s?", cwd: "s?", model: "s?" }) };
     case "turn_started":
       return { kind, turn_id: r.optStr("turn_id") };
     case "turn_completed":
-      return {
-        kind,
-        turn_id: r.optStr("turn_id"),
-        duration_ms: r.optNum("duration_ms"),
-        error: r.optStr("error"),
-      };
+      return { kind, ...r.fields({ turn_id: "s?", duration_ms: "n?", error: "s?" }) };
     case "user_input":
       return { kind, summary: r.str("summary") };
-    case "thinking":
-      return { kind, summary: r.str("summary"), duration_ms: r.optNum("duration_ms") };
     case "assistant_message":
       return { kind, summary: r.str("summary") };
+    case "thinking":
+      return { kind, ...r.fields({ summary: "s", duration_ms: "n?" }) };
     case "tool_started":
-      return {
-        kind,
-        tool_call_id: r.optStr("tool_call_id"),
-        tool_name: r.str("tool_name"),
-        summary: r.str("summary"),
-      };
+      return { kind, ...r.fields({ tool_call_id: "s?", tool_name: "s", summary: "s" }) };
     case "tool_completed":
       return {
         kind,
-        tool_call_id: r.optStr("tool_call_id"),
-        tool_name: r.str("tool_name"),
-        ok: r.bool("ok"),
-        duration_ms: r.optNum("duration_ms"),
-        summary: r.str("summary"),
+        ...r.fields({ tool_call_id: "s?", tool_name: "s", ok: "b", duration_ms: "n?", summary: "s" }),
       };
-    case "usage_recorded": {
-      if (r.o.cumulative !== undefined && typeof r.o.cumulative !== "boolean")
-        throw new Error(`expected boolean at ${label}.cumulative`);
+    case "usage_recorded":
       return {
         kind,
-        model: r.optStr("model"),
-        input_tokens: r.num("input_tokens"),
-        output_tokens: r.num("output_tokens"),
-        cache_read_tokens: r.num("cache_read_tokens"),
-        cache_write_tokens: r.num("cache_write_tokens"),
-        cumulative: (r.o.cumulative as boolean | undefined) ?? false,
+        ...r.fields({
+          model: "s?",
+          input_tokens: "n",
+          output_tokens: "n",
+          cache_read_tokens: "n",
+          cache_write_tokens: "n",
+          cumulative: sOptBoolDefault(false),
+        }),
       };
-    }
     case "prompt_blocked":
-      return { kind, rule: r.str("rule"), choices_count: r.num("choices_count") };
+      return { kind, ...r.fields({ rule: "s", choices_count: "n" }) };
     case "process_state":
-      return { kind, status: r.str("status"), rule: r.optStr("rule") };
+      return { kind, ...r.fields({ status: "s", rule: "s?" }) };
     case "error_observed":
       return { kind, message: r.str("message") };
-    default:
-      throw new Error(`unexpected FusedEventKind at ${label}: ${kind}`);
   }
 }
 
-function parseFusedAgentEvent(v: unknown, label: string): FusedAgentEvent {
-  const r = R(v, label);
-  return {
-    canonical_key: r.str("canonical_key"),
-    timestamp_ms: r.optNum("timestamp_ms"),
-    fidelity: parseEventFidelity(r.o.fidelity, `${label}.fidelity`),
-    origins: r.arr("origins", parseEventOrigin),
-    kind: parseFusedEventKind(r.o.kind, `${label}.kind`),
-    session_id: r.optStr("session_id"),
-    terminal_address: r.optStr("terminal_address"),
-  };
-}
+const parseFusedEvent = S.obj({
+  canonical_key: "s",
+  timestamp_ms: "n?",
+  fidelity: S.oneOf(EVENT_FIDELITIES),
+  origins: S.arr(S.oneOf(EVENT_ORIGINS)),
+  kind: parseFusedEventKind,
+  session_id: "s?",
+  terminal_address: "s?",
+});
 
-export function parseFusedEventsReport(raw: unknown): FusedEventsReport {
-  const r = R(raw, "FusedEventsReport");
-  if (r.o.cursor_reset !== undefined && typeof r.o.cursor_reset !== "boolean")
-    throw new Error("expected boolean FusedEventsReport.cursor_reset");
-  return {
-    address: r.addr(),
-    engine: r.optStr("engine"),
-    session: r.opt("session", parseSessionAttachment),
-    fidelity: parseEventFidelity(r.o.fidelity, "FusedEventsReport.fidelity"),
-    summary: parseObservabilitySummary(r.o.summary, "FusedEventsReport.summary"),
-    process_tree: r.opt("process_tree", parseProcessTree),
-    latest_key: r.optStr("latest_key"),
-    cursor_reset: (r.o.cursor_reset as boolean | undefined) ?? false,
-    count: r.num("count"),
-    truncated: r.bool("truncated"),
-    events: r.arr("events", parseFusedAgentEvent),
-  };
-}
+const parseFusedReportSchema = S.obj({
+  address: sAddr,
+  engine: "s?",
+  session: S.opt(parseSessionAttachment),
+  fidelity: S.oneOf(EVENT_FIDELITIES),
+  summary: parseObservabilitySummary,
+  process_tree: S.opt(parseProcessTree),
+  latest_key: "s?",
+  cursor_reset: sOptBoolDefault(false),
+  count: "n",
+  truncated: "b",
+  events: S.arr(parseFusedEvent),
+});
+export const parseFusedEventsReport = (raw: unknown) =>
+  parseFusedReportSchema(raw, "FusedEventsReport");
 
-export function parseAgentQueueItem(raw: unknown, label = "AgentQueueItem"): AgentQueueItem {
-  const r = R(raw, label);
-  return {
-    id: r.num("id"),
-    terminal_address: r.addr("terminal_address"),
-    agent_id: r.str("agent_id"),
-    session_id: r.str("session_id"),
-    managed_session_id: r.optStr("managed_session_id"),
-    idempotency_key: r.str("idempotency_key"),
-    mode: parseQueueMode(r.o.mode, `${label}.mode`),
-    text: r.str("text"),
-    position: r.num("position"),
-    status: parseQueueStatus(r.o.status, `${label}.status`),
-    principal: r.str("principal"),
-    revision: r.num("revision"),
-    error: r.optStr("error"),
-    created_at_ms: r.num("created_at_ms"),
-    updated_at_ms: r.num("updated_at_ms"),
-    claimed_at_ms: r.optNum("claimed_at_ms"),
-    lease_ms: r.optNum("lease_ms") ?? DEFAULT_QUEUE_LEASE_MS,
-    delivered_at_ms: r.optNum("delivered_at_ms"),
-  };
-}
+const parseQueueItemSchema = S.obj({
+  id: "n",
+  terminal_address: sAddr,
+  agent_id: "s",
+  session_id: "s",
+  managed_session_id: "s?",
+  idempotency_key: "s",
+  mode: S.oneOf(QUEUE_MODES),
+  text: "s",
+  position: "n",
+  status: S.oneOf(QUEUE_STATUSES),
+  principal: "s",
+  revision: "n",
+  error: "s?",
+  created_at_ms: "n",
+  updated_at_ms: "n",
+  claimed_at_ms: "n?",
+  lease_ms: (v: unknown, p: string): number => {
+    if (v == null) return DEFAULT_QUEUE_LEASE_MS;
+    if (typeof v !== "number" || !Number.isFinite(v)) throw new Error(`expected a number at ${p}`);
+    return v;
+  },
+  delivered_at_ms: "n?",
+});
+export const parseAgentQueueItem = (raw: unknown, label = "AgentQueueItem") =>
+  parseQueueItemSchema(raw, label);
 
-export function parseAgentQueueList(raw: unknown): AgentQueueList {
-  const r = R(raw, "AgentQueueList");
-  return {
-    address: r.addr(),
-    count: r.num("count"),
-    queued_count: r.num("queued_count"),
-    items: r.arr("items", parseAgentQueueItem),
-  };
-}
+const parseQueueListSchema = S.obj({
+  address: sAddr,
+  count: "n",
+  queued_count: "n",
+  items: S.arr(parseAgentQueueItem),
+});
+export const parseAgentQueueList = (raw: unknown) => parseQueueListSchema(raw, "AgentQueueList");
 
-export function parseAgentQueueItemEnvelope(raw: unknown): AgentQueueItem {
-  return parseAgentQueueItem(
-    R(raw, "AgentQueueItemEnvelope").o.item,
-    "AgentQueueItemEnvelope.item",
-  );
-}
+export const parseAgentQueueItemEnvelope = (raw: unknown) =>
+  parseAgentQueueItem(R(raw, "AgentQueueItemEnvelope").o.item, "AgentQueueItemEnvelope.item");
 
-export function parseAgentQueueReorderResult(raw: unknown): AgentQueueReorderResult {
-  const r = R(raw, "AgentQueueReorderResult");
-  return {
-    item: parseAgentQueueItem(r.o.item, "AgentQueueReorderResult.item"),
-    items: r.arr("items", parseAgentQueueItem),
-  };
-}
+const parseQueueReorderSchema = S.obj({
+  item: parseAgentQueueItem,
+  items: S.arr(parseAgentQueueItem),
+});
+export const parseAgentQueueReorderResult = (raw: unknown) =>
+  parseQueueReorderSchema(raw, "AgentQueueReorderResult");
 
-export function parseAgentQueueDispatchOutcome(raw: unknown): AgentQueueDispatchOutcome {
-  const r = R(raw, "AgentQueueDispatchOutcome");
-  return {
-    item: parseAgentQueueItem(r.o.item, "AgentQueueDispatchOutcome.item"),
-    replayed: r.bool("replayed"),
-    dispatched: r.bool("dispatched"),
-    delivery: r.opt("delivery", (v) => parseTuiActionOutcome(v)),
-    interrupt: r.opt("interrupt", (v) => parseTuiActionOutcome(v)),
-  };
-}
+const parseQueueDispatchSchema = S.obj({
+  item: parseAgentQueueItem,
+  replayed: "b",
+  dispatched: "b",
+  delivery: S.opt((v) => parseTuiActionOutcome(v)),
+  interrupt: S.opt((v) => parseTuiActionOutcome(v)),
+});
+export const parseAgentQueueDispatchOutcome = (raw: unknown) =>
+  parseQueueDispatchSchema(raw, "AgentQueueDispatchOutcome");
 
-export function parseAgentQueueDrainOutcome(raw: unknown): AgentQueueDrainOutcome {
-  const r = R(raw, "AgentQueueDrainOutcome");
-  return {
-    drained: r.bool("drained"),
-    reason: r.optStr("reason"),
-    item: r.opt("item", parseAgentQueueItem),
-    delivery: r.opt("delivery", (v) => parseTuiActionOutcome(v)),
-  };
-}
-
-export function parseAgentLedgerSyncSummary(raw: unknown): AgentLedgerSyncSummary {
-  const r = R(raw, "AgentLedgerSyncSummary");
-  return {
-    address: r.addr(),
-    agent_id: r.str("agent_id"),
-    session_id: r.str("session_id"),
-    fidelity: parseEventFidelity(r.o.fidelity, "AgentLedgerSyncSummary.fidelity"),
-    received: r.num("received"),
-    inserted: r.num("inserted"),
-    deduplicated: r.num("deduplicated"),
-    latest_key: r.optStr("latest_key"),
-    latest_event_id: r.optNum("latest_event_id"),
-  };
-}
+const parseQueueDrainSchema = S.obj({
+  drained: "b",
+  reason: "s?",
+  item: S.opt(parseAgentQueueItem),
+  delivery: S.opt((v) => parseTuiActionOutcome(v)),
+});
+export const parseAgentQueueDrainOutcome = (raw: unknown) =>
+  parseQueueDrainSchema(raw, "AgentQueueDrainOutcome");

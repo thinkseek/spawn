@@ -3,7 +3,7 @@ import { readApi } from "./api";
 import { compactCount } from "./format.ts";
 import { tr, type Locale } from "./i18n.ts";
 import { formatCost, formatDecimal, modelCostText, modelCostTitle } from "./scorecardFormat.ts";
-import { normalizeSystemFriction, type SystemFriction } from "./systemFriction.ts";
+import { normalizeSystemFriction } from "./systemFriction.ts";
 import { tokenReachOf } from "./tokenReach.ts";
 import {
   readObject as object,
@@ -11,6 +11,7 @@ import {
   readText as text,
   readNumber as number,
   readOptionalNumber as optionalNumber,
+  readNumRecord,
   type JsonObject,
 } from "./wire.ts";
 
@@ -34,91 +35,6 @@ export type TrendTone = "good" | "bad" | "flat";
 export const WINDOW_PRESETS = ["24h", "7d", "30d", "90d"] as const;
 export type WindowPreset = (typeof WINDOW_PRESETS)[number];
 
-export interface DimensionBase {
-  value: number | null;
-  n: number;
-  enough: boolean;
-  better: Better;
-  previous: number | null;
-  trend: Trend | null;
-}
-export interface Throughput extends DimensionBase {
-  landed: number;
-  open_hours: number;
-}
-export interface LeadTime extends DimensionBase {
-  p90: number | null;
-}
-export interface ReportToLive extends DimensionBase {
-  p90: number | null;
-  not_live: number;
-}
-export interface FirstPass extends DimensionBase {
-  first_pass: number;
-}
-export interface Rework extends DimensionBase {
-  send_backs: number;
-  by_verdict: Record<string, number>;
-}
-export interface Autonomy extends DimensionBase {
-  interventions: number;
-  by_kind: Record<string, number>;
-}
-export interface Reliability extends DimensionBase {
-  events: number;
-  by_kind: Record<string, number>;
-}
-export interface ModelCost {
-  tokens: number;
-  per_landed: number | null;
-}
-export interface Cost extends DimensionBase {
-  tokens: number;
-  by_model: Record<string, ModelCost>;
-  gate_ms: number;
-  gate_ms_per_landed: number | null;
-}
-export interface GateTime extends DimensionBase {
-  runs: number;
-  task_runs: number;
-  owner_runs: number;
-  total_ms: number;
-  undecided_ms: number;
-  undecided_runs: number;
-}
-export interface Dimensions {
-  throughput: Throughput;
-  lead_time: LeadTime;
-  report_to_live: ReportToLive;
-  first_pass: FirstPass;
-  rework: Rework;
-  autonomy: Autonomy;
-  reliability: Reliability;
-  cost: Cost;
-  gate_time: GateTime;
-}
-export interface ScorecardDay {
-  day: string;
-  dimensions: Dimensions;
-}
-export interface ScorecardScope {
-  scope: "fleet" | "mission";
-  mission: number | null;
-  dimensions: Dimensions;
-  systemFriction: SystemFriction;
-  days: ScorecardDay[];
-}
-export interface Scorecard {
-  since_ms: number | null;
-  until_ms: number | null;
-  previous_since_ms: number | null;
-  min_n: number;
-  settling: boolean;
-  tokens_short: "window" | "previous" | null;
-  tokens_from_ms: number | null;
-  owner_runs_from_ms: number | null | undefined;
-  scopes: ScorecardScope[];
-}
 export interface ScorecardQuery {
   mission?: number | string | null;
   since?: string | null;
@@ -152,12 +68,6 @@ export interface PartGroup {
   parts: Part[];
 }
 
-function counts(value: unknown): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const [k, c] of Object.entries(object(value))) out[k] = number(c);
-  return out;
-}
-
 const DEFAULT_BETTER: Record<DimensionKey, Better> = {
   throughput: "higher",
   lead_time: "lower",
@@ -170,20 +80,28 @@ const DEFAULT_BETTER: Record<DimensionKey, Better> = {
   gate_time: "lower",
 };
 
-function normalizeBase(raw: JsonObject, key: DimensionKey): DimensionBase {
+function normalizeBase(raw: JsonObject, key: DimensionKey) {
   const enough = raw.enough === true;
-  const trend = raw.trend;
+  const trend: Trend | null =
+    raw.trend === "better" || raw.trend === "worse" || raw.trend === "same" ? raw.trend : null;
+  const better: Better =
+    raw.better === "higher" || raw.better === "lower" ? raw.better : DEFAULT_BETTER[key];
   return {
     value: enough ? optionalNumber(raw.value) : null,
     n: number(raw.n),
     enough,
-    better: raw.better === "higher" || raw.better === "lower" ? raw.better : DEFAULT_BETTER[key],
+    better,
     previous: optionalNumber(raw.previous),
-    trend: trend === "better" || trend === "worse" || trend === "same" ? trend : null,
+    trend,
   };
 }
 
-export function normalizeDimensions(value: unknown): Dimensions {
+export interface ModelCost {
+  tokens: number;
+  per_landed: number | null;
+}
+
+export function normalizeDimensions(value: unknown) {
   const raw = object(value);
   const part = (k: DimensionKey) => object(raw[k]);
   const base = (k: DimensionKey) => normalizeBase(part(k), k);
@@ -207,11 +125,7 @@ export function normalizeDimensions(value: unknown): Dimensions {
   }
 
   return {
-    throughput: {
-      ...base("throughput"),
-      landed: number(tp.landed),
-      open_hours: number(tp.open_hours),
-    },
+    throughput: { ...base("throughput"), landed: number(tp.landed), open_hours: number(tp.open_hours) },
     lead_time: { ...base("lead_time"), p90: perLanding("lead_time", lt.p90) },
     report_to_live: {
       ...base("report_to_live"),
@@ -222,17 +136,17 @@ export function normalizeDimensions(value: unknown): Dimensions {
     rework: {
       ...base("rework"),
       send_backs: number(rw.send_backs),
-      by_verdict: counts(rw.by_verdict),
+      by_verdict: readNumRecord(rw.by_verdict),
     },
     autonomy: {
       ...base("autonomy"),
       interventions: number(au.interventions),
-      by_kind: counts(au.by_kind),
+      by_kind: readNumRecord(au.by_kind),
     },
     reliability: {
       ...base("reliability"),
       events: number(rel.events),
-      by_kind: counts(rel.by_kind),
+      by_kind: readNumRecord(rel.by_kind),
     },
     cost: {
       ...base("cost"),
@@ -253,7 +167,7 @@ export function normalizeDimensions(value: unknown): Dimensions {
   };
 }
 
-export function normalizeScorecard(value: unknown): Scorecard {
+export function normalizeScorecard(value: unknown) {
   const raw = object(value);
   return {
     since_ms: optionalNumber(raw.since_ms),
@@ -266,8 +180,9 @@ export function normalizeScorecard(value: unknown): Scorecard {
       "owner_runs_from_ms" in raw ? optionalNumber(raw.owner_runs_from_ms) : undefined,
     scopes: list(raw.scopes).map((entry) => {
       const s = object(entry);
+      const scope: "fleet" | "mission" = s.scope === "mission" ? "mission" : "fleet";
       return {
-        scope: s.scope === "mission" ? "mission" : "fleet",
+        scope,
         mission: optionalNumber(s.mission),
         dimensions: normalizeDimensions(s.dimensions),
         systemFriction: normalizeSystemFriction(s.system_friction),
@@ -279,6 +194,13 @@ export function normalizeScorecard(value: unknown): Scorecard {
     }),
   };
 }
+
+export type DimensionBase = ReturnType<typeof normalizeBase>;
+export type Dimensions = ReturnType<typeof normalizeDimensions>;
+export type GateTime = Dimensions["gate_time"];
+export type Scorecard = ReturnType<typeof normalizeScorecard>;
+export type ScorecardScope = Scorecard["scopes"][number];
+export type ScorecardDay = ScorecardScope["days"][number];
 
 export function scorecardQuery(query: ScorecardQuery): string {
   const parts: string[] = [];
@@ -294,43 +216,21 @@ export function scorecardQuery(query: ScorecardQuery): string {
 export const fetchScorecard = (query: ScorecardQuery, signal: AbortSignal): Promise<Scorecard> =>
   readApi(`/api/scorecard${scorecardQuery(query)}`, signal, normalizeScorecard);
 
+const dim = (lzh: string, len: string, uzh: string, uen: string): DimensionInfo => ({
+  label: { zh: lzh, en: len },
+  unit: { zh: uzh, en: uen },
+});
+
 export const DIMENSION_INFO: Record<DimensionKey, DimensionInfo> = {
-  throughput: {
-    label: { zh: "吞吐", en: "Throughput" },
-    unit: { zh: "每开放小时落地数", en: "landings per open hour" },
-  },
-  lead_time: {
-    label: { zh: "交付周期", en: "Lead time" },
-    unit: { zh: "每次落地", en: "per landing" },
-  },
-  report_to_live: {
-    label: { zh: "报告到上线", en: "Report to live" },
-    unit: { zh: "每次落地", en: "per landing" },
-  },
-  first_pass: {
-    label: { zh: "一次通过率", en: "First pass" },
-    unit: { zh: "落地中一次通过", en: "of landings, first pass" },
-  },
-  rework: {
-    label: { zh: "返工", en: "Rework" },
-    unit: { zh: "每次落地退回次数", en: "send-backs per landing" },
-  },
-  autonomy: {
-    label: { zh: "自治度", en: "Autonomy" },
-    unit: { zh: "每次落地人工干预", en: "interventions per landing" },
-  },
-  reliability: {
-    label: { zh: "可靠性", en: "Reliability" },
-    unit: { zh: "每次落地故障事件", en: "events per landing" },
-  },
-  cost: {
-    label: { zh: "成本", en: "Cost" },
-    unit: { zh: "每次落地 token", en: "tokens per landing" },
-  },
-  gate_time: {
-    label: { zh: "门禁耗时", en: "Gate time" },
-    unit: { zh: "每次门禁运行", en: "per gate run" },
-  },
+  throughput: dim("吞吐", "Throughput", "每开放小时落地数", "landings per open hour"),
+  lead_time: dim("交付周期", "Lead time", "每次落地", "per landing"),
+  report_to_live: dim("报告到上线", "Report to live", "每次落地", "per landing"),
+  first_pass: dim("一次通过率", "First pass", "落地中一次通过", "of landings, first pass"),
+  rework: dim("返工", "Rework", "每次落地退回次数", "send-backs per landing"),
+  autonomy: dim("自治度", "Autonomy", "每次落地人工干预", "interventions per landing"),
+  reliability: dim("可靠性", "Reliability", "每次落地故障事件", "events per landing"),
+  cost: dim("成本", "Cost", "每次落地 token", "tokens per landing"),
+  gate_time: dim("门禁耗时", "Gate time", "每次门禁运行", "per gate run"),
 };
 
 export const say = (locale: Locale, words: Words): string => tr(locale, words.zh, words.en);
@@ -366,22 +266,12 @@ export const msTitle = (ms: number | null): string =>
 
 export function formatValue(key: DimensionKey, value: number | null): string {
   if (value === null || !Number.isFinite(value)) return "—";
-  switch (key) {
-    case "lead_time":
-    case "report_to_live":
-    case "gate_time":
-      return formatSpan(value);
-    case "first_pass":
-      return `${formatDecimal(value * 100, 1)}%`;
-    case "throughput":
-      return `${formatDecimal(value, 3)}/h`;
-    case "cost":
-      return formatCost(value);
-    case "rework":
-    case "autonomy":
-    case "reliability":
-      return formatDecimal(value, 3);
-  }
+  if (key === "lead_time" || key === "report_to_live" || key === "gate_time")
+    return formatSpan(value);
+  if (key === "first_pass") return `${formatDecimal(value * 100, 1)}%`;
+  if (key === "throughput") return `${formatDecimal(value, 3)}/h`;
+  if (key === "cost") return formatCost(value);
+  return formatDecimal(value, 3);
 }
 
 export function rawTitle(key: DimensionKey, value: number | null): string {
@@ -446,152 +336,114 @@ const countParts = (map: Record<string, number>): Part[] =>
     value: formatDecimal(count, 3),
     title: k,
   }));
+const grp = (parts: Part[], title: string | null = null): PartGroup => ({ title, parts });
+const dec = (n: number) => formatDecimal(n, 0);
 
 export function dimensionParts(key: DimensionKey, dimensions: Dimensions): PartGroup[] {
   switch (key) {
     case "throughput": {
       const d = dimensions.throughput;
       return [
-        {
-          title: null,
-          parts: [
-            { label: "landed", value: formatDecimal(d.landed, 0) },
-            {
-              label: "open hours",
-              value: d.open_hours.toLocaleString("en-US", {
-                minimumFractionDigits: 1,
-                maximumFractionDigits: 1,
-              }),
-              title: String(d.open_hours),
-            },
-          ],
-        },
+        grp([
+          { label: "landed", value: dec(d.landed) },
+          {
+            label: "open hours",
+            value: d.open_hours.toLocaleString("en-US", {
+              minimumFractionDigits: 1,
+              maximumFractionDigits: 1,
+            }),
+            title: String(d.open_hours),
+          },
+        ]),
       ];
     }
     case "lead_time":
       return [
-        {
-          title: null,
-          parts: [
-            {
-              label: "p90",
-              value: formatSpan(dimensions.lead_time.p90),
-              title: msTitle(dimensions.lead_time.p90),
-            },
-          ],
-        },
+        grp([
+          {
+            label: "p90",
+            value: formatSpan(dimensions.lead_time.p90),
+            title: msTitle(dimensions.lead_time.p90),
+          },
+        ]),
       ];
     case "report_to_live": {
       const d = dimensions.report_to_live;
       return [
-        {
-          title: null,
-          parts: [
-            { label: "p90", value: formatSpan(d.p90), title: msTitle(d.p90) },
-            {
-              label: "not live yet",
-              value: formatDecimal(d.not_live, 0),
-              title: "Landings with no deploy since: left out of the figures",
-            },
-          ],
-        },
+        grp([
+          { label: "p90", value: formatSpan(d.p90), title: msTitle(d.p90) },
+          {
+            label: "not live yet",
+            value: dec(d.not_live),
+            title: "Landings with no deploy since: left out of the figures",
+          },
+        ]),
       ];
     }
     case "first_pass": {
       const d = dimensions.first_pass;
-      return [
-        {
-          title: null,
-          parts: [
-            {
-              label: "first pass",
-              value: `${formatDecimal(d.first_pass, 0)} of ${formatDecimal(d.n, 0)}`,
-            },
-          ],
-        },
-      ];
+      return [grp([{ label: "first pass", value: `${dec(d.first_pass)} of ${dec(d.n)}` }])];
     }
     case "rework":
       return [
-        {
-          title: null,
-          parts: [{ label: "send-backs", value: formatDecimal(dimensions.rework.send_backs, 0) }],
-        },
-        { title: "by verdict", parts: countParts(dimensions.rework.by_verdict) },
+        grp([{ label: "send-backs", value: dec(dimensions.rework.send_backs) }]),
+        grp(countParts(dimensions.rework.by_verdict), "by verdict"),
       ];
     case "autonomy":
       return [
-        {
-          title: null,
-          parts: [
-            { label: "interventions", value: formatDecimal(dimensions.autonomy.interventions, 0) },
-          ],
-        },
-        { title: "by kind", parts: countParts(dimensions.autonomy.by_kind) },
+        grp([{ label: "interventions", value: dec(dimensions.autonomy.interventions) }]),
+        grp(countParts(dimensions.autonomy.by_kind), "by kind"),
       ];
     case "reliability":
       return [
-        {
-          title: null,
-          parts: [{ label: "events", value: formatDecimal(dimensions.reliability.events, 0) }],
-        },
-        { title: "by kind", parts: countParts(dimensions.reliability.by_kind) },
+        grp([{ label: "events", value: dec(dimensions.reliability.events) }]),
+        grp(countParts(dimensions.reliability.by_kind), "by kind"),
       ];
     case "cost": {
       const d = dimensions.cost;
       return [
-        {
-          title: null,
-          parts: [
-            {
-              label: "tokens",
-              value: compactCount(d.tokens),
-              title: `${formatDecimal(d.tokens, 0)} tokens`,
-            },
-            { label: "gate time", value: formatSpan(d.gate_ms), title: msTitle(d.gate_ms) },
-            {
-              label: "gate time per landing",
-              value: formatSpan(d.gate_ms_per_landed),
-              title: msTitle(d.gate_ms_per_landed),
-            },
-          ],
-        },
-        {
-          title: "by model",
-          parts: Object.entries(d.by_model).map(([model, e]) => ({
+        grp([
+          { label: "tokens", value: compactCount(d.tokens), title: `${dec(d.tokens)} tokens` },
+          { label: "gate time", value: formatSpan(d.gate_ms), title: msTitle(d.gate_ms) },
+          {
+            label: "gate time per landing",
+            value: formatSpan(d.gate_ms_per_landed),
+            title: msTitle(d.gate_ms_per_landed),
+          },
+        ]),
+        grp(
+          Object.entries(d.by_model).map(([model, e]) => ({
             label: model,
             value: modelCostText(e.tokens, e.per_landed),
             title: modelCostTitle(model, e.tokens, e.per_landed),
           })),
-        },
+          "by model",
+        ),
       ];
     }
     case "gate_time": {
       const d = dimensions.gate_time;
       return [
-        {
-          title: null,
-          parts: [
-            { label: "runs", value: formatDecimal(d.runs, 0), title: gateRunsText(d) },
-            { label: "the owner's", value: formatDecimal(d.owner_runs, 0) },
-            { label: "tasks'", value: formatDecimal(d.task_runs, 0) },
-            {
-              label: "decided nothing",
-              value: `${formatSpan(d.undecided_ms)} · ${formatDecimal(d.undecided_runs, 0)} ${d.undecided_runs === 1 ? "run" : "runs"}`,
-              title: `${msTitle(d.undecided_ms)} of ${msTitle(d.total_ms)}: aborted, no_room, host_fault or stale`,
-            },
-          ],
-        },
+        grp([
+          { label: "runs", value: dec(d.runs), title: gateRunsText(d) },
+          { label: "the owner's", value: dec(d.owner_runs) },
+          { label: "tasks'", value: dec(d.task_runs) },
+          {
+            label: "decided nothing",
+            value: `${formatSpan(d.undecided_ms)} · ${dec(d.undecided_runs)} ${d.undecided_runs === 1 ? "run" : "runs"}`,
+            title: `${msTitle(d.undecided_ms)} of ${msTitle(d.total_ms)}: aborted, no_room, host_fault or stale`,
+          },
+        ]),
       ];
     }
   }
 }
 
 export function gateRunsText(d: Pick<GateTime, "runs" | "owner_runs">): string {
-  const runs = `${formatDecimal(d.runs, 0)} gate ${d.runs === 1 ? "run" : "runs"}`;
+  const runs = `${dec(d.runs)} gate ${d.runs === 1 ? "run" : "runs"}`;
   if (d.owner_runs <= 0) return `${runs}, none the owner's`;
   if (d.runs === 1 && d.owner_runs === 1) return `${runs}, the owner's`;
-  return `${runs}, ${formatDecimal(d.owner_runs, 0)} of them the owner's`;
+  return `${runs}, ${dec(d.owner_runs)} of them the owner's`;
 }
 
 export const scopeLabel = (

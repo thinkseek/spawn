@@ -12,15 +12,8 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { postApprovalAct, postResume } from "../../api";
-import {
-  actVerdict,
-  kindText,
-  probeWritable,
-  textActBody,
-  type ApprovalKind,
-} from "../../approvals";
+import { actVerdict, kindText, probeWritable, textActBody, type ApprovalKind } from "../../approvals";
 import { chainFromAlertAction } from "../../causalTrace.ts";
-import { useDelayedStatus } from "../../delayedStatus";
 import {
   actionDestination,
   subjectWords,
@@ -28,38 +21,35 @@ import {
   type HomeActionItem,
   type HomeAgentSummary,
 } from "../../homeModel";
+import { useDelayedStatus, useLatestRef, useToggleSet } from "../../hooks/useCommon";
 import { newKey } from "../../input";
-import { requestReplyFocus } from "../../replyFocus";
+import { requestReplyFocus } from "../../home";
 import { useShiftGuard } from "../../shiftGuard";
 import { PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
 import { HomeCard } from "../aui/HomeCard";
 import { Button } from "../aui/kit";
 import { CausalStatusBadge } from "../causal/CausalChain";
 import { CopyCommand, ResumeButton } from "../missions/MissionActions";
-import { FOCUS_RING, cx, sinceText, tr, useLocale, useNow } from "../ui";
+import { BTN_PRIMARY, BTN_SUBTLE, FOCUS_RING, LINK_MUTED, cx, sinceText, useLocale, useNow } from "../ui";
 import { TriageFolds, TriageRowActions, UndoToast, useAttentionTriage } from "./AttentionTriage";
 import { TriageArmBar, TriageKeyHint, TriagePreview, useTriage } from "./TriagePanel";
 
 type Probe = { state: "checking" } | { state: "yes" } | { state: "no"; reason: string };
-type Outcome =
-  | { state: "sending" }
-  | { state: "done"; text: string }
-  | { state: "failed"; error: string };
+type Outcome = { state: "sending" } | { state: "done"; text: string } | { state: "failed"; error: string };
 
 const HIDE_MS = 12_000;
-const APPROVAL_KINDS: readonly ApprovalKind[] = [
+const APPROVAL_KINDS = new Set<string>([
   "choice",
   "permission",
   "yes_no",
   "confirm",
   "attention",
   "mission_halted",
-];
+]);
 
 function useProbes(targets: readonly string[]): Map<string, Probe> {
   const [probes, setProbes] = useState<Map<string, Probe>>(() => new Map());
-  const probesRef = useRef(probes);
-  probesRef.current = probes;
+  const probesRef = useLatestRef(probes);
   const targetKey = useMemo(() => [...new Set(targets)].sort().join("\n"), [targets]);
   const asked = useRef(new Set<string>());
   const answered = useRef(new Set<string>());
@@ -67,112 +57,92 @@ function useProbes(targets: readonly string[]): Map<string, Probe> {
     const list = targetKey === "" ? [] : targetKey.split("\n");
     const controller = new AbortController();
     const timers: number[] = [];
-    const ask = async (t: string) => {
-      setProbes((m) => new Map(m).set(t, { state: "checking" }));
+    const ask = async (tgt: string) => {
+      setProbes((m) => new Map(m).set(tgt, { state: "checking" }));
       try {
-        const mission = /^mission:(\d+)$/.exec(t);
+        const mission = /^mission:(\d+)$/.exec(tgt);
         const ans = mission
           ? await postResume(Number(mission[1]), { probe: true }, controller.signal)
-          : await postApprovalAct(t, { probe: true }, controller.signal);
+          : await postApprovalAct(tgt, { probe: true }, controller.signal);
         const verdict = probeWritable(ans.status, ans.body);
-        answered.current.add(t);
+        answered.current.add(tgt);
         setProbes((m) =>
-          new Map(m).set(
-            t,
-            verdict.writable ? { state: "yes" } : { state: "no", reason: verdict.reason ?? "" },
-          ),
+          new Map(m).set(tgt, verdict.writable ? { state: "yes" } : { state: "no", reason: verdict.reason ?? "" }),
         );
-        if (!verdict.writable) timers.push(window.setTimeout(() => void ask(t), 30_000));
+        if (!verdict.writable) timers.push(window.setTimeout(() => void ask(tgt), 30_000));
       } catch {
         // aborted
       }
     };
-    for (const t of list) {
-      if (asked.current.has(t)) continue;
-      asked.current.add(t);
-      void ask(t);
+    for (const tgt of list) {
+      if (asked.current.has(tgt)) continue;
+      asked.current.add(tgt);
+      void ask(tgt);
     }
     return () => {
       controller.abort();
       for (const id of timers) window.clearTimeout(id);
-      for (const t of list) {
-        if (!answered.current.has(t) || probesRef.current.get(t)?.state !== "yes") {
-          asked.current.delete(t);
-          answered.current.delete(t);
+      for (const tgt of list) {
+        if (!answered.current.has(tgt) || probesRef.current.get(tgt)?.state !== "yes") {
+          asked.current.delete(tgt);
+          answered.current.delete(tgt);
         }
       }
     };
-  }, [targetKey]);
+  }, [targetKey, probesRef]);
   return probes;
 }
 
-function Detail({ detail, full }: { detail: string | null; full: string | null }) {
-  const { locale } = useLocale();
+function Detail(p: { detail: string | null; full: string | null }) {
+  const { t } = useLocale();
   const [open, setOpen] = useState(false);
-  if (!detail) return null;
+  if (!p.detail) return null;
   return (
-    <p
-      className={cx(
-        "mt-1 text-caption text-muted-foreground",
-        !open && "flex min-w-0 items-baseline",
-      )}
-    >
-      <span className={cx(!open && "min-w-0 truncate")}>{open && full ? full : detail}</span>
-      {full && (
+    <p className={cx("mt-1 text-caption text-muted-foreground", !open && "flex min-w-0 items-baseline")}>
+      <span className={cx(!open && "min-w-0 truncate")}>{open && p.full ? p.full : p.detail}</span>
+      {p.full && (
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
           aria-expanded={open}
-          className={cx(
-            "ml-1.5 shrink-0 rounded-chip text-faint-foreground hover:text-foreground hover:underline",
-            FOCUS_RING,
-          )}
+          className={cx("ml-1.5 shrink-0", LINK_MUTED, FOCUS_RING)}
         >
-          {open ? tr(locale, "收起", "less") : tr(locale, "展开", "more")}
+          {open ? t("收起", "less") : t("展开", "more")}
         </button>
       )}
     </p>
   );
 }
 
-function QuickReply({
-  to,
-  probe,
-  busy,
-  onSend,
-}: {
+function QuickReply(p: {
   to: string | null;
   probe: Probe;
   busy: boolean;
   onSend: (text: string) => Promise<boolean>;
 }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   const [text, setText] = useState("");
-  const checking = useDelayedStatus("probe", probe.state === "checking" ? probe : null);
-  if (probe.state === "checking" && checking === null) return null;
+  const checking = useDelayedStatus("probe", p.probe.state === "checking" ? p.probe : null);
+  if (p.probe.state === "checking" && checking === null) return null;
   if (checking !== null) {
     return (
       <p className="text-caption text-faint-foreground">
-        {tr(locale, "正在确认这里能否回复它…", "Checking whether it can be answered from here…")}
+        {t("正在确认这里能否回复它…", "Checking whether it can be answered from here…")}
       </p>
     );
   }
-  if (probe.state === "no") {
+  if (p.probe.state === "no") {
     return (
       <p className="text-caption text-muted-foreground">
-        {probe.reason
-          ? tr(
-              locale,
-              `这里不能回复它：${probe.reason}`,
-              `It cannot be answered from here: ${probe.reason}`,
-            )
-          : tr(locale, "这里不能回复它", "It cannot be answered from here")}
+        {p.probe.reason
+          ? t(`这里不能回复它：${p.probe.reason}`, `It cannot be answered from here: ${p.probe.reason}`)
+          : t("这里不能回复它", "It cannot be answered from here")}
       </p>
     );
   }
   const send = async () => {
-    if (text.trim() === "" || busy) return;
-    if (await onSend(text)) setText("");
+    if (text.trim() === "" || p.busy) return;
+    if (await p.onSend(text)) setText("");
   };
   return (
     <form
@@ -187,33 +157,29 @@ function QuickReply({
         type="text"
         value={text}
         onChange={(e) => setText(e.target.value)}
-        disabled={busy}
-        aria-label={tr(locale, `回复 ${to ?? ""}`, `Reply to ${to ?? ""}`)}
-        placeholder={tr(locale, "在这里直接回复它…", "Reply to it here…")}
+        disabled={p.busy}
+        aria-label={t(`回复 ${p.to ?? ""}`, `Reply to ${p.to ?? ""}`)}
+        placeholder={t("在这里直接回复它…", "Reply to it here…")}
         className={cx(
-          "h-8 min-w-0 flex-1 rounded-control bg-surface px-2.5 text-caption text-foreground shadow-hairline placeholder:text-faint-foreground disabled:opacity-60 pointer-coarse:h-10",
+          "h-8 min-w-0 flex-1 rounded-control bg-surface px-2.5 text-caption text-foreground",
+          "shadow-hairline placeholder:text-faint-foreground disabled:opacity-60 pointer-coarse:h-10",
           FOCUS_RING,
         )}
       />
       <button
         type="submit"
-        disabled={busy || text.trim() === ""}
-        className={cx(
-          "inline-flex h-8 shrink-0 items-center gap-1 rounded-control bg-primary px-2.5 " +
-            "text-caption font-semibold text-primary-foreground shadow-btn transition-opacity " +
-            "hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:h-10",
-          FOCUS_RING,
-        )}
+        disabled={p.busy || text.trim() === ""}
+        className={cx(BTN_PRIMARY, "h-8 gap-1 px-2.5 pointer-coarse:h-10", FOCUS_RING)}
       >
         <SendHorizontal size={12} aria-hidden="true" />
-        {tr(locale, "发送", "Send")}
+        {t("发送", "Send")}
       </button>
     </form>
   );
 }
 
 function OutcomeLine({ outcome }: { outcome: Outcome | undefined }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   if (!outcome) return null;
   return (
     <p
@@ -224,44 +190,33 @@ function OutcomeLine({ outcome }: { outcome: Outcome | undefined }) {
       )}
     >
       {outcome.state === "sending" ? (
-        <PixelGridLoader tone="accent" size="xs" />
+        <>
+          <PixelGridLoader tone="accent" size="xs" />
+          <ShimmerLabel>{t("发送中…", "Sending…")}</ShimmerLabel>
+        </>
       ) : outcome.state === "done" ? (
-        <CircleCheck size={12} className="text-success" />
+        <>
+          <CircleCheck size={12} className="text-success" />
+          {outcome.text}
+        </>
       ) : (
-        <CircleAlert size={12} />
-      )}
-      {outcome.state === "sending" ? (
-        <ShimmerLabel>{tr(locale, "发送中…", "Sending…")}</ShimmerLabel>
-      ) : outcome.state === "done" ? (
-        outcome.text
-      ) : (
-        outcome.error
+        <>
+          <CircleAlert size={12} />
+          {outcome.error}
+        </>
       )}
     </p>
   );
 }
 
-function target(item: HomeActionItem): string | null {
-  switch (item.capability.kind) {
-    case "choices":
-    case "inline_text":
-      return item.capability.session_id;
-    case "resume_mission":
-      return `mission:${item.capability.mission}`;
-    case "read_only":
-    case "info_only":
-      return null;
-  }
-}
+const target = (item: HomeActionItem): string | null =>
+  item.capability.kind === "choices" || item.capability.kind === "inline_text"
+    ? item.capability.session_id
+    : item.capability.kind === "resume_mission"
+      ? `mission:${item.capability.mission}`
+      : null;
 
-export function ActionRequired({
-  items,
-  agents = [],
-  actCount,
-  error,
-  readOnly = false,
-  onOpenAgent,
-}: {
+export function ActionRequired(p: {
   items: readonly HomeActionItem[];
   agents?: readonly HomeAgentSummary[];
   actCount: number;
@@ -269,32 +224,26 @@ export function ActionRequired({
   readOnly?: boolean;
   onOpenAgent: (session: string) => void;
 }) {
-  const { locale } = useLocale();
+  const { items, agents = [], actCount, error, readOnly = false, onOpenAgent } = p;
+  const { locale, t } = useLocale();
   const now = useNow(60_000);
   const [answered, setAnswered] = useState<Map<string, number>>(() => new Map());
   const [clock, setClock] = useState(() => Date.now());
   const [outcomes, setOutcomes] = useState<Map<string, Outcome>>(() => new Map());
   const [knowOpen, setKnowOpen] = useState(false);
-  const [knowExpanded, setKnowExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [knowExpanded, toggleKnowExpanded] = useToggleSet();
   const keys = useRef(new Map<string, string>());
   const attention = useAttentionTriage(items, agents);
   const queue = attention.sections.active;
-  const shown = useMemo(
-    () =>
-      queue.filter((i) => {
-        const at = answered.get(i.key);
-        return at === undefined || clock - at >= HIDE_MS;
-      }),
-    [queue, answered, clock],
-  );
-  const sent = useMemo(
-    () =>
-      queue.filter((i) => {
-        const at = answered.get(i.key);
-        return at !== undefined && clock - at < HIDE_MS;
-      }),
-    [queue, answered, clock],
-  );
+  const [shown, sent] = useMemo(() => {
+    const visible: HomeActionItem[] = [];
+    const recent: HomeActionItem[] = [];
+    for (const i of queue) {
+      const at = answered.get(i.key);
+      (at !== undefined && clock - at < HIDE_MS ? recent : visible).push(i);
+    }
+    return [visible, recent] as const;
+  }, [queue, answered, clock]);
 
   useEffect(() => {
     if (answered.size === 0) return;
@@ -305,10 +254,7 @@ export function ActionRequired({
   }, [answered, clock]);
 
   const targets = useMemo(
-    () =>
-      shown.flatMap((i) =>
-        i.tone === "act" ? [target(i)].filter((t): t is string => t !== null) : [],
-      ),
+    () => shown.flatMap((i) => (i.tone === "act" ? [target(i)].filter((x): x is string => x !== null) : [])),
     [shown],
   );
   const probes = useProbes(targets);
@@ -332,30 +278,25 @@ export function ActionRequired({
     working.length + snoozed.length + settled.length === 0 &&
     !attention.token &&
     !attention.error
-  )
+  ) {
     return null;
+  }
 
-  const setOutcome = (key: string, outcome: Outcome) =>
-    setOutcomes((m) => new Map(m).set(key, outcome));
-  const done = (key: string, text: string) => {
-    setOutcome(key, { state: "done", text });
-    const at = Date.now();
-    setAnswered((m) => new Map(m).set(key, at));
-    setClock(at);
+  const setOutcome = (key: string, outcome: Outcome) => setOutcomes((m) => new Map(m).set(key, outcome));
+  const keyFor = (slot: string) => {
+    const existing = keys.current.get(slot);
+    if (existing) return existing;
+    const fresh = newKey();
+    keys.current.set(slot, fresh);
+    return fresh;
   };
-
   const toggleRow = (item: HomeActionItem, actIndex?: number) => {
     if (actIndex !== undefined) {
       triage.setActive(actIndex);
       triage.toggle(item.key);
-      return;
+    } else {
+      toggleKnowExpanded(item.key);
     }
-    setKnowExpanded((cur) => {
-      const next = new Set(cur);
-      if (next.has(item.key)) next.delete(item.key);
-      else next.add(item.key);
-      return next;
-    });
   };
 
   const sendAct = async (
@@ -375,75 +316,54 @@ export function ActionRequired({
     const verdict = actVerdict(res.status, res.body);
     if (verdict.ok) {
       keys.current.delete(slot);
-      done(itemKey, okText);
+      setOutcome(itemKey, { state: "done", text: okText });
+      const at = Date.now();
+      setAnswered((m) => new Map(m).set(itemKey, at));
+      setClock(at);
       return true;
     }
     if (!verdict.retry) keys.current.delete(slot);
-    setOutcome(itemKey, {
-      state: "failed",
-      error: verdict.stale && staleMsg ? staleMsg : verdict.error,
-    });
+    setOutcome(itemKey, { state: "failed", error: verdict.stale && staleMsg ? staleMsg : verdict.error });
     return false;
   };
 
-  const answer = async (
-    item: HomeActionItem,
-    sessionId: string,
-    approvalId: string,
-    choice: ChoiceOption,
-  ) => {
+  const answer = async (item: HomeActionItem, sessionId: string, approvalId: string, choice: ChoiceOption) => {
     const words = subjectWords(item, locale, now);
-    if (choice.danger && !window.confirm(`${choice.label}?\n\n${words.detail ?? words.title}`))
-      return;
+    if (choice.danger && !window.confirm(`${choice.label}?\n\n${words.detail ?? words.title}`)) return;
     if (choice.action === "keys" && choice.keys.length === 0) return;
     const slot = `${item.key}\n${choice.id}`;
-    const key = keys.current.get(slot) ?? newKey();
-    keys.current.set(slot, key);
-    const body: Record<string, unknown> = {
-      action: choice.action,
-      approval_id: approvalId,
-      choice_id: choice.id,
-      key,
-    };
-    if (choice.action === "keys") body.keys = choice.keys;
     await sendAct(
       item.key,
       sessionId,
       slot,
-      body,
-      tr(locale, `已发送：${choice.label}`, `Sent: ${choice.label}`),
-      tr(locale, "提示已变化，列表会自动刷新", "The prompt changed; the list will refresh"),
+      {
+        action: choice.action,
+        approval_id: approvalId,
+        choice_id: choice.id,
+        key: keyFor(slot),
+        ...(choice.action === "keys" ? { keys: choice.keys } : {}),
+      },
+      t(`已发送：${choice.label}`, `Sent: ${choice.label}`),
+      t("提示已变化，列表会自动刷新", "The prompt changed; the list will refresh"),
     );
   };
 
   const reply = async (itemKey: string, session: string, text: string): Promise<boolean> => {
     const slot = `${itemKey}\ntext\n${text}`;
-    const key = keys.current.get(slot) ?? newKey();
-    keys.current.set(slot, key);
-    const body = textActBody(session, text, key);
-    if (!body) return false;
-    return sendAct(
-      itemKey,
-      session,
-      slot,
-      body,
-      tr(locale, "已发送，等待 Agent 读到", "Sent; waiting for the agent to read it"),
-    );
+    const body = textActBody(session, text, keyFor(slot));
+    return body
+      ? sendAct(itemKey, session, slot, body, t("已发送，等待 Agent 读到", "Sent; waiting for the agent to read it"))
+      : false;
   };
 
   const row = (item: HomeActionItem, actIndex?: number) => {
     const words = subjectWords(item, locale, now);
     const at = target(item);
-    const probe: Probe = at
-      ? (probes.get(at) ?? { state: "checking" })
-      : { state: "no", reason: "" };
+    const probe: Probe = at ? (probes.get(at) ?? { state: "checking" }) : { state: "no", reason: "" };
     const answeredAt = answered.get(item.key);
     const outcome: Outcome | undefined =
       answeredAt !== undefined && clock - answeredAt >= HIDE_MS
-        ? {
-            state: "done",
-            text: tr(locale, "已发送，等待 Agent 响应", "Sent, waiting for the agent"),
-          }
+        ? { state: "done", text: t("已发送，等待 Agent 响应", "Sent, waiting for the agent") }
         : outcomes.get(item.key);
     const busy = outcome?.state === "sending";
     const { capability, subject } = item;
@@ -452,24 +372,15 @@ export function ActionRequired({
     const triageExpanded = triage.state.expanded.has(item.key);
     const expanded = actIndex !== undefined ? triageExpanded : knowExpanded.has(item.key);
     const destination = actionDestination(item);
-    const triageArmedVerdict =
-      triage.state.armed?.itemKey === item.key ? triage.state.armed.verdict : null;
+    const triageArmedVerdict = triage.state.armed?.itemKey === item.key ? triage.state.armed.verdict : null;
     const alertChain = subject.kind === "alert" ? chainFromAlertAction(item) : null;
     const icon =
       capability.kind === "choices" ? (
         <ShieldQuestion size={13} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
       ) : item.tone === "act" ? (
-        <Flag
-          size={13}
-          className="mt-0.5 shrink-0 text-destructive"
-          aria-label={tr(locale, "待处理", "To act on")}
-        />
+        <Flag size={13} className="mt-0.5 shrink-0 text-destructive" aria-label={t("待处理", "To act on")} />
       ) : (
-        <Info
-          size={13}
-          className="mt-0.5 shrink-0 text-faint-foreground"
-          aria-label={tr(locale, "仅知悉", "To know")}
-        />
+        <Info size={13} className="mt-0.5 shrink-0 text-faint-foreground" aria-label={t("仅知悉", "To know")} />
       );
 
     return (
@@ -491,10 +402,8 @@ export function ActionRequired({
         {icon}
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
-            <span className="min-w-0 truncate text-label font-medium text-foreground">
-              {words.title}
-            </span>
-            {prompt && APPROVAL_KINDS.includes(prompt.approval_kind as ApprovalKind) && (
+            <span className="min-w-0 truncate text-label font-medium text-foreground">{words.title}</span>
+            {prompt && APPROVAL_KINDS.has(prompt.approval_kind) && (
               <span className="shrink-0 text-micro text-faint-foreground">
                 {kindText(prompt.approval_kind as ApprovalKind, locale)}
               </span>
@@ -502,9 +411,7 @@ export function ActionRequired({
             {alertChain && <CausalStatusBadge status={alertChain.status} className="self-center" />}
             <span className="ml-auto flex shrink-0 items-center gap-1.5">
               {item.since_ms !== null && (
-                <span className="tnum text-caption text-faint-foreground">
-                  {sinceText(item.since_ms, locale)}
-                </span>
+                <span className="tnum text-caption text-faint-foreground">{sinceText(item.since_ms, locale)}</span>
               )}
               <button
                 type="button"
@@ -515,25 +422,18 @@ export function ActionRequired({
                 aria-expanded={expanded}
                 aria-label={
                   expanded
-                    ? tr(
-                        locale,
-                        `收起 ${words.title} 的详情`,
-                        `Collapse details for ${words.title}`,
-                      )
-                    : tr(locale, `展开 ${words.title} 的详情`, `Expand details for ${words.title}`)
+                    ? t(`收起 ${words.title} 的详情`, `Collapse details for ${words.title}`)
+                    : t(`展开 ${words.title} 的详情`, `Expand details for ${words.title}`)
                 }
                 data-row-expand={item.key}
                 className={cx(
-                  "inline-flex h-6 items-center gap-0.5 rounded-chip px-1.5 text-micro font-medium text-faint-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
+                  "inline-flex h-6 items-center gap-0.5 rounded-chip px-1.5 text-micro font-medium",
+                  "text-faint-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
                   FOCUS_RING,
                 )}
               >
-                {expanded ? (
-                  <ChevronUp size={13} aria-hidden="true" />
-                ) : (
-                  <ChevronDown size={13} aria-hidden="true" />
-                )}
-                {expanded ? tr(locale, "收起", "Hide") : tr(locale, "详情", "Details")}
+                {expanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+                {expanded ? t("收起", "Hide") : t("详情", "Details")}
               </button>
             </span>
           </div>
@@ -543,10 +443,7 @@ export function ActionRequired({
               {prompt.excerpt}
             </pre>
           )}
-          <div
-            className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5"
-            onClick={(e) => e.stopPropagation()}
-          >
+          <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
             {!readOnly &&
               capability.kind === "choices" &&
               capability.options.map((choice) => (
@@ -554,14 +451,11 @@ export function ActionRequired({
                   key={choice.id}
                   type="button"
                   disabled={probe.state !== "yes" || busy}
-                  onClick={() =>
-                    void answer(item, capability.session_id, capability.approval_id, choice)
-                  }
+                  onClick={() => void answer(item, capability.session_id, capability.approval_id, choice)}
                   className={cx(
-                    "inline-flex h-7 items-center rounded-control px-2.5 text-caption font-medium " +
-                      "transition-[color,background-color,box-shadow] focus-visible:outline-2 " +
-                      "focus-visible:outline-offset-1 focus-visible:outline-ring disabled:cursor-not-allowed " +
-                      "disabled:opacity-50",
+                    "inline-flex h-7 items-center rounded-control px-2.5 text-caption font-medium",
+                    "transition-[color,background-color,box-shadow] disabled:cursor-not-allowed disabled:opacity-50",
+                    FOCUS_RING,
                     choice.danger || choice.action === "deny"
                       ? "bg-fail-tint text-destructive shadow-hairline ring-1 ring-destructive/30 ring-inset hover:bg-surface-hover"
                       : "bg-surface text-foreground shadow-btn hover:bg-surface-hover",
@@ -575,14 +469,7 @@ export function ActionRequired({
                 to={words.title}
                 probe={
                   readOnly && probe.state === "yes"
-                    ? {
-                        state: "no",
-                        reason: tr(
-                          locale,
-                          "只读访问无法提交回复",
-                          "read-only access cannot send replies",
-                        ),
-                      }
+                    ? { state: "no", reason: t("只读访问无法提交回复", "read-only access cannot send replies") }
                     : probe
                 }
                 busy={busy}
@@ -595,56 +482,47 @@ export function ActionRequired({
                 resume={{ mission: capability.mission, halt: capability.halt }}
               />
             )}
-            {capability.kind === "read_only" && <CopyCommand command={capability.command} />}
-            {capability.kind === "inline_text" && capability.command && (
-              <CopyCommand command={capability.command} />
+            {(capability.kind === "read_only" || (capability.kind === "inline_text" && capability.command)) && (
+              <CopyCommand command={capability.command!} />
             )}
-            {item.session_id && (
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  if (capability.kind === "inline_text") requestReplyFocus(item.session_id!);
-                  onOpenAgent(item.session_id!);
-                }}
-                iconRight={<ArrowRight size={12} aria-hidden="true" />}
-              >
-                {capability.kind === "inline_text"
-                  ? tr(locale, "打开 Agent", "Open agent")
-                  : tr(locale, "查看", "Open")}
-              </Button>
-            )}
+            {(() => {
+              const targetAgent = item.session_id
+                ? {
+                    id: item.session_id,
+                    label: capability.kind === "inline_text" ? t("打开 Agent", "Open agent") : t("查看", "Open"),
+                    focus: capability.kind === "inline_text",
+                  }
+                : destination?.kind === "agent"
+                  ? { id: destination.sessionId, label: t(destination.zh, destination.en), focus: false }
+                  : null;
+              return (
+                targetAgent && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      if (targetAgent.focus) requestReplyFocus(targetAgent.id);
+                      onOpenAgent(targetAgent.id);
+                    }}
+                    iconRight={<ArrowRight size={12} aria-hidden="true" />}
+                  >
+                    {targetAgent.label}
+                  </Button>
+                )
+              );
+            })()}
             {destination?.kind === "hash" && (
               <a
                 href={destination.href}
                 data-action-destination={item.key}
-                title={locale === "zh" ? destination.zh : destination.en}
-                className={cx(
-                  "inline-flex h-7 items-center gap-1 rounded-control bg-surface px-2.5 text-caption font-medium text-foreground shadow-btn transition-colors hover:bg-surface-hover",
-                  FOCUS_RING,
-                )}
+                title={t(destination.zh, destination.en)}
+                className={cx(BTN_SUBTLE, "text-foreground shadow-btn", FOCUS_RING)}
               >
-                {locale === "zh" ? destination.zh : destination.en}
+                {t(destination.zh, destination.en)}
                 <ArrowRight size={12} aria-hidden="true" />
               </a>
             )}
-            {destination?.kind === "agent" && !item.session_id && (
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => onOpenAgent(destination.sessionId)}
-                iconRight={<ArrowRight size={12} aria-hidden="true" />}
-              >
-                {locale === "zh" ? destination.zh : destination.en}
-              </Button>
-            )}
-            {!readOnly && (
-              <TriageRowActions
-                triage={attention}
-                index={dragOrder.indexOf(item.key)}
-                itemKey={item.key}
-              />
-            )}
+            {!readOnly && <TriageRowActions triage={attention} index={dragOrder.indexOf(item.key)} itemKey={item.key} />}
             {actIndex !== undefined && (
               <button
                 type="button"
@@ -652,17 +530,14 @@ export function ActionRequired({
                 aria-expanded={triageExpanded}
                 data-triage-toggle={item.key}
                 className={cx(
-                  "inline-flex h-7 items-center gap-1 rounded-control px-2.5 text-caption font-medium " +
-                    "transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 " +
-                    "focus-visible:outline-ring",
+                  BTN_SUBTLE,
+                  FOCUS_RING,
                   triageExpanded
-                    ? "bg-info-tint text-info ring-1 ring-inset ring-info/30"
-                    : "bg-surface text-foreground shadow-btn hover:bg-surface-hover",
+                    ? "bg-info-tint text-info shadow-none ring-1 ring-inset ring-info/30"
+                    : "text-foreground shadow-btn",
                 )}
               >
-                {triageExpanded
-                  ? tr(locale, "收起因果预览", "Hide causal preview")
-                  : tr(locale, "因果 / 证据", "Causal / evidence")}
+                {triageExpanded ? t("收起因果预览", "Hide causal preview") : t("因果 / 证据", "Causal / evidence")}
               </button>
             )}
           </div>
@@ -672,7 +547,7 @@ export function ActionRequired({
           )}
           {capability.kind === "choices" && probe.state === "no" && probe.reason && (
             <p className="mt-1.5 text-caption text-muted-foreground">
-              {tr(locale, `此处只读：${probe.reason}`, `Read-only here: ${probe.reason}`)}
+              {t(`此处只读：${probe.reason}`, `Read-only here: ${probe.reason}`)}
             </p>
           )}
           <OutcomeLine outcome={outcome} />
@@ -682,8 +557,8 @@ export function ActionRequired({
   };
 
   const summary = [
-    actCount > 0 ? tr(locale, `${actCount} 项待处理`, `${actCount} to act on`) : null,
-    knows.length > 0 ? tr(locale, `${knows.length} 项仅知悉`, `${knows.length} to know`) : null,
+    actCount > 0 ? t(`${actCount} 项待处理`, `${actCount} to act on`) : null,
+    knows.length > 0 ? t(`${knows.length} 项仅知悉`, `${knows.length} to know`) : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -692,12 +567,12 @@ export function ActionRequired({
     <HomeCard
       id="action-required"
       icon={<CircleAlert size={14} className={actCount ? "text-destructive" : undefined} />}
-      title={tr(locale, "待你处理", "Action Required")}
+      title={t("待你处理", "Action Required")}
       meta={<span className="tnum text-caption text-muted-foreground">{summary}</span>}
     >
       {error && (
         <p role="status" className="mb-2 text-caption text-destructive">
-          {tr(locale, `待处理列表未更新：${error}`, `Not updated: ${error}`)}
+          {t(`待处理列表未更新：${error}`, `Not updated: ${error}`)}
         </p>
       )}
       {(acts.length > 0 || sent.length > 0) && (
@@ -727,24 +602,13 @@ export function ActionRequired({
             type="button"
             onClick={() => setKnowOpen((v) => !v)}
             aria-expanded={knowOpen}
-            className={cx(
-              "rounded-chip text-caption text-faint-foreground hover:text-foreground hover:underline",
-              FOCUS_RING,
-            )}
+            className={cx("text-caption", LINK_MUTED, FOCUS_RING)}
           >
             {knowOpen
-              ? tr(locale, "收起仅知悉项", "Hide to-know items")
-              : tr(
-                  locale,
-                  `${knows.length} 项已交给主控，仅知悉`,
-                  `${knows.length} handed to the supervisor, to know`,
-                )}
+              ? t("收起仅知悉项", "Hide to-know items")
+              : t(`${knows.length} 项已交给主控，仅知悉`, `${knows.length} handed to the supervisor, to know`)}
           </button>
-          {knowOpen && (
-            <ul className="mt-2 divide-y divide-surface-border">
-              {knows.map((item) => row(item))}
-            </ul>
-          )}
+          {knowOpen && <ul className="mt-2 divide-y divide-surface-border">{knows.map((item) => row(item))}</ul>}
         </div>
       )}
       <TriageFolds triage={attention} title={(item) => subjectWords(item, locale, now).title} />

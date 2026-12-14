@@ -1,61 +1,35 @@
-import { ArrowLeft, ExternalLink, RefreshCw, Send, Square, SquareTerminal } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, ExternalLink, RefreshCw, SquareTerminal } from "lucide-react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import {
-  ATTACH_MAX_ATTEMPTS,
   diagnoseAttachFailure,
   terminalMachine,
   type AttachConnectionState,
 } from "../../agentAttach.ts";
 import type { TerminalInputWriter } from "../../terminalInput.ts";
 import {
-  buildSendTextAction,
-  capabilitiesOfLatestSnapshot,
-  defaultSendPolicyMode,
-  evaluateActionCapabilities,
-  isStaleSnapshotFetch,
-  parseStyledLine,
-  pinnedGuardRefusal,
-  reduceSnapshot,
-  snapshotFromState,
-  snapshotPredatesAction,
-  validateTerminalAddress,
-  visibleAgentsForRole,
-  withStaleGuard,
-  type ActionCapabilities,
-  type AgentHttpError,
-  type DiscoveredTerminal,
-  type LatestSnapshot,
-  type SnapshotLoadState,
-  type TuiAction,
+  buildSendTextAction, defaultSendPolicyMode, pinnedGuardRefusal, validateTerminalAddress,
+  visibleAgentsForRole, type DiscoveredTerminal, type TuiAction,
 } from "../../agentRuntime.ts";
+import { fetchGlobalAgents, peekGlobalAgents, postGlobalAgentAction } from "../../agentRuntimeApi";
+import { getAuthEpoch } from "../../api";
 import {
-  fetchGlobalAgentSnapshot,
-  fetchGlobalAgents,
-  peekGlobalAgents,
-  postGlobalAgentAction,
-} from "../../agentRuntimeApi";
-import { getAuthEpoch, subscribeAuthEpoch, subscribeAuthSync } from "../../api";
+  useAuthReset, useElementWidth, useLatestRef, useMountedRef, useVisiblePoll,
+} from "../../hooks/useCommon";
 import { hashFor } from "../../navigation.ts";
 import type { SessionRole } from "../../token.ts";
-import { pageHidden } from "../../validated";
-import { EmptyState, FOCUS_RING, LinkHealthBadge, cx, tr, useLocale } from "../ui";
+import { BTN_SUBTLE, EmptyState, FOCUS_RING, LinkHealthBadge, NoticeBanner, cx, useLocale } from "../ui";
 import { Badge } from "../ui/badge";
 import { Loading, Skeleton } from "../ui/skeleton";
 import {
-  DISCOVERY_POLL_MS,
-  MONO_CHAR_ADVANCE_RATIO,
-  SNAPSHOT_POLL_LIVE_MS,
-  SNAPSHOT_POLL_MS,
-  attachModeBadgeLabel,
-  fitScreenFontSize,
-  isObserveOnlyTerminal,
-  shouldUseInteractiveAttach,
-  spanClassName,
+  DISCOVERY_POLL_MS, MONO_CHAR_ADVANCE_RATIO, SNAPSHOT_POLL_LIVE_MS, SNAPSHOT_POLL_MS,
+  attachModeBadgeLabel, fitScreenFontSize, isObserveOnlyTerminal, shouldUseInteractiveAttach,
   terminalStatusPill,
 } from "./agentConsoleHelpers";
-import { AgentObserveViewport } from "./AgentObserveViewport";
 import { QuickKeyBar } from "./QuickKeyBar";
-import { loadXterm } from "./xtermLoader";
+import {
+  INITIAL_CONNECTING_STATE, AgentObserveViewportLayer, SendOrStopControl, SnapshotScreenPre,
+  classifyAgentErrorText, useTerminalSnapshot, useXtermPreload,
+} from "./terminalPrimitives";
 
 export interface StandaloneTerminalViewProps {
   address: string | null;
@@ -64,57 +38,17 @@ export interface StandaloneTerminalViewProps {
   onBackToConsole: (address: string | null) => void;
 }
 
-const INITIAL_CONNECTING_STATE: AttachConnectionState = {
-  kind: "connecting",
-  reason: "connecting",
-  canRetry: false,
-  attempt: 1,
-  maxAttempts: ATTACH_MAX_ATTEMPTS,
+const DOT_TITLES: Record<AttachConnectionState["kind"], [string, string]> = {
+  idle: ["实时流已断开", "Live stream unavailable"],
+  connecting: ["正在连接实时流", "Connecting live stream"],
+  reconnecting: ["正在重连实时流", "Reconnecting live stream"],
+  live: ["实时流已连接", "Live stream connected"],
+  fallback: ["实时流已断开", "Live stream unavailable"],
 };
 
-const ERR_COPY: Record<AgentHttpError["kind"], [string, string]> = {
-  unauthorized: ["会话认证已失效（HTTP 401）", "Session unauthorized (HTTP 401)"],
-  forbidden_readonly: [
-    "当前凭据为只读权限，禁止发送操作（HTTP 403）",
-    "Read-only credentials cannot send actions (HTTP 403)",
-  ],
-  forbidden_external: [
-    "无权查看外部终端（HTTP 403）",
-    "External terminals are hidden for this session (HTTP 403)",
-  ],
-  forbidden_origin: ["来源校验被拒绝（HTTP 403）", "Origin rejected by server (HTTP 403)"],
-  not_found: ["终端不存在或已退出（HTTP 404）", "Terminal not found or exited (HTTP 404)"],
-  guard_mismatch: [
-    "屏幕版本已变化，已拦截误操作（HTTP 409）",
-    "Screen guard changed; action blocked cleanly (HTTP 409)",
-  ],
-  unobservable_selection: [
-    "纯文本快照不支持带选区校验的操作（HTTP 409）",
-    "Plain-text screen cannot verify selection (HTTP 409)",
-  ],
-  idempotency_conflict: [
-    "终端状态冲突，请刷新后重试（HTTP 409）",
-    "Terminal state conflict; refresh and retry (HTTP 409)",
-  ],
-  state_conflict: [
-    "终端状态冲突，请刷新后重试（HTTP 409）",
-    "Terminal state conflict; refresh and retry (HTTP 409)",
-  ],
-  bad_request: ["请求参数无效（HTTP 400）", "Invalid request parameters (HTTP 400)"],
-  unavailable: ["终端服务暂不可用（HTTP 503）", "Terminal service unavailable (HTTP 503)"],
-  network: ["网络连接失败，请稍后重试", "Network request failed; retry shortly"],
-};
-
-const classifyAgentErrorText = (error: AgentHttpError, locale: "zh" | "en"): string =>
-  tr(locale, ERR_COPY[error.kind][0], ERR_COPY[error.kind][1]);
-
-export function StandaloneTerminalView({
-  address,
-  role,
-  onSelectAddress,
-  onBackToConsole,
-}: StandaloneTerminalViewProps) {
-  const { locale } = useLocale();
+export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
+  const { address, role, onSelectAddress, onBackToConsole } = p;
+  const { locale, t } = useLocale();
   const [serverReadOnlyRefused, setServerReadOnlyRefused] = useState(false);
   const isReadOnly = role.kind === "viewer" || serverReadOnlyRefused;
 
@@ -127,14 +61,6 @@ export function StandaloneTerminalView({
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [attachmentId, setAttachmentId] = useState(0);
   const [attachState, setAttachState] = useState<AttachConnectionState>(INITIAL_CONNECTING_STATE);
-
-  const activeAddress = useMemo(
-    () => (address && validateTerminalAddress(address) ? address : null),
-    [address],
-  );
-  const [snapshotState, setSnapshotState] = useState<SnapshotLoadState>(() =>
-    activeAddress ? { kind: "loading", address: activeAddress, previous: null } : { kind: "idle" },
-  );
   const [draftsByAddress, setDraftsByAddress] = useState<Record<string, string>>({});
   const [actionBusy, setActionBusy] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<{
@@ -142,261 +68,76 @@ export function StandaloneTerminalView({
     ok: boolean;
     text: string;
   } | null>(null);
-  const [staleGuardAddress, setStaleGuardAddress] = useState<string | null>(null);
 
-  const mountedRef = useRef(false);
-  useLayoutEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-  const activeRef = useRef(activeAddress);
-  activeRef.current = activeAddress;
-  const roleRef = useRef(role);
-  roleRef.current = role;
-  const liveAttachKindRef = useRef<AttachConnectionState["kind"]>(attachState.kind);
+  const activeAddress = useMemo(
+    () => (address && validateTerminalAddress(address) ? address : null),
+    [address],
+  );
+  const mountedRef = useMountedRef();
+  const activeRef = useLatestRef(activeAddress);
+  const roleRef = useLatestRef(role);
   const selectionEpochRef = useRef(0);
-  const latestSnapshotRef = useRef<LatestSnapshot | null>(null);
-  const snapshotFetchSeqRef = useRef(0);
-  const answeredSeqRef = useRef(new Map<string, number>());
+  const viewportContainerRef = useRef<HTMLDivElement | null>(null);
+  const attachControllerRef = useRef<TerminalInputWriter | null>(null);
+  const containerWidthPx = useElementWidth(viewportContainerRef, 28);
 
-  useEffect(() => {
-    const reset = () => {
-      selectionEpochRef.current += 1;
-      latestSnapshotRef.current = null;
-      answeredSeqRef.current.clear();
-      liveAttachKindRef.current = "connecting";
-      setServerReadOnlyRefused(false);
-      setDraftsByAddress({});
-      setActionFeedback(null);
-      setStaleGuardAddress(null);
-      setActionBusy(false);
-      setAttachState(INITIAL_CONNECTING_STATE);
-      setAttachmentId((id) => id + 1);
-      setSnapshotState({ kind: "idle" });
-      setTerminals([]);
-      setDiscoveryLoaded(false);
-      setDiscoveryError(null);
-    };
-    const u1 = subscribeAuthEpoch(reset),
-      u2 = subscribeAuthSync(reset);
-    return () => {
-      u1();
-      u2();
-    };
+  useXtermPreload();
+
+  const snap = useTerminalSnapshot({
+    address: activeAddress,
+    role,
+    serverReadOnlyRefused,
+    pollMs: attachState.kind === "live" ? SNAPSHOT_POLL_LIVE_MS : SNAPSHOT_POLL_MS,
+    refreshSeq,
+    selectionEpochRef,
+  });
+
+  const resetAttach = useCallback(() => {
+    setAttachState(INITIAL_CONNECTING_STATE);
+    setAttachmentId((id) => id + 1);
   }, []);
+
+  useAuthReset(() => {
+    selectionEpochRef.current += 1;
+    setServerReadOnlyRefused(false);
+    setDraftsByAddress({});
+    setActionFeedback(null);
+    setActionBusy(false);
+    resetAttach();
+    snap.resetAll();
+    setTerminals([]);
+    setDiscoveryLoaded(false);
+    setDiscoveryError(null);
+  });
 
   const prevAddressRef = useRef(activeAddress);
   if (prevAddressRef.current !== activeAddress) {
     prevAddressRef.current = activeAddress;
     selectionEpochRef.current += 1;
-    liveAttachKindRef.current = "connecting";
-    setAttachState(INITIAL_CONNECTING_STATE);
-    setAttachmentId((id) => id + 1);
-    setSnapshotState((c) =>
-      reduceSnapshot(
-        c,
-        activeAddress ? { type: "selected", address: activeAddress } : { type: "cleared" },
-      ),
-    );
+    resetAttach();
+    snap.selectAddress(activeAddress);
     setActionFeedback(null);
-    setStaleGuardAddress(null);
     setActionBusy(false);
   }
 
-  const viewportContainerRef = useRef<HTMLDivElement | null>(null);
-  const [containerWidthPx, setContainerWidthPx] = useState<number | null>(null);
-  const attachControllerRef = useRef<TerminalInputWriter | null>(null);
-
-  useEffect(() => {
-    if (
-      typeof window !== "undefined" &&
-      typeof WebSocket !== "undefined" &&
-      typeof ResizeObserver !== "undefined"
-    ) {
-      void loadXterm().catch(() => undefined);
-    }
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false,
-      inFlight = false;
-    let controller: AbortController | null = null;
-    const tick = async () => {
-      if (pageHidden(document) || inFlight) return;
-      inFlight = true;
-      controller = new AbortController();
-      try {
-        const res = await fetchGlobalAgents(false, controller.signal);
-        if (cancelled || controller.signal.aborted) return;
-        setDiscoveryLoaded(true);
-        if (res.ok) {
-          setTerminals(visibleAgentsForRole(res.data.agents, role));
-          setDiscoveryError(null);
-        } else setDiscoveryError(classifyAgentErrorText(res.error, locale));
-      } catch (cause) {
-        if (cause instanceof DOMException && cause.name === "AbortError") return;
-        if (!cancelled) {
-          setDiscoveryLoaded(true);
-          setDiscoveryError(
-            tr(locale, "无法拉取终端列表，请稍后重试", "Failed to load terminals; retry shortly"),
-          );
-        }
-      } finally {
-        inFlight = false;
-      }
-    };
-    const onVis = () => {
-      if (!pageHidden(document)) void tick();
-    };
-    void tick();
-    const timer = window.setInterval(() => void tick(), DISCOVERY_POLL_MS);
-    document.addEventListener("visibilitychange", onVis);
-    return () => {
-      cancelled = true;
-      controller?.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVis);
-    };
-  }, [role, refreshSeq, locale]);
-
-  const snapshot = useMemo(
-    () => snapshotFromState(snapshotState, activeAddress),
-    [snapshotState, activeAddress],
-  );
-  const capabilities = useMemo<ActionCapabilities>(() => {
-    const evaluated = evaluateActionCapabilities(
-      role,
-      serverReadOnlyRefused,
-      snapshotState,
-      activeAddress,
-    );
-    return staleGuardAddress !== null && staleGuardAddress === activeAddress
-      ? withStaleGuard(evaluated)
-      : evaluated;
-  }, [role, serverReadOnlyRefused, snapshotState, activeAddress, staleGuardAddress]);
-  const effectiveLive = !capabilities.terminalExited && attachState.kind === "live";
-
-  const applySnapshotResult = useCallback(
-    (
-      target: string,
-      epoch: number,
-      seq: number,
-      signal: AbortSignal,
-      res: Awaited<ReturnType<typeof fetchGlobalAgentSnapshot>>,
-    ) => {
-      if (
-        !mountedRef.current ||
-        signal.aborted ||
-        selectionEpochRef.current !== epoch ||
-        activeRef.current !== target ||
-        isStaleSnapshotFetch(latestSnapshotRef.current, target, seq)
-      )
-        return;
+  useVisiblePoll(
+    true,
+    DISCOVERY_POLL_MS,
+    async (signal) => {
+      const res = await fetchGlobalAgents(false, signal);
+      if (signal.aborted) return;
+      setDiscoveryLoaded(true);
       if (res.ok) {
-        latestSnapshotRef.current = { address: target, snapshot: res.data, seq };
-        if (
-          !snapshotPredatesAction(
-            latestSnapshotRef.current,
-            answeredSeqRef.current.get(target) ?? 0,
-          )
-        ) {
-          setStaleGuardAddress((c) => (c === target ? null : c));
-        }
-        setSnapshotState((c) =>
-          reduceSnapshot(c, {
-            type: "fetch_succeeded",
-            address: target,
-            snapshot: res.data,
-            nowMs: Date.now(),
-          }),
-        );
+        setTerminals(visibleAgentsForRole(res.data.agents, role));
+        setDiscoveryError(null);
       } else {
-        setSnapshotState((c) =>
-          reduceSnapshot(c, { type: "fetch_failed", address: target, error: res.error }),
-        );
-        const held = latestSnapshotRef.current;
-        if (
-          held?.address === target &&
-          snapshotPredatesAction(held, answeredSeqRef.current.get(target) ?? 0)
-        )
-          setStaleGuardAddress(target);
+        setDiscoveryError(classifyAgentErrorText(res.error, locale));
       }
     },
-    [],
+    [role, refreshSeq, locale],
   );
 
-  useEffect(() => {
-    if (!activeAddress) return;
-    let cancelled = false,
-      inFlight = false;
-    let controller: AbortController | null = null;
-    const pollMs = effectiveLive ? SNAPSHOT_POLL_LIVE_MS : SNAPSHOT_POLL_MS;
-    const target = activeAddress,
-      epoch = selectionEpochRef.current;
-    const tick = async (bypassEtag: boolean) => {
-      if (pageHidden(document) || inFlight) return;
-      inFlight = true;
-      controller = new AbortController();
-      const seq = ++snapshotFetchSeqRef.current;
-      try {
-        const res = await fetchGlobalAgentSnapshot(target, controller.signal, bypassEtag);
-        if (!cancelled) applySnapshotResult(target, epoch, seq, controller.signal, res);
-      } catch (cause) {
-        if (cause instanceof DOMException && cause.name === "AbortError") return;
-        if (!cancelled && mountedRef.current && selectionEpochRef.current === epoch) {
-          setSnapshotState((c) =>
-            reduceSnapshot(c, {
-              type: "fetch_failed",
-              address: target,
-              error: { kind: "network", message: "network" },
-            }),
-          );
-        }
-      } finally {
-        inFlight = false;
-      }
-    };
-    const onVis = () => {
-      if (!pageHidden(document)) void tick(false);
-    };
-    void tick(refreshSeq > 0);
-    const timer = window.setInterval(() => void tick(false), pollMs);
-    document.addEventListener("visibilitychange", onVis);
-    return () => {
-      cancelled = true;
-      controller?.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVis);
-    };
-  }, [activeAddress, effectiveLive, refreshSeq, applySnapshotResult]);
-
-  useEffect(() => {
-    const node = viewportContainerRef.current;
-    if (!node) return;
-    const measure = () => setContainerWidthPx(Math.max(0, node.clientWidth - 28));
-    measure();
-    if (typeof ResizeObserver === "function") {
-      const obs = new ResizeObserver(measure);
-      obs.observe(node);
-      return () => obs.disconnect();
-    }
-    window.addEventListener("resize", measure);
-    return () => window.removeEventListener("resize", measure);
-  }, []);
-
-  const capabilitiesNow = useCallback(
-    (target: string) =>
-      capabilitiesOfLatestSnapshot(
-        role,
-        serverReadOnlyRefused,
-        latestSnapshotRef.current,
-        target,
-        answeredSeqRef.current.get(target) ?? 0,
-      ),
-    [role, serverReadOnlyRefused],
-  );
+  const { activeSnapshot: snapshot, parsedStyledLines: styledLines, capabilities } = snap;
   const selectedSummary = useMemo(
     () => terminals.find((e) => e.address === activeAddress) ?? null,
     [terminals, activeAddress],
@@ -411,31 +152,13 @@ export function StandaloneTerminalView({
     liveStreamAllowed &&
     attachState.kind === "live" &&
     attachState.mode !== "observe";
-  const readOnlyLiveFooter = isReadOnly || observeOnlyCarrier;
-  const styledLines = useMemo(
-    () =>
-      snapshot?.fidelity.fidelity === "styled_vt"
-        ? snapshot.fidelity.styled_lines.map(parseStyledLine)
-        : null,
-    [snapshot],
-  );
   const fitFontSize =
-    containerWidthPx !== null && snapshot
+    containerWidthPx > 0 && snapshot
       ? fitScreenFontSize(containerWidthPx, snapshot.cols, MONO_CHAR_ADVANCE_RATIO)
       : 12;
 
-  const handleAttachStateChange = useCallback((next: AttachConnectionState) => {
-    liveAttachKindRef.current = next.kind;
-    setAttachState(next);
-  }, []);
-  const handleRetryAttach = useCallback(() => {
-    liveAttachKindRef.current = "connecting";
-    setAttachState(INITIAL_CONNECTING_STATE);
-    setAttachmentId((id) => id + 1);
-  }, []);
-
   const commandText = activeAddress ? (draftsByAddress[activeAddress] ?? "") : "";
-  const setCommandTextForActive = (next: string) => {
+  const setCommandText = (next: string) => {
     if (activeAddress) setDraftsByAddress((c) => ({ ...c, [activeAddress]: next }));
   };
   const visibleFeedback = actionFeedback?.address === activeAddress ? actionFeedback : null;
@@ -448,120 +171,77 @@ export function StandaloneTerminalView({
     request: { action: "send_text"; text: string } | { action: "interrupt" },
   ) => {
     if (!activeAddress || isReadOnly || actionBusy) return;
-    const target = activeAddress,
-      epoch = selectionEpochRef.current,
-      reqAuthEpoch = getAuthEpoch();
-    const freshCaps = capabilitiesNow(target);
+    const target = activeAddress;
+    const epoch = selectionEpochRef.current;
+    const reqAuthEpoch = getAuthEpoch();
+    const freshCaps = snap.capabilitiesNow(target);
     const displayed = snapshot?.address === target ? snapshot : null;
+    const fail = (text: string, staleGuard = false) => {
+      setActionFeedback({ address: target, ok: false, text });
+      if (staleGuard) snap.setStaleGuardAddress(target);
+    };
+
     let builtAction: TuiAction;
     let submittedText: string | null = null;
     if (request.action === "send_text") {
       submittedText = request.text;
       if (!displayed) {
-        setActionFeedback({
-          address: target,
-          ok: false,
-          text: tr(
-            locale,
-            "当前终端画面尚未就绪，暂不能发送文本。",
-            "Displayed terminal snapshot is not ready yet.",
-          ),
-        });
-        return;
+        return fail(t("当前终端画面尚未就绪，暂不能发送文本。", "Displayed terminal snapshot is not ready yet."));
       }
       const mode = defaultSendPolicyMode(displayed);
       if (mode === "only_if_guard") {
         const pin = pinnedGuardRefusal(
           freshCaps,
           displayed.guard,
-          tr(
-            locale,
+          t(
             "当前画面版本已变化或与后台快照不一致，操作未发送；请刷新后重试。",
             "Displayed screen changed or no longer matches the polled guard; action was not sent.",
           ),
         );
-        if (pin) {
-          setActionFeedback({ address: target, ok: false, text: pin.message });
-          if (pin.staleGuard) setStaleGuardAddress(target);
-          return;
-        }
+        if (pin) return fail(pin.message, pin.staleGuard);
       }
       const built = buildSendTextAction({ text: request.text, mode, capabilities: freshCaps });
-      if (!built.ok) {
-        setActionFeedback({ address: target, ok: false, text: built.message });
-        if (built.staleGuard) setStaleGuardAddress(target);
-        return;
-      }
+      if (!built.ok) return fail(built.message, built.staleGuard);
       builtAction = built.action;
     } else {
       if (!freshCaps.canMutate || freshCaps.terminalExited) {
-        setActionFeedback({
-          address: target,
-          ok: false,
-          text:
-            freshCaps.readOnlyReason ??
-            tr(locale, "终端当前不可中断", "Terminal cannot be interrupted right now"),
-        });
-        return;
+        return fail(freshCaps.readOnlyReason ?? t("终端当前不可中断", "Terminal cannot be interrupted right now"));
       }
       builtAction = { action: "interrupt" };
     }
+
     setActionBusy(true);
     setActionFeedback(null);
-    const stillValid = () =>
-      mountedRef.current &&
-      getAuthEpoch() === reqAuthEpoch &&
-      roleRef.current.kind !== "viewer" &&
-      selectionEpochRef.current === epoch &&
-      activeRef.current === target;
+    const sameAuth = () =>
+      mountedRef.current && getAuthEpoch() === reqAuthEpoch && roleRef.current.kind !== "viewer";
     try {
       const res = await postGlobalAgentAction(target, builtAction);
-      if (
-        !mountedRef.current ||
-        getAuthEpoch() !== reqAuthEpoch ||
-        roleRef.current.kind === "viewer"
-      )
-        return;
-      answeredSeqRef.current.set(target, snapshotFetchSeqRef.current);
+      if (!sameAuth()) return;
+      snap.markAnswered(target);
       if (selectionEpochRef.current !== epoch || activeRef.current !== target) return;
       if (res.ok) {
-        if (submittedText !== null)
-          setDraftsByAddress((c) =>
-            (c[target] ?? "") === submittedText ? { ...c, [target]: "" } : c,
-          );
-        setActionFeedback({
-          address: target,
-          ok: true,
-          text: tr(locale, "指令已发送", "Command sent"),
-        });
-        setStaleGuardAddress(target);
+        if (submittedText !== null) {
+          setDraftsByAddress((c) => ((c[target] ?? "") === submittedText ? { ...c, [target]: "" } : c));
+        }
+        setActionFeedback({ address: target, ok: true, text: t("指令已发送", "Command sent") });
+        snap.setStaleGuardAddress(target);
         setRefreshSeq((s) => s + 1);
       } else {
         if (res.error.kind === "forbidden_readonly") setServerReadOnlyRefused(true);
         else if (res.error.kind === "guard_mismatch") {
-          setStaleGuardAddress(target);
+          snap.setStaleGuardAddress(target);
           setRefreshSeq((s) => s + 1);
         }
-        setActionFeedback({
-          address: target,
-          ok: false,
-          text: classifyAgentErrorText(res.error, locale),
-        });
+        fail(classifyAgentErrorText(res.error, locale));
       }
     } catch {
-      if (stillValid())
-        setActionFeedback({
-          address: target,
-          ok: false,
-          text: tr(locale, "发送请求未完成，请重试", "Request failed to complete; retry shortly"),
-        });
+      if (sameAuth() && selectionEpochRef.current === epoch && activeRef.current === target) {
+        fail(t("发送请求未完成，请重试", "Request failed to complete; retry shortly"));
+      }
     } finally {
-      if (
-        mountedRef.current &&
-        getAuthEpoch() === reqAuthEpoch &&
-        selectionEpochRef.current === epoch
-      )
+      if (mountedRef.current && getAuthEpoch() === reqAuthEpoch && selectionEpochRef.current === epoch) {
         setActionBusy(false);
+      }
     }
   };
 
@@ -570,21 +250,14 @@ export function StandaloneTerminalView({
       ? diagnoseAttachFailure(attachState, activeAddress, locale)
       : null;
   const snapshotBannerError =
-    snapshotState.kind === "error" && snapshotState.address === activeAddress
-      ? tr(
-          locale,
+    snap.snapshotState.kind === "error" && snap.snapshotState.address === activeAddress
+      ? t(
           "终端快照读取失败，请检查控制面与节点连通性",
           "Snapshot fetch failed; check control-plane & node connectivity",
         )
       : null;
-  const dotTitle =
-    attachState.kind === "live"
-      ? tr(locale, "实时流已连接", "Live stream connected")
-      : attachState.kind === "reconnecting"
-        ? tr(locale, "正在重连实时流", "Reconnecting live stream")
-        : attachState.kind === "connecting"
-          ? tr(locale, "正在连接实时流", "Connecting live stream")
-          : tr(locale, "实时流已断开", "Live stream unavailable");
+  const [dotZh, dotEn] = DOT_TITLES[attachState.kind];
+  const canRetryFallback = liveStreamAllowed && attachState.kind === "fallback" && attachState.canRetry;
 
   return (
     <main className="flex h-dvh w-full flex-col overflow-hidden bg-page-canvas text-foreground">
@@ -592,42 +265,36 @@ export function StandaloneTerminalView({
         <button
           type="button"
           onClick={() => onBackToConsole(activeAddress)}
-          className={cx(
-            "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-control bg-inset px-2.5 " +
-              "text-caption font-medium text-muted-foreground shadow-hairline transition-colors " +
-              "hover:bg-surface-hover hover:text-foreground",
-            FOCUS_RING,
-          )}
+          className={cx(BTN_SUBTLE, "h-8 bg-inset", FOCUS_RING)}
         >
           <ArrowLeft size={14} />
-          <span>{tr(locale, "返回控制台", "Agents")}</span>
+          <span>{t("返回控制台", "Agents")}</span>
         </button>
         <div className="flex min-w-0 items-center gap-1.5">
           <SquareTerminal size={15} className="shrink-0 text-muted-foreground" />
           <label className="sr-only" htmlFor="standalone-terminal-select">
-            {tr(locale, "切换终端", "Switch terminal")}
+            {t("切换终端", "Switch terminal")}
           </label>
           <select
             id="standalone-terminal-select"
             value={activeAddress ?? ""}
             onChange={(e) => onSelectAddress(e.target.value || null)}
             className={cx(
-              "h-8 max-w-[16rem] truncate rounded-control border border-surface-border bg-inset px-2 font-mono text-caption text-foreground sm:max-w-[22rem]",
+              "h-8 max-w-[16rem] truncate rounded-control border border-surface-border bg-inset",
+              "px-2 font-mono text-caption text-foreground sm:max-w-[22rem]",
               FOCUS_RING,
             )}
           >
-            {activeAddress === null && (
-              <option value="">{tr(locale, "选择终端…", "Choose terminal…")}</option>
-            )}
-            {activeAddress !== null && !terminals.some((t) => t.address === activeAddress) && (
+            {activeAddress === null && <option value="">{t("选择终端…", "Choose terminal…")}</option>}
+            {activeAddress !== null && !terminals.some((item) => item.address === activeAddress) && (
               <option value={activeAddress}>{activeAddress}</option>
             )}
-            {terminals.map((t) => {
-              const host = terminalMachine(t.address);
+            {terminals.map((item) => {
+              const host = terminalMachine(item.address);
               return (
-                <option key={t.address} value={t.address}>
-                  {host ? `[${host}] ${t.address}` : t.address}
-                  {t.name ? ` · ${t.name}` : ""}
+                <option key={item.address} value={item.address}>
+                  {host ? `[${host}] ${item.address}` : item.address}
+                  {item.name ? ` · ${item.name}` : ""}
                 </option>
               );
             })}
@@ -636,34 +303,24 @@ export function StandaloneTerminalView({
             <span
               className="agent-observe-dot"
               data-attach-dot={attachState.kind}
-              title={dotTitle}
+              title={t(dotZh, dotEn)}
               aria-hidden="true"
             />
           )}
-          {activeAddress && (
-            <Badge tone={machine ? "info" : "neutral"}>
-              {machine ?? tr(locale, "本地", "Local")}
-            </Badge>
-          )}
+          {activeAddress && <Badge tone={machine ? "info" : "neutral"}>{machine ?? t("本地", "Local")}</Badge>}
           {statusPill && (
-            <Badge
-              tone={statusPill.tone}
-              dot
-              live={statusPill.live}
-              title={statusPill.detail ?? undefined}
-            >
+            <Badge tone={statusPill.tone} dot live={statusPill.live} title={statusPill.detail ?? undefined}>
               {statusPill.label}
             </Badge>
           )}
           {activeAddress && !interactiveCapable && (
             <Badge
               tone="neutral"
-              title={tr(
-                locale,
+              data-attach-mode="observe"
+              title={t(
                 "只读观察：当前凭据或终端载体不允许输入",
                 "Read-only observation: this credential or carrier cannot send input",
               )}
-              data-attach-mode="observe"
             >
               {attachModeBadgeLabel(false, locale)}
             </Badge>
@@ -671,19 +328,16 @@ export function StandaloneTerminalView({
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
           <LinkHealthBadge compact />
-          {liveStreamAllowed && attachState.kind === "fallback" && attachState.canRetry && (
+          {canRetryFallback && (
             <button
               type="button"
               data-attach-retry
-              onClick={handleRetryAttach}
-              className={cx(
-                "inline-flex h-7 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                FOCUS_RING,
-              )}
-              title={tr(locale, "重新连接实时终端流", "Reconnect live terminal stream")}
+              onClick={resetAttach}
+              className={cx(BTN_SUBTLE, FOCUS_RING)}
+              title={t("重新连接实时终端流", "Reconnect live terminal stream")}
             >
               <RefreshCw size={12} />
-              <span>{tr(locale, "重连", "Reconnect")}</span>
+              <span>{t("重连", "Reconnect")}</span>
             </button>
           )}
           {activeAddress && (
@@ -691,14 +345,11 @@ export function StandaloneTerminalView({
               href={hashFor({ view: "terminal", detail: activeAddress })}
               target="_blank"
               rel="noopener noreferrer"
-              className={cx(
-                "inline-flex h-7 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                FOCUS_RING,
-              )}
-              title={tr(locale, "在新浏览器标签页中打开", "Open in new browser tab")}
+              className={cx(BTN_SUBTLE, FOCUS_RING)}
+              title={t("在新浏览器标签页中打开", "Open in new browser tab")}
             >
               <ExternalLink size={12} />
-              <span className="hidden sm:inline">{tr(locale, "新标签", "New tab")}</span>
+              <span className="hidden sm:inline">{t("新标签", "New tab")}</span>
             </a>
           )}
         </div>
@@ -708,20 +359,14 @@ export function StandaloneTerminalView({
         <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
           <div className="mx-auto max-w-[960px] space-y-4">
             {discoveryError && (
-              <div
-                role="alert"
-                className="rounded-card border border-destructive/30 bg-fail-tint px-4 py-2.5 text-caption text-destructive"
-              >
+              <NoticeBanner role="alert" tone="fail">
                 {discoveryError}
-              </div>
+              </NoticeBanner>
             )}
             {!discoveryLoaded && terminals.length === 0 ? (
-              <Loading
-                label={tr(locale, "正在发现终端…", "Discovering terminals…")}
-                className="space-y-2.5"
-              >
-                {Array.from({ length: 4 }).map((_, idx) => (
-                  <Skeleton key={idx} width="100%" height={68} radius={12} />
+              <Loading label={t("正在发现终端…", "Discovering terminals…")} className="space-y-2.5">
+                {[0, 1, 2, 3].map((i) => (
+                  <Skeleton key={i} width="100%" height={68} radius={12} />
                 ))}
               </Loading>
             ) : terminals.length === 0 ? (
@@ -729,11 +374,10 @@ export function StandaloneTerminalView({
                 icon={<SquareTerminal size={22} />}
                 title={
                   address
-                    ? tr(locale, `终端地址无效：${address}`, `Invalid terminal address: ${address}`)
-                    : tr(locale, "当前没有可用终端", "No active terminals available")
+                    ? t(`终端地址无效：${address}`, `Invalid terminal address: ${address}`)
+                    : t("当前没有可用终端", "No active terminals available")
                 }
-                hint={tr(
-                  locale,
+                hint={t(
                   "请先回到控制台确认目标节点和代理运行正常。",
                   "Return to Agents console to check node discovery.",
                 )}
@@ -741,15 +385,16 @@ export function StandaloneTerminalView({
             ) : (
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {terminals.map((term) => {
-                  const host = terminalMachine(term.address),
-                    pill = terminalStatusPill(term, locale);
+                  const host = terminalMachine(term.address);
+                  const pill = terminalStatusPill(term, locale);
                   return (
                     <button
                       key={term.address}
                       type="button"
                       onClick={() => onSelectAddress(term.address)}
                       className={cx(
-                        "flex min-w-0 flex-col gap-1.5 rounded-card border border-surface-border bg-surface p-4 text-left shadow-card transition-colors hover:bg-surface-hover",
+                        "flex min-w-0 flex-col gap-1.5 rounded-card border border-surface-border",
+                        "bg-surface p-4 text-left shadow-card transition-colors hover:bg-surface-hover",
                         FOCUS_RING,
                       )}
                     >
@@ -757,9 +402,7 @@ export function StandaloneTerminalView({
                         <span className="min-w-0 flex-1 truncate font-mono text-label font-semibold text-foreground">
                           {term.address}
                         </span>
-                        <Badge tone={host ? "info" : "neutral"}>
-                          {host ?? tr(locale, "本地", "Local")}
-                        </Badge>
+                        <Badge tone={host ? "info" : "neutral"}>{host ?? t("本地", "Local")}</Badge>
                         <Badge tone={pill.tone} dot live={pill.live}>
                           {pill.label}
                         </Badge>
@@ -795,26 +438,27 @@ export function StandaloneTerminalView({
                 </div>
                 <p className="text-micro text-muted-foreground">{diagnostic.hint}</p>
               </div>
-              {attachState.kind === "fallback" && attachState.canRetry && (
+              {canRetryFallback && (
                 <button
                   type="button"
                   data-attach-fallback-retry
-                  onClick={handleRetryAttach}
+                  onClick={resetAttach}
                   className={cx(
-                    "inline-flex shrink-0 items-center gap-1 rounded border border-info/40 bg-info-tint px-2.5 py-1 text-micro font-medium text-info hover:opacity-90",
+                    "inline-flex shrink-0 items-center gap-1 rounded border border-info/40",
+                    "bg-info-tint px-2.5 py-1 text-micro font-medium text-info hover:opacity-90",
                     FOCUS_RING,
                   )}
                 >
                   <RefreshCw size={11} />
-                  {tr(locale, "重连", "Retry")}
+                  {t("重连", "Retry")}
                 </button>
               )}
             </div>
           )}
           {snapshotBannerError && (
-            <div className="shrink-0 border-b border-destructive/30 bg-fail-tint px-4 py-1.5 text-caption text-destructive">
+            <NoticeBanner tone="fail" className="shrink-0 rounded-none border-x-0 border-t-0">
               {snapshotBannerError}
-            </div>
+            </NoticeBanner>
           )}
 
           <div ref={viewportContainerRef} className="relative min-h-0 flex-1">
@@ -823,196 +467,93 @@ export function StandaloneTerminalView({
               className="absolute inset-0 overflow-auto scroll-smooth px-4 py-3 font-mono text-[12px] leading-5 text-terminal-foreground"
             >
               {snapshot === null ? (
-                <Loading
-                  label={tr(locale, "正在拉取终端快照…", "Fetching terminal snapshot…")}
-                  className="space-y-2 py-2"
-                >
-                  {Array.from({ length: 12 }).map((_, idx) => (
-                    <Skeleton
-                      key={idx}
-                      width={`${60 + ((idx * 17) % 38)}%`}
-                      height={14}
-                      radius={4}
-                    />
+                <Loading label={t("正在拉取终端快照…", "Fetching terminal snapshot…")} className="space-y-2 py-2">
+                  {Array.from({ length: 12 }, (_, idx) => (
+                    <Skeleton key={idx} width={`${60 + ((idx * 17) % 38)}%`} height={14} radius={4} />
                   ))}
                 </Loading>
-              ) : styledLines !== null ? (
-                <pre className="whitespace-pre font-[inherit]" style={{ fontSize: fitFontSize }}>
-                  {styledLines.length === 0 ? (
-                    <span className="text-faint-foreground">
-                      {tr(locale, "（空屏幕）", "(empty screen)")}
-                    </span>
-                  ) : (
-                    styledLines.map((spans, i) => (
-                      <div key={i} className="min-h-5">
-                        {spans.length === 0
-                          ? " "
-                          : spans.map((s, j) => (
-                              <span key={j} className={spanClassName(s)}>
-                                {s.text}
-                              </span>
-                            ))}
-                      </div>
-                    ))
-                  )}
-                </pre>
               ) : (
-                <pre className="whitespace-pre font-[inherit]" style={{ fontSize: fitFontSize }}>
-                  {snapshot.plain_lines.length === 0
-                    ? " "
-                    : snapshot.plain_lines.map((line, i) => (
-                        <div key={i} className="min-h-5">
-                          {line || " "}
-                        </div>
-                      ))}
-                </pre>
+                <SnapshotScreenPre
+                  snapshot={snapshot}
+                  styledLines={styledLines}
+                  fontSize={fitFontSize}
+                  locale={locale}
+                />
               )}
             </div>
-            {liveStreamAllowed &&
-              (attachState.kind === "connecting" ||
-                attachState.kind === "live" ||
-                attachState.kind === "reconnecting") && (
-                <div
-                  className="agent-observe-layer"
-                  data-observe-layer={attachState.kind}
-                  data-attach-state={attachState.kind}
-                  data-attach-reason={attachState.reason}
-                >
-                  <AgentObserveViewport
-                    key={`${activeAddress}:${attachmentId}`}
-                    address={activeAddress}
-                    interactive={interactiveCapable}
-                    controllerRef={attachControllerRef}
-                    onStateChange={handleAttachStateChange}
-                    onTerminalExited={() => setRefreshSeq((s) => s + 1)}
-                  />
-                </div>
-              )}
+            {liveStreamAllowed && (
+              <AgentObserveViewportLayer
+                attachKey={`${activeAddress}:${attachmentId}`}
+                address={activeAddress}
+                attachState={attachState}
+                interactive={interactiveCapable}
+                controllerRef={attachControllerRef}
+                onStateChange={setAttachState}
+                onTerminalExited={() => setRefreshSeq((s) => s + 1)}
+              />
+            )}
           </div>
 
-          {readOnlyLiveFooter ? (
+          {isReadOnly || observeOnlyCarrier ? (
             <div
               className="flex shrink-0 items-center gap-2 border-t border-white/10 bg-white/[0.03] px-3 py-2 text-micro text-muted-foreground sm:px-4"
               data-readonly-footer=""
             >
               <SquareTerminal size={13} className="shrink-0" aria-hidden="true" />
               <span>
-                {tr(
-                  locale,
+                {t(
                   "只读观察模式：当前凭据为 viewer，或该终端（如裸进程）不可控；需要直接输入请使用操作员凭据。",
                   "Read-only mode: this credential is a viewer or the terminal (e.g. a bare process) is not controllable; use an operator credential to type.",
                 )}
               </span>
             </div>
           ) : liveStreamAllowed && attachState.kind !== "fallback" ? (
-            <QuickKeyBar
-              locale={locale}
-              live={interactiveLive}
-              controllerRef={attachControllerRef}
-            />
+            <QuickKeyBar locale={locale} live={interactiveLive} controllerRef={attachControllerRef} />
           ) : (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                if (
-                  !emptyCommand &&
-                  !actionBusy &&
-                  capabilities.canMutate &&
-                  !capabilities.terminalExited
-                )
+                if (!emptyCommand && !actionBusy && capabilities.canMutate && !capabilities.terminalExited) {
                   void sendAction({ action: "send_text", text: commandText });
+                }
               }}
               className="flex shrink-0 flex-wrap items-center gap-2 border-t border-white/10 bg-white/[0.03] px-3 py-2 sm:px-4"
             >
               <input
                 type="text"
                 value={commandText}
-                onChange={(e) => setCommandTextForActive(e.target.value)}
+                onChange={(e) => setCommandText(e.target.value)}
                 disabled={actionBusy || !capabilities.canMutate || capabilities.terminalExited}
                 placeholder={
                   capabilities.terminalExited
-                    ? tr(
-                        locale,
-                        "终端已退出，当前画面已保留",
-                        "Terminal exited; preserved screen shown",
-                      )
-                    : tr(
-                        locale,
-                        "向当前终端发送指令或回复…",
-                        "Send command or reply to this terminal…",
-                      )
+                    ? t("终端已退出，当前画面已保留", "Terminal exited; preserved screen shown")
+                    : t("向当前终端发送指令或回复…", "Send command or reply to this terminal…")
                 }
-                aria-label={tr(locale, "发送终端指令", "Send terminal command")}
+                aria-label={t("发送终端指令", "Send terminal command")}
                 className={cx(
-                  "h-8 min-w-[12rem] flex-1 rounded border border-white/15 bg-black/30 px-2.5 font-mono text-caption text-foreground placeholder:text-faint-foreground disabled:opacity-50",
+                  "h-8 min-w-[12rem] flex-1 rounded border border-white/15 bg-black/30 px-2.5",
+                  "font-mono text-caption text-foreground placeholder:text-faint-foreground disabled:opacity-50",
                   FOCUS_RING,
                 )}
               />
-              {isWorking && emptyCommand && capabilities.canMutate ? (
-                <button
-                  type="button"
-                  data-composer-stop="true"
-                  disabled={actionBusy}
-                  onClick={() => void sendAction({ action: "interrupt" })}
-                  className={cx(
-                    "inline-flex h-8 items-center gap-1.5 rounded border border-destructive/40 " +
-                      "bg-fail-tint px-3 text-caption font-medium text-destructive hover:bg-destructive/15 " +
-                      "disabled:opacity-50",
-                    FOCUS_RING,
-                  )}
-                  title={tr(
-                    locale,
-                    "向终端发送 Ctrl+C 中断当前执行",
-                    "Send Ctrl+C to interrupt current execution",
-                  )}
-                >
-                  <Square size={12} className="fill-current" />
-                  <span>
-                    {actionBusy ? tr(locale, "中断中…", "Stopping…") : tr(locale, "中断", "Stop")}
-                  </span>
-                </button>
-              ) : (
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <button
-                    type="submit"
-                    disabled={
-                      actionBusy ||
-                      emptyCommand ||
-                      !capabilities.canMutate ||
-                      capabilities.terminalExited
-                    }
-                    className={cx(
-                      "inline-flex h-8 items-center gap-1 rounded border border-info/40 bg-info-tint px-3 text-caption font-medium text-info disabled:opacity-50",
-                      FOCUS_RING,
-                    )}
-                  >
-                    <Send size={12} />
-                    <span>
-                      {actionBusy ? tr(locale, "发送中…", "Sending…") : tr(locale, "发送", "Send")}
-                    </span>
-                  </button>
-                  {isWorking && !emptyCommand && capabilities.canMutate && (
-                    <button
-                      type="button"
-                      data-composer-stop="true"
-                      disabled={actionBusy}
-                      onClick={() => void sendAction({ action: "interrupt" })}
-                      aria-label={tr(locale, "中断当前执行", "Stop current execution")}
-                      title={tr(
-                        locale,
-                        "向终端发送 Ctrl+C 中断当前执行",
-                        "Send Ctrl+C to interrupt current execution",
-                      )}
-                      className={cx(
-                        "inline-flex h-8 w-8 items-center justify-center rounded border border-destructive/40 bg-fail-tint text-destructive hover:bg-destructive/15 disabled:opacity-50",
-                        FOCUS_RING,
-                      )}
-                    >
-                      <Square size={12} className="fill-current" />
-                    </button>
-                  )}
-                </div>
-              )}
+              <SendOrStopControl
+                locale={locale}
+                size="sm"
+                showPrimaryStop={isWorking && emptyCommand && capabilities.canMutate}
+                showCompactStop={isWorking && !emptyCommand && capabilities.canMutate}
+                stopBusy={actionBusy}
+                onStop={() => void sendAction({ action: "interrupt" })}
+                sendType="submit"
+                sendBusy={actionBusy}
+                sendDisabled={
+                  actionBusy || emptyCommand || !capabilities.canMutate || capabilities.terminalExited
+                }
+                sendClassName={cx(
+                  "inline-flex h-8 items-center gap-1 rounded border border-info/40 bg-info-tint",
+                  "px-3 text-caption font-medium text-info disabled:opacity-50",
+                  FOCUS_RING,
+                )}
+              />
               {visibleFeedback && (
                 <span
                   className={cx(

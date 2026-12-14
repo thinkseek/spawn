@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, CheckCircle2, RefreshCw, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
 
 import { browserStorage } from "../../browserStorage";
 import { CLIENT_BUILD_HEAD, requestServiceWorkerUpdate } from "../../buildHead";
@@ -16,20 +16,16 @@ import {
   type DivergedNode,
   type VersionSkewStatus,
 } from "../../versionSkew";
-import { FOCUS_RING, cx, tr, useLocale, useNow, type Locale } from "../ui";
+import { BTN_PRIMARY, CloseBtn, FOCUS_RING, NoticeBanner, cx, tr, useLocale, useNow, type Locale, type Tone } from "../ui";
 
 const short = (sha: string) => sha.trim().slice(0, 8);
 
 function nodeLabel(node: BehindNode | DivergedNode, locale: Locale): string {
   const version = node.version?.trim() ?? "";
-  const base =
-    version !== ""
-      ? `${node.name} v${version.replace(/^v/, "")} (${short(node.sha)})`
-      : `${node.name} ${short(node.sha)}`;
-  if ("rolloutState" in node && node.rolloutState === "rolled_back") {
-    return `${base}${tr(locale, "（已回滚）", " (rolled back)")}`;
-  }
-  return base;
+  const base = version ? `${node.name} v${version.replace(/^v/, "")} (${short(node.sha)})` : `${node.name} ${short(node.sha)}`;
+  return "rolloutState" in node && node.rolloutState === "rolled_back"
+    ? `${base}${tr(locale, "（已回滚）", " (rolled back)")}`
+    : base;
 }
 
 function upgradeText(last: UpgradeLifecycle, home: Home, locale: Locale): string {
@@ -39,8 +35,13 @@ function upgradeText(last: UpgradeLifecycle, home: Home, locale: Locale): string
       const impact = upgradeImpact(home);
       return tr(
         locale,
-        `升级 ${last.update_id} 进行中：${last.from_version} → ${last.to_version}。影响：${impact.runningAgents} 个运行中智能体、${impact.inFlightTasks} 个在途任务，节点 ${impact.nodes.join("、")}；重启期间界面短暂中断，重启后自动续跑，探针失败将自动回滚。`,
-        `Upgrade ${last.update_id} under way: ${last.from_version} → ${last.to_version}. Impact: ${impact.runningAgents} running agents, ${impact.inFlightTasks} tasks in flight, nodes ${impact.nodes.join(", ")}; the UI pauses briefly while units restart, work resumes afterwards, and a failed probe rolls back.`,
+        `升级 ${last.update_id} 进行中：${last.from_version} → ${last.to_version}。` +
+          `影响：${impact.runningAgents} 个运行中智能体、${impact.inFlightTasks} 个在途任务，` +
+          `节点 ${impact.nodes.join("、")}；重启期间界面短暂中断，重启后自动续跑，探针失败将自动回滚。`,
+        `Upgrade ${last.update_id} under way: ${last.from_version} → ${last.to_version}. ` +
+          `Impact: ${impact.runningAgents} running agents, ${impact.inFlightTasks} tasks in flight, ` +
+          `nodes ${impact.nodes.join(", ")}; the UI pauses briefly while units restart, ` +
+          `work resumes afterwards, and a failed probe rolls back.`,
       );
     }
     case "committed":
@@ -62,7 +63,7 @@ function upgradeText(last: UpgradeLifecycle, home: Home, locale: Locale): string
 
 function skewText(skew: Extract<VersionSkewStatus, { kind: "skewed" }>, locale: Locale): string {
   const parts: string[] = [];
-  if (skew.clientSha !== "") {
+  if (skew.clientSha) {
     parts.push(
       tr(
         locale,
@@ -74,90 +75,61 @@ function skewText(skew: Extract<VersionSkewStatus, { kind: "skewed" }>, locale: 
   if (skew.behindNodes.length > 0) {
     const byTag = new Map<string, BehindNode[]>();
     for (const node of skew.behindNodes) {
-      const group = byTag.get(node.targetTag);
-      if (group) {
-        group.push(node);
-      } else {
-        byTag.set(node.targetTag, [node]);
-      }
+      const list = byTag.get(node.targetTag) ?? [];
+      list.push(node);
+      byTag.set(node.targetTag, list);
     }
-    const sortedTags = [...byTag.keys()].sort((a, b) => a.localeCompare(b));
-    for (const tag of sortedTags) {
-      const list = (byTag.get(tag) ?? []).map((node) => nodeLabel(node, locale)).join(", ");
-      parts.push(
-        tr(locale, `节点版本落后于目标版本 ${tag}：${list}`, `nodes behind node release ${tag}: ${list}`),
-      );
+    for (const tag of [...byTag.keys()].sort((a, b) => a.localeCompare(b))) {
+      const list = (byTag.get(tag) ?? []).map((n) => nodeLabel(n, locale)).join(", ");
+      parts.push(tr(locale, `节点版本落后于目标版本 ${tag}：${list}`, `nodes behind node release ${tag}: ${list}`));
     }
   }
   if (skew.divergedNodes.length > 0) {
-    const list = skew.divergedNodes.map((node) => nodeLabel(node, locale)).join(", ");
+    const list = skew.divergedNodes.map((n) => nodeLabel(n, locale)).join(", ");
     parts.push(tr(locale, `节点版本不一致：${list}`, `nodes running different builds: ${list}`));
   }
   return `${tr(locale, "版本偏斜：", "Version skew: ")}${parts.join(tr(locale, "；", "; "))}`;
 }
 
-const TONE = {
-  info: "border-surface-border/70 bg-inset text-foreground",
-  success: "border-success/30 bg-success/10 text-foreground",
-  warning: "border-warning/30 bg-warning/10 text-foreground",
-  danger: "border-destructive/30 bg-destructive/10 text-foreground",
-} as const;
-
-/** Each upgrade outcome's tone. */
-const LIFECYCLE_TONE: Record<UpgradeLifecycle["kind"], keyof typeof TONE> = {
-  pending: "info",
-  trial_prepared: "info",
-  committed: "success",
-  rolled_back: "warning",
-  rollback_failed: "danger",
+const LIFECYCLE_TONE: Record<UpgradeLifecycle["kind"], Tone> = {
+  pending: "idle",
+  trial_prepared: "idle",
+  committed: "ok",
+  rolled_back: "warn",
+  rollback_failed: "fail",
 };
 
-function Notice({
-  tone,
-  testId,
-  text,
-  onClose,
-  action,
-}: {
-  tone: keyof typeof TONE;
+function Notice(p: {
+  tone: Tone;
   testId: string;
   text: string;
   onClose: () => void;
   action?: { label: string; run: () => void };
 }) {
   const { locale } = useLocale();
-  const Icon = tone === "success" ? CheckCircle2 : tone === "info" ? RefreshCw : AlertTriangle;
+  const Icon = p.tone === "ok" ? CheckCircle2 : p.tone === "idle" ? RefreshCw : AlertTriangle;
   return (
-    <div
-      role="status"
-      data-testid={testId}
-      className={cx("flex flex-wrap items-center gap-2 rounded-control border px-3 py-2 text-caption", TONE[tone])}
-    >
-      <Icon size={14} className="shrink-0" aria-hidden="true" />
-      <span className="min-w-0 flex-1 break-words">{text}</span>
-      {action && (
-        <button
-          type="button"
-          onClick={action.run}
-          className={cx("rounded-control bg-primary px-2.5 py-1 font-medium text-primary-foreground hover:opacity-90", FOCUS_RING)}
-        >
-          {action.label}
-        </button>
-      )}
-      <button
-        type="button"
-        aria-label={tr(locale, "关闭此提示", "Dismiss this notice")}
-        onClick={onClose}
-        className={cx("rounded-control p-1 text-muted-foreground hover:bg-surface-hover", FOCUS_RING)}
+    <div data-testid={p.testId}>
+      <NoticeBanner
+        tone={p.tone}
+        role="status"
+        icon={<Icon size={14} aria-hidden="true" />}
+        className="items-center text-foreground"
       >
-        <X size={14} aria-hidden="true" />
-      </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="min-w-0 flex-1 break-words">{p.text}</span>
+          {p.action && (
+            <button type="button" onClick={p.action.run} className={cx(BTN_PRIMARY, "h-7 px-2.5", FOCUS_RING)}>
+              {p.action.label}
+            </button>
+          )}
+          <CloseBtn onClick={p.onClose} label={tr(locale, "关闭此提示", "Dismiss this notice")} size={14} />
+        </div>
+      </NoticeBanner>
     </div>
   );
 }
 
-/** Home's upgrade outcome (by `update_id`) and version-skew notices, each
- *  closed by its own event (#623). */
 export function UpgradeNotices({ home }: { home: Home }) {
   const { locale } = useLocale();
   const now = useNow(60_000);
@@ -179,12 +151,12 @@ export function UpgradeNotices({ home }: { home: Home }) {
       )}
       {skew.kind === "skewed" && skewKey !== null && !dismissed.has(skewKey) && (
         <Notice
-          tone="warning"
+          tone="warn"
           testId="version-skew-notice"
           text={skewText(skew, locale)}
           onClose={() => close(skewKey)}
           action={
-            skew.clientSha !== ""
+            skew.clientSha
               ? {
                   label: tr(locale, "立即刷新", "Reload now"),
                   run: () => {

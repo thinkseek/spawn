@@ -81,43 +81,28 @@ export interface ActiveSpineSummary {
   cycleGuardedEdges: number;
 }
 
-export type ActiveSpineModel =
-  | {
-      kind: "empty";
-      missionId: number;
-      focusId: null;
-      spine: [];
-      upstream: [];
-      downstream: [];
-      summary: ActiveSpineSummary;
-    }
-  | {
-      kind: "focused";
-      missionId: number;
-      focusId: string;
-      spine: ActiveSpineNode[];
-      upstream: SpineDependencyNode[];
-      downstream: SpineDependencyNode[];
-      summary: ActiveSpineSummary;
-    }
-  | {
-      kind: "active_work";
-      missionId: number;
-      focusId: null;
-      spine: ActiveSpineNode[];
-      upstream: SpineDependencyNode[];
-      downstream: SpineDependencyNode[];
-      summary: ActiveSpineSummary;
-    }
-  | {
-      kind: "all_live";
-      missionId: number;
-      focusId: null;
-      spine: ActiveSpineNode[];
-      upstream: SpineDependencyNode[];
-      downstream: SpineDependencyNode[];
-      summary: ActiveSpineSummary;
-    };
+interface ActiveSpineBase {
+  missionId: number;
+  summary: ActiveSpineSummary;
+}
+export type ActiveSpineModel = ActiveSpineBase &
+  (
+    | { kind: "empty"; focusId: null; spine: []; upstream: []; downstream: [] }
+    | {
+        kind: "focused";
+        focusId: string;
+        spine: ActiveSpineNode[];
+        upstream: SpineDependencyNode[];
+        downstream: SpineDependencyNode[];
+      }
+    | {
+        kind: "active_work" | "all_live";
+        focusId: null;
+        spine: ActiveSpineNode[];
+        upstream: SpineDependencyNode[];
+        downstream: SpineDependencyNode[];
+      }
+  );
 
 const TERMINAL_TASK_STATES = new Set([
   "done",
@@ -212,6 +197,15 @@ interface RawSpineNeighbor {
   label: string | null;
 }
 
+const compareFeaturePriority = (
+  a: { feature: Feature; workSignal: SpineWorkSignal },
+  b: { feature: Feature; workSignal: SpineWorkSignal },
+) =>
+  spinePriorityRank(a.feature, a.workSignal) - spinePriorityRank(b.feature, b.workSignal) ||
+  objectiveOrderKey(a.feature) - objectiveOrderKey(b.feature) ||
+  a.feature.title.localeCompare(b.feature.title) ||
+  a.feature.id.localeCompare(b.feature.id);
+
 function directNeighbors(
   featureId: string,
   dir: "upstream" | "downstream",
@@ -219,42 +213,18 @@ function directNeighbors(
   byId: ReadonlyMap<string, Feature>,
 ): RawSpineNeighbor[] {
   const edges: RawSpineNeighbor[] = [];
-  const out = relIdx.outgoing[featureId] ?? [];
-  const inc = relIdx.incoming[featureId] ?? [];
-  if (dir === "upstream") {
-    for (const r of out)
-      if (r.kind === "depends_on" && byId.has(r.target))
-        edges.push({
-          nextId: r.target,
-          edgeKind: "depends_on",
-          viaFeatureId: featureId,
-          label: r.label,
-        });
-    for (const r of inc)
-      if (r.kind === "blocks" && byId.has(r.source))
-        edges.push({
-          nextId: r.source,
-          edgeKind: "blocked_by",
-          viaFeatureId: featureId,
-          label: r.label,
-        });
-  } else {
-    for (const r of inc)
-      if (r.kind === "depends_on" && byId.has(r.source))
-        edges.push({
-          nextId: r.source,
-          edgeKind: "required_by",
-          viaFeatureId: featureId,
-          label: r.label,
-        });
-    for (const r of out)
-      if (r.kind === "blocks" && byId.has(r.target))
-        edges.push({
-          nextId: r.target,
-          edgeKind: "blocks",
-          viaFeatureId: featureId,
-          label: r.label,
-        });
+  const up = dir === "upstream";
+  const outKind = up ? "depends_on" : "blocks";
+  const outEdge: DependencyEdgeKind = up ? "depends_on" : "blocks";
+  const incKind = up ? "blocks" : "depends_on";
+  const incEdge: DependencyEdgeKind = up ? "blocked_by" : "required_by";
+  for (const r of relIdx.outgoing[featureId] ?? []) {
+    if (r.kind === outKind && byId.has(r.target))
+      edges.push({ nextId: r.target, edgeKind: outEdge, viaFeatureId: featureId, label: r.label });
+  }
+  for (const r of relIdx.incoming[featureId] ?? []) {
+    if (r.kind === incKind && byId.has(r.source))
+      edges.push({ nextId: r.source, edgeKind: incEdge, viaFeatureId: featureId, label: r.label });
   }
   return edges.sort(
     (a, b) =>
@@ -349,14 +319,7 @@ function collectSpineDependencies(
       sessionId: signalSessionId(workSignal),
     });
   }
-  nodes.sort(
-    (a, b) =>
-      a.depth - b.depth ||
-      spinePriorityRank(a.feature, a.workSignal) - spinePriorityRank(b.feature, b.workSignal) ||
-      objectiveOrderKey(a.feature) - objectiveOrderKey(b.feature) ||
-      a.feature.title.localeCompare(b.feature.title) ||
-      a.feature.id.localeCompare(b.feature.id),
-  );
+  nodes.sort((a, b) => a.depth - b.depth || compareFeaturePriority(a, b));
   return { nodes, cycleGuardedEdges: countReachableCycleEdges(spineIds, dir, relIdx, byId) };
 }
 
@@ -440,9 +403,7 @@ export function buildActiveSpineModel(
       (a, b) =>
         spinePriorityRank(a.feature, a.workSignal) - spinePriorityRank(b.feature, b.workSignal) ||
         b.directDownstreamCount - a.directDownstreamCount ||
-        objectiveOrderKey(a.feature) - objectiveOrderKey(b.feature) ||
-        a.feature.title.localeCompare(b.feature.title) ||
-        a.feature.id.localeCompare(b.feature.id),
+        compareFeaturePriority(a, b),
     );
 
   const spineIds = spine.map((n) => n.feature.id);

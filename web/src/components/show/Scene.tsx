@@ -1,6 +1,3 @@
-// The Show scene: places, agents and the marks travelling between them,
-// all SVG in a fixed view box. Motion animates every node and mark; React
-// only adds and removes them.
 import { AnimatePresence, animate, motion, useMotionValue, useTransform } from "motion/react";
 import { memo, useEffect, useMemo } from "react";
 
@@ -17,17 +14,14 @@ import {
   WIDTH,
   pointOf,
   routePath,
+  type PlaceSpec,
 } from "./layout";
-import type { PlaceSpec } from "./layout";
 import type { SceneMark } from "./useShowFeed";
 
 const INK = "var(--ink)";
 const MUTED = "var(--ink-2)";
 const FAINT = "var(--ink-3)";
 const GUIDE = "color-mix(in oklch, var(--ink-2) 14%, transparent)";
-
-/** The fixed links, drawn faint so the topology reads before anything
- * moves. */
 const GUIDES = [
   ["supervisor", "gateway"],
   ["gateway", "dispatcher"],
@@ -38,18 +32,13 @@ const GUIDES = [
   ["log", "transcripts"],
 ] as const;
 
-export function Scene({
-  stage,
-  marks,
-  reduced,
-  onMarkDone,
-}: {
+export function Scene(p: {
   stage: Stage;
   marks: SceneMark[];
   reduced: boolean;
   onMarkDone: (id: number) => void;
 }) {
-  const agents = Object.values(stage.agents);
+  const { stage, marks, reduced, onMarkDone } = p;
   return (
     <svg
       viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
@@ -59,10 +48,10 @@ export function Scene({
       aria-label="Spawn's compute, storage and control, with each logged event moving between them"
     >
       <g aria-hidden="true">
-        {COLUMNS.map((column) => (
+        {COLUMNS.map((col) => (
           <text
-            key={column.label}
-            x={column.x}
+            key={col.label}
+            x={col.x}
             y={COLUMN_Y}
             textAnchor="middle"
             fill={FAINT}
@@ -70,16 +59,33 @@ export function Scene({
             letterSpacing="0.14em"
             style={{ textTransform: "uppercase" }}
           >
-            {column.label}
+            {col.label}
           </text>
         ))}
-        <Guides stage={stage} />
-        <GithubRing />
+        <g fill="none" stroke={GUIDE} strokeWidth={1}>
+          {GUIDES.map(([from, to]) => {
+            const d = routePath([from, to], stage);
+            return d ? <path key={`${from}-${to}`} d={d} /> : null;
+          })}
+        </g>
+        <g>
+          <circle
+            cx={SOURCES.x}
+            cy={SOURCES.y}
+            r={GITHUB_RADIUS}
+            fill="none"
+            stroke="color-mix(in oklch, var(--ink-3) 16%, transparent)"
+            strokeDasharray="2 6"
+          />
+          <text x={SOURCES.x} y={SOURCES.y - GITHUB_RADIUS - 10} textAnchor="middle" fill={FAINT} fontSize={12}>
+            GitHub
+          </text>
+        </g>
         {Object.entries(PLACE_SPECS).map(([key, place]) =>
           key === "github" ? null : <PlaceNode key={key} place={place} />,
         )}
         <AnimatePresence>
-          {agents.map((agent) => (
+          {Object.values(stage.agents).map((agent) => (
             <AgentNode key={agent.agentId} agent={agent} stage={stage} reduced={reduced} />
           ))}
         </AnimatePresence>
@@ -91,37 +97,6 @@ export function Scene({
   );
 }
 
-function Guides({ stage }: { stage: Stage }) {
-  return (
-    <g fill="none" stroke={GUIDE} strokeWidth={1}>
-      {GUIDES.map(([from, to]) => {
-        const d = routePath([from, to], stage);
-        return d ? <path key={`${from}-${to}`} d={d} /> : null;
-      })}
-    </g>
-  );
-}
-
-function GithubRing() {
-  return (
-    <g>
-      <circle
-        cx={SOURCES.x}
-        cy={SOURCES.y}
-        r={GITHUB_RADIUS}
-        fill="none"
-        stroke="color-mix(in oklch, var(--ink-3) 16%, transparent)"
-        strokeDasharray="2 6"
-      />
-      <text x={SOURCES.x} y={SOURCES.y - GITHUB_RADIUS - 10} textAnchor="middle" fill={FAINT} fontSize={12}>
-        GitHub
-      </text>
-    </g>
-  );
-}
-
-/** Control places are rings, storage places small filled squares (the
- * event log larger): shape, not colour, says which is which. */
 function PlaceNode({ place }: { place: PlaceSpec }) {
   const big = place.label === "event log";
   return (
@@ -159,7 +134,6 @@ function AgentNode({ agent, stage, reduced }: { agent: StageAgent; stage: Stage;
       exit={{ opacity: 0 }}
       transition={{ duration: 0.9, ease: "easeOut" }}
     >
-      {/* The halo breathes while an execution runs. */}
       <motion.circle
         cx={at.x}
         cy={at.y}
@@ -176,10 +150,7 @@ function AgentNode({ agent, stage, reduced }: { agent: StageAgent; stage: Stage;
         cx={at.x}
         cy={at.y}
         r={radius}
-        style={{
-          fill: agent.running ? "var(--ink-2)" : "var(--idle-mark)",
-          transition: "fill 0.8s",
-        }}
+        style={{ fill: agent.running ? "var(--ink-2)" : "var(--idle-mark)", transition: "fill 0.8s" }}
       />
       <text
         x={at.x}
@@ -194,21 +165,6 @@ function AgentNode({ agent, stage, reduced }: { agent: StageAgent; stage: Stage;
   );
 }
 
-const Mark = memo(function Mark({
-  mark,
-  reduced,
-  onDone,
-}: {
-  mark: SceneMark;
-  reduced: boolean;
-  onDone: (id: number) => void;
-}) {
-  if (mark.kind === "travel") return <Travel mark={mark} reduced={reduced} onDone={onDone} />;
-  if (mark.kind === "spark") return <Spark mark={mark} reduced={reduced} onDone={onDone} />;
-  return <Verdict mark={mark} reduced={reduced} onDone={onDone} />;
-});
-
-/** A detached path, for its length and points; never drawn. */
 function measure(d: string): { length: number; at: (t: number) => DOMPoint } {
   const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
   path.setAttribute("d", d);
@@ -216,15 +172,8 @@ function measure(d: string): { length: number; at: (t: number) => DOMPoint } {
   return { length, at: (t) => path.getPointAtLength(t * length) };
 }
 
-function Travel({
-  mark,
-  reduced,
-  onDone,
-}: {
-  mark: Extract<SceneMark, { kind: "travel" }>;
-  reduced: boolean;
-  onDone: (id: number) => void;
-}) {
+function Travel(p: { mark: Extract<SceneMark, { kind: "travel" }>; reduced: boolean; onDone: (id: number) => void }) {
+  const { mark, reduced, onDone } = p;
   const progress = useMotionValue(0);
   const path = useMemo(() => measure(mark.d), [mark.d]);
   const cx = useTransform(progress, (t) => (reduced ? mark.end.x : path.at(t).x));
@@ -243,44 +192,23 @@ function Travel({
   return <motion.circle r={trace ? 2 : 4} fill={TONE_COLOR[mark.tone]} cx={cx} cy={cy} style={{ opacity }} />;
 }
 
-/** A tool call: a small spark that drifts off the node and fades. */
-function Spark({
-  mark,
-  reduced,
-  onDone,
-}: {
-  mark: Extract<SceneMark, { kind: "spark" }>;
-  reduced: boolean;
-  onDone: (id: number) => void;
-}) {
-  const radians = (mark.angle * Math.PI) / 180;
-  const reach = reduced ? 12 : 26;
-  return (
-    <motion.circle
-      r={1.6}
-      fill={INK}
-      initial={{ cx: mark.at.x + Math.cos(radians) * 12, cy: mark.at.y + Math.sin(radians) * 12, opacity: 0.7 }}
-      animate={{
-        cx: mark.at.x + Math.cos(radians) * reach,
-        cy: mark.at.y + Math.sin(radians) * reach,
-        opacity: 0,
-      }}
-      transition={{ duration: 0.9, ease: "easeOut" }}
-      onAnimationComplete={() => onDone(mark.id)}
-    />
-  );
-}
-
-/** The gate's verdict: one slow ring in the status colour, with the word. */
-function Verdict({
-  mark,
-  reduced,
-  onDone,
-}: {
-  mark: Extract<SceneMark, { kind: "verdict" }>;
-  reduced: boolean;
-  onDone: (id: number) => void;
-}) {
+const Mark = memo(function Mark(p: { mark: SceneMark; reduced: boolean; onDone: (id: number) => void }) {
+  const { mark, reduced, onDone } = p;
+  if (mark.kind === "travel") return <Travel mark={mark} reduced={reduced} onDone={onDone} />;
+  if (mark.kind === "spark") {
+    const rad = (mark.angle * Math.PI) / 180;
+    const reach = reduced ? 12 : 26;
+    return (
+      <motion.circle
+        r={1.6}
+        fill={INK}
+        initial={{ cx: mark.at.x + Math.cos(rad) * 12, cy: mark.at.y + Math.sin(rad) * 12, opacity: 0.7 }}
+        animate={{ cx: mark.at.x + Math.cos(rad) * reach, cy: mark.at.y + Math.sin(rad) * reach, opacity: 0 }}
+        transition={{ duration: 0.9, ease: "easeOut" }}
+        onAnimationComplete={() => onDone(mark.id)}
+      />
+    );
+  }
   const color = mark.accepted ? VERDICT_COLOR.accepted : VERDICT_COLOR.rejected;
   return (
     <g>
@@ -309,4 +237,4 @@ function Verdict({
       </motion.text>
     </g>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { CornerDownLeft, MessageCircleQuestion, Quote, X } from "lucide-react";
+import { CornerDownLeft, MessageCircleQuestion, Quote } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { postSideChat } from "../../api";
@@ -13,25 +13,16 @@ import {
   type SideChatLifecycle,
   type SideChatTurn,
 } from "../../sideChat";
-import { FOCUS_RING_INSET, cx, tr, useLocale } from "../ui";
+import { CloseBtn, FOCUS_RING_INSET, cx, tr, useLocale } from "../ui";
 
-/** The read-only Side Chat beside the session stream (#618). Its questions
- * go to `POST /api/sessions/<id>/side-chat`, never to the session; closing
- * discards it. An answer can be quoted into the session's reply box. */
-export function SideChatPanel({
-  sessionId,
-  state,
-  context,
-  onAnswered,
-  onClose,
-}: {
+export function SideChatPanel(p: {
   sessionId: string;
   state: Exclude<SideChatLifecycle, { kind: "discarded" }>;
-  /** The session's condensed snapshot, read when a question is sent. */
   context: () => string;
   onAnswered: (turn: SideChatTurn) => void;
   onClose: () => void;
 }) {
+  const { sessionId, state, context, onAnswered, onClose } = p;
   const { locale } = useLocale();
   const excerpt = state.kind === "draft_empty" ? state.quotedExcerpt : null;
   const [question, setQuestion] = useState(() => seededQuestion(excerpt));
@@ -49,7 +40,7 @@ export function SideChatPanel({
 
   const ask = async () => {
     const text = question.trim();
-    if (pending || text === "" || text.length > SIDE_CHAT_MAX_QUESTION) return;
+    if (pending || !text || text.length > SIDE_CHAT_MAX_QUESTION) return;
     const controller = new AbortController();
     aborts.current = controller;
     setPending(true);
@@ -64,7 +55,7 @@ export function SideChatPanel({
         setError(verdict.error);
       }
     } catch {
-      // Aborted: the panel closed.
+      // Aborted on close.
     } finally {
       if (!controller.signal.aborted) setPending(false);
     }
@@ -93,14 +84,12 @@ export function SideChatPanel({
         <span className="rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground">
           {tr(locale, "只读 · 不进入主线", "read-only · not sent to the session")}
         </span>
-        <button
-          type="button"
+        <CloseBtn
           onClick={onClose}
-          aria-label={tr(locale, "关闭侧聊", "Close side chat")}
-          className={cx("ml-auto rounded p-1 text-muted-foreground hover:bg-surface-hover", FOCUS_RING_INSET)}
-        >
-          <X size={14} />
-        </button>
+          label={tr(locale, "关闭侧聊", "Close side chat")}
+          size={14}
+          className="ml-auto"
+        />
       </header>
       <ol className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 text-caption">
         {turns.length === 0 && (

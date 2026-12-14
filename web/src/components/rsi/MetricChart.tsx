@@ -1,9 +1,9 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 
-import type { Direction, MetricPoint } from "../../rsi";
+import { useElementWidth } from "../../hooks/useCommon";
+import { formatPercent, percentChange, ratchet, type Direction, type MetricPoint } from "../../rsi";
 import { cx } from "../ui";
 import { formatMetric, formatNumber } from "./Phase";
-import { formatPercent, percentChange, ratchet } from "./metric";
 
 interface MetricChartProps {
   points: MetricPoint[];
@@ -18,23 +18,6 @@ const PAD_RIGHT = 14;
 const PAD_TOP = 14;
 const PAD_BOTTOM = 24;
 
-function useWidth<T extends HTMLElement>() {
-  const ref = useRef<T>(null);
-  const [width, setWidth] = useState(0);
-  useLayoutEffect(() => {
-    const element = ref.current;
-    if (!element) return;
-    setWidth(element.clientWidth);
-    const observer = new ResizeObserver((entries) => {
-      setWidth(Math.round(entries[0].contentRect.width));
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-  return [ref, width] as const;
-}
-
-/** Round tick values covering [low, high]. */
 function niceTicks(low: number, high: number, count = 4): number[] {
   const span = high - low;
   const raw = span / count;
@@ -54,14 +37,10 @@ function niceTicks(low: number, high: number, count = 4): number[] {
  * The ratchet: a step line through the landed values, with every landing
  * (a landed task's metric line) as a point. The target is a dashed rule.
  */
-export function MetricChart({
-  points,
-  unit,
-  direction,
-  target,
-  height = 196,
-}: MetricChartProps) {
-  const [ref, width] = useWidth<HTMLDivElement>();
+export function MetricChart(p: MetricChartProps) {
+  const { points, unit, direction, target, height = 196 } = p;
+  const ref = useRef<HTMLDivElement>(null);
+  const width = useElementWidth(ref);
   const [hover, setHover] = useState<number | null>(null);
   const series = ratchet(points);
 
@@ -268,29 +247,24 @@ export function MetricChart({
           }}
         >
           <div className="mb-1 flex items-center justify-between">
-            <span className="tnum font-medium text-foreground">
-              Task #{hovered.task}
-            </span>
+            <span className="tnum font-medium text-foreground">Task #{hovered.task}</span>
             <span className="text-success">landed</span>
           </div>
-          <Row label="Candidate" value={formatMetric(hovered.candidate, unit)} />
-          <Row label="Baseline" value={formatMetric(hovered.baseline, unit)} />
-          <Row label="Change" value={formatPercent(hoverChange)} />
+          {[
+            ["Candidate", formatMetric(hovered.candidate, unit)],
+            ["Baseline", formatMetric(hovered.baseline, unit)],
+            ["Change", formatPercent(hoverChange)],
+          ].map(([label, value]) => (
+            <div key={label} className="flex items-baseline justify-between gap-3">
+              <span className="text-muted-foreground">{label}</span>
+              <span className="tnum text-foreground">{value}</span>
+            </div>
+          ))}
         </div>
       )}
       <span className="sr-only">
-        Started at {formatMetric(start, unit)}, best{" "}
-        {formatMetric(series.best, unit)}.
+        Started at {formatMetric(start, unit)}, best {formatMetric(series.best, unit)}.
       </span>
-    </div>
-  );
-}
-
-function Row({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex items-baseline justify-between gap-3">
-      <span className="text-muted-foreground">{label}</span>
-      <span className="tnum text-foreground">{value}</span>
     </div>
   );
 }

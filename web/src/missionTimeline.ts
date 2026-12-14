@@ -1,4 +1,5 @@
 // Pure timeline derivation for missions: lanes, phase-segmented task bars, verdicts, and send-backs.
+import { ageText } from "./home.ts";
 import type { Mission, MissionTask } from "./missions";
 import { compareMissions, missionName } from "./ordering.ts";
 
@@ -111,6 +112,13 @@ const TERMINAL: Record<string, Outcome> = {
   aborted: "aborted",
   cancelled: "cancelled",
 };
+const isLanded = (o: Outcome): boolean => o === "landed" || o === "accepted";
+const LEGACY_PHASE: Record<string, Phase> = {
+  assigned: "queued",
+  delivered: "working",
+  revise: "revise",
+  landing: "landing",
+};
 
 export function laneState(
   mission: Pick<Mission, "state" | "halted"> & { paused?: Mission["paused"] },
@@ -144,6 +152,12 @@ export function taskBar(
   let outcome: Outcome = "open";
   let end: number | null = null;
   let gateCount = 0;
+
+  const markSentBack = (at: number) => {
+    sentBack = true;
+    returns.push({ from: at, to: attemptStart ?? records[0].at_ms, attempt });
+    return "revise" as const;
+  };
 
   for (const record of records) {
     const at = Math.max(record.at_ms, since);
@@ -180,11 +194,7 @@ export function taskBar(
             end = at;
           }
           next = "gate";
-        } else {
-          next = "revise";
-          sentBack = true;
-          returns.push({ from: at, to: attemptStart ?? records[0].at_ms, attempt });
-        }
+        } else next = markSentBack(at);
         break;
       }
       case "gated": {
@@ -195,12 +205,7 @@ export function taskBar(
           (task.last_gate?.at_ms === record.at_ms ? task.last_gate.reason : null);
         gateCount += 1;
         verdicts.push({ at, by: "gated", verdict, attempt, sentBack: back, reason });
-        if (verdict === "accepted") next = "landing";
-        else if (back) {
-          next = "revise";
-          sentBack = true;
-          returns.push({ from: at, to: attemptStart ?? records[0].at_ms, attempt });
-        } else next = "gate";
+        next = verdict === "accepted" ? "landing" : back ? markSentBack(at) : "gate";
         break;
       }
       default:
@@ -254,33 +259,23 @@ function legacyBar(
   const start = task.created_at_ms;
   if (start === null) return null;
   const outcome: Outcome =
-    task.state === "landed"
-      ? "landed"
-      : task.state === "cancelled"
-        ? "cancelled"
-        : task.state === "accepted" && mission.gate === null
-          ? "accepted"
-          : "open";
+    task.state === "landed" || task.state === "cancelled"
+      ? task.state
+      : task.state === "accepted" && mission.gate === null
+        ? "accepted"
+        : "open";
   const end = outcome === "open" ? null : Math.max(task.updated_at_ms ?? start, start);
-  const atGate = mission.gate !== null && mission.accept === "gate";
   const phase: Phase =
-    task.state === "assigned"
-      ? "queued"
-      : task.state === "delivered"
-        ? "working"
-        : task.state === "revise"
-          ? "revise"
-          : task.state === "landing"
-            ? "landing"
-            : task.state === "reported"
-              ? atGate
-                ? "gate"
-                : "review"
-              : task.state === "accepted"
-                ? mission.gate !== null
-                  ? "gate"
-                  : "review"
-                : "working";
+    LEGACY_PHASE[task.state ?? ""] ??
+    (task.state === "reported"
+      ? mission.gate !== null && mission.accept === "gate"
+        ? "gate"
+        : "review"
+      : task.state === "accepted"
+        ? mission.gate !== null
+          ? "gate"
+          : "review"
+        : "working");
   return {
     key,
     task,
@@ -321,7 +316,7 @@ export function deriveMissionTimeline(
     };
     let lastActivity = mission.updated_at_ms ?? mission.created_at_ms ?? 0;
     for (const bar of bars) {
-      if (bar.outcome === "landed" || bar.outcome === "accepted") counts.landed += 1;
+      if (isLanded(bar.outcome)) counts.landed += 1;
       else if (bar.outcome === "open") counts.open += 1;
       else counts.cancelled += 1;
       if (bar.returns.length > 0) counts.sentBack += 1;
@@ -351,18 +346,11 @@ export function deriveMissionTimeline(
 }
 
 export function matchesState(bar: TaskBar, filter: StateFilter): boolean {
-  switch (filter) {
-    case "all":
-      return true;
-    case "open":
-      return bar.outcome === "open";
-    case "landed":
-      return bar.outcome === "landed" || bar.outcome === "accepted";
-    case "sent-back":
-      return bar.returns.length > 0;
-    case "cancelled":
-      return bar.outcome === "cancelled" || bar.outcome === "aborted";
-  }
+  if (filter === "all") return true;
+  if (filter === "open") return bar.outcome === "open";
+  if (filter === "landed") return isLanded(bar.outcome);
+  if (filter === "sent-back") return bar.returns.length > 0;
+  return bar.outcome === "cancelled" || bar.outcome === "aborted";
 }
 
 export function filterLanes(
@@ -443,12 +431,7 @@ export function laneToday(lane: Pick<Lane, "bars">, now: number, day = LANE_DAY_
   let lastBack: LaneToday["lastBack"] = null;
   for (const bar of lane.bars) {
     if (bar.outcome === "open") inFlight += 1;
-    if (
-      (bar.outcome === "landed" || bar.outcome === "accepted") &&
-      bar.end !== null &&
-      bar.end >= since
-    )
-      landed += 1;
+    if (isLanded(bar.outcome) && bar.end !== null && bar.end >= since) landed += 1;
     for (const v of bar.verdicts) {
       if (v.sentBack && v.at >= since && (!lastBack || v.at > lastBack.at))
         lastBack = { ...v, task: bar.label };
@@ -458,16 +441,6 @@ export function laneToday(lane: Pick<Lane, "bars">, now: number, day = LANE_DAY_
 }
 
 const REASON_CHARS = 100;
-
-function shortAge(ms: number, locale: "zh" | "en" = "en"): string {
-  const zh = locale === "zh";
-  const minutes = Math.max(0, Math.round(ms / 60_000));
-  if (minutes < 60) return zh ? `${minutes} 分钟` : `${minutes} min`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 48) return zh ? `${hours} 小时` : `${hours} h`;
-  const days = Math.round(hours / 24);
-  return zh ? `${days} 天` : `${days} d`;
-}
 
 export function laneTodayText(today: LaneToday, now: number, locale: "zh" | "en" = "en"): string {
   const zh = locale === "zh";
@@ -482,7 +455,7 @@ export function laneTodayText(today: LaneToday, now: number, locale: "zh" | "en"
     const why = first
       ? `: ${first.length > REASON_CHARS ? `${first.slice(0, REASON_CHARS - 1).trimEnd()}…` : first}`
       : "";
-    const age = shortAge(now - back.at, locale);
+    const age = ageText(now - back.at, locale);
     parts.push(
       zh
         ? `${age}前 ${back.verdict}（${back.task}）${why}`
@@ -511,7 +484,7 @@ export function holdText(
   const zh = locale === "zh";
   const parts = [zh ? "代码源已锁定" : "source held"];
   if (hold.expires_ms !== null) {
-    const left = shortAge(hold.expires_ms - now, locale);
+    const left = ageText(hold.expires_ms - now, locale);
     parts.push(
       hold.expires_ms <= now
         ? zh
@@ -544,7 +517,7 @@ export function holdTitle(
     lines.push(
       [
         hold.by ? `taken by ${hold.by}` : "taken",
-        hold.held_at_ms !== null ? `${shortAge(Math.max(0, now - hold.held_at_ms))} ago` : null,
+        hold.held_at_ms !== null ? `${ageText(Math.max(0, now - hold.held_at_ms))} ago` : null,
         hold.main ? `at main ${hold.main.slice(0, 12)}` : null,
       ]
         .filter(Boolean)
@@ -560,3 +533,31 @@ export const headerLane = (all: readonly Lane[], shown: Lane): Lane =>
   all.find((l) => l.key === shown.key) ?? shown;
 export const titleReason = (reason: string): string =>
   reason.length > TITLE_REASON_CHARS ? `${reason.slice(0, TITLE_REASON_CHARS - 1)}…` : reason;
+
+export const PHASE_COLOR: Record<Phase, string> = {
+  queued: "var(--trace-command)",
+  working: "var(--trace-execution)",
+  review: "var(--trace-turn)",
+  gate: "var(--trace-turn)",
+  landing: "var(--trace-tool)",
+  revise: "var(--warning)",
+};
+
+export const PHASE_LEGEND: ReadonlyArray<{ label: string; zh: string; color: string; hatch?: boolean }> = [
+  { label: "assigned", zh: "已分配", color: PHASE_COLOR.queued },
+  { label: "Dispatched to agent", zh: "已派给 Agent", color: PHASE_COLOR.working },
+  { label: "review · gated", zh: "评审 · 门禁", color: PHASE_COLOR.gate },
+  { label: "landing", zh: "合入中", color: PHASE_COLOR.landing },
+  { label: "sent back", zh: "退回", color: PHASE_COLOR.revise, hatch: true },
+];
+
+const VERDICT_COLORS: Record<string, string> = {
+  accepted: "var(--success)",
+  rejected: "var(--destructive)",
+  aborted: "var(--destructive)",
+  conflict: "var(--warning)",
+  incompatible: "var(--warning)",
+  host_fault: "var(--info)",
+};
+export const verdictColor = (verdict: string): string =>
+  VERDICT_COLORS[verdict] ?? "var(--muted-foreground)";

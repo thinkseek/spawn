@@ -27,11 +27,6 @@ export interface CoreMissionFigure {
   n: number;
   live_at_landing: number;
 }
-export interface CoreMissionMark {
-  name: string;
-  text: string;
-  tone: "plain" | "muted";
-}
 export interface CoreJudged {
   fired: number;
   judged: number;
@@ -40,10 +35,6 @@ export interface CoreJudged {
 export interface CoreTrendPoint {
   day: string;
   value: number;
-}
-export interface CoreTrendView {
-  points: number[];
-  change: string | null;
 }
 export interface CoreDrillResult {
   at_ms: number | null;
@@ -102,45 +93,12 @@ export interface CoreLinesAnswer {
   drills?: CoreDrill[];
   scratch?: { claimed?: CoreClaimed[] };
 }
-export interface CoreScratchMark {
-  name: string;
-  text: string;
-  tone: "plain" | "warning";
-  detail: string;
-}
-export interface CoreLandedScratchMark {
-  name: string;
-  text: string;
-}
-export interface CoreDrillMark {
-  name: string;
-  text: string;
-  tone: "plain" | "warning" | "muted";
-  detail: string;
-}
 export interface CoreMark {
   name: string;
   value: string;
   range: string;
   target?: string;
   tone: "plain" | "warning" | "muted";
-}
-export interface CoreRow {
-  line: string;
-  north_star: CoreMark;
-  guardrails: CoreMark[];
-  readings: CoreMark[];
-}
-export interface CoreLinesView {
-  rows: CoreRow[];
-  notice: string | null;
-  ignored: string[];
-  pending: string[];
-  drills: CoreDrillMark[];
-  scratch: CoreScratchMark[];
-  landedScratch: CoreLandedScratchMark[];
-  byMission: CoreMissionMark[];
-  diagnostics: CoreMark[];
 }
 
 const WEEK_MS = 7 * 86_400_000;
@@ -210,36 +168,33 @@ export function rangeWords(unit: string, range: CoreRange | null | undefined): s
   return "no range set";
 }
 
-export function drillMark(raw: Partial<CoreDrill> | null | undefined, now: number): CoreDrillMark {
+export function drillMark(raw: Partial<CoreDrill> | null | undefined, now: number) {
   const name = typeof raw?.name === "string" ? raw.name : "";
   const source = typeof raw?.source === "string" && raw.source !== "" ? raw.source : null;
   const passed = finite(raw?.passed_at_ms);
-  if (source === null) return { name, text: "no drill", tone: "muted", detail: "" };
+  const mk = (text: string, tone: "plain" | "warning" | "muted", detail = "") => ({
+    name,
+    text,
+    tone,
+    detail,
+  });
+  if (source === null) return mk("no drill", "muted");
   const ago = (at: number) => `${sinceWords(at)} (${spanWords(Math.max(0, now - at))} ago)`;
   const last = raw?.last;
   if (last && typeof last === "object" && last.ok === false) {
     const failedAt = finite(last.at_ms);
     const failed = failedAt === null ? "failed (time unknown)" : `failed ${ago(failedAt)}`;
-    return {
-      name,
-      text: `${failed}; ${passed === null ? "never passed" : `last passed ${ago(passed)}`}`,
-      tone: "warning",
-      detail: typeof last.reason === "string" ? last.reason : "",
-    };
+    return mk(
+      `${failed}; ${passed === null ? "never passed" : `last passed ${ago(passed)}`}`,
+      "warning",
+      typeof last.reason === "string" ? last.reason : "",
+    );
   }
-  if (passed === null) return { name, text: "never passed", tone: "warning", detail: "" };
-  return {
-    name,
-    text: `passed ${ago(passed)}`,
-    tone: now - passed <= WEEK_MS ? "plain" : "warning",
-    detail: "",
-  };
+  if (passed === null) return mk("never passed", "warning");
+  return mk(`passed ${ago(passed)}`, now - passed <= WEEK_MS ? "plain" : "warning");
 }
 
-export function scratchMark(
-  raw: Partial<CoreClaimed> | null | undefined,
-  now: number,
-): CoreScratchMark {
+export function scratchMark(raw: Partial<CoreClaimed> | null | undefined, now: number) {
   const agent = typeof raw?.agent === "string" ? raw.agent : "";
   const objective = typeof raw?.objective === "string" ? raw.objective : "";
   const created = finite(raw?.created_ms);
@@ -249,6 +204,7 @@ export function scratchMark(
     raw?.landed === true ? "landed" : raw?.landed === false ? "not landed" : "landing not read";
   const bytes = finite(raw?.bytes);
   const build = storageSize(finite(raw?.build_bytes) ?? 0);
+  const tone: "plain" | "warning" = raw?.landed === true && !leased ? "warning" : "plain";
   return {
     name: `${agent} · ${objective}`,
     text: [
@@ -259,14 +215,12 @@ export function scratchMark(
       leased ? `lease until ${sinceWords(lease)}` : "lease ended",
       landed,
     ].join(" · "),
-    tone: raw?.landed === true && !leased ? "warning" : "plain",
+    tone,
     detail: typeof raw?.path === "string" ? raw.path : "",
   };
 }
 
-export function landedScratchMark(
-  raw: Partial<CoreOwnedScratch> | null | undefined,
-): CoreLandedScratchMark {
+export function landedScratchMark(raw: Partial<CoreOwnedScratch> | null | undefined) {
   const folders = finite(raw?.folders) ?? 0;
   const leased = finite(raw?.leased) ?? 0;
   const parts = [
@@ -280,17 +234,18 @@ export function landedScratchMark(
   };
 }
 
-export function missionMark(raw: Partial<CoreMissionFigure> | null | undefined): CoreMissionMark {
+export function missionMark(raw: Partial<CoreMissionFigure> | null | undefined) {
   const mission = finite(raw?.mission);
   const value = finite(raw?.value);
   const n = finite(raw?.n) ?? 0;
   const live =
     value === null ? `${n} live, too few for a median` : `${spanWords(value)} (${n} live)`;
   const landed = n > 0 && (finite(raw?.live_at_landing) ?? 0) === n;
+  const tone: "plain" | "muted" = landed ? "muted" : "plain";
   return {
     name: `mission ${mission === null ? "?" : mission}`,
     text: landed ? `${live} · live when landed (no deploy ships it)` : live,
-    tone: landed ? "muted" : "plain",
+    tone,
   };
 }
 
@@ -395,7 +350,7 @@ function pendingWords(
 export function coreLinesView(
   answer: Partial<CoreLinesAnswer> | null | undefined,
   now: number = Date.now(),
-): CoreLinesView {
+) {
   const lines = Array.isArray(answer?.lines) ? answer.lines : [];
   const error =
     typeof answer?.ranges_error === "string" && answer.ranges_error !== ""
@@ -440,12 +395,15 @@ export function coreLinesView(
   };
 }
 
-export function trendView(figure: Partial<CoreFigure> | null | undefined): CoreTrendView {
+export function trendView(figure: Partial<CoreFigure> | null | undefined) {
   const points = (Array.isArray(figure?.trend) ? figure.trend : [])
     .map((p) => finite(p?.value))
     .filter((v): v is number => v !== null);
-  if (points.length < 2 || points[0] === 0) return { points, change: null };
+  if (points.length < 2 || points[0] === 0) return { points, change: null as string | null };
   const percent = ((points[points.length - 1] - points[0]) / Math.abs(points[0])) * 100;
-  if (Math.abs(percent) < 0.5) return { points, change: "steady" };
-  return { points, change: `${percent > 0 ? "up" : "down"} ${Math.round(Math.abs(percent))}%` };
+  if (Math.abs(percent) < 0.5) return { points, change: "steady" as string | null };
+  return {
+    points,
+    change: `${percent > 0 ? "up" : "down"} ${Math.round(Math.abs(percent))}%` as string | null,
+  };
 }

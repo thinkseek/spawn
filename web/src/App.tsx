@@ -1,4 +1,4 @@
-import { MessageSquarePlus, ShieldAlert, WifiOff, X } from "lucide-react";
+import { MessageSquarePlus, ShieldAlert, WifiOff } from "lucide-react";
 import {
   Suspense,
   useCallback,
@@ -7,8 +7,9 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ComponentType,
+  type ReactNode,
 } from "react";
-import type { ReactNode } from "react";
 
 import {
   bindCurrentDeviceCookie,
@@ -39,8 +40,8 @@ import { PAGE_EVENTS } from "./sessionWindow";
 import { useStorePoll, type PollResult } from "./storePoll";
 import { markNeedsHuman, needsHuman } from "./attention";
 import { RouteErrorBoundary, retryableLazy } from "./components/RouteErrorBoundary";
-import { MobileNav, LocaleSwitch, Sidebar, ThemeSwitch } from "./components/Sidebar";
-import { TokenGate } from "./components/TokenGate";
+import { MobileNav, Sidebar } from "./components/Sidebar";
+import { AuthGateShell, TokenGate } from "./components/TokenGate";
 import { CommandPalette } from "./components/CommandPalette";
 import { useAttentionAlerts } from "./attentionAlerts";
 import { actionDestination, subjectWords, type HomeActionItem } from "./homeModel";
@@ -62,6 +63,9 @@ import {
 } from "./token";
 import { FleetView } from "./components/fleet/FleetView";
 import {
+  BTN_PRIMARY,
+  BTN_SUBTLE,
+  CloseBtn,
   DrawerFrame,
   FOCUS_RING,
   PageFrame,
@@ -96,97 +100,59 @@ import {
   shouldSkipIdlePrefetch,
 } from "./routePrefetch";
 import { peekGlobalAgents, warmGlobalAgents } from "./agentRuntimeApi";
-import {
-  dismissServerStall,
-  recordServerStall,
-  serverStallNotice,
-  updateSseLinkState,
-} from "./linkHealth";
+import { dismissServerStall, recordServerStall, serverStallNotice, updateSseLinkState } from "./linkHealth";
 import { transportHealth, type LiveStatus } from "./stream";
 import { Loading, Skeleton } from "./components/ui/skeleton";
+import { useLatestRef, useMountedRef } from "./hooks/useCommon";
 import { useStableCallback } from "./hooks/useStableCallback";
 
 // Only FleetView stays in the entry chunk; secondary views code-split on demand.
-const loadAgentsConsoleView = () => import("./components/agents/AgentsConsoleView");
-const loadAutomationView = () => import("./components/automation/AutomationView");
-const loadCostView = () => import("./components/cost/CostView");
-const loadFeatureMapView = () => import("./components/features/FeatureMapView");
-const loadGradingView = () => import("./components/grading/GradingView");
-const loadHardwareView = () => import("./components/hardware/HardwareView");
-const loadMissionsView = () => import("./components/missions/MissionsView");
-const loadScorecardView = () => import("./components/scorecard/ScorecardView");
-const loadSessionsView = () => import("./components/SessionsView");
-const loadSettingsView = () => import("./components/settings/SettingsView");
-const loadSubscriptionsView = () => import("./components/subscriptions/SubscriptionsView");
-const loadShowView = () => import("./components/show/ShowView");
-const loadStandaloneTerminalView = () => import("./components/agents/StandaloneTerminalView");
-const loadDeviceAuthModal = () => import("./components/DeviceAuthModal");
-const loadMasterDrawer = () => import("./components/MasterDrawer");
+const lazyOf = <M, C extends ComponentType<any>>(load: () => Promise<M>, pick: (m: M) => C) =>
+  retryableLazy(() => load().then((m) => ({ default: pick(m) }))) as C;
 
-registerRouteLoaders({
-  agents: loadAgentsConsoleView,
-  automation: loadAutomationView,
-  cost: loadCostView,
-  devices: loadDeviceAuthModal,
-  features: loadFeatureMapView,
-  grading: loadGradingView,
-  hardware: loadHardwareView,
-  master: loadMasterDrawer,
-  missions: loadMissionsView,
-  scorecard: loadScorecardView,
-  sessions: loadSessionsView,
-  settings: loadSubscriptionsView,
-});
+const LOADERS = {
+  agents: () => import("./components/agents/AgentsConsoleView"),
+  automation: () => import("./components/automation/AutomationView"),
+  cost: () => import("./components/cost/CostView"),
+  devices: () => import("./components/DeviceAuthModal"),
+  features: () => import("./components/features/FeatureMapView"),
+  grading: () => import("./components/grading/GradingView"),
+  hardware: () => import("./components/hardware/HardwareView"),
+  master: () => import("./components/MasterDrawer"),
+  missions: () => import("./components/missions/MissionsView"),
+  scorecard: () => import("./components/scorecard/ScorecardView"),
+  sessions: () => import("./components/SessionsView"),
+  settings: () => import("./components/subscriptions/SubscriptionsView"),
+};
+
+registerRouteLoaders(LOADERS);
 registerDataWarmers({
   agents: warmGlobalAgents,
-  automation: () => loadAutomationView().then((m) => m.warmAutomations()),
-  cost: () => loadCostView().then((m) => m.warmCost()),
-  features: () => loadFeatureMapView().then((m) => m.warmFeatureMap()),
-  grading: () => loadGradingView().then((m) => m.warmGrading()),
-  hardware: () => loadHardwareView().then((m) => m.warmHardware()),
-  settings: () => loadSubscriptionsView().then((m) => m.warmSubscriptions()),
+  automation: () => LOADERS.automation().then((m) => m.warmAutomations()),
+  cost: () => LOADERS.cost().then((m) => m.warmCost()),
+  features: () => LOADERS.features().then((m) => m.warmFeatureMap()),
+  grading: () => LOADERS.grading().then((m) => m.warmGrading()),
+  hardware: () => LOADERS.hardware().then((m) => m.warmHardware()),
+  settings: () => LOADERS.settings().then((m) => m.warmSubscriptions()),
 });
 
-const AgentsConsoleView = retryableLazy(() =>
-  loadAgentsConsoleView().then((m) => ({ default: m.AgentsConsoleView })),
-);
-const AutomationView = retryableLazy(() =>
-  loadAutomationView().then((m) => ({ default: m.AutomationView })),
-);
-const CostView = retryableLazy(() => loadCostView().then((m) => ({ default: m.CostView })));
-const FeatureMapView = retryableLazy(() =>
-  loadFeatureMapView().then((m) => ({ default: m.FeatureMapView })),
-);
-const GradingView = retryableLazy(() =>
-  loadGradingView().then((m) => ({ default: m.GradingView })),
-);
-const HardwareView = retryableLazy(() =>
-  loadHardwareView().then((m) => ({ default: m.HardwareView })),
-);
-const MissionsView = retryableLazy(() =>
-  loadMissionsView().then((m) => ({ default: m.MissionsView })),
-);
-const ScorecardView = retryableLazy(() =>
-  loadScorecardView().then((m) => ({ default: m.ScorecardView })),
-);
-const SessionsView = retryableLazy(() =>
-  loadSessionsView().then((m) => ({ default: m.SessionsView })),
-);
-const SettingsView = retryableLazy(() =>
-  loadSettingsView().then((m) => ({ default: m.SettingsView })),
-);
-const SubscriptionsView = retryableLazy(() =>
-  loadSubscriptionsView().then((m) => ({ default: m.SubscriptionsView })),
-);
-const ShowView = retryableLazy(() => loadShowView().then((m) => ({ default: m.ShowView })));
-const StandaloneTerminalView = retryableLazy(() =>
-  loadStandaloneTerminalView().then((m) => ({ default: m.StandaloneTerminalView })),
-);
-const DeviceAuthModal = retryableLazy(() =>
-  loadDeviceAuthModal().then((m) => ({ default: m.DeviceAuthModal })),
-);
-const MasterDrawer = retryableLazy(() =>
-  loadMasterDrawer().then((m) => ({ default: m.MasterDrawer })),
+const AgentsConsoleView = lazyOf(LOADERS.agents, (m) => m.AgentsConsoleView);
+const AutomationView = lazyOf(LOADERS.automation, (m) => m.AutomationView);
+const CostView = lazyOf(LOADERS.cost, (m) => m.CostView);
+const DeviceAuthModal = lazyOf(LOADERS.devices, (m) => m.DeviceAuthModal);
+const FeatureMapView = lazyOf(LOADERS.features, (m) => m.FeatureMapView);
+const GradingView = lazyOf(LOADERS.grading, (m) => m.GradingView);
+const HardwareView = lazyOf(LOADERS.hardware, (m) => m.HardwareView);
+const MasterDrawer = lazyOf(LOADERS.master, (m) => m.MasterDrawer);
+const MissionsView = lazyOf(LOADERS.missions, (m) => m.MissionsView);
+const ScorecardView = lazyOf(LOADERS.scorecard, (m) => m.ScorecardView);
+const SessionsView = lazyOf(LOADERS.sessions, (m) => m.SessionsView);
+const SettingsView = lazyOf(() => import("./components/settings/SettingsView"), (m) => m.SettingsView);
+const SubscriptionsView = lazyOf(LOADERS.settings, (m) => m.SubscriptionsView);
+const ShowView = lazyOf(() => import("./components/show/ShowView"), (m) => m.ShowView);
+const StandaloneTerminalView = lazyOf(
+  () => import("./components/agents/StandaloneTerminalView"),
+  (m) => m.StandaloneTerminalView,
 );
 
 const peekMissions = () => peekApi("/api/missions", normalizeMissions);
@@ -195,51 +161,46 @@ const peekMissionsSummary = () => peekApi("/api/missions?summary=1", normalizeMi
 export type View = NavView;
 
 const currentRoute = (): Route => routeFromHash(window.location.hash);
+const presenting = (): boolean =>
+  new URLSearchParams(window.location.search).has("present") ||
+  new URLSearchParams(window.location.hash.split("?")[1] ?? "").has("present");
 
-function presenting(): boolean {
-  const hashQuery = window.location.hash.split("?")[1] ?? "";
+const FULL_SUBTLE_BTN = cx(BTN_SUBTLE, "h-11 w-full justify-center bg-inset px-4");
+
+function AuthStatusCard(p: { icon: ReactNode; title: string; children: ReactNode }) {
   return (
-    new URLSearchParams(window.location.search).has("present") ||
-    new URLSearchParams(hashQuery).has("present")
+    <AuthGateShell maxWidth="max-w-[400px]">
+      <div className="flex items-center gap-2.5 text-foreground">
+        {p.icon}
+        <h1 className="text-title-sm font-semibold">{p.title}</h1>
+      </div>
+      {p.children}
+    </AuthGateShell>
   );
 }
 
-function AuthStatusCard({
-  icon,
-  title,
-  children,
-}: {
-  icon: ReactNode;
+function LazyDrawer(p: {
+  resetKey: string;
+  width: string;
   title: string;
+  onClose: () => void;
   children: ReactNode;
 }) {
   return (
-    <div className="h-dvh w-full overflow-y-auto bg-page-canvas text-label text-foreground">
-      <div className="flex min-h-full flex-col">
-        <header className="flex shrink-0 items-center justify-end gap-2 px-4 pt-3 sm:px-6 sm:pt-4">
-          <LocaleSwitch compact />
-          <ThemeSwitch />
-        </header>
-        <main className="flex flex-1 items-center justify-center px-4 py-4 sm:px-6">
-          <section className="w-full max-w-[400px] rounded-card bg-surface p-6 shadow-card sm:p-7">
-            <div className="flex items-center gap-2.5 text-foreground">
-              {icon}
-              <h1 className="text-title-sm font-semibold">{title}</h1>
-            </div>
-            {children}
-          </section>
-        </main>
-      </div>
-    </div>
+    <RouteErrorBoundary resetKey={p.resetKey}>
+      <Suspense fallback={<DrawerFrame width={p.width} title={p.title} onClose={p.onClose} />}>
+        {p.children}
+      </Suspense>
+    </RouteErrorBoundary>
   );
 }
 
 export default function App() {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   const [auth, setAuth] = useState<AuthGateState>({ kind: "checking" });
   const [probeSeq, setProbeSeq] = useState(0);
   const [signingOut, setSigningOut] = useState(false);
-  const mounted = useRef(true);
+  const mounted = useMountedRef();
   const probeGenRef = useRef(0);
   const activeProbeControllerRef = useRef<AbortController | null>(null);
 
@@ -257,10 +218,7 @@ export default function App() {
   }, [invalidateAuthOps]);
 
   const runProbeWithOp = useCallback(
-    async (
-      op: { controller: AbortController; gen: number },
-      keepAuthWhenSame = false,
-    ): Promise<AuthProbeResult | null> => {
+    async (op: { controller: AbortController; gen: number }, keepAuthWhenSame = false): Promise<AuthProbeResult | null> => {
       const requestEpoch = getAuthEpoch();
       const requestSync = getAuthSyncEpoch();
       const isStale = () =>
@@ -271,57 +229,46 @@ export default function App() {
         getAuthSyncEpoch() !== requestSync;
       try {
         const result = await probeAuth(op.controller.signal);
-        if (activeProbeControllerRef.current === op.controller)
-          activeProbeControllerRef.current = null;
+        if (activeProbeControllerRef.current === op.controller) activeProbeControllerRef.current = null;
         if (isStale()) return null;
         const next = authStateFromProbe(result, getServeToken() !== null, getInitialTokenProblem());
-        setAuth((cur) =>
-          keepAuthWhenSame && cur.kind === "authenticated" && next.kind === "authenticated"
-            ? cur
-            : next,
-        );
+        setAuth((cur) => (keepAuthWhenSame && cur.kind === "authenticated" && next.kind === "authenticated" ? cur : next));
         return result;
       } catch (cause) {
-        if (activeProbeControllerRef.current === op.controller)
-          activeProbeControllerRef.current = null;
+        if (activeProbeControllerRef.current === op.controller) activeProbeControllerRef.current = null;
         if (isStale()) return null;
         setAuth({
           kind: "unreachable",
-          message:
-            cause instanceof Error
-              ? cause.message
-              : tr(getLocale(), "无法连接到服务端", "Cannot reach the server"),
+          message: cause instanceof Error ? cause.message : tr(getLocale(), "无法连接到服务端", "Cannot reach the server"),
           hasStoredToken: getServeToken() !== null,
         });
         return null;
       }
     },
-    [],
+    [mounted],
   );
 
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
+  useEffect(() => () => invalidateAuthOps(), [invalidateAuthOps]);
+
+  const stopLiveIfCurrent = useCallback(
+    (requireNullToken = false): boolean => {
       invalidateAuthOps();
-    };
-  }, [invalidateAuthOps]);
+      const tokenBefore = getServeToken();
+      const epochBefore = getAuthEpoch();
+      const syncBefore = getAuthSyncEpoch();
+      live.stop();
+      if (!mounted.current || getAuthEpoch() !== epochBefore || getAuthSyncEpoch() !== syncBefore) {
+        return false;
+      }
+      return requireNullToken ? tokenBefore === null && getServeToken() === null : getServeToken() === tokenBefore;
+    },
+    [invalidateAuthOps, mounted],
+  );
 
   const dropToGate = useCallback(() => {
-    invalidateAuthOps();
-    const tokenBefore = getServeToken();
-    const epochBefore = getAuthEpoch();
-    const syncBefore = getAuthSyncEpoch();
-    live.stop();
-    if (
-      !mounted.current ||
-      getServeToken() !== tokenBefore ||
-      getAuthEpoch() !== epochBefore ||
-      getAuthSyncEpoch() !== syncBefore
-    )
-      return;
+    if (!stopLiveIfCurrent()) return;
     setAuth(authStateOnUnauthorized(getServeToken() !== null, getInitialTokenProblem()));
-  }, [invalidateAuthOps]);
+  }, [stopLiveIfCurrent]);
 
   const handleAuthenticated = useCallback(() => {
     invalidateAuthOps();
@@ -359,10 +306,7 @@ export default function App() {
     const tokenBefore = getServeToken();
     const epochBefore = getAuthEpoch();
     const credSyncBefore = getAuthCredentialSyncEpoch();
-    const logoutRes = await logoutCurrentDevice(
-      { revoke_current: false },
-      op.controller.signal,
-    ).catch(() => null);
+    const logoutRes = await logoutCurrentDevice({ revoke_current: false }, op.controller.signal).catch(() => null);
     if (
       op.controller.signal.aborted ||
       !mounted.current ||
@@ -376,18 +320,14 @@ export default function App() {
         credSyncBefore,
         getAuthCredentialSyncEpoch(),
       )
-    )
+    ) {
       return false;
-    if (
-      !clearServeTokenForSignOut() ||
-      op.controller.signal.aborted ||
-      !mounted.current ||
-      probeGenRef.current !== op.gen
-    )
+    }
+    if (!clearServeTokenForSignOut() || op.controller.signal.aborted || !mounted.current || probeGenRef.current !== op.gen) {
       return false;
-    const result = await runProbeWithOp(op);
-    return result?.kind === "needs_token";
-  }, [beginAuthOp, runProbeWithOp]);
+    }
+    return (await runProbeWithOp(op))?.kind === "needs_token";
+  }, [beginAuthOp, mounted, runProbeWithOp]);
 
   const retryProbe = useCallback(() => {
     invalidateAuthOps();
@@ -400,37 +340,17 @@ export default function App() {
     void runProbeWithOp(op);
     return () => {
       op.controller.abort();
-      if (activeProbeControllerRef.current === op.controller)
-        activeProbeControllerRef.current = null;
+      if (activeProbeControllerRef.current === op.controller) activeProbeControllerRef.current = null;
     };
   }, [probeSeq, beginAuthOp, runProbeWithOp]);
 
   useEffect(() => {
     const unsubscribe = subscribeAuthSync((event) => {
-      if (event.kind === "unauthorized") {
-        dropToGate();
-        return;
-      }
+      if (event.kind === "unauthorized") return dropToGate();
       if (event.kind === "signed_out") {
-        invalidateAuthOps();
-        const tokenBefore = getServeToken();
-        const epochBefore = getAuthEpoch();
-        const syncBefore = getAuthSyncEpoch();
-        live.stop();
-        if (
-          !mounted.current ||
-          tokenBefore !== null ||
-          getServeToken() !== null ||
-          getAuthEpoch() !== epochBefore ||
-          getAuthSyncEpoch() !== syncBefore
-        )
-          return;
-        setAuth({
-          kind: "needs_token",
-          reason: "missing_token",
-          problem: null,
-          hasStoredToken: false,
-        });
+        if (stopLiveIfCurrent(true)) {
+          setAuth({ kind: "needs_token", reason: "missing_token", problem: null, hasStoredToken: false });
+        }
         return;
       }
       void runProbeWithOp(beginAuthOp(), true);
@@ -439,26 +359,20 @@ export default function App() {
       unsubscribe();
       invalidateAuthOps();
     };
-  }, [dropToGate, beginAuthOp, invalidateAuthOps, runProbeWithOp]);
+  }, [dropToGate, stopLiveIfCurrent, beginAuthOp, invalidateAuthOps, runProbeWithOp]);
 
   if (auth.kind === "checking") {
+    const checkingLabel = t("正在校验会话并连接控制面…", "Verifying session & connecting control plane…");
     return (
       // primitive-style-allow: this Loading is the unstyled status wrapper standing in for the whole app shell, so it wears the shell's own page colours
-      <Loading
-        label={tr(
-          locale,
-          "正在校验会话并连接控制面…",
-          "Verifying session & connecting control plane…",
-        )}
-        className="flex h-dvh w-full overflow-hidden bg-app-shell text-foreground"
-      >
+      <Loading label={checkingLabel} className="flex h-dvh w-full overflow-hidden bg-app-shell text-foreground">
         <aside className="hidden w-52 shrink-0 border-r border-surface-border bg-surface p-3 md:flex md:flex-col md:gap-2.5">
           <div className="flex items-center gap-2 px-1 py-1.5">
             <Skeleton width={22} height={22} radius={6} />
             <Skeleton width={88} height={14} />
           </div>
           <div className="mt-2 space-y-2">
-            {Array.from({ length: 6 }).map((_, idx) => (
+            {Array.from({ length: 6 }, (_, idx) => (
               <Skeleton key={idx} width="100%" height={30} radius={8} />
             ))}
           </div>
@@ -468,26 +382,24 @@ export default function App() {
             <Skeleton width={120} height={16} />
             <div className="flex items-center gap-2 text-caption text-faint-foreground">
               <Skeleton width={76} height={24} radius={8} />
-              <span>
-                {tr(
-                  locale,
-                  "正在校验会话并连接控制面…",
-                  "Verifying session & connecting control plane…",
-                )}
-              </span>
+              <span>{checkingLabel}</span>
             </div>
           </div>
           <div className="mx-auto flex w-full max-w-[1280px] flex-1 flex-col gap-3 p-4 sm:p-5">
             <Skeleton width="100%" height={156} radius={12} />
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
-              <div className="space-y-3 lg:col-span-7">
-                <Skeleton width="100%" height={124} radius={12} />
-                <Skeleton width="100%" height={196} radius={12} />
-              </div>
-              <div className="space-y-3 lg:col-span-5">
-                <Skeleton width="100%" height={160} radius={12} />
-                <Skeleton width="100%" height={160} radius={12} />
-              </div>
+              {(
+                [
+                  ["lg:col-span-7", [124, 196]],
+                  ["lg:col-span-5", [160, 160]],
+                ] as const
+              ).map(([col, heights]) => (
+                <div key={col} className={`space-y-3 ${col}`}>
+                  {heights.map((h, i) => (
+                    <Skeleton key={i} width="100%" height={h} radius={12} />
+                  ))}
+                </div>
+              ))}
             </div>
           </div>
         </div>
@@ -511,35 +423,22 @@ export default function App() {
     return (
       <AuthStatusCard
         icon={<ShieldAlert size={18} className="shrink-0 text-destructive" />}
-        title={tr(locale, "服务端拒绝访问", "Access denied")}
+        title={t("服务端拒绝访问", "Access denied")}
       >
         <p className="mt-2.5 rounded-control bg-fail-tint px-3 py-2 text-caption break-words text-destructive">
           {auth.message === FORBIDDEN_HOST_OR_ORIGIN_MESSAGE
-            ? tr(
-                locale,
-                "HTTP 403 · 当前访问地址未获允许",
-                "HTTP 403 · This address is not allowed",
-              )
+            ? t("HTTP 403 · 当前访问地址未获允许", "HTTP 403 · This address is not allowed")
             : auth.message}
         </p>
         <p className="mt-3 text-caption leading-relaxed text-faint-foreground">
-          {tr(
-            locale,
+          {t(
             "请确认访问地址正确；如经过反向代理，请检查其转发设置后重试。",
             "Check the address you opened; behind a reverse proxy, check its forwarding settings, then retry.",
           )}
         </p>
         <div className="mt-4">
-          <button
-            type="button"
-            onClick={retryProbe}
-            className={[
-              "inline-flex h-11 w-full items-center justify-center rounded-control bg-inset px-4",
-              "text-caption font-medium text-muted-foreground shadow-hairline transition-colors",
-              "hover:bg-surface-hover hover:text-foreground",
-            ].join(" ")}
-          >
-            {tr(locale, "重新检查", "Retry check")}
+          <button type="button" onClick={retryProbe} className={FULL_SUBTLE_BTN}>
+            {t("重新检查", "Retry check")}
           </button>
         </div>
       </AuthStatusCard>
@@ -550,34 +449,18 @@ export default function App() {
     return (
       <AuthStatusCard
         icon={<WifiOff size={18} className="text-muted-foreground" />}
-        title={tr(locale, "无法连接 Spawn", "Cannot reach Spawn")}
+        title={t("无法连接 Spawn", "Cannot reach Spawn")}
       >
         <p className="mt-2.5 rounded-control bg-inset px-3 py-2 font-mono text-caption break-words text-muted-foreground">
           {auth.message}
         </p>
         <div className="mt-4 space-y-2.5">
-          <button
-            type="button"
-            onClick={retryProbe}
-            className={[
-              "inline-flex h-11 w-full items-center justify-center rounded-control bg-primary px-4",
-              "text-body font-semibold text-primary-foreground shadow-btn transition-opacity",
-              "hover:opacity-90",
-            ].join(" ")}
-          >
-            {tr(locale, "重试连接", "Retry connection")}
+          <button type="button" onClick={retryProbe} className={cx(BTN_PRIMARY, "h-11 w-full px-4 text-body")}>
+            {t("重试连接", "Retry connection")}
           </button>
           {auth.hasStoredToken && (
-            <button
-              type="button"
-              onClick={() => void handleClearStoredAndRetry()}
-              className={[
-                "inline-flex h-11 w-full items-center justify-center rounded-control bg-inset px-4",
-                "text-caption font-medium text-muted-foreground shadow-hairline hover:bg-surface-hover",
-                "hover:text-foreground",
-              ].join(" ")}
-            >
-              {tr(locale, "清除已保存的令牌并重试", "Clear saved token and retry")}
+            <button type="button" onClick={() => void handleClearStoredAndRetry()} className={FULL_SUBTLE_BTN}>
+              {t("清除已保存的令牌并重试", "Clear saved token and retry")}
             </button>
           )}
         </div>
@@ -585,13 +468,7 @@ export default function App() {
     );
   }
 
-  return (
-    <DashboardShell
-      hasStoredToken={auth.hasStoredToken}
-      signingOut={signingOut}
-      onSignOut={handleSignOut}
-    />
-  );
+  return <DashboardShell hasStoredToken={auth.hasStoredToken} signingOut={signingOut} onSignOut={handleSignOut} />;
 }
 
 const subscribeLiveStatus = (onChange: () => void): (() => void) => {
@@ -603,37 +480,30 @@ const subscribeLiveStatus = (onChange: () => void): (() => void) => {
 const liveStatus = (): LiveStatus => live.status;
 
 function ServerStallBanner() {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const { serverStall } = useLinkHealth();
   if (!serverStall) return null;
   return (
-    <div
-      role="status"
-      className="flex shrink-0 items-center gap-2 bg-wait-tint px-4 py-1.5 text-caption text-warning"
-    >
+    <div role="status" className="flex shrink-0 items-center gap-2 bg-wait-tint px-4 py-1.5 text-caption text-warning">
       <span className="min-w-0 flex-1 truncate">{serverStallNotice(serverStall, locale)}</span>
-      <button
-        type="button"
-        onClick={dismissServerStall}
-        aria-label={tr(locale, "关闭", "Dismiss")}
-        className="grid size-6 shrink-0 place-items-center rounded-md hover:bg-surface-hover"
-      >
-        <X size={14} aria-hidden="true" />
-      </button>
+      <CloseBtn onClick={dismissServerStall} label={t("关闭", "Dismiss")} size={14} />
     </div>
   );
 }
 
-function DashboardShell({
-  hasStoredToken,
-  signingOut,
-  onSignOut,
-}: {
+const SSE_LINK_STATE = {
+  live: "connected",
+  probing: "probing",
+  retrying: "reconnecting",
+} as const;
+
+function DashboardShell(p: {
   hasStoredToken: boolean;
   signingOut: boolean;
   onSignOut: (options?: { revokeCurrent?: boolean }) => Promise<SignOutResult>;
 }) {
-  const { locale } = useLocale();
+  const { hasStoredToken, signingOut, onSignOut } = p;
+  const { locale, t } = useLocale();
   useEffect(() => {
     live.start();
     const unsubscribe = live.subscribe((signal) => {
@@ -644,18 +514,13 @@ function DashboardShell({
         const epochBefore = getAuthEpoch();
         const syncBefore = getAuthSyncEpoch();
         reportUnauthorizedStatus(401);
-        if (getAuthEpoch() === epochBefore && getAuthSyncEpoch() === syncBefore + 1)
+        if (getAuthEpoch() === epochBefore && getAuthSyncEpoch() === syncBefore + 1) {
           updateSseLinkState("offline", sseError ?? "HTTP 401");
+        }
         return;
       }
       updateSseLinkState(
-        sseState === "live"
-          ? "connected"
-          : sseState === "probing"
-            ? "probing"
-            : sseState === "retrying"
-              ? "reconnecting"
-              : "connecting",
+        sseState in SSE_LINK_STATE ? SSE_LINK_STATE[sseState as keyof typeof SSE_LINK_STATE] : "connecting",
         sseState === "live" || sseState === "probing" ? null : sseError,
       );
     });
@@ -670,9 +535,7 @@ function DashboardShell({
     if (shouldSkipIdlePrefetch()) return;
     const timer = window.setTimeout(() => {
       void warmGlobalAgents();
-      void loadHardwareView()
-        .then((m) => m.warmHardware())
-        .catch(() => undefined);
+      void LOADERS.hardware().then((m) => m.warmHardware()).catch(() => undefined);
     }, 1_500);
     return () => window.clearTimeout(timer);
   }, []);
@@ -698,8 +561,7 @@ function DashboardShell({
     enabled: view === "sessions",
   });
   const home = useHomePoll(view === "fleet" ? 5_000 : 15_000);
-  const boardShown =
-    view === "agents" || view === "show" || (view === "fleet" && route.detail !== null);
+  const boardShown = view === "agents" || view === "show" || (view === "fleet" && route.detail !== null);
   const fleetPoll = useStorePoll("fleet", fetchFleet, boardShown ? 3_000 : 15_000, {
     live: ["fleet"],
     checked: true,
@@ -716,8 +578,7 @@ function DashboardShell({
     [attention.data, fleetPoll.data],
   );
   const fleetData = useMemo<Fleet | null>(
-    () =>
-      fleetPoll.data && { ...fleetPoll.data, agents: markNeedsHuman(fleetPoll.data.agents, needs) },
+    () => fleetPoll.data && { ...fleetPoll.data, agents: markNeedsHuman(fleetPoll.data.agents, needs) },
     [fleetPoll.data, needs],
   );
   const fleet = useMemo<PollResult<Fleet>>(
@@ -727,10 +588,7 @@ function DashboardShell({
 
   const [pickedId, setPickedId] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(false);
-  const [authSessionState, setAuthSessionState] = useState<{
-    epoch: number;
-    info: AuthSessionInfo;
-  } | null>(null);
+  const [authSessionState, setAuthSessionState] = useState<{ epoch: number; info: AuthSessionInfo } | null>(null);
   const [sessionRefreshSeq, setSessionRefreshSeq] = useState(0);
   const [masterOpen, setMasterOpen] = useState(false);
   const [masterContext, setMasterContext] = useState<MasterContext | undefined>(undefined);
@@ -740,19 +598,21 @@ function DashboardShell({
     setMasterOpen(true);
   }, []);
   const openDevices = useCallback(() => setDevicesOpen(true), []);
-  const handleSidebarSignOut = useCallback(() => {
-    void onSignOut({ revokeCurrent: false });
-  }, [onSignOut]);
+  const handleSidebarSignOut = useCallback(() => void onSignOut({ revokeCurrent: false }), [onSignOut]);
 
   const autoBindAttemptedForTokenRef = useRef<string | null>(null);
   const authSyncGenRef = useRef(0);
-  const shellMountedRef = useRef(true);
-  useEffect(() => {
-    shellMountedRef.current = true;
-    return () => {
-      shellMountedRef.current = false;
-    };
-  }, []);
+  const shellMountedRef = useMountedRef();
+  const currentAuthEpoch = getAuthEpoch();
+  const authSession =
+    authSessionState !== null && authSessionState.epoch === currentAuthEpoch ? authSessionState.info : null;
+  const tokenRole = useMemo<SessionRole>(
+    () => sessionRoleForVerifiedSession(authSession, getServeToken()),
+    [authSession, hasStoredToken, sessionRefreshSeq, currentAuthEpoch],
+  );
+  const isReadOnly = tokenRole.kind === "viewer" || (authSession !== null && !authSession.can_mutate);
+  const readOnlyRef = useLatestRef(isReadOnly);
+
   useEffect(
     () =>
       subscribeMasterContext((ctx) => {
@@ -761,7 +621,7 @@ function DashboardShell({
           setMasterOpen(true);
         }
       }),
-    [],
+    [readOnlyRef],
   );
 
   useEffect(() => {
@@ -769,14 +629,14 @@ function DashboardShell({
       setAuthSessionState(null);
       setSessionRefreshSeq((n) => n + 1);
     };
-    const unsubEpoch = subscribeAuthEpoch(bump);
-    const unsubSync = subscribeAuthSync(() => {
+    const u1 = subscribeAuthEpoch(bump);
+    const u2 = subscribeAuthSync(() => {
       authSyncGenRef.current += 1;
       bump();
     });
     return () => {
-      unsubEpoch();
-      unsubSync();
+      u1();
+      u2();
     };
   }, []);
 
@@ -787,17 +647,10 @@ function DashboardShell({
     const requestSyncGen = authSyncGenRef.current;
     void (async () => {
       const res = await fetchAuthSession(controller.signal).catch(() => null);
-      if (
-        cancelled ||
-        controller.signal.aborted ||
-        getAuthEpoch() !== requestEpoch ||
-        authSyncGenRef.current !== requestSyncGen
-      )
-        return;
-      if (!res?.ok) {
-        setAuthSessionState(null);
+      if (cancelled || controller.signal.aborted || getAuthEpoch() !== requestEpoch || authSyncGenRef.current !== requestSyncGen) {
         return;
       }
+      if (!res?.ok) return setAuthSessionState(null);
       setAuthSessionState({ epoch: requestEpoch, info: res.data });
       const currentBearer = getServeToken();
       if (
@@ -810,9 +663,7 @@ function DashboardShell({
         autoBindAttemptedForTokenRef.current = currentBearer;
         const epochBefore = getAuthEpoch();
         const syncBefore = authSyncGenRef.current;
-        const bind = await bindCurrentDeviceCookie({ mint_new: false }, controller.signal).catch(
-          () => null,
-        );
+        const bind = await bindCurrentDeviceCookie({ mint_new: false }, controller.signal).catch(() => null);
         if (
           shellMountedRef.current &&
           shouldClearBearerAfterAutoBind(
@@ -833,36 +684,21 @@ function DashboardShell({
       cancelled = true;
       controller.abort();
     };
-  }, [hasStoredToken, sessionRefreshSeq]);
+  }, [hasStoredToken, sessionRefreshSeq, shellMountedRef]);
 
-  const currentAuthEpoch = getAuthEpoch();
-  const authSession =
-    authSessionState !== null && authSessionState.epoch === currentAuthEpoch
-      ? authSessionState.info
-      : null;
-  const tokenRole = useMemo<SessionRole>(
-    () => sessionRoleForVerifiedSession(authSession, getServeToken()),
-    [authSession, hasStoredToken, sessionRefreshSeq, currentAuthEpoch],
-  );
-  const isReadOnly =
-    tokenRole.kind === "viewer" || (authSession !== null && !authSession.can_mutate);
-  const readOnlyRef = useRef(isReadOnly);
-  readOnlyRef.current = isReadOnly;
   const openNewChat = useCallback(
     (missionId: number | null = null) => {
       if (readOnlyRef.current) return;
       setNewChatMissionId(missionId ?? routeContext.missionId ?? activeProjectId);
       setNewChatOpen(true);
     },
-    [routeContext.missionId, activeProjectId],
+    [routeContext.missionId, activeProjectId, readOnlyRef],
   );
   const canSignOut = hasStoredToken || Boolean(authSession?.cookie_bound);
   const canListDevices = Boolean(authSession?.can_mutate);
   useEffect(() => {
     registerDataWarmers({
-      devices: canListDevices
-        ? () => loadDeviceAuthModal().then((m) => m.warmDevices())
-        : undefined,
+      devices: canListDevices ? () => LOADERS.devices().then((m) => m.warmDevices()) : undefined,
     });
   }, [canListDevices]);
 
@@ -887,18 +723,16 @@ function DashboardShell({
   );
   const selectAgentAddress = useCallback(
     (agent: string | null) => {
-      if (routeFromHash(window.location.hash).view === "agents")
+      if (routeFromHash(window.location.hash).view === "agents") {
         navigateRoute({ view: "agents", detail: agent }, routeContext);
+      }
     },
     [navigateRoute, routeContext],
   );
 
   const fullMissionsView = view === "missions" || view === "automation";
   const missionsInitial = useCallback(
-    () =>
-      fullMissionsView
-        ? (peekMissions() ?? peekMissionsSummary())
-        : (peekMissionsSummary() ?? peekMissions()),
+    () => (fullMissionsView ? (peekMissions() ?? peekMissionsSummary()) : (peekMissionsSummary() ?? peekMissions())),
     [fullMissionsView],
   );
   const missions = useStorePoll<Missions>(
@@ -922,83 +756,43 @@ function DashboardShell({
     },
   );
   const context = useMemo(() => fleetContext(missions.data), [missions.data]);
-  const pollNames = useMemo(
-    () => agentNames(fleetPoll.data?.agents ?? [], context),
-    [fleetPoll.data, context],
-  );
+  const pollNames = useMemo(() => agentNames(fleetPoll.data?.agents ?? [], context), [fleetPoll.data, context]);
   const streamStatus = useSyncExternalStore(subscribeLiveStatus, liveStatus, liveStatus);
   const transport = useMemo(() => transportHealth(streamStatus), [streamStatus]);
   const humanCount = useMemo(
-    () => ({
-      count: home.data?.action_required.act_count ?? 0,
-      error: home.data ? null : home.error,
-    }),
+    () => ({ count: home.data?.action_required.act_count ?? 0, error: home.data ? null : home.error }),
     [home.data, home.error],
   );
 
-  useAttentionAlerts(
-    humanCount.count,
-    home.data?.action_required.items ?? null,
-    (item: HomeActionItem) => {
-      const to = actionDestination(item);
-      return {
-        title: subjectWords(item, locale, Date.now()).title,
-        href:
-          to?.kind === "hash" ? to.href : hashFor({ view: "fleet", detail: to?.sessionId ?? null }),
-      };
-    },
-  );
+  useAttentionAlerts(humanCount.count, home.data?.action_required.items ?? null, (item: HomeActionItem) => {
+    const to = actionDestination(item);
+    return {
+      title: subjectWords(item, locale, Date.now()).title,
+      href: to?.kind === "hash" ? to.href : hashFor({ view: "fleet", detail: to?.sessionId ?? null }),
+    };
+  });
 
-  const setView = useCallback(
-    (next: View) => {
-      navigateRoute(
-        { view: next, detail: null },
-        next === "missions" && activeProjectId !== null
-          ? { missionId: activeProjectId }
-          : undefined,
-      );
-    },
-    [activeProjectId, navigateRoute],
-  );
-  const showAgents = useCallback(
-    () => navigateRoute({ view: "agents", detail: null }),
+  const projectCtx = useMemo(() => (activeProjectId !== null ? { missionId: activeProjectId } : undefined), [activeProjectId]);
+  const go = useCallback(
+    (v: View, detail: string | null = null, ctx?: Partial<RouteContext>) =>
+      navigateRoute({ view: v, detail }, ctx),
     [navigateRoute],
   );
-  const showMissions = useCallback(() => setView("missions"), [setView]);
+  const setView = useCallback((next: View) => go(next, null, next === "missions" ? projectCtx : undefined), [projectCtx, go]);
   const selectMissionInProjects = useCallback(
     (missionId: number | null) => {
       setActiveProjectId(missionId);
-      navigateRoute(
-        { view: "missions", detail: null },
-        missionId !== null ? { missionId } : undefined,
-      );
+      go("missions", null, missionId !== null ? { missionId } : undefined);
     },
-    [navigateRoute],
+    [go],
   );
-  const showHardware = useCallback(
-    (node?: string | null) => navigateRoute({ view: "hardware", detail: node ?? null }),
-    [navigateRoute],
-  );
-  const selectTerminalAddress = useCallback(
-    (address: string | null) => navigateRoute({ view: "terminal", detail: address }),
-    [navigateRoute],
-  );
-  const openAgentsConsole = useCallback(
-    (address: string | null) => navigateRoute({ view: "agents", detail: address }),
-    [navigateRoute],
-  );
-  const setCoverage = useCallback(
-    (open: boolean) =>
-      navigateRoute(
-        { view: "features", detail: open ? "coverage" : null },
-        activeProjectId !== null ? { missionId: activeProjectId } : undefined,
-      ),
-    [activeProjectId, navigateRoute],
-  );
-  const selectFleetAgent = useCallback(
-    (agent: string | null) => navigateRoute({ view: "fleet", detail: agent }),
-    [navigateRoute],
-  );
+  const showAgents = useCallback(() => go("agents"), [go]);
+  const showMissions = useCallback(() => setView("missions"), [setView]);
+  const showHardware = useCallback((node?: string | null) => go("hardware", node ?? null), [go]);
+  const selectTerminalAddress = useCallback((address: string | null) => go("terminal", address), [go]);
+  const openAgentsConsole = useCallback((address: string | null) => go("agents", address), [go]);
+  const setCoverage = useCallback((open: boolean) => go("features", open ? "coverage" : null, projectCtx), [projectCtx, go]);
+  const selectFleetAgent = useCallback((agent: string | null) => go("fleet", agent), [go]);
 
   useEffect(() => {
     const syncFromLocation = (updateState: boolean) => {
@@ -1030,15 +824,10 @@ function DashboardShell({
     (sid: string, missionId: number | null, taskId: number | null, from: string): string => {
       const liveAddr =
         peekGlobalAgents()?.agents.find(
-          (e) =>
-            e.state.state === "live" &&
-            e.origin.kind === "spawn_managed" &&
-            e.origin.owner_session === sid,
+          (e) => e.state.state === "live" && e.origin.kind === "spawn_managed" && e.origin.owner_session === sid,
         )?.address ?? null;
       return withRouteContext(
-        liveAddr
-          ? `#/agents/${encodeURIComponent(liveAddr)}`
-          : `#/fleet/${encodeURIComponent(sid)}`,
+        liveAddr ? `#/agents/${encodeURIComponent(liveAddr)}` : `#/fleet/${encodeURIComponent(sid)}`,
         { missionId, taskId, from },
       );
     },
@@ -1050,45 +839,33 @@ function DashboardShell({
     if (routedId !== null) setPickedId(routedId);
   }, [routedId]);
   const selectedId = routedId ?? pickedId ?? overview.data?.sessions[0]?.session_id ?? null;
-  const sessionKey =
-    view === "sessions"
-      ? selectedId
-        ? `session:${selectedId}`
-        : "session:none"
-      : "session:hidden";
+  const sessionKey = view === "sessions" ? (selectedId ? `session:${selectedId}` : "session:none") : "session:hidden";
   const session = useStorePoll<SessionTail | null>(sessionKey, (signal) =>
-    view === "sessions" && selectedId
-      ? fetchSessionTail(selectedId, PAGE_EVENTS, signal)
-      : Promise.resolve(null),
+    view === "sessions" && selectedId ? fetchSessionTail(selectedId, PAGE_EVENTS, signal) : Promise.resolve(null),
   );
   const detail = session.data?.session_id === selectedId ? session.data : null;
   const summary = overview.data?.sessions.find((e) => e.session_id === selectedId) ?? null;
   const sessionId = detail?.session_id ?? selectedId;
 
-  if (view === "show" && presenting()) {
+  if ((view === "show" && presenting()) || view === "terminal") {
+    const isTerminal = view === "terminal";
     return (
       <div className="flex h-dvh w-full overflow-hidden bg-page-canvas text-label text-foreground">
-        <RouteErrorBoundary resetKey="show">
-          <Suspense fallback={null}>
-            <ShowView fleet={fleet} present />
-          </Suspense>
-        </RouteErrorBoundary>
-      </div>
-    );
-  }
-
-  if (view === "terminal") {
-    return (
-      <div className="flex h-dvh w-full overflow-hidden bg-page-canvas text-label text-foreground">
-        <RouteErrorBoundary resetKey={`terminal:${sessionRefreshSeq}:${route.detail ?? ""}`}>
-          <Suspense fallback={<PageFrame title={navLabel("terminal", locale)} />}>
-            <StandaloneTerminalView
-              key={sessionRefreshSeq}
-              address={route.detail}
-              role={tokenRole}
-              onSelectAddress={selectTerminalAddress}
-              onBackToConsole={openAgentsConsole}
-            />
+        <RouteErrorBoundary
+          resetKey={isTerminal ? `terminal:${sessionRefreshSeq}:${route.detail ?? ""}` : "show"}
+        >
+          <Suspense fallback={isTerminal ? <PageFrame title={navLabel("terminal", locale)} /> : null}>
+            {isTerminal ? (
+              <StandaloneTerminalView
+                key={sessionRefreshSeq}
+                address={route.detail}
+                role={tokenRole}
+                onSelectAddress={selectTerminalAddress}
+                onBackToConsole={openAgentsConsole}
+              />
+            ) : (
+              <ShowView fleet={fleet} present />
+            )}
           </Suspense>
         </RouteErrorBoundary>
       </div>
@@ -1106,8 +883,89 @@ function DashboardShell({
     readOnly: isReadOnly,
     onSignOut: canSignOut ? handleSidebarSignOut : undefined,
   };
+  const makeTab = (id: string, zh: string, en: string, target: Route, active: boolean, ctx?: Partial<RouteContext>) => ({
+    id,
+    label: t(zh, en),
+    href: ctx ? withRouteContext(hashFor(target), ctx) : hashFor(target),
+    active,
+    onSelect: () => navigateRoute(target, ctx),
+  });
+  const newChatBtn = (testId: string, zh: string, en: string, cls: string, missionId: number | null) =>
+    isReadOnly ? undefined : (
+      <button
+        type="button"
+        data-testid={testId}
+        onClick={() => openNewChat(missionId)}
+        className={cx(cls, "h-8 pointer-coarse:h-10", FOCUS_RING)}
+      >
+        <MessageSquarePlus size={13} aria-hidden="true" />
+        {t(zh, en)}
+      </button>
+    );
   const primaryEntry = primaryEntryOf(view);
-  const projectCtx = activeProjectId !== null ? { missionId: activeProjectId } : undefined;
+  const subnavConfig =
+    primaryEntry === "projects"
+      ? {
+          label: t("项目分区", "Project sections"),
+          tabs: [
+            makeTab("missions", "任务与进展", "Tasks & Progress", { view: "missions", detail: null }, view === "missions", projectCtx),
+            makeTab("features", "能力与证据", "Capabilities & Evidence", { view: "features", detail: null }, view === "features", projectCtx),
+          ],
+          trailing: newChatBtn(
+            "projects-new-chat",
+            "项目对话",
+            "Project chat",
+            cx(BTN_SUBTLE, "gap-1.5 bg-inset text-foreground"),
+            activeProjectId,
+          ),
+        }
+      : primaryEntry === "chat"
+        ? {
+            label: t("对话分区", "Chat sections"),
+            tabs: [
+              makeTab("agents", "实时对话与终端", "Live & Terminal", { view: "agents", detail: null }, view === "agents"),
+              makeTab("sessions", "会话与调用链", "Sessions & Traces", { view: "sessions", detail: null }, view === "sessions"),
+            ],
+            trailing: newChatBtn(
+              "chat-new-button",
+              "新建对话",
+              "New chat",
+              BTN_PRIMARY,
+              routeContext.missionId ?? activeProjectId,
+            ),
+          }
+        : primaryEntry === "settings"
+          ? {
+              label: t("设置分区", "Settings sections"),
+              tabs: [
+                makeTab("subscriptions", "订阅", "Subscriptions", { view: "settings", detail: "subscriptions" }, view === "settings" && route.detail !== "policies"),
+                makeTab("policies", "策略与访问", "Policies & Access", { view: "settings", detail: "policies" }, view === "settings" && route.detail === "policies"),
+                makeTab("cost", "费用", "Cost", { view: "cost", detail: null }, view === "cost"),
+                makeTab("hardware", "硬件", "Hardware", { view: "hardware", detail: null }, view === "hardware"),
+              ],
+              trailing: (
+                <div className="flex items-center gap-1">
+                  {([["grading", "评级", "Grading"], ["scorecard", "评分卡", "Scorecard"]] as const).map(([id, zh, en]) => (
+                    <a
+                      key={id}
+                      href={`#/${id}`}
+                      aria-current={view === id ? "page" : undefined}
+                      onClick={(e) => handleHashLinkClick(e, `#/${id}`, navigateHash)}
+                      className={cx(
+                        "inline-flex h-7 items-center rounded-chip px-2 text-micro font-medium",
+                        view === id
+                          ? "bg-surface-selected text-foreground"
+                          : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                        FOCUS_RING,
+                      )}
+                    >
+                      {t(zh, en)}
+                    </a>
+                  ))}
+                </div>
+              ),
+            }
+          : null;
 
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-app-shell text-label text-foreground md:flex-row">
@@ -1127,141 +985,7 @@ function DashboardShell({
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <ServerStallBanner />
-        {primaryEntry === "projects" && (
-          <WorkspaceSubnav
-            label={tr(locale, "项目分区", "Project sections")}
-            tabs={[
-              {
-                id: "missions",
-                label: tr(locale, "任务与进展", "Tasks & Progress"),
-                href: withRouteContext("#/missions", { missionId: activeProjectId }),
-                active: view === "missions",
-                onSelect: () => navigateRoute({ view: "missions", detail: null }, projectCtx),
-              },
-              {
-                id: "features",
-                label: tr(locale, "能力与证据", "Capabilities & Evidence"),
-                href: withRouteContext("#/features", { missionId: activeProjectId }),
-                active: view === "features",
-                onSelect: () => navigateRoute({ view: "features", detail: null }, projectCtx),
-              },
-            ]}
-            trailing={
-              !isReadOnly ? (
-                <button
-                  type="button"
-                  data-testid="projects-new-chat"
-                  onClick={() => openNewChat(activeProjectId)}
-                  className={cx(
-                    "inline-flex h-8 items-center gap-1.5 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-10",
-                    FOCUS_RING,
-                  )}
-                >
-                  <MessageSquarePlus size={13} aria-hidden="true" />
-                  {tr(locale, "项目对话", "Project chat")}
-                </button>
-              ) : undefined
-            }
-          />
-        )}
-        {primaryEntry === "chat" && (
-          <WorkspaceSubnav
-            label={tr(locale, "对话分区", "Chat sections")}
-            tabs={[
-              {
-                id: "agents",
-                label: tr(locale, "实时对话与终端", "Live & Terminal"),
-                href: "#/agents",
-                active: view === "agents",
-                onSelect: () => navigateRoute({ view: "agents", detail: null }),
-              },
-              {
-                id: "sessions",
-                label: tr(locale, "会话与调用链", "Sessions & Traces"),
-                href: "#/sessions",
-                active: view === "sessions",
-                onSelect: () => navigateRoute({ view: "sessions", detail: null }),
-              },
-            ]}
-            trailing={
-              !isReadOnly ? (
-                <button
-                  type="button"
-                  data-testid="chat-new-button"
-                  onClick={() => openNewChat(routeContext.missionId ?? activeProjectId)}
-                  className={cx(
-                    "inline-flex h-8 items-center gap-1.5 rounded-control bg-primary px-3 text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90 pointer-coarse:h-10",
-                    FOCUS_RING,
-                  )}
-                >
-                  <MessageSquarePlus size={13} aria-hidden="true" />
-                  {tr(locale, "新建对话", "New chat")}
-                </button>
-              ) : undefined
-            }
-          />
-        )}
-        {primaryEntry === "settings" && (
-          <WorkspaceSubnav
-            label={tr(locale, "设置分区", "Settings sections")}
-            tabs={[
-              {
-                id: "subscriptions",
-                label: tr(locale, "订阅", "Subscriptions"),
-                href: "#/settings/subscriptions",
-                active: view === "settings" && route.detail !== "policies",
-                onSelect: () => navigateRoute({ view: "settings", detail: "subscriptions" }),
-              },
-              {
-                id: "policies",
-                label: tr(locale, "策略与访问", "Policies & Access"),
-                href: "#/settings/policies",
-                active: view === "settings" && route.detail === "policies",
-                onSelect: () => navigateRoute({ view: "settings", detail: "policies" }),
-              },
-              {
-                id: "cost",
-                label: tr(locale, "费用", "Cost"),
-                href: "#/cost",
-                active: view === "cost",
-                onSelect: () => navigateRoute({ view: "cost", detail: null }),
-              },
-              {
-                id: "hardware",
-                label: tr(locale, "硬件", "Hardware"),
-                href: "#/hardware",
-                active: view === "hardware",
-                onSelect: () => navigateRoute({ view: "hardware", detail: null }),
-              },
-            ]}
-            trailing={
-              <div className="flex items-center gap-1">
-                {(
-                  [
-                    ["grading", "评级", "Grading"],
-                    ["scorecard", "评分卡", "Scorecard"],
-                  ] as const
-                ).map(([id, zh, en]) => (
-                  <a
-                    key={id}
-                    href={`#/${id}`}
-                    aria-current={view === id ? "page" : undefined}
-                    onClick={(e) => handleHashLinkClick(e, `#/${id}`, navigateHash)}
-                    className={cx(
-                      "inline-flex h-7 items-center rounded-chip px-2 text-micro font-medium",
-                      view === id
-                        ? "bg-surface-selected text-foreground"
-                        : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                      FOCUS_RING,
-                    )}
-                  >
-                    {tr(locale, zh, en)}
-                  </a>
-                ))}
-              </div>
-            }
-          />
-        )}
+        {subnavConfig && <WorkspaceSubnav {...subnavConfig} />}
         {view !== "missions" && view !== "fleet" && (
           <ProjectContextBar
             context={routeContext}
@@ -1285,20 +1009,14 @@ function DashboardShell({
             onOpenTimeline={selectSession}
           />
         ) : (
-          <RouteErrorBoundary
-            resetKey={view === "features" ? view : `${view}:${route.detail ?? ""}`}
-          >
+          <RouteErrorBoundary resetKey={view === "features" ? view : `${view}:${route.detail ?? ""}`}>
             <Suspense fallback={<PageFrame title={navLabel(view, locale)} />}>
               {view === "agents" ? (
                 <AgentsConsoleView
                   role={tokenRole}
                   selectedAddress={route.detail}
                   onSelectAddress={selectAgentAddress}
-                  fleet={{
-                    agents: fleet.data?.agents ?? null,
-                    error: fleet.error,
-                    checkedAt: fleet.checkedAt ?? null,
-                  }}
+                  fleet={{ agents: fleet.data?.agents ?? null, error: fleet.error, checkedAt: fleet.checkedAt ?? null }}
                   onOpenAgent={selectFleetAgent}
                   initialAgents={peekGlobalAgents()}
                   authSession={authSession}
@@ -1383,49 +1101,39 @@ function DashboardShell({
         </RouteErrorBoundary>
       )}
       {masterOpen && !isReadOnly && (
-        <RouteErrorBoundary resetKey="master-drawer">
-          <Suspense
-            fallback={
-              <DrawerFrame
-                width="max-w-xl"
-                title={tr(locale, "向主控发消息", "Message Master")}
-                onClose={() => setMasterOpen(false)}
-              />
-            }
-          >
-            <MasterDrawer
-              onClose={() => setMasterOpen(false)}
-              context={masterContext}
-              onClearContext={() => setMasterContext(undefined)}
-              authSession={authSession}
-            />
-          </Suspense>
-        </RouteErrorBoundary>
+        <LazyDrawer
+          resetKey="master-drawer"
+          width="max-w-xl"
+          title={t("向主控发消息", "Message Master")}
+          onClose={() => setMasterOpen(false)}
+        >
+          <MasterDrawer
+            onClose={() => setMasterOpen(false)}
+            context={masterContext}
+            onClearContext={() => setMasterContext(undefined)}
+            authSession={authSession}
+          />
+        </LazyDrawer>
       )}
       {devicesOpen && (
-        <RouteErrorBoundary resetKey="device-auth-modal">
-          <Suspense
-            fallback={
-              <DrawerFrame
-                width="max-w-2xl"
-                title={tr(locale, "设备与访问", "Devices & access")}
-                onClose={() => setDevicesOpen(false)}
-              />
-            }
-          >
-            <DeviceAuthModal
-              session={authSession}
-              hasStoredToken={hasStoredToken}
-              appSigningOut={signingOut}
-              onClose={() => setDevicesOpen(false)}
-              onSessionChanged={() => {
-                setAuthSessionState(null);
-                setSessionRefreshSeq((n) => n + 1);
-              }}
-              onSignOut={onSignOut}
-            />
-          </Suspense>
-        </RouteErrorBoundary>
+        <LazyDrawer
+          resetKey="device-auth-modal"
+          width="max-w-2xl"
+          title={t("设备与访问", "Devices & access")}
+          onClose={() => setDevicesOpen(false)}
+        >
+          <DeviceAuthModal
+            session={authSession}
+            hasStoredToken={hasStoredToken}
+            appSigningOut={signingOut}
+            onClose={() => setDevicesOpen(false)}
+            onSessionChanged={() => {
+              setAuthSessionState(null);
+              setSessionRefreshSeq((n) => n + 1);
+            }}
+            onSignOut={onSignOut}
+          />
+        </LazyDrawer>
       )}
     </div>
   );

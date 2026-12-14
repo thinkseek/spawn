@@ -11,7 +11,6 @@ import {
 } from "lucide-react";
 import { AnimatePresence, useReducedMotion } from "motion/react";
 import {
-  memo,
   useCallback,
   useEffect,
   useId,
@@ -19,26 +18,27 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent,
+  type ReactNode,
 } from "react";
-import type { KeyboardEvent, MouseEvent, PointerEvent, ReactNode } from "react";
 
 import { VirtualViewport } from "../../framework/VirtualViewport.tsx";
-import {
-  VirtualLayout,
-  scrollTopForIndex,
-  type VirtualRange,
-} from "../../framework/virtualList.ts";
+import { VirtualLayout, scrollTopForIndex, type VirtualRange } from "../../framework/virtualList.ts";
 import { useKeyScrollAnchor } from "../../framework/useKeyScrollAnchor.ts";
 import { retainTreeFocus } from "../../framework/treeFocus.ts";
 import { activityLine } from "../../taskActivity";
 import { clockTime, formatDuration } from "../../format";
 import {
   PHASE_LABEL,
-  taskAgent,
   STATE_FILTERS,
   deriveMissionTimeline,
   earlierLabel,
   filterLanes,
+  PHASE_COLOR,
+  PHASE_LEGEND,
   hasBars,
   headerLane,
   holdText,
@@ -47,9 +47,11 @@ import {
   laneLifetimeText,
   laneToday,
   laneTodayText,
-  titleReason,
   phaseAt,
   splitEarlier,
+  taskAgent,
+  titleReason,
+  verdictColor,
   type Lane,
   type Segment,
   type StateFilter,
@@ -58,45 +60,40 @@ import {
 } from "../../missionTimeline";
 import type { SourceHold } from "../../attention";
 import { formatTaskGrading, type Mission } from "../../missions";
-import {
-  SECTION_LABEL,
-  groupTasks,
-  missionClass,
-  taskTitle,
-  type TaskSection,
-} from "../../ordering";
+import { SECTION_LABEL, groupTasks, missionClass, taskTitle, type TaskSection } from "../../ordering";
 import { TODAY_MS } from "../../home";
-import { LINEAR, foldIdleSteady, sameFoldMap } from "../../timeFold";
+import { LINEAR, foldIdleSteady } from "../../timeFold";
 import { fitDomain, todayWindow } from "../../timeWindow";
-import { Overview, type OverviewLine } from "../timeaxis/Overview";
+import type { OverviewLine } from "../timeaxis/Overview";
 import {
   AxisRow,
-  BreakBands,
   FloatingTip,
   IconButton,
-  Gridlines,
   LiveTail,
-  NowLine,
+  MarkerDots,
+  OverviewStrip,
+  PlotSvg,
   TailGradient,
   ZoomControls,
+  rangeIndices,
   useBreaks,
   useTicks,
   type BreakMark,
   type Tick,
 } from "../timeaxis/TimeAxis";
 import {
-  useDragPan,
-  useNowEvery,
+  handleAxisZoomKey,
+  nearestPoint,
+  toggleSet,
+  useAxisPointer,
   useNowWhile,
-  useTimeWindow,
-  useWheelZoom,
+  useTimelineAxis,
   useWidth,
 } from "../timeaxis/useTimeWindow";
-import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, chip, cx, tr, useLocale } from "../ui";
+import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, FilterChips, chip, cx, useLocale, useNow } from "../ui";
 import { useStoredChoice } from "../ViewToggle";
 import { TaskPanel } from "./TaskPanel";
 import type { HaltGuards } from "./TaskGate";
-import { PHASE_COLOR, PHASE_LEGEND, verdictColor } from "./timelineStyle";
 
 const LANE_H = 40;
 const SECTION_H = 24;
@@ -109,39 +106,9 @@ const GAP = 2;
 
 type Row =
   | { kind: "lane"; key: string; lane: Lane; y: number; h: number; folded: boolean }
-  | {
-      kind: "section";
-      key: string;
-      lane: Lane;
-      section: TaskSection;
-      count: number;
-      y: number;
-      h: number;
-      folded: boolean;
-    }
-  | {
-      kind: "task";
-      key: string;
-      lane: Lane;
-      bar: TaskBar;
-      y: number;
-      h: number;
-      depth: 0 | 1;
-      title: string | null;
-      outcome: string | null;
-      retries: number;
-      dim: boolean;
-    }
-  | {
-      kind: "earlier";
-      key: string;
-      lane: Lane;
-      count: number;
-      label: string;
-      y: number;
-      h: number;
-      shown: boolean;
-    };
+  | { kind: "section"; key: string; lane: Lane; section: TaskSection; count: number; y: number; h: number; folded: boolean }
+  | { kind: "task"; key: string; lane: Lane; bar: TaskBar; y: number; h: number; depth: 0 | 1; title: string | null; outcome: string | null; retries: number; dim: boolean }
+  | { kind: "earlier"; key: string; lane: Lane; count: number; label: string; y: number; h: number; shown: boolean };
 
 interface Hover {
   key: string;
@@ -149,6 +116,12 @@ interface Hover {
   time: number;
   x: number;
   y: number;
+}
+interface PlotCtx {
+  ids: string;
+  plotW: number;
+  px: (time: number) => number;
+  now: number;
 }
 
 const SECTION_SHORT: Record<TaskSection, string> = {
@@ -170,29 +143,13 @@ const STATE_FILTER_ZH: Record<(typeof STATE_FILTERS)[number]["id"], string> = {
   "sent-back": "已退回",
   cancelled: "已取消",
 };
-const LANE_STATE: Record<Lane["state"], { label: string; zh: string; dot: string; text: string }> =
-  {
-    active: { label: "active", zh: "进行中", dot: "bg-success", text: "text-muted-foreground" },
-    paused: {
-      label: "paused",
-      zh: "已暂停",
-      dot: "bg-faint-foreground",
-      text: "text-muted-foreground",
-    },
-    halted: { label: "halted", zh: "已中止", dot: "bg-warning", text: "text-warning" },
-    done: {
-      label: "done",
-      zh: "已完成",
-      dot: "bg-faint-foreground",
-      text: "text-muted-foreground",
-    },
-    closed: {
-      label: "closed",
-      zh: "已关闭",
-      dot: "bg-faint-foreground",
-      text: "text-muted-foreground",
-    },
-  };
+const LANE_STATE: Record<Lane["state"], [string, string, string, string]> = {
+  active: ["active", "进行中", "bg-success", "text-muted-foreground"],
+  paused: ["paused", "已暂停", "bg-faint-foreground", "text-muted-foreground"],
+  halted: ["halted", "已中止", "bg-warning", "text-warning"],
+  done: ["done", "已完成", "bg-faint-foreground", "text-muted-foreground"],
+  closed: ["closed", "已关闭", "bg-faint-foreground", "text-muted-foreground"],
+};
 const OUTCOME_ICON: Record<TaskBar["outcome"], ReactNode> = {
   landed: <Check size={12} className="text-success" aria-label="landed" />,
   accepted: <Check size={12} className="text-success" aria-label="accepted" />,
@@ -207,17 +164,7 @@ const LEGEND_DOTS = [
   { color: "var(--info)", zh: "主机故障", en: "host fault" },
 ] as const;
 
-export function MissionTimeline({
-  missions,
-  holds = [],
-  missionFilter,
-  onMissionFilter,
-  guards,
-  highlightTaskId = null,
-  readOnly = false,
-  resolveTakeoverHash,
-  onNavigateHash,
-}: {
+export function MissionTimeline(p: {
   missions: readonly Mission[];
   holds?: readonly SourceHold[];
   missionFilter: number | null;
@@ -225,22 +172,17 @@ export function MissionTimeline({
   guards: ReadonlyMap<number, HaltGuards>;
   highlightTaskId?: number | null;
   readOnly?: boolean;
-  resolveTakeoverHash?: (
-    sessionId: string,
-    missionId: number | null,
-    taskId: number | null,
-    from: string,
-  ) => string;
+  resolveTakeoverHash?: (sessionId: string, missionId: number | null, taskId: number | null, from: string) => string;
   onNavigateHash?: (hash: string) => void;
 }) {
-  const { locale } = useLocale();
+  const { missions, holds = [], missionFilter, onMissionFilter, guards, highlightTaskId = null, readOnly = false } = p;
+  const { locale, t } = useLocale();
   const reduceMotion = useReducedMotion() ?? false;
   const ids = useId();
   const all = useMemo(() => deriveMissionTimeline(missions, Date.now()), [missions]);
   const live = isLive(all);
   const now = useNowWhile(live);
-  const minute = useNowEvery(60_000);
-  const clock = Math.max(now, minute);
+  const clock = Math.max(now, useNow(60_000));
   const timeline = useMemo(
     () => (all.openCount > 0 ? deriveMissionTimeline(missions, now) : all),
     [all, missions, now],
@@ -263,55 +205,37 @@ export function MissionTimeline({
   const [edge, setEdge] = useState<number | null>(null);
   const [earlierShown, setEarlierShown] = useState<ReadonlySet<string>>(() => new Set());
 
-  const lanes = useMemo(
-    () => filterLanes(timeline.lanes, missionFilter, stateFilter),
-    [timeline, missionFilter, stateFilter],
-  );
-  const holdsSelection = useCallback(
-    (bars: readonly TaskBar[]) => bars.some((b) => b.key === selectedKey),
-    [selectedKey],
-  );
+  const lanes = useMemo(() => filterLanes(timeline.lanes, missionFilter, stateFilter), [timeline, missionFilter, stateFilter]);
+  const holdsSelection = useCallback((bars: readonly TaskBar[]) => bars.some((b) => b.key === selectedKey), [selectedKey]);
   const folded = useCallback(
     (key: string, byDefault: boolean, bars: readonly TaskBar[]) =>
-      folds.get(key) ??
-      (byDefault && missionFilter === null && stateFilter === "all" && !holdsSelection(bars)),
+      folds.get(key) ?? (byDefault && missionFilter === null && stateFilter === "all" && !holdsSelection(bars)),
     [folds, missionFilter, stateFilter, holdsSelection],
   );
 
   const rows = useMemo(() => {
     const list: Row[] = [];
     let y = 0;
+    const push = (row: Row) => {
+      list.push(row);
+      y += row.h;
+    };
     for (const lane of lanes) {
       const laneFolded = folded(lane.key, missionClass(lane.mission) === "closed", lane.bars);
-      list.push({ kind: "lane", key: lane.key, lane, y, h: LANE_H, folded: laneFolded });
-      y += LANE_H;
+      push({ kind: "lane", key: lane.key, lane, y, h: LANE_H, folded: laneFolded });
       if (laneFolded) continue;
       for (const { section, groups } of groupTasks(lane.bars, (b) => b.task, lane.mission)) {
         const sectionKey = `${lane.key}:${section}`;
         const sectionBars = groups.flatMap((g) => [g.item, ...g.earlier.map((a) => a.item)]);
         const sectionFolded = folded(sectionKey, section === "cancelled", sectionBars);
-        list.push({
-          kind: "section",
-          key: sectionKey,
-          lane,
-          section,
-          count: groups.length,
-          y,
-          h: SECTION_H,
-          folded: sectionFolded,
-        });
-        y += SECTION_H;
+        push({ kind: "section", key: sectionKey, lane, section, count: groups.length, y, h: SECTION_H, folded: sectionFolded });
         if (sectionFolded) continue;
         const earlierKey = `${sectionKey}:earlier`;
         const opened = earlierShown.has(earlierKey);
-        const split = splitEarlier(
-          groups,
-          edge,
-          (g) => !opened && holdsSelection([g.item, ...g.earlier.map((a) => a.item)]),
-        );
+        const split = splitEarlier(groups, edge, (g) => !opened && holdsSelection([g.item, ...g.earlier.map((a) => a.item)]));
         const pushGroups = (from: typeof groups, dim: boolean) => {
           for (const g of from) {
-            list.push({
+            push({
               kind: "task",
               key: g.item.key,
               lane,
@@ -324,9 +248,8 @@ export function MissionTimeline({
               retries: g.earlier.length + 1,
               dim,
             });
-            y += ROW_H;
             for (const a of g.earlier) {
-              list.push({
+              push({
                 kind: "task",
                 key: a.item.key,
                 lane,
@@ -339,13 +262,12 @@ export function MissionTimeline({
                 retries: 1,
                 dim,
               });
-              y += ATTEMPT_H;
             }
           }
         };
         pushGroups(split.current, false);
         if (split.earlier.length > 0 && edge !== null) {
-          list.push({
+          push({
             kind: "earlier",
             key: earlierKey,
             lane,
@@ -355,7 +277,6 @@ export function MissionTimeline({
             h: ATTEMPT_H,
             shown: opened,
           });
-          y += ATTEMPT_H;
           if (opened) pushGroups(split.earlier, true);
         }
       }
@@ -375,30 +296,17 @@ export function MissionTimeline({
     return { bars, start, end };
   }, [lanes, timeline, now]);
 
-  const [folding, setFolding] = useStoredChoice(
-    "spawn.missions.fold",
-    ["on", "off"] as const,
-    "on",
-  );
+  const [folding, setFolding] = useStoredChoice("spawn.missions.fold", ["on", "off"] as const, "on");
   const fold = useMemo(
-    () =>
-      folding === "off"
-        ? LINEAR
-        : foldIdleSteady(shown.bars.map((b) => [b.start, b.end ?? shown.end] as const)),
+    () => (folding === "off" ? LINEAR : foldIdleSteady(shown.bars.map((b) => [b.start, b.end ?? shown.end] as const))),
     [folding, shown],
   );
-  const extent = useMemo(
-    () => fitDomain({ start: fold.fold(shown.start), end: fold.fold(shown.end) }),
-    [fold, shown],
-  );
+  const extent = useMemo(() => fitDomain({ start: fold.fold(shown.start), end: fold.fold(shown.end) }), [fold, shown]);
   const rootRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowsRef = useRef<HTMLDivElement>(null);
   const width = useWidth(scrollRef);
-  const layout = useMemo(
-    () => VirtualLayout.fromHeights(rows.list.length, (i) => rows.list[i].h),
-    [rows],
-  );
+  const layout = useMemo(() => VirtualLayout.fromHeights(rows.list.length, (i) => rows.list[i].h), [rows]);
   const rowIndexByKey = useMemo(() => new Map(rows.list.map((r, i) => [r.key, i])), [rows]);
   const keyAnchor = useKeyScrollAnchor<string>();
   const rowKeys = useMemo(() => rows.list.map((r) => r.key), [rows]);
@@ -409,9 +317,8 @@ export function MissionTimeline({
   const revealRow = useCallback(
     (row: Row) => {
       const el = scrollRef.current;
-      if (!el) return;
       const index = rowIndexByKey.get(row.key);
-      if (index === undefined) return;
+      if (!el || index === undefined) return;
       const target = scrollTopForIndex(layout, index, el.scrollTop, el.clientHeight);
       if (target !== null) el.scrollTop = target;
       keyAnchor.capture(el, rowKeys, layout);
@@ -423,8 +330,7 @@ export function MissionTimeline({
   useEffect(() => {
     if (highlightTaskId === null || highlightHandledRef.current === highlightTaskId) return;
     const target = rows.list.find(
-      (r): r is Extract<Row, { kind: "task" }> =>
-        r.kind === "task" && r.bar.task.id === highlightTaskId,
+      (r): r is Extract<Row, { kind: "task" }> => r.kind === "task" && r.bar.task.id === highlightTaskId,
     );
     if (!target) return;
     highlightHandledRef.current = highlightTaskId;
@@ -440,11 +346,8 @@ export function MissionTimeline({
 
   const labelW = width < 640 ? 132 : width >= 1200 ? 330 : 236;
   const plotW = Math.max(0, width - labelW - 20);
-  const view = useTimeWindow(extent, plotW, reduceMotion);
-  const { domain, px: viewPx, refold, since } = view;
-  const px = useCallback((time: number) => viewPx(fold.fold(time)), [viewPx, fold]);
-  useWheelZoom(scrollRef, view, labelW);
-  const pan = useDragPan(view);
+  const { view, px, pan } = useTimelineAxis(extent, fold, scrollRef, labelW, plotW, reduceMotion);
+  const { domain, since } = view;
 
   const leftEdge = fold.unfold(domain.from);
   const edgeTarget = leftEdge > shown.start ? leftEdge : null;
@@ -460,13 +363,6 @@ export function MissionTimeline({
 
   const ticks = useTicks(domain, plotW, fold);
   const breaks = useBreaks(domain, plotW, fold);
-  const shownFold = useRef(fold);
-  useLayoutEffect(() => {
-    const old = shownFold.current;
-    if (sameFoldMap(old, fold)) return;
-    shownFold.current = fold;
-    refold((t) => fold.fold(old.unfold(t)));
-  }, [fold, refold]);
 
   const today = useCallback(() => {
     const win = todayWindow(fold.fold, shown, Date.now(), TODAY_MS);
@@ -482,14 +378,13 @@ export function MissionTimeline({
   }, [plotW, shown, fold, since]);
 
   const overviewLines = useMemo<OverviewLine[]>(() => {
-    const bars = shown.bars;
-    const count = Math.max(bars.length - 1, 1);
-    return bars.flatMap((bar, i) =>
+    const count = Math.max(shown.bars.length - 1, 1);
+    return shown.bars.flatMap((bar, i) =>
       bar.segments.map((seg, at) => ({
         id: `${bar.key}:${at}`,
         from: fold.fold(seg.start),
         to: fold.fold(seg.end ?? shown.end),
-        y: bars.length === 1 ? 0.5 : i / count,
+        y: shown.bars.length === 1 ? 0.5 : i / count,
         color: PHASE_COLOR[seg.phase],
       })),
     );
@@ -498,14 +393,8 @@ export function MissionTimeline({
   const selected = rows.list.find((r) => r.key === selectedKey) ?? null;
   const selectedRow = selected?.kind === "task" ? selected : null;
   const zoomToBar = (bar: TaskBar) => view.zoomTo(fold.fold(bar.start), fold.fold(bar.end ?? now));
-  const toggleFold = (key: string, wasFolded: boolean) =>
-    setFolds((cur) => new Map(cur).set(key, !wasFolded));
-  const toggleEarlier = (key: string) =>
-    setEarlierShown((cur) => {
-      const next = new Set(cur);
-      if (!next.delete(key)) next.add(key);
-      return next;
-    });
+  const toggleFold = (key: string, wasFolded: boolean) => setFolds((cur) => new Map(cur).set(key, !wasFolded));
+  const toggleEarlier = (key: string) => setEarlierShown((cur) => toggleSet(cur, key));
   const choose = (row: Row) => {
     if (row.kind === "earlier") toggleEarlier(row.key);
     else if (row.kind !== "task") toggleFold(row.key, row.folded);
@@ -517,97 +406,57 @@ export function MissionTimeline({
     const y = event.clientY - rect.top;
     const x = event.clientX - rect.left - labelW;
     const row = y >= 0 && y < layout.totalHeight ? (rows.list[layout.indexAtY(y)] ?? null) : null;
-    let verdict: VerdictMark | null = null;
-    if (row?.kind === "task" && x >= 0) {
-      let best = 7;
-      for (const c of row.bar.verdicts) {
-        const d = Math.abs(px(c.at) - x);
-        if (d < best) {
-          best = d;
-          verdict = c;
-        }
-      }
-    }
+    const verdict = row?.kind === "task" && x >= 0 ? nearestPoint(row.bar.verdicts, x, px) : null;
     return { row, x, verdict, time: fold.unfold(domain.from + x * view.scale) };
   };
 
-  const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || locate(e).x < 0) return;
-    pan.begin(e.clientX);
-    e.currentTarget.setPointerCapture(e.pointerId);
-  };
-  const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    if (pan.move(e.clientX)) {
-      setHover(null);
-      return;
-    }
-    const { row, verdict, time, x } = locate(e);
-    const rootRect = rootRef.current!.getBoundingClientRect();
-    setHover(
-      row && (row.kind === "task" || x < 0)
-        ? { key: row.key, verdict, time, x: e.clientX - rootRect.left, y: e.clientY - rootRect.top }
-        : row
-          ? { key: row.key, verdict: null, time, x: -1, y: -1 }
-          : null,
-    );
-  };
-  const onPointerUp = (e: PointerEvent<HTMLDivElement>) => {
-    if (pan.end()) return;
-    const { row, x } = locate(e);
-    if (row && x >= 0) choose(row);
-  };
+  const pointerHandlers = useAxisPointer({
+    pan,
+    rootRef,
+    locate,
+    onHover: (loc, rx, ry) => {
+      if (!loc?.row) setHover(null);
+      else if (loc.row.kind === "task" || loc.x < 0)
+        setHover({ key: loc.row.key, verdict: loc.verdict, time: loc.time, x: rx, y: ry });
+      else setHover({ key: loc.row.key, verdict: null, time: loc.time, x: -1, y: -1 });
+    },
+    onClick: ({ row, x }) => {
+      if (row && x >= 0) choose(row);
+    },
+    onDoubleClick: ({ row, x }) => {
+      if (row?.kind === "task" && x >= 0) zoomToBar(row.bar);
+    },
+  });
 
   const taskRows = rows.list.filter((r): r is Extract<Row, { kind: "task" }> => r.kind === "task");
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (handleAxisZoomKey(e.key, view)) return;
     const index = selected ? taskRows.findIndex((r) => r.key === selected.key) : -1;
-    switch (e.key) {
-      case "ArrowDown":
-      case "ArrowUp": {
-        retainTreeFocus(e.currentTarget, document.activeElement);
-        e.preventDefault();
-        const next =
-          taskRows[
-            Math.min(taskRows.length - 1, Math.max(0, index + (e.key === "ArrowDown" ? 1 : -1)))
-          ];
-        if (next) {
-          choose(next);
-          revealRow(next);
-        }
-        break;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      retainTreeFocus(e.currentTarget, document.activeElement);
+      e.preventDefault();
+      const next = taskRows[Math.min(taskRows.length - 1, Math.max(0, index + (e.key === "ArrowDown" ? 1 : -1)))];
+      if (next) {
+        choose(next);
+        revealRow(next);
       }
-      case "Enter":
-        if (selectedRow) zoomToBar(selectedRow.bar);
-        break;
-      case "Escape":
-        setSelectedKey(null);
-        break;
-      case "+":
-      case "=":
-        view.zoomBy(0.5);
-        break;
-      case "-":
-        view.zoomBy(2);
-        break;
-      case "0":
-        view.fit();
-        break;
-      case "t":
-        today();
-        break;
-    }
+    } else if (e.key === "Enter" && selectedRow) zoomToBar(selectedRow.bar);
+    else if (e.key === "Escape") setSelectedKey(null);
+    else if (e.key === "t") today();
   };
 
   const hoveredRow = hover ? rows.list.find((r) => r.key === hover.key) : undefined;
   const nowX = live ? px(now) : null;
   const totalTasks = timeline.lanes.reduce((sum, l) => sum + l.bars.length, 0);
+  const plotCtx: PlotCtx = { ids, plotW, px, now };
 
   return (
     <div ref={rootRef} className="relative flex min-h-0 flex-1 flex-col">
       {!hasBars(timeline) ? (
         <EmptyState
           className="flex-1"
-          title={tr(locale, "暂无任务", "No tasks yet")}
-          hint={tr(locale, "分配任务后会出现在这里", "Tasks appear here once one is assigned")}
+          title={t("暂无任务", "No tasks yet")}
+          hint={t("分配任务后会出现在这里", "Tasks appear here once one is assigned")}
         />
       ) : (
         <>
@@ -621,30 +470,22 @@ export function MissionTimeline({
                 onMore={() => setMoreMissions(!moreMissions)}
               />
             )}
-            <Chips
-              label={tr(locale, "任务状态", "Task state")}
+            <FilterChips
+              label={t("任务状态", "Task state")}
               value={stateFilter}
               onChange={setStateFilter}
-              options={STATE_FILTERS.map((e) => ({
-                id: e.id,
-                label: locale === "zh" ? STATE_FILTER_ZH[e.id] : e.label,
-              }))}
+              itemClassName="max-w-56 truncate"
+              options={STATE_FILTERS.map((e) => ({ id: e.id, label: locale === "zh" ? STATE_FILTER_ZH[e.id] : e.label }))}
             />
             <div className="ml-auto flex items-center gap-1">
-              <button
-                type="button"
-                aria-expanded={legendOpen}
-                aria-label={tr(locale, "颜色含义", "What the colours mean")}
-                title={tr(locale, "颜色含义", "What the colours mean")}
+              <IconButton
+                label={t("颜色含义", "What the colours mean")}
+                active={legendOpen}
+                pressed={legendOpen}
                 onClick={() => setLegendOpen((o) => !o)}
-                className={cx(
-                  "inline-flex size-7 items-center justify-center rounded-md text-faint-foreground hover:bg-surface-hover hover:text-foreground",
-                  legendOpen && "text-foreground",
-                  FOCUS_RING,
-                )}
               >
                 <CircleHelp size={14} />
-              </button>
+              </IconButton>
               {(fold !== LINEAR || folding === "off") && (
                 <button
                   type="button"
@@ -652,16 +493,8 @@ export function MissionTimeline({
                   onClick={() => setFolding(folding === "on" ? "off" : "on")}
                   title={
                     folding === "on"
-                      ? tr(
-                          locale,
-                          "已折叠 ≥30 分钟的空闲时段；点击切换线性时间轴",
-                          "Idle stretches (≥30 min) folded; click for a linear axis",
-                        )
-                      : tr(
-                          locale,
-                          "线性时间轴；点击折叠空闲时段",
-                          "Linear axis; click to fold idle stretches",
-                        )
+                      ? t("已折叠 ≥30 分钟的空闲时段；点击切换线性时间轴", "Idle stretches (≥30 min) folded; click for a linear axis")
+                      : t("线性时间轴；点击折叠空闲时段", "Linear axis; click to fold idle stretches")
                   }
                   className={cx(
                     "inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-caption transition-colors hover:bg-surface-hover",
@@ -669,14 +502,12 @@ export function MissionTimeline({
                   )}
                 >
                   <FoldHorizontal size={13} />
-                  {folding === "on"
-                    ? tr(locale, "折叠空闲", "Idle folded")
-                    : tr(locale, "线性", "Linear")}
+                  {folding === "on" ? t("折叠空闲", "Idle folded") : t("线性", "Linear")}
                 </button>
               )}
-              <ZoomControls view={view} fitLabel={tr(locale, "适配全部任务", "Fit every task")}>
+              <ZoomControls view={view} fitLabel={t("适配全部任务", "Fit every task")}>
                 <IconButton
-                  label={tr(locale, "今天：最近 24 小时 (t)", "Today: the last 24 h (t)")}
+                  label={t("今天：最近 24 小时 (t)", "Today: the last 24 h (t)")}
                   onClick={today}
                   active={view.follow.mode === "since"}
                 >
@@ -687,83 +518,50 @@ export function MissionTimeline({
           </div>
           {legendOpen && (
             <div className="shrink-0 px-4 pb-2 sm:px-5">
-              <ul
-                className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1"
-                aria-label={tr(locale, "阶段", "Phases")}
-              >
+              <ul className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1" aria-label={t("阶段", "Phases")}>
                 {PHASE_LEGEND.map((e) => (
-                  <li
-                    key={e.label}
-                    className="flex items-center gap-1.5 text-caption text-muted-foreground"
-                  >
+                  <li key={e.label} className="flex items-center gap-1.5 text-caption text-muted-foreground">
                     <span
                       aria-hidden="true"
                       className="h-1.5 w-3 rounded-full"
-                      style={
-                        e.hatch
-                          ? {
-                              background: `repeating-linear-gradient(45deg, ${e.color} 0 2px, transparent 2px 4px)`,
-                            }
-                          : { background: e.color }
-                      }
+                      style={{
+                        background: e.hatch
+                          ? `repeating-linear-gradient(45deg, ${e.color} 0 2px, transparent 2px 4px)`
+                          : e.color,
+                      }}
                     />
                     {locale === "zh" ? e.zh : e.label}
                   </li>
                 ))}
                 {LEGEND_DOTS.map((d) => (
-                  <li
-                    key={d.en}
-                    className="flex items-center gap-1.5 text-caption text-muted-foreground"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="size-2 rounded-full"
-                      style={{ background: d.color }}
-                    />
-                    {tr(locale, d.zh, d.en)}
+                  <li key={d.en} className="flex items-center gap-1.5 text-caption text-muted-foreground">
+                    <span aria-hidden="true" className="size-2 rounded-full" style={{ background: d.color }} />
+                    {t(d.zh, d.en)}
                   </li>
                 ))}
               </ul>
             </div>
           )}
 
-          <div className="flex shrink-0 items-stretch px-4 sm:px-5">
-            <div
-              className="flex shrink-0 flex-col justify-center pr-3 text-caption"
-              style={{ width: labelW - 16 }}
-            >
-              <span className="tnum text-muted-foreground">
-                {formatDuration(timeline.end - timeline.start)}
-              </span>
-              <span className="tnum truncate text-faint-foreground">
-                {tr(
-                  locale,
-                  `${totalTasks} 个任务`,
-                  `${totalTasks} task${totalTasks === 1 ? "" : "s"}`,
-                )}
-                {timeline.openCount > 0 &&
-                  tr(locale, ` · ${timeline.openCount} 在途`, ` · ${timeline.openCount} open`)}
-              </span>
-            </div>
-            <Overview
-              lines={overviewLines}
-              extent={extent}
-              domain={domain}
-              width={plotW}
-              onDomain={view.setDomain}
-              onGlide={view.glideTo}
-            />
-          </div>
+          <OverviewStrip
+            labelW={labelW}
+            plotW={plotW}
+            duration={formatDuration(timeline.end - timeline.start)}
+            subtitle={
+              <>
+                {t(`${totalTasks} 个任务`, `${totalTasks} task${totalTasks === 1 ? "" : "s"}`)}
+                {timeline.openCount > 0 && t(` · ${timeline.openCount} 在途`, ` · ${timeline.openCount} open`)}
+              </>
+            }
+            lines={overviewLines}
+            extent={extent}
+            domain={domain}
+            view={view}
+          />
 
           <div className="relative flex min-h-0 flex-1">
             <div className="flex min-w-0 flex-1 flex-col">
-              <AxisRow
-                ticks={ticks}
-                breaks={breaks}
-                labelW={labelW}
-                plotW={plotW}
-                caption={tr(locale, "任务 · 子任务", "Mission · task")}
-              />
+              <AxisRow ticks={ticks} breaks={breaks} labelW={labelW} plotW={plotW} caption={t("任务 · 子任务", "Mission · task")} />
               <VirtualViewport
                 layout={layout}
                 scrollRef={scrollRef}
@@ -772,33 +570,21 @@ export function MissionTimeline({
                 onScroll={(e) => keyAnchor.handleScroll(e, rowKeys, layout)}
                 emptyContent={
                   <p className="px-5 py-10 text-center text-caption text-faint-foreground">
-                    {tr(locale, "没有符合筛选条件的任务", "No task matches these filters")}
+                    {t("没有符合筛选条件的任务", "No task matches these filters")}
                   </p>
                 }
-                contentClassName={cx(
-                  "relative select-none",
-                  FOCUS_RING_INSET,
-                  pan.dragging ? "cursor-grabbing" : "cursor-default",
-                )}
+                contentClassName={cx("relative select-none", FOCUS_RING_INSET, pan.dragging ? "cursor-grabbing" : "cursor-default")}
                 contentProps={{
                   role: "tree",
-                  "aria-label": tr(locale, "任务时间线", "Missions timeline"),
+                  "aria-label": t("任务时间线", "Missions timeline"),
                   tabIndex: 0,
                   onKeyDown,
-                  onPointerDown,
-                  onPointerMove,
-                  onPointerUp,
-                  onPointerCancel: () => pan.cancel(),
-                  onPointerLeave: () => setHover(null),
-                  onDoubleClick: (e) => {
-                    const { row, x } = locate(e);
-                    if (row?.kind === "task" && x >= 0) zoomToBar(row.bar);
-                  },
+                  ...pointerHandlers,
                 }}
                 renderRow={(index) => {
                   const row = rows.list[index];
                   if (!row || row.kind === "lane") return null;
-                  if (row.kind === "earlier")
+                  if (row.kind === "earlier") {
                     return (
                       <EarlierRowLabel
                         key={row.key}
@@ -808,16 +594,17 @@ export function MissionTimeline({
                         onToggle={() => toggleEarlier(row.key)}
                       />
                     );
-                  if (row.kind === "section")
+                  }
+                  if (row.kind === "section") {
                     return (
                       <SectionRowLabel
                         key={row.key}
                         row={row}
                         short={labelW < 200}
-                        folded={row.folded}
                         onToggle={() => toggleFold(row.key, row.folded)}
                       />
                     );
+                  }
                   return (
                     <TaskLabel
                       key={row.key}
@@ -835,36 +622,30 @@ export function MissionTimeline({
                   <MissionPlot
                     range={range}
                     rows={rows.list}
-                    ids={ids}
-                    plotW={plotW}
+                    ctx={plotCtx}
                     height={rows.height}
                     labelW={labelW}
                     breaks={breaks}
                     ticks={ticks}
                     nowX={nowX}
-                    px={px}
-                    now={now}
                     hover={hover}
                   />
                 )}
                 renderTop={(range) =>
-                  Array.from({ length: range.end - range.start }, (_, o) => range.start + o).map(
-                    (index) => {
-                      const row = rows.list[index];
-                      if (!row || row.kind !== "lane") return null;
-                      return (
-                        <LaneLabel
-                          key={row.key}
-                          row={row}
-                          whole={headerLane(timeline.lanes, row.lane)}
-                          now={clock}
-                          hold={holds.find((h) => h.hold === row.lane.mission.hold) ?? null}
-                          collapsed={row.folded}
-                          onToggle={() => toggleFold(row.key, row.folded)}
-                        />
-                      );
-                    },
-                  )
+                  rangeIndices(range).map((index) => {
+                    const row = rows.list[index];
+                    if (!row || row.kind !== "lane") return null;
+                    return (
+                      <LaneLabel
+                        key={row.key}
+                        row={row}
+                        whole={headerLane(timeline.lanes, row.lane)}
+                        now={clock}
+                        hold={holds.find((h) => h.hold === row.lane.mission.hold) ?? null}
+                        onToggle={() => toggleFold(row.key, row.folded)}
+                      />
+                    );
+                  })
                 }
               />
             </div>
@@ -876,15 +657,11 @@ export function MissionTimeline({
                   bar={selectedRow.bar}
                   lane={selectedRow.lane}
                   now={now}
-                  guards={
-                    selectedRow.lane.mission.id !== null
-                      ? (guards.get(selectedRow.lane.mission.id) ?? null)
-                      : null
-                  }
+                  guards={selectedRow.lane.mission.id !== null ? (guards.get(selectedRow.lane.mission.id) ?? null) : null}
                   reduceMotion={reduceMotion}
                   readOnly={readOnly}
-                  resolveTakeoverHash={resolveTakeoverHash}
-                  onNavigateHash={onNavigateHash}
+                  resolveTakeoverHash={p.resolveTakeoverHash}
+                  onNavigateHash={p.onNavigateHash}
                   onClose={() => setSelectedKey(null)}
                   onZoom={() => zoomToBar(selectedRow.bar)}
                 />
@@ -895,17 +672,10 @@ export function MissionTimeline({
       )}
 
       {hover && hover.x >= 0 && !pan.dragging && hoveredRow?.kind === "task" && (
-        <FloatingTip
-          x={hover.x}
-          y={hover.y}
-          flip={hover.x > (rootRef.current?.clientWidth ?? 0) - 320}
-        >
+        <FloatingTip x={hover.x} y={hover.y} flip={hover.x > (rootRef.current?.clientWidth ?? 0) - 320}>
           <TaskTip
             bar={hoveredRow.bar}
-            title={
-              hoveredRow.title ??
-              taskTitle(hoveredRow.bar.task, { missionName: hoveredRow.lane.name })
-            }
+            title={hoveredRow.title ?? taskTitle(hoveredRow.bar.task, { missionName: hoveredRow.lane.name })}
             verdict={hover.verdict}
             time={hover.time}
             now={now}
@@ -916,224 +686,114 @@ export function MissionTimeline({
   );
 }
 
-const MissionPlotStatic = memo(function MissionPlotStatic({
-  breaks,
-  ticks,
-  nowX,
-  height,
-  plotW,
-}: {
-  breaks: BreakMark[];
-  ticks: Tick[];
-  nowX: number | null;
-  height: number;
-  plotW: number;
-}) {
-  return (
-    <>
-      <BreakBands breaks={breaks} height={height} />
-      <Gridlines ticks={ticks} height={height} />
-      <NowLine x={nowX} height={height} plotW={plotW} />
-    </>
-  );
-});
-
-function MissionPlot({
-  range,
-  rows,
-  ids,
-  plotW,
-  height,
-  labelW,
-  breaks,
-  ticks,
-  nowX,
-  px,
-  now,
-  hover,
-}: {
+function MissionPlot(p: {
   range: VirtualRange;
   rows: Row[];
-  ids: string;
-  plotW: number;
+  ctx: PlotCtx;
   height: number;
   labelW: number;
   breaks: BreakMark[];
   ticks: Tick[];
   nowX: number | null;
-  px: (time: number) => number;
-  now: number;
   hover: Hover | null;
 }) {
-  const indices = Array.from({ length: range.end - range.start }, (_, o) => range.start + o);
+  const { ids, plotW, px, now } = p.ctx;
   return (
-    <svg
-      aria-hidden="true"
-      width={plotW}
-      height={height}
-      className="pointer-events-none absolute top-0 overflow-hidden"
-      style={{ left: labelW }}
+    <PlotSvg
+      clipId={`${ids}-plot`}
+      plotW={plotW}
+      height={p.height}
+      labelW={p.labelW}
+      breaks={p.breaks}
+      ticks={p.ticks}
+      nowX={p.nowX}
+      defs={
+        <>
+          {(Object.keys(PHASE_COLOR) as Array<keyof typeof PHASE_COLOR>).map((k) => (
+            <TailGradient key={k} id={`${ids}-tail-${k}`} color={PHASE_COLOR[k]} />
+          ))}
+          <pattern id={`${ids}-hatch`} width={5} height={5} patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+            <rect width={5} height={5} fill="var(--warning)" opacity={0.14} />
+            <line x1={0} y1={0} x2={0} y2={5} stroke="var(--warning)" strokeWidth={2} opacity={0.75} />
+          </pattern>
+        </>
+      }
     >
-      <defs>
-        {(Object.keys(PHASE_COLOR) as Array<keyof typeof PHASE_COLOR>).map((p) => (
-          <TailGradient key={p} id={`${ids}-tail-${p}`} color={PHASE_COLOR[p]} />
-        ))}
-        <pattern
-          id={`${ids}-hatch`}
-          width={5}
-          height={5}
-          patternUnits="userSpaceOnUse"
-          patternTransform="rotate(45)"
-        >
-          <rect width={5} height={5} fill="var(--warning)" opacity={0.14} />
-          <line
-            x1={0}
-            y1={0}
-            x2={0}
-            y2={5}
-            stroke="var(--warning)"
-            strokeWidth={2}
-            opacity={0.75}
-          />
-        </pattern>
-        <clipPath id={`${ids}-plot`}>
-          <rect x={0} y={0} width={plotW} height={height} />
-        </clipPath>
-      </defs>
-      <g clipPath={`url(#${ids}-plot)`}>
-        <MissionPlotStatic
-          breaks={breaks}
-          ticks={ticks}
-          nowX={nowX}
-          height={height}
-          plotW={plotW}
-        />
-        {indices.map((index) => {
-          const row = rows[index];
-          if (!row || row.kind === "section" || row.kind === "earlier") return null;
-          if (row.kind === "lane") {
-            if (row.lane.bars.length === 0) return null;
-            const y = row.y + row.h - 4;
-            return (
-              <g key={row.key} opacity={0.5}>
-                {row.lane.bars.map((b) => (
-                  <line
-                    key={b.key}
-                    x1={px(b.start)}
-                    x2={Math.max(px(b.end ?? now), px(b.start) + 2)}
-                    y1={y}
-                    y2={y}
-                    stroke="var(--muted-foreground)"
-                    strokeWidth={2}
-                    strokeLinecap="round"
-                  />
-                ))}
-              </g>
-            );
-          }
+      {rangeIndices(p.range).map((index) => {
+        const row = p.rows[index];
+        if (!row || row.kind === "section" || row.kind === "earlier") return null;
+        if (row.kind === "lane") {
+          if (row.lane.bars.length === 0) return null;
+          const y = row.y + row.h - 4;
           return (
-            <g key={row.key} opacity={row.dim ? 0.45 : undefined}>
-              <Bar
-                bar={row.bar}
-                cy={row.y + row.h / 2 + (row.depth === 0 ? 3 : 1)}
-                px={px}
-                plotW={plotW}
-                now={now}
-                ids={ids}
-                hovered={hover?.key === row.key ? hover.verdict : null}
-              />
+            <g key={row.key} opacity={0.5}>
+              {row.lane.bars.map((b) => (
+                <line
+                  key={b.key}
+                  x1={px(b.start)}
+                  x2={Math.max(px(b.end ?? now), px(b.start) + 2)}
+                  y1={y}
+                  y2={y}
+                  stroke="var(--muted-foreground)"
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                />
+              ))}
             </g>
           );
-        })}
-      </g>
-    </svg>
+        }
+        return (
+          <g key={row.key} opacity={row.dim ? 0.45 : undefined}>
+            <Bar
+              bar={row.bar}
+              cy={row.y + row.h / 2 + (row.depth === 0 ? 3 : 1)}
+              ctx={p.ctx}
+              hovered={p.hover?.key === row.key ? p.hover.verdict : null}
+            />
+          </g>
+        );
+      })}
+    </PlotSvg>
   );
 }
 
-function Chips<T extends string | number | null>({
-  label,
-  value,
-  onChange,
-  options,
-}: {
-  label: string;
-  value: T;
-  onChange: (next: T) => void;
-  options: ReadonlyArray<{ id: T; label: string }>;
-}) {
-  return (
-    <div
-      role="radiogroup"
-      aria-label={label}
-      className="flex min-w-0 flex-wrap items-center gap-1.5"
-    >
-      {options.map((o) => (
-        <button
-          key={String(o.id)}
-          type="button"
-          role="radio"
-          aria-checked={value === o.id}
-          onClick={() => onChange(o.id)}
-          className={cx(chip(value === o.id), "max-w-56 truncate", FOCUS_RING)}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function MissionChips({
-  lanes,
-  value,
-  onChange,
-  more,
-  onMore,
-}: {
+function MissionChips(p: {
   lanes: readonly Lane[];
   value: number | null;
   onChange: (next: number | null) => void;
   more: boolean;
   onMore: () => void;
 }) {
-  const { locale } = useLocale();
-  const closed = lanes.filter((l) => missionClass(l.mission) === "closed");
-  const shown = lanes.filter((l) => missionClass(l.mission) !== "closed");
-  const picked = closed.find((l) => l.mission.id === value);
-  const extra = more ? closed : picked ? [picked] : [];
+  const { t } = useLocale();
+  const closed = p.lanes.filter((l) => missionClass(l.mission) === "closed");
+  const shown = p.lanes.filter((l) => missionClass(l.mission) !== "closed");
+  const picked = closed.find((l) => l.mission.id === p.value);
+  const extra = p.more ? closed : picked ? [picked] : [];
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-1">
-      <Chips
-        label={tr(locale, "任务", "Mission")}
-        value={value}
-        onChange={onChange}
+      <FilterChips
+        label={t("任务", "Mission")}
+        value={p.value}
+        onChange={p.onChange}
+        itemClassName="max-w-56 truncate"
         options={[
-          { id: null, label: tr(locale, "全部任务", "All missions") },
+          { id: null, label: t("全部任务", "All missions") },
           ...[...shown, ...extra].map((l) => ({ id: l.mission.id, label: l.name })),
         ]}
       />
       {closed.length > 0 && (
         <button
           type="button"
-          aria-expanded={more}
-          onClick={onMore}
-          title={
-            more
-              ? tr(locale, "隐藏已关闭任务", "Hide the closed missions")
-              : tr(locale, "显示已关闭任务", "Show the closed missions")
-          }
+          aria-expanded={p.more}
+          onClick={p.onMore}
+          title={p.more ? t("隐藏已关闭任务", "Hide the closed missions") : t("显示已关闭任务", "Show the closed missions")}
           className={cx(chip(false), FOCUS_RING)}
         >
-          {more
-            ? tr(locale, "收起", "Fewer")
-            : tr(locale, `更多 · ${closed.length} 个已关闭`, `More · ${closed.length} closed`)}
+          {p.more ? t("收起", "Fewer") : t(`更多 · ${closed.length} 个已关闭`, `More · ${closed.length} closed`)}
           <ChevronRight
             size={12}
             aria-hidden="true"
-            className={cx(
-              "transition-transform motion-reduce:transition-none",
-              more && "rotate-180",
-            )}
+            className={cx("transition-transform motion-reduce:transition-none", p.more && "rotate-180")}
           />
         </button>
       )}
@@ -1141,214 +801,168 @@ function MissionChips({
   );
 }
 
-function EarlierRowLabel({
-  row,
-  labelW,
-  short,
-  onToggle,
-}: {
+function TreeFoldRow(p: {
+  level: number;
+  y: number;
+  h: number;
+  expanded: boolean;
+  divExpanded?: boolean;
+  chevronSize?: number;
+  rowClass: string;
+  buttonClass: string;
+  buttonStyle?: CSSProperties;
+  ariaLabel?: string;
+  title?: string;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  const chev = p.chevronSize ?? 11;
+  return (
+    <div
+      role="treeitem"
+      aria-level={p.level}
+      aria-expanded={p.divExpanded ? p.expanded : undefined}
+      className={cx("pointer-events-none absolute inset-x-0 flex", p.rowClass)}
+      style={{ top: p.y, height: p.h }}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        aria-expanded={p.divExpanded ? undefined : p.expanded}
+        aria-label={p.ariaLabel}
+        title={p.title}
+        onClick={p.onToggle}
+        className={cx("pointer-events-auto bg-page-canvas", p.buttonClass, FOCUS_RING)}
+        style={p.buttonStyle}
+      >
+        <ChevronRight
+          size={chev}
+          aria-hidden="true"
+          className={cx(
+            "shrink-0 transition-transform duration-150 motion-reduce:transition-none",
+            chev > 11 && "text-faint-foreground",
+            p.expanded && "rotate-90",
+          )}
+        />
+        {p.children}
+      </button>
+    </div>
+  );
+}
+
+function EarlierRowLabel(p: {
   row: Extract<Row, { kind: "earlier" }>;
   labelW: number;
   short: boolean;
   onToggle: () => void;
 }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
+  const { row } = p;
   return (
-    <div
-      role="treeitem"
-      aria-level={3}
-      aria-expanded={row.shown}
-      className="pointer-events-none absolute inset-x-0 flex items-center pl-9"
-      style={{ top: row.y, height: row.h }}
-      onPointerDown={(e) => e.stopPropagation()}
+    <TreeFoldRow
+      level={3}
+      y={row.y}
+      h={row.h}
+      expanded={row.shown}
+      divExpanded
+      rowClass="items-center pl-9"
+      buttonClass="inline-flex min-w-0 items-center gap-1.5 rounded px-1 text-micro text-faint-foreground hover:text-foreground"
+      buttonStyle={{ maxWidth: Math.max(0, p.labelW - 44) }}
+      ariaLabel={row.label}
+      title={`${row.label}: ${row.shown ? t("再次折叠", "fold them again") : t("展开显示（淡色）", "show them, dimmed")}`}
+      onToggle={p.onToggle}
     >
-      <button
-        type="button"
-        onClick={onToggle}
-        aria-label={row.label}
-        title={`${row.label}: ${row.shown ? tr(locale, "再次折叠", "fold them again") : tr(locale, "展开显示（淡色）", "show them, dimmed")}`}
-        className={cx(
-          "pointer-events-auto inline-flex min-w-0 items-center gap-1.5 rounded bg-page-canvas px-1 text-micro text-faint-foreground hover:text-foreground",
-          FOCUS_RING,
-        )}
-        style={{ maxWidth: Math.max(0, labelW - 44) }}
-      >
-        <ChevronRight
-          size={11}
-          aria-hidden="true"
-          className={cx(
-            "shrink-0 transition-transform duration-150 motion-reduce:transition-none",
-            row.shown && "rotate-90",
-          )}
-        />
-        <span className="tnum truncate">
-          {short ? tr(locale, `${row.count} 个更早`, `${row.count} earlier`) : row.label}
-        </span>
-      </button>
-    </div>
+      <span className="tnum truncate">{p.short ? t(`${row.count} 个更早`, `${row.count} earlier`) : row.label}</span>
+    </TreeFoldRow>
   );
 }
 
-function SectionRowLabel({
-  row,
-  short,
-  folded,
-  onToggle,
-}: {
-  row: Extract<Row, { kind: "section" }>;
-  short: boolean;
-  folded: boolean;
-  onToggle: () => void;
-}) {
+function SectionRowLabel(p: { row: Extract<Row, { kind: "section" }>; short: boolean; onToggle: () => void }) {
   const { locale } = useLocale();
+  const { row } = p;
   return (
-    <div
-      role="treeitem"
-      aria-level={2}
-      className="pointer-events-none absolute inset-x-0 flex items-end pl-7"
-      style={{ top: row.y, height: row.h }}
-      onPointerDown={(e) => e.stopPropagation()}
+    <TreeFoldRow
+      level={2}
+      y={row.y}
+      h={row.h}
+      expanded={!row.folded}
+      rowClass="items-end pl-7"
+      buttonClass="mb-0.5 inline-flex items-center gap-1.5 rounded px-1 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground hover:text-foreground"
+      onToggle={p.onToggle}
     >
-      <button
-        type="button"
-        aria-expanded={!folded}
-        onClick={onToggle}
-        className={cx(
-          "pointer-events-auto mb-0.5 inline-flex items-center gap-1.5 rounded bg-page-canvas px-1 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground hover:text-foreground",
-          FOCUS_RING,
-        )}
-      >
-        <ChevronRight
-          size={11}
-          aria-hidden="true"
-          className={cx(
-            "transition-transform duration-150 motion-reduce:transition-none",
-            !folded && "rotate-90",
-          )}
-        />
-        {locale === "zh"
-          ? SECTION_ZH[row.section]
-          : (short ? SECTION_SHORT : SECTION_LABEL)[row.section]}
-        <span className="tnum font-normal tracking-normal text-muted-foreground">{row.count}</span>
-      </button>
-    </div>
+      {locale === "zh" ? SECTION_ZH[row.section] : (p.short ? SECTION_SHORT : SECTION_LABEL)[row.section]}
+      <span className="tnum font-normal tracking-normal text-muted-foreground">{row.count}</span>
+    </TreeFoldRow>
   );
 }
 
-function LaneLabel({
-  row,
-  whole,
-  now,
-  hold,
-  collapsed,
-  onToggle,
-}: {
+function LaneLabel(p: {
   row: Extract<Row, { kind: "lane" }>;
   whole: Lane;
   now: number;
   hold: SourceHold | null;
-  collapsed: boolean;
   onToggle: () => void;
 }) {
+  const { row, whole, now, hold } = p;
   const { lane } = row;
-  const { locale } = useLocale();
-  const state = LANE_STATE[lane.state];
-  const stateWord = locale === "zh" ? state.zh : state.label;
+  const { locale, t } = useLocale();
+  const [enState, zhState, dotCls, textCls] = LANE_STATE[lane.state];
+  const stateWord = locale === "zh" ? zhState : enState;
   const day = laneToday(whole, now);
   const today = laneTodayText(day, now, locale);
   const lifetime = laneLifetimeText(lane.counts);
   const resident = lane.mission.objectives?.resident?.trim();
+  const acceptBy = lane.mission.gate ? (lane.mission.accept === "gate" ? "the gate" : "review, then the gate") : "review";
   return (
-    <div
-      role="treeitem"
-      aria-level={1}
-      className="pointer-events-none absolute inset-x-0 flex items-end px-3 pb-1.5"
-      style={{ top: row.y, height: row.h }}
-      onPointerDown={(e) => e.stopPropagation()}
+    <TreeFoldRow
+      level={1}
+      y={row.y}
+      h={row.h}
+      expanded={!row.folded}
+      chevronSize={13}
+      rowClass="items-end px-3 pb-1.5"
+      buttonClass="flex min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-md py-0.5 pr-2 text-left"
+      onToggle={p.onToggle}
     >
-      <button
-        type="button"
-        aria-expanded={!collapsed}
-        onClick={onToggle}
-        className={cx(
-          "pointer-events-auto flex min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-md bg-page-canvas py-0.5 pr-2 text-left",
-          FOCUS_RING,
-        )}
+      <span className="tnum shrink-0 font-mono text-caption text-faint-foreground">#{lane.mission.id ?? "?"}</span>
+      <span className="min-w-[4rem] max-w-[24rem] truncate text-label font-semibold text-foreground">{lane.name}</span>
+      {resident ? (
+        <span className="max-w-36 truncate text-caption text-muted-foreground" title={resident}>
+          {t("常驻", "Resident")} · {resident}
+        </span>
+      ) : lane.mission.objectives ? (
+        <span className="truncate text-caption text-warning">{t("未指定常驻", "No resident assigned")}</span>
+      ) : null}
+      {lane.state === "active" && !lane.halted ? (
+        <span role="img" aria-label={stateWord} title={stateWord} className={cx("size-1.5 shrink-0 rounded-full", dotCls)} />
+      ) : (
+        <span className={cx("flex shrink-0 items-center gap-1.5 whitespace-nowrap text-caption", textCls)}>
+          <span aria-hidden="true" className={cx("size-1.5 shrink-0 rounded-full", dotCls)} />
+          {stateWord}
+        </span>
+      )}
+      {lane.halted && (
+        <span className="min-w-0 truncate text-caption text-warning/90" title={lane.halted}>
+          · {lane.halted}
+        </span>
+      )}
+      <span
+        className="tnum hidden min-w-0 flex-1 truncate text-caption text-muted-foreground sm:inline"
+        title={`${today}${day.lastBack?.reason ? `\n\n${titleReason(day.lastBack.reason)}\n` : ""}\n${lifetime}\naccepted by ${acceptBy}`}
       >
-        <ChevronRight
-          size={13}
-          className={cx(
-            "shrink-0 text-faint-foreground transition-transform duration-150 motion-reduce:transition-none",
-            !collapsed && "rotate-90",
-          )}
-        />
-        <span className="tnum shrink-0 font-mono text-caption text-faint-foreground">
-          #{lane.mission.id ?? "?"}
+        {today}
+      </span>
+      {hold && (
+        <span className="flex shrink-0 items-center gap-1 text-caption text-warning" title={holdTitle(hold, now)}>
+          <Lock size={11} aria-hidden="true" />
+          {holdText(hold, now, locale)}
         </span>
-        <span className="min-w-[4rem] max-w-[24rem] truncate text-label font-semibold text-foreground">
-          {lane.name}
-        </span>
-        {resident ? (
-          <span className="max-w-36 truncate text-caption text-muted-foreground" title={resident}>
-            {tr(locale, "常驻", "Resident")} · {resident}
-          </span>
-        ) : lane.mission.objectives ? (
-          <span className="truncate text-caption text-warning">
-            {tr(locale, "未指定常驻", "No resident assigned")}
-          </span>
-        ) : null}
-        {lane.state === "active" && !lane.halted ? (
-          <span
-            role="img"
-            aria-label={stateWord}
-            title={stateWord}
-            className={cx("size-1.5 shrink-0 rounded-full", state.dot)}
-          />
-        ) : (
-          <span
-            className={cx(
-              "flex shrink-0 items-center gap-1.5 whitespace-nowrap text-caption",
-              state.text,
-            )}
-          >
-            <span aria-hidden="true" className={cx("size-1.5 shrink-0 rounded-full", state.dot)} />
-            {stateWord}
-          </span>
-        )}
-        {lane.halted && (
-          <span className="min-w-0 truncate text-caption text-warning/90" title={lane.halted}>
-            · {lane.halted}
-          </span>
-        )}
-        <span
-          className="tnum hidden min-w-0 flex-1 truncate text-caption text-muted-foreground sm:inline"
-          title={`${today}${day.lastBack?.reason ? `\n\n${titleReason(day.lastBack.reason)}\n` : ""}\n${lifetime}\naccepted by ${lane.mission.gate ? (lane.mission.accept === "gate" ? "the gate" : "review, then the gate") : "review"}`}
-        >
-          {today}
-        </span>
-        {hold && (
-          <span
-            className="flex shrink-0 items-center gap-1 text-caption text-warning"
-            title={holdTitle(hold, now)}
-          >
-            <Lock size={11} aria-hidden="true" />
-            {holdText(hold, now, locale)}
-          </span>
-        )}
-      </button>
-    </div>
+      )}
+    </TreeFoldRow>
   );
 }
 
-function TaskLabel({
-  row,
-  labelW,
-  titled,
-  hovered,
-  selected,
-  highlighted,
-  onSelect,
-}: {
+function TaskLabel(p: {
   row: Extract<Row, { kind: "task" }>;
   labelW: number;
   titled: boolean;
@@ -1357,21 +971,15 @@ function TaskLabel({
   highlighted: boolean;
   onSelect: () => void;
 }) {
+  const { row, labelW, titled, hovered, selected, highlighted, onSelect } = p;
   const { bar } = row;
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const { task } = bar;
   const output = task.state === "delivered" ? task.activity?.at_ms : null;
   const agent = taskAgent(task, locale);
-  const evidence =
-    output == null
-      ? ""
-      : tr(locale, ` · 最近输出 ${clockTime(output)}`, ` · Last output ${clockTime(output)}`);
+  const evidence = output == null ? "" : t(` · 最近输出 ${clockTime(output)}`, ` · Last output ${clockTime(output)}`);
   const nested = row.depth === 1;
-  const labelText = row.title
-    ? `${bar.label} · ${row.title}`
-    : row.outcome
-      ? `${bar.label} · ${row.outcome}`
-      : bar.label;
+  const labelText = row.title ? `${bar.label} · ${row.title}` : row.outcome ? `${bar.label} · ${row.outcome}` : bar.label;
   const retried = nested ? 0 : row.retries - 1;
   const sentBack = bar.attempts - 1;
   const again = retried + sentBack;
@@ -1408,52 +1016,31 @@ function TaskLabel({
         onClick={onSelect}
         onPointerDown={(e) => e.stopPropagation()}
         title={`${labelText} · ${agent}${evidence}`}
-        className={cx(
-          "flex h-full shrink-0 items-center gap-2 pr-3 text-left outline-none",
-          nested ? "pl-12" : "pl-9",
-        )}
+        className={cx("flex h-full shrink-0 items-center gap-2 pr-3 text-left outline-none", nested ? "pl-12" : "pl-9")}
         style={{ width: labelW }}
       >
         <span className="flex min-w-0 flex-1 flex-col leading-none">
           <span className="flex min-w-0 items-center gap-1">
-            {nested ? (
-              <>
-                <span
-                  aria-hidden="true"
-                  className="h-3 w-2 shrink-0 border-b border-l border-border-strong"
-                />
-                <span className="tnum shrink-0 font-mono text-micro text-muted-foreground">
-                  {bar.label}
-                </span>
-                {titled && (
-                  <span
-                    className={cx(
-                      "min-w-0 truncate text-micro",
-                      row.outcome?.startsWith("aborted")
-                        ? "text-destructive"
-                        : "text-muted-foreground",
-                    )}
-                  >
-                    {row.outcome}
-                  </span>
+            {nested && <span aria-hidden="true" className="h-3 w-2 shrink-0 border-b border-l border-border-strong" />}
+            <span
+              className={cx(
+                "tnum shrink-0 font-mono",
+                nested ? "text-micro text-muted-foreground" : titled ? "text-micro text-faint-foreground" : "text-caption text-foreground/90",
+              )}
+            >
+              {bar.label}
+            </span>
+            {titled && (
+              <span
+                className={cx(
+                  "min-w-0 truncate",
+                  nested
+                    ? cx("text-micro", row.outcome?.startsWith("aborted") ? "text-destructive" : "text-muted-foreground")
+                    : "flex-1 text-caption text-foreground",
                 )}
-              </>
-            ) : (
-              <>
-                <span
-                  className={cx(
-                    "tnum shrink-0 font-mono",
-                    titled ? "text-micro text-faint-foreground" : "text-caption text-foreground/90",
-                  )}
-                >
-                  {bar.label}
-                </span>
-                {titled && (
-                  <span className="min-w-0 flex-1 truncate text-caption text-foreground">
-                    {row.title ?? (task.objective !== null ? `objective ${task.objective}` : "")}
-                  </span>
-                )}
-              </>
+              >
+                {nested ? row.outcome : (row.title ?? (task.objective !== null ? `objective ${task.objective}` : ""))}
+              </span>
             )}
           </span>
           <span className="truncate text-micro leading-3 text-muted-foreground">
@@ -1462,65 +1049,33 @@ function TaskLabel({
           </span>
         </span>
         {again > 0 && (
-          <span
-            className="tnum flex shrink-0 items-center gap-0.5 text-micro text-warning"
-            title={againTitle}
-            aria-label={againTitle}
-          >
+          <span className="tnum flex shrink-0 items-center gap-0.5 text-micro text-warning" title={againTitle} aria-label={againTitle}>
             <RotateCcw size={10} aria-hidden="true" />
             {again}
           </span>
         )}
-        <span className={cx("flex shrink-0 items-center", nested ? "" : "ml-auto")}>
-          {OUTCOME_ICON[bar.outcome]}
-        </span>
+        <span className={cx("flex shrink-0 items-center", !nested && "ml-auto")}>{OUTCOME_ICON[bar.outcome]}</span>
       </button>
     </div>
   );
 }
 
-function segmentPath(
-  x0: number,
-  x1: number,
-  top: number,
-  h: number,
-  left: boolean,
-  right: boolean,
-) {
+function segmentPath(x0: number, x1: number, top: number, h: number, left: boolean, right: boolean) {
   const w = Math.max(x1 - x0, 1);
   const rl = left ? Math.min(RADIUS, w / 2, h / 2) : 0;
   const rr = right ? Math.min(RADIUS, w / 2, h / 2) : 0;
   const bottom = top + h;
   return (
     `M${x0 + rl} ${top}H${x1 - rr}` +
-    (rr
-      ? `Q${x1} ${top} ${x1} ${top + rr}V${bottom - rr}Q${x1} ${bottom} ${x1 - rr} ${bottom}`
-      : `V${bottom}`) +
+    (rr ? `Q${x1} ${top} ${x1} ${top + rr}V${bottom - rr}Q${x1} ${bottom} ${x1 - rr} ${bottom}` : `V${bottom}`) +
     `H${x0 + rl}` +
-    (rl
-      ? `Q${x0} ${bottom} ${x0} ${bottom - rl}V${top + rl}Q${x0} ${top} ${x0 + rl} ${top}`
-      : `V${top}`) +
+    (rl ? `Q${x0} ${bottom} ${x0} ${bottom - rl}V${top + rl}Q${x0} ${top} ${x0 + rl} ${top}` : `V${top}`) +
     "Z"
   );
 }
 
-function Bar({
-  bar,
-  cy,
-  px,
-  plotW,
-  now,
-  ids,
-  hovered,
-}: {
-  bar: TaskBar;
-  cy: number;
-  px: (time: number) => number;
-  plotW: number;
-  now: number;
-  ids: string;
-  hovered: VerdictMark | null;
-}) {
+function Bar({ bar, cy, ctx, hovered }: { bar: TaskBar; cy: number; ctx: PlotCtx; hovered: VerdictMark | null }) {
+  const { px, plotW, now } = ctx;
   const start = px(bar.start);
   const end = px(bar.end ?? Math.max(now, bar.start));
   if (end < -40 || start > plotW + 40) return null;
@@ -1533,18 +1088,7 @@ function Bar({
   return (
     <g opacity={faded ? 0.5 : 1}>
       {bar.segments.map((seg, i) => (
-        <SegmentMark
-          key={i}
-          segment={seg}
-          first={i === 0}
-          last={i === last}
-          top={top}
-          px={px}
-          plotW={plotW}
-          now={now}
-          ids={ids}
-          stalled={bar.stalled}
-        />
+        <SegmentMark key={i} segment={seg} first={i === 0} last={i === last} top={top} ctx={ctx} stalled={bar.stalled} />
       ))}
       {bar.returns.map((back, i) => {
         const from = px(back.from);
@@ -1552,44 +1096,25 @@ function Bar({
         const lift = top - 2;
         const peak = top - 10;
         return (
-          <g
-            key={i}
-            fill="none"
-            stroke="var(--warning)"
-            strokeWidth={1.25}
-            strokeLinecap="round"
-            opacity={0.85}
-          >
+          <g key={i} fill="none" stroke="var(--warning)" strokeWidth={1.25} strokeLinecap="round" opacity={0.85}>
             <path d={`M${from} ${lift}C${from} ${peak} ${to} ${peak} ${to} ${lift}`} />
             <path d={`M${to - 3} ${lift - 4}L${to} ${lift}L${to + 3.5} ${lift - 3}`} />
           </g>
         );
       })}
-      {bar.verdicts.map((v, i) => {
-        const x = px(v.at);
-        if (x < -6 || x > plotW + 6) return null;
-        return (
-          <circle
-            key={i}
-            cx={x}
-            cy={cy}
-            r={hovered === v ? 5.5 : 4}
-            fill={verdictColor(v.verdict)}
-            stroke="var(--page-canvas)"
-            strokeWidth={2}
-          />
-        );
-      })}
+      <MarkerDots
+        items={bar.verdicts}
+        cy={cy}
+        plotW={plotW}
+        px={px}
+        keyOf={(_, i) => i}
+        atOf={(v) => v.at}
+        colorOf={(v) => verdictColor(v.verdict)}
+        hovered={hovered}
+      />
       <EndCap bar={bar} x={end} cy={cy} />
       {end + capRoom + 6 + totalLabel.length * 6.2 <= plotW && (
-        <text
-          x={end + capRoom + 6}
-          y={cy}
-          dy="0.35em"
-          fontSize={11}
-          className="tnum"
-          fill="var(--muted-foreground)"
-        >
+        <text x={end + capRoom + 6} y={cy} dy="0.35em" fontSize={11} className="tnum" fill="var(--muted-foreground)">
           {totalLabel}
         </text>
       )}
@@ -1597,28 +1122,17 @@ function Bar({
   );
 }
 
-function SegmentMark({
-  segment,
-  first,
-  last,
-  top,
-  px,
-  plotW,
-  now,
-  ids,
-  stalled,
-}: {
+function SegmentMark(p: {
   segment: Segment;
   first: boolean;
   last: boolean;
   top: number;
-  px: (time: number) => number;
-  plotW: number;
-  now: number;
-  ids: string;
+  ctx: PlotCtx;
   stalled: boolean;
 }) {
+  const { segment, first, last, top, ctx, stalled } = p;
   const { locale } = useLocale();
+  const { px, plotW, now, ids } = ctx;
   const a = px(segment.start);
   const b = px(segment.end ?? Math.max(now, segment.start));
   if (b < -8 || a > plotW + 8) return null;
@@ -1643,34 +1157,14 @@ function SegmentMark({
     <g>
       {segment.end === null ? (
         <>
-          <path
-            d={segmentPath(x0, Math.max(x1 - 28, x0 + 1), top, BAR_H, first, false)}
-            fill={fill}
-          />
-          <LiveTail
-            x0={x0}
-            x1={x1}
-            cy={cy}
-            h={BAR_H}
-            color={color}
-            gradient={`${ids}-tail-${segment.phase}`}
-            stalled={stalled}
-          />
+          <path d={segmentPath(x0, Math.max(x1 - 28, x0 + 1), top, BAR_H, first, false)} fill={fill} />
+          <LiveTail x0={x0} x1={x1} cy={cy} h={BAR_H} color={color} gradient={`${ids}-tail-${segment.phase}`} stalled={stalled} />
         </>
       ) : (
         <path d={segmentPath(x0, x1, top, BAR_H, first, last)} fill={fill} />
       )}
       {!revise && width >= label.length * 5.8 + 10 && (
-        <text
-          x={(x0 + x1) / 2}
-          y={cy}
-          dy="0.35em"
-          textAnchor="middle"
-          fontSize={10}
-          fontWeight={500}
-          className="tnum"
-          fill="var(--bar-label)"
-        >
+        <text x={(x0 + x1) / 2} y={cy} dy="0.35em" textAnchor="middle" fontSize={10} fontWeight={500} className="tnum" fill="var(--bar-label)">
           {label}
         </text>
       )}
@@ -1707,31 +1201,22 @@ function EndCap({ bar, x, cy }: { bar: TaskBar; x: number; cy: number }) {
   return null;
 }
 
-function TaskTip({
-  bar,
-  title,
-  verdict,
-  time,
-  now,
-}: {
+function TaskTip(p: {
   bar: TaskBar;
   title: string | null;
   verdict: VerdictMark | null;
   time: number;
   now: number;
 }) {
-  const { locale } = useLocale();
+  const { bar, title, verdict, time, now } = p;
+  const { locale, t } = useLocale();
   if (verdict) {
     return (
       <>
         <div className="flex items-center gap-2">
-          <span
-            className="size-2 shrink-0 rounded-full"
-            style={{ background: verdictColor(verdict.verdict) }}
-          />
+          <span className="size-2 shrink-0 rounded-full" style={{ background: verdictColor(verdict.verdict) }} />
           <span className="font-medium">
-            {verdict.by === "reviewed" ? tr(locale, "评审", "Review") : tr(locale, "门禁", "Gate")}{" "}
-            {verdict.verdict}
+            {verdict.by === "reviewed" ? t("评审", "Review") : t("门禁", "Gate")} {verdict.verdict}
           </span>
           <span className="text-white/50">
             {bar.label}
@@ -1742,9 +1227,7 @@ function TaskTip({
           {clockTime(verdict.at)}
           {verdict.sentBack && " · sent back"}
         </div>
-        {verdict.reason && (
-          <div className="mt-0.5 line-clamp-3 text-white/80">{verdict.reason}</div>
-        )}
+        {verdict.reason && <div className="mt-0.5 line-clamp-3 text-white/80">{verdict.reason}</div>}
       </>
     );
   }
@@ -1754,15 +1237,9 @@ function TaskTip({
     <>
       <div className="flex items-center gap-2">
         <span className="font-medium">{bar.label}</span>
-        {bar.task.objective !== null && (
-          <span className="text-white/50">objective {bar.task.objective}</span>
-        )}
+        {bar.task.objective !== null && <span className="text-white/50">objective {bar.task.objective}</span>}
         <span className="text-white/50">
-          {bar.outcome === "open"
-            ? bar.stalled
-              ? tr(locale, "停滞", "stalled")
-              : tr(locale, "进行中", "in flight")
-            : bar.outcome}
+          {bar.outcome === "open" ? (bar.stalled ? t("停滞", "stalled") : t("进行中", "in flight")) : bar.outcome}
         </span>
       </div>
       <div>{taskAgent(bar.task, locale)}</div>
@@ -1772,29 +1249,21 @@ function TaskTip({
       {title && <div className="mt-0.5 line-clamp-2 text-white/85">{title}</div>}
       {grading && (
         <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-white/80">
-          {grading.difficultyBadge && (
-            <span className="font-medium">{grading.difficultyBadge}</span>
-          )}
-          {grading.presetBadge && (
-            <span className="font-mono text-white/65">{grading.presetBadge}</span>
-          )}
+          {grading.difficultyBadge && <span className="font-medium">{grading.difficultyBadge}</span>}
+          {grading.presetBadge && <span className="font-mono text-white/65">{grading.presetBadge}</span>}
           {grading.reworkBadge && <span className="text-white/75">{grading.reworkBadge}</span>}
         </div>
       )}
       {seg && (
         <div className="mt-0.5 flex items-center gap-1.5">
-          <span
-            className="h-1.5 w-2.5 rounded-full"
-            style={{ background: PHASE_COLOR[seg.phase] }}
-          />
+          <span className="h-1.5 w-2.5 rounded-full" style={{ background: PHASE_COLOR[seg.phase] }} />
           {PHASE_LABEL[seg.phase][locale]}
           {bar.attempts > 1 && <span className="text-white/50">try {seg.attempt}</span>}
           <span className="tnum text-white/60">{formatDuration((seg.end ?? now) - seg.start)}</span>
         </div>
       )}
       <div className="tnum mt-0.5 text-white/60">
-        {clockTime(bar.start)} → {bar.end === null ? "now" : clockTime(bar.end)} ·{" "}
-        {formatDuration((bar.end ?? now) - bar.start)}
+        {clockTime(bar.start)} → {bar.end === null ? "now" : clockTime(bar.end)} · {formatDuration((bar.end ?? now) - bar.start)}
       </div>
     </>
   );

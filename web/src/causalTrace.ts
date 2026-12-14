@@ -242,7 +242,22 @@ export function classifyCausalStatus(facts: CausalStatusFacts): CausalStatus {
   return "holding";
 }
 
-const EMPTY_EXCERPT = { excerpt: null, excerptExpanded: null, excerptTruncated: false } as const;
+const makeNode = (
+  stage: CausalStage,
+  id: string,
+  title: string,
+  opts: Partial<Omit<CausalNode, "stage" | "id" | "title">> & { excerptFrom?: string | null } = {},
+): CausalNode => ({
+  stage,
+  id,
+  title,
+  meta: opts.meta ?? null,
+  detail: opts.detail ?? null,
+  atMs: opts.atMs ?? null,
+  tone: opts.tone ?? "muted",
+  ...excerptPair(opts.excerptFrom),
+  jump: opts.jump ?? null,
+});
 
 export function chainFromTaskDetail(task: RsiTaskDetail): CausalChain {
   const allGates = task.gates ?? [];
@@ -258,66 +273,12 @@ export function chainFromTaskDetail(task: RsiTaskDetail): CausalChain {
   const failureGate = lastRejection ?? newest;
 
   const commitValue = task.candidate ?? task.base ?? null;
-  const commitNode: CausalNode = {
-    stage: "commit",
-    id: `commit:${commitValue ?? "none"}`,
-    title: shortSha(commitValue) ?? "—",
-    meta:
-      task.base && task.candidate && task.base !== task.candidate
-        ? `base ${shortSha(task.base, 12) ?? task.base}`
-        : (task.kind ?? null),
-    detail: commitValue,
-    atMs: task.created_at_ms || null,
-    tone: commitValue ? "ok" : "muted",
-    ...EMPTY_EXCERPT,
-    jump: null,
-  };
-
-  const checkpointNode: CausalNode = {
-    stage: "checkpoint",
-    id: `checkpoint:${newest ? `${newest.at_ms}-${newest.verdict}` : "none"}`,
-    title: newest ? newest.verdict : "—",
-    meta: newest?.reason ?? newest?.metric ?? null,
-    detail: newest ? `${newest.verdict}${newest.reason ? `: ${newest.reason}` : ""}` : null,
-    atMs: newest?.at_ms ?? null,
-    tone: newest ? verdictTone(newest.verdict) : "muted",
-    ...excerptPair(newest?.log ?? null),
-    jump: newest?.log?.trim() ? { target: "gate_log", gateAtMs: newest.at_ms } : null,
-  };
-
   const revision = Number.isFinite(task.revisions) ? task.revisions : 0;
-  const reportNode: CausalNode = {
-    stage: "report_revision",
-    id: `report_revision:rev-${revision}`,
-    title: `#${revision}`,
-    meta: null,
-    detail: task.report,
-    atMs: task.updated_at_ms || null,
-    tone: task.report ? "ok" : "muted",
-    ...excerptPair(task.report),
-    jump: null,
-  };
-
   const scenarioLogText = failureGate?.log?.trim()
     ? failureGate.log
     : allGates.length === 0
       ? (task.gate_log ?? null)
       : null;
-  const scenarioNode: CausalNode = {
-    stage: "failing_scenario",
-    id: `failing_scenario:${task.scenario ?? "none"}-${failureGate?.at_ms ?? task.updated_at_ms ?? 0}`,
-    title: task.scenario || failureGate?.reason || "—",
-    meta: failureGate?.reason && task.scenario ? failureGate.reason : (failureGate?.metric ?? null),
-    detail: task.scenario,
-    atMs: failureGate?.at_ms ?? task.delivered_at_ms ?? task.updated_at_ms ?? null,
-    tone: lastRejection ? "bad" : failureGate ? verdictTone(failureGate.verdict) : "muted",
-    ...excerptPair(scenarioLogText),
-    jump: scenarioLogText?.trim()
-      ? { target: "gate_log", gateAtMs: failureGate?.at_ms ?? null }
-      : task.session_id
-        ? { target: "session_trace", sessionId: task.session_id }
-        : null,
-  };
 
   return {
     id: `task:${task.id}`,
@@ -329,7 +290,56 @@ export function chainFromTaskDetail(task: RsiTaskDetail): CausalChain {
       ownerJudged: task.state === "landed",
     }),
     sessionId: task.session_id,
-    nodes: [commitNode, checkpointNode, reportNode, scenarioNode],
+    nodes: [
+      makeNode("commit", `commit:${commitValue ?? "none"}`, shortSha(commitValue) ?? "—", {
+        meta:
+          task.base && task.candidate && task.base !== task.candidate
+            ? `base ${shortSha(task.base, 12) ?? task.base}`
+            : (task.kind ?? null),
+        detail: commitValue,
+        atMs: task.created_at_ms || null,
+        tone: commitValue ? "ok" : "muted",
+      }),
+      makeNode(
+        "checkpoint",
+        `checkpoint:${newest ? `${newest.at_ms}-${newest.verdict}` : "none"}`,
+        newest ? newest.verdict : "—",
+        {
+          meta: newest?.reason ?? newest?.metric ?? null,
+          detail: newest ? `${newest.verdict}${newest.reason ? `: ${newest.reason}` : ""}` : null,
+          atMs: newest?.at_ms ?? null,
+          tone: newest ? verdictTone(newest.verdict) : "muted",
+          excerptFrom: newest?.log ?? null,
+          jump: newest?.log?.trim() ? { target: "gate_log", gateAtMs: newest.at_ms } : null,
+        },
+      ),
+      makeNode("report_revision", `report_revision:rev-${revision}`, `#${revision}`, {
+        detail: task.report,
+        atMs: task.updated_at_ms || null,
+        tone: task.report ? "ok" : "muted",
+        excerptFrom: task.report,
+      }),
+      makeNode(
+        "failing_scenario",
+        `failing_scenario:${task.scenario ?? "none"}-${failureGate?.at_ms ?? task.updated_at_ms ?? 0}`,
+        task.scenario || failureGate?.reason || "—",
+        {
+          meta:
+            failureGate?.reason && task.scenario
+              ? failureGate.reason
+              : (failureGate?.metric ?? null),
+          detail: task.scenario,
+          atMs: failureGate?.at_ms ?? task.delivered_at_ms ?? task.updated_at_ms ?? null,
+          tone: lastRejection ? "bad" : failureGate ? verdictTone(failureGate.verdict) : "muted",
+          excerptFrom: scenarioLogText,
+          jump: scenarioLogText?.trim()
+            ? { target: "gate_log", gateAtMs: failureGate?.at_ms ?? null }
+            : task.session_id
+              ? { target: "session_trace", sessionId: task.session_id }
+              : null,
+        },
+      ),
+    ],
   };
 }
 
@@ -387,50 +397,32 @@ export function chainFromAlertAction(item: HomeActionItem): CausalChain | null {
     status,
     sessionId: item.session_id,
     nodes: [
-      {
-        stage: "commit",
-        id: `commit:${sha ?? `alert-${alert.alert_key}`}`,
-        title: shortSha(sha) ?? "—",
+      makeNode("commit", `commit:${sha ?? `alert-${alert.alert_key}`}`, shortSha(sha) ?? "—", {
         meta: sha ? null : alert.alert_kind,
         detail: sha,
         atMs: item.since_ms,
         tone: sha ? "ok" : "muted",
-        ...EMPTY_EXCERPT,
-        jump: null,
-      },
-      {
-        stage: "checkpoint",
-        id: `checkpoint:${lastVerdict ?? alert.alert_kind}`,
-        title: lastVerdict ?? "—",
+      }),
+      makeNode("checkpoint", `checkpoint:${lastVerdict ?? alert.alert_kind}`, lastVerdict ?? "—", {
         meta: lastVerdict ? alert.alert_kind : null,
         detail: lastVerdict ? `${lastVerdict} (${alert.alert_kind})` : null,
         atMs: item.since_ms,
         tone: lastVerdict ? verdictTone(lastVerdict) : "muted",
-        ...EMPTY_EXCERPT,
-        jump: null,
-      },
-      {
-        stage: "report_revision",
-        id: "report_revision:alert-only",
-        title: "—",
-        meta: null,
-        detail: null,
-        atMs: null,
-        tone: "muted",
-        ...EMPTY_EXCERPT,
-        jump: null,
-      },
-      {
-        stage: "failing_scenario",
-        id: `failing_scenario:${scenario ?? alert.alert_key}`,
-        title: scenario ?? (alert.subject || "—"),
-        meta: alert.alert_kind,
-        detail: scenario ?? alert.text,
-        atMs: item.since_ms,
-        tone: CAUSAL_STATUS_TONE[status] === "ok" ? "bad" : CAUSAL_STATUS_TONE[status],
-        ...excerptPair(alert.text),
-        jump: item.session_id ? { target: "session_trace", sessionId: item.session_id } : null,
-      },
+      }),
+      makeNode("report_revision", "report_revision:alert-only", "—"),
+      makeNode(
+        "failing_scenario",
+        `failing_scenario:${scenario ?? alert.alert_key}`,
+        scenario ?? (alert.subject || "—"),
+        {
+          meta: alert.alert_kind,
+          detail: scenario ?? alert.text,
+          atMs: item.since_ms,
+          tone: CAUSAL_STATUS_TONE[status] === "ok" ? "bad" : CAUSAL_STATUS_TONE[status],
+          excerptFrom: alert.text,
+          jump: item.session_id ? { target: "session_trace", sessionId: item.session_id } : null,
+        },
+      ),
     ],
   };
 }

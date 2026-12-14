@@ -1,16 +1,56 @@
-// The Show view's feed: loads events (live tail or a replay window), runs
-// the scene clock on a Motion value, and hands each event to the scene as
-// the clock passes its record time. Live mode runs the clock at 1×, a few
-// seconds behind the server, so polled batches play out spread as they
-// happened; replay runs it over the last hours at 10–60×, and loops.
-import { animate, useMotionValue, useMotionValueEvent } from "motion/react";
-import type { MotionValue } from "motion/react";
+import { animate, useMotionValue, useMotionValueEvent, type MotionValue } from "motion/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { fetchEvents, fetchEventsSince } from "../../events";
+import { readApi } from "../../api";
+import { useLatestRef } from "../../hooks/useCommon";
 import { pageHidden } from "../../validated";
+import { readList, readNumber, readObject, wList, wObj } from "../../wire";
+
+const EVENT_PAGE_LIMIT = 1000;
+const readLogEvent = wObj({
+  id: "n",
+  agent_id: "s",
+  session_id: "s",
+  execution_id: "s?",
+  source: "s",
+  event_name: "s",
+  detail: (v: unknown) => v ?? null,
+  recorded_at_ms: "n",
+});
+const normalizeEventPage = (value: unknown) => {
+  const body = readObject(value);
+  return {
+    events: wList(readLogEvent)(readList(body.events)) as LogEvent[],
+    next: readNumber(body.next),
+    now_ms: readNumber(body.now_ms, Date.now()),
+  };
+};
+const fetchEvents = (start: { after: number } | { sinceMs: number }, signal: AbortSignal) => {
+  const from =
+    "after" in start
+      ? `after=${start.after}`
+      : `since_ms=${Math.max(0, Math.floor(start.sinceMs))}`;
+  return readApi(`/api/events?${from}&limit=${EVENT_PAGE_LIMIT}`, signal, normalizeEventPage);
+};
+async function fetchEventsSince(
+  sinceMs: number,
+  signal: AbortSignal,
+  options: { before?: number; keep?: (event: LogEvent) => boolean } = {},
+) {
+  const { before = Number.POSITIVE_INFINITY, keep = () => true } = options;
+  const take = (page: { events: LogEvent[] }) =>
+    page.events.filter((e) => e.id < before && keep(e));
+  let page = await fetchEvents({ sinceMs }, signal);
+  const events = take(page);
+  while (page.events.length >= EVENT_PAGE_LIMIT && page.next < before) {
+    page = await fetchEvents({ after: page.next }, signal);
+    events.push(...take(page));
+  }
+  return { events, next: page.next, now_ms: page.now_ms };
+}
 import {
   admitMarks,
+  applyEvent,
   controlRecord,
   effectsOf,
   emptyStage,
@@ -19,14 +59,15 @@ import {
   landedToday,
   landings,
   prune,
-  applyEvent,
   runningCount,
   stageFromFleet,
   startOfDay,
+  type LogEvent,
+  type Mode,
+  type Stage,
+  type Tone,
 } from "../../show";
-import type { LogEvent, Mode, Stage, Tone } from "../../show";
-import { pointOf, routePath, travelSeconds } from "./layout";
-import type { Point } from "./layout";
+import { pointOf, routePath, travelSeconds, type Point } from "./layout";
 
 export type SceneMark =
   | { id: number; kind: "travel"; tone: Tone; d: string; seconds: number; end: Point }
@@ -38,9 +79,7 @@ export interface ShowNumbers {
   perMinute: number;
   landed: number;
   passRate: number | null;
-  /** Scene time each task last landed, by task id. */
   landings: Map<number, number>;
-  /** Scene time of these numbers. */
   at: number;
 }
 
@@ -51,28 +90,21 @@ export interface ShowFeed {
   marks: SceneMark[];
   numbers: ShowNumbers;
   clock: MotionValue<number>;
-  /** Replay window, scene time. */
   span: { from: number; to: number } | null;
   status: FeedStatus;
   error: string | null;
   removeMark: (id: number) => void;
 }
 
-/** How far behind the server the live clock runs: a poll's batch arrives
- * before its events are due. */
 const LIVE_LAG_MS = 4_000;
 const POLL_MS = 1_500;
 const DAY_MS = 86_400_000;
-/** The numbers redraw at most this often (wall time). */
 const NUMBERS_EVERY_MS = 400;
-
 const NO_NUMBERS: ShowNumbers = { running: 0, perMinute: 0, landed: 0, passRate: null, landings: new Map(), at: 0 };
 
 let markIds = 0;
-
-function isControl(event: LogEvent): boolean {
-  return controlRecord(event) !== null;
-}
+const isControl = (event: LogEvent) => controlRecord(event) !== null;
+const errText = (caught: unknown) => (caught instanceof Error ? caught.message : String(caught));
 
 export function useShowFeed({
   mode,
@@ -92,17 +124,20 @@ export function useShowFeed({
   const [status, setStatus] = useState<FeedStatus>("loading");
   const [error, setError] = useState<string | null>(null);
   const [span, setSpan] = useState<{ from: number; to: number } | null>(null);
-  // A replay's loaded events, to start it over when it reaches the end.
-  const [replay, setReplay] = useState<{ events: LogEvent[]; ledger: LogEvent[]; from: number; to: number; round: number } | null>(null);
+  const [replay, setReplay] = useState<{
+    events: LogEvent[];
+    ledger: LogEvent[];
+    from: number;
+    to: number;
+    round: number;
+  } | null>(null);
 
   const stageRef = useRef<Stage>(stage);
   const queue = useRef<LogEvent[]>([]);
   const cursor = useRef(0);
-  // Control records (for the day's numbers) and the last minute of events.
   const seen = useRef<LogEvent[]>([]);
   const numbersAt = useRef(0);
-  const fleetRef = useRef(fleetAgents);
-  fleetRef.current = fleetAgents;
+  const fleetRef = useLatestRef(fleetAgents);
 
   const putStage = useCallback((next: Stage) => {
     if (next === stageRef.current) return;
@@ -126,7 +161,7 @@ export function useShowFeed({
     const wall = performance.now();
     if (!force && wall - numbersAt.current < NUMBERS_EVERY_MS) return;
     numbersAt.current = wall;
-    seen.current = seen.current.filter((event) => isControl(event) || event.recorded_at_ms > now - 60_000);
+    seen.current = seen.current.filter((e) => isControl(e) || e.recorded_at_ms > now - 60_000);
     setNumbers({
       running: runningCount(stageRef.current),
       perMinute: eventsPerMinute(seen.current, now),
@@ -137,7 +172,6 @@ export function useShowFeed({
     });
   }, []);
 
-  // Hand the scene every event the clock has passed.
   useMotionValueEvent(clock, "change", (now) => {
     const due: LogEvent[] = [];
     const events = queue.current;
@@ -158,16 +192,29 @@ export function useShowFeed({
           const d = routePath(effect.route, next);
           const end = pointOf(effect.route[effect.route.length - 1], next);
           if (d === null || end === null) continue;
-          const length = effect.route.length * 320;
-          added.push({ id: (markIds += 1), kind: "travel", tone: effect.tone, d, seconds: travelSeconds(length), end });
-        } else if (effect.kind === "spark") {
-          const at = pointOf(effect.node, next);
-          if (at) added.push({ id: (markIds += 1), kind: "spark", tone: "trace", at, angle: (event.id * 137.5) % 360 });
+          added.push({
+            id: (markIds += 1),
+            kind: "travel",
+            tone: effect.tone,
+            d,
+            seconds: travelSeconds(effect.route.length * 320),
+            end,
+          });
         } else {
           const at = pointOf(effect.node, next);
-          if (at) {
-            added.push({ id: (markIds += 1), kind: "verdict", tone: "task", at, verdict: effect.verdict, accepted: effect.accepted });
-          }
+          if (!at) continue;
+          added.push(
+            effect.kind === "spark"
+              ? { id: (markIds += 1), kind: "spark", tone: "trace", at, angle: (event.id * 137.5) % 360 }
+              : {
+                  id: (markIds += 1),
+                  kind: "verdict",
+                  tone: "task",
+                  at,
+                  verdict: effect.verdict,
+                  accepted: effect.accepted,
+                },
+          );
         }
       }
     }
@@ -177,15 +224,12 @@ export function useShowFeed({
     refreshNumbers(now, due.length > 0 && numbersAt.current === 0);
   });
 
-  // Live: the last minute for the numbers, the day's control records in
-  // the background, then a poll after the last position.
   useEffect(() => {
     if (mode !== "live") return;
     const controller = new AbortController();
     const { signal } = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let running: { stop: () => void } | undefined;
-    // Polls at once when the page shows again (it reads nothing hidden).
     let pollNow: (() => void) | undefined;
     const onVisibility = () => {
       if (!pageHidden(document)) pollNow?.();
@@ -196,28 +240,22 @@ export function useShowFeed({
     setSpan(null);
     (async () => {
       try {
-        const nowGuess = Date.now();
-        const recent = await fetchEventsSince(nowGuess - 60_000, signal);
-        const offset = recent.now_ms - Date.now();
-        const start = Date.now() + offset - LIVE_LAG_MS;
-        const fleet = fleetRef.current;
-        let initial = fleet ? stageFromFleet(fleet) : emptyStage();
-        // What the last minute already did, without marks.
-        for (const event of recent.events) {
-          if (event.recorded_at_ms <= start) initial = applyEvent(initial, event);
+        const recent = await fetchEventsSince(Date.now() - 60_000, signal);
+        const start = recent.now_ms - LIVE_LAG_MS;
+        let initial = fleetRef.current ? stageFromFleet(fleetRef.current) : emptyStage();
+        for (const e of recent.events) {
+          if (e.recorded_at_ms <= start) initial = applyEvent(initial, e);
         }
         reset(
           initial,
-          recent.events.filter((event) => event.recorded_at_ms <= start),
-          recent.events.filter((event) => event.recorded_at_ms > start),
+          recent.events.filter((e) => e.recorded_at_ms <= start),
+          recent.events.filter((e) => e.recorded_at_ms > start),
         );
         clock.jump(start);
         running = animate(clock, start + DAY_MS, { duration: DAY_MS / 1000, ease: "linear" });
         setStatus("running");
         let after = recent.next;
         const firstId = recent.events[0]?.id ?? after + 1;
-        // The day so far, control records only, for landed today and the
-        // gate pass rate.
         void fetchEventsSince(startOfDay(recent.now_ms), signal, { before: firstId, keep: isControl })
           .then((day) => {
             seen.current = [...day.events, ...seen.current];
@@ -227,7 +265,6 @@ export function useShowFeed({
         const poll = async () => {
           if (polling) return;
           if (timer !== undefined) clearTimeout(timer);
-          // A hidden page reads nothing; it reads at once when it shows.
           if (pageHidden(document)) return;
           polling = true;
           try {
@@ -237,7 +274,7 @@ export function useShowFeed({
             setError(null);
           } catch (caught) {
             if (signal.aborted) return;
-            setError(caught instanceof Error ? caught.message : String(caught));
+            setError(errText(caught));
           } finally {
             polling = false;
           }
@@ -248,7 +285,7 @@ export function useShowFeed({
       } catch (caught) {
         if (signal.aborted) return;
         setStatus("error");
-        setError(caught instanceof Error ? caught.message : String(caught));
+        setError(errText(caught));
       }
     })();
     return () => {
@@ -257,9 +294,8 @@ export function useShowFeed({
       document.removeEventListener("visibilitychange", onVisibility);
       running?.stop();
     };
-  }, [mode, clock, reset]);
+  }, [mode, clock, reset, fleetRef]);
 
-  // Replay: load the window (and the day's control records before it).
   useEffect(() => {
     if (mode !== "replay") return;
     const controller = new AbortController();
@@ -269,24 +305,20 @@ export function useShowFeed({
     setReplay(null);
     (async () => {
       try {
-        const now = Date.now();
-        const from = now - hours * 3_600_000;
+        const from = Date.now() - hours * 3_600_000;
         const page = await fetchEventsSince(from, signal);
-        const to = page.now_ms;
         const firstId = page.events[0]?.id ?? page.next + 1;
         const ledger = await fetchEventsSince(startOfDay(from), signal, { before: firstId, keep: isControl });
-        setReplay({ events: page.events, ledger: ledger.events, from, to, round: 0 });
+        setReplay({ events: page.events, ledger: ledger.events, from, to: page.now_ms, round: 0 });
       } catch (caught) {
         if (signal.aborted) return;
         setStatus("error");
-        setError(caught instanceof Error ? caught.message : String(caught));
+        setError(errText(caught));
       }
     })();
     return () => controller.abort();
   }, [mode, hours]);
 
-  // Replay: run the clock from where it is to the end at `speed`; at the
-  // end, start the round over.
   const replayKey = replay ? `${replay.from}:${replay.round}` : null;
   const startedKey = useRef<string | null>(null);
   useEffect(() => {

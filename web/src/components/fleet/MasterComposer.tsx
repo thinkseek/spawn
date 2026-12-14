@@ -1,57 +1,30 @@
-import {
-  AlertTriangle,
-  CircleAlert,
-  CircleCheck,
-  Clock,
-  CloudOff,
-  LoaderCircle,
-  RotateCcw,
-  SendHorizontal,
-  ShieldAlert,
-  Trash2,
-} from "lucide-react";
+import { CircleAlert, CircleCheck, LoaderCircle, SendHorizontal } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import {
-  getServeToken,
-  live,
-  postMaster,
-  subscribeAuthEpoch,
-  subscribeAuthSync,
-  type AuthSessionInfo,
-} from "../../api";
+import { getServeToken, postMaster, type AuthSessionInfo } from "../../api";
 import { preferredDraftStorage } from "../../browserStorage";
 import {
   draftBlocks,
-  draftIdentityScope,
-  draftStorageKey,
-  expectedPrincipalTag,
-  parseScopedDraft,
   readScopedDraft,
   splitBlocks,
   writeScopedDraft,
   type DraftScope,
 } from "../../composerErgonomics";
+import { useAuthReset, useMountedRef } from "../../hooks/useCommon";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { newKey, textProblem } from "../../input";
-import {
-  expired,
-  isMode,
-  masterBody,
-  masterVerdict,
-  modeText,
-  type MasterMode,
-} from "../../master";
+import { expired, isMode, masterBody, masterVerdict, modeText, type MasterMode } from "../../master";
 import type { MasterContext } from "../../masterContext";
-import {
-  Outbox,
-  openOutboxStore,
-  type OutboxEntry,
-  type OutboxScope,
-  type SendOutcome,
-} from "../../outbox";
+import { Outbox, openOutboxStore, type OutboxEntry, type OutboxScope, type SendOutcome } from "../../outbox";
 import { classifyTokenRole } from "../../token";
+import {
+  OutboxItemRow,
+  StorageUnavailableWarning,
+  useAuthIdentityScope,
+  useLiveReconnect,
+  useScopedDraftStorage,
+} from "../agents/terminalPrimitives";
 import { KeyCap, PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
-import { CopyTextButton, blockedDeliveryLabel, cx, tr, useLocale, type Locale } from "../ui";
+import { FOCUS_RING, blockedDeliveryLabel, cx, tr, useLocale, type Locale } from "../ui";
 
 export interface MasterComposerProps {
   autoFocus?: boolean;
@@ -75,25 +48,25 @@ async function sendEntry(
     masterBody(entry.text, mode, entry.key, context),
     undefined,
     undefined,
-    entry.expected_principal
-      ? { "X-Spawn-Expected-Principal": entry.expected_principal }
-      : undefined,
+    entry.expected_principal ? { "X-Spawn-Expected-Principal": entry.expected_principal } : undefined,
   );
   const verdict = masterVerdict(reply.status, reply.body);
   if (verdict.state === "sent") {
-    const receipt = verdict.replayed
+    const detail = verdict.replayed
       ? tr(locale, "重复提交已合并", "duplicate merged")
       : verdict.woke
         ? tr(locale, "已唤醒主控", "Master was woken")
         : undefined;
-    return receipt ? { state: "sent", detail: receipt } : { state: "sent" };
+    return detail ? { state: "sent", detail } : { state: "sent" };
   }
   if (verdict.state === "retry") return { state: "retry", error: verdict.error };
-  if (verdict.status === 401 || verdict.status === 403)
-    return { state: "blocked", kind: "auth_changed", error: verdict.error };
-  if (verdict.status === 404)
-    return { state: "blocked", kind: "target_changed", error: verdict.error };
-  return { state: "blocked", kind: "refused", error: verdict.error };
+  const kind =
+    verdict.status === 401 || verdict.status === 403
+      ? "auth_changed"
+      : verdict.status === 404
+        ? "target_changed"
+        : "refused";
+  return { state: "blocked", kind, error: verdict.error };
 }
 
 const failure = (cause: unknown, locale: Locale) =>
@@ -107,30 +80,16 @@ export function MasterComposer({
   context,
   authSession = null,
 }: MasterComposerProps = {}) {
-  const { locale } = useLocale();
-  const [authVersion, setAuthVersion] = useState(0);
-  useEffect(() => {
-    const bump = () => setAuthVersion((n) => n + 1);
-    const u1 = subscribeAuthEpoch(bump),
-      u2 = subscribeAuthSync(bump);
-    return () => {
-      u1();
-      u2();
-    };
-  }, []);
-  const activeToken = getServeToken();
+  const { locale, t } = useLocale();
   const roleKind = authSession
     ? authSession.can_mutate || authSession.role === "operator"
       ? "operator"
       : "viewer"
-    : classifyTokenRole(activeToken).kind;
-  const identityScope = useMemo(
-    () => draftIdentityScope(activeToken, roleKind, authSession),
-    [activeToken, roleKind, authSession, authVersion],
+    : classifyTokenRole(getServeToken()).kind;
+  const { identityScope, expectedPrincipal, pageOrigin: masterProject } = useAuthIdentityScope(
+    roleKind,
+    authSession,
   );
-  const expectedPrincipal = useMemo(() => expectedPrincipalTag(authSession), [authSession]);
-  const masterProject =
-    typeof window !== "undefined" && window.location?.origin ? window.location.origin : "local";
   const draftScope: DraftScope = useMemo(
     () => ({ identity: identityScope, project: masterProject, session: "master" }),
     [identityScope, masterProject],
@@ -139,15 +98,14 @@ export function MasterComposer({
     () => ({ identity: identityScope, project: masterProject }),
     [identityScope, masterProject],
   );
-  const sendWithContext = useStableCallback((entry: OutboxEntry) =>
-    sendEntry(entry, locale, context),
-  );
+  const sendWithContext = useStableCallback((entry: OutboxEntry) => sendEntry(entry, locale, context));
 
   const [text, setText] = useState("");
   const [draftStorageUnavailable, setDraftStorageUnavailable] = useState(
     () => preferredDraftStorage() === null,
   );
   const lastLocalEditAtRef = useRef(0);
+  const probeCtrlRef = useRef<AbortController | null>(null);
   const [writable, setWritable] = useState<Writable>({ state: "checking" });
   const [waiting, setWaiting] = useState<OutboxEntry[]>([]);
   const [shown, setShown] = useState<Shown[]>([]);
@@ -156,15 +114,12 @@ export function MasterComposer({
   const [trouble, setTrouble] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const id = useId();
-  const mounted = useRef(true);
+  const mounted = useMountedRef();
 
   const persistDraft = useCallback(
     (nextText: string) => {
       const store = preferredDraftStorage();
-      if (!store) {
-        setDraftStorageUnavailable(true);
-        return;
-      }
+      if (!store) return setDraftStorageUnavailable(true);
       const ok = writeScopedDraft(
         store,
         draftScope,
@@ -172,9 +127,7 @@ export function MasterComposer({
           ? {
               version: 2,
               id: "master-draft",
-              identity: draftScope.identity,
-              project: draftScope.project,
-              session: draftScope.session,
+              ...draftScope,
               blocks: draftBlocks(nextText, []),
               updatedAtMs: Date.now(),
             }
@@ -186,29 +139,16 @@ export function MasterComposer({
   );
 
   useEffect(() => {
-    if (roleKind === "viewer") {
-      setText("");
-      return;
-    }
+    if (roleKind === "viewer") return setText("");
     const store = preferredDraftStorage();
     setDraftStorageUnavailable(store === null);
     const saved = readScopedDraft(store, draftScope);
     setText(saved ? splitBlocks(saved.blocks).text : "");
   }, [draftScope, roleKind]);
 
-  useEffect(() => {
-    if (roleKind === "viewer" || typeof window === "undefined") return;
-    const key = draftStorageKey(draftScope);
-    const onStorage = (e: StorageEvent) => {
-      if (e.key !== key) return;
-      const incoming = parseScopedDraft(e.newValue, draftScope);
-      if (!incoming) setText("");
-      else if (incoming.updatedAtMs > lastLocalEditAtRef.current)
-        setText(splitBlocks(incoming.blocks).text);
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, [draftScope, roleKind]);
+  useScopedDraftStorage(draftScope, roleKind !== "viewer", lastLocalEditAtRef, (incoming) =>
+    setText(incoming ? splitBlocks(incoming.blocks).text : ""),
+  );
 
   const showBox = useCallback(
     async (box: Outbox) => {
@@ -218,14 +158,14 @@ export function MasterComposer({
       setDurable(box.store.durable);
       if (box.degraded) setTrouble(box.degraded);
     },
-    [outboxScope],
+    [mounted, outboxScope],
   );
 
   const flush = useCallback(async () => {
     if (roleKind === "viewer") return;
     try {
-      const box = await outbox(),
-        details = new Map<string, string>();
+      const box = await outbox();
+      const details = new Map<string, string>();
       const result = await box.flush(
         async (entry) => {
           const outcome = await sendWithContext(entry);
@@ -250,94 +190,80 @@ export function MasterComposer({
           detail: error,
         })),
       ];
-      if (done.length)
+      if (done.length) {
         setShown((list) =>
           [...done, ...list.filter((r) => !done.some((d) => d.key === r.key))].slice(0, 5),
         );
+      }
       await showBox(box);
     } catch (cause) {
-      if (mounted.current)
-        setTrouble(
-          tr(
-            locale,
-            `发件箱读取失败：${failure(cause, locale)}`,
-            `The outbox failed: ${failure(cause, locale)}`,
-          ),
-        );
-    }
-  }, [locale, outboxScope, roleKind, sendWithContext, showBox]);
-
-  const probe = useCallback(
-    async (signal: AbortSignal) => {
-      try {
-        const reply = await postMaster({ probe: true }, signal);
-        const body = reply.body as { writable?: unknown; error?: unknown } | null;
-        if (!mounted.current) return;
-        if (reply.status === 200 && body?.writable === true) setWritable({ state: "yes" });
-        else
-          setWritable({
-            state: "no",
-            reason:
-              typeof body?.error === "string"
-                ? body.error
-                : reply.status === null
-                  ? tr(
-                      locale,
-                      "暂时无法联系服务端，网络恢复后将自动重探。",
-                      "Cannot reach the server; asked again when the network is back.",
-                    )
-                  : `HTTP ${reply.status}`,
-          });
-      } catch {
-        /* aborted */
+      if (mounted.current) {
+        setTrouble(t(`发件箱读取失败：${failure(cause, locale)}`, `The outbox failed: ${failure(cause, locale)}`));
       }
-    },
-    [locale],
-  );
+    }
+  }, [locale, mounted, outboxScope, roleKind, sendWithContext, showBox, t]);
+
+  const probe = useCallback(async () => {
+    probeCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    probeCtrlRef.current = ctrl;
+    try {
+      const reply = await postMaster({ probe: true }, ctrl.signal);
+      const body = reply.body as { writable?: unknown; error?: unknown } | null;
+      if (!mounted.current) return;
+      if (reply.status === 200 && body?.writable === true) return setWritable({ state: "yes" });
+      setWritable({
+        state: "no",
+        reason:
+          typeof body?.error === "string"
+            ? body.error
+            : reply.status === null
+              ? t(
+                  "暂时无法联系服务端，网络恢复后将自动重探。",
+                  "Cannot reach the server; asked again when the network is back.",
+                )
+              : `HTTP ${reply.status}`,
+      });
+    } catch {
+      /* aborted */
+    }
+  }, [mounted, t]);
+
+  const retrySync = useStableCallback(() => {
+    void probe();
+    void flush();
+  });
+  useLiveReconnect(retrySync);
+  useAuthReset(retrySync);
 
   useEffect(() => {
-    mounted.current = true;
-    const controller = new AbortController();
-    void probe(controller.signal);
+    void probe();
     void outbox()
       .then(async (box) => {
         await showBox(box);
         await flush();
       })
       .catch((cause: unknown) => {
-        if (mounted.current)
+        if (mounted.current) {
           setTrouble(
-            tr(
-              locale,
-              `未能打开离线发件箱：${failure(cause, locale)}`,
-              `The outbox could not be opened: ${failure(cause, locale)}`,
-            ),
+            t(`未能打开离线发件箱：${failure(cause, locale)}`, `The outbox could not be opened: ${failure(cause, locale)}`),
           );
+        }
       });
-    const again = () => {
-      void probe(controller.signal);
-      void flush();
-    };
-    const onVisible = () => {
-      if (document.visibilityState === "visible") again();
-    };
-    window.addEventListener("online", again);
-    document.addEventListener("visibilitychange", onVisible);
-    const unsubLive = live.subscribe((s) => {
-      if (s.kind === "ready") again();
-    });
-    const unsubAuth = subscribeAuthEpoch(again);
     const timer = window.setInterval(() => void flush(), RETRY_MS);
     return () => {
-      mounted.current = false;
-      controller.abort();
-      window.removeEventListener("online", again);
-      document.removeEventListener("visibilitychange", onVisible);
-      unsubLive();
-      unsubAuth();
+      probeCtrlRef.current?.abort();
       window.clearInterval(timer);
     };
-  }, [flush, locale, probe, showBox]);
+  }, [flush, locale, mounted, probe, showBox, t]);
+
+  const runOutbox = async (fn: (box: Outbox) => Promise<void>, zhErr: string, enErr: string) => {
+    try {
+      await fn(await outbox());
+    } catch (cause) {
+      setTrouble(t(`${zhErr}：${failure(cause, locale)}`, `${enErr}: ${failure(cause, locale)}`));
+    }
+  };
 
   const send = async () => {
     if (busy || writable.state !== "yes") return;
@@ -359,8 +285,7 @@ export function MasterComposer({
       await flush();
     } catch (cause) {
       setTrouble(
-        tr(
-          locale,
+        t(
           `发送与暂存均失败：${failure(cause, locale)}，原文仍保留在输入框中。`,
           `Not sent, and not kept: ${failure(cause, locale)}. The text is still in the box.`,
         ),
@@ -370,36 +295,16 @@ export function MasterComposer({
     }
   };
 
-  const discard = async (key: string) => {
-    try {
-      const box = await outbox();
+  const discard = (key: string) =>
+    runOutbox(async (box) => {
       await box.discard(key);
       await showBox(box);
-    } catch (cause) {
-      setTrouble(
-        tr(
-          locale,
-          `丢弃失败：${failure(cause, locale)}`,
-          `Could not discard it: ${failure(cause, locale)}`,
-        ),
-      );
-    }
-  };
-  const sendAnyway = async (key: string) => {
-    try {
-      const box = await outbox();
+    }, "丢弃失败", "Could not discard it");
+  const sendAnyway = (key: string) =>
+    runOutbox(async (box) => {
       await box.renew(key, outboxScope);
       await flush();
-    } catch (cause) {
-      setTrouble(
-        tr(
-          locale,
-          `重发失败：${failure(cause, locale)}`,
-          `Could not send it: ${failure(cause, locale)}`,
-        ),
-      );
-    }
-  };
+    }, "重发失败", "Could not send it");
   const recoverText = async (entry: OutboxEntry) => {
     lastLocalEditAtRef.current = Date.now();
     setText(entry.text);
@@ -407,29 +312,29 @@ export function MasterComposer({
     await discard(entry.key);
   };
 
-  const ready = writable.state === "yes",
-    now = Date.now();
+  const ready = writable.state === "yes";
+  const now = Date.now();
   const entryLabel = (raw: string) => modeText(isMode(raw) ? raw : "auto", locale).label;
 
   return (
     <section
-      aria-label={tr(locale, "发消息给主控", "Message Master")}
+      aria-label={t("发消息给主控", "Message Master")}
       className="rounded-card bg-surface px-4 py-3 shadow-card"
     >
       <label htmlFor={id} className="sr-only">
-        {tr(locale, "发给主控的消息", "Message to Master")}
+        {t("发给主控的消息", "Message to Master")}
       </label>
       {writable.state === "checking" && (
         <p className="mb-2 inline-flex items-center gap-1.5 text-caption text-muted-foreground">
           <PixelGridLoader tone="accent" size="xs" />
-          <ShimmerLabel>{tr(locale, "正在连接主控…", "Connecting to Master…")}</ShimmerLabel>
+          <ShimmerLabel>{t("正在连接主控…", "Connecting to Master…")}</ShimmerLabel>
         </p>
       )}
       <div
         className={cx(
-          "rounded-control bg-inset shadow-inset-field ring-1 ring-inset ring-line " +
-            "transition-[background-color,box-shadow] focus-within:bg-surface " +
-            "focus-within:shadow-raised focus-within:ring-ring",
+          "rounded-control bg-inset shadow-inset-field ring-1 ring-inset ring-line",
+          "transition-[background-color,box-shadow] focus-within:bg-surface",
+          "focus-within:shadow-raised focus-within:ring-ring",
           !ready && "opacity-75",
         )}
       >
@@ -441,14 +346,10 @@ export function MasterComposer({
           disabled={!ready}
           placeholder={
             writable.state === "checking"
-              ? tr(
-                  locale,
-                  "正在确认当前会话是否有权限给主控发消息…",
-                  "Checking whether this page may write…",
-                )
+              ? t("正在确认当前会话是否有权限给主控发消息…", "Checking whether this page may write…")
               : ready
-                ? tr(locale, "输入发给主控的消息…", "Message Master…")
-                : tr(locale, "当前为只读，无法给主控发消息", "Read-only: cannot message Master")
+                ? t("输入发给主控的消息…", "Message Master…")
+                : t("当前为只读，无法给主控发消息", "Read-only: cannot message Master")
           }
           onChange={(e) => {
             lastLocalEditAtRef.current = Date.now();
@@ -462,67 +363,46 @@ export function MasterComposer({
               void send();
             }
           }}
-          className={[
+          className={cx(
             "block min-h-12 w-full resize-y bg-transparent px-3 pt-2.5 pb-1.5 text-label leading-5",
-            "text-foreground placeholder:text-faint-foreground focus:outline-none",
-            "disabled:cursor-not-allowed",
-          ].join(" ")}
+            "text-foreground placeholder:text-faint-foreground focus:outline-none disabled:cursor-not-allowed",
+          )}
         />
         <div className="flex flex-wrap items-center justify-end gap-2 border-t border-surface-border px-2.5 py-1.5">
-          <div className="flex items-center gap-2">
-            <span className="hidden sm:inline-flex">
-              <KeyCap>Ctrl↵</KeyCap>
-            </span>
-            <button
-              type="button"
-              onClick={() => void send()}
-              disabled={!ready || busy || text.trim() === ""}
-              className={cx(
-                "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-chip px-2.5 text-caption " +
-                  "font-medium transition-[color,background-color,box-shadow,opacity] " +
-                  "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring " +
-                  "disabled:cursor-not-allowed disabled:opacity-45",
-                ready && text.trim() !== ""
-                  ? "bg-primary text-primary-foreground shadow-btn hover:opacity-90"
-                  : "bg-surface text-muted-foreground shadow-hairline",
-              )}
-            >
-              {busy ? (
-                <LoaderCircle size={13} className="animate-spin" />
-              ) : (
-                <SendHorizontal size={13} />
-              )}
-              {tr(locale, "发送", "Send")}
-            </button>
-          </div>
+          <span className="hidden sm:inline-flex">
+            <KeyCap>Ctrl↵</KeyCap>
+          </span>
+          <button
+            type="button"
+            onClick={() => void send()}
+            disabled={!ready || busy || text.trim() === ""}
+            className={cx(
+              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-chip px-2.5 text-caption font-medium",
+              "transition-[color,background-color,box-shadow,opacity] disabled:cursor-not-allowed disabled:opacity-45",
+              FOCUS_RING,
+              ready && text.trim() !== ""
+                ? "bg-primary text-primary-foreground shadow-btn hover:opacity-90"
+                : "bg-surface text-muted-foreground shadow-hairline",
+            )}
+          >
+            {busy ? <LoaderCircle size={13} className="animate-spin" /> : <SendHorizontal size={13} />}
+            {t("发送", "Send")}
+          </button>
         </div>
       </div>
-      {writable.state === "no" && (
-        <p className="mt-1.5 text-caption text-muted-foreground">{writable.reason}</p>
-      )}
+      {writable.state === "no" && <p className="mt-1.5 text-caption text-muted-foreground">{writable.reason}</p>}
       {problem && <p className="mt-1.5 text-caption text-destructive">{problem}</p>}
       {(draftStorageUnavailable || !durable) && (
-        <div
-          role="alert"
-          data-master-storage-warning=""
-          className="mt-1.5 flex flex-wrap items-center gap-2 rounded-control bg-wait-tint px-2.5 py-1.5 text-caption text-warning"
-        >
-          <AlertTriangle size={13} className="shrink-0" aria-hidden="true" />
-          <span className="min-w-0 flex-1">
-            {tr(
-              locale,
-              "浏览器不允许本地存储或存储空间不足，草稿与待发消息仅保存在本页内存中。",
-              "Browser storage is blocked or full: drafts and pending messages stay in this tab only.",
-            )}
-          </span>
-          {text.trim() !== "" && (
-            <CopyTextButton
-              locale={locale}
-              text={text}
-              label={tr(locale, "复制草稿", "Copy draft")}
-            />
+        <StorageUnavailableWarning
+          locale={locale}
+          dataAttr="data-master-storage-warning"
+          className="mt-1.5"
+          copyText={text}
+          message={t(
+            "浏览器不允许本地存储或存储空间不足，草稿与待发消息仅保存在本页内存中。",
+            "Browser storage is blocked or full: drafts and pending messages stay in this tab only.",
           )}
-        </div>
+        />
       )}
       {trouble && (
         <p role="alert" className="mt-1.5 text-caption text-destructive">
@@ -532,99 +412,50 @@ export function MasterComposer({
       {(waiting.length > 0 || shown.length > 0) && (
         <ul
           className="mt-2 space-y-1.5 text-caption"
-          aria-label={tr(locale, "发往主控的消息状态", "Messages to the supervisor")}
+          aria-label={t("发往主控的消息状态", "Messages to the supervisor")}
         >
           {waiting.map((entry) => {
-            const blocked = entry.blocked ?? null,
-              held = !blocked && expired(entry.mode, entry.created_at_ms, now);
+            const blocked = entry.blocked ?? null;
+            const held = !blocked && expired(entry.mode, entry.created_at_ms, now);
+            const detail = blocked
+              ? blocked.reason
+              : entry.last_error && !held
+                ? t(
+                    `已重试 ${entry.attempts} 次${durable ? "" : "（仅保留在当前标签页）"}`,
+                    `tried ${entry.attempts}×${durable ? "" : " (kept in this tab only)"}`,
+                  )
+                : null;
             return (
-              <li
+              <OutboxItemRow
                 key={entry.key}
-                className={cx(
-                  "flex min-w-0 flex-wrap items-center gap-2 rounded-control bg-inset px-2.5 py-1.5 shadow-hairline",
-                  blocked || held ? "text-destructive" : "text-warning",
-                )}
-              >
-                {blocked ? (
-                  <ShieldAlert size={12} className="shrink-0" />
-                ) : held ? (
-                  <Clock size={12} className="shrink-0" />
-                ) : (
-                  <CloudOff size={12} className="shrink-0" />
-                )}
-                <span className="shrink-0 font-medium">
-                  {blocked
+                locale={locale}
+                kind={blocked ? "blocked" : held ? "held" : "pending"}
+                statusLabel={
+                  blocked
                     ? blockedDeliveryLabel(locale, blocked.kind)
                     : held
-                      ? tr(
-                          locale,
-                          `${entryLabel(entry.mode)}已过期，未自动发送`,
-                          `${entryLabel(entry.mode)} expired, not sent`,
-                        )
-                      : tr(locale, "离线待发送", "Offline, will send")}
-                </span>
-                <span className="min-w-0 truncate text-muted-foreground" title={entry.text}>
-                  {entry.text.replace(/\s+/g, " ")}
-                </span>
-                {blocked ? (
-                  <span className="shrink-0 truncate text-faint-foreground" title={blocked.reason}>
-                    {blocked.reason}
-                  </span>
-                ) : entry.last_error && !held ? (
-                  <span
-                    className="shrink-0 truncate text-faint-foreground"
-                    title={entry.last_error}
-                  >
-                    {tr(
-                      locale,
-                      `已重试 ${entry.attempts} 次${durable ? "" : "（仅保留在当前标签页）"}`,
-                      `tried ${entry.attempts}×${durable ? "" : " (kept in this tab only)"}`,
-                    )}
-                  </span>
-                ) : null}
-                <span className="ml-auto flex shrink-0 gap-1">
-                  {held && (
-                    <button
-                      type="button"
-                      disabled={!ready}
-                      onClick={() => void sendAnyway(entry.key)}
-                      title={tr(
-                        locale,
-                        "立刻按现在的时间重新发送",
-                        "Send it now, as if written now",
-                      )}
-                      className="rounded-chip bg-surface px-1.5 py-0.5 text-micro font-medium text-foreground shadow-btn hover:bg-surface-hover disabled:opacity-50"
-                    >
-                      {tr(locale, "仍然发送", "Send anyway")}
-                    </button>
-                  )}
-                  {ready && (
-                    <button
-                      type="button"
-                      onClick={() => void recoverText(entry)}
-                      className="inline-flex items-center gap-0.5 rounded-chip bg-surface px-1.5 py-0.5 text-micro font-medium text-foreground shadow-hairline hover:bg-surface-hover"
-                    >
-                      <RotateCcw size={11} aria-hidden="true" />
-                      {tr(locale, "找回原文", "Recover")}
-                    </button>
-                  )}
-                  <CopyTextButton
-                    locale={locale}
-                    text={entry.text}
-                    label={tr(locale, "复制", "Copy")}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void discard(entry.key)}
-                    title={tr(locale, "丢弃此待发送消息", "Discard: never send this message")}
-                    aria-label={tr(locale, "丢弃", "Discard")}
-                    className="inline-flex items-center gap-0.5 rounded-chip px-1.5 py-0.5 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground"
-                  >
-                    <Trash2 size={11} aria-hidden="true" />
-                    {tr(locale, "丢弃", "Discard")}
-                  </button>
-                </span>
-              </li>
+                      ? t(`${entryLabel(entry.mode)}已过期，未自动发送`, `${entryLabel(entry.mode)} expired, not sent`)
+                      : t("离线待发送", "Offline, will send")
+                }
+                text={entry.text}
+                textTone="text-muted-foreground"
+                rowClassName={cx("bg-inset", blocked || held ? "text-destructive" : "text-warning")}
+                detail={detail}
+                detailTitle={blocked ? blocked.reason : (entry.last_error ?? undefined)}
+                primaryAction={
+                  held
+                    ? {
+                        label: t("仍然发送", "Send anyway"),
+                        disabled: !ready,
+                        title: t("立刻按现在的时间重新发送", "Send it now, as if written now"),
+                        onClick: () => void sendAnyway(entry.key),
+                      }
+                    : undefined
+                }
+                onRecover={ready ? () => void recoverText(entry) : undefined}
+                onDiscard={() => void discard(entry.key)}
+                discardTitle={t("丢弃此待发送消息", "Discard: never send this message")}
+              />
             );
           })}
           {shown.map((row) => (
@@ -641,18 +472,13 @@ export function MasterComposer({
                 <CircleAlert size={12} className="shrink-0 self-center" />
               )}
               <span className="shrink-0 font-medium">
-                {row.state === "sent"
-                  ? tr(locale, "已送达", "Delivered")
-                  : tr(locale, "未送达", "Not sent")}
+                {row.state === "sent" ? t("已送达", "Delivered") : t("未送达", "Not sent")}
               </span>
               <span className="min-w-0 truncate text-muted-foreground" title={row.text}>
                 {row.text.replace(/\s+/g, " ")}
               </span>
               {row.detail && (
-                <span
-                  className="ml-auto shrink-0 truncate text-faint-foreground"
-                  title={row.detail}
-                >
+                <span className="ml-auto shrink-0 truncate text-faint-foreground" title={row.detail}>
                   {row.detail}
                 </span>
               )}

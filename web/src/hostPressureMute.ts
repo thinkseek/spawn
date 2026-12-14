@@ -1,46 +1,28 @@
-// Host pressure episodes and their mutes (issue #621), pure: zero DOM /
-// React imports so `node --test` runs it directly.
-//
-// `GET /api/hardware` gives each live node's severe pressure kinds, each with
-// the start of its episode (`severe_since_ms`; null while the server's
-// sampler has not seen it yet). A mute is kept on this device only and
-// silences one `(node, kind)` the operator saw rendered: until that episode
-// clears (`until_clear`, bound to its start, so a relapse shows again), or
-// until a time (`timed`). A kind that appears later is never covered by an
-// earlier mute of another kind.
-
+// Host pressure episodes, device-local mutes, and top Linux memory offenders (#621).
 import type { DiscoveredTerminal } from "./agent-runtime/types.ts";
 import { readStoredJson, writeStoredJson, type KeyValueStore } from "./browserStorage.ts";
 import { readObjectOrNull as obj, readOptionalNumber as num } from "./wire.ts";
 
 export type HostPressureKind = "memory" | "cpu" | "disk";
-
 const KINDS: readonly HostPressureKind[] = ["memory", "cpu", "disk"];
 
 export interface HostPressure {
   readonly kind: HostPressureKind;
-  /** The episode's start; null when the server does not know it. */
   readonly severeSinceMs: number | null;
 }
-
 export type HostPressureMutePolicy =
   | { readonly kind: "until_clear"; readonly severeSinceMs: number }
   | { readonly kind: "timed"; readonly untilMs: number };
-
 export interface HostPressureMute {
   readonly node: string;
   readonly kind: HostPressureKind;
   readonly policy: HostPressureMutePolicy;
 }
-
-/** What the operator can pick for one rendered pressure item. */
 export type HostPressureMuteChoice = "until_clear" | "one_hour" | "until_tomorrow_morning";
 
 const isKind = (v: unknown): v is HostPressureKind =>
   typeof v === "string" && (KINDS as readonly string[]).includes(v);
 
-/** A card's `pressure` list; anything malformed (or an older server's
- * missing field) reads as no pressure, a bad start as an unknown one. */
 export function pressureOf(raw: unknown): HostPressure[] {
   if (!Array.isArray(raw)) return [];
   const out: HostPressure[] = [];
@@ -53,13 +35,11 @@ export function pressureOf(raw: unknown): HostPressure[] {
   return out;
 }
 
-/** The choices one item offers: `until_clear` only with a known start. */
-export function muteChoices(pressure: HostPressure): HostPressureMuteChoice[] {
-  const timed: HostPressureMuteChoice[] = ["one_hour", "until_tomorrow_morning"];
-  return pressure.severeSinceMs === null ? timed : ["until_clear", ...timed];
-}
+export const muteChoices = (p: HostPressure): HostPressureMuteChoice[] =>
+  p.severeSinceMs === null
+    ? ["one_hour", "until_tomorrow_morning"]
+    : ["until_clear", "one_hour", "until_tomorrow_morning"];
 
-/** The next 09:00 local time strictly after `nowMs`'s day: tomorrow morning. */
 export function tomorrowMorningMs(nowMs: number): number {
   const d = new Date(nowMs);
   d.setDate(d.getDate() + 1);
@@ -67,7 +47,6 @@ export function tomorrowMorningMs(nowMs: number): number {
   return d.getTime();
 }
 
-/** The mute for one rendered item, or null for a choice it does not offer. */
 export function muteFor(
   node: string,
   pressure: HostPressure,
@@ -78,51 +57,52 @@ export function muteFor(
   const policy: HostPressureMutePolicy =
     choice === "until_clear"
       ? { kind: "until_clear", severeSinceMs: pressure.severeSinceMs! }
-      : { kind: "timed", untilMs: choice === "one_hour" ? nowMs + 3_600_000 : tomorrowMorningMs(nowMs) };
+      : {
+          kind: "timed",
+          untilMs: choice === "one_hour" ? nowMs + 3_600_000 : tomorrowMorningMs(nowMs),
+        };
   return { node, kind: pressure.kind, policy };
 }
 
-/** Whether `mute` silences `pressure` on `node` at `nowMs`. */
-function silences(mute: HostPressureMute, node: string, pressure: HostPressure, nowMs: number): boolean {
-  if (mute.node !== node || mute.kind !== pressure.kind) return false;
-  return mute.policy.kind === "until_clear"
+const silences = (
+  mute: HostPressureMute,
+  node: string,
+  pressure: HostPressure,
+  nowMs: number,
+): boolean =>
+  mute.node === node &&
+  mute.kind === pressure.kind &&
+  (mute.policy.kind === "until_clear"
     ? pressure.severeSinceMs === mute.policy.severeSinceMs
-    : nowMs < mute.policy.untilMs;
-}
+    : nowMs < mute.policy.untilMs);
 
 export interface VisiblePressure {
   readonly node: string;
   readonly pressure: HostPressure;
 }
 
-/** The pressure items no mute silences, in node order. */
-export function visiblePressures(
+export const visiblePressures = (
   nodes: readonly { readonly name: string; readonly pressure: readonly HostPressure[] }[],
   mutes: readonly HostPressureMute[],
   nowMs: number,
-): VisiblePressure[] {
-  return nodes.flatMap((node) =>
+): VisiblePressure[] =>
+  nodes.flatMap((node) =>
     node.pressure
-      .filter((pressure) => !mutes.some((m) => silences(m, node.name, pressure, nowMs)))
+      .filter((p) => !mutes.some((m) => silences(m, node.name, p, nowMs)))
       .map((pressure) => ({ node: node.name, pressure })),
   );
-}
 
-/** The mutes still able to silence something: a timed one before its end,
- * an `until_clear` one while its episode is still the node's current one. */
-export function liveMutes(
+export const liveMutes = (
   mutes: readonly HostPressureMute[],
   nodes: readonly { readonly name: string; readonly pressure: readonly HostPressure[] }[],
   nowMs: number,
-): HostPressureMute[] {
-  return mutes.filter((m) => {
-    if (m.policy.kind === "timed") return nowMs < m.policy.untilMs;
-    const node = nodes.find((n) => n.name === m.node);
-    return node?.pressure.some((p) => silences(m, node.name, p, nowMs)) ?? false;
-  });
-}
-
-// Kept in the browser, on this device only.
+): HostPressureMute[] =>
+  mutes.filter((m) =>
+    m.policy.kind === "timed"
+      ? nowMs < m.policy.untilMs
+      : (nodes.find((n) => n.name === m.node)?.pressure.some((p) => silences(m, m.node, p, nowMs)) ??
+          false),
+  );
 
 export const HOST_PRESSURE_MUTES_KEY = "spawn.hostPressure.mutes.v1";
 const MUTES_KEEP = 64;
@@ -130,12 +110,12 @@ const MUTES_KEEP = 64;
 function muteOf(raw: unknown): HostPressureMute | null {
   const m = obj(raw);
   const policy = obj(m?.policy);
-  if (!m || !policy || typeof m.node !== "string" || m.node === "" || !isKind(m.kind)) return null;
+  if (!m || !policy || typeof m.node !== "string" || !m.node || !isKind(m.kind)) return null;
   const since = policy.kind === "until_clear" ? num(policy.severeSinceMs) : null;
+  if (since !== null)
+    return { node: m.node, kind: m.kind, policy: { kind: "until_clear", severeSinceMs: since } };
   const until = policy.kind === "timed" ? num(policy.untilMs) : null;
-  if (since !== null) return { node: m.node, kind: m.kind, policy: { kind: "until_clear", severeSinceMs: since } };
-  if (until !== null) return { node: m.node, kind: m.kind, policy: { kind: "timed", untilMs: until } };
-  return null;
+  return until !== null ? { node: m.node, kind: m.kind, policy: { kind: "timed", untilMs: until } } : null;
 }
 
 export function readMutes(store: KeyValueStore | null): HostPressureMute[] {
@@ -143,29 +123,22 @@ export function readMutes(store: KeyValueStore | null): HostPressureMute[] {
   return Array.isArray(raw) ? raw.map(muteOf).filter((m): m is HostPressureMute => m !== null) : [];
 }
 
-/** Keep the newest mutes; storage full or blocked, they hold for this page only. */
-export function writeMutes(store: KeyValueStore | null, mutes: readonly HostPressureMute[]): HostPressureMute[] {
+export function writeMutes(
+  store: KeyValueStore | null,
+  mutes: readonly HostPressureMute[],
+): HostPressureMute[] {
   const next = mutes.slice(-MUTES_KEEP);
   writeStoredJson(store, HOST_PRESSURE_MUTES_KEY, next);
   return next;
 }
 
-// The heaviest agents on a node under memory pressure. Agents report their
-// process tree's resident memory, not a CPU share, so CPU pressure names none.
-
 export interface TopResourceOffender {
   readonly label: string;
-  /** The agent's terminal address: the existing guarded
-   * `POST /api/agents/<addr>/action` interrupt is how it is stopped. */
   readonly address: string;
   readonly pid: number;
   readonly rssBytes: number;
 }
 
-/** Up to `limit` live agents on `node`, heaviest resident memory first. Only
- * for a Linux node (where the host measures each agent's process tree) and
- * only for memory or CPU pressure; otherwise none. Local terminals belong to
- * the control plane, `<machine>/<t>` ones to the node of that name. */
 export function topOffenders(
   node: { readonly name: string; readonly kind: string; readonly os: string | null },
   kind: HostPressureKind,
@@ -173,12 +146,20 @@ export function topOffenders(
   limit = 3,
 ): TopResourceOffender[] {
   if (node.os?.toLowerCase() !== "linux" || kind !== "memory") return [];
-  const out = agents.flatMap((agent): TopResourceOffender[] => {
-    const onNode = agent.machine === null ? node.kind === "control-plane" : agent.machine === node.name;
-    const rssKib = agent.telemetry?.total_rss_kib ?? 0;
-    if (!onNode || agent.state.state !== "live" || agent.state.pid === null || rssKib <= 0) return [];
-    const label = agent.name ?? agent.agent ?? agent.address;
-    return [{ label, address: agent.address, pid: agent.state.pid, rssBytes: rssKib * 1024 }];
-  });
-  return out.sort((a, b) => b.rssBytes - a.rssBytes || a.address.localeCompare(b.address)).slice(0, Math.max(0, limit));
+  return agents
+    .flatMap((a): TopResourceOffender[] => {
+      const onNode = a.machine === null ? node.kind === "control-plane" : a.machine === node.name;
+      const rssKib = a.telemetry?.total_rss_kib ?? 0;
+      if (!onNode || a.state.state !== "live" || a.state.pid === null || rssKib <= 0) return [];
+      return [
+        {
+          label: a.name ?? a.agent ?? a.address,
+          address: a.address,
+          pid: a.state.pid,
+          rssBytes: rssKib * 1024,
+        },
+      ];
+    })
+    .sort((a, b) => b.rssBytes - a.rssBytes || a.address.localeCompare(b.address))
+    .slice(0, Math.max(0, limit));
 }

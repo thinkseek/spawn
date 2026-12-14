@@ -1,6 +1,5 @@
 import {
   Check,
-  Copy,
   KeyRound,
   Laptop,
   Link2,
@@ -11,9 +10,8 @@ import {
   ShieldCheck,
   ShieldOff,
   Trash2,
-  X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
   bindCurrentDeviceCookie,
@@ -31,14 +29,31 @@ import {
   type DeviceRole,
   type DeviceTokenRecord,
 } from "../api";
-import { copyText } from "../clipboard";
 import {
   buildDevicePairingUrl,
   shouldClearBearerAfterAutoBind,
   suggestDefaultDeviceLabel,
   type SignOutResult,
 } from "../deviceAuth";
-import { Ago, Drawer, FOCUS_RING, cx, tr, useLocale } from "./ui";
+import { useMountedRef } from "../hooks/useCommon";
+import {
+  Ago,
+  BTN_DANGER,
+  BTN_ICON,
+  BTN_PRIMARY,
+  BTN_SUBTLE,
+  CAPS_LABEL,
+  Card,
+  CloseBtn,
+  CopyTextButton,
+  Drawer,
+  FIELD_INPUT,
+  FOCUS_RING,
+  NoticeBanner,
+  cx,
+  tr,
+  useLocale,
+} from "./ui";
 import { Badge } from "./ui/badge";
 
 export interface DeviceAuthModalProps {
@@ -60,15 +75,9 @@ export async function warmDevices(): Promise<void> {
 const roleWord = (role: DeviceRole, locale: "zh" | "en"): string =>
   role === "operator" ? tr(locale, "可操控", "Can operate") : tr(locale, "仅查看", "View only");
 
-export function DeviceAuthModal({
-  session,
-  hasStoredToken,
-  appSigningOut = false,
-  onClose,
-  onSessionChanged,
-  onSignOut,
-}: DeviceAuthModalProps) {
-  const { locale } = useLocale();
+export function DeviceAuthModal(p: DeviceAuthModalProps) {
+  const { session, hasStoredToken, appSigningOut = false, onClose, onSessionChanged, onSignOut } = p;
+  const { locale, t } = useLocale();
   const canMutate = Boolean(session?.can_mutate);
 
   const [devices, setDevices] = useState<DeviceTokenRecord[]>(() => DEVICE_LISTS.get(false) ?? []);
@@ -83,7 +92,6 @@ export function DeviceAuthModal({
   const [mintingPair, setMintingPair] = useState(false);
   const [mintError, setMintError] = useState<string | null>(null);
   const [minted, setMinted] = useState<BindDeviceResponse | null>(null);
-  const [copiedField, setCopiedField] = useState<"url" | "token" | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState("");
   const [savingRenameId, setSavingRenameId] = useState<string | null>(null);
@@ -93,18 +101,13 @@ export function DeviceAuthModal({
   const [actionError, setActionError] = useState<string | null>(null);
 
   const signOutBusy = signingOut || appSigningOut;
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
+  const mountedRef = useMountedRef();
   const defaultLabel = useMemo(
     () => suggestDefaultDeviceLabel(typeof navigator !== "undefined" ? navigator.userAgent : null),
     [],
   );
+
+  const authSame = (ep: number, sync: number) => getAuthEpoch() === ep && getAuthSyncEpoch() === sync;
 
   const loadDevices = useCallback(async () => {
     if (!canMutate) return;
@@ -115,37 +118,18 @@ export function DeviceAuthModal({
     if (!res.ok) {
       setListError(
         res.status === 503
-          ? tr(
-              locale,
-              "服务端未启用设备存储，暂时无法管理设备。",
-              "Device storage is not enabled on the server.",
-            )
+          ? t("服务端未启用设备存储，暂时无法管理设备。", "Device storage is not enabled on the server.")
           : res.message,
       );
       return;
     }
     DEVICE_LISTS.set(includeRevoked, res.data);
     setDevices(res.data);
-  }, [canMutate, includeRevoked, locale]);
+  }, [canMutate, includeRevoked, t]);
 
   useEffect(() => {
     void loadDevices();
   }, [loadDevices]);
-
-  const copyField = async (text: string, field: "url" | "token") => {
-    if (await copyText(text)) {
-      setCopiedField(field);
-      window.setTimeout(() => setCopiedField((cur) => (cur === field ? null : cur)), 2_000);
-    } else {
-      setActionError(
-        tr(
-          locale,
-          "无法访问剪贴板，请手动选择并复制。",
-          "Clipboard unavailable; select and copy it manually.",
-        ),
-      );
-    }
-  };
 
   const handleBindCurrentBrowser = async () => {
     if (bindingBrowser) return;
@@ -169,15 +153,15 @@ export function DeviceAuthModal({
       if (bind.kind === "cookie_not_kept") {
         setActionError(
           bind.left_active === null
-            ? tr(
-                locale,
+            ? t(
                 "浏览器没有保存登录状态（可能禁用了 Cookie），将继续使用当前令牌登录。",
                 "This browser didn't keep the sign-in (cookies may be blocked); it stays signed in with its current token.",
               )
-            : tr(
-                locale,
+            : t(
                 `浏览器没有保存登录状态，将继续使用当前令牌登录。为它新建的设备「${bind.device.label}」未能自动移除（${bind.left_active.message}），请在下方列表中吊销。`,
-                `This browser didn't keep the sign-in; it stays signed in with its current token. The device "${bind.device.label}" made for it could not be removed (${bind.left_active.message}); revoke it in the list below.`,
+                `This browser didn't keep the sign-in; it stays signed in with its current token. ` +
+                  `The device "${bind.device.label}" made for it could not be removed ` +
+                  `(${bind.left_active.message}); revoke it in the list below.`,
               ),
         );
         void loadDevices();
@@ -201,28 +185,16 @@ export function DeviceAuthModal({
       if (bearerBefore !== null) setServeToken(null, { keepLive: true });
       setBindLabel("");
       setBindFeedback(
-        tr(
-          locale,
-          "已记住当前设备，下次无需输入令牌。",
-          "This device is remembered; no token needed next time.",
-        ),
+        t("已记住当前设备，下次无需输入令牌。", "This device is remembered; no token needed next time."),
       );
       onSessionChanged();
       void loadDevices();
     } catch (cause) {
-      if (
-        mountedRef.current &&
-        getAuthEpoch() === epochBefore &&
-        getAuthSyncEpoch() === syncBefore
-      ) {
+      if (mountedRef.current && authSame(epochBefore, syncBefore)) {
         setActionError(
           cause instanceof Error
             ? cause.message
-            : tr(
-                locale,
-                "绑定当前设备失败，请稍后重试。",
-                "Could not remember this device; try again.",
-              ),
+            : t("绑定当前设备失败，请稍后重试。", "Could not remember this device; try again."),
         );
       }
     } finally {
@@ -236,7 +208,7 @@ export function DeviceAuthModal({
     setMintError(null);
     setActionError(null);
     const res = await mintPairingDevice({
-      label: pairLabel.trim() || tr(locale, "移动设备", "Mobile device"),
+      label: pairLabel.trim() || t("移动设备", "Mobile device"),
       role: pairRole,
     });
     setMintingPair(false);
@@ -279,12 +251,7 @@ export function DeviceAuthModal({
     try {
       const res = await revokeBoundDevice(device.id);
       if (!res.ok) {
-        if (
-          mountedRef.current &&
-          getAuthEpoch() === epochBefore &&
-          getAuthSyncEpoch() === syncBefore
-        )
-          setActionError(res.message);
+        if (mountedRef.current && authSame(epochBefore, syncBefore)) setActionError(res.message);
         return;
       }
       if (isCurrentDevice) {
@@ -292,8 +259,9 @@ export function DeviceAuthModal({
           getServeToken() !== tokenBefore ||
           getAuthEpoch() !== epochBefore ||
           getAuthCredentialSyncEpoch() !== credSyncBefore
-        )
+        ) {
           return;
+        }
         await onSignOut({ revokeCurrent: false });
         return;
       }
@@ -329,12 +297,31 @@ export function DeviceAuthModal({
   }, [minted]);
 
   const transportLabel = session?.cookie_bound
-    ? tr(locale, "已记住此设备", "Remembered device")
+    ? t("已记住此设备", "Remembered device")
     : session?.principal === "local_owner"
-      ? tr(locale, "本机访问", "Local access")
+      ? t("本机访问", "Local access")
       : session?.principal === "readonly_viewer"
-        ? tr(locale, "临时查看", "Temporary view")
-        : tr(locale, "访问令牌", "Access token");
+        ? t("临时查看", "Temporary view")
+        : t("访问令牌", "Access token");
+
+  const copyRow = (value: string, label: string, primary: boolean) => (
+    <div
+      className={cx(
+        "flex items-center gap-2 rounded-control bg-surface px-2.5 shadow-inset-field",
+        primary ? "py-2" : "py-1.5",
+      )}
+    >
+      <code
+        className={cx(
+          "min-w-0 flex-1 truncate font-mono",
+          primary ? "text-caption text-foreground" : "text-micro text-muted-foreground",
+        )}
+      >
+        {value}
+      </code>
+      <CopyTextButton locale={locale} text={value} label={label} />
+    </div>
+  );
 
   return (
     <Drawer
@@ -346,20 +333,13 @@ export function DeviceAuthModal({
             <KeyRound size={15} />
           </span>
           <h2 className="min-w-0 truncate text-body font-semibold text-foreground">
-            {tr(locale, "设备与访问", "Devices & access")}
+            {t("设备与访问", "Devices & access")}
           </h2>
         </div>
       }
     >
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain p-4 sm:p-5">
-        {actionError && (
-          <p
-            role="alert"
-            className="rounded-control bg-fail-tint px-3 py-2 text-caption text-destructive"
-          >
-            {actionError}
-          </p>
-        )}
+        {actionError && <NoticeBanner tone="fail">{actionError}</NoticeBanner>}
         {bindFeedback && (
           <p
             role="status"
@@ -369,17 +349,13 @@ export function DeviceAuthModal({
           </p>
         )}
 
-        <section className="rounded-card bg-surface p-4 shadow-card">
+        <Card className="p-4">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <div className="text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
-                {tr(locale, "当前浏览器", "This browser")}
-              </div>
+              <div className={CAPS_LABEL}>{t("当前浏览器", "This browser")}</div>
               <div className="mt-1.5 flex flex-wrap items-center gap-2">
                 <Badge tone={canMutate ? "success" : "info"} size="md">
-                  {canMutate
-                    ? tr(locale, "可操控", "Can operate")
-                    : tr(locale, "仅查看", "View only")}
+                  {roleWord(canMutate ? "operator" : "viewer", locale)}
                 </Badge>
                 <Badge tone="neutral" size="md">
                   {transportLabel}
@@ -393,28 +369,20 @@ export function DeviceAuthModal({
                     type="button"
                     disabled={signOutBusy || revokingId !== null}
                     onClick={() => void handleSignOutCurrent(true)}
-                    className={cx(
-                      "inline-flex h-8 items-center gap-1.5 rounded-control bg-fail-tint px-2.5 text-caption font-medium text-destructive transition-opacity hover:opacity-90 disabled:opacity-50",
-                      FOCUS_RING,
-                    )}
+                    className={cx(BTN_DANGER, "h-8 gap-1.5", FOCUS_RING)}
                   >
                     <ShieldOff size={13} />
-                    {tr(locale, "退出并吊销本设备", "Sign out & revoke")}
+                    {t("退出并吊销本设备", "Sign out & revoke")}
                   </button>
                 )}
                 <button
                   type="button"
                   disabled={signOutBusy || revokingId !== null}
                   onClick={() => void handleSignOutCurrent(false)}
-                  className={cx(
-                    "inline-flex h-8 items-center gap-1.5 rounded-control bg-inset px-2.5 text-caption " +
-                      "font-medium text-muted-foreground shadow-hairline hover:bg-surface-hover " +
-                      "hover:text-foreground disabled:opacity-50",
-                    FOCUS_RING,
-                  )}
+                  className={cx(BTN_SUBTLE, "h-8 gap-1.5 bg-inset disabled:opacity-50", FOCUS_RING)}
                 >
                   <LogOut size={13} />
-                  {tr(locale, "退出登录", "Sign out")}
+                  {t("退出登录", "Sign out")}
                 </button>
               </div>
             )}
@@ -424,71 +392,52 @@ export function DeviceAuthModal({
             <div className="mt-3 flex flex-wrap items-center gap-2 rounded-control bg-inset px-3 py-2 text-caption text-muted-foreground shadow-hairline">
               <Laptop size={14} className="shrink-0 text-foreground" />
               <span className="font-medium text-foreground">{session.device.label}</span>
-              <span className="font-mono text-micro text-faint-foreground">
-                ({session.device.id})
-              </span>
+              <span className="font-mono text-micro text-faint-foreground">({session.device.id})</span>
             </div>
           )}
 
-          {session &&
-            session.can_mutate &&
-            !session.cookie_bound &&
-            session.principal !== "local_owner" && (
-              <div className="mt-3 rounded-control bg-inset p-3 shadow-hairline">
-                <p className="text-caption text-muted-foreground">
-                  {tr(
-                    locale,
-                    "绑定当前设备，以后免密访问。",
-                    "Remember this device so it signs in without a token.",
-                  )}
-                </p>
-                <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    value={bindLabel}
-                    maxLength={80}
-                    onChange={(e) => setBindLabel(e.target.value)}
-                    placeholder={defaultLabel}
-                    aria-label={tr(locale, "设备名称", "Device name")}
-                    className={[
-                      "h-9 min-w-0 flex-1 basis-40 rounded-control bg-surface px-2.5 text-label",
-                      "text-foreground shadow-inset-field ring-1 ring-inset ring-line",
-                      "placeholder:text-faint-foreground focus:ring-ring focus:outline-none",
-                    ].join(" ")}
-                  />
-                  <button
-                    type="button"
-                    disabled={bindingBrowser}
-                    onClick={() => void handleBindCurrentBrowser()}
-                    className={cx(
-                      "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-control bg-primary px-3 " +
-                        "text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90 " +
-                        "disabled:opacity-50",
-                      FOCUS_RING,
-                    )}
-                  >
-                    <ShieldCheck size={14} />
-                    {bindingBrowser
-                      ? tr(locale, "绑定中…", "Binding…")
-                      : tr(locale, "绑定当前设备", "Remember this device")}
-                  </button>
-                </div>
+          {session && session.can_mutate && !session.cookie_bound && session.principal !== "local_owner" && (
+            <div className="mt-3 rounded-control bg-inset p-3 shadow-hairline">
+              <p className="text-caption text-muted-foreground">
+                {t("绑定当前设备，以后免密访问。", "Remember this device so it signs in without a token.")}
+              </p>
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={bindLabel}
+                  maxLength={80}
+                  onChange={(e) => setBindLabel(e.target.value)}
+                  placeholder={defaultLabel}
+                  aria-label={t("设备名称", "Device name")}
+                  className={cx(FIELD_INPUT, "h-9 flex-1 basis-40")}
+                />
+                <button
+                  type="button"
+                  disabled={bindingBrowser}
+                  onClick={() => void handleBindCurrentBrowser()}
+                  className={cx(BTN_PRIMARY, "h-9", FOCUS_RING)}
+                >
+                  <ShieldCheck size={14} />
+                  {bindingBrowser
+                    ? t("绑定中…", "Binding…")
+                    : t("绑定当前设备", "Remember this device")}
+                </button>
               </div>
-            )}
-        </section>
+            </div>
+          )}
+        </Card>
 
         {canMutate && (
           <>
-            <section className="rounded-card bg-surface p-4 shadow-card">
+            <Card className="p-4">
               <div className="flex items-center gap-2">
                 <Link2 size={15} className="text-foreground" />
                 <h3 className="text-body font-semibold text-foreground">
-                  {tr(locale, "配对其他设备", "Pair another device")}
+                  {t("配对其他设备", "Pair another device")}
                 </h3>
               </div>
               <p className="mt-1 text-caption text-muted-foreground">
-                {tr(
-                  locale,
+                {t(
                   "生成一次性配对链接，在手机或平板上打开即可登录，不影响当前浏览器。",
                   "Create a one-time link; open it on a phone or tablet to sign in. This browser stays signed in.",
                 )}
@@ -499,18 +448,14 @@ export function DeviceAuthModal({
                   value={pairLabel}
                   maxLength={80}
                   onChange={(e) => setPairLabel(e.target.value)}
-                  placeholder={tr(locale, "设备名称，如 iPad", "Device name, e.g. iPad")}
-                  aria-label={tr(locale, "设备名称", "Device name")}
-                  className={[
-                    "h-9 min-w-0 rounded-control bg-inset px-3 text-label text-foreground",
-                    "shadow-inset-field ring-1 ring-inset ring-line placeholder:text-faint-foreground",
-                    "focus:bg-surface focus:ring-ring focus:outline-none",
-                  ].join(" ")}
+                  placeholder={t("设备名称，如 iPad", "Device name, e.g. iPad")}
+                  aria-label={t("设备名称", "Device name")}
+                  className={cx(FIELD_INPUT, "h-9 bg-inset px-3 focus:bg-surface")}
                 />
                 <select
                   value={pairRole}
                   onChange={(e) => setPairRole(e.target.value === "viewer" ? "viewer" : "operator")}
-                  aria-label={tr(locale, "权限", "Access")}
+                  aria-label={t("权限", "Access")}
                   className="h-9 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline ring-1 ring-inset ring-line focus:ring-ring focus:outline-none"
                 >
                   <option value="operator">{roleWord("operator", locale)}</option>
@@ -520,33 +465,18 @@ export function DeviceAuthModal({
                   type="button"
                   disabled={mintingPair}
                   onClick={() => void handleMintPairing()}
-                  className={cx(
-                    "inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-control " +
-                      "bg-primary px-3 text-caption font-semibold text-primary-foreground shadow-btn " +
-                      "hover:opacity-90 disabled:opacity-50",
-                    FOCUS_RING,
-                  )}
+                  className={cx(BTN_PRIMARY, "h-9", FOCUS_RING)}
                 >
                   <Plus size={14} />
-                  {mintingPair
-                    ? tr(locale, "生成中…", "Generating…")
-                    : tr(locale, "生成配对链接", "Create link")}
+                  {mintingPair ? t("生成中…", "Generating…") : t("生成配对链接", "Create link")}
                 </button>
               </div>
-              {mintError && (
-                <p
-                  role="alert"
-                  className="mt-2.5 rounded-control bg-fail-tint px-3 py-2 text-caption text-destructive"
-                >
-                  {mintError}
-                </p>
-              )}
+              {mintError && <NoticeBanner tone="fail" className="mt-2.5">{mintError}</NoticeBanner>}
               {minted?.token && (
                 <div className="mt-3 space-y-2.5 rounded-control bg-inset p-3 shadow-hairline">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-caption font-semibold text-foreground">
-                      {tr(
-                        locale,
+                      {t(
                         `「${minted.device.label}」的配对链接（仅显示一次，请立即复制）`,
                         `Pairing link for "${minted.device.label}" (shown once; copy it now)`,
                       )}
@@ -555,54 +485,18 @@ export function DeviceAuthModal({
                       {roleWord(minted.device.role, locale)}
                     </Badge>
                   </div>
-                  {pairingUrl && (
-                    <div className="flex items-center gap-2 rounded-control bg-surface px-2.5 py-2 shadow-inset-field">
-                      <code className="min-w-0 flex-1 truncate font-mono text-caption text-foreground">
-                        {pairingUrl}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => void copyField(pairingUrl, "url")}
-                        className={cx(
-                          "inline-flex h-7 shrink-0 items-center gap-1 rounded-chip bg-primary px-2 text-micro font-semibold text-primary-foreground",
-                          FOCUS_RING,
-                        )}
-                      >
-                        {copiedField === "url" ? <Check size={12} /> : <Copy size={12} />}
-                        {copiedField === "url"
-                          ? tr(locale, "已复制链接", "Copied")
-                          : tr(locale, "复制链接", "Copy link")}
-                      </button>
-                    </div>
-                  )}
-                  <div className="flex items-center gap-2 rounded-control bg-surface px-2.5 py-1.5 shadow-inset-field">
-                    <code className="min-w-0 flex-1 truncate font-mono text-micro text-muted-foreground">
-                      {minted.token}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => void copyField(minted.token!, "token")}
-                      className={cx(
-                        "inline-flex h-7 shrink-0 items-center gap-1 rounded-chip bg-inset px-2 text-micro font-medium text-foreground shadow-hairline hover:bg-surface-hover",
-                        FOCUS_RING,
-                      )}
-                    >
-                      {copiedField === "token" ? <Check size={12} /> : <Copy size={12} />}
-                      {copiedField === "token"
-                        ? tr(locale, "已复制", "Copied")
-                        : tr(locale, "复制令牌", "Copy token")}
-                    </button>
-                  </div>
+                  {pairingUrl && copyRow(pairingUrl, t("复制链接", "Copy link"), true)}
+                  {copyRow(minted.token, t("复制令牌", "Copy token"), false)}
                 </div>
               )}
-            </section>
+            </Card>
 
-            <section className="rounded-card bg-surface p-4 shadow-card">
+            <Card className="p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Laptop size={15} className="text-foreground" />
                   <h3 className="text-body font-semibold text-foreground">
-                    {tr(locale, "已记住的设备", "Remembered devices")}
+                    {t("已记住的设备", "Remembered devices")}
                   </h3>
                   <Badge tone="neutral" count={devices.length} />
                 </div>
@@ -614,36 +508,28 @@ export function DeviceAuthModal({
                       onChange={(e) => setIncludeRevoked(e.target.checked)}
                       className="size-3.5 rounded accent-[var(--primary)]"
                     />
-                    {tr(locale, "显示已吊销", "Show revoked")}
+                    {t("显示已吊销", "Show revoked")}
                   </label>
                   <button
                     type="button"
                     disabled={loadingDevices}
                     onClick={() => void loadDevices()}
-                    aria-label={tr(locale, "刷新设备列表", "Refresh devices")}
-                    className={cx(
-                      "inline-flex h-7 items-center gap-1 rounded-control bg-inset px-2 text-caption " +
-                        "text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground " +
-                        "disabled:opacity-50",
-                      FOCUS_RING,
-                    )}
+                    aria-label={t("刷新设备列表", "Refresh devices")}
+                    className={cx(BTN_SUBTLE, "bg-inset px-2 disabled:opacity-50", FOCUS_RING)}
                   >
                     <RefreshCw size={12} className={loadingDevices ? "animate-spin" : ""} />
-                    {tr(locale, "刷新", "Refresh")}
+                    {t("刷新", "Refresh")}
                   </button>
                 </div>
               </div>
 
               {listError ? (
-                <p className="mt-3 rounded-control bg-wait-tint px-3 py-2 text-caption text-warning">
-                  {listError}
-                </p>
+                <NoticeBanner tone="warn" className="mt-3">{listError}</NoticeBanner>
               ) : devices.length === 0 ? (
                 <p className="mt-3 rounded-control bg-inset px-3 py-4 text-center text-caption text-muted-foreground">
                   {loadingDevices
-                    ? tr(locale, "正在加载设备列表…", "Loading devices…")
-                    : tr(
-                        locale,
+                    ? t("正在加载设备列表…", "Loading devices…")
+                    : t(
                         "还没有记住的设备。登录时勾选「记住此设备」，或在上方生成配对链接。",
                         "No remembered devices yet. Tick “Remember this device” when signing in, or create a pairing link above.",
                       )}
@@ -654,13 +540,15 @@ export function DeviceAuthModal({
                     const revoked = device.revoked_at_ms !== null;
                     const editing = editingId === device.id;
                     const confirming = confirmRevokeId === device.id;
+                    const stamps: Array<[string, number | null]> = [
+                      [t("创建", "Created"), device.created_at_ms],
+                      [t("最近活跃", "Last seen"), device.last_seen_at_ms],
+                      ...(revoked ? [[t("吊销于", "Revoked"), device.revoked_at_ms] as [string, number | null]] : []),
+                    ];
                     return (
                       <li
                         key={device.id}
-                        className={cx(
-                          "rounded-control bg-inset p-3 shadow-hairline",
-                          revoked && "opacity-70",
-                        )}
+                        className={cx("rounded-control bg-inset p-3 shadow-hairline", revoked && "opacity-70")}
                       >
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <div className="min-w-0 flex-1">
@@ -676,26 +564,24 @@ export function DeviceAuthModal({
                                     if (e.key === "Enter") void handleSaveRename(device.id);
                                     if (e.key === "Escape") setEditingId(null);
                                   }}
-                                  aria-label={tr(locale, "设备名称", "Device name")}
+                                  aria-label={t("设备名称", "Device name")}
                                   className="h-8 min-w-0 flex-1 basis-40 rounded-control bg-surface px-2 text-label text-foreground ring-1 ring-ring focus:outline-none"
                                 />
                                 <button
                                   type="button"
                                   disabled={savingRenameId === device.id || !editLabel.trim()}
                                   onClick={() => void handleSaveRename(device.id)}
-                                  className="inline-flex h-8 items-center gap-1 rounded-control bg-primary px-2.5 text-caption font-medium text-primary-foreground"
+                                  className={cx(BTN_PRIMARY, "h-8 gap-1 px-2.5 font-medium")}
                                 >
                                   <Check size={12} />
-                                  {tr(locale, "保存", "Save")}
+                                  {t("保存", "Save")}
                                 </button>
-                                <button
-                                  type="button"
+                                <CloseBtn
                                   onClick={() => setEditingId(null)}
-                                  className="grid size-8 place-items-center rounded-control bg-surface text-muted-foreground hover:text-foreground"
-                                  aria-label={tr(locale, "取消", "Cancel")}
-                                >
-                                  <X size={13} />
-                                </button>
+                                  label={t("取消", "Cancel")}
+                                  size={13}
+                                  className="size-8 bg-surface"
+                                />
                               </div>
                             ) : (
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -705,35 +591,20 @@ export function DeviceAuthModal({
                                 <Badge tone={device.role === "operator" ? "success" : "info"}>
                                   {roleWord(device.role, locale)}
                                 </Badge>
-                                {device.is_current && (
-                                  <Badge tone="purple">{tr(locale, "当前设备", "Current")}</Badge>
-                                )}
-                                {revoked && (
-                                  <Badge tone="danger">{tr(locale, "已吊销", "Revoked")}</Badge>
-                                )}
+                                {device.is_current && <Badge tone="purple">{t("当前设备", "Current")}</Badge>}
+                                {revoked && <Badge tone="danger">{t("已吊销", "Revoked")}</Badge>}
                               </div>
                             )}
                             <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-micro text-faint-foreground">
                               <span className="font-mono">{device.id}</span>
-                              <span>
-                                {tr(locale, "创建", "Created")} <Ago ms={device.created_at_ms} />
-                              </span>
-                              <span>
-                                {tr(locale, "最近活跃", "Last seen")}{" "}
-                                <Ago ms={device.last_seen_at_ms} />
-                              </span>
-                              {revoked && device.revoked_at_ms !== null && (
-                                <span>
-                                  {tr(locale, "吊销于", "Revoked")}{" "}
-                                  <Ago ms={device.revoked_at_ms} />
+                              {stamps.map(([lbl, ms]) => (
+                                <span key={lbl}>
+                                  {lbl} <Ago ms={ms} />
                                 </span>
-                              )}
+                              ))}
                             </div>
                             {device.user_agent && (
-                              <p
-                                className="mt-1 truncate font-mono text-micro text-faint-foreground"
-                                title={device.user_agent}
-                              >
+                              <p className="mt-1 truncate font-mono text-micro text-faint-foreground" title={device.user_agent}>
                                 {device.user_agent}
                               </p>
                             )}
@@ -748,12 +619,9 @@ export function DeviceAuthModal({
                                   setEditLabel(device.label);
                                   setConfirmRevokeId(null);
                                 }}
-                                title={tr(locale, "重命名设备", "Rename device")}
-                                aria-label={tr(locale, "重命名设备", "Rename device")}
-                                className={cx(
-                                  "grid size-8 place-items-center rounded-control bg-surface text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground",
-                                  FOCUS_RING,
-                                )}
+                                title={t("重命名设备", "Rename device")}
+                                aria-label={t("重命名设备", "Rename device")}
+                                className={cx(BTN_ICON, "size-8 bg-surface shadow-hairline", FOCUS_RING)}
                               >
                                 <Pencil size={13} />
                               </button>
@@ -763,24 +631,17 @@ export function DeviceAuthModal({
                                     type="button"
                                     disabled={revokingId !== null || signOutBusy}
                                     onClick={() => void handleRevoke(device)}
-                                    className={[
-                                      "inline-flex h-8 items-center gap-1 rounded-control bg-fail-tint px-2.5 text-caption",
-                                      "font-semibold text-destructive hover:opacity-90 disabled:opacity-50",
-                                    ].join(" ")}
+                                    className={cx(BTN_DANGER, "h-8 font-semibold")}
                                   >
                                     <ShieldOff size={12} />
-                                    {revokingId === device.id
-                                      ? tr(locale, "吊销中…", "Revoking…")
-                                      : tr(locale, "确认吊销", "Confirm")}
+                                    {revokingId === device.id ? t("吊销中…", "Revoking…") : t("确认吊销", "Confirm")}
                                   </button>
-                                  <button
-                                    type="button"
+                                  <CloseBtn
                                     onClick={() => setConfirmRevokeId(null)}
-                                    className="grid size-8 place-items-center rounded-control bg-surface text-muted-foreground hover:text-foreground"
-                                    aria-label={tr(locale, "取消吊销", "Cancel revoke")}
-                                  >
-                                    <X size={13} />
-                                  </button>
+                                    label={t("取消吊销", "Cancel revoke")}
+                                    size={13}
+                                    className="size-8 bg-surface"
+                                  />
                                 </div>
                               ) : (
                                 <button
@@ -788,13 +649,13 @@ export function DeviceAuthModal({
                                   disabled={signOutBusy || revokingId !== null}
                                   onClick={() => setConfirmRevokeId(device.id)}
                                   className={cx(
-                                    "inline-flex h-8 items-center gap-1 rounded-control bg-surface px-2 text-caption " +
-                                      "font-medium text-destructive shadow-hairline hover:bg-fail-tint disabled:opacity-50",
+                                    BTN_SUBTLE,
+                                    "h-8 px-2 text-destructive hover:bg-fail-tint hover:text-destructive disabled:opacity-50",
                                     FOCUS_RING,
                                   )}
                                 >
                                   <Trash2 size={12} />
-                                  {tr(locale, "吊销", "Revoke")}
+                                  {t("吊销", "Revoke")}
                                 </button>
                               )}
                             </div>
@@ -805,7 +666,7 @@ export function DeviceAuthModal({
                   })}
                 </ul>
               )}
-            </section>
+            </Card>
           </>
         )}
       </div>

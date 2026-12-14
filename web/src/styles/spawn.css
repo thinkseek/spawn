@@ -1,22 +1,4 @@
-/* Spawn theme layer.
- *
- * tokens.css and base.css are copied verbatim from Multica (see NOTICE), so
- * the Spawn look lives here instead: this file is imported after them and
- * re-points the same custom properties. It is a calm, low-saturation palette
- * in two themes, `[data-theme="light"]` and `[data-theme="dark"]` on <html>
- * (index.html sets it before first paint: the person's choice, or the
- * system's). Colour is reserved for meaning, and even then it is muted: a
- * cool-grey neutral ladder, one slate-blue accent for the primary action and
- * focus, and five status hues, each as ink (text), tint (a pale pill) and
- * mark (a dot or icon). No chroma above 0.07.
- *
- * The roles (page, canvas, surface, inset, hover, line, ink-1..3, the
- * shadow ladder, the status roles) follow persona's token set
- * (github.com/nwverse/persona, MIT), which takes them from Beautiful UI
- * (beautifului.dev, MIT); both notices are in web/THIRD_PARTY_NOTICES.md.
- * `selected` and the values are Spawn's own. Every text/background pair is
- * checked against WCAG AA by scripts/contrast.mjs, which every vite build
- * runs first (vite.config.ts) and which fails the build. */
+/* Spawn theme layer: overrides Multica tokens for [data-theme="dark"|"light"]. */
 
 @theme inline {
   --color-terminal: var(--terminal);
@@ -60,8 +42,6 @@
   --radius-card: 10px;
 }
 
-/* Dark: the default before a theme is set. The light block comes after it,
- * so on <html data-theme="light"> (as specific as :root) light wins. */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
@@ -100,15 +80,9 @@
   --trace-tool: oklch(0.70 0.06 170);
   --trace-command: oklch(0.64 0.01 250);
   --chart-line: oklch(0.74 0.01 250);
-  /* #/hardware series (CPU %, memory %, tokens): three hues validated as a
-   * set for colour-vision deficiency (worst all-pairs CVD ΔE ≥ 9) and 3:1 on
-   * a card. Data identity, not status, so they sit outside the calm status
-   * ladder's chroma cap; text never wears them. */
   --hw-cpu: #3987e5;
   --hw-mem: #199e70;
   --hw-tokens: #d95926;
-  /* Token bars are a background layer: fainter on dark, where the orange
-   * otherwise reads as a solid brown block under the lines. */
   --hw-bar-opacity: 0.16;
   --hw-bar-opacity-hover: 0.36;
   --bar-label: oklch(0.18 0.006 250);
@@ -166,7 +140,6 @@
   --info-tint: oklch(0.95 0.015 235);
   --judge-ink: oklch(0.46 0.05 300);
   --judge-tint: oklch(0.95 0.015 300);
-  /* Data, not status: trace span kinds and the chart line, 3:1 on a card. */
   --trace-execution: oklch(0.55 0.06 245);
   --trace-turn: oklch(0.58 0.07 50);
   --trace-tool: oklch(0.56 0.06 170);
@@ -200,9 +173,6 @@
   --selection: oklch(0.50 0.055 245 / 0.18);
 }
 
-/* Spawn's and Multica's names, in both themes, as aliases of the roles
- * above: every existing `text-success`, `bg-surface-hover`,
- * `text-faint-foreground` keeps working and takes the calm values. */
 :root,
 [data-theme="light"],
 [data-theme="dark"] {
@@ -246,17 +216,12 @@
   --sidebar-primary-foreground: var(--accent-fg);
   --sidebar-ring: var(--accent);
 
-  /* Meaning: the status inks, so text reads at AA on every surface. A dot or
-   * an icon may use the -mark step; a pill uses the -tint behind the ink. */
   --success: var(--ok-ink);
   --warning: var(--wait-ink);
   --destructive: var(--fail-ink);
   --info: var(--info-ink);
   --priority-high: var(--wait-ink);
-  /* The model judge, so Jev's calls read apart from the rules' at a glance. */
   --jev: var(--judge-ink);
-
-  /* The terminal stays dark in both themes, toned down. */
   --terminal: oklch(0.19 0.006 250);
   --terminal-foreground: oklch(0.88 0.006 250);
 
@@ -265,17 +230,8 @@
   --floating-shadow: var(--shadow-overlay);
 }
 
-::selection {
-  background: var(--selection);
-}
-
-
-/* Dashboard numbers line up in columns. */
-.tnum {
-  font-variant-numeric: tabular-nums;
-}
-
-/* A subtle diagonal hatch for "nothing measured yet" bars. */
+::selection { background: var(--selection); }
+.tnum { font-variant-numeric: tabular-nums; }
 .bg-hatch {
   background-image: repeating-linear-gradient(
     -45deg,
@@ -284,35 +240,15 @@
   );
 }
 
-@keyframes spawn-drawer-in {
-  from {
-    transform: translateX(24px);
-    opacity: 0;
-  }
-}
+@keyframes spawn-drawer-in { from { transform: translateX(24px); opacity: 0; } }
+@keyframes spawn-fade-in { from { opacity: 0; } }
+@keyframes spawn-live-edge { 0%, 100% { opacity: 0.9; } 50% { opacity: 0.3; } }
+@keyframes agent-observe-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
 
-@keyframes spawn-fade-in {
-  from {
-    opacity: 0;
-  }
-}
+.animate-drawer-in { animation: spawn-drawer-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.animate-fade-in { animation: spawn-fade-in 160ms ease both; }
+.animate-live-edge { animation: spawn-live-edge 2.4s ease-in-out infinite; }
 
-.animate-drawer-in {
-  animation: spawn-drawer-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
-}
-
-.animate-fade-in {
-  animation: spawn-fade-in 160ms ease both;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .animate-drawer-in,
-  .animate-fade-in {
-    animation: none;
-  }
-}
-
-/* Code and terminals show the characters that are there: no ligatures. */
 .font-mono,
 pre,
 code,
@@ -321,46 +257,7 @@ kbd {
   font-feature-settings: "liga" 0, "calt" 0;
 }
 
-
-/* The live edge of a span that has not ended: a slow breath, not a blink. */
-@keyframes spawn-live-edge {
-  0%,
-  100% {
-    opacity: 0.9;
-  }
-  50% {
-    opacity: 0.3;
-  }
-}
-
-.animate-live-edge {
-  animation: spawn-live-edge 2.4s ease-in-out infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .animate-live-edge {
-    animation: none;
-  }
-}
-
-.cv-row {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 44px;
-}
-
-/* ---------------------------------------------------------------------------
- * Track 2B — @xterm/xterm observe viewport (Issue #452 PR 2B, Umbrella #263)
- * R2: passive width modes, scoped sessions, compact notice strip.
- *
- * Geometry: the screen body is `relative`; the guarded snapshot group is
- * `absolute inset-0` and carries the panel's px/py padding, while the
- * observe layer mirrors that padding with explicit insets so the xterm
- * surface aligns with the snapshot content box. The layer is
- * pointer-transparent and paints no background: the snapshot stays visible
- * and uncovered through connecting/fallback. Only the live host paints the
- * terminal ground and accepts pointer/selection events. The host scrolls
- * horizontally in 1:1 / floor-fit overflow; width never resizes the PTY grid.
- * ------------------------------------------------------------------------- */
+/* @xterm/xterm observe viewport overlay */
 .agent-observe-layer {
   position: absolute;
   top: 12px;
@@ -386,79 +283,42 @@ kbd {
   background: var(--terminal);
   overflow-x: auto;
   overflow-y: auto;
-  /* Real xterm geometry is built pre-live but hidden so it can never paint
-     over the snapshot underlay. AgentObserveViewport's state funnel binds
-     data-xterm-live strictly to the controller ADT: "1" only while
-     kind==="live"; the base state (no attr yet / "0") is both invisible
-     and pointer-transparent. */
   visibility: hidden;
   pointer-events: none;
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
 }
-.agent-observe-host[data-xterm-live="1"] {
-  visibility: visible;
-  /* Only the confirmed live surface accepts pointer/selection events; the
-     observe layer itself stays pointer-transparent. */
-  pointer-events: auto;
-}
-/* R3 P1: the drop edge (reconnecting/connecting/fallback/idle) must remove
-   the opaque frozen xterm from BOTH paint and hit-testing immediately, so
-   the 2s-polled snapshot <pre> underneath stays visible, uncovered and
-   interactive through the whole recovery window. */
-.agent-observe-host[data-xterm-live="0"] {
-  visibility: hidden;
-  pointer-events: none;
-}
+.agent-observe-host[data-xterm-live="1"] { visibility: visible; pointer-events: auto; }
+.agent-observe-host[data-xterm-live="0"] { visibility: hidden; pointer-events: none; }
+.agent-observe-host .xterm { min-height: 100%; height: auto; }
+.agent-observe-host .xterm-viewport { background-color: transparent; }
 
-.agent-observe-host .xterm {
-  min-height: 100%;
-  height: auto;
-}
-
-/* Horizontal host scrollbar (1:1 fixed 12px grid / fit floor overflow). */
-.agent-observe-host::-webkit-scrollbar {
-  height: 10px;
-  width: 10px;
-}
-.agent-observe-host::-webkit-scrollbar-track {
-  background: transparent;
-}
-.agent-observe-host::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
-  border-radius: 8px;
-  border: 2px solid transparent;
-  background-clip: content-box;
-}
-.agent-observe-host::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.28);
-  background-clip: content-box;
-}
-
-/* xterm's scrollback proxy ships a hard-coded #000 background; paint it
-   transparent so the normalized theme background (#121416) is uniform. */
-.agent-observe-host .xterm-viewport {
-  background-color: transparent;
-}
-
-.agent-observe-host .xterm-viewport::-webkit-scrollbar {
-  width: 10px;
-}
-.agent-observe-host .xterm-viewport::-webkit-scrollbar-track {
-  background: transparent;
-}
+.agent-observe-host::-webkit-scrollbar { height: 10px; width: 10px; }
+.agent-observe-host .xterm-viewport::-webkit-scrollbar { width: 10px; }
+.agent-observe-host::-webkit-scrollbar-track,
+.agent-observe-host .xterm-viewport::-webkit-scrollbar-track { background: transparent; }
+.agent-observe-host::-webkit-scrollbar-thumb,
 .agent-observe-host .xterm-viewport::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.16);
   border-radius: 8px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
+.agent-observe-host::-webkit-scrollbar-thumb:hover,
 .agent-observe-host .xterm-viewport::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.28);
   background-clip: content-box;
 }
 
-/* Toolbar status badge (inside the dark terminal section header). */
+.agent-observe-badge,
+.agent-observe-notice,
+.agent-observe-notice-retry {
+  color: var(--terminal-foreground);
+  font-family: ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono",
+    Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
+  font-size: 11px;
+}
+
 .agent-observe-badge {
   display: inline-flex;
   align-items: center;
@@ -468,58 +328,43 @@ kbd {
   border-radius: 6px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: rgba(255, 255, 255, 0.04);
-  color: var(--terminal-foreground);
-  font-family: ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono",
-    Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
-  font-size: 11px;
   line-height: 1;
   white-space: nowrap;
   box-sizing: border-box;
 }
 
 @media (pointer: coarse) {
-  .agent-observe-badge {
-    height: 2rem;
-  }
+  .agent-observe-badge { height: 2rem; }
 }
 
-.agent-observe-dot {
+.agent-observe-dot,
+.agent-observe-notice-dot {
   flex: none;
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: var(--faint-foreground);
 }
-.agent-observe-dot[data-attach-dot="live"] {
+.agent-observe-dot[data-attach-dot="live"],
+.agent-observe-notice-dot[data-attach-dot="live"] {
   background: var(--success);
   box-shadow: 0 0 6px color-mix(in srgb, var(--success) 55%, transparent);
 }
-.agent-observe-dot[data-attach-dot="connecting"] {
+.agent-observe-dot[data-attach-dot="connecting"],
+.agent-observe-notice-dot[data-attach-dot="connecting"] {
   background: var(--warning);
   animation: agent-observe-blink 1s ease-in-out infinite;
 }
-.agent-observe-dot[data-attach-dot="reconnecting"] {
+.agent-observe-dot[data-attach-dot="reconnecting"],
+.agent-observe-notice-dot[data-attach-dot="reconnecting"] {
   background: var(--info);
   animation: agent-observe-blink 0.8s ease-in-out infinite;
 }
-.agent-observe-dot[data-attach-dot="fallback"] {
+.agent-observe-dot[data-attach-dot="fallback"],
+.agent-observe-notice-dot[data-attach-dot="fallback"] {
   background: var(--destructive);
 }
 
-@keyframes agent-observe-blink {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.25;
-  }
-}
-
-/* Compact inline notice strip (R2 P1-7) — the replacement for the deleted
-   opaque fallback overlay and floating phase pills. It lives in the section
-   flow above the screen body; the snapshot underlay stays visible and
-   scrollable beneath the transparent observe layer. */
 .agent-observe-notice {
   display: flex;
   flex: none;
@@ -529,10 +374,6 @@ kbd {
   padding: 5px 14px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   background: rgba(255, 255, 255, 0.03);
-  color: var(--terminal-foreground);
-  font-family: ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono",
-    Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
-  font-size: 11px;
   line-height: 1.5;
 }
 .agent-observe-notice-text {
@@ -544,28 +385,6 @@ kbd {
   margin-left: 6px;
   color: var(--faint-foreground);
 }
-.agent-observe-notice-dot {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--faint-foreground);
-}
-.agent-observe-notice-dot[data-attach-dot="live"] {
-  background: var(--success);
-  box-shadow: 0 0 6px color-mix(in srgb, var(--success) 55%, transparent);
-}
-.agent-observe-notice-dot[data-attach-dot="connecting"] {
-  background: var(--warning);
-  animation: agent-observe-blink 1s ease-in-out infinite;
-}
-.agent-observe-notice-dot[data-attach-dot="reconnecting"] {
-  background: var(--info);
-  animation: agent-observe-blink 0.8s ease-in-out infinite;
-}
-.agent-observe-notice-dot[data-attach-dot="fallback"] {
-  background: var(--destructive);
-}
 .agent-observe-notice-retry {
   flex: none;
   display: inline-flex;
@@ -575,19 +394,16 @@ kbd {
   border-radius: 6px;
   border: 1px solid rgba(255, 255, 255, 0.22);
   background: rgba(255, 255, 255, 0.08);
-  color: var(--terminal-foreground);
-  font-family: ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono",
-    Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
-  font-size: 11px;
   line-height: 1.6;
   cursor: pointer;
   transition: background-color 120ms ease;
 }
-.agent-observe-notice-retry:hover {
-  background: rgba(255, 255, 255, 0.16);
-}
+.agent-observe-notice-retry:hover { background: rgba(255, 255, 255, 0.16); }
 
 @media (prefers-reduced-motion: reduce) {
+  .animate-drawer-in,
+  .animate-fade-in,
+  .animate-live-edge,
   .agent-observe-dot[data-attach-dot="connecting"],
   .agent-observe-dot[data-attach-dot="reconnecting"],
   .agent-observe-notice-dot[data-attach-dot="connecting"],

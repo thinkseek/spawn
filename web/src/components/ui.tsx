@@ -1,6 +1,15 @@
-import { CircleAlert, Copy, RefreshCw, WifiOff, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  CircleAlert,
+  Copy,
+  RefreshCw,
+  WifiOff,
+  X,
+} from "lucide-react";
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 
+import type { SessionState } from "../api";
 import { copyText } from "../clipboard";
 import { absoluteTitle, relativeTime, sinceText } from "../format";
 import {
@@ -24,12 +33,17 @@ import { Skeleton } from "./ui/skeleton";
 
 export { sinceText, tr, type Locale };
 
-export function useLocale(): { locale: Locale; setLocale: (next: Locale) => void } {
+export function useLocale(): {
+  locale: Locale;
+  setLocale: (next: Locale) => void;
+  t: (zh: string, en: string) => string;
+} {
   const locale = useSyncExternalStore(subscribeLocale, getLocale, getLocale);
   useEffect(() => {
     syncDocumentLocale(locale);
   }, [locale]);
-  return { locale, setLocale };
+  const t = (zh: string, en: string) => (locale === "zh" ? zh : en);
+  return { locale, setLocale, t };
 }
 
 export function useNow(intervalMs = 1_000): number {
@@ -45,20 +59,15 @@ export function cx(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(" ");
 }
 
-export function Card({ className, children }: { className?: string; children: ReactNode }) {
+export function Card(p: { className?: string; children: ReactNode }) {
   return (
-    <section className={cx("min-w-0 rounded-card bg-surface shadow-card", className)}>
-      {children}
+    <section className={cx("min-w-0 rounded-card bg-surface shadow-card", p.className)}>
+      {p.children}
     </section>
   );
 }
 
-export function CardHeader({
-  icon,
-  title,
-  meta,
-  className,
-}: {
+export function CardHeader(p: {
   icon?: ReactNode;
   title: ReactNode;
   meta?: ReactNode;
@@ -68,28 +77,23 @@ export function CardHeader({
     <header
       className={cx(
         "flex min-h-10 shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-surface-border px-4 py-2.5",
-        className,
+        p.className,
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2">
-        {icon && <span className="flex shrink-0 text-faint-foreground">{icon}</span>}
-        <h2 className="min-w-0 break-words text-label font-semibold text-foreground">{title}</h2>
+        {p.icon && <span className="flex shrink-0 text-faint-foreground">{p.icon}</span>}
+        <h2 className="min-w-0 break-words text-label font-semibold text-foreground">{p.title}</h2>
       </div>
-      {meta && (
+      {p.meta && (
         <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 text-caption text-muted-foreground">
-          {meta}
+          {p.meta}
         </div>
       )}
     </header>
   );
 }
 
-export function PageHeader({
-  title,
-  repeatsNav = false,
-  leading,
-  children,
-}: {
+export function PageHeader(p: {
   title: ReactNode;
   repeatsNav?: boolean;
   leading?: ReactNode;
@@ -97,17 +101,12 @@ export function PageHeader({
 }) {
   return (
     <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b border-surface-border bg-page-canvas px-4 py-2 sm:px-5">
-      <div className={cx("min-w-0 items-center gap-2.5", repeatsNav ? "hidden md:flex" : "flex")}>
-        {title}
+      <div className={cx("min-w-0 items-center gap-2.5", p.repeatsNav ? "hidden md:flex" : "flex")}>
+        {p.title}
       </div>
-      {leading}
-      <div
-        className={cx(
-          "flex min-w-0 flex-wrap items-center gap-2",
-          leading ? "md:ml-auto" : "ml-auto",
-        )}
-      >
-        {children}
+      {p.leading}
+      <div className={cx("flex min-w-0 flex-wrap items-center gap-2", p.leading ? "md:ml-auto" : "ml-auto")}>
+        {p.children}
       </div>
     </header>
   );
@@ -116,15 +115,18 @@ export function PageHeader({
 const STATUS_BADGE =
   "inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-caption font-medium ring-1 ring-inset";
 
-export function LiveStatus({
-  error,
-  label,
-  freshness = "fresh",
-}: {
+const STATUS_RING: Record<"ok" | "warn" | "fail", string> = {
+  ok: "bg-ok-tint text-success ring-success/25",
+  warn: "bg-wait-tint text-warning ring-warning/25",
+  fail: "bg-fail-tint text-destructive ring-destructive/25",
+};
+
+export function LiveStatus(p: {
   error: string | null;
   label: ReactNode;
   freshness?: "fresh" | "aging" | "frozen";
 }) {
+  const { error, label, freshness = "fresh" } = p;
   const { locale } = useLocale();
   const { sseState } = useLinkHealth();
   if (error) {
@@ -132,21 +134,14 @@ export function LiveStatus({
     const failure = pollFailure(error, sseState);
     if (failure === "read") {
       return (
-        <span
-          role="status"
-          title={safeError}
-          className={cx(STATUS_BADGE, "bg-wait-tint text-warning ring-warning/25")}
-        >
+        <span role="status" title={safeError} className={cx(STATUS_BADGE, STATUS_RING.warn)}>
           <CircleAlert size={12} aria-hidden="true" />
           {tr(locale, `读取失败（${safeError}）`, `Read failed (${safeError})`)}
         </span>
       );
     }
     return (
-      <span
-        title={safeError}
-        className={cx(STATUS_BADGE, "bg-fail-tint text-destructive ring-destructive/25")}
-      >
+      <span title={safeError} className={cx(STATUS_BADGE, STATUS_RING.fail)}>
         <WifiOff size={12} />
         {failure === "auth"
           ? tr(locale, "需要令牌", "Token needed")
@@ -167,19 +162,11 @@ export function LiveStatus({
               )
             : tr(locale, "快照超过 3 分钟未刷新", "Snapshot has not refreshed in over 3 minutes")
         }
-        className={cx(
-          STATUS_BADGE,
-          frozen
-            ? "bg-fail-tint text-destructive ring-destructive/25"
-            : "bg-wait-tint text-warning ring-warning/25",
-        )}
+        className={cx(STATUS_BADGE, frozen ? STATUS_RING.fail : STATUS_RING.warn)}
       >
         <span
           aria-hidden="true"
-          className={cx(
-            "inline-flex size-2 rounded-full",
-            frozen ? "bg-destructive" : "bg-warning",
-          )}
+          className={cx("inline-flex size-2 rounded-full", frozen ? "bg-destructive" : "bg-warning")}
         />
         <span className="tnum">{label}</span>
       </span>
@@ -200,13 +187,8 @@ export function useLinkHealth(): LinkHealthSnapshot {
   return useSyncExternalStore(subscribeLinkHealth, getLinkHealth, getLinkHealth);
 }
 
-export function LinkHealthBadge({
-  compact = false,
-  className,
-}: {
-  compact?: boolean;
-  className?: string;
-}) {
+export function LinkHealthBadge(p: { compact?: boolean; className?: string }) {
+  const { compact = false, className } = p;
   const { locale } = useLocale();
   const health = useLinkHealth();
   const tone = deriveLinkTone(health);
@@ -219,42 +201,27 @@ export function LinkHealthBadge({
       `实时通道：${health.sseState}${safeSseError ? ` (${safeSseError})` : ""}`,
       `Live SSE: ${health.sseState}${safeSseError ? ` (${safeSseError})` : ""}`,
     ),
-  ];
-  if (health.lastRttMs !== null || health.avgRttMs !== null) {
-    tooltipLines.push(
+    (health.lastRttMs !== null || health.avgRttMs !== null) &&
       tr(
         locale,
         `接口耗时：最近 ${health.lastRttMs ?? "—"}ms / 平均 ${health.avgRttMs ?? "—"}ms`,
         `API RTT: last ${health.lastRttMs ?? "—"}ms / avg ${health.avgRttMs ?? "—"}ms`,
       ),
-    );
-  }
-  if (health.inFlight > 0)
-    tooltipLines.push(
+    health.inFlight > 0 &&
       tr(locale, `并发请求中：${health.inFlight}`, `In-flight requests: ${health.inFlight}`),
-    );
-  if (safeLastError)
-    tooltipLines.push(tr(locale, `最近错误：${safeLastError}`, `Last error: ${safeLastError}`));
+    safeLastError && tr(locale, `最近错误：${safeLastError}`, `Last error: ${safeLastError}`),
+  ].filter(Boolean);
 
-  const toneClass =
-    tone === "offline"
-      ? "bg-fail-tint text-destructive ring-destructive/25"
-      : tone === "reconnecting" || tone === "slow"
-        ? "bg-wait-tint text-warning ring-warning/25"
-        : "bg-ok-tint text-success ring-success/25";
+  const ringKey = tone === "offline" ? "fail" : tone === "live" ? "ok" : "warn";
   const dotClass =
-    tone === "offline"
-      ? "bg-destructive"
-      : tone === "reconnecting" || tone === "slow"
-        ? "bg-warning"
-        : "bg-success";
+    ringKey === "fail" ? "bg-destructive" : ringKey === "warn" ? "bg-warning" : "bg-success";
 
   return (
     <span
       data-testid="link-health-badge"
       data-link-tone={tone}
       title={tooltipLines.join("\n")}
-      className={cx("tnum shrink-0", STATUS_BADGE, toneClass, className)}
+      className={cx("tnum shrink-0", STATUS_BADGE, STATUS_RING[ringKey], className)}
     >
       {tone === "offline" ? (
         <WifiOff size={12} aria-hidden="true" />
@@ -274,28 +241,27 @@ export function LinkHealthBadge({
   );
 }
 
-export function Button({
-  children,
-  onClick,
-  title,
-  className,
-}: {
-  children: ReactNode;
-  onClick: () => void;
-  title?: string;
-  className?: string;
-}) {
+export function Button(
+  p: {
+    children: ReactNode;
+    onClick: () => void;
+    title?: string;
+    className?: string;
+  } & Record<`data-${string}`, string | undefined>,
+) {
+  const { children, onClick, title, className, ...rest } = p;
   return (
     <button
       type="button"
       onClick={onClick}
       title={title}
+      {...rest}
       className={cx(
-        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 " +
-          "text-caption font-medium text-muted-foreground shadow-hairline " +
-          "transition-[color,box-shadow,background-color] hover:bg-surface-hover " +
-          "hover:text-foreground hover:shadow-raised focus-visible:outline-2 " +
-          "focus-visible:outline-offset-1 focus-visible:outline-ring",
+        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5",
+        "text-caption font-medium text-muted-foreground shadow-hairline",
+        "transition-[color,box-shadow,background-color] hover:bg-surface-hover",
+        "hover:text-foreground hover:shadow-raised focus-visible:outline-2",
+        "focus-visible:outline-offset-1 focus-visible:outline-ring",
         className,
       )}
     >
@@ -304,27 +270,17 @@ export function Button({
   );
 }
 
-export function EmptyState({
-  icon,
-  title,
-  hint,
-  className,
-}: {
+export function EmptyState(p: {
   icon?: ReactNode;
   title: string;
   hint?: ReactNode;
   className?: string;
 }) {
   return (
-    <div
-      className={cx(
-        "flex flex-col items-center justify-center gap-1.5 px-6 py-8 text-center",
-        className,
-      )}
-    >
-      {icon && <span className="mb-1 text-faint-foreground">{icon}</span>}
-      <p className="text-label font-medium text-muted-foreground">{title}</p>
-      {hint && <p className="max-w-sm text-caption text-faint-foreground">{hint}</p>}
+    <div className={cx("flex flex-col items-center justify-center gap-1.5 px-6 py-8 text-center", p.className)}>
+      {p.icon && <span className="mb-1 text-faint-foreground">{p.icon}</span>}
+      <p className="text-label font-medium text-muted-foreground">{p.title}</p>
+      {p.hint && <p className="max-w-sm text-caption text-faint-foreground">{p.hint}</p>}
     </div>
   );
 }
@@ -332,13 +288,7 @@ export function EmptyState({
 export const DRAWER_ROW = "flex min-h-8 items-center pointer-coarse:min-h-11";
 let drawerFramesShowing = 0;
 
-export function Drawer({
-  onClose,
-  header,
-  actions,
-  children,
-  width = "max-w-4xl",
-}: {
+export function Drawer(p: {
   onClose: () => void;
   header: ReactNode;
   actions?: ReactNode;
@@ -348,17 +298,17 @@ export function Drawer({
   const [slideIn] = useState(() => drawerFramesShowing === 0);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") p.onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [p.onClose]);
 
   return (
     <div className="fixed inset-0 z-40 flex justify-end">
       <div
         aria-hidden="true"
-        onClick={onClose}
+        onClick={p.onClose}
         className="animate-fade-in absolute inset-0 bg-black/55 backdrop-blur-[2px]"
       />
       <aside
@@ -367,21 +317,21 @@ export function Drawer({
         className={cx(
           slideIn && "animate-drawer-in",
           "relative flex h-full w-full flex-col border-l border-border-strong bg-page-canvas shadow-[var(--floating-shadow)]",
-          width,
+          p.width ?? "max-w-4xl",
         )}
       >
         <header className="flex min-h-14 shrink-0 items-start gap-2.5 border-b border-surface-border px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:gap-3 sm:px-5">
           <div className={cx(DRAWER_ROW, "min-w-0 flex-1 gap-2 overflow-hidden sm:gap-2.5")}>
-            {header}
+            {p.header}
           </div>
           <div className={cx(DRAWER_ROW, "shrink-0 gap-2")}>
-            {actions}
+            {p.actions}
             <kbd className="hidden shrink-0 rounded border border-surface-border px-1.5 py-0.5 font-mono text-micro text-faint-foreground lg:inline pointer-coarse:hidden">
               esc
             </kbd>
             <button
               type="button"
-              onClick={onClose}
+              onClick={p.onClose}
               aria-label="Close"
               className={cx(
                 "grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
@@ -392,21 +342,13 @@ export function Drawer({
             </button>
           </div>
         </header>
-        {children}
+        {p.children}
       </aside>
     </div>
   );
 }
 
-export function DrawerFrame({
-  title,
-  width,
-  onClose,
-}: {
-  title: ReactNode;
-  width?: string;
-  onClose: () => void;
-}) {
+export function DrawerFrame(p: { title: ReactNode; width?: string; onClose: () => void }) {
   useEffect(() => {
     drawerFramesShowing += 1;
     return () => {
@@ -415,9 +357,9 @@ export function DrawerFrame({
   }, []);
   return (
     <Drawer
-      onClose={onClose}
-      width={width}
-      header={<h2 className="truncate text-body font-semibold text-foreground">{title}</h2>}
+      onClose={p.onClose}
+      width={p.width}
+      header={<h2 className="truncate text-body font-semibold text-foreground">{p.title}</h2>}
     >
       <div aria-busy="true" className="min-h-0 flex-1 space-y-4 overflow-hidden p-4 sm:p-5">
         <Skeleton height={88} radius={12} />
@@ -459,24 +401,20 @@ export const FOCUS_RING =
 export const FOCUS_RING_INSET =
   "focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring";
 
-export function Ago({
-  ms,
-  className,
-  format,
-}: {
+export function Ago(p: {
   ms: number | null | undefined;
   className?: string;
   format?: (ms: number | null | undefined) => string;
 }) {
   const { locale } = useLocale();
-  const valid = ms != null && Number.isFinite(ms) && ms > 0;
+  const valid = p.ms != null && Number.isFinite(p.ms) && p.ms > 0;
   return (
     <time
-      dateTime={valid ? new Date(ms).toISOString() : undefined}
-      title={absoluteTitle(ms, locale)}
-      className={cx("tnum whitespace-nowrap", className)}
+      dateTime={valid ? new Date(p.ms as number).toISOString() : undefined}
+      title={absoluteTitle(p.ms, locale)}
+      className={cx("tnum whitespace-nowrap", p.className)}
     >
-      {format ? format(ms) : relativeTime(ms, locale)}
+      {p.format ? p.format(p.ms) : relativeTime(p.ms, locale)}
     </time>
   );
 }
@@ -535,12 +473,7 @@ export function AdtContractCard({
   );
 }
 
-export function CopyTextButton({
-  locale,
-  text,
-  label,
-  dataAttr,
-}: {
+export function CopyTextButton(p: {
   locale: Locale;
   text: string;
   label?: string;
@@ -550,8 +483,8 @@ export function CopyTextButton({
   return (
     <button
       type="button"
-      {...(dataAttr ? { [dataAttr]: "" } : {})}
-      onClick={() => void copyText(text).then((ok) => setCopied(ok ? "ok" : "fail"))}
+      {...(p.dataAttr ? { [p.dataAttr]: "" } : {})}
+      onClick={() => void copyText(p.text).then((ok) => setCopied(ok ? "ok" : "fail"))}
       className={cx(
         "inline-flex shrink-0 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 py-0.5 text-micro font-medium text-foreground hover:bg-surface-hover",
         FOCUS_RING,
@@ -559,10 +492,10 @@ export function CopyTextButton({
     >
       <Copy size={11} aria-hidden="true" />
       {copied === "ok"
-        ? tr(locale, "已复制", "Copied")
+        ? tr(p.locale, "已复制", "Copied")
         : copied === "fail"
-          ? tr(locale, "复制失败", "Copy failed")
-          : (label ?? tr(locale, "复制原文", "Copy"))}
+          ? tr(p.locale, "复制失败", "Copy failed")
+          : (p.label ?? tr(p.locale, "复制原文", "Copy"))}
     </button>
   );
 }
@@ -576,4 +509,359 @@ export function blockedDeliveryLabel(
   if (kind === "target_changed" || kind === "blocked_target")
     return tr(locale, "目标已变，已阻止发送", "Target changed — blocked");
   return tr(locale, "未送达，可找回原文", "Not sent — recover text");
+}
+
+export type Tone = "ok" | "info" | "warn" | "fail" | "idle";
+
+export const TONE_CHIP: Record<Tone, string> = {
+  ok: "bg-ok-tint text-success",
+  info: "bg-info-tint text-info",
+  warn: "bg-wait-tint text-warning",
+  fail: "bg-fail-tint text-destructive",
+  idle: "bg-muted text-muted-foreground",
+};
+
+export const TONE_DOT: Record<Tone, string> = {
+  ok: "bg-ok-mark",
+  info: "bg-info",
+  warn: "bg-wait-mark",
+  fail: "bg-fail-mark",
+  idle: "bg-idle-mark",
+};
+
+const TONE_BANNER: Record<Tone, string> = {
+  ok: "border-success/30 bg-ok-tint text-success",
+  info: "border-info/30 bg-info-tint text-info",
+  warn: "border-warning/30 bg-wait-tint text-warning",
+  fail: "border-destructive/30 bg-fail-tint text-destructive",
+  idle: "border-surface-border bg-inset text-muted-foreground",
+};
+
+export const BTN_SUBTLE = cx(
+  "inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-surface px-2.5",
+  "text-caption font-medium text-muted-foreground shadow-hairline transition-colors",
+  "hover:bg-surface-hover hover:text-foreground",
+);
+export const BTN_PRIMARY = cx(
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control bg-primary px-3",
+  "text-caption font-semibold text-primary-foreground shadow-btn transition-opacity",
+  "hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45",
+);
+export const BTN_ICON = cx(
+  "grid size-7 shrink-0 place-items-center rounded-control text-muted-foreground",
+  "transition-colors hover:bg-surface-hover hover:text-foreground",
+);
+export const BTN_DANGER = cx(
+  "inline-flex shrink-0 items-center gap-1 rounded-control bg-fail-tint px-2.5",
+  "text-caption font-medium text-destructive transition-opacity hover:opacity-90",
+  "disabled:opacity-50",
+);
+export const FIELD_INPUT = cx(
+  "min-w-0 rounded-control bg-surface px-2.5 text-label text-foreground",
+  "shadow-inset-field ring-1 ring-inset ring-line placeholder:text-faint-foreground",
+  "focus:ring-ring focus:outline-none",
+);
+export const LINK_MUTED = "rounded-chip text-faint-foreground hover:text-foreground hover:underline";
+export const CAPS_LABEL =
+  "text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground";
+export const INSET_BOX = "rounded-control border border-surface-border bg-page-canvas px-2.5 py-1.5";
+export const CHIP_MUTED =
+  "inline-flex items-center gap-1 rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground";
+export const TH_CLS =
+  "px-3 py-2 text-left text-micro font-medium uppercase tracking-[0.06em] text-faint-foreground";
+export const TD_CLS = "px-3 py-2 text-caption text-foreground";
+
+export const CloseBtn = (p: {
+  onClick: () => void;
+  label: string;
+  title?: string;
+  size?: number;
+  className?: string;
+}) => (
+  <button
+    type="button"
+    onClick={p.onClick}
+    aria-label={p.label}
+    title={p.title ?? p.label}
+    className={cx(BTN_ICON, FOCUS_RING, p.className)}
+  >
+    <X size={p.size ?? 15} />
+  </button>
+);
+
+export const ToneChip = (p: { tone: Tone; children: ReactNode; title?: string; className?: string }) => (
+  <span
+    title={p.title}
+    className={cx(
+      "inline-flex items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium",
+      TONE_CHIP[p.tone],
+      p.className,
+    )}
+  >
+    {p.children}
+  </span>
+);
+
+export const NoticeBanner = (p: {
+  tone?: Tone;
+  icon?: ReactNode;
+  children: ReactNode;
+  className?: string;
+  role?: "alert" | "status" | "note";
+}) => (
+  <div
+    role={p.role}
+    className={cx(
+      "flex items-start gap-2 rounded-control border px-3 py-2 text-caption",
+      TONE_BANNER[p.tone ?? "fail"],
+      p.className,
+    )}
+  >
+    {p.icon && <span className="mt-0.5 shrink-0">{p.icon}</span>}
+    <div className="min-w-0 flex-1">{p.children}</div>
+  </div>
+);
+
+export const PageShell = (p: {
+  title: ReactNode;
+  repeatsNav?: boolean;
+  leading?: ReactNode;
+  actions?: ReactNode;
+  children: ReactNode;
+  bodyClassName?: string;
+}) => (
+  <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
+    <PageHeader title={p.title} repeatsNav={p.repeatsNav ?? true} leading={p.leading}>
+      {p.actions}
+    </PageHeader>
+    <div className={cx("min-h-0 flex-1 overflow-y-auto", p.bodyClassName)}>{p.children}</div>
+  </main>
+);
+
+export const Field = (p: { label: string; value: ReactNode; mono?: boolean; className?: string }) => (
+  <div className={cx("min-w-0", p.className)}>
+    <dt className="text-micro font-medium text-faint-foreground">{p.label}</dt>
+    <dd className={cx("mt-0.5 break-words text-caption text-foreground", p.mono && "font-mono text-micro")}>
+      {p.value}
+    </dd>
+  </div>
+);
+
+export const FoldSection = (p: {
+  title: ReactNode;
+  count?: number;
+  icon?: ReactNode;
+  trailing?: ReactNode;
+  defaultOpen?: boolean;
+  boxed?: boolean;
+  onToggle?: (open: boolean) => void;
+  children: ReactNode;
+  className?: string;
+}) => (
+  <details
+    open={p.defaultOpen}
+    onToggle={p.onToggle ? (e) => p.onToggle?.(e.currentTarget.open) : undefined}
+    className={cx("group min-w-0", p.className)}
+  >
+    <summary
+      className={cx(
+        "flex cursor-pointer list-none items-center gap-1.5 select-none [&::-webkit-details-marker]:hidden",
+        p.boxed ? cx(CAPS_LABEL, "gap-1 hover:text-muted-foreground") : "text-micro font-medium text-muted-foreground hover:text-foreground",
+        FOCUS_RING,
+      )}
+    >
+      <ChevronRight size={12} className="shrink-0 transition-transform group-open:rotate-90" />
+      {p.icon}
+      <span className="min-w-0 truncate">{p.title}</span>
+      {p.count !== undefined && <span className="tnum text-faint-foreground">({p.count})</span>}
+      {p.trailing && <span className="ml-auto">{p.trailing}</span>}
+    </summary>
+    <div className={p.boxed ? "mt-1.5 rounded-md border border-surface-border bg-page-canvas/60 px-3 py-2" : "mt-2"}>
+      {p.children}
+    </div>
+  </details>
+);
+
+export const ShowMoreButton = (p: {
+  locale: Locale;
+  expanded: boolean;
+  total: number;
+  hidden: number;
+  onToggle: () => void;
+  className?: string;
+}) => (
+  <button
+    type="button"
+    aria-expanded={p.expanded}
+    onClick={p.onToggle}
+    className={cx(
+      "inline-flex items-center gap-1 text-caption font-medium text-muted-foreground",
+      "transition-colors hover:text-foreground",
+      FOCUS_RING,
+      p.className,
+    )}
+  >
+    {p.expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+    {p.expanded
+      ? tr(p.locale, "收起", "Show fewer")
+      : tr(p.locale, `显示全部 ${p.total} 条（另有 ${p.hidden} 条）`, `Show all ${p.total} (${p.hidden} more)`)}
+  </button>
+);
+
+export const StatTile = (p: {
+  icon?: ReactNode;
+  label: ReactNode;
+  value: ReactNode;
+  unit?: ReactNode;
+  sub?: ReactNode;
+  className?: string;
+}) => (
+  <Card className={cx("flex min-w-0 flex-col gap-1.5 px-4 py-3", p.className)}>
+    <div className="flex min-w-0 items-center gap-1.5 text-micro font-medium uppercase tracking-[0.06em] text-faint-foreground">
+      {p.icon && <span className="shrink-0">{p.icon}</span>}
+      <span className="truncate">{p.label}</span>
+    </div>
+    <div className="flex min-w-0 items-baseline gap-1.5">
+      <span className="tnum truncate text-[1.4rem] font-semibold leading-tight text-foreground">
+        {p.value}
+      </span>
+      {p.unit && <span className="tnum shrink-0 text-caption text-muted-foreground">{p.unit}</span>}
+    </div>
+    {p.sub && <div className="flex min-w-0 flex-col gap-1 text-caption text-muted-foreground">{p.sub}</div>}
+  </Card>
+);
+
+export function FilterChips<T extends string | number | null>(p: {
+  label: string;
+  value: T;
+  onChange: (next: T) => void;
+  options: ReadonlyArray<{ id: T; label: ReactNode; title?: string }>;
+  itemClassName?: string;
+}) {
+  return (
+    <div role="radiogroup" aria-label={p.label} className="flex min-w-0 flex-wrap items-center gap-1.5">
+      {p.options.map((o) => (
+        <button
+          key={String(o.id)}
+          type="button"
+          role="radio"
+          aria-checked={p.value === o.id}
+          title={o.title}
+          onClick={() => p.onChange(o.id)}
+          className={cx(chip(p.value === o.id), p.itemClassName, FOCUS_RING)}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export const SelectFilter = (p: {
+  label: string;
+  ariaLabel?: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: ReadonlyArray<{ value: string; label: string }>;
+  className?: string;
+}) => (
+  <label className={cx("flex items-center gap-1.5 text-caption text-muted-foreground", p.className)}>
+    <span>{p.label}</span>
+    <select
+      aria-label={p.ariaLabel ?? p.label}
+      value={p.value}
+      onChange={(e) => p.onChange(e.target.value)}
+      className={cx(
+        "rounded border border-surface-border bg-surface px-2 py-1 text-caption text-foreground",
+        FOCUS_RING,
+      )}
+    >
+      {p.options.map((opt) => (
+        <option key={opt.value} value={opt.value}>
+          {opt.label}
+        </option>
+      ))}
+    </select>
+  </label>
+);
+
+export const JumpToLatestButton = (p: { onClick: () => void; icon?: ReactNode; label: string }) => (
+  <button
+    type="button"
+    onClick={p.onClick}
+    className={cx(
+      "absolute bottom-4 left-1/2 inline-flex h-7 -translate-x-1/2 items-center gap-1.5",
+      "rounded-md border border-border-strong bg-surface-raised px-2.5 text-caption",
+      "font-medium text-foreground shadow-[var(--floating-shadow)] hover:bg-surface-selected",
+    )}
+  >
+    {p.icon}
+    {p.label}
+  </button>
+);
+
+export const ProgressBar = (p: {
+  pct: number | null;
+  fillClass: string;
+  trackClass?: string;
+  peak?: number | null;
+}) => (
+  <div
+    className={cx("relative w-full overflow-hidden rounded-full", p.trackClass ?? "h-1 bg-surface")}
+    aria-hidden="true"
+  >
+    <div
+      className={cx("h-full rounded-full transition-[width] duration-300", p.fillClass)}
+      style={{ width: `${Math.max(0, Math.min(100, p.pct ?? 0))}%` }}
+    />
+    {p.peak != null && (
+      <div
+        className="absolute inset-y-0 w-0.5 rounded-full bg-foreground/45"
+        style={{ left: `calc(${Math.max(0, Math.min(100, p.peak))}% - 1px)` }}
+      />
+    )}
+  </div>
+);
+
+const STATE_TONE: Record<
+  SessionState,
+  { dot: string; badge: string; pulse?: boolean; zh: string; en: string }
+> = {
+  working: { dot: "bg-success", badge: STATUS_RING.ok, pulse: true, zh: "运行中", en: "Working" },
+  waiting: { dot: "bg-info", badge: "bg-info-tint text-info ring-info/25", zh: "等待中", en: "Waiting" },
+  blocked: { dot: "bg-warning", badge: STATUS_RING.warn, zh: "受阻", en: "Blocked" },
+  completed: { dot: "bg-muted-foreground", badge: "bg-muted text-muted-foreground ring-surface-border", zh: "已完成", en: "Completed" },
+  unknown: { dot: "bg-faint-foreground", badge: "bg-muted text-faint-foreground ring-surface-border", zh: "未知", en: "Unknown" },
+};
+
+export function StateDot(p: { state: SessionState; size?: "sm" | "md"; pulse?: boolean }) {
+  const tone = STATE_TONE[p.state];
+  return (
+    <span
+      aria-hidden="true"
+      className={cx(
+        "inline-block shrink-0 rounded-full",
+        p.size === "sm" ? "size-1.5" : "size-2",
+        tone.dot,
+        (p.pulse ?? tone.pulse) && "animate-spawn-pulse",
+      )}
+    />
+  );
+}
+
+export function StateBadge(p: { state: SessionState; size?: "sm" | "md"; pulse?: boolean }) {
+  const { locale } = useLocale();
+  const tone = STATE_TONE[p.state];
+  return (
+    <span
+      className={cx(
+        "inline-flex shrink-0 items-center rounded-md font-medium ring-1 ring-inset",
+        p.size === "md" ? "h-7 gap-2 px-2.5 text-label" : "h-5 gap-1.5 px-1.5 text-caption",
+        tone.badge,
+      )}
+    >
+      <StateDot state={p.state} size={p.size === "md" ? "md" : "sm"} pulse={p.pulse} />
+      {tr(locale, tone.zh, tone.en)}
+    </span>
+  );
 }

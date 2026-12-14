@@ -1,7 +1,4 @@
-// Pure read model & display helpers for task automatic recovery, failover
-// audit trail, handler ownership, and upstream double-charge reconciliation
-// (issue #735). Zero DOM imports so `node --test` runs it directly.
-
+// Read model & display helpers for task recovery, failover audit trail, and billing reconciliation (#735).
 import type { Locale } from "./i18n.ts";
 import { tr } from "./i18n.ts";
 import { clockTime } from "./format.ts";
@@ -94,47 +91,41 @@ export interface TaskRecoveryView {
 
 function normalizeHumanReason(raw: unknown): HumanDecisionReason {
   if (!isRecord(raw)) return { kind: "retries_exhausted" };
-  switch (raw.kind) {
-    case "reauth_required":
-      return { kind: "reauth_required", pool_id: readOptionalText(raw.pool_id) ?? "unknown" };
-    case "verify_side_effect":
-      return { kind: "verify_side_effect" };
-    case "reconcile_billing":
-      return { kind: "reconcile_billing" };
-    case "human_takeover":
-      return { kind: "human_takeover" };
-    default:
-      return { kind: "retries_exhausted" };
-  }
+  if (raw.kind === "reauth_required")
+    return { kind: "reauth_required", pool_id: readOptionalText(raw.pool_id) ?? "unknown" };
+  if (
+    raw.kind === "verify_side_effect" ||
+    raw.kind === "reconcile_billing" ||
+    raw.kind === "human_takeover"
+  )
+    return { kind: raw.kind };
+  return { kind: "retries_exhausted" };
 }
 
 export function normalizeHandlerKind(raw: unknown): HandlerKind | null {
   if (!isRecord(raw)) return null;
-  switch (raw.kind) {
-    case "worker":
-      return {
-        kind: "worker",
-        node: readOptionalText(raw.node),
-        engine: readOptionalText(raw.engine),
-        model: readOptionalText(raw.model),
-      };
-    case "auto_retry": {
-      const next = readOptionalNumber(raw.next_retry_at_ms);
-      if (next === null) return null;
-      return {
-        kind: "auto_retry",
-        next_retry_at_ms: next,
-        attempt: readOptionalNumber(raw.attempt) ?? 1,
-        max_attempts: readOptionalNumber(raw.max_attempts) ?? 3,
-      };
-    }
-    case "supervisor":
-      return { kind: "supervisor" };
-    case "human":
-      return { kind: "human", reason: normalizeHumanReason(raw.reason) };
-    default:
-      return null;
+  if (raw.kind === "worker") {
+    return {
+      kind: "worker",
+      node: readOptionalText(raw.node),
+      engine: readOptionalText(raw.engine),
+      model: readOptionalText(raw.model),
+    };
   }
+  if (raw.kind === "auto_retry") {
+    const next = readOptionalNumber(raw.next_retry_at_ms);
+    return next === null
+      ? null
+      : {
+          kind: "auto_retry",
+          next_retry_at_ms: next,
+          attempt: readOptionalNumber(raw.attempt) ?? 1,
+          max_attempts: readOptionalNumber(raw.max_attempts) ?? 3,
+        };
+  }
+  if (raw.kind === "supervisor") return { kind: "supervisor" };
+  if (raw.kind === "human") return { kind: "human", reason: normalizeHumanReason(raw.reason) };
+  return null;
 }
 
 export function normalizeTaskRecovery(raw: unknown): TaskRecoveryView | null {
@@ -163,110 +154,82 @@ export function normalizeTaskRecovery(raw: unknown): TaskRecoveryView | null {
   };
 }
 
+const HUMAN_REASON_DISPLAY: Record<
+  Exclude<HumanDecisionReason["kind"], "reauth_required">,
+  readonly [zh: string, en: string, tone: "wait" | "fail"]
+> = {
+  retries_exhausted: ["需你处理 · 自动重试已达上限", "Needs you · retries exhausted", "fail"],
+  verify_side_effect: ["需你核对 · 副作用状态不明", "Needs verification · unknown side effects", "fail"],
+  reconcile_billing: ["需核对账单 · 存在多笔扣费", "Billing check · multiple charges", "wait"],
+  human_takeover: ["已人工接管（自动重派已停止）", "Human takeover (auto-retry stopped)", "wait"],
+};
+
 export function handlerDisplay(
   handler: HandlerKind,
   locale: Locale,
   now: number,
 ): { label: string; tone: "ok" | "info" | "wait" | "fail" } {
-  switch (handler.kind) {
-    case "worker": {
-      const who = [handler.node, handler.engine, handler.model].filter(Boolean).join(" · ");
-      return {
-        label: who
-          ? tr(locale, `执行者 · ${who}`, `Worker · ${who}`)
-          : tr(locale, "执行者处理中", "Worker running"),
-        tone: "info",
-      };
-    }
-    case "auto_retry": {
-      const dueIn = Math.max(0, Math.round((handler.next_retry_at_ms - now) / 1000));
-      const at = clockTime(handler.next_retry_at_ms);
-      const retryMeta = `${handler.attempt}/${handler.max_attempts}`;
-      return {
-        label: tr(
-          locale,
-          `自动续办 (${retryMeta}) · ${at} 重试 (${dueIn}s)`,
-          `Auto-retry (${retryMeta}) · next ${at} (${dueIn}s)`,
-        ),
-        tone: "info",
-      };
-    }
-    case "supervisor":
-      return {
-        label: tr(locale, "主管跟进中", "Supervisor handling"),
-        tone: "info",
-      };
-    case "human":
-      switch (handler.reason.kind) {
-        case "retries_exhausted":
-          return {
-            label: tr(locale, "需你处理 · 自动重试已达上限", "Needs you · retries exhausted"),
-            tone: "fail",
-          };
-        case "reauth_required":
-          return {
-            label: tr(
-              locale,
-              `需重新认证 · ${handler.reason.pool_id}`,
-              `Re-auth required · ${handler.reason.pool_id}`,
-            ),
-            tone: "fail",
-          };
-        case "verify_side_effect":
-          return {
-            label: tr(locale, "需你核对 · 副作用状态不明", "Needs verification · unknown side effects"),
-            tone: "fail",
-          };
-        case "reconcile_billing":
-          return {
-            label: tr(locale, "需核对账单 · 存在多笔扣费", "Billing check · multiple charges"),
-            tone: "wait",
-          };
-        case "human_takeover":
-          return {
-            label: tr(locale, "已人工接管（自动重派已停止）", "Human takeover (auto-retry stopped)"),
-            tone: "wait",
-          };
-      }
+  if (handler.kind === "worker") {
+    const who = [handler.node, handler.engine, handler.model].filter(Boolean).join(" · ");
+    return {
+      label: who
+        ? tr(locale, `执行者 · ${who}`, `Worker · ${who}`)
+        : tr(locale, "执行者处理中", "Worker running"),
+      tone: "info",
+    };
   }
+  if (handler.kind === "auto_retry") {
+    const dueIn = Math.max(0, Math.round((handler.next_retry_at_ms - now) / 1000));
+    const at = clockTime(handler.next_retry_at_ms);
+    const meta = `${handler.attempt}/${handler.max_attempts}`;
+    return {
+      label: tr(
+        locale,
+        `自动续办 (${meta}) · ${at} 重试 (${dueIn}s)`,
+        `Auto-retry (${meta}) · next ${at} (${dueIn}s)`,
+      ),
+      tone: "info",
+    };
+  }
+  if (handler.kind === "supervisor")
+    return { label: tr(locale, "主管跟进中", "Supervisor handling"), tone: "info" };
+  if (handler.reason.kind === "reauth_required") {
+    return {
+      label: tr(
+        locale,
+        `需重新认证 · ${handler.reason.pool_id}`,
+        `Re-auth required · ${handler.reason.pool_id}`,
+      ),
+      tone: "fail",
+    };
+  }
+  const [zh, en, tone] = HUMAN_REASON_DISPLAY[handler.reason.kind];
+  return { label: tr(locale, zh, en), tone };
 }
 
-export function recoveryToneClass(tone: "ok" | "info" | "wait" | "fail"): string {
-  switch (tone) {
-    case "ok":
-      return "bg-ok-tint text-success ring-success/25";
-    case "fail":
-      return "bg-fail-tint text-destructive ring-destructive/25";
-    case "wait":
-      return "bg-wait-tint text-warning ring-warning/25";
-    case "info":
-      return "bg-info-tint text-info ring-info/25";
-  }
-}
+const RECOVERY_TONE_CLASS = {
+  ok: "bg-ok-tint text-success ring-success/25",
+  fail: "bg-fail-tint text-destructive ring-destructive/25",
+  wait: "bg-wait-tint text-warning ring-warning/25",
+  info: "bg-info-tint text-info ring-info/25",
+} as const;
 
-export function attemptOutcomeLabel(outcome: AttemptOutcomeKind, locale: Locale): string {
-  switch (outcome) {
-    case "rate_limited":
-      return tr(locale, "限流 429", "429 rate-limited");
-    case "quota_exhausted":
-      return tr(locale, "额度耗尽", "quota exhausted");
-    case "auth_failure":
-      return tr(locale, "认证失效", "auth failure");
-    case "node_disconnect":
-      return tr(locale, "节点断线", "node disconnected");
-    case "exit_no_commits":
-      return tr(locale, "异常退出（无提交）", "exited (no commits)");
-    case "unknown_side_effect":
-      return tr(locale, "副作用不明（待核对）", "unknown side effect");
-    case "failover_dispatched":
-      return tr(locale, "已切换备用候选", "failover dispatched");
-    case "scheduled_retry_woken":
-      return tr(locale, "按时唤醒重试", "scheduled wake");
-    case "succeeded":
-      return tr(locale, "交付成功", "succeeded");
-    case "escalated":
-      return tr(locale, "达到上限已升级", "escalated at cap");
-    case "stopped":
-      return tr(locale, "已停止自动重派", "auto-retry stopped");
-  }
-}
+export const recoveryToneClass = (tone: keyof typeof RECOVERY_TONE_CLASS): string =>
+  RECOVERY_TONE_CLASS[tone];
+
+const OUTCOME_LABELS: Record<AttemptOutcomeKind, readonly [zh: string, en: string]> = {
+  rate_limited: ["限流 429", "429 rate-limited"],
+  quota_exhausted: ["额度耗尽", "quota exhausted"],
+  auth_failure: ["认证失效", "auth failure"],
+  node_disconnect: ["节点断线", "node disconnected"],
+  exit_no_commits: ["异常退出（无提交）", "exited (no commits)"],
+  unknown_side_effect: ["副作用不明（待核对）", "unknown side effect"],
+  failover_dispatched: ["已切换备用候选", "failover dispatched"],
+  scheduled_retry_woken: ["按时唤醒重试", "scheduled wake"],
+  succeeded: ["交付成功", "succeeded"],
+  escalated: ["达到上限已升级", "escalated at cap"],
+  stopped: ["已停止自动重派", "auto-retry stopped"],
+};
+
+export const attemptOutcomeLabel = (outcome: AttemptOutcomeKind, locale: Locale): string =>
+  tr(locale, OUTCOME_LABELS[outcome][0], OUTCOME_LABELS[outcome][1]);

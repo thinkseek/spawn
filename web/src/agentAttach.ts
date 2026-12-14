@@ -2,6 +2,8 @@
 // AckCreditTracker, OrderedTerminalWriter, close/HTTP classifiers, and AgentAttachController.
 import { validateTerminalAddress } from "./agentRuntime.ts";
 import { tr, type Locale } from "./i18n.ts";
+import { isAbortError } from "./token.ts";
+import { isRecord } from "./wire.ts";
 
 export const ATTACH_WS_PROTOCOL = "spawn-terminal.v1";
 export const ATTACH_TICKET_PROTOCOL_PREFIX = "spawn-attach-ticket-";
@@ -34,8 +36,6 @@ export const isAttachMode = (v: unknown): v is AttachMode =>
   v === ATTACH_MODE_OBSERVE || v === ATTACH_MODE_INTERACTIVE;
 export const isPositiveInteger = (v: unknown): v is number =>
   typeof v === "number" && Number.isInteger(v) && v > 0;
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
 
 export type AttachStateKind = "idle" | "connecting" | "live" | "reconnecting" | "fallback";
 
@@ -98,17 +98,15 @@ export interface AttachTicketResponse {
   expires_in_secs?: number;
 }
 
-export function attachTicketPath(address: string): string {
+const attachPath = (address: string, suffix: "attach-ticket" | "attach", kind: string): string => {
   if (!validateTerminalAddress(address))
-    throw new Error(`invalid terminal address for attach ticket: ${JSON.stringify(address)}`);
-  return `/api/agents/${encodeURIComponent(address)}/attach-ticket`;
-}
-
-export function attachStreamPath(address: string): string {
-  if (!validateTerminalAddress(address))
-    throw new Error(`invalid terminal address for attach stream: ${JSON.stringify(address)}`);
-  return `/api/agents/${encodeURIComponent(address)}/attach`;
-}
+    throw new Error(`invalid terminal address for ${kind}: ${JSON.stringify(address)}`);
+  return `/api/agents/${encodeURIComponent(address)}/${suffix}`;
+};
+export const attachTicketPath = (address: string): string =>
+  attachPath(address, "attach-ticket", "attach ticket");
+export const attachStreamPath = (address: string): string =>
+  attachPath(address, "attach", "attach stream");
 
 export function attachWebSocketUrl(
   location: AttachLocation,
@@ -359,46 +357,43 @@ export interface AttachClassification {
   unauthorized?: boolean;
 }
 
+const cls = (
+  reason: AttachReason,
+  canRetry: boolean,
+  autoReconnect: boolean,
+  unauthorized?: boolean,
+): AttachClassification => ({ reason, canRetry, autoReconnect, ...(unauthorized ? { unauthorized } : {}) });
+
 const CLOSE_CLASSIFICATIONS: Readonly<Record<number, AttachClassification>> = {
-  1000: { reason: "terminal_exited", canRetry: true, autoReconnect: false },
-  1001: { reason: "going_away", canRetry: true, autoReconnect: true },
-  1002: { reason: "protocol_error", canRetry: true, autoReconnect: false },
-  1007: { reason: "protocol_error", canRetry: true, autoReconnect: false },
-  1008: { reason: "policy_closed", canRetry: true, autoReconnect: false },
-  1009: { reason: "protocol_error", canRetry: true, autoReconnect: false },
-  1011: { reason: "internal_error", canRetry: true, autoReconnect: true },
-  1012: { reason: "drain", canRetry: true, autoReconnect: true },
-  1013: { reason: "service_restart", canRetry: true, autoReconnect: true },
-  1014: { reason: "bad_gateway", canRetry: true, autoReconnect: true },
+  1000: cls("terminal_exited", true, false),
+  1001: cls("going_away", true, true),
+  1002: cls("protocol_error", true, false),
+  1007: cls("protocol_error", true, false),
+  1008: cls("policy_closed", true, false),
+  1009: cls("protocol_error", true, false),
+  1011: cls("internal_error", true, true),
+  1012: cls("drain", true, true),
+  1013: cls("service_restart", true, true),
+  1014: cls("bad_gateway", true, true),
 };
 
-export function classifyCloseCode(code: number | null | undefined): AttachClassification {
-  return (
-    (typeof code === "number" && Number.isInteger(code) && CLOSE_CLASSIFICATIONS[code]) || {
-      reason: "abnormal_closure",
-      canRetry: true,
-      autoReconnect: true,
-    }
-  );
-}
+const TICKET_STATUS_MAP: Readonly<Record<number, AttachClassification>> = {
+  401: cls("ticket_unauthorized", false, false, true),
+  403: cls("ticket_forbidden", false, false),
+  404: cls("ticket_not_found", true, false),
+  429: cls("ticket_rate_limited", true, true),
+  503: cls("ticket_unavailable", true, true),
+};
+
+export const classifyCloseCode = (code: number | null | undefined): AttachClassification =>
+  (typeof code === "number" && Number.isInteger(code) && CLOSE_CLASSIFICATIONS[code]) ||
+  cls("abnormal_closure", true, true);
 
 export function classifyTicketStatus(status: number): AttachClassification {
-  if (status === 401)
-    return {
-      reason: "ticket_unauthorized",
-      canRetry: false,
-      autoReconnect: false,
-      unauthorized: true,
-    };
-  if (status === 403) return { reason: "ticket_forbidden", canRetry: false, autoReconnect: false };
-  if (status === 404) return { reason: "ticket_not_found", canRetry: true, autoReconnect: false };
-  if (status === 429) return { reason: "ticket_rate_limited", canRetry: true, autoReconnect: true };
-  if (status === 503) return { reason: "ticket_unavailable", canRetry: true, autoReconnect: true };
-  if (status >= 500 && status <= 599)
-    return { reason: "ticket_server_error", canRetry: true, autoReconnect: true };
-  if (status >= 400 && status <= 499)
-    return { reason: "ticket_bad_request", canRetry: false, autoReconnect: false };
-  return { reason: "network_error", canRetry: true, autoReconnect: true };
+  if (TICKET_STATUS_MAP[status]) return TICKET_STATUS_MAP[status];
+  if (status >= 500 && status <= 599) return cls("ticket_server_error", true, true);
+  if (status >= 400 && status <= 499) return cls("ticket_bad_request", false, false);
+  return cls("network_error", true, true);
 }
 
 export class AttachTicketHttpError extends Error {
@@ -473,8 +468,6 @@ export interface AgentAttachPorts {
   onTerminalExited?: () => void;
 }
 
-const isAbortError = (e: unknown): boolean =>
-  typeof e === "object" && e !== null && (e as { name?: unknown }).name === "AbortError";
 function errorDetail(e: unknown): string {
   if (e instanceof Error) return e.message;
   if (typeof e === "string") return e;
@@ -558,7 +551,7 @@ export class AgentAttachController {
     }
   }
 
-  sendInput(data: string): boolean {
+  private sendInteractiveFrame(build: () => unknown): boolean {
     if (
       !this.ws ||
       this.ws.readyState !== WS_READY_STATE_OPEN ||
@@ -566,29 +559,24 @@ export class AgentAttachController {
     )
       return false;
     try {
-      this.ws.send(JSON.stringify(buildInputFrame(data)));
+      this.ws.send(JSON.stringify(build()));
       return true;
     } catch {
       return false;
     }
   }
 
+  sendInput(data: string): boolean {
+    return this.sendInteractiveFrame(() => buildInputFrame(data));
+  }
+
   sendResize(cols: number, rows: number): boolean {
-    if (
-      !this.ws ||
-      this.ws.readyState !== WS_READY_STATE_OPEN ||
-      this.liveMode !== ATTACH_MODE_INTERACTIVE
-    )
-      return false;
-    try {
+    return this.sendInteractiveFrame(() => {
       const frame = buildResizeFrame(cols, rows);
-      this.ws.send(JSON.stringify(frame));
       this.gridCols = frame.cols;
       this.gridRows = frame.rows;
-      return true;
-    } catch {
-      return false;
-    }
+      return frame;
+    });
   }
 
   stop(): void {
@@ -828,22 +816,15 @@ export class AgentAttachController {
         this.liveMode = msg.mode;
         this.gridCols = msg.cols;
         this.gridRows = msg.rows;
-        this.emitState("live", "ready", false, {
-          attempt: 0,
-          cols: msg.cols,
-          rows: msg.rows,
-          mode: msg.mode,
-        });
-        this.ports.onReady?.(msg);
-      } else {
-        this.emitState("live", "ready", false, {
-          attempt: 0,
-          cols: msg.cols,
-          rows: msg.rows,
-          mode: this.liveMode,
-        });
-        this.ports.onSize?.(msg);
       }
+      this.emitState("live", "ready", false, {
+        attempt: 0,
+        cols: msg.cols,
+        rows: msg.rows,
+        mode: this.liveMode,
+      });
+      if (msg.type === "ready") this.ports.onReady?.(msg);
+      else this.ports.onSize?.(msg);
       return;
     }
     const bytes = normalizeBinary(data);
@@ -966,6 +947,75 @@ export function sanitizeAttachDetail(
   return REASON_DETAIL[reason] ?? null;
 }
 
+type DiagCopy = readonly [zhH: string, enH: string, zhHint?: string, enHint?: string];
+const DIAG_GATEWAY: DiagCopy = ["实时网关通信异常（502 / 5xx）", "Live attach gateway error (502 / 5xx)"];
+const DIAG_NET: DiagCopy = [
+  "实时 WebSocket 链路中断（1006 / 网络异常）",
+  "Live WebSocket connection dropped (1006 / network)",
+];
+const DIAG_RESTART: DiagCopy = [
+  "控制面或节点正在重启（1012）",
+  "Control plane or node restarting (1012)",
+  "服务重启期间已保留最新画面，系统恢复后将自动重连。",
+  "Service restart in progress; the latest screen stays visible while auto-reconnect runs.",
+];
+const DIAG_PROTO: DiagCopy = [
+  "实时协议或策略校验未通过（1008 / 1002）",
+  "Protocol or policy rejection (1008 / 1002)",
+  "控制面与节点端或浏览器协议版本可能不一致，请刷新页面或重试。",
+  "Control plane, node bridge, or browser protocol version may mismatch. Reload the page or retry.",
+];
+
+const DIAGNOSE_COPY: Partial<Record<AttachReason, DiagCopy>> = {
+  terminal_exited: [
+    "终端进程已退出，已保留最后画面",
+    "Terminal process exited; snapshot preserved",
+    "终端会话已结束，可在下方查看保留画面与事件记录。",
+    "The session has ended. Review the preserved screen or events below.",
+  ],
+  ticket_not_found: [
+    "终端不存在或已释放（404）",
+    "Terminal not found or released (404)",
+    "可能尚未创建实时入口或刚刚退出；请刷新终端列表后再试。",
+    "The terminal endpoint may not exist or already exited. Refresh the terminal list and retry.",
+  ],
+  ticket_unauthorized: [
+    "登录凭据已失效（401）",
+    "Session unauthorized (401)",
+    "请重新验证访问令牌或刷新页面后再试。",
+    "Re-verify your access token or refresh the page before retrying.",
+  ],
+  ticket_forbidden: [
+    "当前凭据无权接入此终端（403）",
+    "Forbidden to attach to this terminal (403)",
+    "只读或外部受限凭据不能建立终端实时流，请使用有权限的设备令牌。",
+    "Read-only or restricted tokens cannot attach to this terminal. Use an operator device token.",
+  ],
+  ticket_bad_request: [
+    "终端地址无效（400）",
+    "Invalid terminal address (400)",
+    "请检查 URL 中的终端地址格式，并从侧栏重新选择终端。",
+    "Verify the terminal address in the route and reselect from the sidebar.",
+  ],
+  ticket_rate_limited: [
+    "实时连接过于频繁（429）",
+    "Too many attach requests (429)",
+    "服务端正在限流，稍候几秒后会自动或手动重连。",
+    "The server rate-limited attach tickets. Wait a moment and retry.",
+  ],
+  ticket_unavailable: ["终端实时桥接暂不可用（503）", "Live terminal bridge unavailable (503)"],
+  ticket_server_error: DIAG_GATEWAY,
+  bad_gateway: DIAG_GATEWAY,
+  internal_error: DIAG_GATEWAY,
+  network_error: DIAG_NET,
+  abnormal_closure: DIAG_NET,
+  going_away: DIAG_NET,
+  drain: DIAG_RESTART,
+  service_restart: DIAG_RESTART,
+  policy_closed: DIAG_PROTO,
+  protocol_error: DIAG_PROTO,
+};
+
 export function diagnoseAttachFailure(
   state: AttachConnectionState,
   address: string,
@@ -984,89 +1034,16 @@ export function diagnoseAttachFailure(
         "本地控制面/终端代理尚未建立实时流，可点击重试或刷新页面后再试。",
         "The local terminal daemon has not accepted the live stream yet; retry or refresh the page.",
       );
-  const d = (zhH: string, enH: string, zhHint?: string, enHint?: string): AttachDiagnostic => ({
+  const [zhH, enH, zhHint, enHint] =
+    state.reason === "retries_exhausted"
+      ? ([
+          `连续 ${state.maxAttempts} 次自动重连失败`,
+          `Auto-reconnect failed after ${state.maxAttempts} attempts`,
+        ] as const)
+      : (DIAGNOSE_COPY[state.reason] ?? (["实时屏幕暂未连接", "Live screen not connected"] as const));
+  return {
     headline: tr(locale, zhH, enH),
     hint: zhHint !== undefined && enHint !== undefined ? tr(locale, zhHint, enHint) : bridgeHint,
     rawDetail,
-  });
-  switch (state.reason) {
-    case "terminal_exited":
-      return d(
-        "终端进程已退出，已保留最后画面",
-        "Terminal process exited; snapshot preserved",
-        "终端会话已结束，可在下方查看保留画面与事件记录。",
-        "The session has ended. Review the preserved screen or events below.",
-      );
-    case "ticket_not_found":
-      return d(
-        "终端不存在或已释放（404）",
-        "Terminal not found or released (404)",
-        "可能尚未创建实时入口或刚刚退出；请刷新终端列表后再试。",
-        "The terminal endpoint may not exist or already exited. Refresh the terminal list and retry.",
-      );
-    case "ticket_unauthorized":
-      return d(
-        "登录凭据已失效（401）",
-        "Session unauthorized (401)",
-        "请重新验证访问令牌或刷新页面后再试。",
-        "Re-verify your access token or refresh the page before retrying.",
-      );
-    case "ticket_forbidden":
-      return d(
-        "当前凭据无权接入此终端（403）",
-        "Forbidden to attach to this terminal (403)",
-        "只读或外部受限凭据不能建立终端实时流，请使用有权限的设备令牌。",
-        "Read-only or restricted tokens cannot attach to this terminal. Use an operator device token.",
-      );
-    case "ticket_bad_request":
-      return d(
-        "终端地址无效（400）",
-        "Invalid terminal address (400)",
-        "请检查 URL 中的终端地址格式，并从侧栏重新选择终端。",
-        "Verify the terminal address in the route and reselect from the sidebar.",
-      );
-    case "ticket_rate_limited":
-      return d(
-        "实时连接过于频繁（429）",
-        "Too many attach requests (429)",
-        "服务端正在限流，稍候几秒后会自动或手动重连。",
-        "The server rate-limited attach tickets. Wait a moment and retry.",
-      );
-    case "ticket_unavailable":
-      return d("终端实时桥接暂不可用（503）", "Live terminal bridge unavailable (503)");
-    case "ticket_server_error":
-    case "bad_gateway":
-    case "internal_error":
-      return d("实时网关通信异常（502 / 5xx）", "Live attach gateway error (502 / 5xx)");
-    case "retries_exhausted":
-      return d(
-        `连续 ${state.maxAttempts} 次自动重连失败`,
-        `Auto-reconnect failed after ${state.maxAttempts} attempts`,
-      );
-    case "network_error":
-    case "abnormal_closure":
-    case "going_away":
-      return d(
-        "实时 WebSocket 链路中断（1006 / 网络异常）",
-        "Live WebSocket connection dropped (1006 / network)",
-      );
-    case "drain":
-    case "service_restart":
-      return d(
-        "控制面或节点正在重启（1012）",
-        "Control plane or node restarting (1012)",
-        "服务重启期间已保留最新画面，系统恢复后将自动重连。",
-        "Service restart in progress; the latest screen stays visible while auto-reconnect runs.",
-      );
-    case "policy_closed":
-    case "protocol_error":
-      return d(
-        "实时协议或策略校验未通过（1008 / 1002）",
-        "Protocol or policy rejection (1008 / 1002)",
-        "控制面与节点端或浏览器协议版本可能不一致，请刷新页面或重试。",
-        "Control plane, node bridge, or browser protocol version may mismatch. Reload the page or retry.",
-      );
-    default:
-      return d("实时屏幕暂未连接", "Live screen not connected");
-  }
+  };
 }

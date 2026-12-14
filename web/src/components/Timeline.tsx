@@ -20,7 +20,7 @@ import type { KnownCommand } from "../trace";
 import { RouteErrorBoundary, retryableLazy } from "./RouteErrorBoundary";
 import { ViewToggle, useStoredChoice, type ViewOption } from "./ViewToggle";
 import { SessionStreamView } from "./trace/SessionStreamView";
-import { EmptyState, cx, tr, useLocale } from "./ui";
+import { CAPS_LABEL, EmptyState, JumpToLatestButton, cx, useLocale } from "./ui";
 
 const TraceView = retryableLazy(() =>
   import("./trace/TraceView").then((m) => ({ default: m.TraceView })),
@@ -31,18 +31,10 @@ const MODES = ["stream", "trace", "list"] as const;
 const BOTTOM_SLACK_PX = 56;
 const COMMANDS_READ = 300;
 const COLUMNS = "md:grid-cols-[3rem_4.5rem_4.5rem_minmax(9rem,13rem)_minmax(0,1fr)]";
+const GHOST_BTN =
+  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-60";
 
-export function Timeline({
-  sessionId,
-  tail,
-  executions,
-  to = null,
-  reassignedTo = null,
-  reassignedFrom = null,
-  onOpenSession,
-  sidePanelOpen = false,
-  onSpanOpen,
-}: {
+export function Timeline(p: {
   sessionId: string;
   tail: EventWindow;
   executions: Execution[];
@@ -53,12 +45,16 @@ export function Timeline({
   sidePanelOpen?: boolean;
   onSpanOpen?: () => void;
 }) {
-  const { locale } = useLocale();
+  const {
+    sessionId, tail, executions, to = null, reassignedTo = null, reassignedFrom = null,
+    onOpenSession, sidePanelOpen = false, onSpanOpen,
+  } = p;
+  const { t } = useLocale();
   const [mode, choose] = useStoredChoice<Mode>("spawn.timeline.mode", MODES, "stream");
   const modeOptions: ReadonlyArray<ViewOption<Mode>> = [
-    { id: "stream", label: tr(locale, "流式步骤", "Stream"), icon: <ListOrdered size={13} /> },
-    { id: "trace", label: tr(locale, "时间线", "Trace"), icon: <GanttChart size={13} /> },
-    { id: "list", label: tr(locale, "原始事件", "List"), icon: <List size={13} /> },
+    { id: "stream", label: t("流式步骤", "Stream"), icon: <ListOrdered size={13} /> },
+    { id: "trace", label: t("时间线", "Trace"), icon: <GanttChart size={13} /> },
+    { id: "list", label: t("原始事件", "List"), icon: <List size={13} /> },
   ];
   const [held, setHeld] = useState<EventWindow>(tail);
   const [loading, setLoading] = useState(false);
@@ -104,6 +100,32 @@ export function Timeline({
       });
   };
 
+  const first = held.after + 1;
+  const earlierBtn = (empty: boolean) =>
+    earlier && (
+      <button
+        type="button"
+        onClick={loadEarlier}
+        disabled={loading}
+        title={
+          failed ??
+          (empty
+            ? undefined
+            : t(`当前从 #${first} 开始；点击加载更早事件`, `Events from #${first}; load the ones before them`))
+        }
+        className={GHOST_BTN}
+      >
+        <ChevronsUp size={13} />
+        {loading
+          ? t("加载中…", "Loading…")
+          : failed
+            ? t(empty ? "重试加载更早" : "重试更早", "Retry earlier")
+            : empty
+              ? t("更早事件", "Earlier")
+              : t(`更早 · #${first} 之前`, `Earlier · from #${first}`)}
+      </button>
+    );
+
   if (events.length === 0) {
     return (
       <div className="grid min-h-0 flex-1 place-items-center">
@@ -111,107 +133,48 @@ export function Timeline({
           <EmptyState
             title={
               earlier
-                ? tr(
-                    locale,
-                    `从 #${held.after + 1} 起暂无可见事件`,
-                    `No events from #${held.after + 1}`,
-                  )
-                : tr(locale, "该会话暂无事件", "No events in this session")
+                ? t(`从 #${first} 起暂无可见事件`, `No events from #${first}`)
+                : t("该会话暂无事件", "No events in this session")
             }
             hint={
               earlier
-                ? tr(locale, "最近一段没有可显示的事件", "Nothing to show in the latest stretch")
-                : tr(locale, "Agent 有动作后会实时出现", "Events appear as the agent works")
+                ? t("最近一段没有可显示的事件", "Nothing to show in the latest stretch")
+                : t("Agent 有动作后会实时出现", "Events appear as the agent works")
             }
           />
-          {earlier && (
-            <button
-              type="button"
-              onClick={loadEarlier}
-              disabled={loading}
-              title={failed ?? undefined}
-              className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-60"
-            >
-              <ChevronsUp size={13} />
-              {loading
-                ? tr(locale, "加载中…", "Loading…")
-                : failed
-                  ? tr(locale, "重试加载更早", "Retry earlier")
-                  : tr(locale, "更早事件", "Earlier")}
-            </button>
-          )}
+          {earlierBtn(true)}
         </div>
       </div>
     );
   }
 
-  const first = held.after + 1;
   const reassignLinks = [
-    reassignedTo
-      ? {
-          link: reassignedTo,
-          words: tr(
-            locale,
-            `已改派至任务 #${reassignedTo.task}`,
-            `Reassigned to task #${reassignedTo.task}`,
-          ),
-        }
-      : null,
-    reassignedFrom
-      ? {
-          link: reassignedFrom,
-          words: tr(
-            locale,
-            `接手任务 #${reassignedFrom.task}`,
-            `Took over task #${reassignedFrom.task}`,
-          ),
-        }
-      : null,
-  ].filter((e): e is { link: TaskLink; words: string } => e !== null);
+    reassignedTo && {
+      link: reassignedTo,
+      words: t(`已改派至任务 #${reassignedTo.task}`, `Reassigned to task #${reassignedTo.task}`),
+    },
+    reassignedFrom && {
+      link: reassignedFrom,
+      words: t(`接手任务 #${reassignedFrom.task}`, `Took over task #${reassignedFrom.task}`),
+    },
+  ].filter((e): e is { link: TaskLink; words: string } => Boolean(e));
 
   const toggle = (
     <>
-      <ViewToggle
-        label={tr(locale, "会话视图", "Timeline view")}
-        options={modeOptions}
-        value={mode}
-        onChange={choose}
-      />
+      <ViewToggle label={t("会话视图", "Timeline view")} options={modeOptions} value={mode} onChange={choose} />
       {reassignLinks.map(({ link, words }) => (
         <button
           key={words}
           type="button"
           disabled={!onOpenSession}
           onClick={() => onOpenSession?.(link.session_id)}
-          title={tr(locale, `打开 ${link.session_id}`, `Open ${link.session_id}`)}
-          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-60"
+          title={t(`打开 ${link.session_id}`, `Open ${link.session_id}`)}
+          className={GHOST_BTN}
         >
           {words} · {link.session_id}
         </button>
       ))}
-      {earlier && (
-        <button
-          type="button"
-          onClick={loadEarlier}
-          disabled={loading}
-          title={
-            failed ??
-            tr(
-              locale,
-              `当前从 #${first} 开始；点击加载更早事件`,
-              `Events from #${first}; load the ones before them`,
-            )
-          }
-          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-60"
-        >
-          <ChevronsUp size={13} />
-          {loading
-            ? tr(locale, "加载中…", "Loading…")
-            : failed
-              ? tr(locale, "重试更早", "Retry earlier")
-              : tr(locale, `更早 · #${first} 之前`, `Earlier · from #${first}`)}
-        </button>
-      )}
+      {earlierBtn(false)}
     </>
   );
 
@@ -244,7 +207,7 @@ export function Timeline({
 }
 
 function EventList({ events, header }: { events: TimelineEvent[]; header: ReactNode }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   const [following, setFollowing] = useState(true);
@@ -273,31 +236,27 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
       >
         <div
           className={cx(
-            "sticky top-0 z-[1] hidden h-8 items-center gap-3 border-b border-surface-border " +
-              "bg-page-canvas/95 px-4 text-micro font-medium uppercase tracking-[0.08em] " +
-              "text-faint-foreground backdrop-blur md:grid sm:px-5",
+            "sticky top-0 z-[1] hidden h-8 items-center gap-3 border-b border-surface-border",
+            "bg-page-canvas/95 px-4 backdrop-blur md:grid sm:px-5",
+            CAPS_LABEL,
             COLUMNS,
           )}
         >
-          <span className="text-right">{tr(locale, "序号", "Seq")}</span>
-          <span>{tr(locale, "时间", "Time")}</span>
-          <span>{tr(locale, "来源", "Source")}</span>
-          <span>{tr(locale, "事件", "Event")}</span>
-          <span>{tr(locale, "详情", "Detail")}</span>
+          <span className="text-right">{t("序号", "Seq")}</span>
+          <span>{t("时间", "Time")}</span>
+          <span>{t("来源", "Source")}</span>
+          <span>{t("事件", "Event")}</span>
+          <span>{t("详情", "Detail")}</span>
         </div>
         <ol className="pb-2">
-          {events.map((event, index) => {
-            const prev = events[index - 1];
+          {events.map((event, i) => {
             const newExec =
-              event.execution_id !== null && event.execution_id !== (prev?.execution_id ?? null);
+              event.execution_id !== null && event.execution_id !== (events[i - 1]?.execution_id ?? null);
             const detail = pairs(event.detail);
             return (
               <Fragment key={event.event_id}>
                 {newExec && (
-                  <li
-                    aria-hidden="true"
-                    className="flex items-center gap-3 px-4 pt-4 pb-1.5 sm:px-5"
-                  >
+                  <li aria-hidden="true" className="flex items-center gap-3 px-4 pt-4 pb-1.5 sm:px-5">
                     <span className="rounded bg-muted px-1.5 py-px font-mono text-micro text-muted-foreground">
                       {event.execution_id}
                     </span>
@@ -306,9 +265,9 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
                 )}
                 <li
                   className={cx(
-                    "grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-0.5 border-b " +
-                      "border-surface-border/60 px-4 py-2 transition-colors hover:bg-surface-hover sm:px-5 " +
-                      "md:min-h-9 md:items-center md:py-1.5",
+                    "grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-0.5 border-b",
+                    "border-surface-border/60 px-4 py-2 transition-colors hover:bg-surface-hover sm:px-5",
+                    "md:min-h-9 md:items-center md:py-1.5",
                     COLUMNS,
                   )}
                 >
@@ -358,8 +317,9 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
       </div>
 
       {!following && (
-        <button
-          type="button"
+        <JumpToLatestButton
+          icon={<ArrowDown size={12} />}
+          label={t("跳到最新", "Jump to latest")}
           onClick={() => {
             const el = scrollRef.current;
             if (!el) return;
@@ -367,15 +327,7 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
             setFollowing(true);
             el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
           }}
-          className={[
-            "absolute bottom-4 left-1/2 inline-flex h-7 -translate-x-1/2 items-center gap-1.5",
-            "rounded-md border border-border-strong bg-surface-raised px-2.5 text-caption",
-            "font-medium text-foreground shadow-[var(--floating-shadow)] hover:bg-surface-selected",
-          ].join(" ")}
-        >
-          <ArrowDown size={12} />
-          {tr(locale, "跳到最新", "Jump to latest")}
-        </button>
+        />
       )}
     </div>
   );
