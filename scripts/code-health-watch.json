@@ -21,7 +21,7 @@
     "crates/spawn-cli/src/follow_up_files.rs": 2709,
     "crates/spawn-cli/src/grading.rs": 2839,
     "crates/spawn-cli/src/integrate.rs": 11062,
-    "crates/spawn-cli/src/integrate/database_tests.rs": 14872,
+    "crates/spawn-cli/src/integrate/database_tests.rs": 13791,
     "crates/spawn-cli/src/integrate/owner.rs": 2386,
     "crates/spawn-cli/src/integrate/remote.rs": 12287,
     "crates/spawn-cli/src/integrate/remote_primary_tests.rs": 5215,
@@ -87,7 +87,7 @@
     "crates/spawn-postgres/tests/env_boundary_guard.rs": 2229,
     "crates/spawn-postgres/tests/grading.rs": 2586,
     "crates/spawn-postgres/tests/lock_order_guard.rs": 3386,
-    "crates/spawn-postgres/tests/remote_jobs.rs": 12365,
+    "crates/spawn-postgres/tests/remote_jobs.rs": 12209,
     "deploy/deploy.sh": 2512,
     "deploy/self-upgrade.sh": 2180,
     "deploy/test-controller.sh": 2236,
@@ -100,8 +100,8 @@
   },
   "rust_ratchets": {
     "dead_or_unused": 0,
-    "too_many_lines": 302,
-    "too_many_arguments": 63,
+    "too_many_lines": 285,
+    "too_many_arguments": 62,
     "tagged_unit_variant": 0,
     "bool_cartesian_struct": 10
   },
