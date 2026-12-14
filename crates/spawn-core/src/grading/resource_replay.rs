@@ -1,9 +1,4 @@
 //! Sanitized historical replay evaluation comparing [`select_resource`] against
-//! the recorded baseline router (issue #737).
-//!
-//! Strictly isolates counterfactual estimates (for tasks where the new router
-//! switched resources) from observed production outcomes so estimated projections
-//! never masquerade as realized gains.
 
 use serde::{Deserialize, Serialize};
 
@@ -47,7 +42,6 @@ pub struct ObservedTaskOutcome {
 }
 
 /// One sanitized historical task input for [`evaluate_replay`].
-/// Carries only opaque `task_key` (never raw briefs, secrets, or user PII).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SanitizedReplayRecord {
     /// Opaque sanitized task identifier (e.g. `task-0001`).
@@ -147,7 +141,6 @@ pub struct ObservedMetrics {
 }
 
 /// Counterfactual estimates strictly isolated from observed outcomes so model
-/// projections can never masquerade as realized production gains.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CounterfactualEstimateSection {
     /// Explicit label stating these figures are counterfactual estimates, not observed outcomes.
@@ -206,8 +199,6 @@ struct ReplayAccum {
 }
 
 /// Replay a batch of sanitized historical records under `policy` and compare
-/// against the recorded baseline router. Observed metrics and counterfactual
-/// estimates are kept in strictly separate fields.
 pub fn evaluate_replay(
     records: &[SanitizedReplayRecord],
     policy: RoutingPolicy,

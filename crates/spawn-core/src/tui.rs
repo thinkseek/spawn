@@ -1,9 +1,4 @@
 //! Pure Agent Runtime TUI & zero-invasion Herdr control domain types.
-//!
-//! Models unfiltered global terminal discovery, closed VT/xterm key chords,
-//! structured TUI snapshots (styled VT or plain-text fallback) with optimistic
-//! guard digests, and a single closed [`TuiAction`] / [`TuiActionOutcome`]
-//! control algebra without performing any IO or reading clocks.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -16,26 +11,21 @@ use crate::port::{AgentReading, AgentStatus};
 use crate::screen::strip_ansi;
 
 /// Label key written by Spawn's managed `HerdrCoreHost` on owned terminals
-/// (aligned with `crates/spawn-host/src/herdr_core.rs`).
 pub const SPAWN_OWNER_LABEL: &str = "spawn_owner";
 
 /// Label key holding the logical `TerminalName` on Spawn-owned terminals
-/// (aligned with `crates/spawn-host/src/herdr_core.rs`).
 pub const SPAWN_TERMINAL_LABEL: &str = "spawn_terminal";
 
 /// Label key holding the `WorkspaceId` string on Spawn-owned terminals
-/// (aligned with `crates/spawn-host/src/herdr_core.rs`).
 pub const SPAWN_WORKSPACE_LABEL: &str = "spawn_workspace";
 
 /// Label key holding the remote `spawn_remote_jobs.job_id` set by `spawn-node`
-/// on managed agent PTYs.
 pub const SPAWN_JOB_ID_LABEL: &str = "spawn_job_id";
 
 /// Reserved label prefix protecting Spawn-managed terminal ownership metadata.
 pub const SPAWN_RESERVED_LABEL_PREFIX: &str = "spawn_";
 
 /// Returns `true` if `key` is reserved for Spawn-managed Herdr ownership/metadata
-/// (case-insensitive `spawn_` prefix after trimming whitespace).
 pub fn is_reserved_spawn_label(key: &str) -> bool {
     key.trim()
         .as_bytes()
@@ -45,23 +35,44 @@ pub fn is_reserved_spawn_label(key: &str) -> bool {
 
 /// Modifier bits carried by a [`KeyChord`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct KeyModifiers {
-    /// Control modifier (`ctrl+...`).
-    pub ctrl: bool,
-    /// Alt / Meta / Option modifier (`alt+...`).
-    pub alt: bool,
-    /// Shift modifier (`shift+...`).
-    pub shift: bool,
-}
+pub struct KeyModifiers(u8);
 
 impl KeyModifiers {
+    const CTRL: u8 = 1 << 0;
+    const ALT: u8 = 1 << 1;
+    const SHIFT: u8 = 1 << 2;
+
     /// Empty modifier set.
     pub const fn none() -> Self {
-        Self {
-            ctrl: false,
-            alt: false,
-            shift: false,
+        Self(0)
+    }
+
+    /// Whether Ctrl is active.
+    pub const fn ctrl(self) -> bool {
+        self.0 & Self::CTRL != 0
+    }
+
+    /// Whether Alt/Meta/Option is active.
+    pub const fn alt(self) -> bool {
+        self.0 & Self::ALT != 0
+    }
+
+    /// Whether Shift is active.
+    pub const fn shift(self) -> bool {
+        self.0 & Self::SHIFT != 0
+    }
+
+    /// Whether no modifiers are active.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn set_bit(&mut self, bit: u8, name: &str, raw: &str) -> Result<(), String> {
+        if self.0 & bit != 0 {
+            return Err(format!("duplicate {name} modifier in {raw:?}"));
         }
+        self.0 |= bit;
+        Ok(())
     }
 }
 
@@ -95,40 +106,31 @@ pub enum FunctionKey {
 }
 
 impl FunctionKey {
+    const TABLE: [(Self, &'static str); 12] = [
+        (Self::F1, "f1"),
+        (Self::F2, "f2"),
+        (Self::F3, "f3"),
+        (Self::F4, "f4"),
+        (Self::F5, "f5"),
+        (Self::F6, "f6"),
+        (Self::F7, "f7"),
+        (Self::F8, "f8"),
+        (Self::F9, "f9"),
+        (Self::F10, "f10"),
+        (Self::F11, "f11"),
+        (Self::F12, "f12"),
+    ];
+
     /// Canonical lowercase key specification string (`"f1"`..=`"f12"`).
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::F1 => "f1",
-            Self::F2 => "f2",
-            Self::F3 => "f3",
-            Self::F4 => "f4",
-            Self::F5 => "f5",
-            Self::F6 => "f6",
-            Self::F7 => "f7",
-            Self::F8 => "f8",
-            Self::F9 => "f9",
-            Self::F10 => "f10",
-            Self::F11 => "f11",
-            Self::F12 => "f12",
-        }
+        Self::TABLE[self as usize].1
     }
 
     fn from_lower_token(lower: &str) -> Option<Self> {
-        match lower {
-            "f1" => Some(Self::F1),
-            "f2" => Some(Self::F2),
-            "f3" => Some(Self::F3),
-            "f4" => Some(Self::F4),
-            "f5" => Some(Self::F5),
-            "f6" => Some(Self::F6),
-            "f7" => Some(Self::F7),
-            "f8" => Some(Self::F8),
-            "f9" => Some(Self::F9),
-            "f10" => Some(Self::F10),
-            "f11" => Some(Self::F11),
-            "f12" => Some(Self::F12),
-            _ => None,
-        }
+        Self::TABLE
+            .iter()
+            .find(|&&(_, s)| s == lower)
+            .map(|&(k, _)| k)
     }
 }
 
@@ -138,7 +140,6 @@ pub struct KeyChar(char);
 
 impl KeyChar {
     /// Validates and wraps a printable ASCII key (`a..=z`, `0..=9`, or
-    /// `` ` \ [ ] , = - . ' ; / ``).
     pub fn new(ch: char) -> Result<Self, String> {
         if is_supported_key_char(ch) {
             Ok(Self(ch))
@@ -272,9 +273,6 @@ fn is_supported_key_char(ch: char) -> bool {
 }
 
 /// Canonical VT key chord sent to `herdr-core` `terminal.keys`.
-///
-/// Serializes and deserializes as its compact specification string
-/// (for example `"ctrl+c"`, `"ctrl+shift+tab"`, `"down"`, `"enter"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyChord {
     /// Active key modifiers.
@@ -293,9 +291,6 @@ impl KeyChord {
     }
 
     /// Fail-closed parser for VT key specs (`"ctrl+c"`, `"shift+tab"`, `"f5"`, `"down"`).
-    ///
-    /// Rejects empty strings, any ASCII/Unicode whitespace, empty `+` segments,
-    /// duplicate modifiers, and unsupported keys or modifiers.
     pub fn parse(raw: &str) -> Result<Self, String> {
         if raw.is_empty() || raw.chars().any(char::is_whitespace) {
             return Err(format!(
@@ -312,24 +307,9 @@ impl KeyChord {
         let mut modifiers = KeyModifiers::none();
         for token in modifier_tokens {
             match token.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => {
-                    if modifiers.ctrl {
-                        return Err(format!("duplicate ctrl modifier in {raw:?}"));
-                    }
-                    modifiers.ctrl = true;
-                }
-                "alt" | "meta" | "opt" => {
-                    if modifiers.alt {
-                        return Err(format!("duplicate alt modifier in {raw:?}"));
-                    }
-                    modifiers.alt = true;
-                }
-                "shift" => {
-                    if modifiers.shift {
-                        return Err(format!("duplicate shift modifier in {raw:?}"));
-                    }
-                    modifiers.shift = true;
-                }
+                "ctrl" | "control" => modifiers.set_bit(KeyModifiers::CTRL, "ctrl", raw)?,
+                "alt" | "meta" | "opt" => modifiers.set_bit(KeyModifiers::ALT, "alt", raw)?,
+                "shift" => modifiers.set_bit(KeyModifiers::SHIFT, "shift", raw)?,
                 other => return Err(format!("unknown modifier {other:?} in {raw:?}")),
             }
         }
@@ -340,13 +320,13 @@ impl KeyChord {
     /// Canonical specification string accepted by `herdr-core::keys::encode`.
     pub fn to_herdr_spec(&self) -> String {
         let mut out = String::new();
-        if self.modifiers.ctrl {
+        if self.modifiers.ctrl() {
             out.push_str("ctrl+");
         }
-        if self.modifiers.alt {
+        if self.modifiers.alt() {
             out.push_str("alt+");
         }
-        if self.modifiers.shift {
+        if self.modifiers.shift() {
             out.push_str("shift+");
         }
         self.code.push_herdr_name(&mut out);
@@ -354,8 +334,6 @@ impl KeyChord {
     }
 
     /// Parses a legacy tmux-style key name (`"Enter"`, `"BTab"`, `"C-c"`, `"M-x"`,
-    /// `"BSpace"`) or native Herdr key chord spec (`"ctrl+c"`, `"shift+tab"`),
-    /// rejecting empty/whitespace strings, duplicate modifiers, or unknown keys.
     pub fn from_legacy_key_name(raw: &str) -> Result<Self, String> {
         if raw.is_empty() || raw.chars().any(char::is_whitespace) {
             return Err(format!(
@@ -369,33 +347,19 @@ impl KeyChord {
                 break;
             };
             if prefix.eq_ignore_ascii_case("C-") {
-                if modifiers.ctrl {
-                    return Err(format!("duplicate ctrl modifier in {raw:?}"));
-                }
-                modifiers.ctrl = true;
-                rest = tail;
+                modifiers.set_bit(KeyModifiers::CTRL, "ctrl", raw)?;
             } else if prefix.eq_ignore_ascii_case("M-") {
-                if modifiers.alt {
-                    return Err(format!("duplicate alt modifier in {raw:?}"));
-                }
-                modifiers.alt = true;
-                rest = tail;
+                modifiers.set_bit(KeyModifiers::ALT, "alt", raw)?;
             } else if prefix.eq_ignore_ascii_case("S-") {
-                if modifiers.shift {
-                    return Err(format!("duplicate shift modifier in {raw:?}"));
-                }
-                modifiers.shift = true;
-                rest = tail;
+                modifiers.set_bit(KeyModifiers::SHIFT, "shift", raw)?;
             } else {
                 break;
             }
+            rest = tail;
         }
         let alias = match rest.to_ascii_lowercase().as_str() {
             "btab" => {
-                if modifiers.shift {
-                    return Err(format!("duplicate shift modifier in {raw:?}"));
-                }
-                modifiers.shift = true;
+                modifiers.set_bit(KeyModifiers::SHIFT, "shift", raw)?;
                 Some(KeyCode::Tab)
             }
             "bspace" => Some(KeyCode::Backspace),
@@ -409,26 +373,18 @@ impl KeyChord {
             return Ok(Self { modifiers, code });
         }
         let parsed = Self::parse(rest)?;
-        if (modifiers.ctrl && parsed.modifiers.ctrl)
-            || (modifiers.alt && parsed.modifiers.alt)
-            || (modifiers.shift && parsed.modifiers.shift)
-        {
+        if modifiers.0 & parsed.modifiers.0 != 0 {
             return Err(format!("duplicate modifier in {raw:?}"));
         }
         Ok(Self {
-            modifiers: KeyModifiers {
-                ctrl: modifiers.ctrl || parsed.modifiers.ctrl,
-                alt: modifiers.alt || parsed.modifiers.alt,
-                shift: modifiers.shift || parsed.modifiers.shift,
-            },
+            modifiers: KeyModifiers(modifiers.0 | parsed.modifiers.0),
             code: parsed.code,
         })
     }
 
     /// Maps an unmodified chord to its closed [`NamedKey`] audit-command variant,
-    /// returning `None` when any modifier is active or the key lies outside [`NamedKey`].
     pub const fn to_named_key(&self) -> Option<NamedKey> {
-        if self.modifiers.ctrl || self.modifiers.alt || self.modifiers.shift {
+        if !self.modifiers.is_empty() {
             return None;
         }
         match self.code {
@@ -458,21 +414,17 @@ impl KeyChord {
 
     /// Converts this chord into a legacy tmux key name for fallback adapters.
     pub fn to_legacy_tmux_name(&self) -> String {
-        if self.modifiers.shift
-            && !self.modifiers.ctrl
-            && !self.modifiers.alt
-            && self.code == KeyCode::Tab
-        {
+        if self.modifiers.0 == KeyModifiers::SHIFT && self.code == KeyCode::Tab {
             return "BTab".to_string();
         }
         let mut out = String::new();
-        if self.modifiers.ctrl {
+        if self.modifiers.ctrl() {
             out.push_str("C-");
         }
-        if self.modifiers.alt {
+        if self.modifiers.alt() {
             out.push_str("M-");
         }
-        if self.modifiers.shift {
+        if self.modifiers.shift() {
             out.push_str("S-");
         }
         match self.code {
@@ -564,7 +516,6 @@ impl KeyChordSequence {
     }
 
     /// Parses a non-empty legacy key slice (`&["y", "Enter"]`, `&["BTab"]`) into a
-    /// validated [`KeyChordSequence`], failing closed on empty or invalid input.
     pub fn from_legacy_keys(keys: &[&str]) -> Result<Self, String> {
         let parsed = keys
             .iter()
@@ -593,15 +544,9 @@ impl<'de> Deserialize<'de> for KeyChordSequence {
 }
 
 /// Maximum UTF-8 byte length of a [`TerminalAddress`], matching the database
-/// `spawn_agent_queue` schema bound (`octet_length(terminal_address) <= 256`).
 pub const MAX_TERMINAL_ADDRESS_BYTES: usize = 256;
 
 /// Validated terminal address (`"<terminal>"` or `"<machine>/<terminal>"`).
-///
-/// Rejects empty strings, lengths above [`MAX_TERMINAL_ADDRESS_BYTES`], whitespace
-/// or control characters, URL delimiter or path-confusion characters (`?`, `#`,
-/// `%`, `\`), path traversal segments (`"."`, `".."`), leading/trailing/double
-/// slashes, and addresses with more than two `'/'`-separated segments.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct TerminalAddress(String);
 
@@ -905,8 +850,6 @@ pub struct CursorPos {
 #[serde(tag = "fidelity", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SnapshotFidelity {
     /// Captured via framed `terminal.attach(observe: true)` retaining SGR styles,
-    /// reverse-video highlights, cursor coordinates, alternate-screen mode, and
-    /// canonicalized styled lines.
     StyledVt {
         /// Zero-based terminal cursor coordinates when present in paint output.
         cursor: Option<CursorPos>,
@@ -927,10 +870,6 @@ pub enum SnapshotFidelity {
 }
 
 /// Optimistic pre-flight screen digest returned by [`TuiSnapshot::guard`].
-///
-/// Covers terminal address, dimensions, [`TerminalLiveState`], [`SnapshotFidelity`],
-/// plain lines, and parsed [`TuiChoice`] selection state. Serialized as canonical
-/// `0x`-prefixed lowercase 16-digit hex strings so JSON/JS callers retain all 64 bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScreenGuard(u64);
 
@@ -941,7 +880,6 @@ impl ScreenGuard {
     }
 
     /// Parses a screen guard from `0x`/`0X`-prefixed hex (`1..=16` hex digits),
-    /// 16-digit bare hex, or decimal `u64`, failing closed on empty/whitespace or overflow.
     pub fn parse(raw: &str) -> Result<Self, String> {
         if raw.is_empty() || raw.chars().any(char::is_whitespace) {
             return Err(format!("invalid screen guard {raw:?}"));
@@ -1080,7 +1018,6 @@ pub struct RawPlainSnapshot<'a> {
 }
 
 /// Raw framed VT paint parameters passed to [`TuiSnapshot::from_styled_vt`] and
-/// [`TuiSnapshot::from_styled_vt_observed`].
 #[derive(Debug, Clone)]
 pub struct RawStyledSnapshot<'a> {
     /// Target terminal address (`"t1"` or `"machine/t1"`).
@@ -1098,10 +1035,6 @@ pub struct RawStyledSnapshot<'a> {
 }
 
 /// Integrity-checked structured snapshot of an interactive terminal screen.
-///
-/// All fields are private so [`Self::guard`] and [`Self::fidelity`] stay
-/// unforgeable after construction. Deserialization rejects tampered
-/// `guard` or `snapshot_hash` values and unknown wire fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuiSnapshot {
     address: String,
@@ -1120,52 +1053,29 @@ pub struct TuiSnapshot {
 }
 
 impl TuiSnapshot {
-    /// Builds a [`TuiSnapshot`] from framed `terminal.attach(observe: true)` VT output
-    /// together with pre-computed [`SnapshotObservation`] metadata.
-    ///
-    /// Preserves SGR styling (including reverse-video and color selection bars),
-    /// cursor coordinates, alt-screen state, and canonicalized styled lines inside
-    /// [`SnapshotFidelity::StyledVt`].
-    pub fn from_styled_vt(input: RawStyledSnapshot<'_>, observation: SnapshotObservation) -> Self {
-        Self::from_styled_vt_observed(input, |_| observation)
-    }
-
-    /// Builds a [`TuiSnapshot`] from framed VT output while computing witness
-    /// [`SnapshotObservation`] from the stripped `plain_lines` without mutating fields later.
-    pub fn from_styled_vt_observed(
-        input: RawStyledSnapshot<'_>,
-        observe: impl FnOnce(&[String]) -> SnapshotObservation,
+    fn build(
+        meta: (&str, u16, u16, TerminalLiveState, Option<&str>),
+        fidelity: SnapshotFidelity,
+        plain_lines: Vec<String>,
+        choices: Vec<TuiChoice>,
+        obs: SnapshotObservation,
     ) -> Self {
-        let (styled_lines, cursor, alt_screen) = parse_herdr_first_paint(input.raw_vt);
-        let plain_lines: Vec<String> = styled_lines
-            .iter()
-            .map(|line| clean_plain_line(line))
-            .collect();
-        let choices = parse_tui_choices_from_lines(&styled_lines);
-        let fidelity = SnapshotFidelity::StyledVt {
-            cursor,
-            alt_screen,
-            styled_lines,
-        };
-        let obs = observe(&plain_lines);
+        let (address, cols, rows, live_state, title) = meta;
         let snapshot_hash = hash_snapshot_parts(
-            input.address,
-            input.cols,
-            input.rows,
-            &input.live_state,
+            address,
+            cols,
+            rows,
+            &live_state,
             &fidelity,
             &plain_lines,
             &choices,
         );
         Self {
-            address: input.address.to_string(),
-            cols: input.cols,
-            rows: input.rows,
-            live_state: input.live_state,
-            title: input
-                .title
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string),
+            address: address.to_string(),
+            cols,
+            rows,
+            live_state,
+            title: title.filter(|s| !s.trim().is_empty()).map(str::to_string),
             fidelity,
             plain_lines,
             agent: obs.agent,
@@ -1177,42 +1087,68 @@ impl TuiSnapshot {
         }
     }
 
+    /// Builds a [`TuiSnapshot`] from framed `terminal.attach(observe: true)` VT output
+    pub fn from_styled_vt(input: RawStyledSnapshot<'_>, observation: SnapshotObservation) -> Self {
+        Self::from_styled_vt_observed(input, |_| observation)
+    }
+
+    /// Builds a [`TuiSnapshot`] from framed VT output while computing witness
+    pub fn from_styled_vt_observed(
+        input: RawStyledSnapshot<'_>,
+        observe: impl FnOnce(&[String]) -> SnapshotObservation,
+    ) -> Self {
+        let (styled_lines, cursor, alt_screen) = parse_herdr_first_paint(input.raw_vt);
+        let plain_lines: Vec<String> = styled_lines
+            .iter()
+            .map(|line| clean_plain_line(line))
+            .collect();
+        let choices = parse_tui_choices_from_lines(&styled_lines);
+        let obs = observe(&plain_lines);
+        Self::build(
+            (
+                input.address,
+                input.cols,
+                input.rows,
+                input.live_state,
+                input.title,
+            ),
+            SnapshotFidelity::StyledVt {
+                cursor,
+                alt_screen,
+                styled_lines,
+            },
+            plain_lines,
+            choices,
+            obs,
+        )
+    }
+
     /// Builds a plain-text-only [`TuiSnapshot`] from `terminal.read`.
     pub fn from_plain_text(input: RawPlainSnapshot<'_>) -> Self {
         let plain_lines: Vec<String> = input.raw_text.lines().map(clean_plain_line).collect();
         let choices = parse_tui_choices_from_lines(&plain_lines);
-        let fidelity = SnapshotFidelity::PlainTextOnly {
-            read_mode: ReadMode::parse(input.how),
-            complete: input.complete,
-            why: input.why.map(str::to_string),
-        };
-        let snapshot_hash = hash_snapshot_parts(
-            input.address,
-            input.cols,
-            input.rows,
-            &input.live_state,
-            &fidelity,
-            &plain_lines,
-            &choices,
-        );
-        Self {
-            address: input.address.to_string(),
-            cols: input.cols,
-            rows: input.rows,
-            live_state: input.live_state,
-            title: input
-                .title
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string),
-            fidelity,
+        Self::build(
+            (
+                input.address,
+                input.cols,
+                input.rows,
+                input.live_state,
+                input.title,
+            ),
+            SnapshotFidelity::PlainTextOnly {
+                read_mode: ReadMode::parse(input.how),
+                complete: input.complete,
+                why: input.why.map(str::to_string),
+            },
             plain_lines,
-            agent: input.agent.map(str::to_string),
-            agent_status: input.agent_status,
-            rule: input.rule.map(str::to_string),
-            blocker_visible: input.blocker_visible,
             choices,
-            snapshot_hash,
-        }
+            SnapshotObservation {
+                agent: input.agent.map(str::to_string),
+                agent_status: input.agent_status,
+                rule: input.rule.map(str::to_string),
+                blocker_visible: input.blocker_visible,
+            },
+        )
     }
 
     /// Target terminal address (`"t1"` or `"machine/t1"`).
@@ -1288,7 +1224,6 @@ impl TuiSnapshot {
     }
 
     /// Plain-text lines (trimmed) that carried reverse-video SGR styling in
-    /// this snapshot (`StyledVt` fidelity only; empty for `PlainTextOnly`).
     pub fn highlighted_lines(&self) -> Vec<String> {
         let SnapshotFidelity::StyledVt { styled_lines, .. } = &self.fidelity else {
             return Vec::new();
@@ -1360,52 +1295,30 @@ impl TuiSnapshot {
     }
 
     /// Dialog-scoped optimistic pre-flight guard token (`StyledVt` fidelity with
-    /// complete top and bottom box borders only; `None` for `PlainTextOnly`,
-    /// borderless screens, or screens without an active enclosing border pair).
-    ///
-    /// Hashes 100% of the bordered dialog span (`top..=bottom` inclusive),
-    /// choices, selection highlight, `rule`, and `blocker_visible` state so
-    /// external spinner/timer/cursor churn does not trigger spurious guard
-    /// mismatches while any interior line, blank, command, or option shift
-    /// still aborts, and borderless screens fail closed to `FullScreen`.
     pub fn dialog_guard(&self) -> Option<ScreenGuard> {
         let styled_lines = self.styled_lines()?;
         let (top, bottom) = self.bordered_dialog_span()?;
-        let indices: Vec<usize> = (top..=bottom).collect();
-        let base_idx = top;
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        hash_str(&mut hash, "spawn_dialog_guard_v1");
-        hash_bytes(&mut hash, &[u8::from(self.blocker_visible)]);
-        hash_opt_str(&mut hash, self.rule.as_deref());
-        hash_u64(&mut hash, u64::try_from(indices.len()).unwrap_or(u64::MAX));
-        for &idx in &indices {
-            hash_u64(
-                &mut hash,
-                u64::try_from(idx.saturating_sub(base_idx)).unwrap_or(u64::MAX),
-            );
+        let mut h = Fnv::new();
+        h.str("spawn_dialog_guard_v1");
+        h.bytes(&[u8::from(self.blocker_visible)]);
+        h.opt_str(self.rule.as_deref());
+        h.usize(bottom - top + 1);
+        for idx in top..=bottom {
+            h.usize(idx.saturating_sub(top));
             if let Some(styled) = styled_lines.get(idx) {
-                hash_str(&mut hash, styled);
+                h.str(styled);
             }
             if let Some(plain) = self.plain_lines.get(idx) {
-                hash_str(&mut hash, plain);
+                h.str(plain);
             }
         }
-        hash_u64(
-            &mut hash,
-            u64::try_from(self.choices.len()).unwrap_or(u64::MAX),
-        );
+        h.usize(self.choices.len());
         for choice in &self.choices {
-            hash_u64(
-                &mut hash,
-                u64::try_from(choice.line_index.saturating_sub(base_idx)).unwrap_or(u64::MAX),
-            );
-            hash_bytes(
-                &mut hash,
-                &[choice.index.unwrap_or(0), u8::from(choice.selected)],
-            );
-            hash_str(&mut hash, &choice.label);
+            h.usize(choice.line_index.saturating_sub(top));
+            h.bytes(&[choice.index.unwrap_or(0), u8::from(choice.selected)]);
+            h.str(&choice.label);
         }
-        Some(ScreenGuard(hash))
+        Some(ScreenGuard(h.0))
     }
 
     /// Anchored plain-text dialog lines excluding transient external chrome.
@@ -1417,35 +1330,31 @@ impl TuiSnapshot {
                 .collect();
         }
         if let Some((anchor_start, anchor_end)) = self.dialog_anchors() {
-            let mut indices = collect_borderless_up(&self.plain_lines, anchor_start, 8);
-            for idx in anchor_start..=anchor_end {
-                if self
-                    .plain_lines
+            let mut indices = collect_borderless(&self.plain_lines, (0..anchor_start).rev(), 8);
+            indices.reverse();
+            indices.extend((anchor_start..=anchor_end).filter(|&idx| {
+                self.plain_lines
                     .get(idx)
                     .is_some_and(|line| !line.trim().is_empty())
-                {
-                    indices.push(idx);
-                }
-            }
-            indices.extend(collect_borderless_down(&self.plain_lines, anchor_end, 4));
+            }));
+            indices.extend(collect_borderless(
+                &self.plain_lines,
+                (anchor_end + 1)..self.plain_lines.len(),
+                4,
+            ));
             return indices
                 .into_iter()
                 .filter_map(|idx| self.plain_lines.get(idx).map(String::as_str))
                 .collect();
         }
         if self.blocker_visible {
-            let non_chrome: Vec<usize> = self
+            let non_chrome: Vec<&str> = self
                 .plain_lines
                 .iter()
-                .enumerate()
-                .filter(|(_, line)| !line.trim().is_empty() && !is_status_chrome_line(line))
-                .map(|(idx, _)| idx)
+                .map(String::as_str)
+                .filter(|line| !line.trim().is_empty() && !is_status_chrome_line(line))
                 .collect();
-            let start = non_chrome.len().saturating_sub(8);
-            return non_chrome[start..]
-                .iter()
-                .filter_map(|&idx| self.plain_lines.get(idx).map(String::as_str))
-                .collect();
+            return non_chrome[non_chrome.len().saturating_sub(8)..].to_vec();
         }
         Vec::new()
     }
@@ -1483,11 +1392,6 @@ impl TuiSnapshot {
     }
 
     /// Returns `true` when visual selection state is reliably observable for guarded writes.
-    ///
-    /// Strictly returns `true` only for [`SnapshotFidelity::StyledVt`]. Any
-    /// [`SnapshotFidelity::PlainTextOnly`] snapshot returns `false` (causing guarded
-    /// actions to fail closed with `unobservable_selection`), because plain-text reads
-    /// lose reverse-video highlights—including unnumbered pure-highlight menus.
     pub const fn selection_observable(&self) -> bool {
         matches!(self.fidelity, SnapshotFidelity::StyledVt { .. })
     }
@@ -1662,7 +1566,6 @@ fn starts_with_ascii_spinner_status(lower: &str) -> bool {
 }
 
 /// Returns `true` when `raw` matches a transient spinner, elapsed-timer, or
-/// status chrome bar rather than interactive dialog text or options.
 pub fn is_status_chrome_line(raw: &str) -> bool {
     let clean = clean_plain_line(raw);
     let trimmed = clean.trim();
@@ -1743,18 +1646,6 @@ fn find_bordered_dialog_span(
     anchor_start: usize,
     anchor_end: usize,
 ) -> Option<(usize, usize)> {
-    // Every border-shaped line on the screen. A command can print its own
-    // column-0 rule (a heredoc separator or `echo ────`), and a dialog body
-    // rendered at column 0 can carry such a rule BETWEEN the real top border
-    // and the first choice. Taking the NEAREST border above the anchor as
-    // the top then promotes the planted rule to the frame edge and drops the
-    // dialog title and the first command lines from the guard (#343). We
-    // therefore pair top/bottom edges as a FULL frame: enumerate candidate
-    // tops outermost-first and bottoms nearest-first, and accept the first
-    // pair that encloses the anchor and whose immediate interior context is
-    // not external status chrome. An outer candidate whose first/last
-    // interior line is a spinner/timer bar is skipped for the next (inner)
-    // pair, so the canonical spinner-above-top layout keeps its tolerance.
     let borders: Vec<usize> = (0..plain_lines.len())
         .filter(|&idx| is_dialog_border_line(&plain_lines[idx]))
         .collect();
@@ -1790,51 +1681,14 @@ fn find_bordered_dialog_span(
     None
 }
 
-fn collect_borderless_up(
+fn collect_borderless(
     plain_lines: &[String],
-    anchor: usize,
+    indices: impl IntoIterator<Item = usize>,
     max_non_empty: usize,
 ) -> Vec<usize> {
-    let mut collected = Vec::new();
-    let mut non_empty = 0usize;
-    let mut blanks = 0usize;
-    for idx in (0..anchor).rev() {
+    let (mut collected, mut non_empty, mut blanks) = (Vec::new(), 0usize, 0usize);
+    for idx in indices {
         let raw = &plain_lines[idx];
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            blanks += 1;
-            if blanks > 1 {
-                break;
-            }
-            continue;
-        }
-        if is_dialog_border_line(raw) {
-            collected.push(idx);
-            break;
-        }
-        if is_status_chrome_line(trimmed) {
-            continue;
-        }
-        blanks = 0;
-        collected.push(idx);
-        non_empty += 1;
-        if non_empty >= max_non_empty {
-            break;
-        }
-    }
-    collected.reverse();
-    collected
-}
-
-fn collect_borderless_down(
-    plain_lines: &[String],
-    anchor: usize,
-    max_non_empty: usize,
-) -> Vec<usize> {
-    let mut collected = Vec::new();
-    let mut non_empty = 0usize;
-    let mut blanks = 0usize;
-    for (idx, raw) in plain_lines.iter().enumerate().skip(anchor + 1) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             blanks += 1;
@@ -1970,14 +1824,16 @@ fn extract_last_cup(body: &str) -> Option<CursorPos> {
     last
 }
 
-fn canonicalize_styled_line(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+enum AnsiEvent<'a> {
+    Sgr(&'a str),
+    Char(char),
+}
+
+fn scan_ansi_line(raw: &str, mut on_event: impl FnMut(AnsiEvent<'_>)) {
     let mut chars = raw.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character != '\u{1b}' {
-            if character != '\r' && !character.is_control() {
-                out.push(character);
-            }
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            on_event(AnsiEvent::Char(ch));
             continue;
         }
         match chars.peek().copied() {
@@ -1993,50 +1849,56 @@ fn canonicalize_styled_line(raw: &str) -> String {
                     params.push(next);
                 }
                 if final_ch == Some('m') {
-                    out.push('\u{1b}');
-                    out.push('[');
-                    out.push_str(&params);
-                    out.push('m');
+                    on_event(AnsiEvent::Sgr(&params));
                 }
             }
-            Some(']') => consume_osc_tail(&mut chars),
-            Some(ch) if ('\u{20}'..='\u{2f}').contains(&ch) => consume_nf_tail(&mut chars),
-            Some(ch) if ('\u{30}'..='\u{7e}').contains(&ch) => {
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\u{7}' {
+                        break;
+                    }
+                    if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            Some(c) if ('\u{20}'..='\u{2f}').contains(&c) => {
+                chars.next();
+                while chars
+                    .peek()
+                    .is_some_and(|n| ('\u{20}'..='\u{2f}').contains(n))
+                {
+                    chars.next();
+                }
+                if chars
+                    .peek()
+                    .is_some_and(|n| ('\u{30}'..='\u{7e}').contains(n))
+                {
+                    chars.next();
+                }
+            }
+            Some(c) if ('\u{30}'..='\u{7e}').contains(&c) => {
                 chars.next();
             }
             _ => {}
         }
     }
+}
+
+fn canonicalize_styled_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    scan_ansi_line(raw, |ev| match ev {
+        AnsiEvent::Sgr(params) => {
+            out.push_str("\x1b[");
+            out.push_str(params);
+            out.push('m');
+        }
+        AnsiEvent::Char(ch) if ch != '\r' && !ch.is_control() => out.push(ch),
+        AnsiEvent::Char(_) => {}
+    });
     out
-}
-
-fn consume_osc_tail(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    chars.next();
-    while let Some(next) = chars.next() {
-        if next == '\u{7}' {
-            break;
-        }
-        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
-            chars.next();
-            break;
-        }
-    }
-}
-
-fn consume_nf_tail(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    chars.next();
-    while chars
-        .peek()
-        .is_some_and(|next| ('\u{20}'..='\u{2f}').contains(next))
-    {
-        chars.next();
-    }
-    if chars
-        .peek()
-        .is_some_and(|next| ('\u{30}'..='\u{7e}').contains(next))
-    {
-        chars.next();
-    }
 }
 
 fn line_has_non_reset_sgr(line: &str) -> bool {
@@ -2057,11 +1919,6 @@ fn line_has_non_reset_sgr(line: &str) -> bool {
 }
 
 /// Extracts interactive menu / prompt choices from raw VT or plain lines.
-///
-/// Tracks stateful SGR reverse-video (`\x1b[7m` without confusing palette index `7` in
-/// `38;5;7` / `38;2;7;0;0`) alongside dedicated cursor markers (`❯`, `▸`, `▶`, `●`, `[*]`).
-/// Plain `>` matches only when immediately followed by a numbered choice (`> 1. ...`) so
-/// ordinary output like `> cargo build` or `> done` is never misclassified.
 pub fn parse_tui_choices(raw_text: &str) -> Vec<TuiChoice> {
     let lines: Vec<String> = raw_text.lines().map(str::to_string).collect();
     parse_tui_choices_from_lines(&lines)
@@ -2099,9 +1956,6 @@ fn parse_tui_choices_from_lines(lines: &[String]) -> Vec<TuiChoice> {
             });
         }
     }
-    // An unnumbered menu marks exactly one line, its cursor. Several marked
-    // lines are a transcript's expander glyphs (agy's collapsed `❯ Ran 2
-    // commands`), not a dialog.
     if choices
         .iter()
         .filter(|choice| choice.index.is_none())
@@ -2115,38 +1969,13 @@ fn parse_tui_choices_from_lines(lines: &[String]) -> Vec<TuiChoice> {
 
 fn line_has_reverse_video_text(raw_line: &str, inverse: &mut bool) -> bool {
     let mut saw_inverse_text = false;
-    let mut chars = raw_line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    let mut params = String::new();
-                    let mut final_ch = None;
-                    for next in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&next) {
-                            final_ch = Some(next);
-                            break;
-                        }
-                        params.push(next);
-                    }
-                    if final_ch == Some('m') {
-                        sgr_updates_inverse(&params, inverse);
-                    }
-                }
-                Some(']') => consume_osc_tail(&mut chars),
-                Some(n) if ('\u{20}'..='\u{2f}').contains(&n) => consume_nf_tail(&mut chars),
-                Some(n) if ('\u{30}'..='\u{7e}').contains(&n) => {
-                    chars.next();
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if *inverse && !ch.is_whitespace() && !ch.is_control() {
+    scan_ansi_line(raw_line, |ev| match ev {
+        AnsiEvent::Sgr(params) => sgr_updates_inverse(params, inverse),
+        AnsiEvent::Char(ch) if *inverse && !ch.is_whitespace() && !ch.is_control() => {
             saw_inverse_text = true;
         }
-    }
+        AnsiEvent::Char(_) => {}
+    });
     saw_inverse_text
 }
 
@@ -2226,72 +2055,46 @@ fn parse_numbered_choice(text: &str) -> Option<(u8, &str)> {
     None
 }
 
-fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
-    for byte in bytes {
-        *hash ^= u64::from(*byte);
-        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+struct Fnv(u64);
+
+impl Fnv {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
     }
-}
 
-fn hash_u64(hash: &mut u64, value: u64) {
-    hash_bytes(hash, &value.to_le_bytes());
-}
-
-fn hash_str(hash: &mut u64, value: &str) {
-    hash_u64(hash, u64::try_from(value.len()).unwrap_or(u64::MAX));
-    hash_bytes(hash, value.as_bytes());
-}
-
-fn hash_opt_str(hash: &mut u64, value: Option<&str>) {
-    match value {
-        Some(text) => {
-            hash_bytes(hash, &[1]);
-            hash_str(hash, text);
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
-        None => hash_bytes(hash, &[0]),
     }
-}
 
-fn hash_live_state(hash: &mut u64, live_state: &TerminalLiveState) {
-    match live_state {
-        TerminalLiveState::Live { pid } => {
-            hash_bytes(hash, &[1]);
-            match pid {
-                Some(p) => {
-                    hash_bytes(hash, &[1]);
-                    hash_u64(hash, u64::from(*p));
-                }
-                None => hash_bytes(hash, &[0]),
+    fn u64(&mut self, value: u64) {
+        self.bytes(&value.to_le_bytes());
+    }
+
+    fn usize(&mut self, value: usize) {
+        self.u64(u64::try_from(value).unwrap_or(u64::MAX));
+    }
+
+    fn str(&mut self, value: &str) {
+        self.usize(value.len());
+        self.bytes(value.as_bytes());
+    }
+
+    fn opt_str(&mut self, value: Option<&str>) {
+        match value {
+            Some(text) => {
+                self.bytes(&[1]);
+                self.str(text);
             }
-        }
-        TerminalLiveState::Exited { cause } => {
-            hash_bytes(hash, &[0]);
-            match cause {
-                ExitCause::Code { code } => {
-                    hash_bytes(hash, &[1]);
-                    hash_bytes(hash, &code.to_le_bytes());
-                }
-                ExitCause::Signal { signal } => {
-                    hash_bytes(hash, &[2]);
-                    hash_bytes(hash, &signal.to_le_bytes());
-                }
-                ExitCause::Lost { reason } => {
-                    hash_bytes(hash, &[3]);
-                    hash_opt_str(hash, reason.as_deref());
-                }
-            }
+            None => self.bytes(&[0]),
         }
     }
-}
 
-fn hash_read_mode(hash: &mut u64, mode: &ReadMode) {
-    match mode {
-        ReadMode::Screen {} => hash_bytes(hash, &[1]),
-        ReadMode::History {} => hash_bytes(hash, &[2]),
-        ReadMode::Stitched {} => hash_bytes(hash, &[3]),
-        ReadMode::Other { detail: raw } => {
-            hash_bytes(hash, &[4]);
-            hash_str(hash, raw);
+    fn str_slice(&mut self, lines: &[String]) {
+        self.usize(lines.len());
+        for line in lines {
+            self.str(line);
         }
     }
 }
@@ -2305,65 +2108,86 @@ fn hash_snapshot_parts(
     plain_lines: &[String],
     choices: &[TuiChoice],
 ) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    hash_str(&mut hash, address);
-    hash_u64(&mut hash, u64::from(cols));
-    hash_u64(&mut hash, u64::from(rows));
-    hash_live_state(&mut hash, live_state);
+    let mut h = Fnv::new();
+    h.str(address);
+    h.u64(u64::from(cols));
+    h.u64(u64::from(rows));
+    match live_state {
+        TerminalLiveState::Live { pid } => {
+            h.bytes(&[1]);
+            match pid {
+                Some(p) => {
+                    h.bytes(&[1]);
+                    h.u64(u64::from(*p));
+                }
+                None => h.bytes(&[0]),
+            }
+        }
+        TerminalLiveState::Exited { cause } => {
+            h.bytes(&[0]);
+            match cause {
+                ExitCause::Code { code } => {
+                    h.bytes(&[1]);
+                    h.bytes(&code.to_le_bytes());
+                }
+                ExitCause::Signal { signal } => {
+                    h.bytes(&[2]);
+                    h.bytes(&signal.to_le_bytes());
+                }
+                ExitCause::Lost { reason } => {
+                    h.bytes(&[3]);
+                    h.opt_str(reason.as_deref());
+                }
+            }
+        }
+    }
     match fidelity {
         SnapshotFidelity::StyledVt {
             cursor,
             alt_screen,
             styled_lines,
         } => {
-            hash_bytes(&mut hash, &[1, u8::from(*alt_screen)]);
+            h.bytes(&[1, u8::from(*alt_screen)]);
             match cursor {
                 Some(pos) => {
-                    hash_bytes(&mut hash, &[1]);
-                    hash_u64(&mut hash, u64::from(pos.row));
-                    hash_u64(&mut hash, u64::from(pos.col));
+                    h.bytes(&[1]);
+                    h.u64(u64::from(pos.row));
+                    h.u64(u64::from(pos.col));
                 }
-                None => hash_bytes(&mut hash, &[0]),
+                None => h.bytes(&[0]),
             }
-            hash_u64(
-                &mut hash,
-                u64::try_from(styled_lines.len()).unwrap_or(u64::MAX),
-            );
-            for line in styled_lines {
-                hash_str(&mut hash, line);
-            }
+            h.str_slice(styled_lines);
         }
         SnapshotFidelity::PlainTextOnly {
             read_mode,
             complete,
             why,
         } => {
-            hash_bytes(&mut hash, &[0, u8::from(*complete)]);
-            hash_read_mode(&mut hash, read_mode);
-            hash_opt_str(&mut hash, why.as_deref());
+            h.bytes(&[0, u8::from(*complete)]);
+            match read_mode {
+                ReadMode::Screen {} => h.bytes(&[1]),
+                ReadMode::History {} => h.bytes(&[2]),
+                ReadMode::Stitched {} => h.bytes(&[3]),
+                ReadMode::Other { detail } => {
+                    h.bytes(&[4]);
+                    h.str(detail);
+                }
+            }
+            h.opt_str(why.as_deref());
         }
     }
-    hash_u64(
-        &mut hash,
-        u64::try_from(plain_lines.len()).unwrap_or(u64::MAX),
-    );
-    for line in plain_lines {
-        hash_str(&mut hash, line);
-    }
-    hash_u64(&mut hash, u64::try_from(choices.len()).unwrap_or(u64::MAX));
+    h.str_slice(plain_lines);
+    h.usize(choices.len());
     for choice in choices {
         match choice.index {
-            Some(idx) => hash_bytes(&mut hash, &[1, idx]),
-            None => hash_bytes(&mut hash, &[0]),
+            Some(idx) => h.bytes(&[1, idx]),
+            None => h.bytes(&[0]),
         }
-        hash_str(&mut hash, &choice.label);
-        hash_bytes(&mut hash, &[u8::from(choice.selected)]);
-        hash_u64(
-            &mut hash,
-            u64::try_from(choice.line_index).unwrap_or(u64::MAX),
-        );
+        h.str(&choice.label);
+        h.bytes(&[u8::from(choice.selected)]);
+        h.usize(choice.line_index);
     }
-    hash
+    h.0
 }
 
 /// Optional status precondition paired with [`SendPolicy::OnlyIf`].
@@ -2377,10 +2201,6 @@ pub enum StatusPrecondition {
 }
 
 /// Non-contradictory delivery precondition passed to `terminal.send`.
-///
-/// [`Self::ForceEvenIfBlocked`] and [`Self::OnlyIf`] are mutually exclusive
-/// variants so `--force` and `--if-guard` / status preconditions are
-/// unrepresentable together at both type and wire boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SendPolicy {
@@ -2687,8 +2507,6 @@ impl WaitOutcome {
     }
 }
 
-// `port.rs` is left untouched to remain disjoint from open Wave-1 PRs; `AgentStatus`
-// serde lives here within the same crate (`spawn-core`).
 impl Serialize for AgentStatus {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let word = match self {

@@ -1,8 +1,4 @@
 //! Longest directed path through a validated coordination plan.
-//!
-//! No filesystem, clock, network or process: the plan arrives already parsed,
-//! topology is checked by [`validate_plan_topology`], and every refusal is a
-//! [`DagError`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,10 +8,6 @@ use super::topology::{node_dependencies, validate_plan_topology};
 use super::types::{DagError, DagPlan, NodeSpec};
 
 /// Longest directed path of a plan, counted in nodes, plus how wide each layer is.
-///
-/// `critical_path_len` is the node count of [`Self::bottleneck_path`]. A
-/// `depends_on` edge can make that longer than `max_layer + 1`, because layer
-/// numbers follow parent edges only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CriticalPathReport {
@@ -24,16 +16,11 @@ pub struct CriticalPathReport {
     /// Nodes on [`Self::bottleneck_path`], counting the root and the sink.
     pub critical_path_len: usize,
     /// Node ids of one longest path, root first and the terminal sink last.
-    ///
-    /// When several paths share that length, this is the lexicographically
-    /// smallest sequence of node ids.
     pub bottleneck_path: Vec<String>,
     /// How many nodes declare each layer, keyed by the layer number.
     pub layer_widths: BTreeMap<u32, usize>,
 }
 
-/// One node's place on a longest path: how far it sits, and which predecessor
-/// extends the lexicographically smallest route to it.
 struct Reach {
     /// Nodes on the chosen path from the root through this node.
     length: usize,
@@ -41,7 +28,6 @@ struct Reach {
     via: Option<String>,
 }
 
-/// Index of the plan's nodes, after topology has accepted them.
 fn index_nodes(plan: &DagPlan) -> BTreeMap<&str, &NodeSpec> {
     plan.nodes
         .iter()
@@ -49,7 +35,6 @@ fn index_nodes(plan: &DagPlan) -> BTreeMap<&str, &NodeSpec> {
         .collect()
 }
 
-/// Nodes ordered so every predecessor appears before the node that follows it.
 fn dependency_order<'a>(
     plan: &'a DagPlan,
     by_id: &BTreeMap<&'a str, &'a NodeSpec>,
@@ -89,7 +74,6 @@ fn dependency_order<'a>(
     order
 }
 
-/// Longest path to each node. Ties keep the lexicographically smaller id sequence.
 fn reach_of<'a>(
     order: &[&'a str],
     by_id: &BTreeMap<&'a str, &'a NodeSpec>,
@@ -118,7 +102,6 @@ fn reach_of<'a>(
     reach
 }
 
-/// Keep the longer candidate, or the lexicographically smaller path when lengths tie.
 fn prefer(current: Option<Reach>, candidate: Reach, reach: &BTreeMap<String, Reach>) -> Reach {
     let Some(current) = current else {
         return candidate;
@@ -135,7 +118,6 @@ fn prefer(current: Option<Reach>, candidate: Reach, reach: &BTreeMap<String, Rea
     current
 }
 
-/// Node ids from the root through `end`, following the chosen predecessors.
 fn path_ids(end: &Reach, reach: &BTreeMap<String, Reach>) -> Vec<String> {
     let mut path = Vec::with_capacity(end.length);
     let mut cursor = end.via.clone();
@@ -147,7 +129,6 @@ fn path_ids(end: &Reach, reach: &BTreeMap<String, Reach>) -> Vec<String> {
     path
 }
 
-/// Node ids of the chosen path, root first.
 fn bottleneck(sink: &str, reach: &BTreeMap<String, Reach>) -> Vec<String> {
     let Some(end) = reach.get(sink) else {
         return Vec::new();
@@ -157,7 +138,6 @@ fn bottleneck(sink: &str, reach: &BTreeMap<String, Reach>) -> Vec<String> {
     path
 }
 
-/// The sink whose chosen path is longest, then lexicographically smallest.
 fn terminal_sink(reach: &BTreeMap<String, Reach>) -> Option<String> {
     let mut sink: Option<String> = None;
     for id in reach.keys() {
@@ -173,7 +153,6 @@ fn terminal_sink(reach: &BTreeMap<String, Reach>) -> Option<String> {
     sink
 }
 
-/// How many nodes declare each layer.
 fn layer_widths(plan: &DagPlan) -> BTreeMap<u32, usize> {
     let mut widths = BTreeMap::new();
     for node in &plan.nodes {
@@ -183,14 +162,6 @@ fn layer_widths(plan: &DagPlan) -> BTreeMap<u32, usize> {
 }
 
 /// Longest directed path of `plan`, in node count, after its topology checks.
-///
-/// `bottleneck_path` runs from the root to one terminal sink. Among longest
-/// paths, the lexicographically smallest sequence of node ids wins. `max_layer`
-/// is the deepest declared layer, and `layer_widths` counts nodes per layer.
-///
-/// # Errors
-///
-/// Returns whatever [`validate_plan_topology`] refuses, including a cycle.
 pub fn analyze_critical_path(plan: &DagPlan) -> Result<CriticalPathReport, DagError> {
     validate_plan_topology(plan)?;
     let by_id = index_nodes(plan);

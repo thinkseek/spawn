@@ -1,7 +1,4 @@
-//! Real CLI wiring for verifiable workspace checkpoints (`#736`):
-//! - `spawn remote-agent checkpoint capture`
-//! - `spawn remote-agent checkpoint verify`
-//! - `spawn remote-agent checkpoint drill`
+//! CLI wiring for `spawn remote-agent checkpoint <capture|verify|drill>`.
 
 use std::path::PathBuf;
 
@@ -25,13 +22,10 @@ const CHECKPOINT_USAGE: &str = concat!(
 );
 
 pub(super) fn run(args: &[String]) -> Result<i32, String> {
-    let Some((sub, rest)) = args.split_first() else {
-        return Err(CHECKPOINT_USAGE.to_string());
-    };
-    match sub.as_str() {
-        "capture" => run_capture(rest),
-        "verify" => run_verify(rest),
-        "drill" => run_drill(rest),
+    match args.split_first() {
+        Some((sub, rest)) if sub == "capture" => run_capture(rest),
+        Some((sub, rest)) if sub == "verify" => run_verify(rest),
+        Some((sub, rest)) if sub == "drill" => run_drill(rest),
         _ => Err(CHECKPOINT_USAGE.to_string()),
     }
 }
@@ -42,9 +36,21 @@ fn next_val(iter: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<Strin
         .ok_or_else(|| format!("missing value for {flag}\n{CHECKPOINT_USAGE}"))
 }
 
+fn req_flag<T>(val: Option<T>, flag: &str) -> Result<T, String> {
+    val.ok_or_else(|| format!("{flag} is required\n{CHECKPOINT_USAGE}"))
+}
+
 fn parse_digest_flag(raw: Option<String>, flag: &str) -> Result<Option<Digest>, String> {
     raw.map(|s| Digest::parse(&s).map_err(|e| format!("invalid {flag} {s:?}: {e}")))
         .transpose()
+}
+
+fn print_pretty(v: &impl serde::Serialize) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).map_err(|e| e.to_string())?
+    );
+    Ok(())
 }
 
 fn parse_check_item(raw: &str) -> Result<VerificationProgressItem, String> {
@@ -104,7 +110,7 @@ fn parse_capture_flags(args: &[String]) -> Result<CaptureFlags, String> {
             "--task-id" => {
                 let raw = next_val(&mut iter, "--task-id")?;
                 f.task_id = Some(
-                    raw.parse::<i64>()
+                    raw.parse()
                         .map_err(|_| format!("invalid --task-id: {raw}"))?,
                 );
             }
@@ -124,25 +130,14 @@ fn parse_capture_flags(args: &[String]) -> Result<CaptureFlags, String> {
 
 fn run_capture(args: &[String]) -> Result<i32, String> {
     let f = parse_capture_flags(args)?;
-    let cas_dir = f
-        .cas_dir
-        .ok_or_else(|| format!("--cas-dir is required\n{CHECKPOINT_USAGE}"))?;
-    let workspace = f
-        .workspace
-        .ok_or_else(|| format!("--workspace is required\n{CHECKPOINT_USAGE}"))?;
-    let project = f
-        .project
-        .ok_or_else(|| format!("--project is required\n{CHECKPOINT_USAGE}"))?;
-    let ref_name = f
-        .ref_name
-        .ok_or_else(|| format!("--ref is required\n{CHECKPOINT_USAGE}"))?;
-    let goal = f
-        .goal
-        .ok_or_else(|| format!("--goal is required\n{CHECKPOINT_USAGE}"))?;
+    let cas_dir = req_flag(f.cas_dir, "--cas-dir")?;
+    let workspace = req_flag(f.workspace, "--workspace")?;
+    let project = req_flag(f.project, "--project")?;
+    let ref_name = req_flag(f.ref_name, "--ref")?;
+    let goal = req_flag(f.goal, "--goal")?;
     let base_snapshot = parse_digest_flag(f.base_snapshot, "--base-snapshot")?;
     let base_tree = parse_digest_flag(f.base_tree, "--base-tree")?;
     let expected_ref = parse_digest_flag(f.expected_ref, "--expected-ref")?;
-
     let store = CasMerkleStore::open(&cas_dir)
         .map_err(|e| format!("open CAS {}: {e}", cas_dir.display()))?;
     let req = CaptureCheckpointRequest {
@@ -172,29 +167,19 @@ fn run_capture(args: &[String]) -> Result<i32, String> {
         now_ms: now_ms(),
     };
     let captured = if f.offline {
-        let ledger = InMemoryRefLedger::new();
-        capture_verifiable_checkpoint(&store, &ledger, &req)
+        capture_verifiable_checkpoint(&store, &InMemoryRefLedger::new(), &req)
     } else {
         let pg = open_store()?;
-        let ledger = BorrowedPgRefLedger::new(&pg);
-        capture_verifiable_checkpoint(&store, &ledger, &req)
+        capture_verifiable_checkpoint(&store, &BorrowedPgRefLedger::new(&pg), &req)
     }
     .map_err(|e| format!("capture checkpoint: {e}"))?;
-
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&captured).map_err(|e| e.to_string())?
-    );
+    print_pretty(&captured)?;
     Ok(0)
 }
 
 fn run_verify(args: &[String]) -> Result<i32, String> {
-    let mut cas_dir: Option<PathBuf> = None;
-    let mut snapshot_raw: Option<String> = None;
-    let mut tree_raw: Option<String> = None;
-    let mut ctx_raw: Option<String> = None;
-    let mut tail_raw: Option<String> = None;
-    let mut workspace: Option<PathBuf> = None;
+    let (mut cas_dir, mut snapshot_raw, mut tree_raw, mut ctx_raw, mut tail_raw, mut workspace) =
+        (None, None, None, None, None, None);
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -207,13 +192,11 @@ fn run_verify(args: &[String]) -> Result<i32, String> {
             other => return Err(format!("unknown flag {other}\n{CHECKPOINT_USAGE}")),
         }
     }
-    let cas_dir = cas_dir.ok_or_else(|| format!("--cas-dir is required\n{CHECKPOINT_USAGE}"))?;
-    let snapshot = parse_digest_flag(snapshot_raw, "--snapshot")?
-        .ok_or_else(|| format!("--snapshot is required\n{CHECKPOINT_USAGE}"))?;
+    let cas_dir = req_flag(cas_dir, "--cas-dir")?;
+    let snapshot = req_flag(parse_digest_flag(snapshot_raw, "--snapshot")?, "--snapshot")?;
     let expected_tree = parse_digest_flag(tree_raw, "--tree")?;
     let ctx_digest = parse_digest_flag(ctx_raw, "--context-bundle")?;
     let tail_digest = parse_digest_flag(tail_raw, "--transcript-tail")?;
-
     let cas = Store::open(&cas_dir).map_err(|e| format!("open CAS {}: {e}", cas_dir.display()))?;
     let verification = verify_checkpoint_migration_ready(
         &cas,
@@ -230,9 +213,7 @@ fn run_verify(args: &[String]) -> Result<i32, String> {
                     .as_deref()
                     .and_then(|d| Digest::parse(d).ok())
             })
-            .ok_or_else(|| {
-                "cannot verify materialized workspace without valid tree digest".to_string()
-            })?;
+            .ok_or("cannot verify materialized workspace without valid tree digest")?;
         Some(
             verify_materialized_workspace(&cas, &tree, ws)
                 .map_err(|e| format!("verify materialized workspace: {e}"))?,
@@ -240,27 +221,17 @@ fn run_verify(args: &[String]) -> Result<i32, String> {
     } else {
         None
     };
-
     let ok = verification.is_migration_allowed()
         && materialized
             .as_ref()
             .is_none_or(spawn_host::MaterializedVerification::is_clean);
-    let out = json!({
-        "ok": ok,
-        "verification": verification,
-        "materialized": materialized,
-    });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-    );
+    print_pretty(&json!({ "ok": ok, "verification": verification, "materialized": materialized }))?;
     Ok(i32::from(!ok))
 }
 
 fn parse_candidate_spec(raw: &str, idx: usize) -> Result<CheckpointCandidate, String> {
-    // Format: sha256:<64hex>,sha256:<64hex>[,sha256:<64hex>]
     let parts: Vec<&str> = raw.split(',').collect();
-    if parts.len() < 2 || parts.len() > 3 {
+    if !(2..=3).contains(&parts.len()) {
         return Err(format!(
             "--candidate expects <snapshot_digest>,<tree_digest>[,<context_bundle_digest>], got {raw:?}"
         ));
@@ -277,10 +248,8 @@ fn parse_candidate_spec(raw: &str, idx: usize) -> Result<CheckpointCandidate, St
 }
 
 fn run_drill(args: &[String]) -> Result<i32, String> {
-    let mut cas_dir: Option<PathBuf> = None;
-    let mut target_dir: Option<PathBuf> = None;
-    let mut job_id: Option<String> = None;
-    let mut raw_candidates: Vec<String> = Vec::new();
+    let (mut cas_dir, mut target_dir, mut job_id, mut raw_candidates) =
+        (None, None, None, Vec::new());
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -293,13 +262,11 @@ fn run_drill(args: &[String]) -> Result<i32, String> {
             other => return Err(format!("unknown flag {other}\n{CHECKPOINT_USAGE}")),
         }
     }
-    let cas_dir = cas_dir.ok_or_else(|| format!("--cas-dir is required\n{CHECKPOINT_USAGE}"))?;
-    let target_dir =
-        target_dir.ok_or_else(|| format!("--target-dir is required\n{CHECKPOINT_USAGE}"))?;
-
+    let cas_dir = req_flag(cas_dir, "--cas-dir")?;
+    let target_dir = req_flag(target_dir, "--target-dir")?;
     let candidates = if let Some(jid) = job_id.as_deref() {
-        let pg = open_store()?;
-        pg.remote_job_checkpoints(jid)
+        open_store()?
+            .remote_job_checkpoints(jid)
             .map_err(|e| format!("load checkpoints for {jid}: {e}"))?
             .iter()
             .map(super::handoff::row_to_candidate)
@@ -315,14 +282,10 @@ fn run_drill(args: &[String]) -> Result<i32, String> {
             "either --job-id or --candidate is required\n{CHECKPOINT_USAGE}"
         ));
     };
-
     let store = CasMerkleStore::open(&cas_dir)
         .map_err(|e| format!("open CAS {}: {e}", cas_dir.display()))?;
     let report = run_checkpoint_restore_drill(&store, &candidates, &target_dir)
         .map_err(|e| format!("restore drill failed: {e}"))?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-    );
+    print_pretty(&report)?;
     Ok(0)
 }

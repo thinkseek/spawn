@@ -1,8 +1,4 @@
 //! Algebraic types of one coordination DAG, and the checks a value can fail
-//! before any node runs.
-//!
-//! Every serialized struct and enum variant refuses unknown fields, so a later
-//! schema cannot smuggle state into a record this version already accepted.
 
 use std::fmt;
 
@@ -30,12 +26,9 @@ pub const MAX_DAG_NODES: usize = 256;
 /// Most times one node may be reworked after a rejection.
 pub const MAX_DAG_REWORK: u32 = 8;
 
-/// Most bytes of a commit identifier this module accepts.
 const COMMIT_ID_CAP: usize = 256;
 
 /// Why a DAG value, transition or rollup is refused. Every variant has one
-/// stable [`DagError::wire_code`], so a caller can match the refusal without
-/// parsing its message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DagError {
     /// A token, path or commit is empty, padded, oversized or not printable.
@@ -185,8 +178,6 @@ impl DagError {
 }
 
 /// `raw` as an owned token: non-empty, no surrounding whitespace, every byte
-/// printable ASCII (`0x20..=0x7e`), and at most `cap` bytes. `what` names the
-/// token in the [`DagError::InvalidInput`] a refusal carries.
 pub fn check_ascii_token(what: &'static str, raw: &str, cap: usize) -> Result<String, DagError> {
     let invalid = |reason: String| DagError::InvalidInput { what, reason };
     if raw.is_empty() {
@@ -205,7 +196,6 @@ pub fn check_ascii_token(what: &'static str, raw: &str, cap: usize) -> Result<St
 }
 
 /// `commit` as a token this module accepts: non-empty, trimmed, printable
-/// ASCII, and at most 256 bytes. `what` names it in a refusal.
 pub fn validate_commit_id(what: &'static str, commit: &CommitId) -> Result<(), DagError> {
     check_ascii_token(what, commit.as_str(), COMMIT_ID_CAP)?;
     Ok(())
@@ -225,8 +215,6 @@ pub struct DagBudget {
     pub max_rework: u32,
 }
 
-/// One budget cap must sit in `1..=limit`. `limit` is anything that prints, so a
-/// `u32` cap and a `usize` cap share one check without a cast between them.
 fn check_range(what: &'static str, ok: bool, limit: impl fmt::Display) -> Result<(), DagError> {
     if ok {
         Ok(())
@@ -305,7 +293,6 @@ pub struct DagLeaseSpec {
 
 impl DagLeaseSpec {
     /// This spec as a file-lock lease, or [`DagError::InvalidInput`] when
-    /// `path` is not a [`RepoPath`].
     pub fn to_file_lock_lease(&self) -> Result<FileLockLease, DagError> {
         let path = RepoPath::new(&self.path).map_err(|_| DagError::InvalidInput {
             what: "lease path",
@@ -454,10 +441,6 @@ impl GateEvidence {
     }
 
     /// Whether the gate's own counts say it passed.
-    ///
-    /// `FmtClippyTest` passes with no clippy warning, no failed test and at
-    /// least one passing test. `BoundaryGuard` passes with no violation.
-    /// `BlindVectorSuite` passes when every vector of a non-empty run passed.
     pub const fn passed(&self) -> bool {
         match self {
             Self::FmtClippyTest {
@@ -473,7 +456,6 @@ impl GateEvidence {
 }
 
 /// Where one node stands. The phases are closed: a node is pending, running,
-/// rejected, verified or escalated, and each phase carries only its own facts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NodeOutcome {
@@ -554,7 +536,6 @@ pub struct DagEventEnvelope {
 
 impl DagEventEnvelope {
     /// Construct an envelope whose [`Self::event_digest`] commits to `seq`,
-    /// `prev_digest`, and `kind` using [`super::proof::compute_event_digest`].
     pub fn sealed(seq: u64, prev_digest: Option<Sha256>, kind: DagEventKind) -> Self {
         let event_digest = super::proof::compute_event_digest(seq, prev_digest.as_ref(), &kind);
         Self {

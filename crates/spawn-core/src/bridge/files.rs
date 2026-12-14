@@ -1,5 +1,4 @@
 //! An execution's files: its transcript, its exit status and the signal
-//! that killed it, the watch over them, and what its end leaves due.
 
 use std::collections::BTreeMap;
 
@@ -10,11 +9,6 @@ use crate::id::{AgentId, ExecutionId, SessionId, WorkspaceId};
 use crate::port::FileWatch;
 use crate::transcripts::ArchiveProgress;
 
-/// An execution that ended, as the log says: its files are no longer
-/// watched, and with an archive it is copied on the next pass and recorded
-/// as ended ([`Bridge::archive_ended`](super::state::Bridge::archive_ended)), on every pass until the copy is
-/// made, however it ended (an end that already put it there keeps its
-/// own).
 pub(super) fn ended(
     watch: Option<&dyn FileWatch>,
     archives: Option<&std::sync::Mutex<BTreeMap<(AgentId, String), EndedArchive>>>,
@@ -49,9 +43,6 @@ pub(super) fn ended(
         });
 }
 
-/// What a record says is behind: a transcript never known (no read of it
-/// succeeded) of an execution that ended is taken as lacking everything,
-/// since no later read will tell (a live one says so by its `known_ms`).
 pub(super) fn unknown_behind(
     behind_ms: Option<i64>,
     known_ms: Option<i64>,
@@ -64,9 +55,6 @@ pub(super) fn unknown_behind(
 }
 
 /// Where Claude Code writes the transcript of `native` for an engine started
-/// in `workspace`: its projects directory, one directory per working
-/// directory with every character but ASCII letters and digits replaced by
-/// `-`, one file per session.
 pub fn transcript_path(projects: &str, workspace: &WorkspaceId, native: &str) -> String {
     let directory: String = workspace
         .path()
@@ -79,13 +67,10 @@ pub fn transcript_path(projects: &str, workspace: &WorkspaceId, native: &str) ->
     )
 }
 
-/// The watch key of an execution's files.
 pub(super) fn watch_key(execution: &ExecutionId) -> String {
     format!("execution:{execution}")
 }
 
-/// Where the runner writes the engine's exit status. `.spawn/` is never
-/// committed.
 pub(super) fn exit_file(active: &Active) -> String {
     format!(
         "{}/.spawn/exit-{}",
@@ -94,9 +79,6 @@ pub(super) fn exit_file(active: &Active) -> String {
     )
 }
 
-/// Where the runner notes the signal that killed the engine, beside the
-/// exit status ([`exit_file`]): the status of a program the OS killed is
-/// empty, and a kill without its signal cannot be told from a clean exit.
 pub(super) fn signal_file(active: &Active) -> String {
     format!("{}.signal", exit_file(active))
 }

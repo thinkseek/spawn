@@ -11,30 +11,20 @@ use crate::id::ExecutionId;
 use crate::port::{Runner, StoreError};
 
 impl Bridge {
-    /// `Stop`, or with `discard` the `Discard` that unmounts even when the
-    /// final checkpoint fails.
     pub(super) fn stop(
         &mut self,
         claimed: &Claimed,
         discard: bool,
         tick: &mut TickReport,
     ) -> Result<Handled, StoreError> {
-        // No execution open in the log: no end to wait for. One the log
-        // holds open is ended here even when this Bridge's view had lost it.
-        // So a stop that waited for its kill succeeds here once its end is
-        // done.
         let Some(mut active) = self.open(claimed, tick)? else {
             return Ok(Handled::Finished(Outcome::Succeeded));
         };
         let mut report = TickReport::default();
-        // A stop of an end already under way keeps its cause.
         let (cause, exit_code, signal) =
             active
                 .reported_end
                 .unwrap_or((EndCause::Stopped, None, None));
-        // A stop that finds no runner of its own there (the terminal gone,
-        // or hosting no runner) still writes the end the log waits for, and
-        // says what it found.
         if active.reported_end.is_none() && !active.unmounting && active.follow.evidence.is_none() {
             let seen = match self.ask_runner(&active.terminal(), &active.workspace) {
                 Ok(Runner::Gone) => Some(format!("its terminal {} is gone", active.terminal())),
@@ -59,13 +49,10 @@ impl Bridge {
         self.catch_up()?;
         tick.notes.append(&mut report.notes);
         if ended {
-            // What waited for a turn of this execution is never typed.
             self.fail_waiting(&claimed.session_id, Some(cause))?;
-            // A discard that lost work says so in the tick's report too.
             tick.warnings.append(&mut report.warnings);
             return Ok(Handled::Finished(Outcome::Succeeded));
         }
-        // The stop stays due: each tick tries the same end again.
         if let Some(held) = self
             .sessions
             .get_mut(&claimed.session_id)
@@ -80,18 +67,12 @@ impl Bridge {
             held.follow.evidence = active.follow.evidence;
         }
         if active.follow.killing.is_some() {
-            // Its kill still waits for the engine's processes, off the loop:
-            // the stop waits, claimed again after `input_wait_retry`, and
-            // succeeds once the end that the ticks go on with is done.
             tick.warnings.append(&mut report.warnings);
             return Ok(Handled::Waiting {
                 retry: self.config.input_wait_retry,
             });
         }
         if report.warnings.is_empty() {
-            // Nothing failed in this attempt: the end waits on a failure an
-            // earlier one met (the kill's, read by a tick's pass over the
-            // session, or the checkpoint's), and says which.
             report
                 .warnings
                 .push(if active.follow.kill_failed_at.is_some() {
@@ -132,7 +113,6 @@ impl Bridge {
         model: Option<ModelProfile>,
         report: &mut TickReport,
     ) -> Result<Handled, StoreError> {
-        // A retried resume whose execution started goes on in `start`.
         let ours = ExecutionId::for_command(claimed.command_id);
         if self
             .running(&claimed.session_id)
@@ -162,9 +142,6 @@ impl Bridge {
                 native: Some(native.as_str()),
                 from: None,
                 model,
-                // A resume runs the model label its session last started on
-                // (its `execution.started`), the host's only when that
-                // recorded none.
                 model_label: label.as_deref(),
                 driver: driver_or_default(&engine),
             },

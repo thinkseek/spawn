@@ -15,66 +15,86 @@ use super::task_records::{
 use super::task_reported::TaskReportedRecord;
 use super::vocab::AcceptMode;
 
+fn stage(ep: &mut TaskEpisode, seq: i64, at_ms: i64, kind: ControlRecordKind) {
+    ep.stages.push(EpisodeStage {
+        event_seq: seq,
+        at_ms,
+        kind,
+    });
+}
+
 impl ReplayState {
-    pub(super) fn on_task_delivered(&mut self, seq: i64, at_ms: i64, r: &TaskDeliveredRecord) {
-        if let Some(ep) = self.episodes.get_mut(&r.id) {
-            ep.state = TaskState::Delivered;
-            ep.deliveries += 1;
-            // The latest delivery is one of the two: a command here, or a
-            // remote agent job.
-            ep.last_command_id = r.command_id;
-            ep.last_remote_job.clone_from(&r.remote_job);
-            ep.delivered_at_ms = Some(at_ms);
+    fn on_episode(
+        &mut self,
+        id: i64,
+        seq: i64,
+        at_ms: i64,
+        kind: ControlRecordKind,
+        f: impl FnOnce(&mut TaskEpisode),
+    ) {
+        if let Some(ep) = self.episodes.get_mut(&id) {
+            f(ep);
             ep.updated_at_ms = at_ms;
-            ep.stages.push(EpisodeStage {
-                event_seq: seq,
-                at_ms,
-                kind: ControlRecordKind::TaskDelivered,
-            });
+            stage(ep, seq, at_ms, kind);
         }
     }
 
+    fn close_on_episode(
+        &mut self,
+        id: i64,
+        seq: i64,
+        at_ms: i64,
+        kind: ControlRecordKind,
+        closure: EpisodeClosure<'_>,
+    ) {
+        if let Some(ep) = self.episodes.get_mut(&id) {
+            match closure {
+                EpisodeClosure::Aborted { reason } => ep.review_note = reason.map(str::to_string),
+                EpisodeClosure::OverBudget { reason } => ep.review_note = Some(reason.to_string()),
+                _ => {}
+            }
+            close_episode(ep, seq, at_ms, closure);
+            stage(ep, seq, at_ms, kind);
+        }
+    }
+
+    pub(super) fn on_task_delivered(&mut self, seq: i64, at_ms: i64, r: &TaskDeliveredRecord) {
+        self.on_episode(r.id, seq, at_ms, ControlRecordKind::TaskDelivered, |ep| {
+            ep.state = TaskState::Delivered;
+            ep.deliveries += 1;
+            ep.last_command_id = r.command_id;
+            ep.last_remote_job.clone_from(&r.remote_job);
+            ep.delivered_at_ms = Some(at_ms);
+        });
+    }
+
     pub(super) fn on_task_reported(&mut self, seq: i64, at_ms: i64, r: &TaskReportedRecord) {
-        if let Some(ep) = self.episodes.get_mut(&r.id) {
+        self.on_episode(r.id, seq, at_ms, ControlRecordKind::TaskReported, |ep| {
             ep.state = TaskState::Reported;
             ep.reports += 1;
             ep.last_report = Some(r.report.clone());
             ep.last_report_commit.clone_from(&r.commit);
-            ep.updated_at_ms = at_ms;
-            ep.stages.push(EpisodeStage {
-                event_seq: seq,
-                at_ms,
-                kind: ControlRecordKind::TaskReported,
-            });
-        }
+        });
     }
 
     pub(super) fn on_task_reviewed(&mut self, seq: i64, at_ms: i64, r: &TaskReviewedRecord) {
         let Some(ep) = self.episodes.get_mut(&r.id) else {
             return;
         };
-        ep.stages.push(EpisodeStage {
-            event_seq: seq,
-            at_ms,
-            kind: ControlRecordKind::TaskReviewed,
-        });
-        if let Some(expected_rev) = r.revision
-            && ep.rework != expected_rev
-        {
+        stage(ep, seq, at_ms, ControlRecordKind::TaskReviewed);
+        if r.revision.is_some_and(|expected| ep.rework != expected) {
             return;
         }
-        let reviewed_revision = ep.rework;
         ep.review_sync_points.push(ReviewSyncPoint {
             event_seq: seq,
             at_ms,
-            revision: reviewed_revision,
+            revision: ep.rework,
             accepted: r.accepted,
             note: r.note.clone(),
         });
         ep.updated_at_ms = at_ms;
         if r.accepted {
-            let gated = self.missions.get(&ep.mission_id).is_some_and(|m| m.gated);
-            if gated {
+            if self.missions.get(&ep.mission_id).is_some_and(|m| m.gated) {
                 ep.state = TaskState::Accepted;
             } else {
                 close_episode(ep, seq, at_ms, EpisodeClosure::Accepted);
@@ -90,64 +110,38 @@ impl ReplayState {
     }
 
     pub(super) fn on_task_rerouted(&mut self, seq: i64, at_ms: i64, r: &TaskReroutedRecord) {
-        if let Some(ep) = self.episodes.get_mut(&r.id) {
+        self.on_episode(r.id, seq, at_ms, ControlRecordKind::TaskRerouted, |ep| {
             ep.preset_id = Some(r.preset_id.clone());
             ep.model.clone_from(&r.model);
             ep.reroutes += 1;
-            ep.updated_at_ms = at_ms;
-            ep.stages.push(EpisodeStage {
-                event_seq: seq,
-                at_ms,
-                kind: ControlRecordKind::TaskRerouted,
-            });
-        }
+        });
     }
 
     pub(super) fn on_task_restarted(&mut self, seq: i64, at_ms: i64, r: &TaskRestartedRecord) {
-        if let Some(ep) = self.episodes.get_mut(&r.task) {
+        self.on_episode(r.task, seq, at_ms, ControlRecordKind::TaskRestarted, |ep| {
             if let Some(next_state) = r.reset_state(i64::from(ep.revisions())) {
                 ep.state = next_state;
             }
             ep.restarts += 1;
-            ep.updated_at_ms = at_ms;
-            ep.stages.push(EpisodeStage {
-                event_seq: seq,
-                at_ms,
-                kind: ControlRecordKind::TaskRestarted,
-            });
-        }
+        });
     }
 
     pub(super) fn on_task_stolen(&mut self, seq: i64, at_ms: i64, r: &TaskStolenRecord) {
-        if let Some(ep) = self.episodes.get_mut(&r.id) {
+        self.on_episode(r.id, seq, at_ms, ControlRecordKind::TaskStolen, |ep| {
             ep.session_id.clone_from(&r.to_session);
             ep.agent_id.clone_from(&r.to_agent);
             ep.steals += 1;
-            ep.updated_at_ms = at_ms;
-            ep.stages.push(EpisodeStage {
-                event_seq: seq,
-                at_ms,
-                kind: ControlRecordKind::TaskStolen,
-            });
-        }
+        });
     }
 
     pub(super) fn on_task_gated(&mut self, seq: i64, at_ms: i64, r: &TaskGatedRecord) {
         let Some(ep) = self.episodes.get_mut(&r.id) else {
             return;
         };
-        ep.stages.push(EpisodeStage {
-            event_seq: seq,
-            at_ms,
-            kind: ControlRecordKind::TaskGated,
-        });
-        if let Some(expected_rev) = r.revision
-            && ep.rework != expected_rev
-        {
+        stage(ep, seq, at_ms, ControlRecordKind::TaskGated);
+        if r.revision.is_some_and(|expected| ep.rework != expected) {
             return;
         }
-        // A record the strict parser refuses (no writer made one) moves
-        // nothing: it is a stage, never a verdict.
         let Ok(outcome) = r.outcome() else {
             return;
         };
@@ -155,11 +149,10 @@ impl ReplayState {
             .missions
             .get(&ep.mission_id)
             .map_or(AcceptMode::Review, |m| m.accept);
-        let judged_revision = ep.rework;
         ep.gate_verdicts.push(GateSyncPoint {
             event_seq: seq,
             at_ms,
-            revision: judged_revision,
+            revision: ep.rework,
             verdict: outcome.verdict(),
             class: r.class,
             base: r.base.clone(),
@@ -175,72 +168,45 @@ impl ReplayState {
     }
 
     pub(super) fn on_task_landed(&mut self, seq: i64, at_ms: i64, task_id: i64) {
-        if let Some(ep) = self.episodes.get_mut(&task_id) {
-            close_episode(ep, seq, at_ms, EpisodeClosure::Landed);
-            ep.stages.push(EpisodeStage {
-                event_seq: seq,
-                at_ms,
-                kind: ControlRecordKind::TaskLanded,
-            });
-        }
+        self.close_on_episode(
+            task_id,
+            seq,
+            at_ms,
+            ControlRecordKind::TaskLanded,
+            EpisodeClosure::Landed,
+        );
     }
 
     pub(super) fn on_task_aborted(&mut self, seq: i64, at_ms: i64, r: &TaskAbortedRecord) {
-        if let Some(ep) = self.episodes.get_mut(&r.id) {
-            ep.review_note.clone_from(&r.reason);
-            close_episode(
-                ep,
-                seq,
-                at_ms,
-                EpisodeClosure::Aborted {
-                    reason: r.reason.as_deref(),
-                },
-            );
-            ep.stages.push(EpisodeStage {
-                event_seq: seq,
-                at_ms,
-                kind: ControlRecordKind::TaskAborted,
-            });
-        }
+        self.close_on_episode(
+            r.id,
+            seq,
+            at_ms,
+            ControlRecordKind::TaskAborted,
+            EpisodeClosure::Aborted {
+                reason: r.reason.as_deref(),
+            },
+        );
     }
 
     pub(super) fn on_task_over_budget(&mut self, seq: i64, at_ms: i64, r: &TaskOverBudgetRecord) {
-        if let Some(ep) = self.episodes.get_mut(&r.id) {
-            ep.review_note = Some(r.reason.clone());
-            close_episode(
-                ep,
-                seq,
-                at_ms,
-                EpisodeClosure::OverBudget { reason: &r.reason },
-            );
-            ep.stages.push(EpisodeStage {
-                event_seq: seq,
-                at_ms,
-                kind: ControlRecordKind::TaskOverBudget,
-            });
-        }
+        self.close_on_episode(
+            r.id,
+            seq,
+            at_ms,
+            ControlRecordKind::TaskOverBudget,
+            EpisodeClosure::OverBudget { reason: &r.reason },
+        );
     }
 
     pub(super) fn on_task_cancelled(&mut self, seq: i64, at_ms: i64, r: &TaskCancelledRecord) {
-        if let Some(ep) = self.episodes.get_mut(&r.id) {
-            let closure = if r.yielded == Some(true) {
-                EpisodeClosure::Rejected {
-                    by: r.by.as_deref(),
-                    reason: r.reason.as_deref(),
-                }
-            } else {
-                EpisodeClosure::Cancelled {
-                    by: r.by.as_deref(),
-                    reason: r.reason.as_deref(),
-                }
-            };
-            close_episode(ep, seq, at_ms, closure);
-            ep.stages.push(EpisodeStage {
-                event_seq: seq,
-                at_ms,
-                kind: ControlRecordKind::TaskCancelled,
-            });
-        }
+        let (by, reason) = (r.by.as_deref(), r.reason.as_deref());
+        let closure = if r.yielded == Some(true) {
+            EpisodeClosure::Rejected { by, reason }
+        } else {
+            EpisodeClosure::Cancelled { by, reason }
+        };
+        self.close_on_episode(r.id, seq, at_ms, ControlRecordKind::TaskCancelled, closure);
     }
 }
 
@@ -253,18 +219,16 @@ fn apply_gate_verdict(ep: &mut TaskEpisode, outcome: GateOutcome<'_>, accept_mod
                 ep.metric = Some(metric.to_string());
             }
         }
-        GateOutcome::Rejected { note } => {
+        GateOutcome::Rejected { note }
+        | GateOutcome::Conflict { note }
+        | GateOutcome::Incompatible { note } => {
             ep.state = TaskState::Revise;
             ep.candidate = None;
             ep.review_note = note.map(str::to_string);
             ep.rework += 1;
-            ep.quality_rejections += 1;
-        }
-        GateOutcome::Conflict { note } | GateOutcome::Incompatible { note } => {
-            ep.state = TaskState::Revise;
-            ep.candidate = None;
-            ep.review_note = note.map(str::to_string);
-            ep.rework += 1;
+            if matches!(outcome, GateOutcome::Rejected { .. }) {
+                ep.quality_rejections += 1;
+            }
         }
         GateOutcome::Stale => {
             ep.state = match accept_mode {

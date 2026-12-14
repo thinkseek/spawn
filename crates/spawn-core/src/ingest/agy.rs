@@ -1,5 +1,4 @@
 //! The Antigravity CLI's (`agy`) full transcript, one step per line, read
-//! through a cursor ([`agy_line`]).
 
 use serde_json::Value;
 
@@ -16,34 +15,6 @@ use super::normalized::{Normalized, keyed};
 use crate::event::EventKind;
 
 /// The events in one line of agy's full transcript, read through `cursor`
-/// (which holds what the earlier lines opened). Every event is keyed
-/// `<conversation>:<step>:…`, so a line read again appends nothing. A line
-/// is one step (`step_index`, `type`, `status` of `DONE`, `RUNNING` or
-/// `ERROR`, and optional `error` and `truncated_fields`); a line that is no
-/// step gives nothing, and nothing is ever refused.
-///
-/// - `USER_INPUT`: a prompt (`message.received`), taking the messages whose
-///   markers it holds (`message.taken`), or a turn interrupt (`turn.stopped`
-///   when no background work stays open); a tool call still without a result
-///   ends here;
-/// - `PLANNER_RESPONSE`: a model call (`model.usage`, first); `ERROR`/`FAILED`
-///   ends pending calls without queueing malformed `tool_calls`; otherwise
-///   each `tool_calls` entry starts a tool (`tool.started`) and records any
-///   `manage_task`/`manage_subagents` kill/cancel intent; one with no call
-///   or a cancelled status ends the turn (`turn.stopped`) unless background
-///   work is open;
-/// - `GENERIC`: the result of the oldest call waiting for one
-///   (`tool.completed`); resolves pending cancel/kill intents only on
-///   success, opens `RUNNING` tasks / created subagents, ignores `list` and
-///   still-running `status` polls, and closes tracked jobs/subagents on
-///   terminal statuses or explicit error/cancel/exit reports;
-/// - `SYSTEM_MESSAGE`: global stop/force-cancellation notices close all open
-///   work; still-running timeout notices keep work open; `sender=<id>` or
-///   explicit termination notices close the named job/subagent with the
-///   mapped [`JobEnd`](crate::event::JobEnd).
-///
-/// Steps may be missing (an interrupt leaves a gap): nothing waits on a
-/// step number.
 pub fn agy_line(line: &str, cursor: &mut crate::driver::LineCursor) -> Vec<Normalized> {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return Vec::new();
@@ -117,37 +88,27 @@ fn agy_system_message(
         if agy_is_still_running_notice(content) {
             return Vec::new();
         }
-        if cursor.open_jobs.remove(sender) {
+        let how = if cursor.open_jobs.remove(sender) {
+            Some(agy_job_end(content))
+        } else if cursor.open_subagents.remove(sender) {
+            Some(agy_subagent_end(content))
+        } else if sender != "system" {
+            (!cursor.closed_jobs.contains(sender) && agy_is_explicit_task_end(content, sender))
+                .then(|| agy_job_end(content))
+        } else {
+            None
+        };
+        if let Some(how) = how {
             cursor.closed_jobs.insert(sender.to_string());
             return vec![keyed(
                 EventKind::JobEnded {
                     job_id: sender.to_string(),
-                    how: agy_job_end(content),
-                },
-                key(&format!("job:{sender}:ended")),
-            )];
-        }
-        if cursor.open_subagents.remove(sender) {
-            cursor.closed_jobs.insert(sender.to_string());
-            return vec![keyed(
-                EventKind::JobEnded {
-                    job_id: sender.to_string(),
-                    how: agy_subagent_end(content),
+                    how,
                 },
                 key(&format!("job:{sender}:ended")),
             )];
         }
         if sender != "system" {
-            if !cursor.closed_jobs.contains(sender) && agy_is_explicit_task_end(content, sender) {
-                cursor.closed_jobs.insert(sender.to_string());
-                return vec![keyed(
-                    EventKind::JobEnded {
-                        job_id: sender.to_string(),
-                        how: agy_job_end(content),
-                    },
-                    key(&format!("job:{sender}:ended")),
-                )];
-            }
             return Vec::new();
         }
     }

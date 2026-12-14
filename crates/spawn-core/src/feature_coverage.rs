@@ -1,10 +1,4 @@
 //! Pure feature-map coverage, bidirectional indexing, wild-file ("野文件")
-//! detection, stale-reference reporting, and registry consistency checks.
-//!
-//! This module performs **no IO**: filesystem walking, git inspection, CLI
-//! argument handling, and atomic persistence live in `spawn-cli`
-//! (`feature_inventory`). All invariants here are deterministic and directly
-//! reusable as a library boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,7 +8,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// One explicit exclusion rule disclosing why a matching path is outside
-/// project feature coverage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExclusionRule {
     /// Stable rule identifier (e.g. `target-build-output`).
@@ -28,8 +21,6 @@ pub struct ExclusionRule {
 }
 
 /// Disclosed project file-universe boundary: what categories of files belong
-/// in scope and which paths are explicitly excluded (and therefore never
-/// counted as covered or listed as unassociated wild files).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundaryPolicy {
     /// Repository or project name.
@@ -42,197 +33,231 @@ pub struct BoundaryPolicy {
     pub exclusions: Vec<ExclusionRule>,
 }
 
-/// Exclusion rule ids [`BoundaryPolicy::default_generic_boundary`] holds
-/// and [`BoundaryPolicy::default_spawn_boundary`] leaves out: Spawn's own
-/// build outputs are named exactly (`target/**`, `web/dist/**`).
 const GENERIC_ONLY_EXCLUSIONS: [&str; 2] = ["dist-build-output", "build-output"];
 
+const GENERIC_EXCLUSIONS: &[(&str, &str, &str, &str)] = &[
+    (
+        "vcs-metadata",
+        ".git/**",
+        "vcs",
+        "Git internal object store and repository metadata are never feature artifacts.",
+    ),
+    (
+        "rust-build-output",
+        "target/**",
+        "build-cache",
+        "Cargo build outputs are derived and rebuildable from source.",
+    ),
+    (
+        "node-dependencies",
+        "**/node_modules/**",
+        "dependency-cache",
+        "Installed third-party frontend packages are external dependencies, not authored project files.",
+    ),
+    (
+        "pnpm-store",
+        "**/.pnpm-store/**",
+        "dependency-cache",
+        "pnpm content-addressable package store is a local dependency cache.",
+    ),
+    (
+        "dist-build-output",
+        "dist/**",
+        "build-cache",
+        "A root `dist/` bundle is derived build output.",
+    ),
+    (
+        "build-output",
+        "build/**",
+        "build-cache",
+        "A root `build/` directory is derived build output.",
+    ),
+    (
+        "secrets-env-dotfile",
+        "**/.env",
+        "secrets",
+        "Environment secret files are never indexed or associated in the feature registry.",
+    ),
+    (
+        "secrets-env-variants",
+        "**/.env.*",
+        "secrets",
+        "Environment secret variants are never indexed or associated in the feature registry.",
+    ),
+    (
+        "secrets-env-suffix",
+        "**/*.env",
+        "secrets",
+        "Host environment files (such as spawn.env) hold secrets and are excluded.",
+    ),
+    (
+        "secrets-private-keys",
+        "**/*.key",
+        "secrets",
+        "Private key material is never indexed in feature coverage.",
+    ),
+    (
+        "secrets-pem-certs",
+        "**/*.pem",
+        "secrets",
+        "PEM key/certificate files are excluded from feature coverage.",
+    ),
+    (
+        "secrets-gpg-encrypted",
+        "**/*.gpg",
+        "secrets",
+        "GPG-encrypted secrets and backup artifacts are excluded from feature coverage.",
+    ),
+    (
+        "secrets-directory",
+        "**/secrets/**",
+        "secrets",
+        "Dedicated secrets directories are never crawled or indexed.",
+    ),
+    (
+        "os-ds-store",
+        "**/.DS_Store",
+        "editor-temp",
+        "macOS Finder metadata files are transient local artifacts.",
+    ),
+    (
+        "editor-swap-files",
+        "**/*.swp",
+        "editor-temp",
+        "Editor swap files are transient local artifacts.",
+    ),
+    (
+        "editor-swo-files",
+        "**/*.swo",
+        "editor-temp",
+        "Secondary editor swap files are transient local artifacts.",
+    ),
+    (
+        "editor-backup-tilde",
+        "**/*~",
+        "editor-temp",
+        "Editor tilde backup files are transient local artifacts.",
+    ),
+    (
+        "rust-backup-files",
+        "**/*.rs.bk",
+        "editor-temp",
+        "Rust formatter backup files (gitignored) are transient local artifacts.",
+    ),
+    (
+        "cargo-lock-backup",
+        "Cargo.lock.bak",
+        "editor-temp",
+        "Transient Cargo.lock backup file (gitignored) is outside project coverage.",
+    ),
+    (
+        "transient-logs",
+        "**/*.log",
+        "transient",
+        "Runtime log files are transient diagnostic outputs.",
+    ),
+    (
+        "transient-tmp",
+        "**/*.tmp",
+        "transient",
+        "Temporary scratch files are outside durable project coverage.",
+    ),
+    (
+        "transient-part",
+        "**/*.part",
+        "transient",
+        "Partial transfer/download files are transient artifacts.",
+    ),
+    (
+        "tool-caches",
+        "**/.cache/**",
+        "build-cache",
+        "Tool caches are derived and rebuildable.",
+    ),
+    (
+        "python-bytecode-cache",
+        "**/__pycache__/**",
+        "build-cache",
+        "Python bytecode caches are derived build artifacts.",
+    ),
+];
+
+const SPAWN_EXCLUSIONS: &[(&str, &str, &str, &str)] = &[
+    (
+        "web-build-output",
+        "web/dist/**",
+        "build-cache",
+        "Compiled frontend bundle is derived build output.",
+    ),
+    (
+        "spawn-runtime-state",
+        ".spawn/**",
+        "runtime-state",
+        "Ephemeral agent execution markers and exit files are runtime state, not project deliverables.",
+    ),
+    (
+        "engine-runtime-state",
+        ".claude/**",
+        "runtime-state",
+        "Local coding-engine runtime state and worktrees are excluded from project coverage.",
+    ),
+    (
+        "rsi-gate-owner-state",
+        "rsi/.gate-owner/**",
+        "runtime-state",
+        "Ephemeral RSI gate owner lease and runtime state (gitignored) are not authored project artifacts.",
+    ),
+    (
+        "deployed-controller-marker",
+        ".controller",
+        "runtime-state",
+        "Root deploy marker (the 41-byte commit id written by deploy/controller.sh into a deployed controller tree) is runtime state, not an authored project artifact.",
+    ),
+];
+
+fn make_exclusions(rows: &[(&str, &str, &str, &str)]) -> Vec<ExclusionRule> {
+    rows.iter()
+        .map(|&(id, pattern, category, reason)| ExclusionRule {
+            id: id.into(),
+            pattern: pattern.into(),
+            category: category.into(),
+            reason: reason.into(),
+        })
+        .collect()
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).into()).collect()
+}
+
 impl BoundaryPolicy {
-    /// Default disclosed file-universe boundary usable by any repository
-    /// (`project_name`): every tracked and untracked in-scope file, less VCS
-    /// internals, build outputs (`target/`, `dist/`, `build/`), installed
-    /// dependencies, secrets (`.env*`, keys, certificates), and OS/editor
-    /// temporary files. Nothing in it names one project's layout.
+    /// Default disclosed file-universe boundary usable by any repository.
     pub fn default_generic_boundary(project_name: &str) -> Self {
         Self {
-            project_name: project_name.to_string(),
-            description: "All tracked project files inside the repository root, plus any newly created untracked in-scope files. Derived build outputs, VCS internals, third-party installed dependencies, local OS/editor temporary files, and secrets/credentials are explicitly excluded and never counted as covered.".to_string(),
-            included_categories: vec![
-                "tracked-source".to_string(),
-                "tests".to_string(),
-                "docs".to_string(),
-                "config".to_string(),
-                "assets".to_string(),
-                "untracked-in-scope-artifacts".to_string(),
-            ],
-            exclusions: vec![
-            ExclusionRule {
-                id: "vcs-metadata".to_string(),
-                pattern: ".git/**".to_string(),
-                category: "vcs".to_string(),
-                reason: "Git internal object store and repository metadata are never feature artifacts.".to_string(),
-            },
-            ExclusionRule {
-                id: "rust-build-output".to_string(),
-                pattern: "target/**".to_string(),
-                category: "build-cache".to_string(),
-                reason: "Cargo build outputs are derived and rebuildable from source.".to_string(),
-            },
-            ExclusionRule {
-                id: "node-dependencies".to_string(),
-                pattern: "**/node_modules/**".to_string(),
-                category: "dependency-cache".to_string(),
-                reason: "Installed third-party frontend packages are external dependencies, not authored project files.".to_string(),
-            },
-            ExclusionRule {
-                id: "pnpm-store".to_string(),
-                pattern: "**/.pnpm-store/**".to_string(),
-                category: "dependency-cache".to_string(),
-                reason: "pnpm content-addressable package store is a local dependency cache.".to_string(),
-            },
-            ExclusionRule {
-                id: "dist-build-output".to_string(),
-                pattern: "dist/**".to_string(),
-                category: "build-cache".to_string(),
-                reason: "A root `dist/` bundle is derived build output.".to_string(),
-            },
-            ExclusionRule {
-                id: "build-output".to_string(),
-                pattern: "build/**".to_string(),
-                category: "build-cache".to_string(),
-                reason: "A root `build/` directory is derived build output.".to_string(),
-            },
-            ExclusionRule {
-                id: "secrets-env-dotfile".to_string(),
-                pattern: "**/.env".to_string(),
-                category: "secrets".to_string(),
-                reason: "Environment secret files are never indexed or associated in the feature registry.".to_string(),
-            },
-            ExclusionRule {
-                id: "secrets-env-variants".to_string(),
-                pattern: "**/.env.*".to_string(),
-                category: "secrets".to_string(),
-                reason: "Environment secret variants are never indexed or associated in the feature registry.".to_string(),
-            },
-            ExclusionRule {
-                id: "secrets-env-suffix".to_string(),
-                pattern: "**/*.env".to_string(),
-                category: "secrets".to_string(),
-                reason: "Host environment files (such as spawn.env) hold secrets and are excluded.".to_string(),
-            },
-            ExclusionRule {
-                id: "secrets-private-keys".to_string(),
-                pattern: "**/*.key".to_string(),
-                category: "secrets".to_string(),
-                reason: "Private key material is never indexed in feature coverage.".to_string(),
-            },
-            ExclusionRule {
-                id: "secrets-pem-certs".to_string(),
-                pattern: "**/*.pem".to_string(),
-                category: "secrets".to_string(),
-                reason: "PEM key/certificate files are excluded from feature coverage.".to_string(),
-            },
-            ExclusionRule {
-                id: "secrets-gpg-encrypted".to_string(),
-                pattern: "**/*.gpg".to_string(),
-                category: "secrets".to_string(),
-                reason: "GPG-encrypted secrets and backup artifacts are excluded from feature coverage.".to_string(),
-            },
-            ExclusionRule {
-                id: "secrets-directory".to_string(),
-                pattern: "**/secrets/**".to_string(),
-                category: "secrets".to_string(),
-                reason: "Dedicated secrets directories are never crawled or indexed.".to_string(),
-            },
-            ExclusionRule {
-                id: "os-ds-store".to_string(),
-                pattern: "**/.DS_Store".to_string(),
-                category: "editor-temp".to_string(),
-                reason: "macOS Finder metadata files are transient local artifacts.".to_string(),
-            },
-            ExclusionRule {
-                id: "editor-swap-files".to_string(),
-                pattern: "**/*.swp".to_string(),
-                category: "editor-temp".to_string(),
-                reason: "Editor swap files are transient local artifacts.".to_string(),
-            },
-            ExclusionRule {
-                id: "editor-swo-files".to_string(),
-                pattern: "**/*.swo".to_string(),
-                category: "editor-temp".to_string(),
-                reason: "Secondary editor swap files are transient local artifacts.".to_string(),
-            },
-            ExclusionRule {
-                id: "editor-backup-tilde".to_string(),
-                pattern: "**/*~".to_string(),
-                category: "editor-temp".to_string(),
-                reason: "Editor tilde backup files are transient local artifacts.".to_string(),
-            },
-            ExclusionRule {
-                id: "rust-backup-files".to_string(),
-                pattern: "**/*.rs.bk".to_string(),
-                category: "editor-temp".to_string(),
-                reason: "Rust formatter backup files (gitignored) are transient local artifacts.".to_string(),
-            },
-            ExclusionRule {
-                id: "cargo-lock-backup".to_string(),
-                pattern: "Cargo.lock.bak".to_string(),
-                category: "editor-temp".to_string(),
-                reason: "Transient Cargo.lock backup file (gitignored) is outside project coverage.".to_string(),
-            },
-            ExclusionRule {
-                id: "transient-logs".to_string(),
-                pattern: "**/*.log".to_string(),
-                category: "transient".to_string(),
-                reason: "Runtime log files are transient diagnostic outputs.".to_string(),
-            },
-            ExclusionRule {
-                id: "transient-tmp".to_string(),
-                pattern: "**/*.tmp".to_string(),
-                category: "transient".to_string(),
-                reason: "Temporary scratch files are outside durable project coverage.".to_string(),
-            },
-            ExclusionRule {
-                id: "transient-part".to_string(),
-                pattern: "**/*.part".to_string(),
-                category: "transient".to_string(),
-                reason: "Partial transfer/download files are transient artifacts.".to_string(),
-            },
-            ExclusionRule {
-                id: "tool-caches".to_string(),
-                pattern: "**/.cache/**".to_string(),
-                category: "build-cache".to_string(),
-                reason: "Tool caches are derived and rebuildable.".to_string(),
-            },
-            ExclusionRule {
-                id: "python-bytecode-cache".to_string(),
-                pattern: "**/__pycache__/**".to_string(),
-                category: "build-cache".to_string(),
-                reason: "Python bytecode caches are derived build artifacts.".to_string(),
-            },
-            ],
+            project_name: project_name.into(),
+            description: "All tracked project files inside the repository root, plus any newly created untracked in-scope files. Derived build outputs, VCS internals, third-party installed dependencies, local OS/editor temporary files, and secrets/credentials are explicitly excluded and never counted as covered.".into(),
+            included_categories: strings(&[
+                "tracked-source", "tests", "docs", "config", "assets",
+                "untracked-in-scope-artifacts",
+            ]),
+            exclusions: make_exclusions(GENERIC_EXCLUSIONS),
         }
     }
 
-    /// Default disclosed project file-universe boundary for the Spawn
-    /// repository: [`Self::default_generic_boundary`] with Spawn's own
-    /// build output (`web/dist/**` for the generic `dist/`/`build/`) and its
-    /// runtime state (`.spawn/**`, `.claude/**`, `rsi/.gate-owner/**`, the
-    /// deployed `.controller` marker), in the order the checked-in registry
-    /// discloses them.
+    /// Default disclosed project file-universe boundary for the Spawn repository.
     pub fn default_spawn_boundary() -> Self {
         let mut policy = Self::default_generic_boundary("Spawn");
-        policy.description = "All tracked project source, tests, docs, configuration, scripts, deploy specs, web assets, and RSI backlogs/scenarios inside the repository root, plus any newly created untracked in-scope files. Derived build caches, VCS internals, third-party installed dependencies, ephemeral agent runtime files, local editor swap files, and secrets/credentials are explicitly excluded and never counted as covered.".to_string();
-        policy.included_categories = vec![
-            "tracked-source".to_string(),
-            "tests".to_string(),
-            "docs".to_string(),
-            "config".to_string(),
-            "assets".to_string(),
-            "deploy-and-scripts".to_string(),
-            "rsi-scenarios-and-backlogs".to_string(),
-            "untracked-in-scope-artifacts".to_string(),
-        ];
+        policy.description = "All tracked project source, tests, docs, configuration, scripts, deploy specs, web assets, and RSI backlogs/scenarios inside the repository root, plus any newly created untracked in-scope files. Derived build caches, VCS internals, third-party installed dependencies, ephemeral agent runtime files, local editor swap files, and secrets/credentials are explicitly excluded and never counted as covered.".into();
+        policy.included_categories = strings(&[
+            "tracked-source",
+            "tests",
+            "docs",
+            "config",
+            "assets",
+            "deploy-and-scripts",
+            "rsi-scenarios-and-backlogs",
+            "untracked-in-scope-artifacts",
+        ]);
         policy
             .exclusions
             .retain(|rule| !GENERIC_ONLY_EXCLUSIONS.contains(&rule.id.as_str()));
@@ -241,46 +266,11 @@ impl BoundaryPolicy {
             .iter()
             .position(|rule| rule.id == "pnpm-store")
             .map_or(0, |index| index + 1);
-        policy.exclusions.splice(at..at, spawn_exclusions());
+        policy
+            .exclusions
+            .splice(at..at, make_exclusions(SPAWN_EXCLUSIONS));
         policy
     }
-}
-
-/// Spawn-specific exclusion rules [`BoundaryPolicy::default_spawn_boundary`]
-/// adds to the generic boundary.
-fn spawn_exclusions() -> Vec<ExclusionRule> {
-    vec![
-        ExclusionRule {
-            id: "web-build-output".to_string(),
-            pattern: "web/dist/**".to_string(),
-            category: "build-cache".to_string(),
-            reason: "Compiled frontend bundle is derived build output.".to_string(),
-        },
-        ExclusionRule {
-            id: "spawn-runtime-state".to_string(),
-            pattern: ".spawn/**".to_string(),
-            category: "runtime-state".to_string(),
-            reason: "Ephemeral agent execution markers and exit files are runtime state, not project deliverables.".to_string(),
-        },
-        ExclusionRule {
-            id: "engine-runtime-state".to_string(),
-            pattern: ".claude/**".to_string(),
-            category: "runtime-state".to_string(),
-            reason: "Local coding-engine runtime state and worktrees are excluded from project coverage.".to_string(),
-        },
-        ExclusionRule {
-            id: "rsi-gate-owner-state".to_string(),
-            pattern: "rsi/.gate-owner/**".to_string(),
-            category: "runtime-state".to_string(),
-            reason: "Ephemeral RSI gate owner lease and runtime state (gitignored) are not authored project artifacts.".to_string(),
-        },
-        ExclusionRule {
-            id: "deployed-controller-marker".to_string(),
-            pattern: ".controller".to_string(),
-            category: "runtime-state".to_string(),
-            reason: "Root deploy marker (the 41-byte commit id written by deploy/controller.sh into a deployed controller tree) is runtime state, not an authored project artifact.".to_string(),
-        },
-    ]
 }
 
 /// Kind of feature node in the registry graph.
@@ -303,7 +293,6 @@ pub enum FeatureKind {
 
 impl FeatureKind {
     /// Whether this kind is permitted to sit at the top level without a parent
-    /// or incoming `contains` relation.
     pub const fn may_be_root(self) -> bool {
         matches!(
             self,
@@ -349,7 +338,6 @@ pub struct FeatureRelation {
 }
 
 /// Closed check specification for a feature node's atomic verification
-/// proposition (`"verification": { "check": ..., "invariants": [...] }`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FeatureCheck {
@@ -410,13 +398,8 @@ pub struct FeatureProvenance {
     /// Linked design discussion or issue references.
     #[serde(default)]
     pub discussions: Vec<String>,
-    /// Optional atomic verification specification hoisted from the enclosing
-    /// [`FeatureNode`]'s top-level `"verification"` field so existing
-    /// exhaustive struct literals remain intact.
     #[serde(skip)]
     pub(crate) verification: Option<FeatureVerificationSpec>,
-    /// Root intent clause ids hoisted from the enclosing [`FeatureNode`]'s
-    /// top-level `"derives_from"` field (same pattern as `verification`).
     #[serde(skip)]
     pub(crate) derives_from: Vec<String>,
 }
@@ -590,9 +573,6 @@ pub struct IntentClause {
 }
 
 /// Rule ① root-intent continuity problems: with no declared `intent`, only
-/// stray `derives_from` is reported; otherwise clauses must be well-formed and
-/// unique, every `derives_from` id declared, every non-root feature derived,
-/// and every clause covered by at least one feature.
 pub fn intent_problems(registry: &FeatureRegistry) -> Vec<String> {
     let mut problems = Vec::new();
     if registry.intent.is_empty() {
@@ -705,7 +685,6 @@ pub struct WildFileFinding {
 }
 
 /// One feature-map file link pointing to a file that does not exist in the
-/// current project inventory. Kept strictly separate from existing wild files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaleFileReference {
     /// Missing repository-relative file path referenced by a feature.
@@ -717,7 +696,6 @@ pub struct StaleFileReference {
 }
 
 /// One file or directory matched by an explicit exclusion rule. Reported
-/// separately and never counted as covered or unassociated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExcludedFileEntry {
     /// Excluded repository-relative path.
@@ -795,7 +773,6 @@ pub struct ScanReport {
 
 impl ScanReport {
     /// True when every in-scope file is associated, no references are stale,
-    /// and the feature graph has zero consistency errors.
     pub fn is_clean(&self) -> bool {
         self.unassociated_files.is_empty()
             && self.stale_references.is_empty()
@@ -804,7 +781,6 @@ impl ScanReport {
 }
 
 /// Summary returned after associating an in-scope file with one or more
-/// genuine feature nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssociationUpdate {
     /// Normalized file path targeted by the association update.
@@ -818,9 +794,6 @@ pub struct AssociationUpdate {
 }
 
 /// Normalize and validate a repository-relative file path.
-///
-/// Rejects empty strings, absolute paths, drive prefixes, control characters,
-/// empty segments (`//`), trailing slashes, and `.` / `..` traversal segments.
 pub fn normalize_repo_path(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("path must not be empty".to_string());
@@ -862,8 +835,6 @@ pub fn normalize_repo_path(raw: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-/// Normalize an inventory path, permitting a trailing `/` for an explicitly
-/// collapsed excluded directory sentinel (such as `target/` or `.git/`).
 fn normalize_inventory_path(raw: &str) -> Result<(String, bool), String> {
     if let Some(trimmed) = raw.strip_suffix('/') {
         let norm = normalize_repo_path(trimmed)?;
@@ -874,8 +845,6 @@ fn normalize_inventory_path(raw: &str) -> Result<(String, bool), String> {
 }
 
 /// Pre-compiled [`BoundaryPolicy`] matcher so high-frequency directory walks,
-/// registry validation, and coverage scans avoid re-splitting glob patterns on
-/// every path.
 pub struct CompiledBoundary<'a> {
     rules: Vec<(&'a ExclusionRule, CompiledPattern<'a>)>,
 }
@@ -1005,7 +974,6 @@ impl<'a> CompiledBoundary<'a> {
     }
 
     /// Return the first explicit whole-subtree directory [`ExclusionRule`]
-    /// (a rule whose pattern ends with `/**`) matching `dir_rel`, if any.
     #[must_use]
     pub fn match_directory_exclusion(&self, dir_rel: &str) -> Option<&'a ExclusionRule> {
         let trimmed = dir_rel.trim_end_matches('/');
@@ -1025,11 +993,6 @@ pub fn match_exclusion<'a>(policy: &'a BoundaryPolicy, path: &str) -> Option<&'a
 }
 
 /// Return the first explicit whole-subtree directory [`ExclusionRule`]
-/// (a rule whose pattern ends with `/**`) matching `dir_rel`, if any.
-///
-/// Filesystem walkers use this to collapse excluded subtrees (such as `.git/`,
-/// `target/`, `node_modules/`, `secrets/`, or `rsi/.gate-owner/`) without ever
-/// calling `read_dir` inside them.
 pub fn match_directory_exclusion<'a>(
     policy: &'a BoundaryPolicy,
     dir_rel: &str,
@@ -1049,8 +1012,6 @@ struct Segments<'a> {
 }
 
 impl<'a> Segments<'a> {
-    /// Split `/`-separated segments into a stack buffer on the common path,
-    /// spilling into heap storage only when depth exceeds 32 components.
     fn from_split(input: &'a str) -> Self {
         let mut stack = [""; 32];
         let mut len = 0usize;
@@ -1078,11 +1039,6 @@ impl<'a> Segments<'a> {
     }
 }
 
-/// Pure glob matcher over `/`-separated relative paths supporting `*`, `?`,
-/// and `**` (zero or more segments).
-///
-/// Patterns ending in `/**` also match the directory itself (e.g., `target/**`
-/// matches `target`, `target/`, and `target/debug/app`).
 pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
     let pattern = pattern.trim_end_matches('/');
     let path = path.trim_end_matches('/');
@@ -1100,7 +1056,6 @@ fn match_segments(pat: &[&str], path: &[&str]) -> bool {
     match (pat.first(), path.first()) {
         (None, None) => true,
         (Some(&"**"), _) => {
-            // `**` matches zero segments or consumes one path segment.
             match_segments(&pat[1..], path) || (!path.is_empty() && match_segments(pat, &path[1..]))
         }
         (None, Some(_)) | (Some(_), None) => false,
@@ -1148,8 +1103,6 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
 }
 
 /// Validate a [`FeatureRegistry`] for structural consistency: duplicate IDs,
-/// invalid or excluded file paths, dangling parents/relations, self-links,
-/// cycles in `parent` / `depends_on` / `contains`, and orphan features.
 pub fn validate_registry(registry: &FeatureRegistry) -> ConsistencyReport {
     let compiled = CompiledBoundary::new(&registry.boundary);
     validate_registry_with(registry, &compiled)
@@ -1180,11 +1133,6 @@ fn validate_registry_with(
         );
     }
 
-    // Root-reachability orphan check: a non-root feature (capability, slice,
-    // subsystem) is an orphan unless it is reachable from at least one valid
-    // root node (`domain`, `initiative`, `research-initiative`) via valid
-    // `parent` or `contains` hierarchy edges. This catches direct orphans,
-    // children of orphans, dangling/self-parent orphans, and isolated cycles.
     let mut root_anchored: BTreeSet<String> = BTreeSet::new();
     let mut queue: Vec<String> = Vec::new();
     for feature in &registry.features {
@@ -1268,11 +1216,6 @@ fn collect_feature_ids(
 }
 
 /// Returns true when a `provenance.artifacts` or `provenance.tests` entry looks
-/// like a repository-relative file path (rather than a URL, free-form command,
-/// or non-path identifier).
-///
-/// `provenance.commits` (git SHAs) and other non-path provenance fields are
-/// never passed to this check.
 pub fn looks_like_repo_path(raw: &str) -> bool {
     const PATH_EXTS: &[&str] = &[
         ".md", ".rs", ".ts", ".tsx", ".js", ".mjs", ".json", ".toml", ".yaml", ".yml", ".sh",
@@ -1296,55 +1239,38 @@ fn validate_feature_files(
     boundary: &CompiledBoundary<'_>,
     report: &mut ConsistencyReport,
 ) {
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    for raw_path in &feature.files {
-        match normalize_repo_path(raw_path) {
+    let mut check = |raw: &str, label: &str, seen: Option<&mut BTreeSet<String>>| {
+        match normalize_repo_path(raw) {
             Ok(norm) => {
-                if !seen.insert(norm.clone()) {
+                if let Some(s) = seen
+                    && !s.insert(norm.clone())
+                {
                     report
                         .invalid_paths
-                        .push(format!("{}: duplicate file path {norm:?}", feature.id));
+                        .push(format!("{}: duplicate {label} {norm:?}", feature.id));
                 }
                 if let Some(rule) = boundary.match_exclusion(&norm) {
                     report.invalid_paths.push(format!(
-                        "{}: file {norm:?} matches exclusion rule {:?} ({})",
+                        "{}: {label} {norm:?} matches exclusion rule {:?} ({})",
                         feature.id, rule.id, rule.reason
                     ));
                 }
             }
-            Err(err) => {
-                report.invalid_paths.push(format!(
-                    "{}: invalid file path {raw_path:?}: {err}",
-                    feature.id
-                ));
-            }
+            Err(err) => report
+                .invalid_paths
+                .push(format!("{}: invalid {label} {raw:?}: {err}", feature.id)),
         }
+    };
+    let mut seen = BTreeSet::new();
+    for raw in &feature.files {
+        check(raw, "file path", Some(&mut seen));
     }
-
-    for (field, entries) in [
-        ("artifacts", &feature.provenance.artifacts),
-        ("tests", &feature.provenance.tests),
+    for (label, entries) in [
+        ("provenance.artifacts path", &feature.provenance.artifacts),
+        ("provenance.tests path", &feature.provenance.tests),
     ] {
-        for raw_path in entries {
-            if !looks_like_repo_path(raw_path) {
-                continue;
-            }
-            match normalize_repo_path(raw_path) {
-                Ok(norm) => {
-                    if let Some(rule) = boundary.match_exclusion(&norm) {
-                        report.invalid_paths.push(format!(
-                            "{}: provenance.{field} path {norm:?} matches exclusion rule {:?} ({})",
-                            feature.id, rule.id, rule.reason
-                        ));
-                    }
-                }
-                Err(err) => {
-                    report.invalid_paths.push(format!(
-                        "{}: invalid provenance.{field} path {raw_path:?}: {err}",
-                        feature.id
-                    ));
-                }
-            }
+        for raw in entries.iter().filter(|p| looks_like_repo_path(p)) {
+            check(raw, label, None);
         }
     }
 }
@@ -1422,7 +1348,6 @@ fn detect_cycles(
     edges: &BTreeMap<String, Vec<String>>,
     out: &mut Vec<String>,
 ) {
-    // 0 = unvisited, 1 = visiting (on stack), 2 = done
     let mut color: BTreeMap<&str, u8> = BTreeMap::new();
     let mut stack: Vec<&str> = Vec::new();
 
@@ -1466,19 +1391,6 @@ fn dfs_cycle<'a>(
 }
 
 /// Run a complete, deterministic coverage and consistency scan comparing a
-/// [`FeatureRegistry`] against an observed project file inventory.
-///
-/// Guarantees:
-/// - Explicitly excluded files are reported in `excluded_files` and are NEVER
-///   counted in `counts.in_scope` or `counts.covered`, and NEVER listed in
-///   `unassociated_files`.
-/// - Existing in-scope files with zero associations are listed in
-///   `unassociated_files` (wild files / "野文件") with reason, evidence, and
-///   suggested feature nodes.
-/// - Registry references to non-existent files are reported separately in
-///   `stale_references` with rename candidates.
-/// - `bidirectional_index` exposes both `feature_to_files` and
-///   `file_to_features` for true many-to-many associations.
 pub fn scan_coverage(
     registry: &FeatureRegistry,
     inventory: &[InventoryEntry],
@@ -1637,10 +1549,6 @@ fn index_registry_files(
             }
         }
 
-        // Stale-check repo-relative path entries in `provenance.artifacts` and
-        // `provenance.tests` without ever counting provenance links as file
-        // coverage in `bidirectional_index` (and never treating `provenance.commits`
-        // SHAs as file paths).
         for raw_path in feature
             .provenance
             .artifacts
@@ -1708,11 +1616,6 @@ fn collect_wild_files(
 }
 
 /// Associate an existing in-scope file with one or more genuine feature nodes
-/// in `registry` (many-to-many supported).
-///
-/// Refuses invalid paths, traversal paths, explicitly excluded/secret paths,
-/// files absent from `inventory`, empty feature lists, and unknown feature IDs.
-/// Never touches or deletes files on disk.
 pub fn associate_file(
     registry: &mut FeatureRegistry,
     path: &str,

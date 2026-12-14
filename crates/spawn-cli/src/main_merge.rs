@@ -1,62 +1,4 @@
-//! The source's main merged into an agent's mounted, idle workspace, with
-//! conflict markers when the two conflict (docs/storage.md, "Main into a
-//! workspace").
-//!
-//! The Bridge merges main into a branch only when an execution starts or
-//! resumes, and only when it merges cleanly ([`spawn_core::bridge`]). A
-//! long-lived worker never restarts, so its branch would never get main, and
-//! every piece of its work after main moved would be judged `conflict` with
-//! nothing in the workspace to resolve. Two moments merge main into it
-//! instead, both while the agent is idle at its prompt:
-//!
-//! - the integrator's `conflict` verdict ([`crate::integrate`]), before the
-//!   verdict is recorded, so the note sent back names the files that now
-//!   carry markers;
-//! - the delivery of a task typed into a live worker
-//!   ([`crate::dispatch::step`]), so the task starts from main and its
-//!   brief says what the merge did.
-//!
-//! Both go through [`WorkspaceStore::merge_base_when`] of the mission's
-//! store ([`sources::MissionWorkspaces`], which refreshes main from the
-//! source): it takes the branch's lock, so it cannot race a checkpoint, and
-//! it writes markers only where a content conflict shows them, leaving
-//! `main` pending under `.merge/<agent>` as the second parent of the
-//! checkpoint that resolves them. A clean merge is a `base_merged`
-//! checkpoint, recorded, then pushed to the source before [`merge_main`]
-//! returns (a push that fails stays queued on the process's pusher for the
-//! source, which retries it); a conflict is recorded as `merge.conflicted`.
-//!
-//! **Only while the agent is idle.** Both moments are chosen while the
-//! worker waits, but on facts read earlier: a human's input may have
-//! started a turn since. So the store asks again, under the branch's lock,
-//! after the fetch of main and right before it writes anything, on facts
-//! read then ([`may_merge`], the rule a revision is typed in by). The Bridge
-//! types under the same lock ([`WorkspaceStore::hold`]), so a turn typed in
-//! meanwhile is seen. A worker that is not idle keeps its workspace as it
-//! is: the merge is [`Merge::Busy`] and waits. The integrator's verdict then
-//! says main is merged when the revision is typed in, and the dispatcher
-//! merges it then; a delivery whose merge is busy is not sent this pass, and
-//! is tried again on the next.
-//!
-//! **A re-assigned objective's work.** An ephemeral objective task whose
-//! objective's earlier task ended without landing and left work starts from
-//! that work, not from main ([`fork_from_prior`], called by the dispatcher
-//! before the task's Start): its branch is created at the predecessor's last
-//! checkpoint that is not a set-aside, and main is merged into it, cleanly
-//! (a `base_merged` checkpoint, as at any start) or with its conflicts
-//! marked as above, in the workspace mounted for the merge and committed
-//! (a `base_merged` checkpoint naming no file) so the branch carries the
-//! markers and the Start's mount keeps the pending merge. The Start's prompt
-//! says which work it starts from and what the merge did ([`fork_note`]).
-//!
-//! A conflict markers cannot show (a file deleted on one side and changed on
-//! the other, a rename, a binary file) changes nothing in the workspace but
-//! a copy of main's version of each such file under [`MAIN_COPIES`], so the
-//! worker, which cannot run git, has what it needs to resolve it. `.spawn/`
-//! is never committed, and a mount exports the workspace afresh: the store
-//! records the copies beside the workspace and every mount puts them back
-//! while the conflict is open, so the note that names them still holds
-//! after a resume.
+//! Merge source `main` into an agent's idle workspace, reconcile remote returns, and fork prior work.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -69,91 +11,79 @@ use spawn_postgres::PostgresStore;
 use crate::dispatch::Facts;
 use crate::sources;
 
-/// Where main's version of a file that conflicts without markers is copied,
-/// relative to the workspace (`.spawn/` is never committed; every mount puts
-/// the copies back while the conflict is open).
 pub(crate) use spawn_host::MAIN_COPIES;
 
-/// What merging main into an agent's workspace did.
+const RESOLVE_MARKERS: &str = "Resolve them by editing the marked regions (<<<<<<< / ======= / \
+     >>>>>>>), keeping both sides' intent and removing every marker; do not rewrite the files \
+     from memory. The checkpoint after the last marker is gone records the merge, with main as \
+     its second parent.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Merge {
-    /// The branch already contains main (or a pending merge's markers are
-    /// all resolved: the next checkpoint records it).
     Current,
-    /// Main merged cleanly: the branch is at the merge `commit`; `files`
-    /// changed in the workspace.
-    Merged { commit: String, files: Vec<String> },
-    /// Main conflicts with the branch, and `files` carry conflict markers in
-    /// the workspace (written now, or by an earlier merge not resolved yet).
-    Marked { files: Vec<String> },
-    /// Main conflicts with the branch in `files` in a way markers cannot
-    /// show; nothing in the workspace changed. `copied`: those of them main
-    /// has, copied to [`MAIN_COPIES`]; the others main does not have.
+    Merged {
+        commit: String,
+        files: Vec<String>,
+    },
+    Marked {
+        files: Vec<String>,
+    },
     Unmarked {
         files: Vec<String>,
         copied: Vec<String>,
     },
-    /// The agent has no workspace mounted under this root (or no mission
-    /// with a source): nothing was merged.
     NotMounted,
-    /// The agent was not idle (why): nothing was merged, and the merge
-    /// waits for a moment it is ([`may_merge`]).
     Busy(String),
-    /// The merge did not happen; why.
     Failed(String),
 }
 
-/// The workspace of `agent` mounted under `root`, if there is one
-/// ([`mounted_for_settings`]).
+impl Merge {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Merged { .. } => "merged",
+            Self::Marked { .. } => "marked",
+            Self::Unmarked { .. } => "unmarked",
+            Self::NotMounted => "not_mounted",
+            Self::Busy(_) => "busy",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
 #[cfg(test)]
 fn mounted(root: &Path, agent: &str) -> Result<Option<WorkspaceId>, String> {
     mounted_for_settings(None, root, agent)
 }
 
-/// The workspace of `agent` mounted under `root` (or configured D6 L1
-/// `tmpfs_root`): `None` when there is none. Something there that is not
-/// a directory of its own (a link to one elsewhere, a file), or cannot be
-/// read, is an error, never "not mounted": nothing is merged into, or
-/// reconciled through, a path that may lead out of the workspace.
 fn mounted_for_settings(
     settings: Option<&crate::config::WorkspaceSettings>,
     root: &Path,
     agent: &str,
 ) -> Result<Option<WorkspaceId>, String> {
     let l1 = settings
-        .and_then(|settings| settings.d6.l1_policy())
-        .map(|policy| spawn_host::canonical_root(&policy.tmpfs_root).join(agent));
-    for directory in std::iter::once(root.join(agent)).chain(l1) {
-        match std::fs::symlink_metadata(&directory) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        .and_then(|s| s.d6.l1_policy())
+        .map(|p| spawn_host::canonical_root(&p.tmpfs_root).join(agent));
+    for dir in std::iter::once(root.join(agent)).chain(l1) {
+        match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
-                return WorkspaceId::new(format!("{agent}:{}", directory.display()))
+                return WorkspaceId::new(format!("{agent}:{}", dir.display()))
                     .map(Some)
-                    .map_err(|error| {
-                        format!("{agent}'s workspace {}: {error}", directory.display())
-                    });
+                    .map_err(|e| format!("{agent}'s workspace {}: {e}", dir.display()));
             }
             Ok(_) => {
                 return Err(format!(
-                    "{agent}'s workspace {} is not a directory of its own (a link, or a file): \
-                     not used",
-                    directory.display()
+                    "{agent}'s workspace {} is not a directory of its own (a link, or a file): not used",
+                    dir.display()
                 ));
             }
-            Err(error) => {
-                return Err(format!(
-                    "{agent}'s workspace {}: {error}",
-                    directory.display()
-                ));
-            }
+            Err(e) => return Err(format!("{agent}'s workspace {}: {e}", dir.display())),
         }
     }
     Ok(None)
 }
 
-/// Merge main into the workspace of `agent` mounted under `root`, through
-/// `workspaces` (whose `main` is the one in `mirror`). The git half of
-/// [`merge_main`], without the database.
 #[cfg(test)]
 pub(crate) fn into_workspace(
     workspaces: &dyn WorkspaceStore,
@@ -164,8 +94,6 @@ pub(crate) fn into_workspace(
     into_workspace_when(workspaces, mirror, root, agent, &|| Ok(()))
 }
 
-/// [`into_workspace`], only while `ready` says the agent is idle, asked by
-/// the store right before it would write ([`WorkspaceStore::merge_base_when`]).
 #[cfg(test)]
 pub(crate) fn into_workspace_when(
     workspaces: &dyn WorkspaceStore,
@@ -175,14 +103,14 @@ pub(crate) fn into_workspace_when(
     ready: &dyn Fn() -> Result<(), String>,
 ) -> Merge {
     match mounted(root, agent) {
-        Ok(workspace) => into_workspace_when_with(
-            workspace,
+        Ok(ws) => into_workspace_when_with(
+            ws,
             workspaces,
             &|a| sources::read_main_copies_at(root, a),
             agent,
             ready,
         ),
-        Err(error) => Merge::Failed(error),
+        Err(e) => Merge::Failed(e),
     }
 }
 
@@ -211,30 +139,19 @@ fn into_workspace_when_with(
         Ok(BaseMerge::Conflicted {
             files,
             marked: false,
-        }) => {
-            // The store copied main's versions and recorded which; without
-            // the record no file is known to be one main does not have.
-            match read_copies(agent) {
-                Some((_, copied)) => Merge::Unmarked { files, copied },
-                None => Merge::Failed(format!(
-                    "the record of main's copies for {agent} cannot be read"
-                )),
-            }
-        }
+        }) => match read_copies(agent) {
+            Some((_, copied)) => Merge::Unmarked { files, copied },
+            None => Merge::Failed(format!(
+                "the record of main's copies for {agent} cannot be read"
+            )),
+        },
         Err(WorkspaceError::Refused { code, message }) if code == MERGE_WAITS => {
             Merge::Busy(message)
         }
-        Err(error) => Merge::Failed(error.to_string()),
+        Err(e) => Merge::Failed(e.to_string()),
     }
 }
 
-/// Whether main may be merged into the workspace of the session `facts`
-/// describe now, or why not: no command in flight in the session (none
-/// being typed, no start, resume or stop under way), and a worker that runs
-/// sits idle at its prompt, its turn stopped, judged on its latest fact
-/// ([`Facts::turn_stopped_idle`], what a revision waits for before it is
-/// typed in). A session with no execution running has no turn to disturb.
-/// A session the facts do not list is not known to be idle.
 pub(crate) fn may_merge(facts: Option<&Facts>) -> Result<(), String> {
     let Some(facts) = facts else {
         return Err("its session has no facts yet".to_string());
@@ -251,40 +168,26 @@ pub(crate) fn may_merge(facts: Option<&Facts>) -> Result<(), String> {
     Ok(())
 }
 
-/// [`may_merge`] for `session`, on the dispatcher's facts read now, not the
-/// ones a pass started with. Also what a cancel notice typed into a live
-/// resident waits for before its task's work is set aside
-/// ([`crate::set_aside::set_aside_when`]).
 pub(crate) fn ready_to_merge(store: &PostgresStore, session: &str) -> Result<(), String> {
     let rows: Vec<Facts> = serde_json::from_value(
         store
             .dispatch_facts()
-            .map_err(|error| format!("its session's facts could not be read: {error}"))?,
+            .map_err(|e| format!("its session's facts could not be read: {e}"))?,
     )
-    .map_err(|error| format!("its session's facts could not be read: {error}"))?;
-    may_merge(rows.iter().find(|facts| facts.session_id == session))
+    .map_err(|e| format!("its session's facts could not be read: {e}"))?;
+    may_merge(rows.iter().find(|f| f.session_id == session))
 }
 
-/// Merge main into the mounted workspace of the mission agent `agent`
-/// (session `session`) under `root`, through its mission's store, only while
-/// the agent is idle ([`may_merge`], asked under the branch's lock), and
-/// record what happened in the agent's session: a clean merge as a
-/// `base_merged` `artifact.committed`, a conflict as `merge.conflicted`. A
-/// merge commit is pushed before this returns; a push that failed is not
-/// dropped but queued on the process's pusher for the source, which retries
-/// it, and the integrator pushes a branch whose recorded checkpoint the
-/// source lacks again ([`sources::push_recorded`]).
 pub(crate) fn merge_main(
     store: &Arc<PostgresStore>,
     root: &Path,
     agent: &str,
     session: &str,
 ) -> Merge {
-    let settings = match crate::config::WorkspaceSettings::from_env(root) {
-        Ok(settings) => settings,
-        Err(error) => return Merge::Failed(error),
-    };
-    merge_main_with_settings(store, &settings, root, agent, session)
+    match crate::config::WorkspaceSettings::from_env(root) {
+        Ok(settings) => merge_main_with_settings(store, &settings, root, agent, session),
+        Err(e) => Merge::Failed(e),
+    }
 }
 
 pub(crate) fn merge_main_with_settings(
@@ -297,28 +200,30 @@ pub(crate) fn merge_main_with_settings(
     let source = match store.agent_source(agent) {
         Ok(Some(Some(source))) => source,
         Ok(_) => return Merge::NotMounted,
-        Err(error) => return Merge::Failed(format!("mission source of {agent}: {error}")),
+        Err(e) => return Merge::Failed(format!("mission source of {agent}: {e}")),
     };
     let workspace = match mounted_for_settings(Some(settings), root, agent) {
-        Ok(Some(workspace)) => workspace,
+        Ok(Some(ws)) => ws,
         Ok(None) => return Merge::NotMounted,
-        Err(error) => return Merge::Failed(error),
+        Err(e) => return Merge::Failed(e),
     };
     let mirror = match sources::mirror_path(root, Some(&source)) {
-        Ok(mirror) => mirror,
-        Err(error) => return Merge::Failed(error.to_string()),
+        Ok(m) => m,
+        Err(e) => return Merge::Failed(e.to_string()),
     };
     let workspaces = settings.one_shot(&mirror, root, Arc::clone(store));
     let project = workspaces.project().to_string();
-    // A merge whose record failed (here, or the Bridge's at a start) is
-    // recorded from the branch now; one already recorded is a no-op.
-    let earlier = workspaces
-        .d6_head_clean_merge(agent)
-        .map(|(commit, files)| Merge::Merged { commit, files });
-    if let Some(earlier) = &earlier
-        && let Err(error) = record(store, &project, agent, session, "-", earlier)
+    if let Some((commit, files)) = workspaces.d6_head_clean_merge(agent)
+        && let Err(e) = record(
+            store,
+            &project,
+            agent,
+            session,
+            "-",
+            &Merge::Merged { commit, files },
+        )
     {
-        eprintln!("merge main into {agent}: record the earlier merge: {error}");
+        eprintln!("merge main into {agent}: record the earlier merge: {e}");
     }
     let ready = || ready_to_merge(store, session);
     let merge = into_workspace_when_with(
@@ -330,35 +235,19 @@ pub(crate) fn merge_main_with_settings(
     );
     let head = BranchName::new(agent)
         .ok()
-        .and_then(|branch| workspaces.branch_head(&branch).ok().flatten())
-        .map_or_else(|| "-".to_string(), |commit| commit.as_str().to_string());
-    // Recorded before the push: the published head has its record.
-    if let Err(error) = record(store, &project, agent, session, &head, &merge) {
-        eprintln!("merge main into {agent}: record (retried at its next merge): {error}");
+        .and_then(|b| workspaces.branch_head(&b).ok().flatten())
+        .map_or_else(|| "-".to_string(), |c| c.as_str().to_string());
+    if let Err(e) = record(store, &project, agent, session, &head, &merge) {
+        eprintln!("merge main into {agent}: record (retried at its next merge): {e}");
     }
-    // A one-shot store queues no push of its own: the merge reaches the
-    // source's `spawn/<agent>` here, now that its record is in the log.
     if matches!(merge, Merge::Merged { .. } | Merge::Marked { .. })
-        && let Err(error) = workspaces.publish_agent(agent)
+        && let Err(e) = workspaces.publish_agent(agent)
     {
-        eprintln!("merge main into {agent}: publish: {error}");
+        eprintln!("merge main into {agent}: publish: {e}");
     }
     merge
 }
 
-/// Bring the branch of the mission agent `agent` (session `session`) under
-/// `root` up to the work collected from a node onto the source's
-/// `spawn/<agent>` (AR-5C), its mounted workspace with it, before local
-/// work is admitted onto the branch
-/// ([`sources::MissionWorkspaces::reconcile_published`]): asked only while
-/// the agent is idle ([`ready_to_merge`]). Whether the branch moved; an
-/// error (the delivery waits for a later pass) when it could not be done
-/// now: a busy worker, a workspace with changes no checkpoint took, a
-/// branch diverged from the collected work, a source that cannot be read.
-/// `returned` names the commit of the agent's newest work returned from a
-/// node recorded here (`PostgresStore::agent_remote_return_head`): the
-/// branch must hold it afterwards, and an agent with no source to take it
-/// from is an error too, never "nothing to do".
 pub(crate) fn reconcile_remote_work(
     store: &Arc<PostgresStore>,
     root: &Path,
@@ -373,10 +262,6 @@ pub(crate) fn reconcile_remote_work(
     reconcile_remote_work_with_settings(store, &settings, root, agent, session, returned)
 }
 
-/// The source `agent`'s branch takes its work returned from a node from
-/// ([`reconcile_remote_work`]): `None` when it has none and no return is
-/// recorded (nothing to do); an error when a return is recorded
-/// (`returned`) but there is no source to take it from.
 fn remote_work_source(
     store: &PostgresStore,
     agent: &str,
@@ -386,18 +271,14 @@ fn remote_work_source(
         Ok(Some(Some(source))) => Ok(Some(source)),
         Ok(_) => match returned {
             Some(commit) => Err(format!(
-                "{agent} has work returned from a node ({commit}) but no mission source to take \
-                 it from"
+                "{agent} has work returned from a node ({commit}) but no mission source to take it from"
             )),
             None => Ok(None),
         },
-        Err(error) => Err(format!("mission source of {agent}: {error}")),
+        Err(e) => Err(format!("mission source of {agent}: {e}")),
     }
 }
 
-/// [`reconcile_remote_work`] under `settings`. A workspace path that is
-/// not a directory of its own fails it before anything moves
-/// ([`mounted_for_settings`]).
 pub(crate) fn reconcile_remote_work_with_settings(
     store: &Arc<PostgresStore>,
     settings: &crate::config::WorkspaceSettings,
@@ -410,36 +291,22 @@ pub(crate) fn reconcile_remote_work_with_settings(
         return Ok(false);
     };
     let workspace = mounted_for_settings(Some(settings), root, agent)?;
-    let mirror = sources::mirror_path(root, Some(&source)).map_err(|error| error.to_string())?;
+    let mirror = sources::mirror_path(root, Some(&source)).map_err(|e| e.to_string())?;
     let workspaces = settings.one_shot(&mirror, root, Arc::clone(store));
     let ready = || ready_to_merge(store, session);
     workspaces
         .reconcile_published(agent, workspace.as_ref(), &ready, returned)
-        .map_err(|error| format!("{agent}'s branch to its collected work: {error}"))
+        .map_err(|e| format!("{agent}'s branch to its collected work: {e}"))
 }
 
-/// The earlier task whose work an ephemeral objective task starts from
-/// (`PostgresStore::objective_fork`): its id and its last checkpoint.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct PriorWork {
     pub(crate) task: i64,
     pub(crate) commit: String,
-    /// The task it is: the one the new task was reassigned from
-    /// (`spawn_task_reassign`), not an objective's earlier task.
     #[serde(default)]
     pub(crate) reassign: bool,
 }
 
-/// Create `agent`'s branch at `prior`'s checkpoint and merge main into it,
-/// before its first execution starts (nothing of the agent runs). A clean
-/// merge is a recorded `base_merged` checkpoint; a conflict is merged into
-/// the workspace, mounted for it, with markers where they show, the markers
-/// committed so the branch carries them (a `base_merged` checkpoint naming
-/// no file, so no later delivery calls it a clean merge), and the
-/// workspace unmounted; a conflict markers cannot show leaves main's copies
-/// as at any merge. Everything is recorded in `session` and published. A
-/// retried Start finds the branch there (`from` is then ignored) and merges
-/// again, which finds main in, or the same conflict still marked.
 pub(crate) fn fork_from_prior(
     store: &Arc<PostgresStore>,
     root: &Path,
@@ -464,42 +331,42 @@ pub(crate) fn fork_from_prior_with_settings(
     session: &str,
     prior: &PriorWork,
 ) -> Result<Fork, String> {
-    let error = |what: &str, error: &dyn std::fmt::Display| {
+    let err = |what: &str, e: &dyn std::fmt::Display| {
         format!(
-            "fork {agent} from task #{}'s work {}: {what}: {error}",
+            "fork {agent} from task #{}'s work {}: {what}: {e}",
             prior.task, prior.commit
         )
     };
     let source = match store.agent_source(agent) {
-        Ok(Some(Some(source))) => source,
+        Ok(Some(Some(s))) => s,
         Ok(_) => return Ok(Fork::NoSource),
-        Err(failure) => return Err(error("its mission source", &failure)),
+        Err(f) => return Err(err("its mission source", &f)),
     };
-    let mirror = sources::mirror_path(root, Some(&source)).map_err(|e| error("mirror", &e))?;
+    let mirror = sources::mirror_path(root, Some(&source)).map_err(|e| err("mirror", &e))?;
     let workspaces = settings.one_shot(&mirror, root, Arc::clone(store));
     let routed = workspaces
         .routed_store(agent)
-        .map_err(|e| error("workspace store", &e))?;
+        .map_err(|e| err("workspace store", &e))?;
     if let Some(reason) =
         crate::rewrite_guard::why_old_d6(store, routed.d6_workspace(), &prior.commit)
-            .map_err(|e| error("the commit map", &e))?
+            .map_err(|e| err("the commit map", &e))?
     {
         return Ok(Fork::Refused(reason));
     }
     if !workspaces
         .d6_prior_has_work(agent, &prior.commit)
-        .map_err(|e| error("its base with main", &e))?
+        .map_err(|e| err("its base with main", &e))?
     {
         return Ok(Fork::NoWork);
     }
     let project = workspaces.project().to_string();
-    let branch = BranchName::new(agent).map_err(|e| error("branch", &e))?;
+    let branch = BranchName::new(agent).map_err(|e| err("branch", &e))?;
     workspaces
         .ensure_branch(&branch, Some(&prior.commit))
-        .map_err(|e| error("create the branch", &e))?;
+        .map_err(|e| err("create the branch", &e))?;
     let merge = match workspaces
         .merge_main_clean(&branch)
-        .map_err(|e| error("merge main", &e))?
+        .map_err(|e| err("merge main", &e))?
     {
         BaseMerge::Current => Merge::Current,
         BaseMerge::Merged { commit, files } => Merge::Merged {
@@ -508,9 +375,9 @@ pub(crate) fn fork_from_prior_with_settings(
         },
         BaseMerge::Conflicted { .. } => {
             let merge = marked_in_workspace(store, &workspaces, agent, session, prior)
-                .map_err(|(what, why)| error(what, &why))?;
+                .map_err(|(w, y)| err(w, &y))?;
             if let Merge::Failed(why) | Merge::Busy(why) = &merge {
-                return Err(error("merge main into the workspace", why));
+                return Err(err("merge main into the workspace", why));
             }
             merge
         }
@@ -519,26 +386,18 @@ pub(crate) fn fork_from_prior_with_settings(
         .branch_head(&branch)
         .ok()
         .flatten()
-        .map_or_else(|| "-".to_string(), |commit| commit.as_str().to_string());
+        .map_or_else(|| "-".to_string(), |c| c.as_str().to_string());
     record(store, &project, agent, session, &head, &merge)
-        .map_err(|e| error("record the merge", &e))?;
-    // The fork point (and its merge of main) reaches the source's
-    // `spawn/<agent>` after its record, through this one-shot store. The
-    // fork is durable in D6: a missing or unreachable source is said and
-    // retried from the D6 head, never returned as the fork's error.
-    if let Err(failure) = workspaces.publish_agent(agent) {
+        .map_err(|e| err("record the merge", &e))?;
+    if let Err(f) = workspaces.publish_agent(agent) {
         eprintln!(
             "{}",
-            error("publish the branch (retried from its D6 head)", &failure)
+            err("publish the branch (retried from its D6 head)", &f)
         );
     }
     Ok(Fork::Forked(merge))
 }
 
-/// Main merged into `agent`'s branch, which conflicts with it, in its
-/// workspace mounted for the merge: markers where they show, committed so
-/// the branch carries them (a `base_merged` checkpoint naming no file),
-/// then unmounted. The merge, or what failed and why.
 fn marked_in_workspace(
     store: &PostgresStore,
     workspaces: &sources::MissionWorkspaces,
@@ -571,46 +430,37 @@ fn marked_in_workspace(
         Ok(Commit::Unchanged)
     };
     let unmounted = workspaces.unmount(&workspace);
-    // A branch made again by that commit (objective 205) holds the
-    // markers' checkpoint as a created one does.
     if let Commit::Created(commit) | Commit::Recreated { commit, .. } = committed? {
-        let markers = Merge::Merged {
-            commit: commit.as_str().to_string(),
-            files: Vec::new(),
-        };
-        record(store, workspaces.project(), agent, session, "-", &markers)
-            .map_err(|e| ("record the markers' checkpoint", e))?;
+        record(
+            store,
+            workspaces.project(),
+            agent,
+            session,
+            "-",
+            &Merge::Merged {
+                commit: commit.as_str().to_string(),
+                files: Vec::new(),
+            },
+        )
+        .map_err(|e| ("record the markers' checkpoint", e))?;
     }
     unmounted.map_err(|e| ("unmount", e.to_string()))?;
     Ok(merge)
 }
 
-/// What [`fork_from_prior`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Fork {
-    /// The branch starts from the work, with main merged in as `Merge`.
     Forked(Merge),
-    /// The commit holds no change of its own since its base with main (a
-    /// checkpoint main already holds): nothing forked, the task starts
-    /// from main.
     NoWork,
-    /// The agent has no mission source on this host: nothing forked.
     NoSource,
-    /// The commit is from before a history rewrite (objective 177; why):
-    /// nothing forked, the task starts from main.
     Refused(String),
 }
 
-/// The head of `agent`'s branch on this host, if it has one: what a
-/// Start finds after a fork that failed partway.
 pub(crate) fn branch_head(store: &PostgresStore, root: &Path, agent: &str) -> Option<String> {
     let settings = sources::workspace_settings_readonly(root).ok()?;
     sources::agent_branch_head_with_settings(store, &settings, root, agent)
 }
 
-/// What a task is told when its fork from `prior`'s work kept failing
-/// (`error`) and it starts without it: from the branch as far as the fork
-/// got (`head`), or from main.
 pub(crate) fn fork_failed_note(prior: &PriorWork, error: &str, head: Option<&str>) -> String {
     let opening = format!(
         "Spawn could not prepare your workspace from task #{}'s work (commit {}): {}.",
@@ -621,8 +471,8 @@ pub(crate) fn fork_failed_note(prior: &PriorWork, error: &str, head: Option<&str
     match head {
         Some(head) => format!(
             "{opening} Your workspace holds that work as far as the preparation got (commit \
-             {head}); the source's main is merged in at your start only where it merges \
-             cleanly. Your brief's reports say what task #{} did.",
+             {head}); the source's main is merged in at your start only where it merges cleanly. \
+             Your brief's reports say what task #{} did.",
             prior.task
         ),
         None => format!(
@@ -633,23 +483,19 @@ pub(crate) fn fork_failed_note(prior: &PriorWork, error: &str, head: Option<&str
     }
 }
 
-/// What a reassigned task whose branch the Bridge makes at `prior`'s last
-/// checkpoint (a mission without a source) is told at its start.
 pub(crate) fn reassign_note(prior: &PriorWork) -> String {
     format!(
-        "This task was reassigned to you from task #{task}, whose worker stopped before it was \
-         done. Your workspace already contains that worker's work (its last checkpoint, commit \
-         {commit}): continue it; do not redo it.",
-        task = prior.task,
-        commit = prior.commit
+        "This task was reassigned to you from task #{}, whose worker stopped before it was done. \
+         Your workspace already contains that worker's work (its last checkpoint, commit {}): \
+         continue it; do not redo it.",
+        prior.task, prior.commit
     )
 }
 
-/// What a task forked from `prior`'s work is told at its start.
 pub(crate) fn fork_note(prior: &PriorWork, merge: &Merge) -> String {
     let opening = format!(
-        "Your workspace already contains task #{}'s work (its last checkpoint, commit {}), not \
-         a fresh copy of main: continue it; do not redo it.",
+        "Your workspace already contains task #{}'s work (its last checkpoint, commit {}), not a \
+         fresh copy of main: continue it; do not redo it.",
         prior.task, prior.commit
     );
     let merged = match merge {
@@ -674,9 +520,6 @@ pub(crate) fn fork_note(prior: &PriorWork, merge: &Merge) -> String {
     format!("{opening} {merged}")
 }
 
-/// The event that records `merge` in the agent's session, if it changed or
-/// found anything. The keys make a repeat of the same merge or the same
-/// conflict (the next delivery finding it pending) one record.
 fn record(
     store: &PostgresStore,
     project: &str,
@@ -693,8 +536,8 @@ fn record(
                 reason: CheckpointReason::BaseMerged,
                 artifact: ArtifactRef {
                     project: project.to_string(),
-                    branch: BranchName::new(agent).map_err(|error| error.to_string())?,
-                    commit: CommitId::new(commit.clone()).map_err(|error| error.to_string())?,
+                    branch: BranchName::new(agent).map_err(|e| e.to_string())?,
+                    commit: CommitId::new(commit.clone()).map_err(|e| e.to_string())?,
                 },
                 files: files.clone(),
             },
@@ -717,23 +560,21 @@ fn record(
     };
     store
         .append(NewEvent {
-            agent_id: AgentId::new(agent).map_err(|error| error.to_string())?,
-            session_id: SessionId::new(session).map_err(|error| error.to_string())?,
+            agent_id: AgentId::new(agent).map_err(|e| e.to_string())?,
+            session_id: SessionId::new(session).map_err(|e| e.to_string())?,
             execution_id: None,
             source: Source::Bridge,
             source_event_id: Some(key),
             kind,
         })
         .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|e| e.to_string())
 }
 
-/// How to resolve a conflict markers cannot show, for a worker that cannot
-/// run git.
 fn unmarked_instructions(files: &[String], copied: &[String]) -> String {
     let missing: Vec<&str> = files
         .iter()
-        .filter(|file| !copied.contains(file))
+        .filter(|f| !copied.contains(f))
         .map(String::as_str)
         .collect();
     let mut steps = Vec::new();
@@ -761,32 +602,6 @@ fn unmarked_instructions(files: &[String], copied: &[String]) -> String {
     )
 }
 
-/// How to resolve markers.
-const RESOLVE_MARKERS: &str = "Resolve them by editing the marked regions (<<<<<<< / ======= / \
-     >>>>>>>), keeping both sides' intent and removing every marker; do not rewrite the files \
-     from memory. The checkpoint after the last marker is gone records the merge, with main as \
-     its second parent.";
-
-impl Merge {
-    /// Its name in a `conflict` verdict's record (`merge`): whether the
-    /// worker got conflicts to resolve (`marked`, `unmarked`) or main could
-    /// not go in, or went in cleanly (the others). The objective queue counts
-    /// only the first kind as a failed attempt (`objectives::Outcome`).
-    pub(crate) fn kind(&self) -> &'static str {
-        match self {
-            Merge::Current => "current",
-            Merge::Merged { .. } => "merged",
-            Merge::Marked { .. } => "marked",
-            Merge::Unmarked { .. } => "unmarked",
-            Merge::NotMounted => "not_mounted",
-            Merge::Busy(_) => "busy",
-            Merge::Failed(_) => "failed",
-        }
-    }
-}
-
-/// The note a `conflict` verdict sends back, after `merge` merged `main`
-/// into the workspace.
 pub(crate) fn conflict_note(main: &str, merge: &Merge) -> String {
     let opening = format!("Your work conflicts with the source's current main ({main}).");
     match merge {
@@ -795,18 +610,20 @@ pub(crate) fn conflict_note(main: &str, merge: &Merge) -> String {
              markers: {}. {RESOLVE_MARKERS} Then report again.",
             files.join(", ")
         ),
-        Merge::Unmarked { files, copied } => format!(
-            "{opening} {} Then report again.",
-            unmarked_instructions(files, copied)
-        ),
+        Merge::Unmarked { files, copied } => {
+            format!(
+                "{opening} {} Then report again.",
+                unmarked_instructions(files, copied)
+            )
+        }
         Merge::Merged { files, .. } => format!(
             "{opening} Main has now been merged into your workspace without a conflict (it \
              changed {}). Check that your work still holds with those files, then report again.",
             shown(files)
         ),
         Merge::Current => format!(
-            "{opening} Your workspace already holds main (any markers there are resolved). \
-             Report again: your next checkpoint records the merge."
+            "{opening} Your workspace already holds main (any markers there are resolved). Report \
+             again: your next checkpoint records the merge."
         ),
         Merge::NotMounted => format!(
             "{opening} Your workspace is not mounted on the integrator's host, so main could not \
@@ -817,10 +634,10 @@ pub(crate) fn conflict_note(main: &str, merge: &Merge) -> String {
         Merge::Busy(why) => format!(
             "{opening} Main could not be merged into your workspace when your work was judged \
              ({why}): nothing in it was changed. Main is merged into it right before this note is \
-             typed in, and what that merge did is said after this note. If your worker is \
-             resumed instead, main is merged into it if it merges cleanly; if not, your next \
-             report is sent back again with main merged in and the conflicting regions marked, \
-             for you to resolve."
+             typed in, and what that merge did is said after this note. If your worker is resumed \
+             instead, main is merged into it if it merges cleanly; if not, your next report is \
+             sent back again with main merged in and the conflicting regions marked, for you to \
+             resolve."
         ),
         Merge::Failed(error) => format!(
             "{opening} Merging main into your workspace failed ({error}). Report again: the next \
@@ -829,17 +646,6 @@ pub(crate) fn conflict_note(main: &str, merge: &Merge) -> String {
     }
 }
 
-/// The conflict review note for a task executed by a remote agent on a node
-/// (AR-5C). Unlike a resident session, a remote task has no workspace
-/// mounted on the integrator's host: the controller already folds the
-/// source's current `main` into the remote revision base at dispatch
-/// ([`crate::remote_main_sync::prepare_revision_base`]), and the dispatch
-/// prompt carries the capped sync block naming the merged files and, for a
-/// conflicted fold, the marked paths and the resolution instructions. The
-/// local-workspace merge's `Merge::NotMounted` paragraph (which tells a
-/// resident worker its pane will be resumed and main merged later) is
-/// therefore stale and is replaced by the remote wording; every other merge
-/// outcome keeps [`conflict_note`]'s text.
 pub(crate) fn conflict_note_remote(main: &str, merge: &Merge) -> String {
     match merge {
         Merge::NotMounted => format!(
@@ -848,20 +654,12 @@ pub(crate) fn conflict_note_remote(main: &str, merge: &Merge) -> String {
              conflicted, the dispatch prompt names the files carrying conflict markers and asks \
              you to resolve every marked region keeping both sides' intent, remove all markers, \
              run the build and tests, and commit the resolution as a new commit; when the fold \
-             was clean, verify the merged result with the build and tests before you report \
-             again."
+             was clean, verify the merged result with the build and tests before you report again."
         ),
         other => conflict_note(main, other),
     }
 }
 
-/// What a task's brief says about `merge`, done right before the task was
-/// typed in, and about the clean merges recorded since the worker was last
-/// typed a delivery (`untold`: the files they changed,
-/// [`PostgresStore::untold_merges`]). A delivery refused before typing
-/// (a pane not ready) is retried, and the retry's merge finds main already
-/// in: what the first one merged is told from its record. Nothing when no
-/// merge is untold.
 pub(crate) fn delivery_note(merge: &Merge, untold: &[String]) -> Option<String> {
     let opening = "Before this task, the source's main was merged into your workspace";
     let clean = |files: &[String]| {

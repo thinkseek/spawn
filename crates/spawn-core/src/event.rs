@@ -1,9 +1,4 @@
 //! Unified event vocabulary and stored event records.
-//!
-//! Every producer (the engine's transcript, Bridge, Observer, SQL gateway)
-//! writes the same [`EventKind`] values. The store assigns the
-//! per-session sequence, the global position and the record time; producer
-//! clocks never decide order.
 
 use serde::{Deserialize, Serialize};
 
@@ -12,16 +7,9 @@ use crate::observation::Observation;
 use crate::screen::ScreenState;
 use crate::time::Timestamp;
 
-/// The longest `archive.failed` reason, in characters: a longer one is cut
-/// on a character boundary (objective 179).
 pub(crate) const ARCHIVE_REASON_MAX: usize = 500;
 
 /// Wire name of Claude Code, interactive in a terminal: the engine every
-/// execution runs, and the default driver (`crate::driver::DEFAULT`, the
-/// only one registered). Executions and native sessions record it in their
-/// `engine` field, which the `agent_executions` view shows; the Bridge
-/// resolves a driver from it (`crate::driver::driver_or_default`), so a
-/// record naming another engine still reads, as Claude Code's.
 pub const ENGINE: &str = "claude";
 
 /// System that produced a fact.
@@ -29,102 +17,56 @@ pub const ENGINE: &str = "claude";
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     /// The engine's transcript (Claude Code's, read through its driver,
-    /// `crate::driver`), and the runner's exit report. The wire name stays
-    /// `claude`.
     Claude,
     /// Agent Bridge lifecycle facts.
     Bridge,
     /// Observer judgements (`observation.recorded`, which restore Observer state)
-    /// and read-only external agent telemetry (`agent.observed`, persisted into
-    /// isolated terminal ledger sessions and ignored by Observer classification).
     Observer,
     /// SQL gateway command intake and completion.
     Gateway,
     /// The control stream: missions, tasks, residents and landings
-    /// (docs/fleet-architecture.md §10.1).
     Control,
     /// The `model.usage` of a remote agent's model calls, which the ledger
-    /// derives from a node's `agent.observed` entries and keys as the
-    /// entry: a source of its own, so an observation's key never shadows
-    /// a usage record's, nor the reverse (AR-5C).
     Usage,
 }
 
-impl Source {
-    /// Wire name.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Bridge => "bridge",
-            Self::Observer => "observer",
-            Self::Gateway => "gateway",
-            Self::Control => "control",
-            Self::Usage => "usage",
-        }
-    }
-
-    /// Parse a wire name.
-    pub fn parse(text: &str) -> Option<Self> {
-        [
-            Self::Claude,
-            Self::Bridge,
-            Self::Observer,
-            Self::Gateway,
-            Self::Control,
-            Self::Usage,
-        ]
-        .into_iter()
-        .find(|source| source.as_str() == text)
-    }
-}
+impl_str_enum!(Source, parse {
+    Claude => "claude",
+    Bridge => "bridge",
+    Observer => "observer",
+    Gateway => "gateway",
+    Control => "control",
+    Usage => "usage",
+});
 
 /// Which models a Claude Code engine runs on (docs/fleet-architecture.md,
-/// "Engine models"). A session keeps the profile it last started with
-/// until a start or resume names another.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelProfile {
     /// The main model of Claude Code's own settings; the small model (the
-    /// haiku slot, for background work) through the model relay.
     #[default]
     Default,
     /// Every model through the model relay, on the cheap provider: for
-    /// simple, well-specified work.
     Cheap,
 }
 
+impl_str_enum!(ModelProfile, parse {
+    Default => "default",
+    Cheap => "cheap",
+});
+
 impl ModelProfile {
-    /// Wire name.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Cheap => "cheap",
-        }
-    }
-
-    /// Parse a wire name.
-    pub fn parse(text: &str) -> Option<Self> {
-        [Self::Default, Self::Cheap]
-            .into_iter()
-            .find(|profile| profile.as_str() == text)
-    }
-
-    /// The default profile, which a record leaves out.
-    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+    #[allow(clippy::trivially_copy_pass_by_ref)]
     fn is_default(&self) -> bool {
         *self == Self::Default
     }
 }
 
 /// A step of a command's handling the Bridge records, so that a retried
-/// command (its lease expired, its tick failed) or a restarted Bridge knows
-/// which irreversible effects already happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandStep {
     /// The start mounted its workspace (`workspace` on the record). A mount
-    /// with no `execution.started` of the command and no
-    /// [`CommandStep::MountReleased`] is unmounted when the Bridge recovers.
     Mounted,
     /// That mount went again before an execution used it.
     MountReleased,
@@ -133,24 +75,12 @@ pub enum CommandStep {
     /// The typing succeeded.
     Typed,
     /// An input that waits for its turn: the pane did not take text when
-    /// the Bridge read it (a turn runs, a dialog shows, the capture keeps
-    /// failing), or an earlier input of the session still waits, or the
-    /// session's last typed input has not been answered yet. Nothing was
-    /// typed and the command stays unfinished; the Bridge types it once the
-    /// pane reads ready, or fails it when the session's execution ends
-    /// first. Only an input from outside Spawn's own loops waits
-    /// (`crate::bridge::waits`). Recorded once per command.
     Waiting,
     /// The Bridge is about to press a key command's key
-    /// ([`crate::command::CommandAction::Key`]). A key's own steps, never
-    /// `typing`/`typed`: those say an input was typed and waits for its
-    /// answer (a turn), and an Esc starts no turn.
     Pressing,
     /// The key was sent to the pane.
     Pressed,
     /// A guarded key press aborted cleanly before touching the pane (for
-    /// example, optimistic dialog CAS failed or selection fidelity was missing),
-    /// consuming one retry slot across Bridge restarts without sending a key.
     PressAborted,
 }
 
@@ -165,26 +95,14 @@ pub enum CheckpointReason {
     /// The execution ended.
     ExecutionEnded,
     /// `main` was merged into the agent's branch: cleanly when an execution
-    /// starts or resumes, or into its mounted workspace between turns (a
-    /// `conflict` verdict, a task's delivery).
     BaseMerged,
     /// The work of a cancelled task was set aside: a commit on top of the
-    /// branch whose tree is the checkpoint the task started from, written by
-    /// the dispatcher while nothing of the agent ran
-    /// ([`crate::port::WorkspaceStore::set_aside`]). The work stays in its
-    /// parent.
     SetAside,
     /// An agent's work a node returned (AR-5C): the commits of a remote
-    /// agent job's bundle, fetched by the integrator and pushed without
-    /// force to the agent's branch, recorded under the job's execution
-    /// (key `node-return:<job>:<epoch>`, so it is recorded once).
     NodeReturned,
 }
 
 /// How an execution ended.
-///
-/// Closed `snake_case` wire enum: `"exited"`, `"stopped"`, `"lost"`. Any other
-/// wire string is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndCause {
@@ -193,9 +111,6 @@ pub enum EndCause {
     /// A stop command terminated the execution.
     Stopped,
     /// No runner the Bridge started runs the execution any more, and none
-    /// left an exit status: its terminal disappeared, or is there and hosts
-    /// no runner (a dead pane, a shell restored after a restart). The end
-    /// record's `evidence` says which.
     Lost,
 }
 
@@ -214,25 +129,15 @@ pub struct ArtifactRef {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Fork {
     /// What it was created from: `main`, or the start's `from` (another
-    /// agent's id, meaning its branch head, or a full commit id). Records
-    /// from before the cross-host cut may say `spawn/<agent>` (adopted from
-    /// another host's push).
     pub from: String,
     /// The commit the branch was created at.
     pub commit: CommitId,
 }
 
-/// What an engine was launched with, as far as it is no secret (issue #79):
-/// recorded on [`EventKind::ExecutionStarted`] so `spawn fleet` and
-/// `/api/fleet` show where an engine's models come from. Names and an
-/// address, never a key: the relay's address is its scheme, host and port
-/// only ([`LaunchSummary::relay_origin`]), whatever the configured URL held.
+/// What an engine was launched with, as far as it is no secret (issue #79).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LaunchSummary {
     /// The model relay the inline settings point the engine at
-    /// (`ANTHROPIC_BASE_URL`): scheme, host and port. Unset when the engine
-    /// runs on Claude Code's own settings: no relay configured, or a
-    /// default-profile start whose relay was unreachable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     /// The main model the inline settings pin; unset for Claude Code's own.
@@ -242,25 +147,17 @@ pub struct LaunchSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub small_model: Option<String>,
     /// The Claude Code configuration directory the engine runs with
-    /// (`CLAUDE_CONFIG_DIR`, from `SPAWN_CLAUDE_CONFIG_DIR`); unset for the
-    /// user's own `~/.claude`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
 }
 
 impl LaunchSummary {
     /// Whether it says nothing: an engine on Claude Code's own settings in
-    /// the user's own directory, which a record leaves out.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 
     /// `url`'s scheme, host and port, with no path, query or fragment.
-    /// `None` for text with no `scheme://host`, for a URL that holds a user
-    /// or a password anywhere (an `@`: nothing of it is shown, however the
-    /// rest would parse), and for an authority that is not a host and an
-    /// optional all-digit port (a second `:` outside IPv6 brackets, an
-    /// empty or non-digit port).
     pub fn relay_origin(url: &str) -> Option<String> {
         let (scheme, rest) = url.split_once("://")?;
         if rest.contains('@') {
@@ -302,35 +199,22 @@ impl LaunchSummary {
 }
 
 /// What runs as a background job of the engine: work the agent started
-/// that goes on after its turn ends, and whose end the engine reports to
-/// the agent by waking it (docs/fleet-architecture.md §2, "Waiting on its
-/// own job").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundJobKind {
     /// A shell command in the background: a Bash call with
-    /// `run_in_background`, or one the engine moved there (its timeout ran
-    /// out, or a message had to reach the agent).
     Bash,
     /// A Monitor: a command whose output lines the engine delivers as
-    /// events. It expires by itself (within an hour).
     Monitor,
     /// An Agent launched in the background (`isAsync`). It can run again
-    /// under the same id when a message resumes it; each run is a start
-    /// and an end of the job.
     Agent,
 }
 
-impl BackgroundJobKind {
-    /// Wire name.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Bash => "bash",
-            Self::Monitor => "monitor",
-            Self::Agent => "agent",
-        }
-    }
-}
+impl_str_enum!(BackgroundJobKind, as_str {
+    Bash => "bash",
+    Monitor => "monitor",
+    Agent => "agent",
+});
 
 /// How a background job ended, as the engine reported it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -343,7 +227,6 @@ pub enum JobEnd {
     /// The engine killed it (low memory, a stop from its UI).
     Killed,
     /// The agent stopped it (`TaskStop`, which succeeded), or the engine
-    /// marked it stopped (a job of an earlier engine process).
     Stopped,
     /// A Monitor that ran out its time.
     Expired,
@@ -352,8 +235,16 @@ pub enum JobEnd {
     Ended,
 }
 
+impl_str_enum!(JobEnd, as_str {
+    Completed => "completed",
+    Failed => "failed",
+    Killed => "killed",
+    Stopped => "stopped",
+    Expired => "expired",
+    Ended => "ended",
+});
+
 impl JobEnd {
-    /// The end a task notification's `<status>` names.
     pub(crate) fn from_status(status: &str) -> Self {
         match status.trim() {
             "completed" => Self::Completed,
@@ -364,26 +255,6 @@ impl JobEnd {
             _ => Self::Ended,
         }
     }
-
-    /// Wire name.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Killed => "killed",
-            Self::Stopped => "stopped",
-            Self::Expired => "expired",
-            Self::Ended => "ended",
-        }
-    }
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if passes &bool"
-)]
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 macro_rules! define_event_kind {
@@ -408,13 +279,20 @@ macro_rules! define_event_kind {
         pub enum EventKind {
             $(
                 $(#[doc = $vdoc])*
-                $variant {
-                    $(
-                        $(#[doc = $fdoc])*
-                        $field : $fty
-                    ),*
-                }
+                $variant { $($(#[doc = $fdoc])* $field : $fty),* }
             ),*
+        }
+
+        /// Every active dotted wire name emitted by [`EventKind::name`].
+        pub const ACTIVE_EVENT_NAMES: &[&str] = &[$($wire),*];
+
+        impl EventKind {
+            /// Compile-time exhaustive mapping from every [`EventKind`] variant to its wire name.
+            pub const fn wire_name(&self) -> &'static str {
+                match self {
+                    $(Self::$variant { .. } => $wire,)*
+                }
+            }
         }
 
         #[derive(Serialize)]
@@ -422,21 +300,14 @@ macro_rules! define_event_kind {
         enum EventKindSer<'a> {
             $(
                 #[serde(rename = $wire)]
-                $variant {
-                    $(
-                        $(#[serde($($fserde)*)])?
-                        $field : &'a $fty
-                    ),*
-                }
+                $variant { $($(#[serde($($fserde)*)])? $field : &'a $fty),* }
             ),*
         }
 
         impl<'a> From<&'a EventKind> for EventKindSer<'a> {
             fn from(kind: &'a EventKind) -> Self {
                 match kind {
-                    $(
-                        EventKind::$variant { $($field),* } => Self::$variant { $($field),* },
-                    )*
+                    $(EventKind::$variant { $($field),* } => Self::$variant { $($field),* },)*
                 }
             }
         }
@@ -446,21 +317,14 @@ macro_rules! define_event_kind {
         enum EventKindDe {
             $(
                 #[serde(rename = $wire)]
-                $variant {
-                    $(
-                        $(#[serde($($fserde)*)])?
-                        $field : $fty
-                    ),*
-                }
+                $variant { $($(#[serde($($fserde)*)])? $field : $fty),* }
             ),*
         }
 
         impl From<EventKindDe> for EventKind {
             fn from(kind: EventKindDe) -> Self {
                 match kind {
-                    $(
-                        EventKindDe::$variant { $($field),* } => Self::$variant { $($field),* },
-                    )*
+                    $(EventKindDe::$variant { $($field),* } => Self::$variant { $($field),* },)*
                 }
             }
         }
@@ -471,9 +335,6 @@ define_event_kind! {
 /// Source-independent event vocabulary. Wire names are stable.
 pub enum EventKind {
     /// A native engine session started or resumed. The Bridge records a
-    /// new session before its engine starts, without a version; each
-    /// execution's first transcript line that names the engine's version
-    /// records the session again with it (a resume included).
     #[serde(rename = "session.native_started")]
     NativeSessionStarted {
         /// Engine that owns the native session: [`ENGINE`].
@@ -483,16 +344,10 @@ pub enum EventKind {
         /// Transcript path when the engine reports one.
         transcript_path: Option<String>,
         /// The engine's version, as its transcript names it (Claude Code's
-        /// `version` field); unset when not read yet, and in records from
-        /// before it was kept.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine_version: Option<String>,
     },
     /// The engine compacted the native session's context (Claude Code's
-    /// `compact_boundary` line): the session goes on, but what it held of
-    /// its earlier turns is now a summary. A coordinator that compacted is
-    /// re-grounded at its next idle prompt (crate spawn-cli's dispatcher),
-    /// the way a changed charter is typed in.
     #[serde(rename = "session.compacted")]
     SessionCompacted {
         /// What started it (`auto` or `manual`), when the line says.
@@ -512,30 +367,18 @@ pub enum EventKind {
     #[serde(rename = "message.received")]
     MessageReceived {},
     /// The Bridge typed a command's text with its marker
-    /// (`message_marker`): the command is a message whose
-    /// taking the transcript says. Written after the text is staged and
-    /// before its `typing` step, keyed `cmd_<id>:message`, and only by a
-    /// Bridge that types the marker: a command typed by an older Spawn has
-    /// none, and is never read as a message not taken.
     #[serde(rename = "message.typed")]
     MessageTyped {
         /// The command whose text carried the marker.
         command_id: CommandId,
     },
     /// A transcript's user line (a prompt, not a tool result) held the
-    /// marker of a command: the engine took that message. Keyed by the
-    /// line and the command, so a line read again records nothing; a line
-    /// written twice is two. Beside the line's `message.received`.
     #[serde(rename = "message.taken")]
     MessageTaken {
         /// The command the marker names.
         command_id: CommandId,
     },
-    /// The agent answered a message by its id (`spawn ack <id>
-    /// done|declined [<why>]` in its own pane, read by the loop from its
-    /// workspace), or a task's report answered the message that delivered
-    /// it. In the message's session, keyed `<id>:acted`: the first answer
-    /// stands, a later one records nothing.
+    /// The agent answered a message by its id (spawn ack <id>
     #[serde(rename = "message.acted")]
     MessageActed {
         /// The command whose message was answered.
@@ -553,17 +396,9 @@ pub enum EventKind {
         /// Engine tool call identifier.
         tool_use_id: String,
         /// The call's key input in a few words, for a person reading the
-        /// trace: a command's first line, a file path, a pattern
-        /// ([`crate::ingest::tool_summary`]). Credentials are redacted and it
-        /// is at most [`crate::ingest::TOOL_SUMMARY_CHARS`] characters. None
-        /// for a tool without one, and in every event recorded before it was.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
         /// The summary is the call's whole input, unredacted and uncut (a
-        /// one-line command, a Read's file and range, a Glob): two calls
-        /// with the same summary are the same call, and a reader may fold
-        /// them (`×N`). False when the summary leaves input out, and in
-        /// every event recorded before it was.
         #[serde(default, skip_serializing_if = "is_false")]
         summary_whole: bool,
     },
@@ -575,7 +410,6 @@ pub enum EventKind {
         /// Reported duration.
         duration_ms: Option<u64>,
         /// Bounded, redacted preview of the tool's output when collected by the
-        /// transcript reader ([`crate::ingest::MAX_OUTPUT_PREVIEW_CHARS`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_preview: Option<String>,
     },
@@ -596,13 +430,6 @@ pub enum EventKind {
         output_tokens: Option<u64>,
     },
     /// One model call's usage, read from an assistant line of the
-    /// execution's transcript (crate::ingest's `claude_usage`): the engine
-    /// writes one line per content block, each repeating the message's id,
-    /// model and usage, so the event is keyed by the message id and its four
-    /// counts. A repeat appends nothing, and a line with a larger usage is
-    /// one more event the cost step folds into the same message (its largest
-    /// usage, its earliest time). The cost step prices it (crate spawn-cli,
-    /// `cost`).
     #[serde(rename = "model.usage")]
     ModelUsage {
         /// The engine's `message.id`.
@@ -621,34 +448,18 @@ pub enum EventKind {
         cache_read_tokens: u64,
     },
     /// The turn ended with an engine or API failure.
-    ///
-    /// Claude Code fails a turn by writing an API error line to its
-    /// transcript and waiting at its prompt: nothing ends the execution,
-    /// so this record is what says a turn failed with a model cause. It
-    /// keeps the engine's own tags so a recovery can tell a model outage
-    /// from an expired login from an exhausted context without reading the
-    /// text (crate::ingest's `claude_line`).
     #[serde(rename = "turn.failed")]
     TurnFailed {
         /// The error text the engine showed, truncated (the line's
-        /// `message.content[].text`).
         error: String,
         /// The engine's `apiErrorStatus`: the HTTP status of the failed
-        /// request (529, 503, 429, 401, 400, ...).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<i64>,
         /// The engine's `error` tag: `overloaded`, `rate_limit`,
-        /// `server_error`, `authentication_failed`, `invalid_request`,
-        /// `unknown`, ...
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error_kind: Option<String>,
     },
     /// The agent started a background job ([`BackgroundJobKind`]), read from its
-    /// transcript: the job's id as the engine named it. When it started is
-    /// the record's time. A job is open only within its execution: the
-    /// execution's end (or the start of the next, a resume) closes it. An
-    /// Agent resumed under its id starts again: the job is open when its
-    /// latest start has no later end.
     #[serde(rename = "job.started")]
     JobStarted {
         /// The engine's task id (`b8w03og7k`, an Agent's `a5e451ae390ad7923`).
@@ -657,8 +468,6 @@ pub enum EventKind {
         kind: BackgroundJobKind,
     },
     /// A background job ended, read from the transcript: the engine's
-    /// notification of it, or the agent's `TaskStop` that succeeded. When it
-    /// ended is the record's time. It ends the job's latest start before it.
     #[serde(rename = "job.ended")]
     JobEnded {
         /// The engine's task id.
@@ -667,9 +476,6 @@ pub enum EventKind {
         how: JobEnd,
     },
     /// An execution started in a terminal against a workspace. The
-    /// terminal is [`crate::id::TerminalName::for_execution`] of the event's
-    /// execution, so it is not recorded; a record that still names it reads
-    /// as before.
     #[serde(rename = "execution.started")]
     ExecutionStarted {
         /// Engine of the execution: [`ENGINE`].
@@ -685,26 +491,13 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "ModelProfile::is_default")]
         model: ModelProfile,
         /// The length of the engine's transcript when the execution started
-        /// (a resumed session's file holds the earlier executions' lines):
-        /// the execution's lines are the ones after it. Left out for a
-        /// transcript that did not exist yet, and by records made before it
-        /// was kept (read from the start of the file).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transcript_from: Option<u64>,
         /// What the engine was launched with, no secret in it
-        /// ([`LaunchSummary`]). Left out when it says nothing, and by
-        /// records made before it was kept.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         launch: Option<LaunchSummary>,
     },
     /// The execution's terminal started, on this terminal server: the
-    /// server that ran the execution, by its identity
-    /// ([`crate::port::TerminalServer`]). Recorded after the start, since
-    /// the start may be what started the server. The recovery tells a host
-    /// restart by it: the execution's server is gone when none answers or
-    /// the one that answers is another (crate `spawn-cli`'s `recover`).
-    /// Left out by a host that cannot tell its server, and by executions
-    /// started before it was kept.
     #[serde(rename = "execution.terminal_started")]
     TerminalStarted {
         /// The terminal server.
@@ -718,46 +511,27 @@ pub enum EventKind {
         /// Process exit code when the OS reported one.
         exit_code: Option<i32>,
         /// The signal that killed the engine, when one did (`9` for a
-        /// SIGKILL): the runner writes it to the exit file beside the
-        /// status (`crate::bridge`, "the end's cause and the signal"). An
-        /// engine the OS killed has no exit code, so without this every
-        /// kill reads as a clean exit with no code.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signal: Option<i32>,
         /// What the Bridge saw when it ended an execution no runner of its
-        /// own ran any more: the terminal gone, or there and hosting no
-        /// runner ([`crate::port::Runner`]), and a stop or start that found
-        /// it so. Left out when there is nothing to tell (an exit, a stop of
-        /// a running engine), and by records made before it was kept.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<String>,
     },
     /// An ending execution's final checkpoint committed and its terminal is
-    /// gone; the unmount comes next. An end recovered after this record
-    /// does not checkpoint again (the workspace may be gone already): it
-    /// unmounts and records `execution.ended`.
     #[serde(rename = "execution.unmounting")]
     ExecutionUnmounting {},
     /// A step of a command's handling ([`CommandStep`]), keyed
-    /// `cmd_<id>:<step>`: written before the effect for an intent
-    /// (`typing`), after it for a completion.
     #[serde(rename = "command.step")]
     CommandStepped {
         /// The command.
         command_id: CommandId,
         /// The step.
         step: CommandStep,
-        /// For [`CommandStep::Mounted`] and [`CommandStep::MountReleased`]:
-        /// the workspace.
+        /// For [`CommandStep::Mounted`] and [`CommandStep::MountReleased`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<WorkspaceId>,
     },
     /// The end of an execution kept failing: its final checkpoint, or its
-    /// kill, which the runner outlived (`error` says which). The workspace
-    /// stays mounted with everything it holds, and the Bridge retries the
-    /// end at a slow interval until it gets through or a `discard` command
-    /// gives the work up. Written once per
-    /// execution; it asks for attention until `execution.ended`.
     #[serde(rename = "execution.end_stalled")]
     ExecutionEndStalled {
         /// How the execution was ending.
@@ -765,7 +539,6 @@ pub enum EventKind {
         /// Process exit code when the OS reported one.
         exit_code: Option<i32>,
         /// End attempts that failed so far (final checkpoints, or kills the
-        /// runner outlived).
         failures: u32,
         /// The last failure.
         error: String,
@@ -782,11 +555,6 @@ pub enum EventKind {
         files: Vec<String>,
     },
     /// A checkpoint found the agent's branch gone from its store while its
-    /// workspace was mounted, and made it again from the workspace
-    /// (objective 205): `artifact` is the branch's new head, `parent` what it
-    /// was made on (what was published of the branch, or the store's main;
-    /// null with neither). The checkpoint's own `artifact.committed` of the
-    /// same commit follows it.
     #[serde(rename = "artifact.branch_recreated")]
     ArtifactBranchRecreated {
         /// The made-again commit.
@@ -795,10 +563,6 @@ pub enum EventKind {
         parent: Option<CommitId>,
     },
     /// One transcript's pass to the transcript archive copied nothing
-    /// (objective 179), for a reason other than the one recorded last: the
-    /// error as the loop's warning says it (paths and errors, never a
-    /// value), at most [`ARCHIVE_REASON_MAX`] characters. Recorded by the
-    /// Bridge on a change only; objective 193's alert reads it.
     #[serde(rename = "archive.failed")]
     ArchiveFailed {
         /// The engine's native session id: which transcript.
@@ -807,8 +571,6 @@ pub enum EventKind {
         reason: String,
     },
     /// The first pass that copied a transcript after an `archive.failed` of
-    /// it (objective 179): `copied` is how far the transcript's offset
-    /// moved in that pass.
     #[serde(rename = "archive.resumed")]
     ArchiveResumed {
         /// The engine's native session id: which transcript.
@@ -817,17 +579,11 @@ pub enum EventKind {
         copied: u64,
     },
     /// Merging the source's `main` into an agent's branch conflicted: the
-    /// branch stayed as it was.
     #[serde(rename = "merge.conflicted")]
     MergeConflicted {
         /// Conflicting paths.
         files: Vec<String>,
         /// The agent's mounted workspace holds the merge with conflict
-        /// markers in `files`, `main` pending as the second parent of the
-        /// checkpoint that resolves them (a merge between turns: a `conflict`
-        /// verdict or a task's delivery). False: nothing changed (a start or
-        /// resume, which merges only cleanly, or a conflict markers cannot
-        /// show).
         marked: bool,
     },
     /// The SQL gateway accepted a command.
@@ -861,40 +617,24 @@ pub enum EventKind {
         observation: Observation,
     },
     /// One record of the control stream: a mission, task, resident or
-    /// landing fact. The record's `type` names it; the database folds the
-    /// records into the `mission_*` tables (docs/fleet-architecture.md
-    /// §10.1). It belongs to no agent, so nothing observes or bridges it.
     #[serde(rename = "control.recorded")]
     ControlRecorded {
         /// The record, `{"type": ..., ...}`.
         record: serde_json::Value,
     },
     /// One fact of a node (multi-host): its join, drain, undrain, removal,
-    /// or the loop's heartbeat, lost and back. `spawn_node_record` appends
-    /// it to `session_control` under this name, outside the control fold
-    /// (`spawn_control_refold` reads only `control.recorded`). It belongs
-    /// to no agent, so nothing observes or bridges it; every global reader
-    /// must still decode it, or one `spawn node add` stalls them all.
     #[serde(rename = "node.recorded")]
     NodeRecorded {
         /// The record, `{"type": "node.<fact>", "name": ..., ...}`.
         record: serde_json::Value,
     },
     /// One change to the grading catalog (docs/agent-grading.md): a
-    /// `preset.*` record of the control session, outside the control fold
-    /// (`spawn_control_refold` reads only `control.recorded`); the
-    /// database folds it into `grading_presets` (`spawn_grading_refold`).
-    /// Like a control record it belongs to no agent.
     #[serde(rename = "grading.recorded")]
     GradingRecorded {
         /// The record, `{"type": "preset.…", ...}`.
         record: serde_json::Value,
     },
     /// Global agent runtime event fused from PTY, native-session, and control sources
-    /// and persisted into the append-only event ledger (`Wave-AR AR-4C`).
-    /// Read-only multi-source fused agent observation ingested for audit/ledger
-    /// persistence (`Wave-AR AR-4C`). Written to an isolated deterministic terminal
-    /// ledger session (`session_term_<slug>_<hash16>`) and ignored by Observer.
     #[serde(rename = "agent.observed")]
     AgentObserved {
         /// Target Herdr terminal address (`t1` or `machine/t1`).
@@ -926,7 +666,6 @@ pub enum EventKind {
         metadata: serde_json::Value,
     },
     /// Lifecycle transition of a persistent global agent queue item (`Wave-AR AR-4C`).
-    /// Written to an isolated deterministic terminal ledger session and ignored by Observer.
     #[serde(rename = "agent.queue_updated")]
     AgentQueueUpdated {
         /// Target Herdr terminal address (`t1` or `machine/t1`).
@@ -952,6 +691,14 @@ pub enum EventKind {
         error: Option<String>,
     },
 }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes &bool"
+)]
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Serialize for EventKind {
@@ -987,95 +734,13 @@ impl<'de> Deserialize<'de> for EventKind {
     }
 }
 
-/// Every active dotted wire name emitted by [`EventKind::name`].
-pub const ACTIVE_EVENT_NAMES: &[&str] = &[
-    "session.native_started",
-    "session.compacted",
-    "session.linked",
-    "message.received",
-    "message.typed",
-    "message.taken",
-    "message.acted",
-    "tool.started",
-    "tool.completed",
-    "tool.failed",
-    "turn.stopped",
-    "model.usage",
-    "turn.failed",
-    "job.started",
-    "job.ended",
-    "execution.started",
-    "execution.terminal_started",
-    "execution.ended",
-    "execution.end_stalled",
-    "execution.unmounting",
-    "command.step",
-    "artifact.committed",
-    "artifact.branch_recreated",
-    "merge.conflicted",
-    "archive.failed",
-    "archive.resumed",
-    "command.accepted",
-    "command.finished",
-    "screen.observed",
-    "observation.recorded",
-    "control.recorded",
-    "node.recorded",
-    "grading.recorded",
-    "agent.observed",
-    "agent.queue_updated",
-];
-
 impl EventKind {
-    /// Compile-time exhaustive mapping from every [`EventKind`] variant to its
-    /// stable dotted wire name.
-    pub const fn wire_name(&self) -> &'static str {
-        match self {
-            Self::NativeSessionStarted { .. } => "session.native_started",
-            Self::SessionCompacted { .. } => "session.compacted",
-            Self::SessionLinked { .. } => "session.linked",
-            Self::MessageReceived {} => "message.received",
-            Self::MessageTyped { .. } => "message.typed",
-            Self::MessageTaken { .. } => "message.taken",
-            Self::MessageActed { .. } => "message.acted",
-            Self::ToolStarted { .. } => "tool.started",
-            Self::ToolCompleted { .. } => "tool.completed",
-            Self::ToolFailed { .. } => "tool.failed",
-            Self::TurnStopped { .. } => "turn.stopped",
-            Self::ModelUsage { .. } => "model.usage",
-            Self::TurnFailed { .. } => "turn.failed",
-            Self::JobStarted { .. } => "job.started",
-            Self::JobEnded { .. } => "job.ended",
-            Self::ExecutionStarted { .. } => "execution.started",
-            Self::TerminalStarted { .. } => "execution.terminal_started",
-            Self::ExecutionEnded { .. } => "execution.ended",
-            Self::ExecutionEndStalled { .. } => "execution.end_stalled",
-            Self::ExecutionUnmounting {} => "execution.unmounting",
-            Self::CommandStepped { .. } => "command.step",
-            Self::ArtifactCommitted { .. } => "artifact.committed",
-            Self::ArtifactBranchRecreated { .. } => "artifact.branch_recreated",
-            Self::MergeConflicted { .. } => "merge.conflicted",
-            Self::ArchiveFailed { .. } => "archive.failed",
-            Self::ArchiveResumed { .. } => "archive.resumed",
-            Self::CommandAccepted { .. } => "command.accepted",
-            Self::CommandFinished { .. } => "command.finished",
-            Self::ScreenObserved { .. } => "screen.observed",
-            Self::ObservationRecorded { .. } => "observation.recorded",
-            Self::ControlRecorded { .. } => "control.recorded",
-            Self::NodeRecorded { .. } => "node.recorded",
-            Self::GradingRecorded { .. } => "grading.recorded",
-            Self::AgentObserved { .. } => "agent.observed",
-            Self::AgentQueueUpdated { .. } => "agent.queue_updated",
-        }
-    }
-
     /// Stable dotted wire name.
     pub const fn name(&self) -> &'static str {
         self.wire_name()
     }
 
     /// Whether `name` is one of the active [`EventKind`] wire names in this build,
-    /// backed by [`EventKind`]'s serde deserializer when omitted from [`ACTIVE_EVENT_NAMES`].
     pub fn is_known_name(name: &str) -> bool {
         if ACTIVE_EVENT_NAMES.contains(&name) {
             return true;
@@ -1089,7 +754,6 @@ impl EventKind {
     }
 
     /// Whether this is a control-session record (a control-stream, node,
-    /// or grading record) rather than a fact about an agent's session.
     pub fn is_control(&self) -> bool {
         matches!(
             self,
@@ -1097,7 +761,6 @@ impl EventKind {
         )
     }
 
-    /// Checkpoint the Bridge must take after this event, if any.
     pub(crate) fn checkpoint_reason(&self) -> Option<CheckpointReason> {
         match self {
             Self::ToolCompleted { .. } | Self::ToolFailed { .. } => {

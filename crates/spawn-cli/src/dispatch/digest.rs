@@ -1,11 +1,10 @@
-//! The supervisor digest: pending escalations coalesced into one message,
-//! typed into the supervisor's pane while it is idle. What the supervisor
-//! was already told is read back from the tags delivered digests filed on
-//! their commands, never from their text: that quotes workers' reports.
+//! Supervisor digest, host/mission news builders, idle-drain reminders, and external-main sync.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 use spawn_core::command::CommandAction;
@@ -15,42 +14,108 @@ use spawn_postgres::PostgresStore;
 use super::{Escalation, Facts, Order, Why};
 use crate::supervise::{SUPERVISOR_AGENT, SUPERVISOR_SESSION};
 
-/// Lines per digest (each line one session and reason); the rest wait
-/// for the next one.
 const DIGEST_ITEMS: usize = 8;
-
-/// The words every digest opens with: a prompt in the supervisor's
-/// transcript that starts with them is a digest, not a person's answer.
 pub(crate) const OPENING: &str = "Spawn dispatcher:";
+const HOST_SESSION: &str = "host";
+const MISSIONS_SESSION: &str = "missions";
+const HOST_FAULT_QUOTED: usize = 3;
 
-/// Escalations the supervisor already received: the tags of the digests
-/// that reached its pane.
-pub(super) fn told(supervisor: Option<&Facts>) -> BTreeSet<String> {
-    supervisor
-        .map(|facts| facts.told.clone())
-        .unwrap_or_default()
+const SUPERVISOR_NOT_READY_TIER1_CAP_MS: i64 = 60_000;
+const SUPERVISOR_NOT_READY_TIER1_STREAK: usize = 6;
+const SUPERVISOR_NOT_READY_TIER1_DOUBLINGS: u32 = 5;
+const SUPERVISOR_NOT_READY_MAX_MS: i64 = 15 * 60_000;
+static LAST_NOT_READY_DIAG: Mutex<Option<(String, usize)>> = Mutex::new(None);
+
+pub(crate) const IDLE_REMINDER_ENV: &str = "SPAWN_IDLE_REMINDER_SECS";
+const IDLE_REMINDER_DEFAULT_SECS: i64 = 300;
+const IDLE_REMINDER_DEFAULT_MS: i64 = IDLE_REMINDER_DEFAULT_SECS * 1_000;
+const IDLE_REMINDER_MAX_BUCKET: u32 = 6;
+const IDLE_REMINDER_MAX_MS: i64 = 3_600_000;
+pub(crate) const IDLE_REMINDER_KEY_PREFIX: &str = "dispatch-idle-reminder-";
+
+pub(crate) const SOURCE_MAIN_SYNCED_KIND: &str = "source_main_synced";
+pub(crate) const SOURCE_MAIN_ADVANCED_KIND: &str = "source_main_advanced";
+pub(crate) const MAIN_NOTICE_KINDS: [&str; 2] =
+    [SOURCE_MAIN_SYNCED_KIND, SOURCE_MAIN_ADVANCED_KIND];
+const EXTERNAL_MAIN_SUBJECT_LIMIT: usize = 5;
+const EXTERNAL_MAIN_SUBJECT_CHARS: usize = 120;
+const EXTERNAL_MAIN_POLL_DEFAULT_SECS: i64 = 15;
+const EXTERNAL_MAIN_POLL_MAX_SECS: i64 = 3600;
+const EXTERNAL_MAIN_POLL_ENV: &str = "SPAWN_EXTERNAL_MAIN_POLL_SECS";
+
+pub(crate) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 11] = [
+    "source_main_red",
+    "host_fault_streak",
+    "task_stalled",
+    "task_revise_stalled",
+    "task_gate_wait_stalled",
+    "task_undelivered",
+    "task_parked",
+    "controller_behind",
+    "remote_agent_dead_letter",
+    "remote_agent_unreported",
+    "remote_queue_admission_blocked",
+];
+
+fn host_esc(id: String, why: Why, line: String, since_ms: Option<i64>) -> Escalation {
+    Escalation::new(HOST_SESSION, id, why, line, since_ms)
 }
 
-/// Whether the supervisor can take a digest now: live, nothing in flight,
-/// and idle on its latest fact. Idle is the turn stopped at its prompt
-/// (a fact the rules settle), whatever Jev made of it, or a judgement of
-/// WAITING or COMPLETED. A supervisor whose turn ended on a question for
-/// the human is judged BLOCKED but sits at its prompt all the same: if
-/// that verdict held digests back, one question would silence every
-/// escalation until a human answered it.
+fn mission_esc(id: String, why: Why, line: String, since_ms: Option<i64>) -> Escalation {
+    Escalation::new(MISSIONS_SESSION, id, why, line, since_ms)
+}
+
+pub(super) fn supervisor_order(key: String, text: String, tags: Vec<String>) -> Order {
+    Order {
+        agent_id: SUPERVISOR_AGENT.to_string(),
+        session_id: SUPERVISOR_SESSION.to_string(),
+        key,
+        action: CommandAction::Input { text, tags },
+        task: None,
+    }
+}
+
+fn mission_label(record: &Value) -> String {
+    record["mission"]
+        .as_i64()
+        .map_or_else(|| "its mission".to_string(), |id| format!("mission {id}"))
+}
+
+fn due_label(record: &Value) -> String {
+    record["due_ms"].as_i64().map_or_else(
+        || "after its backoff".to_string(),
+        |due| format!("at {}", crate::scorecard::time::format_rfc3339(due)),
+    )
+}
+
+fn arr(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+fn one_line(text: &str, limit: usize) -> String {
+    text.trim()
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .take(limit)
+        .collect()
+}
+
+pub(super) fn told(supervisor: Option<&Facts>) -> BTreeSet<String> {
+    supervisor.map(|f| f.told.clone()).unwrap_or_default()
+}
+
 pub(super) fn supervisor_idle(supervisor: &Facts) -> bool {
     supervisor.turn_stopped_idle()
         || (supervisor.live_and_free()
-            && supervisor.current_observation().is_some_and(|observation| {
-                matches!(
-                    observation.state,
-                    SemanticState::Waiting | SemanticState::Completed
-                )
+            && supervisor.current_observation().is_some_and(|o| {
+                matches!(o.state, SemanticState::Waiting | SemanticState::Completed)
             }))
 }
 
-/// What the supervisor is asked to do about an item: the digest's heading,
-/// and the attention view's (`GET /api/attention`).
 pub(crate) fn heading(why: Why) -> &'static str {
     match why {
         Why::Attention => "attention",
@@ -103,245 +168,174 @@ pub(crate) fn heading(why: Why) -> &'static str {
     }
 }
 
-/// Escalations about one session for one reason, told as one line: a
-/// worker's repeated news of one kind (a human's notes that could not be
-/// delivered, retried every few seconds) is one thing to act on, and as
-/// separate lines it would fill every digest and starve the rest.
 struct Line<'a> {
     first: &'a Escalation,
     latest: &'a Escalation,
     count: usize,
 }
 
-/// The pending escalations grouped by session and reason, in the order
-/// their first item is pending. Items about the host (session `host`: a
-/// disk place, a mission's gate room, a task's host faults), expired holds
-/// (each another hold, with its own waiting tasks) and an objective's
-/// close (each its own objective, task and base) are each about something
-/// else, and keep a line each.
 fn lines(pending: &[Escalation]) -> Vec<(Line<'_>, Vec<String>)> {
-    let mut lines: Vec<(Line<'_>, Vec<String>)> = Vec::new();
+    let mut out: Vec<(Line<'_>, Vec<String>)> = Vec::new();
     for item in pending {
-        match lines.iter_mut().find(|(line, _)| {
-            item.session_id != HOST_SESSION
-                && item.why != Why::HoldExpired
-                && item.why != Why::ObjectiveYielded
-                && item.why != Why::ObjectiveSolved
-                && item.why != Why::ObjectiveOrder
-                && item.why != Why::ModelFinal
-                && item.why != Why::MainAdvanced
-                // Each follow-up is its own ledger row with its own note and
-                // its own once-only tag; coalescing two for one session into a
-                // `(N of them, the latest)` line would drop the other note.
-                && item.why != Why::FollowUp
-                && line.first.session_id == item.session_id
-                && line.first.why == item.why
-        }) {
-            Some((line, tags)) => {
-                line.latest = item;
-                line.count += 1;
-                tags.push(item.tag());
-            }
-            None => lines.push((
+        let coalescable = item.session_id != HOST_SESSION
+            && !matches!(
+                item.why,
+                Why::HoldExpired
+                    | Why::ObjectiveYielded
+                    | Why::ObjectiveSolved
+                    | Why::ObjectiveOrder
+                    | Why::ModelFinal
+                    | Why::MainAdvanced
+                    | Why::FollowUp
+            );
+        if coalescable
+            && let Some((line, tags)) = out
+                .iter_mut()
+                .find(|(l, _)| l.first.session_id == item.session_id && l.first.why == item.why)
+        {
+            line.latest = item;
+            line.count += 1;
+            tags.push(item.tag());
+        } else {
+            out.push((
                 Line {
                     first: item,
                     latest: item,
                     count: 1,
                 },
                 vec![item.tag()],
-            )),
+            ));
         }
     }
-    lines
+    out
 }
 
-/// The session of escalations about the host rather than an agent.
-const HOST_SESSION: &str = "host";
-
-/// Crash lines and failures an escalation quotes at most.
-const HOST_FAULT_QUOTED: usize = 3;
-
-/// The supervisor's item for a task the load-sensitive bound parked
-/// ([`host_fault_escalations`], integrate.rs `Judge::load_sensitive`): its
-/// own item, naming the scenarios and each one's root-fix owner, and how it
-/// is released.
 fn parked_escalation(record: &Value, id: i64, task: i64, mission: &str) -> Escalation {
-    let pushed = record["pushed"].as_str().unwrap_or("?");
-    let owners = record["owners"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|entry| {
-            let scenario = entry["scenario"].as_str().unwrap_or("a scenario");
-            match entry["owner"].as_str() {
+    let pushed = short_sha(record["pushed"].as_str().unwrap_or("?"));
+    let owners = arr(&record["owners"])
+        .iter()
+        .map(|e| {
+            let scenario = e["scenario"].as_str().unwrap_or("a scenario");
+            match e["owner"].as_str() {
                 Some(owner) => format!("{scenario} (root fix: {owner})"),
                 None => format!("{scenario} (no root-fix owner named in scenario-owners)"),
             }
         })
         .collect::<Vec<_>>()
         .join(", ");
-    Escalation {
-        session_id: "host".to_string(),
-        id: format!("gate-host-fault-{id}"),
-        why: Why::GateHostFault,
-        line: format!(
-            "task #{task} of {mission} is parked: its pushed commit {} was load-sensitive twice: \
-             {owners}. It is not judged again until a new commit is pushed or a person releases \
-             it (spawn task release --id {task} --reason <why>); the mission's other tasks go on.",
-            pushed.get(..12).unwrap_or(pushed)
+    host_esc(
+        format!("gate-host-fault-{id}"),
+        Why::GateHostFault,
+        format!(
+            "task #{task} of {mission} is parked: its pushed commit {pushed} was load-sensitive \
+             twice: {owners}. It is not judged again until a new commit is pushed or a person \
+             releases it (spawn task release --id {task} --reason <why>); the mission's other \
+             tasks go on."
         ),
-        since_ms: record["at_ms"].as_i64(),
-    }
-}
-
-/// The evidence of a first `load_sensitive` host fault: the scenarios the
-/// gate found load-sensitive (the record's `sensitive`) on the task's pushed
-/// commit.
-fn load_sensitive_evidence(record: &Value) -> String {
-    format!(
-        "the gate found {} load-sensitive on the task's pushed commit {} (failed at load, passed \
-         alone as the base does); a second time on the same pushed commit parks it",
-        record["sensitive"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(", "),
-        record["pushed"].as_str().unwrap_or("?")
+        record["at_ms"].as_i64(),
     )
 }
 
-/// The digest items for `records`, the integrator's `host_fault` gate
-/// records that carry `escalate` (the mission's second host fault in a row)
-/// and that no delivered digest told yet
-/// (`PostgresStore::gate_host_fault_escalations`). Each names the task, the
-/// mission, the count, the host's evidence (the crash lines from the test
-/// database's log, or the first failure's test and message) and when the
-/// task is judged again (the record's `due_ms`). No time window: a record
-/// stays an item until a digest carrying its tag
-/// (`host gate-host-fault-<event id>`) reaches the supervisor, so it is told
-/// once. A record of the load-sensitive bound is its own item
-/// ([`parked_escalation`], [`load_sensitive_evidence`]).
-#[allow(clippy::too_many_lines)]
+fn host_fault_evidence(record: &Value) -> String {
+    let quoted = |values: &Value, f: &dyn Fn(&Value) -> Option<String>| {
+        arr(values)
+            .iter()
+            .filter_map(f)
+            .take(HOST_FAULT_QUOTED)
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let crash = quoted(&record["crash"], &|l| l.as_str().map(|s| one_line(s, 300)));
+    let fact = &record["fact"];
+    let ev = &record["evidence"];
+    let raw = if ev == "load_sensitive" {
+        format!(
+            "the gate found {} load-sensitive on the task's pushed commit {} (failed at load, \
+             passed alone as the base does); a second time on the same pushed commit parks it",
+            arr(&record["sensitive"])
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            record["pushed"].as_str().unwrap_or("?")
+        )
+    } else if ev == "cannot_judge" {
+        let scenario = record["scenario"].as_str().unwrap_or("its scenario");
+        match record["cause"].as_str() {
+            Some(cause) => format!(
+                "this host cannot judge the objective here ({scenario} says: {})",
+                one_line(cause, 300)
+            ),
+            None => format!(
+                "this host cannot judge the objective here ({scenario}; the gate's log gives no cause)"
+            ),
+        }
+    } else if let Some(said) = never_started(ev, fact) {
+        said
+    } else if ev == "gate" {
+        let scenario = fact["scenario"].as_str().unwrap_or("a scenario");
+        let runs = one_line(fact["runs"].as_str().unwrap_or_default(), 200);
+        if fact["on"] == "base" {
+            format!(
+                "the gate found {scenario} exiting {runs} on the base before any candidate code \
+                 ran (a harness error, or runs that disagree)"
+            )
+        } else {
+            format!("the gate found {scenario} failing on the candidate and on the base ({runs})")
+        }
+    } else if crash.is_empty() {
+        format!(
+            "every check-tests.sh failure ({}) was a connection error to the test database, first {}",
+            arr(&record["failures"]).len(),
+            quoted(&record["failures"], &|f| Some(format!(
+                "{}: {}",
+                f["test"].as_str()?,
+                one_line(f["message"].as_str().unwrap_or_default(), 300)
+            )))
+        )
+    } else {
+        format!("the test database's log shows a crash during the gate: {crash}")
+    };
+    match record["head_base"].as_str() {
+        Some(hb) => format!(
+            "judging the work alone against the base it was built on ({}), after main rejected \
+             the merge, {raw}",
+            short_sha(hb)
+        ),
+        None => raw,
+    }
+}
+
 pub(crate) fn host_fault_escalations(records: &[Value]) -> Vec<Escalation> {
     records
         .iter()
         .filter_map(|record| {
-            let id = record["event_id"].as_i64()?;
-            let task = record["id"].as_i64()?;
-            // Only a record that carries the escalation is one: a base that
-            // disagreed with itself never does (objective 033).
+            let (id, task) = (record["event_id"].as_i64()?, record["id"].as_i64()?);
             if record["escalate"].as_bool() != Some(true) {
                 return None;
             }
-            let mission = record["mission"]
-                .as_i64()
-                .map_or_else(|| "its mission".to_string(), |id| format!("mission {id}"));
+            let mission = mission_label(record);
             if record["evidence"] == "load_sensitive_parked" {
                 return Some(parked_escalation(record, id, task, &mission));
             }
             let faults = record["host_faults"].as_u64().unwrap_or(2);
-            let quoted = |values: &Value, line: &dyn Fn(&Value) -> Option<String>| {
-                values
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(line)
-                    .take(HOST_FAULT_QUOTED)
-                    .collect::<Vec<String>>()
-                    .join(" / ")
-            };
-            let crash = quoted(&record["crash"], &|line| {
-                line.as_str().map(|line| one_line(line, 300))
-            });
-            let fact = &record["fact"];
-            let evidence = if record["evidence"] == "load_sensitive" {
-                load_sensitive_evidence(record)
-            } else if record["evidence"] == "cannot_judge" {
-                // The host cannot judge the objective at all: the scenario's
-                // own cause, as the record quotes it from the gate's log
-                // (integrate.rs `cannot_judge_cause`), or none — never one
-                // scenario's cause for another (029's systemd user manager
-                // was said of 073, which needed a PostgreSQL server).
-                let scenario = record["scenario"].as_str().unwrap_or("its scenario");
-                match record["cause"].as_str() {
-                    Some(cause) => format!(
-                        "this host cannot judge the objective here ({scenario} says: {})",
-                        one_line(cause, 300)
-                    ),
-                    None => format!(
-                        "this host cannot judge the objective here ({scenario}; the gate's log \
-                         gives no cause)"
-                    ),
-                }
-            } else if let Some(said) = never_started(&record["evidence"], fact) {
-                said
-            } else if record["evidence"] == "gate" {
-                let scenario = fact["scenario"].as_str().unwrap_or("a scenario");
-                let runs = one_line(fact["runs"].as_str().unwrap_or_default(), 200);
-                if fact["on"] == "base" {
-                    format!(
-                        "the gate found {scenario} exiting {runs} on the base before any \
-                         candidate code ran (a harness error, or runs that disagree)"
-                    )
-                } else {
-                    format!(
-                        "the gate found {scenario} failing on the candidate and on the base \
-                         ({runs})"
-                    )
-                }
-            } else if crash.is_empty() {
-                let failures = record["failures"].as_array().map_or(0, Vec::len);
-                format!(
-                    "every check-tests.sh failure ({failures}) was a connection error to the \
-                     test database, first {}",
-                    quoted(&record["failures"], &|failure| {
-                        Some(format!(
-                            "{}: {}",
-                            failure["test"].as_str()?,
-                            one_line(failure["message"].as_str().unwrap_or_default(), 300)
-                        ))
-                    })
-                )
-            } else {
-                format!("the test database's log shows a crash during the gate: {crash}")
-            };
-            // The head's run alone on the base it was built on (integrate.rs
-            // `on_the_head`): its fault is that base's and the work's, never
-            // the merge's on main, and the item says so.
-            let evidence = match record["head_base"].as_str() {
-                Some(head_base) => format!(
-                    "judging the work alone against the base it was built on ({}), after main \
-                     rejected the merge, {evidence}",
-                    head_base.get(..12).unwrap_or(head_base)
-                ),
-                None => evidence,
-            };
-            let due = record["due_ms"].as_i64().map_or_else(
-                || "after its backoff".to_string(),
-                |due| format!("at {}", crate::scorecard::time::format_rfc3339(due)),
-            );
+            let evidence = host_fault_evidence(record);
+            let due = due_label(record);
             let check = host_fault_check(&record["evidence"]);
-            Some(Escalation {
-                session_id: "host".to_string(),
-                id: format!("gate-host-fault-{id}"),
-                why: Why::GateHostFault,
-                line: format!(
-                    "task #{task} of {mission}: {faults} gate failures in a row were the \
-                     host's, not the work's: {evidence}. It is judged again {due}; nothing is \
-                     counted and nothing halts. {check}"
+            Some(host_esc(
+                format!("gate-host-fault-{id}"),
+                Why::GateHostFault,
+                format!(
+                    "task #{task} of {mission}: {faults} gate failures in a row were the host's, \
+                     not the work's: {evidence}. It is judged again {due}; nothing is counted and \
+                     nothing halts. {check}"
                 ),
-                since_ms: record["at_ms"].as_i64(),
-            })
+                record["at_ms"].as_i64(),
+            ))
         })
         .collect()
 }
 
-/// What a gate host fault that never started something says: its sandbox
-/// (`sandbox_never_started`) or the gate's own test server
-/// (`test_server_never_started`), or a gate abandoned by its runner
-/// (`abandoned`), with the gate's reason; `None` for another evidence.
 fn never_started(evidence: &Value, fact: &Value) -> Option<String> {
     let said = one_line(fact["reason"].as_str().unwrap_or_default(), 300);
     if evidence == crate::gate::SANDBOX_NEVER_STARTED {
@@ -358,15 +352,10 @@ fn never_started(evidence: &Value, fact: &Value) -> Option<String> {
     }
 }
 
-/// What a gate host fault's item asks the supervisor to do, by its
-/// evidence.
 fn host_fault_check(evidence: &Value) -> &'static str {
     if evidence == "cannot_judge" {
-        // What to do follows from the scenario's own cause (quoted in the
-        // item), not from 029's: give the gate what the scenario says it
-        // lacks, or judge it outside the gate.
-        "Give the gate what the scenario says it lacks (its environment, a server, a service), \
-         or have the owner judge the objective outside the gate."
+        "Give the gate what the scenario says it lacks (its environment, a server, a service), or \
+         have the owner judge the objective outside the gate."
     } else if evidence == crate::gate::SANDBOX_NEVER_STARTED {
         "Check that bubblewrap starts on this host (user namespaces, the paths it binds and \
          masks) or tell the owner."
@@ -377,68 +366,44 @@ fn host_fault_check(evidence: &Value) -> &'static str {
         "Check why the gate's unit ended (journalctl --user -u spawn-gate-*: a reboot, the OOM \
          killer, a stop from outside) or tell the owner."
     } else if evidence == "gate" {
-        "Check the host's load and that scenario's harness (its log in the gate output), or \
-         tell the owner."
+        "Check the host's load and that scenario's harness (its log in the gate output), or tell \
+         the owner."
     } else {
         "Check the test database's host (its memory, /dev/shm, its log) or tell the owner."
     }
 }
 
-/// The digest items for `records`, the integrator's `host_fault` gate
-/// records whose base disagreed with itself and that carry `alert` (the
-/// mission's third such base in a row, objective 033), and that no delivered
-/// digest told yet (`PostgresStore::gate_base_disagrees_alerts`). Each names
-/// the task, the mission, the count in a row, the scenario, its exits, the
-/// gate's setup time when it printed one, and when the task is judged again
-/// (the record's `due_ms`). No time window: a record stays an item until a
-/// digest carrying its tag (`host gate-base-disagrees-<event id>`) reaches
-/// the supervisor, so it is told once. Before objective 030 exists this item
-/// is how the alert reaches a person; 030 raises its `gate_base_disagrees`
-/// notice from the same record.
 pub(crate) fn base_disagrees_alerts(records: &[Value]) -> Vec<Escalation> {
     records
         .iter()
         .filter_map(|record| {
-            let id = record["event_id"].as_i64()?;
-            let task = record["id"].as_i64()?;
-            // Only the record that makes the run three carries the alert;
-            // the other ones of the run are no news.
+            let (id, task) = (record["event_id"].as_i64()?, record["id"].as_i64()?);
             if record["alert"].as_bool() != Some(true) {
                 return None;
             }
-            let mission = record["mission"]
-                .as_i64()
-                .map_or_else(|| "its mission".to_string(), |id| format!("mission {id}"));
+            let mission = mission_label(record);
             let count = record["base_disagrees"].as_u64().unwrap_or(3);
             let scenario = record["scenario"].as_str().unwrap_or("a scenario");
             let setup = record["setup_s"]
                 .as_u64()
-                .map_or_else(String::new, |secs| format!(", setup {secs} s"));
-            let due = record["due_ms"].as_i64().map_or_else(
-                || "after its backoff".to_string(),
-                |due| format!("at {}", crate::scorecard::time::format_rfc3339(due)),
-            );
-            Some(Escalation {
-                session_id: HOST_SESSION.to_string(),
-                id: format!("gate-base-disagrees-{id}"),
-                why: Why::GateBaseDisagrees,
-                line: format!(
+                .map_or_else(String::new, |s| format!(", setup {s} s"));
+            let due = due_label(record);
+            Some(host_esc(
+                format!("gate-base-disagrees-{id}"),
+                Why::GateBaseDisagrees,
+                format!(
                     "task #{task} of {mission}: the base disagreed with itself {count} in a row \
                      at the gate ({scenario} exited 1, then 0 on the base{setup}): no candidate \
                      code had run, so it is the host's (too loaded or too flaky to judge), not \
                      the work's. It is judged again {due}; nothing is counted and nothing halts. \
                      Check the host's load or tell the owner."
                 ),
-                since_ms: record["at_ms"].as_i64(),
-            })
+                record["at_ms"].as_i64(),
+            ))
         })
         .collect()
 }
 
-/// The supervisor's news of a mission's source away from this host and
-/// back (P12): one item per `source_away` alert record not told yet
-/// (the store's `source_away_news`), tagged `host source-away-<event_id>` or
-/// `host source-back-<event_id>`.
 pub(crate) fn source_away_news(records: &[Value]) -> Vec<Escalation> {
     records
         .iter()
@@ -446,31 +411,26 @@ pub(crate) fn source_away_news(records: &[Value]) -> Vec<Escalation> {
             let id = record["event_id"].as_i64()?;
             let subject = record["subject"].as_str().unwrap_or("a mission");
             let source = record["evidence"]["source"].as_str().unwrap_or("its source");
+            let at = record["at_ms"].as_i64();
             match record["type"].as_str()? {
-                "alert.fired" => Some(Escalation {
-                    session_id: HOST_SESSION.to_string(),
-                    id: format!("source-away-{id}"),
-                    why: Why::SourceAway,
-                    line: format!(
-                        "{subject}'s source {source} is not a directory on this host, or not \
-                         one git can read: its agents' branches are not published to it until \
-                         it is back. Check the mount or the path; Spawn retries on its own."
+                "alert.fired" => Some(host_esc(
+                    format!("source-away-{id}"),
+                    Why::SourceAway,
+                    format!(
+                        "{subject}'s source {source} is not a directory on this host, or not one \
+                         git can read: its agents' branches are not published to it until it is \
+                         back. Check the mount or the path; Spawn retries on its own."
                     ),
-                    since_ms: record["at_ms"].as_i64(),
-                }),
+                    at,
+                )),
                 "alert.cleared" => {
                     let gone = record["evidence"]["reason"].as_str() == Some("no longer watched");
-                    Some(Escalation {
-                        session_id: HOST_SESSION.to_string(),
-                        id: format!("source-back-{id}"),
-                        why: Why::SourceBack,
-                        line: if gone {
-                            format!("{subject} no longer has {source} as an open source: its away alert is closed.")
-                        } else {
-                            format!("{subject}'s source {source} is back on this host: its branches are published again.")
-                        },
-                        since_ms: record["at_ms"].as_i64(),
-                    })
+                    let line = if gone {
+                        format!("{subject} no longer has {source} as an open source: its away alert is closed.")
+                    } else {
+                        format!("{subject}'s source {source} is back on this host: its branches are published again.")
+                    };
+                    Some(host_esc(format!("source-back-{id}"), Why::SourceBack, line, at))
                 }
                 _ => None,
             }
@@ -478,66 +438,53 @@ pub(crate) fn source_away_news(records: &[Value]) -> Vec<Escalation> {
         .collect()
 }
 
-/// The digest items for `records`, the red mains that started and ended
-/// that no delivered digest told yet (`PostgresStore::main_red_news`): a
-/// `source.main_red` with `alert` (the first of its red) is item
-/// `main-red-<event id>` of session `host`, naming the source, its main, the
-/// check, up to [`HOST_FAULT_QUOTED`] of the failing tests and what holds; a
-/// `source.main_green` is `main-green-<event id>`, naming how long it was red.
-/// Each is told once.
 pub(crate) fn main_red_news(records: &[Value]) -> Vec<Escalation> {
     records
         .iter()
         .filter_map(|record| {
             let id = record["event_id"].as_i64()?;
             let source = record["source"].as_str()?;
-            let main = record["main"].as_str().unwrap_or("its main");
-            let main = main.get(..12).unwrap_or(main);
+            let main = short_sha(record["main"].as_str().unwrap_or("its main"));
             let scenario = record["scenario"].as_str().unwrap_or("a check");
+            let at = record["at_ms"].as_i64();
             if record["type"] == "source.main_green" {
-                let red_for = match (record["at_ms"].as_i64(), record["since_ms"].as_i64()) {
-                    (Some(at), Some(since)) if at >= since => {
-                        format!(" after {} min", (at - since) / 60_000)
-                    }
+                let red_for = match (at, record["since_ms"].as_i64()) {
+                    (Some(a), Some(s)) if a >= s => format!(" after {} min", (a - s) / 60_000),
                     _ => String::new(),
                 };
-                return Some(Escalation {
-                    session_id: HOST_SESSION.to_string(),
-                    id: format!("main-green-{id}"),
-                    why: Why::MainGreen,
-                    line: format!(
+                return Some(host_esc(
+                    format!("main-green-{id}"),
+                    Why::MainGreen,
+                    format!(
                         "main of {source} passes {scenario} again at {main}{red_for}: it is \
                          green, and its gates run as usual."
                     ),
-                    since_ms: record["at_ms"].as_i64(),
-                });
+                    at,
+                ));
             }
             if record["type"] != "source.main_red" || record["alert"].as_bool() != Some(true) {
                 return None;
             }
-            let failures = record["failures"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|failure| {
-                    let test = failure["test"].as_str()?;
-                    let message = failure["message"].as_str().unwrap_or_default();
-                    Some(one_line(&format!("{test}: {message}"), 200))
+            let failures = arr(&record["failures"])
+                .iter()
+                .filter_map(|f| {
+                    let test = f["test"].as_str()?;
+                    let msg = f["message"].as_str().unwrap_or_default();
+                    Some(one_line(&format!("{test}: {msg}"), 200))
                 })
                 .take(HOST_FAULT_QUOTED)
-                .collect::<Vec<String>>()
+                .collect::<Vec<_>>()
                 .join(" / ");
             let task = record["task"]
                 .as_i64()
-                .map_or_else(String::new, |task| format!(" (task #{task}'s gate)"));
-            Some(Escalation {
-                session_id: HOST_SESSION.to_string(),
-                id: format!("main-red-{id}"),
-                why: Why::MainRed,
-                line: format!(
-                    "main of {source} ({main}) is red on {scenario}: it failed twice on the \
-                     base with the same failing tests{task}: {failures}. The red no longer blocks \
-                     the fix (issue #373): a probe gate judges each candidate on this matching red \
+                .map_or_else(String::new, |t| format!(" (task #{t}'s gate)"));
+            Some(host_esc(
+                format!("main-red-{id}"),
+                Why::MainRed,
+                format!(
+                    "main of {source} ({main}) is red on {scenario}: it failed twice on the base \
+                     with the same failing tests{task}: {failures}. The red no longer blocks the \
+                     fix (issue #373): a probe gate judges each candidate on this matching red \
                      main under red-unsolved diff semantics - only the red's own failures are \
                      excused, and a test the candidate newly fails is a regression; a candidate \
                      SHA the red's ledger has not probed is judged immediately instead of waiting \
@@ -552,99 +499,70 @@ pub(crate) fn main_red_news(records: &[Value]) -> Vec<Escalation> {
                      \"For the owner:\" line instead of spinning. Nothing is counted and nothing \
                      halts."
                 ),
-                since_ms: record["at_ms"].as_i64(),
-            })
+                at,
+            ))
         })
         .collect()
 }
 
-/// The digest items for `records`, the integrator's yields (`task.cancelled`
-/// naming `yielded`) that no delivered digest told yet
-/// (`PostgresStore::objective_yields`). Each is an item of session
-/// `missions`, id `objective-yielded-<event id>`: the task, its mission and
-/// objective, and the record's one-line reason, told once.
 pub(crate) fn objective_yields(records: &[Value]) -> Vec<Escalation> {
     records
         .iter()
         .filter_map(|record| {
-            let id = record["event_id"].as_i64()?;
-            let task = record["id"].as_i64()?;
-            let mission = record["mission"]
-                .as_i64()
-                .map_or_else(|| "its mission".to_string(), |id| format!("mission {id}"));
+            let (id, task) = (record["event_id"].as_i64()?, record["id"].as_i64()?);
+            let mission = mission_label(record);
             let reason = record["reason"].as_str().map_or_else(
                 || format!("task #{task} yielded its slot"),
-                |reason| one_line(reason, 400),
+                |r| one_line(r, 400),
             );
-            Some(Escalation {
-                session_id: MISSIONS_SESSION.to_string(),
-                id: format!("objective-yielded-{id}"),
-                why: Why::ObjectiveYielded,
-                line: format!(
+            Some(mission_esc(
+                format!("objective-yielded-{id}"),
+                Why::ObjectiveYielded,
+                format!(
                     "{mission}: {reason}. It is tried again after the other open objectives; \
                      nothing halts. Split the objective, sharpen its brief, or raise its budget \
                      if it keeps failing."
                 ),
-                since_ms: record["at_ms"].as_i64(),
-            })
+                record["at_ms"].as_i64(),
+            ))
         })
         .collect()
 }
 
-/// The digest items for `records`, the integrator's objectives closed solved
-/// on the base (`objective.solved`) that no delivered digest told yet
-/// (`PostgresStore::objective_solved_news`). Each is an item of session
-/// `missions`, id `objective-solved-<event id>`: the mission, the objective,
-/// the task it ended, and the record's own scenario and base — a reader
-/// knows an objective closed without opening the record, and that it ended
-/// solved rather than rejected.
 pub(crate) fn objective_solved(records: &[Value]) -> Vec<Escalation> {
     records
         .iter()
         .filter_map(|record| {
             let id = record["event_id"].as_i64()?;
-            // The record's `id` is the mission it closes.
             let mission = record["mission"]
                 .as_i64()
                 .or_else(|| record["id"].as_i64())
                 .unwrap_or_default();
             let objective = record["objective"].as_i64()?;
             let task = record["task"].as_i64()?;
-            let scenario = record["scenario"].as_str().map_or_else(
-                || "its scenario".to_string(),
-                |path| {
-                    path.rsplit('/')
-                        .next()
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or(path)
-                        .to_string()
-                },
-            );
-            let base = record["base"].as_str().unwrap_or_default();
-            let base: String = base.chars().take(7).collect();
-            Some(Escalation {
-                session_id: MISSIONS_SESSION.to_string(),
-                id: format!("objective-solved-{id}"),
-                why: Why::ObjectiveSolved,
-                line: format!(
+            let scenario = record["scenario"].as_str().map_or("its scenario", |p| {
+                p.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(p)
+            });
+            let base: String = record["base"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(7)
+                .collect();
+            Some(mission_esc(
+                format!("objective-solved-{id}"),
+                Why::ObjectiveSolved,
+                format!(
                     "mission #{mission} objective {objective}: task #{task} ended solved, not \
                      rejected — {scenario} passes on the base at {base}, so the objective is \
                      closed and no task for it is assigned again."
                 ),
-                since_ms: record["at_ms"].as_i64(),
-            })
+                record["at_ms"].as_i64(),
+            ))
         })
         .collect()
 }
 
-/// The digest items for `records` (`PostgresStore::over_budget_escalations`):
-/// a task that continued an overrun task of its objective went over the
-/// budget too, so no third task is issued for it and the objective waits
-/// for the mission to be configured again. The item names both tasks, the
-/// objective, the branch and the work it holds (`git diff --stat main`),
-/// the budget and the tool calls, and what can be done. Told once: the
-/// record carries no window, a digest that reached the supervisor with the
-/// tag `host over-budget-<event id>` means it was told.
 pub(crate) fn over_budget_escalations(records: &[Value]) -> Vec<Escalation> {
     records
         .iter()
@@ -652,38 +570,34 @@ pub(crate) fn over_budget_escalations(records: &[Value]) -> Vec<Escalation> {
             let id = record["event_id"].as_i64()?;
             let task = record["id"].as_i64()?;
             let continues = record["continues"].as_i64()?;
-            let mission = record["mission"]
-                .as_i64()
-                .map_or_else(|| "its mission".to_string(), |id| format!("mission {id}"));
-            let objective = record["objective"].as_u64().map_or_else(
-                || "an objective".to_string(),
-                |id| format!("objective {id}"),
-            );
+            let mission = mission_label(record);
+            let objective = record["objective"]
+                .as_u64()
+                .map_or_else(|| "an objective".to_string(), |i| format!("objective {i}"));
             let branch = record["branch"].as_str().unwrap_or("its branch");
             let commit = record["commit"]
                 .as_str()
-                .map_or_else(|| "none (its push failed)".to_string(), str::to_string);
+                .unwrap_or("none (its push failed)");
             let diff = record["diff"]
                 .as_str()
                 .map(str::trim)
-                .filter(|diff| !diff.is_empty())
+                .filter(|d| !d.is_empty())
                 .map_or_else(
                     || ":the work it holds: none recorded".to_string(),
-                    |diff| format!(":\n{diff}"),
+                    |d| format!(":\n{d}"),
                 );
-            let budget = record["budget"].to_string();
+            let budget = &record["budget"];
             let calls = record["tool_calls"]
                 .as_i64()
-                .map_or_else(|| "its".to_string(), |calls| calls.to_string());
+                .map_or_else(|| "its".to_string(), |c| c.to_string());
             let reason = record["reason"].as_str().map_or_else(
                 || format!("task #{task} went over its budget too"),
-                |reason| one_line(reason, 300),
+                |r| one_line(r, 300),
             );
-            Some(Escalation {
-                session_id: "host".to_string(),
-                id: format!("over-budget-{id}"),
-                why: Why::OverBudget,
-                line: format!(
+            Some(host_esc(
+                format!("over-budget-{id}"),
+                Why::OverBudget,
+                format!(
                     "{mission}: task #{task} (a continuation of task #{continues}) went over \
                      {objective}'s budget too: {reason}; it made {calls} tool calls, the budget \
                      {budget}. Its branch {branch} at {commit}{diff}. Split the objective, raise \
@@ -691,74 +605,60 @@ pub(crate) fn over_budget_escalations(records: &[Value]) -> Vec<Escalation> {
                      issued for it until the mission is configured again, and its other \
                      objectives go on."
                 ),
-                since_ms: record["at_ms"].as_i64(),
-            })
+                record["at_ms"].as_i64(),
+            ))
         })
         .collect()
 }
 
-/// The digest items for `missions` (`PostgresStore::objective_backlogs`):
-/// one per open objective mission whose backlog names an order that cannot
-/// be met ([`crate::objectives::order_problems`]), of session `missions`,
-/// id `objective-order-<mission>-<digest of the problems>`, so it is told
-/// once for each content and holds until the backlog is fixed. A backlog
-/// that cannot be read is the integrator's to report: no item.
 pub(crate) fn objective_order(missions: &[Value]) -> Vec<Escalation> {
     missions
         .iter()
         .filter_map(|row| {
             let mission = row["mission"].as_i64()?;
-            let problems = backlog_problems(std::path::Path::new(row["backlog"].as_str()?))?;
+            let problems = backlog_problems(Path::new(row["backlog"].as_str()?))?;
             if problems.is_empty() {
                 return None;
             }
             let digest = crate::sources::fnv(&problems.join("\n"));
-            Some(Escalation {
-                session_id: MISSIONS_SESSION.to_string(),
-                id: format!("objective-order-{mission}-{digest:016x}"),
-                why: Why::ObjectiveOrder,
-                line: format!(
+            Some(mission_esc(
+                format!("objective-order-{mission}-{digest:016x}"),
+                Why::ObjectiveOrder,
+                format!(
                     "mission {mission}'s backlog names an order no task can meet: {}. Fix \
                      `after` in the backlog.",
                     problems.join("; ")
                 ),
-                since_ms: None,
-            })
+                None,
+            ))
         })
         .collect()
 }
 
-/// What a backlog directory's files are now: each JSON file's name, size
-/// and modification time, by name.
-type Fingerprint = Vec<(std::ffi::OsString, u64, u128)>;
+type Fingerprint = Vec<(OsString, u64, u128)>;
 
-fn fingerprint(directory: &std::path::Path) -> Option<Fingerprint> {
+fn fingerprint(directory: &Path) -> Option<Fingerprint> {
     let mut files: Fingerprint = std::fs::read_dir(directory)
         .ok()?
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|entry| {
-            let metadata = entry.metadata().ok()?;
-            let modified = metadata
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            let modified = meta
                 .modified()
                 .ok()?
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos());
-            Some((entry.file_name(), metadata.len(), modified))
+                .map_or(0, |d| d.as_nanos());
+            Some((e.file_name(), meta.len(), modified))
         })
         .collect();
     files.sort();
     Some(files)
 }
 
-/// The order problems of the backlog in `directory`
-/// ([`crate::objectives::order_problems`]), parsed again only when its
-/// files' names, sizes or modification times changed: the dispatcher asks
-/// every pass, and the backlog is over a megabyte of JSON. `None` when the
-/// directory or a file cannot be read (the integrator reports that).
-fn backlog_problems(directory: &std::path::Path) -> Option<Vec<String>> {
-    type Cache = std::collections::BTreeMap<std::path::PathBuf, (Fingerprint, Vec<String>)>;
-    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(Cache::new());
+fn backlog_problems(directory: &Path) -> Option<Vec<String>> {
+    type Cache = BTreeMap<PathBuf, (Fingerprint, Vec<String>)>;
+    static CACHE: Mutex<Cache> = Mutex::new(BTreeMap::new());
     let now = fingerprint(directory)?;
     if let Ok(cache) = CACHE.lock()
         && let Some((seen, problems)) = cache.get(directory)
@@ -774,21 +674,6 @@ fn backlog_problems(directory: &std::path::Path) -> Option<Vec<String>> {
     Some(problems)
 }
 
-/// The session of escalations about missions rather than an agent (a
-/// halted mission, an expired hold).
-const MISSIONS_SESSION: &str = "missions";
-
-/// The digest items for `records`, the integrator's `source.hold_expired`
-/// records that no delivered digest told yet
-/// (`PostgresStore::hold_expiries`). Each is an item of session `missions`,
-/// id `source-hold-expired-<event id>`, naming the source, the hold (its
-/// event id, its reason, when it was taken and its bound), when it expired,
-/// each task that waited behind it with its mission, and that landings on
-/// the source resumed: an owner verdict judged against the hold's main may
-/// be stale now. No time window: a record stays an item until a digest
-/// carrying its tag (`missions source-hold-expired-<event id>`) reaches the
-/// supervisor, so it is told once. A released hold makes no record, and is
-/// told to nobody.
 pub(crate) fn hold_expiries(records: &[Value]) -> Vec<Escalation> {
     let time = |ms: Option<i64>| {
         ms.map_or_else(
@@ -803,29 +688,24 @@ pub(crate) fn hold_expiries(records: &[Value]) -> Vec<Escalation> {
             let source = record["source"].as_str()?;
             let hold = record["hold"]
                 .as_i64()
-                .map_or_else(|| "?".to_string(), |hold| hold.to_string());
+                .map_or_else(|| "?".to_string(), |h| h.to_string());
             let reason = record["reason"]
                 .as_str()
-                .map_or_else(String::new, |reason| {
-                    format!(" (\"{}\")", one_line(reason, 300))
-                });
-            let bound = record["bound_s"].as_i64().map_or_else(
-                || "its bound".to_string(),
-                |secs| format!("a bound of {secs} s"),
-            );
+                .map_or_else(String::new, |r| format!(" (\"{}\")", one_line(r, 300)));
+            let bound = record["bound_s"]
+                .as_i64()
+                .map_or_else(|| "its bound".to_string(), |s| format!("a bound of {s} s"));
             let main = record["main"].as_str().map_or_else(
                 || "its main".to_string(),
-                |main| format!("its main {}", main.chars().take(12).collect::<String>()),
+                |m| format!("its main {}", m.chars().take(12).collect::<String>()),
             );
-            let waiting: Vec<String> = record["waiting"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| {
-                    let task = entry["task"].as_i64()?;
-                    Some(entry["mission"].as_i64().map_or_else(
+            let waiting: Vec<String> = arr(&record["waiting"])
+                .iter()
+                .filter_map(|e| {
+                    let task = e["task"].as_i64()?;
+                    Some(e["mission"].as_i64().map_or_else(
                         || format!("task #{task}"),
-                        |mission| format!("task #{task} of mission {mission}"),
+                        |m| format!("task #{task} of mission {m}"),
                     ))
                 })
                 .collect();
@@ -834,30 +714,23 @@ pub(crate) fn hold_expiries(records: &[Value]) -> Vec<Escalation> {
             } else {
                 format!("{} waited behind it", waiting.join(", "))
             };
-            Some(Escalation {
-                session_id: MISSIONS_SESSION.to_string(),
-                id: format!("source-hold-expired-{id}"),
-                why: Why::HoldExpired,
-                line: format!(
+            Some(mission_esc(
+                format!("source-hold-expired-{id}"),
+                Why::HoldExpired,
+                format!(
                     "the owner's hold {hold}{reason} on source {source}, taken {} with {bound}, \
                      expired at {} and ended by record {id}: {waited}; landings on {source} \
-                     resumed. An owner verdict judged against {main} may be stale now: tell \
-                     the owner.",
+                     resumed. An owner verdict judged against {main} may be stale now: tell the \
+                     owner.",
                     time(record["held_at_ms"].as_i64()),
                     time(record["expires_ms"].as_i64()),
                 ),
-                since_ms: record["at_ms"].as_i64(),
-            })
+                record["at_ms"].as_i64(),
+            ))
         })
         .collect()
 }
 
-/// The digest items for `records`, the integrator's
-/// `integrator.drain_expired` records no delivered digest told yet
-/// (`PostgresStore::drain_expiries`): one each, of session `host`, id
-/// `integrator-drain-expired-<event id>`, naming each task whose gate the
-/// bound stopped as `task #<id>`. Told once: a digest that reached the
-/// supervisor with its tag means it was told.
 pub(crate) fn drain_expiries(records: &[Value]) -> Vec<Escalation> {
     records
         .iter()
@@ -865,61 +738,44 @@ pub(crate) fn drain_expiries(records: &[Value]) -> Vec<Escalation> {
             let id = record["event_id"].as_i64()?;
             let bound = record["bound_s"].as_i64().map_or_else(
                 || "its bound".to_string(),
-                |secs| format!("its bound of {secs} s (SPAWN_INTEGRATE_DRAIN_SECS)"),
+                |s| format!("its bound of {s} s (SPAWN_INTEGRATE_DRAIN_SECS)"),
             );
-            let tasks: Vec<String> = record["gates"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|task| task.as_i64().map(|task| format!("task #{task}")))
+            let tasks: Vec<String> = arr(&record["gates"])
+                .iter()
+                .filter_map(|t| t.as_i64().map(|t| format!("task #{t}")))
                 .collect();
             let stopped = if tasks.is_empty() {
                 "no gate was running; nothing was lost".to_string()
             } else {
+                let (s, pro) = if tasks.len() == 1 {
+                    ("", "it")
+                } else {
+                    ("s", "them")
+                };
                 format!(
-                    "it stopped the gate{} of {}, which recorded no verdict: the next \
-                     integrator judges {} again from nothing",
-                    if tasks.len() == 1 { "" } else { "s" },
-                    tasks.join(", "),
-                    if tasks.len() == 1 { "it" } else { "them" },
+                    "it stopped the gate{s} of {}, which recorded no verdict: the next integrator \
+                     judges {pro} again from nothing",
+                    tasks.join(", ")
                 )
             };
-            Some(Escalation {
-                session_id: HOST_SESSION.to_string(),
-                id: format!("integrator-drain-expired-{id}"),
-                why: Why::DrainExpired,
-                line: format!(
-                    "the integrator was asked to drain and reached {bound} before its gates \
-                     ended (record {id}): {stopped}. A longer bound keeps such gates; tell the \
-                     owner if this repeats."
+            Some(host_esc(
+                format!("integrator-drain-expired-{id}"),
+                Why::DrainExpired,
+                format!(
+                    "the integrator was asked to drain and reached {bound} before its gates ended \
+                     (record {id}): {stopped}. A longer bound keeps such gates; tell the owner if \
+                     this repeats."
                 ),
-                since_ms: record["at_ms"].as_i64(),
-            })
+                record["at_ms"].as_i64(),
+            ))
         })
         .collect()
 }
 
-/// `text` on one line (line breaks become spaces), cut to `limit`
-/// characters.
-fn one_line(text: &str, limit: usize) -> String {
-    text.trim()
-        .chars()
-        .map(|char| {
-            if char == '\n' || char == '\r' {
-                ' '
-            } else {
-                char
-            }
-        })
-        .take(limit)
-        .collect()
-}
-
-/// The digest typed into the supervisor's pane.
 fn text(lines: &[Line<'_>], spawn: &str) -> String {
     let mut text = format!(
-        "{OPENING} {} update{} for you. Check a worker with `{spawn} tail --session \
-<session>` before acting; missions and tasks with `{spawn} mission list`.\n",
+        "{OPENING} {} update{} for you. Check a worker with `{spawn} tail --session <session>` \
+         before acting; missions and tasks with `{spawn} mission list`.\n",
         lines.len(),
         if lines.len() == 1 { "" } else { "s" },
     );
@@ -941,52 +797,26 @@ fn text(lines: &[Line<'_>], spawn: &str) -> String {
     text
 }
 
-/// First-tier ceiling (ms) for consecutive `dispatch-digest-*` `PANE_NOT_READY`
-/// backoffs (streaks 1..=6 double up to 60s), preserving the short initial
-/// schedule before escalating to second-tier delays.
-const SUPERVISOR_NOT_READY_TIER1_CAP_MS: i64 = 60_000;
-
-/// Streak length after which second-tier exponential backoff kicks in past 60s.
-const SUPERVISOR_NOT_READY_TIER1_STREAK: usize = 6;
-
-/// Number of doublings used to compute the wait at [`SUPERVISOR_NOT_READY_TIER1_STREAK`].
-const SUPERVISOR_NOT_READY_TIER1_DOUBLINGS: u32 = 5;
-
-/// Second-tier ceiling (15 minutes) for chronic `dispatch-digest-*`
-/// `PANE_NOT_READY` failures so a stuck supervisor never produces an unbounded
-/// retry storm.
-const SUPERVISOR_NOT_READY_MAX_MS: i64 = 15 * 60_000;
-
-/// Deduplicates per-streak supervisor `PANE_NOT_READY` diagnostic logs by
-/// `(last_command_key, consecutive_count)` so an unchanged failure does not spam
-/// stderr on every tick.
-static LAST_NOT_READY_DIAG: std::sync::Mutex<Option<(String, usize)>> = std::sync::Mutex::new(None);
-
-/// Exponential backoff wait (ms) for trailing `dispatch-digest-*`
-/// `PANE_NOT_READY` failures starting from `base_ms`:
-/// - Streaks 1..=6 double up to `max(base_ms, 60_000)` (`5s..=60s` at default);
-/// - Streaks 7+ continue doubling past 60s up to `max(base_ms, 900_000)`.
 fn not_ready_wait_ms(consecutive: usize, base_ms: i64) -> i64 {
     let base = base_ms.max(1);
     let tier1_cap = base.max(SUPERVISOR_NOT_READY_TIER1_CAP_MS);
     if consecutive <= SUPERVISOR_NOT_READY_TIER1_STREAK {
-        let doublings = u32::try_from(consecutive.saturating_sub(1))
+        let d = u32::try_from(consecutive.saturating_sub(1))
             .unwrap_or(u32::MAX)
             .min(6);
-        return base.saturating_mul(1_i64 << doublings).min(tier1_cap);
+        return base.saturating_mul(1_i64 << d).min(tier1_cap);
     }
-    let at_tier1_end = base
+    let at_tier1 = base
         .saturating_mul(1_i64 << SUPERVISOR_NOT_READY_TIER1_DOUBLINGS)
         .min(tier1_cap);
     let extra = u32::try_from(consecutive - SUPERVISOR_NOT_READY_TIER1_STREAK)
         .unwrap_or(u32::MAX)
         .min(10);
-    let max_cap = base.max(SUPERVISOR_NOT_READY_MAX_MS);
-    at_tier1_end.saturating_mul(1_i64 << extra).min(max_cap)
+    at_tier1
+        .saturating_mul(1_i64 << extra)
+        .min(base.max(SUPERVISOR_NOT_READY_MAX_MS))
 }
 
-/// Trailing `PANE_NOT_READY` streak on `dispatch-digest-*` commands paired with
-/// its effective backoff duration in milliseconds.
 fn not_ready_streak(
     supervisor: &Facts,
     base_ms: i64,
@@ -995,35 +825,10 @@ fn not_ready_streak(
         supervisor
             .dispatched
             .iter()
-            .filter(|sent| sent.key.starts_with("dispatch-digest-")),
+            .filter(|s| s.key.starts_with("dispatch-digest-")),
     )?;
     let wait_ms = not_ready_wait_ms(streak.consecutive, base_ms);
     Some((streak, wait_ms))
-}
-
-/// Structured escalation diagnostic emitted once per streak step once a
-/// `dispatch-digest-*` command hits [`crate::deliver::NOT_READY_WARN_THRESHOLD`]
-/// consecutive `PANE_NOT_READY` failures.
-fn not_ready_diagnostic(
-    streak: &crate::deliver::NotReadyStreak<'_>,
-    wait_ms: i64,
-    pending_count: usize,
-) -> Option<String> {
-    (streak.consecutive >= crate::deliver::NOT_READY_WARN_THRESHOLD).then(|| {
-        format!(
-            "dispatch: escalation=supervisor_digest_not_ready session={SUPERVISOR_SESSION} \
-             consecutive={} same_cause={} ready_pane_stall={} pending={pending_count} \
-             backoff_ms={wait_ms} last_command_id={} last_key={} cause=\"{}\"",
-            streak.consecutive,
-            streak.same_cause,
-            streak.ready_pane_stall,
-            streak
-                .last_command_id
-                .map_or_else(|| "-".to_string(), |id| id.to_string()),
-            streak.last_key,
-            one_line(streak.last_error, 200),
-        )
-    })
 }
 
 fn log_not_ready_diagnostic(
@@ -1031,9 +836,9 @@ fn log_not_ready_diagnostic(
     wait_ms: i64,
     pending_count: usize,
 ) {
-    let Some(diag) = not_ready_diagnostic(streak, wait_ms, pending_count) else {
+    if streak.consecutive < crate::deliver::NOT_READY_WARN_THRESHOLD {
         return;
-    };
+    }
     let key = (streak.last_key.to_string(), streak.consecutive);
     if let Ok(mut last) = LAST_NOT_READY_DIAG.lock() {
         if last.as_ref() == Some(&key) {
@@ -1041,15 +846,26 @@ fn log_not_ready_diagnostic(
         }
         *last = Some(key);
     }
-    eprintln!("{diag}");
+    eprintln!(
+        "dispatch: escalation=supervisor_digest_not_ready session={SUPERVISOR_SESSION} \
+         consecutive={} same_cause={} ready_pane_stall={} pending={pending_count} \
+         backoff_ms={wait_ms} last_command_id={} last_key={} cause=\"{}\"",
+        streak.consecutive,
+        streak.same_cause,
+        streak.ready_pane_stall,
+        streak
+            .last_command_id
+            .map_or_else(|| "-".to_string(), |id| id.to_string()),
+        streak.last_key,
+        one_line(streak.last_error, 200),
+    );
 }
 
-/// Remaining backoff duration in milliseconds using an explicit `base_ms`.
-fn due_in_with(supervisor: &Facts, base_ms: i64, now_ms: i64) -> Option<i64> {
+pub(super) fn due_in(supervisor: &Facts, now_ms: i64) -> Option<i64> {
     if !supervisor_idle(supervisor) {
         return None;
     }
-    let (streak, wait_ms) = not_ready_streak(supervisor, base_ms)?;
+    let (streak, wait_ms) = not_ready_streak(supervisor, crate::deliver::env_not_ready_ms())?;
     let left = streak
         .last_finished_ms
         .saturating_add(wait_ms)
@@ -1057,25 +873,17 @@ fn due_in_with(supervisor: &Facts, base_ms: i64, now_ms: i64) -> Option<i64> {
     (left > 0).then_some(left)
 }
 
-/// Remaining backoff duration in milliseconds if the supervisor digest is
-/// currently cooled down by prior `PANE_NOT_READY` failures.
-pub(super) fn due_in(supervisor: &Facts, now_ms: i64) -> Option<i64> {
-    due_in_with(supervisor, crate::deliver::env_not_ready_ms(), now_ms)
-}
-
-/// Time-aware digest order using an explicit `base_ms` for `PANE_NOT_READY`
-/// exponential backoff.
-fn order_at_with(
+pub(super) fn order_at(
     supervisor: &Facts,
     pending: &[Escalation],
     spawn: &str,
-    base_ms: i64,
     now_ms: i64,
 ) -> Option<Order> {
     if pending.is_empty() || !supervisor_idle(supervisor) {
         return None;
     }
-    if let Some((streak, wait_ms)) = not_ready_streak(supervisor, base_ms)
+    if let Some((streak, wait_ms)) =
+        not_ready_streak(supervisor, crate::deliver::env_not_ready_ms())
         && now_ms < streak.last_finished_ms.saturating_add(wait_ms)
     {
         log_not_ready_diagnostic(&streak, wait_ms, pending.len());
@@ -1084,91 +892,22 @@ fn order_at_with(
     let (lines, tags): (Vec<Line<'_>>, Vec<Vec<String>>) =
         lines(pending).into_iter().take(DIGEST_ITEMS).unzip();
     let tags: Vec<String> = tags.into_iter().flatten().collect();
-    Some(Order {
-        agent_id: SUPERVISOR_AGENT.to_string(),
-        session_id: SUPERVISOR_SESSION.to_string(),
-        // A new supervisor judgement allows one retry of an undelivered digest.
-        key: format!(
+    Some(supervisor_order(
+        format!(
             "dispatch-digest-{}-{:016x}",
             supervisor.observation_event_id.unwrap_or(0),
             crate::sources::fnv(&tags.join("\n"))
         ),
-        action: CommandAction::Input {
-            text: text(&lines, spawn),
-            tags,
-        },
-        task: None,
-    })
+        text(&lines, spawn),
+        tags,
+    ))
 }
 
-/// Time-aware digest order: applies bounded exponential backoff when recent
-/// `dispatch-digest-*` commands failed with `PANE_NOT_READY`.
-pub(super) fn order_at(
-    supervisor: &Facts,
-    pending: &[Escalation],
-    spawn: &str,
-    now_ms: i64,
-) -> Option<Order> {
-    order_at_with(
-        supervisor,
-        pending,
-        spawn,
-        crate::deliver::env_not_ready_ms(),
-        now_ms,
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Default idle-drain reminder (issue #544, context conventions §12):
-// "有始有终" — finish or durably record.
-//
-// Once every fresh escalation has been told (`plan.pending` empty) but the
-// told conditions still hold (`plan.told`, every non-news item whose facts
-// still say so) or a finished ephemeral worker leaves resources behind, the
-// supervisor otherwise goes silent at its idle prompt after compaction or
-// distraction. This layer adds one deterministic reminder on a schedule the
-// records name: the oldest unresolved record dates the first wait
-// (`SPAWN_IDLE_REMINDER_SECS`, default 300 s; `0` disables), and each later
-// bucket doubles that base up to a clean cap. The bucket count is read back
-// from the `dispatch-idle-reminder-*` commands already in the supervisor's
-// queue — never an in-memory counter — so a restarted loop, a compacted
-// supervisor or a second reader computes the same reminder, key and wake.
-// ---------------------------------------------------------------------------
-
-/// Environment variable naming the base idle-drain reminder delay in
-/// seconds. `0` disables the reminder cleanly; an invalid value keeps the
-/// default, exactly like the stall bounds' parse.
-pub(crate) const IDLE_REMINDER_ENV: &str = "SPAWN_IDLE_REMINDER_SECS";
-
-/// Default base delay (seconds) before the first idle-drain reminder.
-const IDLE_REMINDER_DEFAULT_SECS: i64 = 300;
-
-/// The default base delay in milliseconds.
-const IDLE_REMINDER_DEFAULT_MS: i64 = IDLE_REMINDER_DEFAULT_SECS * 1_000;
-
-/// Largest backoff bucket whose doubling is applied: bucket `b` waits
-/// `base * 2^min(b, 6)` (at the default base, 5 min … 160 min before the
-/// delay cap below binds).
-const IDLE_REMINDER_MAX_BUCKET: u32 = 6;
-
-/// Clean ceiling for one idle-drain interval: one hour, so a chronic
-/// unresolved backlog never produces an unbounded wait or a retry storm.
-const IDLE_REMINDER_MAX_MS: i64 = 3_600_000;
-
-/// Idempotency-key prefix of every idle-drain reminder; the full key is
-/// `dispatch-idle-reminder-<supervisor observation event id>-<bucket>`.
-pub(crate) const IDLE_REMINDER_KEY_PREFIX: &str = "dispatch-idle-reminder-";
-
-/// One record-backed reason the supervisor has drain work it has not
-/// finished or durably recorded. The reminder speaks about the union; the
-/// decision itself keeps no state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DrainSignal {
-    /// An unresolved non-news escalation already delivered to the
-    /// supervisor (`Plan::told`); `since_ms` dates the record it rests on.
-    ToldItem { since_ms: Option<i64> },
-    /// A finished ephemeral worker whose opened worktrees, local branches,
-    /// temporary databases, subagents or watchers may still be un-reclaimed.
+    ToldItem {
+        since_ms: Option<i64>,
+    },
     DanglingWorker {
         session_id: String,
         since_ms: Option<i64>,
@@ -1176,8 +915,6 @@ pub(crate) enum DrainSignal {
 }
 
 impl DrainSignal {
-    /// The database-clock instant the signal's record was written, when it
-    /// carries one.
     fn since_ms(&self) -> Option<i64> {
         match self {
             Self::ToldItem { since_ms } | Self::DanglingWorker { since_ms, .. } => *since_ms,
@@ -1185,109 +922,46 @@ impl DrainSignal {
     }
 }
 
-/// The closed decision of the default idle-drain reminder for one pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IdleDrainReminder {
-    /// The bucket's wait has elapsed: submit the reminder under `key` with
-    /// `text`; `next_due_ms` is the absolute instant (the pass clock) the
-    /// following bucket is due after this reminder is sent.
     Due {
         bucket: u32,
         key: String,
         text: String,
         next_due_ms: i64,
     },
-    /// The next bucket is still backing off; wake the loop at `due_ms`, an
-    /// absolute instant on the clock the decision was made with (the same
-    /// clock `Reading::due_ms` is expressed on).
-    Wait { due_ms: i64, bucket: u32 },
-    /// No reminder this pass: the knob is `0`, the supervisor is not idle,
-    /// or the drain backlog is empty (everything terminal or deferred).
+    Wait {
+        due_ms: i64,
+        bucket: u32,
+    },
     Suppressed {},
 }
 
-/// Parse [`IDLE_REMINDER_ENV`] into the base delay in milliseconds: a whole
-/// non-negative number of seconds; `0` disables; an absent, empty, negative
-/// or non-integer value keeps the 300 s default; an overflow saturates.
-fn parse_idle_reminder_base_ms(raw: Option<&str>) -> i64 {
-    let Some(raw) = raw else {
-        return IDLE_REMINDER_DEFAULT_MS;
-    };
-    let Ok(secs) = raw.trim().parse::<i64>() else {
-        return IDLE_REMINDER_DEFAULT_MS;
-    };
-    if secs < 0 {
-        return IDLE_REMINDER_DEFAULT_MS;
-    }
-    secs.checked_mul(1_000).unwrap_or(i64::MAX)
-}
-
-/// The configured base idle-drain delay in milliseconds, read at the
-/// config boundary like every other dispatch knob.
 pub(crate) fn idle_reminder_base_ms() -> i64 {
-    parse_idle_reminder_base_ms(crate::config::env_value(IDLE_REMINDER_ENV).as_deref())
-}
-
-/// The wait before bucket `bucket`: `base * 2^bucket`, doubling capped at
-/// [`IDLE_REMINDER_MAX_BUCKET`] and the clean [`IDLE_REMINDER_MAX_MS`]
-/// ceiling. The ceiling never shortens an explicitly configured base above
-/// it (the same `base.max(cap)` floor the digest not-ready backoff uses).
-fn idle_reminder_delay_ms(base_ms: i64, bucket: u32) -> i64 {
-    let doublings = bucket.min(IDLE_REMINDER_MAX_BUCKET);
-    let ceiling = IDLE_REMINDER_MAX_MS.max(base_ms);
-    base_ms.saturating_mul(1_i64 << doublings).min(ceiling)
-}
-
-/// One prior idle-drain reminder command read back from the supervisor's
-/// queue, as the bucket schedule sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReminderSent {
-    bucket: u32,
-    created_at_ms: i64,
-}
-
-/// The reminder commands of the current drain episode: keys of this prefix
-/// whose bucket parses, and whose creation is at or after the oldest current
-/// backlog record (`anchor_ms`). The anchor filter ends a bucket sequence
-/// when the backlog turned over (old reminders belong to the resolved
-/// episode), so a fresh backlog starts again at bucket 0 after the base.
-fn reminder_history(supervisor: &Facts, anchor_ms: i64) -> Vec<ReminderSent> {
-    supervisor
-        .dispatched
-        .iter()
-        .filter_map(|sent| {
-            let rest = sent.key.strip_prefix(IDLE_REMINDER_KEY_PREFIX)?;
-            // `<obs_id>-<bucket>`: the last hyphen separates the bucket.
-            let bucket = rest.rsplit_once('-')?.1.parse::<u32>().ok()?;
-            (sent.created_at_ms >= anchor_ms).then_some(ReminderSent {
-                bucket,
-                created_at_ms: sent.created_at_ms,
-            })
+    crate::config::env_value(IDLE_REMINDER_ENV)
+        .as_deref()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .filter(|&secs| secs >= 0)
+        .map_or(IDLE_REMINDER_DEFAULT_MS, |secs| {
+            secs.checked_mul(1_000).unwrap_or(i64::MAX)
         })
-        .collect()
 }
 
-/// The deterministic idempotency key for `bucket` at the supervisor's
-/// current judgement: the observation event id rotates the key when a new
-/// supervisor turn allows a retry (the digest key uses the same convention),
-/// while the bucket names the backoff step.
-fn reminder_key(supervisor: &Facts, bucket: u32) -> String {
-    let obs_id = supervisor.observation_event_id.unwrap_or(0);
-    format!("{IDLE_REMINDER_KEY_PREFIX}{obs_id}-{bucket}")
+fn idle_reminder_delay_ms(base_ms: i64, bucket: u32) -> i64 {
+    let ceiling = IDLE_REMINDER_MAX_MS.max(base_ms);
+    base_ms
+        .saturating_mul(1_i64 << bucket.min(IDLE_REMINDER_MAX_BUCKET))
+        .min(ceiling)
 }
 
-/// The reminder text typed into the supervisor's pane. It opens like a
-/// digest so nothing reads it as a person's answer, names the two kinds of
-/// drain work with the real commands, and relays the worker guidance from
-/// [`super::worker::IDLE_DRAIN_GUIDANCE`].
 fn idle_reminder_text(signals: &[DrainSignal], bucket: u32, spawn: &str) -> String {
     let told = signals
         .iter()
-        .filter(|signal| matches!(signal, DrainSignal::ToldItem { .. }))
+        .filter(|s| matches!(s, DrainSignal::ToldItem { .. }))
         .count();
     let dangling = signals
         .iter()
-        .filter(|signal| matches!(signal, DrainSignal::DanglingWorker { .. }))
+        .filter(|s| matches!(s, DrainSignal::DanglingWorker { .. }))
         .count();
     let mut text = format!(
         "{OPENING} idle-drain reminder (backoff bucket {bucket}): you are idle while Spawn's \
@@ -1327,10 +1001,6 @@ fn idle_reminder_text(signals: &[DrainSignal], bucket: u32, spawn: &str) -> Stri
     text
 }
 
-/// The pure idle-drain decision over records. `base_ms` is the configured
-/// base delay (`0` disables); `now_ms` is the pass clock (the same clock
-/// [`Reading::due_ms`] is expressed on; every anchor and reminder timestamp is
-/// a database-clock record time, and the schedule is bounded by the cap).
 fn idle_drain_with(
     supervisor: &Facts,
     signals: &[DrainSignal],
@@ -1341,112 +1011,68 @@ fn idle_drain_with(
     if base_ms == 0 || !supervisor_idle(supervisor) || signals.is_empty() {
         return IdleDrainReminder::Suppressed {};
     }
-    // The episode is dated by its oldest record; the supervisor's latest
-    // judgement dates the idle moment when no signal carries a time. A time
-    // that cannot be dated is due now, never later (the dispatcher's rule).
     let anchor_ms = signals
         .iter()
         .filter_map(DrainSignal::since_ms)
         .min()
         .or(supervisor.observation_at_ms)
         .unwrap_or(now_ms);
-    let history = reminder_history(supervisor, anchor_ms);
+    let history: Vec<i64> = supervisor
+        .dispatched
+        .iter()
+        .filter_map(|s| {
+            let rest = s.key.strip_prefix(IDLE_REMINDER_KEY_PREFIX)?;
+            let _bucket = rest.rsplit_once('-')?.1.parse::<u32>().ok()?;
+            (s.created_at_ms >= anchor_ms).then_some(s.created_at_ms)
+        })
+        .collect();
     let bucket = u32::try_from(history.len())
         .unwrap_or(u32::MAX)
         .min(IDLE_REMINDER_MAX_BUCKET);
-    // Bucket 0 waits `base` from the episode anchor; bucket b>=1 waits its
-    // doubled interval from the previous reminder command's record.
-    let due_ms = if history.is_empty() {
-        anchor_ms.saturating_add(idle_reminder_delay_ms(base_ms, 0))
-    } else {
-        let last = history.last().expect("history is non-empty in this branch");
-        last.created_at_ms
-            .saturating_add(idle_reminder_delay_ms(base_ms, bucket))
+    let due_ms = match history.last() {
+        None => anchor_ms.saturating_add(idle_reminder_delay_ms(base_ms, 0)),
+        Some(&last) => last.saturating_add(idle_reminder_delay_ms(base_ms, bucket)),
     };
     if now_ms < due_ms {
         return IdleDrainReminder::Wait { due_ms, bucket };
     }
-    let next_due_ms =
-        now_ms.saturating_add(idle_reminder_delay_ms(base_ms, bucket.saturating_add(1)));
     IdleDrainReminder::Due {
         bucket,
-        key: reminder_key(supervisor, bucket),
+        key: format!(
+            "{IDLE_REMINDER_KEY_PREFIX}{}-{bucket}",
+            supervisor.observation_event_id.unwrap_or(0)
+        ),
         text: idle_reminder_text(signals, bucket, spawn),
-        next_due_ms,
+        next_due_ms: now_ms
+            .saturating_add(idle_reminder_delay_ms(base_ms, bucket.saturating_add(1))),
     }
 }
 
-/// The reminder order for this pass when the schedule is due, with the
-/// environment-configured base. `None` while suppressed or waiting.
 pub(super) fn idle_drain_order_at(
     supervisor: &Facts,
     signals: &[DrainSignal],
     spawn: &str,
     now_ms: i64,
 ) -> Option<Order> {
-    idle_drain_order_with(supervisor, signals, idle_reminder_base_ms(), spawn, now_ms)
-}
-
-/// [`idle_drain_order_at`] with an explicit base, for deterministic tests.
-fn idle_drain_order_with(
-    supervisor: &Facts,
-    signals: &[DrainSignal],
-    base_ms: i64,
-    spawn: &str,
-    now_ms: i64,
-) -> Option<Order> {
-    match idle_drain_with(supervisor, signals, base_ms, now_ms, spawn) {
-        IdleDrainReminder::Due { key, text, .. } => Some(Order {
-            agent_id: SUPERVISOR_AGENT.to_string(),
-            session_id: SUPERVISOR_SESSION.to_string(),
-            key,
-            action: CommandAction::Input {
-                text,
-                // The reminder is its own keyed channel; it files no
-                // escalation tags (the told set already holds the items).
-                tags: Vec::new(),
-            },
-            task: None,
-        }),
+    match idle_drain_with(supervisor, signals, idle_reminder_base_ms(), now_ms, spawn) {
+        IdleDrainReminder::Due { key, text, .. } => Some(supervisor_order(key, text, Vec::new())),
         IdleDrainReminder::Wait { .. } | IdleDrainReminder::Suppressed {} => None,
     }
 }
 
-/// The absolute instant the loop should wake for the next reminder bucket:
-/// the waiting bucket's due time, or (when a reminder is due this pass and
-/// the step submits it) the following bucket's due time. `None` when the
-/// reminder is suppressed. This value is merged into [`crate::dispatch::Reading::due_ms`].
 pub(super) fn idle_drain_wake_at(
     supervisor: &Facts,
     signals: &[DrainSignal],
     spawn: &str,
     now_ms: i64,
 ) -> Option<i64> {
-    idle_drain_wake_with(supervisor, signals, idle_reminder_base_ms(), spawn, now_ms)
-}
-
-/// [`idle_drain_wake_at`] with an explicit base, for deterministic tests.
-fn idle_drain_wake_with(
-    supervisor: &Facts,
-    signals: &[DrainSignal],
-    base_ms: i64,
-    spawn: &str,
-    now_ms: i64,
-) -> Option<i64> {
-    match idle_drain_with(supervisor, signals, base_ms, now_ms, spawn) {
+    match idle_drain_with(supervisor, signals, idle_reminder_base_ms(), now_ms, spawn) {
         IdleDrainReminder::Wait { due_ms, .. } => Some(due_ms),
         IdleDrainReminder::Due { next_due_ms, .. } => Some(next_due_ms),
         IdleDrainReminder::Suppressed {} => None,
     }
 }
 
-/// The digest items for `records`, the recovery's final model records that
-/// no delivered digest told yet (`PostgresStore::model_finals`). Each is an
-/// item of the worker's session, id `model-<execution id>`, naming the
-/// session, the execution, the cause and either the refused request's
-/// status (and its text) or the retries spent. No time window: a record
-/// stays an item until a digest carrying its tag (`<session>
-/// model-<execution id>`) reaches the supervisor, so it is told once.
 pub(crate) fn model_finals(records: &[Value]) -> Vec<Escalation> {
     records
         .iter()
@@ -1454,67 +1080,42 @@ pub(crate) fn model_finals(records: &[Value]) -> Vec<Escalation> {
             let session = record["session_id"].as_str()?;
             let execution = record["execution_id"].as_str()?;
             let cause = record["cause"].as_str()?;
-            let status = record["status"].as_i64().map_or_else(
-                || "no status".to_string(),
-                |status| format!("status {status}"),
-            );
+            let status = record["status"]
+                .as_i64()
+                .map_or_else(|| "no status".to_string(), |s| format!("status {s}"));
             let text = record["text"]
                 .as_str()
-                .filter(|text| !text.is_empty())
-                .map_or_else(String::new, |text| {
-                    format!(" (\"{}\")", one_line(text, 200))
-                });
+                .filter(|t| !t.is_empty())
+                .map_or_else(String::new, |t| format!(" (\"{}\")", one_line(t, 200)));
             let line = if cause == "model_unavailable" {
                 let retries = record["retries"]
                     .as_u64()
-                    .map_or_else(|| "its".to_string(), |retries| retries.to_string());
+                    .map_or_else(|| "its".to_string(), |r| r.to_string());
                 format!(
                     "session {session}: execution {execution} ended on the model's transient \
                      error again ({cause}, {status}){text} after {retries} retries in a row \
-                     (SPAWN_RECOVER_MODEL_RETRIES): Spawn will not resume it. Resume it once \
-                     the model answers, or reassign its task."
+                     (SPAWN_RECOVER_MODEL_RETRIES): Spawn will not resume it. Resume it once the \
+                     model answers, or reassign its task."
                 )
             } else {
                 format!(
                     "session {session}: execution {execution} ended on a request the model \
-                     refused ({cause}, {status}){text}: Spawn will not retry it, the same \
-                     request fails the same way. Look at the session, then resume it with \
-                     another instruction or reassign its task."
+                     refused ({cause}, {status}){text}: Spawn will not retry it, the same request \
+                     fails the same way. Look at the session, then resume it with another \
+                     instruction or reassign its task."
                 )
             };
-            Some(Escalation {
-                session_id: session.to_string(),
-                id: format!("model-{execution}"),
-                why: Why::ModelFinal,
+            Some(Escalation::new(
+                session,
+                format!("model-{execution}"),
+                Why::ModelFinal,
                 line,
-                since_ms: record["at_ms"].as_i64(),
-            })
+                record["at_ms"].as_i64(),
+            ))
         })
         .collect()
 }
 
-/// Durable baseline/landing checkpoint kind written as a notice so restarts
-/// track the last seen `refs/heads/main` without notifying the supervisor.
-pub(crate) const SOURCE_MAIN_SYNCED_KIND: &str = "source_main_synced";
-
-/// Durable notice kind recorded when a watched mission source's
-/// `refs/heads/main` advances outside `spawn integrate`'s own landing path.
-pub(crate) const SOURCE_MAIN_ADVANCED_KIND: &str = "source_main_advanced";
-
-/// The kinds of alert row the dispatcher reads: the main-movement notices
-/// ([`sync_external_main`] anchors on both, [`main_advanced_news`] tells
-/// the second). Each reads only these, not every alert row.
-pub(crate) const MAIN_NOTICE_KINDS: [&str; 2] =
-    [SOURCE_MAIN_SYNCED_KIND, SOURCE_MAIN_ADVANCED_KIND];
-
-const EXTERNAL_MAIN_SUBJECT_LIMIT: usize = 5;
-const EXTERNAL_MAIN_SUBJECT_CHARS: usize = 120;
-const EXTERNAL_MAIN_POLL_DEFAULT_SECS: i64 = 15;
-const EXTERNAL_MAIN_POLL_MAX_SECS: i64 = 3600;
-const EXTERNAL_MAIN_POLL_ENV: &str = "SPAWN_EXTERNAL_MAIN_POLL_SECS";
-
-/// Bounded git diff summary between an anchor `old_sha` and `new_sha` on a
-/// mission source's `refs/heads/main`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExternalMainDiff {
     pub(crate) update_kind: &'static str,
@@ -1524,27 +1125,23 @@ pub(crate) struct ExternalMainDiff {
     pub(crate) subjects: Vec<String>,
 }
 
-/// Polling interval (ms) for checking local mission sources' `refs/heads/main`
-/// when no database event moved the log watermark.
 pub(crate) fn external_main_poll_ms() -> i64 {
-    let raw = crate::config::env_value(EXTERNAL_MAIN_POLL_ENV);
-    parse_external_main_poll_ms(raw.as_deref())
+    parse_external_main_poll_ms(crate::config::env_value(EXTERNAL_MAIN_POLL_ENV).as_deref())
 }
 
 fn parse_external_main_poll_ms(raw: Option<&str>) -> i64 {
-    let secs = raw
-        .and_then(|text| text.trim().parse::<i64>().ok())
-        .filter(|secs| (1..=EXTERNAL_MAIN_POLL_MAX_SECS).contains(secs))
-        .unwrap_or(EXTERNAL_MAIN_POLL_DEFAULT_SECS);
-    secs.saturating_mul(1_000)
+    raw.and_then(|t| t.trim().parse::<i64>().ok())
+        .filter(|s| (1..=EXTERNAL_MAIN_POLL_MAX_SECS).contains(s))
+        .unwrap_or(EXTERNAL_MAIN_POLL_DEFAULT_SECS)
+        .saturating_mul(1_000)
 }
 
-fn short_sha(sha: &str) -> &str {
-    sha.get(..12).unwrap_or(sha)
+fn is_local_dir(source: &str) -> bool {
+    !source.contains("://") && Path::new(source).is_absolute() && Path::new(source).is_dir()
 }
 
 pub(crate) fn read_local_main(source: &str) -> Result<Option<String>, String> {
-    if source.contains("://") || !Path::new(source).is_absolute() || !Path::new(source).is_dir() {
+    if !is_local_dir(source) {
         return Ok(None);
     }
     let parsed = crate::sources::MissionSource::parse(source)?;
@@ -1559,23 +1156,22 @@ pub(crate) fn read_local_main(source: &str) -> Result<Option<String>, String> {
         return Ok(None);
     };
     let trimmed = sha.trim();
-    if trimmed.len() >= 40 && trimmed.chars().all(|ch| ch.is_ascii_hexdigit()) {
-        Ok(Some(trimmed.to_string()))
-    } else {
-        Ok(None)
-    }
+    Ok(
+        (trimmed.len() >= 40 && trimmed.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| trimmed.to_string()),
+    )
 }
 
 fn git_count(source: &str, rev_expr: &str) -> u64 {
     crate::sources::git(&["-C", source, "rev-list", "--count", rev_expr])
         .ok()
-        .and_then(|out| out.trim().parse::<u64>().ok())
+        .and_then(|o| o.trim().parse().ok())
         .unwrap_or(0)
 }
 
 fn git_subjects(source: &str, rev_expr: &str, limit: usize) -> Vec<String> {
     let max_arg = format!("-n{limit}");
-    let Ok(out) = crate::sources::git(&[
+    crate::sources::git(&[
         "-C",
         source,
         "log",
@@ -1583,21 +1179,21 @@ fn git_subjects(source: &str, rev_expr: &str, limit: usize) -> Vec<String> {
         &max_arg,
         "--format=%h %s",
         rev_expr,
-    ]) else {
-        return Vec::new();
-    };
-    out.lines()
-        .map(|line| one_line(line, EXTERNAL_MAIN_SUBJECT_CHARS))
-        .filter(|line| !line.is_empty())
-        .collect()
+    ])
+    .map_or_else(
+        |_| Vec::new(),
+        |out| {
+            out.lines()
+                .map(|l| one_line(l, EXTERNAL_MAIN_SUBJECT_CHARS))
+                .filter(|l| !l.is_empty())
+                .collect()
+        },
+    )
 }
 
-/// Summarize how `refs/heads/main` moved from `old_sha` to `new_sha` in the
-/// local repository `source`.
 pub(crate) fn summarize_main_move(source: &str, old_sha: &str, new_sha: &str) -> ExternalMainDiff {
     let old_object = format!("{old_sha}^{{commit}}");
-    let old_reachable = crate::sources::git(&["-C", source, "cat-file", "-e", &old_object]).is_ok();
-    if !old_reachable {
+    if crate::sources::git(&["-C", source, "cat-file", "-e", &old_object]).is_err() {
         return ExternalMainDiff {
             update_kind: "non_fast_forward",
             old_reachable: false,
@@ -1616,12 +1212,11 @@ pub(crate) fn summarize_main_move(source: &str, old_sha: &str, new_sha: &str) ->
     ])
     .is_ok();
     let range_ahead = format!("{old_sha}..{new_sha}");
-    let range_behind = format!("{new_sha}..{old_sha}");
     let ahead = git_count(source, &range_ahead);
     let behind = if is_ff {
         0
     } else {
-        git_count(source, &range_behind)
+        git_count(source, &format!("{new_sha}..{old_sha}"))
     };
     let update_kind = if is_ff {
         "fast_forward"
@@ -1649,27 +1244,21 @@ pub(crate) fn watched_local_sources(
 ) -> Result<BTreeMap<String, Vec<i64>>, String> {
     let rows = store
         .alert_mission_sources()
-        .map_err(|error| format!("alert mission sources: {error}"))?;
+        .map_err(|e| format!("alert mission sources: {e}"))?;
     let mut watched: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-    for entry in rows.as_array().into_iter().flatten() {
+    for entry in arr(&rows) {
         let Some(mission_id) = entry["mission"].as_i64() else {
             continue;
         };
-        for source in entry["sources"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        for source in arr(&entry["sources"])
+            .iter()
             .filter_map(Value::as_str)
+            .filter(|s| is_local_dir(s))
         {
-            if !source.contains("://")
-                && Path::new(source).is_absolute()
-                && Path::new(source).is_dir()
-            {
-                watched
-                    .entry(source.to_string())
-                    .or_default()
-                    .push(mission_id);
-            }
+            watched
+                .entry(source.to_string())
+                .or_default()
+                .push(mission_id);
         }
     }
     for missions in watched.values_mut() {
@@ -1685,7 +1274,7 @@ fn latest_sync_anchors(alert_rows: &[Value]) -> BTreeMap<String, (i64, String)> 
         let Some(kind) = row["kind"].as_str() else {
             continue;
         };
-        if kind != SOURCE_MAIN_SYNCED_KIND && kind != SOURCE_MAIN_ADVANCED_KIND {
+        if !MAIN_NOTICE_KINDS.contains(&kind) {
             continue;
         }
         let Some(event_id) = row["fired_event_id"].as_i64() else {
@@ -1703,10 +1292,7 @@ fn latest_sync_anchors(alert_rows: &[Value]) -> BTreeMap<String, (i64, String)> 
         else {
             continue;
         };
-        let replace = anchors
-            .get(source)
-            .is_none_or(|(existing_id, _)| event_id >= *existing_id);
-        if replace {
+        if anchors.get(source).is_none_or(|(eid, _)| event_id >= *eid) {
             anchors.insert(source.to_string(), (event_id, head.to_string()));
         }
     }
@@ -1719,8 +1305,6 @@ struct GatedSourceState {
     in_flight_candidates: Vec<String>,
 }
 
-/// Cached snapshot of watched local mission repositories and their last
-/// verified `refs/heads/main` SHAs at a given `dispatch_watermark`.
 #[derive(Debug, Default)]
 pub(crate) struct MainPollCache {
     watermark: Option<i64>,
@@ -1728,8 +1312,6 @@ pub(crate) struct MainPollCache {
 }
 
 impl MainPollCache {
-    /// Whether this cache matches `dispatch_watermark` and every watched
-    /// local repository's `refs/heads/main` still resolves to the cached SHA.
     fn matches(
         &self,
         dispatch_watermark: i64,
@@ -1737,8 +1319,8 @@ impl MainPollCache {
     ) -> bool {
         self.watermark == Some(dispatch_watermark)
             && self.heads.as_ref().is_some_and(|heads| {
-                heads.iter().all(|(source, sha)| {
-                    read_head(source).ok().flatten().as_deref() == Some(sha.as_str())
+                heads.iter().all(|(src, sha)| {
+                    read_head(src).ok().flatten().as_deref() == Some(sha.as_str())
                 })
             })
     }
@@ -1762,9 +1344,8 @@ fn gated_source_states(store: &PostgresStore) -> (BTreeMap<String, GatedSourceSt
     let Ok(raw) = store.gated_missions() else {
         return (BTreeMap::new(), false);
     };
-    let mut non_halted: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
-    let mut halted: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
-    for mission in raw.as_array().into_iter().flatten() {
+    let (mut non_halted, mut halted) = (Vec::new(), Vec::new());
+    for mission in arr(&raw) {
         let Some(source) = mission["source"].as_str().filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -1772,12 +1353,10 @@ fn gated_source_states(store: &PostgresStore) -> (BTreeMap<String, GatedSourceSt
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let candidates: Vec<String> = mission["tasks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|task| matches!(task["state"].as_str(), Some("accepted" | "landing")))
-            .filter_map(|task| task["candidate"].as_str())
+        let candidates: Vec<String> = arr(&mission["tasks"])
+            .iter()
+            .filter(|t| matches!(t["state"].as_str(), Some("accepted" | "landing")))
+            .filter_map(|t| t["candidate"].as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
@@ -1813,14 +1392,15 @@ fn main_landing_info(
     sha: &str,
 ) -> Result<MainLandingLookup, ()> {
     let value = store.main_landing(source, sha, None).map_err(|_| ())?;
-    let landing = value["landing"].as_object().and_then(|obj| {
-        let event = obj.get("event")?.as_i64()?;
-        let record = obj.get("record")?.as_str()?.to_string();
-        Some((event, record))
+    let landing = value["landing"].as_object().and_then(|o| {
+        Some((
+            o.get("event")?.as_i64()?,
+            o.get("record")?.as_str()?.to_string(),
+        ))
     });
-    let pending_owner_match = value["owner_requests"]
-        .as_array()
-        .is_some_and(|reqs| reqs.iter().any(|req| req["commit"].as_str() == Some(sha)));
+    let pending_owner_match = arr(&value["owner_requests"])
+        .iter()
+        .any(|req| req["commit"].as_str() == Some(sha));
     Ok((landing, pending_owner_match))
 }
 
@@ -1840,12 +1420,12 @@ fn owner_request_move_after(
             let Some(event_id) = entry["event_id"].as_i64() else {
                 continue;
             };
-            let record = &entry["record"];
+            let r = &entry["record"];
             if event_id > after_event
-                && record["type"].as_str() == Some("source.moved")
-                && record["source"].as_str() == Some(source)
-                && record["to"].as_str() == Some(target_sha)
-                && record.get("request").is_some_and(|req| !req.is_null())
+                && r["type"].as_str() == Some("source.moved")
+                && r["source"].as_str() == Some(source)
+                && r["to"].as_str() == Some(target_sha)
+                && r.get("request").is_some_and(|req| !req.is_null())
             {
                 return Ok(Some((event_id, "source.moved".to_string())));
             }
@@ -1893,10 +1473,212 @@ fn record_notice_idempotent(store: &PostgresStore, record: &Value) -> Result<Opt
     }
 }
 
-/// Detect external `refs/heads/main` movements across open/active local mission
-/// repositories outside `spawn integrate`'s own landing path and record
-/// deduplicated durable notices for the supervisor digest. Returns the count of
-/// watched local sources.
+struct SyncSourceCtx<'a> {
+    store: &'a PostgresStore,
+    caller: &'a str,
+    source: &'a str,
+    missions: &'a [i64],
+    gated_states: &'a BTreeMap<String, GatedSourceState>,
+    anchors: &'a BTreeMap<String, (i64, String)>,
+}
+
+impl SyncSourceCtx<'_> {
+    fn record_notice(
+        &self,
+        key: &str,
+        kind: &str,
+        text: &str,
+        evidence: &Value,
+        out: (&mut bool, &mut Vec<String>),
+    ) -> Option<i64> {
+        let (cacheable, lines) = out;
+        let record = json!({
+            "type": "alert.fired",
+            "key": key,
+            "kind": kind,
+            "subject": self.source,
+            "notice": true,
+            "text": text,
+            "evidence": evidence,
+        });
+        match record_notice_idempotent(self.store, &record) {
+            Ok(Some(event_id)) => {
+                *cacheable = false;
+                Some(event_id)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                *cacheable = false;
+                let verb = if kind == SOURCE_MAIN_ADVANCED_KIND {
+                    "external main advance on"
+                } else {
+                    "external main sync"
+                };
+                lines.push(format!("{}: {verb} {}: {error}", self.caller, self.source));
+                None
+            }
+        }
+    }
+
+    fn record_landed(
+        &self,
+        source_hash: u64,
+        label: &str,
+        (old_sha, current_head): (&str, &str),
+        (landing_event, record_type): (i64, &str),
+        out: (&mut bool, &mut Vec<String>),
+    ) {
+        self.record_notice(
+            &format!("source_main_synced:{source_hash:016x}:landed:{landing_event}"),
+            SOURCE_MAIN_SYNCED_KIND,
+            &format!(
+                "recorded {label} on {} ({}..{}, {record_type})",
+                self.source,
+                short_sha(old_sha),
+                short_sha(current_head)
+            ),
+            &json!({
+                "source": self.source, "ref": "refs/heads/main", "from": old_sha,
+                "head": current_head, "reason": record_type, "landing_event_id": landing_event,
+                "missions": self.missions,
+            }),
+            out,
+        );
+    }
+
+    fn record_advance(
+        &self,
+        source_hash: u64,
+        anchor_event: i64,
+        old_sha: &str,
+        current_head: &str,
+        (cacheable, lines): (&mut bool, &mut Vec<String>),
+    ) {
+        let diff = summarize_main_move(self.source, old_sha, current_head);
+        let range_hash = crate::sources::fnv(&format!("{old_sha}..{current_head}"));
+        if let Some(event_id) = self.record_notice(
+            &format!("source_main_advanced:{source_hash:016x}:{anchor_event}:{range_hash:016x}"),
+            SOURCE_MAIN_ADVANCED_KIND,
+            &format!(
+                "{} refs/heads/main moved externally {}..{} ({})",
+                self.source,
+                short_sha(old_sha),
+                short_sha(current_head),
+                diff.update_kind
+            ),
+            &json!({
+                "source": self.source, "ref": "refs/heads/main", "from": old_sha, "to": current_head,
+                "update_kind": diff.update_kind, "old_reachable": diff.old_reachable,
+                "ahead": diff.ahead, "behind": diff.behind, "subjects": diff.subjects,
+                "missions": self.missions,
+            }),
+            (cacheable, lines),
+        ) {
+            lines.push(format!(
+                "{}: external main advance on {} ({}..{}, {}): recorded event #{event_id}",
+                self.caller,
+                self.source,
+                short_sha(old_sha),
+                short_sha(current_head),
+                diff.update_kind
+            ));
+        }
+    }
+
+    fn sync_one(
+        &self,
+        heads: &mut Vec<(String, String)>,
+        cacheable: &mut bool,
+        lines: &mut Vec<String>,
+    ) {
+        let current_head = match read_local_main(self.source) {
+            Ok(Some(sha)) => sha,
+            Ok(None) => {
+                *cacheable = false;
+                return;
+            }
+            Err(error) => {
+                *cacheable = false;
+                lines.push(format!(
+                    "{}: external main sync {}: {error}",
+                    self.caller, self.source
+                ));
+                return;
+            }
+        };
+        heads.push((self.source.to_string(), current_head.clone()));
+        let ((anchor_event, anchor_sha), anchor_ok) = effective_anchor(
+            self.store,
+            self.source,
+            self.gated_states,
+            self.anchors.get(self.source),
+        );
+        *cacheable &= anchor_ok;
+        let source_hash = crate::sources::fnv(self.source);
+        let Some(old_sha) = anchor_sha else {
+            self.record_notice(
+                &format!("source_main_synced:{source_hash:016x}:init"),
+                SOURCE_MAIN_SYNCED_KIND,
+                &format!(
+                    "initialized main tracking on {} at {}",
+                    self.source,
+                    short_sha(&current_head)
+                ),
+                &json!({
+                    "source": self.source, "ref": "refs/heads/main",
+                    "head": current_head, "reason": "baseline", "missions": self.missions,
+                }),
+                (cacheable, lines),
+            );
+            return;
+        };
+        if old_sha == current_head
+            || self
+                .gated_states
+                .get(self.source)
+                .is_some_and(|s| s.in_flight_candidates.iter().any(|c| c == &current_head))
+        {
+            return;
+        }
+        match main_landing_info(self.store, self.source, &current_head) {
+            Ok((_, true)) => return,
+            Ok((Some((ev, rtype)), false)) if ev > anchor_event => {
+                self.record_landed(
+                    source_hash,
+                    "integrate landing",
+                    (&old_sha, &current_head),
+                    (ev, &rtype),
+                    (cacheable, lines),
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(()) => *cacheable = false,
+        }
+        match owner_request_move_after(self.store, anchor_event, self.source, &current_head) {
+            Ok(Some((ev, rtype))) => {
+                self.record_landed(
+                    source_hash,
+                    "integrate owner push",
+                    (&old_sha, &current_head),
+                    (ev, &rtype),
+                    (cacheable, lines),
+                );
+                return;
+            }
+            Ok(None) => {}
+            Err(()) => *cacheable = false,
+        }
+        self.record_advance(
+            source_hash,
+            anchor_event,
+            &old_sha,
+            &current_head,
+            (cacheable, lines),
+        );
+    }
+}
+
 pub(crate) fn sync_external_main(
     store: &PostgresStore,
     caller: &str,
@@ -1905,9 +1687,6 @@ pub(crate) fn sync_external_main(
     sync_external_main_inner(store, caller, lines).0
 }
 
-/// Cached counterpart to [`sync_external_main`] for `spawn loop`: when
-/// `dispatch_watermark` has not moved and every cached local `refs/heads/main`
-/// SHA matches on disk, returns immediately with zero database queries.
 pub(crate) fn sync_external_main_cached(
     store: &PostgresStore,
     caller: &str,
@@ -1926,7 +1705,6 @@ pub(crate) fn sync_external_main_cached(
     count
 }
 
-#[allow(clippy::too_many_lines)]
 fn sync_external_main_inner(
     store: &PostgresStore,
     caller: &str,
@@ -1950,226 +1728,38 @@ fn sync_external_main_inner(
         }
     };
     let anchors = latest_sync_anchors(&rows);
-    let (gated_states, gated_ok) = gated_source_states(store);
-    let mut cacheable = gated_ok;
+    let (gated_states, mut cacheable) = gated_source_states(store);
     let mut heads = Vec::with_capacity(watched.len());
-
     for (source, missions) in &watched {
-        let current_head = match read_local_main(source) {
-            Ok(Some(sha)) => sha,
-            Ok(None) => {
-                cacheable = false;
-                continue;
-            }
-            Err(error) => {
-                cacheable = false;
-                lines.push(format!("{caller}: external main sync {source}: {error}"));
-                continue;
-            }
-        };
-        heads.push((source.clone(), current_head.clone()));
-        let ((anchor_event, anchor_sha), anchor_ok) =
-            effective_anchor(store, source, &gated_states, anchors.get(source));
-        cacheable &= anchor_ok;
-        let source_hash = crate::sources::fnv(source);
-        let Some(old_sha) = anchor_sha else {
-            let init_record = json!({
-                "type": "alert.fired",
-                "key": format!("source_main_synced:{source_hash:016x}:init"),
-                "kind": SOURCE_MAIN_SYNCED_KIND,
-                "subject": source,
-                "notice": true,
-                "text": format!(
-                    "initialized main tracking on {source} at {}",
-                    short_sha(&current_head)
-                ),
-                "evidence": {
-                    "source": source,
-                    "ref": "refs/heads/main",
-                    "head": current_head,
-                    "reason": "baseline",
-                    "missions": missions,
-                },
-            });
-            match record_notice_idempotent(store, &init_record) {
-                Ok(Some(_)) => cacheable = false,
-                Ok(None) => {}
-                Err(error) => {
-                    cacheable = false;
-                    lines.push(format!("{caller}: external main sync {source}: {error}"));
-                }
-            }
-            continue;
-        };
-        if old_sha == current_head {
-            continue;
+        SyncSourceCtx {
+            store,
+            caller,
+            source,
+            missions,
+            gated_states: &gated_states,
+            anchors: &anchors,
         }
-        let candidate_in_flight = gated_states.get(source).is_some_and(|state| {
-            state
-                .in_flight_candidates
-                .iter()
-                .any(|cand| cand == &current_head)
-        });
-        if candidate_in_flight {
-            continue;
-        }
-        match main_landing_info(store, source, &current_head) {
-            Ok((landing, pending_owner_match)) => {
-                if pending_owner_match {
-                    continue;
-                }
-                if let Some((landing_event, record_type)) = landing
-                    && landing_event > anchor_event
-                {
-                    let synced_record = json!({
-                        "type": "alert.fired",
-                        "key": format!(
-                            "source_main_synced:{source_hash:016x}:landed:{landing_event}"
-                        ),
-                        "kind": SOURCE_MAIN_SYNCED_KIND,
-                        "subject": source,
-                        "notice": true,
-                        "text": format!(
-                            "recorded integrate landing on {source} ({}..{}, {record_type})",
-                            short_sha(&old_sha),
-                            short_sha(&current_head)
-                        ),
-                        "evidence": {
-                            "source": source,
-                            "ref": "refs/heads/main",
-                            "from": old_sha,
-                            "head": current_head,
-                            "reason": record_type,
-                            "landing_event_id": landing_event,
-                            "missions": missions,
-                        },
-                    });
-                    match record_notice_idempotent(store, &synced_record) {
-                        Ok(Some(_)) => cacheable = false,
-                        Ok(None) => {}
-                        Err(error) => {
-                            cacheable = false;
-                            lines.push(format!("{caller}: external main sync {source}: {error}"));
-                        }
-                    }
-                    continue;
-                }
-            }
-            Err(()) => cacheable = false,
-        }
-        match owner_request_move_after(store, anchor_event, source, &current_head) {
-            Ok(Some((landing_event, record_type))) => {
-                let synced_record = json!({
-                    "type": "alert.fired",
-                    "key": format!("source_main_synced:{source_hash:016x}:landed:{landing_event}"),
-                    "kind": SOURCE_MAIN_SYNCED_KIND,
-                    "subject": source,
-                    "notice": true,
-                    "text": format!(
-                        "recorded integrate owner push on {source} ({}..{}, {record_type})",
-                        short_sha(&old_sha),
-                        short_sha(&current_head)
-                    ),
-                    "evidence": {
-                        "source": source,
-                        "ref": "refs/heads/main",
-                        "from": old_sha,
-                        "head": current_head,
-                        "reason": record_type,
-                        "landing_event_id": landing_event,
-                        "missions": missions,
-                    },
-                });
-                match record_notice_idempotent(store, &synced_record) {
-                    Ok(Some(_)) => cacheable = false,
-                    Ok(None) => {}
-                    Err(error) => {
-                        cacheable = false;
-                        lines.push(format!("{caller}: external main sync {source}: {error}"));
-                    }
-                }
-                continue;
-            }
-            Ok(None) => {}
-            Err(()) => cacheable = false,
-        }
-
-        let diff = summarize_main_move(source, &old_sha, &current_head);
-        let range_hash = crate::sources::fnv(&format!("{old_sha}..{current_head}"));
-        let key =
-            format!("source_main_advanced:{source_hash:016x}:{anchor_event}:{range_hash:016x}");
-        let adv_record = json!({
-            "type": "alert.fired",
-            "key": key,
-            "kind": SOURCE_MAIN_ADVANCED_KIND,
-            "subject": source,
-            "notice": true,
-            "text": format!(
-                "{source} refs/heads/main moved externally {}..{} ({})",
-                short_sha(&old_sha),
-                short_sha(&current_head),
-                diff.update_kind
-            ),
-            "evidence": {
-                "source": source,
-                "ref": "refs/heads/main",
-                "from": old_sha,
-                "to": current_head,
-                "update_kind": diff.update_kind,
-                "old_reachable": diff.old_reachable,
-                "ahead": diff.ahead,
-                "behind": diff.behind,
-                "subjects": diff.subjects,
-                "missions": missions,
-            },
-        });
-        match record_notice_idempotent(store, &adv_record) {
-            Ok(Some(event_id)) => {
-                cacheable = false;
-                lines.push(format!(
-                    "{caller}: external main advance on {source} ({}..{}, {}): recorded event \
-                     #{event_id}",
-                    short_sha(&old_sha),
-                    short_sha(&current_head),
-                    diff.update_kind
-                ));
-            }
-            Ok(None) => {}
-            Err(error) => {
-                cacheable = false;
-                lines.push(format!(
-                    "{caller}: external main advance on {source}: {error}"
-                ));
-            }
-        }
+        .sync_one(&mut heads, &mut cacheable, lines);
     }
-
     (watched.len(), cacheable.then_some(heads))
 }
 
-/// Digest news items for external `refs/heads/main` movements stored in
-/// `spawn_alerts` (`SOURCE_MAIN_ADVANCED_KIND`) and not yet told to the
-/// supervisor (`missions main-advanced-<event_id>`).
 pub(crate) fn main_advanced_news(alert_rows: &[Value]) -> Vec<Escalation> {
     alert_rows
         .iter()
         .filter(|row| row["kind"].as_str() == Some(SOURCE_MAIN_ADVANCED_KIND))
         .filter_map(|row| {
             let id = row["fired_event_id"].as_i64()?;
-            let evidence = &row["evidence"];
-            let source = evidence["source"]
-                .as_str()
-                .or_else(|| row["subject"].as_str())?;
-            let from = short_sha(evidence["from"].as_str().unwrap_or("?"));
-            let to = short_sha(evidence["to"].as_str().unwrap_or("?"));
-            let update_kind = evidence["update_kind"].as_str().unwrap_or("updated");
-            let old_reachable = evidence["old_reachable"].as_bool().unwrap_or(true);
-            let ahead = evidence["ahead"].as_u64().unwrap_or(0);
-            let behind = evidence["behind"].as_u64().unwrap_or(0);
-            let missions: Vec<String> = evidence["missions"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let ev = &row["evidence"];
+            let source = ev["source"].as_str().or_else(|| row["subject"].as_str())?;
+            let from = short_sha(ev["from"].as_str().unwrap_or("?"));
+            let to = short_sha(ev["to"].as_str().unwrap_or("?"));
+            let update_kind = ev["update_kind"].as_str().unwrap_or("updated");
+            let old_reachable = ev["old_reachable"].as_bool().unwrap_or(true);
+            let ahead = ev["ahead"].as_u64().unwrap_or(0);
+            let behind = ev["behind"].as_u64().unwrap_or(0);
+            let missions: Vec<String> = arr(&ev["missions"])
+                .iter()
                 .filter_map(Value::as_i64)
                 .map(|m| format!("#{m}"))
                 .collect();
@@ -2197,61 +1787,36 @@ pub(crate) fn main_advanced_news(alert_rows: &[Value]) -> Vec<Escalation> {
                 }
                 _ => format!("non-fast-forward / rebase, +{ahead}/-{behind}"),
             };
-            let subjects: Vec<&str> = evidence["subjects"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let subjects: Vec<&str> = arr(&ev["subjects"])
+                .iter()
                 .filter_map(Value::as_str)
                 .collect();
-            let shown_count = u64::try_from(subjects.len()).unwrap_or(u64::MAX);
+            let shown = u64::try_from(subjects.len()).unwrap_or(u64::MAX);
             let summary = if subjects.is_empty() {
                 String::new()
-            } else if old_reachable && ahead > shown_count {
-                format!(
-                    " — {}; (+{} more)",
-                    subjects.join("; "),
-                    ahead - shown_count
-                )
+            } else if old_reachable && ahead > shown {
+                format!(" — {}; (+{} more)", subjects.join("; "), ahead - shown)
             } else {
                 format!(" — {}", subjects.join("; "))
             };
-            Some(Escalation {
-                session_id: MISSIONS_SESSION.to_string(),
-                id: format!("main-advanced-{id}"),
-                why: Why::MainAdvanced,
-                line: format!(
-                    "{source}{mission_phrase} refs/heads/main moved {from}..{to} ({delta}){summary}. \
-                     Refresh your view of main before assigning new tasks to avoid duplicating \
-                     already-merged work."
+            Some(mission_esc(
+                format!("main-advanced-{id}"),
+                Why::MainAdvanced,
+                format!(
+                    "{source}{mission_phrase} refs/heads/main moved {from}..{to} \
+                     ({delta}){summary}. Refresh your view of main before assigning new tasks to \
+                     avoid duplicating already-merged work."
                 ),
-                since_ms: row["fired_at_ms"].as_i64(),
-            })
+                row["fired_at_ms"].as_i64(),
+            ))
         })
         .collect()
 }
 
-/// Operational factory alert kinds routed to `agent_supervisor` first while
-/// the supervisor and JEV are healthy and within the escalation window/cap.
-pub(crate) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 11] = [
-    "source_main_red",
-    "host_fault_streak",
-    "task_stalled",
-    "task_revise_stalled",
-    "task_gate_wait_stalled",
-    "task_undelivered",
-    "task_parked",
-    "controller_behind",
-    "remote_agent_dead_letter",
-    "remote_agent_unreported",
-    "remote_queue_admission_blocked",
-];
+fn trimmed_str(v: &Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
 
-/// Open operational alerts from `spawn_alerts` turned into one-shot digest
-/// items (`Why::OperationalAlert`) for `agent_supervisor`. Deduplicated within
-/// the batch by `(key, fired_event_id)` and across digests via the deterministic
-/// `host op-alert-<fired_event_id>-<key_hash>` tag in `told`, while skipping
-/// items already covered in the same digest by `Why::MainRed` or a parked
-/// `Why::GateHostFault`.
 pub(crate) fn supervisor_operational_alerts(
     alert_rows: &[Value],
     existing_host: &[Escalation],
@@ -2259,68 +1824,58 @@ pub(crate) fn supervisor_operational_alerts(
     let mut seen: BTreeSet<(&str, i64)> = BTreeSet::new();
     alert_rows
         .iter()
-        .filter(|row| row["state"].as_str() == Some("open"))
+        .filter(|r| r["state"].as_str() == Some("open"))
         .filter_map(|row| {
             let kind = row["kind"].as_str()?;
             if !SUPERVISOR_FIRST_ALERT_KINDS.contains(&kind) {
                 return None;
             }
             let key = row["key"].as_str().filter(|k| !k.is_empty())?;
-            let fired_event_id = row["fired_event_id"].as_i64().filter(|id| *id > 0)?;
+            let fired_event_id = row["fired_event_id"].as_i64().filter(|&id| id > 0)?;
             if !seen.insert((key, fired_event_id)) {
                 return None;
             }
-            let evidence = &row["evidence"];
+            let ev = &row["evidence"];
             if kind == "source_main_red" {
-                let source = evidence["source"]
-                    .as_str()
-                    .or_else(|| row["subject"].as_str());
-                if existing_host.iter().any(|item| {
-                    item.why == Why::MainRed && source.is_some_and(|s| item.line.contains(s))
-                }) {
+                let source = ev["source"].as_str().or_else(|| row["subject"].as_str());
+                if existing_host
+                    .iter()
+                    .any(|i| i.why == Why::MainRed && source.is_some_and(|s| i.line.contains(s)))
+                {
                     return None;
                 }
             }
             if kind == "task_parked"
-                && let Some(task) = evidence["task"].as_i64()
+                && let Some(task) = ev["task"].as_i64()
             {
                 let marker = format!("task #{task} ");
-                if existing_host.iter().any(|item| {
-                    item.why == Why::GateHostFault
-                        && item.line.contains("is parked:")
-                        && item.line.contains(&marker)
+                if existing_host.iter().any(|i| {
+                    i.why == Why::GateHostFault
+                        && i.line.contains("is parked:")
+                        && i.line.contains(&marker)
                 }) {
                     return None;
                 }
             }
-            let subject = row["subject"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("factory");
-            let raw_text = row["text"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(key);
-            let body: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let subject = trimmed_str(&row["subject"]).unwrap_or("factory");
+            let body: String = trimmed_str(&row["text"])
+                .unwrap_or(key)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             let mut line = format!("[{kind}] {subject}: {body}");
-            if let Some(cmd) = evidence["command"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            if let Some(cmd) = trimmed_str(&ev["command"])
                 && !body.contains(cmd)
             {
                 let _ = write!(line, " (command: {cmd})");
             }
             let key_hash = crate::sources::fnv(key) & 0xffff_ffff;
-            Some(Escalation {
-                session_id: HOST_SESSION.to_string(),
-                id: format!("op-alert-{fired_event_id}-{key_hash:08x}"),
-                why: Why::OperationalAlert,
+            Some(host_esc(
+                format!("op-alert-{fired_event_id}-{key_hash:08x}"),
+                Why::OperationalAlert,
                 line,
-                since_ms: row["fired_at_ms"].as_i64(),
-            })
+                row["fired_at_ms"].as_i64(),
+            ))
         })
         .collect()
 }

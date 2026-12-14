@@ -1,12 +1,4 @@
 //! Closed-ADT automatic recovery, quota-pool failover, single-fire wake,
-//! unknown-side-effect verification, and billing-reconciliation logic for
-//! remote agent tasks (issue #735).
-//!
-//! All functions here are pure and integer-only: `spawn-postgres` persists the
-//! resulting [`TaskRecoveryEvent`] and [`QuotaPoolEvent`] records in the
-//! append-only event log (`spawn_events`), and `spawn-cli` drives collection,
-//! failover, scheduled wake, `/api/home`, and task detail from the folded
-//! [`TaskRecoveryView`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,11 +8,9 @@ use crate::grading::SkillGrade;
 use crate::node_proto::result::{ResultMeta, RunOutcome, WrapperErrorKind};
 
 /// Default cap on automatic bounded recovery retries before explicit human
-/// escalation.
 pub const DEFAULT_MAX_AUTO_RETRIES: u32 = 3;
 
 /// Number of consecutive HTTP 401 failures on one quota pool before triggering
-/// a single re-authentication request.
 pub const CONSECUTIVE_401_REAUTH_THRESHOLD: u32 = 2;
 
 /// Minimum transient `Retry-After` delay respected for HTTP 429 (1 second).
@@ -88,7 +78,6 @@ pub enum RemoteFaultKind {
 }
 
 /// Structured side-channel hints read alongside [`ResultMeta`] (e.g. from
-/// `meta.env` or a negotiated #731 `usage_report` event).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FaultHints<'a> {
     /// Structured fault tag from a `usage_report` (`rate_limited`, `quota_exhausted`, `auth_failure`).
@@ -111,25 +100,18 @@ pub enum SideEffectState {
     Unknown {},
 }
 
-impl Default for SideEffectState {
-    fn default() -> Self {
-        Self::Clean {}
-    }
-}
+impl_default_variant!(SideEffectState => Clean);
 
 /// Parse an HTTP `Retry-After` value (delta seconds, RFC3339 UTC timestamp,
-/// IMF-fixdate HTTP date, or millisecond epoch) into a bounded delay in ms.
 pub fn parse_retry_after_ms(raw: &str, now_ms: i64) -> Option<i64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Ok(seconds) = trimmed.parse::<i64>() {
-        if seconds <= 0 {
-            return Some(MIN_RATE_LIMIT_MS);
-        }
         return Some(
             seconds
+                .max(0)
                 .saturating_mul(1_000)
                 .clamp(MIN_RATE_LIMIT_MS, MAX_COOLDOWN_MS),
         );
@@ -142,67 +124,55 @@ pub fn parse_retry_after_ms(raw: &str, now_ms: i64) -> Option<i64> {
 }
 
 /// Parse an RFC3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`) or IMF-fixdate
-/// (`Wed, 21 Oct 2026 07:28:00 GMT`) string into Unix epoch milliseconds.
 pub fn parse_utc_timestamp_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if let Some(ms) = parse_rfc3339_utc_ms(s) {
-        return Some(ms);
-    }
-    parse_http_date_ms(s)
+    parse_rfc3339_utc_ms(s).or_else(|| parse_http_date_ms(s))
+}
+
+fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
+    let mut t = s.split(':');
+    let hms = (
+        t.next()?.parse().ok()?,
+        t.next()?.parse().ok()?,
+        t.next()?.parse().ok()?,
+    );
+    t.next().is_none().then_some(hms)
 }
 
 fn parse_rfc3339_utc_ms(s: &str) -> Option<i64> {
-    let body = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
-    let (date, time) = body.split_once('T').or_else(|| body.split_once('t'))?;
+    let body = s.strip_suffix(['Z', 'z'])?;
+    let (date, time) = body.split_once(['T', 't'])?;
     let mut d = date.split('-');
-    let year: i64 = d.next()?.parse().ok()?;
-    let month: u32 = d.next()?.parse().ok()?;
-    let day: u32 = d.next()?.parse().ok()?;
+    let (year, month, day) = (
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+    );
     if d.next().is_some() {
         return None;
     }
-    let time_whole = time.split('.').next()?;
-    let mut t = time_whole.split(':');
-    let hour: u32 = t.next()?.parse().ok()?;
-    let min: u32 = t.next()?.parse().ok()?;
-    let sec: u32 = t.next()?.parse().ok()?;
-    if t.next().is_some() {
-        return None;
-    }
+    let (hour, min, sec) = parse_hms(time.split('.').next()?)?;
     utc_ymd_hms_to_ms(year, month, day, hour, min, sec)
 }
 
 fn parse_http_date_ms(s: &str) -> Option<i64> {
-    // Format: "Wed, 21 Oct 2026 07:28:00 GMT"
-    let after_comma = s.split_once(',')?.1.trim();
-    let parts: Vec<&str> = after_comma.split_whitespace().collect();
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let parts: Vec<&str> = s.split_once(',')?.1.split_whitespace().collect();
     if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
         return None;
     }
     let day: u32 = parts[0].parse().ok()?;
-    let month: u32 = match parts[1].to_ascii_lowercase().as_str() {
-        "jan" => 1,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
-        "may" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" => 10,
-        "nov" => 11,
-        "dec" => 12,
-        _ => return None,
-    };
+    let month = u32::try_from(
+        MONTHS
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(parts[1]))?,
+    )
+    .ok()?
+        + 1;
     let year: i64 = parts[2].parse().ok()?;
-    let mut t = parts[3].split(':');
-    let hour: u32 = t.next()?.parse().ok()?;
-    let min: u32 = t.next()?.parse().ok()?;
-    let sec: u32 = t.next()?.parse().ok()?;
-    if t.next().is_some() {
-        return None;
-    }
+    let (hour, min, sec) = parse_hms(parts[3])?;
     utc_ymd_hms_to_ms(year, month, day, hour, min, sec)
 }
 
@@ -223,25 +193,13 @@ fn utc_ymd_hms_to_ms(
     {
         return None;
     }
-    // Howard Hinnant's civil-from-days inverse (exact Gregorian days since 1970-01-01).
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let secs = days
-        .checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))?;
-    secs.checked_mul(1_000)
+    let days = crate::time::days_from_civil(year, i64::from(month), i64::from(day));
+    days.checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))?
+        .checked_mul(1_000)
 }
 
 /// Extract structured [`RemoteFaultKind`] from `meta` and structured `hints`.
-///
-/// Ordinary non-zero exits with no commits are strictly classified as
-/// [`RemoteFaultKind::ExitNoCommits`] and are NEVER inferred to be quota
-/// exhaustion.
 pub fn classify_remote_fault(
     meta: &ResultMeta,
     hints: &FaultHints<'_>,
@@ -304,7 +262,6 @@ pub fn classify_remote_fault(
             if !has_zero_work(meta) {
                 return None;
             }
-            // Structured usage_report fault from #731 overrides only when explicit.
             if let Some(explicit) = classify_structured_fault_tag(
                 hints.usage_fault,
                 retry_after_ms,
@@ -369,8 +326,6 @@ fn classify_structured_fault_tag(
 }
 
 /// Bounded exponential backoff delay in milliseconds for automatic retry
-/// `attempt` (1-based), honoring an explicit `hint_ms` (`Retry-After` / pool
-/// recheck) when present.
 pub fn bounded_retry_delay_ms(attempt: u32, hint_ms: Option<i64>) -> i64 {
     if let Some(hint) = hint_ms {
         return hint.clamp(MIN_RATE_LIMIT_MS, MAX_COOLDOWN_MS);
@@ -406,9 +361,6 @@ pub fn cooldown_until_ms(fault: &RemoteFaultKind, now_ms: i64) -> Option<i64> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Quota-pool cooldown and single-fire re-auth tracker
-
 /// Authentication standing of one quota pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -426,11 +378,7 @@ pub enum PoolAuthState {
     },
 }
 
-impl Default for PoolAuthState {
-    fn default() -> Self {
-        Self::Authorized {}
-    }
-}
+impl_default_variant!(PoolAuthState => Authorized);
 
 /// Folded runtime state of one quota pool.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -504,7 +452,6 @@ pub enum PoolEventOutcome {
     /// State updated with no new re-auth trigger.
     Updated {},
     /// This event transitioned the pool into `ReauthRequired` for the first time
-    /// in the current incident; the caller must emit the single re-auth alert/action.
     TriggerReauthOnce {
         /// Pool identifier requiring re-authentication.
         pool_id: String,
@@ -530,7 +477,6 @@ impl PoolTracker {
     }
 
     /// Apply one event, returning [`PoolEventOutcome::TriggerReauthOnce`] ONLY on
-    /// the first transition into [`PoolAuthState::ReauthRequired`] for an incident.
     pub fn apply(&mut self, event: &QuotaPoolEvent) -> PoolEventOutcome {
         match event {
             QuotaPoolEvent::Cooled {
@@ -606,9 +552,6 @@ impl PoolTracker {
             })
     }
 }
-
-// ---------------------------------------------------------------------------
-// Peer failover candidate admission
 
 /// Authorization standing of a failover candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -752,8 +695,6 @@ pub enum FailoverSelection {
 }
 
 /// Select the cheapest eligible peer failover candidate satisfying engine/model
-/// authorization, skill grade, capability, context, rate, price cap, and
-/// independent non-cooling quota pool constraints.
 pub fn select_failover_candidate(
     candidates: &[FailoverCandidate],
     req: &CandidateRequirements,
@@ -873,9 +814,6 @@ fn check_candidate(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Durable Task Recovery State Machine, Audit Trail & Home/Task Detail View
-
 /// Why automatic recovery was halted by explicit control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -970,7 +908,6 @@ pub enum AttemptOutcome {
 }
 
 /// One durable audit entry recording an attempt (exhausted primary, failover,
-/// scheduled wake, or successful delivery).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryAttemptRecord {
     /// 1-based attempt number in this recovery sequence.
@@ -1063,11 +1000,7 @@ pub enum RecoveryPhase {
     },
 }
 
-impl Default for RecoveryPhase {
-    fn default() -> Self {
-        Self::Clear {}
-    }
-}
+impl_default_variant!(RecoveryPhase => Clear);
 
 /// Durable task recovery event appended to `spawn_events`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1423,8 +1356,6 @@ impl TaskRecoveryState {
     }
 
     /// Whether automatic redispatch is due right now, returning the `wake_seq`
-    /// to claim once. Immediately returns `None` if the task is terminal,
-    /// paused/halted, taken over, awaiting verification, escalated, or already woken.
     pub fn due_wake_seq(
         &self,
         task_state: &str,
@@ -1455,9 +1386,6 @@ impl TaskRecoveryState {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Upstream Double-Charge Billing Reconciliation
-
 /// One preserved upstream billing/cost record attached to a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskChargeRecord {
@@ -1476,9 +1404,6 @@ pub struct TaskChargeRecord {
 }
 
 /// Reconciliation flag raised when upstream actually billed at least two
-/// distinct executions across a task's retry/failover/recovery chain. Every
-/// billed execution is preserved as one aggregated record (the per-message
-/// chat turns within it are summed), never deleted or auto-reversed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BillingReconciliationAlert {
     /// Task id with multiple billed executions.
@@ -1493,7 +1418,6 @@ pub struct BillingReconciliationAlert {
     pub preserved_bills: Vec<TaskChargeRecord>,
 }
 
-/// Per-execution rollup of the individual per-message cost rows.
 struct ExecutionBill {
     total_nanos: i128,
     first_at_ms: i64,
@@ -1503,14 +1427,6 @@ struct ExecutionBill {
 }
 
 /// Detect potential upstream double-billing on a task.
-///
-/// A normal task legitimately spans several executions (ordinary `revise`
-/// rework or a manual restart), so multiple `execution_id`s alone are never a
-/// failover double-charge. Reconciliation is flagged ONLY when the task has a
-/// retry/recovery chain (`had_recovery_or_retry`) AND at least two distinct
-/// executions were actually billed. Per-message rows are aggregated to one
-/// preserved summary per execution so `bill_count` counts billed executions
-/// rather than chat turns.
 pub fn detect_duplicate_charges(
     task_id: i64,
     charges: &[TaskChargeRecord],
@@ -1550,8 +1466,6 @@ pub fn detect_duplicate_charges(
         }
     }
 
-    // One preserved summary per distinct billed execution; a single execution
-    // with many chat turns is one upstream bill stream, not a double charge.
     if bills_by_execution.len() < 2 {
         return None;
     }
@@ -1625,11 +1539,7 @@ fn format_usd_nanos(nanos: i128) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unified Home + Task Detail Projection
-
 /// Serialized recovery summary attached to a task on `/api/missions` and read
-/// by `/api/home` and Task Detail UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecoveryView {
     /// Who is currently responsible for advancing this task.
@@ -1659,10 +1569,6 @@ pub struct ActiveWorkerInfo {
 }
 
 /// Project the durable recovery state + billing reconciliation into the single
-/// [`TaskRecoveryView`] rendered by both `/api/home` and Task Detail.
-///
-/// Returns `None` for clean tasks with no recovery history and no billing
-/// reconciliation flag so baseline responses stay unchanged.
 pub fn build_recovery_view(
     state: &TaskRecoveryState,
     billing: Option<BillingReconciliationAlert>,

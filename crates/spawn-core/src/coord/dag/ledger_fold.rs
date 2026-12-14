@@ -1,10 +1,4 @@
 //! Fold a causal event chain onto one plan's in-memory ledger.
-//!
-//! A chain is a sequence of [`DagEventEnvelope`]s whose positions count from 1
-//! and whose digests name the envelope before them. Folding replays that
-//! sequence onto a [`DagLedger`]: each event is applied in order, and the first
-//! refusal stops the fold. Nothing here reads a file, a clock, an environment
-//! variable or another spawn crate.
 
 use std::collections::BTreeSet;
 
@@ -15,21 +9,18 @@ use super::proof::{compute_event_digest, compute_rollup_digest};
 use super::topology::validate_plan_topology;
 use super::types::{DagError, DagEventEnvelope, DagEventKind, DagPlan, NodeOutcome, NodeSpec};
 
-/// Why `seq` does not follow the chain: it must count from 1, one at a time.
 fn seq_gap(seq: u64) -> DagError {
     DagError::BrokenChain {
         reason: format!("sequence {seq} does not follow the chain"),
     }
 }
 
-/// Why the digest at `seq` does not name the envelope before it.
 fn digest_break(seq: u64) -> DagError {
     DagError::BrokenChain {
         reason: format!("digest at sequence {seq} does not name the previous envelope"),
     }
 }
 
-/// An [`DagError::InvalidInput`] naming `what` and `reason`.
 fn invalid(what: &'static str, reason: &str) -> DagError {
     DagError::InvalidInput {
         what,
@@ -38,18 +29,6 @@ fn invalid(what: &'static str, reason: &str) -> DagError {
 }
 
 /// Whether `events` is one unbroken chain.
-///
-/// The first envelope is sequence 1 and carries no previous digest. Every
-/// later envelope is one past the sequence before it, its `prev_digest`
-/// matches the previous envelope's `event_digest`, and every envelope's own
-/// `event_digest` equals [`compute_event_digest`] over `(seq, prev_digest, kind)`.
-///
-/// # Errors
-///
-/// [`DagError::InvalidInput`] when `events` is empty.
-/// [`DagError::BrokenChain`] when a sequence skips or repeats, when the first
-/// envelope names a previous digest, when a later digest does not name the
-/// envelope before it, or when an envelope's `event_digest` does not match its payload.
 pub fn validate_event_chain(events: &[DagEventEnvelope]) -> Result<(), DagError> {
     let Some(first) = events.first() else {
         return Err(invalid("events", "must not be empty"));
@@ -67,7 +46,6 @@ pub fn validate_event_chain(events: &[DagEventEnvelope]) -> Result<(), DagError>
     Ok(())
 }
 
-/// [`DagError::BrokenChain`] unless `envelope.event_digest` commits to its payload.
 fn check_event_digest(envelope: &DagEventEnvelope) -> Result<(), DagError> {
     let expected =
         compute_event_digest(envelope.seq, envelope.prev_digest.as_ref(), &envelope.kind);
@@ -82,7 +60,6 @@ fn check_event_digest(envelope: &DagEventEnvelope) -> Result<(), DagError> {
     Ok(())
 }
 
-/// [`DagError::BrokenChain`] unless `next` is one past `prev`, names it, and commits to itself.
 fn check_link(prev: &DagEventEnvelope, next: &DagEventEnvelope) -> Result<(), DagError> {
     if next.seq != prev.seq + 1 {
         return Err(seq_gap(next.seq));
@@ -105,8 +82,6 @@ pub struct FoldSummary {
     pub rollup_digest: Sha256,
 }
 
-/// Incremental wave verification state tracked across [`DagEventKind::VerifyWave`]
-/// and checked in [`DagEventKind::FinalizeRollup`].
 #[derive(Default)]
 struct WaveReplayState {
     last_wave: Option<u32>,
@@ -114,21 +89,6 @@ struct WaveReplayState {
 }
 
 /// Replay `events` onto a fresh ledger of `plan`.
-///
-/// The chain is checked first, then the plan's topology. Each event is applied
-/// in order and the first refusal stops the fold. Wave events must advance
-/// strictly monotonically, verify each node at most once with non-conflicting
-/// leases, and collectively verify all plan nodes before `FinalizeRollup`.
-///
-/// # Errors
-///
-/// [`DagError::BrokenChain`] when the chain skips, repeats or misnames a
-/// digest. [`DagError::InvalidInput`] when the chain is empty, a wave names
-/// no nodes or one node twice, wave numbers fail to increase strictly, or a
-/// node repeats across waves. Whatever [`validate_plan_topology`] and the
-/// ledger refuse, plus [`DagError::UnknownNode`], [`DagError::LeaseConflict`],
-/// [`DagError::GateNotVerified`], [`DagError::IncompleteRollup`] and
-/// [`DagError::RollupMismatch`] from the wave and rollup events.
 pub fn fold_dag_events(
     plan: DagPlan,
     events: &[DagEventEnvelope],
@@ -148,7 +108,6 @@ pub fn fold_dag_events(
     })
 }
 
-/// Apply one event, or the refusal it earns.
 fn apply_event(
     ledger: &mut DagLedger,
     waves: &mut WaveReplayState,
@@ -171,9 +130,6 @@ fn apply_event(
     }
 }
 
-/// The plan's nodes named by `node_ids`, in that order.
-///
-/// Every id must name a node, and no id may repeat.
 fn wave_specs<'a>(
     ledger: &'a DagLedger,
     node_ids: &[String],
@@ -200,8 +156,6 @@ fn wave_specs<'a>(
     Ok(specs)
 }
 
-/// Whether `wave` advances strictly monotonically, `node_ids` are disjoint from
-/// earlier waves, all nodes are verified, and none of their leases collide.
 fn verify_wave(
     ledger: &DagLedger,
     waves: &mut WaveReplayState,
@@ -240,7 +194,6 @@ fn verify_wave(
     Ok(())
 }
 
-/// Close the rollup when every node verified and every node appeared in a `VerifyWave`.
 fn finalize_rollup(
     ledger: &DagLedger,
     waves: &WaveReplayState,

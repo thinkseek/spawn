@@ -1,25 +1,10 @@
 //! The deterministic friction analyst (objective 680, slice C): the
-//! guardrails one pass takes over the system friction book, and the actions
-//! it plans. Everything here is pure and integer-only, like the rest of
-//! `grading`: the caller reads the record and GitHub, and this module
-//! decides what to file, comment or close.
-//!
-//! The pass has four guardrails, in the order
-//! [`plan_friction_actions`] applies them: a bucket whose count reached
-//! zero closes its open issue; a bucket below the threshold is skipped; a
-//! bucket with an open issue is commented on rather than duplicated; and an
-//! issue updated inside the cooldown is left alone, so a just-closed bucket
-//! does not flap open again.
 
 use serde::{Deserialize, Serialize};
 
 use super::{FrictionBucket, FrictionBucketTotal, FrictionSummary};
 
 /// The friction analyst's guardrails (objective 680, slice C): what a
-/// bucket must cost to be filed, over what window it is read, and how long
-/// a filed issue is left alone after its last update. The defaults are
-/// anti-spam: a bucket must recur at least three times and waste at least
-/// ten minutes in a day, and its issue is not touched again for a day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrictionAnalystConfig {
     /// The fewest incidents in the window that justify an issue.
@@ -44,7 +29,6 @@ impl Default for FrictionAnalystConfig {
 }
 
 /// Whether a tracked friction issue is still open: the closed pair the
-/// record and GitHub both hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum IssueLifecycle {
@@ -55,7 +39,6 @@ pub enum IssueLifecycle {
 }
 
 /// One issue the analyst tracks: the GitHub issue labelled
-/// `friction-analyst`, with the fingerprint its body carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedFrictionIssue {
     /// The issue's number.
@@ -71,7 +54,6 @@ pub struct TrackedFrictionIssue {
 }
 
 /// Why the analyst left a bucket alone this pass: the threshold gate or
-/// the cooldown gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum FrictionSkipReason {
@@ -82,7 +64,6 @@ pub enum FrictionSkipReason {
 }
 
 /// What the analyst decided for one bucket in one pass. The first three
-/// change GitHub; [`Self::Skip`] records why nothing did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum FrictionAnalystAction {
@@ -169,21 +150,16 @@ impl FrictionAnalystAction {
     }
 }
 
-/// The opening of the HTML marker a friction issue's body carries, so a
-/// reader finds the fingerprint without reading prose.
 const FRICTION_MARKER_OPEN: &str = "<!-- spawn-friction:";
 
-/// The closing of that marker.
 const FRICTION_MARKER_CLOSE: &str = "-->";
 
 /// The fingerprint of one bucket in one repository: the identity an issue
-/// is deduplicated by.
 pub fn friction_fingerprint(bucket: FrictionBucket, repo: &str) -> String {
     format!("spawn-friction:{}:{}", repo.trim(), bucket.as_str())
 }
 
 /// The fingerprint a friction issue's body carries, if it carries one: the
-/// text between [`FRICTION_MARKER_OPEN`] and the end of the marker line.
 pub fn extract_friction_fingerprint(body: &str) -> Option<String> {
     let start = body.find(FRICTION_MARKER_OPEN)? + FRICTION_MARKER_OPEN.len();
     let rest = &body[start..];
@@ -196,7 +172,6 @@ pub fn extract_friction_fingerprint(body: &str) -> Option<String> {
 }
 
 /// The bucket a fingerprint names, if it names one: its `as_str` suffix
-/// after the `spawn-friction:` prefix.
 pub fn bucket_of_fingerprint(fingerprint: &str) -> Option<FrictionBucket> {
     if !fingerprint.starts_with("spawn-friction:") {
         return None;
@@ -206,7 +181,6 @@ pub fn bucket_of_fingerprint(fingerprint: &str) -> Option<FrictionBucket> {
         .find(|bucket| fingerprint.ends_with(&format!(":{}", bucket.as_str())))
 }
 
-/// The remediation line an issue names for its bucket.
 impl FrictionBucket {
     /// What a person should do about a bucket.
     pub fn remediation(self) -> &'static str {
@@ -233,13 +207,10 @@ impl FrictionBucket {
     }
 }
 
-/// A system-friction tax in thousandths as a percentage with one decimal
-/// (`20` → `2.0%`).
 fn tax_percent(tax_milli: u64) -> String {
     format!("{}.{}%", tax_milli / 10, tax_milli % 10)
 }
 
-/// The title of a new friction issue: the bucket and what it cost.
 fn friction_issue_title(
     bucket: FrictionBucket,
     incidents: u64,
@@ -255,8 +226,6 @@ fn friction_issue_title(
     )
 }
 
-/// The body of a new friction issue: the marker, the numbers, and the
-/// bucket's remediation line.
 fn friction_issue_body(
     bucket: FrictionBucket,
     fingerprint: &str,
@@ -281,7 +250,6 @@ fn friction_issue_body(
     )
 }
 
-/// The comment a recurring bucket adds to its open issue.
 fn friction_comment_body(
     bucket: FrictionBucket,
     incidents: u64,
@@ -297,7 +265,6 @@ fn friction_comment_body(
     )
 }
 
-/// The comment that closes an issue whose bucket resolved.
 fn friction_close_comment(bucket: FrictionBucket, window_hours: u64) -> String {
     format!(
         "No `{}` incidents in the last {window_hours}h: the friction resolved and the analyst is closing this issue. It is filed again only if the bucket crosses the threshold after the cooldown.\n",
@@ -306,25 +273,6 @@ fn friction_close_comment(bucket: FrictionBucket, window_hours: u64) -> String {
 }
 
 /// The actions one pass of the friction analyst takes, deterministic from
-/// its inputs: no clock, no store, no network beyond what the caller read.
-///
-/// Four guardrails, in this order:
-///
-/// 1. **Auto-close resolved**: an [`IssueLifecycle::Open`] issue whose
-///    fingerprint names a known bucket of `repo`, and whose bucket met no
-///    incident in `summary`, is closed. `summary` must list every bucket
-///    that met an incident (`top_n` at least [`FrictionBucket::ALL`]'s
-///    length): a truncated list would read as a resolved bucket.
-/// 2. **Threshold**: a bucket below `min_incidents` or below
-///    `min_wasted_secs` is skipped, so tiny jitter never opens an issue.
-/// 3. **Dedupe**: a bucket with an open issue is commented on, never
-///    duplicated.
-/// 4. **Cooldown**: an issue updated inside `cooldown_hours` is skipped, so
-///    one pass cannot comment twice and a just-closed issue does not
-///    flap open again.
-///
-/// The closings come first, by issue number, then one action per bucket in
-/// `summary.top`'s order.
 pub fn plan_friction_actions(
     summary: &FrictionSummary,
     repo: &str,
@@ -352,8 +300,6 @@ pub fn plan_friction_actions(
     actions
 }
 
-/// Guardrail 1: the open issues whose bucket met no incident in the window,
-/// by issue number.
 fn resolved_closings(
     summary: &FrictionSummary,
     repo: &str,
@@ -387,8 +333,6 @@ fn resolved_closings(
         .collect()
 }
 
-/// The action for one bucket that met incidents: guardrails 2 to 4, one
-/// action, never none.
 fn bucket_action(
     total: &FrictionBucketTotal,
     repo: &str,
@@ -436,8 +380,6 @@ fn bucket_action(
             tax_milli,
         };
     }
-    // A bucket with no open issue may have been closed recently: the
-    // cooldown keeps it from flapping open at the next pass.
     let recent_close = matching
         .iter()
         .filter(|issue| matches!(issue.state, IssueLifecycle::Closed {}))

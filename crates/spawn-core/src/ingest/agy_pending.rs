@@ -1,5 +1,4 @@
 //! The agy tool calls a cursor holds waiting for a result, and the
-//! cancel or kill each may resolve.
 
 use serde_json::Value;
 
@@ -7,7 +6,6 @@ use super::agy_ids::agy_job_id;
 use super::normalized::{Normalized, keyed};
 use crate::event::{EventKind, JobEnd};
 
-/// Pending cancel/kill intent of an agy `manage_task` or `manage_subagents` call.
 pub(super) fn agy_cancel_intent(
     name: &str,
     args: Option<&Value>,
@@ -70,9 +68,6 @@ pub(super) fn agy_cancel_intent(
     }
 }
 
-/// The calls of `cursor` still waiting for a result, ended now: a new
-/// prompt, or an answer with no call, comes after them (an interrupt cut
-/// them, and Esc writes no line).
 pub(super) fn agy_finish_pending(cursor: &mut crate::driver::LineCursor) -> Vec<Normalized> {
     let native = cursor.native.clone();
     cursor.pending_cancels.clear();
@@ -83,7 +78,6 @@ pub(super) fn agy_finish_pending(cursor: &mut crate::driver::LineCursor) -> Vec<
         .collect()
 }
 
-/// The end of the agy tool call `index` of step `made`.
 pub(super) fn agy_completed(
     native: &str,
     made: u64,

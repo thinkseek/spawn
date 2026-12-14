@@ -1,5 +1,4 @@
 //! Drift records (`task.drifted`): what a move under an open task means for
-//! it, decided when the move happens rather than at the task's gate.
 
 use std::collections::BTreeSet;
 
@@ -62,21 +61,15 @@ pub enum DriftAction {
         stale: NonEmpty<BTreeSet<Sha256>>,
     },
     /// Leased or touched paths changed and every one merges cleanly: merge
-    /// main at the next idle prompt.
     Rebase {
         /// The overlapping paths.
         paths: NonEmpty<BTreeSet<RepoPath>>,
     },
     /// An overlapping path conflicts, or falls under an exclusive lease: type
-    /// nothing more and ask the supervisor for a new revision or a cancel.
     Replan(Replan),
 }
 
 /// The paths a replan names: the overlapping ones, and those of them that
-/// conflict or are held exclusively. Its fields are private and every way
-/// in, the wire included, goes through [`Replan::new`], so `conflicts` is
-/// always a subset of `paths`. On the wire it is the variant's two fields,
-/// `paths` and `conflicts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ReplanFields")]
 pub struct Replan {
@@ -86,7 +79,6 @@ pub struct Replan {
 
 impl Replan {
     /// The replan of the overlapping `paths`, naming `conflicts` among them;
-    /// refused when a conflict is not one of `paths`.
     pub fn new(
         paths: NonEmpty<BTreeSet<RepoPath>>,
         conflicts: NonEmpty<BTreeSet<RepoPath>>,
@@ -111,7 +103,6 @@ impl Replan {
     }
 }
 
-/// A [`Replan`] as parsed, before [`Replan::new`] checks it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReplanFields {

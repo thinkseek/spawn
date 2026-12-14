@@ -1,5 +1,4 @@
 //! A start's refusals: refused, main merged, the transcript it resumes and
-//! the mount it gives up.
 
 use super::input_rules::files_digest;
 use super::report::TickReport;
@@ -12,9 +11,6 @@ use crate::id::{AgentId, BranchName, WorkspaceId};
 use crate::port::{BaseMerge, StoreError};
 
 impl Bridge {
-    /// The log refused `execution.started`: the session runs an execution
-    /// another Bridge started. The mount goes, unless it is that
-    /// execution's own workspace.
     pub(super) fn refused_start(
         &mut self,
         claimed: &Claimed,
@@ -31,13 +27,6 @@ impl Bridge {
         Ok(self.give_up_mount(claimed, workspace, why))
     }
 
-    /// Main reaches an agent's branch only here, when an execution starts or
-    /// resumes, and only when it merges cleanly: the merge is recorded as a
-    /// `base_merged` commit. A conflict leaves the branch as it is and is
-    /// recorded (`merge.conflicted`, `marked: false`, keyed by the branch
-    /// head and the files, so a retried start records it once) for the
-    /// supervisor and the integrator; the execution starts on the branch as
-    /// it is. A store that cannot merge is warned of, and changes nothing.
     pub(super) fn merge_main_at_start(
         &self,
         claimed: &Claimed,
@@ -100,9 +89,6 @@ impl Bridge {
         }
     }
 
-    /// Before a resume of `native`: its transcript ready
-    /// ([`Self::ready_transcript`]), and its length, which the execution's
-    /// own lines come after.
     pub(super) fn resumed_transcript(
         &self,
         claimed: &Claimed,
@@ -114,8 +100,6 @@ impl Bridge {
         self.transcript_length(driver, workspace, &claimed.agent_id, native)
     }
 
-    /// How long the transcript of `native` is, as the engine will see it;
-    /// `None` when it does not exist (yet).
     fn transcript_length(
         &self,
         driver: &dyn AgentDriver,
@@ -129,10 +113,6 @@ impl Bridge {
             .map_err(|error| format!("read {path}: {error}"))
     }
 
-    /// A start that fails after its mount, before anything ran in it: the
-    /// mount goes, and the start fails with `why`. The release is recorded
-    /// when the log takes it; when it does not, a restart unmounts again
-    /// ([`Self::release_orphan_mounts`]).
     pub(super) fn give_up_mount(
         &self,
         claimed: &Claimed,

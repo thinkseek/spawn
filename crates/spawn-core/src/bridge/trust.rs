@@ -1,5 +1,4 @@
 //! The engine's startup trust dialog: answered, retried or left to a
-//! person.
 
 use std::time::Duration;
 
@@ -69,9 +68,6 @@ impl Bridge {
         Handled::Finished(Outcome::Failed(format!("answer trust dialog: {error}")))
     }
 
-    /// Pre-flight CAS guard check before recording `CommandStep::Pressing` or
-    /// submitting an audited key command, avoiding orphaned commands when the
-    /// live screen already drifted before `send_key_chords`.
     fn precheck_trust_guard(
         &self,
         active: &Active,
@@ -140,11 +136,6 @@ impl Bridge {
         Ok(TrustSlot::Exhausted)
     }
 
-    /// The startup trust dialog's answer, audited across restarts: each key is
-    /// submitted in retry slots `0..=MAX_TRUST_GUARD_RETRIES` keyed by
-    /// [`trust_answer_key_for`], recorded `pressing`, sent together in a single
-    /// [`KeyChordSequence`] batch with [`KeyGuard`] CAS, and recorded `pressed`
-    /// (or `press_aborted` if retryable CAS drift prevented sending).
     fn answer_trust(
         &self,
         claimed: &Claimed,
@@ -244,8 +235,6 @@ impl Bridge {
         }
     }
 
-    /// The resumable prompt entry point: one non-blocking readiness step per
-    /// claim, with progress kept by `type_prompt` between calls.
     pub(super) fn prompt_step(
         &mut self,
         claimed: &Claimed,
@@ -255,8 +244,6 @@ impl Bridge {
         self.type_prompt(claimed, active, prompt)
     }
 
-    /// Either retain another prompt attempt or produce the wait's established
-    /// detailed final failure after the last one.
     pub(super) fn prompt_retry(&self, progress: &PromptProgress) -> Handled {
         if progress.attempts < self.config.ready_attempts {
             let delay = match progress.attempts {

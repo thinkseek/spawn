@@ -1,5 +1,4 @@
 //! 5-field cron parsing, DST-aware wall-clock slot enumeration, interval slots,
-//! and misfire handling (`Skip` vs `CatchUpOnce`).
 
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +8,6 @@ use super::tz::{
 };
 
 /// Grace window within which a due slot is considered on-time rather than
-/// misfired during downtime (1 minute, matching cron's minute granularity).
 pub const DEFAULT_ON_TIME_GRACE_MS: i64 = MS_PER_MIN;
 
 /// How missed schedule slots after downtime are handled.
@@ -19,7 +17,6 @@ pub enum MisfirePolicy {
     /// Drop all missed slots during downtime; fire 0 catch-ups.
     Skip {},
     /// Collapse any number of missed slots during downtime into exactly 1
-    /// catch-up run for the latest missed slot.
     CatchUpOnce {},
 }
 
@@ -143,7 +140,6 @@ impl CronExpr {
         let end_local = tz.utc_ms_to_local(until_ms + 86_400 * MS_PER_SEC);
         let start_day = days_from_civil(start_local.year, start_local.month, start_local.day);
         let end_day = days_from_civil(end_local.year, end_local.month, end_local.day);
-        // Bound scan span to 400 days to avoid unbounded CPU on ancient watermarks.
         let clamped_start = start_day.max(end_day - 400);
         let mut out = Vec::new();
         for z in clamped_start..=end_day {
@@ -183,7 +179,6 @@ impl CronExpr {
     pub fn next_after(&self, tz: &TimeZoneSpec, after_ms: i64) -> Option<i64> {
         let start_local = tz.utc_ms_to_local(after_ms - 86_400 * MS_PER_SEC);
         let start_day = days_from_civil(start_local.year, start_local.month, start_local.day);
-        // Scan up to 8 years so leap-day (Feb 29) schedules resolve deterministically.
         for offset in 0..=(366 * 8) {
             let (year, month, day) = super::tz::civil_from_days(start_day + offset);
             if day > days_in_month(year, month) || !self.matches_date(year, month, day) {
@@ -243,7 +238,6 @@ pub fn evaluate_cron(
 }
 
 /// Evaluate a fixed-interval schedule (`every_secs` anchored at `anchor_ms`)
-/// from `watermark_ms` to `now_ms` under `misfire`.
 pub fn evaluate_interval(
     every_secs: u64,
     anchor_ms: i64,
@@ -276,7 +270,6 @@ pub fn evaluate_interval(
     let last_k = (now_ms - anchor_ms).div_euclid(step_ms);
     let mut due = Vec::new();
     if last_k >= first_k {
-        // Bound enumerated skipped history to at most 1024 slots while always keeping latest.
         let start_k = first_k.max(last_k.saturating_sub(1023));
         for k in start_k..=last_k {
             let fire_ms = anchor_ms.saturating_add(k.saturating_mul(step_ms));
@@ -316,64 +309,35 @@ fn apply_misfire(
             next_due_ms,
         };
     }
-    let mut on_time = Vec::new();
-    let mut missed = Vec::new();
-    for slot in due {
-        if now_ms.saturating_sub(slot.fire_ms) <= on_time_grace_ms {
-            on_time.push(slot);
-        } else {
-            missed.push(slot);
-        }
-    }
-    let mut skipped_slots = Vec::new();
-    let mut to_fire = Vec::new();
-    if let Some(latest_on_time) = on_time.pop() {
-        // Any missed slots before an on-time slot are collapsed; fire the on-time slot once.
-        for s in missed.into_iter().chain(on_time) {
-            skipped_slots.push(s.slot_key);
-        }
-        let wm = latest_on_time.fire_ms.max(watermark_ms);
-        to_fire.push(latest_on_time);
-        return SlotEvaluation {
-            to_fire,
-            skipped_slots,
-            new_watermark_ms: wm,
-            next_due_ms,
-        };
-    }
-    match misfire {
-        MisfirePolicy::Skip {} => {
-            for s in missed {
-                skipped_slots.push(s.slot_key);
-            }
-            SlotEvaluation {
-                to_fire,
-                skipped_slots,
-                new_watermark_ms: now_ms.max(watermark_ms),
-                next_due_ms,
+    let (mut on_time, mut missed): (Vec<_>, Vec<_>) = due
+        .into_iter()
+        .partition(|s| now_ms.saturating_sub(s.fire_ms) <= on_time_grace_ms);
+    let (chosen, rest) = if let Some(latest) = on_time.pop() {
+        (
+            Some(latest),
+            missed.into_iter().chain(on_time).collect::<Vec<_>>(),
+        )
+    } else {
+        match misfire {
+            MisfirePolicy::Skip {} => (None, missed),
+            MisfirePolicy::CatchUpOnce {} => {
+                let latest = missed.pop().map(|mut s| {
+                    s.is_catch_up = true;
+                    s
+                });
+                (latest, missed)
             }
         }
-        MisfirePolicy::CatchUpOnce {} => {
-            let mut latest = missed.pop();
-            for s in missed {
-                skipped_slots.push(s.slot_key);
-            }
-            let wm = if let Some(ref mut slot) = latest {
-                slot.is_catch_up = true;
-                slot.fire_ms.max(watermark_ms)
-            } else {
-                now_ms.max(watermark_ms)
-            };
-            if let Some(slot) = latest {
-                to_fire.push(slot);
-            }
-            SlotEvaluation {
-                to_fire,
-                skipped_slots,
-                new_watermark_ms: wm,
-                next_due_ms,
-            }
-        }
+    };
+    let new_watermark_ms = chosen
+        .as_ref()
+        .map_or(now_ms, |s| s.fire_ms)
+        .max(watermark_ms);
+    SlotEvaluation {
+        to_fire: chosen.into_iter().collect(),
+        skipped_slots: rest.into_iter().map(|s| s.slot_key).collect(),
+        new_watermark_ms,
+        next_due_ms,
     }
 }
 

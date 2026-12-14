@@ -1,10 +1,7 @@
 //! A Bash command's summary: its set-up taken off, then its leading plain
-//! words ([`command_summary`]).
 
 use super::plain::{COMMAND_WORDS, MORE, PROGRAM_ONLY, plain_word, with_more};
 
-/// The length of a shell value at the start of `text`: a quoted string, a
-/// `$(…)` (balanced), or a run of non-blanks.
 fn shell_value_len(text: &str) -> usize {
     let bytes = text.as_bytes();
     match bytes.first() {
@@ -35,10 +32,6 @@ fn shell_value_len(text: &str) -> usize {
     }
 }
 
-/// A command line's set-up taken off its front: `cd <dir>` and
-/// `NAME=value` followed by `&&`, `;` or (for an assignment) a blank. The
-/// rest, the programs the set-up named (`B=/…/spawn` gives `B` → `spawn`),
-/// and whether anything was taken.
 fn without_setup(line: &str) -> (&str, Vec<(String, String)>, bool) {
     let mut rest = line.trim_start();
     let mut programs = Vec::new();
@@ -69,7 +62,6 @@ fn without_setup(line: &str) -> (&str, Vec<(String, String)>, bool) {
         } else if let Some(next) = trimmed.strip_prefix(';') {
             next
         } else if taken.is_some() && trimmed.len() < after.len() {
-            // `NAME=value cmd`: an assignment for one command.
             trimmed
         } else {
             break;
@@ -91,8 +83,6 @@ fn without_setup(line: &str) -> (&str, Vec<(String, String)>, bool) {
     (rest, programs, dropped)
 }
 
-/// A Bash command's summary: see [`tool_summary`](super::summary::tool_summary). Whether it is the
-/// whole command: one line, no set-up taken off, nothing left out.
 pub(super) fn command_summary(command: &str) -> (String, bool) {
     let mut lines = command
         .lines()
@@ -109,13 +99,11 @@ pub(super) fn command_summary(command: &str) -> (String, bool) {
         if kept.len() == COMMAND_WORDS {
             break;
         }
-        // `echo`, `export`, `sudo` …: the program alone.
         if let Some(program) = kept.first()
             && PROGRAM_ONLY.contains(&program.rsplit('/').next().unwrap_or(program))
         {
             break;
         }
-        // The command ends at an operator; what follows is another one.
         if word.contains([';', '|', '&', '<', '>', '(', ')', '#']) {
             break;
         }

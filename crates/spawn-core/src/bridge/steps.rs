@@ -1,5 +1,4 @@
 //! A start's steps after its mount: whether it started and which step is
-//! next.
 
 use super::active::Active;
 use super::input_rules::MAY_HAVE_TYPED;
@@ -11,13 +10,6 @@ use crate::id::{ExecutionId, WorkspaceId};
 use crate::port::{Runner, StoreError};
 
 impl Bridge {
-    /// A retried Start or Resume whose execution the log already records
-    /// (the tick that handled it died, or its finish failed): go on from
-    /// what the log says it did. An engine whose terminal is gone ends as
-    /// lost on the next tick; a prompt is typed only when the log shows it
-    /// was not ([`SessionView::typing`](super::view::SessionView::typing)), and an engine whose prompt may or
-    /// may not have arrived is ended rather than typed into again or left
-    /// waiting at an empty prompt.
     fn go_on_starting(
         &mut self,
         claimed: &Claimed,
@@ -25,7 +17,6 @@ impl Bridge {
         prompt: &str,
     ) -> Result<Handled, StoreError> {
         let finished = |outcome| Ok(Handled::Finished(outcome));
-        // Nothing is typed into a terminal that does not host the runner.
         match self.ask_runner(&active.terminal(), &active.workspace) {
             Ok(Runner::Running) => {}
             Ok(Runner::Gone) => {
@@ -64,10 +55,6 @@ impl Bridge {
         }
     }
 
-    /// What a Start or Resume does when the session already runs an
-    /// execution or this command's ran: it goes on with its own execution
-    /// ([`Self::go_on_starting`]) and refuses otherwise. `None` when it
-    /// starts afresh.
     pub(super) fn started_before(
         &mut self,
         claimed: &Claimed,
@@ -90,7 +77,6 @@ impl Bridge {
         })
     }
 
-    /// The command's recorded steps.
     pub(super) fn recorded_steps(&self, claimed: &Claimed) -> Steps {
         self.sessions
             .get(&claimed.session_id)
@@ -99,7 +85,6 @@ impl Bridge {
             .unwrap_or_default()
     }
 
-    /// Whether the command's typing into `execution` is due, done or unknown.
     pub(super) fn typing_of(&self, claimed: &Claimed, execution: &ExecutionId) -> Typing {
         self.sessions
             .get(&claimed.session_id)
@@ -108,8 +93,6 @@ impl Bridge {
             })
     }
 
-    /// Record a step of the command being handled, once (keyed by command
-    /// and step).
     pub(super) fn step(
         &self,
         claimed: &Claimed,

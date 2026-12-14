@@ -1,9 +1,4 @@
 //! Conformance suite shared by every backend.
-//!
-//! The same checks run against the memory backend and the real adapters
-//! (PostgreSQL for the log and the queue, `spawn-host` for workspaces and
-//! terminals), so the fakes the Bridge tests rely on cannot drift from what
-//! production runs. Each check owns its identifiers.
 
 use std::time::Duration;
 
@@ -24,8 +19,6 @@ fn session(tag: &str, number: u32) -> SessionId {
     SessionId::new(format!("session_{tag}{number}")).expect("tag forms a valid session id")
 }
 
-/// An event of session `number`, by that session's agent: an agent has one
-/// session (the PostgreSQL log refuses any other pairing).
 fn message(tag: &str, number: u32) -> NewEvent {
     NewEvent {
         agent_id: agent(&format!("{tag}{number}")),
@@ -38,7 +31,6 @@ fn message(tag: &str, number: u32) -> NewEvent {
 }
 
 /// Event log rules: dense session sequences, idempotent source keys and
-/// monotonic global positions.
 pub fn event_log(tag: &str, log: &dyn EventLog) {
     let first: Appended = log.append(message(tag, 1)).expect("append succeeds");
     assert!(first.inserted);
@@ -91,7 +83,6 @@ pub fn event_log(tag: &str, log: &dyn EventLog) {
             .all(|record| record.position > second.record.position)
     );
 
-    // Free text is stored with its credentials redacted.
     let mut failed = message(tag, 1);
     failed.kind = EventKind::ToolFailed {
         tool_use_id: format!("{tag}_tool_2"),
@@ -111,9 +102,6 @@ pub fn event_log(tag: &str, log: &dyn EventLog) {
 }
 
 /// One active execution per session, held by the log: `execution.started`
-/// is refused while the session's latest execution has no `execution.ended`
-/// the Bridge wrote. A runner's exit report frees nothing; the Bridge's end
-/// (of a lost execution too) does; a repeated start key is no second start.
 pub fn one_execution(tag: &str, log: &dyn EventLog) {
     let execution = |name: &str| {
         crate::id::ExecutionId::new(format!("exec_{tag}_{name}")).expect("valid execution")
@@ -179,7 +167,6 @@ pub fn one_execution(tag: &str, log: &dyn EventLog) {
 }
 
 /// Command queue rules: idempotent intake, one live lease per session,
-/// expired leases taken again, stale attempts rejected.
 pub fn command_queue(tag: &str, queue: &dyn CommandQueue, log: &dyn EventLog) {
     let principal = Principal::new(format!("principal_{tag}")).expect("valid principal");
     let submission = Submission {
@@ -274,9 +261,6 @@ pub fn command_queue(tag: &str, queue: &dyn CommandQueue, log: &dyn EventLog) {
 }
 
 /// Workspace rules: an unknown branch is refused; a new branch starts at
-/// the base, at another agent's head, or at a commit, and an existing one
-/// ignores `from`; a `from` that names no commit is refused; an untouched
-/// workspace produces no commit; a branch on an unmoved base is current.
 pub fn workspace_store(tag: &str, workspaces: &dyn WorkspaceStore) {
     let branch = BranchName::new(format!("branch_{tag}")).expect("valid branch");
     assert!(
@@ -352,7 +336,6 @@ pub fn terminal(tag: &str, terminals: &dyn TerminalHost) {
         terminal: terminal.clone(),
         workspace: workspace.clone(),
         cwd: "/".to_string(),
-        // Runs until terminated, so a real host still sees it alive.
         program: "/bin/cat".to_string(),
         arguments: Vec::new(),
         environment: Vec::new(),
@@ -367,9 +350,6 @@ pub fn terminal(tag: &str, terminals: &dyn TerminalHost) {
             .is_alive(&terminal, &workspace)
             .expect("query succeeds")
     );
-    // No line count is asserted: tmux returns up to `lines` lines of
-    // scrollback plus the whole visible screen, the memory fake only the
-    // last `lines` lines.
     terminals
         .capture_tail(&terminal, &workspace, 10)
         .expect("capture succeeds");
@@ -387,8 +367,6 @@ pub fn terminal(tag: &str, terminals: &dyn TerminalHost) {
 }
 
 /// Files through the terminal host: `write_new` creates a file (and its
-/// parent directories) that `read_from` then reads, and never replaces one
-/// that exists. `directory` is a scratch directory the host can write.
 pub fn terminal_files(tag: &str, terminals: &dyn TerminalHost, directory: &str) {
     let workspace = WorkspaceId::new("1:/workspaces/1").expect("valid workspace");
     let path = format!(
@@ -423,8 +401,6 @@ pub fn terminal_files(tag: &str, terminals: &dyn TerminalHost, directory: &str) 
 }
 
 /// Transcript archive rules: copies are numbered from 0 and only grow; an
-/// append at any length but a copy's own, or past the next copy, is
-/// refused; reads return what was appended.
 pub fn transcript_archive(tag: &str, archive: &dyn crate::port::TranscriptArchive) {
     let agent = agent(tag);
     let native = "0b7c1d2e-0000-4000-8000-000000000001";
@@ -469,8 +445,6 @@ pub fn transcript_archive(tag: &str, archive: &dyn crate::port::TranscriptArchiv
             .is_empty(),
         "copies are per agent"
     );
-    // Each copy's record (objective 175): none until one is put, read back
-    // as put, replaced whole, and none for a copy not made.
     assert_eq!(archive.source(&agent, native, 0).expect("source"), None);
     let record = |length: u64, offset: u64, masked: bool| crate::transcripts::CopySource {
         archive_length: length,

@@ -1,7 +1,4 @@
 //! Bounded prose and non-empty collections: the two shapes every
-//! coordination record is built from, each refused at construction and at
-//! parse alike, so no record holds an unbounded string or an empty list
-//! where one item is required.
 
 use std::ops::Deref;
 
@@ -10,16 +7,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::error::CoordError;
 
 /// Prose of 1 to `N` bytes of UTF-8 with no control character but newline
-/// and tab. The bound is in bytes because every cap of the wire is (a
-/// record, a decision, a wake), and NUL is out because PostgreSQL `jsonb`,
-/// where records are kept, cannot hold it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Text<const N: usize>(String);
 
 impl<const N: usize> Text<N> {
     /// `text`, refused when empty, over `N` bytes, or holding a control
-    /// character other than `\n` and `\t`.
     pub fn new(text: impl Into<String>) -> Result<Self, CoordError> {
         let text = text.into();
         if text.is_empty() {
@@ -60,10 +53,6 @@ impl<'de, const N: usize> Deserialize<'de> for Text<N> {
 }
 
 /// A collection with at least one item: `NonEmpty<Vec<T>>` for an ordered
-/// list, `NonEmpty<BTreeSet<T>>` for a set (sorted and deduplicated on the
-/// wire like every set). One wrapper for both keeps "at least one" a single
-/// concept; it reads through to the collection and never hands out a
-/// mutable one, which could empty it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct NonEmpty<C>(C);

@@ -1,49 +1,20 @@
-//! The decision ladder for one worker (docs/fleet-architecture.md §3):
-//! rules over facts, then the one guarded nudge, then escalation.
+//! Per-worker decision ladder: one-resume rule, guarded nudge, and escalation.
 
 use spawn_core::bridge::MAY_HAVE_TYPED;
 use spawn_core::command::CommandAction;
 use spawn_core::observation::{Ambiguity, Observation, SemanticState, WaitReason};
 
-use super::{Escalation, Facts, Order, Sent, Why};
+use super::{DispatchCommandState, Escalation, Facts, Order, Sent, Why};
 
-/// Nudges per worker per hour, across episodes.
 pub(super) const NUDGES_PER_HOUR: usize = 3;
-
-/// Least confidence of a WAITING judgement that may nudge.
 const NUDGE_CONFIDENCE: f64 = 0.7;
-
-/// Most `needs_human` that may nudge.
 const NUDGE_NEEDS_HUMAN: f64 = 0.2;
-
-/// Most `stuck` that may nudge.
 const NUDGE_STUCK: f64 = 0.5;
-
-/// Idempotency-key prefix of every nudge, used to count them per hour.
 const NUDGE_KEY_PREFIX: &str = "dispatch-nudge-";
-
-/// Retries of a nudge that typed nothing, in one episode.
 const NUDGE_RETRIES: usize = 2;
-
-/// Cooldown after a liveness recovery before `dispatch` sends another
-/// automatic `"continue"` nudge (#109 / #111).
 pub(super) const RECOVERY_COOLDOWN_MS: i64 = 120_000;
-
 const HOUR_MS: i64 = 3_600_000;
 
-/// The finish-or-record guidance every worker must follow before it settles
-/// at an idle prompt (issue #544, context conventions §12 "有始有终"): a
-/// worker that opened sub-resources closes them or durably records the
-/// residue instead of going silent. The supervisor's default idle-drain
-/// reminder ([`super::digest::IdleDrainReminder`]) relays this same wording,
-/// and the supervisor charter carries the matching rule for the fleet.
-///
-/// The four resource kinds named here are the ones a coding worker opens
-/// most often and that otherwise linger invisibly: git worktrees and local
-/// branches, temporary PostgreSQL clusters/databases, background subagents,
-/// and PR/CI watchers. Reclamation goes through the sanctioned commands and
-/// sweeps; a path the worker did not create is never removed with `rm -rf`,
-/// and data is never deleted without the owner's grant.
 pub(crate) const IDLE_DRAIN_GUIDANCE: &str = "Before settling at your idle prompt, finish or \
      durably record every sub-resource you opened: reclaim the git worktrees and local branches \
      you created once their commits are merged or recorded, stop the temporary PostgreSQL \
@@ -54,7 +25,6 @@ pub(crate) const IDLE_DRAIN_GUIDANCE: &str = "Before settling at your idle promp
      <ms> --note <what remains, where, and the next step>`, or a `.spawn/follow-ups/` note) so \
      the residue has an owner and a next step; do not leave it silently dangling.";
 
-/// What the ladder decides for one worker.
 pub(super) enum Decision {
     Nothing,
     Act(Order),
@@ -62,66 +32,46 @@ pub(super) enum Decision {
 }
 
 fn percent(value: Option<f64>) -> String {
-    value.map_or_else(|| "-".to_string(), |value| format!("{:.0}%", value * 100.0))
+    value.map_or_else(|| "-".to_string(), |v| format!("{:.0}%", v * 100.0))
 }
 
-/// One line on what the Observer judged, for the digest.
-fn describe(observation: &Observation) -> String {
+fn describe(obs: &Observation) -> String {
     let mut parts = vec![format!(
         "{} by {} ({:.0}%)",
-        observation.state.key(),
-        observation.judge,
-        observation.confidence.value() * 100.0
+        obs.state.key(),
+        obs.judge,
+        obs.confidence.value() * 100.0
     )];
-    if let Some(ambiguity) = observation.ambiguity {
-        parts.push(format!("rules could not decide: {ambiguity:?}"));
+    if let Some(amb) = obs.ambiguity {
+        parts.push(format!("rules could not decide: {amb:?}"));
     }
-    if observation.needs_human.is_some() || observation.stuck.is_some() {
+    if obs.needs_human.is_some() || obs.stuck.is_some() {
         parts.push(format!(
             "needs_human {} stuck {}",
-            percent(observation.needs_human),
-            percent(observation.stuck)
+            percent(obs.needs_human),
+            percent(obs.stuck)
         ));
     }
-    if observation.reason == Some(WaitReason::JudgeUnavailable) {
+    if obs.reason == Some(WaitReason::JudgeUnavailable) {
         parts.push("Jev unreachable, rules' guess".to_string());
     }
     parts.join("; ")
 }
 
-/// Whether Jev's judgement allows the one reversible nudge.
-fn nudgeable(observation: &Observation) -> bool {
-    observation.judge == "jev"
-        && observation.state == SemanticState::Waiting
-        && observation.ambiguity == Some(Ambiguity::TurnStoppedIdle)
-        && !observation.attention
-        && observation.confidence.value() >= NUDGE_CONFIDENCE
-        && observation
-            .needs_human
-            .is_some_and(|value| value <= NUDGE_NEEDS_HUMAN)
-        && observation.stuck.is_none_or(|value| value < NUDGE_STUCK)
+fn nudgeable(obs: &Observation) -> bool {
+    obs.judge == "jev"
+        && obs.state == SemanticState::Waiting
+        && obs.ambiguity == Some(Ambiguity::TurnStoppedIdle)
+        && !obs.attention
+        && obs.confidence.value() >= NUDGE_CONFIDENCE
+        && obs.needs_human.is_some_and(|v| v <= NUDGE_NEEDS_HUMAN)
+        && obs.stuck.is_none_or(|v| v < NUDGE_STUCK)
 }
 
-/// The one-resume rule (docs/fleet-architecture.md §3): a lost execution is
-/// resumed once; a failed resume escalates, never resumed again by rule.
-/// Failed is read from what the log records about the session, since its
-/// last execution that stayed up, not from the key of its latest execution
-/// (a resumed execution has a new id, so its own key would resume it again
-/// forever):
-///
-/// - a resume whose execution ended lost before its engine became ready
-///   ([`Facts::failed_resume`], whatever its command's outcome: the ready
-///   wait failed, the start was abandoned), escalated with the evidence,
-///   once: the item is named by that execution, so a later execution that
-///   fails the same way (a person's resume) is not told again;
-/// - a resume whose engine was lost again within a minute
-///   ([`Facts::resumed_young`]);
-/// - a resume whose command failed before it started an execution (the
-///   current execution's key, `dispatch-resume-<execution>`, failed).
 fn resume_lost(facts: &Facts) -> Decision {
     let execution = facts.execution_id.as_deref().unwrap_or("none");
     if let Some(failed) = &facts.failed_resume {
-        let mut escalation = Escalation::about(
+        let mut esc = Escalation::about(
             facts,
             format!("resume-{}", failed.execution_id),
             Why::ResumeFailed,
@@ -135,9 +85,8 @@ fn resume_lost(facts: &Facts) -> Decision {
                 crate::deliver::one_line(failed.why(), 300)
             ),
         );
-        // It rests on that execution's end, not on a judgement.
-        escalation.since_ms = failed.ended_at_ms.or(escalation.since_ms);
-        return Decision::Escalate(escalation);
+        esc.since_ms = failed.ended_at_ms.or(esc.since_ms);
+        return Decision::Escalate(esc);
     }
     if facts.resumed_young > 0 {
         return Decision::Escalate(Escalation::about(
@@ -154,15 +103,14 @@ fn resume_lost(facts: &Facts) -> Decision {
             key,
             CommandAction::Resume {
                 prompt: Some(
-                    "Spawn restarted your engine after it was lost. Check where you were \
-                     and continue your task."
+                    "Spawn restarted your engine after it was lost. Check where you were and \
+                     continue your task."
                         .to_string(),
                 ),
-                // The session's own profile: a lost cheap worker stays cheap.
                 model: None,
             },
         )),
-        Some(resume) if resume.succeeded == Some(false) => Decision::Escalate(Escalation::about(
+        Some(r) if r.succeeded == Some(false) => Decision::Escalate(Escalation::about(
             facts,
             format!("resume-{execution}"),
             Why::ResumeFailed,
@@ -172,39 +120,31 @@ fn resume_lost(facts: &Facts) -> Decision {
     }
 }
 
-/// Whether a nudge reached the worker, or may have: it succeeded, is still
-/// in flight, or failed after typing may have begun. One that failed before
-/// typing (a pane not ready, a terminal gone) told the worker nothing.
 fn reached(sent: &Sent) -> bool {
     reached_with(sent.succeeded, sent.error.as_deref())
 }
 
-/// [`reached`], from a command's outcome: `succeeded` (`None` while in
-/// flight) and its `error`.
 pub(crate) fn reached_with(succeeded: Option<bool>, error: Option<&str>) -> bool {
-    succeeded != Some(false) || error.is_some_and(|error| error.contains(MAY_HAVE_TYPED))
+    succeeded != Some(false) || error.is_some_and(|e| e.contains(MAY_HAVE_TYPED))
 }
 
-/// Nudges that reached this worker within the last hour, across episodes.
 fn nudges_this_hour(facts: &Facts, now_ms: i64) -> usize {
     facts
         .dispatched
         .iter()
-        .filter(|sent| {
-            sent.key.starts_with(NUDGE_KEY_PREFIX)
-                && reached(sent)
-                && now_ms.saturating_sub(sent.created_at_ms) < HOUR_MS
+        .filter(|s| {
+            s.key.starts_with(NUDGE_KEY_PREFIX)
+                && reached(s)
+                && now_ms.saturating_sub(s.created_at_ms) < HOUR_MS
         })
         .count()
 }
 
-/// How long until this worker's nudge limit or recovery cooldown frees up
-/// with no new record. `None` when nothing keeps it from a nudge now.
 pub(super) fn due_in(facts: &Facts, now_ms: i64) -> Option<i64> {
-    if !facts.live || facts.command_state == crate::dispatch::DispatchCommandState::Open {
-        return None;
-    }
-    if !nudgeable(facts.current_observation()?) {
+    if !facts.live
+        || facts.command_state == DispatchCommandState::Open
+        || !nudgeable(facts.current_observation()?)
+    {
         return None;
     }
     let recovery_left = facts
@@ -213,17 +153,17 @@ pub(super) fn due_in(facts: &Facts, now_ms: i64) -> Option<i64> {
             at.saturating_add(RECOVERY_COOLDOWN_MS)
                 .saturating_sub(now_ms)
         })
-        .filter(|left| *left > 0);
+        .filter(|&left| left > 0);
     let hourly_left = facts
         .dispatched
         .iter()
-        .filter(|sent| sent.key.starts_with(NUDGE_KEY_PREFIX) && reached(sent))
-        .map(|sent| {
-            sent.created_at_ms
+        .filter(|s| s.key.starts_with(NUDGE_KEY_PREFIX) && reached(s))
+        .map(|s| {
+            s.created_at_ms
                 .saturating_add(HOUR_MS)
                 .saturating_sub(now_ms)
         })
-        .filter(|left| *left > 0)
+        .filter(|&left| left > 0)
         .min();
     match (recovery_left, hourly_left) {
         (Some(r), Some(h)) => Some(r.max(h)),
@@ -233,13 +173,18 @@ pub(super) fn due_in(facts: &Facts, now_ms: i64) -> Option<i64> {
     }
 }
 
-/// The guarded nudge, for a worker Jev judged idle and fine: `continue`
-/// once per episode within the hourly limit; a nudge that did not help, or
-/// the limit, escalates. Only a nudge that reached the worker ([`reached`])
-/// can have failed to help: one that typed nothing is sent again under a
-/// key of its own (`<key>-retry-<n>`) on a judgement made after it, up to
-/// [`NUDGE_RETRIES`] times, and then escalated as never typed.
-fn nudge(facts: &Facts, observation: &Observation, now_ms: i64) -> Decision {
+fn continue_order(facts: &Facts, key: String) -> Decision {
+    Decision::Act(Order::to(
+        facts,
+        key,
+        CommandAction::Input {
+            text: "continue".to_string(),
+            tags: Vec::new(),
+        },
+    ))
+}
+
+fn nudge(facts: &Facts, obs: &Observation, now_ms: i64) -> Decision {
     if facts
         .last_liveness_recovery_ms
         .is_some_and(|at| now_ms.saturating_sub(at) < RECOVERY_COOLDOWN_MS)
@@ -253,36 +198,26 @@ fn nudge(facts: &Facts, observation: &Observation, now_ms: i64) -> Decision {
     let attempts: Vec<&Sent> = facts
         .dispatched
         .iter()
-        .filter(|sent| sent.key == key || sent.key.starts_with(&retry))
+        .filter(|s| s.key == key || s.key.starts_with(&retry))
         .collect();
-    let judged_after = |sent: &Sent| sent.finished_at_ms.is_some_and(|done| judged_at > done);
+    let judged_after = |s: &Sent| s.finished_at_ms.is_some_and(|done| judged_at > done);
     match attempts.last().copied() {
-        None if nudges_this_hour(facts, now_ms) < NUDGES_PER_HOUR => Decision::Act(Order::to(
-            facts,
-            key,
-            CommandAction::Input {
-                text: "continue".to_string(),
-                tags: Vec::new(),
-            },
-        )),
+        None if nudges_this_hour(facts, now_ms) < NUDGES_PER_HOUR => continue_order(facts, key),
         None => Decision::Escalate(Escalation::about(
             facts,
             format!("nudges-{episode}"),
             Why::NudgeFailed,
             format!(
                 "stopped again; nudge limit of {NUDGES_PER_HOUR}/hour reached ({})",
-                describe(observation)
+                describe(obs)
             ),
         )),
-        // Judged idle again after the nudge landed: it did not help.
         Some(sent) if reached(sent) && judged_after(sent) => Decision::Escalate(Escalation::about(
             facts,
             format!("nudge-{episode}"),
             Why::NudgeFailed,
-            format!("stopped again after `continue` ({})", describe(observation)),
+            format!("stopped again after `continue` ({})", describe(obs)),
         )),
-        // Typed nothing, and still judged idle after it: again, or, once
-        // the retries are spent, someone has to look.
         Some(sent) if !reached(sent) && judged_after(sent) => {
             if attempts.len() > NUDGE_RETRIES {
                 return Decision::Escalate(Escalation::about(
@@ -294,34 +229,20 @@ fn nudge(facts: &Facts, observation: &Observation, now_ms: i64) -> Decision {
                          still idle ({})",
                         attempts.len(),
                         crate::deliver::one_line(sent.error.as_deref().unwrap_or("no error"), 200),
-                        describe(observation)
+                        describe(obs)
                     ),
                 ));
             }
-            Decision::Act(Order::to(
-                facts,
-                format!("{retry}{}", attempts.len()),
-                CommandAction::Input {
-                    text: "continue".to_string(),
-                    tags: Vec::new(),
-                },
-            ))
+            continue_order(facts, format!("{retry}{}", attempts.len()))
         }
         Some(_) => Decision::Nothing,
     }
 }
 
-/// The policy for one worker: one order, one escalation, or nothing.
 pub(super) fn decide_worker(facts: &Facts, now_ms: i64) -> Decision {
-    // Something is in flight; its outcome is the next fact.
-    if facts.command_state == crate::dispatch::DispatchCommandState::Open {
+    if facts.command_state == DispatchCommandState::Open {
         return Decision::Nothing;
     }
-    // 1. Rules over facts. The recovery (crate::recover) revives every end
-    // it recorded, whatever the cause and whoever the agent; the one-resume
-    // rule below is what is left for an end it has not recorded (a host
-    // whose loop is not running the recovery), so only ephemeral workers
-    // are resumed here.
     if !facts.live
         && facts.recovered.is_none()
         && facts.end_cause.as_deref() == Some("lost")
@@ -329,56 +250,42 @@ pub(super) fn decide_worker(facts: &Facts, now_ms: i64) -> Decision {
     {
         return resume_lost(facts);
     }
-    // Act only on a current judgement; a stale one waits for the next.
-    let Some(observation) = facts.current_observation() else {
+    let Some(obs) = facts.current_observation() else {
         return Decision::Nothing;
     };
-    // 2. The one reversible action a Jev judgement may trigger.
-    if facts.live && nudgeable(observation) {
-        return nudge(facts, observation, now_ms);
+    if facts.live && nudgeable(obs) {
+        return nudge(facts, obs, now_ms);
     }
-    // 3. Everything else that matters escalates.
-    if observation.attention {
+    if obs.attention {
         let id = facts.observation_event_id.map_or_else(
-            || format!("seq-{}", observation.based_on_seq.0),
+            || format!("seq-{}", obs.based_on_seq.0),
             |id| id.to_string(),
         );
-        return Decision::Escalate(Escalation::about(
-            facts,
-            id,
-            Why::Attention,
-            describe(observation),
-        ));
+        return Decision::Escalate(Escalation::about(facts, id, Why::Attention, describe(obs)));
     }
-    let episode = facts.episode.unwrap_or(0);
-    // Stopped at its prompt and not nudged: someone has to give the next
-    // step or review the result. Once per episode.
-    if facts.live && observation.ambiguity == Some(Ambiguity::TurnStoppedIdle) {
-        let (why, line) = if observation.state == SemanticState::Completed {
+    let ep = facts.episode.unwrap_or(0);
+    if facts.live && obs.ambiguity == Some(Ambiguity::TurnStoppedIdle) {
+        let (why, line) = if obs.state == SemanticState::Completed {
             (Why::Completed, "finished its task")
         } else {
             (Why::Idle, "stopped at its prompt")
         };
         return Decision::Escalate(Escalation::about(
             facts,
-            format!("idle-{episode}"),
+            format!("idle-{ep}"),
             why,
-            format!("{line} ({})", describe(observation)),
+            format!("{line} ({})", describe(obs)),
         ));
     }
-    // An execution someone stopped ended by their decision; telling them
-    // again is noise. Read from how it ended, never from a Stop having been
-    // sent: one that failed stopped nothing, and the engine may have exited
-    // by itself afterwards.
     if !facts.live
-        && observation.state == SemanticState::Completed
+        && obs.state == SemanticState::Completed
         && facts.end_cause.as_deref() != Some("stopped")
     {
         return Decision::Escalate(Escalation::about(
             facts,
-            format!("done-{episode}"),
+            format!("done-{ep}"),
             Why::Completed,
-            format!("execution ended, task finished ({})", describe(observation)),
+            format!("execution ended, task finished ({})", describe(obs)),
         ));
     }
     Decision::Nothing

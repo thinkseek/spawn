@@ -1,8 +1,4 @@
 //! Reading facts against answers. The rules tier decides what the facts
-//! settle and marks the rest ambiguous; a model answer to an ambiguous case
-//! is narrowed to the states the same facts allow, checked for whether it
-//! needs a look, and, for a session that never ends, has COMPLETED folded
-//! into WAITING.
 
 use std::time::Duration;
 
@@ -32,8 +28,6 @@ pub enum RulesVerdict {
 /// The rules tier: decide what the facts settle, mark the rest ambiguous.
 pub fn rules(input: &JudgeInput) -> RulesVerdict {
     match input.phase {
-        // Work that exists only in a mounted workspace, which nothing can
-        // commit: someone has to look, whatever else the facts say.
         ExecutionPhase::EndStalled(_) => RulesVerdict::Certain {
             state: SemanticState::Blocked,
         },
@@ -45,10 +39,8 @@ pub fn rules(input: &JudgeInput) -> RulesVerdict {
     }
 }
 
-/// Rules for a session whose execution is running.
 fn live_execution(input: &JudgeInput) -> RulesVerdict {
     use RulesVerdict::{Ambiguous, Certain};
-    // A permission dialog is a fact only while its pane exists.
     if input.permission_pending || input.screen == Some(ScreenState::Permission) {
         return Certain {
             state: SemanticState::Blocked,
@@ -59,10 +51,6 @@ fn live_execution(input: &JudgeInput) -> RulesVerdict {
             .quiet_ms
             .is_some_and(|quiet| Duration::from_millis(quiet) >= limit)
     };
-    // A tool open this long with no progress of the engine may hang,
-    // however busy the screen looks: the spinner over a hung tool keeps
-    // being redrawn, and read again. Evidence stored before progress was
-    // kept falls back on the latest fact of any kind.
     let stalled_for = |limit: Duration| {
         input
             .progress_ms
@@ -86,10 +74,6 @@ fn live_execution(input: &JudgeInput) -> RulesVerdict {
             guess: SemanticState::Working,
         };
     }
-    // At its prompt while a job it started runs in the background: the
-    // engine wakes it when the job reports, so it works on that job. A fact
-    // of the transcript, never of the screen ("N shells still running"
-    // there is evidence for the judge only).
     if waits_on_own_job(input) {
         return Certain {
             state: SemanticState::Working,
@@ -107,21 +91,15 @@ fn live_execution(input: &JudgeInput) -> RulesVerdict {
             guess: SemanticState::Working,
         };
     }
-    // A turn is running and the latest fact is recent.
     Certain {
         state: SemanticState::Working,
     }
 }
 
-/// The turn stopped, or the pane waits at its prompt.
 fn at_prompt(input: &JudgeInput) -> bool {
     input.turn == Some(TurnFact::Stopped) || input.screen == Some(ScreenState::Ready)
 }
 
-/// The running execution stopped its turn at its prompt with at least one
-/// background job of its own still open (`job.started`, no `job.ended`):
-/// it waits on its own job, which is work, not idleness. However long the
-/// job runs: its bound is the control layer's (`SPAWN_JOB_BOUND_SECS`).
 pub(super) fn waits_on_own_job(input: &JudgeInput) -> bool {
     input.phase == ExecutionPhase::Running
         && !input.permission_pending
@@ -135,14 +113,12 @@ pub(super) fn waits_on_own_job(input: &JudgeInput) -> bool {
         && at_prompt(input)
 }
 
-/// Rules for a session whose latest execution ended with `cause`.
 fn ended_execution(cause: EndCause, input: &JudgeInput) -> RulesVerdict {
     use RulesVerdict::{Ambiguous, Certain};
     match cause {
         EndCause::Stopped => Certain {
             state: SemanticState::Completed,
         },
-        // A failing exit status makes "it got stuck" the safer guess.
         EndCause::Exited => Ambiguous {
             ambiguity: Ambiguity::ExitedOnItsOwn,
             guess: if exited_failing(input) {
@@ -158,7 +134,6 @@ fn ended_execution(cause: EndCause, input: &JudgeInput) -> RulesVerdict {
     }
 }
 
-/// Whether the latest execution reported a failing exit status.
 pub(super) fn exited_failing(input: &JudgeInput) -> bool {
     matches!(
         input.phase,
@@ -170,17 +145,12 @@ pub(super) fn exited_failing(input: &JudgeInput) -> bool {
 }
 
 /// Why a session in `state` waits, as far as the facts tell.
-///
-/// This is the single wait-reason derivation used by the live [`Observer`]
-/// resolution; the observer tier parity tests drive that same resolution.
 pub fn wait_reason(state: SemanticState, input: &JudgeInput) -> Option<WaitReason> {
     match state {
         SemanticState::Blocked if input.permission_pending => {
             Some(WaitReason::WaitingForUserPermission)
         }
         SemanticState::Waiting => {
-            // Suppress false WaitingForUserInput on active executions unless
-            // no tool is open and the session is genuinely at its prompt (#104).
             let truly_waiting = !input.phase.is_live()
                 || (!input.permission_pending
                     && input.open_tools == 0
@@ -195,24 +165,17 @@ pub fn wait_reason(state: SemanticState, input: &JudgeInput) -> Option<WaitReaso
     }
 }
 
-/// Index of `state` in [`SemanticState::ALL`], the order of a distribution.
 fn index_of(state: SemanticState) -> Option<usize> {
     SemanticState::ALL
         .iter()
         .position(|candidate| *candidate == state)
 }
 
-/// Probability mass a distribution puts on `state`; negative mass counts as
-/// none.
 fn weight(probabilities: &[f64; 5], state: SemanticState) -> f64 {
     index_of(state).map_or(0.0, |index| probabilities[index].max(0.0))
 }
 
 /// Narrow a model answer to the states the facts allow.
-///
-/// With a distribution, the allowed states are renormalized and the most
-/// likely one wins. Without one, a disallowed answer falls back to the rules'
-/// guess with zero confidence, which asks for attention.
 pub fn narrow(
     ambiguity: Ambiguity,
     guess: SemanticState,
@@ -228,9 +191,7 @@ pub fn narrow(
     };
     let weight = |state: SemanticState| weight(probabilities, state);
     let total: f64 = allowed.iter().map(|state| weight(*state)).sum();
-    // Written as `> 0.0` so a NaN total also falls back to the guess.
     if total > 0.0 {
-        // On a tie the rules' guess wins: it is the documented fallback.
         let best = allowed
             .iter()
             .copied()
@@ -247,15 +208,6 @@ pub fn narrow(
 }
 
 /// Why an observation should draw a person's or a higher tier's eye, in one
-/// word, or `None` when it should not.
-///
-/// What matters is the chance that someone is needed, not how sure the model
-/// is about which harmless state applies: WAITING 0.56 against COMPLETED 0.40
-/// is an idle agent either way and must not page anyone. With a distribution,
-/// the mass on BLOCKED and UNKNOWN among the states the facts allow decides;
-/// without one, a low confidence does. When most of the model's mass sits on
-/// states the facts rule out, the model and the facts disagree, which is
-/// itself worth a look.
 pub fn attention_reason(
     ambiguity: Option<Ambiguity>,
     state: SemanticState,
@@ -291,8 +243,6 @@ pub fn attention_reason(
     (risky / total >= LIKELY).then_some("risky")
 }
 
-/// For a session that never ends (the supervisor), COMPLETED only means it
-/// waits for its next instruction: fold that mass into WAITING.
 pub(super) fn fold_completed(judgement: &Judgement) -> Judgement {
     let index = |state: SemanticState| index_of(state).unwrap_or(0);
     let mut folded = *judgement;

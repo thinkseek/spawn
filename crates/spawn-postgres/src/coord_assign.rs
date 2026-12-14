@@ -1,16 +1,4 @@
-//! A task assignment as `spawn_task_assign` takes it ([`Assignment`]),
-//! and a task or objective assigned with its first contract in one
-//! transaction ([`PostgresStore::task_assign_contracted`],
-//! [`PostgresStore::objective_assign_contracted`]): a contract the store
-//! refuses (a lease collision, `23P01`; credential-shaped text) rolls the
-//! assignment back, so no reader ever sees the task assigned without the
-//! contract it was assigned with, and the dispatcher never delivers it
-//! brief-only. And what a start into a worker's workspace carries out:
-//! the key its command was submitted under
-//! ([`PostgresStore::command_idempotency_key`]), which names a delivery's
-//! task, and the contracted tasks a session holds
-//! ([`PostgresStore::contracted_tasks_held`]), for a resume that names
-//! none.
+//! Task assignment and atomic assignment+contract writes.
 
 use serde_json::Value;
 use spawn_core::coord::TaskContract;
@@ -21,42 +9,39 @@ use crate::coord::canonical_text;
 use crate::missions::masked;
 use crate::{PostgresStore, backend};
 
-/// Every argument of `spawn_task_assign`, in its order. The defaults of
-/// the shorter calls are [`Assignment::new`]'s.
+/// Arguments for `spawn_task_assign`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Assignment<'a> {
-    /// The mission the task is of.
+    /// Mission id.
     pub mission: i64,
     /// `ephemeral` or `resident`.
     pub kind: &'a str,
-    /// The worker's label, or the resident's name.
+    /// Worker label or resident name.
     pub worker: &'a str,
-    /// Masked before it is written.
+    /// Task brief (masked before storage).
     pub brief: &'a str,
-    /// The model profile it runs on.
+    /// Model profile.
     pub model: &'a str,
-    /// A brief a task in flight already has, assigned on purpose.
+    /// Allow duplicate in-flight brief.
     pub again: bool,
-    /// The task stays with its worker, never stolen.
+    /// Pin task to its worker.
     pub pin: bool,
-    /// The difficulty's rank (`l2`: 2, the default).
+    /// Difficulty rank (`l2` = 2).
     pub difficulty: i32,
-    /// The graded preset it was routed to, if any.
+    /// Graded preset, if routed.
     pub preset: Option<&'a str>,
-    /// The difficulty classifier's decision, recorded on `task.assigned`.
+    /// Difficulty classifier payload.
     pub classification: Option<&'a Value>,
-    /// A direct engine (`claude`, `agy`), past the grading catalog.
+    /// Direct engine override.
     pub engine: Option<&'a str>,
-    /// The engine's own label of its model.
+    /// Engine model label override.
     pub model_label: Option<&'a str>,
-    /// `local` or `remote`, over its mission's `objectives.placement`.
+    /// Placement override (`local` or `remote`).
     pub placement: Option<&'a str>,
 }
 
 impl<'a> Assignment<'a> {
-    /// An assignment with `spawn_task_assign`'s defaults past the brief
-    /// and the model: not again, not pinned, at `l2`, on no preset, no
-    /// classification, the host's engine and its model label.
+    /// Construct an assignment with default options past brief and model.
     pub const fn new(
         mission: i64,
         kind: &'a str,
@@ -82,56 +67,44 @@ impl<'a> Assignment<'a> {
     }
 }
 
-/// The idempotency key command `$1` was submitted under.
-const COMMAND_KEY: &str = "select idempotency_key from spawn_commands where id = $1";
-
-/// The tasks session `$1` holds (delivered, or sent back) that have a
-/// contract, by id.
-const CONTRACTED_HELD: &str = "select k.id from mission_tasks k
- where k.session_id = $1 and k.state in ('delivered', 'revise')
-   and exists (select 1 from coord_contracts c where c.task = k.id)
- order by k.id";
-
-/// The one statement every assignment runs.
 const ASSIGN: &str =
     "select spawn_task_assign($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
 
-/// The statement an objective assignment runs.
-const OBJECTIVE_ASSIGN: &str = "select spawn_objective_assign($1, $2, $3, $4, $5, $6, $7, $8, $9)";
-
-fn finish_contracted(
-    mut transaction: postgres::Transaction<'_>,
-    task: i64,
-    contract: impl FnOnce(i64) -> Result<TaskContract, String>,
-) -> Result<Contracted, StoreError> {
-    let contract = contract(task).map_err(StoreError::Rejected)?;
-    let text = canonical_text("contract", &contract)?;
-    let event: i64 = transaction
-        .query_one("select spawn_task_contract($1)", &[&text])
-        .map_err(|error| backend(&error))?
-        .get(0);
-    transaction.commit().map_err(|error| backend(&error))?;
-    Ok(Contracted {
-        task,
-        event,
-        contract,
-    })
-}
-
-/// A task assigned with its first contract.
+/// A task assigned with its initial contract.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contracted {
-    /// The task assigned.
+    /// Assigned task id.
     pub task: i64,
-    /// The `task.contracted` record's event.
+    /// Event id of `task.contracted`.
     pub event: i64,
-    /// The contract recorded, as its revision 1.
+    /// Recorded revision-1 contract.
     pub contract: TaskContract,
 }
 
 impl PostgresStore {
-    /// The idempotency key command `command` was submitted under; none
-    /// when no command has that id.
+    fn assign_and_contract(
+        &self,
+        sql: &str,
+        params: &crate::Params<'_>,
+        contract: impl FnOnce(i64) -> Result<TaskContract, String>,
+    ) -> Result<Contracted, StoreError> {
+        self.in_tx(|tx| {
+            let task: i64 = tx.query_one(sql, params).map_err(|e| backend(&e))?.get(0);
+            let contract = contract(task).map_err(StoreError::Rejected)?;
+            let text = canonical_text("contract", &contract)?;
+            let event: i64 = tx
+                .query_one("select spawn_task_contract($1)", &[&text])
+                .map_err(|e| backend(&e))?
+                .get(0);
+            Ok(Contracted {
+                task,
+                event,
+                contract,
+            })
+        })
+    }
+
+    /// Idempotency key of `command`, or `None` if absent.
     pub fn command_idempotency_key(
         &self,
         command: CommandId,
@@ -139,91 +112,76 @@ impl PostgresStore {
         let Ok(id) = i64::try_from(command.0) else {
             return Ok(None);
         };
-        Ok(self.query_opt(COMMAND_KEY, &[&id])?.map(|row| row.get(0)))
+        self.query_opt_scalar(
+            "select idempotency_key from spawn_commands where id = $1",
+            &[&id],
+        )
     }
 
-    /// The tasks session `session` holds (delivered, or sent back) that
-    /// have a contract, by id: what a resume of it that names no task
-    /// works on.
+    /// Contracted delivered/revise task ids held by `session`.
     pub fn contracted_tasks_held(&self, session: &str) -> Result<Vec<i64>, StoreError> {
-        Ok(self
-            .query(CONTRACTED_HELD, &[&session])?
-            .iter()
-            .map(|row| row.get(0))
-            .collect())
+        self.query_map(
+            "select k.id from mission_tasks k \
+             where k.session_id = $1 and k.state in ('delivered', 'revise') \
+               and exists (select 1 from coord_contracts c where c.task = k.id) \
+             order by k.id",
+            &[&session],
+            |row| row.get(0),
+        )
     }
 
-    /// Assign the task `assignment` describes; returns its id.
-    pub fn task_assign_as(&self, assignment: &Assignment<'_>) -> Result<i64, StoreError> {
-        let brief = masked(assignment.brief);
-        Ok(self
-            .query_one(
-                ASSIGN,
-                &[
-                    &assignment.mission,
-                    &assignment.kind,
-                    &assignment.worker,
-                    &brief,
-                    &assignment.model,
-                    &assignment.again,
-                    &assignment.pin,
-                    &assignment.difficulty,
-                    &assignment.preset,
-                    &assignment.classification,
-                    &assignment.engine,
-                    &assignment.model_label,
-                    &assignment.placement,
-                ],
-            )?
-            .get(0))
+    /// Assign the task described by `a` and return its id.
+    pub fn task_assign_as(&self, a: &Assignment<'_>) -> Result<i64, StoreError> {
+        let brief = masked(a.brief);
+        self.query_scalar(
+            ASSIGN,
+            &[
+                &a.mission,
+                &a.kind,
+                &a.worker,
+                &brief,
+                &a.model,
+                &a.again,
+                &a.pin,
+                &a.difficulty,
+                &a.preset,
+                &a.classification,
+                &a.engine,
+                &a.model_label,
+                &a.placement,
+            ],
+        )
     }
 
-    /// Assign the task `assignment` describes and record, in the same
-    /// transaction, the contract `contract` makes for its id as its first
-    /// revision. Either both are committed or neither: a contract refused
-    /// for any reason (its leases collide, `23P01`, the error naming the
-    /// holders; its text holds credential-shaped text; it is not its
-    /// task's) leaves no task behind. `contract` runs inside the
-    /// transaction and must not use this store.
+    /// Atomically assign the task `a` and record its initial contract.
     pub fn task_assign_contracted(
         &self,
-        assignment: &Assignment<'_>,
+        a: &Assignment<'_>,
         contract: impl FnOnce(i64) -> Result<TaskContract, String>,
     ) -> Result<Contracted, StoreError> {
-        let brief = masked(assignment.brief);
-        let mut client = self.lock();
-        let mut transaction = client.transaction().map_err(|error| backend(&error))?;
-        let task: i64 = transaction
-            .query_one(
-                ASSIGN,
-                &[
-                    &assignment.mission,
-                    &assignment.kind,
-                    &assignment.worker,
-                    &brief,
-                    &assignment.model,
-                    &assignment.again,
-                    &assignment.pin,
-                    &assignment.difficulty,
-                    &assignment.preset,
-                    &assignment.classification,
-                    &assignment.engine,
-                    &assignment.model_label,
-                    &assignment.placement,
-                ],
-            )
-            .map_err(|error| backend(&error))?
-            .get(0);
-        finish_contracted(transaction, task, contract)
+        let brief = masked(a.brief);
+        self.assign_and_contract(
+            ASSIGN,
+            &[
+                &a.mission,
+                &a.kind,
+                &a.worker,
+                &brief,
+                &a.model,
+                &a.again,
+                &a.pin,
+                &a.difficulty,
+                &a.preset,
+                &a.classification,
+                &a.engine,
+                &a.model_label,
+                &a.placement,
+            ],
+            contract,
+        )
     }
 
-    /// Assign an objective task via `spawn_objective_assign` and record, in
-    /// the same transaction, the contract `contract` makes for its id as its
-    /// first revision. Either both are committed or neither: a contract
-    /// refused for any reason (its leases collide, `23P01`, the error naming
-    /// the holders; its text holds credential-shaped text; it is not its
-    /// task's) leaves no task behind. `contract` runs inside the transaction
-    /// and must not use this store.
+    /// Atomically assign an objective task and record its initial contract.
     #[allow(clippy::too_many_arguments)]
     pub fn objective_assign_contracted(
         &self,
@@ -239,25 +197,20 @@ impl PostgresStore {
         contract: impl FnOnce(i64) -> Result<TaskContract, String>,
     ) -> Result<Contracted, StoreError> {
         let brief = masked(brief);
-        let mut client = self.lock();
-        let mut transaction = client.transaction().map_err(|error| backend(&error))?;
-        let task: i64 = transaction
-            .query_one(
-                OBJECTIVE_ASSIGN,
-                &[
-                    &mission,
-                    &objective,
-                    &scenario,
-                    &brief,
-                    &continues,
-                    &model,
-                    &difficulty,
-                    &preset,
-                    &classification,
-                ],
-            )
-            .map_err(|error| backend(&error))?
-            .get(0);
-        finish_contracted(transaction, task, contract)
+        self.assign_and_contract(
+            "select spawn_objective_assign($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            &[
+                &mission,
+                &objective,
+                &scenario,
+                &brief,
+                &continues,
+                &model,
+                &difficulty,
+                &preset,
+                &classification,
+            ],
+            contract,
+        )
     }
 }

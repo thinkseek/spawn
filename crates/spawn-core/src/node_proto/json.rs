@@ -1,11 +1,4 @@
 //! Strict JSON (section 2.2 rule 6): UTF-8 without a BOM, no duplicate key
-//! at any depth, integers only and every one below 2^53 in magnitude. The
-//! check runs over the received bytes before anything parses them; serde
-//! then reads those same bytes (unknown keys ignored), and nobody
-//! re-serialises to verify a signature.
-//!
-//! [`OrderedMap`] keeps a JSON object's key order, so a typed model writes
-//! the fixtures' exact bytes back (serde_json's own map is sorted here).
 
 use std::collections::HashSet;
 use std::fmt;
@@ -18,7 +11,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::Error;
 use super::codec::MAX_SAFE;
 
-/// Deepest nesting a wire body may have.
 const MAX_DEPTH: usize = 32;
 
 /// Checks `bytes` against rule 6 and the JSON grammar (RFC 8259).
@@ -162,7 +154,6 @@ impl Scan<'_> {
         Ok(value)
     }
 
-    /// A string, decoded (so `"v"` and `"\u0076"` are the same key).
     fn string(&mut self) -> Result<String, Error> {
         self.expect(b'"')?;
         let mut out = String::new();
@@ -174,7 +165,6 @@ impl Scan<'_> {
                 }
                 self.at += 1;
             }
-            // The input is valid UTF-8 and the run stops only at ASCII.
             out.push_str(std::str::from_utf8(&self.bytes[start..self.at]).expect("checked UTF-8"));
             match self.next()? {
                 b'"' => return Ok(out),

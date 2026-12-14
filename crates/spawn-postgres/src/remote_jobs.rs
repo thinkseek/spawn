@@ -1,24 +1,4 @@
-//! spawn-node v1's ledger (issue #96; design "spawn-node v1 and
-//! host-adaptive storage" §§4–5): the v1 nodes (`spawn_node_state`) and the
-//! remote jobs they are leased (`spawn_remote_jobs`), both written only
-//! through the SQL functions of `sql/schema.sql`.
-//!
-//! Two callers, two logins:
-//!
-//! - the gateway (`spawn-node-gateway`), logged in as this database's
-//!   `spawn_node_gateway` login, calls the four `spawn_node_gw_*` functions
-//!   and nothing else. Each call runs in a transaction of its own and is
-//!   *verify-then-commit*: the function's answer carries the node's public
-//!   key, the gateway checks the request's signature against it, and the
-//!   transaction commits only when the check passes
-//!   ([`PostgresStore::node_gw_beat`] and its kin take that check as a
-//!   closure);
-//! - the owner (the integrator, `spawn node …`) enrolls, drains, sweeps,
-//!   enqueues, takes a job back and judges a node's fault.
-//!
-//! A beat is a row update and never an event; transitions are recorded as
-//! `node.recorded` records of the control session with `"proto":"node-v1"`,
-//! outside every fold.
+//! spawn-node v1 ledger (`spawn_node_state` and `spawn_remote_jobs`) over `sql/schema.sql`.
 
 use std::collections::BTreeMap;
 
@@ -28,37 +8,27 @@ use spawn_core::port::StoreError;
 
 use crate::{PostgresStore, backend};
 
-/// The base name of the gateway's login (`spawn_login_role` makes this
-/// database's own of it).
 pub(crate) const GATEWAY_LOGIN: &str = "spawn_node_gateway";
 
-/// The gateway login's defaults (design §4.2 step 6): one call never holds
-/// a row, or the append lock, for long.
 const GATEWAY_TIMEOUTS: [(&str, &str); 3] = [
     ("statement_timeout", "5s"),
     ("lock_timeout", "2s"),
     ("idle_in_transaction_session_timeout", "5s"),
 ];
 
-/// This database's gateway login, by name.
 fn gateway_role(client: &mut impl postgres::GenericClient) -> Result<String, postgres::Error> {
     Ok(client
         .query_one("select spawn_login_role($1)", &[&GATEWAY_LOGIN])?
         .get(0))
 }
 
-/// A migration without the owner's password turns the gateway's login off
-/// too (`spawn_logins_off` does the other three).
 pub(crate) fn gateway_login_off(
     client: &mut impl postgres::GenericClient,
 ) -> Result<(), postgres::Error> {
     let role = gateway_role(client)?;
-    // The role is spawn_login_role's: [a-z0-9_], nothing to quote.
     client.batch_execute(&format!("alter role \"{role}\" with nologin password null"))
 }
 
-/// Set the gateway login's timeouts as its role defaults, on every
-/// migration (idempotent).
 pub(crate) fn gateway_login_timeouts(
     client: &mut impl postgres::GenericClient,
 ) -> Result<(), postgres::Error> {
@@ -73,22 +43,19 @@ pub(crate) fn gateway_login_timeouts(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteJobKind {
-    /// A gate whose verdict may be believed (M3); never dead-lettered.
+    /// Gate whose verdict may be believed; never dead-lettered.
     Gate,
-    /// A gate judged again on a node, deciding nothing (M2).
+    /// Shadow gate run on a node without deciding anything.
     GateShadow,
     /// A build.
     Build,
     /// A batch of DE work.
     DeBatch,
-    /// A remote agent session (AR-5C, `docs/ar-5b-remote-agent-contract.md`):
-    /// the wire's `JobKind::Agent`, placed only on a node that may run it
-    /// (`spawn_node_place`, owner decision 5A) and dead-lettered when it runs
-    /// out of attempts.
+    /// A remote agent session.
     Agent,
 }
 
-/// Where a remote job is (design §6.1).
+/// Lifecycle state of a remote job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteJobState {
@@ -96,167 +63,131 @@ pub enum RemoteJobState {
     Queued,
     /// Leased to a node at its `lease_epoch`.
     Leased,
-    /// Its lease ended (finished, or past its time); a result may still come
-    /// within the grace.
+    /// Lease ended; a result may still arrive within grace.
     ResultPending,
-    /// A node's result is stored.
+    /// Node result stored.
     Completed,
-    /// The primary runs it itself.
+    /// Primary runs it locally.
     FallbackLocal,
-    /// A build or batch that ran out of attempts.
+    /// Exhausted attempts.
     DeadLetter,
-    /// A shadow gate that ran out of attempts.
+    /// Shadow gate that ran out of attempts.
     Cancelled,
 }
 
-/// A job to queue (`spawn_remote_job_enqueue`). `requires` is what a node
-/// must hold, key by key (`registry`, `web_lock`, `toolchain`, `pg`);
-/// `cost` what it takes of the node's free capacity pools and `tmpfs_mb`.
+/// A job to queue (`spawn_remote_job_enqueue`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RemoteJobSpec {
-    /// `^[a-z0-9][a-z0-9._-]{7,63}$`.
+    /// Job identifier (`^[a-z0-9][a-z0-9._-]{7,63}$`).
     pub job_id: String,
     /// What it runs.
     pub kind: RemoteJobKind,
-    /// The cell (`c0` when none).
+    /// Cell (`c0` when none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cell_id: Option<String>,
-    /// Higher first (0 when none).
+    /// Priority (higher first, 0 when none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
-    /// The judging it serves, if any.
+    /// Associated judging id, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judging_id: Option<String>,
-    /// The mission, if any.
+    /// Associated mission, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mission_id: Option<i64>,
-    /// The task, if any.
+    /// Associated task, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<i64>,
-    /// What the node is granted (a JSON object, at most 64 KiB).
+    /// Job payload (JSON object, <= 64 KiB).
     pub spec: Value,
-    /// What a node must hold to be leased it.
+    /// Required node capabilities.
     pub requires: BTreeMap<String, String>,
-    /// What it takes of a node.
+    /// Resource cost deducted from node capacity pools.
     pub cost: BTreeMap<String, i64>,
-    /// The base commit (40 hex), when a node may need its baseline.
+    /// Base commit (40 hex), if needed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
-    /// Leases it may take (2 when none).
+    /// Max lease attempts (2 when none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_attempts: Option<i32>,
-    /// How long it may wait for a lease (30 000 when none).
+    /// Queue wait timeout in ms (30 000 when none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_wait_ms: Option<i64>,
-    /// An agent job only: the node whose operator watches it, the only
-    /// node it runs on; none for an unattended job, which needs the jail.
+    /// Node pinned for an attended agent job.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attended_on: Option<String>,
-    /// The labels a node's `spec.labels` must hold to be leased it (its
-    /// mission's `node_labels`); none: any node.
+    /// Labels a node's `spec.labels` must hold.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_labels: Vec<String>,
 }
 
-/// The task a remote delivery read (AR-5C `spawn task remote`): its
-/// revision count and its worker. The delivery is recorded only while the
-/// task is still this one, under the mission's lock
-/// ([`PostgresStore::task_delivered_remote`]).
+/// Task revision/worker fence checked under the mission lock on remote delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryFence<'a> {
-    /// `mission_tasks.revisions` when it was read.
+    /// `mission_tasks.revisions` when read.
     pub revisions: i32,
-    /// Its worker's agent.
+    /// Worker agent id.
     pub agent_id: &'a str,
-    /// Its worker's session.
+    /// Worker session id.
     pub session_id: &'a str,
 }
 
-/// What a remote delivery of a task was built from, which the ledger
-/// checks is still so before it queues the job. Each `None` asks nothing
-/// of that one, so a caller fences only what it read.
+/// Optional staleness fences checked before queuing a remote task delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RemoteDeliveryFence<'a> {
-    /// The agent's returned-work generation, read before the job's base
-    /// was published ([`PostgresStore::agent_remote_return_gen`]): a
-    /// return recorded since leaves the base behind that work (AR-5C).
+    /// Agent returned-work generation read before publishing the job base.
     pub returned_gen: Option<i64>,
-    /// The digest of the task's latest contract when its context pack was
-    /// built (`Some("")` when it read none): a contract revised or
-    /// attached since would leave the pack stale. A contracted task
-    /// delivered without one named at all is refused (22023), so it is
-    /// never delivered unfenced (Phase 2A).
+    /// Latest contract digest when the context pack was built (`Some("")` if none).
     pub contract_digest: Option<&'a str>,
-    /// The agent's sealed-handoff generation when its resident memory was
-    /// folded (`spawn_agent_handoff_gen`): a handoff a local sibling
-    /// sealed since would leave that memory stale (Phase 2A).
+    /// Agent sealed-handoff generation when resident memory was folded.
     pub handoff_seq: Option<i64>,
-    /// Whether this delivery is an automatic re-dispatch (the unattended
-    /// revise pass, `DispatchMode::Auto`). When true,
-    /// `spawn_task_delivered_remote` re-checks under the mission lock that
-    /// the mission is still open/active and not paused/halted (#483); a
-    /// manual operator delivery leaves this false.
+    /// True for unattended auto re-dispatch (re-checks mission open/unpaused under lock).
     pub auto: bool,
 }
 
-/// A node's return of an agent job, as
-/// [`PostgresStore::remote_return_commit`] records it.
+/// A node's return of an agent job for [`PostgresStore::remote_return_commit`].
 #[derive(Debug)]
 pub struct NodeReturn<'a> {
-    /// The task the job is delivered as.
+    /// Task id.
     pub task: i64,
-    /// The task's worker's agent.
+    /// Worker agent id.
     pub agent: &'a str,
-    /// The task's worker's session.
+    /// Worker session id.
     pub session: &'a str,
-    /// The job.
+    /// Job id.
     pub job_id: &'a str,
-    /// The epoch the job's result was stored at.
+    /// Epoch the job result was stored at.
     pub lease_epoch: i64,
-    /// The returned head on the agent's branch.
+    /// Returned head artifact on the agent's branch.
     pub artifact: spawn_core::event::ArtifactRef,
-    /// The agent's report: prose, for a task without a contract.
+    /// Agent report text for uncontracted tasks.
     pub report: &'a str,
-    /// The handoff sealed from the returned commit, for a contracted task
-    /// (Phase 2A): the report is then its summary, never `report`.
+    /// Sealed handoff for contracted tasks.
     pub handoff: Option<&'a spawn_core::coord::HandoffPacket>,
-    /// The collector that reserved the publication.
+    /// Collector holding the publication reservation.
     pub writer: &'a ReturnWriter,
 }
 
-/// A collector publishing nodes' returns (AR-5C, `spawn_remote_return_locks`):
-/// `writer` names it for a person reading a reservation, `fence` is the
-/// token only it knows (a reservation is released or recorded by it
-/// alone), and `hold` how long no other collector takes a reservation of
-/// it over: past its push's bound and a margin (the ledger takes no less
-/// than 90 s).
+/// Collector identity, fence token, and hold duration for `spawn_remote_return_locks`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReturnWriter {
-    /// Who it is, for the row's reader.
+    /// Writer label.
     pub writer: String,
-    /// Its fence.
+    /// Exclusive fence token.
     pub fence: String,
-    /// Its reservations' hold.
+    /// Reservation hold duration (>= 90 s).
     pub hold: std::time::Duration,
 }
 
-/// What a branch without a publication's head proves
-/// (`spawn_remote_return_locks.state`).
+/// Publication push state in `spawn_remote_return_locks.state`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReturnState {
-    /// No push of the head was ever started (one is marked
-    /// [`Self::Uncertain`] before it starts): the branch alone settles it.
+    /// No push of the head has started.
     Publishing,
-    /// A push was or may have been started (a collector that dies mid-push
-    /// leaves its git running; a source elsewhere runs a receiving side no
-    /// kill here reaches), which may still take the head: only the branch
-    /// holding it, a push refused while the branch lacks it, or the first
-    /// push's own refusal by the receiving side settles it.
+    /// A push was or may have been started.
     Uncertain,
 }
 
 impl ReturnState {
-    /// The state as the ledger names it, or `None` for any other text.
     fn parse(text: &str) -> Option<Self> {
         match text {
             "publishing" => Some(Self::Publishing),
@@ -266,58 +197,43 @@ impl ReturnState {
     }
 }
 
-/// What [`PostgresStore::remote_return_reserve`] came to.
+/// Outcome of [`PostgresStore::remote_return_reserve`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reservation {
-    /// Reserved for the writer, in its state: made, renewed, or taken over
-    /// from a writer whose hold is past its deadline.
+    /// Reserved for this writer in the given state.
     Reserved(ReturnState),
-    /// Another writer's hold on the task's publication is live, or an
-    /// uncertain push of another job or head waits to be settled: nothing
-    /// changed; tried again on a later pass.
+    /// Another live writer or uncertain push holds the task.
     Busy,
-    /// The return is no longer current (the task moved on, or the job's
-    /// epoch did): nothing reserved.
+    /// Return is no longer current.
     Stale,
 }
 
-/// A task's publication reservation as it stands
-/// ([`PostgresStore::remote_return_reservation`]).
+/// Active publication reservation for a task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldReturn {
-    /// The job being published.
+    /// Job being published.
     pub job_id: String,
-    /// The epoch its result was stored at.
+    /// Result lease epoch.
     pub lease_epoch: i64,
-    /// The head being pushed.
+    /// Head commit being pushed.
     pub head: String,
-    /// What a branch without the head proves.
+    /// Push certainty state.
     pub state: ReturnState,
-    /// Whether its writer's hold is past its deadline.
+    /// Whether the writer hold is past its deadline.
     pub expired: bool,
 }
 
-/// What [`PostgresStore::remote_return_commit`] came to.
+/// Outcome of [`PostgresStore::remote_return_commit`].
 #[derive(Debug)]
 pub enum Publication {
-    /// The writer no longer holds the publication's reservation, or the
-    /// return is no longer current: nothing recorded, and the writer's
-    /// reservation released.
+    /// Writer no longer holds the reservation or return is stale.
     Stale,
-    /// Another writer took the publication over (this one's hold ran past
-    /// its deadline): nothing recorded; that writer settles it.
+    /// Another writer took over the publication.
     Busy,
-    /// The return recorded as the agent's checkpoint and the reservation
-    /// released; the report's own outcome (`spawn_task_reported_remote`'s:
-    /// taken, not taken, or refused and rolled back alone).
+    /// Checkpoint recorded and reservation released, carrying report outcome.
     Recorded(Result<bool, StoreError>),
 }
 
-/// A judging (`spawn_remote_job_fault`, `spawn_remote_job_valid`) the
-/// ledger refused because a publication of agent job `job_id`'s return is
-/// reserved (`outcome` names `reserved`): an error, so its caller keeps the
-/// job's result and judges it once the publication settles, never taking
-/// it as judged.
 fn refuse_reserved(outcome: &Value, job_id: &str) -> Result<(), StoreError> {
     if outcome.get("reserved").and_then(Value::as_bool) == Some(true) {
         return Err(StoreError::Rejected(format!(
@@ -327,12 +243,6 @@ fn refuse_reserved(outcome: &Value, job_id: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// The end of a publication's commit whose writer no longer holds its
-/// reservation, or whose return is no longer current
-/// ([`PostgresStore::remote_return_commit`]): nothing recorded, this
-/// writer's `publishing` reservation of `task`'s job `job_id` at
-/// `lease_epoch` (by `fence`) released (an uncertain one stays), and
-/// whether a writer holds the publication now.
 fn unheld(
     mut tx: postgres::Transaction<'_>,
     task: i64,
@@ -360,9 +270,6 @@ fn unheld(
     })
 }
 
-/// The `artifact.committed` (reason `node_returned`) of agent job `job_id`
-/// at `lease_epoch`, under `agent`'s `session` and the job's execution
-/// (`exec_<job_id>`), keyed `node-return:<job_id>:<lease_epoch>`.
 fn node_return_event(
     agent: &str,
     session: &str,
@@ -389,156 +296,128 @@ fn node_return_event(
 /// Historical tmpfs sizing sample from a finished remote gate job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GateTmpfsSample {
-    /// Peak tmpfs usage in MiB reported by the node watchdog, when positive.
+    /// Peak tmpfs usage in MiB reported by the node watchdog.
     pub peak_mb: Option<i64>,
-    /// Tmpfs or spilled scratch reservation in MiB from the job's `cost`.
+    /// Requested tmpfs/scratch reservation in MiB.
     pub requested_mb: i64,
-    /// True when the job ended with `wrapper_error = "tmpfs_budget_exceeded"`.
+    /// True when the job ended with `tmpfs_budget_exceeded`.
     pub overflowed: bool,
 }
 
-/// An `agent` job a node completed and nobody has consumed yet
-/// ([`PostgresStore::remote_agent_jobs_completed`]): its result waits in
-/// `<results>/<job_id>.<lease_epoch>/`, since judging it valid or a fault
-/// moves the epoch.
+/// Unconsumed completed remote `agent` job.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct RemoteAgentCompleted {
-    /// The job (its terminal and execution id).
+    /// Job id.
     pub job_id: String,
-    /// The epoch its result was stored at.
+    /// Lease epoch of the stored result.
     pub lease_epoch: i64,
-    /// The task it was delivered for, if any.
+    /// Associated task id, if any.
     pub task_id: Option<i64>,
-    /// The node that ran it, by name.
+    /// Node name that ran it.
     pub node: String,
 }
 
-/// A remote `revise` task the integrator may automatically re-dispatch
-/// ([`PostgresStore::remote_agent_revisions_waiting`]): the task and its
-/// revision round, ordered oldest first, with the engine/model/timeout of
-/// the completed unattended job its latest delivery named so the
-/// re-dispatch preserves them.
+/// Remote `revise` task eligible for automatic re-dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteAgentRevision {
-    /// The task waiting for another remote delivery.
+    /// Task id.
     pub task_id: i64,
-    /// Its mission.
+    /// Mission id.
     pub mission_id: i64,
-    /// How many times it was sent back (the revision round).
+    /// Revision round count.
     pub revisions: i32,
-    /// The task's last update time (milliseconds since the epoch), the
-    /// ordering key.
+    /// Last update timestamp in ms.
     pub updated_at_ms: i64,
-    /// The prior job's engine (`spec.inputs.engine`), when recorded.
+    /// Prior job engine, if recorded.
     pub engine: Option<String>,
-    /// The prior job's model (`spec.inputs.model`), when recorded.
+    /// Prior job model, if recorded.
     pub model: Option<String>,
-    /// The prior job's timeout in seconds (`spec.timeout_s`), when recorded.
+    /// Prior job timeout in seconds, if recorded.
     pub timeout_s: Option<u64>,
 }
 
-/// An open remote-agent alert that no longer describes a live condition
-/// ([`PostgresStore::stale_dead_letter_alerts`], covering
-/// `remote_agent_dead_letter`, `remote_agent_unreported`, and
-/// `remote_queue_admission_blocked`): the task left `delivered`, reached a
-/// terminal state, moved onto a fresh canonical job, or the queued job's
-/// admission blocker cleared. The integrator clears each with an
-/// `alert.cleared` record so resolved remote-agent failures never linger open
-/// for the fleet's lifetime.
+/// Stale open remote-agent alert ready to clear.
 #[derive(Clone, Debug)]
 pub struct DeadLetterAlert {
-    /// The alert key (`remote_agent_dead:<job_id>`,
-    /// `remote_agent_unreported:<job_id>`, or `remote_queue_blocked:<job_id>:...`).
+    /// Alert key.
     pub key: String,
-    /// The alert kind (`remote_agent_dead_letter`, `remote_agent_unreported`,
-    /// or `remote_queue_admission_blocked`).
+    /// Alert kind.
     pub kind: String,
-    /// The alert subject (`task #N` or `remote job <id>`).
+    /// Alert subject.
     pub subject: String,
-    /// The fired evidence (`{job_id, task, reason, ...}`).
+    /// Fired evidence payload.
     pub evidence: Value,
 }
 
-/// Outcome of auto-bouncing an unattended remote task whose report was refused
-/// for good (`spawn_task_remote_report_refused`).
+/// Outcome of `spawn_task_remote_report_refused`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum RemoteReportRefusedOutcome {
-    /// Unattended `delivered` task below the auto-revision cap: bounced to
-    /// `revise` via `task.reviewed` (`revisions` incremented).
+    /// Bounced to `revise` with incremented revisions.
     Bounced {
-        /// New task revision counter after the bounce.
+        /// New task revision counter.
         revisions: i32,
     },
-    /// Task is already terminal (`cancelled`, `accepted`, `landed`, or missing).
+    /// Task is already terminal or missing.
     Terminal {
-        /// Task state observed under the mission lock.
+        /// Task state observed under lock.
         state: String,
     },
     /// Task is no longer `delivered` on `job_id`.
     NotCurrent {
-        /// Task state observed under the mission lock.
+        /// Task state observed under lock.
         state: String,
     },
-    /// Job was attended (`attended_on` set): needs owner attention, not auto-revise.
+    /// Job was attended; needs owner attention.
     Attended {
         /// Current task revision counter.
         revisions: i32,
     },
-    /// Automatic revision cap reached (`revisions >= max_revisions`).
+    /// Automatic revision cap reached.
     CapExhausted {
         /// Current task revision counter.
         revisions: i32,
     },
-    /// Mission or resident closure rule forbids moving to `revise`.
+    /// Closure rule forbids moving to `revise`.
     CannotRevise {
         /// Current task revision counter.
         revisions: i32,
     },
 }
 
-/// An assigned task its mission places on a node
-/// (`objectives.placement` `remote`, Phase 3) that no node holds yet
-/// ([`PostgresStore::remote_placement_assigned_waiting`]), oldest first:
-/// its first delivery is a node's, so nothing on this host delivers it,
-/// and the integrator dispatches it.
+/// Assigned task placed remotely awaiting its first delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemotePlacementTask {
-    /// The task waiting for its first remote delivery.
+    /// Task id.
     pub task_id: i64,
-    /// Its mission.
+    /// Mission id.
     pub mission_id: i64,
-    /// Its revision round (`0`: this is its first delivery).
+    /// Revision round (`0`).
     pub revisions: i32,
-    /// The task's last update time (milliseconds since the epoch), the
-    /// ordering key.
+    /// Last update timestamp in ms.
     pub updated_at_ms: i64,
-    /// The engine its own override or its graded preset names
-    /// (`mission_tasks.engine`, else `grading_presets.engine_label`);
-    /// `None` for the default engine.
+    /// Engine override or preset engine label.
     pub engine: Option<String>,
-    /// The model label its own override or its preset names
-    /// (`mission_tasks.model_label`, else `grading_presets.model_label`);
-    /// `None` to read [`Self::model`] as a profile.
+    /// Model label override or preset model label.
     pub model_label: Option<String>,
-    /// Its model profile (`mission_tasks.model`: `default` or `cheap`).
+    /// Model profile (`default` or `cheap`).
     pub model: String,
 }
 
-/// Stored node enrollment/lifecycle state in `spawn_node_state.status`.
+/// Stored node lifecycle state in `spawn_node_state.status`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeStatus {
-    /// Enrolled by token only; waiting for node key registration.
+    /// Enrolled by token; waiting for key registration.
     Pending,
-    /// Key pinned and eligible for heartbeats and grants (subject to drain/degraded flags).
+    /// Key pinned and eligible for heartbeats and grants.
     Active,
-    /// Permanently revoked by owner admin action.
+    /// Permanently revoked.
     Revoked,
 }
 
 impl NodeStatus {
-    /// Canonical lowercase wire/SQL representation (`pending`, `active`, `revoked`).
+    /// Canonical lowercase wire/SQL representation.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
@@ -548,14 +427,14 @@ impl NodeStatus {
     }
 }
 
-/// Completion artifacts and exit metadata recorded once a remote job finishes on a node.
+/// Completion artifacts and exit metadata for a finished remote job.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteJobResult {
-    /// Completion timestamp in epoch milliseconds.
+    /// Completion timestamp in epoch ms.
     pub finished_at_ms: i64,
-    /// Remote process exit code (`None` when terminated by signal or timeout without exit status).
+    /// Remote process exit code, if any.
     pub exit_code: Option<i32>,
-    /// The node's result metadata object, as uploaded.
+    /// Uploaded result metadata object.
     pub result: Value,
     /// SHA-256 hex digest of the result artifact.
     pub result_sha256: String,
@@ -570,41 +449,41 @@ pub struct RemoteJobResult {
 pub enum RemoteJobProgress {
     /// Waiting in the queue for a node lease.
     Queued {
-        /// Queue deadline timestamp in epoch milliseconds, if bounded.
+        /// Queue deadline in epoch ms, if bounded.
         queue_deadline_ms: Option<i64>,
     },
-    /// Actively leased to a node until `lease_expires_ms`.
+    /// Actively leased to a node.
     Leased {
-        /// Node holding the current lease.
+        /// Node holding the lease.
         node_id: String,
-        /// Timestamp when the current attempt was leased, in epoch milliseconds.
+        /// Lease start timestamp in epoch ms.
         leased_at_ms: i64,
-        /// Timestamp when the current lease expires, in epoch milliseconds.
+        /// Lease expiry timestamp in epoch ms.
         lease_expires_ms: i64,
     },
-    /// Lease expired or node finished execution; awaiting late result upload until `grace_until_ms`.
+    /// Lease ended; awaiting late result upload within grace.
     ResultPending {
-        /// Node holding the expired lease within grace.
+        /// Node holding the expired lease.
         node_id: String,
-        /// Timestamp when the current attempt was leased, in epoch milliseconds.
+        /// Lease start timestamp in epoch ms.
         leased_at_ms: i64,
-        /// Original lease expiry timestamp in epoch milliseconds.
+        /// Original lease expiry timestamp in epoch ms.
         lease_expires_ms: i64,
-        /// Grace deadline timestamp in epoch milliseconds.
+        /// Grace deadline timestamp in epoch ms.
         grace_until_ms: i64,
     },
     /// Completed on a node with verified result artifacts.
     Completed {
         /// Node that finished the run.
         node_id: String,
-        /// Timestamp when the completed attempt was leased, if recorded.
+        /// Lease start timestamp in epoch ms, if recorded.
         leased_at_ms: Option<i64>,
-        /// Uploaded result metadata and artifact digests.
+        /// Uploaded completion details.
         completion: RemoteJobResult,
     },
-    /// Taken back or routed to run locally on the primary host.
+    /// Routed to run locally on the primary host.
     FallbackLocal,
-    /// Exhausted all attempts for a build or batch job.
+    /// Exhausted all attempts.
     DeadLetter,
     /// Cancelled after exhausting shadow attempts.
     Cancelled,
@@ -646,17 +525,17 @@ impl RemoteJobProgress {
 /// Durable checkpoint row stored in `spawn_remote_checkpoints`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteCheckpointRow {
-    /// Remote job identifier owning this checkpoint.
+    /// Remote job id.
     pub job_id: String,
-    /// Monotonic lease epoch active when recorded.
+    /// Monotonic lease epoch.
     pub lease_epoch: i64,
     /// Monotonic turn sequence within `(job_id, lease_epoch)`.
     pub turn_seq: i64,
-    /// Originating node identifier (`SHA-256` hex).
+    /// Originating node id.
     pub node_id: String,
-    /// Root `spawn-snapshot-v1` CAS digest (`sha256:<64hex>`).
+    /// Root `spawn-snapshot-v1` CAS digest.
     pub snapshot_digest: String,
-    /// Verified root `spawn-tree-v1` CAS digest (`sha256:<64hex>`).
+    /// Verified root `spawn-tree-v1` CAS digest.
     pub tree_digest: String,
     /// Optional parent checkpoint snapshot digest.
     #[serde(default)]
@@ -672,17 +551,17 @@ pub struct RemoteCheckpointRow {
     pub native_session_id: Option<String>,
     /// Originating node event id.
     pub source_event_id: String,
-    /// Idempotency key preventing duplicate checkpoint writes.
+    /// Idempotency key.
     pub idempotency_key: String,
-    /// Checkpoint reason (`periodic`, `pre_drain`, `preempt`, `turn_end`, `final`, `manual`).
+    /// Checkpoint reason.
     pub reason: String,
-    /// Optional human-readable progress summary.
+    /// Optional progress summary.
     #[serde(default)]
     pub summary: Option<String>,
-    /// Optional delta bytes transferred for this checkpoint.
+    /// Optional delta bytes transferred.
     #[serde(default)]
     pub delta_bytes: Option<i64>,
-    /// Gateway Unix millisecond timestamp when committed.
+    /// Gateway Unix ms timestamp when committed.
     pub recorded_at_ms: i64,
 }
 
@@ -690,60 +569,56 @@ pub struct RemoteCheckpointRow {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "RawRemoteJob")]
 pub struct RemoteJob {
-    /// Unique job identifier (`spawn_remote_jobs.job_id`).
+    /// Unique job identifier.
     pub job_id: String,
-    /// Scheduling cell identifier (`c0` by default).
+    /// Scheduling cell identifier.
     pub cell_id: String,
-    /// Kind of work performed (`gate`, `gate_shadow`, `build`, `de_batch`).
+    /// Kind of work performed.
     pub kind: RemoteJobKind,
-    /// Dispatch priority (higher executes first).
+    /// Dispatch priority.
     pub priority: i32,
-    /// Associated judging identifier, if any.
+    /// Associated judging id, if any.
     pub judging_id: Option<String>,
     /// Associated mission id, if any.
     pub mission_id: Option<i64>,
     /// Associated task id, if any.
     pub task_id: Option<i64>,
-    /// Job specification payload passed to the worker node.
+    /// Job specification payload.
     pub spec: Value,
-    /// Required node capabilities/tags map.
+    /// Required node capabilities map.
     pub requires: Value,
-    /// Estimated resource cost deducted from node capacity pools.
+    /// Resource cost map.
     pub cost: Value,
-    /// Baseline Git commit OID, if needed by the remote job.
+    /// Baseline Git commit OID, if needed.
     pub base_commit: Option<String>,
-    /// The operator node name an attended agent job is pinned to (AR-5C);
-    /// `None` for unattended jobs that run under the namespace jail.
+    /// Pinned operator node name for an attended agent job.
     pub attended_on: Option<String>,
-    /// Nodes that may not be leased it again.
+    /// Excluded node ids.
     pub excluded_nodes: Vec<String>,
-    /// Nodes it faulted on.
+    /// Faulted node ids.
     pub fault_nodes: Vec<String>,
-    /// Moves at every grant and every fence: only the current epoch's
-    /// result is believed.
+    /// Monotonic lease epoch.
     pub lease_epoch: i64,
-    /// Total execution attempts used so far.
+    /// Execution attempts used so far.
     pub attempts: i32,
-    /// Maximum attempts permitted before fallback or dead-lettering.
+    /// Maximum attempts permitted.
     pub max_attempts: i32,
-    /// Timestamp when the job was first enqueued, in epoch milliseconds.
+    /// Enqueue timestamp in epoch ms.
     pub enqueued_at_ms: i64,
-    /// Closed lifecycle stage and stage-owned timestamps, node holder, and result.
+    /// Closed lifecycle stage and stage-owned fields.
     pub progress: RemoteJobProgress,
 }
 
 impl RemoteJob {
-    /// Current lifecycle state tag derived from [`Self::progress`].
+    /// Current lifecycle state tag.
     pub const fn state(&self) -> RemoteJobState {
         self.progress.state()
     }
-
-    /// Holder or finishing `node_id` derived from [`Self::progress`].
+    /// Holder or finishing `node_id`.
     pub fn node_id(&self) -> Option<&str> {
         self.progress.node_id()
     }
-
-    /// Completion artifacts when [`Self::progress`] is [`RemoteJobProgress::Completed`].
+    /// Completion artifacts when completed.
     pub const fn completion(&self) -> Option<&RemoteJobResult> {
         self.progress.completion()
     }
@@ -786,13 +661,17 @@ struct RawRemoteJob {
 
 const MAX_REMOTE_LOG_BYTES: i64 = 33_554_432;
 
-fn raw_has_completion_fields(raw: &RawRemoteJob) -> bool {
+fn raw_has_completion(raw: &RawRemoteJob) -> bool {
     raw.finished_at_ms.is_some()
         || raw.exit_code.is_some()
         || raw.result.is_some()
         || raw.result_sha256.is_some()
         || raw.log_sha256.is_some()
         || raw.log_bytes.is_some()
+}
+
+fn require_field<T>(opt: Option<T>, field: &str, state: &str) -> Result<T, String> {
+    opt.ok_or_else(|| format!("remote_job state {state} requires {field}"))
 }
 
 fn require_non_empty<'a>(
@@ -809,7 +688,7 @@ fn require_non_empty<'a>(
     Ok(val)
 }
 
-fn forbid_active_lease_timers(raw: &RawRemoteJob, state: &str) -> Result<(), String> {
+fn forbid_timers(raw: &RawRemoteJob, state: &str) -> Result<(), String> {
     if raw.lease_expires_ms.is_some() {
         return Err(format!(
             "remote_job state {state} must not have lease_expires_ms"
@@ -823,21 +702,23 @@ fn forbid_active_lease_timers(raw: &RawRemoteJob, state: &str) -> Result<(), Str
     Ok(())
 }
 
+fn forbid_unexcluded_completion(raw: &RawRemoteJob, state: &str) -> Result<(), String> {
+    if raw.excluded_nodes.is_empty() && raw_has_completion(raw) {
+        return Err(format!(
+            "remote_job state {state} without excluded_nodes must not have completion fields"
+        ));
+    }
+    Ok(())
+}
+
 fn decode_remote_job_progress(raw: &mut RawRemoteJob) -> Result<RemoteJobProgress, String> {
-    let prior_exclusions = !raw.excluded_nodes.is_empty();
-    let has_completion = raw_has_completion_fields(raw);
     match raw.state {
         RemoteJobState::Queued => {
             if raw.node_id.is_some() {
                 return Err("remote_job state queued must not have node_id".to_string());
             }
-            forbid_active_lease_timers(raw, "queued")?;
-            if !prior_exclusions && has_completion {
-                return Err(
-                    "remote_job state queued without excluded_nodes must not have completion fields"
-                        .to_string(),
-                );
-            }
+            forbid_timers(raw, "queued")?;
+            forbid_unexcluded_completion(raw, "queued")?;
             Ok(RemoteJobProgress::Queued {
                 queue_deadline_ms: raw.queue_deadline_ms,
             })
@@ -846,59 +727,44 @@ fn decode_remote_job_progress(raw: &mut RawRemoteJob) -> Result<RemoteJobProgres
             if raw.grace_until_ms.is_some() {
                 return Err("remote_job state leased must not have grace_until_ms".to_string());
             }
-            if !prior_exclusions && has_completion {
-                return Err(
-                    "remote_job state leased without excluded_nodes must not have completion fields"
-                        .to_string(),
-                );
-            }
-            let node_id =
-                require_non_empty(raw.node_id.as_deref(), "node_id", "leased")?.to_string();
-            let leased_at_ms = raw
-                .leased_at_ms
-                .ok_or_else(|| "remote_job state leased requires leased_at_ms".to_string())?;
-            let lease_expires_ms = raw
-                .lease_expires_ms
-                .ok_or_else(|| "remote_job state leased requires lease_expires_ms".to_string())?;
+            forbid_unexcluded_completion(raw, "leased")?;
             Ok(RemoteJobProgress::Leased {
-                node_id,
-                leased_at_ms,
-                lease_expires_ms,
+                node_id: require_non_empty(raw.node_id.as_deref(), "node_id", "leased")?.into(),
+                leased_at_ms: require_field(raw.leased_at_ms, "leased_at_ms", "leased")?,
+                lease_expires_ms: require_field(
+                    raw.lease_expires_ms,
+                    "lease_expires_ms",
+                    "leased",
+                )?,
             })
         }
         RemoteJobState::ResultPending => {
-            if !prior_exclusions && has_completion {
-                return Err(
-                    "remote_job state result_pending without excluded_nodes must not have completion fields"
-                        .to_string(),
-                );
-            }
-            let node_id =
-                require_non_empty(raw.node_id.as_deref(), "node_id", "result_pending")?.to_string();
-            let leased_at_ms = raw.leased_at_ms.ok_or_else(|| {
-                "remote_job state result_pending requires leased_at_ms".to_string()
-            })?;
-            let lease_expires_ms = raw.lease_expires_ms.ok_or_else(|| {
-                "remote_job state result_pending requires lease_expires_ms".to_string()
-            })?;
-            let grace_until_ms = raw.grace_until_ms.ok_or_else(|| {
-                "remote_job state result_pending requires grace_until_ms".to_string()
-            })?;
+            forbid_unexcluded_completion(raw, "result_pending")?;
             Ok(RemoteJobProgress::ResultPending {
-                node_id,
-                leased_at_ms,
-                lease_expires_ms,
-                grace_until_ms,
+                node_id: require_non_empty(raw.node_id.as_deref(), "node_id", "result_pending")?
+                    .into(),
+                leased_at_ms: require_field(raw.leased_at_ms, "leased_at_ms", "result_pending")?,
+                lease_expires_ms: require_field(
+                    raw.lease_expires_ms,
+                    "lease_expires_ms",
+                    "result_pending",
+                )?,
+                grace_until_ms: require_field(
+                    raw.grace_until_ms,
+                    "grace_until_ms",
+                    "result_pending",
+                )?,
             })
         }
         RemoteJobState::Completed => decode_completed_progress(raw),
         RemoteJobState::FallbackLocal | RemoteJobState::DeadLetter => {
-            let label = match raw.state {
-                RemoteJobState::FallbackLocal => "fallback_local",
-                _ => "dead_letter",
+            let label = if raw.state == RemoteJobState::FallbackLocal {
+                "fallback_local"
+            } else {
+                "dead_letter"
             };
-            forbid_active_lease_timers(raw, label)?;
-            if raw.node_id.is_some() && !prior_exclusions {
+            forbid_timers(raw, label)?;
+            if raw.node_id.is_some() && raw.excluded_nodes.is_empty() {
                 return Err(format!(
                     "remote_job state {label} with node_id requires non-empty excluded_nodes"
                 ));
@@ -913,22 +779,17 @@ fn decode_remote_job_progress(raw: &mut RawRemoteJob) -> Result<RemoteJobProgres
             if raw.node_id.is_some() {
                 return Err("remote_job state cancelled must not have node_id".to_string());
             }
-            forbid_active_lease_timers(raw, "cancelled")?;
+            forbid_timers(raw, "cancelled")?;
             Ok(RemoteJobProgress::Cancelled)
         }
     }
 }
 
 fn decode_completed_progress(raw: &mut RawRemoteJob) -> Result<RemoteJobProgress, String> {
-    forbid_active_lease_timers(raw, "completed")?;
+    forbid_timers(raw, "completed")?;
     let node_id = require_non_empty(raw.node_id.as_deref(), "node_id", "completed")?.to_string();
-    let finished_at_ms = raw
-        .finished_at_ms
-        .ok_or_else(|| "remote_job state completed requires finished_at_ms".to_string())?;
-    let result = raw
-        .result
-        .take()
-        .ok_or_else(|| "remote_job state completed requires result".to_string())?;
+    let finished_at_ms = require_field(raw.finished_at_ms, "finished_at_ms", "completed")?;
+    let result = require_field(raw.result.take(), "result", "completed")?;
     if !result.is_object() {
         return Err("remote_job state completed requires result JSON object".to_string());
     }
@@ -936,9 +797,7 @@ fn decode_completed_progress(raw: &mut RawRemoteJob) -> Result<RemoteJobProgress
         require_non_empty(raw.result_sha256.as_deref(), "result_sha256", "completed")?.to_string();
     let log_sha256 =
         require_non_empty(raw.log_sha256.as_deref(), "log_sha256", "completed")?.to_string();
-    let log_bytes = raw
-        .log_bytes
-        .ok_or_else(|| "remote_job state completed requires log_bytes".to_string())?;
+    let log_bytes = require_field(raw.log_bytes, "log_bytes", "completed")?;
     if !(0..=MAX_REMOTE_LOG_BYTES).contains(&log_bytes) {
         return Err(format!(
             "remote_job state completed log_bytes {log_bytes} out of range 0..={MAX_REMOTE_LOG_BYTES}"
@@ -960,7 +819,6 @@ fn decode_completed_progress(raw: &mut RawRemoteJob) -> Result<RemoteJobProgress
 
 impl TryFrom<RawRemoteJob> for RemoteJob {
     type Error = String;
-
     fn try_from(mut raw: RawRemoteJob) -> Result<Self, String> {
         if raw.attempts < 0 {
             return Err(format!(
@@ -1008,22 +866,22 @@ impl TryFrom<RawRemoteJob> for RemoteJob {
     }
 }
 
-/// Role of a filesystem reported in a v1 node heartbeat (`beat.disks`).
+/// Role of a filesystem reported in `beat.disks`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeDiskRole {
     /// Filesystem mounted at `/`.
     Root,
-    /// Writable local data filesystem (`/data*`, `/mnt/*`, `/srv/*`, or roomy volume).
+    /// Writable local data filesystem.
     Data,
-    /// Sized RAM-backed `tmpfs`/`ramfs` filesystem (`L0`).
+    /// Sized RAM-backed `tmpfs`/`ramfs` filesystem.
     Memory,
     /// Any other physical/boot mount.
     Other,
 }
 
 impl NodeDiskRole {
-    /// Canonical lowercase role label matching the wire protocol and JSON API.
+    /// Canonical lowercase role label.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Root => "root",
@@ -1034,314 +892,216 @@ impl NodeDiskRole {
     }
 }
 
-/// One mounted filesystem entry projected out of a v1 node's latest heartbeat (`beat.disks`).
+/// One mounted filesystem entry from `beat.disks`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeDisk {
-    /// Absolute mount point path (e.g. `/`, `/data00`, `/data01`).
+    /// Absolute mount point path.
     pub mount_point: String,
-    /// Filesystem type (e.g. `ext4`, `xfs`, `tmpfs`, `apfs`).
+    /// Filesystem type.
     pub fs_type: String,
-    /// Placement role (`root`, `data`, `memory`, `other`).
+    /// Placement role.
     pub role: NodeDiskRole,
     /// Whether the mount is read-only.
     #[serde(default)]
     pub read_only: bool,
-    /// Total filesystem capacity in bytes.
+    /// Total capacity in bytes.
     pub total_bytes: u64,
-    /// Unprivileged available space in bytes.
+    /// Available space in bytes.
     pub avail_bytes: u64,
-    /// Used percentage (`0..=100`, matching `df` capacity semantics).
+    /// Used percentage (`0..=100`).
     pub used_pct: u8,
 }
 
-/// A v1 node as the ledger holds it (its key and token digest left out).
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(try_from = "RawNodeV1")]
-// Each flag is its own ledger column or beat fact, set and read apart
-// (no two of them make one state), so they stay plain booleans.
+/// A v1 node as the ledger holds it.
+#[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct NodeV1 {
-    /// Human-readable unique node name.
+    /// Unique node name.
     pub name: String,
-    /// SHA-256 of its Ed25519 key, in hex; none before enrollment.
+    /// SHA-256 hex of its Ed25519 key; none before enrollment.
     pub node_id: Option<String>,
-    /// Scheduling cell identifier (`c0` by default).
+    /// Scheduling cell identifier.
     pub cell_id: String,
-    /// `pending`, `active` or `revoked`.
+    /// Enrollment/lifecycle status.
     pub status: NodeStatus,
-    /// Whether an administrator drained this node from receiving new leases.
+    /// Whether drained from new leases.
     pub drained: bool,
-    /// Three strikes: no grants until an undrain.
+    /// Degraded by consecutive strikes.
     pub degraded: bool,
-    /// Whether the sweeper recorded a `node.lost` alert transition for the current outage.
+    /// Whether `node.lost` was recorded for the current outage.
     pub lost_recorded: bool,
-    /// Consecutive host-fault strikes accumulated by this node.
+    /// Consecutive host-fault strikes.
     pub host_fault_strikes: i32,
-    /// Node boot identifier sent on enrollment/heartbeat.
+    /// Node boot identifier.
     pub boot_id: Option<String>,
-    /// Last monotonic heartbeat sequence number observed.
+    /// Last monotonic heartbeat sequence.
     pub beat_seq: i64,
-    /// Timestamp of the last heartbeat in epoch milliseconds.
+    /// Timestamp of last heartbeat in epoch ms.
     pub last_beat_ms: Option<i64>,
-    /// SHA-256 hex digest of the node's advertised capability specification.
+    /// SHA-256 hex digest of advertised spec.
     pub spec_sha256: Option<String>,
-    /// Node capability specification JSON object.
+    /// Node capability spec JSON object.
     pub spec: Option<Value>,
-    /// Base commits cached warmly on this node.
+    /// Warmly cached base commits.
     pub warm_bases: Vec<String>,
-    /// Power/thermal telemetry reported in heartbeats, if available.
-    #[serde(default)]
+    /// Power/thermal telemetry, if reported.
     pub power: Option<Value>,
-    /// The commit the node's daemon was built at, from its last beat's
-    /// `build_sha` (7 to 64 lowercase hex); none from a daemon that does
-    /// not send it, or before its first beat.
-    #[serde(default)]
+    /// Daemon build commit SHA from last beat.
     pub build_sha: Option<String>,
-    /// The node's daemon version, from its last beat's `node_version`
-    /// (printable ASCII, at most 64 bytes); none when not sent.
-    #[serde(default)]
+    /// Daemon version from last beat.
     pub node_version: Option<String>,
-    /// 1-minute host load average scaled by 1000 (`beat.load1_milli`), if reported.
-    #[serde(default)]
+    /// 1-minute load average * 1000.
     pub load1_milli: Option<u64>,
-    /// Available host memory in MiB (`beat.mem_available_mb`), if reported.
-    #[serde(default)]
+    /// Available memory in MiB.
     pub mem_available_mb: Option<u64>,
-    /// The host's total memory in bytes as the node measured it
-    /// (`beat.mem_total_bytes`), if reported.
-    #[serde(default)]
+    /// Total memory in bytes.
     pub mem_total_bytes: Option<u64>,
-    /// The host's available memory in bytes as the node measured it
-    /// (`beat.mem_avail_bytes`, sent together with `mem_total_bytes`), if reported.
-    #[serde(default)]
+    /// Available memory in bytes.
     pub mem_avail_bytes: Option<u64>,
-    /// Free ephemeral tmpfs budget in MiB (`beat.tmpfs_budget_mb.free`), if reported.
-    #[serde(default)]
+    /// Free tmpfs budget in MiB.
     pub tmpfs_free_mb: Option<u64>,
-    /// Total ephemeral tmpfs budget in MiB (`beat.tmpfs_budget_mb.total`), if reported.
-    #[serde(default)]
+    /// Total tmpfs budget in MiB.
     pub tmpfs_total_mb: Option<u64>,
-    /// Available capacity pools map (`beat.capacities`), if reported.
-    #[serde(default)]
+    /// Available capacity pools map.
     pub capacities: Option<Value>,
-    /// Whether the last beat's `spec_sha256` is the ledger's: false while
-    /// the node owes a new spec, when it is granted nothing.
-    #[serde(default)]
+    /// Whether the last beat's `spec_sha256` matches the ledger's.
     pub spec_matched: bool,
-    /// The last beat's `state` (`idle`, `draining`, ...; `unknown` when the
-    /// beat names none); `None` when the node has no beat object at all.
-    #[serde(default)]
+    /// Last beat state, if present.
     pub beat_state: Option<String>,
-    /// Why the node takes no new grant (`beat.unready_reasons`), sorted
-    /// and distinct; empty while it is ready. Only snake-case words of at
-    /// most 32 bytes are read.
-    #[serde(default)]
+    /// Sorted distinct reasons the node takes no new grant.
     pub unready_reasons: Vec<String>,
-    /// Whether its last beat carried a root-disk placement advisory
-    /// (`beat.root_disk_misuse`, an object).
-    #[serde(default)]
+    /// Whether the last beat carried a root-disk misuse advisory.
     pub root_disk_misuse: bool,
-    /// Free agent scratch budget in MiB (`beat.scratch_budget_mb.free`), if reported.
-    #[serde(default)]
+    /// Free scratch budget in MiB.
     pub scratch_free_mb: Option<u64>,
-    /// Total agent scratch budget in MiB (`beat.scratch_budget_mb.total`), if reported.
-    #[serde(default)]
+    /// Total scratch budget in MiB.
     pub scratch_total_mb: Option<u64>,
-    /// Ephemeral RAM workspace budget in bytes (`beat.ephemeral_ram_budget_bytes`), if reported.
-    #[serde(default)]
+    /// Ephemeral RAM workspace budget in bytes.
     pub ephemeral_ram_budget_bytes: Option<u64>,
-    /// Filesystems discovered and reported in `beat.disks`, empty if unreported.
-    #[serde(default)]
+    /// Discovered filesystems from `beat.disks`.
     pub disks: Vec<NodeDisk>,
-    /// The node's auto-upgrade progress from its last beat's `upgrade`
-    /// block (issue #350); `None` when the beat carries no well-formed one.
-    #[serde(default)]
+    /// Auto-upgrade progress from last beat.
     pub upgrade: Option<NodeUpgrade>,
 }
 
-#[derive(Deserialize)]
-// The row as stored: the same independent flags as `NodeV1`.
-#[allow(clippy::struct_excessive_bools)]
-struct RawNodeV1 {
-    name: String,
-    node_id: Option<String>,
-    cell_id: String,
-    status: NodeStatus,
-    drained: bool,
-    degraded: bool,
-    lost_recorded: bool,
-    host_fault_strikes: i32,
-    boot_id: Option<String>,
-    beat_seq: i64,
-    last_beat_ms: Option<i64>,
-    spec_sha256: Option<String>,
-    spec: Option<Value>,
-    warm_bases: Vec<String>,
-    #[serde(default)]
-    power: Option<Value>,
-    #[serde(default)]
-    build_sha: Option<String>,
-    #[serde(default)]
-    node_version: Option<String>,
-    #[serde(default)]
-    load1_milli: Option<u64>,
-    #[serde(default)]
-    mem_available_mb: Option<u64>,
-    #[serde(default)]
-    mem_total_bytes: Option<u64>,
-    #[serde(default)]
-    mem_avail_bytes: Option<u64>,
-    #[serde(default)]
-    tmpfs_free_mb: Option<u64>,
-    #[serde(default)]
-    tmpfs_total_mb: Option<u64>,
-    #[serde(default)]
-    capacities: Option<Value>,
-    #[serde(default)]
-    spec_matched: bool,
-    #[serde(default)]
-    beat_state: Option<String>,
-    #[serde(default)]
-    unready_reasons: Vec<String>,
-    #[serde(default)]
-    root_disk_misuse: bool,
-    #[serde(default)]
-    scratch_free_mb: Option<u64>,
-    #[serde(default)]
-    scratch_total_mb: Option<u64>,
-    #[serde(default)]
-    ephemeral_ram_budget_bytes: Option<u64>,
-    #[serde(default)]
-    disks: Vec<NodeDisk>,
-    #[serde(default)]
-    upgrade: Option<NodeUpgrade>,
-}
-
-impl TryFrom<RawNodeV1> for NodeV1 {
-    type Error = String;
-
-    fn try_from(raw: RawNodeV1) -> Result<Self, String> {
-        if raw.status == NodeStatus::Active && raw.node_id.is_none() {
-            return Err("active node missing node_id".to_string());
+impl<'de> Deserialize<'de> for NodeV1 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{DeserializeOwned, Error};
+        fn req<T: DeserializeOwned, E: Error>(
+            m: &mut serde_json::Map<String, Value>,
+            k: &'static str,
+        ) -> Result<T, E> {
+            serde_json::from_value(m.remove(k).ok_or_else(|| E::missing_field(k))?)
+                .map_err(E::custom)
         }
-        if raw.status == NodeStatus::Pending && raw.node_id.is_some() {
-            return Err("pending node must not hold node_id".to_string());
+        fn def<T: DeserializeOwned + Default, E: Error>(
+            m: &mut serde_json::Map<String, Value>,
+            k: &str,
+        ) -> Result<T, E> {
+            m.remove(k).map_or_else(
+                || Ok(T::default()),
+                |v| serde_json::from_value(v).map_err(E::custom),
+            )
         }
-        if raw.host_fault_strikes < 0 {
-            return Err(format!(
-                "node host_fault_strikes {} must be non-negative",
-                raw.host_fault_strikes
-            ));
+        let mut m = serde_json::Map::<String, Value>::deserialize(deserializer)?;
+        let status: NodeStatus = req(&mut m, "status")?;
+        let node_id: Option<String> = def(&mut m, "node_id")?;
+        let host_fault_strikes: i32 = req(&mut m, "host_fault_strikes")?;
+        if status == NodeStatus::Active && node_id.is_none() {
+            return Err(Error::custom("active node missing node_id"));
+        }
+        if status == NodeStatus::Pending && node_id.is_some() {
+            return Err(Error::custom("pending node must not hold node_id"));
+        }
+        if host_fault_strikes < 0 {
+            return Err(Error::custom(format!(
+                "node host_fault_strikes {host_fault_strikes} must be non-negative"
+            )));
         }
         Ok(Self {
-            name: raw.name,
-            node_id: raw.node_id,
-            cell_id: raw.cell_id,
-            status: raw.status,
-            drained: raw.drained,
-            degraded: raw.degraded,
-            lost_recorded: raw.lost_recorded,
-            host_fault_strikes: raw.host_fault_strikes,
-            boot_id: raw.boot_id,
-            beat_seq: raw.beat_seq,
-            last_beat_ms: raw.last_beat_ms,
-            spec_sha256: raw.spec_sha256,
-            spec: raw.spec,
-            warm_bases: raw.warm_bases,
-            power: raw.power,
-            build_sha: raw.build_sha,
-            node_version: raw.node_version,
-            load1_milli: raw.load1_milli,
-            mem_available_mb: raw.mem_available_mb,
-            mem_total_bytes: raw.mem_total_bytes,
-            mem_avail_bytes: raw.mem_avail_bytes,
-            tmpfs_free_mb: raw.tmpfs_free_mb,
-            tmpfs_total_mb: raw.tmpfs_total_mb,
-            capacities: raw.capacities,
-            spec_matched: raw.spec_matched,
-            beat_state: raw.beat_state,
-            unready_reasons: raw.unready_reasons,
-            root_disk_misuse: raw.root_disk_misuse,
-            scratch_free_mb: raw.scratch_free_mb,
-            scratch_total_mb: raw.scratch_total_mb,
-            ephemeral_ram_budget_bytes: raw.ephemeral_ram_budget_bytes,
-            disks: raw.disks,
-            upgrade: raw.upgrade,
+            name: req(&mut m, "name")?,
+            node_id,
+            cell_id: req(&mut m, "cell_id")?,
+            status,
+            drained: req(&mut m, "drained")?,
+            degraded: req(&mut m, "degraded")?,
+            lost_recorded: req(&mut m, "lost_recorded")?,
+            host_fault_strikes,
+            boot_id: def(&mut m, "boot_id")?,
+            beat_seq: req(&mut m, "beat_seq")?,
+            last_beat_ms: def(&mut m, "last_beat_ms")?,
+            spec_sha256: def(&mut m, "spec_sha256")?,
+            spec: def(&mut m, "spec")?,
+            warm_bases: req(&mut m, "warm_bases")?,
+            power: def(&mut m, "power")?,
+            build_sha: def(&mut m, "build_sha")?,
+            node_version: def(&mut m, "node_version")?,
+            load1_milli: def(&mut m, "load1_milli")?,
+            mem_available_mb: def(&mut m, "mem_available_mb")?,
+            mem_total_bytes: def(&mut m, "mem_total_bytes")?,
+            mem_avail_bytes: def(&mut m, "mem_avail_bytes")?,
+            tmpfs_free_mb: def(&mut m, "tmpfs_free_mb")?,
+            tmpfs_total_mb: def(&mut m, "tmpfs_total_mb")?,
+            capacities: def(&mut m, "capacities")?,
+            spec_matched: def(&mut m, "spec_matched")?,
+            beat_state: def(&mut m, "beat_state")?,
+            unready_reasons: def(&mut m, "unready_reasons")?,
+            root_disk_misuse: def(&mut m, "root_disk_misuse")?,
+            scratch_free_mb: def(&mut m, "scratch_free_mb")?,
+            scratch_total_mb: def(&mut m, "scratch_total_mb")?,
+            ephemeral_ram_budget_bytes: def(&mut m, "ephemeral_ram_budget_bytes")?,
+            disks: def(&mut m, "disks")?,
+            upgrade: def(&mut m, "upgrade")?,
         })
     }
 }
 
-/// The fields `nodes_v1`/`node_v1` read out of a node's last beat
-/// (`spawn_node_state.beat`), each null unless well formed: `power` an
-/// object, `build_sha` 7 to 64 lowercase hex, `node_version` 1 to 64
-/// printable ASCII characters, non-negative integer telemetry fields
-/// (`load1_milli`, `mem_available_mb`, `mem_total_bytes`, `mem_avail_bytes`,
-/// `ephemeral_ram_budget_bytes`, `tmpfs_free_mb`, `tmpfs_total_mb`,
-/// `scratch_free_mb`, `scratch_total_mb`), `disks` (validated array of
-/// filesystem objects), and `capacities` object; `spec_matched` whether
-/// there is a beat object and it names the spec the ledger holds (the
-/// grant's own `v_need_spec` test, negated; never true for a node that
-/// never beat, whose spec and beat are both null);
-/// `beat_state` the beat's `state` (a snake-case
-/// word, `unknown` when the beat holds none) and null only when there is
-/// no beat object at all; `unready_reasons` always an array (its JSON
-/// string elements that are snake-case words, sorted and distinct; empty
-/// unless an array) and `root_disk_misuse` always a boolean (whether the
-/// beat holds the object). The gateway refuses a beat with a malformed
-/// one; the checks here keep a row written another way from reaching the
-/// readers.
-const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
-        'power',
-        case when jsonb_typeof(n.beat -> 'power') = 'object' then n.beat -> 'power' end,
-        'build_sha',
-        case when jsonb_typeof(n.beat -> 'build_sha') = 'string'
-                  and n.beat ->> 'build_sha' ~ '^[0-9a-f]{7,64}$'
-             then n.beat -> 'build_sha' end,
-        'node_version',
-        case when jsonb_typeof(n.beat -> 'node_version') = 'string'
-                  and n.beat ->> 'node_version' ~ '^[\x20-\x7e]{1,64}$'
-             then n.beat -> 'node_version' end,
-        'load1_milli',
-        case when jsonb_typeof(n.beat -> 'load1_milli') = 'number'
-                  and (n.beat ->> 'load1_milli') ~ '^[0-9]{1,18}$'
-             then n.beat -> 'load1_milli' end,
-        'mem_available_mb',
-        case when jsonb_typeof(n.beat -> 'mem_available_mb') = 'number'
-                  and (n.beat ->> 'mem_available_mb') ~ '^[0-9]{1,18}$'
-             then n.beat -> 'mem_available_mb' end,
-        'mem_total_bytes',
-        case when jsonb_typeof(n.beat -> 'mem_total_bytes') = 'number'
-                  and (n.beat ->> 'mem_total_bytes') ~ '^[0-9]{1,18}$'
-             then n.beat -> 'mem_total_bytes' end,
-        'mem_avail_bytes',
-        case when jsonb_typeof(n.beat -> 'mem_avail_bytes') = 'number'
-                  and (n.beat ->> 'mem_avail_bytes') ~ '^[0-9]{1,18}$'
-             then n.beat -> 'mem_avail_bytes' end,
-        'ephemeral_ram_budget_bytes',
-        case when jsonb_typeof(n.beat -> 'ephemeral_ram_budget_bytes') = 'number'
-                  and (n.beat ->> 'ephemeral_ram_budget_bytes') ~ '^[0-9]{1,18}$'
-             then n.beat -> 'ephemeral_ram_budget_bytes' end,
-        'tmpfs_free_mb',
-        case when jsonb_typeof(n.beat #> '{tmpfs_budget_mb,free}') = 'number'
-                  and (n.beat #>> '{tmpfs_budget_mb,free}') ~ '^[0-9]{1,18}$'
-             then n.beat #> '{tmpfs_budget_mb,free}' end,
-        'tmpfs_total_mb',
-        case when jsonb_typeof(n.beat #> '{tmpfs_budget_mb,total}') = 'number'
-                  and (n.beat #>> '{tmpfs_budget_mb,total}') ~ '^[0-9]{1,18}$'
-             then n.beat #> '{tmpfs_budget_mb,total}' end,
-        'capacities',
-        case when jsonb_typeof(n.beat -> 'capacities') = 'object'
-             then n.beat -> 'capacities' end)
-     || jsonb_build_object(
-        'scratch_free_mb',
-        case when jsonb_typeof(n.beat #> '{scratch_budget_mb,free}') = 'number'
-                  and (n.beat #>> '{scratch_budget_mb,free}') ~ '^[0-9]{1,18}$'
-             then n.beat #> '{scratch_budget_mb,free}' end,
-        'scratch_total_mb',
-        case when jsonb_typeof(n.beat #> '{scratch_budget_mb,total}') = 'number'
-                  and (n.beat #>> '{scratch_budget_mb,total}') ~ '^[0-9]{1,18}$'
-             then n.beat #> '{scratch_budget_mb,total}' end,
-        'disks',
+macro_rules! beat_u18 {
+    ($k:literal) => {
+        concat!(
+            "'",
+            $k,
+            "', case when jsonb_typeof(n.beat -> '",
+            $k,
+            "') = 'number' and (n.beat ->> '",
+            $k,
+            "') ~ '^[0-9]{1,18}$' then n.beat -> '",
+            $k,
+            "' end"
+        )
+    };
+    ($out:literal, $path:literal) => {
+        concat!(
+            "'",
+            $out,
+            "', case when jsonb_typeof(n.beat #> '",
+            $path,
+            "') = 'number' and (n.beat #>> '",
+            $path,
+            "') ~ '^[0-9]{1,18}$' then n.beat #> '",
+            $path,
+            "' end"
+        )
+    };
+}
+
+const NODE_V1_BEAT_FIELDS: &str = concat!(
+    "jsonb_build_object(
+        'power', case when jsonb_typeof(n.beat -> 'power') = 'object' then n.beat -> 'power' end,
+        'build_sha', case when jsonb_typeof(n.beat -> 'build_sha') = 'string' and n.beat ->> 'build_sha' ~ '^[0-9a-f]{7,64}$' then n.beat -> 'build_sha' end,
+        'node_version', case when jsonb_typeof(n.beat -> 'node_version') = 'string' and n.beat ->> 'node_version' ~ '^[\x20-\x7e]{1,64}$' then n.beat -> 'node_version' end, ",
+    beat_u18!("load1_milli"), ", ",
+    beat_u18!("mem_available_mb"), ", ",
+    beat_u18!("mem_total_bytes"), ", ",
+    beat_u18!("mem_avail_bytes"), ", ",
+    beat_u18!("ephemeral_ram_budget_bytes"), ", ",
+    beat_u18!("tmpfs_free_mb", "{tmpfs_budget_mb,free}"), ", ",
+    beat_u18!("tmpfs_total_mb", "{tmpfs_budget_mb,total}"), ", ",
+    "'capacities', case when jsonb_typeof(n.beat -> 'capacities') = 'object' then n.beat -> 'capacities' end)
+     || jsonb_build_object(",
+    beat_u18!("scratch_free_mb", "{scratch_budget_mb,free}"), ", ",
+    beat_u18!("scratch_total_mb", "{scratch_budget_mb,total}"), ", ",
+    "'disks',
         case when jsonb_typeof(n.beat -> 'disks') = 'array'
              then coalesce(
                     (select jsonb_agg(
@@ -1413,18 +1173,14 @@ const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
               and (n.beat -> 'upgrade' ->> 'state') in ('upgrading', 'rolled_back')
               and jsonb_typeof(n.beat -> 'upgrade' -> 'build_sha') = 'string'
               and (n.beat -> 'upgrade' ->> 'build_sha') ~ '^[0-9a-f]{7,64}$'
-              and (
-                    (n.beat -> 'upgrade' ->> 'state') = 'upgrading'
-                 or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string'
-                     and (n.beat -> 'upgrade' ->> 'reason')
-                         in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat'))
-              )
-              and (
-                    n.beat -> 'upgrade' -> 'reason' is null
-                 or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string'
-                     and (n.beat -> 'upgrade' ->> 'reason')
-                         in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat'))
-              )
+              and ((n.beat -> 'upgrade' ->> 'state') = 'upgrading'
+                   or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string'
+                       and (n.beat -> 'upgrade' ->> 'reason')
+                           in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')))
+              and (n.beat -> 'upgrade' -> 'reason' is null
+                   or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string'
+                       and (n.beat -> 'upgrade' ->> 'reason')
+                           in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')))
            then jsonb_build_object(
                   'seq', (n.beat -> 'upgrade' ->> 'seq')::bigint,
                   'state', n.beat -> 'upgrade' -> 'state',
@@ -1433,17 +1189,17 @@ const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
                                     and (n.beat -> 'upgrade' ->> 'reason')
                                         in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')
                                then n.beat -> 'upgrade' -> 'reason' end)
-        end)";
+        end)"
+);
 
-/// `POST /node/v1/enroll`'s call: the token's digest, the node's new key,
-/// its boot id and its spec (hashed by the gateway).
+/// Arguments for `POST /node/v1/enroll`.
 #[derive(Clone, Copy, Debug)]
 pub struct NodeEnroll<'a> {
-    /// SHA-256 digest of the single-use enrollment token presented by the node.
+    /// SHA-256 digest of the enrollment token.
     pub token_sha256: &'a [u8; 32],
-    /// 32-byte Ed25519 public key to bind to the enrolled node.
+    /// 32-byte Ed25519 public key.
     pub pubkey: &'a [u8; 32],
-    /// Boot identifier reported by the enrolling node process.
+    /// Node boot identifier.
     pub boot_id: &'a str,
     /// SHA-256 hex digest of `spec`.
     pub spec_sha256: &'a str,
@@ -1451,24 +1207,23 @@ pub struct NodeEnroll<'a> {
     pub spec: &'a Value,
 }
 
-/// A gateway call's answer, and whether its transaction committed (the
-/// caller's check of the answer passed).
+/// Gateway call answer and commit status.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Committed<T> {
-    /// Decoded SQL function response returned prior to signature verification.
+    /// Decoded SQL function response.
     pub answer: T,
-    /// True if the verify closure passed and the database transaction committed.
+    /// True if verification passed and the transaction committed.
     pub committed: bool,
 }
 
-/// An owner's change of a v1 node (`spawn_node_admin`).
+/// Owner admin action on a v1 node (`spawn_node_admin`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeAction {
-    /// Stop granting new remote jobs while allowing in-flight leases to drain.
+    /// Stop granting new remote jobs.
     Drain,
-    /// Also clears `degraded` and the strikes.
+    /// Resume grants and clear degraded/strikes.
     Undrain,
-    /// Fences everything it holds; the name is never enrolled again.
+    /// Fence all leases and permanently revoke the node.
     Revoke,
 }
 
@@ -1482,21 +1237,16 @@ impl NodeAction {
     }
 }
 
-/// What a node's result comes to before the gateway stores a byte of it
-/// (`spawn_node_gw_result_preflight`, read only).
+/// Read-only preflight verdict for a node result upload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultPreflight {
-    /// The node completed the job at that epoch with this very result
-    /// (judged since or not): answered as it was, nothing stored.
+    /// Already completed with this exact result.
     Acked,
-    /// The node holds that epoch's lease: the result is stored, then
-    /// completed.
+    /// Lease held; store and complete result.
     Accept,
-    /// The node completed that epoch with another result: refused once its
-    /// body checks, nothing stored.
+    /// Already completed with a different result.
     Conflict,
-    /// The lease is not the node's (moved, requeued, another node's, no
-    /// such job, the node not active): refused, nothing stored.
+    /// Lease not held by this node.
     Fenced,
 }
 
@@ -1512,17 +1262,17 @@ impl ResultPreflight {
     }
 }
 
-/// Where a job judged a node's fault goes (`spawn_remote_job_fault`).
+/// Destination state after judging a job fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FaultNext {
-    /// To another node (this one excluded), while attempts remain.
+    /// Re-queued excluding the faulted node.
     Queued,
-    /// Reassigned to run locally on the primary host.
+    /// Reassigned to run locally on primary.
     FallbackLocal,
-    /// Exhausted all retry attempts; moved to terminal dead-letter state.
+    /// Moved to terminal dead-letter state.
     DeadLetter,
-    /// The row stays completed.
+    /// Row stays completed.
     Keep,
 }
 
@@ -1537,7 +1287,7 @@ impl FaultNext {
     }
 }
 
-/// Strike count recorded by a non-poison applied [`FaultOutcome`] (`>= 1`).
+/// Positive strike count recorded by an applied [`FaultOutcome`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FaultStrike {
     strikes: i32,
@@ -1546,7 +1296,6 @@ pub struct FaultStrike {
 impl FaultStrike {
     /// Consecutive strikes required to mark a node degraded.
     pub const DEGRADED_THRESHOLD: i32 = 3;
-
     /// Construct a validated strike count (`strikes >= 1`).
     pub const fn new(strikes: i32) -> Option<Self> {
         if strikes >= 1 {
@@ -1555,43 +1304,41 @@ impl FaultStrike {
             None
         }
     }
-
-    /// Positive strike count after this fault was applied.
+    /// Positive strike count after this fault.
     pub const fn strikes(self) -> i32 {
         self.strikes
     }
-
     /// Whether this strike count crossed [`Self::DEGRADED_THRESHOLD`].
     pub const fn degraded(self) -> bool {
         self.strikes >= Self::DEGRADED_THRESHOLD
     }
 }
 
-/// Default silent-node threshold before recording `node.lost` (ms).
+/// Default silent-node threshold (ms).
 pub const DEFAULT_NODE_LOST_MS: i64 = 30_000;
 /// Default remote-job lease duration (ms).
 pub const DEFAULT_NODE_LEASE_TTL_MS: i64 = 30_000;
-/// Default `result_pending` grace window after lease expiry (ms).
+/// Default `result_pending` grace window (ms).
 pub const DEFAULT_NODE_GRACE_MS: i64 = 30_000;
-/// Minimum allowed `lost_ms` failover policy bound (ms).
+/// Minimum allowed `lost_ms` bound (ms).
 pub const MIN_NODE_LOST_MS: i64 = 10_000;
-/// Minimum allowed `lease_ttl_ms` failover policy bound (ms).
+/// Minimum allowed `lease_ttl_ms` bound (ms).
 pub const MIN_NODE_LEASE_TTL_MS: i64 = 15_000;
-/// Minimum allowed `grace_ms` failover policy bound (ms).
+/// Minimum allowed `grace_ms` bound (ms).
 pub const MIN_NODE_GRACE_MS: i64 = 5_000;
-/// Maximum allowed bound for any node failover policy timer (ms).
+/// Maximum allowed bound for any node failover timer (ms).
 pub const MAX_NODE_FAILOVER_MS: i64 = 300_000;
 
-/// Fleet-wide failover timers read by `spawn_node_gw_beat` and `spawn_node_sweep`.
+/// Fleet-wide failover timers read by beat and sweep SQL functions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeFailoverPolicy {
-    /// Heartbeat silence window before `spawn_node_sweep` emits `node.lost` (ms).
+    /// Heartbeat silence window before `node.lost` (ms).
     pub lost_ms: i64,
-    /// Remote-job lease duration issued and renewed by `spawn_node_gw_beat` (ms).
+    /// Remote-job lease duration (ms).
     pub lease_ttl_ms: i64,
-    /// `result_pending` grace window before `spawn_node_sweep` fences an overdue lease (ms).
+    /// `result_pending` grace window (ms).
     pub grace_ms: i64,
-    /// Epoch ms when row `id = 1` was last updated (`0` for the schema seed).
+    /// Epoch ms when last updated.
     #[serde(default)]
     pub updated_at_ms: i64,
 }
@@ -1607,34 +1354,32 @@ impl Default for NodeFailoverPolicy {
     }
 }
 
-/// A node's auto-upgrade phase as its latest beat reports it (issue #350).
-/// The wire words are the protocol's closed vocabulary
-/// (`spawn_node_proto::heartbeat::UpgradeState`).
+/// Node auto-upgrade phase reported in its latest beat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeUpgradeState {
-    /// The node is fetching, verifying, staging or installing the offer.
+    /// Fetching, verifying, staging, or installing the release.
     Upgrading,
-    /// The upgrade failed and the node is back on (or staying on) the old build.
+    /// Upgrade failed; back on the previous build.
     RolledBack,
 }
 
-/// The closed failure-reason vocabulary of a rolled-back upgrade.
+/// Closed failure reason vocabulary for a rolled-back upgrade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeUpgradeReason {
-    /// Fetching the release assets failed.
+    /// Fetching release assets failed.
     FetchFailed,
-    /// A checksum verification failed.
+    /// Checksum verification failed.
     VerifyFailed,
-    /// The new binary crashed repeatedly.
+    /// New binary crashed repeatedly.
     CrashLoop,
-    /// The upgrading node stopped beating within the 120 s window.
+    /// Upgrading node stopped beating within 120 s.
     NoBeat,
 }
 
 impl NodeUpgradeReason {
-    /// The snake-case wire word used in beats and the ledger.
+    /// Snake-case wire word.
     pub fn as_wire(self) -> &'static str {
         match self {
             Self::FetchFailed => "fetch_failed",
@@ -1644,8 +1389,7 @@ impl NodeUpgradeReason {
         }
     }
 
-    /// The exact human text for fleet visibility; `no_beat` expands to
-    /// `no beat within 120 s` (the brief's contract string).
+    /// Human-readable description for fleet visibility.
     pub fn human(self) -> &'static str {
         match self {
             Self::FetchFailed => "fetch failed",
@@ -1656,75 +1400,70 @@ impl NodeUpgradeReason {
     }
 }
 
-/// The strict projection of a beat's optional `upgrade` block:
-/// [`NODE_V1_BEAT_FIELDS`] cleans it with the same grammar as
-/// `spawn_node_beat_valid`, so a malformed block reads as `None`.
+/// Strict projection of a beat's optional `upgrade` block.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeUpgrade {
-    /// The monotonic release sequence this upgrade belongs to.
+    /// Monotonic release sequence.
     pub seq: u64,
-    /// The node's current upgrade phase.
+    /// Current upgrade phase.
     pub state: NodeUpgradeState,
-    /// The target release's build SHA (7..=64 lowercase hex).
+    /// Target release build SHA (7..=64 lowercase hex).
     pub build_sha: String,
-    /// The closed failure reason; the ledger requires one for `rolled_back`.
+    /// Closed failure reason (required for `rolled_back`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<NodeUpgradeReason>,
 }
 
-/// The single active fleet release row (`spawn_node_release`, singleton
-/// `id = 1`), written only by the owner through `spawn_node_set_release`.
+/// Active fleet release row (`spawn_node_release`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeRelease {
-    /// Monotonic sequence from `spawn_node_release_seq`; never reused,
-    /// even after `spawn_node_clear_release`.
+    /// Monotonic release sequence.
     pub seq: i64,
-    /// Release tag matching `^v?[A-Za-z0-9._-]{1,64}$`.
+    /// Release tag (`^v?[A-Za-z0-9._-]{1,64}$`).
     pub tag: String,
-    /// Release build SHA: 7..=64 lowercase hex.
+    /// Release build SHA (7..=64 lowercase hex).
     pub build_sha: String,
-    /// Platform key (`linux/amd64`, `linux/arm64`, `darwin/arm64`) to
-    /// `sha256:<64 lowercase hex>` asset digest.
+    /// Platform key to `sha256:<64 hex>` asset digest.
     pub assets: BTreeMap<String, String>,
-    /// Epoch milliseconds of the last set.
+    /// Epoch ms of last update.
     #[serde(default)]
     pub updated_at_ms: i64,
 }
 
 impl NodeRelease {
-    /// The staged digest for a canonical platform key, e.g. `linux/amd64`.
+    /// Staged digest for a canonical platform key.
     pub fn platform_digest(&self, platform: &str) -> Option<&str> {
         self.assets.get(platform).map(String::as_str)
     }
-
-    /// Every referenced asset digest (`sha256:<hex>`), for GC protection.
+    /// Every referenced asset digest (`sha256:<hex>`).
     pub fn asset_digests(&self) -> impl Iterator<Item = &str> {
         self.assets.values().map(String::as_str)
     }
 }
 
-/// Local validation of an owner release publish, mirroring
-/// `spawn_node_set_release` so the CLI fails before touching the ledger.
+fn is_release_token(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_lower_hex_range(s: &str, range: std::ops::RangeInclusive<usize>) -> bool {
+    range.contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 fn validate_node_release_inputs(
     tag: &str,
     build_sha: &str,
     assets: &BTreeMap<String, String>,
 ) -> Result<(), StoreError> {
-    let tag_body = tag.strip_prefix('v').unwrap_or(tag);
-    let tag_ok = (1..=64).contains(&tag_body.len())
-        && tag_body
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if !tag_ok {
+    if !is_release_token(tag.strip_prefix('v').unwrap_or(tag)) {
         return Err(StoreError::Backend(format!(
             "release tag {tag:?} must match ^v?[A-Za-z0-9._-]{{1,64}}$"
         )));
     }
-    let sha_ok = (7..=64).contains(&build_sha.len())
-        && build_sha
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
-    if !sha_ok {
+    if !is_lower_hex_range(build_sha, 7..=64) {
         return Err(StoreError::Backend(
             "release build_sha must be 7..=64 lowercase hex".to_string(),
         ));
@@ -1734,12 +1473,6 @@ fn validate_node_release_inputs(
             "release assets must contain 1..=16 platform entries".to_string(),
         ));
     }
-    let token_ok = |part: &str| {
-        (1..=64).contains(&part.len())
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    };
     for (platform, digest) in assets {
         let mut parts = platform.split('/');
         let (Some(os), Some(arch), None) = (parts.next(), parts.next(), parts.next()) else {
@@ -1747,7 +1480,7 @@ fn validate_node_release_inputs(
                 "release asset platform {platform:?} must be `os/arch`"
             )));
         };
-        if !token_ok(os) || !token_ok(arch) {
+        if !is_release_token(os) || !is_release_token(arch) {
             return Err(StoreError::Backend(format!(
                 "release asset platform {platform:?} has an invalid os/arch token"
             )));
@@ -1757,11 +1490,7 @@ fn validate_node_release_inputs(
                 "release asset {platform} digest must start with `sha256:`"
             )));
         };
-        let digest_ok = hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
-        if !digest_ok {
+        if !is_lower_hex_range(hex, 64..=64) {
             return Err(StoreError::Backend(format!(
                 "release asset {platform} digest must be sha256:<64 lowercase hex>"
             )));
@@ -1770,41 +1499,39 @@ fn validate_node_release_inputs(
     Ok(())
 }
 
-/// Closed outcome of judging a completed remote job as a host fault (`spawn_remote_job_fault`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Closed outcome of judging a completed remote job as a host fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawFaultOutcome")]
 pub enum FaultOutcome {
-    /// Job was not completed at that lease epoch or had already been judged.
+    /// Job was not completed at that lease epoch or already judged.
     NotApplied,
-    /// Fault judging applied cleanly at the requested epoch.
+    /// Fault judging applied cleanly.
     Applied {
-        /// Where the job transitioned next (`queued`, `fallback_local`, `dead_letter`, or `keep`).
+        /// Destination state.
         next: FaultNext,
-        /// True when a prior node already faulted on the same job (earlier strikes refunded).
+        /// True when a prior node already faulted on the same job.
         poison: bool,
-        /// Strike state if this fault recorded a strike (`None` when `strike == false` or `poison`).
+        /// Strike state recorded for this fault, if any.
         strike: Option<FaultStrike>,
     },
 }
 
 impl FaultOutcome {
-    /// Whether this fault judgement applied at the requested lease epoch.
+    /// Whether this fault judgement applied.
     pub const fn is_applied(self) -> bool {
         matches!(self, Self::Applied { .. })
     }
-
-    /// Destination state after an applied fault, or `None` when not applied.
+    /// Destination state after an applied fault.
     pub const fn next(self) -> Option<FaultNext> {
         match self {
             Self::NotApplied => None,
             Self::Applied { next, .. } => Some(next),
         }
     }
-
-    /// Whether the fault was classified as a poison-pill job.
+    /// Whether classified as a poison-pill job.
     pub const fn is_poison(self) -> bool {
         matches!(self, Self::Applied { poison: true, .. })
     }
-
     /// Strike state recorded for the faulted node, if any.
     pub const fn strike(self) -> Option<FaultStrike> {
         match self {
@@ -1815,144 +1542,92 @@ impl FaultOutcome {
 }
 
 #[derive(Deserialize)]
-#[serde(field_identifier, rename_all = "snake_case")]
-enum FaultOutcomeField {
-    Ok,
-    Next,
-    Poison,
-    Strikes,
-    Degraded,
-}
-
-fn decode_fault_outcome(
+#[serde(deny_unknown_fields)]
+struct RawFaultOutcome {
     ok: bool,
+    #[serde(default)]
     next: Option<FaultNext>,
+    #[serde(default)]
     poison: Option<bool>,
+    #[serde(default)]
     strikes: Option<i32>,
+    #[serde(default)]
     degraded: Option<bool>,
-) -> Result<FaultOutcome, String> {
-    if !ok {
-        if next.is_some() || poison.is_some() || strikes.is_some() || degraded.is_some() {
-            return Err(
-                "fault outcome ok=false must not carry next, poison, strikes, or degraded"
-                    .to_string(),
-            );
-        }
-        return Ok(FaultOutcome::NotApplied);
-    }
-    let next = next.ok_or_else(|| "fault outcome ok=true missing next".to_string())?;
-    let poison = poison.ok_or_else(|| "fault outcome ok=true missing poison".to_string())?;
-    let degraded = degraded.ok_or_else(|| "fault outcome ok=true missing degraded".to_string())?;
-    if poison {
-        if next == FaultNext::Queued {
-            return Err("poison fault outcome must not transition to queued".to_string());
-        }
-        if strikes.is_some() || degraded {
-            return Err("poison fault outcome must not carry strikes or degraded".to_string());
-        }
-        return Ok(FaultOutcome::Applied {
-            next,
-            poison: true,
-            strike: None,
-        });
-    }
-    if let Some(count) = strikes {
-        let strike = FaultStrike::new(count)
-            .ok_or_else(|| format!("applied fault outcome strikes {count} must be positive"))?;
-        if degraded != strike.degraded() {
-            return Err(format!(
-                "fault outcome degraded={degraded} inconsistent with strikes={count}"
-            ));
-        }
-        Ok(FaultOutcome::Applied {
-            next,
-            poison: false,
-            strike: Some(strike),
-        })
-    } else {
-        if degraded {
-            return Err(
-                "applied fault outcome without strikes must not report degraded=true".to_string(),
-            );
-        }
-        Ok(FaultOutcome::Applied {
-            next,
-            poison: false,
-            strike: None,
-        })
-    }
 }
 
-struct FaultOutcomeVisitor;
-
-impl<'de> serde::de::Visitor<'de> for FaultOutcomeVisitor {
-    type Value = FaultOutcome;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a fault outcome JSON object")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        use serde::de;
-        let mut ok: Option<bool> = None;
-        let mut next: Option<Option<FaultNext>> = None;
-        let mut poison: Option<Option<bool>> = None;
-        let mut strikes: Option<Option<i32>> = None;
-        let mut degraded: Option<Option<bool>> = None;
-        while let Some(field) = map.next_key::<FaultOutcomeField>()? {
-            match field {
-                FaultOutcomeField::Ok if ok.is_none() => ok = Some(map.next_value()?),
-                FaultOutcomeField::Next if next.is_none() => next = Some(map.next_value()?),
-                FaultOutcomeField::Poison if poison.is_none() => poison = Some(map.next_value()?),
-                FaultOutcomeField::Strikes if strikes.is_none() => {
-                    strikes = Some(map.next_value()?);
-                }
-                FaultOutcomeField::Degraded if degraded.is_none() => {
-                    degraded = Some(map.next_value()?);
-                }
-                FaultOutcomeField::Ok => return Err(de::Error::duplicate_field("ok")),
-                FaultOutcomeField::Next => return Err(de::Error::duplicate_field("next")),
-                FaultOutcomeField::Poison => return Err(de::Error::duplicate_field("poison")),
-                FaultOutcomeField::Strikes => return Err(de::Error::duplicate_field("strikes")),
-                FaultOutcomeField::Degraded => return Err(de::Error::duplicate_field("degraded")),
+impl TryFrom<RawFaultOutcome> for FaultOutcome {
+    type Error = String;
+    fn try_from(r: RawFaultOutcome) -> Result<Self, String> {
+        if !r.ok {
+            if r.next.is_some() || r.poison.is_some() || r.strikes.is_some() || r.degraded.is_some()
+            {
+                return Err(
+                    "fault outcome ok=false must not carry next, poison, strikes, or degraded"
+                        .to_string(),
+                );
             }
+            return Ok(Self::NotApplied);
         }
-        let ok = ok.ok_or_else(|| de::Error::missing_field("ok"))?;
-        decode_fault_outcome(
-            ok,
-            next.flatten(),
-            poison.flatten(),
-            strikes.flatten(),
-            degraded.flatten(),
-        )
-        .map_err(de::Error::custom)
+        let next = r
+            .next
+            .ok_or_else(|| "fault outcome ok=true missing next".to_string())?;
+        let poison = r
+            .poison
+            .ok_or_else(|| "fault outcome ok=true missing poison".to_string())?;
+        let degraded = r
+            .degraded
+            .ok_or_else(|| "fault outcome ok=true missing degraded".to_string())?;
+        if poison {
+            if next == FaultNext::Queued {
+                return Err("poison fault outcome must not transition to queued".to_string());
+            }
+            if r.strikes.is_some() || degraded {
+                return Err("poison fault outcome must not carry strikes or degraded".to_string());
+            }
+            return Ok(Self::Applied {
+                next,
+                poison: true,
+                strike: None,
+            });
+        }
+        if let Some(count) = r.strikes {
+            let strike = FaultStrike::new(count)
+                .ok_or_else(|| format!("applied fault outcome strikes {count} must be positive"))?;
+            if degraded != strike.degraded() {
+                return Err(format!(
+                    "fault outcome degraded={degraded} inconsistent with strikes={count}"
+                ));
+            }
+            Ok(Self::Applied {
+                next,
+                poison: false,
+                strike: Some(strike),
+            })
+        } else if degraded {
+            Err("applied fault outcome without strikes must not report degraded=true".to_string())
+        } else {
+            Ok(Self::Applied {
+                next,
+                poison: false,
+                strike: None,
+            })
+        }
     }
 }
 
-impl<'de> Deserialize<'de> for FaultOutcome {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(FaultOutcomeVisitor)
-    }
-}
-
-/// What a sweep did: leases now waiting for a result, leases fenced after
-/// their grace, nodes recorded lost, and a correlated fleet cohort deferred
-/// inside the gateway-restart grace band (Stream A4 Scenario 6).
+/// Summary counts from a node sweep pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct SweepOutcome {
-    /// Leases transitioned to `result_pending` awaiting grace completion.
+    /// Leases transitioned to `result_pending`.
     pub waiting: i64,
-    /// Expired leases fenced after their grace period elapsed.
+    /// Expired leases fenced after grace.
     pub fenced: i64,
-    /// Invalid queued jobs deterministically cancelled (terminal task/mission or expired queue deadline).
+    /// Invalid queued jobs cancelled.
     #[serde(default)]
     pub cancelled: i64,
-    /// Nodes marked `lost` after missing their heartbeat threshold.
+    /// Nodes marked `lost`.
     pub lost: i64,
-    /// Active nodes in a correlated stale cohort deferred this pass because
-    /// the stall matches a brief control-plane/gateway restart rather than
-    /// independent crashes (the SQL `node.restart_grace` event carries the
-    /// cohort detail).
+    /// Active nodes deferred under restart grace.
     #[serde(default)]
     pub restart_grace: i64,
 }
@@ -1961,8 +1636,6 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, StoreError>
     serde_json::from_value(value).map_err(|error| StoreError::Backend(error.to_string()))
 }
 
-/// Remote job labels and queue positions. The runtime view selects the
-/// execution and its vouch, including for a first delivery on a node.
 const HOME_REMOTE_AGENTS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
            'job_id', j.job_id,
@@ -2001,14 +1674,6 @@ select coalesce(jsonb_agg(jsonb_build_object(
         or exists (select 1 from spawn_remote_queue q
                     where q.job_id = j.job_id and q.cancelled_reason is null))";
 
-/// The remote job each open task waits on now
-/// ([`PostgresStore::home_task_jobs`]): the delivery's canonical agent job
-/// (`spawn_task_remote_job`, which walks recovery successors) and the
-/// latest gate job of the task, each with the lease, retry time and node
-/// Home needs to tell "being worked on" from "nobody will pick it up".
-/// Only open tasks are read; a landed or cancelled task's dead letter is
-/// history. Whether the task is even a stall is the board's to say: its task
-/// state and its mission's halt/pause are already on `/api/missions`.
 const HOME_TASK_JOBS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
          'task', r.task, 'kind', r.kind, 'job', r.job,
@@ -2045,115 +1710,219 @@ select coalesce(jsonb_agg(jsonb_build_object(
         left join spawn_node_state n on n.node_id = g.node_id
        where k.state not in ('landed', 'cancelled')
   ) r";
+macro_rules! gw_methods {
+    ($(
+        $(#[$meta:meta])*
+        pub fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty {
+            $sql:expr $(, $($param:expr),* $(,)?)?
+        }
+    )*) => {
+        $(
+            $(#[$meta])*
+            pub fn $name(
+                &self,
+                $($arg : $ty,)*
+                commit: impl FnOnce(&$ret) -> bool,
+            ) -> Result<Committed<$ret>, StoreError> {
+                self.gateway_call($sql, &[$($($param),*)?], commit)
+            }
+        )*
+    };
+}
+
+fn job_kind_str(kind: RemoteJobKind) -> &'static str {
+    match kind {
+        RemoteJobKind::Gate => "gate",
+        RemoteJobKind::GateShadow => "gate_shadow",
+        RemoteJobKind::Build => "build",
+        RemoteJobKind::DeBatch => "de_batch",
+        RemoteJobKind::Agent => "agent",
+    }
+}
+
 impl PostgresStore {
-    /// One gateway function in a transaction of its own, verify-then-commit
-    /// (design §4.2 step 7): `commit` sees the answer; true commits, false
-    /// (a bad signature) rolls everything the call did back.
-    fn gateway_call<T>(
+    fn gateway_call<T: for<'a> postgres::types::FromSql<'a>>(
         &self,
         sql: &str,
         params: &crate::Params<'_>,
         commit: impl FnOnce(&T) -> bool,
-    ) -> Result<Committed<T>, StoreError>
-    where
-        T: for<'a> postgres::types::FromSql<'a>,
-    {
+    ) -> Result<Committed<T>, StoreError> {
         let mut client = self.lock();
-        let mut transaction = client.transaction().map_err(|error| backend(&error))?;
-        let answer: T = transaction
-            .query_one(sql, params)
-            .map_err(|error| backend(&error))?
-            .get(0);
+        let mut tx = client.transaction().map_err(|e| backend(&e))?;
+        let answer: T = tx.query_one(sql, params).map_err(|e| backend(&e))?.get(0);
         let committed = commit(&answer);
         if committed {
-            transaction.commit()
+            tx.commit()
         } else {
-            transaction.rollback()
+            tx.rollback()
         }
-        .map_err(|error| backend(&error))?;
+        .map_err(|e| backend(&e))?;
         Ok(Committed { answer, committed })
     }
 
-    /// `POST /node/v1/enroll` (`spawn_node_gw_enroll`): consumes the token
-    /// and pins the key. The answer: `{ok, name, node_id, cell_id,
-    /// server_time_ms}` or `{ok: false, error}` (`bad_request`,
-    /// `bad_token`, `key_in_use`).
-    pub fn node_gw_enroll(
+    fn query_decode_backend<T: serde::de::DeserializeOwned>(
         &self,
-        enroll: &NodeEnroll<'_>,
-        commit: impl FnOnce(&Value) -> bool,
-    ) -> Result<Committed<Value>, StoreError> {
-        self.gateway_call(
-            "select spawn_node_gw_enroll($1, $2, $3, $4, $5)",
-            &[
-                &enroll.token_sha256.as_slice(),
-                &enroll.pubkey.as_slice(),
-                &enroll.boot_id,
-                &enroll.spec_sha256,
-                enroll.spec,
-            ],
-            commit,
-        )
+        sql: &str,
+        params: &crate::Params<'_>,
+    ) -> Result<T, StoreError> {
+        decode(self.query_json(sql, params)?)
     }
 
-    /// `POST /node/v1/heartbeat` (`spawn_node_gw_beat`): renews, fences and
-    /// grants (at most two a beat). The answer carries `pubkey` (standard
-    /// base64) whenever the node is known, for the signature check.
-    pub fn node_gw_beat(
+    fn query_opt_decode_backend<T: serde::de::DeserializeOwned>(
         &self,
-        node_id: &str,
-        boot_id: &str,
-        seq: i64,
-        beat: &Value,
-        commit: impl FnOnce(&Value) -> bool,
-    ) -> Result<Committed<Value>, StoreError> {
-        self.gateway_call(
-            "select spawn_node_gw_beat($1, $2, $3, $4)",
-            &[&node_id, &boot_id, &seq, beat],
-            commit,
-        )
+        sql: &str,
+        params: &crate::Params<'_>,
+    ) -> Result<Option<T>, StoreError> {
+        self.query_opt_json(sql, params)?.map(decode).transpose()
     }
 
-    /// `POST /node/v1/spec` (`spawn_node_gw_spec`): `{ok, changed, pubkey}`
-    /// or `{ok: false, error}` (`beat_first` when the boot is not the
-    /// node's current one).
-    pub fn node_gw_spec(
-        &self,
-        node_id: &str,
-        boot_id: &str,
-        spec_sha256: &str,
-        spec: &Value,
-        commit: impl FnOnce(&Value) -> bool,
-    ) -> Result<Committed<Value>, StoreError> {
-        self.gateway_call(
-            "select spawn_node_gw_spec($1, $2, $3, $4)",
-            &[&node_id, &boot_id, &spec_sha256, spec],
-            commit,
-        )
+    gw_methods! {
+        /// `POST /node/v1/enroll` (`spawn_node_gw_enroll`).
+        pub fn node_gw_enroll(&self, enroll: &NodeEnroll<'_>) -> Value {
+            "select spawn_node_gw_enroll($1, $2, $3, $4, $5)", &enroll.token_sha256.as_slice(), &enroll.pubkey.as_slice(), &enroll.boot_id, &enroll.spec_sha256, enroll.spec
+        }
+        /// `POST /node/v1/heartbeat` (`spawn_node_gw_beat`).
+        pub fn node_gw_beat(&self, node_id: &str, boot_id: &str, seq: i64, beat: &Value) -> Value {
+            "select spawn_node_gw_beat($1, $2, $3, $4)", &node_id, &boot_id, &seq, beat
+        }
+        /// `POST /node/v1/spec` (`spawn_node_gw_spec`).
+        pub fn node_gw_spec(&self, node_id: &str, boot_id: &str, spec_sha256: &str, spec: &Value) -> Value {
+            "select spawn_node_gw_spec($1, $2, $3, $4)", &node_id, &boot_id, &spec_sha256, spec
+        }
+        /// `POST /node/v1/jobs/<job_id>/result` (`spawn_node_gw_result`).
+        pub fn node_gw_result(&self, node_id: &str, job_id: &str, lease_epoch: i64, result: &Value) -> bool {
+            "select spawn_node_gw_result($1, $2, $3, $4)", &node_id, &job_id, &lease_epoch, result
+        }
+        /// `POST /node/v1/agent-events` (`spawn_node_gw_agent_events`).
+        pub fn node_gw_agent_events(&self, node_id: &str, boot_id: &str, terminal: &str, payload: &Value) -> Value {
+            "select spawn_node_gw_agent_events($1, $2, $3, $4)", &node_id, &boot_id, &terminal, payload
+        }
+        /// CAS sync authorization (`spawn_node_gw_cas_auth`).
+        pub fn node_gw_cas_auth(&self, node_id: &str, boot_id: &str, job_id: &str, lease_epoch: i64, write: bool) -> Value {
+            "select spawn_node_gw_cas_auth($1, $2, $3, $4, $5)", &node_id, &boot_id, &job_id, &lease_epoch, &write
+        }
+        /// `POST /node/v1/jobs/<job_id>/checkpoint` (`spawn_node_gw_checkpoint`).
+        pub fn node_gw_checkpoint(&self, node_id: &str, boot_id: &str, job_id: &str, lease_epoch: i64, checkpoint: &Value) -> Value {
+            "select spawn_node_gw_checkpoint($1, $2, $3, $4, $5)", &node_id, &boot_id, &job_id, &lease_epoch, checkpoint
+        }
     }
 
-    /// `POST /node/v1/jobs/<job_id>/result` (`spawn_node_gw_result`): true
-    /// when this call, or an identical earlier one, completed the job at
-    /// `lease_epoch`; false when the lease moved (`409 lease_fenced`).
-    pub fn node_gw_result(
-        &self,
-        node_id: &str,
-        job_id: &str,
-        lease_epoch: i64,
-        result: &Value,
-        commit: impl FnOnce(&bool) -> bool,
-    ) -> Result<Committed<bool>, StoreError> {
-        self.gateway_call(
-            "select spawn_node_gw_result($1, $2, $3, $4)",
-            &[&node_id, &job_id, &lease_epoch, result],
-            commit,
-        )
+    pg_methods! {
+        /// Store a one-time node enrollment token digest and return its expiry.
+        pub fn node_enroll_token(&self, name: &str, cell_id: Option<&str>, token_sha256: &[u8; 32], ttl_ms: i64) -> Result<i64, StoreError> {
+            query_scalar("select spawn_node_enroll_token($1, $2, $3, $4)", &name, &cell_id, &token_sha256.as_slice(), &ttl_ms)
+        }
+        /// Drain, undrain, or revoke a v1 node.
+        pub fn node_admin(&self, name: &str, action: NodeAction) -> Result<bool, StoreError> {
+            query_scalar("select spawn_node_admin($1, $2)", &name, &action.as_str())
+        }
+        /// Level-triggered sweep of expired leases and silent nodes.
+        pub fn node_sweep(&self) -> Result<SweepOutcome, StoreError> { query_decode_backend("select spawn_node_sweep()") }
+        /// Controlled auto-recovery of degraded nodes (`spawn_node_auto_undegrade`).
+        pub fn node_auto_undegrade(&self, cooldown_ms: i64) -> Result<Value, StoreError> {
+            query_json("select spawn_node_auto_undegrade($1)", &cooldown_ms)
+        }
+        /// Control-stream watermark (`max(id)` of `control.recorded` events).
+        pub fn control_watermark(&self) -> Result<i64, StoreError> {
+            query_scalar("select coalesce(max(id), 0) from spawn_events where event_name = 'control.recorded'")
+        }
+        /// Repair signals for bounded auto-resume of an abort-streak-halted mission.
+        pub fn mission_auto_resume_signals(&self, mission_id: i64, halt_at_ms: i64) -> Result<Value, StoreError> {
+            query_json("select spawn_mission_auto_resume_signals($1, $2)", &mission_id, &halt_at_ms)
+        }
+        /// Active node failover policy row (`id = 1`), falling back to 30s defaults.
+        pub fn node_failover_policy(&self) -> Result<NodeFailoverPolicy, StoreError> {
+            query_decode_backend(
+                "select coalesce((select jsonb_build_object('lost_ms', lost_ms, 'lease_ttl_ms', lease_ttl_ms, 'grace_ms', grace_ms, 'updated_at_ms', updated_at_ms) from spawn_node_failover_policy where id = 1), jsonb_build_object('lost_ms', 30000, 'lease_ttl_ms', 30000, 'grace_ms', 30000, 'updated_at_ms', 0))"
+            )
+        }
+        /// Active node release row (`id = 1`), or `None`.
+        pub fn node_release(&self) -> Result<Option<NodeRelease>, StoreError> {
+            query_opt_decode_backend("select jsonb_build_object('seq', seq, 'tag', tag, 'build_sha', build_sha, 'assets', assets, 'updated_at_ms', updated_at_ms) from spawn_node_release where id = 1")
+        }
+        /// Take back a queued remote job to run locally (`FALLBACK_LOCAL`).
+        pub fn remote_job_take_local(&self, job_id: &str, lease_epoch: i64) -> Result<bool, StoreError> {
+            query_scalar("select spawn_remote_job_take_local($1, $2)", &job_id, &lease_epoch)
+        }
+        /// Completed unjudged remote agent jobs, oldest first.
+        pub fn remote_agent_jobs_completed(&self) -> Result<Vec<RemoteAgentCompleted>, StoreError> {
+            query_decode_backend(
+                "select coalesce(jsonb_agg(jsonb_build_object('job_id', j.job_id, 'lease_epoch', j.lease_epoch, 'task_id', j.task_id, 'node', coalesce(n.name, j.node_id)) order by j.finished_at_ms, j.job_id), '[]'::jsonb) \
+                 from spawn_remote_jobs j left join spawn_node_state n on n.node_id = j.node_id \
+                 where j.kind = 'agent' and j.state = 'completed' and j.result ->> 'lease_epoch' = j.lease_epoch::text"
+            )
+        }
+        /// Auto-bounce an unattended `delivered` remote task whose report was refused.
+        pub fn task_remote_report_refused(&self, task: i64, job_id: &str, reason: &str, max_revisions: i32, quality: bool, refusal_kind: &str) -> Result<RemoteReportRefusedOutcome, StoreError> {
+            query_decode_backend("select spawn_task_remote_report_refused($1, $2, $3, $4, $5, $6)", &task, &job_id, &crate::missions::masked(reason), &max_revisions, &quality, &refusal_kind)
+        }
+        /// Whether `mission_id` is still open/active and neither paused nor halted.
+        pub fn mission_remote_dispatch_open(&self, mission_id: i64) -> Result<bool, StoreError> {
+            query_scalar("select exists(select 1 from mission_missions m where m.id = $1 and m.state in ('open', 'active') and m.pause_event is null and m.halted is null)", &mission_id)
+        }
+        /// Task facts for remote delivery and collection, or `None`.
+        pub fn task_remote_facts(&self, task: i64) -> Result<Option<Value>, StoreError> {
+            query_scalar(
+                "select (select jsonb_build_object('id', k.id, 'mission_id', k.mission_id, 'state', k.state, 'revisions', k.revisions, 'review_note', k.review_note, 'brief', k.brief, 'agent_id', k.agent_id, 'session_id', k.session_id, 'source', m.sources ->> 0, 'node_labels', to_jsonb(m.node_labels), 'remote_job', spawn_task_remote_job(k.id), 'contracted', exists (select 1 from coord_contracts c where c.task = k.id), 'draft_only', case when k.state = 'revise' then exists (select 1 from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind #>> '{detail,record,type}' = 'task.reviewed' and e.kind #>> '{detail,record,id}' = k.id::text and e.kind #>> '{detail,record,quality}' = 'false' and coalesce(e.kind #>> '{detail,record,refusal_kind}', 'draft_only') = 'draft_only' and e.kind #>> '{detail,record,revision}' = (k.revisions - 1)::text) else false end) from mission_tasks k join mission_missions m on m.id = k.mission_id where k.id = $1)",
+                &task
+            )
+        }
+        /// Bounded accepted prose reports from the same unattended resident and placement.
+        pub fn resident_remote_reports(&self, task: i64, agent: &str, labels: &[String]) -> Result<Option<Value>, StoreError> {
+            query_scalar(
+                "select jsonb_agg(row_to_json(r) order by r.id desc) from (select p.id, left(p.report, 2048) as summary from mission_tasks k join mission_tasks p on p.mission_id = k.mission_id and p.agent_id = k.agent_id join spawn_remote_jobs j on j.job_id = spawn_task_remote_job(p.id) where k.id = $1 and k.kind = 'resident' and k.agent_id = $2 and p.id < k.id and p.report_contract is null and p.report is not null and p.state in ('accepted', 'landed') and j.state = 'completed' and j.attended_on is null and j.required_labels = $3 order by p.id desc limit 4) r",
+                &task, &agent, &labels
+            )
+        }
+        /// Active nodes in `cell`/`pool`/`labels` with capability version support.
+        pub fn native_resume_nodes(&self, cell: &str, pool: &str, labels: &[String], capability: &str, version: &str) -> Result<Value, StoreError> {
+            query_json(
+                "select coalesce(jsonb_agg(jsonb_build_object('node_id', n.node_id, 'capable', coalesce(n.spec -> 'versions' ->> $4, '') = $5) order by n.name), '[]'::jsonb) from spawn_node_state n where n.node_id is not null and n.status = 'active' and not n.lost_recorded and coalesce(n.cell_id, 'c0') = $1 and coalesce((n.spec -> 'capacities_total' ->> $2)::bigint, 0) > 0 and coalesce(n.spec #>> '{versions,agent-runtime}', '') = '2' and coalesce(n.spec #>> '{versions,agent-jail}', '') <> '' and coalesce(n.spec -> 'labels', '[]'::jsonb) ? 'sandbox:namespace' and (cardinality($3::text[]) = 0 or (jsonb_typeof(n.spec -> 'labels') = 'array' and (n.spec -> 'labels') ?& $3::text[]))",
+                &cell, &pool, &labels, &capability, &version
+            )
+        }
+        /// Resident agent's latest completed unattended remote job in `task`'s mission.
+        pub fn resident_native_job(&self, task: i64, agent: &str) -> Result<Option<Value>, StoreError> {
+            query_scalar(
+                "select (select jsonb_build_object('node_id', j.node_id, 'inputs', j.spec -> 'inputs', 'result', j.result) from mission_tasks k join mission_tasks p on p.mission_id = k.mission_id and p.agent_id = k.agent_id join spawn_remote_jobs j on j.task_id = p.id where k.id = $1 and k.kind = 'resident' and k.agent_id = $2 and p.id < k.id and j.kind = 'agent' and j.state = 'completed' and j.attended_on is null and j.result is not null order by j.finished_at_ms desc nulls last, j.job_id desc limit 1)",
+                &task, &agent
+            )
+        }
+        /// Mark a task's remote return publication reservation uncertain before pushing.
+        pub fn remote_return_uncertain(&self, task: i64, job_id: &str, lease_epoch: i64, writer: &ReturnWriter) -> Result<bool, StoreError> {
+            query_scalar("select spawn_task_remote_return_uncertain($1, $2, $3, $4)", &task, &job_id, &lease_epoch, &writer.fence)
+        }
+        /// Settle and release a task's remote return publication reservation.
+        pub fn remote_return_settled(&self, task: i64, job_id: &str, lease_epoch: i64, writer: &ReturnWriter) -> Result<bool, StoreError> {
+            query_scalar("select spawn_task_remote_return_settled($1, $2, $3, $4)", &task, &job_id, &lease_epoch, &writer.fence)
+        }
+        /// Release a task's `publishing` return reservation.
+        pub fn remote_return_release(&self, task: i64, job_id: &str, lease_epoch: i64, writer: &ReturnWriter) -> Result<bool, StoreError> {
+            query_scalar("select spawn_task_remote_return_release($1, $2, $3, $4)", &task, &job_id, &lease_epoch, &writer.fence)
+        }
+        /// Generation of `agent`'s work returned from a node (`0` when none).
+        pub fn agent_remote_return_gen(&self, agent: &str) -> Result<i64, StoreError> {
+            query_scalar("select spawn_agent_remote_return_gen($1)", &agent)
+        }
+        /// Active remote agent jobs for Home and Fleet views.
+        pub fn home_remote_agents(&self) -> Result<Value, StoreError> { query_json(HOME_REMOTE_AGENTS) }
+        /// Open tasks' canonical remote agent and latest gate jobs.
+        pub fn home_task_jobs(&self) -> Result<Value, StoreError> { query_json(HOME_TASK_JOBS) }
+        /// One remote job by id, or `None`.
+        pub fn remote_job(&self, job_id: &str) -> Result<Option<RemoteJob>, StoreError> {
+            query_opt_decode_backend("select to_jsonb(j) from spawn_remote_jobs j where j.job_id = $1", &job_id)
+        }
+        /// Atomically fence `old_job_id`, load its checkpoint, and enqueue `new_job_id`.
+        pub fn remote_job_recover(&self, old_job_id: &str, new_job_id: &str, target_node_id: Option<&str>, recovery_spec: &Value) -> Result<Value, StoreError> {
+            query_json("select spawn_remote_job_recover($1, $2, $3, $4)", &old_job_id, &new_job_id, &target_node_id, recovery_spec)
+        }
+        /// Canonical recovery successor of `old_job_id`, if already inserted.
+        pub fn remote_job_recovery_successor(&self, old_job_id: &str) -> Result<Option<RemoteJob>, StoreError> {
+            query_opt_decode_backend("select to_jsonb(j) from spawn_remote_jobs j where (j.spec ->> 'recovered_from_job_id') = $1 limit 1", &old_job_id)
+        }
     }
 
-    /// What node `node_id`'s result for `job_id` at `lease_epoch`, its
-    /// metadata line hashing to `result_sha256`, comes to
-    /// (`spawn_node_gw_result_preflight`, read only): the gateway asks
-    /// before it takes spool room or writes a file.
+    /// Preflight check for a node result upload (`spawn_node_gw_result_preflight`).
     pub fn node_gw_result_preflight(
         &self,
         node_id: &str,
@@ -2161,232 +1930,45 @@ impl PostgresStore {
         lease_epoch: i64,
         result_sha256: &str,
     ) -> Result<ResultPreflight, StoreError> {
-        let answer: String = self
-            .query_one(
-                "select spawn_node_gw_result_preflight($1, $2, $3, $4)",
-                &[&node_id, &job_id, &lease_epoch, &result_sha256],
-            )?
-            .get(0);
+        let answer: String = self.query_scalar(
+            "select spawn_node_gw_result_preflight($1, $2, $3, $4)",
+            &[&node_id, &job_id, &lease_epoch, &result_sha256],
+        )?;
         ResultPreflight::parse(&answer)
             .ok_or_else(|| StoreError::Corrupt(format!("result preflight {answer:?}")))
     }
 
-    /// `POST /node/v1/agent-events` (`spawn_node_gw_agent_events`): idempotent
-    /// incremental `agent.observed` ingest for a remote node's local terminal,
-    /// authoritatively prefixed with `<node_name>/<terminal>`.
-    pub fn node_gw_agent_events(
-        &self,
-        node_id: &str,
-        boot_id: &str,
-        terminal: &str,
-        payload: &Value,
-        commit: impl FnOnce(&Value) -> bool,
-    ) -> Result<Committed<Value>, StoreError> {
-        self.gateway_call(
-            "select spawn_node_gw_agent_events($1, $2, $3, $4)",
-            &[&node_id, &boot_id, &terminal, payload],
-            commit,
-        )
-    }
-
-    /// CAS sync authorization (`spawn_node_gw_cas_auth`): verify node identity,
-    /// current boot id, and active lease ownership `(job_id, lease_epoch)`.
-    pub fn node_gw_cas_auth(
-        &self,
-        node_id: &str,
-        boot_id: &str,
-        job_id: &str,
-        lease_epoch: i64,
-        write: bool,
-        commit: impl FnOnce(&Value) -> bool,
-    ) -> Result<Committed<Value>, StoreError> {
-        self.gateway_call(
-            "select spawn_node_gw_cas_auth($1, $2, $3, $4, $5)",
-            &[&node_id, &boot_id, &job_id, &lease_epoch, &write],
-            commit,
-        )
-    }
-
-    /// `POST /node/v1/jobs/<job_id>/checkpoint` (`spawn_node_gw_checkpoint`):
-    /// verify-then-commit durable workspace checkpoint fenced on `(job_id, lease_epoch)`.
-    pub fn node_gw_checkpoint(
-        &self,
-        node_id: &str,
-        boot_id: &str,
-        job_id: &str,
-        lease_epoch: i64,
-        checkpoint: &Value,
-        commit: impl FnOnce(&Value) -> bool,
-    ) -> Result<Committed<Value>, StoreError> {
-        self.gateway_call(
-            "select spawn_node_gw_checkpoint($1, $2, $3, $4, $5)",
-            &[&node_id, &boot_id, &job_id, &lease_epoch, checkpoint],
-            commit,
-        )
-    }
-
-    /// `spawn node enroll-token <name>` (owner only): store a one-time
-    /// token's digest, good `ttl_ms` (1 s to 10 min). Returns when it
-    /// expires. Refused for a P1-joined or a revoked name.
-    pub fn node_enroll_token(
-        &self,
-        name: &str,
-        cell_id: Option<&str>,
-        token_sha256: &[u8; 32],
-        ttl_ms: i64,
-    ) -> Result<i64, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_node_enroll_token($1, $2, $3, $4)",
-                &[&name, &cell_id, &token_sha256.as_slice(), &ttl_ms],
-            )?
-            .get(0))
-    }
-
-    /// `spawn node drain|undrain|revoke` of a v1 node (owner only): false
-    /// when it was so already.
-    pub fn node_admin(&self, name: &str, action: NodeAction) -> Result<bool, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_node_admin($1, $2)",
-                &[&name, &action.as_str()],
-            )?
-            .get(0))
-    }
-
-    /// The level-triggered sweep (owner only), from the integrator's pass.
-    pub fn node_sweep(&self) -> Result<SweepOutcome, StoreError> {
-        decode(self.query_json("select spawn_node_sweep()", &[])?)
-    }
-
-    /// The closed admission blockers for Queued agent jobs with zero attempts
-    /// that have passed their `queue_deadline_ms` (Stream A4 Scenario 6).
-    /// Each row is the SQL `spawn_remote_queue_blockers()` report: the job
-    /// facts plus a `blocker` object shaped as the Rust
-    /// `QueueAdmissionBlocker` ADT (`kind` tag + variant fields) and a
-    /// human `detail`. The CLI maps the `blocker` value into the ADT and
-    /// raises a deduped alert naming the exact missing capability instead of
-    /// a generic `task_stalled`.
+    /// Closed admission blockers for overdue zero-attempt queued agent jobs.
     pub fn queue_admission_blockers(&self) -> Result<Vec<Value>, StoreError> {
         let value = self.query_json("select spawn_remote_queue_blockers()", &[])?;
         Ok(value.as_array().cloned().unwrap_or_default())
     }
 
-    /// Controlled, auditable auto-recovery of degraded nodes
-    /// (`spawn_node_auto_undegrade`, owner only), driven once per loop /
-    /// integrator pass with the healthy-cooldown in milliseconds
-    /// (`SPAWN_NODE_DEGRADED_COOLDOWN_SECS`, default 900 s). Clears
-    /// `degraded` + strikes for a node whose build/spec changed since the
-    /// degradation flip (condition A) or whose fresh ready beats persisted
-    /// through the cooldown with no loss (condition B), and records a
-    /// `node.auto_undegraded` event per recovery. Returns the raw jsonb
-    /// `{ok, recovered: [{name, node_id, reason}], count}` for the caller's
-    /// log lines.
-    pub fn node_auto_undegrade(&self, cooldown_ms: i64) -> Result<Value, StoreError> {
-        self.query_json("select spawn_node_auto_undegrade($1)", &[&cooldown_ms])
-    }
-
-    /// The control-stream watermark the dispatcher decides from: the max
-    /// `spawn_events.id` of `control.recorded` events only. The global
-    /// [`PostgresStore::watermark_status`] frontier also advances on the
-    /// high-frequency `node.recorded` heartbeats (a node beats every ~5 s,
-    /// and against a remote PG each statement is a ~194 ms RTT), which made
-    /// the idle dispatch pass run its ~33 serial reads every loop interval
-    /// for nothing (production `loop: slow pass … dispatch 6403 ms`). The
-    /// dispatch Step gates on this frontier instead; node heartbeats alone no
-    /// longer wake the heavy planning pass.
-    pub fn control_watermark(&self) -> Result<i64, StoreError> {
-        Ok(self
-            .query_one(
-                "select coalesce(max(id), 0) from spawn_events \
-                 where event_name = 'control.recorded'",
-                &[],
-            )?
-            .get(0))
-    }
-
-    /// Repair signals for the integrator's bounded auto-resume of an
-    /// abort-streak-halted mission (`spawn_mission_auto_resume_signals`):
-    /// `{source, source_moved, node_recovered, runnable_nodes}` counting only
-    /// events after `halt_at_ms` plus current active runnable nodes.
-    pub fn mission_auto_resume_signals(
-        &self,
-        mission_id: i64,
-        halt_at_ms: i64,
-    ) -> Result<Value, StoreError> {
-        self.query_json(
-            "select spawn_mission_auto_resume_signals($1, $2)",
-            &[&mission_id, &halt_at_ms],
-        )
-    }
-
-    /// Read the active node failover policy row (`id = 1`), falling back to
-    /// compressed defaults (`30s / 30s / 30s`) if the singleton row is absent.
-    pub fn node_failover_policy(&self) -> Result<NodeFailoverPolicy, StoreError> {
-        decode(self.query_json(
-            "select coalesce( \
-                 (select jsonb_build_object( \
-                      'lost_ms', lost_ms, \
-                      'lease_ttl_ms', lease_ttl_ms, \
-                      'grace_ms', grace_ms, \
-                      'updated_at_ms', updated_at_ms) \
-                    from spawn_node_failover_policy where id = 1), \
-                 jsonb_build_object( \
-                     'lost_ms', 30000, \
-                     'lease_ttl_ms', 30000, \
-                     'grace_ms', 30000, \
-                     'updated_at_ms', 0))",
-            &[],
-        )?)
-    }
-
-    /// Tune the fleet-wide node failover policy (owner only). Validates local
-    /// bounds before invoking `spawn_node_set_failover_policy`.
+    /// Tune the fleet-wide node failover policy after local bounds validation.
     pub fn set_node_failover_policy(
         &self,
         lost_ms: i64,
         lease_ttl_ms: i64,
         grace_ms: i64,
     ) -> Result<NodeFailoverPolicy, StoreError> {
-        if !(MIN_NODE_LOST_MS..=MAX_NODE_FAILOVER_MS).contains(&lost_ms) {
-            return Err(StoreError::Backend(format!(
-                "lost_ms ({lost_ms}) must be within {MIN_NODE_LOST_MS}..={MAX_NODE_FAILOVER_MS}"
-            )));
+        for (name, val, min) in [
+            ("lost_ms", lost_ms, MIN_NODE_LOST_MS),
+            ("lease_ttl_ms", lease_ttl_ms, MIN_NODE_LEASE_TTL_MS),
+            ("grace_ms", grace_ms, MIN_NODE_GRACE_MS),
+        ] {
+            if !(min..=MAX_NODE_FAILOVER_MS).contains(&val) {
+                return Err(StoreError::Backend(format!(
+                    "{name} ({val}) must be within {min}..={MAX_NODE_FAILOVER_MS}"
+                )));
+            }
         }
-        if !(MIN_NODE_LEASE_TTL_MS..=MAX_NODE_FAILOVER_MS).contains(&lease_ttl_ms) {
-            return Err(StoreError::Backend(format!(
-                "lease_ttl_ms ({lease_ttl_ms}) must be within {MIN_NODE_LEASE_TTL_MS}..={MAX_NODE_FAILOVER_MS}"
-            )));
-        }
-        if !(MIN_NODE_GRACE_MS..=MAX_NODE_FAILOVER_MS).contains(&grace_ms) {
-            return Err(StoreError::Backend(format!(
-                "grace_ms ({grace_ms}) must be within {MIN_NODE_GRACE_MS}..={MAX_NODE_FAILOVER_MS}"
-            )));
-        }
-        decode(self.query_json(
+        self.query_decode_backend(
             "select spawn_node_set_failover_policy($1, $2, $3)",
             &[&lost_ms, &lease_ttl_ms, &grace_ms],
-        )?)
+        )
     }
 
-    /// Read the active node release ledger row (`id = 1`), or `None` when
-    /// the owner has never published one or has cleared it (`release off`).
-    pub fn node_release(&self) -> Result<Option<NodeRelease>, StoreError> {
-        self.query_opt_json(
-            "select jsonb_build_object('seq', seq, 'tag', tag, 'build_sha', build_sha, \
-             'assets', assets, 'updated_at_ms', updated_at_ms) \
-               from spawn_node_release where id = 1",
-            &[],
-        )?
-        .map(decode)
-        .transpose()
-    }
-
-    /// Publish or replace the active node release (owner only). Local
-    /// validation mirrors the SQL setter; `spawn_node_set_release` is the
-    /// authority and stamps the next monotonic sequence. The CLI stages all
-    /// asset bytes before calling this, so the ledger row is the last thing
-    /// that becomes visible.
+    /// Publish or replace the active node release.
     pub fn set_node_release(
         &self,
         tag: &str,
@@ -2395,51 +1977,28 @@ impl PostgresStore {
     ) -> Result<NodeRelease, StoreError> {
         validate_node_release_inputs(tag, build_sha, assets)?;
         let assets_json =
-            serde_json::to_value(assets).map_err(|error| StoreError::Backend(error.to_string()))?;
-        decode(self.query_json(
+            serde_json::to_value(assets).map_err(|e| StoreError::Backend(e.to_string()))?;
+        self.query_decode_backend(
             "select spawn_node_set_release($1, $2, $3)",
             &[&tag, &build_sha, &assets_json],
-        )?)
+        )
     }
 
-    /// Clear the active node release (owner only). Returns the cleared
-    /// row's sequence, or `None` when no row existed. The sequence itself is
-    /// never reset, so stale `rolled_back` beats cannot collide with a
-    /// future release of the same number.
+    /// Clear the active node release, returning its cleared sequence if any.
     pub fn clear_node_release(&self) -> Result<Option<i64>, StoreError> {
-        let value = self.query_json("select spawn_node_clear_release()", &[])?;
-        Ok(value.get("seq").and_then(Value::as_i64))
+        Ok(self
+            .query_json("select spawn_node_clear_release()", &[])?
+            .get("seq")
+            .and_then(Value::as_i64))
     }
 
-    /// Queue a remote job (owner only). Returns its id.
+    /// Queue a remote job and return its id.
     pub fn remote_job_enqueue(&self, job: &RemoteJobSpec) -> Result<String, StoreError> {
-        let job =
-            serde_json::to_value(job).map_err(|error| StoreError::Backend(error.to_string()))?;
-        Ok(self
-            .query_one("select spawn_remote_job_enqueue($1)", &[&job])?
-            .get(0))
+        let job = serde_json::to_value(job).map_err(|e| StoreError::Backend(e.to_string()))?;
+        self.query_scalar("select spawn_remote_job_enqueue($1)", &[&job])
     }
 
-    /// `FALLBACK_LOCAL` (owner only): take back a job still queued at
-    /// `lease_epoch`. Of this and a node's grant, exactly one wins.
-    pub fn remote_job_take_local(
-        &self,
-        job_id: &str,
-        lease_epoch: i64,
-    ) -> Result<bool, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_remote_job_take_local($1, $2)",
-                &[&job_id, &lease_epoch],
-            )?
-            .get(0))
-    }
-
-    /// Judge a completed job's run the node's fault (owner only): a strike
-    /// when `strike`, three make the node degraded; the poison rule gives
-    /// strikes back. Judged once per completion. An error, nothing judged,
-    /// while a publication of the agent job's return is reserved
-    /// (`refuse_reserved`).
+    /// Judge a completed remote job as a node fault.
     pub fn remote_job_fault(
         &self,
         job_id: &str,
@@ -2456,12 +2015,7 @@ impl PostgresStore {
         decode(outcome)
     }
 
-    /// Judge a completed job's run valid (owner only): the node's strikes
-    /// go back to 0, `degraded` stays (only an undrain clears it). Judged
-    /// once per completion: false when the job is not completed at
-    /// `lease_epoch`, was judged already, or its node was excluded. An
-    /// error, nothing judged, while a publication of the agent job's return
-    /// is reserved (`refuse_reserved`).
+    /// Judge a completed remote job valid.
     pub fn remote_job_valid(&self, job_id: &str, lease_epoch: i64) -> Result<bool, StoreError> {
         let outcome = self.query_json(
             "select spawn_remote_job_valid($1, $2)",
@@ -2471,14 +2025,7 @@ impl PostgresStore {
         Ok(outcome.get("ok").and_then(Value::as_bool).unwrap_or(false))
     }
 
-    /// Deliver task `task` to a remote agent (owner only, atomic): the
-    /// checks of a delivery, then `job` (an `agent` job of this task)
-    /// queued and `task.delivered` recorded naming it. False, with nothing
-    /// queued, when the task is not `assigned` or `revise`, or is no longer
-    /// the task `fence` read (its revision, its worker). A contracted task
-    /// is refused (22023): it goes only through
-    /// [`Self::task_delivered_remote_as_built`], which names the contract
-    /// its context pack was built from.
+    /// Deliver `task` to a remote agent atomically.
     pub fn task_delivered_remote(
         &self,
         task: i64,
@@ -2488,13 +2035,7 @@ impl PostgresStore {
         self.task_delivered_remote_fenced(task, fence, job, None)
     }
 
-    /// [`Self::task_delivered_remote`], fenced on the agent's work returned
-    /// from a node too (AR-5C): false, with nothing queued, while a
-    /// publication of such work of the agent's is reserved, or when
-    /// `returned_gen` (its [`Self::agent_remote_return_gen`] read before
-    /// the job's base was published) is no longer current, since the base
-    /// would be behind that work. `None` asks only the first. A contracted
-    /// task is refused here too (22023).
+    /// Deliver `task` to a remote agent fenced on `returned_gen`.
     pub fn task_delivered_remote_fenced(
         &self,
         task: i64,
@@ -2513,10 +2054,7 @@ impl PostgresStore {
         )
     }
 
-    /// [`Self::task_delivered_remote`] fenced on everything the delivery
-    /// was built from ([`RemoteDeliveryFence`]): false, with nothing
-    /// queued, when any of it has moved since, so a job never goes with a
-    /// stale pack or a stale memory.
+    /// Deliver `task` to a remote agent fenced on full [`RemoteDeliveryFence`].
     pub fn task_delivered_remote_as_built(
         &self,
         task: i64,
@@ -2524,302 +2062,126 @@ impl PostgresStore {
         job: &RemoteJobSpec,
         built: &RemoteDeliveryFence<'_>,
     ) -> Result<bool, StoreError> {
-        let job =
-            serde_json::to_value(job).map_err(|error| StoreError::Backend(error.to_string()))?;
-        Ok(self
-            .query_one(
-                "select spawn_task_delivered_remote($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-                &[
-                    &task,
-                    &fence.revisions,
-                    &fence.agent_id,
-                    &fence.session_id,
-                    &job,
-                    &built.returned_gen,
-                    &built.contract_digest,
-                    &built.handoff_seq,
-                    &built.auto,
-                ],
-            )?
-            .get(0))
+        let job = serde_json::to_value(job).map_err(|e| StoreError::Backend(e.to_string()))?;
+        self.query_scalar(
+            "select spawn_task_delivered_remote($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            &[
+                &task,
+                &fence.revisions,
+                &fence.agent_id,
+                &fence.session_id,
+                &job,
+                &built.returned_gen,
+                &built.contract_digest,
+                &built.handoff_seq,
+                &built.auto,
+            ],
+        )
     }
 
-    /// Every `agent` job completed and not yet judged, oldest first: the
-    /// ones whose results the integrator collects, each still at the epoch
-    /// its result was stored at (judging it valid or a fault moves the
-    /// epoch), so its files are `<results>/<job_id>.<lease_epoch>/`.
-    pub fn remote_agent_jobs_completed(&self) -> Result<Vec<RemoteAgentCompleted>, StoreError> {
-        decode(self.query_json(
-            "select coalesce(jsonb_agg(jsonb_build_object(
-                        'job_id', j.job_id, 'lease_epoch', j.lease_epoch, 'task_id', j.task_id,
-                        'node', coalesce(n.name, j.node_id))
-                        order by j.finished_at_ms, j.job_id), '[]'::jsonb)
-               from spawn_remote_jobs j
-               left join spawn_node_state n on n.node_id = j.node_id
-              where j.kind = 'agent' and j.state = 'completed'
-                -- Judged (valid or a kept fault) moves the epoch past the result's.
-                and j.result ->> 'lease_epoch' = j.lease_epoch::text",
-            &[],
-        )?)
-    }
-
-    /// Every dead-lettered agent job its task still waits on (the task is
-    /// delivered and its latest delivery names the job), as `(job_id,
-    /// task)`: the jobs whose alert the integrator raises (AR-5C).
+    /// Dead-lettered agent jobs whose delivered task still waits on them (`(job_id, task)`).
     pub fn remote_agent_jobs_dead_waiting(&self) -> Result<Vec<(String, i64)>, StoreError> {
-        Ok(self
-            .query(
-                "select j.job_id, k.id
-                   from spawn_remote_jobs j
-                   join mission_tasks k on k.id = j.task_id
-                  where j.kind = 'agent' and j.state = 'dead_letter'
-                    and k.state = 'delivered'
-                    and spawn_task_remote_job(k.id) = j.job_id
-                  order by j.job_id",
-                &[],
-            )?
-            .iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect())
+        self.query_map(
+            "select j.job_id, k.id from spawn_remote_jobs j join mission_tasks k on k.id = j.task_id \
+             where j.kind = 'agent' and j.state = 'dead_letter' and k.state = 'delivered' \
+               and spawn_task_remote_job(k.id) = j.job_id order by j.job_id",
+            &[],
+            |row| (row.get(0), row.get(1)),
+        )
     }
 
-    /// Open remote-agent alerts that no longer describe a live wait across all
-    /// three remote-agent alert kinds (`remote_agent_dead_letter`,
-    /// `remote_agent_unreported`, and `remote_queue_admission_blocked`):
-    /// - `remote_agent_dead_letter` / `remote_agent_unreported`: their
-    ///   evidence names a numeric task that is missing, no longer `delivered`
-    ///   (terminal, reported, or bounced to `revise`), or whose canonical
-    ///   remote job (`spawn_task_remote_job`) moved onto a fresh job; job-only
-    ///   dead-letter alerts without a numeric task stay open for a person;
-    /// - `remote_queue_admission_blocked`: the named job is no longer a
-    ///   zero-attempt `queued` agent job, its task moved off `delivered` or
-    ///   onto another job, or `spawn_remote_queue_blockers()` no longer reports
-    ///   the same admission blocker for that job.
+    /// Open remote-agent alerts no longer describing a live wait.
     pub fn stale_dead_letter_alerts(&self) -> Result<Vec<DeadLetterAlert>, StoreError> {
-        Ok(self
-            .query(
-                "select a.key, a.kind, a.subject, a.evidence
-                   from spawn_alerts a
-                  where a.state = 'open'
+        self.query_map(
+            "select a.key, a.kind, a.subject, a.evidence
+               from spawn_alerts a
+              where a.state = 'open'
+                and (
+                  (
+                    a.kind in ('remote_agent_dead_letter', 'remote_agent_unreported')
+                    and jsonb_typeof(a.evidence -> 'task') = 'number'
                     and (
-                      (
-                        a.kind in ('remote_agent_dead_letter', 'remote_agent_unreported')
-                        and jsonb_typeof(a.evidence -> 'task') = 'number'
+                      not exists (select 1 from mission_tasks t where t.id = (a.evidence ->> 'task')::bigint and t.state = 'delivered')
+                      or spawn_task_remote_job((a.evidence ->> 'task')::bigint)
+                         is distinct from coalesce(
+                           nullif(a.evidence ->> 'job_id', ''),
+                           case a.kind
+                             when 'remote_agent_dead_letter' then substring(a.key from '^remote_agent_dead:(.+)$')
+                             else substring(a.key from '^remote_agent_unreported:(.+)$')
+                           end
+                         )
+                    )
+                  )
+                  or (
+                    a.kind = 'remote_queue_admission_blocked'
+                    and (
+                      not exists (select 1 from spawn_remote_jobs j where j.job_id = coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):')) and j.kind = 'agent' and j.state = 'queued' and j.attempts = 0)
+                      or (
+                        jsonb_typeof(a.evidence -> 'task') = 'number'
                         and (
-                          not exists (select 1 from mission_tasks t
-                                       where t.id = (a.evidence ->> 'task')::bigint
-                                         and t.state = 'delivered')
+                          not exists (select 1 from mission_tasks t where t.id = (a.evidence ->> 'task')::bigint and t.state = 'delivered')
                           or spawn_task_remote_job((a.evidence ->> 'task')::bigint)
-                             is distinct from coalesce(
-                               nullif(a.evidence ->> 'job_id', ''),
-                               case a.kind
-                                 when 'remote_agent_dead_letter'
-                                   then substring(a.key from '^remote_agent_dead:(.+)$')
-                                 else substring(a.key from '^remote_agent_unreported:(.+)$')
-                               end
-                             )
+                             is distinct from coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):'))
                         )
                       )
-                      or (
-                        a.kind = 'remote_queue_admission_blocked'
-                        and (
-                          not exists (select 1 from spawn_remote_jobs j
-                                       where j.job_id = coalesce(
-                                               nullif(a.evidence ->> 'job_id', ''),
-                                               substring(a.key from '^remote_queue_blocked:([^:]+):')
-                                             )
-                                         and j.kind = 'agent'
-                                         and j.state = 'queued'
-                                         and j.attempts = 0)
-                          or (
-                            jsonb_typeof(a.evidence -> 'task') = 'number'
-                            and (
-                              not exists (select 1 from mission_tasks t
-                                           where t.id = (a.evidence ->> 'task')::bigint
-                                             and t.state = 'delivered')
-                              or spawn_task_remote_job((a.evidence ->> 'task')::bigint)
-                                 is distinct from coalesce(
-                                   nullif(a.evidence ->> 'job_id', ''),
-                                   substring(a.key from '^remote_queue_blocked:([^:]+):')
-                                 )
-                            )
-                          )
-                          or not exists (
-                            select 1
-                              from jsonb_array_elements(spawn_remote_queue_blockers()) b
-                             where b ->> 'job_id' = coalesce(
-                                     nullif(a.evidence ->> 'job_id', ''),
-                                     substring(a.key from '^remote_queue_blocked:([^:]+):')
-                                   )
-                               and b -> 'blocker' is not null
-                               and b -> 'blocker' <> 'null'::jsonb
-                               and b -> 'blocker' ->> 'kind' is distinct from 'ready'
-                               and (
-                                 a.evidence -> 'blocker' is null
-                                 or b -> 'blocker' = a.evidence -> 'blocker'
-                               )
-                          )
-                        )
+                      or not exists (
+                        select 1 from jsonb_array_elements(spawn_remote_queue_blockers()) b
+                         where b ->> 'job_id' = coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):'))
+                           and b -> 'blocker' is not null and b -> 'blocker' <> 'null'::jsonb
+                           and b -> 'blocker' ->> 'kind' is distinct from 'ready'
+                           and (a.evidence -> 'blocker' is null or b -> 'blocker' = a.evidence -> 'blocker')
                       )
                     )
-                  order by a.key",
-                &[],
-            )?
-            .iter()
-            .map(|row| DeadLetterAlert {
+                  )
+                )
+              order by a.key",
+            &[],
+            |row| DeadLetterAlert {
                 key: row.get(0),
                 kind: row.get(1),
                 subject: row.get(2),
                 evidence: row.get::<_, Value>(3),
-            })
-            .collect())
+            },
+        )
     }
 
-    /// Auto-bounce an unattended `delivered` remote task whose report was
-    /// refused for good (`spawn_task_remote_report_refused`) back to `revise`
-    /// when `revisions < max_revisions`, returning the closed outcome. With
-    /// `quality` false the bounce counts a revision but no quality
-    /// rejection, and `refusal_kind` says why no work was judged:
-    /// `"draft_only"` (refused for its handoff draft alone, the work having
-    /// kept its contract) makes the task's facts say `draft_only` while it
-    /// stays at that revision, so its re-dispatch asks for the handoff
-    /// alone; `"classifier_trip"` (a safety classifier stopped the run
-    /// before it committed) keeps that false, so it is re-dispatched with
-    /// the whole brief ([`Self::task_remote_facts`]).
-    pub fn task_remote_report_refused(
-        &self,
-        task: i64,
-        job_id: &str,
-        reason: &str,
-        max_revisions: i32,
-        quality: bool,
-        refusal_kind: &str,
-    ) -> Result<RemoteReportRefusedOutcome, StoreError> {
-        let masked = crate::missions::masked(reason);
-        decode(self.query_json(
-            "select spawn_task_remote_report_refused($1, $2, $3, $4, $5, $6)",
-            &[
-                &task,
-                &job_id,
-                &masked,
-                &max_revisions,
-                &quality,
-                &refusal_kind,
-            ],
-        )?)
-    }
-
-    /// Every unattended remote `revise` task the integrator may
-    /// automatically re-dispatch, oldest `updated_at_ms` first (then id).
-    ///
-    /// The predicates are the work order's exact set, over existing tables
-    /// only (no schema change): the task is `revise` in an open, active,
-    /// non-paused, non-halted mission, contracted or not (Phase 2A: a
-    /// contracted task goes back to a node with its context pack, its
-    /// handoff sealed from the returned commit); its latest delivery's job
-    /// (`spawn_task_remote_job`) is an
-    /// `agent` job that `completed` and was unattended (`attended_on is
-    /// null`); no return publication lock is open for it (a collection is
-    /// still publishing its last return); and no sibling task of the same
-    /// session is currently `delivered` (one remote session per task
-    /// chain). The engine/model/timeout come from that completed job's spec
-    /// so the re-dispatch preserves the prior run's shape.
+    /// Unattended remote `revise` tasks eligible for automatic re-dispatch.
     pub fn remote_agent_revisions_waiting(&self) -> Result<Vec<RemoteAgentRevision>, StoreError> {
-        Ok(self
-            .query(
-                "select k.id, k.mission_id, k.revisions, k.updated_at_ms,
-                        j.spec->'inputs'->>'engine',
-                        j.spec->'inputs'->>'model',
-                        (j.spec->>'timeout_s')::bigint
-                   from mission_tasks k
-                   join mission_missions m on m.id = k.mission_id
-                   join spawn_remote_jobs j on j.job_id = spawn_task_remote_job(k.id)
-                  where k.state = 'revise'
-                    and m.state in ('open', 'active')
-                    and m.pause_event is null
-                    and m.halted is null
-                    and j.kind = 'agent'
-                    and j.state = 'completed'
-                    and j.attended_on is null
-                    and not exists (select 1 from spawn_remote_return_locks l
-                                     where l.task_id = k.id)
-                    and not exists (select 1 from mission_tasks sib
-                                     where sib.session_id = k.session_id
-                                       and sib.id <> k.id
-                                       and sib.state = 'delivered')
-                  order by k.updated_at_ms asc, k.id asc",
-                &[],
-            )?
-            .iter()
-            .map(|row| {
-                let timeout_s: Option<i64> = row.get(6);
-                RemoteAgentRevision {
-                    task_id: row.get(0),
-                    mission_id: row.get(1),
-                    revisions: row.get::<_, i32>(2),
-                    updated_at_ms: row.get(3),
-                    engine: row.get(4),
-                    model: row.get(5),
-                    timeout_s: timeout_s.and_then(|value| u64::try_from(value).ok()),
-                }
-            })
-            .collect())
+        self.query_map(
+            "select k.id, k.mission_id, k.revisions, k.updated_at_ms, j.spec->'inputs'->>'engine', j.spec->'inputs'->>'model', (j.spec->>'timeout_s')::bigint \
+               from mission_tasks k join mission_missions m on m.id = k.mission_id join spawn_remote_jobs j on j.job_id = spawn_task_remote_job(k.id) \
+              where k.state = 'revise' and m.state in ('open', 'active') and m.pause_event is null and m.halted is null \
+                and j.kind = 'agent' and j.state = 'completed' and j.attended_on is null \
+                and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id) \
+                and not exists (select 1 from mission_tasks sib where sib.session_id = k.session_id and sib.id <> k.id and sib.state = 'delivered') \
+              order by k.updated_at_ms asc, k.id asc",
+            &[],
+            |row| RemoteAgentRevision {
+                task_id: row.get(0),
+                mission_id: row.get(1),
+                revisions: row.get::<_, i32>(2),
+                updated_at_ms: row.get(3),
+                engine: row.get(4),
+                model: row.get(5),
+                timeout_s: row.get::<_, Option<i64>>(6).and_then(|v| u64::try_from(v).ok()),
+            },
+        )
     }
 
-    /// Every assigned task whose mission places it on a node
-    /// (`objectives.placement` `remote`, Phase 3) and that no node holds
-    /// yet, oldest `updated_at_ms` first (then id): the first deliveries
-    /// the integrator dispatches, since nothing on this host delivers a
-    /// task placed remotely.
-    ///
-    /// The predicates, over existing tables only: the task is `assigned`
-    /// in an open, active, non-paused, non-halted mission, placed `remote`
-    /// by its own `placement` or else its mission's;
-    /// no return publication lock is open for it; and no sibling task of
-    /// the same session is still being worked (`delivered`, `reported`,
-    /// `landing`, or `accepted` with a gate to land through), so one
-    /// remote session runs one task of a chain at a time. No agent job of
-    /// its own is asked for: this is its first delivery.
-    ///
-    /// A contracted task is among them: a delivery carries its contract as
-    /// its context pack and ends on the handoff footer, and seals the
-    /// handoff from what it returns (Phase 2A, `agent_jobs::dispatch`).
-    /// Excluding it would strand it, since nothing on this host delivers a
-    /// task its mission places on a node.
-    ///
-    /// The engine and model come from its own override, else its graded
-    /// preset; its `model` profile is given for a task that names neither.
-    /// Read-only.
+    /// Assigned remote-placement tasks waiting for their first delivery.
     pub fn remote_placement_assigned_waiting(
         &self,
     ) -> Result<Vec<RemotePlacementTask>, StoreError> {
-        Ok(self
-            .query(
-                "select k.id, k.mission_id, k.revisions, k.updated_at_ms,
-                        coalesce(k.engine, gp.engine_label),
-                        coalesce(k.model_label, gp.model_label),
-                        k.model::text
-                   from mission_tasks k
-                   join mission_missions m on m.id = k.mission_id
-                   left join grading_presets gp on gp.preset_id = k.preset_id
-                  where k.state = 'assigned'
-                    and m.state in ('open', 'active')
-                    and m.pause_event is null
-                    and m.halted is null
-                    and coalesce(k.placement, m.objectives ->> 'placement', 'local') = 'remote'
-                    and not exists (select 1 from spawn_remote_return_locks l
-                                     where l.task_id = k.id)
-                    and not exists (select 1 from mission_tasks sib
-                                     join mission_missions sm on sm.id = sib.mission_id
-                                    where sib.session_id = k.session_id
-                                      and sib.id <> k.id
-                                      and (sib.state in ('delivered', 'reported', 'landing')
-                                           or (sib.state = 'accepted' and sm.gate is not null)))
-                  order by k.updated_at_ms asc, k.id asc",
-                &[],
-            )?
-            .iter()
-            .map(|row| RemotePlacementTask {
+        self.query_map(
+            "select k.id, k.mission_id, k.revisions, k.updated_at_ms, coalesce(k.engine, gp.engine_label), coalesce(k.model_label, gp.model_label), k.model::text \
+               from mission_tasks k join mission_missions m on m.id = k.mission_id left join grading_presets gp on gp.preset_id = k.preset_id \
+              where k.state = 'assigned' and m.state in ('open', 'active') and m.pause_event is null and m.halted is null \
+                and coalesce(k.placement, m.objectives ->> 'placement', 'local') = 'remote' \
+                and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id) \
+                and not exists (select 1 from mission_tasks sib join mission_missions sm on sm.id = sib.mission_id where sib.session_id = k.session_id and sib.id <> k.id and (sib.state in ('delivered', 'reported', 'landing') or (sib.state = 'accepted' and sm.gate is not null))) \
+              order by k.updated_at_ms asc, k.id asc",
+            &[],
+            |row| RemotePlacementTask {
                 task_id: row.get(0),
                 mission_id: row.get(1),
                 revisions: row.get::<_, i32>(2),
@@ -2827,176 +2189,11 @@ impl PostgresStore {
                 engine: row.get(4),
                 model_label: row.get(5),
                 model: row.get(6),
-            })
-            .collect())
+            },
+        )
     }
 
-    /// Whether mission `mission_id` is still live for a remote dispatch at
-    /// the exact pre-delivery point: its state is `open` or `active` and
-    /// neither a pause event nor a halt is recorded. This is the CLI-half
-    /// recheck for automatic re-dispatch (the waiting query filters the
-    /// same predicates at pass-read time; this closes the preparation
-    /// window between that read and the fenced delivery). Pure read over
-    /// existing tables; the atomic lock-check half is tracked separately.
-    pub fn mission_remote_dispatch_open(&self, mission_id: i64) -> Result<bool, StoreError> {
-        Ok(self
-            .query_one(
-                "select exists(select 1 from mission_missions m
-                                where m.id = $1
-                                  and m.state in ('open', 'active')
-                                  and m.pause_event is null
-                                  and m.halted is null)",
-                &[&mission_id],
-            )?
-            .get(0))
-    }
-
-    /// What a remote delivery of `task` and the collection of its agent's
-    /// return read (owner only, AR-5C): `{id, mission_id, state,
-    /// revisions, review_note, brief, agent_id, session_id, source,
-    /// node_labels, remote_job, contracted, draft_only}` (`source` the
-    /// mission's first, or null; `node_labels` the mission's; `remote_job` the job its latest
-    /// `task.delivered` names, or null; `contracted` whether it has a
-    /// contract, whose handoff the collection seals from the returned
-    /// commit; `draft_only` whether it is `revise` because the
-    /// `task.reviewed` that made its current revision refused its handoff
-    /// draft alone, `quality: false` and `refusal_kind: "draft_only"` (a
-    /// safety classifier's stop is `quality: false` too but
-    /// `refusal_kind: "classifier_trip"`, an empty exit with no work to
-    /// rewrite; every send-back moves `revisions`, so any later one leaves
-    /// it false), or `None` when there is no such task.
-    pub fn task_remote_facts(&self, task: i64) -> Result<Option<Value>, StoreError> {
-        Ok(self
-            .query_one(
-                "select (select jsonb_build_object(
-                            'id', k.id, 'mission_id', k.mission_id, 'state', k.state,
-                            'revisions', k.revisions, 'review_note', k.review_note,
-                            'brief', k.brief, 'agent_id', k.agent_id,
-                            'session_id', k.session_id, 'source', m.sources ->> 0,
-                            'node_labels', to_jsonb(m.node_labels),
-                            'remote_job', spawn_task_remote_job(k.id),
-                            'contracted', exists (select 1 from coord_contracts c
-                                                   where c.task = k.id),
-                            'draft_only', case when k.state = 'revise' then exists (
-                                select 1 from spawn_events e
-                                 where e.session_id = 'session_control'
-                                   and e.event_name = 'control.recorded'
-                                   and e.kind #>> '{detail,record,type}' = 'task.reviewed'
-                                   and e.kind #>> '{detail,record,id}' = k.id::text
-                                   and e.kind #>> '{detail,record,quality}' = 'false'
-                                   and coalesce(e.kind #>> '{detail,record,refusal_kind}',
-                                                'draft_only') = 'draft_only'
-                                   and e.kind #>> '{detail,record,revision}'
-                                       = (k.revisions - 1)::text)
-                            else false end)
-                           from mission_tasks k
-                           join mission_missions m on m.id = k.mission_id
-                          where k.id = $1)",
-                &[&task],
-            )?
-            .get(0))
-    }
-
-    /// Bounded, accepted prose from the same unattended resident and placement.
-    /// Sealed reports already travel as canonical handoffs in the context pack.
-    pub fn resident_remote_reports(
-        &self,
-        task: i64,
-        agent: &str,
-        labels: &[String],
-    ) -> Result<Option<Value>, StoreError> {
-        Ok(self
-            .query_one(
-                "select jsonb_agg(row_to_json(r) order by r.id desc) from (
-                select p.id, left(p.report, 2048) as summary
-                  from mission_tasks k
-                  join mission_tasks p on p.mission_id = k.mission_id and p.agent_id = k.agent_id
-                  join spawn_remote_jobs j on j.job_id = spawn_task_remote_job(p.id)
-                 where k.id = $1 and k.kind = 'resident' and k.agent_id = $2
-                   and p.id < k.id and p.report_contract is null and p.report is not null
-                   and p.state in ('accepted', 'landed') and j.state = 'completed'
-                   and j.attended_on is null and j.required_labels = $3
-                 order by p.id desc limit 4
-             ) r",
-                &[&task, &agent, &labels],
-            )?
-            .get(0))
-    }
-
-    /// The active nodes of `cell` that could be leased an unattended agent
-    /// job of `pool` advertising `labels`, each with whether it declares
-    /// `capability` at `version`: `[{node_id, capable}]` (owner only). A
-    /// delivery reads it to decide whether the node that takes the job can
-    /// honour the inputs it would carry. It over-approximates what
-    /// `spawn_node_admits` places (drained, degraded, engine-model and
-    /// availability filters narrow it further), so it can only make a
-    /// delivery decline a resume, never hand one to a node that refuses it.
-    pub fn native_resume_nodes(
-        &self,
-        cell: &str,
-        pool: &str,
-        labels: &[String],
-        capability: &str,
-        version: &str,
-    ) -> Result<Value, StoreError> {
-        Ok(self
-            .query_one(
-                "select coalesce(jsonb_agg(jsonb_build_object(
-                            'node_id', n.node_id,
-                            'capable', coalesce(n.spec -> 'versions' ->> $4, '') = $5)
-                          order by n.name), '[]'::jsonb)
-                   from spawn_node_state n
-                  where n.node_id is not null
-                    and n.status = 'active'
-                    and not n.lost_recorded
-                    and coalesce(n.cell_id, 'c0') = $1
-                    and coalesce((n.spec -> 'capacities_total' ->> $2)::bigint, 0) > 0
-                    and coalesce(n.spec #>> '{versions,agent-runtime}', '') = '2'
-                    and coalesce(n.spec #>> '{versions,agent-jail}', '') <> ''
-                    and coalesce(n.spec -> 'labels', '[]'::jsonb) ? 'sandbox:namespace'
-                    and (cardinality($3::text[]) = 0
-                         or (jsonb_typeof(n.spec -> 'labels') = 'array'
-                             and (n.spec -> 'labels') ?& $3::text[]))",
-                &[&cell, &pool, &labels, &capability, &version],
-            )?
-            .get(0))
-    }
-
-    /// The resident agent's latest completed unattended agent job of an
-    /// earlier task in `task`'s mission: `{node_id, inputs, result}`, the
-    /// node it ran on, the inputs it was given and the metadata line it
-    /// returned (its `native_session` candidate among it), or `None` (owner
-    /// only). A delivery reads it to resume the session such a job captured.
-    pub fn resident_native_job(&self, task: i64, agent: &str) -> Result<Option<Value>, StoreError> {
-        Ok(self
-            .query_one(
-                "select (select jsonb_build_object(
-                            'node_id', j.node_id, 'inputs', j.spec -> 'inputs',
-                            'result', j.result)
-                           from mission_tasks k
-                           join mission_tasks p
-                             on p.mission_id = k.mission_id and p.agent_id = k.agent_id
-                           join spawn_remote_jobs j on j.task_id = p.id
-                          where k.id = $1 and k.kind = 'resident' and k.agent_id = $2
-                            and p.id < k.id
-                            and j.kind = 'agent' and j.state = 'completed'
-                            and j.attended_on is null and j.result is not null
-                          order by j.finished_at_ms desc nulls last, j.job_id desc
-                          limit 1)",
-                &[&task, &agent],
-            )?
-            .get(0))
-    }
-
-    /// Record the work a node returned for agent job `job_id` at
-    /// `lease_epoch` as the agent's checkpoint (owner only, AR-5C):
-    /// `artifact.committed` with reason `node_returned`, under the agent's
-    /// session and the job's execution (`exec_<job_id>`, the execution the
-    /// node's agent events and the cost fold name), keyed
-    /// `node-return:<job_id>:<lease_epoch>` so a collection that runs again
-    /// records it once. Appended as every event is
-    /// ([`spawn_core::port::EventLog::append`]), so the typed readers read
-    /// it back. True when it was recorded now.
+    /// Record a node-returned artifact checkpoint event.
     pub fn node_return_record(
         &self,
         agent: &str,
@@ -3006,19 +2203,18 @@ impl PostgresStore {
         artifact: spawn_core::event::ArtifactRef,
     ) -> Result<bool, StoreError> {
         use spawn_core::port::EventLog as _;
-        let event = node_return_event(agent, session, job_id, lease_epoch, artifact)?;
-        Ok(self.append(event)?.inserted)
+        Ok(self
+            .append(node_return_event(
+                agent,
+                session,
+                job_id,
+                lease_epoch,
+                artifact,
+            )?)?
+            .inserted)
     }
 
-    /// Reserve the publication of agent job `job_id`'s return (`head`,
-    /// stored at `lease_epoch`) for `task` as `writer` (owner only, AR-5C,
-    /// `spawn_task_remote_return_reserve`), in a short transaction of its
-    /// own. Reserved while the return is current (the ledger holds the job
-    /// completed at that epoch, the task still delivered as it and
-    /// reportable) and no other writer's hold is live; busy while one is;
-    /// stale otherwise. While reserved, a cancel, a reassign, a close or a
-    /// retirement of the task is refused (55000). No git runs under it: the
-    /// push comes after, outside any transaction.
+    /// Reserve publication of `job_id`'s return for `task`.
     pub fn remote_return_reserve(
         &self,
         task: i64,
@@ -3028,20 +2224,18 @@ impl PostgresStore {
         writer: &ReturnWriter,
     ) -> Result<Reservation, StoreError> {
         let hold = i64::try_from(writer.hold.as_millis()).unwrap_or(i64::MAX);
-        let said: String = self
-            .query_one(
-                "select spawn_task_remote_return_reserve($1, $2, $3, $4, $5, $6, $7)",
-                &[
-                    &task,
-                    &job_id,
-                    &lease_epoch,
-                    &head,
-                    &writer.writer,
-                    &writer.fence,
-                    &hold,
-                ],
-            )?
-            .get(0);
+        let said: String = self.query_scalar(
+            "select spawn_task_remote_return_reserve($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &task,
+                &job_id,
+                &lease_epoch,
+                &head,
+                &writer.writer,
+                &writer.fence,
+                &hold,
+            ],
+        )?;
         match said.as_str() {
             "busy" => Ok(Reservation::Busy),
             "stale" => Ok(Reservation::Stale),
@@ -3051,147 +2245,50 @@ impl PostgresStore {
         }
     }
 
-    /// Mark `task`'s publication reservation of `job_id` at `lease_epoch`
-    /// that `writer` holds uncertain (owner only,
-    /// `spawn_task_remote_return_uncertain`), before its head is first
-    /// pushed, to any source: from then on only the branch holding the
-    /// head, a push refused while the branch lacks it, or the first push's
-    /// own refusal by the receiving side settles it
-    /// ([`Self::remote_return_settled`]). True when the writer holds it.
-    pub fn remote_return_uncertain(
-        &self,
-        task: i64,
-        job_id: &str,
-        lease_epoch: i64,
-        writer: &ReturnWriter,
-    ) -> Result<bool, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_task_remote_return_uncertain($1, $2, $3, $4)",
-                &[&task, &job_id, &lease_epoch, &writer.fence],
-            )?
-            .get(0))
-    }
-
-    /// Release `task`'s publication reservation of `job_id` at
-    /// `lease_epoch` that `writer` holds, whatever its state (owner only,
-    /// `spawn_task_remote_return_settled`): only on positive evidence that
-    /// its head never lands (a push of it refused while the source's branch
-    /// lacks it). True when it was released.
-    pub fn remote_return_settled(
-        &self,
-        task: i64,
-        job_id: &str,
-        lease_epoch: i64,
-        writer: &ReturnWriter,
-    ) -> Result<bool, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_task_remote_return_settled($1, $2, $3, $4)",
-                &[&task, &job_id, &lease_epoch, &writer.fence],
-            )?
-            .get(0))
-    }
-
-    /// Release `task`'s `publishing` reservation of `job_id` at
-    /// `lease_epoch` that `writer` holds (owner only,
-    /// `spawn_task_remote_return_release`): its push is known not to have
-    /// landed. True when it was released; another writer's, or an
-    /// uncertain one, is never.
-    pub fn remote_return_release(
-        &self,
-        task: i64,
-        job_id: &str,
-        lease_epoch: i64,
-        writer: &ReturnWriter,
-    ) -> Result<bool, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_task_remote_return_release($1, $2, $3, $4)",
-                &[&task, &job_id, &lease_epoch, &writer.fence],
-            )?
-            .get(0))
-    }
-
-    /// Whether `agent` ever had work go to a node (AR-5C): its branch here
-    /// may lack work collected onto the source's `spawn/<agent>`, so a
-    /// local delivery reconciles it first. Read from what no sweep prunes
-    /// (`spawn_gc_sweep` deletes settled `spawn_remote_jobs` rows): a
-    /// return recorded ([`Self::agent_remote_return_gen`]), a publication
-    /// of one reserved, or any `task.delivered` record of one of its tasks
-    /// that names a node's job. An agent that never had one is never asked.
+    /// Whether `agent` ever ran remote work.
     pub fn agent_ran_remote_work(&self, agent: &str) -> Result<bool, StoreError> {
-        let rows = self.query(
-            "select spawn_agent_remote_return_gen($1) > 0
-                 or exists (select 1 from spawn_remote_return_locks l
-                              join mission_tasks k on k.id = l.task_id
-                             where k.agent_id = $1)
-                 or exists (select 1 from mission_tasks k
-                              join spawn_events e
-                                on e.session_id = 'session_control'
-                               and e.event_name = 'control.recorded'
-                               and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
-                               and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
-                             where k.agent_id = $1
-                               and coalesce(e.kind -> 'detail' -> 'record' ->> 'remote_job', '')
-                                   <> '')",
-            &[&agent],
-        )?;
-        Ok(rows.first().is_some_and(|row| row.get::<_, bool>(0)))
-    }
-
-    /// The generation of `agent`'s work returned from a node and recorded
-    /// here (AR-5C, `spawn_agent_remote_return_gen`): the id of its newest
-    /// `artifact.committed` with reason `node_returned`, 0 when it has none.
-    /// Read from the event log, so no sweep resets it; a local delivery
-    /// fenced on it ([`Self::task_delivery_submit_fenced`]) is refused once
-    /// a newer return is recorded.
-    pub fn agent_remote_return_gen(&self, agent: &str) -> Result<i64, StoreError> {
         Ok(self
-            .query_one("select spawn_agent_remote_return_gen($1)", &[&agent])?
-            .get(0))
+            .query_opt_scalar(
+                "select spawn_agent_remote_return_gen($1) > 0 \
+                     or exists (select 1 from spawn_remote_return_locks l join mission_tasks k on k.id = l.task_id where k.agent_id = $1) \
+                     or exists (select 1 from mission_tasks k join spawn_events e on e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered' and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text where k.agent_id = $1 and coalesce(e.kind -> 'detail' -> 'record' ->> 'remote_job', '') <> '')",
+                &[&agent],
+            )?
+            .unwrap_or(false))
     }
 
-    /// `agent`'s newest work returned from a node and recorded here
-    /// (AR-5C): the id of its `artifact.committed` with reason
-    /// `node_returned` (its generation, as [`Self::agent_remote_return_gen`]
-    /// reads it) and the commit it names, or `None` when it has none. A
-    /// branch here brought up to the agent's collected work must hold that
-    /// commit before local work is admitted onto it.
+    /// Newest node-returned `(event_id, commit)` for `agent`, or `None`.
     pub fn agent_remote_return_head(
         &self,
         agent: &str,
     ) -> Result<Option<(i64, String)>, StoreError> {
-        let rows = self.query(
-            "select e.id, e.kind -> 'detail' -> 'artifact' ->> 'commit'
-               from spawn_events e
-              where e.agent_id = $1 and e.event_name = 'artifact.committed'
-                and e.kind -> 'detail' ->> 'reason' = 'node_returned'
-              order by e.id desc limit 1",
+        let Some(row) = self.query_opt(
+            "select e.id, e.kind -> 'detail' -> 'artifact' ->> 'commit' from spawn_events e \
+              where e.agent_id = $1 and e.event_name = 'artifact.committed' \
+                and e.kind -> 'detail' ->> 'reason' = 'node_returned' order by e.id desc limit 1",
             &[&agent],
-        )?;
-        rows.first()
-            .map(|row| {
-                let commit: Option<String> = row.get(1);
-                commit.map(|commit| (row.get(0), commit)).ok_or_else(|| {
-                    StoreError::Backend(format!(
-                        "{agent}'s work returned from a node names no commit"
-                    ))
-                })
+        )?
+        else {
+            return Ok(None);
+        };
+        let commit: Option<String> = row.get(1);
+        commit
+            .map(|c| (row.get(0), c))
+            .ok_or_else(|| {
+                StoreError::Backend(format!(
+                    "{agent}'s work returned from a node names no commit"
+                ))
             })
-            .transpose()
+            .map(Some)
     }
 
-    /// The publication reservation `task` holds, or `None` (owner only,
-    /// `spawn_task_remote_return_reservation`): read before a collection
-    /// judges a job whose task may hold one.
+    /// Active remote return publication reservation for `task`, or `None`.
     pub fn remote_return_reservation(&self, task: i64) -> Result<Option<HeldReturn>, StoreError> {
-        let rows = self.query(
-            "select job_id, lease_epoch, head, state, expired
-               from spawn_task_remote_return_reservation($1)",
+        let Some(row) = self.query_opt(
+            "select job_id, lease_epoch, head, state, expired from spawn_task_remote_return_reservation($1)",
             &[&task],
-        )?;
-        let Some(row) = rows.first() else {
+        )?
+        else {
             return Ok(None);
         };
         let state: String = row.get(3);
@@ -3206,19 +2303,7 @@ impl PostgresStore {
         }))
     }
 
-    /// Record a published return (`returned`, its head on the agent's
-    /// branch already), in one short transaction (owner only, AR-5C): under
-    /// the lock every delivery and report of the task takes, only while
-    /// the writer still holds this publication's reservation and the return
-    /// is current ([`Self::remote_return_reserve`]), the return is recorded as the
-    /// agent's checkpoint ([`Self::node_return_record`]'s event), the report
-    /// (`spawn_task_reported_remote`: prose, or the sealed handoff of a
-    /// contracted task, whose summary is the report) in a savepoint of its
-    /// own, and the
-    /// reservation released whatever its state (its head is recorded), all
-    /// committed together, the job's ledger row held meanwhile so no
-    /// judging moves its epoch: a report refused
-    /// leaves the task free to move on, its work recorded on its branch.
+    /// Commit a published node return checkpoint, report, and reservation release atomically.
     pub fn remote_return_commit(
         &self,
         returned: NodeReturn<'_>,
@@ -3232,9 +2317,6 @@ impl PostgresStore {
             writer,
             ..
         } = returned;
-        // A handoff the store refuses (credential-shaped text) is the
-        // report's refusal, never the publication's: the checkpoint and the
-        // release are recorded whatever the report comes to.
         let sealed = handoff.map(crate::coord::handoff_args).transpose();
         let text = match handoff {
             Some(packet) => packet.summary.as_str().to_string(),
@@ -3250,16 +2332,16 @@ impl PostgresStore {
             returned.artifact,
         )?;
         spawn_core::redact::redact_event(&mut event.kind);
-        let kind = serde_json::to_value(&event.kind)
-            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        let kind =
+            serde_json::to_value(&event.kind).map_err(|e| StoreError::Backend(e.to_string()))?;
         let mut client = self.lock();
-        let mut tx = client.transaction().map_err(|error| backend(&error))?;
+        let mut tx = client.transaction().map_err(|e| backend(&e))?;
         let reserved: bool = tx
             .query_one(
                 "select spawn_task_remote_return_held($1, $2, $3, $4, $5)",
                 &[&task, &job_id, &lease_epoch, &head, &fence],
             )
-            .map_err(|error| backend(&error))?
+            .map_err(|e| backend(&e))?
             .get(0);
         if !reserved {
             return unheld(tx, task, job_id, lease_epoch, fence);
@@ -3278,24 +2360,23 @@ impl PostgresStore {
                 &kind,
             ],
         )
-        .map_err(|error| backend(&error))?;
+        .map_err(|e| backend(&e))?;
         let reported = match sealed {
             Err(refused) => Err(refused),
             Ok(sealed) => {
                 let (packet, digest) = sealed.unzip();
-                let mut savepoint = tx.transaction().map_err(|error| backend(&error))?;
-                let reported = savepoint.query_one(
+                let mut sp = tx.transaction().map_err(|e| backend(&e))?;
+                match sp.query_one(
                     "select spawn_task_reported_remote($1, $2, $3, $4, $5, $6)",
                     &[&task, &job_id, &text, &head, &packet, &digest],
-                );
-                match reported {
+                ) {
                     Ok(row) => {
-                        savepoint.commit().map_err(|error| backend(&error))?;
+                        sp.commit().map_err(|e| backend(&e))?;
                         Ok(row.get(0))
                     }
-                    Err(error) => {
-                        savepoint.rollback().map_err(|error| backend(&error))?;
-                        Err(backend(&error))
+                    Err(e) => {
+                        sp.rollback().map_err(|e| backend(&e))?;
+                        Err(backend(&e))
                     }
                 }
             }
@@ -3304,151 +2385,68 @@ impl PostgresStore {
             "select spawn_task_remote_return_settled($1, $2, $3, $4)",
             &[&task, &job_id, &lease_epoch, &fence],
         )
-        .map_err(|error| backend(&error))?;
-        tx.commit().map_err(|error| backend(&error))?;
+        .map_err(|e| backend(&e))?;
+        tx.commit().map_err(|e| backend(&e))?;
         Ok(Publication::Recorded(reported))
     }
 
-    /// The active agent jobs (`kind = 'agent'`, `state` `leased` or
-    /// `queued`), for Home's and Fleet's agent views: each job's authoritative
-    /// agent and session (its mission task's, else the spec's), the node it
-    /// is leased to, the engine and model its grant carries, its timing, the
-    /// mission task it serves with its text, and the resident name when its
-    /// agent is a registered resident (#748).
-    pub fn home_remote_agents(&self) -> Result<Value, StoreError> {
-        self.query_json(HOME_REMOTE_AGENTS, &[])
+    /// All v1 nodes by name (keys and token digests omitted).
+    pub fn nodes_v1(&self) -> Result<Vec<NodeV1>, StoreError> {
+        self.query_decode_backend(
+            &format!(
+                "select coalesce(jsonb_agg((to_jsonb(n) - 'pubkey' - 'enroll_token_sha256') || {NODE_V1_BEAT_FIELDS} order by n.name), '[]'::jsonb) from spawn_node_state n"
+            ),
+            &[],
+        )
     }
 
-    /// Each open task's canonical remote agent job and latest gate job, with
-    /// its lease, retry and owner facts ([`HOME_TASK_JOBS`]): `/api/missions`
-    /// carries them as the task's `remote`, where Home and the task detail
-    /// tell work in progress from a dead letter no successor replaces.
-    pub fn home_task_jobs(&self) -> Result<Value, StoreError> {
-        self.query_json(HOME_TASK_JOBS, &[])
+    /// Queued remote jobs of `kind`, oldest first.
+    pub fn remote_jobs_queued(&self, kind: RemoteJobKind) -> Result<Vec<RemoteJob>, StoreError> {
+        self.query_decode_backend(
+            "select coalesce(jsonb_agg(to_jsonb(j) order by j.enqueued_at_ms, j.job_id), '[]'::jsonb) from spawn_remote_jobs j where j.state = 'queued' and j.kind = $1",
+            &[&job_kind_str(kind)],
+        )
     }
 
-    /// One remote job, or `None`.
-    pub fn remote_job(&self, job_id: &str) -> Result<Option<RemoteJob>, StoreError> {
-        self.query_opt_json(
-            "select to_jsonb(j) from spawn_remote_jobs j where j.job_id = $1",
+    /// One v1 node by name, or `None`.
+    pub fn node_v1(&self, name: &str) -> Result<Option<NodeV1>, StoreError> {
+        self.query_opt_decode_backend(
+            &format!(
+                "select (to_jsonb(n) - 'pubkey' - 'enroll_token_sha256') || {NODE_V1_BEAT_FIELDS} from spawn_node_state n where n.name = $1"
+            ),
+            &[&name],
+        )
+    }
+
+    /// Latest durable checkpoint for `job_id`, or `None`.
+    pub fn remote_job_latest_checkpoint(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<RemoteCheckpointRow>, StoreError> {
+        self.query_scalar::<Option<Value>>(
+            "select spawn_remote_job_latest_checkpoint($1)",
             &[&job_id],
         )?
         .map(decode)
         .transpose()
     }
 
-    /// Every v1 node, by name (their keys and token digests left out):
-    /// `spawn node list` beside the P1 nodes (PR S4).
-    pub fn nodes_v1(&self) -> Result<Vec<NodeV1>, StoreError> {
-        decode(self.query_json(
-            &format!(
-                "select coalesce(jsonb_agg(
-                                  (to_jsonb(n) - 'pubkey' - 'enroll_token_sha256') || {NODE_V1_BEAT_FIELDS}
-                                  order by n.name), '[]'::jsonb)
-                   from spawn_node_state n"
-            ),
-            &[],
-        )?)
-    }
-
-    /// The jobs of `kind` still queued, oldest first: the integrator takes
-    /// back the shadows a predecessor queued and no longer waits for
-    /// (PR S4).
-    pub fn remote_jobs_queued(&self, kind: RemoteJobKind) -> Result<Vec<RemoteJob>, StoreError> {
-        let kind =
-            serde_json::to_value(kind).map_err(|error| StoreError::Backend(error.to_string()))?;
-        let kind = kind.as_str().unwrap_or_default().to_string();
-        decode(self.query_json(
-            "select coalesce(jsonb_agg(to_jsonb(j) order by j.enqueued_at_ms, j.job_id),
-                             '[]'::jsonb)
-               from spawn_remote_jobs j where j.state = 'queued' and j.kind = $1",
-            &[&kind],
-        )?)
-    }
-
-    /// One v1 node by name, or `None`.
-    pub fn node_v1(&self, name: &str) -> Result<Option<NodeV1>, StoreError> {
-        self.query_opt_json(
-            &format!(
-                "select (to_jsonb(n) - 'pubkey' - 'enroll_token_sha256') || {NODE_V1_BEAT_FIELDS}
-                   from spawn_node_state n where n.name = $1"
-            ),
-            &[&name],
-        )?
-        .map(decode)
-        .transpose()
-    }
-
-    /// Latest durable checkpoint for `job_id`, or `None` when none has committed (owner only).
-    pub fn remote_job_latest_checkpoint(
-        &self,
-        job_id: &str,
-    ) -> Result<Option<RemoteCheckpointRow>, StoreError> {
-        let value: Option<Value> = self
-            .query_one("select spawn_remote_job_latest_checkpoint($1)", &[&job_id])?
-            .get(0);
-        value.map(decode).transpose()
-    }
-
-    /// Atomically fence `old_job_id`, load its latest checkpoint, and enqueue
-    /// `new_job_id` pinned to optional `target_node_id` (owner only).
-    pub fn remote_job_recover(
-        &self,
-        old_job_id: &str,
-        new_job_id: &str,
-        target_node_id: Option<&str>,
-        recovery_spec: &Value,
-    ) -> Result<Value, StoreError> {
-        self.query_json(
-            "select spawn_remote_job_recover($1, $2, $3, $4)",
-            &[&old_job_id, &new_job_id, &target_node_id, recovery_spec],
-        )
-    }
-
-    /// The canonical recovery successor of `old_job_id`, if one was already
-    /// inserted (the partial unique index
-    /// `spawn_remote_jobs_recovered_from_unique` guarantees at most one). The
-    /// CLI checks this BEFORE planning so a lost-response retry — even one
-    /// naming a different `--target-node` — prints the canonical successor's
-    /// pin and plan instead of driving a second recovery.
-    pub fn remote_job_recovery_successor(
-        &self,
-        old_job_id: &str,
-    ) -> Result<Option<RemoteJob>, StoreError> {
-        self.query_opt_json(
-            "select to_jsonb(j) from spawn_remote_jobs j \
-              where (j.spec ->> 'recovered_from_job_id') = $1 limit 1",
-            &[&old_job_id],
-        )?
-        .map(decode)
-        .transpose()
-    }
-
-    /// Recent remote jobs of `kind`, newest first, bounded by `limit`.
+    /// Recent remote jobs of `kind`, newest first, bounded to `1..=200`.
     pub fn remote_jobs_recent(
         &self,
         kind: RemoteJobKind,
         limit: i64,
     ) -> Result<Vec<RemoteJob>, StoreError> {
-        let kind =
-            serde_json::to_value(kind).map_err(|error| StoreError::Backend(error.to_string()))?;
-        let kind = kind.as_str().unwrap_or_default().to_string();
         let clamped = limit.clamp(1, 200);
-        decode(self.query_json(
-            "select coalesce(jsonb_agg(t.j order by t.enqueued_at_ms desc, t.job_id desc), '[]'::jsonb)
-               from (
-                   select to_jsonb(j) as j, j.enqueued_at_ms, j.job_id
-                     from spawn_remote_jobs j
-                    where j.kind = $1
-                    order by j.enqueued_at_ms desc, j.job_id desc
-                    limit $2
-               ) t",
-            &[&kind, &clamped],
-        )?)
+        self.query_decode_backend(
+            "select coalesce(jsonb_agg(t.j order by t.enqueued_at_ms desc, t.job_id desc), '[]'::jsonb) \
+               from (select to_jsonb(j) as j, j.enqueued_at_ms, j.job_id from spawn_remote_jobs j \
+                      where j.kind = $1 order by j.enqueued_at_ms desc, j.job_id desc limit $2) t",
+            &[&job_kind_str(kind), &clamped],
+        )
     }
 
-    /// Most recent finished `gate`/`gate_shadow` tmpfs samples for `repo`
-    /// within the last 14 days, newest first, bounded to `1..=50`.
+    /// Recent finished `gate`/`gate_shadow` tmpfs samples for `repo` (14d window, `1..=50`).
     pub fn recent_gate_tmpfs_samples(
         &self,
         repo: &str,
@@ -3456,40 +2454,22 @@ impl PostgresStore {
     ) -> Result<Vec<GateTmpfsSample>, StoreError> {
         const WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
         let clamped = limit.clamp(1, 50);
-        let rows = self.query(
-            "select case when jsonb_typeof(result -> 'tmpfs_peak_mb') = 'number'
-                              and (result ->> 'tmpfs_peak_mb') ~ '^[1-9][0-9]{0,17}$'
-                         then (result ->> 'tmpfs_peak_mb')::bigint
-                         else null end as peak_mb,
-                    coalesce(
-                        case when jsonb_typeof(cost -> 'tmpfs_mb') = 'number'
-                                  and (cost ->> 'tmpfs_mb') ~ '^[1-9][0-9]{0,17}$'
-                             then (cost ->> 'tmpfs_mb')::bigint end,
-                        case when jsonb_typeof(cost -> 'scratch_mb') = 'number'
-                                  and (cost ->> 'scratch_mb') ~ '^[1-9][0-9]{0,17}$'
-                             then (cost ->> 'scratch_mb')::bigint end,
-                        0::bigint
-                    ) as requested_mb,
-                    coalesce(result ->> 'wrapper_error' = 'tmpfs_budget_exceeded', false) as overflowed
-               from spawn_remote_jobs
-              where kind in ('gate', 'gate_shadow')
-                and state in ('completed', 'fallback_local', 'dead_letter', 'cancelled')
-                and spec -> 'inputs' ->> 'repo' = $1
-                and finished_at_ms is not null
-                and finished_at_ms >= spawn_now_ms() - $2
-                and result is not null
-              order by finished_at_ms desc, job_id desc
-              limit $3",
+        self.query_map(
+            "select case when jsonb_typeof(result -> 'tmpfs_peak_mb') = 'number' and (result ->> 'tmpfs_peak_mb') ~ '^[1-9][0-9]{0,17}$' then (result ->> 'tmpfs_peak_mb')::bigint end, \
+                    coalesce(case when jsonb_typeof(cost -> 'tmpfs_mb') = 'number' and (cost ->> 'tmpfs_mb') ~ '^[1-9][0-9]{0,17}$' then (cost ->> 'tmpfs_mb')::bigint end, \
+                             case when jsonb_typeof(cost -> 'scratch_mb') = 'number' and (cost ->> 'scratch_mb') ~ '^[1-9][0-9]{0,17}$' then (cost ->> 'scratch_mb')::bigint end, 0::bigint), \
+                    coalesce(result ->> 'wrapper_error' = 'tmpfs_budget_exceeded', false) \
+               from spawn_remote_jobs \
+              where kind in ('gate', 'gate_shadow') and state in ('completed', 'fallback_local', 'dead_letter', 'cancelled') \
+                and spec -> 'inputs' ->> 'repo' = $1 and finished_at_ms is not null and finished_at_ms >= spawn_now_ms() - $2 and result is not null \
+              order by finished_at_ms desc, job_id desc limit $3",
             &[&repo, &WINDOW_MS, &clamped],
-        )?;
-        Ok(rows
-            .into_iter()
-            .map(|row| GateTmpfsSample {
+            |row| GateTmpfsSample {
                 peak_mb: row.get(0),
                 requested_mb: row.get(1),
                 overflowed: row.get(2),
-            })
-            .collect())
+            },
+        )
     }
 }
 
@@ -3502,69 +2482,35 @@ mod tests {
         RemoteJobProgress, RemoteJobState,
     };
 
+    fn patch(mut base: Value, fields: &[(&str, Value)]) -> Value {
+        for (k, v) in fields {
+            base[*k] = v.clone();
+        }
+        base
+    }
+
     fn base_node_json() -> Value {
         json!({
-            "name": "n252",
-            "node_id": "a".repeat(64),
-            "cell_id": "c0",
-            "status": "active",
-            "drained": false,
-            "degraded": false,
-            "lost_recorded": false,
-            "host_fault_strikes": 0,
-            "boot_id": "0".repeat(32),
-            "beat_seq": 1,
-            "last_beat_ms": 1_000_000,
-            "spec_sha256": "b".repeat(64),
-            "spec": null,
-            "warm_bases": [],
-            "power": null,
-            "build_sha": null,
-            "node_version": null,
-            "load1_milli": null,
-            "mem_available_mb": null,
-            "mem_total_bytes": null,
-            "mem_avail_bytes": null,
-            "tmpfs_free_mb": null,
-            "tmpfs_total_mb": null,
-            "capacities": null,
-            "seq_hi": 1
+            "name": "n252", "node_id": "a".repeat(64), "cell_id": "c0", "status": "active",
+            "drained": false, "degraded": false, "lost_recorded": false, "host_fault_strikes": 0,
+            "boot_id": "0".repeat(32), "beat_seq": 1, "last_beat_ms": 1_000_000,
+            "spec_sha256": "b".repeat(64), "spec": null, "warm_bases": [], "power": null,
+            "build_sha": null, "node_version": null, "load1_milli": null,
+            "mem_available_mb": null, "mem_total_bytes": null, "mem_avail_bytes": null,
+            "tmpfs_free_mb": null, "tmpfs_total_mb": null, "capacities": null, "seq_hi": 1
         })
     }
 
     fn base_job_json() -> Value {
         json!({
-            "job_id": "gate-00000001",
-            "cell_id": "c0",
-            "kind": "gate",
-            "state": "queued",
-            "priority": 0,
-            "judging_id": null,
-            "mission_id": 1,
-            "task_id": 2,
-            "spec": {},
-            "requires": {},
-            "cost": {},
-            "base_commit": null,
-            "excluded_nodes": [],
-            "fault_nodes": [],
-            "node_id": null,
-            "boot_id": null,
-            "lease_epoch": 0,
-            "lease_expires_ms": null,
-            "grace_until_ms": null,
-            "grant_seq": null,
-            "attempts": 0,
-            "max_attempts": 2,
-            "enqueued_at_ms": 1_000,
-            "queue_deadline_ms": 31_000,
-            "leased_at_ms": null,
-            "finished_at_ms": null,
-            "exit_code": null,
-            "result": null,
-            "result_sha256": null,
-            "log_sha256": null,
-            "log_bytes": null
+            "job_id": "gate-00000001", "cell_id": "c0", "kind": "gate", "state": "queued",
+            "priority": 0, "judging_id": null, "mission_id": 1, "task_id": 2,
+            "spec": {}, "requires": {}, "cost": {}, "base_commit": null,
+            "excluded_nodes": [], "fault_nodes": [], "node_id": null, "boot_id": null,
+            "lease_epoch": 0, "lease_expires_ms": null, "grace_until_ms": null, "grant_seq": null,
+            "attempts": 0, "max_attempts": 2, "enqueued_at_ms": 1_000, "queue_deadline_ms": 31_000,
+            "leased_at_ms": null, "finished_at_ms": null, "exit_code": null, "result": null,
+            "result_sha256": null, "log_sha256": null, "log_bytes": null
         })
     }
 
@@ -3579,179 +2525,181 @@ mod tests {
             assert_eq!(serde_json::from_str::<NodeStatus>(wire).unwrap(), status);
             assert_eq!(format!("\"{}\"", status.as_str()), wire);
         }
-
         let active: NodeV1 = serde_json::from_value(base_node_json()).unwrap();
-        assert_eq!(active.status, NodeStatus::Active);
-        assert_eq!(active.load1_milli, None);
-        assert_eq!(active.mem_available_mb, None);
         assert_eq!(
-            (active.mem_total_bytes, active.mem_avail_bytes),
-            (None, None)
+            (
+                active.status,
+                active.load1_milli,
+                active.mem_available_mb,
+                active.mem_total_bytes,
+                active.mem_avail_bytes
+            ),
+            (NodeStatus::Active, None, None, None, None)
         );
-
-        let mut with_telemetry = base_node_json();
-        with_telemetry["load1_milli"] = json!(2450);
-        with_telemetry["mem_available_mb"] = json!(18_432);
-        with_telemetry["mem_total_bytes"] = json!(34_359_738_368_u64);
-        with_telemetry["mem_avail_bytes"] = json!(19_327_352_832_u64);
-        with_telemetry["tmpfs_free_mb"] = json!(4096);
-        with_telemetry["tmpfs_total_mb"] = json!(8192);
-        with_telemetry["capacities"] = json!({"gate_sandbox": {"free": 3, "total": 4}});
-        let parsed: NodeV1 = serde_json::from_value(with_telemetry).unwrap();
-        assert_eq!(parsed.load1_milli, Some(2450));
-        assert_eq!(parsed.mem_available_mb, Some(18_432));
-        assert_eq!(parsed.mem_total_bytes, Some(34_359_738_368));
-        assert_eq!(parsed.mem_avail_bytes, Some(19_327_352_832));
-        assert_eq!(parsed.tmpfs_free_mb, Some(4096));
-        assert_eq!(parsed.tmpfs_total_mb, Some(8192));
+        let parsed: NodeV1 = serde_json::from_value(patch(
+            base_node_json(),
+            &[
+                ("load1_milli", json!(2450)),
+                ("mem_available_mb", json!(18_432)),
+                ("mem_total_bytes", json!(34_359_738_368_u64)),
+                ("mem_avail_bytes", json!(19_327_352_832_u64)),
+                ("tmpfs_free_mb", json!(4096)),
+                ("tmpfs_total_mb", json!(8192)),
+                (
+                    "capacities",
+                    json!({"gate_sandbox": {"free": 3, "total": 4}}),
+                ),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(
+            (
+                parsed.load1_milli,
+                parsed.mem_available_mb,
+                parsed.mem_total_bytes,
+                parsed.mem_avail_bytes,
+                parsed.tmpfs_free_mb,
+                parsed.tmpfs_total_mb
+            ),
+            (
+                Some(2450),
+                Some(18_432),
+                Some(34_359_738_368),
+                Some(19_327_352_832),
+                Some(4096),
+                Some(8192)
+            )
+        );
         assert_eq!(
             parsed.capacities,
             Some(json!({"gate_sandbox": {"free": 3, "total": 4}}))
         );
-        // Readiness and disk fields default when a row predates them.
-        assert!(parsed.unready_reasons.is_empty());
-        assert_eq!(parsed.beat_state, None);
-        assert!(!parsed.spec_matched);
-        assert!(!parsed.root_disk_misuse);
-        assert_eq!(
-            (parsed.scratch_free_mb, parsed.scratch_total_mb),
-            (None, None)
+        assert!(
+            parsed.unready_reasons.is_empty()
+                && parsed.beat_state.is_none()
+                && !parsed.spec_matched
+                && !parsed.root_disk_misuse
         );
-        assert_eq!(parsed.ephemeral_ram_budget_bytes, None);
+        assert_eq!(
+            (
+                parsed.scratch_free_mb,
+                parsed.scratch_total_mb,
+                parsed.ephemeral_ram_budget_bytes
+            ),
+            (None, None, None)
+        );
         assert!(parsed.disks.is_empty());
         assert_node_v1_readiness_and_disks();
 
-        let mut pending_json = base_node_json();
-        pending_json["status"] = json!("pending");
-        pending_json["node_id"] = Value::Null;
-        assert_eq!(
-            serde_json::from_value::<NodeV1>(pending_json)
-                .unwrap()
-                .status,
-            NodeStatus::Pending
-        );
-
-        let mut revoked_unenrolled = base_node_json();
-        revoked_unenrolled["status"] = json!("revoked");
-        revoked_unenrolled["node_id"] = Value::Null;
-        assert_eq!(
-            serde_json::from_value::<NodeV1>(revoked_unenrolled)
-                .unwrap()
-                .status,
-            NodeStatus::Revoked
-        );
-
+        for (st, expected) in [
+            ("pending", NodeStatus::Pending),
+            ("revoked", NodeStatus::Revoked),
+        ] {
+            let v = patch(
+                base_node_json(),
+                &[("status", json!(st)), ("node_id", Value::Null)],
+            );
+            assert_eq!(
+                serde_json::from_value::<NodeV1>(v).unwrap().status,
+                expected
+            );
+        }
         for (field, val) in [
             ("status", json!("lost")),
             ("node_id", Value::Null),
             ("host_fault_strikes", json!(-1)),
+            ("status", json!("pending")),
         ] {
-            let mut bad = base_node_json();
-            bad[field] = val;
-            assert!(serde_json::from_value::<NodeV1>(bad).is_err(), "{field}");
+            let v = patch(base_node_json(), &[(field, val)]);
+            assert!(serde_json::from_value::<NodeV1>(v).is_err(), "{field}");
         }
-
-        let mut pending_with_id = base_node_json();
-        pending_with_id["status"] = json!("pending");
-        assert!(serde_json::from_value::<NodeV1>(pending_with_id).is_err());
     }
 
     fn assert_node_v1_readiness_and_disks() {
-        let mut with_readiness = base_node_json();
-        with_readiness["beat_state"] = json!("draining");
-        with_readiness["spec_matched"] = json!(true);
-        with_readiness["unready_reasons"] = json!(["disk_low_root", "mem_low"]);
-        with_readiness["root_disk_misuse"] = json!(true);
-        with_readiness["scratch_free_mb"] = json!(7);
-        with_readiness["scratch_total_mb"] = json!(9);
-        with_readiness["ephemeral_ram_budget_bytes"] = json!(1_600_000_000_000_u64);
-        with_readiness["disks"] = json!([
-            {
-                "mount_point": "/",
-                "fs_type": "ext4",
-                "role": "root",
-                "total_bytes": 100_000,
-                "avail_bytes": 45_000,
-                "used_pct": 55
-            },
-            {
-                "mount_point": "/data01",
-                "fs_type": "xfs",
-                "role": "data",
-                "read_only": false,
-                "total_bytes": 3_500_000,
-                "avail_bytes": 3_000_000,
-                "used_pct": 15
-            }
-        ]);
-        let parsed: NodeV1 = serde_json::from_value(with_readiness).unwrap();
+        let parsed: NodeV1 = serde_json::from_value(patch(
+            base_node_json(),
+            &[
+                ("beat_state", json!("draining")),
+                ("spec_matched", json!(true)),
+                ("unready_reasons", json!(["disk_low_root", "mem_low"])),
+                ("root_disk_misuse", json!(true)),
+                ("scratch_free_mb", json!(7)),
+                ("scratch_total_mb", json!(9)),
+                ("ephemeral_ram_budget_bytes", json!(1_600_000_000_000_u64)),
+                (
+                    "disks",
+                    json!([
+                        {"mount_point": "/", "fs_type": "ext4", "role": "root", "total_bytes": 100_000, "avail_bytes": 45_000, "used_pct": 55},
+                        {"mount_point": "/data01", "fs_type": "xfs", "role": "data", "read_only": false, "total_bytes": 3_500_000, "avail_bytes": 3_000_000, "used_pct": 15}
+                    ]),
+                ),
+            ],
+        ))
+        .unwrap();
         assert_eq!(parsed.unready_reasons, ["disk_low_root", "mem_low"]);
         assert_eq!(parsed.beat_state.as_deref(), Some("draining"));
-        assert!(parsed.spec_matched);
-        assert!(parsed.root_disk_misuse);
+        assert!(parsed.spec_matched && parsed.root_disk_misuse);
         assert_eq!(
-            (parsed.scratch_free_mb, parsed.scratch_total_mb),
-            (Some(7), Some(9))
-        );
-        assert_eq!(
-            parsed.ephemeral_ram_budget_bytes,
-            Some(1_600_000_000_000_u64)
+            (
+                parsed.scratch_free_mb,
+                parsed.scratch_total_mb,
+                parsed.ephemeral_ram_budget_bytes
+            ),
+            (Some(7), Some(9), Some(1_600_000_000_000))
         );
         assert_eq!(parsed.disks.len(), 2);
-        assert_eq!(parsed.disks[0].role, NodeDiskRole::Root);
-        assert_eq!(parsed.disks[1].role, NodeDiskRole::Data);
-        assert_eq!(parsed.disks[1].mount_point, "/data01");
+        assert_eq!(
+            (
+                parsed.disks[0].role,
+                parsed.disks[1].role,
+                parsed.disks[1].mount_point.as_str()
+            ),
+            (NodeDiskRole::Root, NodeDiskRole::Data, "/data01")
+        );
     }
 
     #[test]
     fn fault_outcome_decodes_closed_variants_and_rejects_contradictions() {
-        assert_eq!(
-            serde_json::from_value::<FaultOutcome>(json!({"ok": false})).unwrap(),
-            FaultOutcome::NotApplied
-        );
-        assert_eq!(
-            serde_json::from_value::<FaultOutcome>(json!({
-                "ok": true, "next": "queued", "poison": false, "strikes": 1, "degraded": false
-            }))
-            .unwrap(),
-            FaultOutcome::Applied {
-                next: FaultNext::Queued,
-                poison: false,
-                strike: FaultStrike::new(1),
-            }
-        );
-        assert_eq!(
-            serde_json::from_value::<FaultOutcome>(json!({
-                "ok": true, "next": "fallback_local", "poison": false, "strikes": 3, "degraded": true
-            }))
-            .unwrap(),
-            FaultOutcome::Applied {
-                next: FaultNext::FallbackLocal,
-                poison: false,
-                strike: FaultStrike::new(3),            }
-        );
-        assert_eq!(
-            serde_json::from_value::<FaultOutcome>(json!({
-                "ok": true, "next": "fallback_local", "poison": true, "strikes": null, "degraded": false
-            }))
-            .unwrap(),
-            FaultOutcome::Applied {
-                next: FaultNext::FallbackLocal,
-                poison: true,
-                strike: None,            }
-        );
-        assert_eq!(
-            serde_json::from_value::<FaultOutcome>(json!({
-                "ok": true, "next": "keep", "poison": false, "strikes": null, "degraded": false
-            }))
-            .unwrap(),
-            FaultOutcome::Applied {
-                next: FaultNext::Keep,
-                poison: false,
-                strike: None,
-            }
-        );
-
+        for (input, expected) in [
+            (json!({"ok": false}), FaultOutcome::NotApplied),
+            (
+                json!({"ok": true, "next": "queued", "poison": false, "strikes": 1, "degraded": false}),
+                FaultOutcome::Applied {
+                    next: FaultNext::Queued,
+                    poison: false,
+                    strike: FaultStrike::new(1),
+                },
+            ),
+            (
+                json!({"ok": true, "next": "fallback_local", "poison": false, "strikes": 3, "degraded": true}),
+                FaultOutcome::Applied {
+                    next: FaultNext::FallbackLocal,
+                    poison: false,
+                    strike: FaultStrike::new(3),
+                },
+            ),
+            (
+                json!({"ok": true, "next": "fallback_local", "poison": true, "strikes": null, "degraded": false}),
+                FaultOutcome::Applied {
+                    next: FaultNext::FallbackLocal,
+                    poison: true,
+                    strike: None,
+                },
+            ),
+            (
+                json!({"ok": true, "next": "keep", "poison": false, "strikes": null, "degraded": false}),
+                FaultOutcome::Applied {
+                    next: FaultNext::Keep,
+                    poison: false,
+                    strike: None,
+                },
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<FaultOutcome>(input).unwrap(),
+                expected
+            );
+        }
         for invalid in [
             json!({"ok": false, "next": "queued"}),
             json!({"ok": false, "poison": false}),
@@ -3785,125 +2733,174 @@ mod tests {
             }
         ));
 
-        let mut leased = base_job_json();
-        leased["state"] = json!("leased");
-        leased["node_id"] = json!("n1");
-        leased["leased_at_ms"] = json!(2_000);
-        leased["lease_expires_ms"] = json!(92_000);
-        leased["lease_epoch"] = json!(1);
-        leased["attempts"] = json!(1);
-        let decoded: RemoteJob = serde_json::from_value(leased.clone()).unwrap();
-        assert_eq!(decoded.node_id(), Some("n1"));
-
-        leased["state"] = json!("result_pending");
-        leased["grace_until_ms"] = json!(272_000);
+        let leased = patch(
+            base_job_json(),
+            &[
+                ("state", json!("leased")),
+                ("node_id", json!("n1")),
+                ("leased_at_ms", json!(2_000)),
+                ("lease_expires_ms", json!(92_000)),
+                ("lease_epoch", json!(1)),
+                ("attempts", json!(1)),
+            ],
+        );
         assert_eq!(
-            serde_json::from_value::<RemoteJob>(leased).unwrap().state(),
+            serde_json::from_value::<RemoteJob>(leased.clone())
+                .unwrap()
+                .node_id(),
+            Some("n1")
+        );
+        assert_eq!(
+            serde_json::from_value::<RemoteJob>(patch(
+                leased,
+                &[
+                    ("state", json!("result_pending")),
+                    ("grace_until_ms", json!(272_000))
+                ]
+            ))
+            .unwrap()
+            .state(),
             RemoteJobState::ResultPending
         );
 
-        let mut completed = base_job_json();
-        completed["state"] = json!("completed");
-        completed["node_id"] = json!("n1");
-        completed["finished_at_ms"] = json!(5_000);
-        completed["result"] = json!({"exit_code": null});
-        completed["result_sha256"] = json!("c".repeat(64));
-        completed["log_sha256"] = json!("d".repeat(64));
-        completed["log_bytes"] = json!(0);
-        let done: RemoteJob = serde_json::from_value(completed.clone()).unwrap();
-        assert_eq!(done.completion().unwrap().exit_code, None);
-
-        // Fault re-queued with residual prior completion columns stays valid when excluded_nodes is set.
-        let mut requeued = completed.clone();
-        requeued["state"] = json!("queued");
-        requeued["node_id"] = Value::Null;
-        requeued["excluded_nodes"] = json!(["n1"]);
+        let completed = patch(
+            base_job_json(),
+            &[
+                ("state", json!("completed")),
+                ("node_id", json!("n1")),
+                ("finished_at_ms", json!(5_000)),
+                ("result", json!({"exit_code": null})),
+                ("result_sha256", json!("c".repeat(64))),
+                ("log_sha256", json!("d".repeat(64))),
+                ("log_bytes", json!(0)),
+            ],
+        );
         assert_eq!(
-            serde_json::from_value::<RemoteJob>(requeued)
+            serde_json::from_value::<RemoteJob>(completed.clone())
                 .unwrap()
-                .state(),
-            RemoteJobState::Queued
-        );
-
-        let mut local = base_job_json();
-        local["state"] = json!("fallback_local");
-        local["finished_at_ms"] = json!(6_000);
-        assert_eq!(
-            serde_json::from_value::<RemoteJob>(local).unwrap().state(),
-            RemoteJobState::FallbackLocal
-        );
-
-        let mut dead = completed;
-        dead["state"] = json!("dead_letter");
-        dead["excluded_nodes"] = json!(["n1"]);
-        assert_eq!(
-            serde_json::from_value::<RemoteJob>(dead).unwrap().state(),
-            RemoteJobState::DeadLetter
-        );
-
-        let mut cancelled = base_job_json();
-        cancelled["state"] = json!("cancelled");
-        assert_eq!(
-            serde_json::from_value::<RemoteJob>(cancelled)
+                .completion()
                 .unwrap()
-                .state(),
-            RemoteJobState::Cancelled
+                .exit_code,
+            None
         );
+        for (row, expected) in [
+            (
+                patch(
+                    completed.clone(),
+                    &[
+                        ("state", json!("queued")),
+                        ("node_id", Value::Null),
+                        ("excluded_nodes", json!(["n1"])),
+                    ],
+                ),
+                RemoteJobState::Queued,
+            ),
+            (
+                patch(
+                    base_job_json(),
+                    &[
+                        ("state", json!("fallback_local")),
+                        ("finished_at_ms", json!(6_000)),
+                    ],
+                ),
+                RemoteJobState::FallbackLocal,
+            ),
+            (
+                patch(
+                    completed,
+                    &[
+                        ("state", json!("dead_letter")),
+                        ("excluded_nodes", json!(["n1"])),
+                    ],
+                ),
+                RemoteJobState::DeadLetter,
+            ),
+            (
+                patch(base_job_json(), &[("state", json!("cancelled"))]),
+                RemoteJobState::Cancelled,
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<RemoteJob>(row).unwrap().state(),
+                expected
+            );
+        }
     }
 
     #[test]
     fn remote_job_rejects_illegal_cross_field_rows() {
-        let mut q_node = base_job_json();
-        q_node["node_id"] = json!("n1");
-        let mut q_exp = base_job_json();
-        q_exp["lease_expires_ms"] = json!(10);
-        let mut q_res = base_job_json();
-        q_res["result"] = json!({});
-
-        let mut l_no_node = base_job_json();
-        l_no_node["state"] = json!("leased");
-        l_no_node["leased_at_ms"] = json!(2_000);
-        l_no_node["lease_expires_ms"] = json!(92_000);
-
-        let mut l_grace = l_no_node.clone();
-        l_grace["node_id"] = json!("n1");
-        l_grace["grace_until_ms"] = json!(100_000);
-
-        let mut rp_no_grace = l_no_node.clone();
-        rp_no_grace["state"] = json!("result_pending");
-        rp_no_grace["node_id"] = json!("n1");
-
-        let mut c_no_sha = base_job_json();
-        c_no_sha["state"] = json!("completed");
-        c_no_sha["node_id"] = json!("n1");
-        c_no_sha["finished_at_ms"] = json!(5_000);
-        c_no_sha["result"] = json!({});
-        c_no_sha["log_sha256"] = json!("d".repeat(64));
-        c_no_sha["log_bytes"] = json!(0);
-
-        let mut c_timer = c_no_sha.clone();
-        c_timer["result_sha256"] = json!("c".repeat(64));
-        c_timer["lease_expires_ms"] = json!(9_000);
-
-        let mut fb_node_unexcluded = base_job_json();
-        fb_node_unexcluded["state"] = json!("fallback_local");
-        fb_node_unexcluded["node_id"] = json!("n1");
-
-        let mut cancelled_node = base_job_json();
-        cancelled_node["state"] = json!("cancelled");
-        cancelled_node["node_id"] = json!("n1");
-
+        let l_base = patch(
+            base_job_json(),
+            &[
+                ("state", json!("leased")),
+                ("leased_at_ms", json!(2_000)),
+                ("lease_expires_ms", json!(92_000)),
+            ],
+        );
+        let c_base = patch(
+            base_job_json(),
+            &[
+                ("state", json!("completed")),
+                ("node_id", json!("n1")),
+                ("finished_at_ms", json!(5_000)),
+                ("result", json!({})),
+                ("log_sha256", json!("d".repeat(64))),
+                ("log_bytes", json!(0)),
+            ],
+        );
         for (label, row) in [
-            ("queued with node_id", q_node),
-            ("queued with lease_expires_ms", q_exp),
-            ("queued unexcluded with result", q_res),
-            ("leased without node_id", l_no_node),
-            ("leased with grace_until_ms", l_grace),
-            ("result_pending without grace_until_ms", rp_no_grace),
-            ("completed missing result_sha256", c_no_sha),
-            ("completed with lease_expires_ms", c_timer),
-            ("fallback_local with unexcluded node", fb_node_unexcluded),
-            ("cancelled with node_id", cancelled_node),
+            (
+                "queued with node_id",
+                patch(base_job_json(), &[("node_id", json!("n1"))]),
+            ),
+            (
+                "queued with lease_expires_ms",
+                patch(base_job_json(), &[("lease_expires_ms", json!(10))]),
+            ),
+            (
+                "queued unexcluded with result",
+                patch(base_job_json(), &[("result", json!({}))]),
+            ),
+            ("leased without node_id", l_base.clone()),
+            (
+                "leased with grace_until_ms",
+                patch(
+                    l_base.clone(),
+                    &[("node_id", json!("n1")), ("grace_until_ms", json!(100_000))],
+                ),
+            ),
+            (
+                "result_pending without grace_until_ms",
+                patch(
+                    l_base,
+                    &[("state", json!("result_pending")), ("node_id", json!("n1"))],
+                ),
+            ),
+            ("completed missing result_sha256", c_base.clone()),
+            (
+                "completed with lease_expires_ms",
+                patch(
+                    c_base,
+                    &[
+                        ("result_sha256", json!("c".repeat(64))),
+                        ("lease_expires_ms", json!(9_000)),
+                    ],
+                ),
+            ),
+            (
+                "fallback_local with unexcluded node",
+                patch(
+                    base_job_json(),
+                    &[("state", json!("fallback_local")), ("node_id", json!("n1"))],
+                ),
+            ),
+            (
+                "cancelled with node_id",
+                patch(
+                    base_job_json(),
+                    &[("state", json!("cancelled")), ("node_id", json!("n1"))],
+                ),
+            ),
         ] {
             assert!(serde_json::from_value::<RemoteJob>(row).is_err(), "{label}");
         }

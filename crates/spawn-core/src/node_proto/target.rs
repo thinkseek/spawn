@@ -12,8 +12,6 @@ pub const MAX_PATH_TAIL: usize = 220;
 pub const MAX_QUERY: usize = 200;
 
 /// Checks a request target (path and query, exactly as sent) against
-/// rule 3: `^/node/v1/[A-Za-z0-9._:/-]{1,220}(\?[A-Za-z0-9._=&-]{1,200})?$`,
-/// no `%`, no `//`, no `.` or `..` segment.
 pub fn check_target(target: &str) -> Result<(), Error> {
     let tail = target.strip_prefix(PATH_PREFIX).ok_or(Error::Target)?;
     let (path, query) = match tail.split_once('?') {
@@ -30,7 +28,6 @@ pub fn check_target(target: &str) -> Result<(), Error> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'=' | b'&' | b'-'))
     });
-    // The prefix ends in `/`, so a tail starting with `/` makes a `//`.
     let segments_ok = !path.starts_with('/')
         && !path.contains("//")
         && path
@@ -44,7 +41,6 @@ pub fn check_target(target: &str) -> Result<(), Error> {
 }
 
 /// A raw target with the gateway's `--public-prefix` removed; `None` when
-/// the target does not start with it.
 pub fn strip_public_prefix<'a>(target: &'a str, prefix: &str) -> Option<&'a str> {
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() {
@@ -56,7 +52,6 @@ pub fn strip_public_prefix<'a>(target: &'a str, prefix: &str) -> Option<&'a str>
 }
 
 /// A job id as a path segment: 1 to 128 of `A-Z a-z 0-9 . _ -`, not `.` or
-/// `..`.
 pub fn is_job_id(text: &str) -> bool {
     (1..=128).contains(&text.len())
         && text != "."

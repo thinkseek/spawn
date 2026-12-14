@@ -1,7 +1,6 @@
 #![cfg(test)]
 
 //! The replay cache blob: what it reads back, what it refuses, and the
-//! counts of a stream read in two parts.
 
 use serde_json::json;
 
@@ -26,8 +25,6 @@ fn a_blob_reads_back_and_any_change_is_refused() {
     }
     assert!(unwrap(b"").is_err());
     assert!(unwrap(b"spawn-replay-v1 sha256:00\n{}").is_err());
-    // A v1 blob names no cursor record: refused, the stream replayed
-    // whole.
     let body = b"{}\nspawn-replay-v1 sha256:00\n{}";
     let mut v1 = format!(
         "spawn-replay-cache-v1 9 {}\n",

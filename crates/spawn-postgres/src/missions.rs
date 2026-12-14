@@ -1,9 +1,4 @@
 //! Missions, tasks and residents (docs/fleet-architecture.md §3.2), and
-//! the integrator's lock (§10.3).
-//!
-//! Every decision goes through the checked SQL functions, so the supervisor's
-//! restricted login and the owner's CLI share one set of rules. The
-//! dispatcher's delivery bookkeeping (delivered, reported) runs as the owner.
 
 use std::collections::BTreeMap;
 
@@ -26,25 +21,13 @@ pub struct ReviewAttribution<'a> {
     pub attestation_signature: Option<&'a str>,
 }
 
-/// The typed `session_control` stream, `(session_seq, recorded_at_ms,
-/// record)` in stream order, and what reading it found (`total_rows`,
-/// `parsed_rows`, `warnings`, `unknown_variants`, `parse_errors`,
-/// `by_kind`).
+/// The typed session_control stream, (session_seq, recorded_at_ms,
 pub type ControlRecordStream = (Vec<(i64, i64, ControlRecord)>, Value);
 
-/// Free text a SQL function writes into a control record from its
-/// parameters (objective 171: a mission's text, a brief, a report, a note,
-/// a reason, a charter, a summary), masked before SQL sees it: 170's mask
-/// ([`crate::control_mask`]) covers only the records the Rust side builds
-/// whole. The SQL compares what it is given, so its own comparisons (the
-/// brief's md5 index, the interventions join) see the masked text on both
-/// sides.
 pub(crate) fn masked(text: &str) -> String {
     spawn_core::redact::redact(text)
 }
 
-/// `value` with every string in it masked ([`masked`]): a re-issue's
-/// attempts and an unfinished report's markers.
 pub(crate) fn masked_strings(value: &Value) -> Value {
     match value {
         Value::String(text) => Value::String(masked(text)),
@@ -58,11 +41,6 @@ pub(crate) fn masked_strings(value: &Value) -> Value {
     }
 }
 
-/// `text` masked, kept within the store's `limit` (in characters when
-/// `chars`, else in bytes) when it was within it: masking can lengthen a
-/// short secret ("PWD=x" becomes "PWD=[redacted]"), and the store must not
-/// refuse what it took before. The cut falls on a char boundary. Text
-/// already over its limit is not cut, so the store refuses it as before.
 pub(crate) fn masked_within(text: &str, limit: usize, chars: bool) -> String {
     let size = |text: &str| {
         if chars {
@@ -90,24 +68,10 @@ pub(crate) fn masked_within(text: &str, limit: usize, chars: bool) -> String {
     out
 }
 
-/// The store's limit on a hold's and a pause's reason, in characters.
 const REASON_CHARS: usize = 500;
-/// The store's limit on a push request's reason, in characters.
 const PUSH_REASON_CHARS: usize = 2000;
-/// The store's limit on a restart's and a reassign's reason, in bytes.
 const RESTART_REASON_BYTES: usize = 2000;
 
-/// One task the dispatcher has to look at, with what it needs to deliver it.
-/// A closed ephemeral task stays for a day, and for as long as its worker
-/// still runs: its worker is stopped, and it is managed until then. A
-/// re-issue names the task it re-issues (`reissue_of`) and that task's
-/// spent attempts, as its `task.cancelled` record keeps them
-/// (`reissued_attempts`), for the escalation if the re-issue is spent too.
-/// A task on a graded preset names it with its `engine_label` and
-/// `model_label` (`preset_engine`, `preset_model_label`); a contracted task
-/// its latest contract (`contract`, a [`crate::HeldContract`]); a task
-/// delivered to a node its agent job (`remote_job`), and a task reassigned
-/// from one that job (`reassign_from_job`).
 macro_rules! delivery_tasks_body {
     () => {
         r"
@@ -116,8 +80,6 @@ from (
   select k.id, k.mission_id, k.kind, k.agent_id, k.session_id, k.brief, k.state,
          k.revisions, k.review_note, k.delivered_at_ms, k.model, k.reissue_of,
          k.reassign_of, k.pinned,
-         -- The graded preset or direct engine/model override the task runs on:
-         -- delivery starts the worker on them (design 7.1).
          k.preset_id, coalesce(k.engine, gp.engine_label) as preset_engine,
          coalesce(k.model_label, gp.model_label) as preset_model_label,
          (select o.session_id from mission_tasks o where o.id = k.reassign_of)
@@ -126,8 +88,6 @@ from (
            as reassigned_as,
          (select n.session_id from mission_tasks n where n.reassign_of = k.id order by n.id limit 1)
            as reassigned_to_session,
-         -- A delivered task's latest restart (`task.restarted`): the
-         -- dispatcher stops the execution it names and resumes the session.
          case when k.state = 'delivered' then
            (select jsonb_build_object(
                      'n', (e.kind -> 'detail' -> 'record' ->> 'n')::bigint,
@@ -140,18 +100,8 @@ from (
                and e.kind -> 'detail' -> 'record' ->> 'task' = k.id::text
              order by e.session_seq desc limit 1)
          end as restart,
-         -- A task's agent job when its latest `task.delivered` went to a
-         -- node (AR-5C; `spawn_task_remote_job`, which the reader may
-         -- execute), whatever its state since: its session here does none
-         -- of its work, so no report is collected, and nothing is stopped
-         -- or retired here for it. A recovered delivery's job is its
-         -- successor, the one the node runs now.
          case when k.delivered_at_ms is not null then spawn_task_remote_job(k.id) end
              as remote_job,
-         -- A reassigned task's predecessor's agent job, when that task's
-         -- latest delivery went to a node (AR-5C, as `remote_job`): no
-         -- session here ran it, so nothing here is waited for before the
-         -- replacement goes.
          case when k.reassign_of is not null then spawn_task_remote_job(k.reassign_of) end
              as reassign_from_job,
          case when k.reissue_of is not null then
@@ -161,9 +111,6 @@ from (
                and e.kind -> 'detail' -> 'record' ->> 'id' = k.reissue_of::text
              order by e.session_seq desc limit 1)
          end as reissued_attempts,
-         -- The task's latest contract (`coord_contracts`) and the bundle its
-         -- session held before it: a contracted task is given a stub prompt
-         -- naming it, and its handoff is sealed against it.
          (select jsonb_build_object(
                    'revision', c.revision, 'digest', c.digest, 'contract', c.contract,
                    'prior_bundle',
@@ -178,11 +125,6 @@ from (
          m.gate is not null as gated,
          m.state as mission_state,
          m.halted is not null as mission_halted,
-         -- Where its work runs: its own `placement` (`spawn task assign
-         -- --placement`), else its mission's (`objectives.placement`, Phase
-         -- 3): `remote` means nothing on this host delivers it, restarts it,
-         -- resumes it, reports it or retires a worker for it, from its first
-         -- delivery to its report.
          coalesce(k.placement, m.objectives ->> 'placement', 'local') as placement,
          r.charter, r.name as resident
     from mission_tasks k
@@ -201,9 +143,6 @@ from (
 
 pub(crate) const DELIVERY_TASKS: &str = delivery_tasks_body!();
 
-/// The latest `source.moved` record (a deploy, `spawn mission moved`), as
-/// its event's id and time on the database's clock, or null: after it, the
-/// dispatcher tries every spent delivery once more.
 macro_rules! latest_source_moved_body {
     () => {
         r"
@@ -217,10 +156,6 @@ select coalesce((select jsonb_build_object('id', e.id, 'at_ms', e.recorded_at_ms
 
 pub(crate) const LATEST_SOURCE_MOVED: &str = latest_source_moved_body!();
 
-/// Where the latest `source.moved` record of source `$1` moved its main
-/// (`to`): the owner's latest landing on it, which its deploy follows; null
-/// when the owner never moved it. Read through the commit map (objective
-/// 173): a move recorded before a history rewrite names its commit now.
 pub(crate) const SOURCE_OWNER_LANDED: &str = r"
 select spawn_commit_now(e.kind #>> '{detail,record,to}')
   from spawn_events e
@@ -229,15 +164,6 @@ select spawn_commit_now(e.kind #>> '{detail,record,to}')
    and e.kind #>> '{detail,record,source}' = $1
  order by e.session_seq desc limit 1";
 
-/// The owner's landing requests (`source.push_requested`, `spawn mission
-/// push`) that have no outcome yet, as two CTEs to follow a `with` (or a
-/// comma): `owner`, the control records of the requests and their outcomes,
-/// read through the `spawn_events_source_push` index; and `pending`, the
-/// requests (`id`, `session_seq`, `recorded_at_ms`, the record `r`) that no
-/// outcome (a `source.moved` or a `source.push_refused`) names by its
-/// `request`. One text, so the integrator's queue ([`SOURCE_PUSHES_PENDING`])
-/// and what deploy-on-landing waits for ([`MAIN_LANDING`]) are one notion of
-/// pending. A `source.push_no_verdict` is no outcome: its request stays.
 macro_rules! owner_requests_pending {
     () => {
         r"owner as (
@@ -257,44 +183,6 @@ macro_rules! owner_requests_pending {
     };
 }
 
-/// What deploy/on-landing.sh decides on (#54), for source `$1` whose main
-/// is `$2`, the live controller's commit `$3` (null: unknown):
-/// - `landing`: the newest gate-accepted landing of exactly `$2` on the
-///   source, `{record, event, at_ms, task, request}`, or null. Gate-accepted
-///   is a `task.landed` of a task of a mission on the source (the integrator
-///   writes it only after the task's gate accepted it) or a `source.moved`
-///   on the source with `verdict` accepted (an owner's gated push). A
-///   deploy's own `source.moved` names no verdict and is no such landing.
-/// - `first_undeployed_ms`: when the first gate-accepted landing after the
-///   one that moved main to `$3` was recorded (any `task.landed` or
-///   `source.moved` to `$3` is that one), or null when `$3` names none;
-/// - `hold`: the source's hold, `{hold, by, reason, main, expires_ms}`, or
-///   null: a row is a hold until a record ends it, past its bound too;
-/// - `last_deploy`: the newest `deploy.finished`, `{ok, head, by, event,
-///   at_ms}`, or null;
-/// - `owner_requests`: the owner's landing requests on the source
-///   (`source.push_requested`) with no outcome yet, as
-///   [`owner_requests_pending!`] reads them, oldest first, each `{request,
-///   commit, at_ms}` (`[]` when none): each waits for its judging or is in
-///   it, holds nothing on the source until it is accepted, and a deploy
-///   would restart its judging (S23). deploy/on-landing.sh waits for the
-///   ones whose commit main does not hold already;
-/// - `judging`: how many tasks of the source's gated missions are reported,
-///   accepted or landing, i.e. between their report and their landing: each
-///   may land within a gate's time. deploy/on-landing.sh keeps its quiet
-///   spell only while one is (a burst can still come); at 0 no landing can
-///   follow sooner than a report and a gate, so it deploys at once. Only
-///   the gate's inputs and what is past them count (objective 168): a
-///   mission without a gate never lands a task through the integrator (its
-///   `accepted` is final, kept for good), and a gated mission that accepts
-///   by review sends a task to its gate only once a person accepted it, so
-///   its `reported` task waits for a person, not a gate. Counting either
-///   would hold the quiet spell for ever;
-/// - `now_ms`: the database's clock, which every `at_ms` is on.
-///
-/// Every recorded commit (a move's `to`, the anchor `$3`, a request's
-/// commit) is read through the commit map (objective 173); a request for a
-/// commit the rewrite dropped keeps its recorded one.
 pub(crate) const MAIN_LANDING: &str = concat!(
     r#"
 with on_source as (
@@ -367,16 +255,6 @@ select jsonb_build_object(
                  and m.sources ->> 0 = $1))"#
 );
 
-/// The owner's pauses as the dispatcher acts on them (objective 099): every
-/// mission not closed that is paused, or was unpaused since its last pause,
-/// `[{id, pause_event, unpause_event, unpause_at_ms, sessions}]`. `sessions`
-/// are the workers the pause holds: its resident (approved, the one its
-/// objectives name) and the worker of each of its delivered tasks, each
-/// `{agent_id, session_id, started_at_ms, final, resumed}`: when its latest
-/// execution started, whether the recovery recorded that execution's end
-/// on the `final` path (a Stop's end: nothing else revives it), and whether
-/// the dispatcher already sent the unpause's resume
-/// (`unpause-<mission>-<unpause_event>-<session>`, however long ago).
 macro_rules! mission_pauses_body {
     () => {
         r"
@@ -426,31 +304,10 @@ select coalesce(jsonb_agg(jsonb_build_object(
 
 pub(crate) const MISSION_PAUSES: &str = mission_pauses_body!();
 
-/// Residents (not retired) whose latest delivered task is cancelled: the
-/// dispatcher stops such a worker, sets the task's work aside and tells it
-/// (docs/fleet-architecture.md, "When a task closes"). The latest delivery
-/// is the session's task delivered last (`delivered_at_ms`, then the id); a
-/// task never delivered, or one delivered before another, is not here. Each
-/// row carries:
-///
-/// - `start`: the checkpoint the task started from, the agent's latest
-///   `artifact.committed` before the task's first delivery was accepted
-///   (`command.accepted` of the command its first `task.delivered` names),
-///   or a merge of main recorded before that `task.delivered` (the one a
-///   start or resume makes); `null` when the agent has none;
-/// - `set_aside`: the commit of the set-aside already recorded for the task
-///   (`source_event_id` `set-aside:<task>`), if any;
-/// - `told`: a notice of the cancel (`cancel-notice-<task>-<n>`) command is
-///   recorded, however long ago; its delivery outcome does not block the session;
-/// - `closed_by` and `reason`: the task's last control record (`task.aborted`
-///   carries the integrator's reason); `yielded` when that record yielded
-///   its objective's slot, and `yield_reason`, an abort's reason for it.
 macro_rules! cancelled_deliveries_body {
     () => {
         r"
 with latest as materialized (
-  -- At most one per resident: its latest delivery, when that is cancelled.
-  -- The log is read below for these alone.
   select k.id, k.mission_id, k.agent_id, k.session_id, r.name
     from mission_tasks k
     join mission_residents r on r.agent_id = k.agent_id and r.state <> 'retired'
@@ -463,8 +320,6 @@ with latest as materialized (
 select coalesce(jsonb_agg(row_to_json(t) order by t.id), '[]'::jsonb)
 from (
   select k.id, k.mission_id, k.agent_id, k.session_id, k.name as resident,
-         -- Through the commit map (objective 177): an id the map cannot
-         -- translate (dropped) reads as itself, which the set-aside refuses.
          coalesce(spawn_commit_now(start.commit), start.commit) as start,
          coalesce(spawn_commit_now(aside.commit), aside.commit) as set_aside,
          exists (select 1 from spawn_commands c
@@ -514,13 +369,6 @@ from (
          and e.kind -> 'detail' -> 'record' ->> 'type' like 'task.%'
        order by e.session_seq desc limit 1) last on true
    where first.id is not null
-     -- Its latest delivery went to a node (AR-5C): the resident's session
-     -- here ran none of it, so nothing is stopped, set aside or told. Read
-     -- after `latest` chose the resident's latest delivery, so an older
-     -- cancelled task is never found instead. Asked of the delivery, not
-     -- of the job its recovery chain ends at: a chain the reader cannot
-     -- trust reads as no job, and this would then set aside work a node
-     -- may still be doing.
      and not spawn_task_is_remote_delivery(k.id)
 ) t"
     };
@@ -528,31 +376,6 @@ from (
 
 pub(crate) const CANCELLED_DELIVERIES: &str = cancelled_deliveries_body!();
 
-/// What the dispatcher measures stalls from (`dispatch/stall.rs`,
-/// docs/fleet-architecture.md §3), all from the log and on the database's
-/// clock: `now_ms` is `spawn_now_ms()`, and every `age_ms` is it minus the
-/// record's `recorded_at_ms`.
-///
-/// - `tasks`: every open task (the rows [`DELIVERY_TASKS`] reads, but a
-///   closed ephemeral task only while its worker runs) with `record`, the
-///   latest control record that put it in its state (`task.assigned`; the
-///   review or verdict that sent it back (`rejected`, `conflict` or
-///   `incompatible`); `task.delivered`; `task.reported`;
-///   the review that accepted it; the gate's `accepted`; the record that
-///   closed it), `stale`, the latest `stale` verdict on it, which moves
-///   no step, and, for a landing, `held` (its mission's source has an
-///   active owner's hold: it waits behind it) and `hold_end` (the latest
-///   `source.released` or `source.hold_expired` on its source);
-/// - `verdicts`: per gated mission with a task waiting for the gate, the
-///   latest verdict on any of its tasks that is not `stale`;
-/// - `sessions`: per session with a delivered task, its latest fact (a
-///   record that is neither the Observer's nor storage's, nor the Bridge's
-///   `waiting` step of an input, which says nothing the worker did, as
-///   [`DISPATCH_FACTS`](crate::fleet::DISPATCH_FACTS)'s `evidence_seq`);
-///   whether its worker waits on a background job of its own is read from
-///   that query's `jobs`, never from the screen;
-/// - `halted`: every halted mission with open tasks, its latest
-///   `mission.halted` record and those tasks.
 pub(crate) const STALL_FACTS: &str = r"
 with now as (select spawn_now_ms() as ms),
 open as (
@@ -578,13 +401,6 @@ select jsonb_build_object(
     left join lateral (
       select jsonb_build_object('id', e.id, 'type', x.r ->> 'type', 'at_ms', e.recorded_at_ms,
                                 'age_ms', (select ms from now) - e.recorded_at_ms,
-                                -- A delivery to a node (AR-5C): the job
-                                -- it waits on now and where that is. A
-                                -- recovery moves the delivery onto a
-                                -- successor (`spawn_task_remote_job`), so
-                                -- a recovered task waits on the job the
-                                -- node runs and never on the cancelled
-                                -- one its record named.
                                 'remote_job', rj.job,
                                 'remote_state', (select j.state from spawn_remote_jobs j
                                                   where j.job_id = rj.job)) as record
@@ -673,16 +489,6 @@ select jsonb_build_object(
    where m.halted is not null), '[]'::jsonb)
 )";
 
-/// What the supervisor should hear about, beyond worker states: open
-/// missions, reports it reviews (not those of a mission its gate alone
-/// accepts: the gate judges them, and `spawn_task_review` refuses them; a
-/// report carries its `revisions`, which the review names), residents
-/// approved, and human commands to workers, once finished, with their
-/// outcome. An approval or a human command stays news until a digest that
-/// carried it reached the supervisor (its tag,
-/// [`DISPATCH_FACTS`](crate::fleet::DISPATCH_FACTS)'s `told`), however long
-/// that takes; the dispatcher filters what was told by the same tags.
-/// Every digest tag already delivered to the supervisor by `spawn-dispatch`.
 macro_rules! supervisor_told_cte {
     () => {
         r"
@@ -710,8 +516,6 @@ macro_rules! mission_news_body {
                  'id', k.id, 'mission_id', k.mission_id, 'kind', k.kind,
                  'session_id', k.session_id, 'revisions', k.revisions,
                  'report', left(k.report, 600),
-                 -- The sealed handoff the latest report summarizes, if any:
-                 -- its digest and outcome, which the digest item cites.
                  'handoff', (select jsonb_build_object('digest', l.r ->> 'handoff_digest',
                                                        'outcome', l.r -> 'handoff' -> 'outcome')
                                from (select e.kind -> 'detail' -> 'record' as r
@@ -748,11 +552,6 @@ macro_rules! mission_news_body {
 
 pub(crate) const MISSION_NEWS: &str = concat!(supervisor_told_cte!(), mission_news_body!());
 
-/// Every active owner's hold on a mission source, by source:
-/// `[{source, hold, main, by, reason, held_at_ms, expires_ms, waiting}]`,
-/// `waiting` the tasks waiting behind it (`landing`, `held_by` the hold),
-/// oldest first. Read from the fold alone, so the supervisor's login reads
-/// it too.
 macro_rules! active_holds {
     () => {
         r"coalesce((select jsonb_agg(jsonb_build_object(
@@ -765,13 +564,6 @@ macro_rules! active_holds {
     };
 }
 
-/// Every task of mission `m`, oldest first, carrying its stages
-/// ([`PostgresStore::task_stages`]), park status, and native grading
-/// projection (`difficulty`, `routed_difficulty`, `preset_id`,
-/// `first_preset_id`, `quality_rejections`, `tier_role`, `engine_label`,
-/// `model_label`, `execution_profile`, and `rework_step_up`), and what it
-/// ran on (`spawn_task_models`: `served_model`, `launch_engine`,
-/// `launch_model`).
 macro_rules! mission_tasks_json {
     () => {
         r"coalesce((select jsonb_agg(jsonb_build_object(
@@ -782,9 +574,6 @@ macro_rules! mission_tasks_json {
                  'candidate', k.candidate, 'objective', k.objective, 'metric', k.metric,
                  'model', k.model, 'stages', spawn_task_stages(k.id),
                  'held_by', k.held_by,
-                 -- Parked by the load-sensitive bound: its pushed commit
-                 -- and every scenario found load-sensitive on it (columns
-                 -- of the row already read; null for any other task).
                  'parked', case when k.gate_parked_pushed is not null then
                      jsonb_build_object('pushed', k.gate_parked_pushed,
                                         'scenarios', k.gate_load_sensitive_scenarios) end,
@@ -826,20 +615,6 @@ macro_rules! mission_tasks_json {
     };
 }
 
-/// The board of missions with their tasks, newest first; each task carries
-/// its stages ([`PostgresStore::task_stages`]), park status, and native
-/// grading projection (`difficulty`, `routed_difficulty`, `preset_id`,
-/// `first_preset_id`, `quality_rejections`, `tier_role`, `engine_label`,
-/// `model_label`, `execution_profile`, `rework_step_up`); each mission the
-/// `hold` on its source (the active hold's event id, or null) and the
-/// `halt` it is in (`{event, reason, at_ms, gone}`: its `mission.halted`
-/// record's event id and time, and the scenarios a halt on the floor names
-/// gone, else null; null while it is not halted) and the objectives
-/// `retired` by hand (objective 210: `[{objective, by, reason, caller,
-/// at_ms}]`, oldest first, `[]` when none, read from
-/// `mission_retired_objectives`, never from `spawn_events`, so the
-/// supervisor's login reads it); `holds` is every active hold
-/// ([`SOURCE_HOLDS`]).
 pub(crate) const MISSION_BOARD: &str = concat!(
     r"
 select jsonb_build_object(
@@ -856,7 +631,6 @@ select jsonb_build_object(
                  'at_ms', m.pause_at_ms, 'event_id', m.pause_event,
                  'reason', m.pause_reason) end as paused,
              (select h.hold from mission_source_holds h where h.source = m.sources ->> 0) as hold,
-             -- The objectives retired by hand (objective 210), oldest first.
              coalesce((select jsonb_agg(jsonb_build_object(
                  'objective', o.objective, 'by', o.by, 'reason', o.reason,
                  'caller', o.caller, 'at_ms', o.at_ms) order by o.at_ms, o.event)
@@ -874,10 +648,6 @@ select jsonb_build_object(
 )"
 );
 
-/// One mission by id, with the same explicit fields, task stages, and
-/// native grading projection as [`MISSION_BOARD`]. Unlike the board this has
-/// no recency window: an old or closed mission remains directly
-/// inspectable. `$1` is the mission id.
 pub(crate) const MISSION_BY_ID: &str = concat!(
     r"
 select row_to_json(x) from (
@@ -904,14 +674,6 @@ select row_to_json(x) from (
 ) x"
 );
 
-/// What the labels of the tasks `$1` (an array of ids) are made of, read
-/// as [`MISSION_BOARD`] reads them (the mission's whole text, a brief's
-/// first 600 characters), so a label is the one `/api/missions` gives:
-/// `{missions: [{id, text, sources, gate, accept, tasks: [{id, kind,
-/// agent_id, session_id, brief, state, objective}]}]}`, only the missions
-/// of those tasks and those named in `$2` (an array of ids; `tasks` null
-/// for one holding none of them), and only those tasks. A task or mission
-/// the record does not hold is not there.
 pub(crate) const TASK_LABEL_FACTS: &str = r"
 select jsonb_build_object(
   'missions', coalesce((select jsonb_agg(jsonb_build_object(
@@ -928,18 +690,6 @@ select jsonb_build_object(
       or exists (select 1 from mission_tasks k where k.mission_id = m.id and k.id = any($1))),
    '[]'::jsonb))";
 
-/// What the dashboard's labels are made of (`spawn serve`, serve/labels.rs):
-/// every mission with its text's start, the tasks a label can name (each
-/// session's latest task, and every task still open: not landed or
-/// cancelled, nor accepted outside a gated mission), the resident roster,
-/// and the latest input of the supervisor and of each resident:
-/// `{missions: [{id, text, sources, state, gate, accept, objectives, tasks:
-/// [{id, kind, agent_id, session_id, brief, state, objective,
-/// created_at_ms, updated_at_ms}]}], residents: [{name, agent_id,
-/// session_id, state}], inputs: [{session_id, principal, text,
-/// created_at_ms}]}`, newest mission first, tasks by id. Bounded by the
-/// sessions and the open work, not by every task ever made; no stages,
-/// reports or review notes.
 pub(crate) const LABEL_FACTS: &str = r"
 with named as (
   select distinct on (k.session_id) k.id
@@ -977,10 +727,6 @@ select jsonb_build_object(
            order by d.session_id, d.id desc) c), '[]'::jsonb)
 )";
 
-/// Every active owner's hold ([`MISSION_BOARD`]'s `holds`) and the
-/// database's clock: `{now_ms, holds}`. The integrator ends a hold whose
-/// `expires_ms` that clock reached, by record; the attention view shows the
-/// ones with tasks waiting.
 pub(crate) const SOURCE_HOLDS: &str = concat!(
     r"
 select jsonb_build_object('now_ms', spawn_now_ms(), 'holds', ",
@@ -988,13 +734,6 @@ select jsonb_build_object('now_ms', spawn_now_ms(), 'holds', ",
     ")"
 );
 
-/// The `source.hold_expired` records the supervisor was not told of yet,
-/// oldest first: `{event_id, at_ms, source, hold, expires_ms, reason,
-/// held_at_ms, bound_s, main, waiting: [{task, mission}]}`, the hold's own
-/// fields read from its `source.held` record. Told is a record, as for
-/// [`GATE_HOST_FAULT_ESCALATIONS`]: a digest that reached the supervisor
-/// carrying the tag `missions source-hold-expired-<event_id>`, however long
-/// ago.
 macro_rules! hold_expiries_body {
     () => {
         r"select coalesce(jsonb_agg(jsonb_build_object(
@@ -1025,12 +764,6 @@ macro_rules! hold_expiries_body {
 
 pub(crate) const HOLD_EXPIRIES: &str = concat!(supervisor_told_cte!(), hold_expiries_body!());
 
-// Checked decisions, one SQL function each.
-
-/// An objective mission's landed tasks: `[{objective, metric}]`, newest
-/// first, then its objectives solved on the base and those retired by hand
-/// (objective 210, `{objective, metric: null, retired: true}`: closed
-/// whatever their kind; no other row carries `retired`). `$1` mission.
 pub(crate) const OBJECTIVE_LANDINGS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object('objective', x.objective, 'metric', x.metric)
                           || case when x.retired then jsonb_build_object('retired', true)
@@ -1041,9 +774,6 @@ select coalesce(jsonb_agg(jsonb_build_object('objective', x.objective, 'metric',
      from mission_tasks k
     where k.mission_id = $1 and k.state = 'landed' and k.objective is not null
    union all
-   -- An objective solved on the base (its scenario passes at the base
-   -- commit, so no task of it can change anything) is solved as a landing
-   -- solves it: no task for it is assigned again.
    select (e.kind -> 'detail' -> 'record' ->> 'objective')::integer, null, false,
           e.recorded_at_ms, e.id
      from spawn_events e
@@ -1051,21 +781,10 @@ select coalesce(jsonb_agg(jsonb_build_object('objective', x.objective, 'metric',
       and e.kind -> 'detail' -> 'record' ->> 'type' = 'objective.solved'
       and e.kind -> 'detail' -> 'record' ->> 'id' = $1::text
    union all
-   -- An objective retired by hand (objective 210): closed whatever its
-   -- kind, never by a metric it has no value for.
    select o.objective, null, true, o.at_ms, o.event
      from mission_retired_objectives o
     where o.mission_id = $1) x";
 
-/// The outcomes of an objective mission's tasks, oldest first, from the
-/// control stream: `[{seq, type, task, objective, verdict, merge, measure, yielded}]`, the
-/// gate verdicts, the aborts and the yields (a `task.cancelled` that names
-/// `yielded`). What spawn-cli's `objectives::attempts` counts. `$1` mission.
-/// Each task's records by the record-id index, the record taken out of
-/// `kind` once per row (`offset 0` keeps the subquery whole): a gate
-/// verdict's record carries its log, and reading a field of `kind` per
-/// field and per task joined made it 180 ms on the live log (2026-11-08),
-/// 5 ms so.
 pub(crate) const OBJECTIVE_OUTCOMES: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
          'seq', o.seq, 'type', o.r ->> 'type', 'task', k.id, 'objective', k.objective,
@@ -1089,15 +808,6 @@ select coalesce(jsonb_agg(jsonb_build_object(
    and (o.r ->> 'type' in ('task.gated', 'task.aborted', 'task.over_budget')
         or (o.r ->> 'type' = 'task.cancelled' and o.r ->> 'yielded' = 'true'))";
 
-/// The yields not told to the supervisor yet: a `task.cancelled` of the
-/// integrator's, or a `task.aborted` that was the objective's last failed
-/// attempt, naming `yielded` (its `yield_reason` is the reason told), that
-/// no digest which reached the supervisor carried the tag
-/// `missions objective-yielded-<event_id>` of, however long ago. Read from
-/// the cancelled objective tasks (`mission_tasks`), each one's records by
-/// the record-id index with the record taken out once (`offset 0`), and the
-/// supervisor's digests checked for the few yields found: not every control
-/// record (16 ms and growing with the log; rev-b on 226fa4a).
 macro_rules! objective_yields_body {
     () => {
         r"
@@ -1127,14 +837,6 @@ select coalesce(jsonb_agg(jsonb_build_object(
 
 pub(crate) const OBJECTIVE_YIELDS: &str = objective_yields_body!();
 
-/// The objectives that closed solved on the base and the supervisor was not
-/// told of yet, oldest first: an `objective.solved` record of the
-/// integrator's (its `solved_on_base`: the objective's scenario passes at a
-/// base commit main already holds, so its task ends as a solved cancel and
-/// no task for it is assigned again) that no digest which reached the
-/// supervisor carried the tag `missions objective-solved-<event_id>` of.
-/// Each names its event, time, mission and the record's own fields
-/// (`objective`, `task`, `scenario`, `base`); the gate's `log` is left out.
 macro_rules! objective_solved_news_body {
     () => {
         r"
@@ -1156,10 +858,6 @@ select coalesce(jsonb_agg(
 
 pub(crate) const OBJECTIVE_SOLVED_NEWS: &str = objective_solved_news_body!();
 
-/// Gate verdicts on one objective's tasks, newest first, from the control
-/// stream: `[{task, verdict, reason, metric, at_ms}]`, `incompatible` (sent
-/// back because main moved, not a rejection) among them. `$1` mission,
-/// `$2` objective, `$3` limit.
 pub(crate) const OBJECTIVE_HISTORY: &str = r"
 select coalesce(jsonb_agg(z.h order by z.seq desc), '[]'::jsonb)
   from (select e.session_seq as seq,
@@ -1175,16 +873,6 @@ select coalesce(jsonb_agg(z.h order by z.seq desc), '[]'::jsonb)
          order by e.session_seq desc
          limit $3) z";
 
-/// The earlier tasks of one objective that ended without landing (cancelled
-/// by a human, aborted over budget, or yielded: all `cancelled`), newest
-/// first, with the work each left: `[{task, branch, commit, outcome,
-/// reason, report}]`. `branch` and `commit` are the last checkpoint its
-/// session recorded from its assignment until the session's next task (a
-/// resident's), not a set-aside; null when it recorded none. `outcome` and
-/// `reason` are its last gate verdict, abort or cancel (`yielded` for a
-/// yield). Read from the records the fold keeps (`task.assigned`'s task
-/// row, `artifact.committed`, the control stream), nothing new. `$1`
-/// mission, `$2` objective, `$3` limit.
 pub(crate) const OBJECTIVE_PRIOR_WORK: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
          'task', k.id, 'branch', c.branch, 'commit', coalesce(spawn_commit_now(c.commit), c.commit),
@@ -1220,17 +908,6 @@ select coalesce(jsonb_agg(jsonb_build_object(
      where x.r ->> 'type' in ('task.gated', 'task.aborted', 'task.cancelled')
      order by x.seq desc limit 1) o on true";
 
-/// [`PostgresStore::task_host_faults`]: a task's `host_fault` verdicts at
-/// one report revision, but a base-only one: the gate's fact with `on`
-/// `base` (a scenario's harness error before any candidate code ran),
-/// objective 033's `base_disagrees`, or the `cannot_judge` a scenario says
-/// of a host that cannot judge it at all (029). Those count toward no halt,
-/// so they never count toward the cap either. Nor does the gate's own test
-/// server that did not start (`on` `test server`), whichever start it was:
-/// no candidate code makes a server start.
-/// Nor does a regression the gate found load-sensitive (`load_sensitive`,
-/// and the bound's `load_sensitive_parked`): it passed alone, as the base
-/// does, and its own bound ends its re-judging.
 pub(crate) const TASK_HOST_FAULTS: &str = r"
 select count(*)
   from spawn_events e
@@ -1246,21 +923,6 @@ select count(*)
    and coalesce(e.kind -> 'detail' -> 'record' ->> 'evidence', '') not in
        ('base_disagrees', 'cannot_judge', 'main_red', 'load_sensitive', 'load_sensitive_parked')";
 
-/// The work an ephemeral objective task starts from: the newest earlier
-/// task of its objective that ended without landing (cancelled, aborted or
-/// yielded) and left work, a checkpoint of its own (`tool_completed`,
-/// `turn_stopped`, `execution_ended`) recorded while it ran, as
-/// `{task, commit}` with its last checkpoint that is not a set-aside; null
-/// for a resident's task, a task with no objective, or none such. The
-/// window: from the predecessor's assignment until its session's next task
-/// or its own set-aside, whichever comes first (a resident's set-aside, and
-/// the merge of main on top of it for its next delivery, hold none of the
-/// work: rev-e on a114a9e, objective 55's task 149). spawn-cli checks in
-/// git that the commit holds changes of its own. A reassigned task (its
-/// `reassign_of`, `spawn_task_reassign`), objective or not, starts from the
-/// task it takes over, before any other: `reassign` is then true (absent
-/// otherwise). `$1` the
-/// task.
 pub(crate) const OBJECTIVE_FORK: &str = r"
 select coalesce((
   select jsonb_build_object('task', p.id, 'commit', coalesce(spawn_commit_now(c.commit), c.commit))
@@ -1271,8 +933,6 @@ select coalesce((
                         and (p.id = k.reassign_of or p.objective = k.objective)
                         and p.id < k.id and p.state = 'cancelled'
    cross join lateral (
-     -- A resident's window ends at its task's set-aside: what is recorded
-     -- on top of it (the main merge of its next delivery) is not the work.
      select least(
               coalesce((select min(n.created_at_ms) from mission_tasks n
                          where n.session_id = p.session_id
@@ -1299,19 +959,6 @@ select coalesce((
                         in ('tool_completed', 'turn_stopped', 'execution_ended'))
    order by (p.id = k.reassign_of) is true desc, p.id desc limit 1), 'null'::jsonb)";
 
-/// What replaced what in one session (`GET /api/sessions/<id>`), as
-/// `{restart_of, reassigned_to, reassigned_from}`:
-///
-/// - `restart_of`: for each execution a restart's resume started (the
-///   dispatcher's command keyed `restart-<task>-<n>`), the execution of the
-///   same session it replaced: the one that `task.restarted` record names,
-///   else the session's execution before it; an object by execution id;
-/// - `reassigned_to`: `{task, session_id}` of the task this session's
-///   latest reassigned task went to, and its worker's session, or null;
-/// - `reassigned_from`: `{task, session_id}` of the task this session's
-///   latest task took over, and its worker's session, or null.
-///
-/// `$1` the session.
 pub(crate) const SESSION_LINKS: &str = r"
 with execs as (
   select e.execution_id, e.command_id,
@@ -1345,26 +992,6 @@ select jsonb_build_object(
      where n.session_id = $1
      order by n.id desc limit 1))";
 
-/// Missions with a gate that are open, or closed with work the closure rule
-/// (`spawn_task_may_continue`) still lets go on, with that work: every task
-/// the integrator may judge, land, or hold to its budget, with the brief and
-/// the report a landing's message is written from. Each names `hold`, the
-/// active owner's hold on its source (or null), `red` its source's red main
-/// episode that matches this mission's baseline main (`mission_source_reds`:
-/// main, scenario, since_ms, latest_ms, probed_ms, probed_candidates — the
-/// candidate SHAs already probed on this red main; or null). `latest_ms` is
-/// the commit-mapped `max(red_ms)` over EVERY episode of the source on the
-/// same main — the exact anchor the `source.main_probe` due guard uses — and
-/// the representative episode is the NEWEST such episode (then latest
-/// `since_ms`, then scenario), so a stale permanently-stuck episode on an
-/// older main cannot shadow the current red this mission judges. Each task
-/// `held_by`. The mission's baseline and each task's
-/// base and candidate are read through the commit map (objective 173): the
-/// commits they are now, after a history rewrite (null for a dropped one),
-/// through `spawn_commit_now_rows` joined LATERAL, which PostgreSQL inlines
-/// (objective 190: no function call per row on this polled read). Each task
-/// names `unsealed`: it has a contract and its report was not sealed under
-/// the latest one (`mission_tasks.report_contract`), so no gate judges it.
 pub(crate) const GATED: &str = r"
 select coalesce(jsonb_agg(row_to_json(x) order by x.id), '[]'::jsonb)
 from (
@@ -1462,9 +1089,6 @@ from (
      and (m.state in ('open', 'active') or t.tasks is not null)
 ) x";
 
-/// All open red episodes for one source, keyed by `(source, scenario)` and
-/// NOT filtered by the mission baseline main (see
-/// [`PostgresStore::source_reds_for_source`], issue #523).
 pub(crate) const SOURCE_REDS_FOR_SOURCE: &str = r"
 select coalesce(jsonb_agg(row_to_json(x) order by scenario), '[]'::jsonb)
 from (
@@ -1473,16 +1097,6 @@ from (
    where source = $1
 ) x";
 
-/// The `no_room` gate records that carry `escalate` (the mission's gate
-/// went without room past the integrator's limit), oldest first, each with
-/// its `event_id`, `at_ms` and `mission`: those the supervisor was not told
-/// of yet, and those it was told of whose run of `no_room` still goes on
-/// (the mission's `gate_room_*` name the record's task, escalated, since
-/// the record or before), which the dispatcher keeps as told and
-/// unresolved. Told is a record, not a window: a digest that reached the
-/// supervisor carrying the tag `host gate-room-<event_id>` (as
-/// [`MISSION_NEWS`]'s `told`, however long ago). So a supervisor that was
-/// away for days is still told once.
 macro_rules! gate_room_escalations_body {
     () => {
         r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms,
@@ -1506,12 +1120,6 @@ macro_rules! gate_room_escalations_body {
 pub(crate) const GATE_ROOM_ESCALATIONS: &str =
     concat!(supervisor_told_cte!(), gate_room_escalations_body!());
 
-/// The `host_fault` gate records that carry `escalate` (the mission's second
-/// host fault in a row) and that the supervisor was not told of yet, oldest
-/// first, each with its `event_id`, `at_ms` and `mission`, without the
-/// gate's `log`. Told is a record, as for [`GATE_ROOM_ESCALATIONS`]: a digest
-/// that reached the supervisor carrying the tag
-/// `host gate-host-fault-<event_id>`, however long ago.
 macro_rules! gate_host_fault_escalations_body {
     () => {
         r"select coalesce(jsonb_agg((r - 'log') || jsonb_build_object('event_id', e.id,
@@ -1532,13 +1140,6 @@ macro_rules! gate_host_fault_escalations_body {
 pub(crate) const GATE_HOST_FAULT_ESCALATIONS: &str =
     concat!(supervisor_told_cte!(), gate_host_fault_escalations_body!());
 
-/// The `source.main_red` records that start a red (`alert`: the first of
-/// the source's red, the store's) and the `source.main_green` records that
-/// end one, that the supervisor was not told of yet, oldest first, each with
-/// its `event_id` and `at_ms`. Told is a record, as for
-/// [`GATE_HOST_FAULT_ESCALATIONS`]: a digest that reached the supervisor
-/// carrying the tag `host main-red-<event_id>` or `host main-green-<event_id>`,
-/// however long ago.
 macro_rules! main_red_news_body {
     () => {
         r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)
@@ -1556,13 +1157,6 @@ macro_rules! main_red_news_body {
 
 pub(crate) const MAIN_RED_NEWS: &str = concat!(supervisor_told_cte!(), main_red_news_body!());
 
-/// The `source_away` alerts' records (P12) the supervisor was not told of
-/// yet, oldest first, each with its `event_id` and `at_ms`: an
-/// `alert.fired` (a source of a mission is not a directory on this host)
-/// and an `alert.cleared` (it is back, or no longer watched). Told is a
-/// record, as for [`MAIN_RED_NEWS`]: a digest that reached the supervisor
-/// carrying the tag `host source-away-<event_id>` or
-/// `host source-back-<event_id>`, however long ago.
 macro_rules! source_away_news_body {
     () => {
         r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)
@@ -1581,13 +1175,6 @@ macro_rules! source_away_news_body {
 
 pub(crate) const SOURCE_AWAY_NEWS: &str = concat!(supervisor_told_cte!(), source_away_news_body!());
 
-/// The `host_fault` gate records whose base disagreed with itself and that
-/// carry `alert` (the mission's third such base in a row, objective 033),
-/// and that the supervisor was not told of yet, oldest first, each with its
-/// `event_id`, `at_ms` and `mission`, without the gate's `log`. Told is a
-/// record, as for [`GATE_HOST_FAULT_ESCALATIONS`]: a digest that reached the
-/// supervisor carrying the tag `host gate-base-disagrees-<event_id>`,
-/// however long ago.
 macro_rules! gate_base_disagrees_alerts_body {
     () => {
         r"select coalesce(jsonb_agg((r - 'log') || jsonb_build_object('event_id', e.id,
@@ -1609,13 +1196,6 @@ macro_rules! gate_base_disagrees_alerts_body {
 pub(crate) const GATE_BASE_DISAGREES_ALERTS: &str =
     concat!(supervisor_told_cte!(), gate_base_disagrees_alerts_body!());
 
-/// The `task.over_budget` records that are a second overrun in a chain (a
-/// task that continues an overrun task of its objective, with no configure
-/// between: its `chain` is true), escalated to the supervisor once. A digest that reached the supervisor
-/// carrying the tag `host over-budget-<event_id>` means it was told,
-/// however long ago. Each carries its `event_id`, `at_ms`, its `mission`,
-/// and the record's fields (`id`, `continues`, `objective`, `branch`,
-/// `commit`, `diff`, `tool_calls`, `budget`, `reason`).
 macro_rules! over_budget_escalations_body {
     () => {
         r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms,
@@ -1634,9 +1214,6 @@ macro_rules! over_budget_escalations_body {
 pub(crate) const OVER_BUDGET_ESCALATIONS: &str =
     concat!(supervisor_told_cte!(), over_budget_escalations_body!());
 
-/// The integrator's expired drains (`integrator.drain_expired`) no
-/// delivered supervisor digest names yet (its tag `host
-/// integrator-drain-expired-<event id>`), each with its event id and time.
 macro_rules! drain_expiries_body {
     () => {
         r"select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms)
@@ -1651,12 +1228,6 @@ macro_rules! drain_expiries_body {
 
 pub(crate) const DRAIN_EXPIRIES: &str = concat!(supervisor_told_cte!(), drain_expiries_body!());
 
-/// The last `task.gated` record of every task, keyed by task id:
-/// `{"<id>": {verdict, reason, metric, candidate, at_ms}}`, with the
-/// verdict's `class`, `inputs` and `env` (objective 035) when it names them
-/// (a record from before them has none). Kept out of
-/// [`MISSION_BOARD`]: the supervisor's login reads the board and may not
-/// read `spawn_events`.
 pub(crate) const LAST_GATES: &str = r"
 select coalesce(jsonb_object_agg(z.task, z.gate), '{}'::jsonb)
   from (select distinct on (f.task_id) f.task_id::text as task,
@@ -1668,8 +1239,6 @@ select coalesce(jsonb_object_agg(z.task, z.gate), '{}'::jsonb)
          where f.event_type = 'task.gated'
          order by f.task_id, f.session_seq desc) z";
 
-/// Open objective missions with their backlog directory, `[{mission,
-/// backlog}]`: what the dispatcher checks the backlog's named order of.
 macro_rules! objective_backlogs_body {
     () => {
         r"
@@ -1683,15 +1252,6 @@ select coalesce(jsonb_agg(jsonb_build_object('mission', m.id,
 
 pub(crate) const OBJECTIVE_BACKLOGS: &str = objective_backlogs_body!();
 
-/// The `landed_seq` and `chain` keys of one task object, projected identically
-/// by the full [`mission_rows!`] task list and the lean [`SOURCE_MISSIONS`]
-/// sibling list. This is the single source of truth for the verification
-/// chain shape: `landed_seq` is the task's newest `task.landed` control-record
-/// sequence (guarded by `k.state = 'landed'`, which is always true for the
-/// lean query's landed-only filter), and `chain` is the latest contract plus
-/// its reported handoff and the accepted gate / review attestations. The
-/// fragment ends after the `chain` `end` with no comma, so each caller adds the
-/// separator its following key needs.
 macro_rules! mission_task_chain {
     () => {
         r"'landed_seq', case when k.state = 'landed' then (
@@ -1767,18 +1327,6 @@ macro_rules! mission_task_chain {
     };
 }
 
-/// Open objective missions (`objectives` = `{backlog, resident}`), for the
-/// RSI page: settings, the resident, and every task newest first with its
-/// gate verdicts from the control stream (oldest first, without logs).
-/// Also what the integrator's choice reads besides the tasks and their
-/// outcomes: `configured_ms` (when the mission was last configured, as
-/// [`GATED`] reads it: an overrun chain's hold ends with a newer one) and
-/// `solved_on_base`, the mission's `objective.solved` records, oldest first
-/// (`[{event, objective, task, base, at_ms}]`): the records
-/// [`OBJECTIVE_LANDINGS`] counts as landings, by the same condition; and
-/// `retired`, the objectives retired by hand (objective 210, `[{objective,
-/// by, reason, caller, at_ms}]`, oldest first), as [`MISSION_BOARD`] gives
-/// them.
 macro_rules! mission_rows {
     ($missions:literal) => {
         concat!(
@@ -1839,33 +1387,14 @@ from (
     };
 }
 
-/// The open objective missions, as above.
 pub(crate) const OBJECTIVE_MISSIONS: &str =
     mission_rows!("m.objectives is not null and m.state in ('open', 'active')");
 
-/// [`OBJECTIVE_MISSIONS`] of every open mission with objectives or a source.
 pub(crate) const FEATURE_MISSIONS: &str = mission_rows!(
     "(m.objectives is not null or jsonb_array_length(m.sources) > 0) \
      and m.state in ('open', 'active')"
 );
 
-/// The source-sharing siblings the feature map's single-truth proof reads
-/// (`read_map`): every mission, in any state, whose first source is one of
-/// `$1`, except the page ids already loaded as full [`FEATURE_MISSIONS`]
-/// rows (`$2`). Only the fields the sibling stream consumes are projected:
-/// the mission `id`/`sources` and its *landed* tasks with exactly the
-/// ordering, continuity and cache-key fields [`verify_mission_tasks_crypto`]
-/// reads. The full `mission_rows!` projection (gates, retired objectives,
-/// solved-on-base, resident and every non-landed task) is deliberately not
-/// fetched for these extra siblings. `$2` is `not (m.id = any($2))` rather
-/// than an open-state filter, so an open peer truncated out of the page
-/// (`?mission=`/`?limit=`) is still returned.
-///
-/// The task `landed_seq`/`chain` keys are the shared [`mission_task_chain!`]
-/// fragment — the same projection [`mission_rows!`] emits — so a lean sibling
-/// task is field-for-field indistinguishable from the full row's task for
-/// verification. The guarded `landed_seq` is always taken here because the
-/// task filter is `k.state = 'landed'`.
 pub(crate) const SOURCE_MISSIONS: &str = concat!(
     r"
 select coalesce(jsonb_agg(row_to_json(x) order by x.id), '[]'::jsonb)
@@ -1891,7 +1420,6 @@ from (
 ) x"
 );
 
-/// Each `source.moved` edge of a source in `$1`, by source, oldest first.
 pub(crate) const SOURCE_MOVED_TRANSITIONS: &str = r"
 select coalesce(jsonb_object_agg(s, edges), '{}') from (
   select r ->> 'source' as s, jsonb_agg(jsonb_build_object('session_seq', e.session_seq,
@@ -1913,9 +1441,6 @@ pub struct SourceMovedEdge {
     pub to: String,
 }
 
-/// One task of an objective mission with its full brief, report, last gate
-/// log, and every gate verdict with its log, oldest first; null when there
-/// is no such task. `$1` task.
 pub(crate) const OBJECTIVE_TASK: &str = r"
 select (select jsonb_build_object(
           'id', k.id, 'mission_id', k.mission_id, 'kind', k.kind, 'agent_id', k.agent_id,
@@ -1938,24 +1463,14 @@ select (select jsonb_build_object(
                 and r ->> 'id' = k.id::text), '[]'::jsonb))
           from mission_tasks k where k.id = $1)";
 
-/// One task's texts in full, as the board's list sends only their first
-/// lines: `{id, mission_id, brief, report, review_note, updated_at_ms}`;
-/// null when there is no such task. `$1` task.
 pub(crate) const TASK_TEXTS: &str = r"
 select (select jsonb_build_object(
           'id', k.id, 'mission_id', k.mission_id, 'brief', k.brief, 'report', k.report,
           'review_note', k.review_note, 'updated_at_ms', k.updated_at_ms)
           from mission_tasks k where k.id = $1)";
 
-/// The integrator's advisory lock: one integrator per store (database and
-/// schema). The two-key form pairs this class with the schema's name, so
-/// stores in other schemas of the same database (tests, the e2e) never
-/// contend for it.
 pub(crate) const INTEGRATOR_LOCK_KEY: i32 = 1_399_957_336;
 
-/// Who holds the integrator's lock on this store (objective 221): the
-/// granted `pg_locks` row of the two-key form, `$1` and the schema's
-/// `hashtext`, in this database, with its connection's name and start.
 const INTEGRATOR_LOCK_HOLDER: &str = r"
 select jsonb_build_object(
          'pid', l.pid, 'name', coalesce(a.application_name, ''),
@@ -1969,7 +1484,6 @@ select jsonb_build_object(
    and l.objsubid = 2
  limit 1";
 
-/// Whether this connection holds the integrator's lock on this store.
 const INTEGRATOR_HOLDS_LOCK: &str = r"
 select exists (
   select 1 from pg_locks l
@@ -1979,17 +1493,9 @@ select exists (
      and l.objid = hashtext(current_schema())::oid
      and l.objsubid = 2)";
 
-/// Tool calls a session started after a moment. `$1` session, `$2` ms.
 pub(crate) const TOOL_CALLS_SINCE: &str = "select count(*) from spawn_events
                   where session_id = $1 and event_name = 'tool.started' and recorded_at_ms > $2";
 
-/// A session's events after a time, in log order, with the tool call's or
-/// background job's id where they have one: what a task's active time is
-/// measured from (spawn-cli's `integrate::active_ms`). Readings are left
-/// out: the Bridge records a busy pane every 30 s and the observer each
-/// reading, also while Claude Code only retries a model API that is down,
-/// so they say the pane is busy, not that work moves. Read by the
-/// session's own index: from its first event after `$2`.
 pub(crate) const SESSION_ACTIVITY: &str = "select id, recorded_at_ms, event_name,
                         coalesce(kind -> 'detail' ->> 'tool_use_id',
                                  kind -> 'detail' ->> 'job_id')
@@ -2002,39 +1508,22 @@ pub(crate) const SESSION_ACTIVITY: &str = "select id, recorded_at_ms, event_name
                     and event_name not in ('screen.observed', 'observation.recorded')
                   order by session_seq";
 
-/// How long the whole fleet was alive between two events of the log (ids
-/// `$1` and `$2`): the gaps between consecutive events of any session, in
-/// log order, each capped at `$3` ms. While the host is up, the fleet's
-/// sessions, loops and control stream leave a gap over a few minutes
-/// rarely; a stopped fleet or a frozen host writes nothing, so its outage
-/// adds at most one cap. Scanned by the primary key: ids follow the log's
-/// order.
 pub(crate) const FLEET_ALIVE: &str = "select coalesce(sum(least(greatest(gap, 0), $3)), 0)::bigint
                    from (select recorded_at_ms - lag(recorded_at_ms) over (order by id) as gap
                            from spawn_events
                           where id between $1 and $2) gaps";
 
-/// The commit of an agent's latest checkpoint (or merge of main): its last
-/// `artifact.committed` event.
-/// When task `$1` went over its budget (`task.over_budget`), or no row: the
-/// chain of overruns a mission.configured resets.
 pub(crate) const OVERRUN_AT: &str = "select recorded_at_ms from spawn_events
                    where session_id = 'session_control' and event_name = 'control.recorded'
                      and kind -> 'detail' -> 'record' ->> 'type' = 'task.over_budget'
                      and kind -> 'detail' -> 'record' ->> 'id' = $1
                    order by id desc limit 1";
 
-/// An agent's latest checkpoint (`LATEST_CHECKPOINT`), read through the
-/// commit map (objective 177): its new commit after a history rewrite, or
-/// the recorded id when the map cannot translate it.
 pub(crate) const LATEST_CHECKPOINT: &str = "select coalesce(spawn_commit_now(kind -> 'detail' -> 'artifact' ->> 'commit'), kind -> 'detail' -> 'artifact' ->> 'commit')
                    from spawn_events
                   where agent_id = $1 and event_name = 'artifact.committed'
                   order by id desc limit 1";
 
-/// An agent's latest checkpoint and when it was recorded, for the work an
-/// overrun task keeps: `{commit, at_ms}`, or no row. The commit through
-/// the commit map (objective 177).
 pub(crate) const CHECKPOINT_AT: &str = "select jsonb_build_object(
                    'commit', coalesce(spawn_commit_now(kind -> 'detail' -> 'artifact' ->> 'commit'), kind -> 'detail' -> 'artifact' ->> 'commit'),
                    'at_ms', recorded_at_ms)
@@ -2042,9 +1531,6 @@ pub(crate) const CHECKPOINT_AT: &str = "select jsonb_build_object(
                   where agent_id = $1 and event_name = 'artifact.committed'
                   order by id desc limit 1";
 
-/// The `commit` of a task's latest `task.reported` control record. `$1`
-/// the task id, as text (the record's `id`). Through the commit map
-/// (objective 177): an id the map cannot translate reads as itself.
 pub(crate) const REPORTED_COMMIT: &str = "select coalesce(spawn_commit_now(kind -> 'detail' -> 'record' ->> 'commit'), kind -> 'detail' -> 'record' ->> 'commit')
                    from spawn_events
                   where session_id = 'session_control'
@@ -2052,9 +1538,6 @@ pub(crate) const REPORTED_COMMIT: &str = "select coalesce(spawn_commit_now(kind 
                     and kind -> 'detail' -> 'record' ->> 'id' = $1
                   order by id desc limit 1";
 
-// Residents and workspaces.
-
-/// Approved residents that have run before, as (agent, session, charter).
 pub(crate) const RESIDENTS_TO_KEEP: &str = "select r.agent_id, r.session_id, r.charter,
                         exists (select 1 from mission_missions m
                                  where m.state in ('open', 'active')
@@ -2067,8 +1550,6 @@ pub(crate) const RESIDENTS_TO_KEEP: &str = "select r.agent_id, r.session_id, r.c
                                    and e.event_name = 'execution.started')
                   order by r.name";
 
-/// Retired residents, as (agent, session).
-/// Every resident, by name, with its state and pool (objective 239).
 macro_rules! resident_roster_body {
     () => {
         r"
@@ -2081,8 +1562,6 @@ select coalesce(jsonb_agg(jsonb_build_object('name', name, 'agent_id', agent_id,
 
 pub(crate) const RESIDENT_ROSTER: &str = resident_roster_body!();
 
-/// All twelve dispatcher record feeds read in one snapshot and one round trip,
-/// sharing the supervisor `told` CTE across every digest-filtered branch.
 pub(crate) const DISPATCH_RECORDS: &str = concat!(
     supervisor_told_cte!(),
     "select jsonb_build_object(\n",
@@ -2125,9 +1604,6 @@ pub(crate) const DISPATCH_RECORDS: &str = concat!(
     ")",
 );
 
-/// Everything the delivery planner reads from the mission layer in one
-/// snapshot and one round trip (`residents`, `tasks`, `cancelled`, `news`,
-/// `moved`, `pauses`).
 pub(crate) const WORK_BUNDLE: &str = concat!(
     "select jsonb_build_object(\n",
     "  'residents', (",
@@ -2152,14 +1628,6 @@ pub(crate) const WORK_BUNDLE: &str = concat!(
     ")",
 );
 
-/// What Home needs of the missions beyond the page of the board it reads
-/// (`MISSION_BOARD` answers at most its limit, newest first, so a long
-/// board hides older missions): how many tasks are open anywhere, and the
-/// residents every open mission runs remotely.
-///
-/// A task is open exactly as the board's reader counts it
-/// (`serve::home::missions::Task::is_open`): not landed, not cancelled,
-/// and `accepted` only while its mission has a gate to land it through.
 pub(crate) const HOME_MISSION_FACTS: &str = r"
 select jsonb_build_object(
          'open_tasks',
@@ -2178,28 +1646,12 @@ select jsonb_build_object(
 pub(crate) const RETIRED_RESIDENTS: &str =
     "select agent_id, session_id from mission_residents where state = 'retired'";
 
-/// When a task (aliased `k`) came to its agent: its creation, or its
-/// latest `task.stolen` (`stolen_at_ms`, work stealing, objective 239).
-/// SQL's `spawn_coord_task_repo` reads the same.
 macro_rules! arrival {
     () => {
         "coalesce(k.stolen_at_ms, k.created_at_ms)"
     };
 }
 
-/// First source of the mission behind the first task that came to an
-/// agent. `$1` agent.
-///
-/// An agent whose first execution started before its first task came was
-/// mounted from the default repository (`SPAWN_GIT_REPO`), where its branch
-/// lives (a resident started before it had work): it stays there, read from
-/// the records (`execution.started` against the task's arrival, one clock),
-/// so its checkpoints find the branch it was mounted on. No row then.
-///
-/// A task's arrival, not its id, orders the agent's tasks: a queued task
-/// stolen from a busy worker is older than the taker's own, and read by id
-/// it would move the taker's workspace to its mission's repository after
-/// the taker was mounted elsewhere (and the giver's to its next task's).
 pub(crate) const AGENT_SOURCE: &str = concat!(
     "select m.sources ->> 0
                    from mission_tasks k join mission_missions m on m.id = k.mission_id
@@ -2214,12 +1666,6 @@ pub(crate) const AGENT_SOURCE: &str = concat!(
     ", k.id limit 1"
 );
 
-/// Agents with a task still open (not cancelled, not landed) and the
-/// source their workspace comes from, by [`AGENT_SOURCE`]'s rule (the
-/// agent's first task decides, and an agent that ran before it stays on
-/// the default repository, published by no mission): the branches a
-/// restarted Bridge publishes again, since its pusher's queue lived in
-/// memory.
 pub(crate) const PUBLISHING_AGENTS: &str = concat!(
     "select a.agent_id,
                         (select m.sources ->> 0
@@ -2240,15 +1686,6 @@ pub(crate) const PUBLISHING_AGENTS: &str = concat!(
                   order by a.agent_id"
 );
 
-/// The owner's landing requests (`source.push_requested`, `spawn mission
-/// push`) that have no outcome yet (a `source.moved` or a
-/// `source.push_refused` naming them), oldest first: `[{request, source,
-/// commit, ref, at_ms, gated, urgent, reason}]`, `request` the request's
-/// event id (`gated` and `urgent` false and `reason` null when not given). Read through the
-/// `spawn_events_source_push` index. The `commit` is read through the commit
-/// map (objective 173): a request recorded before a history rewrite is
-/// applied as its new commit; one for a commit the rewrite dropped keeps its
-/// recorded id, which the integrator refuses (`owner.rs` `pre_rewrite`).
 pub(crate) const SOURCE_PUSHES_PENDING: &str = concat!(
     "with ",
     owner_requests_pending!(),
@@ -2265,14 +1702,6 @@ select coalesce(jsonb_agg(jsonb_build_object('request', q.id, 'source', q.r ->> 
   from pending q"
 );
 
-/// One source's owner landing requests (`spawn mission pushes`), newest
-/// first, pending and decided alike: each as [`SOURCE_PUSHES_PENDING`] gives
-/// it, with `state` (`pending`, `applied` for a `source.moved`, `refused`
-/// for a `source.push_refused`, as `spawn mission push --wait` says it) and
-/// `outcome` (that record with its `event_id` and `at_ms`, null while
-/// pending). `$1` the source as the requests name it; `$2` a commit prefix
-/// or null for every commit; `$3` how many. Read through the
-/// `spawn_events_source_push` index.
 pub(crate) const SOURCE_PUSHES: &str = r"
 with owner as (
   select e.id, e.session_seq, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as r
@@ -2309,9 +1738,6 @@ select coalesce(jsonb_agg(jsonb_build_object('request', q.id, 'source', q.r ->> 
                       order by o.session_seq
                       limit 1) o on true";
 
-/// The outcome of the owner's landing request `$1` (its event id): the
-/// `source.moved` or `source.push_refused` record naming it, with its own
-/// `event_id` and `at_ms`; no row while it is pending.
 pub(crate) const SOURCE_PUSH_OUTCOME: &str = r"
 select e.kind -> 'detail' -> 'record' || jsonb_build_object('event_id', e.id,
                                                             'at_ms', e.recorded_at_ms)
@@ -2323,10 +1749,6 @@ select e.kind -> 'detail' -> 'record' || jsonb_build_object('event_id', e.id,
  order by e.session_seq
  limit 1";
 
-/// Why the last owner judging of the request `$1` (its event id) that
-/// recorded a `source.push_no_verdict` found no verdict: that record's
-/// `reason`; no row when none did. A rare read (once per owner judging that
-/// ends with no verdict), through the control session's events.
 pub(crate) const SOURCE_PUSH_LAST_NO_VERDICT: &str = r"
 select e.kind -> 'detail' -> 'record' ->> 'reason'
   from spawn_events e
@@ -2337,19 +1759,15 @@ select e.kind -> 'detail' -> 'record' ->> 'reason'
  limit 1";
 
 /// How the integrator applies an owner's landing request
-/// ([`PostgresStore::source_push_request`]; design-owner-push-between-gates.md).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PushRequest {
     /// Judged with the source's gate first, as a judging of its own between
-    /// the source's gates; otherwise applied as it is.
     pub gated: bool,
     /// First in line: the judging in flight on the source is stopped.
     pub urgent: bool,
     /// The owner's words, on the record.
     pub reason: Option<String>,
 }
-
-// Delivery bookkeeping, run by the dispatcher as the owner.
 
 /// One event of a session, as a task's active time reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2365,8 +1783,6 @@ pub struct ActivityEvent {
 }
 
 /// A landing held by [`PostgresStore::landing_hold`] or
-/// [`PostgresStore::source_push_hold`]; released when dropped
-/// (and with the connection, if the process dies first).
 pub struct LandingHold<'store> {
     store: &'store PostgresStore,
 }
@@ -2379,92 +1795,300 @@ impl std::fmt::Debug for LandingHold<'_> {
 
 impl Drop for LandingHold<'_> {
     fn drop(&mut self) {
-        // A failure here is a broken connection, which releases it too.
         let _ = self.store.execute("select spawn_landing_release()", &[]);
     }
 }
 
-/// Checked decisions.
+fn masked_reason(reason: Option<&str>, limit: usize, chars: bool) -> Option<String> {
+    reason.map(|r| masked_within(r, limit, chars))
+}
+
 impl PostgresStore {
-    /// Add a mission; returns its id. `origin` is ignored for the
-    /// supervisor's login, which is always recorded as itself.
-    pub fn mission_add(
-        &self,
-        text: &str,
-        sources: &Value,
-        origin: &str,
-    ) -> Result<i64, StoreError> {
-        let row = self.query_one(
-            "select spawn_mission_add($1, $2, $3)",
-            &[&masked(text), sources, &origin],
-        )?;
-        Ok(row.get(0))
+    pg_methods! {
+        /// Add a mission; returns its id.
+        pub fn mission_add(&self, text: &str, sources: &Value, origin: &str) -> Result<i64, StoreError> {
+            query_scalar("select spawn_mission_add($1, $2, $3)", &masked(text), sources, &origin)
+        }
+        /// Add and configure in one statement so a rejected resident leaves no orphan mission.
+        pub fn mission_add_configured(&self, text: &str, sources: &Value, settings: &Value) -> Result<i64, StoreError> {
+            query_scalar(
+                "with added as materialized (select spawn_mission_add($1, $2, 'human') as id) \
+                 select id, spawn_mission_reconfigure(id, $3) from added",
+                &masked(text), sources, settings
+            )
+        }
+        /// Close a mission as `done` or `dropped`.
+        pub fn mission_close(&self, mission: i64, state: &str, summary: &str) -> Result<(), StoreError> {
+            exec_void("select spawn_mission_close($1, $2, $3)", &mission, &state, &masked(summary))
+        }
+        /// Configure a mission's gate, acceptance mode, budget, objectives, and node labels.
+        pub fn mission_configure(&self, mission: i64, gate: Option<&str>, accept: &str, budget: Option<&Value>, objectives: Option<&Value>, node_labels: &[String]) -> Result<(), StoreError> {
+            exec_void("select spawn_mission_configure($1, $2, $3, $4, $5, $6)", &mission, &gate, &accept, &budget, &objectives, &node_labels)
+        }
+        /// Reconfigure only the named mission settings.
+        pub fn mission_reconfigure(&self, mission: i64, change: &Value) -> Result<Value, StoreError> {
+            query_json("select spawn_mission_reconfigure($1, $2)", &mission, change)
+        }
+        /// Assign an objective task with grading metadata.
+        #[allow(clippy::too_many_arguments)]
+        pub fn objective_assign_classified(&self, mission: i64, objective: i32, scenario: Option<&str>, brief: &str, continues: Option<i64>, model: &str, difficulty: i32, preset: Option<&str>, classification: Option<&Value>) -> Result<i64, StoreError> {
+            query_scalar("select spawn_objective_assign($1, $2, $3, $4, $5, $6, $7, $8, $9)", &mission, &objective, &scenario, &masked(brief), &continues, &model, &difficulty, &preset, &classification)
+        }
+        /// An objective mission's task outcomes, oldest first.
+        pub fn objective_outcomes(&self, mission: i64) -> Result<Value, StoreError> { query_json(OBJECTIVE_OUTCOMES, &mission) }
+        /// Objective yields not told to the supervisor yet.
+        pub fn objective_yields(&self) -> Result<Value, StoreError> { query_json(OBJECTIVE_YIELDS) }
+        /// Objectives solved on base not told to the supervisor yet.
+        pub fn objective_solved_news(&self) -> Result<Value, StoreError> { query_json(OBJECTIVE_SOLVED_NEWS) }
+        /// An objective mission's landed tasks, newest first.
+        pub fn objective_landings(&self, mission: i64) -> Result<Value, StoreError> { query_json(OBJECTIVE_LANDINGS, &mission) }
+        /// Retire an objective via `spawn_objective_retire`.
+        pub fn objective_retire(&self, record: &Value) -> Result<i64, StoreError> {
+            query_scalar("select spawn_objective_retire($1)", &crate::control_mask::masked(record))
+        }
+        /// Gate verdicts on one objective's tasks, newest first.
+        pub fn objective_history(&self, mission: i64, objective: i32, limit: i64) -> Result<Value, StoreError> {
+            query_json(OBJECTIVE_HISTORY, &mission, &objective, &limit)
+        }
+        /// Earlier non-landed tasks of one objective with prior work.
+        pub fn objective_prior_work(&self, mission: i64, objective: i32, limit: i64) -> Result<Value, StoreError> {
+            query_json(OBJECTIVE_PRIOR_WORK, &mission, &objective, &limit)
+        }
+        /// Predecessor work an ephemeral objective task forks from, or null.
+        pub fn objective_fork(&self, task: i64) -> Result<Value, StoreError> { query_json(OBJECTIVE_FORK, &task) }
+        /// Take the integrator's advisory lock.
+        pub fn integrator_try_lock(&self) -> Result<bool, StoreError> {
+            query_scalar("select pg_try_advisory_lock($1, hashtext(current_schema())) as held", &INTEGRATOR_LOCK_KEY)
+        }
+        /// This connection's server pid (`pg_backend_pid()`).
+        pub fn backend_pid(&self) -> Result<i32, StoreError> { query_scalar("select pg_backend_pid()") }
+        /// Current integrator lock holder, or `None` when free.
+        pub fn integrator_lock_holder(&self) -> Result<Option<Value>, StoreError> {
+            query_opt_json(INTEGRATOR_LOCK_HOLDER, &INTEGRATOR_LOCK_KEY)
+        }
+        /// Whether this connection holds the integrator's lock.
+        pub fn integrator_holds_lock(&self) -> Result<bool, StoreError> {
+            query_scalar(INTEGRATOR_HOLDS_LOCK, &INTEGRATOR_LOCK_KEY)
+        }
+        /// Resume a paused or halted mission.
+        pub fn mission_resume(&self, mission: i64) -> Result<(), StoreError> { exec_void("select spawn_mission_resume($1)", &mission) }
+        /// Pause a mission (`mission.paused`).
+        pub fn mission_pause(&self, mission: i64, reason: Option<&str>) -> Result<i64, StoreError> {
+            query_scalar("select spawn_mission_pause($1, $2)", &mission, &masked_reason(reason, REASON_CHARS, true))
+        }
+        /// Record that the owner moved `source`'s main from `from` to `to`.
+        pub fn source_moved(&self, source: &str, from: &str, to: &str) -> Result<i32, StoreError> {
+            query_scalar("select spawn_source_moved($1, $2, $3)", &source, &from, &to)
+        }
+        /// Request an owner landing of `commit` on `source`.
+        pub fn source_push_request(&self, source: &str, commit: &str, reference: &str, how: &PushRequest) -> Result<i64, StoreError> {
+            query_scalar("select spawn_source_push_request($1, $2, $3, $4, $5, $6)", &source, &commit, &reference, &how.gated, &how.urgent, &masked_reason(how.reason.as_deref(), PUSH_REASON_CHARS, true))
+        }
+        /// Owner landing requests on `source`, newest first.
+        pub fn source_pushes(&self, source: &str, commit: Option<&str>, limit: i64) -> Result<Value, StoreError> {
+            query_json(SOURCE_PUSHES, &source, &commit, &limit)
+        }
+        /// Pending owner landing requests, oldest first.
+        pub fn source_pushes_pending(&self) -> Result<Value, StoreError> { query_json(SOURCE_PUSHES_PENDING) }
+        /// Outcome of owner landing request `request`, or `None` while pending.
+        pub fn source_push_outcome(&self, request: i64) -> Result<Option<Value>, StoreError> {
+            query_opt_json(SOURCE_PUSH_OUTCOME, &request)
+        }
+        /// Last `source.push_no_verdict` reason for `request`.
+        pub fn source_push_last_no_verdict(&self, request: i64) -> Result<Option<String>, StoreError> {
+            query_opt_nullable(SOURCE_PUSH_LAST_NO_VERDICT, &request)
+        }
+        /// Record an owner's hold on `source` at `main`.
+        pub fn source_hold(&self, source: &str, main: &str, bound_s: i32, reason: Option<&str>) -> Result<Value, StoreError> {
+            query_json("select spawn_source_hold($1, $2, $3, $4)", &source, &main, &bound_s, &masked_reason(reason, REASON_CHARS, true))
+        }
+        /// Release the active hold on `source`, if any.
+        pub fn source_release(&self, source: &str) -> Result<Value, StoreError> {
+            query_json("select spawn_source_release($1)", &source)
+        }
+        /// Active hold event id on `source`, if any.
+        pub fn active_hold(&self, source: &str) -> Result<Option<i64>, StoreError> {
+            query_opt_scalar("select hold from mission_source_holds where source = $1", &source)
+        }
+        /// Missions with a gate and their actionable tasks.
+        pub fn gated_missions(&self) -> Result<Value, StoreError> { query_json(GATED) }
+        /// All open `mission_source_reds` episodes for `source`.
+        pub fn source_reds_for_source(&self, source: &str) -> Result<Value, StoreError> { query_json(SOURCE_REDS_FOR_SOURCE, &source) }
+        /// Unnotified or still-held `no_room` gate escalations.
+        pub fn gate_room_escalations(&self) -> Result<Value, StoreError> { query_json(GATE_ROOM_ESCALATIONS) }
+        /// Unnotified `host_fault` gate escalations.
+        pub fn gate_host_fault_escalations(&self) -> Result<Value, StoreError> { query_json(GATE_HOST_FAULT_ESCALATIONS) }
+        /// Unnotified `base_disagrees` alerts.
+        pub fn gate_base_disagrees_alerts(&self) -> Result<Value, StoreError> { query_json(GATE_BASE_DISAGREES_ALERTS) }
+        /// Unnotified main-red/green transitions.
+        pub fn main_red_news(&self) -> Result<Value, StoreError> { query_json(MAIN_RED_NEWS) }
+        /// Unnotified source-away/back transitions.
+        pub fn source_away_news(&self) -> Result<Value, StoreError> { query_json(SOURCE_AWAY_NEWS) }
+        /// Unnotified chain over-budget escalations.
+        pub fn over_budget_escalations(&self) -> Result<Value, StoreError> { query_json(OVER_BUDGET_ESCALATIONS) }
+        /// Unnotified integrator drain expiries.
+        pub fn drain_expiries(&self) -> Result<Value, StoreError> { query_json(DRAIN_EXPIRIES) }
+        /// Unnotified `source.hold_expired` records.
+        pub fn hold_expiries(&self) -> Result<Value, StoreError> { query_json(HOLD_EXPIRIES) }
+        /// Every active owner's hold with waiting tasks and db clock.
+        pub fn source_holds(&self) -> Result<Value, StoreError> { query_json(SOURCE_HOLDS) }
+        /// Milliseconds the fleet was alive between `from_id` and `to_id`, gaps capped at `gap_ms`.
+        pub fn fleet_alive_ms(&self, from_id: i64, to_id: i64, gap_ms: i64) -> Result<i64, StoreError> {
+            query_scalar(FLEET_ALIVE, &from_id, &to_id, &gap_ms)
+        }
+        /// Tool calls `session` started after `since_ms`.
+        pub fn tool_calls_since(&self, session: &str, since_ms: i64) -> Result<i64, StoreError> {
+            query_scalar(TOOL_CALLS_SINCE, &session, &since_ms)
+        }
+        /// When `task` went over budget, or `None`.
+        pub fn overrun_at(&self, task: i64) -> Result<Option<i64>, StoreError> {
+            query_opt_scalar(OVERRUN_AT, &task.to_string())
+        }
+        /// An agent's latest checkpoint and timestamp, or `None`.
+        pub fn checkpoint_at(&self, agent: &str) -> Result<Option<Value>, StoreError> { query_opt_json(CHECKPOINT_AT, &agent) }
+        /// Commit of an agent's latest `artifact.committed` event.
+        pub fn latest_checkpoint(&self, agent: &str) -> Result<Option<String>, StoreError> { query_opt_nullable(LATEST_CHECKPOINT, &agent) }
+        /// Steal a queued task to another idle resident in the same pool.
+        pub fn task_steal(&self, task: i64, to: &str, by: &str, reason: Option<&str>) -> Result<Value, StoreError> {
+            query_json("select spawn_task_steal($1, $2, $3, $4)", &task, &to, &by, &reason.map(masked))
+        }
+        /// Accept a report or send a task back for revision.
+        pub fn task_review(&self, task: i64, accept: bool, note: &str, revision: Option<i32>) -> Result<(), StoreError> {
+            exec_void("select spawn_task_review($1, $2, $3, $4)", &task, &accept, &masked(note), &revision)
+        }
+        /// Record an attributed review verdict bound to handoff digest and optional signature.
+        pub fn task_review_attributed(&self, task: i64, accept: bool, note: &str, revision: Option<i32>, attribution: ReviewAttribution<'_>) -> Result<(), StoreError> {
+            exec_void("select spawn_task_review($1, $2, $3, $4, $5, $6, $7)", &task, &accept, &masked(note), &revision, &attribution.by, &attribution.handoff_digest, &attribution.attestation_signature)
+        }
+        /// Cancel a task still in flight.
+        pub fn task_cancel(&self, task: i64) -> Result<(), StoreError> { exec_void("select spawn_task_cancel($1)", &task) }
+        /// Abort a task currently in `landing`.
+        pub fn task_abort_landing(&self, task_id: i64, reason: Option<&str>) -> Result<(), StoreError> {
+            exec_void("select spawn_task_abort_landing($1, $2)", &task_id, &reason.map(masked))
+        }
+        /// Re-issue a spent delivery task atomically.
+        pub fn task_reissue(&self, task: i64, attempts: &Value) -> Result<i64, StoreError> {
+            query_scalar("select spawn_task_reissue($1, $2)", &task, &masked_strings(attempts))
+        }
+        /// Restart/reassign replacement links for `session`.
+        pub fn session_links(&self, session: &str) -> Result<Value, StoreError> { query_json(SESSION_LINKS, &session) }
+        /// Restart a delivered task's worker.
+        pub fn task_restart(&self, task: i64, reason: Option<&str>) -> Result<Value, StoreError> {
+            query_json("select spawn_task_restart($1, $2)", &task, &masked_reason(reason, RESTART_REASON_BYTES, false))
+        }
+        /// Reassign a delivered task to a fresh worker.
+        pub fn task_reassign(&self, task: i64, reason: Option<&str>) -> Result<Value, StoreError> {
+            query_json("select spawn_task_reassign($1, $2)", &task, &masked_reason(reason, RESTART_REASON_BYTES, false))
+        }
+        /// Propose a resident in an optional pool.
+        pub fn resident_propose_in(&self, name: &str, charter: &str, pool: Option<&str>) -> Result<(), StoreError> {
+            exec_void("select spawn_resident_propose($1, $2, $3)", &name, &masked(charter), &pool)
+        }
+        /// Full resident roster.
+        pub fn resident_roster(&self) -> Result<Value, StoreError> { query_json(RESIDENT_ROSTER) }
+        /// Home board mission facts (`{open_tasks, remote_residents}`).
+        pub fn home_mission_facts(&self) -> Result<Value, StoreError> { query_json(HOME_MISSION_FACTS) }
+        /// Approve a proposed resident.
+        pub fn resident_approve(&self, name: &str) -> Result<(), StoreError> { exec_void("select spawn_resident_approve($1)", &name) }
+        /// Retire a resident.
+        pub fn resident_retire(&self, name: &str) -> Result<(), StoreError> { exec_void("select spawn_resident_retire($1)", &name) }
+        /// Missions with their tasks and the resident roster.
+        pub fn mission_board(&self, limit: i64) -> Result<Value, StoreError> { query_json(MISSION_BOARD, &limit) }
+        /// One mission with its tasks by id.
+        pub fn mission_by_id(&self, id: i64) -> Result<Option<Value>, StoreError> { query_opt_json(MISSION_BY_ID, &id) }
+        /// Dashboard label facts.
+        pub fn label_facts(&self) -> Result<Value, StoreError> { query_json(LABEL_FACTS) }
+        /// Label facts for specific tasks and missions.
+        pub fn label_facts_of(&self, tasks: &[i64], missions: &[i64]) -> Result<Value, StoreError> {
+            query_json(TASK_LABEL_FACTS, &tasks, &missions)
+        }
+        /// Control-stream stages of a task, oldest first.
+        pub fn task_stages(&self, task: i64) -> Result<Value, StoreError> { query_json("select spawn_task_stages($1)", &task) }
+        /// Last gate verdict per task.
+        pub fn last_gates(&self) -> Result<Value, StoreError> { query_json(LAST_GATES) }
+        /// Open objective missions with their backlog directory.
+        pub fn objective_backlogs(&self) -> Result<Value, StoreError> { query_json(OBJECTIVE_BACKLOGS) }
+        /// Open objective missions for the RSI page.
+        pub fn objective_missions(&self) -> Result<Value, StoreError> { query_json(OBJECTIVE_MISSIONS) }
+        /// Open missions with objectives or a source.
+        pub fn feature_missions(&self) -> Result<Value, StoreError> { query_json(FEATURE_MISSIONS) }
+        /// Extra source-sharing sibling missions excluding `exclude_ids`.
+        pub fn source_missions(&self, sources: &[&str], exclude_ids: &[i64]) -> Result<Value, StoreError> {
+            query_json(SOURCE_MISSIONS, &sources, &exclude_ids)
+        }
+        /// Recorded `source.moved` edges per source, oldest first.
+        pub fn source_moved_transitions(&self, sources: &[&str]) -> Result<BTreeMap<String, Vec<SourceMovedEdge>>, StoreError> {
+            query_decoded(SOURCE_MOVED_TRANSITIONS, &sources)
+        }
+        /// One task with brief, report, and gate verdicts.
+        pub fn objective_task(&self, task: i64) -> Result<Option<Value>, StoreError> { query_scalar(OBJECTIVE_TASK, &task) }
+        /// One task's full brief, report, and review note.
+        pub fn task_texts(&self, task: i64) -> Result<Option<Value>, StoreError> { query_scalar(TASK_TEXTS, &task) }
+        /// Tasks the dispatcher has to deliver, watch, or wind down.
+        pub fn delivery_rows(&self) -> Result<Value, StoreError> { query_json(DELIVERY_TASKS) }
+        /// Latest `source.moved` record, or null.
+        pub fn latest_source_moved(&self) -> Result<Value, StoreError> { query_json(LATEST_SOURCE_MOVED) }
+        /// Latest owner-landed commit on `source`, if any.
+        pub fn source_owner_landed(&self, source: &str) -> Result<Option<String>, StoreError> { query_opt_nullable(SOURCE_OWNER_LANDED, &source) }
+        /// Deploy-on-landing decision snapshot for `source`.
+        pub fn main_landing(&self, source: &str, main: &str, deployed: Option<&str>) -> Result<Value, StoreError> {
+            query_json(MAIN_LANDING, &source, &main, &deployed)
+        }
+        /// Record a `deploy.finished` control event.
+        pub fn deploy_record(&self, record: &Value) -> Result<i64, StoreError> {
+            query_scalar("select spawn_deploy_record($1)", &crate::control_mask::masked(record))
+        }
+        /// Mission pauses and unpauses for the dispatcher.
+        pub fn mission_pauses(&self) -> Result<Value, StoreError> { query_json(MISSION_PAUSES) }
+        /// Residents whose latest delivered task is cancelled.
+        pub fn cancelled_deliveries(&self) -> Result<Value, StoreError> { query_json(CANCELLED_DELIVERIES) }
+        /// Facts the dispatcher measures stalls from.
+        pub fn stall_facts(&self) -> Result<Value, StoreError> { query_json(STALL_FACTS) }
+        /// All twelve dispatcher record feeds in one round trip.
+        pub fn dispatch_records(&self) -> Result<Value, StoreError> { query_json(DISPATCH_RECORDS) }
+        /// Delivery planner bundle in one round trip.
+        pub fn work_bundle(&self) -> Result<Value, StoreError> { query_json(WORK_BUNDLE) }
+        /// Missions, reports, approvals, and human messages for the digest.
+        pub fn mission_news(&self) -> Result<Value, StoreError> { query_json(MISSION_NEWS) }
+        /// Record that a task's delivery command was submitted.
+        pub fn task_delivered(&self, task: i64, command: i64) -> Result<(), StoreError> {
+            exec_void("select spawn_task_delivered($1, $2)", &task, &command)
+        }
+        /// Store a delivered task's report without a checkpoint.
+        pub fn task_reported(&self, task: i64, report: &str) -> Result<bool, StoreError> {
+            query_scalar("select spawn_task_reported($1, $2)", &task, &masked(report))
+        }
+        /// Store a delivered task's report with optional checkpoint commit.
+        pub fn task_reported_with(&self, task: i64, report: &str, commit: Option<&str>) -> Result<bool, StoreError> {
+            query_scalar("select spawn_task_reported($1, $2, $3)", &task, &masked(report), &commit)
+        }
+        /// Store a remote agent's report for `task`.
+        pub fn task_reported_remote(&self, task: i64, job: &str, report: &str, commit: &str) -> Result<bool, StoreError> {
+            query_scalar("select spawn_task_reported_remote($1, $2, $3, $4)", &task, &job, &masked(report), &commit)
+        }
+        /// Whether an unfinished report digest was already recorded for `task`.
+        pub fn report_unfinished_recorded(&self, task: i64, digest: &str) -> Result<bool, StoreError> {
+            query_scalar("select spawn_task_report_unfinished_recorded($1, $2)", &task, &digest)
+        }
+        /// Record that a delivered task's report was unfinished.
+        pub fn task_report_unfinished(&self, task: i64, digest: &str, markers: &Value, note: &str, command: i64) -> Result<bool, StoreError> {
+            query_scalar("select spawn_task_report_unfinished($1, $2, $3, $4, $5)", &task, &digest, &masked_strings(markers), &masked(note), &command)
+        }
+        /// Record that forking a task's workspace failed.
+        pub fn task_fork_failed(&self, task: i64, from: i64, commit: &str, error: &str) -> Result<Option<i64>, StoreError> {
+            query_scalar("select spawn_task_fork_failed($1, $2, $3, $4)", &task, &from, &commit, &masked(error))
+        }
+        /// Count non-base `host_fault` gate verdicts for `task` at `(revision, base)`.
+        pub fn task_host_faults(&self, task: i64, revision: i64, base: &str) -> Result<i64, StoreError> {
+            query_scalar(TASK_HOST_FAULTS, &task.to_string(), &revision.to_string(), &base)
+        }
+        /// Checkpoint commit named by a task's latest `task.reported`.
+        pub fn reported_commit(&self, task: i64) -> Result<Option<String>, StoreError> {
+            query_opt_nullable(REPORTED_COMMIT, &task.to_string())
+        }
     }
 
-    /// Add and configure in one statement so a rejected resident leaves no orphan mission.
-    pub fn mission_add_configured(
-        &self,
-        text: &str,
-        sources: &Value,
-        settings: &Value,
-    ) -> Result<i64, StoreError> {
-        let row = self.query_one(
-            "with added as materialized (select spawn_mission_add($1, $2, 'human') as id)
-             select id, spawn_mission_reconfigure(id, $3) from added",
-            &[&masked(text), sources, settings],
-        )?;
-        Ok(row.get(0))
-    }
-
-    /// Close a mission as `done` or `dropped`.
-    pub fn mission_close(
-        &self,
-        mission: i64,
-        state: &str,
-        summary: &str,
-    ) -> Result<(), StoreError> {
-        self.execute(
-            "select spawn_mission_close($1, $2, $3)",
-            &[&mission, &state, &masked(summary)],
-        )?;
-        Ok(())
-    }
-
-    /// Give a mission a gate (or take it away) and say how its tasks are
-    /// accepted: `review` or `gate`; `node_labels`, the labels a node must
-    /// advertise to run its agent and gate jobs (none: any node). A human's
-    /// decision: owner only.
-    pub fn mission_configure(
-        &self,
-        mission: i64,
-        gate: Option<&str>,
-        accept: &str,
-        budget: Option<&Value>,
-        objectives: Option<&Value>,
-        node_labels: &[String],
-    ) -> Result<(), StoreError> {
-        self.execute(
-            "select spawn_mission_configure($1, $2, $3, $4, $5, $6)",
-            &[&mission, &gate, &accept, &budget, &objectives, &node_labels],
-        )?;
-        Ok(())
-    }
-
-    /// Change only the settings `change` names and keep the rest of the
-    /// mission's (owner only; `spawn_mission_reconfigure`, objective 027):
-    /// `gate`, `accept` and `node_labels` replace theirs, `budget` and `objectives` merge
-    /// key by key, a null clears. Returns `{mission, before, after}`; a
-    /// change that leaves the settings as they were records nothing.
-    pub fn mission_reconfigure(&self, mission: i64, change: &Value) -> Result<Value, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_mission_reconfigure($1, $2)",
-                &[&mission, change],
-            )?
-            .get(0))
-    }
-
-    /// Assign an objective mission's next task to its resident (owner only).
+    /// Assign an objective mission's next task to its resident.
     pub fn objective_assign(
         &self,
         mission: i64,
@@ -2475,8 +2099,7 @@ impl PostgresStore {
         self.objective_assign_continuing(mission, objective, scenario, brief, None)
     }
 
-    /// Objective `objective`'s task, continuing the overrun task `continues`
-    /// (its work is what the task starts from), or a first task when none.
+    /// Assign an objective task, optionally continuing an overrun task.
     pub fn objective_assign_continuing(
         &self,
         mission: i64,
@@ -2490,489 +2113,69 @@ impl PostgresStore {
         )
     }
 
-    /// As [`Self::objective_assign_continuing`], through agent grading
-    /// (docs/agent-grading.md), as `task_assign_classified` assigns: on the
-    /// model profile `model`, at `difficulty` (1 to 3, `l1` to `l3`), on
-    /// the graded preset `preset` the integrator routed it to (`model` its
-    /// model profile) or on none, recording the difficulty classifier's
-    /// decision (`classification`) when there is one. With `"default"`, 2,
-    /// no preset and no classification it is
-    /// [`Self::objective_assign_continuing`], record for record.
-    #[allow(clippy::too_many_arguments)]
-    pub fn objective_assign_classified(
-        &self,
-        mission: i64,
-        objective: i32,
-        scenario: Option<&str>,
-        brief: &str,
-        continues: Option<i64>,
-        model: &str,
-        difficulty: i32,
-        preset: Option<&str>,
-        classification: Option<&Value>,
-    ) -> Result<i64, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_objective_assign($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-                &[
-                    &mission,
-                    &objective,
-                    &scenario,
-                    &masked(brief),
-                    &continues,
-                    &model,
-                    &difficulty,
-                    &preset,
-                    &classification,
-                ],
-            )?
-            .get(0))
-    }
-
-    /// An objective mission's task outcomes, oldest first
-    /// (`OBJECTIVE_OUTCOMES`).
-    pub fn objective_outcomes(&self, mission: i64) -> Result<Value, StoreError> {
-        self.query_json(OBJECTIVE_OUTCOMES, &[&mission])
-    }
-
-    /// The objective yields not told to the supervisor yet
-    /// (`OBJECTIVE_YIELDS`).
-    pub fn objective_yields(&self) -> Result<Value, StoreError> {
-        self.query_json(OBJECTIVE_YIELDS, &[])
-    }
-
-    /// The objectives that closed solved on the base and were not told to the
-    /// supervisor yet (`OBJECTIVE_SOLVED_NEWS`).
-    pub fn objective_solved_news(&self) -> Result<Value, StoreError> {
-        self.query_json(OBJECTIVE_SOLVED_NEWS, &[])
-    }
-
-    /// An objective mission's landed tasks, newest first.
-    pub fn objective_landings(&self, mission: i64) -> Result<Value, StoreError> {
-        self.query_json(OBJECTIVE_LANDINGS, &[&mission])
-    }
-
-    /// Retire an objective by hand (objective 210): one `objective.retired`
-    /// through `spawn_objective_retire`, which checks the record's shape,
-    /// the mission and the objective's state, and sets `caller` from the
-    /// login (the owner's or the supervisor's; any other is refused).
-    /// Returns the event's id.
-    pub fn objective_retire(&self, record: &Value) -> Result<i64, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_objective_retire($1)",
-                &[&crate::control_mask::masked(record)],
-            )?
-            .get(0))
-    }
-
-    /// Gate verdicts on one objective's tasks, newest first.
-    pub fn objective_history(
-        &self,
-        mission: i64,
-        objective: i32,
-        limit: i64,
-    ) -> Result<Value, StoreError> {
-        self.query_json(OBJECTIVE_HISTORY, &[&mission, &objective, &limit])
-    }
-
-    /// The earlier tasks of one objective that ended without landing, newest
-    /// first, with the work each left (`OBJECTIVE_PRIOR_WORK`).
-    pub fn objective_prior_work(
-        &self,
-        mission: i64,
-        objective: i32,
-        limit: i64,
-    ) -> Result<Value, StoreError> {
-        self.query_json(OBJECTIVE_PRIOR_WORK, &[&mission, &objective, &limit])
-    }
-
-    /// The predecessor's work an ephemeral objective task starts from, or
-    /// null (`OBJECTIVE_FORK`).
-    pub fn objective_fork(&self, task: i64) -> Result<Value, StoreError> {
-        self.query_json(OBJECTIVE_FORK, &[&task])
-    }
-
-    /// Take the integrator's lock. False means another integrator runs now.
-    ///
-    /// The lock belongs to the connection, and the connection dies with the
-    /// process, so a killed integrator never blocks the next one.
-    pub fn integrator_try_lock(&self) -> Result<bool, StoreError> {
-        Ok(self
-            .query_one(
-                "select pg_try_advisory_lock($1, hashtext(current_schema())) as held",
-                &[&INTEGRATOR_LOCK_KEY],
-            )?
-            .get("held"))
-    }
-
-    /// Take the integrator's lock on this connection, named `name` first
-    /// (`application_name`, objective 221: `"spawn integrate pid=<pid>"`), so
-    /// a refused integrator can say who holds it. False means another
-    /// connection holds it.
+    /// Name this connection and take the integrator's advisory lock.
     pub fn integrator_lock(&self, name: &str) -> Result<bool, StoreError> {
-        self.execute("select set_config('application_name', $1, false)", &[&name])?;
+        self.exec_void("select set_config('application_name', $1, false)", &[&name])?;
         self.integrator_try_lock()
     }
 
-    /// This connection's server pid (`pg_backend_pid()`).
-    pub fn backend_pid(&self) -> Result<i32, StoreError> {
-        Ok(self.query_one("select pg_backend_pid()", &[])?.get(0))
-    }
-
-    /// Who holds the integrator's lock now, read once (objective 221):
-    /// `{pid, name, connected_ms}` (the server pid, the connection's
-    /// `application_name`, when it connected), or `None` when it is free.
-    pub fn integrator_lock_holder(&self) -> Result<Option<Value>, StoreError> {
-        Ok(self
-            .query_opt(INTEGRATOR_LOCK_HOLDER, &[&INTEGRATOR_LOCK_KEY])?
-            .map(|row| row.get::<_, Value>(0)))
-    }
-
-    /// Whether this connection holds the integrator's lock, read once
-    /// (after a pass that failed, objective 221).
-    pub fn integrator_holds_lock(&self) -> Result<bool, StoreError> {
-        Ok(self
-            .query_one(INTEGRATOR_HOLDS_LOCK, &[&INTEGRATOR_LOCK_KEY])?
-            .get(0))
-    }
-
-    /// Hold `task`'s landing for its compare-and-swap push (owner only):
-    /// `None` when the task is no longer landing or its mission was dropped
-    /// (then it is recorded cancelled). Dropping the mission waits until the
-    /// hold is dropped, so take it right before the push and keep it until
-    /// the landing is recorded.
+    /// Hold `task`'s landing lock for compare-and-swap push.
     pub fn landing_hold(&self, task: i64) -> Result<Option<LandingHold<'_>>, StoreError> {
-        let held: bool = self
-            .query_one("select spawn_landing_hold($1)", &[&task])?
-            .get(0);
+        let held: bool = self.query_scalar("select spawn_landing_hold($1)", &[&task])?;
         Ok(held.then_some(LandingHold { store: self }))
     }
 
-    /// Resume a mission (owner only): a paused one is unpaused
-    /// (`mission.unpaused`, its halt kept), a halted one that is not paused
-    /// is resumed (`mission.resumed`).
-    pub fn mission_resume(&self, mission: i64) -> Result<(), StoreError> {
-        self.execute("select spawn_mission_resume($1)", &[&mission])?;
-        Ok(())
-    }
-
-    /// Pause a mission (`mission.paused`, objective 099): owner only, never
-    /// a closed or an already paused mission. Returns the record's event id.
-    pub fn mission_pause(&self, mission: i64, reason: Option<&str>) -> Result<i64, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_mission_pause($1, $2)",
-                &[
-                    &mission,
-                    &reason.map(|reason| masked_within(reason, REASON_CHARS, true)),
-                ],
-            )?
-            .get(0))
-    }
-
-    /// The owner moved `source`'s main from `from` to `to` outside the gate
-    /// (owner only; the caller checks `to` descends from `from`). Returns how
-    /// many missions took `to` as their baseline. The move is recorded
-    /// (`source.moved`) even when none did: the dispatcher tries every spent
-    /// delivery once more after it.
-    pub fn source_moved(&self, source: &str, from: &str, to: &str) -> Result<i32, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_source_moved($1, $2, $3)",
-                &[&source, &from, &to],
-            )?
-            .get(0))
-    }
-
-    /// Ask for `commit` on `source`'s main (`spawn mission push`, owner
-    /// only): the commit waits in the source at `reference`
-    /// (`refs/spawn-owner/<commit>`). Records `source.push_requested` and
-    /// returns its event id; the integrator applies it, as `how` says.
-    pub fn source_push_request(
-        &self,
-        source: &str,
-        commit: &str,
-        reference: &str,
-        how: &PushRequest,
-    ) -> Result<i64, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_source_push_request($1, $2, $3, $4, $5, $6)",
-                &[
-                    &source,
-                    &commit,
-                    &reference,
-                    &how.gated,
-                    &how.urgent,
-                    &how.reason
-                        .as_deref()
-                        .map(|reason| masked_within(reason, PUSH_REASON_CHARS, true)),
-                ],
-            )?
-            .get(0))
-    }
-
-    /// `source`'s owner landing requests, newest first, at most `limit`, each
-    /// with its state and outcome; `commit` (a prefix) keeps that commit's
-    /// only (`SOURCE_PUSHES`).
-    pub fn source_pushes(
-        &self,
-        source: &str,
-        commit: Option<&str>,
-        limit: i64,
-    ) -> Result<Value, StoreError> {
-        self.query_json(SOURCE_PUSHES, &[&source, &commit, &limit])
-    }
-
-    /// The owner's landing requests without an outcome yet, oldest first
-    /// (`SOURCE_PUSHES_PENDING`).
-    pub fn source_pushes_pending(&self) -> Result<Value, StoreError> {
-        self.query_json(SOURCE_PUSHES_PENDING, &[])
-    }
-
-    /// The outcome of the owner's landing request `request`, `None` while it
-    /// is pending (`SOURCE_PUSH_OUTCOME`).
-    pub fn source_push_outcome(&self, request: i64) -> Result<Option<Value>, StoreError> {
-        Ok(self
-            .query_opt(SOURCE_PUSH_OUTCOME, &[&request])?
-            .map(|row| row.get(0)))
-    }
-
-    /// The reason of the last `source.push_no_verdict` recorded for the
-    /// owner's landing request `request`, `None` when it has none
-    /// (`SOURCE_PUSH_LAST_NO_VERDICT`).
-    pub fn source_push_last_no_verdict(&self, request: i64) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .query_opt(SOURCE_PUSH_LAST_NO_VERDICT, &[&request])?
-            .and_then(|row| row.get(0)))
-    }
-
-    /// Hold an owner's landing (owner only): the lock of
-    /// [`Self::landing_hold`], so no task landing's push and its record are
-    /// split by it. Take it before reading the source's main and keep it
-    /// until the outcome is recorded.
+    /// Hold the landing lock for an owner push.
     pub fn source_push_hold(&self) -> Result<LandingHold<'_>, StoreError> {
-        self.execute("select spawn_source_push_hold()", &[])?;
+        self.exec_void("select spawn_source_push_hold()", &[])?;
         Ok(LandingHold { store: self })
     }
 
-    /// Record a gate verdict, a landing, an abort or a halt, or the outcome
-    /// of an owner's landing request (`source.moved` naming its `request`,
-    /// `source.push_refused`) (owner only). A record the store declines as
-    /// already made (a second `task.held` for one task and hold:
-    /// [`Self::task_held`]) is an error here.
+    /// Record an integrator control event; errors if already recorded.
     pub fn integrator_record(&self, record: &Value) -> Result<i64, StoreError> {
         let record = crate::control_mask::masked(record);
-        self.query_one("select spawn_integrator_record($1)", &[&record])?
-            .get::<_, Option<i64>>(0)
+        self.query_scalar::<Option<i64>>("select spawn_integrator_record($1)", &[&record])?
             .ok_or_else(|| StoreError::Rejected(format!("already recorded: {record}")))
     }
 
-    /// Take the integrator's landing lock for an owner's hold on `source`
-    /// (owner only; a source no mission names, or a remote one, is
-    /// refused): a landing whose push has begun records its outcome first.
-    /// Read the source's main while the guard lives, then record the hold
-    /// with [`Self::source_hold`].
+    /// Hold the landing lock for an owner's hold on `source`.
     pub fn source_hold_lock(&self, source: &str) -> Result<LandingHold<'_>, StoreError> {
-        self.execute("select spawn_source_hold_lock($1)", &[&source])?;
+        self.exec_void("select spawn_source_hold_lock($1)", &[&source])?;
         Ok(LandingHold { store: self })
     }
 
-    /// Record the owner's hold on `source` at `main` (read under
-    /// [`Self::source_hold_lock`]) for `bound_s` seconds, with a `reason`:
-    /// `{hold, source, main, expires_ms, renews}`. Owner only.
-    pub fn source_hold(
-        &self,
-        source: &str,
-        main: &str,
-        bound_s: i32,
-        reason: Option<&str>,
-    ) -> Result<Value, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_source_hold($1, $2, $3, $4)",
-                &[
-                    &source,
-                    &main,
-                    &bound_s,
-                    &reason.map(|reason| masked_within(reason, REASON_CHARS, true)),
-                ],
-            )?
-            .get(0))
-    }
-
-    /// Release the active hold on `source`, if there is one:
-    /// `{source, released, waiting}` (`released` null: nothing recorded).
-    /// Owner only.
-    pub fn source_release(&self, source: &str) -> Result<Value, StoreError> {
-        Ok(self
-            .query_one("select spawn_source_release($1)", &[&source])?
-            .get(0))
-    }
-
-    /// The active hold on `source` (its `source.held` event id), read from
-    /// the fold now: the integrator reads it under the landing lock, right
-    /// before a push.
-    pub fn active_hold(&self, source: &str) -> Result<Option<i64>, StoreError> {
-        Ok(self
-            .query_opt(
-                "select hold from mission_source_holds where source = $1",
-                &[&source],
-            )?
-            .map(|row| row.get(0)))
-    }
-
-    /// Record that `task`'s landing waits behind `hold` on `source` and
-    /// pushed nothing (owner only): the event id, or `None` when one was
-    /// recorded for this task and hold already (nothing is recorded).
+    /// Record that `task`'s landing waits behind `hold` on `source`.
     pub fn task_held(&self, task: i64, hold: i64, source: &str) -> Result<Option<i64>, StoreError> {
-        let record = crate::control_mask::masked(&serde_json::json!({"type": "task.held",
-            "id": task, "hold": hold, "source": source}));
-        Ok(self
-            .query_one("select spawn_integrator_record($1)", &[&record])?
-            .get(0))
+        let record = crate::control_mask::masked(
+            &json!({"type": "task.held", "id": task, "hold": hold, "source": source}),
+        );
+        self.query_scalar("select spawn_integrator_record($1)", &[&record])
     }
 
-    /// Record that `hold`, the active hold on `source`, reached its
-    /// `expires_ms` on the database's clock (owner only); the store names
-    /// its bound and the tasks waiting behind it, and refuses it before then
-    /// or for a hold that is not active. The record's event id.
+    /// Record that `hold` on `source` expired.
     pub fn hold_expired(&self, source: &str, hold: i64) -> Result<i64, StoreError> {
-        self.integrator_record(&serde_json::json!({"type": "source.hold_expired",
-                                                   "source": source, "hold": hold}))
+        self.integrator_record(
+            &json!({"type": "source.hold_expired", "source": source, "hold": hold}),
+        )
     }
 
-    /// Missions with a gate and the tasks the integrator may act on: open
-    /// ones, and closed ones while the closure rule lets their work go on.
-    pub fn gated_missions(&self) -> Result<Value, StoreError> {
-        self.query_json(GATED, &[])
-    }
-
-    /// Every open `mission_source_reds` episode for `source`, regardless of
-    /// the mission's baseline `main` (issue #523). [`GATED`] projects
-    /// only the newest episode whose commit-mapped `main` matches the mission
-    /// baseline, so an older-SHA row (main moved past a deleted check) or a
-    /// shadowed second scenario can otherwise never reach the integrator's
-    /// retirement path even though the source-wide alert read still lists it.
-    pub fn source_reds_for_source(&self, source: &str) -> Result<Value, StoreError> {
-        self.query_json(SOURCE_REDS_FOR_SOURCE, &[&source])
-    }
-
-    /// The `no_room` gate records that escalate and were not told to the
-    /// supervisor yet, or were and still hold (`GATE_ROOM_ESCALATIONS`).
-    pub fn gate_room_escalations(&self) -> Result<Value, StoreError> {
-        self.query_json(GATE_ROOM_ESCALATIONS, &[])
-    }
-
-    /// The `host_fault` gate records that escalate and were not told to the
-    /// supervisor yet (`GATE_HOST_FAULT_ESCALATIONS`).
-    pub fn gate_host_fault_escalations(&self) -> Result<Value, StoreError> {
-        self.query_json(GATE_HOST_FAULT_ESCALATIONS, &[])
-    }
-
-    /// The base disagreements that carry `alert` and were not told to the
-    /// supervisor yet (`GATE_BASE_DISAGREES_ALERTS`).
-    pub fn gate_base_disagrees_alerts(&self) -> Result<Value, StoreError> {
-        self.query_json(GATE_BASE_DISAGREES_ALERTS, &[])
-    }
-
-    /// The red mains that started and the ones that ended, not told to the
-    /// supervisor yet (`MAIN_RED_NEWS`).
-    pub fn main_red_news(&self) -> Result<Value, StoreError> {
-        self.query_json(MAIN_RED_NEWS, &[])
-    }
-
-    /// The sources away from this host and back, not told to the supervisor
-    /// yet (`SOURCE_AWAY_NEWS`).
-    pub fn source_away_news(&self) -> Result<Value, StoreError> {
-        self.query_json(SOURCE_AWAY_NEWS, &[])
-    }
-
-    /// The second overrun of an objective's chain that the supervisor was
-    /// not told of yet (`OVER_BUDGET_ESCALATIONS`).
-    pub fn over_budget_escalations(&self) -> Result<Value, StoreError> {
-        self.query_json(OVER_BUDGET_ESCALATIONS, &[])
-    }
-
-    /// The integrator's expired drains not told to the supervisor yet
-    /// (`DRAIN_EXPIRIES`).
-    pub fn drain_expiries(&self) -> Result<Value, StoreError> {
-        self.query_json(DRAIN_EXPIRIES, &[])
-    }
-
-    /// The `source.hold_expired` records not told to the supervisor yet,
-    /// with their holds and waiting tasks (`HOLD_EXPIRIES`).
-    pub fn hold_expiries(&self) -> Result<Value, StoreError> {
-        self.query_json(HOLD_EXPIRIES, &[])
-    }
-
-    /// Every active owner's hold with the tasks waiting behind it, and the
-    /// database's clock (`SOURCE_HOLDS`).
-    pub fn source_holds(&self) -> Result<Value, StoreError> {
-        self.query_json(SOURCE_HOLDS, &[])
-    }
-
-    /// `session`'s events recorded after `since_ms`, readings left out, in log order
-    /// (`SESSION_ACTIVITY`).
+    /// Session events recorded after `since_ms` in log order.
     pub fn session_activity(
         &self,
         session: &str,
         since_ms: i64,
     ) -> Result<Vec<ActivityEvent>, StoreError> {
-        Ok(self
-            .query(SESSION_ACTIVITY, &[&session, &since_ms])?
-            .iter()
-            .map(|row| ActivityEvent {
+        self.query_map(SESSION_ACTIVITY, &[&session, &since_ms], |row| {
+            ActivityEvent {
                 id: row.get(0),
                 at_ms: row.get(1),
                 name: row.get(2),
                 key: row.get(3),
-            })
-            .collect())
+            }
+        })
     }
 
-    /// Milliseconds the fleet was alive between the log's events `from_id`
-    /// and `to_id`, each silence capped at `gap_ms` (`FLEET_ALIVE`).
-    pub fn fleet_alive_ms(&self, from_id: i64, to_id: i64, gap_ms: i64) -> Result<i64, StoreError> {
-        Ok(self
-            .query_one(FLEET_ALIVE, &[&from_id, &to_id, &gap_ms])?
-            .get(0))
-    }
-
-    /// Tool calls `session` started after `since_ms`: a task's budget.
-    pub fn tool_calls_since(&self, session: &str, since_ms: i64) -> Result<i64, StoreError> {
-        Ok(self
-            .query_one(TOOL_CALLS_SINCE, &[&session, &since_ms])?
-            .get(0))
-    }
-
-    /// When task `task` went over its budget (`OVERRUN_AT`), or `None`.
-    pub fn overrun_at(&self, task: i64) -> Result<Option<i64>, StoreError> {
-        Ok(self
-            .query_opt(OVERRUN_AT, &[&task.to_string()])?
-            .map(|row| row.get(0)))
-    }
-
-    /// An agent's latest checkpoint and when it was recorded
-    /// (`CHECKPOINT_AT`), or null.
-    pub fn checkpoint_at(&self, agent: &str) -> Result<Option<Value>, StoreError> {
-        Ok(self
-            .query_opt(CHECKPOINT_AT, &[&agent])?
-            .map(|row| row.get::<_, Value>(0)))
-    }
-
-    /// The commit of the agent's latest `artifact.committed` event (`LATEST_CHECKPOINT`),
-    /// if any: what its pushed branch must contain to be landed.
-    pub fn latest_checkpoint(&self, agent: &str) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .query_opt(LATEST_CHECKPOINT, &[&agent])?
-            .and_then(|row| row.get::<_, Option<String>>(0)))
-    }
-
-    /// Assign a task, run on the model profile `model`; returns its id. The
-    /// supervisor's duplicate of a task in flight is refused
-    /// ([`Self::task_assign_again`] with `again` false).
+    /// Assign a task on `model` refusing duplicate in-flight briefs.
     pub fn task_assign(
         &self,
         mission: i64,
@@ -2984,10 +2187,7 @@ impl PostgresStore {
         self.task_assign_again(mission, kind, worker, brief, model, false)
     }
 
-    /// As [`Self::task_assign`]; with `again`, a brief a task of the mission
-    /// in flight already has is assigned on purpose, from the supervisor too
-    /// (objective 212, `spawn task assign --again`). Whenever there is such
-    /// a task, the `task.assigned` record names it (`duplicate_of`).
+    /// Assign a task, optionally allowing duplicate in-flight briefs.
     pub fn task_assign_again(
         &self,
         mission: i64,
@@ -3000,8 +2200,7 @@ impl PostgresStore {
         self.task_assign_with(mission, kind, worker, brief, model, again, false)
     }
 
-    /// As [`Self::task_assign_again`]; with `pin`, the task stays with its
-    /// worker, never stolen (objective 239, `spawn task assign --pin`).
+    /// Assign a task with optional duplicate override and worker pinning.
     #[allow(clippy::too_many_arguments)]
     pub fn task_assign_with(
         &self,
@@ -3020,8 +2219,7 @@ impl PostgresStore {
         })
     }
 
-    /// As [`Self::task_assign_with`], specifying a direct engine (`claude`, `agy`)
-    /// and optional engine-native model label without requiring a grading preset.
+    /// Assign a task with direct engine and model label overrides.
     #[allow(clippy::too_many_arguments)]
     pub fn task_assign_direct(
         &self,
@@ -3044,474 +2242,67 @@ impl PostgresStore {
         })
     }
 
-    /// Move `task`, queued and unstarted, to the idle resident `to` of its
-    /// worker's pool (objective 239, `spawn_task_steal`): `by` names who,
-    /// `reason` why. Refused, recording nothing, naming the first rule that
-    /// fails. Returns `{task, from_session, to_session, agent_id}`.
-    pub fn task_steal(
-        &self,
-        task: i64,
-        to: &str,
-        by: &str,
-        reason: Option<&str>,
-    ) -> Result<Value, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_task_steal($1, $2, $3, $4)",
-                &[&task, &to, &by, &reason.map(masked)],
-            )?
-            .get(0))
-    }
-
-    /// Accept a report, or send the task back with a note. `revision` names
-    /// the revision of the report the reviewer read; `None`, the current one.
-    pub fn task_review(
-        &self,
-        task: i64,
-        accept: bool,
-        note: &str,
-        revision: Option<i32>,
-    ) -> Result<(), StoreError> {
-        self.execute(
-            "select spawn_task_review($1, $2, $3, $4)",
-            &[&task, &accept, &masked(note), &revision],
-        )?;
-        Ok(())
-    }
-
-    /// Record an attributed review verdict bound to `handoff_digest` and optional Ed25519
-    /// `attestation_signature` (`by` and signature stored verbatim).
-    pub fn task_review_attributed(
-        &self,
-        task: i64,
-        accept: bool,
-        note: &str,
-        revision: Option<i32>,
-        attribution: ReviewAttribution<'_>,
-    ) -> Result<(), StoreError> {
-        self.execute(
-            "select spawn_task_review($1, $2, $3, $4, $5, $6, $7)",
-            &[
-                &task,
-                &accept,
-                &masked(note),
-                &revision,
-                &attribution.by,
-                &attribution.handoff_digest,
-                &attribution.attestation_signature,
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Release `task`, parked by the integrator's load-sensitive bound
-    /// (`spawn task release`, owner only): records `task.released` with
-    /// `by` and `reason`, and returns what it released, read in the same
-    /// statement: `{task, pushed, scenarios, event}`, the parked pushed
-    /// commit and every scenario found load-sensitive on it. A task that is
-    /// not parked (or none) is refused by the record's check, never a
-    /// silent no-op.
+    /// Release a parked task and return its parked metadata.
     pub fn task_release(&self, task: i64, by: &str, reason: &str) -> Result<Value, StoreError> {
-        let record = crate::control_mask::masked(&serde_json::json!({"type": "task.released",
-            "id": task, "by": by, "reason": reason}));
-        let mut client = self.lock();
-        let mut tx = client.transaction().map_err(|error| backend(&error))?;
-        tx.execute("select spawn_lock_migrate_shared()", &[])
-            .map_err(|error| backend(&error))?;
-        let row = tx
-            .query_one(
-                "with parked as (
-                     select gate_parked_pushed, gate_load_sensitive_scenarios
-                       from mission_tasks where id = $1 for update)
-                 select jsonb_build_object(
-                          'task', $1::bigint,
-                          'pushed', parked.gate_parked_pushed,
-                          'scenarios', parked.gate_load_sensitive_scenarios,
-                          'event', spawn_integrator_record($2))
-                   from (select 1) one left join parked on true",
-                &[&task as &(dyn postgres::types::ToSql + Sync), &record],
-            )
-            .map_err(|error| backend(&error))?;
-        let result: Value = row.get(0);
-        tx.commit().map_err(|error| backend(&error))?;
-        Ok(result)
+        let record = crate::control_mask::masked(
+            &json!({"type": "task.released", "id": task, "by": by, "reason": reason}),
+        );
+        self.in_tx(|tx| {
+            tx.execute("select spawn_lock_migrate_shared()", &[])
+                .map_err(|e| backend(&e))?;
+            Ok(tx
+                .query_one(
+                    "with parked as (
+                         select gate_parked_pushed, gate_load_sensitive_scenarios
+                           from mission_tasks where id = $1 for update)
+                     select jsonb_build_object(
+                              'task', $1::bigint, 'pushed', parked.gate_parked_pushed,
+                              'scenarios', parked.gate_load_sensitive_scenarios,
+                              'event', spawn_integrator_record($2))
+                       from (select 1) one left join parked on true",
+                    &[&task as &(dyn postgres::types::ToSql + Sync), &record],
+                )
+                .map_err(|e| backend(&e))?
+                .get(0))
+        })
     }
 
-    /// Cancel a task still in flight: assigned, delivered, reported or sent
-    /// back, or accepted in a gated mission while its gate may still run.
-    /// Accepted work without a gate, and cancelled, landing or landed work,
-    /// is closed and refused.
-    pub fn task_cancel(&self, task: i64) -> Result<(), StoreError> {
-        self.execute("select spawn_task_cancel($1)", &[&task])?;
-        Ok(())
-    }
-
-    /// Abort a task currently in `landing` (owner only): takes the landing
-    /// hold lock (`L1`) non-blocking (`55P03` if a landing push is in flight)
-    /// before `L0` and `L2`, then emits `task.cancelled` (`from_landing: true`),
-    /// clearing `held_by` and releasing its leases without touching `gate_aborts`.
-    pub fn task_abort_landing(&self, task_id: i64, reason: Option<&str>) -> Result<(), StoreError> {
-        self.execute(
-            "select spawn_task_abort_landing($1, $2)",
-            &[&task_id, &reason.map(masked)],
-        )?;
-        Ok(())
-    }
-
-    /// Re-issue `task`, a first delivery spent without typing (owner only,
-    /// the dispatcher): cancel it naming `attempts` (every attempt of its
-    /// delivery, in order, each `{command, key, error}`) and assign it again,
-    /// in one transaction. Returns the new task's id.
-    pub fn task_reissue(&self, task: i64, attempts: &Value) -> Result<i64, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_task_reissue($1, $2)",
-                &[&task, &masked_strings(attempts)],
-            )?
-            .get(0))
-    }
-
-    /// What replaced what in `session`: the executions restarts started,
-    /// and the reassigns to and from it (`SESSION_LINKS`).
-    pub fn session_links(&self, session: &str) -> Result<Value, StoreError> {
-        self.query_json(SESSION_LINKS, &[&session])
-    }
-
-    /// Restart `task`'s worker (`spawn task restart`, the owner and the
-    /// supervisor): `task.restarted` names the running execution, the
-    /// reason and `n`; the dispatcher stops and resumes it. Only a delivered
-    /// task; any other is refused, its state named. Returns `{task,
-    /// session_id, agent_id}`.
-    pub fn task_restart(&self, task: i64, reason: Option<&str>) -> Result<Value, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_task_restart($1, $2)",
-                &[
-                    &task,
-                    &reason.map(|reason| masked_within(reason, RESTART_REASON_BYTES, false)),
-                ],
-            )?
-            .get(0))
-    }
-
-    /// Reassign `task` to a fresh worker (`spawn task reassign`, the owner
-    /// and the supervisor): cancelled naming `reassigned_as`, assigned again
-    /// naming `reassign_of`, in one transaction. Only a delivered task; any
-    /// other is refused, its state named. Returns `{task, session_id,
-    /// agent_id}` of the new task.
-    pub fn task_reassign(&self, task: i64, reason: Option<&str>) -> Result<Value, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_task_reassign($1, $2)",
-                &[
-                    &task,
-                    &reason.map(|reason| masked_within(reason, RESTART_REASON_BYTES, false)),
-                ],
-            )?
-            .get(0))
-    }
-
-    /// Propose a resident (or revise a pending proposal).
+    /// Propose a resident without a pool.
     pub fn resident_propose(&self, name: &str, charter: &str) -> Result<(), StoreError> {
         self.resident_propose_in(name, charter, None)
     }
 
-    /// As [`Self::resident_propose`], in `pool` (objective 239): approved,
-    /// its members may take each other's queued tasks.
-    pub fn resident_propose_in(
-        &self,
-        name: &str,
-        charter: &str,
-        pool: Option<&str>,
-    ) -> Result<(), StoreError> {
-        self.execute(
-            "select spawn_resident_propose($1, $2, $3)",
-            &[&name, &masked(charter), &pool],
-        )?;
-        Ok(())
-    }
-
-    /// Every resident, by name: `[{name, agent_id, session_id, state,
-    /// pool}]` (`RESIDENT_ROSTER`): the dispatcher's retired residents and
-    /// pools, in one read.
-    pub fn resident_roster(&self) -> Result<Value, StoreError> {
-        self.query_json(RESIDENT_ROSTER, &[])
-    }
-
-    /// `{open_tasks, remote_residents}` (`HOME_MISSION_FACTS`): the facts
-    /// Home reads of the whole board, not of the page of it the board
-    /// read answers. Read-only.
-    pub fn home_mission_facts(&self) -> Result<Value, StoreError> {
-        self.query_json(HOME_MISSION_FACTS, &[])
-    }
-
-    /// Approve a proposed resident. Only the owner's login (a human) may.
-    pub fn resident_approve(&self, name: &str) -> Result<(), StoreError> {
-        self.execute("select spawn_resident_approve($1)", &[&name])?;
-        Ok(())
-    }
-
-    /// Retire a resident; its work the closure rule drops is cancelled.
-    pub fn resident_retire(&self, name: &str) -> Result<(), StoreError> {
-        self.execute("select spawn_resident_retire($1)", &[&name])?;
-        Ok(())
-    }
-}
-
-/// One approved resident the liveness rule and the recovery keep
-/// ([`PostgresStore::residents_to_keep`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResidentToKeep {
-    /// Its agent.
-    pub agent_id: String,
-    /// Its session.
-    pub session_id: String,
-    /// Its approved charter.
-    pub charter: String,
-    /// An open mission names it its resident with `placement` `remote`.
-    pub remote: bool,
-}
-
-/// Reads for the board, the dispatcher and the supervisor's digest.
-impl PostgresStore {
-    /// Missions with their tasks, and the resident roster.
-    pub fn mission_board(&self, limit: i64) -> Result<Value, StoreError> {
-        self.query_json(MISSION_BOARD, &[&limit])
-    }
-
-    /// One mission with its tasks by id, not through the board's recency
-    /// window. `None` when there is no such mission.
-    pub fn mission_by_id(&self, id: i64) -> Result<Option<Value>, StoreError> {
-        self.query_opt_json(MISSION_BY_ID, &[&id])
-    }
-
-    /// What the dashboard's labels are made of (`LABEL_FACTS`).
-    pub fn label_facts(&self) -> Result<Value, StoreError> {
-        self.query_json(LABEL_FACTS, &[])
-    }
-
-    /// What the labels of `tasks` are made of (`TASK_LABEL_FACTS`).
+    /// Label facts for `tasks`.
     pub fn task_label_facts(&self, tasks: &[i64]) -> Result<Value, StoreError> {
         self.label_facts_of(tasks, &[])
     }
 
-    /// What the labels of `tasks` and the names of `missions` are made of
-    /// (`TASK_LABEL_FACTS`): each mission named or holding one of the
-    /// tasks, with those of its tasks alone.
-    pub fn label_facts_of(&self, tasks: &[i64], missions: &[i64]) -> Result<Value, StoreError> {
-        self.query_json(TASK_LABEL_FACTS, &[&tasks, &missions])
-    }
-
-    /// A task's stages from the control stream, oldest first:
-    /// `[{stage, verdict?, at_ms, took_ms?}]`, `took_ms` the time since the
-    /// task's previous record. `[]` for a task with no records. The owner's
-    /// and the supervisor's logins both read it.
-    pub fn task_stages(&self, task: i64) -> Result<Value, StoreError> {
-        self.query_json("select spawn_task_stages($1)", &[&task])
-    }
-
-    /// The last gate verdict of every task, keyed by task id. Needs read
-    /// access to `spawn_events` (the owner, the dashboard's reader).
-    pub fn last_gates(&self) -> Result<Value, StoreError> {
-        self.query_json(LAST_GATES, &[])
-    }
-
-    /// Open objective missions with their backlog directory
-    /// (`OBJECTIVE_BACKLOGS`).
-    pub fn objective_backlogs(&self) -> Result<Value, StoreError> {
-        self.query_json(OBJECTIVE_BACKLOGS, &[])
-    }
-
-    /// Open objective missions with their resident and their tasks' gate
-    /// verdicts: the RSI page.
-    pub fn objective_missions(&self) -> Result<Value, StoreError> {
-        self.query_json(OBJECTIVE_MISSIONS, &[])
-    }
-
-    /// Every open mission with objectives or a source, as
-    /// [`Self::objective_missions`] reads each (`FEATURE_MISSIONS`).
-    pub fn feature_missions(&self) -> Result<Value, StoreError> {
-        self.query_json(FEATURE_MISSIONS, &[])
-    }
-
-    /// Extra source-sharing siblings for the feature map's proof stream
-    /// (`SOURCE_MISSIONS`): every mission, in any state, whose first source
-    /// is one of `sources`, excluding `exclude_ids` — the page missions the
-    /// caller already holds as full rows. Only the proof-consumed lean
-    /// fields are projected (landed tasks only). Pass every loaded page id
-    /// so `?mission=`/`?limit=` truncation never hides an open peer.
-    pub fn source_missions(
-        &self,
-        sources: &[&str],
-        exclude_ids: &[i64],
-    ) -> Result<Value, StoreError> {
-        self.query_json(SOURCE_MISSIONS, &[&sources, &exclude_ids])
-    }
-
-    /// Each of `sources`' recorded `source.moved` edges, oldest first.
-    pub fn source_moved_transitions(
-        &self,
-        sources: &[&str],
-    ) -> Result<BTreeMap<String, Vec<SourceMovedEdge>>, StoreError> {
-        let edges = self.query_json(SOURCE_MOVED_TRANSITIONS, &[&sources])?;
-        serde_json::from_value(edges).map_err(|error| StoreError::Corrupt(error.to_string()))
-    }
-
-    /// One task with its brief, report and every gate verdict with its log;
-    /// `None` when there is no such task.
-    pub fn objective_task(&self, task: i64) -> Result<Option<Value>, StoreError> {
-        Ok(self.query_one(OBJECTIVE_TASK, &[&task])?.get(0))
-    }
-
-    /// One task's brief, report and review note in full (`TASK_TEXTS`);
-    /// `None` when there is no such task.
-    pub fn task_texts(&self, task: i64) -> Result<Option<Value>, StoreError> {
-        Ok(self.query_one(TASK_TEXTS, &[&task])?.get(0))
-    }
-
-    /// Tasks the dispatcher has to deliver, watch or wind down.
-    pub fn delivery_rows(&self) -> Result<Value, StoreError> {
-        self.query_json(DELIVERY_TASKS, &[])
-    }
-
-    /// The latest `source.moved` record, `{id, at_ms}`, or null
-    /// (`LATEST_SOURCE_MOVED`).
-    pub fn latest_source_moved(&self) -> Result<Value, StoreError> {
-        self.query_json(LATEST_SOURCE_MOVED, &[])
-    }
-
-    /// The owner's latest landing on `source`: the `to` of its latest
-    /// `source.moved` record, if any (`SOURCE_OWNER_LANDED`).
-    pub fn source_owner_landed(&self, source: &str) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .query_opt(SOURCE_OWNER_LANDED, &[&source])?
-            .and_then(|row| row.get::<_, Option<String>>(0)))
-    }
-
-    /// What deploy/on-landing.sh decides on (`MAIN_LANDING`): main's
-    /// gate-accepted landing on `source`, when the first landing after the
-    /// live commit `deployed` was, the source's hold, and how many of its
-    /// tasks the gate can still land (`judging`): a gated mission's tasks
-    /// between their report and their landing, a reported one only where
-    /// the gate accepts (elsewhere a person comes first).
-    pub fn main_landing(
-        &self,
-        source: &str,
-        main: &str,
-        deployed: Option<&str>,
-    ) -> Result<Value, StoreError> {
-        Ok(self
-            .query_one(MAIN_LANDING, &[&source, &main, &deployed])?
-            .get(0))
-    }
-
-    /// Record how a deploy ended, `deploy.finished` (owner only; the shape
-    /// is checked by `spawn_deploy_record`). Returns the event's id.
-    pub fn deploy_record(&self, record: &Value) -> Result<i64, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_deploy_record($1)",
-                &[&crate::control_mask::masked(record)],
-            )?
-            .get(0))
-    }
-
-    /// The owner's pauses and unpauses the dispatcher acts on, with the
-    /// workers each holds (`MISSION_PAUSES`).
-    pub fn mission_pauses(&self) -> Result<Value, StoreError> {
-        self.query_json(MISSION_PAUSES, &[])
-    }
-
-    /// Residents whose latest delivered task is cancelled, with the
-    /// checkpoint it started from (`CANCELLED_DELIVERIES`).
-    pub fn cancelled_deliveries(&self) -> Result<Value, StoreError> {
-        self.query_json(CANCELLED_DELIVERIES, &[])
-    }
-
-    /// What the dispatcher measures stalls from (`STALL_FACTS`).
-    pub fn stall_facts(&self) -> Result<Value, StoreError> {
-        self.query_json(STALL_FACTS, &[])
-    }
-
-    /// All twelve dispatcher record feeds read in one snapshot and one round
-    /// trip (`DISPATCH_RECORDS`), sharing a single `told` CTE across the
-    /// supervisor-digest queries.
-    pub fn dispatch_records(&self) -> Result<Value, StoreError> {
-        self.query_json(DISPATCH_RECORDS, &[])
-    }
-
-    /// Everything the delivery planner reads from the mission layer
-    /// (`residents`, `tasks`, `cancelled`, `news`, `moved`, `pauses`) in one
-    /// snapshot and one round trip (`WORK_BUNDLE`).
-    pub fn work_bundle(&self) -> Result<Value, StoreError> {
-        self.query_json(WORK_BUNDLE, &[])
-    }
-
-    /// Missions, reports, approvals and human messages for the digest.
-    pub fn mission_news(&self) -> Result<Value, StoreError> {
-        self.query_json(MISSION_NEWS, &[])
-    }
-
-    /// Approved residents that have run before: the ones the liveness rule
-    /// keeps (`RESIDENTS_TO_KEEP`), each with whether an open mission runs
-    /// it remotely (`objectives.placement = 'remote'`): such a resident's
-    /// continuity is the dispatch's, and no terminal on this host is kept
-    /// for it.
+    /// Approved residents that have run before.
     pub fn residents_to_keep(&self) -> Result<Vec<ResidentToKeep>, StoreError> {
-        let rows = self.query(RESIDENTS_TO_KEEP, &[])?;
-        Ok(rows
-            .iter()
-            .map(|row| ResidentToKeep {
-                agent_id: row.get(0),
-                session_id: row.get(1),
-                charter: row.get(2),
-                remote: row.get(3),
-            })
-            .collect())
+        self.query_map(RESIDENTS_TO_KEEP, &[], |row| ResidentToKeep {
+            agent_id: row.get(0),
+            session_id: row.get(1),
+            charter: row.get(2),
+            remote: row.get(3),
+        })
     }
 
-    /// Residents that are retired, for winding down their sessions.
+    /// Retired residents (`(agent_id, session_id)`).
     pub fn retired_residents(&self) -> Result<Vec<(String, String)>, StoreError> {
-        let rows = self.query(RETIRED_RESIDENTS, &[])?;
-        Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+        self.query_map(RETIRED_RESIDENTS, &[], |row| (row.get(0), row.get(1)))
     }
 
-    /// Where an agent's workspace comes from: `None` when no mission owns
-    /// the agent, `Some(None)` for a mission without sources (a scratch
-    /// workspace), `Some(Some(source))` otherwise. The agent's first task
-    /// decides, so a resident's workspace never jumps between sources; an
-    /// agent that ran before its first task keeps the default repository it
-    /// was mounted from (`None`).
+    /// Source owned by an agent's workspace (`None` if unowned, `Some(None)` if scratch).
     pub fn agent_source(&self, agent: &str) -> Result<Option<Option<String>>, StoreError> {
-        let rows = self.query(AGENT_SOURCE, &[&agent])?;
-        Ok(rows.first().map(|row| row.get::<_, Option<String>>(0)))
+        self.query_opt_scalar(AGENT_SOURCE, &[&agent])
     }
 
-    /// Agents with an open task, each with its workspace's source (`None`
-    /// for a mission without one), as [`Self::agent_source`] decides it.
+    /// Agents with an open task and their workspace source.
     pub fn publishing_agents(&self) -> Result<Vec<(String, Option<String>)>, StoreError> {
-        Ok(self
-            .query(PUBLISHING_AGENTS, &[])?
-            .iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect())
-    }
-}
-
-/// Delivery bookkeeping, run by the dispatcher as the owner.
-impl PostgresStore {
-    /// Record that a task's delivery command was submitted.
-    pub fn task_delivered(&self, task: i64, command: i64) -> Result<(), StoreError> {
-        self.execute("select spawn_task_delivered($1, $2)", &[&task, &command])?;
-        Ok(())
+        self.query_map(PUBLISHING_AGENTS, &[], |row| (row.get(0), row.get(1)))
     }
 
-    /// Submit a delivery's command for task `task` (`submission`, keyed
-    /// `deliver-<task>-…`), as `principal`, only while the task waits for
-    /// one (`assigned` or `revise`), under the mission's lock every
-    /// delivery takes (`spawn_task_delivery_submit`): a delivery planned
-    /// before the task went to a node is never sent. The command, or `None`
-    /// when nothing was submitted.
+    /// Submit a local delivery command for `task`.
     pub fn task_delivery_submit(
         &self,
         task: i64,
@@ -3521,13 +2312,7 @@ impl PostgresStore {
         self.task_delivery_submit_fenced(task, principal, submission, None)
     }
 
-    /// [`Self::task_delivery_submit`], fenced on the agent's work returned
-    /// from a node (AR-5C): with `expected_remote_gen` (what
-    /// [`Self::agent_remote_return_gen`] read before the agent's branch here
-    /// was brought up to that work), nothing is submitted once a newer
-    /// return was recorded meanwhile, so the delivery waits for a pass that
-    /// brings the branch up first. Nothing is submitted either while a
-    /// publication of the agent's returned work is reserved.
+    /// Submit a local delivery command fenced on `expected_remote_gen`.
     pub fn task_delivery_submit_fenced(
         &self,
         task: i64,
@@ -3537,7 +2322,7 @@ impl PostgresStore {
     ) -> Result<Option<spawn_core::id::CommandId>, StoreError> {
         let action = serde_json::to_value(&submission.action)
             .map_err(|error| StoreError::Backend(error.to_string()))?;
-        let row = self.query_one(
+        let id: Option<i64> = self.query_scalar(
             "select spawn_task_delivery_submit($1, $2, $3, $4, $5, $6, $7)",
             &[
                 &task,
@@ -3549,16 +2334,10 @@ impl PostgresStore {
                 &expected_remote_gen,
             ],
         )?;
-        let id: Option<i64> = row.get(0);
         Ok(id.map(|id| spawn_core::id::CommandId(id.unsigned_abs())))
     }
 
-    /// Submit a command to a session of this host that delivers no task
-    /// (a nudge, a restart's resume, a pause's stop or resume, a revival,
-    /// a notice), under the lock of every mission whose open task the
-    /// session holds (`spawn_session_local_submit`, AR-5C): while it holds
-    /// a task delivered to a node, only a `stop` or a `discard` is sent.
-    /// The command, or `None` when nothing was submitted.
+    /// Submit a non-delivery command to a local session under open-task mission locks.
     pub fn session_local_submit(
         &self,
         principal: &spawn_core::id::Principal,
@@ -3566,7 +2345,7 @@ impl PostgresStore {
     ) -> Result<Option<spawn_core::id::CommandId>, StoreError> {
         let action = serde_json::to_value(&submission.action)
             .map_err(|error| StoreError::Backend(error.to_string()))?;
-        let row = self.query_one(
+        let id: Option<i64> = self.query_scalar(
             "select spawn_session_local_submit($1, $2, $3, $4, $5)",
             &[
                 &principal.as_str(),
@@ -3576,157 +2355,30 @@ impl PostgresStore {
                 &action,
             ],
         )?;
-        let id: Option<i64> = row.get(0);
         Ok(id.map(|id| spawn_core::id::CommandId(id.unsigned_abs())))
     }
+}
 
-    /// Store a delivered task's report, naming no checkpoint.
-    pub fn task_reported(&self, task: i64, report: &str) -> Result<bool, StoreError> {
-        let row = self.query_one(
-            "select spawn_task_reported($1, $2)",
-            &[&task, &masked(report)],
-        )?;
-        Ok(row.get(0))
-    }
+/// One approved resident kept by liveness and recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidentToKeep {
+    /// Its agent.
+    pub agent_id: String,
+    /// Its session.
+    pub session_id: String,
+    /// Its approved charter.
+    pub charter: String,
+    /// Whether an open mission places it remotely.
+    pub remote: bool,
+}
 
-    /// Store a delivered task's report with `commit`, the agent's checkpoint
-    /// the report's turn ended with (`None`: the agent has none). The
-    /// integrator judges the report against it.
-    pub fn task_reported_with(
-        &self,
-        task: i64,
-        report: &str,
-        commit: Option<&str>,
-    ) -> Result<bool, StoreError> {
-        let row = self.query_one(
-            "select spawn_task_reported($1, $2, $3)",
-            &[&task, &masked(report), &commit],
-        )?;
-        Ok(row.get(0))
-    }
-
-    /// A remote agent's report of `task`, naming its returned `commit`
-    /// (AR-5C collection): recorded only while the task's latest delivery
-    /// is agent job `job` (`spawn_task_reported_remote`, under the
-    /// mission's lock). False, and nothing recorded, otherwise.
-    pub fn task_reported_remote(
-        &self,
-        task: i64,
-        job: &str,
-        report: &str,
-        commit: &str,
-    ) -> Result<bool, StoreError> {
-        let row = self.query_one(
-            "select spawn_task_reported_remote($1, $2, $3, $4)",
-            &[&task, &job, &masked(report), &commit],
-        )?;
-        Ok(row.get(0))
-    }
-
-    /// Whether a report of `task` with content digest `digest` was already
-    /// found unfinished for the task's current revision: its
-    /// `task.report_unfinished` record exists.
-    pub fn report_unfinished_recorded(&self, task: i64, digest: &str) -> Result<bool, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_task_report_unfinished_recorded($1, $2)",
-                &[&task, &digest],
-            )?
-            .get(0))
-    }
-
-    /// Record that a delivered task's report was not taken because it is
-    /// still a draft: its content's `digest`, the `markers` found, and the
-    /// note to its worker (`note`, its key, and `command`). False, and
-    /// nothing recorded, when that content was recorded already for the
-    /// task's revision, or the task is not delivered.
-    pub fn task_report_unfinished(
-        &self,
-        task: i64,
-        digest: &str,
-        markers: &Value,
-        note: &str,
-        command: i64,
-    ) -> Result<bool, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_task_report_unfinished($1, $2, $3, $4, $5)",
-                &[
-                    &task,
-                    &digest,
-                    &masked_strings(markers),
-                    &masked(note),
-                    &command,
-                ],
-            )?
-            .get(0))
-    }
-
-    /// Record that the fork of assigned task `task`'s workspace from task
-    /// `from`'s work (`commit`) failed with `error`: once per task. How long
-    /// ago its first failure was recorded, in ms (0: now); `None` when the
-    /// task is not assigned (nothing recorded).
-    pub fn task_fork_failed(
-        &self,
-        task: i64,
-        from: i64,
-        commit: &str,
-        error: &str,
-    ) -> Result<Option<i64>, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_task_fork_failed($1, $2, $3, $4)",
-                &[&task, &from, &commit, &masked(error)],
-            )?
-            .get(0))
-    }
-
-    /// How many `host_fault` gate verdicts task `task` has at its report
-    /// revision `revision` judged against main `base` (the record's `base`:
-    /// a fault on an older main says nothing of this one), but a base-only
-    /// one (the gate's fact `on` `base`, before any candidate code ran):
-    /// read from its control records by the record-id index. The integrator
-    /// counts the next one past its cap as an abort.
-    pub fn task_host_faults(
-        &self,
-        task: i64,
-        revision: i64,
-        base: &str,
-    ) -> Result<i64, StoreError> {
-        Ok(self
-            .query_one(
-                TASK_HOST_FAULTS,
-                &[&task.to_string(), &revision.to_string(), &base],
-            )?
-            .get(0))
-    }
-
-    /// The checkpoint the task's latest report names (`commit` of its latest
-    /// `task.reported`): `None` for a report that names none (one recorded
-    /// before reports named their checkpoint), or no report.
-    pub fn reported_commit(&self, task: i64) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .query_opt(REPORTED_COMMIT, &[&task.to_string()])?
-            .and_then(|row| row.get::<_, Option<String>>(0)))
-    }
-
+impl PostgresStore {
     /// Read the typed `session_control` stream (`control.recorded` rows
-    /// ordered by `(session_seq, id)`).
-    ///
-    /// When `strict` is `true`, every row must validate against
-    /// [`ControlRecord::from_value_strict`]. When `strict` is `false`, rows
-    /// decode via [`ControlRecord::from_value_compat`], skipping unknown or
-    /// unparseable historical variants while accumulating structured warning
-    /// counts in the returned metadata JSON.
     pub fn control_record_stream(&self, strict: bool) -> Result<ControlRecordStream, StoreError> {
         self.control_record_stream_after(strict, None)
     }
 
     /// [`Self::control_record_stream`] from a cursor: only the records whose
-    /// `session_seq` is after `after_seq` (every record for `None`), so a
-    /// reader holding a replay checkpoint through `after_seq` reads only the
-    /// tail it folds on top of it
-    /// ([`ReplayState::resume`](spawn_core::control::ReplayState::resume)).
     pub fn control_record_stream_after(
         &self,
         strict: bool,
@@ -3798,10 +2450,6 @@ impl PostgresStore {
     }
 
     /// Replay `session_control` into deterministic [`TaskEpisode`] projections
-    /// and summary counts, optionally filtered to `mission_id` after full
-    /// stream folding so mission and resident closure rules remain exact.
-    /// Folds the whole stream; [`Self::replay_episodes_cached`] resumes from
-    /// a checkpoint instead.
     pub fn replay_episodes(
         &self,
         mission_id: Option<i64>,
@@ -3816,10 +2464,6 @@ impl PostgresStore {
     }
 
     /// Compare replayed [`TaskEpisode`] projections against `mission_tasks` SQL
-    /// row JSON objects (`{id, mission_id, state, revisions, quality_rejections,
-    /// difficulty, preset_id, first_preset_id, model, agent_id, session_id}`).
-    ///
-    /// Returns `(parity_ok, drifts)`.
     pub fn compare_episode_parity(
         episodes: &[TaskEpisode],
         sql_rows: &[Value],
@@ -3859,8 +2503,6 @@ impl PostgresStore {
     }
 
     /// Replay `session_control` into [`TaskEpisode`] projections and verify
-    /// parity against `mission_tasks` SQL rows (readable by both `owner` and
-    /// `spawn_reader`).
     pub fn episode_parity_report(
         &self,
         mission_id: Option<i64>,
@@ -3889,8 +2531,6 @@ select id, mission_id, state, revisions, quality_rejections, difficulty,
  where ($1::bigint is null or mission_id = $1)
  order by id";
 
-/// The episodes of `mission_id` (every one for `None`) among `episodes`,
-/// folded from the whole stream, and their summary over `stream_meta`.
 pub(crate) fn episodes_summary(
     mut episodes: Vec<TaskEpisode>,
     mission_id: Option<i64>,
@@ -4006,16 +2646,12 @@ fn compare_task_fields(ep: &TaskEpisode, sql: &Value, drifts: &mut Vec<Value>) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
     use spawn_core::mission::TaskState;
 
-    /// Objective 171: free text for a control record is masked; a reason
-    /// within its limit stays within it once masked (in chars or in bytes,
-    /// as the store counts it), cut at a char boundary; text already over
-    /// its limit is not cut; every string of a JSON value is masked.
     #[test]
     fn text_for_a_control_record_is_masked_within_its_limit() {
         use super::{masked, masked_strings, masked_within};
-        use serde_json::json;
         let token = "ghp_171madeup0123456789abcdefghijklmnopq";
         let said = masked(&format!("curl -H 'Authorization: Bearer {token}'"));
         assert!(
@@ -4024,49 +2660,40 @@ mod tests {
         );
         assert_eq!(masked("no secret here"), "no secret here");
 
-        // 494 é and " PWD=x": 500 chars, masked longer, cut back to 500.
         let reason = format!("{} PWD=x", "é".repeat(494));
         assert_eq!(reason.chars().count(), 500);
         let kept = masked_within(&reason, 500, true);
         assert_eq!(kept.chars().count(), 500, "{kept}");
         assert!(!kept.contains("PWD=x"), "{kept}");
-        // 997 é and " PWD=x": 2000 bytes, kept within 2000 bytes.
+
         let reason = format!("{} PWD=x", "é".repeat(997));
         assert_eq!(reason.len(), 2000);
         let kept = masked_within(&reason, 2000, false);
-        assert!(kept.len() <= 2000 && kept.len() >= 1998, "{}", kept.len());
-        assert!(!kept.contains("PWD=x"));
-        // Short text is masked whole, not cut.
+        assert!((1998..=2000).contains(&kept.len()) && !kept.contains("PWD=x"));
         assert_eq!(masked_within("PWD=x", 500, true), masked("PWD=x"));
-        // Already over: not cut, so the store refuses it as before.
+
         let over = format!("{} PWD=x", "r".repeat(600));
         assert_eq!(masked_within(&over, 500, true), masked(&over));
         assert!(masked_within(&over, 500, true).chars().count() > 500);
 
         let nested = masked_strings(&json!({"attempts": [
-            {"command": 3, "error": format!("token {token}")}, "PGPASSWORD=hunter171"],
-            "n": 2}));
+            {"command": 3, "error": format!("token {token}")}, "PGPASSWORD=hunter171"], "n": 2}));
         let text = nested.to_string();
         assert!(
             !text.contains(token) && !text.contains("hunter171"),
             "{text}"
         );
-        assert_eq!(nested["n"], 2);
-        assert_eq!(nested["attempts"][0]["command"], 3);
+        assert_eq!(
+            (&nested["n"], &nested["attempts"][0]["command"]),
+            (&json!(2), &json!(3))
+        );
     }
 
-    /// Objective 190: the integrator's polled read of the gated missions
-    /// reads each baseline, base and candidate, the red episode set's main
-    /// mappings (the pick filter, the picked episode's projected main and
-    /// the max-anchor filter) and the gate's two pushed commits (objective
-    /// 177's) through the commit map inlined: its plan reads the map's
-    /// primary key and calls no plpgsql `spawn_commit_now`, so no function
-    /// runs per row.
     #[test]
     fn the_gated_read_reads_the_commit_map_inlined() {
         let schema = crate::testing::TestSchema::new("gated_inlined");
-        let store = schema.store();
-        let plan = store
+        let plan = schema
+            .store()
             .query_json(
                 &format!("explain (verbose, costs off, format json) {}", super::GATED),
                 &[],
@@ -4078,18 +2705,11 @@ mod tests {
             plan.matches(r#""Relation Name":"spawn_commit_map""#)
                 .count(),
             8,
-            "the mission baseline, the task base/candidate, the red pick \
-             mapping, the picked red main, the red max-anchor mapping and the \
-             two pushed commits: {plan}"
+            "{plan}"
         );
     }
 
-    /// The lead's live size of 22:51: a map of 4,840 pairs (a tenth of
-    /// them dropped), 9 gated missions, 398 tasks of which 61 open, half
-    /// their commits named by the map; a third of the tasks with a parked push, a quarter with a
-    /// load-sensitive one (objective 177's two).
     fn seed_live_size(schema: &crate::testing::TestSchema, store: &crate::PostgresStore) {
-        // Every tenth commit dropped by the rewrite (no new id).
         let pairs: Vec<(String, Option<String>)> = (0..4840)
             .map(|i| {
                 let new = (i % 10 != 0).then(|| format!("{:040x}", i + 1_000_000));
@@ -4097,11 +2717,10 @@ mod tests {
             })
             .collect();
         store.commit_map_load(&pairs).expect("the map");
-        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).expect("connect");
+        let mut client = schema_client(schema);
         client
-            .batch_execute(&format!(
-                "set search_path to {name};
-                 insert into mission_missions (text, origin, created_at_ms, updated_at_ms, gate, accept, baseline)
+            .batch_execute(
+                "insert into mission_missions (text, origin, created_at_ms, updated_at_ms, gate, accept, baseline)
                    select 'm' || i, 'human', 0, 0, '/gate', 'gate', lpad(to_hex(i * 2), 40, '0')
                      from generate_series(1, 9) i;
                  insert into mission_tasks (mission_id, kind, agent_id, session_id, brief, state,
@@ -4112,42 +2731,25 @@ mod tests {
                      from generate_series(1, 398) i;
                  update mission_tasks set gate_parked_pushed = base where id % 3 = 0;
                  update mission_tasks set gate_load_sensitive_pushed = base where id % 4 = 0;
-                 -- Two red episodes on the source mission 1 names. Mission 1's
-                 -- baseline is 0x002 and the map translates 0x002 -> 1000002
-                 -- while 0x004 -> 1000004, so the baseline-matched set is
-                 -- only the check-tests episode; the parity comparison below
-                 -- therefore executes the red lateral/scalar translation with
-                 -- real rows on both forms.
-                 update mission_missions set sources = jsonb_build_array('/data01/live-red-source')
-                  where id = 1;
-                 insert into mission_source_reds
-                   (source, scenario, event, main, failures, since_ms, red_ms, tasks)
-                 values ('/data01/live-red-source', 'check-tests.sh', 900001,
-                         lpad(to_hex(2), 40, '0'),
-                         jsonb_build_array(jsonb_build_object('test', 'live t1', 'class', 'red')),
-                         1000, 2000, jsonb_build_array(7)),
-                        ('/data01/live-red-source', 'check-web.sh', 900002,
-                         lpad(to_hex(4), 40, '0'),
-                         jsonb_build_array(jsonb_build_object('test', 'live t2', 'class', 'red')),
-                         3000, 4000, jsonb_build_array(8));
+                 update mission_missions set sources = jsonb_build_array('/data01/live-red-source') where id = 1;
+                 insert into mission_source_reds (source, scenario, event, main, failures, since_ms, red_ms, tasks)
+                 values ('/data01/live-red-source', 'check-tests.sh', 900001, lpad(to_hex(2), 40, '0'),
+                         jsonb_build_array(jsonb_build_object('test', 'live t1', 'class', 'red')), 1000, 2000, jsonb_build_array(7)),
+                        ('/data01/live-red-source', 'check-web.sh', 900002, lpad(to_hex(4), 40, '0'),
+                         jsonb_build_array(jsonb_build_object('test', 'live t2', 'class', 'red')), 3000, 4000, jsonb_build_array(8));
                  insert into mission_source_red_probes (source, probed_ms, probed_candidates)
                  values ('/data01/live-red-source', 1500, '[]'::jsonb);
                  analyze mission_missions; analyze mission_tasks;",
-                name = schema.name()
-            ))
+            )
             .expect("seed");
         client
-            .batch_execute("vacuum analyze spawn_commit_map")
+            .batch_execute("vacuum analyze spawn_commit_map;")
             .expect("vacuum");
     }
 
-    /// The gated read's answer with the translations as main reads them
-    /// (objective 177's scalar `spawn_commit_now` calls), for comparing.
     fn gated_scalar_form() -> String {
         let mut text = super::GATED.to_string();
         for (lateral, scalar) in [
-            // `mb.now` is read in the select list AND in the red episode
-            // filters, so the substring rewrite covers every reference.
             ("mb.now", "spawn_commit_now(m.baseline)"),
             ("'base', kb.now", "'base', spawn_commit_now(k.base)"),
             (
@@ -4168,9 +2770,6 @@ mod tests {
                 "coalesce(kp.now, k.gate_parked_pushed)",
                 "coalesce(spawn_commit_now(k.gate_parked_pushed), k.gate_parked_pushed)",
             ),
-            // Drop every rows-lateral join clause (indentation and the
-            // surrounding whitespace stay; the scalar calls above carry the
-            // mapping). The assertion below proves no rows call survives.
             (
                 "cross join lateral spawn_commit_now_rows(m.baseline) mb",
                 "",
@@ -4197,15 +2796,10 @@ mod tests {
         text
     }
 
-    /// A read's answer, the time of the read (`now_ms`) left out, as text,
-    /// and its md5: the same bytes from another form or build.
     fn gated_answer(store: &crate::PostgresStore, sql: &str) -> (String, String) {
         let answer = store
             .query_json(
-                &format!(
-                    "select coalesce(jsonb_agg(e - 'now_ms' order by (e ->> 'id')::bigint), '[]')
-                       from jsonb_array_elements(({sql})) e"
-                ),
+                &format!("select coalesce(jsonb_agg(e - 'now_ms' order by (e ->> 'id')::bigint), '[]') from jsonb_array_elements(({sql})) e"),
                 &[],
             )
             .expect("the gated read")
@@ -4217,10 +2811,6 @@ mod tests {
         (answer, md5)
     }
 
-    /// Objective 190: at live size, with dropped commits in the map, the
-    /// lateral form answers byte for byte as the scalar calls main makes
-    /// (each translation, a dropped id coalesced to itself where 177 reads
-    /// it so, a missing one kept, null kept null).
     #[test]
     fn the_gated_read_answers_as_the_scalar_translation_does() {
         let schema = crate::testing::TestSchema::new("gated_same");
@@ -4230,25 +2820,14 @@ mod tests {
         assert!(!scalar.contains("spawn_commit_now_rows"), "{scalar}");
         let (lateral, lateral_md5) = gated_answer(&store, super::GATED);
         let (scalar, scalar_md5) = gated_answer(&store, &scalar);
-        assert_eq!(lateral, scalar);
-        assert_eq!(lateral_md5, scalar_md5);
-        assert!(
-            lateral.contains(&format!("{:040x}", 1_000_004)),
-            "a translated base read"
-        );
+        assert_eq!((&lateral, &lateral_md5), (&scalar, &scalar_md5));
+        assert!(lateral.contains(&format!("{:040x}", 1_000_004)));
     }
 
-    /// Each of `reads` timed (EXPLAIN ANALYZE's execution time), interleaved
-    /// so a loaded host weighs on every read alike: 9 rounds, each read once
-    /// a round; each read's times printed with their minimum (its own cost)
-    /// and median (as the host gave it); the minima returned, NaN for a read
-    /// this build does not have.
     fn timed(store: &crate::PostgresStore, reads: &[(&str, String)]) -> Vec<f64> {
         let mut runs: Vec<Vec<f64>> = vec![Vec::new(); reads.len()];
         for _ in 0..9 {
             for (at, (_, sql)) in reads.iter().enumerate() {
-                // A form this build does not have (spawn_commit_now_rows
-                // before objective 190) is left out.
                 if let Ok(explained) = store.query_json(
                     &format!("explain (analyze, timing off, summary on, format json) {sql}"),
                     &[],
@@ -4257,53 +2836,40 @@ mod tests {
                 }
             }
         }
-        let mut least = Vec::new();
-        for ((name, _), times) in reads.iter().zip(&mut runs) {
-            if times.is_empty() {
-                println!("{name}: not on this build");
-                least.push(f64::NAN);
-                continue;
-            }
-            times.sort_by(f64::total_cmp);
-            println!(
-                "{name}: min {:.3} ms, median {:.3} ms, of {times:?}",
-                times[0], times[4]
-            );
-            least.push(times[0]);
-        }
-        least
+        reads
+            .iter()
+            .zip(&mut runs)
+            .map(|((name, _), times)| {
+                if times.is_empty() {
+                    println!("{name}: not on this build");
+                    return f64::NAN;
+                }
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "{name}: min {:.3} ms, median {:.3} ms, of {times:?}",
+                    times[0], times[4]
+                );
+                times[0]
+            })
+            .collect()
     }
 
-    /// Objective 190's timing, at live size (the lead's 22:51 reading: 9
-    /// missions, 398 tasks of which 61 open, a map of about 4,840 pairs):
-    /// EXPLAIN ANALYZE of the real gated read and the same read with the
-    /// commits as recorded, 9 interleaved rounds ([`timed`]), each printed;
-    /// the translation's part (the least gated minus the least as
-    /// recorded) under 1 ms. Ignored: a timing is the proof's
-    /// measurement (`cargo test -- --ignored --nocapture`), not a gate check
-    /// on a loaded host.
     #[test]
     #[ignore = "a timing: run by hand for the proof"]
     fn the_gated_read_at_live_size_takes_under_a_millisecond() {
         let schema = crate::testing::TestSchema::new("gated_timing");
         let store = schema.store();
         seed_live_size(&schema, &store);
-        let tasks = store.gated_missions().expect("the gated read");
-        let read_open: usize = tasks
+        let read_open: usize = store
+            .gated_missions()
+            .expect("the gated read")
             .as_array()
             .expect("missions")
             .iter()
-            .map(|mission| mission["tasks"].as_array().map_or(0, Vec::len))
+            .map(|m| m["tasks"].as_array().map_or(0, Vec::len))
             .sum();
-        assert_eq!(read_open, 61, "the open tasks read");
-        // The answer's bytes, to compare with the same test on another
-        // build (main's GATED before objective 190).
+        assert_eq!(read_open, 61);
         println!("gated answer md5 {}", gated_answer(&store, super::GATED).1);
-        // The gated read; the same with the commits as recorded (no
-        // translation); the open tasks' two commits through each form.
-        // The same text with no translation: this build's lateral form
-        // (objective 190) or main's scalar calls (before it), so the test
-        // copied onto main times main's read alike.
         let mut plain = super::GATED.to_string();
         for (form, recorded) in [
             ("mb.now as baseline", "m.baseline"),
@@ -4357,43 +2923,24 @@ mod tests {
         ] {
             plain = plain.replace(form, recorded);
         }
-        assert!(
-            !plain.contains("spawn_commit_now"),
-            "no translation left: {plain}"
-        );
+        assert!(!plain.contains("spawn_commit_now"), "{plain}");
         let open = "from mission_tasks k where k.state not in ('cancelled', 'landed')";
         let reads = [
             ("gated", super::GATED.to_string()),
             ("gated, commits as recorded", plain),
-            (
-                "open tasks, spawn_commit_now",
-                format!("select spawn_commit_now(k.base), spawn_commit_now(k.candidate) {open}"),
-            ),
+            ("open tasks, spawn_commit_now", format!("select spawn_commit_now(k.base), spawn_commit_now(k.candidate) {open}")),
             (
                 "open tasks, spawn_commit_now_rows",
-                format!(
-                    "select b.now, c.now {open_from} \
-                     cross join lateral spawn_commit_now_rows(k.base) b \
-                     cross join lateral spawn_commit_now_rows(k.candidate) c {open_where}",
-                    open_from = "from mission_tasks k",
-                    open_where = "where k.state not in ('cancelled', 'landed')"
-                ),
+                "select b.now, c.now from mission_tasks k cross join lateral spawn_commit_now_rows(k.base) b cross join lateral spawn_commit_now_rows(k.candidate) c where k.state not in ('cancelled', 'landed')".to_string(),
             ),
-            (
-                "open tasks, as recorded",
-                format!("select k.base, k.candidate {open}"),
-            ),
+            ("open tasks, as recorded", format!("select k.base, k.candidate {open}")),
         ];
         let least = timed(&store, &reads);
-        assert!(
-            least[0] - least[1] < 1.0,
-            "the translation's part of the gated read: {least:?}"
-        );
+        assert!(least[0] - least[1] < 1.0, "{least:?}");
     }
 
     #[test]
     fn mission_by_id_finds_an_old_closed_mission_outside_the_board_window() {
-        use serde_json::json;
         let schema = crate::testing::TestSchema::new("mission_by_id");
         let store = schema.store();
         let old = store
@@ -4404,11 +2951,11 @@ mod tests {
             .expect("old task");
         store
             .mission_close(old, "done", "finished long ago")
-            .expect("close old mission");
+            .expect("close");
         for n in 0..20 {
             store
                 .mission_add(&format!("newer {n}"), &json!([]), "human")
-                .expect("newer mission");
+                .expect("newer");
         }
         let board = store.mission_board(20).expect("board");
         assert!(
@@ -4416,16 +2963,26 @@ mod tests {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .all(|mission| mission["id"] != old)
+                .all(|m| m["id"] != old)
         );
         let found = store
             .mission_by_id(old)
             .expect("direct read")
             .expect("old mission");
-        assert_eq!(found["id"], old);
-        assert_eq!(found["text"], "old mission");
-        assert_eq!(found["state"], "done");
-        assert_eq!(found["sources"], json!(["/tmp/old source.git"]));
+        assert_eq!(
+            (
+                &found["id"],
+                &found["text"],
+                &found["state"],
+                &found["sources"]
+            ),
+            (
+                &json!(old),
+                &json!("old mission"),
+                &json!("done"),
+                &json!(["/tmp/old source.git"])
+            )
+        );
         for field in [
             "gate",
             "accept",
@@ -4437,8 +2994,10 @@ mod tests {
         ] {
             assert!(found.get(field).is_some(), "missing {field}: {found}");
         }
-        assert_eq!(found["tasks"][0]["id"], task);
-        assert_eq!(found["tasks"][0]["state"], "cancelled");
+        assert_eq!(
+            (&found["tasks"][0]["id"], &found["tasks"][0]["state"]),
+            (&json!(task), &json!("cancelled"))
+        );
         for field in [
             "kind",
             "agent_id",
@@ -4456,22 +3015,19 @@ mod tests {
         assert_eq!(store.mission_by_id(i64::MAX).expect("unknown"), None);
     }
 
-    /// The values allowed by the check constraint on `mission_tasks.state`,
-    /// read from the schema text.
     fn constrained_task_states() -> Vec<String> {
-        let table = crate::SCHEMA
+        crate::SCHEMA
             .split_once("create table if not exists mission_tasks (")
-            .expect("the schema creates mission_tasks")
-            .1;
-        let list = table
+            .expect("mission_tasks")
+            .1
             .split_once("check (state in (")
-            .expect("mission_tasks.state has a check constraint")
+            .expect("check")
             .1
             .split_once(')')
-            .expect("the constraint list is closed")
-            .0;
-        list.split(',')
-            .map(|value| value.trim().trim_matches('\'').to_string())
+            .expect("closed")
+            .0
+            .split(',')
+            .map(|v| v.trim().trim_matches('\'').to_string())
             .collect()
     }
 
@@ -4497,20 +3053,14 @@ mod tests {
         client: &mut postgres::Client,
         seq: &mut i64,
         at_ms: i64,
-        record: &serde_json::Value,
+        record: &Value,
     ) -> i64 {
         *seq += 1;
-        let kind = serde_json::json!({
-            "name": "control.recorded",
-            "detail": { "record": record }
-        });
         client
             .query_one(
-                "insert into spawn_events \
-                 (agent_id, session_id, source, kind, session_seq, recorded_at_ms) \
-                 values ('agent_control', 'session_control', 'host', $1, $2, $3) \
-                 returning id",
-                &[&kind, seq, &at_ms],
+                "insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms) \
+                 values ('agent_control', 'session_control', 'host', $1, $2, $3) returning id",
+                &[&json!({"name": "control.recorded", "detail": { "record": record }}), seq, &at_ms],
             )
             .expect("insert control event")
             .get(0)
@@ -4520,15 +3070,13 @@ mod tests {
         client: &mut postgres::Client,
         key: &str,
         succeeded: bool,
-        tags: &serde_json::Value,
+        tags: &Value,
     ) {
-        let action = serde_json::json!({ "type": "input", "tags": tags });
         client
             .execute(
-                "insert into spawn_commands \
-                 (principal, idempotency_key, agent_id, session_id, action, state, succeeded, created_at_ms) \
+                "insert into spawn_commands (principal, idempotency_key, agent_id, session_id, action, state, succeeded, created_at_ms) \
                  values ('spawn-dispatch', $1, 'agent_supervisor', 'session_supervisor', $2, 'finished', $3, 1000)",
-                &[&key, &action, &succeeded],
+                &[&key, &json!({ "type": "input", "tags": tags }), &succeeded],
             )
             .expect("insert supervisor command");
     }
@@ -4537,7 +3085,7 @@ mod tests {
         client: &mut postgres::Client,
         text: &str,
         state: &str,
-        objectives: Option<&serde_json::Value>,
+        objectives: Option<&Value>,
     ) -> i64 {
         client
             .query_one(
@@ -4560,8 +3108,7 @@ mod tests {
     ) -> i64 {
         client
             .query_one(
-                "insert into mission_tasks \
-                 (mission_id, kind, agent_id, session_id, brief, state, objective, created_by, created_at_ms, updated_at_ms) \
+                "insert into mission_tasks (mission_id, kind, agent_id, session_id, brief, state, objective, created_by, created_at_ms, updated_at_ms) \
                  values ($1, $2, $3, $4, 'brief', $5, $6, 'human', 1000, 1000) returning id",
                 &[&mission_id, &kind, &agent, &session, &state, &objective],
             )
@@ -4569,30 +3116,63 @@ mod tests {
             .get(0)
     }
 
-    fn seed_dispatch_host_events(
+    fn assert_dispatch_records_parity(
+        store: &crate::PostgresStore,
+        bundled: &Value,
+        require_non_empty: bool,
+    ) {
+        for (key, individual) in [
+            ("gate_room_escalations", store.gate_room_escalations()),
+            (
+                "gate_host_fault_escalations",
+                store.gate_host_fault_escalations(),
+            ),
+            (
+                "gate_base_disagrees_alerts",
+                store.gate_base_disagrees_alerts(),
+            ),
+            ("main_red_news", store.main_red_news()),
+            ("source_away_news", store.source_away_news()),
+            ("over_budget_escalations", store.over_budget_escalations()),
+            ("objective_yields", store.objective_yields()),
+            ("objective_solved_news", store.objective_solved_news()),
+            ("objective_backlogs", store.objective_backlogs()),
+            ("hold_expiries", store.hold_expiries()),
+            ("drain_expiries", store.drain_expiries()),
+            ("model_finals", store.model_finals()),
+        ] {
+            let expected = individual.expect(key);
+            if require_non_empty {
+                assert!(
+                    !expected.as_array().expect("array").is_empty(),
+                    "empty {key}"
+                );
+            }
+            assert_eq!(bundled[key], expected, "parity {key}");
+        }
+    }
+
+    fn seed_controls(
         client: &mut postgres::Client,
         seq: &mut i64,
-        task_id: i64,
-        mission_id: i64,
         tags: &mut Vec<String>,
-    ) -> (i64, i64) {
-        use serde_json::json;
-        let room_ev = json!({"type":"task.gated","id":task_id.to_string(),"verdict":"no_room","escalate":true});
-        let room_keep = insert_control(client, seq, 1000, &room_ev);
-        let room_told_gone = insert_control(client, seq, 1001, &room_ev);
-        let room_told_holds = insert_control(client, seq, 2000, &room_ev);
-        client
-            .execute(
-                "update mission_missions set gate_room_escalated = true, \
-                 gate_room_task = $1, gate_room_since_ms = 2000 where id = $2",
-                &[&task_id, &mission_id],
-            )
-            .expect("set gate_room hold");
-        tags.push(format!("host gate-room-{room_told_gone}"));
-        tags.push(format!("host gate-room-{room_told_holds}"));
+        items: &[(i64, Value, Option<&str>)],
+    ) {
+        for (at_ms, record, prefix) in items {
+            let ev_id = insert_control(client, seq, *at_ms, record);
+            if let Some(p) = prefix {
+                tags.push(format!("{p}{ev_id}"));
+            }
+        }
+    }
 
-        let tid = task_id.to_string();
-        for (at_ms, record, prefix) in [
+    fn seed_dispatch_host_controls(
+        client: &mut postgres::Client,
+        seq: &mut i64,
+        tags: &mut Vec<String>,
+        tid: &str,
+    ) {
+        let items = [
             (
                 1002,
                 json!({"type":"task.gated","id":tid,"verdict":"host_fault","escalate":true,"log":"drop-me"}),
@@ -4648,114 +3228,23 @@ mod tests {
                 json!({"type":"task.over_budget","id":tid,"chain":true}),
                 Some("host over-budget-"),
             ),
-        ] {
-            let ev_id = insert_control(client, seq, at_ms, &record);
-            if let Some(tag_prefix) = prefix {
-                tags.push(format!("{tag_prefix}{ev_id}"));
-            }
-        }
-        // Failed commands and non-array `tags` must neither suppress nor error.
-        insert_supervisor_command(
-            client,
-            "told-failed",
-            false,
-            &json!([format!("host gate-room-{room_keep}")]),
-        );
-        insert_supervisor_command(client, "told-scalar", true, &json!("not-an-array"));
-        (room_told_gone, room_told_holds)
-    }
-
-    fn seed_dispatch_mission_events(
-        client: &mut postgres::Client,
-        seq: &mut i64,
-        task_id: i64,
-        mission_id: i64,
-        yield_keep: i64,
-        yield_told: i64,
-        tags: &mut Vec<String>,
-    ) {
-        use serde_json::json;
-        let _yield_keep_ev = insert_control(
-            client,
-            seq,
-            1013,
-            &json!({"type":"task.cancelled","id":yield_keep.to_string(),"yielded":true,"objective":101,"failures":3,"limit":3,"reason":"budget"}),
-        );
-        let yield_told_ev = insert_control(
-            client,
-            seq,
-            1014,
-            &json!({"type":"task.cancelled","id":yield_told.to_string(),"yielded":true,"objective":102,"failures":3,"limit":3,"reason":"budget"}),
-        );
-        let _solved_keep_ev = insert_control(
-            client,
-            seq,
-            1015,
-            &json!({"type":"objective.solved","id":mission_id,"objective":7,"task":task_id,"scenario":"s.sh","base":"abc","log":"noisy"}),
-        );
-        let solved_told_ev = insert_control(
-            client,
-            seq,
-            1016,
-            &json!({"type":"objective.solved","id":mission_id,"objective":8,"task":task_id,"scenario":"s2.sh","base":"def"}),
-        );
-        let held_id = insert_control(
-            client,
-            seq,
-            1017,
-            &json!({"type":"source.held","source":"/repo","reason":"manual","bound_s":600,"main":"deadbeef"}),
-        );
-        let _hold_keep_ev = insert_control(
-            client,
-            seq,
-            1018,
-            &json!({"type":"source.hold_expired","source":"/repo","hold":held_id,"expires_ms":5000,"waiting":[task_id.to_string()]}),
-        );
-        let hold_told_ev = insert_control(
-            client,
-            seq,
-            1019,
-            &json!({"type":"source.hold_expired","source":"/repo","hold":held_id,"expires_ms":6000,"waiting":[task_id.to_string()]}),
-        );
-        let _drain_keep_ev = insert_control(
-            client,
-            seq,
-            1020,
-            &json!({"type":"integrator.drain_expired","reason":"timeout"}),
-        );
-        let drain_told_ev = insert_control(
-            client,
-            seq,
-            1021,
-            &json!({"type":"integrator.drain_expired","reason":"timeout2"}),
-        );
-        let _model_keep_ev = insert_control(
-            client,
-            seq,
-            1022,
-            &json!({"type":"execution.interrupted","session_id":"session_worker_mf1","agent_id":"agent_worker_mf1","execution_id":"exec_mf1","path":"final","cause":"model_error","evidence":{"status":400,"error":"bad","text":"err","retries":1}}),
-        );
-        let _model_told_ev = insert_control(
-            client,
-            seq,
-            1023,
-            &json!({"type":"execution.interrupted","session_id":"session_worker_mf2","agent_id":"agent_worker_mf2","execution_id":"exec_mf2","path":"final","cause":"model_unavailable","evidence":{"status":503,"error":"down","text":"retry","retries":3}}),
-        );
-        tags.extend([
-            format!("missions objective-yielded-{yield_told_ev}"),
-            format!("missions objective-solved-{solved_told_ev}"),
-            format!("missions source-hold-expired-{hold_told_ev}"),
-            format!("host integrator-drain-expired-{drain_told_ev}"),
-            "session_worker_mf2 model-exec_mf2".to_string(),
-        ]);
+        ];
+        seed_controls(client, seq, tags, &items);
     }
 
     fn seed_dispatch_records_fixture(client: &mut postgres::Client) -> (i64, i64) {
-        use serde_json::json;
-        let obj_open = Some(json!({ "backlog": "backlog/core" }));
-        let obj_done = Some(json!({ "backlog": "backlog/closed" }));
-        let m_open = insert_mission(client, "open obj", "open", obj_open.as_ref());
-        let _m_done = insert_mission(client, "done obj", "done", obj_done.as_ref());
+        let m_open = insert_mission(
+            client,
+            "open obj",
+            "open",
+            Some(&json!({"backlog": "backlog/core"})),
+        );
+        let _ = insert_mission(
+            client,
+            "done obj",
+            "done",
+            Some(&json!({"backlog": "backlog/closed"})),
+        );
         let t_room = insert_task(
             client,
             m_open,
@@ -4765,7 +3254,7 @@ mod tests {
             "reported",
             None,
         );
-        let t_yield_keep = insert_task(
+        let yield_keep = insert_task(
             client,
             m_open,
             "ephemeral",
@@ -4774,7 +3263,7 @@ mod tests {
             "cancelled",
             Some(101),
         );
-        let t_yield_told = insert_task(
+        let yield_told = insert_task(
             client,
             m_open,
             "ephemeral",
@@ -4783,189 +3272,168 @@ mod tests {
             "cancelled",
             Some(102),
         );
-        let mut seq = 0i64;
-        let mut tags = Vec::new();
-        let room_ids = seed_dispatch_host_events(client, &mut seq, t_room, m_open, &mut tags);
-        seed_dispatch_mission_events(
+        let (mut seq, mut tags, tid) = (0i64, Vec::new(), t_room.to_string());
+        let room_ev = json!({"type":"task.gated","id":tid,"verdict":"no_room","escalate":true});
+        let room_keep = insert_control(client, &mut seq, 1000, &room_ev);
+        let room_gone = insert_control(client, &mut seq, 1001, &room_ev);
+        let room_holds = insert_control(client, &mut seq, 2000, &room_ev);
+        client
+            .execute(
+                "update mission_missions set gate_room_escalated = true, gate_room_task = $1, gate_room_since_ms = 2000 where id = $2",
+                &[&t_room, &m_open],
+            )
+            .expect("set gate_room hold");
+        tags.extend([
+            format!("host gate-room-{room_gone}"),
+            format!("host gate-room-{room_holds}"),
+        ]);
+        let held_id = insert_control(
             client,
             &mut seq,
-            t_room,
-            m_open,
-            t_yield_keep,
-            t_yield_told,
-            &mut tags,
+            1017,
+            &json!({"type":"source.held","source":"/repo","reason":"manual","bound_s":600,"main":"deadbeef"}),
         );
+        seed_dispatch_host_controls(client, &mut seq, &mut tags, &tid);
+        seed_dispatch_mission_controls(
+            client,
+            &mut seq,
+            &mut tags,
+            [m_open, t_room, yield_keep, yield_told, held_id],
+        );
+        tags.push("session_worker_mf2 model-exec_mf2".to_string());
+        insert_supervisor_command(
+            client,
+            "told-failed",
+            false,
+            &json!([format!("host gate-room-{room_keep}")]),
+        );
+        insert_supervisor_command(client, "told-scalar", true, &json!("not-an-array"));
         insert_supervisor_command(client, "told-ok", true, &json!(tags));
-        room_ids
+        (room_gone, room_holds)
+    }
+
+    fn seed_dispatch_mission_controls(
+        client: &mut postgres::Client,
+        seq: &mut i64,
+        tags: &mut Vec<String>,
+        [m_open, t_room, yield_keep, yield_told, held_id]: [i64; 5],
+    ) {
+        let tid = t_room.to_string();
+        let items = [
+            (
+                1013,
+                json!({"type":"task.cancelled","id":yield_keep.to_string(),"yielded":true,"objective":101,"failures":3,"limit":3,"reason":"budget"}),
+                None,
+            ),
+            (
+                1014,
+                json!({"type":"task.cancelled","id":yield_told.to_string(),"yielded":true,"objective":102,"failures":3,"limit":3,"reason":"budget"}),
+                Some("missions objective-yielded-"),
+            ),
+            (
+                1015,
+                json!({"type":"objective.solved","id":m_open,"objective":7,"task":t_room,"scenario":"s.sh","base":"abc","log":"noisy"}),
+                None,
+            ),
+            (
+                1016,
+                json!({"type":"objective.solved","id":m_open,"objective":8,"task":t_room,"scenario":"s2.sh","base":"def"}),
+                Some("missions objective-solved-"),
+            ),
+            (
+                1018,
+                json!({"type":"source.hold_expired","source":"/repo","hold":held_id,"expires_ms":5000,"waiting":[tid]}),
+                None,
+            ),
+            (
+                1019,
+                json!({"type":"source.hold_expired","source":"/repo","hold":held_id,"expires_ms":6000,"waiting":[tid]}),
+                Some("missions source-hold-expired-"),
+            ),
+            (
+                1020,
+                json!({"type":"integrator.drain_expired","reason":"timeout"}),
+                None,
+            ),
+            (
+                1021,
+                json!({"type":"integrator.drain_expired","reason":"timeout2"}),
+                Some("host integrator-drain-expired-"),
+            ),
+            (
+                1022,
+                json!({"type":"execution.interrupted","session_id":"session_worker_mf1","agent_id":"agent_worker_mf1","execution_id":"exec_mf1","path":"final","cause":"model_error","evidence":{"status":400,"error":"bad","text":"err","retries":1}}),
+                None,
+            ),
+            (
+                1023,
+                json!({"type":"execution.interrupted","session_id":"session_worker_mf2","agent_id":"agent_worker_mf2","execution_id":"exec_mf2","path":"final","cause":"model_unavailable","evidence":{"status":503,"error":"down","text":"retry","retries":3}}),
+                None,
+            ),
+        ];
+        seed_controls(client, seq, tags, &items);
     }
 
     #[test]
     fn dispatch_records_matches_all_twelve_individual_queries_and_told_suppression() {
         let schema = crate::testing::TestSchema::new("dispatch_records_eq");
         let store = schema.store();
-
-        // Empty database parity across all 12 fields.
         let empty = store.dispatch_records().expect("empty dispatch_records");
         assert_eq!(empty.as_object().expect("object").len(), 12);
-        let empty_pairs = [
-            ("gate_room_escalations", store.gate_room_escalations()),
-            (
-                "gate_host_fault_escalations",
-                store.gate_host_fault_escalations(),
-            ),
-            (
-                "gate_base_disagrees_alerts",
-                store.gate_base_disagrees_alerts(),
-            ),
-            ("main_red_news", store.main_red_news()),
-            ("source_away_news", store.source_away_news()),
-            ("over_budget_escalations", store.over_budget_escalations()),
-            ("objective_yields", store.objective_yields()),
-            ("objective_solved_news", store.objective_solved_news()),
-            ("objective_backlogs", store.objective_backlogs()),
-            ("hold_expiries", store.hold_expiries()),
-            ("drain_expiries", store.drain_expiries()),
-            ("model_finals", store.model_finals()),
-        ];
-        for (key, individual) in empty_pairs {
-            assert_eq!(empty[key], individual.expect(key), "empty {key}");
-        }
+        assert_dispatch_records_parity(&store, &empty, false);
 
         let mut client = schema_client(&schema);
-        let (room_told_gone, room_told_holds) = seed_dispatch_records_fixture(&mut client);
-
+        let (room_gone, room_holds) = seed_dispatch_records_fixture(&mut client);
         let bundled = store
             .dispatch_records()
             .expect("populated dispatch_records");
-        let pairs = [
-            ("gate_room_escalations", store.gate_room_escalations()),
-            (
-                "gate_host_fault_escalations",
-                store.gate_host_fault_escalations(),
-            ),
-            (
-                "gate_base_disagrees_alerts",
-                store.gate_base_disagrees_alerts(),
-            ),
-            ("main_red_news", store.main_red_news()),
-            ("source_away_news", store.source_away_news()),
-            ("over_budget_escalations", store.over_budget_escalations()),
-            ("objective_yields", store.objective_yields()),
-            ("objective_solved_news", store.objective_solved_news()),
-            ("objective_backlogs", store.objective_backlogs()),
-            ("hold_expiries", store.hold_expiries()),
-            ("drain_expiries", store.drain_expiries()),
-            ("model_finals", store.model_finals()),
-        ];
-        for (key, individual) in pairs {
-            let expected = individual.expect(key);
-            assert!(
-                !expected.as_array().expect("array").is_empty(),
-                "fixture should populate {key}"
-            );
-            assert_eq!(bundled[key], expected, "parity for {key}");
-        }
+        assert_dispatch_records_parity(&store, &bundled, true);
 
-        // Verify told suppression & still-held exception on `gate_room_escalations`.
         let room_ids: Vec<i64> = bundled["gate_room_escalations"]
             .as_array()
             .expect("room array")
             .iter()
             .filter_map(|row| row["event_id"].as_i64())
             .collect();
-        assert!(!room_ids.contains(&room_told_gone));
-        assert!(room_ids.contains(&room_told_holds));
+        assert!(!room_ids.contains(&room_gone) && room_ids.contains(&room_holds));
         assert_eq!(bundled["model_finals"].as_array().expect("mf").len(), 1);
     }
 
-    fn seed_work_residents(client: &mut postgres::Client) {
-        for (name, agent, session, state, pool) in [
-            (
-                "res_active",
-                "agent_resident_active",
-                "session_resident_active",
-                "approved",
-                Some("core"),
-            ),
-            (
-                "res_told",
-                "agent_resident_told",
-                "session_resident_told",
-                "approved",
-                Some("core"),
-            ),
-            (
-                "res_old",
-                "agent_resident_old",
-                "session_resident_old",
-                "retired",
-                None,
-            ),
+    fn assert_work_bundle_parity(store: &crate::PostgresStore, bundled: &Value) {
+        for (key, individual) in [
+            ("residents", store.resident_roster()),
+            ("tasks", store.delivery_rows()),
+            ("cancelled", store.cancelled_deliveries()),
+            ("news", store.mission_news()),
+            ("moved", store.latest_source_moved()),
+            ("pauses", store.mission_pauses()),
         ] {
-            client
-                .execute(
-                    "insert into mission_residents \
-                     (name, agent_id, session_id, charter, state, pool, proposed_by, created_at_ms, updated_at_ms) \
-                     values ($1, $2, $3, 'charter', $4, $5, 'human', 1000, 1000)",
-                    &[&name, &agent, &session, &state, &pool],
-                )
-                .expect("insert resident");
+            assert_eq!(bundled[key], individual.expect(key), "parity {key}");
         }
     }
 
     fn seed_work_bundle_fixture(client: &mut postgres::Client) {
-        use serde_json::json;
-        seed_work_residents(client);
         let m_open = insert_mission(client, "open work", "open", None);
-        let obj_paused = json!({ "resident": "res_active" });
-        let m_paused = insert_mission(client, "paused work", "active", Some(&obj_paused));
-        client
-            .execute(
-                "update mission_missions set pause_event = 901 where id = $1",
-                &[&m_paused],
-            )
-            .expect("pause mission");
-
-        let _t_assigned = insert_task(
+        let m_paused = insert_mission(
             client,
-            m_open,
-            "ephemeral",
-            "agent_worker_w1",
-            "session_worker_w1",
-            "assigned",
-            None,
-        );
-        let t_delivered = insert_task(
-            client,
-            m_paused,
-            "ephemeral",
-            "agent_worker_w2",
-            "session_worker_w2",
-            "delivered",
-            None,
+            "paused work",
+            "active",
+            Some(&json!({"resident": "res_active"})),
         );
         client
-            .execute(
-                "update mission_tasks set delivered_at_ms = 1000 where id = $1",
-                &[&t_delivered],
-            )
-            .expect("set delivered_at_ms");
-        let t_reported = insert_task(
-            client,
-            m_open,
-            "ephemeral",
-            "agent_worker_w3",
-            "session_worker_w3",
-            "reported",
-            None,
-        );
-        client
-            .execute(
-                "update mission_tasks set report = 'finished' where id = $1",
-                &[&t_reported],
-            )
-            .expect("set report");
-        let t_cancelled = insert_task(
+            .batch_execute(&format!(
+                "insert into mission_residents (name, agent_id, session_id, charter, state, pool, proposed_by, created_at_ms, updated_at_ms) values
+                 ('res_active', 'agent_resident_active', 'session_resident_active', 'charter', 'approved', 'core', 'human', 1000, 1000),
+                 ('res_told', 'agent_resident_told', 'session_resident_told', 'charter', 'approved', 'core', 'human', 1000, 1000),
+                 ('res_old', 'agent_resident_old', 'session_resident_old', 'charter', 'retired', null, 'human', 1000, 1000);
+                 update mission_missions set pause_event = 901 where id = {m_paused};
+                 insert into mission_tasks (mission_id, kind, agent_id, session_id, brief, state, delivered_at_ms, report, created_by, created_at_ms, updated_at_ms) values
+                 ({m_open}, 'ephemeral', 'agent_worker_w1', 'session_worker_w1', 'brief', 'assigned', null, null, 'human', 1000, 1000),
+                 ({m_paused}, 'ephemeral', 'agent_worker_w2', 'session_worker_w2', 'brief', 'delivered', 1000, null, 'human', 1000, 1000),
+                 ({m_open}, 'ephemeral', 'agent_worker_w3', 'session_worker_w3', 'brief', 'reported', null, 'finished', 'human', 1000, 1000);"
+            ))
+            .expect("seed work rows");
+        let t_can = insert_task(
             client,
             m_open,
             "resident",
@@ -4977,29 +3445,26 @@ mod tests {
         client
             .execute(
                 "update mission_tasks set delivered_at_ms = 2000 where id = $1",
-                &[&t_cancelled],
+                &[&t_can],
             )
-            .expect("set cancelled delivered_at_ms");
-
+            .expect("can");
         let mut seq = 0i64;
-        insert_control(
-            client,
-            &mut seq,
-            2000,
-            &json!({"type":"task.delivered","id":t_cancelled.to_string(),"command_id":1}),
-        );
-        insert_control(
-            client,
-            &mut seq,
-            2001,
-            &json!({"type":"task.cancelled","id":t_cancelled.to_string(),"reason":"done"}),
-        );
-        insert_control(
-            client,
-            &mut seq,
-            2002,
-            &json!({"type":"source.moved","source":"/repo","to":"0123456789abcdef0123456789abcdef01234567"}),
-        );
+        for (at_ms, rec) in [
+            (
+                2000,
+                json!({"type":"task.delivered","id":t_can.to_string(),"command_id":1}),
+            ),
+            (
+                2001,
+                json!({"type":"task.cancelled","id":t_can.to_string(),"reason":"done"}),
+            ),
+            (
+                2002,
+                json!({"type":"source.moved","source":"/repo","to":"0123456789abcdef0123456789abcdef01234567"}),
+            ),
+        ] {
+            insert_control(client, &mut seq, at_ms, &rec);
+        }
         insert_supervisor_command(
             client,
             "work-told",
@@ -5008,8 +3473,7 @@ mod tests {
         );
         client
             .execute(
-                "insert into spawn_commands \
-                 (principal, idempotency_key, agent_id, session_id, action, state, succeeded, created_at_ms) \
+                "insert into spawn_commands (principal, idempotency_key, agent_id, session_id, action, state, succeeded, created_at_ms) \
                  values ('human', 'human-cmd-1', 'agent_worker_w1', 'session_worker_w1', '{\"type\":\"input\",\"text\":\"hi\"}'::jsonb, 'finished', true, 1000)",
                 &[],
             )
@@ -5020,35 +3484,14 @@ mod tests {
     fn work_bundle_matches_all_six_individual_queries_and_rejects_supervisor_login() {
         let schema = crate::testing::TestSchema::new("work_bundle_eq");
         let store = schema.store();
-
         let empty = store.work_bundle().expect("empty work_bundle");
         assert_eq!(empty.as_object().expect("object").len(), 6);
-        for (key, individual) in [
-            ("residents", store.resident_roster()),
-            ("tasks", store.delivery_rows()),
-            ("cancelled", store.cancelled_deliveries()),
-            ("news", store.mission_news()),
-            ("moved", store.latest_source_moved()),
-            ("pauses", store.mission_pauses()),
-        ] {
-            assert_eq!(empty[key], individual.expect(key), "empty {key}");
-        }
+        assert_work_bundle_parity(&store, &empty);
 
         let mut client = schema_client(&schema);
         seed_work_bundle_fixture(&mut client);
-
         let bundled = store.work_bundle().expect("populated work_bundle");
-        for (key, individual) in [
-            ("residents", store.resident_roster()),
-            ("tasks", store.delivery_rows()),
-            ("cancelled", store.cancelled_deliveries()),
-            ("news", store.mission_news()),
-            ("moved", store.latest_source_moved()),
-            ("pauses", store.mission_pauses()),
-        ] {
-            let expected = individual.expect(key);
-            assert_eq!(bundled[key], expected, "parity for {key}");
-        }
+        assert_work_bundle_parity(&store, &bundled);
         assert_eq!(bundled["residents"].as_array().expect("residents").len(), 3);
         assert!(!bundled["tasks"].as_array().expect("tasks").is_empty());
         assert_eq!(bundled["cancelled"].as_array().expect("cancelled").len(), 1);
@@ -5062,8 +3505,6 @@ mod tests {
         assert!(!bundled["moved"].is_null());
         assert_eq!(bundled["pauses"].as_array().expect("pauses").len(), 1);
 
-        // Restricted `spawn_supervisor` login must be refused with Rejected(_),
-        // matching `Work::load_if_permitted`'s degraded fallback path.
         let base_url = schema.url();
         let sep = if base_url.contains('?') { '&' } else { '?' };
         let schema_url = format!("{base_url}{sep}options=-csearch_path%3D{}", schema.name());
@@ -5078,12 +3519,9 @@ mod tests {
             &crate::testing::test_connect_options(),
         )
         .expect("connect as supervisor");
-        let err = supervisor
-            .work_bundle()
-            .expect_err("supervisor lacks privilege on work_bundle tables");
-        assert!(
-            matches!(err, crate::StoreError::Rejected(_)),
-            "expected StoreError::Rejected, got {err:?}"
-        );
+        assert!(matches!(
+            supervisor.work_bundle(),
+            Err(crate::StoreError::Rejected(_))
+        ));
     }
 }

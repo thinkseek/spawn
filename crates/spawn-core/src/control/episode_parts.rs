@@ -1,5 +1,4 @@
 //! The parts of a replayed episode: its outcome, sync points, stages,
-//! predecessor, objective, routing and in-flight state.
 
 use serde::{Deserialize, Serialize};
 
@@ -78,8 +77,7 @@ pub struct EpisodeStage {
 
 pub(super) const EPISODE_KIND: &str = "task.episode";
 
-/// Which earlier task a [`TaskEpisode`](super::TaskEpisode) continues, reissues, or reassigns from:
-/// the episode's three mutually exclusive predecessor lineage fields read once.
+/// Which earlier task a [`TaskEpisode`](super::TaskEpisode) continues, reissues, or reassigns from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpisodePredecessor {
     /// Re-issued in place of undelivered task `of`.
@@ -109,7 +107,6 @@ impl EpisodePredecessor {
     }
 
     /// Map a parsed [`TaskOrigin`] to its episode predecessor (`New` and
-    /// `Duplicate` have no sequential predecessor on [`TaskEpisode`](super::TaskEpisode)).
     #[must_use]
     pub const fn from_task_origin(origin: TaskOrigin) -> Option<Self> {
         match origin {
@@ -131,7 +128,6 @@ pub struct EpisodeObjective<'a> {
 }
 
 /// Preset routing attribution state read from `preset_id`, `first_preset_id`,
-/// and `reroutes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpisodeRouting<'a> {
     /// Assigned without the grading preset catalog and never rerouted.

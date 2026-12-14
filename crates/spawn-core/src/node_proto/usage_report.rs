@@ -1,24 +1,8 @@
 //! The usage-source report a node emits beside its six-field `model_usage`
-//! entries (spawn#731).
-//!
-//! An `agent.observed` entry of event kind [`USAGE_REPORT`] says whether an
-//! execution attempt's native usage was read, and if not, why; it carries
-//! the attempt, the requested and reported models, a redacted pool identity
-//! and a closed fault category. The six-field `model_usage` metadata is
-//! untouched: a reader that knows only it skips this kind, and a node sends
-//! it only after the gateway advertises [`super::heartbeat::FEATURE_USAGE_REPORT`].
-//!
-//! This reader is deliberately tolerant. A report is diagnostic, never the
-//! cost contract itself, so a missing or malformed member is dropped (and
-//! the rest kept) rather than refusing the whole batch, which would lose
-//! the usage entries beside it. Every kept string is bounded and the
-//! pool identity must already be the node's redacted digest: an entry id,
-//! a credential or an account's plaintext is never accepted.
 
 use serde_json::{Map, Value};
 
 /// The `agent.observed` event kind that carries one execution attempt's
-/// usage-source report.
 pub const USAGE_REPORT: &str = "usage_report";
 
 /// Where native usage came from.
@@ -36,7 +20,6 @@ pub const REASONS: [&str; 5] = [
 ];
 
 /// The closed fault categories: ordinary throttling, explicit exhaustion,
-/// credential refusal and an unexplained exit stay distinct.
 pub const FAULTS: [&str; 4] = [
     "rate_limited",
     "quota_exhausted",
@@ -48,7 +31,6 @@ pub const FAULTS: [&str; 4] = [
 pub const MAX_REPORT_TEXT: usize = 256;
 
 /// The report a node sent, reduced to the closed, bounded members this
-/// reader understands; nothing else is kept. Never fails.
 pub fn normalize(metadata: &Value) -> Value {
     let Some(raw) = metadata.as_object() else {
         return Value::Object(Map::new());
@@ -70,7 +52,6 @@ pub fn normalize(metadata: &Value) -> Value {
             out.insert(name.into(), Value::String(value));
         }
     }
-    // Only the node's redacted pool digest: "keep:" and 16 lowercase hex.
     if let Some(account) = text(raw.get("account"), 21)
         && valid_pool_digest(&account)
     {
@@ -84,8 +65,6 @@ pub fn normalize(metadata: &Value) -> Value {
     if let Some(sampled) = sampled {
         out.insert("sampled_at_ms".into(), sampled.into());
     }
-    // A recovery time exists only for explicit exhaustion, only with its
-    // sample, and only after it.
     let reset = integer(raw.get("quota_reset_at_ms")).filter(|reset| *reset > 0);
     if fault.as_deref() == Some("quota_exhausted")
         && let (Some(reset), Some(sampled)) = (reset, sampled)
@@ -96,21 +75,17 @@ pub fn normalize(metadata: &Value) -> Value {
     Value::Object(out)
 }
 
-/// A bounded, control-free string. An over-long value is dropped, never
-/// truncated into a different name.
 fn text(value: Option<&Value>, max: usize) -> Option<String> {
     let text = value?.as_str()?;
     (!text.is_empty() && text.len() <= max && !text.chars().any(char::is_control))
         .then(|| text.to_string())
 }
 
-/// A non-negative integer below 2^53.
 fn integer(value: Option<&Value>) -> Option<u64> {
     let value = value?.as_u64()?;
     (value < (1 << 53)).then_some(value)
 }
 
-/// The node's redacted pool identity: `keep:` and 16 lowercase hex digits.
 fn valid_pool_digest(account: &str) -> bool {
     let Some(hex) = account.strip_prefix("keep:") else {
         return false;

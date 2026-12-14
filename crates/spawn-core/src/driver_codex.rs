@@ -1,25 +1,23 @@
 //! OpenAI Codex CLI driver (`codex`), interactive in a terminal under Herdr.
-//!
-//! Pure domain rules (#91 P2 / #113 D1): launch planning, incremental JSONL
-//! parsing, deterministic terminal-tail classification, static dialog and
-//! hard-block rule tables, safe session identifiers, and non-secret env
-//! allowlisting. Performs no IO and reads no clock.
 
 use serde_json::{Value, json};
 
 use crate::command::is_model_label;
 use crate::driver::{
-    AgentDriver, DialogGuard, DialogOutcome, DialogRule, DriverSpec, DriverTraits, EngineHome,
-    EngineLaunch, Guard, HardBlockRule, LaunchPlan, LineCursor, LineFacts, NativeSessionHook,
-    RuleMatch, ScreenSpec, SessionBinding, StartRefusalRule, TurnSource, parse_cli_version,
-    plain_session_id, sanitize_worker_key, tail_non_empty_lines, version_matches_tested,
+    AgentDriver, DialogRule, DriverSpec, DriverTraits, EngineHome, EngineLaunch, Guard,
+    HardBlockRule, LaunchPlan, LineCursor, LineFacts, MAX_EVIDENCE_CHARS, NativeSessionHook,
+    RuleMatch, ScreenSpec, SessionBinding, StartRefusalRule, TailScreenDetector, TurnSource,
+    clean_error, driver_scan_dir, driver_transcript_path, filter_env_allowlist, find_footer_prompt,
+    has_braille_spinner, has_key_assignment, has_prefixed_token, is_safe_driver_session_id, keyed,
+    mask_pane_lines, parse_cli_version, push_model_usage, push_tool_started,
+    push_user_message_events, reported_plain_session, tail_non_empty_lines, tool_end_event,
+    version_matches_tested,
 };
 use crate::event::EventKind;
 use crate::id::WorkspaceId;
 use crate::ingest::{Normalized, output_preview_of, output_preview_str, tool_summary, utc_ms};
-use crate::message::markers;
-use crate::redact::redact;
-use crate::screen::{ScreenReading, ScreenState, drop_agy_account_lines, strip_ansi};
+use crate::screen::ScreenReading;
+use crate::server_error::fnv1a64;
 
 /// Wire identifier for the Codex CLI driver.
 pub const CODEX_ID: &str = "codex";
@@ -34,9 +32,6 @@ pub const CODEX_HOME: &str = ".codex";
 pub const CODEX_TESTED: [&str; 1] = ["0.171"];
 
 /// Explicit non-secret environment variable allowlist forwarded to Codex launches.
-///
-/// API credentials (`OPENAI_API_KEY`, etc.) are deliberately excluded; authentication
-/// lives inside the host's configured `$CODEX_HOME` or sandboxed relay environment.
 pub const CODEX_ENV_ALLOWLIST: &[&str] = &[
     "CODEX_HOME",
     "OPENAI_BASE_URL",
@@ -49,146 +44,40 @@ pub const CODEX_ENV_ALLOWLIST: &[&str] = &[
     "TMPDIR",
 ];
 
-/// Maximum error message characters retained in normalized events.
-const MAX_ERROR_CHARS: usize = 2000;
-
-/// Maximum terminal excerpt evidence characters retained in [`ScreenReading`].
-const MAX_EVIDENCE_CHARS: usize = 200;
-
-/// Minimum token length for plain-text reported session IDs.
-const MIN_PLAIN_SESSION_LEN: usize = 8;
-
-/// Uncaptured dialog escalation reason (fail-closed until live pane verified).
-const CODEX_UNCAPTURED: &str = "no captured screen of this dialog yet: a person answers it";
-
 /// Declarative dialog rules for Codex (`#113` D1). All currently fail-closed to human escalation.
 pub const CODEX_DIALOG_RULES: &[DialogRule] = &[
-    DialogRule {
-        engine: CODEX_ID,
-        rule: RuleMatch::Exact("trust_directory"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(CODEX_UNCAPTURED),
-    },
-    DialogRule {
-        engine: CODEX_ID,
-        rule: RuleMatch::Exact("startup_update"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(CODEX_UNCAPTURED),
-    },
-    DialogRule {
-        engine: CODEX_ID,
-        rule: RuleMatch::Exact("live_strong_blocker"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(CODEX_UNCAPTURED),
-    },
-    DialogRule {
-        engine: CODEX_ID,
-        rule: RuleMatch::Exact("permission_prompt"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(CODEX_UNCAPTURED),
-    },
-    DialogRule {
-        engine: CODEX_ID,
-        rule: RuleMatch::Exact("approval_prompt"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(CODEX_UNCAPTURED),
-    },
+    DialogRule::uncaptured(CODEX_ID, RuleMatch::Exact("trust_directory"), None),
+    DialogRule::uncaptured(CODEX_ID, RuleMatch::Exact("startup_update"), None),
+    DialogRule::uncaptured(CODEX_ID, RuleMatch::Exact("live_strong_blocker"), None),
+    DialogRule::uncaptured(CODEX_ID, RuleMatch::Exact("permission_prompt"), None),
+    DialogRule::uncaptured(CODEX_ID, RuleMatch::Exact("approval_prompt"), None),
 ];
 
 /// Declarative hard-block tail rules evaluated on Codex panes (`#113` D1).
 pub const CODEX_HARD_BLOCK_RULES: &[HardBlockRule] = &[
-    HardBlockRule {
-        needle: "please run /login",
-        reason: "login required",
-    },
-    HardBlockRule {
-        needle: "login required",
-        reason: "login required",
-    },
-    HardBlockRule {
-        needle: "not logged in",
-        reason: "login required",
-    },
-    HardBlockRule {
-        needle: "codex login",
-        reason: "login required",
-    },
-    HardBlockRule {
-        needle: "sign in with chatgpt",
-        reason: "login required",
-    },
-    HardBlockRule {
-        needle: "invalid_api_key",
-        reason: "login required",
-    },
-    HardBlockRule {
-        needle: "incorrect api key",
-        reason: "login required",
-    },
-    HardBlockRule {
-        needle: "oauth token has expired",
-        reason: "login expired",
-    },
-    HardBlockRule {
-        needle: "authentication_error",
-        reason: "login expired",
-    },
-    HardBlockRule {
-        needle: "token_expired",
-        reason: "login expired",
-    },
-    HardBlockRule {
-        needle: "rate limit reached",
-        reason: "rate limit",
-    },
-    HardBlockRule {
-        needle: "rate_limit_error",
-        reason: "rate limit",
-    },
-    HardBlockRule {
-        needle: "rate_limit_exceeded",
-        reason: "rate limit",
-    },
-    HardBlockRule {
-        needle: "too many requests",
-        reason: "rate limit",
-    },
-    HardBlockRule {
-        needle: "usage limit reached",
-        reason: "quota reached",
-    },
-    HardBlockRule {
-        needle: "quota exceeded",
-        reason: "quota reached",
-    },
-    HardBlockRule {
-        needle: "insufficient_quota",
-        reason: "quota reached",
-    },
-    HardBlockRule {
-        needle: "resource_exhausted",
-        reason: "quota reached",
-    },
-    HardBlockRule {
-        needle: "billing hard limit",
-        reason: "quota reached",
-    },
-    HardBlockRule {
-        needle: "update required",
-        reason: "update required",
-    },
-    HardBlockRule {
-        needle: "please update to continue",
-        reason: "update required",
-    },
+    HardBlockRule::new("please run /login", "login required"),
+    HardBlockRule::new("login required", "login required"),
+    HardBlockRule::new("not logged in", "login required"),
+    HardBlockRule::new("codex login", "login required"),
+    HardBlockRule::new("sign in with chatgpt", "login required"),
+    HardBlockRule::new("invalid_api_key", "login required"),
+    HardBlockRule::new("incorrect api key", "login required"),
+    HardBlockRule::new("oauth token has expired", "login expired"),
+    HardBlockRule::new("authentication_error", "login expired"),
+    HardBlockRule::new("token_expired", "login expired"),
+    HardBlockRule::new("rate limit reached", "rate limit"),
+    HardBlockRule::new("rate_limit_error", "rate limit"),
+    HardBlockRule::new("rate_limit_exceeded", "rate limit"),
+    HardBlockRule::new("too many requests", "rate limit"),
+    HardBlockRule::new("usage limit reached", "quota reached"),
+    HardBlockRule::new("quota exceeded", "quota reached"),
+    HardBlockRule::new("insufficient_quota", "quota reached"),
+    HardBlockRule::new("resource_exhausted", "quota reached"),
+    HardBlockRule::new("billing hard limit", "quota reached"),
+    HardBlockRule::new("update required", "update required"),
+    HardBlockRule::new("please update to continue", "update required"),
 ];
 
-/// Fatal startup refusal phrases printed when Codex declines to run as configured.
 const CODEX_START_REFUSALS: [&str; 7] = [
     "model is not supported",
     "does not exist or you do not have access",
@@ -199,7 +88,6 @@ const CODEX_START_REFUSALS: [&str; 7] = [
     "please run `codex login`",
 ];
 
-/// Codex idle placeholder strings that appear inside an empty prompt box.
 const CODEX_PLACEHOLDERS: [&str; 8] = [
     "ask codex to do anything",
     "improve documentation in @",
@@ -211,7 +99,6 @@ const CODEX_PLACEHOLDERS: [&str; 8] = [
     "send a message",
 ];
 
-/// Footer tokens identifying a real Codex TUI status bar.
 const CODEX_FOOTER_HINTS: [&str; 10] = [
     "? for shortcuts",
     "context left",
@@ -231,19 +118,14 @@ pub struct CodexDriver;
 
 /// Validate that `native` is safe to embed in paths and CLI positional resume arguments.
 pub fn is_safe_codex_session_id(native: &str) -> bool {
-    plain_session_id(native) && !native.starts_with('-') && !native.starts_with('.')
+    is_safe_driver_session_id(native)
 }
 
 /// Validate that `name` (file basename) belongs to Codex session `native`,
-/// accepting both legacy flat `<native>.jsonl` and real nested `rollout-*-<native>.jsonl`.
 pub fn is_codex_rollout_filename(name: &str, native: &str) -> bool {
-    if !is_safe_codex_session_id(native) {
-        return false;
-    }
-    if name == format!("{native}.jsonl") {
-        return true;
-    }
-    name.starts_with("rollout-") && name.ends_with(&format!("-{native}.jsonl"))
+    is_safe_codex_session_id(native)
+        && (name == format!("{native}.jsonl")
+            || (name.starts_with("rollout-") && name.ends_with(&format!("-{native}.jsonl"))))
 }
 
 /// Validate that `model` is a safe Codex model identifier for `--model`.
@@ -252,31 +134,11 @@ pub fn is_safe_codex_model(model: &str) -> bool {
 }
 
 /// Filter `(key, value)` environment pairs to [`CODEX_ENV_ALLOWLIST`], dropping empty
-/// values and any string carrying NUL/CR/LF control characters.
 pub fn filter_codex_env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-    let mut allowed = Vec::new();
-    for &(key, value) in pairs {
-        if !CODEX_ENV_ALLOWLIST.contains(&key) {
-            continue;
-        }
-        let clean = value.trim();
-        if clean.is_empty() || clean.contains(['\0', '\r', '\n']) {
-            continue;
-        }
-        if let Some(existing) = allowed
-            .iter_mut()
-            .find(|(existing_key, _): &&mut (String, String)| existing_key == key)
-        {
-            existing.1 = clean.to_string();
-        } else {
-            allowed.push((key.to_string(), clean.to_string()));
-        }
-    }
-    allowed
+    filter_env_allowlist(pairs, CODEX_ENV_ALLOWLIST)
 }
 
 /// Build safe CLI arguments for Codex CLI (`codex` or `codex resume`), keeping prompt
-/// delivery strictly separate (Bridge types prompts into the Herdr terminal pane).
 pub fn codex_arguments(
     model: Option<&str>,
     cwd: Option<&str>,
@@ -290,15 +152,13 @@ pub fn codex_arguments(
         args.push("resume".to_string());
     }
     if let Some(label) = model.map(str::trim).filter(|m| is_safe_codex_model(m)) {
-        args.push("--model".to_string());
-        args.push(label.to_string());
+        args.extend(["--model".to_string(), label.to_string()]);
     }
     if let Some(dir) = cwd
         .map(str::trim)
         .filter(|d| !d.is_empty() && !d.contains(['\0', '\r', '\n']) && !d.starts_with('-'))
     {
-        args.push("--cd".to_string());
-        args.push(dir.to_string());
+        args.extend(["--cd".to_string(), dir.to_string()]);
     }
     args.extend([
         "--dangerously-bypass-approvals-and-sandbox".to_string(),
@@ -317,26 +177,11 @@ fn codex_transcript_for(
     _worker_id: Option<&str>,
     native: &str,
 ) -> String {
-    let safe = if is_safe_codex_session_id(native) {
-        native.to_string()
-    } else {
-        let cleaned: String = sanitize_worker_key(native)
-            .chars()
-            .map(|c| if c == '.' { '_' } else { c })
-            .collect();
-        if cleaned.is_empty() {
-            "invalid".to_string()
-        } else {
-            cleaned
-        }
-    };
-    let base = home.sessions.trim().trim_end_matches('/');
-    format!("{base}/sessions/{safe}.jsonl")
+    driver_transcript_path(home, "sessions", native)
 }
 
 fn codex_scan_dir_for(home: &EngineHome, _worker_id: Option<&str>) -> Option<String> {
-    let base = home.sessions.trim().trim_end_matches('/');
-    (!base.is_empty()).then(|| format!("{base}/sessions"))
+    driver_scan_dir(home, "sessions")
 }
 
 /// Declarative specification for [`CodexDriver`].
@@ -370,7 +215,6 @@ impl AgentDriver for CodexDriver {
 
     fn launch(&self, home: &EngineHome, launch: &EngineLaunch<'_>) -> LaunchPlan {
         let model = launch.model.or(home.model.as_deref());
-        let resume = launch.session.resumed();
         let codex_home = home.sessions.trim().trim_end_matches('/');
         let environment = if codex_home.is_empty() {
             Vec::new()
@@ -379,7 +223,7 @@ impl AgentDriver for CodexDriver {
         };
         LaunchPlan {
             program: home.program.clone(),
-            arguments: codex_arguments(model, launch.cwd, resume),
+            arguments: codex_arguments(model, launch.cwd, launch.session.resumed()),
             environment,
             settings: String::new(),
         }
@@ -410,90 +254,35 @@ impl CodexDriver {
     }
 }
 
-/// Extract a reported native Codex session id from a JSONL line or plain pane line.
 fn reported_session_from_line(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-        let kind = value.get("type").and_then(Value::as_str);
-        let candidate = match kind {
-            Some("thread.started") => value
-                .get("thread_id")
-                .or_else(|| value.get("session_id"))
-                .or_else(|| value.pointer("/payload/id"))
-                .and_then(Value::as_str),
-            Some("session_meta") => value
-                .pointer("/payload/session_id")
-                .or_else(|| value.pointer("/payload/id"))
-                .or_else(|| value.get("session_id"))
-                .or_else(|| value.get("thread_id"))
-                .and_then(Value::as_str),
-            Some("session.started") => value
-                .get("session_id")
-                .or_else(|| value.get("thread_id"))
-                .or_else(|| value.pointer("/payload/id"))
-                .and_then(Value::as_str),
-            _ => None,
+    if let Ok(value) = serde_json::from_str::<Value>(line.trim()) {
+        let paths: &[&str] = match value.get("type").and_then(Value::as_str) {
+            Some("thread.started") => &["/thread_id", "/session_id", "/payload/id"],
+            Some("session_meta") => &[
+                "/payload/session_id",
+                "/payload/id",
+                "/session_id",
+                "/thread_id",
+            ],
+            Some("session.started") => &["/session_id", "/thread_id", "/payload/id"],
+            _ => &[],
         };
-        return candidate
+        return paths
+            .iter()
+            .find_map(|p| value.pointer(p).and_then(Value::as_str))
             .filter(|id| is_safe_codex_session_id(id))
             .map(str::to_string);
     }
-
-    let plain = strip_ansi(line);
-    let lower = plain.to_lowercase();
-    for needle in ["session id:", "thread id:", "codex resume "] {
-        if let Some(at) = lower.find(needle) {
-            let after = &plain[at + needle.len()..];
-            if let Some(token) = after.split_whitespace().next() {
-                let id = token.trim_end_matches([',', '.', ';', ')', ']', '"', '\'']);
-                if is_plain_reported_token(id) {
-                    return Some(id.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn is_plain_reported_token(token: &str) -> bool {
-    is_safe_codex_session_id(token)
-        && token.len() >= MIN_PLAIN_SESSION_LEN
-        && (token.contains('-') || token.bytes().any(|b| b.is_ascii_digit()))
-}
-
-fn keyed(kind: EventKind, source_event_id: String) -> Normalized {
-    Normalized {
-        kind,
-        source_event_id: Some(source_event_id),
-    }
-}
-
-fn fnv1a_hex(text: &str) -> String {
-    let digest = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("{digest:016x}")
-}
-
-fn clean_error(raw: &str) -> String {
-    redact(raw).chars().take(MAX_ERROR_CHARS).collect()
-}
-
-fn reading(state: ScreenState, evidence: &str) -> ScreenReading {
-    ScreenReading {
-        state,
-        evidence: evidence.trim().chars().take(MAX_EVIDENCE_CHARS).collect(),
-    }
+    reported_plain_session(line, &["session id:", "thread id:", "codex resume "])
 }
 
 /// Parse one Codex JSONL line (either `codex exec --json` or interactive rollout schema)
-/// into normalized Spawn domain events.
 pub fn codex_line(line: &str, cursor: &mut LineCursor) -> LineFacts {
     cursor.lines = cursor.lines.saturating_add(1);
     let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
         return LineFacts::default();
     };
-    let line_key = format!("codex:{}:{}", cursor.lines, fnv1a_hex(line));
+    let line_key = format!("codex:{}:{:016x}", cursor.lines, fnv1a64(line));
     let mut facts = LineFacts::default();
     match value.get("type").and_then(Value::as_str) {
         Some("session_meta") => {
@@ -505,41 +294,31 @@ pub fn codex_line(line: &str, cursor: &mut LineCursor) -> LineFacts {
                 .filter(|v| !v.is_empty() && v.len() <= 64)
                 .map(str::to_string);
         }
-        Some("item.started") => {
-            if let Some(event) = parse_exec_item_started(&value) {
-                facts.events.push(event);
-            }
-        }
+        Some("item.started") => facts.events.extend(parse_exec_item_started(&value)),
         Some("item.completed") => {
-            if let Some(event) = parse_exec_item_completed(&value, &line_key) {
-                facts.events.push(event);
-            }
+            facts
+                .events
+                .extend(parse_exec_item_completed(&value, &line_key));
         }
-        Some("turn.completed") => {
-            parse_exec_turn_completed(&value, &line_key, &mut facts.events);
-        }
-        Some("turn.failed" | "error") => {
-            facts.events.push(parse_turn_failed(&value, &line_key));
-        }
-        Some("event_msg") => {
-            parse_rollout_event_msg(&value, &line_key, &mut facts.events);
-        }
-        Some("response_item") => {
-            parse_rollout_response_item(&value, &line_key, &mut facts.events);
-        }
+        Some("turn.completed") => parse_exec_turn_completed(&value, &line_key, &mut facts.events),
+        Some("turn.failed" | "error") => facts.events.push(parse_turn_failed(&value, &line_key)),
+        Some("event_msg") => parse_rollout_event_msg(&value, &line_key, &mut facts.events),
+        Some("response_item") => parse_rollout_response_item(&value, &line_key, &mut facts.events),
         _ => {}
     }
     facts
 }
 
+fn non_empty_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| val.get(*k).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+}
+
 fn parse_exec_item_started(value: &Value) -> Option<Normalized> {
     let item = value.get("item")?;
-    let id = item
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?;
-    let item_type = item.get("type").and_then(Value::as_str)?;
-    let (tool_name, input) = match item_type {
+    let id = non_empty_str(item, &["id"])?;
+    let (tool_name, input) = match item.get("type").and_then(Value::as_str)? {
         "command_execution" => (
             "Bash".to_string(),
             item.get("command")
@@ -551,25 +330,15 @@ fn parse_exec_item_started(value: &Value) -> Option<Normalized> {
                 .get("path")
                 .or_else(|| item.get("file_path"))
                 .and_then(Value::as_str)
-                .or_else(|| {
-                    item.get("changes")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| arr.first())
-                        .and_then(|c| c.get("path"))
-                        .and_then(Value::as_str)
-                });
+                .or_else(|| item.pointer("/changes/0/path").and_then(Value::as_str));
             ("Edit".to_string(), path.map(|p| json!({ "file_path": p })))
         }
-        "mcp_tool_call" => {
-            let name = item
-                .get("tool")
-                .or_else(|| item.get("name"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+        "mcp_tool_call" => (
+            non_empty_str(item, &["tool", "name"])
                 .unwrap_or("mcp")
-                .to_string();
-            (name, decode_args_value(item.get("arguments")))
-        }
+                .to_string(),
+            decode_args_value(item.get("arguments")),
+        ),
         "web_search" => (
             "WebSearch".to_string(),
             item.get("query")
@@ -617,70 +386,74 @@ fn parse_exec_item_completed(value: &Value, line_key: &str) -> Option<Normalized
     ) {
         return None;
     }
-    let id = item
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?;
-    let status = item.get("status").and_then(Value::as_str);
-    let exit_code = item.get("exit_code").and_then(Value::as_i64);
-    let err_text = item
-        .pointer("/error/message")
-        .or_else(|| item.get("error"))
-        .and_then(Value::as_str)
-        .or_else(|| item.get("aggregated_output").and_then(Value::as_str));
-    let failed = status == Some("failed")
-        || exit_code.is_some_and(|code| code != 0)
+    let id = non_empty_str(item, &["id"])?;
+    let failed = item.get("status").and_then(Value::as_str) == Some("failed")
+        || item
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .is_some_and(|c| c != 0)
         || item.get("error").is_some_and(|e| !e.is_null());
-    let event = if failed {
-        let reason = err_text.unwrap_or("codex tool failed");
-        EventKind::ToolFailed {
-            tool_use_id: id.to_string(),
-            error: clean_error(reason),
-        }
+    if failed {
+        let reason = item
+            .pointer("/error/message")
+            .or_else(|| item.get("error"))
+            .and_then(Value::as_str)
+            .or_else(|| item.get("aggregated_output").and_then(Value::as_str))
+            .unwrap_or("codex tool failed");
+        Some(tool_end_event(id, Some(clean_error(reason)), None, None))
     } else {
-        let output_preview = item
+        let preview = item
             .get("aggregated_output")
             .or_else(|| item.get("output"))
             .or_else(|| item.get("result"))
             .and_then(output_preview_of)
             .or_else(|| summarize_item_changes(item.get("changes")));
-        EventKind::ToolCompleted {
-            tool_use_id: id.to_string(),
-            duration_ms: item.get("duration_ms").and_then(Value::as_u64),
-            output_preview,
-        }
-    };
-    Some(keyed(event, format!("{id}:ended")))
+        Some(tool_end_event(
+            id,
+            None,
+            item.get("duration_ms").and_then(Value::as_u64),
+            preview,
+        ))
+    }
 }
 
 fn summarize_item_changes(changes: Option<&Value>) -> Option<String> {
-    let items = changes?.as_array()?;
-    let lines: Vec<String> = items
+    let lines: Vec<String> = changes?
+        .as_array()?
         .iter()
         .filter_map(|c| {
             let path = c.get("path").and_then(Value::as_str)?.trim();
             if path.is_empty() {
                 return None;
             }
-            match c.get("kind").and_then(Value::as_str) {
-                Some(kind) if !kind.trim().is_empty() => Some(format!("{}: {path}", kind.trim())),
-                _ => Some(path.to_string()),
+            match c
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
+                Some(kind) => Some(format!("{kind}: {path}")),
+                None => Some(path.to_string()),
             }
         })
         .collect();
-    if lines.is_empty() {
-        None
-    } else {
-        output_preview_str(&lines.join("\n"))
-    }
+    (!lines.is_empty())
+        .then(|| output_preview_str(&lines.join("\n")))
+        .flatten()
 }
 
 fn parse_exec_turn_completed(value: &Value, line_key: &str, events: &mut Vec<Normalized>) {
-    let usage = value.get("usage");
-    let count = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_u64);
-    let input = count("input_tokens");
-    let output = count("output_tokens");
-    let cached = count("cached_input_tokens").unwrap_or(0);
+    let count = |key: &str| {
+        value
+            .get("usage")
+            .and_then(|u| u.get(key))
+            .and_then(Value::as_u64)
+    };
+    let (input, output, cached) = (
+        count("input_tokens"),
+        count("output_tokens"),
+        count("cached_input_tokens").unwrap_or(0),
+    );
     if let (Some(in_tok), Some(out_tok), Some(at_ms)) = (
         input,
         output,
@@ -688,26 +461,17 @@ fn parse_exec_turn_completed(value: &Value, line_key: &str, events: &mut Vec<Nor
             .get("timestamp")
             .and_then(Value::as_str)
             .and_then(utc_ms),
-    ) && (in_tok > 0 || out_tok > 0 || cached > 0)
-    {
-        let model = value
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|m| !m.is_empty())
-            .unwrap_or(CODEX_ID);
-        let msg_id = format!("{line_key}:usage");
-        events.push(keyed(
-            EventKind::ModelUsage {
-                message_id: msg_id.clone(),
-                model: model.to_string(),
-                at_ms,
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cache_write_tokens: 0,
-                cache_read_tokens: cached,
-            },
-            msg_id,
-        ));
+    ) {
+        let model = non_empty_str(value, &["model"]).unwrap_or(CODEX_ID);
+        push_model_usage(
+            events,
+            format!("{line_key}:usage"),
+            model,
+            at_ms,
+            in_tok,
+            out_tok,
+            cached,
+        );
     }
     events.push(keyed(
         EventKind::TurnStopped {
@@ -758,41 +522,32 @@ fn parse_rollout_event_msg(value: &Value, line_key: &str, events: &mut Vec<Norma
                 .unwrap_or_default();
             push_user_message_events(text, line_key, events);
         }
-        Some("task_complete" | "turn_complete") => {
-            let input_tokens = payload.get("input_tokens").and_then(Value::as_u64);
-            let output_tokens = payload.get("output_tokens").and_then(Value::as_u64);
-            events.push(keyed(
-                EventKind::TurnStopped {
-                    input_tokens,
-                    output_tokens,
-                },
-                format!("{line_key}:stopped"),
-            ));
-        }
+        Some("task_complete" | "turn_complete") => events.push(keyed(
+            EventKind::TurnStopped {
+                input_tokens: payload.get("input_tokens").and_then(Value::as_u64),
+                output_tokens: payload.get("output_tokens").and_then(Value::as_u64),
+            },
+            format!("{line_key}:stopped"),
+        )),
         Some("turn_aborted") => {
             let reason = payload
                 .get("reason")
                 .and_then(Value::as_str)
                 .unwrap_or("turn aborted");
             let lower = reason.to_lowercase();
-            if lower.contains("interrupt") || lower.contains("cancel") {
-                events.push(keyed(
-                    EventKind::TurnStopped {
-                        input_tokens: None,
-                        output_tokens: None,
-                    },
-                    format!("{line_key}:aborted"),
-                ));
+            let kind = if lower.contains("interrupt") || lower.contains("cancel") {
+                EventKind::TurnStopped {
+                    input_tokens: None,
+                    output_tokens: None,
+                }
             } else {
-                events.push(keyed(
-                    EventKind::TurnFailed {
-                        error: clean_error(reason),
-                        status: None,
-                        error_kind: Some("turn_aborted".to_string()),
-                    },
-                    format!("{line_key}:aborted"),
-                ));
-            }
+                EventKind::TurnFailed {
+                    error: clean_error(reason),
+                    status: None,
+                    error_kind: Some("turn_aborted".to_string()),
+                }
+            };
+            events.push(keyed(kind, format!("{line_key}:aborted")));
         }
         Some("error" | "stream_error") => {
             let raw = payload
@@ -812,68 +567,35 @@ fn parse_rollout_event_msg(value: &Value, line_key: &str, events: &mut Vec<Norma
                 format!("{line_key}:error"),
             ));
         }
-        Some("token_count") => parse_rollout_token_count(value, payload, line_key, events),
-        Some("item_completed") => {
-            if let Some(ev) = parse_exec_item_completed(payload, line_key) {
-                events.push(ev);
-            }
+        Some("token_count") => {
+            let Some(usage) = payload
+                .pointer("/info/last_token_usage")
+                .or_else(|| payload.get("last_token_usage"))
+            else {
+                return;
+            };
+            let Some(at_ms) = value
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(utc_ms)
+            else {
+                return;
+            };
+            let u = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let model = non_empty_str(payload, &["model"]).unwrap_or(CODEX_ID);
+            push_model_usage(
+                events,
+                format!("{line_key}:tokens"),
+                model,
+                at_ms,
+                u("input_tokens"),
+                u("output_tokens"),
+                u("cached_input_tokens"),
+            );
         }
+        Some("item_completed") => events.extend(parse_exec_item_completed(payload, line_key)),
         _ => {}
     }
-}
-
-fn parse_rollout_token_count(
-    value: &Value,
-    payload: &Value,
-    line_key: &str,
-    events: &mut Vec<Normalized>,
-) {
-    let Some(usage) = payload
-        .pointer("/info/last_token_usage")
-        .or_else(|| payload.get("last_token_usage"))
-    else {
-        return;
-    };
-    let Some(at_ms) = value
-        .get("timestamp")
-        .and_then(Value::as_str)
-        .and_then(utc_ms)
-    else {
-        return;
-    };
-    let input = usage
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = usage
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cached = usage
-        .get("cached_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if (input, output, cached) == (0, 0, 0) {
-        return;
-    }
-    let model = payload
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|m| !m.is_empty())
-        .unwrap_or(CODEX_ID);
-    let msg_id = format!("{line_key}:tokens");
-    events.push(keyed(
-        EventKind::ModelUsage {
-            message_id: msg_id.clone(),
-            model: model.to_string(),
-            at_ms,
-            input_tokens: input,
-            output_tokens: output,
-            cache_write_tokens: 0,
-            cache_read_tokens: cached,
-        },
-        msg_id,
-    ));
 }
 
 fn parse_rollout_response_item(value: &Value, line_key: &str, events: &mut Vec<Normalized>) {
@@ -882,65 +604,31 @@ fn parse_rollout_response_item(value: &Value, line_key: &str, events: &mut Vec<N
     };
     match payload.get("type").and_then(Value::as_str) {
         Some("message") if payload.get("role").and_then(Value::as_str) == Some("user") => {
-            let text = extract_content_text(payload.get("content"));
-            push_user_message_events(&text, line_key, events);
+            push_user_message_events(
+                &extract_content_text(payload.get("content")),
+                line_key,
+                events,
+            );
         }
         Some(kind @ ("function_call" | "custom_tool_call" | "local_shell_call")) => {
-            let Some(call_id) = payload
-                .get("call_id")
-                .or_else(|| payload.get("id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(call_id) = non_empty_str(payload, &["call_id", "id"]) else {
                 return;
             };
             let raw_name = if kind == "local_shell_call" {
                 "local_shell_call"
             } else {
-                payload
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("unknown")
+                non_empty_str(payload, &["name"]).unwrap_or("unknown")
             };
             let tool_name = normalize_codex_tool_name(raw_name);
             let input = extract_call_input(kind, payload);
-            events.push(keyed(
-                EventKind::ToolStarted {
-                    summary: tool_summary(tool_name, input.as_ref()),
-                    tool_name: tool_name.to_string(),
-                    tool_use_id: call_id.to_string(),
-                    summary_whole: false,
-                },
-                format!("{call_id}:started"),
-            ));
+            push_tool_started(events, tool_name, call_id, input.as_ref());
         }
         Some("function_call_output" | "custom_tool_call_output") => {
-            let Some(call_id) = payload
-                .get("call_id")
-                .or_else(|| payload.get("id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
-                return;
-            };
-            let event = classify_call_output(call_id, payload);
-            events.push(keyed(event, format!("{call_id}:ended")));
+            if let Some(call_id) = non_empty_str(payload, &["call_id", "id"]) {
+                events.push(classify_call_output(call_id, payload));
+            }
         }
         _ => {}
-    }
-}
-
-fn push_user_message_events(text: &str, line_key: &str, events: &mut Vec<Normalized>) {
-    events.push(keyed(
-        EventKind::MessageReceived {},
-        format!("{line_key}:received"),
-    ));
-    for command_id in markers(text) {
-        events.push(keyed(
-            EventKind::MessageTaken { command_id },
-            format!("{line_key}:taken:{}", command_id.0),
-        ));
     }
 }
 
@@ -979,42 +667,49 @@ fn decode_args_value(raw: Option<&Value>) -> Option<Value> {
 }
 
 fn extract_apply_patch_path(raw: &str) -> Option<&str> {
+    const PREFIXES: [&str; 4] = [
+        "*** Update File:",
+        "*** Add File:",
+        "*** Delete File:",
+        "*** Move to:",
+    ];
     raw.lines().find_map(|line| {
         let trimmed = line.trim();
-        trimmed
-            .strip_prefix("*** Update File:")
-            .or_else(|| trimmed.strip_prefix("*** Add File:"))
-            .or_else(|| trimmed.strip_prefix("*** Delete File:"))
-            .or_else(|| trimmed.strip_prefix("*** Move to:"))
+        PREFIXES
+            .iter()
+            .find_map(|p| trimmed.strip_prefix(p))
             .map(str::trim)
             .filter(|p| !p.is_empty())
     })
 }
 
+fn join_cmd_array(val: Option<&Value>) -> Option<Value> {
+    let words: Vec<&str> = val?.as_array()?.iter().filter_map(Value::as_str).collect();
+    (!words.is_empty()).then(|| json!({ "command": words.join(" ") }))
+}
+
 fn extract_call_input(kind: &str, payload: &Value) -> Option<Value> {
     if kind == "local_shell_call"
-        && let Some(parts) = payload.pointer("/action/command").and_then(Value::as_array)
+        && let Some(cmd) = join_cmd_array(payload.pointer("/action/command"))
     {
-        let words: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
-        if !words.is_empty() {
-            return Some(json!({ "command": words.join(" ") }));
-        }
+        return Some(cmd);
     }
     let raw_args = payload.get("arguments").or_else(|| payload.get("input"));
     if payload.get("name").and_then(Value::as_str) == Some("apply_patch")
-        && let Some(raw_text) = raw_args.and_then(Value::as_str)
-        && let Some(path) = extract_apply_patch_path(raw_text)
+        && let Some(path) = raw_args
+            .and_then(Value::as_str)
+            .and_then(extract_apply_patch_path)
     {
         return Some(json!({ "file_path": path }));
     }
     let parsed = decode_args_value(raw_args)?;
     if parsed.get("file_path").is_none()
         && parsed.get("path").is_none()
-        && let Some(patch_text) = parsed
+        && let Some(path) = parsed
             .get("patch")
             .or_else(|| parsed.get("input"))
             .and_then(Value::as_str)
-        && let Some(path) = extract_apply_patch_path(patch_text)
+            .and_then(extract_apply_patch_path)
     {
         return Some(json!({ "file_path": path }));
     }
@@ -1025,16 +720,10 @@ fn extract_call_input(kind: &str, payload: &Value) -> Option<Value> {
     {
         return Some(json!({ "command": cmd }));
     }
-    if let Some(parts) = parsed.get("command").and_then(Value::as_array) {
-        let words: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
-        if !words.is_empty() {
-            return Some(json!({ "command": words.join(" ") }));
-        }
-    }
-    Some(parsed)
+    join_cmd_array(parsed.get("command")).or(Some(parsed))
 }
 
-fn classify_call_output(call_id: &str, payload: &Value) -> EventKind {
+fn classify_call_output(call_id: &str, payload: &Value) -> Normalized {
     let explicit_err = payload.get("is_error").and_then(Value::as_bool) == Some(true);
     let output_val = payload.get("output");
     let parsed_output = output_val.and_then(|v| match v {
@@ -1064,10 +753,7 @@ fn classify_call_output(call_id: &str, payload: &Value) -> EventKind {
             })
             .or_else(|| output_val.and_then(Value::as_str))
             .unwrap_or("codex tool failed");
-        EventKind::ToolFailed {
-            tool_use_id: call_id.to_string(),
-            error: clean_error(raw_err),
-        }
+        tool_end_event(call_id, Some(clean_error(raw_err)), None, None)
     } else {
         let preview_source = parsed_output
             .as_ref()
@@ -1077,160 +763,82 @@ fn classify_call_output(call_id: &str, payload: &Value) -> EventKind {
                     .or_else(|| o.get("result"))
             })
             .or(output_val);
-        EventKind::ToolCompleted {
-            tool_use_id: call_id.to_string(),
-            duration_ms: payload.get("duration_ms").and_then(Value::as_u64),
-            output_preview: preview_source.and_then(output_preview_of),
-        }
+        tool_end_event(
+            call_id,
+            None,
+            payload.get("duration_ms").and_then(Value::as_u64),
+            preview_source.and_then(output_preview_of),
+        )
     }
 }
 
-/// Mask e-mail account lines and API-key-bearing lines from Codex terminal excerpts.
 fn mask_codex_pane(pane: &str) -> String {
-    let no_email = drop_agy_account_lines(pane);
-    let mut kept = String::with_capacity(no_email.len());
-    for line in no_email.lines() {
-        let stripped = strip_ansi(line);
-        if contains_sensitive_key_line(&stripped) {
-            continue;
-        }
-        kept.push_str(line);
-        kept.push('\n');
-    }
-    kept
-}
-
-fn contains_sensitive_key_line(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    if has_key_assignment(&lower, "openai_api_key") {
-        return true;
-    }
-    // Check token-boundary `sk-...` secrets (`sk-` preceded by start/delimiter and
-    // followed by at least 8 key characters) so normal hyphenated words (`disk-usage`) match nothing.
-    let bytes = line.as_bytes();
-    for (idx, window) in bytes.windows(3).enumerate() {
-        if window != b"sk-" {
-            continue;
-        }
-        let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-        let rest_len = bytes[idx + 3..]
-            .iter()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            .count();
-        if boundary_ok && rest_len >= 8 {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_key_assignment(lower: &str, needle: &str) -> bool {
-    let mut rest = lower;
-    while let Some(at) = rest.find(needle) {
-        let after = rest[at + needle.len()..].trim_start_matches([' ', '\t']);
-        if after.starts_with('=') || after.starts_with(':') {
-            return true;
-        }
-        rest = &rest[at + needle.len()..];
-    }
-    false
+    mask_pane_lines(pane, |line| {
+        has_key_assignment(&line.to_lowercase(), "openai_api_key")
+            || has_prefixed_token(line.as_bytes(), b"sk-", 8)
+    })
 }
 
 /// Whether the pane shows Codex's interactive directory trust prompt with no prompt below.
 pub fn is_codex_trust_dialog(pane: &str) -> bool {
     let lines = tail_non_empty_lines(pane);
-    let bottom = &lines[lines.len().saturating_sub(10)..];
-    let text = bottom.join("\n").to_lowercase();
-    let asks_trust = text.contains("do you trust the contents of this directory")
-        || text.contains("trust this directory");
-    let has_yes = text.contains("1. yes");
-    asks_trust && has_yes && find_codex_prompt(&lines).is_none()
+    let text = lines[lines.len().saturating_sub(10)..]
+        .join("\n")
+        .to_lowercase();
+    (text.contains("do you trust the contents of this directory")
+        || text.contains("trust this directory"))
+        && text.contains("1. yes")
+        && find_codex_prompt(&lines).is_none()
 }
 
 /// Read the live Codex terminal tail deterministically into [`ScreenReading`].
 pub fn read_codex_screen(pane: &str) -> ScreenReading {
-    let masked = mask_codex_pane(pane);
-    let lines = tail_non_empty_lines(&masked);
-    if lines.is_empty() {
-        return ScreenReading::unknown();
-    }
-    if let Some(perm) = detect_permission_prompt(&lines) {
-        return reading(ScreenState::Permission, perm);
-    }
-    if is_codex_trust_dialog(&masked) {
-        return ScreenReading::unknown();
-    }
-    if let Some(busy) = detect_busy_tail(&lines) {
-        return reading(ScreenState::Busy, busy);
-    }
-    let Some((prompt_idx, body)) = find_codex_prompt(&lines) else {
-        return ScreenReading::unknown();
+    const DETECTOR: TailScreenDetector = TailScreenDetector {
+        mask: mask_codex_pane,
+        permission: detect_permission_prompt,
+        trust: is_codex_trust_dialog,
+        busy: is_codex_busy_line,
+        error: is_codex_error_line,
+        prompt: find_codex_prompt,
+        idle_body: is_codex_idle_body,
     };
-    if let Some(busy_line) = activity_before(&lines, prompt_idx)
-        .iter()
-        .find(|line| is_codex_busy_line(line))
-    {
-        return reading(ScreenState::Busy, busy_line);
-    }
-    if let Some(err_line) = activity_before(&lines, prompt_idx)
-        .iter()
-        .rev()
-        .find(|line| is_codex_error_line(line))
-        && is_codex_idle_body(body)
-    {
-        return reading(ScreenState::Error, err_line);
-    }
-    if is_codex_idle_body(body) {
-        reading(ScreenState::Ready, &lines[prompt_idx])
-    } else {
-        reading(ScreenState::Drafted, &lines[prompt_idx])
-    }
+    DETECTOR.read(pane)
 }
 
 fn detect_permission_prompt(lines: &[String]) -> Option<&str> {
     let bottom = &lines[lines.len().saturating_sub(8)..];
-    let joined = bottom.join("\n").to_lowercase();
     if let Some(confirm) = bottom.iter().rev().find(|line| {
         line.to_lowercase()
             .contains("press enter to confirm or esc to cancel")
     }) {
         return Some(confirm.as_str());
     }
-    let asks = joined.contains("allow command?")
-        || joined.contains("approve this command?")
-        || joined.contains("would you like to run");
+    let joined = bottom.join("\n").to_lowercase();
+    let asks = [
+        "allow command?",
+        "approve this command?",
+        "would you like to run",
+    ]
+    .iter()
+    .any(|needle| joined.contains(needle));
     let has_numbered = bottom.iter().any(|line| {
-        let trimmed = line.trim_start_matches([' ', '▌', '›', '>']);
-        trimmed.trim_start().starts_with("1.")
+        line.trim_start_matches([' ', '▌', '›', '>'])
+            .trim_start()
+            .starts_with("1.")
     });
-    if asks && has_numbered {
-        return bottom.last().map(String::as_str);
-    }
-    None
-}
-
-fn detect_busy_tail(lines: &[String]) -> Option<&str> {
-    let bottom = &lines[lines.len().saturating_sub(4)..];
-    bottom
-        .iter()
-        .rev()
-        .find(|line| is_codex_busy_line(line))
-        .map(String::as_str)
+    (asks && has_numbered)
+        .then(|| bottom.last().map(String::as_str))
+        .flatten()
 }
 
 fn is_codex_busy_line(line: &str) -> bool {
-    let lower = line.trim().to_lowercase();
-    if lower.contains("esc to interrupt")
+    let trimmed = line.trim();
+    let lower = trimmed.to_lowercase();
+    lower.contains("esc to interrupt")
         || lower.starts_with("• working")
         || lower.starts_with("• thinking")
         || lower.starts_with("• running")
-    {
-        return true;
-    }
-    line.trim()
-        .chars()
-        .next()
-        .is_some_and(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch))
+        || has_braille_spinner(trimmed)
 }
 
 fn is_codex_error_line(line: &str) -> bool {
@@ -1238,49 +846,26 @@ fn is_codex_error_line(line: &str) -> bool {
     let lower = trimmed.to_lowercase();
     trimmed.starts_with('■')
         || lower.starts_with("error:")
-        || lower.contains("api error")
-        || lower.contains("stream error")
-        || lower.contains("rate limit")
-        || lower.contains("unexpected status")
-}
-
-fn activity_before(lines: &[String], prompt_idx: usize) -> &[String] {
-    let start = prompt_idx.saturating_sub(4);
-    &lines[start..prompt_idx]
+        || [
+            "api error",
+            "stream error",
+            "rate limit",
+            "unexpected status",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 fn find_codex_prompt(lines: &[String]) -> Option<(usize, &str)> {
-    let has_footer_below = |idx: usize| {
-        lines[idx + 1..].iter().any(|line| {
-            let lower = line.to_lowercase();
-            CODEX_FOOTER_HINTS.iter().any(|hint| lower.contains(hint))
-        })
-    };
-    for (idx, line) in lines.iter().enumerate().rev() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix('›')
-            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-            && has_footer_below(idx)
-        {
-            return Some((idx, rest.trim()));
-        }
-        if let Some(rest) = trimmed.strip_prefix('>')
-            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-            && has_footer_below(idx)
-        {
-            return Some((idx, rest.trim()));
-        }
-    }
-    None
+    find_footer_prompt(lines, &['›', '>'], &CODEX_FOOTER_HINTS, |_| false)
 }
 
 fn is_codex_idle_body(body: &str) -> bool {
     let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return true;
+    trimmed.is_empty() || {
+        let lower = trimmed.to_lowercase();
+        CODEX_PLACEHOLDERS
+            .iter()
+            .any(|hint| lower.starts_with(hint))
     }
-    let lower = trimmed.to_lowercase();
-    CODEX_PLACEHOLDERS
-        .iter()
-        .any(|hint| lower.starts_with(hint))
 }

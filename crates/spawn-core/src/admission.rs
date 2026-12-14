@@ -1,11 +1,4 @@
 //! Unified dispatch admission policy engine (#734).
-//!
-//! Evaluates policy precedence and intersection across three layers
-//! (`global default -> project policy -> per-run preference`), validates
-//! explicit authorized relaxation grants (scope, expiry, revocation, use cap),
-//! enforces model/account locks, forbids automatic fallback to paid usage when
-//! pricing is unknown, budget is unverifiable, or maximum spend is unbounded,
-//! and sanitizes all audit text and JSON payloads via [`crate::redact::redact`].
 
 use std::collections::BTreeSet;
 
@@ -64,30 +57,12 @@ pub enum DispatchEntry {
     Automation {},
 }
 
-impl DispatchEntry {
-    /// Wire/SQL name for this entry point.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Initial {} => "initial",
-            Self::Redispatch {} => "redispatch",
-            Self::Fallback {} => "fallback",
-            Self::Automation {} => "automation",
-        }
-    }
-
-    /// Parse a wire/SQL entry point name.
-    #[must_use]
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "initial" => Some(Self::Initial {}),
-            "redispatch" => Some(Self::Redispatch {}),
-            "fallback" => Some(Self::Fallback {}),
-            "automation" => Some(Self::Automation {}),
-            _ => None,
-        }
-    }
-}
+impl_str_enum!(DispatchEntry, braced_parse_ci {
+    Initial => "initial",
+    Redispatch => "redispatch",
+    Fallback => "fallback",
+    Automation => "automation",
+});
 
 /// Billing permission enforced by a policy layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,9 +232,6 @@ impl BudgetVerification {
 }
 
 /// One layer of admission policy (global default, project policy, or per-run preference).
-///
-/// Preferences (`preferred_*`) override along `global -> project -> per-run`.
-/// Constraints (permissions, locks, data boundaries, spend caps) ALWAYS intersect.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyLayer {
     /// Preferred execution engine (overridable by more specific layers).
@@ -388,7 +360,6 @@ pub struct RelaxationGrant {
 }
 
 /// Resolved policy after applying precedence (`global -> project -> per-run`)
-/// and strict constraint intersection (plus any validated relaxation grant).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectivePolicy {
     /// Resolved preferred engine (`per-run -> project -> global`).
@@ -559,42 +530,36 @@ pub enum AdmissionReasonCode {
     GrantScopeMismatch {},
 }
 
-impl AdmissionReasonCode {
-    /// Stable snake_case SQL/wire code string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Allowed {} => "allowed",
-            Self::LockedCandidateUnavailable {} => "locked_candidate_unavailable",
-            Self::ConflictingLock {} => "conflicting_lock",
-            Self::ModelLocked {} => "model_locked",
-            Self::AccountLocked {} => "account_locked",
-            Self::EngineNotAllowed {} => "engine_not_allowed",
-            Self::ModelNotAllowed {} => "model_not_allowed",
-            Self::AccountNotAllowed {} => "account_not_allowed",
-            Self::PermissionDenied {} => "permission_denied",
-            Self::SourceBoundaryDenied {} => "source_boundary_denied",
-            Self::DataZoneDenied {} => "data_zone_denied",
-            Self::ExternalRelayDenied {} => "external_relay_denied",
-            Self::AccountRevoked {} => "account_revoked",
-            Self::AccountUnavailable {} => "account_unavailable",
-            Self::CandidateUnavailable {} => "candidate_unavailable",
-            Self::PaidNotAuthorized {} => "paid_not_authorized",
-            Self::AutoPaidFallbackForbidden {} => "auto_paid_fallback_forbidden",
-            Self::UnknownPricing {} => "unknown_pricing",
-            Self::UnverifiableBudget {} => "unverifiable_budget",
-            Self::UnboundedMaxSpend {} => "unbounded_max_spend",
-            Self::ExceedsRunCap {} => "exceeds_run_cap",
-            Self::ExceedsProjectDailyCap {} => "exceeds_project_daily_cap",
-            Self::InsufficientBudget {} => "insufficient_budget",
-            Self::GrantUnauthorizedIssuer {} => "grant_unauthorized_issuer",
-            Self::GrantRevoked {} => "grant_revoked",
-            Self::GrantExpired {} => "grant_expired",
-            Self::GrantExhausted {} => "grant_exhausted",
-            Self::GrantScopeMismatch {} => "grant_scope_mismatch",
-        }
-    }
-}
+impl_str_enum!(AdmissionReasonCode, braced_as_str {
+    Allowed => "allowed",
+    LockedCandidateUnavailable => "locked_candidate_unavailable",
+    ConflictingLock => "conflicting_lock",
+    ModelLocked => "model_locked",
+    AccountLocked => "account_locked",
+    EngineNotAllowed => "engine_not_allowed",
+    ModelNotAllowed => "model_not_allowed",
+    AccountNotAllowed => "account_not_allowed",
+    PermissionDenied => "permission_denied",
+    SourceBoundaryDenied => "source_boundary_denied",
+    DataZoneDenied => "data_zone_denied",
+    ExternalRelayDenied => "external_relay_denied",
+    AccountRevoked => "account_revoked",
+    AccountUnavailable => "account_unavailable",
+    CandidateUnavailable => "candidate_unavailable",
+    PaidNotAuthorized => "paid_not_authorized",
+    AutoPaidFallbackForbidden => "auto_paid_fallback_forbidden",
+    UnknownPricing => "unknown_pricing",
+    UnverifiableBudget => "unverifiable_budget",
+    UnboundedMaxSpend => "unbounded_max_spend",
+    ExceedsRunCap => "exceeds_run_cap",
+    ExceedsProjectDailyCap => "exceeds_project_daily_cap",
+    InsufficientBudget => "insufficient_budget",
+    GrantUnauthorizedIssuer => "grant_unauthorized_issuer",
+    GrantRevoked => "grant_revoked",
+    GrantExpired => "grant_expired",
+    GrantExhausted => "grant_exhausted",
+    GrantScopeMismatch => "grant_scope_mismatch",
+});
 
 /// Outcome returned by [`evaluate_admission`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -698,66 +663,21 @@ pub fn sanitize_text(text: &str) -> String {
 
 /// Recursively sanitize every JSON string value for audit storage.
 pub fn sanitize_audit_value(value: &mut Value) {
-    match value {
-        Value::String(text) => *text = redact(text),
-        Value::Array(items) => {
-            for item in items {
-                sanitize_audit_value(item);
-            }
-        }
-        Value::Object(map) => {
-            for entry in map.values_mut() {
-                sanitize_audit_value(entry);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-fn intersect_sets(
-    a: Option<&BTreeSet<String>>,
-    b: Option<&BTreeSet<String>>,
-) -> Option<BTreeSet<String>> {
-    match (a, b) {
-        (None, None) => None,
-        (Some(set), None) | (None, Some(set)) => Some(set.clone()),
-        (Some(left), Some(right)) => Some(left.intersection(right).cloned().collect()),
-    }
-}
-
-fn intersect_three_sets(
-    global: Option<&BTreeSet<String>>,
-    project: Option<&BTreeSet<String>>,
-    run: Option<&BTreeSet<String>>,
-) -> Option<BTreeSet<String>> {
-    let gp = intersect_sets(global, project);
-    intersect_sets(gp.as_ref(), run)
-}
-
-fn min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
-}
-
-fn min_three(a: Option<i64>, b: Option<i64>, c: Option<i64>) -> Option<i64> {
-    min_opt(min_opt(a, b), c)
+    crate::redact::redact_strings(value);
 }
 
 fn intersect_lock(
     kind: &str,
-    global: Option<&str>,
-    project: Option<&str>,
-    run: Option<&str>,
+    layers: [&PolicyLayer; 3],
+    field: impl Fn(&PolicyLayer) -> Option<&str>,
 ) -> (Option<String>, Option<String>) {
     let mut locked: Option<&str> = None;
-    for candidate in [global, project, run].into_iter().flatten() {
-        let trimmed = candidate.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    for trimmed in layers
+        .into_iter()
+        .filter_map(field)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if let Some(prev) = locked {
             if prev != trimmed {
                 return (
@@ -778,25 +698,32 @@ fn pick_layer_str(
     layers: [&PolicyLayer; 3],
     field: impl Fn(&PolicyLayer) -> &Option<String>,
 ) -> Option<String> {
-    field(layers[2])
-        .clone()
-        .or_else(|| field(layers[1]).clone())
-        .or_else(|| field(layers[0]).clone())
+    layers.into_iter().rev().find_map(|l| field(l).clone())
 }
 
 fn intersect_layer_sets(
     layers: [&PolicyLayer; 3],
     field: impl Fn(&PolicyLayer) -> &Option<BTreeSet<String>>,
 ) -> Option<BTreeSet<String>> {
-    intersect_three_sets(
-        field(layers[0]).as_ref(),
-        field(layers[1]).as_ref(),
-        field(layers[2]).as_ref(),
+    layers.into_iter().filter_map(|l| field(l).as_ref()).fold(
+        None::<BTreeSet<String>>,
+        |acc, set| {
+            Some(match acc {
+                None => set.clone(),
+                Some(prev) => prev.intersection(set).cloned().collect(),
+            })
+        },
     )
 }
 
+fn min_layer(
+    layers: [&PolicyLayer; 3],
+    field: impl Fn(&PolicyLayer) -> Option<i64>,
+) -> Option<i64> {
+    layers.into_iter().filter_map(field).min()
+}
+
 /// Resolve base precedence and intersection across global, project, and per-run layers
-/// (without applying any relaxation grant).
 #[must_use]
 pub fn resolve_base_policy(
     global: &PolicyLayer,
@@ -804,40 +731,22 @@ pub fn resolve_base_policy(
     run: &PolicyLayer,
 ) -> EffectivePolicy {
     let layers = [global, project, run];
-    let billing = [global.billing, project.billing, run.billing]
-        .into_iter()
-        .flatten()
-        .fold(
-            global
-                .billing
-                .unwrap_or(BillingPermission::SubscriptionOnly {}),
-            BillingPermission::intersect,
-        );
-    let external_relay = [
-        global.external_relay,
-        project.external_relay,
-        run.external_relay,
-    ]
-    .into_iter()
-    .flatten()
-    .fold(
+    let billing = layers.into_iter().filter_map(|l| l.billing).fold(
+        global
+            .billing
+            .unwrap_or(BillingPermission::SubscriptionOnly {}),
+        BillingPermission::intersect,
+    );
+    let external_relay = layers.into_iter().filter_map(|l| l.external_relay).fold(
         global
             .external_relay
             .unwrap_or(ExternalRelayPolicy::Allowed {}),
         ExternalRelayPolicy::intersect,
     );
-    let (locked_model, model_lock_conflict) = intersect_lock(
-        "model",
-        global.locked_model.as_deref(),
-        project.locked_model.as_deref(),
-        run.locked_model.as_deref(),
-    );
-    let (locked_account, account_lock_conflict) = intersect_lock(
-        "account",
-        global.locked_account.as_deref(),
-        project.locked_account.as_deref(),
-        run.locked_account.as_deref(),
-    );
+    let (locked_model, model_lock_conflict) =
+        intersect_lock("model", layers, |l| l.locked_model.as_deref());
+    let (locked_account, account_lock_conflict) =
+        intersect_lock("account", layers, |l| l.locked_account.as_deref());
     EffectivePolicy {
         preferred_engine: pick_layer_str(layers, |l| &l.preferred_engine),
         preferred_model: pick_layer_str(layers, |l| &l.preferred_model),
@@ -854,35 +763,40 @@ pub fn resolve_base_policy(
         allowed_sources: intersect_layer_sets(layers, |l| &l.allowed_sources),
         allowed_data_zones: intersect_layer_sets(layers, |l| &l.allowed_data_zones),
         external_relay,
-        max_run_micro_usd: min_three(
-            global.max_run_micro_usd,
-            project.max_run_micro_usd,
-            run.max_run_micro_usd,
-        ),
-        max_project_daily_micro_usd: min_three(
-            global.max_project_daily_micro_usd,
-            project.max_project_daily_micro_usd,
-            run.max_project_daily_micro_usd,
-        ),
-        max_account_micro_usd: min_three(
-            global.max_account_micro_usd,
-            project.max_account_micro_usd,
-            run.max_account_micro_usd,
-        ),
+        max_run_micro_usd: min_layer(layers, |l| l.max_run_micro_usd),
+        max_project_daily_micro_usd: min_layer(layers, |l| l.max_project_daily_micro_usd),
+        max_account_micro_usd: min_layer(layers, |l| l.max_account_micro_usd),
         applied_grant_id: None,
     }
+}
+
+fn check_scope<T: Copy + PartialEq + std::fmt::Display + std::fmt::Debug>(
+    grant_id: &str,
+    label: &str,
+    scoped: Option<T>,
+    actual: Option<T>,
+) -> Result<(), (AdmissionReasonCode, String)> {
+    if let Some(expected) = scoped
+        && actual != Some(expected)
+    {
+        return Err((
+            AdmissionReasonCode::GrantScopeMismatch {},
+            format!("grant {grant_id} is scoped to {label}{expected}, not {actual:?}"),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_grant(
     grant: &RelaxationGrant,
     input: &AdmissionInput,
 ) -> Result<(), (AdmissionReasonCode, String)> {
+    let id = &grant.grant_id;
     if !is_authorized_grant_issuer(&grant.issued_by) {
         return Err((
             AdmissionReasonCode::GrantUnauthorizedIssuer {},
             format!(
-                "grant {} issuer '{}' is not authorized to relax dispatch policy",
-                grant.grant_id,
+                "grant {id} issuer '{}' is not authorized to relax dispatch policy",
                 sanitize_text(&grant.issued_by)
             ),
         ));
@@ -890,79 +804,48 @@ fn validate_grant(
     if grant.revoked_at_ms.is_some() {
         return Err((
             AdmissionReasonCode::GrantRevoked {},
-            format!("grant {} has been revoked", grant.grant_id),
+            format!("grant {id} has been revoked"),
         ));
     }
     if input.now_ms >= grant.expires_at_ms {
         return Err((
             AdmissionReasonCode::GrantExpired {},
-            format!(
-                "grant {} expired at {}",
-                grant.grant_id, grant.expires_at_ms
-            ),
+            format!("grant {id} expired at {}", grant.expires_at_ms),
         ));
     }
     if grant.uses_consumed >= grant.max_uses {
         return Err((
             AdmissionReasonCode::GrantExhausted {},
             format!(
-                "grant {} exhausted ({}/{})",
-                grant.grant_id, grant.uses_consumed, grant.max_uses
+                "grant {id} exhausted ({}/{})",
+                grant.uses_consumed, grant.max_uses
             ),
         ));
     }
-    if let Some(scope_mission) = grant.scope.mission_id
-        && input.mission_id != Some(scope_mission)
+    check_scope(id, "mission #", grant.scope.mission_id, input.mission_id)?;
+    check_scope(id, "task #", grant.scope.task_id, input.task_id)?;
+    check_scope(
+        id,
+        "account ",
+        grant.scope.account_id.as_deref(),
+        input.account_id.as_deref(),
+    )?;
+    check_scope(
+        id,
+        "model ",
+        grant.scope.model.as_deref(),
+        input.model.as_deref(),
+    )?;
+    if grant
+        .scope
+        .entry_points
+        .as_ref()
+        .is_some_and(|e| !e.contains(input.entry.as_str()))
     {
         return Err((
             AdmissionReasonCode::GrantScopeMismatch {},
             format!(
-                "grant {} is scoped to mission #{scope_mission}, not {:?}",
-                grant.grant_id, input.mission_id
-            ),
-        ));
-    }
-    if let Some(scope_task) = grant.scope.task_id
-        && input.task_id != Some(scope_task)
-    {
-        return Err((
-            AdmissionReasonCode::GrantScopeMismatch {},
-            format!(
-                "grant {} is scoped to task #{scope_task}, not {:?}",
-                grant.grant_id, input.task_id
-            ),
-        ));
-    }
-    if let Some(scope_account) = grant.scope.account_id.as_deref()
-        && input.account_id.as_deref() != Some(scope_account)
-    {
-        return Err((
-            AdmissionReasonCode::GrantScopeMismatch {},
-            format!(
-                "grant {} is scoped to account {scope_account}, not {:?}",
-                grant.grant_id, input.account_id
-            ),
-        ));
-    }
-    if let Some(scope_model) = grant.scope.model.as_deref()
-        && input.model.as_deref() != Some(scope_model)
-    {
-        return Err((
-            AdmissionReasonCode::GrantScopeMismatch {},
-            format!(
-                "grant {} is scoped to model {scope_model}, not {:?}",
-                grant.grant_id, input.model
-            ),
-        ));
-    }
-    if let Some(entries) = &grant.scope.entry_points
-        && !entries.contains(input.entry.as_str())
-    {
-        return Err((
-            AdmissionReasonCode::GrantScopeMismatch {},
-            format!(
-                "grant {} does not authorize entry point {}",
-                grant.grant_id,
+                "grant {id} does not authorize entry point {}",
                 input.entry.as_str()
             ),
         ));
@@ -971,34 +854,27 @@ fn validate_grant(
 }
 
 fn apply_grant(effective: &mut EffectivePolicy, grant: &RelaxationGrant) {
-    if let Some(billing) = grant.relaxation.billing {
+    let r = &grant.relaxation;
+    if let Some(billing) = r.billing {
         effective.billing = billing;
     }
-    if let Some(cap) = grant.relaxation.max_run_micro_usd {
+    if let Some(cap) = r.max_run_micro_usd {
         effective.max_run_micro_usd = Some(cap);
     }
-    if let Some(relay) = grant.relaxation.external_relay {
+    if let Some(relay) = r.external_relay {
         effective.external_relay = relay;
     }
-    if !grant.relaxation.extra_models.is_empty()
-        && let Some(allowed) = effective.allowed_models.as_mut()
-    {
-        allowed.extend(grant.relaxation.extra_models.iter().cloned());
-    }
-    if !grant.relaxation.extra_accounts.is_empty()
-        && let Some(allowed) = effective.allowed_accounts.as_mut()
-    {
-        allowed.extend(grant.relaxation.extra_accounts.iter().cloned());
-    }
-    if !grant.relaxation.extra_permissions.is_empty()
-        && let Some(allowed) = effective.allowed_permissions.as_mut()
-    {
-        allowed.extend(grant.relaxation.extra_permissions.iter().cloned());
-    }
-    if !grant.relaxation.extra_data_zones.is_empty()
-        && let Some(allowed) = effective.allowed_data_zones.as_mut()
-    {
-        allowed.extend(grant.relaxation.extra_data_zones.iter().cloned());
+    for (target, extra) in [
+        (&mut effective.allowed_models, &r.extra_models),
+        (&mut effective.allowed_accounts, &r.extra_accounts),
+        (&mut effective.allowed_permissions, &r.extra_permissions),
+        (&mut effective.allowed_data_zones, &r.extra_data_zones),
+    ] {
+        if !extra.is_empty()
+            && let Some(allowed) = target.as_mut()
+        {
+            allowed.extend(extra.iter().cloned());
+        }
     }
     effective.applied_grant_id = Some(grant.grant_id.clone());
 }
@@ -1031,93 +907,88 @@ fn check_locks_and_availability(
     input: &AdmissionInput,
     effective: &EffectivePolicy,
 ) -> Option<AdmissionDecision> {
-    if let Some(conflict) = &effective.model_lock_conflict {
-        return Some(deny(
-            AdmissionReasonCode::ConflictingLock {},
-            conflict,
-            effective.clone(),
-        ));
-    }
-    if let Some(conflict) = &effective.account_lock_conflict {
-        return Some(deny(
-            AdmissionReasonCode::ConflictingLock {},
-            conflict,
-            effective.clone(),
-        ));
-    }
-    if let Some(locked_model) = effective.locked_model.as_deref()
-        && input.model.as_deref() != Some(locked_model)
+    if let Some(conflict) = [
+        &effective.model_lock_conflict,
+        &effective.account_lock_conflict,
+    ]
+    .into_iter()
+    .flatten()
+    .next()
     {
         return Some(deny(
+            AdmissionReasonCode::ConflictingLock {},
+            conflict,
+            effective.clone(),
+        ));
+    }
+    for (locked, actual, code, label) in [
+        (
+            effective.locked_model.as_deref(),
+            input.model.as_deref(),
             AdmissionReasonCode::ModelLocked {},
-            &format!(
-                "model is locked to {locked_model}; refusing candidate {:?}",
-                input.model
-            ),
-            effective.clone(),
-        ));
-    }
-    if let Some(locked_account) = effective.locked_account.as_deref()
-        && input.account_id.as_deref() != Some(locked_account)
-    {
-        return Some(deny(
+            "model",
+        ),
+        (
+            effective.locked_account.as_deref(),
+            input.account_id.as_deref(),
             AdmissionReasonCode::AccountLocked {},
-            &format!(
-                "account is locked to {locked_account}; refusing candidate {:?}",
-                input.account_id
-            ),
-            effective.clone(),
-        ));
-    }
-    let has_lock = effective.locked_model.is_some() || effective.locked_account.is_some();
-    if let CandidateAvailability::Unavailable { reason } = &input.candidate_availability {
-        if has_lock {
-            return Some(wait(
-                AdmissionReasonCode::LockedCandidateUnavailable {},
-                &format!(
-                    "locked candidate (model={:?}, account={:?}) is unavailable: {reason}; waiting \
-                     without fallback",
-                    effective.locked_model, effective.locked_account
-                ),
+            "account",
+        ),
+    ] {
+        if let Some(want) = locked
+            && actual != Some(want)
+        {
+            return Some(deny(
+                code,
+                &format!("{label} is locked to {want}; refusing candidate {actual:?}"),
                 effective.clone(),
             ));
         }
-        return Some(deny(
-            AdmissionReasonCode::CandidateUnavailable {},
-            &format!("candidate is unavailable: {reason}"),
-            effective.clone(),
-        ));
     }
+    let has_lock = effective.locked_model.is_some() || effective.locked_account.is_some();
+    if let CandidateAvailability::Unavailable { reason } = &input.candidate_availability {
+        return Some(if has_lock {
+            wait(
+                AdmissionReasonCode::LockedCandidateUnavailable {},
+                &format!(
+                    "locked candidate (model={:?}, account={:?}) is unavailable: {reason}; waiting without fallback",
+                    effective.locked_model, effective.locked_account
+                ),
+                effective.clone(),
+            )
+        } else {
+            deny(
+                AdmissionReasonCode::CandidateUnavailable {},
+                &format!("candidate is unavailable: {reason}"),
+                effective.clone(),
+            )
+        });
+    }
+    let acct = input.account_id.as_deref().unwrap_or("default");
     match &input.account_status {
         AccountStatus::Active {} => None,
         AccountStatus::Revoked { reason } => Some(deny(
             AdmissionReasonCode::AccountRevoked {},
-            &format!(
-                "account {:?} is revoked: {reason}",
-                input.account_id.as_deref().unwrap_or("default")
-            ),
+            &format!("account {acct:?} is revoked: {reason}"),
             effective.clone(),
         )),
         AccountStatus::Expired { reason } | AccountStatus::Unavailable { reason } => {
-            if effective.locked_account.is_some() {
-                Some(wait(
+            Some(if effective.locked_account.is_some() {
+                wait(
                     AdmissionReasonCode::LockedCandidateUnavailable {},
                     &format!(
                         "locked account {:?} is unavailable: {reason}; waiting without fallback",
                         effective.locked_account
                     ),
                     effective.clone(),
-                ))
+                )
             } else {
-                Some(deny(
+                deny(
                     AdmissionReasonCode::AccountUnavailable {},
-                    &format!(
-                        "account {:?} is unavailable: {reason}",
-                        input.account_id.as_deref().unwrap_or("default")
-                    ),
+                    &format!("account {acct:?} is unavailable: {reason}"),
                     effective.clone(),
-                ))
-            }
+                )
+            })
         }
     }
 }
@@ -1126,8 +997,10 @@ fn check_boundaries(
     input: &AdmissionInput,
     effective: &EffectivePolicy,
 ) -> Option<AdmissionDecision> {
-    if let Some(engines) = &effective.allowed_engines
-        && !engines.contains(&input.engine)
+    if effective
+        .allowed_engines
+        .as_ref()
+        .is_some_and(|e| !e.contains(&input.engine))
     {
         return Some(deny(
             AdmissionReasonCode::EngineNotAllowed {},
@@ -1135,68 +1008,54 @@ fn check_boundaries(
             effective.clone(),
         ));
     }
-    if let Some(models) = &effective.allowed_models {
-        let allowed = input.model.as_deref().is_some_and(|m| models.contains(m));
-        if !allowed {
+    for (set, val, code, msg) in [
+        (
+            &effective.allowed_models,
+            &input.model,
+            AdmissionReasonCode::ModelNotAllowed {},
+            "model {:?} is not in allowed models",
+        ),
+        (
+            &effective.allowed_accounts,
+            &input.account_id,
+            AdmissionReasonCode::AccountNotAllowed {},
+            "account {:?} is not in allowed accounts",
+        ),
+        (
+            &effective.allowed_sources,
+            &input.source,
+            AdmissionReasonCode::SourceBoundaryDenied {},
+            "source {:?} is outside allowed source boundary",
+        ),
+        (
+            &effective.allowed_data_zones,
+            &input.data_zone,
+            AdmissionReasonCode::DataZoneDenied {},
+            "data zone {:?} is outside allowed data boundary",
+        ),
+    ] {
+        if set
+            .as_ref()
+            .is_some_and(|s| !val.as_deref().is_some_and(|v| s.contains(v)))
+        {
             return Some(deny(
-                AdmissionReasonCode::ModelNotAllowed {},
-                &format!("model {:?} is not in allowed models", input.model),
+                code,
+                &msg.replace("{:?}", &format!("{val:?}")),
                 effective.clone(),
             ));
         }
     }
-    if let Some(accounts) = &effective.allowed_accounts {
-        let allowed = input
-            .account_id
-            .as_deref()
-            .is_some_and(|a| accounts.contains(a));
-        if !allowed {
-            return Some(deny(
-                AdmissionReasonCode::AccountNotAllowed {},
-                &format!("account {:?} is not in allowed accounts", input.account_id),
-                effective.clone(),
-            ));
-        }
-    }
-    if let Some(allowed_perms) = &effective.allowed_permissions {
-        for perm in &input.required_permissions {
-            if !allowed_perms.contains(perm) {
-                return Some(deny(
-                    AdmissionReasonCode::PermissionDenied {},
-                    &format!("permission '{perm}' is excluded by intersected policy"),
-                    effective.clone(),
-                ));
-            }
-        }
-    }
-    if let Some(sources) = &effective.allowed_sources {
-        let ok = input.source.as_deref().is_some_and(|s| sources.contains(s));
-        if !ok {
-            return Some(deny(
-                AdmissionReasonCode::SourceBoundaryDenied {},
-                &format!(
-                    "source {:?} is outside allowed source boundary",
-                    input.source
-                ),
-                effective.clone(),
-            ));
-        }
-    }
-    if let Some(zones) = &effective.allowed_data_zones {
-        let ok = input
-            .data_zone
-            .as_deref()
-            .is_some_and(|z| zones.contains(z));
-        if !ok {
-            return Some(deny(
-                AdmissionReasonCode::DataZoneDenied {},
-                &format!(
-                    "data zone {:?} is outside allowed data boundary",
-                    input.data_zone
-                ),
-                effective.clone(),
-            ));
-        }
+    if let Some(allowed_perms) = &effective.allowed_permissions
+        && let Some(perm) = input
+            .required_permissions
+            .iter()
+            .find(|p| !allowed_perms.contains(*p))
+    {
+        return Some(deny(
+            AdmissionReasonCode::PermissionDenied {},
+            &format!("permission '{perm}' is excluded by intersected policy"),
+            effective.clone(),
+        ));
     }
     if matches!(input.external_relay_used, ExternalRelayPolicy::Allowed {})
         && matches!(effective.external_relay, ExternalRelayPolicy::Forbidden {})

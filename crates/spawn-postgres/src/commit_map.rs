@@ -1,9 +1,4 @@
-//! The commit map of a history rewrite (objective 173): the owner loads git
-//! filter-repo's commit-map once (`spawn commit-map load`, through the
-//! owner-only `spawn_commit_map_load`), and every reader that compares a
-//! recorded commit id with git reads it through `spawn_commit_now`. The map
-//! is never changed: a statement trigger refuses every update, delete and
-//! truncate of `spawn_commit_map`.
+//! Immutable history-rewrite commit map (`spawn_commit_map`).
 
 use std::collections::HashSet;
 
@@ -13,12 +8,22 @@ use spawn_core::port::StoreError;
 use crate::PostgresStore;
 
 impl PostgresStore {
-    /// Load the commit map `pairs` (owner only): each `(old, new)`, `new`
-    /// `None` for a commit the rewrite dropped. On an empty map it inserts
-    /// them; given exactly the pairs loaded already it changes nothing.
-    /// Returns how many pairs the map holds, and whether this load put them
-    /// there (`false`: they were loaded already). A different map, a
-    /// malformed or repeated old and an empty list are refused.
+    pg_methods! {
+        /// Translate `commit` through `spawn_commit_now`.
+        pub fn commit_now(&self, commit: &str) -> Result<Option<String>, StoreError> {
+            query_scalar("select spawn_commit_now($1::text)", &commit)
+        }
+        /// Number of loaded commit-map pairs.
+        pub fn commit_map_size(&self) -> Result<i64, StoreError> {
+            query_scalar("select count(*) from spawn_commit_map")
+        }
+        /// Lookup `old` in `spawn_commit_map`: `None` absent, `Some(None)` dropped, `Some(Some(new))` mapped.
+        pub fn commit_map_entry(&self, old: &str) -> Result<Option<Option<String>>, StoreError> {
+            query_opt_scalar("select new from spawn_commit_map where old = lower($1::text)", &old)
+        }
+    }
+
+    /// Load `(old, new)` commit-map pairs once; returns `(count, newly_loaded)`.
     pub fn commit_map_load(
         &self,
         pairs: &[(String, Option<String>)],
@@ -27,45 +32,14 @@ impl PostgresStore {
         let pairs = Value::Array(
             pairs
                 .iter()
-                .map(|(old, new)| serde_json::json!([old, new]))
+                .map(|(o, n)| serde_json::json!([o, n]))
                 .collect(),
         );
-        let loaded: i32 = self
-            .query_one("select spawn_commit_map_load($1)", &[&pairs])?
-            .get(0);
+        let loaded: i32 = self.query_scalar("select spawn_commit_map_load($1)", &[&pairs])?;
         Ok((i64::from(loaded), before == 0))
     }
 
-    /// `commit` as it is now (`spawn_commit_now`): the map's new commit for
-    /// one it names (any case), `None` for one the rewrite dropped, and
-    /// `commit` itself otherwise.
-    pub fn commit_now(&self, commit: &str) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .query_one("select spawn_commit_now($1::text)", &[&commit])?
-            .get(0))
-    }
-
-    /// How many pairs the commit map holds (0: none loaded).
-    pub fn commit_map_size(&self) -> Result<i64, StoreError> {
-        Ok(self
-            .query_one("select count(*) from spawn_commit_map", &[])?
-            .get(0))
-    }
-
-    /// The map's entry for `old` (any case): `None` when the map does not
-    /// name it, `Some(None)` for a commit the rewrite dropped, and
-    /// `Some(Some(new))` otherwise.
-    pub fn commit_map_entry(&self, old: &str) -> Result<Option<Option<String>>, StoreError> {
-        Ok(self
-            .query_opt(
-                "select new from spawn_commit_map where old = lower($1::text)",
-                &[&old],
-            )?
-            .map(|row| row.get(0)))
-    }
-
-    /// The old commits the rewrite changed or dropped: never one it kept
-    /// (`new` the same commit). None of them may come onto main again.
+    /// Old commits changed or dropped by the rewrite.
     pub fn commit_map_olds(&self) -> Result<HashSet<String>, StoreError> {
         Ok(self
             .query(

@@ -16,9 +16,6 @@ pub enum JudgeError {
 }
 
 /// Facts one judgement uses. The shape is the judge's input contract.
-///
-/// It is stored as the evidence of every model judgement, and every field
-/// defaults, so a row written before a field existed still reads.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct JudgeInput {
@@ -29,14 +26,11 @@ pub struct JudgeInput {
     /// Engine of the latest execution, as its record names it.
     pub engine: Option<String>,
     /// Where the latest execution is in its life, written as its four wire
-    /// fields ([`ExecutionPhase`]).
     #[serde(flatten)]
     pub phase: ExecutionPhase,
     /// Number of tool calls still open.
     pub open_tools: usize,
     /// Number of background jobs the running execution started that have
-    /// not ended (`job.started` without its `job.ended`): work the engine
-    /// wakes the agent for when it reports. Left out when none.
     #[serde(skip_serializing_if = "is_zero")]
     pub open_jobs: usize,
     /// Milliseconds since the oldest of those jobs started.
@@ -59,36 +53,20 @@ pub struct JudgeInput {
     /// Milliseconds since the session's latest fact.
     pub quiet_ms: Option<u64>,
     /// Milliseconds since the engine last moved: its latest transcript fact
-    /// (a tool, a message, a turn), or the execution's start. Screen
-    /// readings and commands are not progress: a spinner redrawn over a
-    /// hung tool keeps refreshing the screen, never this.
     pub progress_ms: Option<u64>,
     /// The agent's task, as it was typed into the agent.
     pub task: Option<String>,
     /// Tail of the agent's terminal, as a person would see it.
     pub screen_tail: Option<String>,
     /// The model's latest reply: its own text since the last prompt, from the
-    /// transcript. Where a question for a person is read (`HUMAN:`); the
-    /// question itself is kept on the observation, so this stays out of the
-    /// stored evidence and of what the judge is shown.
     #[serde(skip)]
     pub reply: Option<String>,
     /// The session is meant never to end (the supervisor): it waits for
-    /// instructions rather than completing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub perpetual: bool,
 }
 
-/// Where the session's latest execution is in its life, as the log tells:
-/// `execution.started` makes it [`Self::Running`], `execution.end_stalled`
-/// of the running execution [`Self::EndStalled`], and `execution.ended`
-/// [`Self::Ended`]; the next start makes it running again.
-///
-/// On the wire it keeps the four fields judge evidence has always carried
-/// (`execution_active`, `stalled_end` left out when none, `last_end`,
-/// `exit_code`), so stored evidence, the model's request and stored
-/// fingerprints read the same. A combination no phase writes is rejected;
-/// one that leaves a field out reads as that field's default.
+/// Where the session's latest execution is in its life, as the log tells.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ExecutionPhase {
     /// No execution has started in the facts folded so far.
@@ -97,8 +75,6 @@ pub enum ExecutionPhase {
     /// An execution is running.
     Running,
     /// The running execution's end keeps failing (its final checkpoint, or
-    /// the kill of its runner): its workspace stays mounted until the end
-    /// gets through or someone discards it.
     EndStalled(EndCause),
     /// The latest execution ended.
     Ended {
@@ -110,13 +86,11 @@ pub enum ExecutionPhase {
 }
 
 impl ExecutionPhase {
-    /// Whether the execution still holds its terminal and workspace:
-    /// running, or with its end stalled.
+    /// Whether the execution still holds its terminal and workspace.
     pub fn is_live(self) -> bool {
         matches!(self, Self::Running | Self::EndStalled(_))
     }
 
-    /// The four wire fields of this phase.
     pub(super) fn wire(self) -> PhaseWire {
         let (execution_active, stalled_end, last_end, exit_code) = match self {
             Self::NeverRan => (false, None, None, None),
@@ -133,26 +107,17 @@ impl ExecutionPhase {
     }
 }
 
-/// [`ExecutionPhase`] as judge evidence writes it. Every field defaults, so
-/// evidence written before a field existed still reads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct PhaseWire {
-    /// Whether an execution is running.
     pub(super) execution_active: bool,
-    /// How the running execution was ending when its end stalled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) stalled_end: Option<EndCause>,
-    /// How the latest execution ended.
     pub(super) last_end: Option<EndCause>,
-    /// Exit status of the latest execution, when its process reported one.
     pub(super) exit_code: Option<i32>,
 }
 
 impl PhaseWire {
-    /// The phase these fields write, or `None` for a combination no phase
-    /// writes: a stalled end of no running execution, an end while one runs,
-    /// an exit status with no end.
     pub(super) fn phase(self) -> Option<ExecutionPhase> {
         match (
             self.execution_active,
@@ -213,7 +178,6 @@ pub struct Judgement {
     /// Judge confidence.
     pub confidence: Confidence,
     /// Distribution over [`SemanticState::ALL`], in that order, when the
-    /// judge gives one.
     pub probabilities: Option<[f64; 5]>,
     /// Probability that a human must answer or decide.
     pub needs_human: Option<f64>,
@@ -250,7 +214,6 @@ mod tests {
 
     const CAUSES: [EndCause; 3] = [EndCause::Stopped, EndCause::Exited, EndCause::Lost];
 
-    /// Every phase, with each end cause and exit status kind.
     fn phases() -> Vec<ExecutionPhase> {
         let mut all = vec![ExecutionPhase::NeverRan, ExecutionPhase::Running];
         for cause in CAUSES {
@@ -274,9 +237,6 @@ mod tests {
         }
     }
 
-    /// The JSON the four loose fields wrote before the phase was one value
-    /// (captured from 69d618e5): the phase writes it byte for byte, in the
-    /// same place, and reads it back.
     #[test]
     fn the_phase_writes_the_evidence_the_loose_fields_wrote() {
         let tail = r#""open_tools":1,"last_tool":null,"permission_pending":false,"screen":null,"turn":null,"last_error":null,"evidence_seq":7,"ambiguity":null,"quiet_ms":null,"progress_ms":null,"task":null,"screen_tail":null}"#;
@@ -318,8 +278,6 @@ mod tests {
         }
     }
 
-    /// Every phase survives a round trip through its wire fields and
-    /// through JSON.
     #[test]
     fn every_phase_round_trips() {
         for phase in phases() {
@@ -330,8 +288,6 @@ mod tests {
         }
     }
 
-    /// Of every combination of the four fields, exactly the ones a phase
-    /// writes read; the rest are rejected, as wire fields and as evidence.
     #[test]
     fn a_combination_no_phase_writes_is_rejected() {
         let written: Vec<PhaseWire> = phases().into_iter().map(ExecutionPhase::wire).collect();
@@ -364,13 +320,9 @@ mod tests {
                 }
             }
         }
-        // NeverRan, Running, two stalled causes, and two end causes with
-        // three exit statuses each.
         assert_eq!(legal, 1 + 1 + 2 + 2 * 3);
     }
 
-    /// Evidence written before a field existed reads as that field's
-    /// default.
     #[test]
     fn evidence_missing_phase_fields_reads_their_defaults() {
         let read = |json: &str| {

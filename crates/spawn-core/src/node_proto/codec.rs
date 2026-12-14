@@ -1,5 +1,4 @@
 //! The wire's scalar encodings that need no `base64`: lowercase hex, SHA-256,
-//! and canonical decimals without sign, leading zeros or spaces, below 2^53.
 
 use sha2::{Digest as _, Sha256};
 
@@ -45,13 +44,11 @@ pub const MAX_BUILD_SHA_LEN: usize = 64;
 pub const MAX_NODE_VERSION_LEN: usize = 64;
 
 /// True when `text` is a commit id of 7 to 64 lowercase hex digits: a
-/// heartbeat's optional `build_sha`.
 pub fn is_build_sha(text: &str) -> bool {
     (MIN_BUILD_SHA_LEN..=MAX_BUILD_SHA_LEN).contains(&text.len()) && is_lower_hex(text, text.len())
 }
 
 /// True when `text` is 1 to 64 bytes of printable ASCII (`0x20..=0x7e`): a
-/// heartbeat's optional `node_version`.
 pub fn is_node_version(text: &str) -> bool {
     (1..=MAX_NODE_VERSION_LEN).contains(&text.len())
         && text.bytes().all(|b| (0x20..=0x7e).contains(&b))
@@ -75,7 +72,6 @@ pub fn unhex(text: &str, len: usize) -> Option<Vec<u8>> {
 }
 
 /// A wire decimal: ASCII digits only, no sign, no leading zero (except `0`
-/// itself), no spaces, below 2^53.
 pub fn parse_decimal(text: &str) -> Result<u64, Error> {
     let bytes = text.as_bytes();
     let canonical = !bytes.is_empty()

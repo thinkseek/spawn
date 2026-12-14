@@ -1,5 +1,4 @@
 //! Why a control or grading record does not parse ([`ControlRecordError`]),
-//! and the invariant violation a reader reports.
 
 use thiserror::Error;
 

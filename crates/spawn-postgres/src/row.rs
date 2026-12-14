@@ -1,12 +1,4 @@
-//! Column decoders and parameter conversions shared by every reader, so each
-//! identifier and position is decoded one way.
-//!
-//! A value the domain type rejects (malformed shape, invalid name, or corrupt
-//! known-event payload) is a corrupt row, not a backend failure. An event whose
-//! writer this build does not know (a source since removed), or whose `"name"`
-//! is a valid dotted ASCII event name rejected by serde as an unknown variant
-//! (such as retired `#113` or future expand-contract rows), is no corruption:
-//! [`event_record`] skips it with one warning per name.
+//! Shared column decoders and parameter conversions for PostgreSQL rows.
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -21,7 +13,20 @@ pub(crate) fn corrupt(error: impl std::fmt::Display) -> StoreError {
     StoreError::Corrupt(error.to_string())
 }
 
-/// A count, limit or position as a `bigint` parameter, saturating at the top.
+pub(crate) fn get<'a, T: postgres::types::FromSql<'a>>(
+    row: &'a Row,
+    index: usize,
+) -> Result<T, StoreError> {
+    row.try_get(index).map_err(corrupt)
+}
+
+pub(crate) fn json<T: serde::de::DeserializeOwned>(
+    row: &Row,
+    index: usize,
+) -> Result<T, StoreError> {
+    serde_json::from_value(get::<serde_json::Value>(row, index)?).map_err(corrupt)
+}
+
 pub(crate) fn bigint(value: impl TryInto<i64>) -> i64 {
     value.try_into().unwrap_or(i64::MAX)
 }
@@ -46,7 +51,6 @@ pub(crate) fn session_id(row: &Row, column: &str) -> Result<SessionId, StoreErro
     SessionId::new(row.get::<_, String>(column)).map_err(corrupt)
 }
 
-/// The nullable `execution_id` column.
 pub(crate) fn execution_id(row: &Row) -> Result<Option<ExecutionId>, StoreError> {
     row.get::<_, Option<String>>("execution_id")
         .map(ExecutionId::new)
@@ -54,13 +58,10 @@ pub(crate) fn execution_id(row: &Row) -> Result<Option<ExecutionId>, StoreError>
         .map_err(corrupt)
 }
 
-/// Source names this process has warned it skips.
 static SKIPPED_SOURCES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static SKIPPED_EVENT_KINDS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-/// Event names retired from [`EventKind`] (#113 item 4) that may still
-/// exist in historical `spawn_events` rows or R2 archives. Kept for export and
-/// active/retired disjointness guards; decoding skips them through the single
-/// unknown dotted event path in [`decode_event_kind`].
+/// Event names retired from [`EventKind`] that may still exist in historical logs.
 pub const RETIRED_EVENTS: &[&str] = &[
     "session.native_ended",
     "notice.typed",
@@ -68,19 +69,25 @@ pub const RETIRED_EVENTS: &[&str] = &[
     "notification.received",
 ];
 
-/// Unknown event names (retired or future expand-contract) this process has warned it skips.
-static SKIPPED_EVENT_KINDS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+fn warn_once(seen: &Mutex<BTreeSet<String>>, key: &str, label: &str, pos: i64) {
+    if seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key.to_string())
+    {
+        eprintln!(
+            "spawn: skipping {label} {key}, which this build does not read (the first at position {pos})"
+        );
+    }
+}
 
-/// Whether `name` is a non-empty dotted ASCII event name: at least two
-/// non-empty segments separated by `.`, each containing only lowercase ASCII
-/// letters, digits, or `_`.
 fn is_valid_dotted_event_name(name: &str) -> bool {
     let mut segments = 0usize;
-    for segment in name.split('.') {
-        if segment.is_empty()
-            || !segment
+    for seg in name.split('.') {
+        if seg.is_empty()
+            || !seg
                 .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         {
             return false;
         }
@@ -89,11 +96,6 @@ fn is_valid_dotted_event_name(name: &str) -> bool {
     segments >= 2
 }
 
-/// Decode a `spawn_events.kind` JSON value via [`EventKind`]'s serde
-/// deserializer first. Only if serde rejects it as an unknown variant with a
-/// valid dotted lowercase ASCII `"name"` and `!EventKind::is_known_name(name)`
-/// is it skipped once and returned as `Ok(None)`. All malformed shapes, invalid
-/// `"name"` strings, and corrupt payloads for known events return [`StoreError::Corrupt`].
 fn decode_event_kind(
     kind_value: &serde_json::Value,
     position: i64,
@@ -103,51 +105,27 @@ fn decode_event_kind(
         Err(err) => {
             if let Some(name) = kind_value
                 .as_object()
-                .and_then(|object| object.get("name"))
+                .and_then(|o| o.get("name"))
                 .and_then(serde_json::Value::as_str)
+                && err
+                    .to_string()
+                    .starts_with(&format!("unknown variant `{name}`, "))
+                && is_valid_dotted_event_name(name)
+                && !EventKind::is_known_name(name)
             {
-                let unknown_prefix = format!("unknown variant `{name}`, ");
-                if err.to_string().starts_with(&unknown_prefix)
-                    && is_valid_dotted_event_name(name)
-                    && !EventKind::is_known_name(name)
-                {
-                    let first = SKIPPED_EVENT_KINDS
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(name.to_string());
-                    if first {
-                        eprintln!(
-                            "spawn: skipping unknown event kind {name}, which this build does not read \
-                             (the first at position {position})"
-                        );
-                    }
-                    return Ok(None);
-                }
+                warn_once(&SKIPPED_EVENT_KINDS, name, "unknown event kind", position);
+                return Ok(None);
             }
             Err(corrupt(err))
         }
     }
 }
 
-/// One `spawn_events` row selected with `event_record_columns!`, or `None`
-/// for an event whose source or valid dotted unknown event name this build skips:
-/// the history may hold writers or event kinds from newer or removed releases,
-/// and one of their records must not stop every reader of the log. The source
-/// is checked first, then `kind` is deserialized serde-first into [`EventKind`].
 pub(crate) fn event_record(row: &Row) -> Result<Option<EventRecord>, StoreError> {
     let position_raw: i64 = row.get("id");
     let text: String = row.get("source");
     let Some(source) = Source::parse(&text) else {
-        let first = SKIPPED_SOURCES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(text.clone());
-        if first {
-            eprintln!(
-                "spawn: skipping events from source {text}, which this build does not read \
-                 (the first at position {position_raw})"
-            );
-        }
+        warn_once(&SKIPPED_SOURCES, &text, "events from source", position_raw);
         return Ok(None);
     };
     let kind_value: serde_json::Value = row.try_get("kind").map_err(corrupt)?;
@@ -180,7 +158,7 @@ mod tests {
     #[test]
     fn valid_dotted_event_name_checks_segments_and_ascii() {
         for good in ["future.v99_event", "a.b", "a.b.c_1", "session.native_ended"] {
-            assert!(is_valid_dotted_event_name(good), "{good} should be valid");
+            assert!(is_valid_dotted_event_name(good), "{good}");
         }
         for bad in [
             "",
@@ -193,39 +171,39 @@ mod tests {
             "BAD NAME!",
             "future.event!",
         ] {
-            assert!(!is_valid_dotted_event_name(bad), "{bad} should be rejected");
+            assert!(!is_valid_dotted_event_name(bad), "{bad}");
         }
     }
 
     #[test]
     fn decode_event_kind_tolerates_unknown_dotted_and_fails_closed_on_corrupt() {
-        let skipped = decode_event_kind(
-            &json!({"name": "future.row_unit_event", "detail": {"k": 1}}),
-            42,
-        )
-        .expect("unknown dotted event returns Ok");
-        assert!(skipped.is_none());
-
+        assert!(
+            decode_event_kind(
+                &json!({"name": "future.row_unit_event", "detail": {"k": 1}}),
+                42
+            )
+            .unwrap()
+            .is_none()
+        );
         for retired in RETIRED_EVENTS {
-            let skipped = decode_event_kind(&json!({"name": retired, "detail": {}}), 42)
-                .expect("retired dotted event returns Ok via unified unknown path");
-            assert!(skipped.is_none());
+            assert!(
+                decode_event_kind(&json!({"name": retired, "detail": {}}), 42)
+                    .unwrap()
+                    .is_none()
+            );
         }
-
-        let known = decode_event_kind(&json!({"name": "message.received"}), 43)
-            .expect("known event returns Ok")
-            .expect("known event is Some");
-        assert_eq!(known, EventKind::MessageReceived {});
-
-        let grading = decode_event_kind(
-            &json!({"name": "grading.recorded", "detail": {"record": {"type": "preset.created"}}}),
-            43,
-        )
-        .expect("grading event returns Ok")
-        .expect("grading event is Some");
-        assert_eq!(grading.wire_name(), "grading.recorded");
-
-        for corrupt_kind in [
+        assert_eq!(
+            decode_event_kind(&json!({"name": "message.received"}), 43).unwrap(),
+            Some(EventKind::MessageReceived {})
+        );
+        assert_eq!(
+            decode_event_kind(&json!({"name": "grading.recorded", "detail": {"record": {"type": "preset.created"}}}), 43)
+                .unwrap()
+                .unwrap()
+                .wire_name(),
+            "grading.recorded"
+        );
+        for bad in [
             json!(42),
             json!(["message.received"]),
             json!("message.received"),
@@ -244,10 +222,9 @@ mod tests {
             json!({"name": "job.started", "detail": {"job_id": "j1", "kind": "bogus_kind"}}),
             json!({"name": "job.started", "detail": {"job_id": "j1", "kind": "job.started"}}),
         ] {
-            let decoded = decode_event_kind(&corrupt_kind, 44);
             assert!(
-                matches!(decoded, Err(StoreError::Corrupt(_))),
-                "expected StoreError::Corrupt for {corrupt_kind}, got {decoded:?}"
+                matches!(decode_event_kind(&bad, 44), Err(StoreError::Corrupt(_))),
+                "{bad}"
             );
         }
     }

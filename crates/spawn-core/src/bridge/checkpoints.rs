@@ -11,14 +11,6 @@ use crate::id::{AgentId, BranchName, CommitId, ExecutionId, SessionId};
 use crate::port::{Commit, StoreError, WORKSPACE_STALE, WorkspaceError};
 
 impl Bridge {
-    /// Commit the workspace and record a new commit. Returns whether the
-    /// workspace's state is now on its branch, or kept off it by a store
-    /// that answered [`WORKSPACE_STALE`] (`follow.stale` then holds why and the
-    /// execution ends); false: the commit failed, and was reported if it
-    /// started failing or failed for another cause ([`failure_key`]). A
-    /// branch the store made again from the workspace ([`Commit::Recreated`])
-    /// is logged once and recorded before the checkpoint
-    /// ([`Self::record_recreated`]).
     pub(super) fn checkpoint(
         &self,
         agent_id: &AgentId,
@@ -58,8 +50,6 @@ impl Bridge {
                 self.record_recreated(agent_id, session, &active.execution_id, &commit, parent);
                 self.record_checkpoint(agent_id, session, active, reason, commit)?;
             }
-            // The store kept the workspace's state off its branch: an
-            // unmount loses nothing, and the execution ends.
             Err(WorkspaceError::Refused { code, message }) if code == WORKSPACE_STALE => {
                 if active.follow.stale.is_none() {
                     report.warnings.push(format!(
@@ -82,7 +72,6 @@ impl Bridge {
                 return Ok(false);
             }
         }
-        // Logged once, and carried by the next prompt the Bridge types.
         let notices = self.workspaces.notices(&active.workspace);
         if !notices.is_empty()
             && let Ok(mut warned) = self.warned.lock()
@@ -98,8 +87,6 @@ impl Bridge {
         Ok(true)
     }
 
-    /// Record the checkpoint `commit` of the active execution
-    /// (`artifact.committed`, [`Self::record_commit`]).
     fn record_checkpoint(
         &self,
         agent_id: &AgentId,
@@ -118,8 +105,6 @@ impl Bridge {
         self.record_unrecorded_commit(session)
     }
 
-    /// The `artifact.committed` of checkpoint `commit` of `execution`, keyed
-    /// `commit:<id>`, so a second append of one that did land is a no-op.
     fn checkpoint_event(
         &self,
         agent_id: &AgentId,
@@ -146,14 +131,6 @@ impl Bridge {
         }
     }
 
-    /// Queue the records of every precommit of this pass no `advance` took
-    /// ([`Self::prefetch_and_precommit`]): its branch already moved, so a
-    /// pass that stopped early (an append the log refused for an earlier
-    /// session) must not lose the commit's `artifact.committed`, which the
-    /// next pass would read as [`Commit::Unchanged`] and so never record
-    /// before the turn's `turn.stopped`. It waits with the session's commit
-    /// records and is appended before anything else of that session. A
-    /// failed or empty precommit records nothing: its checkpoint stays due.
     pub(super) fn keep_unconsumed_precommits(
         &self,
         precommitted: PrecommittedMap,
@@ -187,13 +164,6 @@ impl Bridge {
         }
     }
 
-    /// Queue the `artifact.branch_recreated` of a branch the store made
-    /// again at `commit` (objective 205): the branch already moved, so it
-    /// waits with the session's commit records ([`Self::queue_commit`]), and
-    /// the checkpoint's own `artifact.committed`, recorded next, appends
-    /// both in order. A log down at the first append loses neither: the
-    /// next pass appends both. Keyed `recreated:<id>`, so a second append
-    /// of one that did land is a no-op.
     fn record_recreated(
         &self,
         agent_id: &AgentId,
@@ -219,8 +189,6 @@ impl Bridge {
         });
     }
 
-    /// Put `event` behind the session's waiting commit records, without
-    /// appending it yet ([`Self::record_unrecorded_commit`] appends them).
     fn queue_commit(&self, event: NewEvent) {
         self.unrecorded_commits_lock()
             .entry(event.session_id.clone())
@@ -248,12 +216,6 @@ impl Bridge {
         Ok(())
     }
 
-    /// Append the `artifact.committed` of a commit the branch already took.
-    /// The branch moved first, so an append that fails must not lose the
-    /// record: it waits in `unrecorded_commits` and the session's next tick
-    /// appends it before anything else ([`Self::record_unrecorded_commit`]).
-    /// Its key (`commit:<id>`) makes a second append of one that did land
-    /// a no-op.
     pub(super) fn record_commit(
         &self,
         agent_id: &AgentId,
@@ -275,8 +237,6 @@ impl Bridge {
         self.record_unrecorded_commit(session)
     }
 
-    /// Append, in order, the commit records of `session` whose append
-    /// failed; each leaves the list once the log took it.
     pub(super) fn record_unrecorded_commit(&self, session: &SessionId) -> Result<(), StoreError> {
         loop {
             let Some(event) = self
@@ -297,11 +257,6 @@ impl Bridge {
         }
     }
 
-    /// [`Self::record_unrecorded_commit`] for a pass that goes on past one
-    /// session: true once nothing of `session` waits. A record the log
-    /// refuses is warned and holds up only this session (false). A lost
-    /// database is no refusal: it ends the pass, and the records wait for
-    /// the reconnected Bridge.
     pub(super) fn record_waiting_commits(
         &self,
         session: &SessionId,

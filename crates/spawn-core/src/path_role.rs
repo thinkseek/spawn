@@ -1,11 +1,4 @@
 //! Canonical path-role classification for Spawn repositories.
-//!
-//! Pure, IO-free single source of truth shared by:
-//! - [`crate::feature_deps`] when filtering test, bench, and example paths out
-//!   of the production dependency graph;
-//! - [`crate::coord::chain`] when deciding whether a changed path is a
-//!   documentation file, a binary asset, or an external test/scenario suite
-//!   exempt from `ADR-013` static scanning.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -19,14 +12,8 @@ pub enum PathRole {
     /// Production code or configuration subject to dependency and `ADR-013` checks.
     ProductionSource {},
     /// Rust test files or test modules inside a crate's `src/` tree (or named
-    /// `tests.rs` / `*_test.rs` / `*_tests.rs`). Excluded from the production
-    /// dependency graph, yet still scanned by `ADR-013` (`#[cfg(test)]` is
-    /// enforced inside Rust files).
     InCrateRustTest {},
     /// External test suites, fixtures, benchmarks, and example programs outside
-    /// crate `src/` trees (`tests/`, `test/`, `__tests__/`, `benches/`,
-    /// `examples/`, `testdata/`, `*.test.*`, `*.spec.*`, `test-*.sh`,
-    /// `test_*.py`, `*_test.py`, `*_test.go`).
     ExternalTestSuite {},
     /// RSI scenario directory or scripts under `rsi/scenarios`.
     RsiScenario {},
@@ -43,22 +30,16 @@ impl PathRole {
     }
 
     /// Whether this path is exempt from `ADR-013` `SPAWN_*_TEST*` scanning.
-    ///
-    /// [`PathRole::InCrateRustTest`] intentionally returns `false` so Rust test
-    /// files under `src/` must still guard test-only tokens with
-    /// `#[cfg(test)]` or `#![cfg(test)]`.
     pub const fn is_exempt_from_adr013_scan(self) -> bool {
         matches!(self, Self::ExternalTestSuite {} | Self::RsiScenario {})
     }
 
     /// Whether this path is non-executable documentation exempt from production
-    /// source snapshots and `ADR-013` scanning.
     pub const fn is_documentation(self) -> bool {
         matches!(self, Self::Documentation {})
     }
 
     /// Whether this path is a known non-UTF-8 binary asset exempt from UTF-8
-    /// production source snapshots.
     pub const fn is_binary_asset(self) -> bool {
         matches!(self, Self::BinaryAsset {})
     }
@@ -105,10 +86,6 @@ fn is_js_ts_test_filename(name: &str) -> bool {
 }
 
 /// Classify a repository-relative path into its canonical [`PathRole`].
-///
-/// Leading `./` segments are stripped before matching. Documentation and binary
-/// asset extensions take precedence so prose/assets under test directories
-/// remain exempt from UTF-8 production source snapshots.
 pub fn classify_path(path: &str) -> PathRole {
     let mut trimmed = path;
     while let Some(rest) = trimmed.strip_prefix("./") {

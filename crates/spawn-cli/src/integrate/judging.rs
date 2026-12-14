@@ -1,55 +1,14 @@
-//! A judging's identity and directory (gate v2 step 2,
-//! design-gate-survives-restart.md D1 and D4).
-//!
-//! Each judging (a task's, or an owner's landing request's) gets a fresh id
-//! and a directory `<root>/judgings/<id>/`, made before its gate starts and
-//! holding `judging.json`, what the judging is (written whole, before any
-//! gate runs). The gate's private directories (its verdict file, its
-//! environment file, the runner's outcome files) are made in it rather than
-//! under the temporary directory ([`crate::gate`]'s `judge`).
-//!
-//! Every outcome the judging records (`task.gated`, `task.landed`,
-//! `source.moved`, `source.push_refused`, an owner judging's
-//! `source.push_no_verdict`) names its id (`judging`): the
-//! store records one of each kind per judging and returns the first to any
-//! later one (spawn_integrator_record, and the unique index
-//! `spawn_events_control_judging_outcome`). That is what lets a later integrator
-//! reap a gate an earlier one started without recording it twice.
-//!
-//! Order of a reap (D4): read the gate's files, decide, record, and only
-//! then remove the directory: when the judging's thread ends ([`Judging::run`],
-//! which first stops any unit of its gates that wrote no status).
-//! Two reapers of one gate (an adopter beside the integrator that started
-//! it) record it once: an adopter that finds the gate's directory gone when
-//! its runner ends gets `GateFailure::Reaped`. Normally the store returns the
-//! starting integrator's outcome without appending another. If that integrator
-//! left no outcome, a task adopter records an abort so no-record judgings stay
-//! bounded; the same judging id still prevents a duplicate outcome.
-//!
-//! A gate in a unit (crate::gate's `run_unit`) outlives the integrator that
-//! started it. The next one finds its judging among the [`left`] ones at
-//! each pass and adopts it (integrate.rs `Integrator::adopt`, D5): a
-//! judging thread whose first gate waits on the running one
-//! ([`Judging::run_adopted`], [`take_adopted`]) instead of starting
-//! another. A left judging with no gate in it, or one no one adopts, is
-//! abandoned ([`Judging::abandon`]): its units stopped, its directory
-//! removed.
+//! Per-judging directory (`<root>/judgings/<id>/`), outcome deduplication, and unit adoption.
 
 use std::cell::RefCell;
 use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-/// `judging.json`'s version: a later integrator reads every version an
-/// earlier one may have left running (D7).
 pub(crate) const VERSION: u64 = 1;
-
-/// The directory under the workspace root that holds every judging's.
 pub(crate) const DIRECTORY: &str = "judgings";
-
-/// The record types that name the judging that wrote them; any other is
-/// recorded as it is.
 const OUTCOMES: [&str; 5] = [
     "task.gated",
     "task.landed",
@@ -58,21 +17,14 @@ const OUTCOMES: [&str; 5] = [
     "source.push_no_verdict",
 ];
 
-/// One judging: its id and its directory.
 #[derive(Debug, Clone)]
 pub(crate) struct Judging {
     id: String,
     directory: PathBuf,
-    /// Its gates run in units of their own ([`crate::gate`]'s `run_unit`),
-    /// which outlive the integrator; else as its children.
     units: bool,
 }
 
 impl Judging {
-    /// A new judging under `root`: a fresh id, its directory (0700, as is
-    /// `<root>/judgings`), and `judging.json` holding `what` with its
-    /// version, id and start time, written whole (a temporary file renamed
-    /// over it).
     pub(crate) fn create(root: &Path, what: &Value, units: bool) -> Result<Self, String> {
         let id = new_id()?;
         let parent = root.join(DIRECTORY);
@@ -84,11 +36,13 @@ impl Judging {
             directory,
             units,
         };
-        let mut described = json!({"version": VERSION, "id": judging.id,
-                                   "started_ms": super::now_ms(), "units": units});
+        let mut described = json!({
+            "version": VERSION, "id": judging.id,
+            "started_ms": super::now_ms(), "units": units,
+        });
         if let (Some(target), Some(what)) = (described.as_object_mut(), what.as_object()) {
-            for (key, value) in what {
-                target.entry(key.clone()).or_insert_with(|| value.clone());
+            for (k, v) in what {
+                target.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
         if let Err(error) = judging.write_description(&described) {
@@ -107,16 +61,11 @@ impl Judging {
         &self.directory
     }
 
-    /// Stop the units of its gates still running, and remove it: a judging
-    /// left behind that no one adopts.
     pub(crate) fn abandon(&self) {
         stop_units(&self.directory);
         self.remove();
     }
 
-    /// [`Judging::run`] for a judging an earlier integrator left (D5): the
-    /// first gate `body` runs adopts the one running in `gate` (its private
-    /// directory) instead of starting another ([`take_adopted`]).
     pub(crate) fn run_adopted<T>(&self, gate: PathBuf, body: impl FnOnce() -> T) -> T {
         ADOPTED.with(|adopted| *adopted.borrow_mut() = Some(gate));
         let result = self.run(body);
@@ -125,24 +74,20 @@ impl Judging {
     }
 
     fn write_description(&self, described: &Value) -> Result<(), String> {
-        use std::os::unix::fs::OpenOptionsExt as _;
         let temporary = self.directory.join("judging.json.tmp");
-        let text = format!("{described}\n");
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&temporary)
             .and_then(|mut file| {
-                file.write_all(text.as_bytes())?;
+                file.write_all(format!("{described}\n").as_bytes())?;
                 file.sync_all()
             })
             .and_then(|()| std::fs::rename(&temporary, self.directory.join("judging.json")))
             .map_err(|error| format!("write {}: {error}", temporary.display()))
     }
 
-    /// Remove the judging's directory and everything in it: the last step
-    /// of a reap, after its outcome is recorded.
     pub(crate) fn remove(&self) {
         if self.directory.parent().and_then(Path::file_name)
             != Some(std::ffi::OsStr::new(DIRECTORY))
@@ -163,17 +108,11 @@ impl Judging {
         }
     }
 
-    /// Run `body` as this judging, on this thread: the records it writes
-    /// through [`super::record`] name it ([`named`]), and the gates it runs
-    /// make their private directories in its directory ([`directory`]).
-    /// The directory is removed when `body` returns (or panics).
     pub(crate) fn run<T>(&self, body: impl FnOnce() -> T) -> T {
         struct Done<'a>(&'a Judging);
         impl Drop for Done<'_> {
             fn drop(&mut self) {
                 CURRENT.with(|current| current.borrow_mut().take());
-                // A gate still running in its unit (the judging ended
-                // without waiting for it: an error, a panic) goes first.
                 stop_units(&self.0.directory);
                 self.0.remove();
             }
@@ -185,102 +124,73 @@ impl Judging {
 }
 
 thread_local! {
-    /// The judging this thread runs ([`Judging::run`]); None on the main
-    /// thread's passes and in every test that runs a gate directly.
     static CURRENT: RefCell<Option<Judging>> = const { RefCell::new(None) };
-    /// The gate an adopted judging takes over ([`Judging::run_adopted`]),
-    /// until its first gate takes it.
     static ADOPTED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
-/// The private directory of the gate this thread's judging adopts, once:
-/// the first gate it runs waits on that one (gate/entry.rs `judge_in`); every
-/// later one starts its own.
 pub(crate) fn take_adopted() -> Option<PathBuf> {
     ADOPTED.with(|adopted| adopted.borrow_mut().take())
 }
 
-/// Add `more`'s keys to the description (`judging.json`) of the judging
-/// this thread runs, written whole: what a later integrator needs to adopt
-/// its gate (the candidate and the branch it judges), before that gate
-/// starts. Nothing outside a judging.
 pub(crate) fn describe(more: &Value) -> Result<(), String> {
-    let Some(judging) = CURRENT.with(|current| current.borrow().clone()) else {
+    let Some(judging) = CURRENT.with(|c| c.borrow().clone()) else {
         return Ok(());
     };
     let path = judging.directory.join("judging.json");
     let mut described: Value = std::fs::read_to_string(&path)
         .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
         .ok_or_else(|| format!("read {}", path.display()))?;
-    if let (Some(target), Some(more)) = (described.as_object_mut(), more.as_object()) {
-        target.extend(more.clone());
-    }
+    super::extend_json(&mut described, more);
     let _ = std::fs::remove_file(judging.directory.join("judging.json.tmp"));
     judging.write_description(&described)
 }
 
-/// A judging an earlier integrator left under `<root>/judgings`: it, what
-/// its `judging.json` says (None when it cannot be read), and the private
-/// directory of its gate that has a runner (`runner.json`), if any.
 pub(crate) struct Left {
     pub(crate) judging: Judging,
     pub(crate) described: Option<Value>,
     pub(crate) gate: Option<PathBuf>,
 }
 
-/// The judgings under `root` that are not `owned` (by id: the ones this
-/// integrator runs), oldest first.
 pub(crate) fn left(root: &Path, owned: &std::collections::HashSet<String>) -> Vec<Left> {
     let Ok(entries) = std::fs::read_dir(root.join(DIRECTORY)) else {
         return Vec::new();
     };
     let mut found: Vec<Left> = entries
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| {
-            let id = entry.file_name().to_str()?.to_string();
-            (is_id(&id) && !owned.contains(&id)).then_some((id, entry.path()))
+        .filter(|e| e.file_type().is_ok_and(|k| k.is_dir()))
+        .filter_map(|e| {
+            let id = e.file_name().to_str()?.to_string();
+            (is_id(&id) && !owned.contains(&id)).then_some((id, e.path()))
         })
         .map(|(id, directory)| {
             let described = std::fs::read_to_string(directory.join("judging.json"))
                 .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-            let units = described
-                .as_ref()
-                .and_then(|value| value.get("units"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            // The candidate's gate, the one gate an adopter may wait on: the
-            // only one with a runner, while judging.json does not say the
-            // candidate was judged. Once it was, a gate still running is a
-            // later one of the judging's (a rejection's head re-judging, on
-            // another base), which no adopter resumes (rev-e G1): no gate,
-            // so the judging is abandoned, its units stopped, and the task
-            // judged anew. Two gates with runners say the same.
-            let judged = described
-                .as_ref()
-                .and_then(|value| value.get("candidate_judged"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            let flag = |k: &str| {
+                described
+                    .as_ref()
+                    .and_then(|v| v.get(k))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            };
             let gates: Vec<PathBuf> = std::fs::read_dir(&directory)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .map(|entry| entry.path())
-                        .filter(|path| path.join("runner.json").is_file())
+                .map(|es| {
+                    es.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.join("runner.json").is_file())
                         .collect()
                 })
                 .unwrap_or_default();
             let gate = match gates.as_slice() {
-                [gate] if !judged => Some(gate.clone()),
+                [gate] if !flag("candidate_judged") => Some(gate.clone()),
                 _ => None,
             };
             Left {
                 judging: Judging {
                     id,
                     directory,
-                    units,
+                    units: flag("units"),
                 },
                 described,
                 gate,
@@ -291,7 +201,6 @@ pub(crate) fn left(root: &Path, owned: &std::collections::HashSet<String>) -> Ve
     found
 }
 
-/// A judging id as [`new_id`] makes them, or longer: lower-case hex.
 fn is_id(name: &str) -> bool {
     name.len() >= 16
         && name
@@ -299,36 +208,16 @@ fn is_id(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The directory of the judging this thread runs, where its gates make
-/// their private directories; None outside one (the temporary directory
-/// then, as before).
 pub(crate) fn directory() -> Option<PathBuf> {
-    CURRENT.with(|current| {
-        current
-            .borrow()
-            .as_ref()
-            .map(|judging| judging.directory.clone())
-    })
+    CURRENT.with(|c| c.borrow().as_ref().map(|j| j.directory.clone()))
 }
 
-/// Whether the judging this thread runs starts its gates in units of their
-/// own; false outside one.
 pub(crate) fn units() -> bool {
-    CURRENT.with(|current| {
-        current
-            .borrow()
-            .as_ref()
-            .is_some_and(|judging| judging.units)
-    })
+    CURRENT.with(|c| c.borrow().as_ref().is_some_and(|j| j.units))
 }
 
-/// Keep the gate files of `gate`, a gate's private directory about to be
-/// removed, when it is in the directory of the judging this thread runs:
-/// copied to `<root>/gate-logs/<judging>/` ([`super::retained::keep_gate`]),
-/// whatever the gate ended with. Outside a judging, or for a directory
-/// elsewhere, nothing. A failure is said and the removal goes on.
 pub(crate) fn keep_gate(gate: &Path) {
-    let Some(judging) = CURRENT.with(|current| current.borrow().clone()) else {
+    let Some(judging) = CURRENT.with(|c| c.borrow().clone()) else {
         return;
     };
     if gate.parent() != Some(judging.directory.as_path()) {
@@ -351,23 +240,19 @@ pub(crate) fn keep_gate(gate: &Path) {
     }
 }
 
-/// The id of the judging this thread runs; None outside one.
 pub(crate) fn current_id() -> Option<String> {
-    CURRENT.with(|current| current.borrow().as_ref().map(|judging| judging.id.clone()))
+    CURRENT.with(|c| c.borrow().as_ref().map(|j| j.id.clone()))
 }
 
-/// `record` naming the judging this thread runs, when it is one of a
-/// judging's outcomes (`OUTCOMES`) and names none yet; otherwise as it is.
 pub(crate) fn named(record: &Value) -> std::borrow::Cow<'_, Value> {
     let kind = record.get("type").and_then(Value::as_str).unwrap_or("");
     if !OUTCOMES.contains(&kind) || record.get("judging").is_some() {
         return std::borrow::Cow::Borrowed(record);
     }
-    CURRENT.with(|current| match current.borrow().as_ref() {
+    CURRENT.with(|c| match c.borrow().as_ref() {
         Some(judging) => {
             let mut named = record.clone();
             named["judging"] = json!(judging.id);
-            // Where its gates' files are kept, once one has been.
             if let Some(root) = judging.directory.parent().and_then(Path::parent) {
                 let kept = root.join(super::retained::GATE_LOGS).join(&judging.id);
                 if kept.is_dir() {
@@ -380,12 +265,10 @@ pub(crate) fn named(record: &Value) -> std::borrow::Cow<'_, Value> {
     })
 }
 
-/// A fresh judging id: the time in ms (12 hex digits, so ids sort by start)
-/// and 8 random bytes, 28 lower-case hex digits in all.
 fn new_id() -> Result<String, String> {
     let mut random = [0u8; 8];
     std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut random))
+        .and_then(|mut f| f.read_exact(&mut random))
         .map_err(|error| format!("/dev/urandom: {error}"))?;
     let millis = u64::try_from(super::now_ms()).unwrap_or(0) & 0xffff_ffff_ffff;
     let mut id = format!("{millis:012x}");
@@ -396,10 +279,7 @@ fn new_id() -> Result<String, String> {
     Ok(id)
 }
 
-/// Make `path` a directory of mode 0700 (`existing`: one already there is
-/// kept, if it is a directory of ours with no access for anyone else).
 fn make_private(path: &Path, existing: bool) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt as _;
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => Ok(()),
         Err(error) if existing && error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -416,18 +296,15 @@ fn make_private(path: &Path, existing: bool) -> Result<(), String> {
     }
 }
 
-/// Stop the unit of every gate in the judging directory `directory` that
-/// has not written its status (`<private>/runner.json` names its unit).
 fn stop_units(directory: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
         let private = entry.path();
-        if private.join("status").exists() {
-            continue;
-        }
-        if let Some(run) = crate::gate::UnitRun::read(&private) {
+        if !private.join("status").exists()
+            && let Some(run) = crate::gate::UnitRun::read(&private)
+        {
             crate::gate::stop_unit(&run.unit);
         }
     }

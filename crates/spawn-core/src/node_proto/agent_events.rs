@@ -1,11 +1,4 @@
 //! Pure protocol types and validation for remote node local-fusion incremental
-//! `agent.observed` event ingest (`POST /node/v1/agent-events`, Wave-AR `AR-5A`).
-//!
-//! Remote nodes fuse PTY, native-session, and local witness state locally and
-//! push bounded, secret-redacted `agent.observed` batches using their local
-//! terminal identifier (`"t7"`). The control plane authoritatively prepends the
-//! enrolled `<node_name>/` prefix so a remote node can never spoof another host
-//! or primary terminal's ledger stream.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -73,7 +66,6 @@ pub struct NodeAgentEventsAnswer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_event_id: Option<i64>,
     /// The execution the terminal resolved to (`exec_<job_id>`), when the
-    /// node holds or held the job (`spawn#731`: dropped usage is visible).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<String>,
     /// Usage entries this request booked under the execution.
@@ -89,8 +81,6 @@ pub(super) fn valid_bounded_key(text: &str) -> bool {
 }
 
 /// Validates a single-segment node-local terminal identifier (`"t7"`, never `"n252/t7"`),
-/// matching PostgreSQL `spawn_node_gw_agent_events` strict ASCII grammar
-/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
 pub fn validate_node_local_terminal(raw: &str) -> Result<TerminalAddress, Error> {
     let bytes = raw.as_bytes();
     if raw.is_empty()
@@ -149,9 +139,6 @@ impl NodeAgentEventsPush {
     }
 }
 
-/// A batch's entries: at most [`MAX_NODE_AGENT_EVENTS_BATCH`], each keyed
-/// within [`MAX_EVENT_KEY_BYTES`] (no control character) and an
-/// `agent.observed` event.
 fn validate_entries(events: &[NodeAgentEventEntry]) -> Result<(), Error> {
     if events.len() > MAX_NODE_AGENT_EVENTS_BATCH {
         return Err(Error::Body("events"));
@@ -168,24 +155,11 @@ fn validate_entries(events: &[NodeAgentEventEntry]) -> Result<(), Error> {
 }
 
 /// The payload `spawn_node_gw_agent_events` records, the one copy the
-/// gateway and the IPC route share: `{events, usage}`. `events` are the
-/// entries, secret-redacted, each keyed as the private `safe_key` helper keeps its key. `usage` holds, for every entry of event kind
-/// `model_usage`, the [`EventKind::ModelUsage`] it stands for
-/// ([`super::agent::model_usage`], at its `observed_at_ms`), its message
-/// id and model checked as sent (bounded as a key: redaction never
-/// shrinks or cleans one into bounds), then redacted ([`redact_event`]: a
-/// message id that held a credential becomes a digest of itself, distinct
-/// per call; a model redaction lengthened past the bound becomes
-/// [`crate::redact::REDACTED`]), keyed as its entry; the ledger records them under source `usage` (the entries under
-/// `observer`), so the two key spaces never meet, and under the job's
-/// execution, where the cost fold reads them. Refused whole: an entry
-/// [`NodeAgentEventsPush::validate`] refuses, or a malformed usage entry.
 pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
     validate_entries(events)?;
     let mut items = Vec::with_capacity(events.len());
     let mut usage = Vec::new();
     for entry in events {
-        // Checked as sent, then redacted: no secret reaches the usage.
         let raw_usage = super::agent::model_usage(&entry.kind)?;
         let key = entry_key(&entry.source_event_id, raw_usage.as_ref());
         if let Some(mut model_usage) = raw_usage {
@@ -207,9 +181,6 @@ pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
             }));
         }
         let mut kind = entry.kind.clone();
-        // A usage report is not the cost contract: its reader keeps the
-        // closed members it understands and drops the rest, so a malformed
-        // report never takes the usage entries beside it down.
         if let EventKind::AgentObserved {
             event_kind,
             metadata,
@@ -228,13 +199,6 @@ pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
     Ok(json!({ "events": items, "usage": usage }))
 }
 
-/// The key an entry is kept under. The node's may embed a message id
-/// (the Go emitter's `n:<boot8>:<terminal>:usage:<message_id>:<hex12>`),
-/// and with it a credential a whole-text pass does not see: a key run of
-/// base64 is one only standing alone. So when the entry's own usage
-/// carries a credential (in its message id or model), or any `:` segment
-/// of the key does, or the whole key does, it is kept as
-/// [`redacted_key`] of itself; otherwise as [`safe_key`] keeps it.
 fn entry_key(source_event_id: &str, raw_usage: Option<&EventKind>) -> String {
     let changed = |text: &str| redact(text) != text;
     let usage_credential = match raw_usage {

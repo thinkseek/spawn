@@ -1,13 +1,4 @@
 //! Pure 1-to-1 Feature Map verification chain proofs and bottom-up rollup.
-//!
-//! Each leaf capability in a Feature Map binds one or more signed task proofs
-//! (`Base -> changed_files -> independent verification -> ProofHash`). Parent
-//! nodes (domains / initiatives) roll up strictly from their direct children and
-//! `ProductionOnly` dependency edges, producing one [`FeatureChainStatus`] per
-//! feature and one deterministic mission-level root proof hash when the entire
-//! tree is verified.
-//!
-//! Pure values only: no filesystem, clock, network, or database access.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,7 +57,6 @@ impl LeafChainProof {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FeatureChainStatus {
     /// Every required child and production dependency and this node's own proof
-    /// (for leaves) carry complete chain proofs, yielding `proof_hash`.
     Verified {
         /// Deterministic SHA-256 hash chaining this node's proofs and children.
         proof_hash: Sha256,
@@ -177,7 +167,6 @@ pub fn compute_leaf_proof_hash(
 }
 
 /// Deterministic SHA-256 rollup hash chaining a feature's leaf proofs, child
-/// proofs, and production dependency proofs.
 pub fn compute_rollup_proof_hash(
     feature_id: &str,
     leaf_hashes: &[Sha256],
@@ -365,33 +354,46 @@ fn eval_node(
 
     let status = resolve_node_status(
         node,
-        &kids,
-        signed_leaves,
-        missing_children,
-        unverified_dependencies,
-        &child_hashes,
-        &dep_hashes,
-        deps,
-        bases,
-        all_files,
+        NodeEvalData {
+            kids: &kids,
+            signed_leaves,
+            missing_children,
+            unverified_dependencies,
+            child_hashes: &child_hashes,
+            dep_hashes: &dep_hashes,
+            deps,
+            bases,
+            all_files,
+        },
     );
     memo.insert(id.to_string(), status.clone());
     status
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_node_status(
-    node: &FeatureChainNodeInput,
-    kids: &[String],
+struct NodeEvalData<'a> {
+    kids: &'a [String],
     signed_leaves: Vec<LeafChainProof>,
     missing_children: Vec<String>,
     unverified_dependencies: Vec<String>,
-    child_hashes: &[(String, Sha256)],
-    dep_hashes: &[(String, Sha256)],
+    child_hashes: &'a [(String, Sha256)],
+    dep_hashes: &'a [(String, Sha256)],
     deps: Vec<String>,
     bases: BTreeSet<String>,
     all_files: BTreeSet<String>,
-) -> FeatureChainStatus {
+}
+
+fn resolve_node_status(node: &FeatureChainNodeInput, data: NodeEvalData<'_>) -> FeatureChainStatus {
+    let NodeEvalData {
+        kids,
+        signed_leaves,
+        missing_children,
+        unverified_dependencies,
+        child_hashes,
+        dep_hashes,
+        deps,
+        bases,
+        all_files,
+    } = data;
     let has_kids = !kids.is_empty();
     let needs_leaf = !has_kids && !node.is_domain;
     if has_kids && !missing_children.is_empty() {

@@ -1,5 +1,4 @@
 //! Cross-model portable handoff contracts, data-boundary authorization checks,
-//! native-session compatibility evaluation, and checkpoint sync-risk assessment (`#736`).
 
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +6,6 @@ use super::{cas_sync, grant};
 use crate::redact::redact;
 
 /// Default unsynced window (5 minutes) beyond which an active task with
-/// post-checkpoint activity escalates from `low` to `elevated` risk.
 pub const UNSYNCED_ELEVATED_WINDOW_MS: i64 = 5 * 60 * 1000;
 
 /// Closed data-boundary security classification level.
@@ -37,7 +35,6 @@ pub struct DataBoundary {
 }
 
 /// Closed reason why engine-native session resume cannot be used and execution
-/// must continue through the portable checkpoint + handoff envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum NativeIncompatReason {
@@ -105,42 +102,27 @@ pub struct NativeSessionCompatInput<'a> {
 }
 
 /// Deterministically decide whether native session resume is safe or whether
-/// execution must fall back to the portable handoff + CAS checkpoint.
 pub fn evaluate_native_session_compat(
     input: &NativeSessionCompatInput<'_>,
 ) -> NativeSessionDisposition {
-    let archive_verified = match input.resume_eligibility {
-        NativeResumeEligibility::Unattended {} => {
-            return NativeSessionDisposition::PortableHandoffRequired {
-                reason: NativeIncompatReason::UnattendedMode {},
-            };
-        }
-        NativeResumeEligibility::Attended { archive_verified } => archive_verified,
+    let handoff = |reason| NativeSessionDisposition::PortableHandoffRequired { reason };
+    let NativeResumeEligibility::Attended { archive_verified } = input.resume_eligibility else {
+        return handoff(NativeIncompatReason::UnattendedMode {});
     };
     if input.source_node_id != input.target_node_id {
-        return NativeSessionDisposition::PortableHandoffRequired {
-            reason: NativeIncompatReason::HostChanged {},
-        };
+        return handoff(NativeIncompatReason::HostChanged {});
     }
     if input.source_engine != input.target_engine {
-        return NativeSessionDisposition::PortableHandoffRequired {
-            reason: NativeIncompatReason::EngineChanged {},
-        };
+        return handoff(NativeIncompatReason::EngineChanged {});
     }
     if input.source_model != input.target_model {
-        return NativeSessionDisposition::PortableHandoffRequired {
-            reason: NativeIncompatReason::ModelChanged {},
-        };
+        return handoff(NativeIncompatReason::ModelChanged {});
     }
     let Some(session_id) = input.native_session_id.filter(|id| !id.trim().is_empty()) else {
-        return NativeSessionDisposition::PortableHandoffRequired {
-            reason: NativeIncompatReason::SessionMissing {},
-        };
+        return handoff(NativeIncompatReason::SessionMissing {});
     };
     if !archive_verified {
-        return NativeSessionDisposition::PortableHandoffRequired {
-            reason: NativeIncompatReason::ArchiveUnverified {},
-        };
+        return handoff(NativeIncompatReason::ArchiveUnverified {});
     }
     NativeSessionDisposition::CompatibleSameHostResume {
         session_id: session_id.to_string(),
@@ -227,7 +209,6 @@ pub struct HandoffAttribution {
 }
 
 /// Verifiable portable handoff envelope carrying goal, constraints, confirmed
-/// progress, evidence, native-session disposition, and task/cost attribution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrossModelHandoff {
     /// Envelope schema version (`1`).
@@ -349,10 +330,7 @@ pub fn json_string_array(value: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Resolve the effective authorized-model allowlist for a destination node:
-/// when a node advertises explicit `engine_models`, enforce that list strictly;
-/// when it advertises none, allow same-engine/same-model continuity only and
-/// fail closed for any cross-engine or cross-model switch.
+/// Resolve the effective authorized-model allowlist for a destination node.
 pub fn resolve_authorized_models(
     advertised: Vec<String>,
     source_engine: &str,
@@ -368,8 +346,6 @@ pub fn resolve_authorized_models(
 }
 
 /// Strictly validate a [`CrossModelHandoff`] against destination model
-/// authorization, data-boundary isolation, checkpoint digest format, credential
-/// cleanliness, and task/cost attribution preservation.
 pub fn validate_cross_model_handoff(
     handoff: &CrossModelHandoff,
     target: &TargetExecutionAuth,
@@ -430,60 +406,46 @@ fn validate_handoff_text_and_digests(handoff: &CrossModelHandoff) -> Result<(), 
     if handoff.goal.trim().is_empty() {
         return Err(HandoffRefusal::MissingGoal {});
     }
-    if redact(&handoff.goal) != handoff.goal {
-        return Err(HandoffRefusal::CredentialLeakDetected {
-            field: "goal".to_string(),
-        });
-    }
-    if redact(&handoff.progress.summary) != handoff.progress.summary {
-        return Err(HandoffRefusal::CredentialLeakDetected {
-            field: "progress.summary".to_string(),
-        });
-    }
+    let check_clean = |field: String, text: &str| {
+        (redact(text) == text)
+            .then_some(())
+            .ok_or(HandoffRefusal::CredentialLeakDetected { field })
+    };
+    check_clean("goal".to_string(), &handoff.goal)?;
+    check_clean("progress.summary".to_string(), &handoff.progress.summary)?;
     for (idx, c) in handoff.constraints.iter().enumerate() {
-        if redact(c) != *c {
-            return Err(HandoffRefusal::CredentialLeakDetected {
-                field: format!("constraints[{idx}]"),
-            });
-        }
+        check_clean(format!("constraints[{idx}]"), c)?;
     }
+    let check_digest = |field: String, digest: &str| {
+        cas_sync::check_sha256_digest(digest)
+            .map_err(|_| HandoffRefusal::InvalidCheckpointDigest { field })
+    };
     for (field, digest) in [
         (
             "progress.snapshot_digest",
-            handoff.progress.snapshot_digest.as_str(),
+            Some(handoff.progress.snapshot_digest.as_str()),
         ),
         (
             "progress.tree_digest",
-            handoff.progress.tree_digest.as_str(),
+            Some(handoff.progress.tree_digest.as_str()),
+        ),
+        (
+            "progress.context_bundle_digest",
+            handoff.progress.context_bundle_digest.as_deref(),
         ),
     ] {
-        if cas_sync::check_sha256_digest(digest).is_err() {
-            return Err(HandoffRefusal::InvalidCheckpointDigest {
-                field: field.to_string(),
-            });
+        if let Some(d) = digest {
+            check_digest(field.to_string(), d)?;
         }
     }
-    if let Some(ctx) = handoff.progress.context_bundle_digest.as_deref()
-        && cas_sync::check_sha256_digest(ctx).is_err()
-    {
-        return Err(HandoffRefusal::InvalidCheckpointDigest {
-            field: "progress.context_bundle_digest".to_string(),
-        });
-    }
     for (idx, ev) in handoff.evidence.iter().enumerate() {
-        match ev {
-            HandoffEvidence::Blob { digest, .. }
-            | HandoffEvidence::Test {
-                digest: Some(digest),
-                ..
-            } => {
-                if cas_sync::check_sha256_digest(digest).is_err() {
-                    return Err(HandoffRefusal::InvalidCheckpointDigest {
-                        field: format!("evidence[{idx}].digest"),
-                    });
-                }
-            }
-            HandoffEvidence::Test { digest: None, .. } | HandoffEvidence::Check { .. } => {}
+        if let HandoffEvidence::Blob { digest, .. }
+        | HandoffEvidence::Test {
+            digest: Some(digest),
+            ..
+        } = ev
+        {
+            check_digest(format!("evidence[{idx}].digest"), digest)?;
         }
     }
     Ok(())
@@ -529,21 +491,15 @@ pub enum UnsyncedRisk {
     Unrecoverable {},
 }
 
-impl UnsyncedRisk {
-    /// Canonical lowercase wire label.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None {} => "none",
-            Self::Low {} => "low",
-            Self::Elevated {} => "elevated",
-            Self::High {} => "high",
-            Self::Unrecoverable {} => "unrecoverable",
-        }
-    }
-}
+impl_str_enum!(UnsyncedRisk, braced_as_str {
+    None => "none",
+    Low => "low",
+    Elevated => "elevated",
+    High => "high",
+    Unrecoverable => "unrecoverable",
+});
 
 /// Closed recoverable scope surfaced to operators so Spawn never pretends full
-/// recovery when unconfirmed edits or missing objects exist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecoverableScope {
@@ -668,7 +624,6 @@ pub struct TaskSyncAssessment {
 }
 
 /// Compute honest sync freshness, unsynced risk, and recoverable scope from
-/// ledger facts. Never pretends unconfirmed edits are protected.
 pub fn assess_task_sync(input: &TaskSyncInput) -> TaskSyncAssessment {
     let is_terminal = matches!(
         input.task_state.as_str(),
@@ -769,61 +724,46 @@ fn assess_unconfirmed_sync(
     is_terminal: bool,
     job_failed_or_fenced: bool,
 ) -> TaskSyncAssessment {
-    if input.job_state.is_none() {
-        return TaskSyncAssessment {
-            last_sync_at_ms: None,
-            checkpoint_count: 0,
-            unsynced_risk: UnsyncedRisk::None {},
-            unsynced_reason: "No remote workspace checkpoint lineage yet.".to_string(),
-            sync_age_ms: None,
-            recoverable_scope: RecoverableScope::None {},
-            confirmed_only_guarantee: true,
-        };
-    }
-    if is_terminal {
-        return TaskSyncAssessment {
-            last_sync_at_ms: None,
-            checkpoint_count: 0,
-            unsynced_risk: UnsyncedRisk::None {},
-            unsynced_reason: "Task settled without remote checkpoints.".to_string(),
-            sync_age_ms: None,
-            recoverable_scope: RecoverableScope::BaseCommitOnly {
-                base_commit: input.base_commit.clone(),
-                unconfirmed_edits_lost: false,
-            },
-            confirmed_only_guarantee: true,
-        };
-    }
+    let base_scope = |unconfirmed_edits_lost| RecoverableScope::BaseCommitOnly {
+        base_commit: input.base_commit.clone(),
+        unconfirmed_edits_lost,
+    };
     let job_active = matches!(
         input.job_state.as_deref(),
         Some("leased" | "result_pending" | "queued")
     );
-    if job_failed_or_fenced || (job_active && !input.node_online) {
-        return TaskSyncAssessment {
-            last_sync_at_ms: None,
-            checkpoint_count: 0,
-            unsynced_risk: UnsyncedRisk::Unrecoverable {},
-            unsynced_reason: "Node disconnected before any checkpoint was confirmed; only base commit is durable and unconfirmed edits are lost.".to_string(),
-            sync_age_ms: None,
-            recoverable_scope: RecoverableScope::BaseCommitOnly {
-                base_commit: input.base_commit.clone(),
-                unconfirmed_edits_lost: true,
-            },
-            confirmed_only_guarantee: true,
-        };
-    }
+    let (unsynced_risk, reason, recoverable_scope) = if input.job_state.is_none() {
+        (
+            UnsyncedRisk::None {},
+            "No remote workspace checkpoint lineage yet.",
+            RecoverableScope::None {},
+        )
+    } else if is_terminal {
+        (
+            UnsyncedRisk::None {},
+            "Task settled without remote checkpoints.",
+            base_scope(false),
+        )
+    } else if job_failed_or_fenced || (job_active && !input.node_online) {
+        (
+            UnsyncedRisk::Unrecoverable {},
+            "Node disconnected before any checkpoint was confirmed; only base commit is durable and unconfirmed edits are lost.",
+            base_scope(true),
+        )
+    } else {
+        (
+            UnsyncedRisk::High {},
+            "No confirmed checkpoint yet; in-flight uncommitted edits are not yet protected.",
+            base_scope(false),
+        )
+    };
     TaskSyncAssessment {
         last_sync_at_ms: None,
         checkpoint_count: 0,
-        unsynced_risk: UnsyncedRisk::High {},
-        unsynced_reason:
-            "No confirmed checkpoint yet; in-flight uncommitted edits are not yet protected."
-                .to_string(),
+        unsynced_risk,
+        unsynced_reason: reason.to_string(),
         sync_age_ms: None,
-        recoverable_scope: RecoverableScope::BaseCommitOnly {
-            base_commit: input.base_commit.clone(),
-            unconfirmed_edits_lost: false,
-        },
+        recoverable_scope,
         confirmed_only_guarantee: true,
     }
 }

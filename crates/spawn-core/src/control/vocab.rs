@@ -1,6 +1,4 @@
 //! The closed vocabularies payloads carry: task kinds, close states, accept
-//! modes, gate verdicts, alert verdicts, host states, interruption causes,
-//! recovery paths and backup areas.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,15 +12,10 @@ pub enum TaskKind {
     Ephemeral,
 }
 
-impl TaskKind {
-    /// Wire string representation.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Resident => "resident",
-            Self::Ephemeral => "ephemeral",
-        }
-    }
-}
+impl_str_enum!(TaskKind, as_str {
+    Resident => "resident",
+    Ephemeral => "ephemeral",
+});
 
 /// Terminal state of a closed mission (`done` or `dropped`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,37 +60,16 @@ pub enum GateVerdict {
     HostFault,
 }
 
-impl GateVerdict {
-    /// The verdict a wire value names, or `None` for a name outside the
-    /// vocabulary.
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "accepted" => Some(Self::Accepted),
-            "rejected" => Some(Self::Rejected),
-            "conflict" => Some(Self::Conflict),
-            "incompatible" => Some(Self::Incompatible),
-            "aborted" => Some(Self::Aborted),
-            "stale" => Some(Self::Stale),
-            "no_room" => Some(Self::NoRoom),
-            "host_fault" => Some(Self::HostFault),
-            _ => None,
-        }
-    }
-
-    /// SQL wire value.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Accepted => "accepted",
-            Self::Rejected => "rejected",
-            Self::Conflict => "conflict",
-            Self::Incompatible => "incompatible",
-            Self::Aborted => "aborted",
-            Self::Stale => "stale",
-            Self::NoRoom => "no_room",
-            Self::HostFault => "host_fault",
-        }
-    }
-}
+impl_str_enum!(GateVerdict, parse {
+    Accepted => "accepted",
+    Rejected => "rejected",
+    Conflict => "conflict",
+    Incompatible => "incompatible",
+    Aborted => "aborted",
+    Stale => "stale",
+    NoRoom => "no_room",
+    HostFault => "host_fault",
+});
 
 /// Responsibility class of a gate verdict (`code`, `infrastructure`, `superseded`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

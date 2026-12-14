@@ -1,32 +1,19 @@
 //! Orthogonal domain contracts for the global agent persistent queue bus
-//! and agent observability ledger ingestion (`Wave-AR AR-4C`).
-//!
-//! Pure domain layer (no IO, no clocks, `#![forbid(unsafe_code)]`):
-//! - Closed delivery modes (`auto | steer | queue | interrupt`) and item states;
-//! - Strict input validation matching PostgreSQL `spawn_human_agent_queue` bounds;
-//! - Deterministic `AgentId` / `SessionId` identity derivation for external and
-//!   Spawn-managed Herdr terminals;
-//! - Bounded, secret-redacted mapping from [`FusedEventsReport`] entries into
-//!   idempotent [`EventKind::AgentObserved`] ledger records.
-
-use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use crate::agent_events::{
     EventFidelity, EventOrigin, FusedAgentEvent, FusedEventKind, FusedEventsReport,
 };
 use crate::event::EventKind;
 use crate::id::SessionId;
+use crate::node_proto::codec::sha256_hex;
 use crate::redact::{redact, redact_event};
 use crate::tui::{ScreenGuard, TerminalAddress, TerminalOrigin, TuiActionOutcome};
 
-/// Maximum queued message body size in UTF-8 bytes (aligned with `spawn_human_input`).
 pub(crate) const MAX_QUEUE_TEXT_BYTES: usize = 8192;
 
-/// Maximum idempotency key length in UTF-8 bytes (aligned with `MAX_MASTER_KEY_BYTES`).
 pub(crate) const MAX_QUEUE_KEY_BYTES: usize = 240;
 
 /// Default maximum queue items returned by list queries.
@@ -38,30 +25,21 @@ pub const MAX_QUEUE_LIST_LIMIT: usize = 200;
 /// Maximum events accepted in a single `spawn_human_agent_events_ingest` batch.
 pub const MAX_LEDGER_BATCH_EVENTS: usize = 200;
 
-/// Maximum UTF-8 bytes kept in a persisted `agent.observed` summary.
 pub(crate) const MAX_LEDGER_SUMMARY_BYTES: usize = 1024;
 
-/// Maximum Unicode scalar values kept in an `agent.queue_updated` audit preview.
 pub(crate) const MAX_QUEUE_AUDIT_SUMMARY_CHARS: usize = 256;
 
-/// Default lease duration for a claimed `delivering` queue item (milliseconds).
 pub(crate) const DEFAULT_QUEUE_LEASE_MS: i64 = 60_000;
 
 const fn default_queue_lease_ms() -> i64 {
     DEFAULT_QUEUE_LEASE_MS
 }
 
-/// Closed allowlist of `audit_action` values when completing as `delivered`.
 pub(crate) const COMPLETE_DELIVERED_ACTIONS: [&str; 3] = ["delivered", "steered", "interrupted"];
 
-/// Closed allowlist of `audit_action` values when completing as `failed`.
 pub(crate) const COMPLETE_FAILED_ACTIONS: [&str; 2] = ["failed", "lease_expired"];
 
 /// Delivery mode for a global agent queue message.
-///
-/// Closed `snake_case` wire enum: `"auto"`, `"steer"`, `"queue"`, `"interrupt"`.
-/// [`Self::as_str`] and [`Self::parse`] match the serde wire names identically,
-/// and any other string is rejected.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentQueueMode {
@@ -76,19 +54,16 @@ pub enum AgentQueueMode {
     Interrupt,
 }
 
+impl_str_enum!(AgentQueueMode, as_str {
+    Auto => "auto",
+    Steer => "steer",
+    Queue => "queue",
+    Interrupt => "interrupt",
+});
+
 impl AgentQueueMode {
     /// All closed queue delivery modes in canonical CLI/API order.
     pub const ALL: [Self; 4] = [Self::Auto, Self::Steer, Self::Queue, Self::Interrupt];
-
-    /// Canonical lowercase wire name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Steer => "steer",
-            Self::Queue => "queue",
-            Self::Interrupt => "interrupt",
-        }
-    }
 
     /// Parses a wire delivery mode (`auto | steer | queue | interrupt`).
     pub fn parse(raw: &str) -> Result<Self, String> {
@@ -100,17 +75,7 @@ impl AgentQueueMode {
     }
 }
 
-impl fmt::Display for AgentQueueMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Lifecycle state of one persisted item in `spawn_agent_queue`.
-///
-/// Closed `snake_case` wire enum: `"queued"`, `"delivering"`, `"delivered"`,
-/// `"cancelled"`, `"failed"`. [`Self::as_str`] and [`Self::parse`] match the
-/// serde wire names identically, and any other string is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentQueueStatus {
@@ -126,28 +91,27 @@ pub enum AgentQueueStatus {
     Failed,
 }
 
-impl AgentQueueStatus {
-    /// Canonical lowercase wire status.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Delivering => "delivering",
-            Self::Delivered => "delivered",
-            Self::Cancelled => "cancelled",
-            Self::Failed => "failed",
-        }
-    }
+impl_str_enum!(AgentQueueStatus, as_str {
+    Queued => "queued",
+    Delivering => "delivering",
+    Delivered => "delivered",
+    Cancelled => "cancelled",
+    Failed => "failed",
+});
 
+impl AgentQueueStatus {
     /// Parses a wire status string.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim() {
-            "queued" => Ok(Self::Queued),
-            "delivering" => Ok(Self::Delivering),
-            "delivered" => Ok(Self::Delivered),
-            "cancelled" => Ok(Self::Cancelled),
-            "failed" => Ok(Self::Failed),
-            other => Err(format!("unknown agent queue status {other:?}")),
-        }
+        [
+            Self::Queued,
+            Self::Delivering,
+            Self::Delivered,
+            Self::Cancelled,
+            Self::Failed,
+        ]
+        .into_iter()
+        .find(|s| s.as_str() == raw.trim())
+        .ok_or_else(|| format!("unknown agent queue status {:?}", raw.trim()))
     }
 
     /// True while the item has not reached a terminal state.
@@ -156,11 +120,7 @@ impl AgentQueueStatus {
     }
 }
 
-impl fmt::Display for AgentQueueStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_display_as_str!(AgentQueueMode, AgentQueueStatus);
 
 /// Persisted row in the global agent communication queue (`spawn_agent_queue`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,7 +292,6 @@ pub struct AgentQueueDrainOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentLedgerIdentity {
     /// Existing Spawn session id when `origin` is `SpawnManaged` with a valid `SessionId`
-    /// and a non-federated local terminal address.
     pub preferred_session: Option<SessionId>,
 }
 
@@ -423,11 +382,10 @@ pub fn validate_dispatch_request(req: &AgentQueueDispatchRequest) -> Result<Stri
 /// Computes the 64-character lowercase SHA-256 hex digest of UTF-8 `text`.
 #[must_use]
 pub fn queue_body_sha256(text: &str) -> String {
-    sha256_prefix(text, 64)
+    sha256_hex(text.as_bytes())
 }
 
 /// Validates that `action` belongs to the closed audit action allowlist for `delivered`
-/// without echoing the rejected caller input in the error message.
 pub fn validate_complete_audit_action(delivered: bool, action: &str) -> Result<(), String> {
     let allowed = if delivered {
         COMPLETE_DELIVERED_ACTIONS.as_slice()
@@ -455,8 +413,6 @@ pub fn redacted_queue_summary(text: &str) -> Option<String> {
 }
 
 /// Resolves optional managed-session affinity for `address` and `origin`.
-/// Federated remote terminals (`<machine>/<terminal>`) never inherit a local
-/// `SpawnManaged` `preferred_session`.
 #[must_use]
 pub fn resolve_terminal_ledger_identity(
     address: &TerminalAddress,
@@ -475,7 +431,6 @@ pub fn resolve_terminal_ledger_identity(
     AgentLedgerIdentity { preferred_session }
 }
 
-/// Builds a deterministic, control-char-free `source_event_id` within `MAX_QUEUE_KEY_BYTES`.
 #[must_use]
 pub(crate) fn bounded_source_event_id(prefix: &str, raw_key: &str) -> String {
     let candidate = format!("{prefix}{raw_key}");
@@ -485,7 +440,7 @@ pub(crate) fn bounded_source_event_id(prefix: &str, raw_key: &str) -> String {
     {
         return candidate;
     }
-    let digest = sha256_prefix(raw_key, 32);
+    let digest = &sha256_hex(raw_key.as_bytes())[..32];
     format!("{prefix}sha256:{digest}")
 }
 
@@ -669,44 +624,15 @@ fn fused_kind_parts(kind: &FusedEventKind) -> (&'static str, Option<String>, ser
 fn bound_redacted_summary(raw: &str) -> Option<String> {
     let clean = redact(raw);
     let trimmed = clean.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(truncate_utf8_bytes(trimmed, MAX_LEDGER_SUMMARY_BYTES))
+    (!trimmed.is_empty()).then(|| {
+        let mut end = trimmed.len().min(MAX_LEDGER_SUMMARY_BYTES);
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        trimmed[..end].to_string()
+    })
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (idx, ch) in text.chars().enumerate() {
-        if idx >= max_chars {
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    let mut end = 0usize;
-    for (idx, ch) in text.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
-    }
-    text[..end].to_string()
-}
-
-fn sha256_prefix(input: &str, hex_chars: usize) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex.truncate(hex_chars);
-    hex
+    text.chars().take(max_chars).collect()
 }

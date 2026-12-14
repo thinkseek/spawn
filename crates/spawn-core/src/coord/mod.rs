@@ -1,29 +1,4 @@
 //! Multi-agent context coordination: the typed records that replace prose
-//! briefs and reports between the supervisor, the dispatcher and workers,
-//! and the pure algebra over them. No IO: callers read D6 trees and the
-//! control log, and hand this module values.
-//!
-//! Three rules shape it:
-//! - **The log is the truth; the CAS is for distribution.** Every record has
-//!   one canonical `spawn-context-v1` encoding ([`Canonical`]), stored inline
-//!   in its control record; the same bytes go into the `context` CAS
-//!   namespace, where workers and nodes fetch them by digest without
-//!   touching the database, and from where they may be evicted and rebuilt.
-//! - **Projections, not new truths.** Leases, bundles and the coordinator
-//!   view are folds over the log, as the `mission_*` tables are.
-//! - **Every record names what it covers** (a contract digest, `from`/`to`
-//!   commits, the triggering event), so it can be checked and replayed.
-//!
-//! Modules, lowest first: [`CoordError`]; the values records are built from
-//! ([`Text`], [`NonEmpty`], [`RepoPath`], [`Sha256`]); the wire format
-//! ([`Canonical`]); leases and their algebra ([`leases_conflict`]); the
-//! records ([`TaskContract`], [`HandoffDraft`] and the sealed
-//! [`HandoffPacket`], [`DecisionRecord`], [`ContextBundle`],
-//! [`DriftRecord`]); drift classification ([`classify()`]); the facts a
-//! mission's sealed handoffs established, as a bundle names them
-//! ([`fact_digests`]) and as drift reads the files they cite ([`cited`]);
-//! what a checkpoint does to its task's leases ([`extension`]); and
-//! stateless verification of a chain bundle ([`verify_chain`]).
 
 mod baseline;
 mod bundle;

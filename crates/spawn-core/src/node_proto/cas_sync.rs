@@ -1,8 +1,4 @@
 //! Cross-host D6 CAS incremental sync and durable workspace checkpoint
-//! wire protocol (`POST /node/v1/cas/have`, `GET|PUT /node/v1/cas/objects/...`,
-//! `POST /node/v1/jobs/<job_id>/checkpoint`).
-
-use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +6,19 @@ use super::codec::{MAX_SAFE, is_lower_hex, parse_decimal};
 use super::json;
 use super::target::{PATH_PREFIX, is_job_id};
 use super::{Error, Limit, VERSION};
+
+pub(super) fn parse_limited<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    limit: Limit,
+) -> Result<T, Error> {
+    if bytes.len() > limit.bytes() {
+        return Err(Error::TooLarge {
+            limit,
+            size: bytes.len(),
+        });
+    }
+    json::parse(bytes)
+}
 
 /// Hard single-object and chunk cap (4 MiB), matching `spawn_cas::CHUNK_MAX`.
 pub const CAS_MAX_OBJECT_BYTES: usize = 4 * 1024 * 1024;
@@ -24,8 +33,6 @@ pub const CAS_JOB_MAX_STAGED_BYTES: u64 = 256 * 1024 * 1024;
 /// Cumulative staged upload bytes permitted across the gateway (4 GiB).
 pub const CAS_GLOBAL_MAX_STAGED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Idle lifetime of per-job staging accounting: an entry untouched for this
-/// long is evicted before the next budget check, so a job whose sync died
-/// (failed checkpoint, lost lease, crashed node) cannot hold its cap forever.
 pub const CAS_STAGING_TTL_MS: u64 = 10 * 60 * 1000;
 
 /// Static path for `POST /node/v1/cas/have`.
@@ -43,10 +50,6 @@ pub fn check_sha256_digest(text: &str) -> Result<(), Error> {
     }
 }
 
-/// Validates printable identifier/cursor token (`1..=256` bytes, trimmed,
-/// no Unicode control characters). The control test is on `char` (Unicode
-/// `Cc`, exactly Go's `unicode.IsControl`): a byte-only check would miss the
-/// C1 controls U+0080..=U+009F encoded as two UTF-8 bytes.
 fn check_token(label: &'static str, text: &str) -> Result<(), Error> {
     if text.is_empty()
         || text.len() > MAX_OPTIONAL_TEXT
@@ -58,8 +61,6 @@ fn check_token(label: &'static str, text: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Validates optional `summary` text (`1..=1_024` bytes, no Unicode control
-/// chars other than `\n`/`\t`; C1 controls U+0080..=U+009F are rejected).
 fn check_optional_summary(summary: Option<&str>) -> Result<(), Error> {
     let Some(text) = summary else {
         return Ok(());
@@ -111,38 +112,33 @@ pub enum CasObjectKind {
     ChunkIndex,
 }
 
+impl_str_enum!(CasObjectKind, as_str {
+    Blob => "blob",
+    Chunk => "chunk",
+    Tree => "tree",
+    Snapshot => "snapshot",
+    Commit => "commit",
+    ChunkIndex => "chunk_index",
+});
+
 impl CasObjectKind {
     /// Parses the wire snake-case kind string.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        match text {
-            "blob" => Ok(Self::Blob),
-            "chunk" => Ok(Self::Chunk),
-            "tree" => Ok(Self::Tree),
-            "snapshot" => Ok(Self::Snapshot),
-            "commit" => Ok(Self::Commit),
-            "chunk_index" => Ok(Self::ChunkIndex),
-            _ => Err(Error::Target),
-        }
-    }
-
-    /// Returns the canonical wire string for this object kind.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Blob => "blob",
-            Self::Chunk => "chunk",
-            Self::Tree => "tree",
-            Self::Snapshot => "snapshot",
-            Self::Commit => "commit",
-            Self::ChunkIndex => "chunk_index",
-        }
+        [
+            Self::Blob,
+            Self::Chunk,
+            Self::Tree,
+            Self::Snapshot,
+            Self::Commit,
+            Self::ChunkIndex,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == text)
+        .ok_or(Error::Target)
     }
 }
 
-impl fmt::Display for CasObjectKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_display_as_str!(CasObjectKind);
 
 /// Validated query parameters binding a CAS object GET or PUT to a leased job.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,22 +201,11 @@ impl CasObjectQuery {
     }
 
     /// Parses the strict `GET /node/v1/cas/objects/<digest>` query grammar,
-    /// byte-parity with the frozen Go client's `validateCASObjectQuery` GET
-    /// arm (`proto/cas_sync.go`): exactly two parameters (`job_id`,
-    /// `lease_epoch`) joined by exactly one `&`, and never a `kind` (the Go
-    /// `CASObjectTarget` omits kind for GET; the gateway serves both whole
-    /// objects and chunk indexes through the kind-less fallback read).
-    ///
-    /// Key order is not pinned (Go's `url.ParseQuery` is a map), so
-    /// `lease_epoch=…&job_id=…` is accepted exactly as `job_id=…&lease_epoch=…`.
     pub fn parse_get(query: Option<&str>) -> Result<Self, Error> {
         let parsed = Self::parse(query, false)?;
         if parsed.kind.is_some() {
             return Err(Error::Target);
         }
-        // `split('&')` yields `count('&') + 1` pairs; the generic parser has
-        // already rejected duplicates/unknown/empty pairs, so pin the literal
-        // separator count to the Go `strings.Count(query, "&") == 1` rule.
         if query.is_some_and(|raw| raw.matches('&').count() != 1) {
             return Err(Error::Target);
         }
@@ -246,13 +231,7 @@ pub struct CasHaveRequest {
 impl CasHaveRequest {
     /// Parses strict JSON within [`Limit::CasHave`] and validates all fields.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() > Limit::CasHave.bytes() {
-            return Err(Error::TooLarge {
-                limit: Limit::CasHave,
-                size: bytes.len(),
-            });
-        }
-        let parsed: Self = json::parse(bytes)?;
+        let parsed: Self = parse_limited(bytes, Limit::CasHave)?;
         parsed.validate()?;
         Ok(parsed)
     }
@@ -296,13 +275,7 @@ pub struct CasHaveResponse {
 impl CasHaveResponse {
     /// Parses strict JSON response and validates digests.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() > Limit::CasHave.bytes() {
-            return Err(Error::TooLarge {
-                limit: Limit::CasHave,
-                size: bytes.len(),
-            });
-        }
-        let parsed: Self = json::parse(bytes)?;
+        let parsed: Self = parse_limited(bytes, Limit::CasHave)?;
         if parsed.v != VERSION {
             return Err(Error::Body("cas_have response version mismatch"));
         }
@@ -366,25 +339,16 @@ pub enum CheckpointReason {
     Manual,
 }
 
-impl CheckpointReason {
-    /// Canonical wire string matching SQL check constraints.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Periodic => "periodic",
-            Self::PreDrain => "pre_drain",
-            Self::Preempt => "preempt",
-            Self::TurnEnd => "turn_end",
-            Self::Final => "final",
-            Self::Manual => "manual",
-        }
-    }
-}
+impl_str_enum!(CheckpointReason, as_str {
+    Periodic => "periodic",
+    PreDrain => "pre_drain",
+    Preempt => "preempt",
+    TurnEnd => "turn_end",
+    Final => "final",
+    Manual => "manual",
+});
 
-impl fmt::Display for CheckpointReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_display_as_str!(CheckpointReason);
 
 /// Request body for `POST /node/v1/jobs/<job_id>/checkpoint`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,29 +395,23 @@ pub struct CheckpointRequest {
 impl CheckpointRequest {
     /// Parses strict JSON within [`Limit::Checkpoint`] and validates against `path_job_id`.
     pub fn parse_for_job(bytes: &[u8], path_job_id: &str) -> Result<Self, Error> {
-        if bytes.len() > Limit::Checkpoint.bytes() {
-            return Err(Error::TooLarge {
-                limit: Limit::Checkpoint,
-                size: bytes.len(),
-            });
-        }
-        let parsed: Self = json::parse(bytes)?;
+        let parsed: Self = parse_limited(bytes, Limit::Checkpoint)?;
         parsed.validate_for_job(path_job_id)?;
         Ok(parsed)
     }
 
     /// Validates all semantic invariants against `path_job_id`.
     pub fn validate_for_job(&self, path_job_id: &str) -> Result<(), Error> {
-        if let Some(v) = self.v
-            && v != VERSION
-        {
+        if self.v.is_some_and(|v| v != VERSION) {
             return Err(Error::Body("checkpoint version mismatch"));
         }
         if !is_job_id(path_job_id) {
             return Err(Error::Body("checkpoint invalid path job_id"));
         }
-        if let Some(job_id) = self.job_id.as_deref()
-            && (!is_job_id(job_id) || job_id != path_job_id)
+        if self
+            .job_id
+            .as_deref()
+            .is_some_and(|j| !is_job_id(j) || j != path_job_id)
         {
             return Err(Error::Body("checkpoint job_id mismatch"));
         }
@@ -463,25 +421,24 @@ impl CheckpointRequest {
         if self.turn_seq == 0 || self.turn_seq >= MAX_SAFE {
             return Err(Error::Body("checkpoint invalid turn_seq"));
         }
-        if let Some(parent) = self.parent_snapshot.as_deref() {
-            check_sha256_digest(parent)?;
+        for digest in [
+            Some(self.snapshot.as_str()),
+            self.parent_snapshot.as_deref(),
+            self.context_bundle_digest.as_deref(),
+            self.transcript_tail_digest.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            check_sha256_digest(digest)?;
         }
-        check_sha256_digest(&self.snapshot)?;
         check_token("checkpoint invalid source_event_id", &self.source_event_id)?;
         check_token("checkpoint invalid idempotency_key", &self.idempotency_key)?;
-        if let Some(bundle) = self.context_bundle_digest.as_deref() {
-            check_sha256_digest(bundle)?;
-        }
-        if let Some(tail) = self.transcript_tail_digest.as_deref() {
-            check_sha256_digest(tail)?;
-        }
         if let Some(native) = self.native_session_id.as_deref() {
             check_token("checkpoint invalid native_session_id", native)?;
         }
         check_optional_summary(self.summary.as_deref())?;
-        if let Some(delta) = self.delta_bytes
-            && delta >= MAX_SAFE
-        {
+        if self.delta_bytes.is_some_and(|d| d >= MAX_SAFE) {
             return Err(Error::Body("checkpoint invalid delta_bytes"));
         }
         Ok(())

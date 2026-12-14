@@ -12,12 +12,6 @@ use crate::id::{AgentId, CommandId, SessionId};
 use crate::port::StoreError;
 
 impl Bridge {
-    /// The native session whose transcript the execution writes, when it is
-    /// known: the session's, for an engine the Bridge names the session of
-    /// (or a resume); for an engine that names its own
-    /// ([`SessionBinding::Reported`]) only once this execution's is bound
-    /// ([`Self::bind_reported`]), never the session's last one, which is an
-    /// earlier execution's.
     pub(super) fn native_of(
         &self,
         agent_id: &AgentId,
@@ -35,40 +29,6 @@ impl Bridge {
         }
     }
 
-    /// Bind the native session an engine named itself
-    /// ([`SessionBinding::Reported`]): its transcript is there below the
-    /// engine's home, and a prompt in it holds the marker of a command Spawn
-    /// typed into this session (its `typing` step is this session's) for
-    /// this execution or later (its start or after).
-    ///
-    /// The candidate sessions are, first, the one the host reports for the
-    /// execution's own pane ([`TerminalHost::agent`](crate::port::TerminalHost::agent)) as the engine's own
-    /// agent's (`agent` is the driver's id); then, when the host reports
-    /// none (or the one it reports is not this execution's) and something
-    /// was typed into this execution, the conversations below the engine's
-    /// home ([`AgentDriver::session_scan_dir`](crate::driver::AgentDriver::session_scan_dir), [`TerminalHost::list_dirs`](crate::port::TerminalHost::list_dirs),
-    /// newest first). That fallback is what binds agy inside its filesystem
-    /// view, where its hooks (`~/.gemini/config/hooks.json`) and the host's
-    /// socket stay masked, so it never reports a session to the host. A
-    /// pane the host says runs another agent binds nothing.
-    ///
-    /// The marker is the proof, whichever way a candidate came: a session
-    /// reported for the pane by anything else (`pane.report_agent_session`
-    /// is open to any client of the server), or a conversation directory
-    /// another execution or anything else made, whose transcript quotes
-    /// another session's marker, or one never typed, is never bound. Then
-    /// `session.native_started` is recorded, and the transcript is read from
-    /// its start. Until then nothing is bound, and asked again next pass.
-    ///
-    /// A marker is only a store-local command id, so another store's or an
-    /// older run's conversation in the same shared home may quote the same
-    /// one (D1). Three guards keep those out: the prompt that holds the
-    /// marker must be no older than the execution's `execution.started`
-    /// (its `created_at`, less [`BIND_SKEW_MS`]; missing or unreadable
-    /// binds nothing); a conversation that was below the home before a
-    /// fresh start launched the engine ([`Active::preexisting_natives`]) is
-    /// never scanned into; and a native session any execution in the store
-    /// was already bound to is never bound again.
     fn is_native_bound(&self, native: &str, newly_bound: &HashSet<String>) -> bool {
         newly_bound.contains(native)
             || self.sessions.values().any(|view| {

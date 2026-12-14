@@ -1,9 +1,4 @@
 //! In-memory implementations of every port.
-//!
-//! These backends follow the same rules as the PostgreSQL adapters: a
-//! repeated source key is stored once, session sequences are dense and
-//! monotonic, and one session never holds two live leases. The shared
-//! conformance suite in [`crate::contract`] runs against both.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,7 +22,6 @@ use crate::port::{KeyGuard, KeySendError};
 use crate::time::{Clock, Timestamp};
 use crate::tui::{KeyChord, KeyChordSequence, KeyCode, TuiSnapshot};
 
-/// A command inside the queue.
 #[derive(Debug, Clone)]
 struct CommandRow {
     id: CommandId,
@@ -39,7 +33,6 @@ struct CommandRow {
     lease: Option<Lease>,
 }
 
-/// One worker holding one command.
 #[derive(Debug, Clone)]
 struct Lease {
     worker: String,
@@ -47,14 +40,12 @@ struct Lease {
     expires: Timestamp,
 }
 
-/// A mounted workspace and its uncommitted state.
 #[derive(Debug, Clone)]
 struct MountState {
     dirty: bool,
     branch: BranchName,
 }
 
-/// All in-memory state behind one lock.
 #[derive(Debug, Default)]
 struct State {
     events: Vec<EventRecord>,
@@ -62,143 +53,124 @@ struct State {
     next_position: u64,
     commands: Vec<CommandRow>,
     next_command: u64,
-    /// Branch heads.
     heads: HashMap<BranchName, CommitId>,
-    /// Every commit the store issued.
     known: HashSet<CommitId>,
-    /// Every commit each branch contains (the head and its ancestors), so a
-    /// merge the branch already holds is current, like `merge-base
-    /// --is-ancestor main head`.
     history: HashMap<BranchName, HashSet<CommitId>>,
     mounts: HashMap<WorkspaceId, MountState>,
-    /// Mounts issued so far: each mount's id is new, never one a mounted
-    /// or an unmounted workspace had.
     mounts_issued: u64,
     commits: u64,
-    /// What `merge_base` answers.
     base_merge: BaseMerge,
-    /// Workspace calls in order, for tests of the call order.
     workspace_calls: Vec<String>,
-    /// What every commit fails saying, while set
-    /// ([`MemoryStore::fail_commits`] / [`MemoryStore::fail_commits_saying`]).
     commit_failure: Option<WorkspaceError>,
-    /// How many of the next `submit_staged` calls fail (the keys broke
-    /// midway), after their text may have reached the engine; the staged
-    /// text stays for a retry.
     submit_failures: u32,
-    /// Commits and merges answer `WorkspaceStale` while set.
     stale: bool,
-    /// The next append of an `artifact.committed` event fails.
     branch_record_fails: bool,
-    /// How many of the next `archive.failed` or `archive.resumed` appends
-    /// are stored, then answered with an error.
     archive_answers_lost: u32,
-    /// Sessions whose `artifact.committed` and `merge.conflicted` appends
-    /// all fail, as a record the log can never take would.
     branch_records_refused: HashSet<SessionId>,
     terminals: HashSet<TerminalName>,
-    /// What [`TerminalHost::server`] answers; unset, a host that cannot
-    /// tell ([`MemoryStore::set_terminal_server`]).
     terminal_server: Option<ServerSeen>,
-    /// Terminals that are there but host no runner ([`MemoryStore::untrack`]),
-    /// with what the host saw.
     untracked: HashMap<TerminalName, String>,
-    /// Every terminal start, in order.
     launches: Vec<Launch>,
     panes: HashMap<TerminalName, String>,
-    /// Optional structured [`TuiSnapshot`] per terminal (cleared when [`MemoryStore::set_pane`] runs).
     snapshots: HashMap<TerminalName, TuiSnapshot>,
-    /// Key chord batches sent via [`TerminalHost::send_key_chords`], in order.
     key_chord_batches: Vec<(TerminalName, KeyChordSequence, Option<KeyGuard>)>,
-    /// Text staged for a terminal's next submit.
     staged: HashMap<TerminalName, String>,
-    /// For every text submitted to a terminal, in order: whether a
-    /// workspace was held ([`WorkspaceStore::hold`]) while it was.
     submitted_held: Vec<bool>,
     files: HashMap<String, Vec<u8>>,
-    /// Engines that exit at the next liveness check: the file is written
-    /// and the terminal closes then, between the Bridge's two reads.
     exits_on_check: HashMap<TerminalName, (String, Vec<u8>)>,
-    /// The transcript archive: per agent and native session, its copies.
     transcripts: HashMap<(AgentId, String), Vec<Vec<u8>>>,
-    /// The archive's progress records, per (agent, native session).
     archive_progress: BTreeMap<(AgentId, String), crate::transcripts::ArchiveProgress>,
-    /// Each copy's record (objective 175), per (agent, native session, copy).
     archive_sources: BTreeMap<(AgentId, String, usize), crate::transcripts::CopySource>,
-    /// Agents whose archive refuses every write, as a directory that is not
-    /// one would ([`MemoryStore::hold_archive`]).
     archive_held: HashSet<AgentId>,
-    /// Engines that write to their workspace as they die: `terminate`
-    /// leaves the workspace dirty ([`MemoryStore::write_as_it_dies`]).
     dies_writing: HashSet<TerminalName>,
-    /// How many of the next `terminate` calls of a terminal its runner
-    /// outlives ([`MemoryStore::outlive_kills`]).
     outlives: HashMap<TerminalName, u32>,
-    /// Workspaces unmounted with uncommitted work in them.
     unmounted_dirty: Vec<WorkspaceId>,
-    /// Every `terminate` call, failed or not.
     terminates: usize,
 }
 
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn refused(code: &str, message: impl Into<String>) -> WorkspaceError {
+    WorkspaceError::Refused {
+        code: code.to_string(),
+        message: message.into(),
+    }
+}
+
 impl State {
-    /// The session's latest execution when it has no end the Bridge wrote:
-    /// a start of another is refused, as `spawn_append_trusted` refuses it.
     fn open_execution(&self, session: &SessionId) -> Option<ExecutionId> {
-        let (index, started) =
-            self.events
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(index, record)| {
-                    let event = &record.event;
-                    let started = event.execution_id.as_ref()?;
-                    (event.session_id == *session
-                        && matches!(event.kind, EventKind::ExecutionStarted { .. }))
-                    .then_some((index, started))
-                })?;
-        let ended = self.events[index + 1..].iter().any(|record| {
-            record.event.session_id == *session
-                && record.event.source == Source::Bridge
-                && record.event.execution_id.as_ref() == Some(started)
-                && matches!(record.event.kind, EventKind::ExecutionEnded { .. })
+        let (index, started) = self.events.iter().enumerate().rev().find_map(|(i, r)| {
+            let e = &r.event;
+            (e.session_id == *session && matches!(e.kind, EventKind::ExecutionStarted { .. }))
+                .then_some((i, e.execution_id.as_ref()?))
+        })?;
+        let ended = self.events[index + 1..].iter().any(|r| {
+            r.event.session_id == *session
+                && r.event.source == Source::Bridge
+                && r.event.execution_id.as_ref() == Some(started)
+                && matches!(r.event.kind, EventKind::ExecutionEnded { .. })
         });
         (!ended).then(|| started.clone())
     }
 
-    /// Whether `event` repeats a stored `(session, source, key)`.
-    fn repeats(&self, event: &NewEvent) -> bool {
-        event.source_event_id.as_deref().is_some_and(|key| {
-            self.events.iter().any(|record| {
-                record.event.session_id == event.session_id
-                    && record.event.source == event.source
-                    && record.event.source_event_id.as_deref() == Some(key)
-            })
+    fn find_source_event(&self, event: &NewEvent) -> Option<&EventRecord> {
+        let key = event.source_event_id.as_deref()?;
+        self.events.iter().find(|r| {
+            r.event.session_id == event.session_id
+                && r.event.source == event.source
+                && r.event.source_event_id.as_deref() == Some(key)
         })
     }
 
     fn insert(&mut self, event: NewEvent, now: Timestamp) -> (EventRecord, bool) {
-        if let Some(key) = event.source_event_id.as_deref() {
-            let repeated = self.events.iter().find(|record| {
-                record.event.session_id == event.session_id
-                    && record.event.source == event.source
-                    && record.event.source_event_id.as_deref() == Some(key)
-            });
-            if let Some(record) = repeated {
-                return (record.clone(), false);
-            }
+        if let Some(record) = self.find_source_event(&event) {
+            return (record.clone(), false);
         }
         self.next_position += 1;
-        let position = GlobalPosition(self.next_position);
         let sequence = self.sequences.entry(event.session_id.clone()).or_insert(0);
         *sequence += 1;
         let record = EventRecord {
-            position,
+            position: GlobalPosition(self.next_position),
             session_seq: SessionSeq(*sequence),
             recorded_at: now,
             event,
         };
         self.events.push(record.clone());
         (record, true)
+    }
+
+    fn require_terminal(&self, terminal: &TerminalName) -> Result<(), TerminalError> {
+        if self.terminals.contains(terminal) {
+            Ok(())
+        } else {
+            Err(TerminalError(format!("terminal {terminal} is gone")))
+        }
+    }
+
+    fn check_archive(&self, agent: &AgentId) -> Result<(), ArchiveError> {
+        if self.archive_held.contains(agent) {
+            Err(ArchiveError(format!("the archive of {agent} is held")))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn apply_merged(&mut self, branch: BranchName, commit: &CommitId) -> bool {
+        if !self
+            .history
+            .entry(branch.clone())
+            .or_default()
+            .insert(commit.clone())
+        {
+            return false;
+        }
+        self.known.insert(commit.clone());
+        self.heads.insert(branch, commit.clone());
+        true
     }
 }
 
@@ -207,13 +179,10 @@ pub struct MemoryStore {
     project: String,
     clock: Arc<dyn Clock>,
     state: Mutex<State>,
-    /// Named workers and shard slots owned by live Bridges over this store.
     owners: Arc<Mutex<MemoryOwners>>,
-    /// Workspaces held now ([`WorkspaceStore::hold`]).
     held: Arc<AtomicUsize>,
 }
 
-/// A hold of a workspace of a [`MemoryStore`], counted until dropped.
 struct Held(Arc<AtomicUsize>);
 
 impl Drop for Held {
@@ -225,10 +194,8 @@ impl Drop for Held {
 #[derive(Default)]
 struct MemoryOwners {
     workers: HashSet<String>,
-    /// Per worker, the engine checks it recorded since it last took its
-    /// name ([`CommandQueue::record_engine_check`]), oldest first.
-    engine_checks: std::collections::HashMap<String, Vec<Vec<ExecutionId>>>,
-    live_shards: std::collections::HashMap<String, (u16, u16)>,
+    engine_checks: HashMap<String, Vec<Vec<ExecutionId>>>,
+    live_shards: HashMap<String, (u16, u16)>,
     shard_total: Option<u16>,
 }
 
@@ -241,10 +208,7 @@ impl CommandOwnership for MemoryOwnership {}
 
 impl Drop for MemoryOwnership {
     fn drop(&mut self) {
-        let mut owners = self
-            .owners
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut owners = lock_unpoison(&self.owners);
         owners.workers.remove(&self.worker);
         owners.live_shards.remove(&self.worker);
     }
@@ -263,13 +227,14 @@ impl MemoryStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_unpoison(&self.state)
+    }
+
+    fn lock_owners(&self) -> MutexGuard<'_, MemoryOwners> {
+        lock_unpoison(&self.owners)
     }
 
     /// Make every unfinished command immediately claimable. Test helper for
-    /// driving a resumable handler without waiting on its retry delays.
     pub fn expire_leases(&self) {
         let mut state = self.lock();
         for row in &mut state.commands {
@@ -282,7 +247,6 @@ impl MemoryStore {
     }
 
     /// What the terminal server answers from now on
-    /// ([`TerminalHost::server`]). Test helper.
     pub fn set_terminal_server(&self, seen: ServerSeen) {
         self.lock().terminal_server = Some(seen);
     }
@@ -295,7 +259,6 @@ impl MemoryStore {
     }
 
     /// Install a structured [`TuiSnapshot`] for a terminal (alongside its plain pane text).
-    /// Test helper.
     pub fn set_snapshot(&self, terminal: &TerminalName, snapshot: TuiSnapshot) {
         let mut state = self.lock();
         state.panes.insert(terminal.clone(), snapshot.plain_text());
@@ -307,10 +270,7 @@ impl MemoryStore {
         self.lock().key_chord_batches.clone()
     }
 
-    /// Make the engine of `terminal` exit at the next liveness check:
-    /// `path` gets `bytes` and the terminal closes in that same moment.
-    /// Test helper for the race between reading the exit file and asking
-    /// whether the terminal lives.
+    /// Make the engine of `terminal` exit at the next liveness check.
     pub fn exit_on_next_check(&self, terminal: &TerminalName, path: &str, bytes: &str) {
         self.lock().exits_on_check.insert(
             terminal.clone(),
@@ -319,10 +279,6 @@ impl MemoryStore {
     }
 
     /// Make `terminal` one that is there but hosts no runner (its runner
-    /// died, and a terminal manager restored the session at a shell prompt
-    /// after a restart): `runner` answers [`Runner::Untracked`] with
-    /// `evidence`; the terminal stays, with its pane, until terminated.
-    /// Starts it when it is not there. Test helper.
     pub fn untrack(&self, terminal: &TerminalName, evidence: &str) {
         let mut state = self.lock();
         state.terminals.insert(terminal.clone());
@@ -333,7 +289,6 @@ impl MemoryStore {
     }
 
     /// Append to a file the terminal host can read, as an engine would.
-    /// Test helper.
     pub fn append_file(&self, path: &str, bytes: &str) {
         self.lock()
             .files
@@ -343,20 +298,16 @@ impl MemoryStore {
     }
 
     /// Replace a file the terminal host can read, as an engine that
-    /// rewrites or truncates it would. Test helper.
     pub fn replace_file(&self, path: &str, bytes: &[u8]) {
         self.lock().files.insert(path.to_string(), bytes.to_vec());
     }
 
     /// Forget every copy's record, as a lost `-sources` directory would
-    /// (objective 175): copies made before records were kept.
     pub fn forget_copy_sources(&self) {
         self.lock().archive_sources.clear();
     }
 
     /// Make the transcript archive of `agent` refuse (`true`) or take
-    /// (`false`) every read and write, as an archive directory that is a
-    /// plain file, or a full disk, would. Test helper.
     pub fn hold_archive(&self, agent: &AgentId, held: bool) {
         let mut state = self.lock();
         if held {
@@ -367,26 +318,21 @@ impl MemoryStore {
     }
 
     /// Delete a file the terminal host can read, as Claude Code's cleanup
-    /// would. Test helper.
     pub fn remove_file(&self, path: &str) {
         self.lock().files.remove(path);
     }
 
     /// What `merge_base` answers from now on (a merge moves the branch to
-    /// its commit). Test helper.
     pub fn set_base_merge(&self, merge: BaseMerge) {
         self.lock().base_merge = merge;
     }
 
-    /// The workspace calls so far, in order: `ensure_branch <branch>
-    /// <from or ->`, `mount <branch>`, `commit`, `merge_base`, `unmount`.
-    /// Test helper.
+    /// The workspace calls so far, in order: ensure_branch <branch>
     pub fn workspace_calls(&self) -> Vec<String> {
         self.lock().workspace_calls.clone()
     }
 
     /// For every text submitted to a terminal so far, in order: whether a
-    /// workspace was held while it was. Test helper.
     pub fn submitted_held(&self) -> Vec<bool> {
         self.lock().submitted_held.clone()
     }
@@ -397,11 +343,8 @@ impl MemoryStore {
     }
 
     /// The engine checks `worker` recorded since it last took its name,
-    /// oldest first. Test helper.
     pub fn engine_checks(&self, worker: &str) -> Vec<Vec<ExecutionId>> {
-        self.owners
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.lock_owners()
             .engine_checks
             .get(worker)
             .cloned()
@@ -409,7 +352,6 @@ impl MemoryStore {
     }
 
     /// Make the next text submitted to a terminal fail, as a send whose
-    /// keys may have gone before it broke. Test helper.
     pub fn fail_next_submit(&self) {
         self.lock().submit_failures = 1;
     }
@@ -421,41 +363,31 @@ impl MemoryStore {
     }
 
     /// Make every commit fail with `error` (`Some`), or work again. Test
-    /// helper.
     pub fn fail_commits_saying(&self, error: Option<WorkspaceError>) {
         self.lock().commit_failure = error;
     }
 
     /// Delete `branch` from the store, as a branch deleted under its
-    /// mounted workspace is (objective 205): the next commit of a workspace
-    /// on it makes it again from the workspace, on the base. Test helper.
     pub fn lose_branch(&self, branch: &BranchName) {
         self.lock().heads.remove(branch);
     }
 
     /// Make every commit and merge answer `WorkspaceStale` (`true`), as a
-    /// store does that kept the workspace's state off its branch, or work
-    /// again. Test helper.
     pub fn make_stale(&self, stale: bool) {
         self.lock().stale = stale;
     }
 
     /// Make the next append of an `artifact.committed`,
-    /// `artifact.branch_recreated` or `merge.conflicted` event fail, as a log
-    /// that is down would. Test helper.
     pub fn fail_next_branch_record(&self) {
         self.lock().branch_record_fails = true;
     }
 
     /// Make the next append of an `archive.failed` or `archive.resumed`
-    /// event store the event and then answer with an error, as a log whose
-    /// answer was lost on the way back would (objective 179). Test helper.
     pub fn lose_next_archive_answer(&self) {
         self.lock().archive_answers_lost += 1;
     }
 
     /// Make every append of an `artifact.committed` or `merge.conflicted`
-    /// event of `session` fail (`true`) or work again. Test helper.
     pub fn refuse_branch_records_of(&self, session: &SessionId, refuse: bool) {
         let mut state = self.lock();
         if refuse {
@@ -466,13 +398,11 @@ impl MemoryStore {
     }
 
     /// Make the engine in `terminal` write to its workspace as it dies, as
-    /// a stopped engine does between the hang-up and its exit. Test helper.
     pub fn write_as_it_dies(&self, terminal: &TerminalName) {
         self.lock().dies_writing.insert(terminal.clone());
     }
 
-    /// Make the runner in `terminal` outlive the next `kills` terminates:
-    /// each fails, the terminal still there. Test helper.
+    /// Make the runner in `terminal` outlive the next `kills` terminates.
     pub fn outlive_kills(&self, terminal: &TerminalName, kills: u32) {
         self.lock().outlives.insert(terminal.clone(), kills);
     }
@@ -516,7 +446,7 @@ impl EventLog for MemoryStore {
             ));
         }
         if matches!(event.kind, EventKind::ExecutionStarted { .. })
-            && !state.repeats(&event)
+            && state.find_source_event(&event).is_none()
             && let Some(open) = state.open_execution(&event.session_id)
         {
             return Err(StoreError::Rejected(format!(
@@ -567,10 +497,7 @@ impl CommandQueue for MemoryStore {
     ) -> Result<(Box<dyn CommandOwnership>, usize), StoreError> {
         let (index, total) = shard.index_and_total();
         let ownership = {
-            let mut owners = self
-                .owners
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut owners = self.lock_owners();
             if owners.workers.contains(worker) {
                 return Err(StoreError::Rejected(format!(
                     "Bridge worker {worker} is still owned by a live process"
@@ -603,7 +530,6 @@ impl CommandQueue for MemoryStore {
             owners
                 .live_shards
                 .insert(worker.to_string(), (index, total));
-            // Taking the name clears its engine checks.
             owners.engine_checks.insert(worker.to_string(), Vec::new());
             MemoryOwnership {
                 owners: self.owners.clone(),
@@ -627,9 +553,7 @@ impl CommandQueue for MemoryStore {
     }
 
     fn record_engine_check(&self, worker: &str, running: &[ExecutionId]) -> Result<(), StoreError> {
-        self.owners
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.lock_owners()
             .engine_checks
             .entry(worker.to_string())
             .or_default()
@@ -638,10 +562,7 @@ impl CommandQueue for MemoryStore {
     }
 
     fn shard_coverage(&self) -> Result<Option<ShardCoverage>, StoreError> {
-        let owners = self
-            .owners
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owners = self.lock_owners();
         let Some(total) = owners.shard_total else {
             return Ok(None);
         };
@@ -710,10 +631,7 @@ impl CommandQueue for MemoryStore {
     ) -> Result<Option<Claimed>, StoreError> {
         let (_, total) = shard.index_and_total();
         {
-            let mut owners = self
-                .owners
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut owners = self.lock_owners();
             match owners.shard_total {
                 Some(active_total) if active_total != total => {
                     return Err(StoreError::Rejected(format!(
@@ -730,7 +648,6 @@ impl CommandQueue for MemoryStore {
         let now = self.clock.now();
         let candidate = {
             let commands = &state.commands;
-            // An input that waits for its turn holds nothing behind it.
             let waiting = |id: CommandId| {
                 state.events.iter().any(|record| {
                     record.event.source == Source::Bridge
@@ -901,23 +818,16 @@ impl WorkspaceStore for MemoryStore {
             None => (base_commit(), HashSet::new()),
             Some(ForkFrom::Agent(agent)) => {
                 let fork = BranchName::for_agent(&agent);
-                let head =
-                    state
-                        .heads
-                        .get(&fork)
-                        .cloned()
-                        .ok_or_else(|| WorkspaceError::Refused {
-                            code: "NoSuchFrom".to_string(),
-                            message: format!("{agent} has no branch"),
-                        })?;
+                let head = state
+                    .heads
+                    .get(&fork)
+                    .cloned()
+                    .ok_or_else(|| refused("NoSuchFrom", format!("{agent} has no branch")))?;
                 (head, state.history.get(&fork).cloned().unwrap_or_default())
             }
             Some(ForkFrom::Commit(commit)) => {
                 if commit != base_commit() && !state.known.contains(&commit) {
-                    return Err(WorkspaceError::Refused {
-                        code: "NoSuchFrom".to_string(),
-                        message: format!("no commit {commit}"),
-                    });
+                    return Err(refused("NoSuchFrom", format!("no commit {commit}")));
                 }
                 (commit, HashSet::new())
             }
@@ -935,10 +845,7 @@ impl WorkspaceStore for MemoryStore {
         let mut state = self.lock();
         state.workspace_calls.push(format!("mount {branch}"));
         if !state.heads.contains_key(branch) {
-            return Err(WorkspaceError::Refused {
-                code: "NoSuchBranch".to_string(),
-                message: branch.to_string(),
-            });
+            return Err(refused("NoSuchBranch", branch.to_string()));
         }
         state.mounts_issued += 1;
         let number = state.mounts_issued;
@@ -964,14 +871,9 @@ impl WorkspaceStore for MemoryStore {
             return Err(stale_refusal());
         }
         let Some(mount) = state.mounts.get(workspace) else {
-            return Err(WorkspaceError::Refused {
-                code: "NoSuchWorkspace".to_string(),
-                message: workspace.to_string(),
-            });
+            return Err(refused("NoSuchWorkspace", workspace.to_string()));
         };
         let (branch, dirty) = (mount.branch.clone(), mount.dirty);
-        // A branch gone from the store is made again from the workspace, on
-        // the base, whether or not the workspace changed.
         let lost = !state.heads.contains_key(&branch);
         if !dirty && !lost {
             return Ok(Commit::Unchanged);
@@ -982,13 +884,7 @@ impl WorkspaceStore for MemoryStore {
         state.commits += 1;
         let commit = CommitId::new(format!("{:040x}", state.commits))
             .map_err(|error| WorkspaceError::Unavailable(error.to_string()))?;
-        state.known.insert(commit.clone());
-        state
-            .history
-            .entry(branch.clone())
-            .or_default()
-            .insert(commit.clone());
-        state.heads.insert(branch, commit.clone());
+        state.apply_merged(branch, &commit);
         if lost {
             return Ok(Commit::Recreated {
                 commit,
@@ -1001,11 +897,7 @@ impl WorkspaceStore for MemoryStore {
     fn unmount(&self, workspace: &WorkspaceId) -> Result<(), WorkspaceError> {
         let mut state = self.lock();
         state.workspace_calls.push("unmount".to_string());
-        if state
-            .mounts
-            .remove(workspace)
-            .is_some_and(|mount| mount.dirty)
-        {
+        if state.mounts.remove(workspace).is_some_and(|m| m.dirty) {
             state.unmounted_dirty.push(workspace.clone());
         }
         Ok(())
@@ -1021,26 +913,14 @@ impl WorkspaceStore for MemoryStore {
         if state.stale {
             return Err(stale_refusal());
         }
-        let Some(branch) = state
-            .mounts
-            .get(workspace)
-            .map(|mount| mount.branch.clone())
-        else {
-            return Err(WorkspaceError::Refused {
-                code: "NoSuchWorkspace".to_string(),
-                message: workspace.to_string(),
-            });
+        let Some(branch) = state.mounts.get(workspace).map(|m| m.branch.clone()) else {
+            return Err(refused("NoSuchWorkspace", workspace.to_string()));
         };
         let merge = state.base_merge.clone();
-        if let BaseMerge::Merged { commit, .. } = &merge {
-            // A merge the branch already holds is current: asked again, it
-            // never moves a branch that went on back to the merge.
-            let history = state.history.entry(branch.clone()).or_default();
-            if !history.insert(commit.clone()) {
-                return Ok(BaseMerge::Current);
-            }
-            state.known.insert(commit.clone());
-            state.heads.insert(branch, commit.clone());
+        if let BaseMerge::Merged { commit, .. } = &merge
+            && !state.apply_merged(branch, commit)
+        {
+            return Ok(BaseMerge::Current);
         }
         Ok(merge)
     }
@@ -1049,24 +929,16 @@ impl WorkspaceStore for MemoryStore {
         let mut state = self.lock();
         state.workspace_calls.push(format!("merge_main {branch}"));
         if !state.heads.contains_key(branch) {
-            return Err(WorkspaceError::Refused {
-                code: "NoSuchBranch".to_string(),
-                message: branch.to_string(),
-            });
+            return Err(refused("NoSuchBranch", branch.to_string()));
         }
         match state.base_merge.clone() {
             BaseMerge::Current => Ok(BaseMerge::Current),
             BaseMerge::Merged { commit, files } => {
-                // A merge the branch already holds is current.
-                let history = state.history.entry(branch.clone()).or_default();
-                if !history.insert(commit.clone()) {
+                if !state.apply_merged(branch.clone(), &commit) {
                     return Ok(BaseMerge::Current);
                 }
-                state.known.insert(commit.clone());
-                state.heads.insert(branch.clone(), commit.clone());
                 Ok(BaseMerge::Merged { commit, files })
             }
-            // A conflict leaves the branch as it is.
             BaseMerge::Conflicted { files, .. } => Ok(BaseMerge::Conflicted {
                 files,
                 marked: false,
@@ -1074,7 +946,6 @@ impl WorkspaceStore for MemoryStore {
         }
     }
 
-    /// The memory store leaves no file out of a checkpoint.
     fn notices(&self, _workspace: &WorkspaceId) -> Vec<String> {
         Vec::new()
     }
@@ -1091,7 +962,6 @@ impl WorkspaceStore for MemoryStore {
     }
 }
 
-/// The base commit of every memory branch.
 fn base_commit() -> CommitId {
     CommitId::new("b".repeat(40)).unwrap_or_else(|_| unreachable!("a valid label"))
 }
@@ -1123,7 +993,6 @@ impl TerminalHost for MemoryStore {
         _workspace: &WorkspaceId,
         text: &str,
     ) -> Result<(), TerminalError> {
-        // Like a tmux buffer: held by the server, whatever the pane.
         self.lock()
             .staged
             .insert(terminal.clone(), text.to_string());
@@ -1136,9 +1005,7 @@ impl TerminalHost for MemoryStore {
         _workspace: &WorkspaceId,
     ) -> Result<(), TerminalError> {
         let mut state = self.lock();
-        if !state.terminals.contains(terminal) {
-            return Err(TerminalError(format!("terminal {terminal} is gone")));
-        }
+        state.require_terminal(terminal)?;
         if state.submit_failures > 0 {
             state.submit_failures -= 1;
             return Err(TerminalError("send-keys broke midway".to_string()));
@@ -1161,9 +1028,7 @@ impl TerminalHost for MemoryStore {
         keys: &[&str],
     ) -> Result<(), TerminalError> {
         let mut state = self.lock();
-        if !state.terminals.contains(terminal) {
-            return Err(TerminalError(format!("terminal {terminal} is gone")));
-        }
+        state.require_terminal(terminal)?;
         let pane = state.panes.entry(terminal.clone()).or_default();
         for key in keys {
             pane.push_str(if *key == "Enter" { "\n" } else { key });
@@ -1209,9 +1074,7 @@ impl TerminalHost for MemoryStore {
         lines: usize,
     ) -> Result<String, TerminalError> {
         let state = self.lock();
-        if !state.terminals.contains(terminal) {
-            return Err(TerminalError(format!("terminal {terminal} is gone")));
-        }
+        state.require_terminal(terminal)?;
         let pane = state.panes.get(terminal).map_or("", String::as_str);
         let all: Vec<&str> = pane.lines().collect();
         let start = all.len().saturating_sub(lines);
@@ -1224,9 +1087,7 @@ impl TerminalHost for MemoryStore {
         _workspace: &WorkspaceId,
     ) -> Result<Option<TuiSnapshot>, TerminalError> {
         let state = self.lock();
-        if !state.terminals.contains(terminal) {
-            return Err(TerminalError(format!("terminal {terminal} is gone")));
-        }
+        state.require_terminal(terminal)?;
         Ok(state.snapshots.get(terminal).cloned())
     }
 
@@ -1238,9 +1099,7 @@ impl TerminalHost for MemoryStore {
         expected_guard: Option<KeyGuard>,
     ) -> Result<(), KeySendError> {
         let mut state = self.lock();
-        if !state.terminals.contains(terminal) {
-            return Err(TerminalError(format!("terminal {terminal} is gone")).into());
-        }
+        state.require_terminal(terminal)?;
         if let Some(want) = expected_guard {
             want.verify(&terminal.to_string(), state.snapshots.get(terminal))?;
         }
@@ -1338,20 +1197,14 @@ impl TerminalHost for MemoryStore {
     }
 }
 
-/// What a stale workspace answers ([`crate::port::WORKSPACE_STALE`]).
 fn stale_refusal() -> WorkspaceError {
-    WorkspaceError::Refused {
-        code: crate::port::WORKSPACE_STALE.to_string(),
-        message: "kept off the branch".to_string(),
-    }
+    refused(crate::port::WORKSPACE_STALE, "kept off the branch")
 }
 
 impl TranscriptArchive for MemoryStore {
     fn copies(&self, agent: &AgentId, native: &str) -> Result<Vec<u64>, ArchiveError> {
         let state = self.lock();
-        if state.archive_held.contains(agent) {
-            return Err(ArchiveError(format!("the archive of {agent} is held")));
-        }
+        state.check_archive(agent)?;
         Ok(state
             .transcripts
             .get(&(agent.clone(), native.to_string()))
@@ -1393,9 +1246,7 @@ impl TranscriptArchive for MemoryStore {
         bytes: &[u8],
     ) -> Result<(), ArchiveError> {
         let mut state = self.lock();
-        if state.archive_held.contains(agent) {
-            return Err(ArchiveError(format!("the archive of {agent} is held")));
-        }
+        state.check_archive(agent)?;
         let copies = state
             .transcripts
             .entry((agent.clone(), native.to_string()))
@@ -1439,9 +1290,7 @@ impl TranscriptArchive for MemoryStore {
         copy: usize,
     ) -> Result<Option<crate::transcripts::CopySource>, ArchiveError> {
         let state = self.lock();
-        if state.archive_held.contains(agent) {
-            return Err(ArchiveError(format!("the archive of {agent} is held")));
-        }
+        state.check_archive(agent)?;
         Ok(state
             .archive_sources
             .get(&(agent.clone(), native.to_string(), copy))
@@ -1456,9 +1305,7 @@ impl TranscriptArchive for MemoryStore {
         source: &crate::transcripts::CopySource,
     ) -> Result<(), ArchiveError> {
         let mut state = self.lock();
-        if state.archive_held.contains(agent) {
-            return Err(ArchiveError(format!("the archive of {agent} is held")));
-        }
+        state.check_archive(agent)?;
         let made = state
             .transcripts
             .get(&(agent.clone(), native.to_string()))
@@ -1475,26 +1322,15 @@ impl TranscriptArchive for MemoryStore {
     }
 }
 
-/// What a [`MemoryWatch`] has been told.
 #[derive(Debug, Default)]
 struct WatchState {
-    /// Every `(key, path)` watched.
     watched: Vec<(String, String)>,
-    /// Paths whose watch is refused, as a platform with a watch limit or a
-    /// filesystem without watches answers.
     refused: HashSet<String>,
-    /// Everything is refused when true.
     refuse_all: bool,
-    /// Keys with a change no drain took yet.
     pending: HashSet<String>,
 }
 
 /// A [`FileWatch`] a test drives by hand: it reports the change of a path
-/// when the test says so, and refuses the paths the test names.
-///
-/// A test that wants today's behaviour (a read on every pass) gives the
-/// Bridge no watch at all; one that wants the polling fallback refuses every
-/// watch here.
 #[derive(Debug, Default)]
 pub struct MemoryWatch {
     state: Mutex<WatchState>,
@@ -1514,9 +1350,7 @@ impl MemoryWatch {
     }
 
     fn lock(&self) -> MutexGuard<'_, WatchState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_unpoison(&self.state)
     }
 
     /// Refuse to watch `path`, as a platform at its watch limit does.
@@ -1525,7 +1359,6 @@ impl MemoryWatch {
     }
 
     /// Report `path` as changed: every key watching it is due at the next
-    /// drain. Test helper.
     pub fn changed(&self, path: &str) {
         let mut state = self.lock();
         let keys: Vec<String> = state

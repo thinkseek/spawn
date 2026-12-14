@@ -9,27 +9,18 @@ use crate::id::{TerminalName, WorkspaceId};
 use crate::memory::MemoryStore;
 use crate::port::{Launch, TerminalError, TerminalHost};
 
-/// A pane at the input box, as the screen reader draws it.
 pub(super) const READY: &str = "❯ \n  deepseek-ai/DeepSeek-V4.1-Flash · 余量未知 · 249 tok/s";
 
-/// A pane of a turn that runs.
 pub(super) const BUSY: &str = "✽ Effecting… (esc to interrupt)\n❯ \n  model line";
 
-/// The memory terminal, counting the panes it is asked for.
 pub(super) struct Counted {
     pub(super) inner: Arc<MemoryStore>,
     pub(super) captures: Mutex<usize>,
     pub(super) delayed: Mutex<HashSet<TerminalName>>,
     pub(super) keys: Mutex<Vec<String>>,
-    /// Every path passed to [`TerminalHost::read_from`], in call order:
-    /// tests count transcript reads separately from the exit-file reads.
     pub(super) read_paths: Mutex<Vec<String>>,
-    /// While true, no runner can be looked up: the terminal server fails.
     pub(super) runner_fails: std::sync::atomic::AtomicBool,
-    /// How many of the next runner lookups fail (a transient failure: the
-    /// fleet's one call is one lookup of each terminal).
     pub(super) runner_failures: AtomicUsize,
-    /// While true, no engine can be killed: it keeps running.
     pub(super) kill_fails: std::sync::atomic::AtomicBool,
 }
 

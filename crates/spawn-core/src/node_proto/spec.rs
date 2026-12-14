@@ -1,6 +1,4 @@
 //! `POST /node/v1/spec` (section 3.3): what a node is and holds. The
-//! gateway hashes the body bytes itself ([`spec_sha256`]); it never takes
-//! the node's word for `spec_sha256`.
 
 use serde::{Deserialize, Serialize};
 
@@ -9,15 +7,12 @@ use super::json::{self, OrderedMap};
 use super::{Error, Limit, VERSION};
 
 /// What a node holds (`spec.holds`), what a job requires
-/// (`grant.requires`) and what an answer says to sync (`need_sync`).
-/// Absent keys are not written.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Holds {
     /// `tree_sha256_v1` of the cargo registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
     /// SHA-256 of the controller's web lockfile (`web/package-lock.json` with
-    /// precedence, else `web/pnpm-lock.yaml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_lock: Option<String>,
     /// The `channel` of `rust-toolchain.toml`.
@@ -27,16 +22,9 @@ pub struct Holds {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pg: Option<String>,
     /// The node's CPU architecture in the `std::env::consts::ARCH` grammar
-    /// (`x86_64`, `aarch64`, …). A gate controller packs one concrete
-    /// `bin/spawn-gate` for one architecture; the queue's
-    /// `requires <@ holds` placement rule admits only nodes advertising
-    /// the matching value. Absent on older agents, which then do not
-    /// admit arch-constrained gate jobs (fail closed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
     /// The node's operating system in the `std::env::consts::OS` grammar
-    /// (`linux`, `macos`, …), matched against the packaged gate binary's
-    /// format (ELF → `linux`, Mach-O → `macos`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
 }
@@ -54,7 +42,6 @@ impl Holds {
     }
 
     /// `requires <@ holds`: every key `requires` names, `self` holds at
-    /// exactly that value (section 3.4 rule 3).
     pub fn satisfies(&self, requires: &Self) -> bool {
         self.pairs()
             .into_iter()
@@ -129,17 +116,6 @@ impl NodeSpec {
     }
 
     /// The holds placement actually enforces: the explicit [`NodeSpec::holds`]
-    /// map wins for every key; for the platform keys `os`/`arch`, a default
-    /// `spawn-node` worker publishes its platform only in [`NodeSpec::labels`]
-    /// (`["linux","x86_64"]`, `["linux","aarch64"]`, `["darwin","aarch64"]`),
-    /// so the normalized value is derived from the labels when the hold is
-    /// absent. Synonyms normalize (`darwin`/`macos` → `macos`; `amd64` →
-    /// `x86_64`; `arm64` → `aarch64`); a missing or conflicting label family
-    /// leaves the key `None`, which fails closed against a platform-constrained
-    /// requirement. This is the exact Rust mirror of the SQL helper
-    /// `spawn_node_effective_holds(p_spec jsonb)` in
-    /// `crates/spawn-postgres/sql/schema.sql`; keep the two derivations in
-    /// lockstep (the PG integration tests pin both).
     pub fn effective_holds(&self) -> Holds {
         let mut holds = self.holds.clone();
         if holds.os.is_none() {
@@ -157,9 +133,6 @@ impl NodeSpec {
     }
 }
 
-/// Normalize the OS labels a default spawn-node publishes into the
-/// `std::env::consts::OS` grammar the packaged gate's `requires.os` uses.
-/// `None` when no OS family is labeled or both families are (conflict).
 fn platform_os_from_labels(labels: &[String]) -> Option<String> {
     let linux = labels.iter().any(|label| label == "linux");
     let macos = labels
@@ -172,10 +145,6 @@ fn platform_os_from_labels(labels: &[String]) -> Option<String> {
     }
 }
 
-/// Normalize the architecture labels a default spawn-node publishes into the
-/// `std::env::consts::ARCH` grammar the packaged gate's `requires.arch` uses.
-/// `None` when no architecture family is labeled or both families are
-/// (conflict).
 fn platform_arch_from_labels(labels: &[String]) -> Option<String> {
     let x86_64 = labels
         .iter()

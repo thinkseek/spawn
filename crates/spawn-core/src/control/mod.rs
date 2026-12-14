@@ -1,26 +1,152 @@
 //! Strongly-typed `ControlRecord` ADT, strict/compatible parsers, and the
-//! pure RSI Episode Replay engine over `session_control` records.
-//!
-//! SQL (`crates/spawn-postgres/sql/schema.sql`) is the source of truth:
-//! - [`ControlRecord`] covers every `control.recorded` `'type'` folded or
-//!   accepted by `spawn_control_apply` / `spawn_control_record` (74 variants),
-//!   the coordination records of [`crate::coord`] among them
-//!   (`task.contracted`, `task.drifted`, `decision.recorded`), and the
-//!   follow-up ledger records (`follow_up.set`, `follow_up.cancelled`,
-//!   `follow_up.told`, issue #417).
-//! - [`GradingRecord`] covers every `grading.recorded` `'type'` folded by
-//!   `spawn_grading_apply` / `spawn_grading_record` (`preset.*`, 6 variants).
-//! - Spawn's restore drills are emitted under `backup.drilled.*`; there are no
-//!   separate `restore.*` event types in `schema.sql`.
-//!
-//! `spawn-postgres` pins [`ControlRecord::ALL_KINDS`] and
-//! [`GradingRecord::ALL_KINDS`] bidirectionally against `sql/schema.sql` in
-//! `crates/spawn-postgres/tests/control_records.rs`.
-//!
-//! [`ReplayState`] is the replay's fold; it can be checkpointed after any
-//! record and resumed from there with the rest of the stream.
-//!
-//! This module performs no IO and uses zero `unsafe` code.
+
+macro_rules! record_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $($field:tt)*
+        }
+    ) => {
+        record_struct!(@build [$(#[$meta])*] $name [] $($field)*);
+    };
+    (@build [$($meta:tt)*] $name:ident [$($out:tt)*]) => {
+        #[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
+        $($meta)*
+        pub struct $name {
+            $($out)*
+            /// Forward-compatible extra JSON fields.
+            #[serde(flatten, default, skip_serializing_if = "::std::collections::BTreeMap::is_empty")]
+            pub extra: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+        }
+    };
+    (@build [$($meta:tt)*] $name:ident [$($out:tt)*] opt $f:ident : $t:ty $(, $($rest:tt)*)?) => {
+        record_struct!(@build [$($meta)*] $name [
+            $($out)*
+            #[doc = concat!("Optional `", stringify!($f), "` field.")]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub $f: Option<$t>,
+        ] $($($rest)*)?);
+    };
+    (@build [$($meta:tt)*] $name:ident [$($out:tt)*] opt_null $f:ident : $t:ty $(, $($rest:tt)*)?) => {
+        record_struct!(@build [$($meta)*] $name [
+            $($out)*
+            #[doc = concat!("Optional `", stringify!($f), "` field.")]
+            #[serde(default)]
+            pub $f: Option<$t>,
+        ] $($($rest)*)?);
+    };
+    (@build [$($meta:tt)*] $name:ident [$($out:tt)*] flag $f:ident $(, $($rest:tt)*)?) => {
+        record_struct!(@build [$($meta)*] $name [
+            $($out)*
+            #[doc = concat!("Boolean `", stringify!($f), "` flag.")]
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub $f: bool,
+        ] $($($rest)*)?);
+    };
+    (@build [$($meta:tt)*] $name:ident [$($out:tt)*] vec $f:ident : $t:ty $(, $($rest:tt)*)?) => {
+        record_struct!(@build [$($meta)*] $name [
+            $($out)*
+            #[doc = concat!("`", stringify!($f), "` items.")]
+            #[serde(default)]
+            pub $f: Vec<$t>,
+        ] $($($rest)*)?);
+    };
+    (@build [$($meta:tt)*] $name:ident [$($out:tt)*] vec_opt $f:ident : $t:ty $(, $($rest:tt)*)?) => {
+        record_struct!(@build [$($meta)*] $name [
+            $($out)*
+            #[doc = concat!("Optional `", stringify!($f), "` items.")]
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub $f: Vec<$t>,
+        ] $($($rest)*)?);
+    };
+    (@build [$($meta:tt)*] $name:ident [$($out:tt)*] opt_i64s $f:ident $(, $($rest:tt)*)?) => {
+        record_struct!(@build [$($meta)*] $name [
+            $($out)*
+            #[doc = concat!("Optional `", stringify!($f), "` IDs.")]
+            #[serde(default, deserialize_with = "super::wire::deserialize_opt_vec_i64", skip_serializing_if = "Option::is_none")]
+            pub $f: Option<Vec<i64>>,
+        ] $($($rest)*)?);
+    };
+    (@build [$($meta:tt)*] $name:ident [$($out:tt)*] opt_grade $f:ident $(, $($rest:tt)*)?) => {
+        record_struct!(@build [$($meta)*] $name [
+            $($out)*
+            #[doc = concat!("Optional `", stringify!($f), "` grade.")]
+            #[serde(default, deserialize_with = "super::wire::deserialize_opt_grade_wire", skip_serializing_if = "Option::is_none")]
+            pub $f: Option<super::wire::GradeWire>,
+        ] $($($rest)*)?);
+    };
+    (@build [$($meta:tt)*] $name:ident [$($out:tt)*] opt_grade_null $f:ident $(, $($rest:tt)*)?) => {
+        record_struct!(@build [$($meta)*] $name [
+            $($out)*
+            #[doc = concat!("Optional `", stringify!($f), "` grade.")]
+            #[serde(default, deserialize_with = "super::wire::deserialize_opt_grade_wire")]
+            pub $f: Option<super::wire::GradeWire>,
+        ] $($($rest)*)?);
+    };
+    (@build [$($meta:tt)*] $name:ident [$($out:tt)*] $(#[$a:meta])* $f:ident : $t:ty $(, $($rest:tt)*)?) => {
+        record_struct!(@build [$($meta)*] $name [
+            $($out)*
+            #[doc = concat!("`", stringify!($f), "` field.")]
+            $(#[$a])*
+            pub $f: $t,
+        ] $($($rest)*)?);
+    };
+}
+
+macro_rules! tagged_record_enum {
+    (
+        kind: $kind:ident ($count:expr),
+        record: $rec:ident,
+        variants: {
+            $($var:ident ($wire:literal) => $payload:ty),+ $(,)?
+        }
+    ) => {
+        /// Discriminant for every tagged record variant.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]
+        pub enum $kind {
+            $(
+                #[doc = concat!("`", $wire, "` record.")]
+                $var,
+            )+
+        }
+        impl $kind {
+            /// Every variant in canonical declaration order.
+            pub const ALL: [Self; $count] = [$(Self::$var,)+];
+            /// Exact SQL `'type'` wire name.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var => $wire,)+ }
+            }
+            /// Parse a SQL `'type'` wire name.
+            #[must_use]
+            pub fn parse(raw: &str) -> Option<Self> {
+                match raw { $($wire => Some(Self::$var),)+ _ => None }
+            }
+        }
+        /// Strongly-typed tagged record ADT.
+        #[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
+        #[serde(tag = "type")]
+        pub enum $rec {
+            $(
+                #[doc = concat!("`", $wire, "` record.")]
+                #[serde(rename = $wire)]
+                $var($payload),
+            )+
+        }
+        impl $rec {
+            /// Every `'type'` wire name, pinned against `schema.sql`.
+            pub const ALL_KINDS: &'static [&'static str] = &[$($wire,)+];
+            /// Strong kind enum for this record.
+            #[must_use]
+            pub const fn kind(&self) -> $kind {
+                match self { $(Self::$var(_) => $kind::$var,)+ }
+            }
+            pub(super) const fn kind_str(&self) -> &'static str {
+                self.kind().as_str()
+            }
+        }
+    };
+}
 
 mod backup_drill_records;
 mod backup_records;

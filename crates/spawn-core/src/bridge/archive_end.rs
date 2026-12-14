@@ -1,5 +1,4 @@
 //! The archive of an ended execution, its events, and the archives
-//! recovered at start.
 
 use super::archive_state::EndedArchive;
 use super::files::unknown_behind;
@@ -11,11 +10,6 @@ use crate::port::StoreError;
 use crate::transcripts::ArchiveProgress;
 
 impl Bridge {
-    /// What the log holds of a transcript's archive state, read as it is
-    /// folded (objective 179 R2): its last `archive.failed` stands until an
-    /// `archive.resumed` of it. The keys' `<n>` go on past every one the log
-    /// holds, so a restarted Bridge whose clock reads the same millisecond
-    /// never makes a key again.
     pub(super) fn fold_archive_event(&self, event: &NewEvent) {
         let (native, failed) = match &event.kind {
             EventKind::ArchiveFailed { native, reason } => (native, Some(reason.clone())),
@@ -39,13 +33,6 @@ impl Bridge {
             .failed = failed;
     }
 
-    /// The ended executions whose transcripts the archive may lack, copied
-    /// again: each copy made is recorded (its record says it ended, nothing
-    /// behind) and the execution leaves the list; one that fails is warned
-    /// when its failure changes and stays for the next pass. A native
-    /// session a live execution runs again is that execution's to copy. A
-    /// database that cannot be reached propagates so the pass ends and the
-    /// loop reconnects (#360).
     pub(super) fn archive_ended(&self, report: &mut TickReport) -> Result<(), StoreError> {
         let Some(archive) = self.transcripts.as_deref() else {
             return Ok(());
@@ -106,7 +93,6 @@ impl Bridge {
                 progress.live = false;
                 progress.known_ms = known.unwrap_or(i64::MIN);
                 progress.behind_ms = unknown_behind(progress.behind_ms, known, false);
-                // A copy that keeps failing writes its record once.
                 let unchanged = entry.written.as_ref().is_some_and(|written| {
                     ArchiveProgress {
                         known_ms: written.known_ms,
@@ -143,18 +129,11 @@ impl Bridge {
         Ok(())
     }
 
-    /// After a restart, where the archive stood is read back from its
-    /// progress records: a live execution's copy goes on from its length,
-    /// and an ended one whose record is not settled (it says the archive
-    /// lacks lines, or that it was live, its end unrecorded there) is
-    /// copied again until the copy is made ([`Self::archive_ended`]).
     pub(super) fn recover_archives(&mut self) {
         let mut list = self
             .ended_archives
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // What folding the whole log put there is every end ever: the
-        // records say which of them are not settled.
         list.clear();
         let Some(archive) = self.transcripts.as_deref() else {
             return;

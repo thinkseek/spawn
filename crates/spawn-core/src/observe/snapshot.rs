@@ -9,47 +9,28 @@ use crate::id::{AgentId, ExecutionId, SessionId, WorkspaceId};
 use crate::screen::ScreenState;
 use crate::time::Timestamp;
 
-/// Facts the Observer keeps for one session.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Snapshot {
     engine: Option<String>,
-    /// The newest execution started.
     execution: Option<ExecutionId>,
-    /// Its workspace.
     workspace: Option<WorkspaceId>,
-    /// The session's transcript, as its engine reported it.
     transcript: Option<String>,
-    /// Where the newest execution is in its life.
     pub(super) phase: ExecutionPhase,
     open_tools: HashSet<String>,
-    /// The background jobs the current execution started and that have not
-    /// ended, by id, with their kind and when they started. A turn's end
-    /// leaves them open; the execution's end or the next start closes them.
     open_jobs: BTreeMap<String, (BackgroundJobKind, Timestamp)>,
     last_tool: Option<String>,
     permission_pending: bool,
     screen: Option<ScreenState>,
     screen_at: Option<Timestamp>,
     turn: Option<TurnFact>,
-    /// The latest failure (a tool's or a turn's) that nothing clean has
-    /// superseded since: a tool that completed, a turn that stopped, a
-    /// message, a typed input or a new execution clears it. An early failed
-    /// command must not follow a session through hundreds of clean tools
-    /// to a clean end, where the judge read it as the turn's (live
-    /// dogfooding, mission #7: false WAITING alerts on finished tasks).
     last_error: Option<String>,
     pub(super) evidence_seq: SessionSeq,
     last_fact_at: Option<Timestamp>,
-    /// When the engine last moved: its latest transcript fact, or the
-    /// execution's start. Screen readings and commands do not move it.
     progress_at: Option<Timestamp>,
-    /// The engine's latest move, as a position: what the model judge's
-    /// fingerprint counts as new evidence beyond the facts shown.
     pub(super) progress_seq: SessionSeq,
 }
 
 impl Snapshot {
-    /// When the facts were last added to, and the engine last moved.
     fn note_times(&mut self, record: &EventRecord) {
         self.evidence_seq = record.session_seq;
         self.last_fact_at = Some(record.recorded_at);
@@ -61,9 +42,6 @@ impl Snapshot {
         }
     }
 
-    /// A record of the session that adds nothing to its facts (an
-    /// observation claimed by another source): judgements made after it
-    /// still cover it.
     pub(super) fn note_seq(&mut self, record: &EventRecord) {
         self.evidence_seq = self.evidence_seq.max(record.session_seq);
     }
@@ -73,14 +51,11 @@ impl Snapshot {
         self.open_tools.insert(tool_use_id.to_string());
     }
 
-    /// A tool call ended: one that failed is the latest error, one that
-    /// completed supersedes any error before it.
     fn tool_ended(&mut self, tool_use_id: &str, error: Option<&String>) {
         self.open_tools.remove(tool_use_id);
         self.last_error = error.cloned();
     }
 
-    /// Apply one event.
     pub(super) fn apply(&mut self, record: &EventRecord) {
         if matches!(
             record.event.kind,
@@ -93,7 +68,6 @@ impl Snapshot {
         self.apply_event(record);
     }
 
-    /// Clear older screen/permission state when a newer engine hook event lands.
     fn clear_stale_screen(&mut self, record: &EventRecord) {
         if matches!(
             record.event.kind,
@@ -109,14 +83,11 @@ impl Snapshot {
         }
     }
 
-    /// Fold one non-telemetry event after recording evidence timestamps.
     fn apply_event(&mut self, record: &EventRecord) {
         match &record.event.kind {
             EventKind::ExecutionStarted {
                 engine, workspace, ..
             } => self.started(engine, workspace, record.event.execution_id.as_ref()),
-            // A late end report of an older execution says nothing about
-            // the current one.
             EventKind::ExecutionEnded { .. }
                 if record.event.execution_id.is_some()
                     && self.execution.is_some()
@@ -130,20 +101,15 @@ impl Snapshot {
                 };
                 self.open_tools.clear();
                 self.open_jobs.clear();
-                // The pane is gone with the execution; nothing on it is a
-                // current fact any more.
                 self.screen = None;
                 self.permission_pending = false;
             }
-            // Only a live execution's end can stall: the Bridge writes the
-            // stall while it still holds the execution, before its end.
             EventKind::ExecutionEndStalled { cause, .. }
                 if self.phase.is_live()
                     && (record.event.execution_id.is_none()
                         || record.event.execution_id == self.execution) =>
             {
                 self.phase = ExecutionPhase::EndStalled(*cause);
-                // The Bridge killed the terminal: nothing on it is current.
                 self.screen = None;
                 self.permission_pending = false;
             }
@@ -170,12 +136,6 @@ impl Snapshot {
                 self.turn = Some(TurnFact::Stopped);
                 self.last_error = None;
                 self.open_tools.clear();
-                // AgyDriver emits `TurnStopped` only once all transcript-tracked
-                // background jobs and subagents have closed (`!cursor.work_open()`).
-                // Clearing any residual `open_jobs` here prevents stale agy jobs
-                // (e.g. from a dropped step) from trapping the session in
-                // `WAITING_FOR_BACKGROUND_JOB`, while leaving Claude Code's
-                // post-TurnStopped background jobs untouched.
                 if self.engine.as_deref() == Some("agy") {
                     self.open_jobs.clear();
                 }
@@ -200,14 +160,6 @@ impl Snapshot {
                 self.turn = None;
                 self.last_error = None;
             }
-            // The Bridge reads the pane as ready right before it types
-            // input, and records the typing (`typed`, once per command). A
-            // typing that comes after the latest ready reading delivered
-            // that input: the ready screen is consumed and a new turn
-            // begins, even though the engine's own hook for it may land a
-            // moment later. Not the command's `command.finished`: a retried
-            // command whose text was typed before the turn ended finishes
-            // after the turn's end and a ready screen, and starts nothing.
             EventKind::CommandStepped {
                 step: CommandStep::Typed,
                 ..
@@ -220,10 +172,6 @@ impl Snapshot {
         }
     }
 
-    /// A background job started or ended. A start recorded for an earlier
-    /// execution opens nothing: its jobs died with it. An Agent resumed
-    /// under its id starts again after its end: open again, as of the new
-    /// start.
     fn job(&mut self, record: &EventRecord) {
         let same_execution =
             record.event.execution_id.is_none() || record.event.execution_id == self.execution;
@@ -239,7 +187,6 @@ impl Snapshot {
         }
     }
 
-    /// A new execution: what the previous one showed is gone.
     fn started(&mut self, engine: &str, workspace: &WorkspaceId, execution: Option<&ExecutionId>) {
         self.engine = Some(engine.to_string());
         self.workspace = Some(workspace.clone());
@@ -253,8 +200,6 @@ impl Snapshot {
         self.last_error = None;
     }
 
-    /// The running execution's workspace and the session's transcript:
-    /// where the model's latest reply is read.
     pub(super) fn transcript(&self) -> Option<(&WorkspaceId, &str)> {
         if !self.phase.is_live() {
             return None;
@@ -262,8 +207,6 @@ impl Snapshot {
         Some((self.workspace.as_ref()?, self.transcript.as_deref()?))
     }
 
-    /// The judge input these facts make at `now`, before any context is
-    /// attached.
     pub(super) fn input(
         &self,
         agent_id: &AgentId,
@@ -307,46 +250,65 @@ impl Snapshot {
 mod tests {
     use super::Snapshot;
     use crate::event::{
-        CommandStep, EventKind, EventRecord, GlobalPosition, ModelProfile, NewEvent, SessionSeq,
-        Source,
+        BackgroundJobKind, CommandStep, EndCause, EventKind, EventRecord, GlobalPosition, JobEnd,
+        ModelProfile, NewEvent, SessionSeq, Source,
     };
     use crate::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
     use crate::screen::ScreenState;
     use crate::time::Timestamp;
 
-    /// Folds `kinds` into a fresh snapshot, in order, and returns the
-    /// `last_error` its judge input carries.
-    fn last_error(kinds: Vec<(Source, EventKind)>) -> Option<String> {
-        let mut snapshot = Snapshot::default();
-        for (n, (source, kind)) in (1_u64..).zip(kinds) {
-            snapshot.apply(&EventRecord {
-                position: GlobalPosition(n),
-                session_seq: SessionSeq(n),
-                recorded_at: Timestamp(i64::try_from(n).expect("small") * 1_000),
-                event: NewEvent {
-                    agent_id: AgentId::new("agent_w").expect("valid agent"),
-                    session_id: SessionId::new("session_w").expect("valid session"),
-                    execution_id: Some(ExecutionId::new("exec_1").expect("valid execution")),
-                    source,
-                    source_event_id: None,
-                    kind,
-                },
-            });
-        }
-        snapshot
-            .input(
-                &AgentId::new("agent_w").expect("valid agent"),
-                &SessionId::new("session_w").expect("valid session"),
-                Timestamp(1_000_000),
-            )
-            .last_error
+    fn ids() -> (AgentId, SessionId) {
+        (
+            AgentId::new("agent_w").expect("valid agent"),
+            SessionId::new("session_w").expect("valid session"),
+        )
     }
 
-    fn started() -> (Source, EventKind) {
+    fn exec(id: &str) -> Option<ExecutionId> {
+        ExecutionId::new(id).ok()
+    }
+
+    fn apply_rec(
+        snap: &mut Snapshot,
+        n: u64,
+        execution_id: Option<ExecutionId>,
+        source: Source,
+        kind: EventKind,
+    ) {
+        let (agent_id, session_id) = ids();
+        snap.apply(&EventRecord {
+            position: GlobalPosition(n),
+            session_seq: SessionSeq(n),
+            recorded_at: Timestamp(i64::try_from(n).expect("small") * 1_000),
+            event: NewEvent {
+                agent_id,
+                session_id,
+                execution_id,
+                source,
+                source_event_id: None,
+                kind,
+            },
+        });
+    }
+
+    fn snap_input(snap: &Snapshot, at_ms: i64) -> super::JudgeInput {
+        let (agent, session) = ids();
+        snap.input(&agent, &session, Timestamp(at_ms))
+    }
+
+    fn last_error(kinds: Vec<(Source, EventKind)>) -> Option<String> {
+        let mut snap = Snapshot::default();
+        for (n, (source, kind)) in (1_u64..).zip(kinds) {
+            apply_rec(&mut snap, n, exec("exec_1"), source, kind);
+        }
+        snap_input(&snap, 1_000_000).last_error
+    }
+
+    fn started_engine(engine: &str) -> (Source, EventKind) {
         (
             Source::Bridge,
             EventKind::ExecutionStarted {
-                engine: "claude".to_string(),
+                engine: engine.to_string(),
                 workspace: WorkspaceId::new("w:/workspaces/w").expect("valid workspace"),
                 command_id: CommandId(1),
                 fork: None,
@@ -357,12 +319,16 @@ mod tests {
         )
     }
 
+    fn started() -> (Source, EventKind) {
+        started_engine("claude")
+    }
+
     fn tool(id: &str) -> (Source, EventKind) {
         (
             Source::Claude,
             EventKind::ToolStarted {
-                tool_name: "Bash".to_string(),
-                tool_use_id: id.to_string(),
+                tool_name: "Bash".into(),
+                tool_use_id: id.into(),
                 summary: None,
                 summary_whole: false,
             },
@@ -373,8 +339,8 @@ mod tests {
         (
             Source::Claude,
             EventKind::ToolFailed {
-                tool_use_id: id.to_string(),
-                error: "exit status 101".to_string(),
+                tool_use_id: id.into(),
+                error: "exit status 101".into(),
             },
         )
     }
@@ -383,7 +349,7 @@ mod tests {
         (
             Source::Claude,
             EventKind::ToolCompleted {
-                tool_use_id: id.to_string(),
+                tool_use_id: id.into(),
                 duration_ms: None,
                 output_preview: None,
             },
@@ -404,14 +370,13 @@ mod tests {
         (
             Source::Claude,
             EventKind::TurnFailed {
-                error: "API Error: 529 overloaded".to_string(),
+                error: "API Error: 529 overloaded".into(),
                 status: Some(529),
-                error_kind: Some("overloaded".to_string()),
+                error_kind: Some("overloaded".into()),
             },
         )
     }
 
-    /// A failure nothing clean has followed is the session's latest error.
     #[test]
     fn a_failure_nothing_clean_followed_stays_the_latest_error() {
         assert_eq!(
@@ -428,24 +393,19 @@ mod tests {
             .as_deref(),
             Some("API Error: 529 overloaded")
         );
-        // A clean tool before the failure does not hide it.
         assert_eq!(
             last_error(vec![
                 started(),
                 tool("t1"),
                 tool_completed("t1"),
                 tool("t2"),
-                tool_failed("t2"),
+                tool_failed("t2")
             ])
             .as_deref(),
             Some("exit status 101")
         );
     }
 
-    /// Mission #7: an early failed test script followed by hundreds of
-    /// clean tools and a clean end of turn kept its error to the end, and
-    /// the judge read the finished task as waiting. A tool that completes
-    /// after the failure supersedes it.
     #[test]
     fn a_tool_completed_after_a_failed_one_clears_the_error() {
         let mut kinds = vec![started(), tool("t1"), tool_failed("t1")];
@@ -457,7 +417,6 @@ mod tests {
         assert_eq!(last_error(kinds), None);
     }
 
-    /// A turn that stopped cleanly after a failed tool ended clean.
     #[test]
     fn a_turn_stopped_after_a_failed_tool_clears_the_error() {
         assert_eq!(
@@ -471,15 +430,11 @@ mod tests {
         );
     }
 
-    /// A new execution starts with no error: the previous one's failed
-    /// turn is not its.
     #[test]
     fn a_new_execution_clears_a_failed_turns_error() {
         assert_eq!(last_error(vec![started(), turn_failed(), started()]), None);
     }
 
-    /// A message, or input typed at a ready prompt, starts a new turn: the
-    /// failure of the turn before is not its.
     #[test]
     fn a_message_or_typed_input_clears_a_failed_turns_error() {
         assert_eq!(
@@ -494,7 +449,7 @@ mod tests {
             Source::Bridge,
             EventKind::ScreenObserved {
                 state: ScreenState::Ready,
-                evidence: "prompt".to_string(),
+                evidence: "prompt".into(),
             },
         );
         let typed = (
@@ -509,82 +464,48 @@ mod tests {
             last_error(vec![started(), turn_failed(), ready, typed.clone()]),
             None
         );
-        // Typed into a pane not read as ready: no new turn, the error stays.
         assert_eq!(
             last_error(vec![started(), turn_failed(), typed]).as_deref(),
             Some("API Error: 529 overloaded")
         );
     }
 
-    fn apply_ev(snapshot: &mut Snapshot, n: u64, source: Source, kind: EventKind) {
-        snapshot.apply(&EventRecord {
-            position: GlobalPosition(n),
-            session_seq: SessionSeq(n),
-            recorded_at: Timestamp(i64::try_from(n).expect("small") * 1_000),
-            event: NewEvent {
-                agent_id: AgentId::new("agent_w").expect("valid"),
-                session_id: SessionId::new("session_w").expect("valid"),
-                execution_id: Some(ExecutionId::new("exec_1").expect("valid")),
-                source,
-                source_event_id: None,
-                kind,
-            },
-        });
-    }
-
     #[test]
     fn agy_turn_stopped_clears_residual_open_jobs_while_claude_keeps_them() {
-        use crate::event::{BackgroundJobKind, JobEnd};
-
         let run = |engine: &str| {
-            let mut snapshot = Snapshot::default();
-            apply_ev(
-                &mut snapshot,
+            let mut snap = Snapshot::default();
+            let ex = exec("exec_1");
+            apply_rec(
+                &mut snap,
                 1,
+                ex.clone(),
                 Source::Bridge,
-                EventKind::ExecutionStarted {
-                    engine: engine.to_string(),
-                    workspace: WorkspaceId::new("w:/workspaces/w").expect("valid"),
-                    command_id: CommandId(1),
-                    fork: None,
-                    model: ModelProfile::Default,
-                    transcript_from: None,
-                    launch: None,
-                },
+                started_engine(engine).1,
             );
-            apply_ev(
-                &mut snapshot,
+            apply_rec(
+                &mut snap,
                 2,
+                ex.clone(),
                 Source::Claude,
                 EventKind::JobStarted {
-                    job_id: "job_1".to_string(),
+                    job_id: "job_1".into(),
                     kind: BackgroundJobKind::Bash,
                 },
             );
-            apply_ev(&mut snapshot, 3, Source::Claude, turn_stopped().1);
-            let input = snapshot.input(
-                &AgentId::new("agent_w").expect("valid"),
-                &SessionId::new("session_w").expect("valid"),
-                Timestamp(10_000),
-            );
-            // Normal JobEnded closes the remaining job for Claude Code.
-            apply_ev(
-                &mut snapshot,
+            apply_rec(&mut snap, 3, ex.clone(), Source::Claude, turn_stopped().1);
+            let before = snap_input(&snap, 10_000).open_jobs;
+            apply_rec(
+                &mut snap,
                 4,
+                ex,
                 Source::Claude,
                 EventKind::JobEnded {
-                    job_id: "job_1".to_string(),
+                    job_id: "job_1".into(),
                     how: JobEnd::Completed,
                 },
             );
-            let after_end = snapshot.input(
-                &AgentId::new("agent_w").expect("valid"),
-                &SessionId::new("session_w").expect("valid"),
-                Timestamp(12_000),
-            );
-            (input.open_jobs, after_end.open_jobs)
+            (before, snap_input(&snap, 12_000).open_jobs)
         };
-
         assert_eq!(
             run("agy"),
             (0, 0),
@@ -599,61 +520,48 @@ mod tests {
 
     #[test]
     fn late_job_started_after_execution_ended_does_not_reopen_jobs() {
-        use crate::event::{BackgroundJobKind, EndCause};
-
-        let mut snapshot = Snapshot::default();
-        apply_ev(&mut snapshot, 1, Source::Bridge, started().1);
-        apply_ev(
-            &mut snapshot,
+        let mut snap = Snapshot::default();
+        let ex = exec("exec_1");
+        apply_rec(&mut snap, 1, ex.clone(), Source::Bridge, started().1);
+        apply_rec(
+            &mut snap,
             2,
+            ex.clone(),
             Source::Bridge,
-            EventKind::ExecutionEnded {
-                cause: EndCause::Stopped,
-                exit_code: Some(0),
-                signal: None,
-                evidence: None,
-            },
+            end(None, EndCause::Stopped, Some(0)).1,
         );
-        apply_ev(
-            &mut snapshot,
+        apply_rec(
+            &mut snap,
             3,
+            ex,
             Source::Claude,
             EventKind::JobStarted {
-                job_id: "late_job".to_string(),
+                job_id: "late_job".into(),
                 kind: BackgroundJobKind::Bash,
             },
         );
-        let input = snapshot.input(
-            &AgentId::new("agent_w").expect("valid"),
-            &SessionId::new("session_w").expect("valid"),
-            Timestamp(10_000),
-        );
-        assert_eq!(input.open_jobs, 0);
+        assert_eq!(snap_input(&snap, 10_000).open_jobs, 0);
     }
 
     type Step = (Option<ExecutionId>, EventKind);
-
-    fn exec(id: &str) -> Option<ExecutionId> {
-        ExecutionId::new(id).ok()
-    }
 
     fn start(id: &str) -> Step {
         (exec(id), started().1)
     }
 
-    fn stall(id: Option<ExecutionId>, cause: crate::event::EndCause) -> Step {
+    fn stall(id: Option<ExecutionId>, cause: EndCause) -> Step {
         (
             id,
             EventKind::ExecutionEndStalled {
                 cause,
                 exit_code: None,
                 failures: 3,
-                error: "checkpoint failed".to_string(),
+                error: "checkpoint failed".into(),
             },
         )
     }
 
-    fn end(id: Option<ExecutionId>, cause: crate::event::EndCause, exit_code: Option<i32>) -> Step {
+    fn end(id: Option<ExecutionId>, cause: EndCause, exit_code: Option<i32>) -> Step {
         (
             id,
             EventKind::ExecutionEnded {
@@ -665,45 +573,25 @@ mod tests {
         )
     }
 
-    /// The phase a fresh snapshot is in after `steps`, all from the Bridge.
     fn phase_after(steps: Vec<Step>) -> super::ExecutionPhase {
-        let mut snapshot = Snapshot::default();
-        for (n, (execution_id, kind)) in (1_u64..).zip(steps) {
-            snapshot.apply(&EventRecord {
-                position: GlobalPosition(n),
-                session_seq: SessionSeq(n),
-                recorded_at: Timestamp(i64::try_from(n).expect("small") * 1_000),
-                event: NewEvent {
-                    agent_id: AgentId::new("agent_w").expect("valid agent"),
-                    session_id: SessionId::new("session_w").expect("valid session"),
-                    execution_id,
-                    source: Source::Bridge,
-                    source_event_id: None,
-                    kind,
-                },
-            });
+        let mut snap = Snapshot::default();
+        for (n, (ex, kind)) in (1_u64..).zip(steps) {
+            apply_rec(&mut snap, n, ex, Source::Bridge, kind);
         }
-        snapshot.phase
+        snap.phase
     }
 
-    /// Every phase, under every event that moves one, ends where the log
-    /// says it must: a start runs, an end of the current (or an unnamed)
-    /// execution ends, a stall stalls only a live execution, and a report
-    /// of another execution changes nothing.
     #[test]
     fn every_phase_moves_only_as_the_log_allows() {
         use super::ExecutionPhase::{self, EndStalled, Ended, NeverRan, Running};
-        use crate::event::EndCause;
 
         for id in ["exec_1", "exec_2", "exec_9"] {
             assert!(exec(id).is_some(), "{id} is a valid execution id");
         }
-
         let ended_before = Ended {
             cause: EndCause::Exited,
             exit_code: Some(3),
         };
-        // How each phase is reached, all on `exec_1`.
         let reach = |phase: ExecutionPhase| match phase {
             NeverRan => vec![],
             Running => vec![start("exec_1")],
@@ -723,7 +611,6 @@ mod tests {
             cause: EndCause::Stopped,
             exit_code: Some(0),
         };
-        // (event, phase after it from NeverRan, Running, EndStalled, Ended)
         let table = [
             ("start of a new execution", start("exec_2"), [Running; 4]),
             (
@@ -766,39 +653,34 @@ mod tests {
         }
     }
 
-    /// The jobs and transcript of an execution whose end stalled still
-    /// count: it holds its terminal's workspace until the end gets through.
     #[test]
     fn a_stalled_execution_is_still_live() {
-        use crate::event::{BackgroundJobKind, EndCause};
-
-        let mut snapshot = Snapshot::default();
-        apply_ev(&mut snapshot, 1, Source::Bridge, started().1);
-        apply_ev(
-            &mut snapshot,
+        let mut snap = Snapshot::default();
+        let ex = exec("exec_1");
+        apply_rec(&mut snap, 1, ex.clone(), Source::Bridge, started().1);
+        apply_rec(
+            &mut snap,
             2,
+            ex.clone(),
             Source::Bridge,
             EventKind::ExecutionEndStalled {
                 cause: EndCause::Stopped,
                 exit_code: Some(0),
                 failures: 3,
-                error: "checkpoint failed".to_string(),
+                error: "checkpoint failed".into(),
             },
         );
-        apply_ev(
-            &mut snapshot,
+        apply_rec(
+            &mut snap,
             3,
+            ex,
             Source::Claude,
             EventKind::JobStarted {
-                job_id: "job_1".to_string(),
+                job_id: "job_1".into(),
                 kind: BackgroundJobKind::Bash,
             },
         );
-        let input = snapshot.input(
-            &AgentId::new("agent_w").expect("valid"),
-            &SessionId::new("session_w").expect("valid"),
-            Timestamp(10_000),
-        );
+        let input = snap_input(&snap, 10_000);
         assert_eq!(
             input.phase,
             super::ExecutionPhase::EndStalled(EndCause::Stopped)
@@ -808,47 +690,47 @@ mod tests {
 
     #[test]
     fn agent_queue_and_observed_events_leave_snapshot_and_quiet_ms_unchanged() {
-        let mut snapshot = Snapshot::default();
-        apply_ev(&mut snapshot, 1, Source::Bridge, started().1);
-        apply_ev(&mut snapshot, 2, Source::Claude, tool("t1").1);
-        let agent = AgentId::new("agent_w").expect("valid");
-        let session = SessionId::new("session_w").expect("valid");
-        let before = snapshot.input(&agent, &session, Timestamp(10_000));
-
-        apply_ev(
-            &mut snapshot,
+        let mut snap = Snapshot::default();
+        let ex = exec("exec_1");
+        apply_rec(&mut snap, 1, ex.clone(), Source::Bridge, started().1);
+        apply_rec(&mut snap, 2, ex.clone(), Source::Claude, tool("t1").1);
+        let before = snap_input(&snap, 10_000);
+        apply_rec(
+            &mut snap,
             3,
+            ex.clone(),
             Source::Gateway,
             EventKind::AgentQueueUpdated {
-                terminal_address: "t1".to_string(),
-                managed_session_id: Some("session_w".to_string()),
+                terminal_address: "t1".into(),
+                managed_session_id: Some("session_w".into()),
                 queue_id: 11,
-                action: "reordered".to_string(),
-                mode: "queue".to_string(),
-                status: "queued".to_string(),
-                principal: "human".to_string(),
-                summary: Some("reorder".to_string()),
+                action: "reordered".into(),
+                mode: "queue".into(),
+                status: "queued".into(),
+                principal: "human".into(),
+                summary: Some("reorder".into()),
                 error: None,
             },
         );
-        apply_ev(
-            &mut snapshot,
+        apply_rec(
+            &mut snap,
             4,
+            ex,
             Source::Observer,
             EventKind::AgentObserved {
-                terminal_address: "t1".to_string(),
-                managed_session_id: Some("session_w".to_string()),
-                engine: Some("claude".to_string()),
+                terminal_address: "t1".into(),
+                managed_session_id: Some("session_w".into()),
+                engine: Some("claude".into()),
                 native_session_id: None,
-                fidelity: "screen_only".to_string(),
-                origins: vec!["herdr_pty".to_string()],
-                event_kind: "screen_changed".to_string(),
-                summary: Some("redraw".to_string()),
+                fidelity: "screen_only".into(),
+                origins: vec!["herdr_pty".into()],
+                event_kind: "screen_changed".into(),
+                summary: Some("redraw".into()),
                 observed_at_ms: Some(4_000),
                 metadata: serde_json::json!({}),
             },
         );
-        let after = snapshot.input(&agent, &session, Timestamp(10_000));
+        let after = snap_input(&snap, 10_000);
         assert_eq!(after, before);
         assert_eq!(after.evidence_seq, SessionSeq(2));
         assert_eq!(after.quiet_ms, Some(8_000));

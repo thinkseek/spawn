@@ -1,5 +1,4 @@
 //! Pure RSI episode replay ([`replay_task_episodes`]): records folded in
-//! order into task episodes.
 
 use crate::mission::TaskState;
 
@@ -18,8 +17,6 @@ use super::vocab::{AcceptMode, MissionCloseState};
 use super::wire::GradeWire;
 
 /// Replay an ordered slice of `(event_seq, recorded_at_ms, ControlRecord)`
-/// entries into deterministic [`TaskEpisode`] projections matching SQL
-/// `spawn_control_apply` & `spawn_task_spans`.
 pub fn replay_task_episodes(records: &[(i64, i64, ControlRecord)]) -> Vec<TaskEpisode> {
     let mut state = ReplayState::default();
     state.apply_all(records);
@@ -28,7 +25,6 @@ pub fn replay_task_episodes(records: &[(i64, i64, ControlRecord)]) -> Vec<TaskEp
 
 impl ReplayState {
     /// Fold `records`, `(event_seq, recorded_at_ms, record)` in stream
-    /// order, one by one ([`Self::apply`]).
     pub fn apply_all(&mut self, records: &[(i64, i64, ControlRecord)]) {
         for (seq, at_ms, record) in records {
             self.apply(*seq, *at_ms, record);
@@ -36,7 +32,6 @@ impl ReplayState {
     }
 
     /// The episodes folded so far, ordered by assignment (`assigned_seq`,
-    /// then task id).
     pub fn into_episodes(self) -> Vec<TaskEpisode> {
         let mut out: Vec<TaskEpisode> = self.episodes.into_values().collect();
         out.sort_by_key(|ep| (ep.assigned_seq, ep.task_id));
@@ -44,7 +39,6 @@ impl ReplayState {
     }
 
     /// Fold one record, the one at `seq` recorded at `at_ms`, as SQL
-    /// `spawn_control_apply` folds it into the task tables.
     pub fn apply(&mut self, seq: i64, at_ms: i64, record: &ControlRecord) {
         self.through_seq = self.through_seq.max(seq);
         match record {
@@ -89,22 +83,12 @@ impl ReplayState {
             ControlRecord::TaskHeld(r) => self.record_stage(r.id, seq, at_ms, record.kind()),
             ControlRecord::TaskReleased(r) => self.record_stage(r.id, seq, at_ms, record.kind()),
             ControlRecord::LegacyImported(r) => self.on_legacy_imported(seq, at_ms, r),
-            // A contract or a drift is a stage of its task, as SQL's
-            // `spawn_task_stages` lists every task record, and moves nothing
-            // else, its `updated_at_ms` included: both fold into the
-            // `coord_*` tables, never into `mission_tasks`. A decision names
-            // no task.
             ControlRecord::TaskContracted(r) => self.push_stage(r.id, seq, at_ms, record.kind()),
             ControlRecord::TaskDrifted(r) => self.push_stage(r.id, seq, at_ms, record.kind()),
-            // Follow-up ledger records (`follow_up.set/cancelled/told`) fold
-            // into `spawn_follow_ups` in SQL; the pure task-episode replay
-            // keeps no follow-up state, so they intentionally take the
-            // wildcard no-op below, like the other non-episode records.
             _ => {}
         }
     }
 
-    /// A stage of task `task_id` that moves it: its `updated_at_ms` too.
     fn record_stage(&mut self, task_id: i64, seq: i64, at_ms: i64, kind: ControlRecordKind) {
         if let Some(ep) = self.episodes.get_mut(&task_id) {
             ep.updated_at_ms = at_ms;
@@ -112,7 +96,6 @@ impl ReplayState {
         self.push_stage(task_id, seq, at_ms, kind);
     }
 
-    /// A stage of task `task_id`, and nothing else.
     fn push_stage(&mut self, task_id: i64, seq: i64, at_ms: i64, kind: ControlRecordKind) {
         if let Some(ep) = self.episodes.get_mut(&task_id) {
             ep.stages.push(EpisodeStage {
@@ -123,20 +106,23 @@ impl ReplayState {
         }
     }
 
-    fn on_mission_closed(&mut self, seq: i64, at_ms: i64, r: &MissionClosedRecord) {
-        let meta = self.missions.entry(r.id).or_default();
-        meta.state = match r.state {
-            MissionCloseState::Done => MissionTrackState::Done,
-            MissionCloseState::Dropped => MissionTrackState::Dropped,
-        };
-        let meta_copy = *meta;
+    fn close_disallowed(
+        &mut self,
+        seq: i64,
+        at_ms: i64,
+        mut matches_ep: impl FnMut(&TaskEpisode) -> bool,
+    ) {
         for ep in self.episodes.values_mut() {
-            if ep.mission_id != r.id {
+            if !matches_ep(ep) || ep.state == TaskState::Cancelled {
                 continue;
             }
+            let meta = self
+                .missions
+                .get(&ep.mission_id)
+                .copied()
+                .unwrap_or_default();
             let resident = self.residents.get(&ep.agent_id).copied();
-            if !task_may_continue(ep.state, meta_copy, resident) && ep.state != TaskState::Cancelled
-            {
+            if !task_may_continue(ep.state, meta, resident) {
                 close_episode(
                     ep,
                     seq,
@@ -150,33 +136,20 @@ impl ReplayState {
         }
     }
 
+    fn on_mission_closed(&mut self, seq: i64, at_ms: i64, r: &MissionClosedRecord) {
+        let meta = self.missions.entry(r.id).or_default();
+        meta.state = match r.state {
+            MissionCloseState::Done => MissionTrackState::Done,
+            MissionCloseState::Dropped => MissionTrackState::Dropped,
+        };
+        self.close_disallowed(seq, at_ms, |ep| ep.mission_id == r.id);
+    }
+
     fn on_resident_retired(&mut self, seq: i64, at_ms: i64, name: &str) {
         let agent_id = format!("agent_resident_{name}");
         self.residents
             .insert(agent_id.clone(), ResidentTrackState::Retired);
-        for ep in self.episodes.values_mut() {
-            if ep.agent_id != agent_id {
-                continue;
-            }
-            let meta = self
-                .missions
-                .get(&ep.mission_id)
-                .copied()
-                .unwrap_or_default();
-            if !task_may_continue(ep.state, meta, Some(ResidentTrackState::Retired))
-                && ep.state != TaskState::Cancelled
-            {
-                close_episode(
-                    ep,
-                    seq,
-                    at_ms,
-                    EpisodeClosure::Cancelled {
-                        by: None,
-                        reason: None,
-                    },
-                );
-            }
-        }
+        self.close_disallowed(seq, at_ms, |ep| ep.agent_id == agent_id);
     }
 
     fn on_task_assigned(&mut self, seq: i64, at_ms: i64, r: &TaskAssignedRecord) {

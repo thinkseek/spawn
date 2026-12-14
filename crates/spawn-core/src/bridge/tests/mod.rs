@@ -1,8 +1,6 @@
 #![cfg(test)]
 
 //! The Bridge's retained guard cluster: shared in-memory fixtures
-//! (`fakes`/`hosts`/`rig`) and the protected trust-guard contract
-//! (`trust_guard`).
 
 use super::config::BridgeConfig;
 use super::input_rules::RESOLVE_PRINCIPAL;

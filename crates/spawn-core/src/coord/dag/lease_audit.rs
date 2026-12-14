@@ -1,9 +1,4 @@
 //! Lease coverage of one DAG plan.
-//!
-//! Compiles every node's leases and counts exclusive against shared holders,
-//! then records each pair of nodes whose leases collide. Nothing here reads a
-//! filesystem, a clock, or the environment: a bad path is
-//! [`DagError::InvalidInput`] from the spec's own conversion.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,10 +21,6 @@ pub struct LeaseAuditReport {
 }
 
 /// Count the plan's leases and list every pair of nodes that collide.
-///
-/// A path that is not a repository path refuses the audit with
-/// [`DagError::InvalidInput`] before any pair is recorded. Pairs are ordered
-/// so the lexicographically earlier node id is `left`, then sorted and deduped.
 pub fn audit_leases(plan: &DagPlan) -> Result<LeaseAuditReport, DagError> {
     let compiled = compile_plan(plan)?;
     Ok(LeaseAuditReport {
@@ -40,17 +31,14 @@ pub fn audit_leases(plan: &DagPlan) -> Result<LeaseAuditReport, DagError> {
     })
 }
 
-/// Every node's compiled leases, in plan order. One bad path refuses the plan.
 fn compile_plan(plan: &DagPlan) -> Result<Vec<Vec<FileLockLease>>, DagError> {
     plan.nodes.iter().map(compile_node_leases).collect()
 }
 
-/// Leases across every compiled node.
 fn count_leases(compiled: &[Vec<FileLockLease>]) -> usize {
     compiled.iter().map(Vec::len).sum()
 }
 
-/// Leases held in `mode` across every compiled node.
 fn count_mode(compiled: &[Vec<FileLockLease>], mode: LeaseMode) -> usize {
     compiled
         .iter()
@@ -59,7 +47,6 @@ fn count_mode(compiled: &[Vec<FileLockLease>], mode: LeaseMode) -> usize {
         .count()
 }
 
-/// Every colliding pair, ordered, sorted, and deduped.
 fn conflicting_pairs(plan: &DagPlan) -> Result<Vec<(String, String)>, DagError> {
     let mut pairs = Vec::new();
     for (index, left) in plan.nodes.iter().enumerate() {
@@ -74,7 +61,6 @@ fn conflicting_pairs(plan: &DagPlan) -> Result<Vec<(String, String)>, DagError> 
     Ok(pairs)
 }
 
-/// `(left, right)` with `left <= right`, so a pair does not depend on plan order.
 fn ordered_pair(left: &str, right: &str) -> (String, String) {
     if left <= right {
         (left.to_owned(), right.to_owned())

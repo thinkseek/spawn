@@ -1,5 +1,4 @@
 //! Mounting a start's workspace: the worker, a recorded mount reused and
-//! cancelled mounts reaped.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -13,8 +12,6 @@ use crate::id::{BranchName, CommandId};
 use crate::port::{MOUNT_CANCELLED, StoreError, WorkspaceError};
 
 impl Bridge {
-    /// Reuse this command's recorded mount, or advance its one mount worker.
-    /// No event, queue operation or session mutation happens on the worker.
     pub(super) fn mount_for_start(
         &mut self,
         claimed: &Claimed,
@@ -67,9 +64,6 @@ impl Bridge {
             }
         };
         let generation = self.recorded_steps(claimed).mounts.saturating_add(1);
-        // Recorded, so a restart that finds no execution using it can retain
-        // it for this unfinished command or release a genuinely orphaned one
-        // ([`Self::release_orphan_mounts`]).
         if let Err(error) = self.append(
             &claimed.agent_id,
             &claimed.session_id,
@@ -168,11 +162,6 @@ impl Bridge {
         );
     }
 
-    /// Join canceled commands' finished mount workers and retry any earlier
-    /// cancelled/dropped mounts whose unmount or release record failed.
-    /// A database that cannot be reached while catching up propagates
-    /// ([`crate::port::is_unreachable`], #360): the pass ends and the loop
-    /// reconnects instead of cleaning mounts against a log it could not read.
     pub(super) fn reap_cancelled_mounts(&mut self) -> Result<(), StoreError> {
         let has_done_cancelled = self
             .mounting

@@ -1,5 +1,4 @@
 //! A session's setup: its engine settings, its branch, its name, its
-//! transcript and its driver.
 
 use super::active::Active;
 use super::config::ModelRelay;
@@ -13,14 +12,6 @@ use crate::id::{BranchName, SessionId, WorkspaceId};
 use crate::port::{Branch, StoreError};
 
 impl Bridge {
-    /// What an engine on `model` launches with: the relay it goes through
-    /// and its configuration directory, which its driver makes its settings
-    /// of ([`AgentDriver::launch`], Claude Code's inline settings), with
-    /// the summary for the record ([`LaunchSummary`]), or why it cannot
-    /// start. The default profile falls back on Claude Code's own
-    /// settings (the gateway, its own small model) when the relay is down,
-    /// and its summary names no relay; the cheap profile has no fallback,
-    /// and fails where its sender sees it.
     pub(super) fn engine_settings(
         &self,
         claimed: &Claimed,
@@ -67,11 +58,6 @@ impl Bridge {
         }
     }
 
-    /// End a start that failed as lost; the failure names `why` first.
-    /// `discard` only when the log shows its prompt was never typed
-    /// (nothing ran in it, so an unmount loses nothing). Otherwise the
-    /// prompt may have reached the engine: a final checkpoint that fails
-    /// keeps the workspace, and the end stays due, as a Stop's does.
     pub(super) fn abandon(
         &mut self,
         claimed: &Claimed,
@@ -112,9 +98,6 @@ impl Bridge {
         Ok(Outcome::Failed(report.warnings.join("; ")))
     }
 
-    /// Whether the log shows this command's typing never began, after
-    /// folding what this tick appended: only then may its start be
-    /// discarded.
     pub(super) fn never_typed(
         &mut self,
         claimed: &Claimed,
@@ -127,9 +110,6 @@ impl Bridge {
         ))
     }
 
-    /// The agent's branch, created at `from` (else at the base) unless it
-    /// exists. Returns where a new branch began; an existing branch ignores
-    /// `from`, with a warning.
     pub(super) fn ensure_branch(
         &self,
         claimed: &Claimed,
@@ -153,9 +133,6 @@ impl Bridge {
         Ok(fork)
     }
 
-    /// A new Claude session gets its id from the Bridge, recorded before the
-    /// engine starts, so the transcript it will write is known. Returns the
-    /// id, or `None` when the engine names its own session or one is resumed.
     pub(super) fn name_session(
         &mut self,
         claimed: &Claimed,
@@ -187,8 +164,6 @@ impl Bridge {
         Ok(Some(id))
     }
 
-    /// Where `driver`'s engine writes the transcript of `native` when it
-    /// runs in `workspace`, from its home ([`BridgeConfig::engine_home`](super::config::BridgeConfig::engine_home)).
     pub(super) fn transcript_of(
         &self,
         driver: &dyn AgentDriver,
@@ -205,9 +180,6 @@ impl Bridge {
         )
     }
 
-    /// The driver of the engine `session` last started
-    /// ([`driver_or_default`]: Claude Code's for a session that never ran
-    /// one, or ran one no driver is registered for).
     pub(super) fn session_driver(&self, session: &SessionId) -> &'static dyn AgentDriver {
         driver_or_default(
             self.sessions
@@ -216,9 +188,6 @@ impl Bridge {
         )
     }
 
-    /// The Claude Code directory the engine of `session` runs with
-    /// (`CLAUDE_CONFIG_DIR` in the environment it gets, issue #79), when it
-    /// is not the user's own `~/.claude`.
     pub(super) fn claude_config_dir(&self, session: &SessionId) -> Option<String> {
         let overrides = self
             .config

@@ -1,46 +1,33 @@
 //! Agent drivers: what the Bridge needs to know about one engine (issue
-//! #91 / #113 D1), behind a narrow 3-hook seam plus static declarative specs.
-//!
-//! An [`AgentDriver`] exposes its static [`DriverSpec`] (metadata and
-//! declarative [`ScreenSpec`] rules for screen reading, startup dialogs,
-//! excerpt masking, startup refusals, dialog resolution, and hard blocks) and
-//! three runtime hooks: [`AgentDriver::launch`], [`AgentDriver::read_line`],
-//! and [`AgentDriver::session_binding`] ([`NativeSessionHook::Assigned`] vs
-//! [`NativeSessionHook::Reported`]). Drivers perform no IO and read no clock.
-//!
-//! The registry is static: [`ClaudeDriver`] (Claude Code, [`DEFAULT`]),
-//! [`AgyDriver`] (the Antigravity CLI, `agy`), [`CodexDriver`] (OpenAI Codex
-//! CLI, `codex`), and [`GeminiDriver`] (Google Gemini CLI, `gemini`, #383).
-//! A command naming any other engine does not parse ([`crate::command`]),
-//! and a logged record naming one falls back to Claude Code
-//! ([`driver_or_default`]). A registered engine runs only where the host
-//! enables it (`SPAWN_ENGINES`, Claude Code alone by default).
+
+use serde_json::Value;
 
 use crate::bridge::{
     ModelRelay, claude_arguments, claude_session_id, claude_settings_in,
     transcript_path as claude_transcript_path,
 };
-use crate::event::ModelProfile;
+use crate::event::{EventKind, ModelProfile};
 use crate::id::{ExecutionId, WorkspaceId};
-use crate::ingest::{Normalized, agy_line, claude_line, claude_usage, claude_version};
+use crate::ingest::{
+    Normalized, agy_line, claude_line, claude_usage, claude_version, tool_summary,
+};
+use crate::message::markers;
+use crate::redact::redact;
 use crate::screen::{
-    AGY_TRUST_KEYS, ScreenReading, TAIL_LINES, TRUST_KEYS, agy_unknown_model,
+    AGY_TRUST_KEYS, ScreenReading, ScreenState, TAIL_LINES, TRUST_KEYS, agy_unknown_model,
     drop_agy_account_lines, is_agy_trust_dialog, is_trust_dialog, read_agy_screen,
     read_claude_screen, strip_ansi,
 };
 
 /// The engine a record or a command that names none runs, and the one an
-/// unknown name falls back on: [`crate::event::ENGINE`].
 pub const DEFAULT: &str = crate::event::ENGINE;
 
 /// How an engine's native session gets its id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionBinding {
     /// The Bridge names it before the engine starts
-    /// ([`NativeSessionHook::Assigned`]), so its transcript is known first.
     Assigned,
     /// The engine names it, and its output or host reports which
-    /// ([`NativeSessionHook::Reported`]).
     Reported,
 }
 
@@ -57,14 +44,8 @@ pub enum TurnSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Guard {
     /// Deny rules the engine enforces, handed over at launch (Claude Code's
-    /// inline `--settings`).
     Settings,
     /// Nothing of the engine's own: the sandbox alone, which is a
-    /// filesystem view (decision C2, N6): the Bridge starts such an engine
-    /// only inside the host's view ([`crate::port::EngineView`], `bwrap`),
-    /// and refuses it (`engine_unavailable`) on a host that requires one
-    /// (`SPAWN_ENGINE_VIEW=required`, the default) and has none
-    /// ([`crate::bridge::EngineViewPolicy`]).
     Sandbox,
 }
 
@@ -85,23 +66,16 @@ pub struct EngineHome {
     /// The engine's executable.
     pub program: String,
     /// The directory its session transcripts go to, as the terminal host
-    /// sees it (Claude Code's `projects` directory, agy's home).
     pub sessions: String,
     /// The model it runs, by the engine's own label, when the engine is
-    /// told one at launch (agy, `SPAWN_AGY_MODEL`); Claude Code takes its
-    /// models from its settings.
     pub model: Option<String>,
     /// Optional off-home data root (`SPAWN_AGY_DATA_DIR`) where per-worker
-    /// isolated engine state and/or shared `brain/` storage live.
     pub data_dir: Option<String>,
     /// Whether each worker gets an isolated `brain/` directory under
-    /// [`Self::data_dir`] (`SPAWN_AGY_ISOLATE_BRAIN=1|true|yes|on` when
-    /// `data_dir` is set; default `false`).
     pub isolate_brain: bool,
 }
 
 /// Sanitize a worker id or workspace basename into a safe single path
-/// component keeping only `[A-Za-z0-9._-]`.
 #[must_use]
 pub fn sanitize_worker_key(raw: &str) -> String {
     let sanitized: String = raw
@@ -132,14 +106,12 @@ fn clean_root_path(raw: &str) -> std::path::PathBuf {
 
 impl EngineHome {
     /// Directory under which engine transcripts and session logs are scanned
-    /// (`data_dir` when redirected off `$HOME`, else `sessions`).
     #[must_use]
     pub fn transcript_root(&self) -> &str {
         self.data_dir.as_deref().unwrap_or(&self.sessions)
     }
 
     /// The deterministic per-worker `brain/` directory under [`Self::data_dir`]
-    /// when both `data_dir` and [`Self::isolate_brain`] are enabled.
     #[must_use]
     pub fn worker_brain_dir(&self, worker_id: &str) -> Option<std::path::PathBuf> {
         let root = self
@@ -160,7 +132,6 @@ impl EngineHome {
     }
 
     /// The shared `brain/` directory under [`Self::data_dir`] when `data_dir`
-    /// is set and [`Self::isolate_brain`] is false.
     #[must_use]
     pub fn shared_brain_dir(&self) -> Option<std::path::PathBuf> {
         let root = self
@@ -172,7 +143,6 @@ impl EngineHome {
     }
 
     /// All transcript roots associated with this engine home, for credential
-    /// masking (`CollectorMask`) and archive path checks.
     #[must_use]
     pub fn transcript_roots(&self, worker_id: Option<&str>) -> Vec<std::path::PathBuf> {
         let mut roots = vec![std::path::PathBuf::from(&self.sessions)];
@@ -208,19 +178,11 @@ impl EngineHome {
 }
 
 /// The engine's native session for one launch: exactly one of three, so a
-/// resume always names the session it resumes.
-///
-/// ```compile_fail,E0308
-/// use spawn_core::driver::NativeSession;
-/// let resume_nothing: NativeSession<'static> = NativeSession::Resume;
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeSession<'a> {
     /// A new session the engine names itself (agy, Codex) or, for an
-    /// engine the Bridge names, none named yet.
     Unnamed,
     /// A new session with the id the Bridge assigned via [`AgentDriver`]'s
-    /// `new_session_id` helper.
     New(&'a str),
     /// The earlier session with this id, resumed.
     Resume(&'a str),
@@ -228,7 +190,6 @@ pub enum NativeSession<'a> {
 
 impl<'a> NativeSession<'a> {
     /// The id of the session resumed, for an engine that only takes an id
-    /// to resume (agy, Codex): a new session, named or not, passes none.
     pub fn resumed(self) -> Option<&'a str> {
         match self {
             NativeSession::Resume(id) => Some(id),
@@ -247,19 +208,14 @@ pub struct EngineLaunch<'a> {
     /// The models it runs on.
     pub profile: ModelProfile,
     /// The engine's own configuration directory, when resolved (`CLAUDE_CONFIG_DIR`
-    /// for Claude Code — isolated by default, or overridden via `SPAWN_CLAUDE_CONFIG_DIR`).
     pub config_dir: Option<&'a str>,
     /// The directory it starts in (the workspace), which an engine that
-    /// asks whether it trusts it is told it does (agy).
     pub cwd: Option<&'a str>,
     /// The model it runs, by the engine's own label, for an engine told
-    /// its model at launch: the start's `model_label` (the task's graded
-    /// preset's), else [`EngineHome::model`]. Claude Code never reads it.
     pub model: Option<&'a str>,
 }
 
 /// How to start an engine: the Bridge runs `program` with `arguments`
-/// under the runner, with `environment` over its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchPlan {
     /// The engine's executable.
@@ -267,10 +223,8 @@ pub struct LaunchPlan {
     /// Its arguments; never the prompt, which is typed into the pane.
     pub arguments: Vec<String>,
     /// Variables the engine needs on top of the Bridge's; none for Claude
-    /// Code.
     pub environment: Vec<(String, String)>,
     /// The engine's inline settings, as `arguments` carry them (empty for
-    /// an engine that takes none).
     pub settings: String,
 }
 
@@ -284,7 +238,6 @@ pub struct LineFacts {
 }
 
 /// A pending agy tool call that asks to cancel or kill background work,
-/// resolved only when its matching `GENERIC` step succeeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingCancel {
     /// `manage_task` killing, cancelling, or stopping a specific task id.
@@ -309,44 +262,28 @@ pub enum PendingCancel {
 }
 
 /// What a driver keeps between the lines of one transcript. Claude Code's
-/// lines read alone, so it only counts them. agy's do not
-/// ([`crate::ingest::agy_line`]): a tool's result is the next step after
-/// the call, with no id tying them, and a turn ends only once the
-/// background work it opened has reported back.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LineCursor {
     /// Lines read through this cursor.
     pub lines: u64,
     /// The native session whose transcript this is: the first part of the
-    /// keys of agy's events (the Bridge sets it).
     pub native: String,
     /// agy's tool calls whose result has not come yet: the step that made
-    /// each and its place among the step's calls, oldest first.
     pub pending_tools: Vec<(u64, usize)>,
     /// agy's pending kill/cancel calls, keyed by `(step_index, call_index)`
-    /// from [`Self::pending_tools`], applied only when their matching
-    /// `GENERIC` step succeeds.
     pub pending_cancels: std::collections::BTreeMap<(u64, usize), PendingCancel>,
     /// agy's background jobs started and not reported finished
-    /// (`<conversation>/task-<n>`).
     pub open_jobs: std::collections::BTreeSet<String>,
     /// agy's subagents created and not reported back (their conversation
-    /// ids).
     pub open_subagents: std::collections::BTreeSet<String>,
     /// agy's background jobs and subagents already closed through this cursor,
-    /// used to suppress duplicate late `SYSTEM_MESSAGE` notices while still
-    /// recovering explicit task-end notices when `open_jobs` is cold after a
-    /// restart.
     pub closed_jobs: std::collections::BTreeSet<String>,
     /// The step of the last agy line read: steps an interrupt left out
-    /// (Esc writes no line) are gaps, never waited for.
     pub last_step: Option<u64>,
 }
 
 impl LineCursor {
     /// Whether agy work the transcript opened is still open: a background
-    /// job or a subagent that has not reported back. The turn stays open
-    /// while it is, whatever the screen's host says.
     pub fn work_open(&self) -> bool {
         !self.open_jobs.is_empty() || !self.open_subagents.is_empty()
     }
@@ -559,7 +496,6 @@ impl NativeSessionHook {
 }
 
 /// One engine, as the Bridge sees it (`#91` / `#113` D1 3-hook seam).
-/// Implementations are pure: no IO, no clock.
 pub trait AgentDriver: Send + Sync + std::fmt::Debug {
     /// Static metadata and declarative screen/dialog/hard-block spec.
     fn spec(&self) -> &'static DriverSpec;
@@ -684,7 +620,6 @@ impl dyn AgentDriver + '_ {
     }
 }
 
-/// Extract trailing non-empty ANSI-stripped lines from `pane` up to [`TAIL_LINES`].
 pub(crate) fn tail_non_empty_lines(pane: &str) -> Vec<String> {
     let all: Vec<String> = pane
         .lines()
@@ -744,8 +679,6 @@ pub enum DialogGuard {
     /// Always applies once matched.
     Always,
     /// Applies only when `dialog.body` shows the workspace folder and
-    /// `dialog.cursor` stands on `"Yes, I trust this folder"`; otherwise
-    /// escalates with `mismatch_reason`.
     WorkspaceTrustedFolder {
         /// Human escalation reason returned when folder/cursor checks fail.
         mismatch_reason: &'static str,
@@ -776,6 +709,31 @@ pub struct DialogRule {
     pub outcome: DialogOutcome,
 }
 
+impl DialogRule {
+    pub(crate) const fn escalate(
+        engine: &'static str,
+        rule: RuleMatch,
+        kind: Option<&'static str>,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            engine,
+            rule,
+            kind,
+            guard: DialogGuard::Always,
+            outcome: DialogOutcome::Escalate(reason),
+        }
+    }
+
+    pub(crate) const fn uncaptured(
+        engine: &'static str,
+        rule: RuleMatch,
+        kind: Option<&'static str>,
+    ) -> Self {
+        Self::escalate(engine, rule, kind, UNCAPTURED)
+    }
+}
+
 /// Declarative hard-block tail text rule (`#113` D1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HardBlockRule {
@@ -785,23 +743,24 @@ pub struct HardBlockRule {
     pub reason: &'static str,
 }
 
+impl HardBlockRule {
+    pub(crate) const fn new(needle: &'static str, reason: &'static str) -> Self {
+        Self { needle, reason }
+    }
+}
+
 /// A dialog the run-time resolver found on a pane (design section 6.3),
-/// as the terminal host's detection and Spawn's own detection
-/// (`serve/approvals.rs`, `detect`) describe it.
 #[derive(Debug, Clone, Copy)]
 pub struct Dialog<'a> {
-    /// The host's rule that read it blocked (Herdr's manifest rule id:
-    /// `trust_prompt`, `permission_prompt`, ...), when the host reads one.
+    /// The host's rule that read it blocked (Herdr's manifest rule id.
     pub rule: Option<&'a str>,
     /// Spawn's prompt kind (`permission`, `choice`, `yes_no`, `confirm`),
-    /// or `trust` for an engine's workspace trust dialog.
     pub kind: &'a str,
     /// The label of the choice the dialog's cursor stands on, if drawn.
     pub cursor: Option<&'a str>,
     /// The labels of its choices, in order.
     pub choices: &'a [String],
     /// What the dialog asks to approve, one entry a line (its body), and
-    /// for a trust dialog the lines that name the folder.
     pub body: &'a [String],
 }
 
@@ -814,83 +773,33 @@ pub enum Answer {
     Escalate(&'static str),
 }
 
-/// Why a row that has no captured screen yet answers nothing.
-const UNCAPTURED: &str = "no captured screen of this dialog yet: a person answers it";
+pub(crate) const UNCAPTURED: &str = "no captured screen of this dialog yet: a person answers it";
+pub(crate) const MAX_ERROR_CHARS: usize = 2000;
+pub(crate) const MAX_EVIDENCE_CHARS: usize = 200;
+const MIN_PLAIN_SESSION_LEN: usize = 8;
 
 /// The resolver's table (design section 6.3), pure. A row whose dialog
-/// was never seen working live (manifest text only, not captured, not
-/// verified) escalates: it gets keys only in a later change that adds the
-/// captured screen as a test. The table never holds an answer nobody has
-/// seen work. Every keyed row is one key: the Bridge presses a resolver's
-/// key only while its dialog shows and nothing else went to the pane since,
-/// so a second key of the same answer would find the first already pressed.
-///
-/// | engine | dialog | guard | answer | evidence |
-/// |---|---|---|---|---|
-/// | agy | `trust_prompt` | the folder shown is the workspace, cursor on "Yes, I trust this folder" | Enter | probed |
-/// | agy | `permission_prompt` | — | escalate | manifest text only |
-/// | agy | `question_prompt` | — | escalate | manifest text only |
-/// | claude | trust | — | escalate (the Bridge's startup answer, `y` Enter) | production, at startup |
-/// | claude | numbered permission | — | escalate | approvals fixtures only (hand-written) |
-/// | claude | question form, MCP elicitation, dynamic workflow | — | escalate | not captured |
-/// | codex | `trust_directory`, `startup_update`, `live_strong_blocker` | — | escalate | not verified |
-/// | opencode | `permission_required` | — | escalate | not verified |
-/// | any | no row | — | escalate | — |
-/// Declarative dialog rules for Claude Code (`#113` D1).
 pub const CLAUDE_DIALOG_RULES: &[DialogRule] = &[
-    // The Bridge answers it before the first prompt (two keys, audited);
-    // at run time the resolver leaves it to a person.
-    DialogRule {
-        engine: "claude",
-        rule: RuleMatch::Any,
-        kind: Some("trust"),
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(
-            "Claude Code's trust dialog is the Bridge's startup answer: a person answers it later",
-        ),
-    },
-    DialogRule {
-        engine: "claude",
-        rule: RuleMatch::None,
-        kind: Some("permission"),
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
-    DialogRule {
-        engine: "claude",
-        rule: RuleMatch::Exact("bash_permission_prompt"),
-        kind: Some("permission"),
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
-    DialogRule {
-        engine: "claude",
-        rule: RuleMatch::Exact("generic_permission_prompt"),
-        kind: Some("permission"),
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
-    DialogRule {
-        engine: "claude",
-        rule: RuleMatch::Exact("live_blocked_form"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
-    DialogRule {
-        engine: "claude",
-        rule: RuleMatch::Exact("mcp_elicitation_prompt"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
-    DialogRule {
-        engine: "claude",
-        rule: RuleMatch::Exact("dynamic_workflow_prompt"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
+    DialogRule::escalate(
+        "claude",
+        RuleMatch::Any,
+        Some("trust"),
+        "Claude Code's trust dialog is the Bridge's startup answer: a person answers it later",
+    ),
+    DialogRule::uncaptured("claude", RuleMatch::None, Some("permission")),
+    DialogRule::uncaptured(
+        "claude",
+        RuleMatch::Exact("bash_permission_prompt"),
+        Some("permission"),
+    ),
+    DialogRule::uncaptured(
+        "claude",
+        RuleMatch::Exact("generic_permission_prompt"),
+        Some("permission"),
+    ),
+    DialogRule::uncaptured("claude", RuleMatch::Exact("live_blocked_form"), None),
+    DialogRule::uncaptured("claude", RuleMatch::Exact("mcp_elicitation_prompt"), None),
+    DialogRule::uncaptured("claude", RuleMatch::Exact("dynamic_workflow_prompt"), None),
 ];
 
 /// Declarative dialog rules for Antigravity CLI (`#113` D1).
@@ -904,24 +813,11 @@ pub const AGY_DIALOG_RULES: &[DialogRule] = &[
         },
         outcome: DialogOutcome::Keys(&crate::screen::AGY_TRUST_KEYS),
     },
-    DialogRule {
-        engine: "agy",
-        rule: RuleMatch::Exact("permission_prompt"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
-    DialogRule {
-        engine: "agy",
-        rule: RuleMatch::Exact("question_prompt"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
+    DialogRule::uncaptured("agy", RuleMatch::Exact("permission_prompt"), None),
+    DialogRule::uncaptured("agy", RuleMatch::Exact("question_prompt"), None),
 ];
 
 /// Declarative resolver rules across all engines (`#113` D1; design section 6.3).
-/// Evaluated in order by [`eval_dialog_rules`] when an engine has no registered driver.
 pub const DIALOG_RULES: &[DialogRule] = &[
     AGY_DIALOG_RULES[0],
     CLAUDE_DIALOG_RULES[0],
@@ -933,51 +829,12 @@ pub const DIALOG_RULES: &[DialogRule] = &[
     CLAUDE_DIALOG_RULES[4],
     CLAUDE_DIALOG_RULES[5],
     CLAUDE_DIALOG_RULES[6],
-    DialogRule {
-        engine: "codex",
-        rule: RuleMatch::Exact("trust_directory"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
-    DialogRule {
-        engine: "codex",
-        rule: RuleMatch::Exact("startup_update"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
-    DialogRule {
-        engine: "codex",
-        rule: RuleMatch::Exact("live_strong_blocker"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
-    DialogRule {
-        engine: "codex",
-        rule: RuleMatch::Exact("permission_prompt"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
-    DialogRule {
-        engine: "codex",
-        rule: RuleMatch::Exact("approval_prompt"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
-    DialogRule {
-        engine: "opencode",
-        rule: RuleMatch::Exact("permission_required"),
-        kind: None,
-        guard: DialogGuard::Always,
-        outcome: DialogOutcome::Escalate(UNCAPTURED),
-    },
-    // Gemini (#383): the registered GeminiDriver owns its own table
-    // (`GEMINI_DIALOG_RULES`); these rows keep the master table a complete
-    // cross-engine index for callers that evaluate it directly.
+    CODEX_DIALOG_RULES[0],
+    CODEX_DIALOG_RULES[1],
+    CODEX_DIALOG_RULES[2],
+    CODEX_DIALOG_RULES[3],
+    CODEX_DIALOG_RULES[4],
+    DialogRule::uncaptured("opencode", RuleMatch::Exact("permission_required"), None),
     GEMINI_DIALOG_RULES[0],
     GEMINI_DIALOG_RULES[1],
     GEMINI_DIALOG_RULES[2],
@@ -1039,57 +896,19 @@ pub fn table_answer(engine: &str, dialog: &Dialog<'_>, workspace: &WorkspaceId) 
 }
 
 /// Screens no key may answer: the engine cannot go on without a person
-/// (design section 6.3, "Hard blocks"). Lowercased text; every one is from
-/// the engines' own strings and docs, none captured on a live pane yet.
 pub const HARD_BLOCK_RULES: &[HardBlockRule] = &[
-    HardBlockRule {
-        needle: "please run /login",
-        reason: "login required",
-    },
-    HardBlockRule {
-        needle: "login required",
-        reason: "login required",
-    },
-    HardBlockRule {
-        needle: "not logged in",
-        reason: "login required",
-    },
-    HardBlockRule {
-        needle: "oauth token has expired",
-        reason: "login expired",
-    },
-    HardBlockRule {
-        needle: "authentication_error",
-        reason: "login expired",
-    },
-    HardBlockRule {
-        needle: "rate limit reached",
-        reason: "rate limit",
-    },
-    HardBlockRule {
-        needle: "rate_limit_error",
-        reason: "rate limit",
-    },
-    HardBlockRule {
-        needle: "usage limit reached",
-        reason: "quota reached",
-    },
-    HardBlockRule {
-        needle: "quota exceeded",
-        reason: "quota reached",
-    },
-    HardBlockRule {
-        needle: "resource_exhausted",
-        reason: "quota reached",
-    },
-    HardBlockRule {
-        needle: "update required",
-        reason: "update required",
-    },
-    HardBlockRule {
-        needle: "please update to continue",
-        reason: "update required",
-    },
+    HardBlockRule::new("please run /login", "login required"),
+    HardBlockRule::new("login required", "login required"),
+    HardBlockRule::new("not logged in", "login required"),
+    HardBlockRule::new("oauth token has expired", "login expired"),
+    HardBlockRule::new("authentication_error", "login expired"),
+    HardBlockRule::new("rate limit reached", "rate limit"),
+    HardBlockRule::new("rate_limit_error", "rate limit"),
+    HardBlockRule::new("usage limit reached", "quota reached"),
+    HardBlockRule::new("quota exceeded", "quota reached"),
+    HardBlockRule::new("resource_exhausted", "quota reached"),
+    HardBlockRule::new("update required", "update required"),
+    HardBlockRule::new("please update to continue", "update required"),
 ];
 
 /// Evaluate [`HARD_BLOCK_RULES`] (or exit-only dialog choices) on `pane`.
@@ -1117,16 +936,11 @@ pub fn eval_hard_block_rules(
 }
 
 /// Why the pane's tail is a hard block, if it is one: a login required or
-/// expired, a quota or rate limit reached, an update the engine needs
-/// before it runs, or a dialog whose only choices exit. Read from the last
-/// [`crate::screen::TAIL_LINES`] lines only; the resolver escalates it at
-/// once and never presses a key.
 pub fn hard_block(pane: &str, choices: &[String]) -> Option<&'static str> {
     eval_hard_block_rules(HARD_BLOCK_RULES, pane, choices)
 }
 
 /// Evaluate hard-block rules using `engine`'s [`ScreenSpec`] when registered,
-/// falling back fail-closed to [`hard_block`] for unknown or unset engines.
 #[must_use]
 pub fn hard_block_for(
     engine: Option<&str>,
@@ -1172,7 +986,6 @@ pub const CLAUDE_SPEC: DriverSpec = DriverSpec {
 };
 
 /// Claude Code, interactive in a terminal: everything it does is the
-/// Bridge's existing Claude functions, unchanged.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClaudeDriver;
 
@@ -1212,26 +1025,13 @@ impl AgentDriver for ClaudeDriver {
 }
 
 /// agy's default home, below the user's: `~/.gemini/antigravity-cli`
-/// (`SPAWN_AGY_HOME` names another).
 pub const AGY_HOME: &str = ".gemini/antigravity-cli";
 
 /// The Antigravity CLI (`agy`), interactive in a terminal, on a host that
-/// detects agents (Herdr). It names its own conversation, which the host
-/// reports ([`SessionBinding::Reported`]); its full transcript
-/// (`transcript_full.jsonl`, never the short one, which cuts long contents
-/// at about 4 KB) says what it did ([`agy_line`]). Its permissions are
-/// skipped and its workspace trusted at launch; nothing of its own keeps
-/// it off the host's credentials, so the sandbox does ([`Guard::Sandbox`]):
-/// it runs inside the host's filesystem view, or not at all.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AgyDriver;
 
 /// agy's launch arguments: always the model (agy falls back silently to
-/// its own, costly, default on an omitted or unknown one), permissions
-/// skipped, the workspace trusted, every tool allowed, and the proactive
-/// HaTS feedback survey disabled so agy never pops it over the idle
-/// prompt box. A resume names the conversation and repeats every flag:
-/// agy keeps none of them.
 pub fn agy_arguments(model: &str, cwd: &str, resume: Option<&str>) -> Vec<String> {
     let settings = serde_json::json!({
         "trustedWorkspaces": [cwd],
@@ -1254,8 +1054,6 @@ pub fn agy_arguments(model: &str, cwd: &str, resume: Option<&str>) -> Vec<String
 }
 
 /// Whether `native` may name an agy conversation in a path: a plain id
-/// (letters, digits, `-`, `_`), never a path of its own. The host reports
-/// it; the Bridge builds a path from it.
 pub fn plain_session_id(native: &str) -> bool {
     !native.is_empty()
         && native.len() <= 128
@@ -1329,9 +1127,6 @@ impl AgentDriver for AgyDriver {
         &AGY_SPEC
     }
 
-    /// The model is the launch's (the start's `model_label`), else the
-    /// home's (the Bridge refuses a start with neither); the settings are
-    /// the inline JSON the arguments carry.
     fn launch(&self, home: &EngineHome, launch: &EngineLaunch<'_>) -> LaunchPlan {
         let arguments = agy_arguments(
             launch.model.or(home.model.as_deref()).unwrap_or_default(),
@@ -1365,21 +1160,10 @@ impl AgentDriver for AgyDriver {
 }
 
 /// The `major.minor` versions of agy Spawn's readings were checked against
-/// (1.5.14 probed, 1.5.17 seen on the VM). agy updates itself: another one
-/// is reported (`agy_version_untested`, `GET /api/capabilities`) and refuses
-/// nothing, since a screen Spawn cannot read reads `Unknown`, which types
-/// nothing.
 pub const AGY_TESTED: [&str; 1] = ["1.5"];
 
 impl AgyDriver {
     /// The model labels an `agy models` listing names, sorted, once each.
-    /// A pure reading of its output: each line's first word, past a list
-    /// mark (`-`, `*`, `•`, `>`) and before a `(default)`-like note or a
-    /// `:`, is a label when it is a model label
-    /// ([`crate::command::is_model_label`]) holding a digit or a `-` (a
-    /// header or a sentence holds neither in its first word). The status
-    /// lines agy prints around the list (`Fetching available models...`,
-    /// `Error: ...`) and a column header are no labels.
     pub fn known_models(listing: &str) -> Vec<String> {
         let mut known = std::collections::BTreeSet::new();
         for line in listing.lines() {
@@ -1411,26 +1195,17 @@ impl AgyDriver {
     }
 
     /// The version an `agy --version` answer names (`1.5.17`): its first
-    /// word that is digits and dots with at least one dot, a leading `v`
-    /// dropped.
     pub fn version(answer: &str) -> Option<String> {
         parse_cli_version(answer)
     }
 
     /// Whether `version`'s `major.minor` is one Spawn was checked against
-    /// ([`AGY_TESTED`]).
     pub fn version_tested(version: &str) -> bool {
         version_matches_tested(version, &AGY_TESTED)
     }
 }
 
 /// The pane as an excerpt that leaves the host may quote it, for an
-/// execution whose engine the log names `engine` (`None`: the lookup failed
-/// or found nothing). **Fail-closed** (decision C2, N4): only a registered
-/// driver whose [`ScreenSpec`] defines no excerpt mask keeps its pane byte for
-/// byte; another registered engine's pane goes through its driver's
-/// [`ScreenSpec::excerpt_source`], and an unregistered or unknown engine goes
-/// through agy's mask ([`drop_agy_account_lines`]).
 pub fn excerpt_for(engine: Option<&str>, pane: &str) -> String {
     match engine.and_then(driver) {
         Some(driver) => driver.spec().screen.excerpt_source(pane),
@@ -1471,7 +1246,286 @@ pub fn driver(id: &str) -> Option<&'static dyn AgentDriver> {
 }
 
 /// The driver registered as `id`, else [`DEFAULT`]'s: a logged record that
-/// names an engine no driver is registered for reads as it always did.
 pub fn driver_or_default(id: &str) -> &'static dyn AgentDriver {
     driver(id).unwrap_or(&CLAUDE)
+}
+
+pub(crate) fn is_safe_driver_session_id(native: &str) -> bool {
+    plain_session_id(native) && !native.starts_with('-') && !native.starts_with('.')
+}
+
+pub(crate) fn filter_env_allowlist(
+    pairs: &[(&str, &str)],
+    allowlist: &[&str],
+) -> Vec<(String, String)> {
+    let mut allowed: Vec<(String, String)> = Vec::new();
+    for &(key, value) in pairs {
+        let clean = value.trim();
+        if !allowlist.contains(&key) || clean.is_empty() || clean.contains(['\0', '\r', '\n']) {
+            continue;
+        }
+        if let Some(existing) = allowed.iter_mut().find(|(k, _)| k == key) {
+            existing.1 = clean.to_string();
+        } else {
+            allowed.push((key.to_string(), clean.to_string()));
+        }
+    }
+    allowed
+}
+
+pub(crate) fn driver_transcript_path(home: &EngineHome, subdir: &str, native: &str) -> String {
+    let safe = if is_safe_driver_session_id(native) {
+        native.to_string()
+    } else {
+        let cleaned: String = sanitize_worker_key(native)
+            .chars()
+            .map(|c| if c == '.' { '_' } else { c })
+            .collect();
+        if cleaned.is_empty() {
+            "invalid".to_string()
+        } else {
+            cleaned
+        }
+    };
+    let base = home.sessions.trim().trim_end_matches('/');
+    format!("{base}/{subdir}/{safe}.jsonl")
+}
+
+pub(crate) fn driver_scan_dir(home: &EngineHome, subdir: &str) -> Option<String> {
+    let base = home.sessions.trim().trim_end_matches('/');
+    (!base.is_empty()).then(|| format!("{base}/{subdir}"))
+}
+
+pub(crate) fn reported_plain_session(line: &str, needles: &[&str]) -> Option<String> {
+    let plain = strip_ansi(line);
+    let lower = plain.to_lowercase();
+    for needle in needles {
+        if let Some(at) = lower.find(needle)
+            && let Some(token) = plain[at + needle.len()..].split_whitespace().next()
+        {
+            let id = token.trim_end_matches([',', '.', ';', ')', ']', '"', '\'']);
+            if is_safe_driver_session_id(id)
+                && id.len() >= MIN_PLAIN_SESSION_LEN
+                && (id.contains('-') || id.bytes().any(|b| b.is_ascii_digit()))
+            {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn keyed(kind: EventKind, source_event_id: String) -> Normalized {
+    Normalized {
+        kind,
+        source_event_id: Some(source_event_id),
+    }
+}
+
+pub(crate) fn clean_error(raw: &str) -> String {
+    redact(raw).chars().take(MAX_ERROR_CHARS).collect()
+}
+
+pub(crate) fn screen_reading(state: ScreenState, evidence: &str) -> ScreenReading {
+    ScreenReading {
+        state,
+        evidence: evidence.trim().chars().take(MAX_EVIDENCE_CHARS).collect(),
+    }
+}
+
+pub(crate) fn push_user_message_events(text: &str, line_key: &str, events: &mut Vec<Normalized>) {
+    events.push(keyed(
+        EventKind::MessageReceived {},
+        format!("{line_key}:received"),
+    ));
+    for command_id in markers(text) {
+        events.push(keyed(
+            EventKind::MessageTaken { command_id },
+            format!("{line_key}:taken:{}", command_id.0),
+        ));
+    }
+}
+
+pub(crate) fn push_model_usage(
+    events: &mut Vec<Normalized>,
+    msg_id: String,
+    model: &str,
+    at_ms: i64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+) {
+    if (input_tokens, output_tokens, cache_read_tokens) == (0, 0, 0) {
+        return;
+    }
+    events.push(keyed(
+        EventKind::ModelUsage {
+            message_id: msg_id.clone(),
+            model: model.to_string(),
+            at_ms,
+            input_tokens,
+            output_tokens,
+            cache_write_tokens: 0,
+            cache_read_tokens,
+        },
+        msg_id,
+    ));
+}
+
+pub(crate) fn push_tool_started(
+    events: &mut Vec<Normalized>,
+    tool_name: &str,
+    id: &str,
+    input: Option<&Value>,
+) {
+    events.push(keyed(
+        EventKind::ToolStarted {
+            summary: tool_summary(tool_name, input),
+            tool_name: tool_name.to_string(),
+            tool_use_id: id.to_string(),
+            summary_whole: false,
+        },
+        format!("{id}:started"),
+    ));
+}
+
+pub(crate) fn tool_end_event(
+    id: &str,
+    failed: Option<String>,
+    duration_ms: Option<u64>,
+    output_preview: Option<String>,
+) -> Normalized {
+    let kind = match failed {
+        Some(error) => EventKind::ToolFailed {
+            tool_use_id: id.to_string(),
+            error,
+        },
+        None => EventKind::ToolCompleted {
+            tool_use_id: id.to_string(),
+            duration_ms,
+            output_preview,
+        },
+    };
+    keyed(kind, format!("{id}:ended"))
+}
+
+pub(crate) fn mask_pane_lines(pane: &str, drop_line: impl Fn(&str) -> bool) -> String {
+    let no_account = drop_agy_account_lines(pane);
+    let mut kept = String::with_capacity(no_account.len());
+    for line in no_account.lines() {
+        if !drop_line(&strip_ansi(line)) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
+pub(crate) fn has_key_assignment(lower: &str, needle: &str) -> bool {
+    let mut rest = lower;
+    while let Some(at) = rest.find(needle) {
+        let after = rest[at + needle.len()..].trim_start_matches([' ', '\t']);
+        if after.starts_with('=') || after.starts_with(':') {
+            return true;
+        }
+        rest = &rest[at + needle.len()..];
+    }
+    false
+}
+
+pub(crate) fn has_prefixed_token(bytes: &[u8], prefix: &[u8], min_rest: usize) -> bool {
+    bytes.windows(prefix.len()).enumerate().any(|(idx, w)| {
+        w == prefix
+            && (idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric())
+            && bytes[idx + prefix.len()..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                .count()
+                >= min_rest
+    })
+}
+
+pub(crate) fn has_braille_spinner(trimmed: &str) -> bool {
+    trimmed
+        .chars()
+        .next()
+        .is_some_and(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch))
+}
+
+pub(crate) struct TailScreenDetector {
+    pub mask: fn(&str) -> String,
+    pub permission: fn(&[String]) -> Option<&str>,
+    pub trust: fn(&str) -> bool,
+    pub busy: fn(&str) -> bool,
+    pub error: fn(&str) -> bool,
+    pub prompt: for<'a> fn(&'a [String]) -> Option<(usize, &'a str)>,
+    pub idle_body: fn(&str) -> bool,
+}
+
+impl TailScreenDetector {
+    pub(crate) fn read(&self, pane: &str) -> ScreenReading {
+        let masked = (self.mask)(pane);
+        let lines = tail_non_empty_lines(&masked);
+        if lines.is_empty() {
+            return ScreenReading::unknown();
+        }
+        if let Some(perm) = (self.permission)(&lines) {
+            return screen_reading(ScreenState::Permission, perm);
+        }
+        if (self.trust)(&masked) {
+            return ScreenReading::unknown();
+        }
+        if let Some(busy) = lines[lines.len().saturating_sub(4)..]
+            .iter()
+            .rev()
+            .find(|line| (self.busy)(line))
+        {
+            return screen_reading(ScreenState::Busy, busy);
+        }
+        let Some((prompt_idx, body)) = (self.prompt)(&lines) else {
+            return ScreenReading::unknown();
+        };
+        let activity = &lines[prompt_idx.saturating_sub(4)..prompt_idx];
+        if let Some(line) = activity.iter().find(|line| (self.busy)(line)) {
+            return screen_reading(ScreenState::Busy, line);
+        }
+        let idle = (self.idle_body)(body);
+        if idle && let Some(line) = activity.iter().rev().find(|line| (self.error)(line)) {
+            return screen_reading(ScreenState::Error, line);
+        }
+        let state = if idle {
+            ScreenState::Ready
+        } else {
+            ScreenState::Drafted
+        };
+        screen_reading(state, &lines[prompt_idx])
+    }
+}
+
+pub(crate) fn find_footer_prompt<'a>(
+    lines: &'a [String],
+    prefixes: &[char],
+    footer_hints: &[&str],
+    placeholder_ok: impl Fn(&str) -> bool,
+) -> Option<(usize, &'a str)> {
+    let has_footer_below = |idx: usize| {
+        lines[idx + 1..].iter().any(|line| {
+            let lower = line.to_lowercase();
+            footer_hints.iter().any(|hint| lower.contains(hint))
+        })
+    };
+    for (idx, line) in lines.iter().enumerate().rev() {
+        let trimmed = line.trim();
+        let Some(rest) = prefixes.iter().find_map(|&p| trimmed.strip_prefix(p)) else {
+            continue;
+        };
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let body = rest.trim();
+        if placeholder_ok(body) || has_footer_below(idx) {
+            return Some((idx, body));
+        }
+    }
+    None
 }

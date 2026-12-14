@@ -1,8 +1,4 @@
 //! `Sha256`: the content address of a coordination record and of the D6
-//! objects records cite (snapshots, blobs). `spawn-core` cannot depend on
-//! `spawn-cas`, so this is its own newtype, written and parsed exactly as
-//! `spawn_cas::Digest` is (`sha256:<64 lowercase hex>`, `docs/d6-cas-v1.md`
-//! §1): the same text names the same object on both sides.
 
 use std::fmt;
 use std::str::FromStr;
@@ -12,12 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::error::CoordError;
 use crate::node_proto::codec::{hex, sha256, unhex};
 
-/// The algorithm prefix of every digest.
 const PREFIX: &str = "sha256:";
 
 /// A SHA-256 content address. It holds the raw bytes, which order the same
-/// way as the lowercase hex text, so a set of digests sorts identically in
-/// memory and on the wire.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Sha256([u8; 32]);
 
@@ -36,8 +29,6 @@ impl Sha256 {
 impl FromStr for Sha256 {
     type Err = CoordError;
 
-    /// Exactly `sha256:` and 64 lowercase hex digits; anything else (no
-    /// prefix, another algorithm, uppercase, a short digest) is refused.
     fn from_str(text: &str) -> Result<Self, CoordError> {
         let invalid = |reason| CoordError::Invalid {
             what: "digest",

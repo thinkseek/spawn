@@ -5,20 +5,20 @@ use spawn_core::port::StoreError;
 
 use crate::PostgresStore;
 
-/// A price declaration for preset registration or a standalone price update.
+/// Price declaration for preset registration or a standalone price update.
 pub enum ModelPrice {
     /// Require a price already known to the catalog.
     Lookup {},
-    /// Copy the currently effective rates of another label.
+    /// Copy the effective rates of another label.
     Like(String),
-    /// Dollars per million input, output, cache write and cache read tokens.
+    /// Dollars per million input, output, cache write, and cache read tokens.
     Rates([f64; 4]),
 }
 
 impl PostgresStore {
     /// Refresh only managed defaults, preserving explicit registrations.
     pub fn cost_seed(&self, builtin: &Value, effective: &Value) -> Result<(), StoreError> {
-        self.execute(
+        self.exec_void(
             "with locked as materialized (select pg_advisory_xact_lock(1399957341)),
                   removed as (delete from spawn_model_prices using locked
                     where source <> 'registered' and not ($2::jsonb ? model))
@@ -30,12 +30,10 @@ impl PostgresStore {
                  updated_at_ms=spawn_now_ms()
                where p.source <> 'registered' and (p.rates,p.source) <> (excluded.rates,excluded.source)",
             &[builtin, effective],
-        )?;
-        Ok(())
+        )
     }
 
-    /// Resolve a registration, or set an explicit price. The price, any
-    /// preset event and the two historical backfills commit together.
+    /// Resolve a registration or set an explicit price, optionally recording a preset and backfilling.
     pub fn cost_price(
         &self,
         prices: &Value,
@@ -44,56 +42,44 @@ impl PostgresStore {
         preset: Option<&Value>,
     ) -> Result<(Option<i64>, i64), StoreError> {
         let db = |e| crate::backend(&e);
-        let mut client = self.lock();
-        let mut tx = client.transaction().map_err(db)?;
-        tx.batch_execute(
-            "select spawn_lock_migrate_shared(); select pg_advisory_xact_lock(1399957341)",
-        )
-        .map_err(db)?;
-        let mut lookup = |label: &str| {
-            tx.query_one("select spawn_cost_price_lookup(spawn_cost_catalog($1),$2)", &[prices, &label])
-                .map_err(db)?.get::<_, Option<Value>>(0)
-                .ok_or_else(|| StoreError::Rejected(format!(
-                    "no price for {label}: use spawn cost price set {label} with --price, --price-like or --price-free"
-                )))
-        };
-        let rates = match declaration {
-            ModelPrice::Rates([input, output, write, read]) => serde_json::json!({
-                "input": input, "output": output, "cache_write": write, "cache_read": read
-            }),
-            ModelPrice::Lookup {} => lookup(model)?,
-            ModelPrice::Like(name) => lookup(name)?,
-        };
-        if matches!(declaration, ModelPrice::Lookup {}) && preset.is_none() {
-            return Ok((None, 0));
-        }
-        // A fallback known only to this CLI must also reach existing writers.
-        // Do not freeze a suffix when the database already resolves its base.
-        let explicit = !matches!(declaration, ModelPrice::Lookup {});
-        tx.execute(
-            "insert into spawn_model_prices (model, rates, source, updated_at_ms)
-             select $1, $2, 'registered', spawn_now_ms()
-              where $3 or spawn_cost_price_lookup(spawn_cost_catalog('{}'), $1) is null
-             on conflict (model) do update set rates=excluded.rates, source='registered',
-                 updated_at_ms=spawn_now_ms()",
-            &[&model, &rates, &explicit],
-        )
-        .map_err(db)?;
-        let event = preset
-            .map(|record| {
-                tx.query_one(
-                    "select spawn_grading_record($1)",
-                    &[&crate::control_mask::masked(record)],
-                )
-                .map(|row| row.get(0))
-            })
-            .transpose()
+        self.in_tx(|tx| {
+            tx.batch_execute(
+                "select spawn_lock_migrate_shared(); select pg_advisory_xact_lock(1399957341)",
+            )
             .map_err(db)?;
-        let count = tx
-            .query_one("select spawn_cost_backfill_unpriced($1)", &[prices])
-            .map_err(db)?
-            .get(0);
-        tx.commit().map_err(db)?;
-        Ok((event, count))
+            let mut lookup = |label: &str| {
+                tx.query_one("select spawn_cost_price_lookup(spawn_cost_catalog($1),$2)", &[prices, &label])
+                    .map_err(db)?.get::<_, Option<Value>>(0)
+                    .ok_or_else(|| StoreError::Rejected(format!(
+                        "no price for {label}: use spawn cost price set {label} with --price, --price-like or --price-free"
+                    )))
+            };
+            let rates = match declaration {
+                ModelPrice::Rates([input, output, write, read]) => serde_json::json!({
+                    "input": input, "output": output, "cache_write": write, "cache_read": read
+                }),
+                ModelPrice::Lookup {} => lookup(model)?,
+                ModelPrice::Like(name) => lookup(name)?,
+            };
+            if matches!(declaration, ModelPrice::Lookup {}) && preset.is_none() {
+                return Ok((None, 0));
+            }
+            let explicit = !matches!(declaration, ModelPrice::Lookup {});
+            tx.execute(
+                "insert into spawn_model_prices (model, rates, source, updated_at_ms)
+                 select $1, $2, 'registered', spawn_now_ms()
+                  where $3 or spawn_cost_price_lookup(spawn_cost_catalog('{}'), $1) is null
+                 on conflict (model) do update set rates=excluded.rates, source='registered',
+                     updated_at_ms=spawn_now_ms()",
+                &[&model, &rates, &explicit],
+            )
+            .map_err(db)?;
+            let event = preset
+                .map(|r| tx.query_one("select spawn_grading_record($1)", &[&crate::control_mask::masked(r)]).map(|row| row.get(0)))
+                .transpose()
+                .map_err(db)?;
+            let count = tx.query_one("select spawn_cost_backfill_unpriced($1)", &[prices]).map_err(db)?.get(0);
+            Ok((event, count))
+        })
     }
 }

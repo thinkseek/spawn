@@ -1,30 +1,6 @@
 //! Agent grading (docs/agent-grading.md): which graded preset a task runs
-//! on, chosen by how hard the task is and how well each preset has proven
-//! itself, and how that proof moves.
-//!
-//! The words are chosen so none of them already means something else in
-//! Spawn (docs/agent-grading.md, "Naming"):
-//!
-//! - a [`GradedPreset`] is one entry of the grading catalog
-//!   (`grading_presets`), named by its `preset_id`. It is not a
-//!   [`ModelProfile`]: it *maps to* one (`model_profile`), the switch the
-//!   dispatcher already knows (`default` or `cheap`). Its `engine_label`
-//!   picks the worker's engine when it names a registered driver
-//!   ([`GradedPreset::driver_id`]), and its `model_label` then reaches that
-//!   engine as its model (`model_label` on the start command, agy's
-//!   `--model`); a label that names no driver stays a label for people,
-//!   and the worker runs on Claude Code (`label_only`).
-//! - a [`SkillGrade`] is what a preset has proven it can do (`l1` to `l3`);
-//!   a [`TaskDifficulty`] is what a task needs (`l1` to `l3`). Both travel
-//!   as `l1`..`l3` on every record and every JSON answer, and are stored as
-//!   their rank, 1 to 3.
-//!
-//! Every rule here is pure and integer-only: the store reads the facts
-//! (the catalog, a task's quality rejections, a preset's recent outcomes
-//! from `mission_tasks`) and records what these functions decide.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -37,7 +13,6 @@ pub mod resource_replay;
 pub mod resource_router;
 
 /// The rolling window of a preset's outcomes calibration reads: its
-/// latest closed tasks at one difficulty, newest first.
 pub const CALIBRATION_WINDOW: usize = 10;
 
 /// Calibration demotes only once the window holds this many outcomes.
@@ -50,15 +25,11 @@ pub const DEMOTE_BELOW_PERCENT: u32 = 60;
 pub const RESTORE_MIN_TOTAL: u32 = 8;
 
 /// ...and when at least this percent of them passed first time. Between
-/// the two bounds ([60 %, 90 %)) a preset holds its grade: the band keeps
-/// a grade from flapping on one outcome.
 pub const RESTORE_AT_PERCENT: u32 = 90;
 
-/// The longest `preset_id`.
 const PRESET_ID_MAX: usize = 64;
 
 /// What a preset has proven it can do: `l1` (simple, well-specified
-/// work) to `l3` (the hardest). Ordered: `L1 < L2 < L3`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SkillGrade {
@@ -73,33 +44,14 @@ pub enum SkillGrade {
 impl SkillGrade {
     /// Every grade, lowest first.
     pub const ALL: [Self; 3] = [Self::L1, Self::L2, Self::L3];
-
-    /// Wire name: `l1`, `l2` or `l3`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::L1 => "l1",
-            Self::L2 => "l2",
-            Self::L3 => "l3",
-        }
-    }
-
-    /// Parse a wire name.
-    pub fn parse(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|grade| grade.as_str() == text)
-    }
-
     /// The stored rank, 1 to 3.
     pub fn rank(self) -> i16 {
         self as i16
     }
-
     /// The grade of a stored rank.
     pub fn from_rank(rank: i64) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|grade| i64::from(grade.rank()) == rank)
+        Self::ALL.into_iter().find(|g| i64::from(g.rank()) == rank)
     }
-
     /// One grade lower; none below `l1`.
     pub fn demote(self) -> Option<Self> {
         match self {
@@ -108,7 +60,6 @@ impl SkillGrade {
             Self::L3 => Some(Self::L2),
         }
     }
-
     /// One grade higher; none above `l3`.
     pub fn promote(self) -> Option<Self> {
         match self {
@@ -117,9 +68,7 @@ impl SkillGrade {
             Self::L3 => None,
         }
     }
-
-    /// The difficulty of the same rank: the tasks calibration reads for a
-    /// preset at this grade.
+    /// The difficulty of the same rank.
     pub fn difficulty(self) -> TaskDifficulty {
         match self {
             Self::L1 => TaskDifficulty::L1,
@@ -129,11 +78,14 @@ impl SkillGrade {
     }
 }
 
-impl fmt::Display for SkillGrade {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_str_enum!(SkillGrade, parse { L1 => "l1", L2 => "l2", L3 => "l3" });
+impl_display_as_str!(
+    SkillGrade,
+    TaskDifficulty,
+    PresetState,
+    TopDownTier,
+    ExecutionProfile
+);
 
 /// What a task needs: `l1` to `l3`, `l2` unless the assigner says.
 #[derive(
@@ -153,35 +105,14 @@ pub enum TaskDifficulty {
 impl TaskDifficulty {
     /// Every difficulty, easiest first.
     pub const ALL: [Self; 3] = [Self::L1, Self::L2, Self::L3];
-
-    /// Wire name: `l1`, `l2` or `l3`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::L1 => "l1",
-            Self::L2 => "l2",
-            Self::L3 => "l3",
-        }
-    }
-
-    /// Parse a wire name.
-    pub fn parse(text: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|difficulty| difficulty.as_str() == text)
-    }
-
     /// The stored rank (`mission_tasks.difficulty`), 1 to 3.
     pub fn rank(self) -> i16 {
         self as i16
     }
-
     /// The difficulty of a stored rank.
     pub fn from_rank(rank: i64) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|difficulty| i64::from(difficulty.rank()) == rank)
+        Self::ALL.into_iter().find(|d| i64::from(d.rank()) == rank)
     }
-
     /// The least grade a preset needs to be given the task.
     pub fn required_grade(self) -> SkillGrade {
         match self {
@@ -190,13 +121,7 @@ impl TaskDifficulty {
             Self::L3 => SkillGrade::L3,
         }
     }
-
-    /// The difficulty a task's rework is routed at once it has been sent
-    /// back for its quality `quality_rejections` times (a review's
-    /// `revise`, a gate's `rejected`; never a merge conflict or an
-    /// incompatible head): rework that keeps failing on quality goes to a
-    /// stronger grade. `l1` steps up to `l2` at the first and to `l3` at
-    /// the third; `l2` to `l3` at the second; `l3` stays.
+    /// The difficulty a task's rework is routed at after quality rejections.
     #[must_use]
     pub fn for_rework(self, quality_rejections: u32) -> Self {
         match self {
@@ -208,25 +133,19 @@ impl TaskDifficulty {
     }
 }
 
-impl fmt::Display for TaskDifficulty {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_str_enum!(TaskDifficulty, parse { L1 => "l1", L2 => "l2", L3 => "l3" });
 
 /// Where a graded preset stands (`grading_presets.state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PresetState {
     /// Registered and not graded yet (or its only grade, a locked one,
-    /// was unlocked): never routed.
     Unexamined,
     /// Onboarded and at its onboarded grade (or enabled on a locked one).
     Active,
     /// Routed, at a grade below its onboarded one (calibration demoted it).
     Demoted,
     /// Never routed: failed onboarding's `l1`, calibration's `l1`, or a
-    /// person disabled it.
     Disabled,
 }
 
@@ -238,33 +157,18 @@ impl PresetState {
         Self::Demoted,
         Self::Disabled,
     ];
-
-    /// Wire name.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unexamined => "unexamined",
-            Self::Active => "active",
-            Self::Demoted => "demoted",
-            Self::Disabled => "disabled",
-        }
-    }
-
-    /// Parse a wire name.
-    pub fn parse(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|state| state.as_str() == text)
-    }
-
     /// Whether a task may be routed to a preset in this state.
     pub fn is_routable(self) -> bool {
         matches!(self, Self::Active | Self::Demoted)
     }
 }
 
-impl fmt::Display for PresetState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_str_enum!(PresetState, parse {
+    Unexamined => "unexamined",
+    Active => "active",
+    Demoted => "demoted",
+    Disabled => "disabled",
+});
 
 /// Whether `text` is a `preset_id`: `[a-z0-9][a-z0-9_-]{0,63}`.
 pub fn is_preset_id(text: &str) -> bool {
@@ -283,20 +187,12 @@ pub struct GradedPreset {
     /// Its name, [`is_preset_id`].
     pub preset_id: String,
     /// The engine it stands for (`claude`, `agy`, ...): the worker's
-    /// engine when it names a registered driver, else a label for people
-    /// ([`GradedPreset::driver_id`]).
     pub engine_label: String,
     /// The model it stands for, as the engine names it: what an engine
-    /// told its model at launch runs (agy's `--model`); a label for people
-    /// otherwise.
     pub model_label: String,
     /// The [`ModelProfile`] the dispatcher starts its worker on: in phase 1
-    /// the only part of a preset that reaches a worker.
     pub model_profile: ModelProfile,
     /// The named execution profile it stands for (phase 2, any
-    /// [`ExecutionProfile`] name: `opus-max`, `local-qwen`, ...), run on
-    /// `model_profile`. None (left out of every record and answer): the
-    /// preset's profile is its `model_profile`'s name, as in phase 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_profile: Option<ExecutionProfile>,
     /// Lower is cheaper; ties broken by `preset_id`.
@@ -304,16 +200,12 @@ pub struct GradedPreset {
     /// Current lifecycle state of the preset (`probation`, `active`, `demoted`, `disabled`).
     pub state: PresetState,
     /// The grade its onboarding exams proved; none before onboarding, or
-    /// when it failed `l1`.
     pub onboarded_grade: Option<SkillGrade>,
     /// The grade calibration keeps it at: its onboarded grade, or lower.
     pub calibrated_grade: Option<SkillGrade>,
     /// A person's grade for it: routing reads it before the calibrated
-    /// one, and calibration leaves the preset alone while it is set.
     pub locked_grade: Option<SkillGrade>,
     /// When its calibration window starts: the last change of its
-    /// calibrated or locked grade, or of its state to a routed one.
-    /// Calibration reads only the tasks assigned since.
     pub window_start_ms: i64,
     /// Creation timestamp in Unix epoch milliseconds.
     pub created_at_ms: i64,
@@ -322,7 +214,6 @@ pub struct GradedPreset {
     /// The `grading.recorded` event that last changed it.
     pub last_event: i64,
     /// Until when routing skips it (a `preset.cooling` record: a
-    /// quota-exhausted engine's account): None means never cooled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooling_until_ms: Option<i64>,
 }
@@ -331,17 +222,12 @@ pub struct GradedPreset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct PresetDriver {
     /// A registered driver's id (`claude`, `agy`): the start command's
-    /// `engine`.
     pub driver: &'static str,
     /// The preset's `engine_label` names no registered driver: the worker
-    /// runs on Claude Code ([`crate::driver::DEFAULT`]), and the labels are
-    /// for people only.
     pub label_only: bool,
 }
 
 /// The engine a preset whose `engine_label` is `engine_label` runs
-/// ([`GradedPreset::driver_id`]): delivery reads it from a task row, which
-/// carries the label, not the whole preset.
 pub fn preset_driver(engine_label: &str) -> PresetDriver {
     match crate::driver::driver(engine_label) {
         Some(driver) => PresetDriver {
@@ -357,16 +243,11 @@ pub fn preset_driver(engine_label: &str) -> PresetDriver {
 
 impl GradedPreset {
     /// The engine its worker runs (design 7.1, "the one link"): its
-    /// `engine_label` when that names a registered driver, else Claude Code
-    /// with `label_only`. Driver ids equal Herdr's agent kinds. Pure: it
-    /// never reads whether the host can run the engine (delivery does, and
-    /// makes no start for an engine the host cannot run).
     pub fn driver_id(&self) -> PresetDriver {
         preset_driver(&self.engine_label)
     }
 
     /// The grade routing reads: none unless the state is routed, else the
-    /// locked grade if set, else the calibrated one.
     pub fn routing_grade(&self) -> Option<SkillGrade> {
         if self.state.is_routable() {
             self.locked_grade.or(self.calibrated_grade)
@@ -381,13 +262,11 @@ impl GradedPreset {
     }
 
     /// Whether routing skips it at `now_ms` (its `cooling_until_ms` has not
-    /// passed).
     pub fn is_cooling_at(&self, now_ms: i64) -> bool {
         self.cooling_until_ms.is_some_and(|until| until > now_ms)
     }
 
     /// The name of the profile it runs as: its [`ExecutionProfile`], else
-    /// its `model_profile`'s wire name (`default` or `cheap`).
     pub fn profile_name(&self) -> &str {
         self.execution_profile
             .as_ref()
@@ -395,9 +274,7 @@ impl GradedPreset {
     }
 }
 
-/// Whether some routable preset of `catalog` is graded for `difficulty`:
-/// what an unflagged `spawn task assign` needs before it routes through
-/// the catalog at the default `l2` (docs/agent-grading.md, "Assigning").
+/// Whether some routable preset of `catalog` is graded for `difficulty`.
 pub fn catalog_covers(catalog: &[GradedPreset], difficulty: TaskDifficulty) -> bool {
     let required = difficulty.required_grade();
     catalog
@@ -406,10 +283,7 @@ pub fn catalog_covers(catalog: &[GradedPreset], difficulty: TaskDifficulty) -> b
         .any(|grade| grade >= required)
 }
 
-/// Role of a tier in the top-down 3-tier grading stack:
-/// `T3` (`top-decision`, strategic & L2 escalation fallback),
-/// `T2` (`mainline`, default strong supervisor/execution mainline),
-/// `T1` (`mechanical-offload`, strictly deterministic cheap offload).
+/// Role of a tier in the top-down 3-tier grading stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TopDownTier {
@@ -424,16 +298,6 @@ pub enum TopDownTier {
 impl TopDownTier {
     /// Every tier in top-down order (`T3`, `T2`, `T1`).
     pub const ALL: [Self; 3] = [Self::TopDecision, Self::Mainline, Self::MechanicalOffload];
-
-    /// Wire name: `top-decision`, `mainline`, or `mechanical-offload`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::TopDecision => "top-decision",
-            Self::Mainline => "mainline",
-            Self::MechanicalOffload => "mechanical-offload",
-        }
-    }
-
     /// Corresponding skill grade.
     pub fn grade(self) -> SkillGrade {
         match self {
@@ -442,7 +306,6 @@ impl TopDownTier {
             Self::MechanicalOffload => SkillGrade::L1,
         }
     }
-
     /// Tier role corresponding to a [`SkillGrade`].
     pub fn from_grade(grade: SkillGrade) -> Self {
         match grade {
@@ -453,14 +316,13 @@ impl TopDownTier {
     }
 }
 
-impl fmt::Display for TopDownTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_str_enum!(TopDownTier, as_str {
+    TopDecision => "top-decision",
+    Mainline => "mainline",
+    MechanicalOffload => "mechanical-offload",
+});
 
 /// Wire tier-role name for a routing grade (`top-decision`, `mainline`, or
-/// `mechanical-offload`), when graded.
 pub fn tier_role(grade: Option<SkillGrade>) -> Option<&'static str> {
     grade.map(|g| TopDownTier::from_grade(g).as_str())
 }
@@ -510,9 +372,6 @@ pub struct TopDownPresetSpec {
 }
 
 /// The default top-down stack: `T3` (`claude-fable-5-2`) and `T2`
-/// (`gemini-pro-orchestrator-neon`), plus `T1` (`deepseek-v4` or
-/// `l1_model_label`, e.g. `deepseek-v4.1-flash` / `kimi`) when
-/// `include_l1` is true.
 pub fn topdown_default_stack(
     include_l1: bool,
     l1_model_label: Option<&str>,
@@ -562,11 +421,7 @@ pub fn topdown_default_stack(
     stack
 }
 
-/// Top-down difficulty resolution for an unflagged assignment:
-/// - route at `classified` when the catalog covers it;
-/// - when `classified` is `l1` and no `l1` preset is routable, fall back
-///   upward to `l2` when covered;
-/// - **never** silently downgrade `l3` to `l2` when `l3` is uncovered (`None`).
+/// Top-down difficulty resolution for an unflagged assignment.
 pub fn resolve_routing_difficulty(
     catalog: &[GradedPreset],
     classified: TaskDifficulty,
@@ -581,8 +436,6 @@ pub fn resolve_routing_difficulty(
 }
 
 /// Whether `classified` may be offloaded to an active `l1` preset: strictly
-/// deterministic `l1` with no positive risk/scope signals and an [`PresetState::Active`]
-/// preset graded `l1`.
 pub fn can_offload_to_l1(classified: &DifficultyClassification, catalog: &[GradedPreset]) -> bool {
     classified.difficulty == TaskDifficulty::L1
         && classified.score <= 0
@@ -621,27 +474,18 @@ pub struct RoutingDecision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_profile: Option<ExecutionProfile>,
     /// Whether the anti-starvation re-probe chose the preset
-    /// ([`route_with_reprobe`]) over the minimum-sufficient one.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reprobe: bool,
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 impl RoutingDecision {
     /// Whether quality rejections stepped the task up to a harder
-    /// difficulty.
     pub fn stepped_up(&self) -> bool {
         self.routed_difficulty != self.difficulty
     }
 }
 
 /// Why no preset was chosen. A named preset that cannot take the task is
-/// an error, and so is a catalog with nothing strong enough; only an
-/// unflagged `spawn task assign` falls back, and says so.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RoutingError {
     /// Named preset is absent from the catalog.
@@ -679,7 +523,6 @@ pub enum RoutingError {
         routed_difficulty: TaskDifficulty,
     },
     /// Named preset is cooling (a quota-exhausted engine's account, or a
-    /// person's hold) and routing does not give it a task before it ends.
     #[error("preset {preset_id} is cooling until {cooling_until_ms} ms: routing skips it")]
     Cooling {
         /// Requested preset identifier.
@@ -700,11 +543,6 @@ pub enum RoutingError {
 }
 
 /// The preset a task of `difficulty`, sent back for its quality
-/// `quality_rejections` times, runs on. Named (`explicit_preset`): that
-/// preset, if it is in the catalog, routable and graded at least what the
-/// routed difficulty requires, else an error. Otherwise the
-/// minimum-sufficient preset: of the routable presets graded at least
-/// that, the least by (grade, cost rank, preset id).
 pub fn route_preset(
     difficulty: TaskDifficulty,
     quality_rejections: u32,
@@ -715,9 +553,6 @@ pub fn route_preset(
 }
 
 /// [`route_preset`] at `now_ms`: a preset cooling then
-/// ([`GradedPreset::is_cooling_at`]) is never routed, named or not, so a
-/// quota-exhausted preset's tasks fall through to the next sufficient one
-/// and recover once its cooldown ends.
 pub fn route_preset_at(
     difficulty: TaskDifficulty,
     quality_rejections: u32,
@@ -809,7 +644,6 @@ pub struct ExamCaseResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnboardingVerdict {
     /// The highest grade every case at or below which passed; none when
-    /// `l1` did not.
     pub onboarded_grade: Option<SkillGrade>,
     /// `active` with a grade, `disabled` without.
     pub state: PresetState,
@@ -822,9 +656,6 @@ pub struct OnboardingVerdict {
 }
 
 /// The grade a preset's exam results prove: the highest grade G such that
-/// every grade up to G has at least one case and every case at or below G
-/// passed. A grade with no case, or with one failure, stops the climb
-/// there. Without `l1`, the preset is disabled.
 pub fn evaluate_onboarding(results: &[ExamCaseResult]) -> OnboardingVerdict {
     let mut onboarded_grade = None;
     for grade in SkillGrade::ALL {
@@ -858,37 +689,25 @@ pub fn evaluate_onboarding(results: &[ExamCaseResult]) -> OnboardingVerdict {
 }
 
 /// A closed class of system friction: what stood in the way of an attempt
-/// when the work was not at fault. Every bucket names one recorded
-/// condition; none is a guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "bucket", rename_all = "snake_case")]
 pub enum FrictionBucket {
     /// A remote handoff refused for its draft alone (a `task.reviewed`
-    /// send-back with `quality: false` and no `refusal_kind: "classifier_trip"`),
-    /// or one whose `refusal_kind` the record does not name.
     HandoffSchemaReject {},
     /// A queued remote job no node could admit for the data it names (a
-    /// `missing_label` blocker). Issue #678 closed the miss; the bucket
-    /// stays for the record it was measured over.
     DataAffinityMiss {},
     /// The landing lease or the patch cap, not the work: a gate's
-    /// `conflict` or `incompatible` against a base another patch holds.
     LeaseOrPatchCap {},
     /// A prompt a safety classifier stopped before it reached the agent (a
-    /// `task.reviewed` send-back with `quality: false` and
-    /// `refusal_kind: "classifier_trip"`).
     PromptSafetyTrip {},
     /// The controller's own host: a gate's `host_fault`, `no_room` or
-    /// `aborted`, which never judged the work.
     ControllerHostFault {},
     /// An infrastructure retry or jitter: a delivery, resume or retry spent
-    /// on the system's own timing, not on a judgment of the work.
     InfraRetryJitter {},
 }
 
 impl FrictionBucket {
     /// Every bucket, in the order the reports list them: the tie-break of
-    /// a Top-N list whose counts are equal.
     pub const ALL: [Self; 6] = [
         Self::HandoffSchemaReject {},
         Self::DataAffinityMiss {},
@@ -899,7 +718,6 @@ impl FrictionBucket {
     ];
 
     /// The bucket's wire name (`handoff_schema_reject`, ...): the string
-    /// its serde tag carries.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::HandoffSchemaReject {} => "handoff_schema_reject",
@@ -913,7 +731,6 @@ impl FrictionBucket {
 }
 
 /// Why one attempt failed, by responsibility: the agent's work, or the
-/// system around it. Exactly one of the two, never both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AttemptFailureKind {
@@ -928,8 +745,6 @@ pub enum AttemptFailureKind {
 
 impl AttemptFailureKind {
     /// What a `task.gated` verdict attributes the run to, or `None` when it
-    /// attributes nothing: `accepted` judged nothing, and `stale` is main
-    /// moving under the run, which is neither the work's nor the system's.
     pub fn of_gate_verdict(verdict: GateVerdict) -> Option<Self> {
         let friction = |bucket| Some(Self::SystemFriction { bucket });
         match verdict {
@@ -945,20 +760,11 @@ impl AttemptFailureKind {
     }
 
     /// [`Self::of_gate_verdict`] for a verdict's wire name; `None` for a
-    /// name the vocabulary does not hold, so an unreadable record
-    /// attributes nothing rather than guessing.
     pub fn of_gate_verdict_name(name: &str) -> Option<Self> {
         GateVerdict::parse(name).and_then(Self::of_gate_verdict)
     }
 
     /// What a `task.reviewed` send-back attributes. `quality: false` says
-    /// the record itself refused the work before judging it, so the
-    /// system's book takes it: `refusal_kind: "classifier_trip"` names a
-    /// safety classifier's trip ([`FrictionBucket::PromptSafetyTrip`]), and
-    /// `"draft_only"` or an absent kind names the handoff draft alone
-    /// ([`FrictionBucket::HandoffSchemaReject`]). A judged send-back
-    /// (absent, which every other record is, or `true`) is the work's. An
-    /// acceptance attributes nothing.
     pub fn of_review(
         accepted: bool,
         quality: Option<bool>,
@@ -979,7 +785,6 @@ impl AttemptFailureKind {
 }
 
 /// What a task proved on its work alone: the agent's book, immune to every
-/// system friction the task met along the way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum AgentTaskVerdict {
@@ -991,14 +796,11 @@ pub enum AgentTaskVerdict {
         quality_rejections: u32,
     },
     /// Cancelled by the system or a person, never judged on its work: no
-    /// sample for calibration.
     Unjudged {},
 }
 
 impl AgentTaskVerdict {
     /// Whether the record judged the work at all. Only these are samples
-    /// ([`calibrate_preset`]); an [`Self::Unjudged`] task never enters its
-    /// denominator.
     pub fn is_judged(self) -> bool {
         !matches!(self, Self::Unjudged {})
     }
@@ -1019,8 +821,6 @@ pub struct FrictionIncident {
 }
 
 /// One task's two orthogonal ledgers: what its work proved, and every
-/// system friction it met. Neither ever stands in for the other, so a task
-/// that hit the system and then passed still counts as a first pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDualLedger {
     /// Task identifier.
@@ -1033,13 +833,6 @@ pub struct TaskDualLedger {
 
 impl TaskDualLedger {
     /// A task's two ledgers from what its records say: a quality rejection
-    /// is the agent's, a system friction is kept beside it, and a task the
-    /// record never judged (`reached_judgment` false, no quality rejection)
-    /// is [`AgentTaskVerdict::Unjudged`].
-    ///
-    /// A task judged on its work and charged a friction is
-    /// [`AgentTaskVerdict::FirstPass`] *and* carries its incidents: the
-    /// orthogonality this type exists for.
     pub fn classify(
         task_id: i64,
         quality_rejections: u32,
@@ -1078,7 +871,6 @@ pub struct FrictionBucketTotal {
 }
 
 /// The system's book, aggregated over a set of tasks: what it cost and
-/// where it came from. It never mixes in what the agents' book says.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrictionSummary {
     /// Every friction incident counted.
@@ -1086,15 +878,12 @@ pub struct FrictionSummary {
     /// Tasks that met at least one incident.
     pub affected_tasks: u64,
     /// Of those, the tasks the record judged: the tax's numerator, so a
-    /// task nobody judged neither dilutes the tax nor inflates it.
     pub judged_affected_tasks: u64,
     /// The incidents' wasted time, summed.
     pub wasted_secs: u64,
     /// Tasks the record judged ([`AgentTaskVerdict::is_judged`]): the tax's
-    /// denominator.
     pub judged_tasks: u64,
     /// The buckets, most incidents first, at most [`FRICTION_TOP_N`] of
-    /// them (fewer when fewer met any friction).
     pub top: Vec<FrictionBucketTotal>,
 }
 
@@ -1119,9 +908,6 @@ impl FrictionSummary {
     }
 
     /// The book over incidents that each name the task they hit and whether
-    /// that task was judged, with `judged_tasks` given separately: a reader
-    /// that counts a whole record's judged tasks itself (some met no
-    /// friction, so they name no incident) passes its own total here.
     pub fn from_incidents(
         incidents: impl IntoIterator<Item = (i64, FrictionIncident, bool)>,
         judged_tasks: u64,
@@ -1172,8 +958,6 @@ impl FrictionSummary {
     }
 
     /// The share of judged tasks that met at least one friction, in
-    /// thousandths, rounded half away from zero; `None` with no judged
-    /// task. Integer only, like every rule here.
     pub fn tax_milli(&self) -> Option<i64> {
         let judged = i64::try_from(self.judged_tasks).ok()?;
         if judged == 0 {
@@ -1185,13 +969,11 @@ impl FrictionSummary {
 }
 
 /// One closed task of a preset, as calibration reads it: what its work
-/// proved, on the agent's book alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOutcomeSample {
     /// Task identifier included in the calibration window.
     pub task_id: i64,
     /// The task's verdict on its work: a system friction it met on the way
-    /// leaves this [`AgentTaskVerdict::FirstPass`].
     pub verdict: AgentTaskVerdict,
 }
 
@@ -1239,7 +1021,6 @@ pub enum CalibrationDecision {
 
 impl CalibrationDecision {
     /// The preset's calibrated grade and state after the decision; none
-    /// for a hold.
     pub fn outcome(&self, preset: &GradedPreset) -> Option<(SkillGrade, PresetState)> {
         match self {
             Self::Hold { .. } => None,
@@ -1258,23 +1039,6 @@ impl CalibrationDecision {
 }
 
 /// Move a preset's calibrated grade on its recent outcomes (newest first;
-/// only the first [`CALIBRATION_WINDOW`] judged ones): integer arithmetic
-/// only.
-///
-/// An [`AgentTaskVerdict::Unjudged`] outcome is no sample at all: a task
-/// the record cancelled for the system's or a person's reasons never judged
-/// the preset's work, so it enters neither the count nor the denominator,
-/// and a preset whose window is all frictions holds.
-///
-/// - a preset with a locked grade, an unrouted one, or one with no
-///   calibrated grade holds;
-/// - with at least [`DEMOTE_MIN_TOTAL`] outcomes of which fewer than
-///   [`DEMOTE_BELOW_PERCENT`] % passed first time, it is demoted one grade
-///   (disabled at `l1`);
-/// - below its onboarded grade, with at least [`RESTORE_MIN_TOTAL`]
-///   outcomes of which at least [`RESTORE_AT_PERCENT`] % passed first time,
-///   it is restored one grade;
-/// - otherwise it holds.
 pub fn calibrate_preset(
     preset: &GradedPreset,
     recent_outcomes: &[TaskOutcomeSample],
@@ -1296,7 +1060,6 @@ pub fn calibrate_preset(
         .filter(|sample| sample.verdict.is_judged())
         .take(CALIBRATION_WINDOW)
         .collect();
-    // The window is at most CALIBRATION_WINDOW long: both counts fit.
     let total = u32::try_from(window.len()).unwrap_or(u32::MAX);
     let first_pass = u32::try_from(
         window
@@ -1343,11 +1106,6 @@ pub fn calibrate_preset(
 pub const EXECUTION_PROFILE_MAX: usize = 64;
 
 /// A named execution profile a graded preset stands for (phase 2): any
-/// name of [`is_preset_id`]'s shape, so a catalog tells apart as many
-/// runtimes as it names, not two. It travels as its bare name, like a
-/// [`ModelProfile`]; the two phase-1 names (`default`, `cheap`) are the
-/// [`ModelProfile`]s themselves and are never stored as one (a preset
-/// named on them keeps `execution_profile` null, exactly as in phase 1).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ExecutionProfile(String);
@@ -1391,18 +1149,7 @@ impl From<ModelProfile> for ExecutionProfile {
     }
 }
 
-impl fmt::Display for ExecutionProfile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 /// The profile a preset registers as, from `spawn grade register`'s
-/// `--model-profile` (the runtime switch, `default` or `cheap`) and
-/// `--execution-profile` (any name): `(model_profile, execution_profile)`.
-/// A builtin name given as the execution profile is that model profile
-/// (and must agree with `--model-profile` when both are given); any other
-/// name runs on `--model-profile`, `default` unless given.
 pub fn registered_profile(
     model_profile: Option<&str>,
     execution_profile: Option<&str>,
@@ -1430,23 +1177,18 @@ pub fn registered_profile(
 }
 
 /// The version of [`classify_difficulty`]'s rules, carried on every
-/// classification so a recorded one says which rules decided it.
 pub const CLASSIFIER_RULES: &str = "brief-v3";
 
 /// A classification's score at or above which a task is `l3`.
 pub const CLASSIFY_L3_AT: i32 = 4;
 
 /// A classification's score at or below which a task is `l1` (only when
-/// no risk marker matched, see [`classify_difficulty`]).
 pub const CLASSIFY_L1_AT: i32 = -2;
 
 /// The longest brief [`classify_difficulty`] may call `l1`.
 pub const CLASSIFY_L1_MAX_CHARS: usize = 400;
 
 /// One rule of [`classify_difficulty`] that matched: its name, the points
-/// it gave and what it matched. The evidence is the rule's own vocabulary
-/// (a keyword of its list, a count): never free text of the brief, so a
-/// recorded classification carries nothing the brief's masking would hide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassificationSignal {
     /// Stable identifier of the matched classification rule.
@@ -1472,7 +1214,6 @@ pub struct DifficultyClassification {
 
 impl DifficultyClassification {
     /// Whether any rule matched: a brief no rule says anything of is the
-    /// default `l2`, exactly as an unflagged phase-1 assignment.
     pub fn has_signal(&self) -> bool {
         !self.signals.is_empty()
     }
@@ -1503,7 +1244,6 @@ impl DifficultyClassification {
     }
 }
 
-/// Security markers: a token starting with one of these.
 const SECURITY_STEMS: &[&str] = &[
     "security",
     "vulnerab",
@@ -1524,8 +1264,6 @@ const SECURITY_STEMS: &[&str] = &[
 const SECURITY_PHRASES: &[&str] = &[
     "安全", "凭据", "密钥", "权限", "沙箱", "鉴权", "认证", "提权", "漏洞", "注入",
 ];
-
-/// Migration markers: a token starting with one of these, or a phrase.
 const MIGRATION_STEMS: &[&str] = &["migrat", "schema", "backfill", "refold"];
 const MIGRATION_PHRASES: &[&str] = &[
     "alter table",
@@ -1536,8 +1274,6 @@ const MIGRATION_PHRASES: &[&str] = &[
     "不可逆",
     "破坏性变更",
 ];
-
-/// Strategic / architectural markers (`+3`, cancelling low-risk).
 const ARCHITECTURE_PHRASES: &[&str] = &[
     "architecture",
     "architectural",
@@ -1557,8 +1293,6 @@ const ARCHITECTURE_PHRASES: &[&str] = &[
     "顶层设计",
     "共识",
 ];
-
-/// Concurrency markers.
 const CONCURRENCY_STEMS: &[&str] = &["deadlock", "concurren", "transaction", "atomic"];
 const CONCURRENCY_PHRASES: &[&str] = &[
     "race condition",
@@ -1569,8 +1303,6 @@ const CONCURRENCY_PHRASES: &[&str] = &[
     "锁顺序",
     "原子性",
 ];
-
-/// Cross-cutting markers.
 const CROSS_CUTTING_STEMS: &[&str] = &["refactor", "redesign", "architect", "rewrite"];
 const CROSS_CUTTING_PHRASES: &[&str] = &[
     "across crates",
@@ -1583,18 +1315,7 @@ const CROSS_CUTTING_PHRASES: &[&str] = &[
     "跨crate",
     "全局改造",
 ];
-
-/// Multi-step markers.
 const MULTI_STEP_STEMS: &[&str] = &["multi-step", "end-to-end", "phase", "pipeline"];
-
-/// Low-risk markers (`brief-v3`): mechanical, repetitive or tagging work
-/// only, where the result is decided by the request and not by judgement.
-/// Semantic writing (`wording`, `readme`, `docstring`, "docs only") is not
-/// one, and neither is `one-line`, which says nothing about determinism.
-/// A generic verb or noun (`comment`, `rename`, `bump`) also names real
-/// engineering work ("add comment support", "rename it and update every
-/// caller", "bump tokio and fix whatever breaks"), so none of those is one.
-/// These count wherever they stand.
 const LOW_RISK_STEMS: &[&str] = &[
     "typo",
     "spelling",
@@ -1614,44 +1335,21 @@ const LOW_RISK_PHRASES: &[&str] = &[
     "注释",
     "重命名",
 ];
-
-/// Tagging markers that count only as the brief's first word, in the
-/// imperative form that names the work: exactly `tag` or `label` ("Tag the
-/// open tasks", "Label the stale issues", the next word one of
-/// [`DETERMINERS`], so "Tag matching is case-sensitive" is a report and
-/// "Tag release v1.2" is not counted), or a word starting `bulk-`
-/// ("Bulk-label ..."). A plural or a noun phrase there is the subject of a
-/// report ("Labels vanish after a restart", "Bulk import fails"), and
-/// anywhere else they name a thing the work is about ("fix the crash in
-/// tag matching"). Only the first line is read: a later line's "Tag the
-/// release" is one step of larger work.
 const LOW_RISK_LEAD_WORDS: &[&str] = &["tag", "label"];
 const LOW_RISK_LEAD_PREFIX: &str = "bulk-";
-
-/// `regenerat*` is a marker only when its object is a generated artifact
-/// ("regenerate the fixtures", "regenerate the golden snapshots"): the
-/// next word, past a determiner, starts with one of these. Never for a
-/// value the code makes ("regenerate the session token and update the
-/// snapshot test").
 const REGENERATE_STEM: &str = "regenerat";
 const GENERATED_ARTIFACT_STEMS: &[&str] =
     &["fixture", "snapshot", "lockfile", "golden", "generated"];
 const DETERMINERS: &[&str] = &[
     "the", "a", "an", "all", "its", "their", "our", "this", "these",
 ];
-
-/// Words that cancel the low-risk rule: words that widen a change past a
-/// small one, authoring words (writing that needs judgement), words naming
-/// code to build, and words naming a defect, performance or behaviour.
 const BROADENING_STEMS: &[&str] = &[
-    // Widening.
     "every",
     "whatever",
     "caller",
     "implement",
     "support",
     "feature",
-    // Authoring.
     "writ",
     "rewrit",
     "draft",
@@ -1664,14 +1362,12 @@ const BROADENING_STEMS: &[&str] = &[
     "reword",
     "rephras",
     "comment",
-    // Code to build.
     "filter",
     "render",
     "pars",
     "endpoint",
     "api",
     "display",
-    // Defect, performance, behaviour.
     "bug",
     "crash",
     "debug",
@@ -1686,7 +1382,6 @@ const BROADENING_STEMS: &[&str] = &[
     "dedup",
     "automat",
     "handl",
-    // A defect reported subject-first ("Tags are lost on reload").
     "fail",
     "lost",
     "lose",
@@ -1695,7 +1390,6 @@ const BROADENING_STEMS: &[&str] = &[
     "vanish",
     "broke",
     "corrupt",
-    // Destructive or mutating verbs cancelling low-risk mechanical offload.
     "delete",
     "remove",
     "drop",
@@ -1707,13 +1401,10 @@ const BROADENING_PHRASES: &[&str] = &[
     "删除", "移除", "修复", "实现", "设计", "重构", "优化", "修改", "新增", "逻辑", "架构",
 ];
 
-/// File extensions a path token ends with.
 const PATH_EXTENSIONS: &[&str] = &[
     ".rs", ".sql", ".ts", ".tsx", ".md", ".sh", ".toml", ".json", ".py", ".yml", ".yaml",
 ];
 
-/// The keywords of `stems` (prefixes of a word) and `phrases` (anywhere
-/// in the text) that `words` / `text` hold, each once, in list order.
 fn matched(words: &[&str], text: &str, stems: &[&str], phrases: &[&str]) -> Vec<String> {
     stems
         .iter()
@@ -1723,8 +1414,6 @@ fn matched(words: &[&str], text: &str, stems: &[&str], phrases: &[&str]) -> Vec<
         .collect()
 }
 
-/// How many lines of `text` are enumerated steps: starting `- `, `* `, or
-/// a number of at most two digits and `.` or `)`.
 fn enumerated_steps(text: &str) -> usize {
     text.lines()
         .map(str::trim_start)
@@ -1740,8 +1429,6 @@ fn enumerated_steps(text: &str) -> usize {
         .count()
 }
 
-/// How many distinct file paths `tokens` name: a token with a known
-/// extension, or with a `/` and a letter.
 fn named_paths(tokens: &[&str]) -> usize {
     let mut paths: Vec<&str> = tokens
         .iter()
@@ -1756,8 +1443,6 @@ fn named_paths(tokens: &[&str]) -> usize {
     paths.len()
 }
 
-/// How many distinct crates `tokens` name: the segment after `crates/`
-/// in a path, or a `spawn-<name>` token, `spawn-` dropped either way.
 fn named_crates(tokens: &[&str]) -> usize {
     let mut crates: Vec<&str> = tokens
         .iter()
@@ -1783,8 +1468,6 @@ fn named_crates(tokens: &[&str]) -> usize {
     crates.len()
 }
 
-/// The tokens of a lowercased `text`: runs of letters, digits, `_`, `-`,
-/// `.` and `/`, trimmed of `.`, `-` and `/` at either end.
 fn tokenize(text: &str) -> Vec<&str> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')))
         .map(|token| token.trim_matches(|c: char| matches!(c, '.' | '-' | '/')))
@@ -1792,7 +1475,6 @@ fn tokenize(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// `tokens` split at `/`, so a keyword is read in every path segment.
 fn path_words<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
     tokens
         .iter()
@@ -1801,10 +1483,6 @@ fn path_words<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
-/// The `low_risk` evidence: [`LOW_RISK_STEMS`] and [`LOW_RISK_PHRASES`]
-/// anywhere, a [`LOW_RISK_LEAD_WORDS`] or [`LOW_RISK_LEAD_PREFIX`] word as
-/// the brief's first word, and `regenerat*` whose object is a
-/// [`GENERATED_ARTIFACT_STEMS`] word.
 fn low_risk_markers(words: &[&str], text: &str) -> Vec<String> {
     let mut markers = matched(words, text, LOW_RISK_STEMS, LOW_RISK_PHRASES);
     if let Some(lead) = words.first() {
@@ -1834,41 +1512,9 @@ fn low_risk_markers(words: &[&str], text: &str) -> Vec<String> {
 }
 
 /// The difficulty a task's brief (and objective, if the caller appends
-/// it) reads as: a deterministic, integer-only rule-set over its structure
-/// and wording, every matched rule kept as evidence ([`CLASSIFIER_RULES`]).
-///
-/// Points, summed:
-/// - `security` +4: a security marker (auth, credential, injection, ...);
-/// - `migration` +4: a schema or data migration (migrat*, schema, alter
-///   table, backfill, data loss, ...);
-/// - `architecture` +3: strategic/architectural decisions (architecture,
-///   rfc, adr, protocol, consensus, threat model, key rotation, 重大决策, ...);
-/// - `concurrency` +2: a race, deadlock, transaction, ...;
-/// - `cross_cutting` +2: a refactor, redesign, rewrite, ...;
-/// - `multi_step` +1 for three or more enumerated steps (lines starting
-///   `1.`, `2)`, `-` or `*`), +1 more from six, +1 for a multi-step marker;
-/// - `file_scope` +1 from three distinct file paths named, +2 from six;
-/// - `crate_scope` +1 from two distinct crates named (`crates/<name>` or a
-///   `spawn-<name>` token), +2 from three;
-/// - `long_brief` +1 above 2000 characters;
-/// - `low_risk` -2: a mechanical marker (typo*, spelling*, formatting*,
-///   whitespace*, rustfmt*, mechanical*, repetitive*, "cargo fmt",
-///   "registry entry", Chinese mechanical markers anywhere; `tag` or
-///   `label` only as the brief's first word followed by a determiner,
-///   `bulk-*` only as its first word; regenerat* only when its object is
-///   a generated artifact: fixture*, snapshot*, lockfile*, golden*,
-///   generated*), only when no `security`, `migration`, `architecture` or
-///   `concurrency` rule matched and no broadening word is there.
-///
-/// `l3` from [`CLASSIFY_L3_AT`]; `l1` at or below [`CLASSIFY_L1_AT`] when
-/// no risk rule matched, at most one file is named and the brief is at
-/// most [`CLASSIFY_L1_MAX_CHARS`] characters; `l2` otherwise, and for a
-/// brief no rule matched.
 pub fn classify_difficulty(brief: &str) -> DifficultyClassification {
     let text = brief.to_ascii_lowercase();
     let tokens = tokenize(&text);
-    // Keywords are read in every path segment too: `sql/schema.sql` names
-    // the schema.
     let words = path_words(&tokens);
     let mut signals = Vec::new();
     let mut add = |rule: &str, points: i32, evidence: Vec<String>| {
@@ -1956,12 +1602,9 @@ pub fn classify_difficulty(brief: &str) -> DifficultyClassification {
 }
 
 /// How long a routable preset may go without a task first assigned to it
-/// at its calibrated grade before the anti-starvation re-probe gives it
-/// one, by default: 6 hours.
 pub const REPROBE_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
 
 /// When a preset last had a task first assigned to it at one difficulty
-/// (`mission_tasks.first_preset_id`, `difficulty`, `created_at_ms`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresetActivity {
     /// Preset identifier.
@@ -1973,13 +1616,6 @@ pub struct PresetActivity {
 }
 
 /// Whether `preset` is due a re-probe at `now_ms`: routable, its grade not
-/// locked (calibration leaves a locked preset alone, so probing it proves
-/// nothing), and no task first assigned to it at its calibrated grade's
-/// difficulty for `interval_ms`, counted from the later of that last
-/// assignment and its window's start (a preset just onboarded, enabled or
-/// regraded is never due at once). A demoted preset losing every task at
-/// its new grade to a cheaper one, or one graded above every task it is
-/// given, is what this finds.
 pub fn reprobe_due(
     preset: &GradedPreset,
     activity: &[PresetActivity],
@@ -2017,13 +1653,6 @@ pub fn reprobe_plan(
 }
 
 /// [`route_preset`] for an unflagged assignment (never a named preset,
-/// never a rework), with the anti-starvation re-probe: when some preset
-/// graded exactly for `difficulty` (so the task lands in its calibration
-/// window) is due a re-probe ([`reprobe_due`]), the task goes to it
-/// instead of the minimum-sufficient one: the longest-starved first, then
-/// by cost rank and id. Bounded: once given the task, a preset is not due
-/// again for `interval_ms`, so each starved preset takes at most one task
-/// per interval, and every other task routes as [`route_preset`] says.
 pub fn route_with_reprobe(
     difficulty: TaskDifficulty,
     catalog: &[GradedPreset],
@@ -2073,27 +1702,20 @@ pub fn route_with_reprobe(
 }
 
 /// Whether a gate's verdict sends a task back for its quality: `rejected`
-/// alone. A merge `conflict` or an `incompatible` head (fleet concurrency),
-/// a `host_fault`, `no_room` or `aborted` (the host could not judge it,
-/// or a timeout), `stale` (nothing was judged) and `accepted` never count,
-/// and never step a task's rework up.
 pub fn is_quality_rejection(verdict: &str) -> bool {
     verdict == "rejected"
 }
 
 /// Minimum calibration window duration (in days) before PV5 durability signals
-/// switch from shadow observation into calibration decisions.
 pub const PV5_MIN_WINDOW_DAYS: u64 = 28;
 
 /// Minimum closed outcome samples required before calibration acts (aligned with
-/// [`DEMOTE_MIN_TOTAL`]).
 pub const PV5_MIN_SAMPLES: u64 = 5;
 
 /// Number of milliseconds in one whole UTC day (`86_400_000`).
 pub const PV5_DAY_MS: i64 = 86_400_000;
 
 /// Per-tier count of closed calibration outcome samples collected inside active
-/// preset windows (`l1`, `l2`, `l3`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pv5TierSamples {
     /// Samples for `l1` (`mechanical-offload`) tasks.
@@ -2121,7 +1743,6 @@ impl Pv5TierSamples {
 }
 
 /// Aggregated calibration window sample counts for a `(preset_id, difficulty)`
-/// pair read from `mission_tasks` for PV5 readiness reporting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pv5SampleSummary {
     /// Preset identifier (`mission_tasks.first_preset_id`).
@@ -2131,7 +1752,6 @@ pub struct Pv5SampleSummary {
     /// Total closed outcomes in the preset's calibration window.
     pub total: u64,
     /// First-pass closed outcomes (`state in ('landed', 'accepted')` and zero
-    /// quality rejections).
     pub first_pass: u64,
     /// Earliest `created_at_ms` among matching sample rows.
     pub earliest_at_ms: Option<i64>,
@@ -2155,7 +1775,6 @@ pub struct Pv5PresetSample {
 }
 
 /// Read-only PV5 28-day calibration window readiness snapshot exposed by
-/// `spawn grade status --json` and `GET /api/grading`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pv5CalibrationWindow {
     /// Total closed calibration samples collected across all tiers.
@@ -2167,7 +1786,6 @@ pub struct Pv5CalibrationWindow {
     /// Minimum closed sample count required before calibration demotes (`5`).
     pub min_samples: u64,
     /// True once both `window_days_elapsed >= min_window_days` and
-    /// `samples_collected >= min_samples`.
     pub ready_to_calibrate: bool,
     /// Baseline window start timestamp in Unix epoch milliseconds, if any.
     pub window_start_ms: Option<i64>,
@@ -2178,7 +1796,6 @@ pub struct Pv5CalibrationWindow {
 }
 
 /// Evaluates pure PV5 28-day calibration window readiness from the current
-/// catalog, aggregated window samples, and wall clock `now_ms`.
 pub fn evaluate_pv5_window(
     catalog: &[GradedPreset],
     samples: &[Pv5SampleSummary],

@@ -1,5 +1,4 @@
 //! The closed views of an episode: closure, lifecycle, delivery, report
-//! and gate.
 
 use crate::mission::TaskState;
 
@@ -16,7 +15,6 @@ pub struct EpisodeClosedAt {
 }
 
 /// Terminal closure variant pairing outcome, terminal [`TaskState`], actor,
-/// and reason without contradictory combinations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpisodeClosure<'a> {
     /// Gated task landed onto the mission's target branch (`task.landed`).
@@ -99,7 +97,6 @@ impl<'a> EpisodeClosure<'a> {
 }
 
 /// Closed-set lifecycle view unifying `state`, `outcome`, `closed_seq`,
-/// `closed_at_ms`, `terminal_by`, and `terminal_reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpisodeLifecycle<'a> {
     /// Still open with no closure timestamp or terminal metadata.
@@ -149,22 +146,16 @@ impl EpisodeLifecycle<'_> {
 }
 
 /// Closed-set delivery view pairing `deliveries`, `last_command_id`, and
-/// `delivered_at_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpisodeDelivery {
     /// Not yet delivered (`deliveries == 0`, no command ID, no timestamp).
     Pending,
     /// Historical `legacy.imported` row from before `delivered_at_ms` existed
-    /// (`deliveries == 0`, `last_command_id: Some`, `delivered_at_ms: None`).
     LegacyCommandOnly {
         /// Command identifier recorded on the legacy row.
         command_id: i64,
     },
     /// Delivered at least once (`deliveries >= 1`, `delivered_at_ms: Some`).
-    /// `command_id` is `Some` after a replayed `task.delivered` to a session on
-    /// this host, `None` after one to an agent on a node (the episode's
-    /// `last_remote_job` names its job) and on imported legacy rows that
-    /// omitted it.
     Delivered {
         /// Most recent delivered command identifier, when recorded.
         command_id: Option<i64>,
@@ -206,7 +197,6 @@ impl EpisodeDelivery {
 }
 
 /// Closed-set report submission view pairing `reports`, `last_report`, and
-/// `last_report_commit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpisodeReport<'a> {
     /// No report submitted (`reports == 0`, no text, no commit).
@@ -252,13 +242,11 @@ impl<'a> EpisodeReport<'a> {
 }
 
 /// Closed-set gate evaluation view pairing `last_gate_verdict`, `gate_verdicts`,
-/// `base`, `candidate`, and `metric`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpisodeGate<'a> {
     /// No gate verdict or legacy gate artifacts recorded.
     Ungated,
     /// Gate artifact fields carried from a `legacy.imported` row with no
-    /// `task.gated` checkpoint history (`gate_verdicts` empty).
     LegacySnapshot {
         /// Baseline commit SHA imported from `mission_tasks`.
         base: Option<&'a str>,

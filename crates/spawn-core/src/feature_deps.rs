@@ -1,39 +1,17 @@
 //! Code dependency truth for the feature map (GitHub issue #100).
-//!
-//! Three parts, all pure (no IO, no clock: the caller passes today's date):
-//!
-//! - the code graph model the source extractors fill ([`CodeGraph`],
-//!   [`FileEdge`], [`Unit`], [`FileInfo`], [`Diagnostic`]);
-//! - [`project`]: file edges projected onto the registry's features. Files are
-//!   many-to-many, so one edge between two shared files becomes one feature
-//!   edge between the two owner sets (`from_any_of`, `to_any_of`), never one
-//!   per pair;
-//! - [`truth`]: the dependency-truth findings (`under_declared`,
-//!   `implied_only`, `test_only_undeclared`, `ghost`, `inverted`,
-//!   `unverifiable`, `static_cycle`, `basis_without_note`), the obligations of
-//!   the `kernel` and `entrypoint` roles (`kernel_leak`,
-//!   `entrypoint_imported`), and waivers (`waiver_unused`).
-//!
-//! Missing declarations are judged strictly (exact owner sets, production
-//! edges only) and ghosts leniently (any edge between the two subtrees, any
-//! scope), so that each kind of finding errs toward silence.
-//!
-//! The registry stays at schema version 1: roles, relation bases and waivers
-//! arrive in a separate [`TruthPolicy`] until the registry learns them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
 use crate::feature_coverage::{
-    FeatureKind, FeatureNode, FeatureRegistry, FeatureRelation, RelationKind, glob_matches,
+    FeatureKind, FeatureNode, FeatureRegistry, FeatureRelation, RelationKind,
 };
 
 /// Version of the [`TruthReport`] JSON shape.
 pub const TRUTH_SCHEMA_VERSION: u32 = 1;
 
 /// At most this many evidence edges are kept on one finding;
-/// `evidence_total` holds the real count.
 pub const EVIDENCE_LIMIT: usize = 5;
 
 /// What kind of package a [`Unit`] is.
@@ -100,31 +78,27 @@ pub enum EdgeKind {
 }
 
 impl EdgeKind {
-    /// Structural edges are kept in the graph but are not dependencies: a
-    /// `lib.rs` that declares 20 modules does not depend on 20 features.
+    /// Structural edges are kept in the graph but are not dependencies.
     pub const fn is_structural(self) -> bool {
         matches!(self, Self::Mod | Self::Reexport)
     }
-
-    /// The JSON spelling.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Use => "use",
-            Self::Path => "path",
-            Self::Mod => "mod",
-            Self::Reexport => "reexport",
-            Self::Include => "include",
-            Self::Import => "import",
-            Self::ImportType => "import_type",
-            Self::DynamicImport => "dynamic_import",
-            Self::Require => "require",
-            Self::PyImport => "py_import",
-            Self::PyFrom => "py_from",
-            Self::GoImport => "go_import",
-            Self::Asset => "asset",
-        }
-    }
 }
+
+impl_str_enum!(EdgeKind, as_str {
+    Use => "use",
+    Path => "path",
+    Mod => "mod",
+    Reexport => "reexport",
+    Include => "include",
+    Import => "import",
+    ImportType => "import_type",
+    DynamicImport => "dynamic_import",
+    Require => "require",
+    PyImport => "py_import",
+    PyFrom => "py_from",
+    GoImport => "go_import",
+    Asset => "asset",
+});
 
 /// Which build an edge belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -138,16 +112,7 @@ pub enum Scope {
     Build,
 }
 
-impl Scope {
-    /// The JSON spelling.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Prod => "prod",
-            Self::Test => "test",
-            Self::Build => "build",
-        }
-    }
-}
+impl_str_enum!(Scope, as_str { Prod => "prod", Test => "test", Build => "build" });
 
 /// How exactly an edge's target is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -160,22 +125,15 @@ pub enum Precision {
     /// Only the package is known.
     Package,
     /// A guess: no declaration, re-export or glob import of the module
-    /// names it, but one of its item-level macro calls mentions the name
-    /// (`label!(SessionId, ...)`), which may generate it.
     Macro,
 }
 
-impl Precision {
-    /// The JSON spelling.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Item => "item",
-            Self::Module => "module",
-            Self::Package => "package",
-            Self::Macro => "macro",
-        }
-    }
-}
+impl_str_enum!(Precision, as_str {
+    Item => "item",
+    Module => "module",
+    Package => "package",
+    Macro => "macro",
+});
 
 /// One file-to-file edge, with the line it starts on.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -213,18 +171,13 @@ pub enum Language {
     Go,
 }
 
-impl Language {
-    /// The JSON spelling.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Rust => "rust",
-            Self::Typescript => "typescript",
-            Self::Javascript => "javascript",
-            Self::Python => "python",
-            Self::Go => "go",
-        }
-    }
-}
+impl_str_enum!(Language, as_str {
+    Rust => "rust",
+    Typescript => "typescript",
+    Javascript => "javascript",
+    Python => "python",
+    Go => "go",
+});
 
 /// What a file is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -285,11 +238,8 @@ pub enum DiagnosticCode {
     /// A dynamic import whose argument is not a literal.
     DynamicUnresolved,
     /// An explicit import whose last segments name nothing the module
-    /// reached declares (a missing item, or one a macro generates): the edge
-    /// goes to that module's file at `module` precision.
     UnresolvedItem,
     /// A chain of re-exports longer than the extractor follows: no edge is
-    /// claimed.
     ReexportTooDeep,
 }
 
@@ -328,15 +278,12 @@ pub struct CodeGraph {
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     /// A shared foundation: anyone may use it undeclared; it may depend
-    /// only on other kernels.
     Kernel,
     /// A composition root: it may use anything undeclared; nothing should
-    /// import it.
     Entrypoint,
 }
 
 /// What a declared `depends_on` rests on. Only `code` is checked against
-/// the graph.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -457,24 +404,21 @@ impl FindingCode {
             Self::TestOnlyUndeclared | Self::Unverifiable | Self::WaiverUnused => Severity::Info,
         }
     }
-
-    /// The JSON spelling.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::UnderDeclared => "under_declared",
-            Self::ImpliedOnly => "implied_only",
-            Self::TestOnlyUndeclared => "test_only_undeclared",
-            Self::Ghost => "ghost",
-            Self::Inverted => "inverted",
-            Self::Unverifiable => "unverifiable",
-            Self::StaticCycle => "static_cycle",
-            Self::BasisWithoutNote => "basis_without_note",
-            Self::KernelLeak => "kernel_leak",
-            Self::EntrypointImported => "entrypoint_imported",
-            Self::WaiverUnused => "waiver_unused",
-        }
-    }
 }
+
+impl_str_enum!(FindingCode, as_str {
+    UnderDeclared => "under_declared",
+    ImpliedOnly => "implied_only",
+    TestOnlyUndeclared => "test_only_undeclared",
+    Ghost => "ghost",
+    Inverted => "inverted",
+    Unverifiable => "unverifiable",
+    StaticCycle => "static_cycle",
+    BasisWithoutNote => "basis_without_note",
+    KernelLeak => "kernel_leak",
+    EntrypointImported => "entrypoint_imported",
+    WaiverUnused => "waiver_unused",
+});
 
 /// One dependency-truth finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -497,19 +441,15 @@ pub struct Finding {
     /// Total count of underlying file edges supporting this finding.
     pub evidence_total: usize,
     /// At most [`EVIDENCE_LIMIT`] edges, except a cycle's closing edges,
-    /// which are all kept.
     pub evidence: Vec<FileEdge>,
     /// Actionable remediation summary for operators.
     pub fix: String,
     /// `static_cycle` only: the edge groups it keeps out of
-    /// `under_declared` and `implied_only` because no declaration can settle
-    /// them. Always present on a cycle, so nothing is hidden silently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suppressed: Option<Suppressed>,
 }
 
 /// The edge groups one `static_cycle` finding keeps out of the
-/// missing-declaration findings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suppressed {
     /// How many edge groups (`pairs.len()`).
@@ -538,11 +478,8 @@ pub struct SuppressedPair {
 #[serde(rename_all = "snake_case")]
 pub enum SuppressionReason {
     /// The reverse direction is also production code between the same
-    /// single owners: both declarations would be a `depends_on` cycle.
     Mutual,
     /// For some owner pair the target already reaches the source through
-    /// declared `depends_on` (the others being mutual): declaring it would
-    /// close a cycle.
     ClosesDeclaredCycle,
 }
 
@@ -587,7 +524,6 @@ pub struct ProjectionSummary {
     /// Both ends share an owner.
     pub internal: usize,
     /// An owner of one end is an ancestor or descendant of an owner of the
-    /// other.
     pub hierarchy: usize,
     /// Edges covered by a direct `depends_on` declaration.
     pub declared: usize,
@@ -672,7 +608,6 @@ pub struct FeatureIndex {
 
 impl FeatureIndex {
     /// Index `registry`: `files` ownership, `parent` and `contains` links,
-    /// and `depends_on` declarations.
     pub fn new(registry: &FeatureRegistry) -> Self {
         let mut index = Self::default();
         for node in &registry.features {
@@ -752,7 +687,6 @@ impl FeatureIndex {
         a == b || self.ancestors(a).contains(b) || self.ancestors(b).contains(a)
     }
 
-    /// `ids` and all their ancestors.
     fn with_ancestors<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> BTreeSet<String> {
         let mut all = BTreeSet::new();
         for id in ids {
@@ -762,10 +696,6 @@ impl FeatureIndex {
         all
     }
 
-    /// The features `from` reaches through declared `depends_on`, where a
-    /// declaration on a feature's ancestor counts as the feature's own.
-    /// The starting features are included only when a chain returns to
-    /// them.
     fn declared_reach(&self, from: &BTreeSet<String>) -> BTreeSet<String> {
         let mut reached = BTreeSet::new();
         let mut queue: VecDeque<String> = VecDeque::new();
@@ -789,8 +719,6 @@ impl FeatureIndex {
         reached
     }
 
-    /// Whether `from` reaches `to` through declared `depends_on` alone (the
-    /// graph `validate_registry` keeps acyclic).
     fn declared_path(&self, from: &str, to: &str) -> bool {
         let mut seen = BTreeSet::new();
         let mut queue: VecDeque<&str> = VecDeque::from([from]);
@@ -807,8 +735,6 @@ impl FeatureIndex {
         false
     }
 
-    /// Whether some feature of `from` (or an ancestor) declares `depends_on`
-    /// some feature of `to` (or an ancestor).
     fn declares(&self, from: &BTreeSet<String>, to: &BTreeSet<String>) -> bool {
         from.iter().any(|a| {
             self.depends
@@ -817,7 +743,6 @@ impl FeatureIndex {
         })
     }
 
-    /// The files owned by `id`'s subtree.
     fn subtree_files(&self, id: &str) -> BTreeSet<String> {
         self.subtree(id)
             .iter()
@@ -844,22 +769,11 @@ fn walk(start: &str, links: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<Str
 }
 
 /// Project the graph's file edges onto `registry`'s features.
-///
-/// For each non-structural edge `a -> b`: an end no feature owns is
-/// `unowned`; a shared owner makes it `internal`; an owner of one end that
-/// is an ancestor or descendant of an owner of the other makes it
-/// `hierarchy`. Every other edge joins the [`FeatureEdge`] of its owner
-/// sets, which is `declared` when any owner of `a` (or an ancestor)
-/// declares `depends_on` any owner of `b` (or an ancestor), `implied` when
-/// that is reachable only through a declared chain, else `undeclared`.
 pub fn project(graph: &CodeGraph, registry: &FeatureRegistry) -> FeatureGraph {
     project_with(graph, &FeatureIndex::new(registry))
 }
 
 /// Whether `path` belongs to test, bench, or example sources (`tests/`, `test/`,
-/// `__tests__/`, `benches/`, `examples/`, `testdata/`, `tests.rs`, `*_test.rs`,
-/// `*_tests.rs`, `*.test.*`, `*.spec.*`, `test_*.py`, `*_test.py`, `*_test.go`,
-/// `test-*.sh`), as classified by [`crate::path_role::classify_path`].
 pub fn is_test_only_path(path: &str) -> bool {
     crate::path_role::classify_path(path).is_excluded_from_prod_dep_graph()
 }
@@ -873,7 +787,6 @@ fn is_prod_file(graph: &CodeGraph, path: &str) -> bool {
 }
 
 /// Filter `graph` down to strictly production files and `Scope::Prod` edges,
-/// returning `(production_graph, excluded_test_edges)`.
 pub fn production_code_graph(graph: &CodeGraph) -> (CodeGraph, usize) {
     let files: BTreeMap<String, FileInfo> = graph
         .files
@@ -905,8 +818,6 @@ pub fn production_code_graph(graph: &CodeGraph) -> (CodeGraph, usize) {
 }
 
 /// One directed production dependency edge between two features (`from` depends
-/// on `to`). `file_edges` counts non-structural production code edges backing it
-/// (`0` when declared solely in the registry).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProductionFeatureEdge {
@@ -919,7 +830,6 @@ pub struct ProductionFeatureEdge {
 }
 
 /// Bottom-up execution wave schedule computed solely from production feature
-/// dependencies (all test-only edges excluded).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProductionDependencyTree {
@@ -934,8 +844,6 @@ pub struct ProductionDependencyTree {
 }
 
 /// Build the strict `ProductionOnly` feature dependency tree and bottom-up
-/// topological wave schedule from `graph` and `registry`, excluding all
-/// `Scope::Test` / `Scope::Build` / test-path edges.
 pub fn production_dependency_tree(
     graph: &CodeGraph,
     registry: &FeatureRegistry,
@@ -1120,7 +1028,6 @@ fn project_with(graph: &CodeGraph, index: &FeatureIndex) -> FeatureGraph {
     FeatureGraph { summary, edges }
 }
 
-/// Whether `text` is a `YYYY-MM-DD` date.
 fn is_date(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.len() == 10
@@ -1131,8 +1038,6 @@ fn is_date(text: &str) -> bool {
 }
 
 /// The dependency-truth report of `registry` against `graph`, with the
-/// roles, bases and waivers of `policy`. `today` (`YYYY-MM-DD`, UTC) decides
-/// which waivers have expired; the core has no clock.
 pub fn truth(
     graph: &CodeGraph,
     registry: &FeatureRegistry,
@@ -1204,7 +1109,6 @@ struct RoleIndex<'a> {
 }
 
 impl RoleIndex<'_> {
-    /// Whether `id` or one of its ancestors has `role`.
     fn has(&self, id: &str, role: Role) -> bool {
         self.roles.get(id) == Some(&role)
             || self
@@ -1219,7 +1123,6 @@ impl RoleIndex<'_> {
     }
 }
 
-/// Strongly connected components of the production feature graph.
 struct StaticCycles {
     component: BTreeMap<String, usize>,
     components: Vec<Vec<String>>,
@@ -1227,10 +1130,7 @@ struct StaticCycles {
 }
 
 impl StaticCycles {
-    /// Links come only from unambiguous production edges, whose both ends
-    /// have a single owner: the co-owners of a shared file make no link.
     fn new(projected: &FeatureGraph, index: &FeatureIndex) -> Self {
-        // One link per ordered feature pair, keeping its first file edge.
         let mut links: BTreeMap<String, BTreeMap<String, FileEdge>> = BTreeMap::new();
         for edge in &projected.edges {
             let ([a], [b]) = (edge.from_any_of.as_slice(), edge.to_any_of.as_slice()) else {
@@ -1261,7 +1161,6 @@ impl StaticCycles {
         }
     }
 
-    /// The cycle `a` and `b` both sit in, if any.
     fn joining(&self, a: &str, b: &str) -> Option<usize> {
         match (self.component.get(a), self.component.get(b)) {
             (Some(x), Some(y)) if x == y => Some(*x),
@@ -1269,13 +1168,10 @@ impl StaticCycles {
         }
     }
 
-    /// Whether production code runs `b -> a` between single owners.
     fn reverse_exists(&self, a: &str, b: &str) -> bool {
         self.links.get(b).is_some_and(|next| next.contains_key(a))
     }
 
-    /// One `static_cycle` per component, with the file edges of its
-    /// shortest cycle through its smallest id.
     fn findings(&self) -> Vec<Finding> {
         self.components
             .iter()
@@ -1306,7 +1202,6 @@ impl StaticCycles {
         let Some(start) = members.first() else {
             return Vec::new();
         };
-        // Breadth-first from `start` back to `start`, inside the component.
         let mut previous: BTreeMap<&String, &String> = BTreeMap::new();
         let mut queue: VecDeque<&String> = VecDeque::from([start]);
         let mut closing_from: Option<&String> = None;
@@ -1333,7 +1228,6 @@ impl StaticCycles {
             path.push(before);
             node = before;
         }
-        // `path` runs start, last, ..., first step, start: reverse it.
         path.reverse();
         path.windows(2)
             .filter_map(|pair| {
@@ -1346,8 +1240,6 @@ impl StaticCycles {
     }
 }
 
-/// Tarjan's strongly connected components with two or more members, each
-/// sorted, in order of their smallest member.
 fn tarjan(links: &BTreeMap<String, BTreeMap<String, FileEdge>>) -> Vec<Vec<String>> {
     struct State<'a> {
         links: &'a BTreeMap<String, BTreeMap<String, FileEdge>>,
@@ -1432,9 +1324,6 @@ fn finding(
     }
 }
 
-/// Why no declaration can settle the edge group `from -> to`, if so: for
-/// every owner pair, the reverse also runs in production code (mutual), or
-/// the target already reaches the source through declared `depends_on`.
 fn undeclarable(
     from: &[String],
     to: &[String],
@@ -1460,9 +1349,6 @@ fn undeclarable(
     })
 }
 
-/// Record a suppressed edge group on the `static_cycle` finding of the
-/// component it sits in, or on one for its own features (a cycle closed
-/// through declarations, or between co-owned files).
 fn record_suppressed(
     edge: &FeatureEdge,
     reason: SuppressionReason,
@@ -1525,7 +1411,6 @@ fn record_suppressed(
     suppressed.total = suppressed.pairs.len();
 }
 
-/// Findings on code edges: missing declarations and role obligations.
 fn edge_findings(
     projected: &FeatureGraph,
     index: &FeatureIndex,
@@ -1546,7 +1431,6 @@ fn edge_findings(
         let from_entry = roles.any(&edge.from_any_of, Role::Entrypoint);
         let to_entry = roles.any(&edge.to_any_of, Role::Entrypoint);
 
-        // Obligations hold whether or not the edge is declared.
         if !prod.is_empty() && from_kernel && !to_kernel {
             findings.push(finding(
                 FindingCode::KernelLeak,
@@ -1607,9 +1491,6 @@ fn edge_findings(
     }
 }
 
-/// The basis of `from depends_on relation.target` (`code` unless the
-/// policy says otherwise), and whether it carries a note (the policy's, else
-/// the relation's own).
 fn basis_of(policy: &TruthPolicy, from: &str, relation: &FeatureRelation) -> (Basis, bool) {
     let declared = policy
         .bases
@@ -1624,8 +1505,6 @@ fn basis_of(policy: &TruthPolicy, from: &str, relation: &FeatureRelation) -> (Ba
     (basis, has_note)
 }
 
-/// Findings on declared `depends_on`: ghosts, inversions, unverifiable
-/// declarations and bases without a note.
 fn declaration_findings(
     graph: &CodeGraph,
     registry: &FeatureRegistry,
@@ -1733,8 +1612,6 @@ fn declaration_findings(
     }
 }
 
-/// Mark the findings each live waiver matches, and report every waiver
-/// that matched nothing.
 fn apply_waivers(waivers: &[Waiver], today: &str, findings: &mut Vec<Finding>) {
     let mut unused = Vec::new();
     for waiver in waivers {
@@ -1809,12 +1686,6 @@ fn waiver_matches(waiver: &Waiver, finding: &Finding) -> bool {
         })
 }
 
-/// Whether `finding` blocks `spawn features check --deps enforce`:
-/// unwaived structural/missing/role findings (`under_declared`, `ghost`,
-/// `inverted`, `basis_without_note`, `static_cycle`, `kernel_leak`,
-/// `entrypoint_imported`) plus expired waivers (`waiver_unused` naming
-/// expiration). `implied_only`, `test_only_undeclared`, `unverifiable`, and
-/// active/non-expired unused waivers are advisory only.
 fn is_enforced_truth_finding(finding: &Finding) -> bool {
     if finding.waived {
         return false;
@@ -1862,17 +1733,14 @@ impl PurityCode {
     pub const fn severity(self) -> Severity {
         Severity::Error
     }
-
-    /// The JSON spelling.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DomainDirectFiles => "domain_direct_files",
-            Self::GlobCatchAll => "glob_catch_all",
-            Self::CatchAllBucket => "catch_all_bucket",
-            Self::UnrelatedDirectorySpan => "unrelated_directory_span",
-        }
-    }
 }
+
+impl_str_enum!(PurityCode, as_str {
+    DomainDirectFiles => "domain_direct_files",
+    GlobCatchAll => "glob_catch_all",
+    CatchAllBucket => "catch_all_bucket",
+    UnrelatedDirectorySpan => "unrelated_directory_span",
+});
 
 /// One semantic purity finding against a registry feature node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2190,11 +2058,7 @@ fn check_node_purity(
 }
 
 /// Check semantic purity of `registry`: domain roots owning files directly,
-/// glob patterns inside `files`, catch-all bucket names/titles, and
-/// non-root capabilities spanning unrelated top-level directories without
-/// unifying code edges. Reuses `glob_matches` parity via explicit path check.
 pub fn check_purity(registry: &FeatureRegistry, graph: Option<&CodeGraph>) -> PurityReport {
-    let _ = glob_matches;
     let mut findings = Vec::new();
     for node in &registry.features {
         check_node_purity(node, graph, &mut findings);

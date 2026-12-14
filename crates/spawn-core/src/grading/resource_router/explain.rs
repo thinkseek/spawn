@@ -1,7 +1,6 @@
 //! Deterministic candidate ranking and human-readable explanation builders for
-//! [`super::select_resource`].
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 
 use super::super::PresetState;
 use super::{
@@ -9,178 +8,89 @@ use super::{
     NEAR_RESET_SECS, QuotaFreshness, RoutingPolicy, WarmBaseState, format_bps, format_usd,
 };
 
-pub(super) fn compare_candidates(
+pub(super) fn compare_candidates<'a>(
     policy: RoutingPolicy,
     cold_start: bool,
-    a: &EvaluatedCandidate<'_>,
-    b: &EvaluatedCandidate<'_>,
+    a: &EvaluatedCandidate<'a>,
+    b: &EvaluatedCandidate<'a>,
 ) -> Ordering {
+    let demoted = |c: &EvaluatedCandidate<'a>| c.candidate.preset.state != PresetState::Active;
+    let cold =
+        |c: &EvaluatedCandidate<'a>| !matches!(c.candidate.node.warm_base, WarmBaseState::Warm {});
+    let id = |c: &EvaluatedCandidate<'a>| c.candidate.candidate_id.as_str();
+    let tie = |c: &EvaluatedCandidate<'a>| (c.candidate.preset.preset_id.as_str(), id(c));
+    macro_rules! cmp_by {
+        ($f:expr) => {
+            ($f)(a).cmp(&($f)(b))
+        };
+    }
     if cold_start {
-        compare_cold_start(policy, a, b)
-    } else {
-        compare_empirical(policy, a, b)
+        return match policy {
+            RoutingPolicy::Auto => cmp_by!(|c: &EvaluatedCandidate<'a>| (
+                c.grade,
+                demoted(c),
+                c.candidate.preset.cost_rank,
+                c.estimate.time.queue_secs,
+                cold(c),
+                c.candidate.node.load1_milli,
+                tie(c),
+            )),
+            RoutingPolicy::SubscriptionFirst => cmp_by!(|c: &EvaluatedCandidate<'a>| (
+                c.estimate.cost.incremental_cash_micro_usd > 0,
+                c.estimate.cost.subscription_opportunity_micro_usd,
+                c.grade,
+                demoted(c),
+                c.candidate.preset.cost_rank,
+                tie(c),
+            )),
+            RoutingPolicy::QualityFirst => cmp_by!(|c: &EvaluatedCandidate<'a>| (
+                Reverse(c.grade),
+                demoted(c),
+                c.candidate.preset.cost_rank,
+                c.estimate.time.queue_secs,
+                tie(c),
+            )),
+            RoutingPolicy::SpeedFirst => cmp_by!(|c: &EvaluatedCandidate<'a>| (
+                c.estimate.time.total_expected_secs,
+                c.estimate.time.queue_secs,
+                cold(c),
+                c.grade,
+                demoted(c),
+                c.candidate.preset.cost_rank,
+                tie(c),
+            )),
+        };
     }
-}
-
-fn compare_cold_start(
-    policy: RoutingPolicy,
-    a: &EvaluatedCandidate<'_>,
-    b: &EvaluatedCandidate<'_>,
-) -> Ordering {
-    let a_demoted = a.candidate.preset.state != PresetState::Active;
-    let b_demoted = b.candidate.preset.state != PresetState::Active;
-    let a_cold = !matches!(a.candidate.node.warm_base, WarmBaseState::Warm {});
-    let b_cold = !matches!(b.candidate.node.warm_base, WarmBaseState::Warm {});
-    let tie = || {
-        a.candidate
-            .preset
-            .preset_id
-            .cmp(&b.candidate.preset.preset_id)
-            .then_with(|| a.candidate.candidate_id.cmp(&b.candidate.candidate_id))
-    };
     match policy {
-        RoutingPolicy::Auto => a
-            .grade
-            .cmp(&b.grade)
-            .then(a_demoted.cmp(&b_demoted))
-            .then(
-                a.candidate
-                    .preset
-                    .cost_rank
-                    .cmp(&b.candidate.preset.cost_rank),
-            )
-            .then(a.estimate.time.queue_secs.cmp(&b.estimate.time.queue_secs))
-            .then(a_cold.cmp(&b_cold))
-            .then(
-                a.candidate
-                    .node
-                    .load1_milli
-                    .cmp(&b.candidate.node.load1_milli),
-            )
-            .then_with(tie),
-        RoutingPolicy::SubscriptionFirst => (a.estimate.cost.incremental_cash_micro_usd > 0)
-            .cmp(&(b.estimate.cost.incremental_cash_micro_usd > 0))
-            .then(
-                a.estimate
-                    .cost
-                    .subscription_opportunity_micro_usd
-                    .cmp(&b.estimate.cost.subscription_opportunity_micro_usd),
-            )
-            .then(a.grade.cmp(&b.grade))
-            .then(a_demoted.cmp(&b_demoted))
-            .then(
-                a.candidate
-                    .preset
-                    .cost_rank
-                    .cmp(&b.candidate.preset.cost_rank),
-            )
-            .then_with(tie),
-        RoutingPolicy::QualityFirst => b
-            .grade
-            .cmp(&a.grade)
-            .then(a_demoted.cmp(&b_demoted))
-            .then(
-                a.candidate
-                    .preset
-                    .cost_rank
-                    .cmp(&b.candidate.preset.cost_rank),
-            )
-            .then(a.estimate.time.queue_secs.cmp(&b.estimate.time.queue_secs))
-            .then_with(tie),
-        RoutingPolicy::SpeedFirst => a
-            .estimate
-            .time
-            .total_expected_secs
-            .cmp(&b.estimate.time.total_expected_secs)
-            .then(a.estimate.time.queue_secs.cmp(&b.estimate.time.queue_secs))
-            .then(a_cold.cmp(&b_cold))
-            .then(a.grade.cmp(&b.grade))
-            .then(a_demoted.cmp(&b_demoted))
-            .then(
-                a.candidate
-                    .preset
-                    .cost_rank
-                    .cmp(&b.candidate.preset.cost_rank),
-            )
-            .then_with(tie),
-    }
-}
-
-fn compare_empirical(
-    policy: RoutingPolicy,
-    a: &EvaluatedCandidate<'_>,
-    b: &EvaluatedCandidate<'_>,
-) -> Ordering {
-    let a_demoted = a.candidate.preset.state != PresetState::Active;
-    let b_demoted = b.candidate.preset.state != PresetState::Active;
-    let tie = || a.candidate.candidate_id.cmp(&b.candidate.candidate_id);
-    match policy {
-        RoutingPolicy::Auto => a
-            .estimate
-            .cost
-            .auto_objective_micro_usd
-            .cmp(&b.estimate.cost.auto_objective_micro_usd)
-            .then(b.estimate.first_pass_bps.cmp(&a.estimate.first_pass_bps))
-            .then(
-                a.estimate
-                    .time
-                    .total_expected_secs
-                    .cmp(&b.estimate.time.total_expected_secs),
-            )
-            .then(a_demoted.cmp(&b_demoted))
-            .then_with(tie),
-        RoutingPolicy::SubscriptionFirst => a
-            .estimate
-            .cost
-            .incremental_cash_micro_usd
-            .cmp(&b.estimate.cost.incremental_cash_micro_usd)
-            .then(
-                a.estimate
-                    .cost
-                    .subscription_opportunity_micro_usd
-                    .cmp(&b.estimate.cost.subscription_opportunity_micro_usd),
-            )
-            .then(
-                a.estimate
-                    .time
-                    .total_expected_secs
-                    .cmp(&b.estimate.time.total_expected_secs),
-            )
-            .then(b.estimate.first_pass_bps.cmp(&a.estimate.first_pass_bps))
-            .then_with(tie),
-        RoutingPolicy::QualityFirst => b
-            .estimate
-            .first_pass_bps
-            .cmp(&a.estimate.first_pass_bps)
-            .then(b.grade.cmp(&a.grade))
-            .then(a_demoted.cmp(&b_demoted))
-            .then(
-                a.estimate
-                    .time
-                    .total_expected_secs
-                    .cmp(&b.estimate.time.total_expected_secs),
-            )
-            .then(
-                a.estimate
-                    .cost
-                    .incremental_cash_micro_usd
-                    .cmp(&b.estimate.cost.incremental_cash_micro_usd),
-            )
-            .then_with(tie),
-        RoutingPolicy::SpeedFirst => a
-            .estimate
-            .time
-            .total_expected_secs
-            .cmp(&b.estimate.time.total_expected_secs)
-            .then(a.estimate.time.queue_secs.cmp(&b.estimate.time.queue_secs))
-            .then(b.estimate.first_pass_bps.cmp(&a.estimate.first_pass_bps))
-            .then(
-                a.estimate
-                    .cost
-                    .incremental_cash_micro_usd
-                    .cmp(&b.estimate.cost.incremental_cash_micro_usd),
-            )
-            .then_with(tie),
+        RoutingPolicy::Auto => cmp_by!(|c: &EvaluatedCandidate<'a>| (
+            c.estimate.cost.auto_objective_micro_usd,
+            Reverse(c.estimate.first_pass_bps),
+            c.estimate.time.total_expected_secs,
+            demoted(c),
+            id(c),
+        )),
+        RoutingPolicy::SubscriptionFirst => cmp_by!(|c: &EvaluatedCandidate<'a>| (
+            c.estimate.cost.incremental_cash_micro_usd,
+            c.estimate.cost.subscription_opportunity_micro_usd,
+            c.estimate.time.total_expected_secs,
+            Reverse(c.estimate.first_pass_bps),
+            id(c),
+        )),
+        RoutingPolicy::QualityFirst => cmp_by!(|c: &EvaluatedCandidate<'a>| (
+            Reverse(c.estimate.first_pass_bps),
+            Reverse(c.grade),
+            demoted(c),
+            c.estimate.time.total_expected_secs,
+            c.estimate.cost.incremental_cash_micro_usd,
+            id(c),
+        )),
+        RoutingPolicy::SpeedFirst => cmp_by!(|c: &EvaluatedCandidate<'a>| (
+            c.estimate.time.total_expected_secs,
+            c.estimate.time.queue_secs,
+            Reverse(c.estimate.first_pass_bps),
+            c.estimate.cost.incremental_cash_micro_usd,
+            id(c),
+        )),
     }
 }
 

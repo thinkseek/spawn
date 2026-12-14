@@ -1,10 +1,4 @@
 //! In-memory ledger of one coordination DAG's node outcomes.
-//!
-//! A [`DagLedger`] starts every node of a [`DagPlan`] at
-//! [`NodeOutcome::Pending`] and moves it through running, rejected, verified
-//! and escalated. It holds no clock, filesystem or log: callers hand it the
-//! strings and evidence, and it only refuses a move that the current outcome
-//! cannot take.
 
 use std::collections::BTreeMap;
 
@@ -58,19 +52,6 @@ impl DagLedger {
     }
 
     /// Move `node_id` to [`NodeOutcome::Running`] under `worker`.
-    ///
-    /// A pending node starts at attempt 1. A rejected node starts one attempt
-    /// past the ones it already spent, unless that would pass the plan's
-    /// rework budget. Starting again with the same worker is a no-op.
-    ///
-    /// # Errors
-    ///
-    /// [`DagError::InvalidInput`] when `worker` is not a worker token.
-    /// [`DagError::UnknownNode`] when the plan has no such node.
-    /// [`DagError::DependencyUnmet`] when a parent or dependency is not
-    /// verified. [`DagError::ReworkBudgetExhausted`] when the node has spent
-    /// its rework budget. [`DagError::InvalidTransition`] from any other phase,
-    /// or from a run held by a different worker.
     pub fn start_node(&mut self, node_id: &str, worker: &str) -> Result<(), DagError> {
         let worker = check_ascii_token("worker", worker, DAG_WORKER_CAP)?;
         let node = self.node_spec(node_id)?;
@@ -109,19 +90,6 @@ impl DagLedger {
     }
 
     /// Record `gate` for the attempt `worker` is running.
-    ///
-    /// A passing gate verifies the node at `head_commit`. A failing gate
-    /// rejects it, keeping the attempt count so a later start can rework it.
-    /// Recording the same passing gate at the same commit again is a no-op.
-    ///
-    /// # Errors
-    ///
-    /// [`DagError::InvalidInput`] when `worker`, `head_commit` or a touched
-    /// path is refused. [`DagError::UnknownNode`] when the plan has no such
-    /// node. [`DagError::InvalidTransition`] unless the node is running, or the
-    /// recorded pass is exactly this one. [`DagError::WorkerMismatch`] when
-    /// another worker holds the run. [`DagError::LeaseViolation`] when a
-    /// touched path sits under no exclusive lease of the node.
     pub fn record_gate(
         &mut self,
         node_id: &str,
@@ -183,15 +151,6 @@ impl DagLedger {
     }
 
     /// Give up on a rejected `node_id`, recording `reason`.
-    ///
-    /// Escalating again with the same reason is a no-op.
-    ///
-    /// # Errors
-    ///
-    /// [`DagError::InvalidInput`] when `reason` is not a reason token.
-    /// [`DagError::UnknownNode`] when the plan has no such node.
-    /// [`DagError::InvalidTransition`] unless the node is rejected, or it is
-    /// already escalated for a different reason.
     pub fn escalate_node(&mut self, node_id: &str, reason: &str) -> Result<(), DagError> {
         let reason = check_ascii_token("reason", reason, DAG_REASON_CAP)?;
         let attempts_used = match self.outcomes.get(node_id) {
@@ -212,7 +171,6 @@ impl DagLedger {
         Ok(())
     }
 
-    /// The node's spec, or [`DagError::UnknownNode`].
     fn node_spec(&self, node_id: &str) -> Result<&NodeSpec, DagError> {
         self.plan
             .nodes
@@ -221,7 +179,6 @@ impl DagLedger {
             .ok_or_else(|| unknown(node_id))
     }
 
-    /// [`DagError::DependencyUnmet`] unless `dep_id` is absent or verified.
     fn require_verified(&self, node_id: &str, dep_id: Option<&str>) -> Result<(), DagError> {
         let Some(dep_id) = dep_id else {
             return Ok(());
@@ -235,7 +192,6 @@ impl DagLedger {
         }
     }
 
-    /// The next run after `attempts_used`, or [`DagError::ReworkBudgetExhausted`].
     fn rework_run(
         &self,
         node_id: &str,
@@ -256,7 +212,6 @@ impl DagLedger {
         }
     }
 
-    /// [`DagError::LeaseViolation`] unless every path has an exclusive cover.
     fn require_exclusive(
         node_id: &str,
         node: &NodeSpec,
@@ -282,14 +237,12 @@ impl DagLedger {
     }
 }
 
-/// [`DagError::UnknownNode`] for `node_id`.
 fn unknown(node_id: &str) -> DagError {
     DagError::UnknownNode {
         node_id: node_id.to_owned(),
     }
 }
 
-/// [`DagError::InvalidTransition`] for `node_id`.
 fn refused(node_id: &str) -> DagError {
     DagError::InvalidTransition {
         node_id: node_id.to_owned(),
@@ -297,7 +250,6 @@ fn refused(node_id: &str) -> DagError {
     }
 }
 
-/// Touched paths as [`RepoPath`] values, in order.
 fn parse_touched(paths: &[String]) -> Result<Vec<RepoPath>, DagError> {
     paths
         .iter()
@@ -310,7 +262,6 @@ fn parse_touched(paths: &[String]) -> Result<Vec<RepoPath>, DagError> {
         .collect()
 }
 
-/// The gate's own reason, trimmed, or a fixed stand-in when it gave none.
 fn rejection_reason(gate: &GateEvidence) -> String {
     gate.reason()
         .map(str::trim)

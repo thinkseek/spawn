@@ -1,12 +1,6 @@
 //! Deterministic execution resource selection and explainability (issue #737).
-//!
-//! Builds strictly on top of existing agent grading ([`GradedPreset`],
-//! [`SkillGrade`], [`TaskDifficulty`], [`FrictionBucket`]), node admission
-//! signals, and preset/pool cooldowns. Every rule is pure, integer-only
-//! (micro-USD, seconds, basis points `0..=10_000`), and deterministic.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -20,14 +14,12 @@ use explain::{compare_candidates, explain_not_chosen, explain_winner};
 pub const BPS_SCALE: u64 = 10_000;
 
 /// Minimum judged peer-task samples required before empirical delivery metrics
-/// replace trusted grading fallback (aligned with [`super::DEMOTE_MIN_TOTAL`]).
 pub const MIN_EVIDENCE_SAMPLES: u32 = super::DEMOTE_MIN_TOTAL;
 
 /// Default TTL in seconds before a quota reading becomes stale (`unknown`).
 pub const DEFAULT_QUOTA_TTL_SECS: u64 = 300;
 
 /// Quota reset horizon (2 hours) within which remaining subscription quota
-/// receives a near-reset opportunity-cost discount.
 pub const NEAR_RESET_SECS: u64 = 7_200;
 
 /// Imputed value of delivery time under [`RoutingPolicy::Auto`] (`$0.001/s`).
@@ -35,7 +27,6 @@ pub const AUTO_TIME_VALUE_MICRO_USD_PER_SEC: u64 = 1_000;
 
 const MAX_EXTRA_REWORK_BPS: u64 = 50_000;
 
-/// Rounded ratio `num / den` in basis points (`0..=10_000`), or `None` when `den == 0`.
 pub(crate) fn rounded_bps(num: u64, den: u64) -> Option<u32> {
     let bps = num
         .saturating_mul(BPS_SCALE)
@@ -75,31 +66,20 @@ impl RoutingPolicy {
         Self::QualityFirst,
         Self::SpeedFirst,
     ];
-
-    /// Wire name (`auto`, `subscription-first`, `quality-first`, `speed-first`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::SubscriptionFirst => "subscription-first",
-            Self::QualityFirst => "quality-first",
-            Self::SpeedFirst => "speed-first",
-        }
-    }
-
     /// Parse a wire policy name.
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim().to_ascii_lowercase();
-        Self::ALL
-            .into_iter()
-            .find(|policy| policy.as_str() == trimmed)
+        Self::ALL.into_iter().find(|p| p.as_str() == trimmed)
     }
 }
 
-impl fmt::Display for RoutingPolicy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_str_enum!(RoutingPolicy, as_str {
+    Auto => "auto",
+    SubscriptionFirst => "subscription-first",
+    QualityFirst => "quality-first",
+    SpeedFirst => "speed-first",
+});
+impl_display_as_str!(RoutingPolicy);
 
 /// Data sensitivity scope enforced during hard filtering.
 #[derive(
@@ -118,17 +98,14 @@ pub enum DataScope {
     LocalOnly,
 }
 
-impl DataScope {
-    /// Wire name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Internal => "internal",
-            Self::Confidential => "confidential",
-            Self::LocalOnly => "local_only",
-        }
-    }
+impl_str_enum!(DataScope, as_str {
+    Public => "public",
+    Internal => "internal",
+    Confidential => "confidential",
+    LocalOnly => "local_only",
+});
 
+impl DataScope {
     /// Parse a wire data scope name.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -203,11 +180,16 @@ pub enum PaidMode {
     AllowPaidUnbounded {},
 }
 
-impl Default for PaidMode {
-    fn default() -> Self {
-        Self::AllowPaidUpToCap {}
-    }
-}
+impl_default_variant!(
+    PaidMode => AllowPaidUpToCap,
+    SandboxRequirement => UnattendedNamespace,
+    QuotaGuard => AllowUnknownConservative,
+    BusyNodePolicy => QueueWithWait,
+    PermissionState => Authorized,
+    NodeHealthState => Ready,
+    NodeIsolation => Namespace,
+    WarmBaseState => Cold,
+);
 
 /// Budget guard checked during hard filtering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,12 +217,6 @@ pub enum SandboxRequirement {
     Any {},
 }
 
-impl Default for SandboxRequirement {
-    fn default() -> Self {
-        Self::UnattendedNamespace {}
-    }
-}
-
 /// How stale/unknown quota readings are handled during hard filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "guard", rename_all = "snake_case")]
@@ -251,12 +227,6 @@ pub enum QuotaGuard {
     RequireFreshQuota {},
 }
 
-impl Default for QuotaGuard {
-    fn default() -> Self {
-        Self::AllowUnknownConservative {}
-    }
-}
-
 /// How a full node (`free_slots == 0`) is handled during hard filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "queue_policy", rename_all = "snake_case")]
@@ -265,12 +235,6 @@ pub enum BusyNodePolicy {
     QueueWithWait {},
     /// Hard-filter any node with `free_slots == 0`.
     RequireFreeSlot {},
-}
-
-impl Default for BusyNodePolicy {
-    fn default() -> Self {
-        Self::QueueWithWait {}
-    }
 }
 
 /// All task-level constraints passed to [`select_resource`].
@@ -361,12 +325,6 @@ pub enum PermissionState {
     },
 }
 
-impl Default for PermissionState {
-    fn default() -> Self {
-        Self::Authorized {}
-    }
-}
-
 /// Model capabilities advertised by a candidate preset.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCapabilities {
@@ -452,7 +410,6 @@ pub struct SharedQuotaPool {
 }
 
 /// Normalized quota state at evaluation time: stale data ALWAYS resolves to
-/// [`QuotaFreshness::Unknown`], never inferred as full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum QuotaFreshness {
@@ -484,7 +441,6 @@ pub enum QuotaFreshness {
 
 impl SharedQuotaPool {
     /// Resolve pool freshness at `now_ms` against `ttl_secs`.
-    /// Stale readings (`age > ttl_secs`) are strictly marked [`QuotaFreshness::Unknown`].
     pub fn resolve(&self, now_ms: i64, ttl_secs: u64) -> QuotaFreshness {
         if let Some(until) = self.cooling_until_ms.filter(|&until| until > now_ms) {
             let secs = u64::try_from(until.saturating_sub(now_ms)).unwrap_or(0) / 1000;
@@ -550,12 +506,6 @@ pub enum NodeHealthState {
     Degraded {},
 }
 
-impl Default for NodeHealthState {
-    fn default() -> Self {
-        Self::Ready {}
-    }
-}
-
 /// Closed sandbox isolation posture of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "isolation", rename_all = "snake_case")]
@@ -566,12 +516,6 @@ pub enum NodeIsolation {
     Unisolated {},
 }
 
-impl Default for NodeIsolation {
-    fn default() -> Self {
-        Self::Namespace {}
-    }
-}
-
 /// Whether the node holds a warm workspace base cache for this task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cache", rename_all = "snake_case")]
@@ -580,12 +524,6 @@ pub enum WarmBaseState {
     Warm {},
     /// Cold workspace checkout required.
     Cold {},
-}
-
-impl Default for WarmBaseState {
-    fn default() -> Self {
-        Self::Cold {}
-    }
 }
 
 /// Node resource and queue snapshot evaluated alongside a preset.
@@ -628,7 +566,6 @@ pub struct NodeResourceSnapshot {
 }
 
 /// Outcome of one historical peer task, strictly separating agent quality from
-/// infrastructure faults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PeerOutcome {
@@ -706,8 +643,6 @@ impl PeerTaskStats {
 }
 
 /// Aggregate raw peer-task observations into [`PeerTaskStats`] per `(preset_id, difficulty)`.
-/// Infrastructure faults (`PeerOutcome::InfraFault`) increment `infra_fault_samples`
-/// and NEVER enter `judged_samples`, `first_pass_samples`, or rework metrics.
 pub fn aggregate_peer_evidence(
     observations: &[PeerTaskObservation],
 ) -> BTreeMap<(String, TaskDifficulty), PeerTaskStats> {
@@ -733,31 +668,27 @@ pub fn aggregate_peer_evidence(
         match obs.outcome {
             PeerOutcome::InfraFault { .. } => {
                 entry.infra = entry.infra.saturating_add(1);
+                continue;
             }
             PeerOutcome::FirstPass {} => {
-                entry.judged = entry.judged.saturating_add(1);
                 entry.first_pass = entry.first_pass.saturating_add(1);
-                entry.queue_sum = entry.queue_sum.saturating_add(obs.queue_secs);
-                entry.prep_sum = entry.prep_sum.saturating_add(obs.prep_secs);
-                entry.exec_sum = entry.exec_sum.saturating_add(obs.exec_secs);
-                entry.verify_sum = entry.verify_sum.saturating_add(obs.verify_secs);
             }
             PeerOutcome::QualityRework {
                 rework_rounds,
                 rework_secs,
             } => {
-                entry.judged = entry.judged.saturating_add(1);
                 entry.reworked = entry.reworked.saturating_add(1);
                 entry.rework_rounds = entry
                     .rework_rounds
                     .saturating_add(u64::from(rework_rounds.max(1)));
                 entry.rework_secs_sum = entry.rework_secs_sum.saturating_add(rework_secs);
-                entry.queue_sum = entry.queue_sum.saturating_add(obs.queue_secs);
-                entry.prep_sum = entry.prep_sum.saturating_add(obs.prep_secs);
-                entry.exec_sum = entry.exec_sum.saturating_add(obs.exec_secs);
-                entry.verify_sum = entry.verify_sum.saturating_add(obs.verify_secs);
             }
         }
+        entry.judged = entry.judged.saturating_add(1);
+        entry.queue_sum = entry.queue_sum.saturating_add(obs.queue_secs);
+        entry.prep_sum = entry.prep_sum.saturating_add(obs.prep_secs);
+        entry.exec_sum = entry.exec_sum.saturating_add(obs.exec_secs);
+        entry.verify_sum = entry.verify_sum.saturating_add(obs.verify_secs);
     }
 
     map.into_iter()
@@ -1211,8 +1142,6 @@ impl EvaluatedCandidate<'_> {
 }
 
 /// Deterministically hard-filter, estimate, rank, and explain execution
-/// resource selection for `request` over a fixed `candidates` set and shared
-/// `pools` snapshot at `now_ms`.
 pub fn select_resource(
     request: &ResourceRoutingRequest,
     candidates: &[ResourceCandidate],
@@ -1464,8 +1393,10 @@ fn check_budget(
     }
     match request.budget.paid_mode {
         PaidMode::SubscriptionOnly {} => errors.push(FilterReason::PaidDisallowed {}),
-        PaidMode::AllowPaidUpToCap {} => {
-            if per_pass_cash.is_none() {
+        PaidMode::AllowPaidUpToCap {} | PaidMode::AllowPaidUnbounded {} => {
+            let require_priced = matches!(request.budget.paid_mode, PaidMode::AllowPaidUpToCap {})
+                || request.budget.max_incremental_cash_micro_usd.is_some();
+            if require_priced && per_pass_cash.is_none() {
                 errors.push(FilterReason::UnpricedPaidBlocked {});
             } else if let Some(cap) = request.budget.max_incremental_cash_micro_usd
                 && incremental_cash > cap
@@ -1474,18 +1405,6 @@ fn check_budget(
                     estimated_incremental_micro_usd: incremental_cash,
                     limit_micro_usd: cap,
                 });
-            }
-        }
-        PaidMode::AllowPaidUnbounded {} => {
-            if let Some(cap) = request.budget.max_incremental_cash_micro_usd {
-                if per_pass_cash.is_none() {
-                    errors.push(FilterReason::UnpricedPaidBlocked {});
-                } else if incremental_cash > cap {
-                    errors.push(FilterReason::OverBudget {
-                        estimated_incremental_micro_usd: incremental_cash,
-                        limit_micro_usd: cap,
-                    });
-                }
             }
         }
     }
@@ -1847,9 +1766,6 @@ fn estimate_time(
     }
 }
 
-/// Opportunity-cost multiplier in basis points (`10_000` = 1.00x).
-/// Near quota reset (`<= NEAR_RESET_SECS`): discounted (`1_000..=3_000` bps).
-/// Stale/unknown quota: conservative `12_500` bps (1.25x), NEVER assumed full.
 fn opportunity_multiplier_bps(quota: QuotaFreshness) -> u64 {
     match quota {
         QuotaFreshness::NotApplicable {} | QuotaFreshness::Exhausted { .. } => 0,

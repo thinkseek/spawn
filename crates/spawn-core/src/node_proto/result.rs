@@ -1,8 +1,4 @@
 //! `POST /node/v1/jobs/<job_id>/result` (section 3.5): one line of metadata
-//! JSON, one `\n`, then the raw log bytes, then (an agent job's only, AR-5C)
-//! its git bundle. The signed body is the metadata line without its
-//! newline; the log is bound by `log_sha256` inside it, the bundle by
-//! `agent_return.bundle_sha256`.
 
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +18,6 @@ pub enum Signal {
 }
 
 /// The inputs the node judged, compared field by field with the ones the
-/// primary granted (`integrate/remote.rs`, `judge_stored`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultInputs {
     /// Base commit.
@@ -38,49 +33,30 @@ pub struct ResultInputs {
 }
 
 /// The `wrapper_error` of an agent session the node stopped for a
-/// cooperative drain, its state handed off in [`AgentHandoff`] (Go
-/// `result.WrapAgentDrained`).
 pub const AGENT_DRAINED: &str = "agent_drained";
 
 /// The `wrapper_error` of an agent session whose pane ended on a `killed`
-/// termination (an external `terminal.kill`) without handing work back:
-/// reported distinctly from a `sandbox_failed` ending so the ledger can
-/// tell a killed pane from a sandbox setup failure.
 pub const PANE_KILLED: &str = "pane_killed";
 
 /// The `wrapper_error` of a job the node's watchdog stopped because its
-/// L0 (the RAM tier) ran out (Go `result.WrapTmpfsBudgetExceeded`): the
-/// job's own footprint, which the ledger requeues on the same node's L1
-/// (W3, `spawn_remote_job_fault`).
 pub const TMPFS_BUDGET_EXCEEDED: &str = "tmpfs_budget_exceeded";
 
 /// The `wrapper_error` of an L1 job the node's watchdog stopped because
-/// its data mount ran low (Go `result.WrapScratchBudgetExceeded`): the
-/// node's disk, so the job goes to another node.
 pub const SCRATCH_BUDGET_EXCEEDED: &str = "scratch_budget_exceeded";
 
 /// The `wrapper_error` of an agent session the engine refused because its
-/// account is out of quota: the account's billing state, never the node's
-/// hardware, so the node is not struck and the task's preset is cooled
-/// (`agent_jobs`' quota fallback).
 pub const QUOTA_EXHAUSTED: &str = "quota_exhausted";
 
 /// The `wrapper_error` of an agent session throttled by a transient HTTP 429 /
-/// rate limit: respects `Retry-After`, cools the quota pool, never strikes the
-/// node.
 pub const RATE_LIMITED: &str = "rate_limited";
 
 /// The `wrapper_error` of an agent session rejected with HTTP 401 / invalid
-/// credentials: never strikes the node; consecutive 401s trigger re-auth once.
 pub const AUTH_FAILURE: &str = "auth_failure";
 
 /// The `wrapper_error` of an agent session whose authorization/token was
-/// explicitly revoked: never strikes the node; triggers re-auth once.
 pub const AUTH_REVOKED: &str = "auth_revoked";
 
 /// The closed interpretation of a result's `wrapper_error` wire code. The
-/// unknown variant retains a newer node's code so callers can fail closed
-/// without discarding its diagnostic text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WrapperErrorKind<'a> {
     /// The job exceeded its own RAM-tier budget.
@@ -160,9 +136,6 @@ impl<'a> WrapperErrorKind<'a> {
 }
 
 /// Where a drained agent session can resume (Go `result.AgentHandoff` at
-/// `spawn-node@94e5bc16`): only an agent job's metadata line carries it, so
-/// [`ResultMeta`] does not; [`AgentHandoff::of_line`] reads it. Each field
-/// is written only when set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentHandoff {
     /// Why the node handed the session off.
@@ -184,10 +157,7 @@ pub struct AgentHandoff {
 
 impl AgentHandoff {
     /// The `agent_handoff` of a metadata line ([`ResultMeta::parse`]'s
-    /// rules first: size, strict JSON, valid fields), or None when the
-    /// line carries none.
     pub fn of_line(line: &[u8]) -> Result<Option<Self>, Error> {
-        /// The one member read here.
         #[derive(Deserialize)]
         struct Carrier {
             #[serde(default)]
@@ -202,14 +172,9 @@ impl AgentHandoff {
 pub const MAX_AGENT_REPORT_BYTES: usize = 64 * 1024;
 
 /// Upper bound on reported `tmpfs_peak_mb` (16 TiB in MiB; strictly below
-/// [`super::codec::MAX_SAFE`] and `i64::MAX`).
 pub const MAX_TMPFS_MB: u64 = 16 * 1024 * 1024;
 
 /// What an agent job gives back (AR-5C, Go `result.AgentReturn`): the
-/// commits it made on `base`, as a git bundle of `base..head` that follows
-/// the log in the result's body (`bundle_bytes` long, hashing to
-/// `bundle_sha256`; none when `head == base`), and its report
-/// (`.spawn/report.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentReturn {
@@ -218,7 +183,6 @@ pub struct AgentReturn {
     /// The commit its work ends at (40 lowercase hex).
     pub head: String,
     /// The bundle's length: at most [`Limit::ResultBundle`], 0 exactly
-    /// when `head == base`.
     pub bundle_bytes: u64,
     /// The bundle's SHA-256 (64 lowercase hex; [`EMPTY_SHA256`] for none).
     pub bundle_sha256: String,
@@ -228,8 +192,6 @@ pub struct AgentReturn {
 
 impl AgentReturn {
     /// The commits, the bundle's bounds and digest, the report's size and
-    /// text (no NUL: the ledger keeps the line as `jsonb`, which refuses
-    /// one).
     pub fn validate(&self) -> Result<(), Error> {
         if !is_lower_hex(&self.base, 40) {
             return Err(Error::Body("agent_return.base"));
@@ -268,8 +230,6 @@ impl AgentReturn {
 }
 
 /// A result's metadata line. `exit_code`, `signal` and `verdict_raw` are
-/// always written (null when absent); the fields after `log_sha256` are
-/// written only when set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultMeta {
     /// Protocol version.
@@ -306,7 +266,6 @@ pub struct ResultMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<OrderedMap<String>>,
     /// Set when the gate never started, or the node stopped it for a reason
-    /// of its own (its watchdog): a node fault by definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapper_error: Option<String>,
     /// An agent job's work and report (AR-5C); its bundle follows the log.
@@ -318,27 +277,17 @@ pub struct ResultMeta {
 }
 
 /// How a job ended, read from a [`ResultMeta`] in the order of section 6.2
-/// (the order the primary judges a stored result in): the first that
-/// applies.
-///
-/// The wire keeps five loose fields (`exit_code`, `signal`, `timed_out`,
-/// `self_fenced`, `wrapper_error`) so the bytes stay the Go node's; this
-/// is the one reading of them. A field a variant does not carry says
-/// nothing more: a self-fenced or timed-out run's status, and the verdict
-/// of a run that did not exit, are never judged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome<'a> {
     /// The node fenced itself (its lease epoch moved): nothing is judged.
     SelfFenced,
     /// The gate never started, or the node stopped it for a reason of its
-    /// own: a node fault, with the node's reason.
     WrapperError(&'a str),
     /// The node stopped the gate at its wall clock.
     TimedOut,
     /// The gate died of a signal.
     Signalled(&'a Signal),
     /// The gate exited with this status, having written this verdict file
-    /// (or none).
     Exited {
         /// The gate's exit status.
         code: u8,
@@ -350,13 +299,7 @@ pub enum RunOutcome<'a> {
 impl ResultMeta {
     /// A received metadata line: within 256 KiB, strict JSON, valid fields.
     pub fn parse(line: &[u8]) -> Result<Self, Error> {
-        if line.len() > Limit::ResultMeta.bytes() {
-            return Err(Error::TooLarge {
-                limit: Limit::ResultMeta,
-                size: line.len(),
-            });
-        }
-        let meta: Self = json::parse(line)?;
+        let meta: Self = super::cas_sync::parse_limited(line, Limit::ResultMeta)?;
         meta.validate()?;
         Ok(meta)
     }
@@ -401,7 +344,6 @@ impl ResultMeta {
     }
 
     /// The length of the bundle that follows the log: an agent's return's,
-    /// or 0.
     pub fn bundle_bytes(&self) -> u64 {
         self.agent_return
             .as_ref()
@@ -409,12 +351,7 @@ impl ResultMeta {
     }
 
     /// How the job ended ([`RunOutcome`]). Refuses a line whose ending
-    /// cannot be read, none of which the Go node writes: both an exit code
-    /// and a signal, an exit code outside `0..=255`, both `timed_out` and
-    /// `self_fenced`, an empty `wrapper_error`, or no ending at all (no
-    /// status, no wrapper error, neither flag).
     pub fn outcome(&self) -> Result<RunOutcome<'_>, Error> {
-        /// The gate's own ending, when it ran to one.
         enum Status<'a> {
             Exited(u8),
             Signalled(&'a Signal),
@@ -488,9 +425,6 @@ pub fn build_agent_body(meta_line: &[u8], log: &[u8], bundle: &[u8]) -> Vec<u8> 
 }
 
 /// Splits a result body into its metadata line (without the newline) and
-/// the rest (the log, then an agent's bundle), refusing a metadata line
-/// over 256 KiB or a rest over 32 MiB + 64 MiB (`413`), and a body with no
-/// newline (`400`). [`ResultMeta::log_bytes`] says where the log ends.
 pub fn split_body(body: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     let meta_cap = Limit::ResultMeta.bytes();
     let window = &body[..body.len().min(meta_cap + 1)];

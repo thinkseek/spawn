@@ -1,5 +1,4 @@
 //! `RepoPath`: a path inside a source's tree, the unit leases, handoffs
-//! and drift records speak in.
 
 use std::fmt;
 
@@ -11,12 +10,6 @@ use super::error::CoordError;
 pub const REPO_PATH_CAP: usize = 4096;
 
 /// A path relative to the root of a source's tree: `/`-separated UTF-8
-/// names, each one a name a D6 tree can hold. Refused: an empty path, a
-/// leading, trailing or doubled `/`, a `.` or `..` component (so it can
-/// never climb out of the tree), a `.git` component (any case, trailing
-/// dots and spaces ignored, as D6 refuses it), and any control character
-/// (NUL, newline), which no record line or log may carry. Paths compare and
-/// sort bytewise.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct RepoPath(String);
@@ -64,7 +57,6 @@ impl RepoPath {
     }
 
     /// Whether this path is `dir` itself or lies below it. Component-wise,
-    /// never a string prefix: `a/bc` is not within `a/b`.
     pub fn is_within(&self, dir: &Self) -> bool {
         self.0
             .strip_prefix(dir.as_str())
@@ -72,9 +64,6 @@ impl RepoPath {
     }
 
     /// Whether one of the two paths lies within the other (equal included),
-    /// component-wise. Two leaves of one tree never nest; a leaf of one tree
-    /// nests with a leaf of another exactly when one side holds a file where
-    /// the other holds a directory.
     pub fn nests_with(&self, other: &Self) -> bool {
         self.is_within(other) || other.is_within(self)
     }

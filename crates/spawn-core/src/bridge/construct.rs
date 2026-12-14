@@ -64,8 +64,6 @@ impl Bridge {
     }
 
     /// Copy every engine's transcript into `archive` on the passes it grew,
-    /// at turn ends and execution ends, and restore a missing one from it
-    /// before a resume.
     #[must_use]
     pub fn with_transcript_archive(mut self, archive: Arc<dyn TranscriptArchive>) -> Self {
         self.transcripts = Some(archive);
@@ -73,11 +71,6 @@ impl Bridge {
     }
 
     /// Copy every transcript through the credential mask `mask` gives
-    /// (objective 175): each copy takes the mask first, and without it the
-    /// pass copies nothing and fails as a copy failure does (warned when it
-    /// changes, tried again every pass, the progress record's `behind_ms`
-    /// saying from when the archive lacks lines). A resume's restore is
-    /// given it too.
     #[must_use]
     pub fn with_archive_mask(mut self, mask: Arc<dyn crate::port::ArchiveMask>) -> Self {
         self.archive_mask = Some(mask);
@@ -85,11 +78,6 @@ impl Bridge {
     }
 
     /// Run `hook` in the workspace every start and resume mounted, after
-    /// the mount and before the execution is recorded and its engine
-    /// launched, and in a running execution's right before an input is
-    /// typed: a start whose hook fails gives its mount up and fails, and
-    /// launches nothing; an input whose hook fails fails, and types
-    /// nothing.
     #[must_use]
     pub fn with_start_workspace_hook(
         mut self,
@@ -107,8 +95,6 @@ impl Bridge {
     }
 
     /// Wait until an engine's watched files may have changed. `Ok(None)`
-    /// means this Bridge has no watch that can wait; `Ok(Some(false))` means
-    /// the timeout elapsed. Polling and reading the files stay in [`Self::poll`].
     pub fn wait_for_change(&self, timeout: Duration) -> Result<Option<bool>, WatchError> {
         match &self.config.watch {
             Some(watch) => watch.wait(timeout),
@@ -122,14 +108,7 @@ impl Bridge {
     }
 
     /// Whether an execution's end waits for its kill, run off the loop
-    /// ([`Bridge::kill`]): the end, and the stop that asked for it, finish
-    /// at a later tick. A one-shot caller (`spawn tick`) ticks again until
-    /// none does, so it finishes what it claimed, as the loop does over its
-    /// next passes.
     pub fn ends_pending(&self) -> bool {
-        // A stop or discard left waiting for its end: the end may be done
-        // already (a tick's own pass reads the kill), while the command is
-        // claimed again only after `input_wait_retry`.
         let stop_waits = self.held.values().any(|claimed| {
             matches!(
                 claimed.action(),
@@ -147,8 +126,6 @@ impl Bridge {
     }
 
     /// Whether a start or resume waits on an off-thread mount or on its
-    /// engine's prompt readiness: a one-shot caller (`spawn tick`) ticks
-    /// again until it finishes, as it does for [`Self::ends_pending`].
     pub fn starts_pending(&self) -> bool {
         self.mounting.values().any(|pending| !pending.cancelled)
             || !self.prompting.is_empty()
