@@ -18,7 +18,6 @@ use spawn_core::port::{
 };
 use spawn_core::tui::{KeyChordSequence, TuiSnapshot};
 
-use crate::cas_merkle::lock_unpoison as lock;
 use crate::herdr_global::{HerdrGlobalClient, RpcFailure, rpc_call_raw};
 use crate::herdr_witness;
 use crate::process::ProcessId;
@@ -27,6 +26,12 @@ use crate::terminal_support::{
     delegate_terminal_host_terminal_ops, launch_script, no_listener, peer_server, private,
     remove_scrubbed_env, valid_session,
 };
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Default Herdr session name used when `SPAWN_HERDR_SESSION` is unset.
 pub const DEFAULT_SESSION: &str = "spawn";
