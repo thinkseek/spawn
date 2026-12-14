@@ -198,6 +198,7 @@ export interface LayoutOptions {
   portrait?: boolean;
   expandedIds: Set<string>;
   searchQuery?: string;
+  highlightIds?: ReadonlySet<string> | null;
   activeRelationKinds?: Set<RelationKind>;
   relationIndex?: RelationIndex;
 }

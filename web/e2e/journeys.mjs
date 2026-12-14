@@ -586,23 +586,29 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
       });
     });
 
-    test("J-UI-03 Dense mind map keeps the overview visible while details open on demand", async () => {
+    test("J-UI-03 Dense mind map is default entry, keeps full-bleed canvas, expands vertically on portrait, and filters intent live", async () => {
       await journey("J-UI-03-overview", viewport, "remote-operator", "#/features", async (page) => {
-        await page.click({ text: "导图", selector: "button" });
         await page.waitForElement("[data-mindmap-node]");
         await page.frames(6);
+        assert.equal(
+          await page.evaluate(() =>
+            [...document.querySelectorAll("button[aria-pressed=true]")].some((b) => b.innerText.trim() === "导图"),
+          ),
+          true,
+        );
         const canvas = await page.rect("[data-mindmap-canvas]");
         const cards = await page.evaluate(() => [...document.querySelectorAll("[data-mindmap-node]")].map((el) => el.getBoundingClientRect().toJSON()));
         assert.equal(cards.length, 11);
-        assert.ok(canvas.height > viewport.height * 0.6 && canvas.bottom <= viewport.height);
+        assert.ok(canvas.height > viewport.height * 0.7 && canvas.bottom <= viewport.height);
         assert.ok(cards.every((c) => inside(c, canvas) && c.width >= viewport.width * (mobile ? 0.4 : 0.18)));
         assert.equal(await page.exists("[data-root-intent]"), false);
         const branch = '[data-mindmap-node] button[aria-label*="Branch 0"]';
         await page.click(branch);
         await page.waitFor(() => document.querySelectorAll("[data-mindmap-node]").length > 11);
-        await page.frames(4);
+        await page.frames(6);
+        await assertNoOverflow(page, "dense mind map expanded");
         await page.click(branch);
-        await page.frames(5);
+        await page.frames(6);
         assert.equal(await page.evaluate(() => document.querySelectorAll("[data-mindmap-node]").length), 11);
         await page.click("[data-mindmap-details]");
         await page.waitForElement("[data-root-intent]");
@@ -613,8 +619,12 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await page.click("[data-mindmap-details]");
         await page.click("[data-root-intent-clause]");
         await page.waitForElement("[data-mindmap-overlay-drawer]");
+        await page.waitForElement("[data-mindmap-intent-chip]");
         assert.equal(await page.exists("[data-root-intent]"), false);
-      }, { prepare: (s) => { s.denseMap = true; } });
+        await page.click('[data-mindmap-intent-chip] button');
+        await page.frames(3);
+        assert.equal(await page.exists("[data-mindmap-intent-chip]"), false);
+      }, { prepare: (s) => { s.denseMap = true; s.blocker = false; } });
     });
 
     test("J-UI-03 Feature mind map: a deep child keeps the canvas, the scroll and its place; links only on focus", async () => {
@@ -770,12 +780,12 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
       }, { prepare: (s) => { s.streamReady = false; } });
     });
 
-    test("J-UI-07 Feature map: blocker banner shows and clears, view modes and the Coverage tab switch cleanly", async () => {
+    test("J-UI-07 Feature map: default mind map + blocker banner show and clear, view modes and Coverage switch cleanly", async () => {
       await journey("J-UI-07", viewport, "remote-operator", "#/features", async (page) => {
         await page.waitForText("主干检查 check-web 失败");
         const pressed = (label) => page.evaluate((w) => [...document.querySelectorAll("button[aria-pressed=true]")].some((b) => b.innerText.trim() === w), label);
-        assert.ok((await pressed("依赖")) && (await page.exists('[data-spine-scroll-shell="true"]')));
-        for (const [label, sel, where] of [["导图", '[data-mindmap-root="true"]', "mind map"], ["状态", 'section[aria-label="已上线"]', "state columns"]]) {
+        assert.ok((await pressed("导图")) && (await page.exists('[data-mindmap-root="true"]')));
+        for (const [label, sel, where] of [["依赖", '[data-spine-scroll-shell="true"]', "active spine"], ["状态", 'section[aria-label="已上线"]', "state columns"]]) {
           await page.click({ text: label, selector: "button" });
           await page.waitForElement(sel);
           assert.ok(await pressed(label));
@@ -787,15 +797,15 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await page.waitForText("依赖真值校验");
         assert.ok(!/Invalid coverage response|无法/.test(await bodyText(page)));
         await assertNoOverflow(page, "coverage");
-        await page.click({ text: "依赖", selector: "button" });
+        await page.click({ text: "导图", selector: "button" });
         await waitHash(page, "#/features", "back to map");
-        await page.waitForElement('[data-spine-scroll-shell="true"]');
+        await page.waitForElement('[data-mindmap-root="true"]');
 
         server.state.blocker = false;
         await setHash(page, "#/fleet");
         await page.waitForText("待你处理");
         await setHash(page, "#/features");
-        await page.waitFor(() => !document.body.innerText.includes("主干检查 check-web 失败") && document.querySelector("[data-spine-scroll-shell]") !== null, { what: "banner clears" });
+        await page.waitFor(() => !document.body.innerText.includes("主干检查 check-web 失败") && document.querySelector("[data-mindmap-root]") !== null, { what: "banner clears" });
         await assertNoOverflow(page, "feature map");
       });
     });

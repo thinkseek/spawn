@@ -1,5 +1,6 @@
 import {
   ArrowUpRight,
+  Crosshair,
   FileSearch,
   GitBranch,
   Layers,
@@ -140,7 +141,7 @@ export function FeatureMapView({
   useEffect(() => {
     if (initialMissionId !== null) setChosen(initialMissionId);
   }, [initialMissionId]);
-  const [viewMode, setViewMode] = useState<ViewMode>("spine");
+  const [viewMode, setViewMode] = useState<ViewMode>("mindmap");
   const [groupingMode, setGroupingMode] = useState<GraphGroupingMode>("auto");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [focusTrigger, setFocusTrigger] = useState(0);
@@ -175,6 +176,14 @@ export function FeatureMapView({
   // filtered column header must never show the whole mission's totals, while
   // the unfiltered view keeps the server's own counts.
   const intentFeatures = mission ? featuresForIntent(mission.features, intentFilter) : [];
+  const activeIntentClause =
+    mission && intentFilter.kind === "clause"
+      ? (mission.intent.find((clause) => clause.id === intentFilter.clause_id) ?? null)
+      : null;
+  const intentMatchedIds = useMemo(
+    () => (intentFilter.kind === "clause" ? new Set(intentFeatures.map((f) => f.id)) : null),
+    [intentFilter.kind, intentFeatures],
+  );
   const intentTruthCounts =
     mission && intentFilter.kind === "all"
       ? mission.graph.single_truth_counts
@@ -336,7 +345,7 @@ export function FeatureMapView({
 
   const intentBar = mission && mission.intent.length > 0 && (
     <RootIntentBar
-      inDrawer={viewMode === "mindmap"}
+      inDrawer
       intent={mission.intent}
       features={mission.features}
       selected={intentFilter}
@@ -347,6 +356,53 @@ export function FeatureMapView({
       onFocusCapability={handleJumpToNode}
     />
   );
+
+  const hasMapIssues = Boolean(
+    mission &&
+      (mission.blocker ||
+        mission.backlog_error ||
+        mission.mapping.error ||
+        graphIssues.length > 0 ||
+        mission.graph.single_truth_counts.unverified_live_drift > 0 ||
+        truthRead?.kind === "unavailable"),
+  );
+  const liveUpdatedLabel = data
+    ? tr(
+        locale,
+        `更新于 ${relativeTime(freshAt(data.generated_at_ms, poll.checkedAt), locale)}`,
+        `Updated ${relativeTime(freshAt(data.generated_at_ms, poll.checkedAt), locale)}`,
+      )
+    : tr(locale, "连接中", "Connecting");
+  const detailsButton = mission ? (
+    <button
+      type="button"
+      aria-haspopup="dialog"
+      data-mindmap-details="true"
+      onClick={() => setMapInfoOpen(true)}
+      className={cx(
+        "tnum inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption transition-colors hover:bg-surface-hover",
+        intentFilter.kind === "clause"
+          ? "bg-info-tint text-info"
+          : "bg-surface text-muted-foreground shadow-hairline hover:text-foreground",
+        FOCUS_RING,
+      )}
+    >
+      <ListTree size={13} aria-hidden="true" />
+      <span>
+        {mission.intent.length > 0
+          ? tr(locale, `根意图 ${mission.intent.length}`, `Intent ${mission.intent.length}`)
+          : tr(locale, "详情", "Details")}
+      </span>
+      {mission.unmapped.length > 0 && (
+        <span className="hidden sm:inline text-faint-foreground">
+          {tr(locale, `· 未映射 ${mission.unmapped.length}`, `· ${mission.unmapped.length} unmapped`)}
+        </span>
+      )}
+      {hasMapIssues && (
+        <OctagonAlert size={13} className="text-destructive" aria-label={tr(locale, "查看异常", "View issues")} />
+      )}
+    </button>
+  ) : null;
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
@@ -392,24 +448,33 @@ export function FeatureMapView({
         </div>
       )}
       <PageHeader
-        repeatsNav={viewMode === "mindmap" && !coverage}
+        repeatsNav={!coverage}
         title={
           <h1 className="truncate text-body font-semibold text-foreground">
             {tr(locale, "能力地图", "Feature map")}
           </h1>
         }
         leading={
-          /* View mode toggle: Active Spine (default) vs Architecture vs Mind Map vs State Columns */
+          /* View mode toggle: Mind Map (default) vs Dependencies vs Architecture vs States vs Coverage */
           <div
-            className="flex flex-wrap items-center gap-1"
+            className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none]"
             role="group"
             aria-label={tr(locale, "能力地图视图模式", "Feature map view mode")}
           >
             <button
               type="button"
+              onClick={() => showMap("mindmap")}
+              aria-pressed={!coverage && viewMode === "mindmap"}
+              className={cx(chip(!coverage && viewMode === "mindmap"), "shrink-0", FOCUS_RING)}
+            >
+              <Network size={13} />
+              {tr(locale, "导图", "Mind map")}
+            </button>
+            <button
+              type="button"
               onClick={() => showMap("spine")}
               aria-pressed={!coverage && viewMode === "spine"}
-              className={cx(chip(!coverage && viewMode === "spine"), FOCUS_RING)}
+              className={cx(chip(!coverage && viewMode === "spine"), "shrink-0", FOCUS_RING)}
             >
               <GitBranch size={13} />
               {tr(locale, "依赖", "Dependencies")}
@@ -418,25 +483,16 @@ export function FeatureMapView({
               type="button"
               onClick={() => showMap("architecture")}
               aria-pressed={!coverage && viewMode === "architecture"}
-              className={cx(chip(!coverage && viewMode === "architecture"), FOCUS_RING)}
+              className={cx(chip(!coverage && viewMode === "architecture"), "shrink-0", FOCUS_RING)}
             >
               <Layers size={13} />
               {tr(locale, "架构", "Architecture")}
             </button>
             <button
               type="button"
-              onClick={() => showMap("mindmap")}
-              aria-pressed={!coverage && viewMode === "mindmap"}
-              className={cx(chip(!coverage && viewMode === "mindmap"), FOCUS_RING)}
-            >
-              <Network size={13} />
-              {tr(locale, "导图", "Mind map")}
-            </button>
-            <button
-              type="button"
               onClick={() => showMap("columns")}
               aria-pressed={!coverage && viewMode === "columns"}
-              className={cx(chip(!coverage && viewMode === "columns"), FOCUS_RING)}
+              className={cx(chip(!coverage && viewMode === "columns"), "shrink-0", FOCUS_RING)}
             >
               <LayoutGrid size={13} />
               {tr(locale, "状态", "States")}
@@ -445,7 +501,7 @@ export function FeatureMapView({
               type="button"
               onClick={onOpenCoverage}
               aria-pressed={coverage}
-              className={cx(chip(coverage), FOCUS_RING)}
+              className={cx(chip(coverage), "shrink-0", FOCUS_RING)}
             >
               <FileSearch size={13} />
               {tr(locale, "覆盖", "Coverage")}
@@ -453,7 +509,6 @@ export function FeatureMapView({
           </div>
         }
       >
-
         {!coverage && data && data.missions.length > 1 && (
           <select
             aria-label={tr(locale, "选择任务", "Choose mission")}
@@ -465,7 +520,7 @@ export function FeatureMapView({
               setIntentFilter({ kind: "all" });
             }}
             className={cx(
-              "h-7 max-w-[14rem] min-w-0 truncate rounded-control bg-surface px-2 text-caption text-foreground shadow-hairline",
+              "h-7 max-w-[10.5rem] min-w-0 truncate rounded-control bg-surface px-2 text-caption text-foreground shadow-hairline sm:max-w-[14rem]",
               FOCUS_RING,
             )}
           >
@@ -476,25 +531,79 @@ export function FeatureMapView({
             ))}
           </select>
         )}
-        {!coverage && <TruthNote read={truthRead} noBacklog={mission?.backlog_mode === "none"} />}
-        {!coverage && (
-        <LiveStatus
-          error={poll.error}
-          label={
-            data
-              ? tr(
-                  locale,
-                  `更新于 ${relativeTime(freshAt(data.generated_at_ms, poll.checkedAt), locale)}`,
-                  `Updated ${relativeTime(freshAt(data.generated_at_ms, poll.checkedAt), locale)}`,
-                )
-              : tr(locale, "连接中", "Connecting")
-          }
-        />
-        )}
+        {!coverage && detailsButton}
+        {!coverage &&
+          (poll.error ? (
+            <LiveStatus error={poll.error} label={liveUpdatedLabel} />
+          ) : (
+            <>
+              <span className="hidden lg:inline-flex">
+                <LiveStatus error={null} label={liveUpdatedLabel} />
+              </span>
+              <span
+                title={liveUpdatedLabel}
+                aria-label={liveUpdatedLabel}
+                className="inline-flex size-2 shrink-0 rounded-full bg-ok-mark lg:hidden"
+              />
+            </>
+          ))}
       </PageHeader>
 
-      {!coverage && viewMode !== "mindmap" && intentBar && (
-        <div className="shrink-0 px-4 pt-3 sm:px-5">{intentBar}</div>
+      {!coverage && mission?.blocker && (
+        <div className="shrink-0 border-b border-surface-border bg-page-canvas px-3 py-1.5 sm:px-5">
+          <MissionBlocker mission={mission} />
+        </div>
+      )}
+
+      {!coverage && viewMode !== "mindmap" && activeIntentClause && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-info/20 bg-info-tint/60 px-3 py-1.5 text-caption text-info sm:px-5">
+          <Crosshair size={13} className="shrink-0" aria-hidden="true" />
+          <span className="min-w-0 flex-1 truncate font-medium" title={activeIntentClause.statement}>
+            {tr(locale, "根意图筛选：", "Root intent: ")}
+            {activeIntentClause.statement}
+          </span>
+          <span className="tnum shrink-0 text-micro opacity-80">
+            {tr(locale, `${intentFeatures.length} 项能力`, `${intentFeatures.length} capabilities`)}
+          </span>
+          <button
+            type="button"
+            onClick={() => setIntentFilter({ kind: "all" })}
+            className={cx(
+              "inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 py-0.5 text-micro font-medium hover:bg-info/15",
+              FOCUS_RING,
+            )}
+          >
+            {tr(locale, "清除", "Clear")}
+            <X size={11} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {!coverage && mapInfoOpen && mission && (
+        <div className="relative z-[60]">
+          <Drawer
+            width="max-w-xl"
+            header={<h2 className="text-body font-semibold">{tr(locale, "地图详情", "Map details")}</h2>}
+            onClose={() => setMapInfoOpen(false)}
+          >
+            <div className="flex min-h-0 flex-col gap-3 overflow-y-auto overscroll-contain p-4">
+              {intentBar}
+              <TruthNote read={truthRead} noBacklog={mission.backlog_mode === "none"} />
+              <MissionHeaderStack
+                mission={mission}
+                graphIssues={graphIssues}
+                showBlocker={false}
+                truthFilter={truthFilter}
+                onSelectTruthFilter={viewMode === "spine" || viewMode === "columns" ? setTruthFilter : undefined}
+                onOpenCoverage={() => {
+                  setMapInfoOpen(false);
+                  onOpenCoverage();
+                }}
+              />
+              <UnmappedNotice mission={mission} />
+            </div>
+          </Drawer>
+        </div>
       )}
 
       {coverage ? (
@@ -522,15 +631,8 @@ export function FeatureMapView({
       ) : viewMode === "spine" ? (
         <div
           data-spine-scroll-shell="true"
-          className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 py-4 sm:px-5 xl:overflow-y-hidden"
+          className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3 sm:px-5 xl:overflow-y-hidden"
         >
-          <MissionHeaderStack
-            mission={mission}
-            graphIssues={graphIssues}
-            onOpenCoverage={onOpenCoverage}
-            truthFilter={truthFilter}
-            onSelectTruthFilter={setTruthFilter}
-          />
           <div className="flex shrink-0 flex-col gap-3 xl:min-h-0 xl:flex-1 xl:shrink xl:flex-row">
             <ActiveSpineView
               mission={mission}
@@ -558,12 +660,10 @@ export function FeatureMapView({
               />
             )}
           </div>
-          <UnmappedNotice mission={mission} />
         </div>
       ) : viewMode === "architecture" && architectureModel ? (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1600px] flex-col gap-4 px-4 py-4 sm:px-5">
-            <MissionHeaderStack mission={mission} graphIssues={graphIssues} onOpenCoverage={onOpenCoverage} />
+          <div className="mx-auto flex max-w-[1600px] flex-col gap-3 px-3 py-3 sm:px-5">
             <div className="flex min-w-0 flex-col gap-4 lg:flex-row lg:items-start">
               <ArchitectureView
                 model={architectureModel}
@@ -587,7 +687,6 @@ export function FeatureMapView({
                 </div>
               )}
             </div>
-            <UnmappedNotice mission={mission} />
           </div>
         </div>
       ) : viewMode === "mindmap" ? (
@@ -599,50 +698,7 @@ export function FeatureMapView({
               : "flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto"
           }
         >
-          {mapInfoOpen && (
-            <Drawer
-              width="max-w-xl"
-              header={<h2 className="text-body font-semibold">{tr(locale, "地图详情", "Map details")}</h2>}
-              onClose={() => setMapInfoOpen(false)}
-            >
-              <div className="flex min-h-0 flex-col gap-3 overflow-y-auto overscroll-contain p-4">
-                {intentBar}
-                <MissionHeaderStack
-                  mission={mission}
-                  graphIssues={graphIssues}
-                  onOpenCoverage={() => {
-                    setMapInfoOpen(false);
-                    onOpenCoverage();
-                  }}
-                />
-                <UnmappedNotice mission={mission} />
-              </div>
-            </Drawer>
-          )}
           <FeatureMindMap
-            detailsButton={
-              <button
-                type="button"
-                aria-haspopup="dialog"
-                data-mindmap-details="true"
-                onClick={() => setMapInfoOpen(true)}
-                className={cx(
-                  "tnum inline-flex h-8 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption hover:bg-surface-hover",
-                  intentFilter.kind === "clause" ? "bg-info-tint text-info" : "text-muted-foreground",
-                  FOCUS_RING,
-                )}
-              >
-                <ListTree size={14} aria-hidden="true" />
-                {mission.intent.length > 0
-                  ? tr(locale, `根意图 ${mission.intent.length}`, `Root intent ${mission.intent.length}`)
-                  : tr(locale, "地图详情", "Map details")}
-                {mission.unmapped.length > 0 &&
-                  tr(locale, ` · 未映射 ${mission.unmapped.length}`, ` · Unmapped ${mission.unmapped.length}`)}
-                {(mission.blocker || mission.backlog_error || mission.mapping.error || graphIssues.length > 0) && (
-                  <OctagonAlert size={14} className="text-destructive" aria-label={tr(locale, "查看异常", "View issues")} />
-                )}
-              </button>
-            }
             mission={mission}
             tree={tree}
             relationIndex={relationIndex}
@@ -653,6 +709,10 @@ export function FeatureMapView({
             focusTrigger={focusTrigger}
             fullscreen={fullscreen}
             onToggleFullscreen={() => setMindMapFullscreen((on) => !on)}
+            fullscreenDetailsButton={fullscreen ? detailsButton : null}
+            intentClause={activeIntentClause}
+            intentMatchedIds={intentMatchedIds}
+            onClearIntentFilter={() => setIntentFilter({ kind: "all" })}
             canvasOverlay={
               // The inspector floats over the canvas, in and out of
               // fullscreen: opening it never resizes the map, and the map
@@ -661,7 +721,7 @@ export function FeatureMapView({
               selectedNode ? (
                 <div
                   data-mindmap-overlay-drawer="true"
-                  className="absolute inset-x-0 bottom-0 z-30 flex h-[58%] flex-col overflow-hidden rounded-t-card border-t border-surface-border bg-surface shadow-raised sm:inset-x-auto sm:inset-y-0 sm:right-0 sm:h-auto sm:w-[400px] sm:max-w-[92vw] sm:rounded-none sm:border-t-0 sm:border-l"
+                  className="absolute inset-x-0 bottom-0 z-30 flex h-[56%] flex-col overflow-hidden rounded-t-card border-t border-surface-border bg-surface shadow-raised md:inset-x-auto md:inset-y-0 md:right-0 md:h-auto md:w-[400px] md:max-w-[92vw] md:rounded-none md:border-t-0 md:border-l"
                 >
                   <FeatureInspector
                     mission={mission}
@@ -683,14 +743,7 @@ export function FeatureMapView({
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1600px] flex-col gap-4 px-4 py-4 sm:px-5">
-            <MissionHeaderStack
-              mission={mission}
-              graphIssues={graphIssues}
-              onOpenCoverage={onOpenCoverage}
-              truthFilter={truthFilter}
-              onSelectTruthFilter={setTruthFilter}
-            />
+          <div className="mx-auto flex max-w-[1600px] flex-col gap-3 px-3 py-3 sm:px-5">
             <TruthFilter
               features={intentFeatures}
               counts={intentTruthCounts}
@@ -767,7 +820,6 @@ export function FeatureMapView({
                 </div>
               )}
             </div>
-            <UnmappedNotice mission={mission} />
           </div>
         </div>
       )}
@@ -831,18 +883,20 @@ function MissionHeaderStack({
   mission,
   graphIssues,
   onOpenCoverage,
+  showBlocker = true,
   truthFilter = null,
   onSelectTruthFilter,
 }: {
   mission: FeatureMission;
   graphIssues: GraphValidationIssue[];
   onOpenCoverage: () => void;
+  showBlocker?: boolean;
   truthFilter?: FeatureTruthKind | null;
   onSelectTruthFilter?: (next: FeatureTruthKind | null) => void;
 }) {
   return (
     <>
-      {mission.blocker && <MissionBlocker mission={mission} />}
+      {showBlocker && mission.blocker && <MissionBlocker mission={mission} />}
       {mission.backlog_error && <BacklogError mission={mission} />}
       {mission.mapping.error && <MappingError mission={mission} />}
       <MissionHead

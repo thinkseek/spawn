@@ -127,15 +127,49 @@ test("active spine empty/live/diamond via relation index", () => {
   assert.match(spineWorkSignalText({ kind: "blocked", blockerKind: "main_red", reason: "ci" } as never, "en"), /main is red/);
 });
 
-test("layoutMindMap yields finite coordinates and portrait leaf-grid bounds", () => {
-  const mission = makeMission(Array.from({ length: 20 }, (_, i) => feat(`n${i}`)));
+test("layoutMindMap yields finite coordinates, bounded vertical portrait expansion, and highlightIds dimming", () => {
+  const mission = makeMission([
+    ...Array.from({ length: 10 }, (_, i) => feat(`b-${i}`)),
+    ...Array.from({ length: 12 }, (_, i) => feat(`c-${i}`, { parent: `b-${i % 3}` })),
+    feat("grandchild-0", { parent: "c-0" }),
+  ]);
   const tree = buildFeatureMindMapTree(mission);
-  const layout = layoutMindMap(tree, { width: 1200, height: 800 });
+  const layout = layoutMindMap(tree, { expandedIds: new Set([tree.rootId]) });
   assert.ok(layout.nodes.length >= 1);
   for (const n of layout.nodes) assert.ok(Number.isFinite(n.x) && Number.isFinite(n.y));
   assert.ok(layout.bounds.width > 0 && layout.bounds.height > 0);
-  const portraitLayout = layoutMindMap(tree, { portrait: true, expandedIds: new Set([tree.rootId]) });
-  assert.ok(portraitLayout.bounds.width > 0);
+
+  const portraitOverview = layoutMindMap(tree, { portrait: true, expandedIds: new Set([tree.rootId]) });
+  assert.equal(portraitOverview.bounds.width, 480);
+
+  // Expanding branches in portrait mode keeps bounded vertical width with zero card overlaps.
+  const portraitExpanded = layoutMindMap(tree, {
+    portrait: true,
+    expandedIds: new Set([tree.rootId, "b-0", "c-0"]),
+  });
+  assert.equal(portraitExpanded.bounds.width, 480);
+  assert.ok(portraitExpanded.nodeMap["grandchild-0"]);
+  for (let i = 0; i < portraitExpanded.nodes.length; i += 1) {
+    for (let j = i + 1; j < portraitExpanded.nodes.length; j += 1) {
+      const a = portraitExpanded.nodes[i];
+      const b = portraitExpanded.nodes[j];
+      const overlaps =
+        a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+      assert.equal(overlaps, false, `overlap between ${a.id} and ${b.id}`);
+    }
+  }
+
+  // Root-intent highlightIds lights up matched nodes and their ancestors while dimming unrelated branches.
+  const highlighted = layoutMindMap(tree, {
+    portrait: true,
+    expandedIds: new Set([tree.rootId, "b-0"]),
+    highlightIds: new Set(["c-0"]),
+  });
+  assert.equal(highlighted.nodeMap["c-0"].isMatch, true);
+  assert.equal(highlighted.nodeMap["c-0"].isDimmed, false);
+  assert.equal(highlighted.nodeMap["b-0"].isDimmed, false);
+  assert.equal(highlighted.nodeMap["b-1"].isDimmed, true);
+
   const relEdges = prepareVisibleRelationEdges(tree, layout, null, false);
   assert.deepEqual(focusedRelationEdges(relEdges, null, false), []);
   assert.equal(selectVisibleRelationLabels(relEdges, null).size, 0);
