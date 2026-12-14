@@ -17,21 +17,14 @@ use spawn_postgres::{
     PostgresStore, RunDispatchMode,
 };
 
-/// Result of attempting a real or simulated outbound delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundSendAttempt {
-    /// Channel confirmed delivery and returned a receipt identifier.
     Delivered { receipt_id: String },
-    /// Transport/timeout left delivery status unknown (MUST verify before retry).
     UnknownOutcome { detail: String },
-    /// Channel definitively rejected the send before delivery.
     DefinitiveFailure { detail: String },
 }
 
-/// Pluggable outbound channel interface (tests inject a controlled sandbox sink
-/// so zero messages ever reach real external recipients).
 pub trait OutboundChannelAdapter {
-    /// Attempt to deliver `draft_ref` to `channel:recipient` with `idempotency_key`.
     fn send(
         &mut self,
         channel: &str,
@@ -40,7 +33,6 @@ pub trait OutboundChannelAdapter {
         draft_ref: &str,
     ) -> OutboundSendAttempt;
 
-    /// Query the channel to verify whether `idempotency_key` was already delivered.
     fn verify(
         &mut self,
         channel: &str,
@@ -49,40 +41,25 @@ pub trait OutboundChannelAdapter {
     ) -> OutboundVerifyOutcome;
 }
 
-/// Incoming event trigger payload deduplicated by `(source, event_id)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventIngestRequest {
-    /// Event producer source identifier.
     pub source: String,
-    /// Unique event identifier within `source`.
     pub event_id: String,
-    /// Event type name matched against `TriggerSpec::Event::event_type`.
     pub event_type: String,
-    /// Event summary or JSON payload included in the dispatched task brief.
     pub summary: String,
-    /// Billing mode requested for this event run.
     pub estimated_paid_usd_micros: Option<i64>,
-    /// Event arrival timestamp in epoch ms.
     pub now_ms: i64,
 }
 
-/// Per-automation outcome of [`ingest_event`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventIngestResult {
-    /// Matched automation identifier.
     pub automation_id: i64,
-    /// Outcome label (`admitted`, `duplicate`, `blocked`, `in_flight`, `stale`).
     pub outcome: String,
-    /// Run identifier, if created or matched.
     pub run_id: Option<i64>,
-    /// Linked mission task identifier, if dispatched.
     pub task_id: Option<i64>,
-    /// Optional reason when blocked or stale.
     pub reason: Option<String>,
 }
 
-/// Load a [`TimeZoneSpec`], reading `/usr/share/zoneinfo/<name>` when available
-/// and falling back to built-in POSIX/fixed-offset rules.
 pub(crate) fn load_timezone(name: &str) -> Result<TimeZoneSpec, String> {
     validate_timezone_name(name)?;
     let zoneinfo = Path::new("/usr/share/zoneinfo").join(name);
@@ -94,29 +71,24 @@ pub(crate) fn load_timezone(name: &str) -> Result<TimeZoneSpec, String> {
     TimeZoneSpec::resolve(name, None)
 }
 
-/// Compute initial `next_due_ms` for a newly created trigger specification.
 pub(crate) fn initial_next_due_ms(spec: &TriggerSpec, now_ms: i64) -> Result<Option<i64>, String> {
     match spec {
         TriggerSpec::Schedule { cron, timezone, .. } => {
-            let expr = CronExpr::parse(cron)?;
-            let tz = load_timezone(timezone)?;
-            Ok(expr.next_after(&tz, now_ms))
+            Ok(CronExpr::parse(cron)?.next_after(&load_timezone(timezone)?, now_ms))
         }
         TriggerSpec::Interval {
             every_secs,
             anchor_ms,
             ..
-        } => {
-            let eval = evaluate_interval(
-                *every_secs,
-                *anchor_ms,
-                now_ms,
-                now_ms,
-                spawn_core::automation::MisfirePolicy::Skip {},
-                DEFAULT_ON_TIME_GRACE_MS,
-            )?;
-            Ok(eval.next_due_ms)
-        }
+        } => Ok(evaluate_interval(
+            *every_secs,
+            *anchor_ms,
+            now_ms,
+            now_ms,
+            spawn_core::automation::MisfirePolicy::Skip {},
+            DEFAULT_ON_TIME_GRACE_MS,
+        )?
+        .next_due_ms),
         TriggerSpec::Event { .. } => Ok(None),
         TriggerSpec::LongRunning { limits } => {
             limits.validate()?;
@@ -125,15 +97,12 @@ pub(crate) fn initial_next_due_ms(spec: &TriggerSpec, now_ms: i64) -> Result<Opt
     }
 }
 
-/// Run one deterministic scheduler & reconciliation pass at `now_ms`.
-///
-/// Returns `(log_lines, next_due_ms)` for `spawn loop` wake-on-record.
 pub(crate) fn tick(
     store: &PostgresStore,
     now_ms: i64,
 ) -> Result<(Vec<String>, Option<i64>), String> {
     let mut lines = Vec::new();
-    let snapshot = store.automation_tick().map_err(|error| error.to_string())?;
+    let snapshot = store.automation_tick().map_err(|e| e.to_string())?;
     let mut automations = snapshot.automations;
     if automations.is_empty() {
         return Ok((lines, None));
@@ -141,9 +110,7 @@ pub(crate) fn tick(
     let mut changed =
         reconcile_running_tasks(store, &automations, snapshot.running, now_ms, &mut lines)?;
     if changed {
-        automations = store
-            .list_automations(None)
-            .map_err(|error| error.to_string())?;
+        automations = store.list_automations(None).map_err(|e| e.to_string())?;
     }
     for auto in &automations {
         if !matches!(auto.state, AutomationState::Active {}) {
@@ -160,9 +127,7 @@ pub(crate) fn tick(
         }
     }
     let next_due = if changed {
-        store
-            .automation_next_due_ms()
-            .map_err(|error| error.to_string())?
+        store.automation_next_due_ms().map_err(|e| e.to_string())?
     } else {
         snapshot.next_due_ms
     };
@@ -184,13 +149,10 @@ fn reconcile_running_tasks(
         let Some(auto) = autos.iter().find(|a| a.id == run.automation_id) else {
             continue;
         };
-        let terminal = match state {
-            "accepted" | "landed" | "reported" => Some(RunStatus::Completed),
-            "cancelled" => Some(RunStatus::Cancelled),
-            _ => None,
-        };
-        let Some(status) = terminal else {
-            continue;
+        let status = match state {
+            "accepted" | "landed" | "reported" => RunStatus::Completed,
+            "cancelled" => RunStatus::Cancelled,
+            _ => continue,
         };
         let deliverable_ref = run
             .task_id
@@ -200,15 +162,14 @@ fn reconcile_running_tasks(
                 let dref = deliverable_ref
                     .clone()
                     .unwrap_or_else(|| format!("automation:{}/run:{}", run.automation_id, run.id));
-                let note = format!(
-                    "draft ready ({dref}) for {channel}:{recipient}; explicit publish authorization required"
-                );
                 (
                     OutboundState::DraftReady {
-                        draft_ref: dref,
+                        draft_ref: dref.clone(),
                         created_at_ms: now_ms,
                     },
-                    Some(note),
+                    Some(format!(
+                        "draft ready ({dref}) for {channel}:{recipient}; explicit publish authorization required"
+                    )),
                 )
             }
             _ => (OutboundState::NotRequired {}, None),
@@ -223,7 +184,7 @@ fn reconcile_running_tasks(
                 decision_needed,
                 finished_at_ms: now_ms,
             })
-            .map_err(|error| error.to_string())?;
+            .map_err(|e| e.to_string())?;
         reconciled = true;
         lines.push(format!(
             "automation {} run {} reconciled as {}",
@@ -233,6 +194,36 @@ fn reconcile_running_tasks(
         ));
     }
     Ok(reconciled)
+}
+
+fn admit_run(
+    store: &PostgresStore,
+    auto: &AutomationRecord,
+    dedup_key: String,
+    slot_label: String,
+    event: Option<(String, String)>,
+    (new_last_slot_ms, new_next_due_ms, now_ms): (Option<i64>, Option<i64>, i64),
+    mode: RunDispatchMode,
+) -> Result<AdmitRunOutcome, String> {
+    let (event_source, event_id) = match event {
+        Some((s, i)) => (Some(s), Some(i)),
+        None => (None, None),
+    };
+    store
+        .admit_automation_run(&AdmitRunRequest {
+            automation_id: auto.id,
+            expected_generation: auto.generation,
+            expected_auth_epoch: auto.auth_epoch,
+            dedup_key,
+            slot_label: Some(slot_label),
+            event_source,
+            event_id,
+            new_last_slot_ms,
+            new_next_due_ms,
+            now_ms,
+            mode,
+        })
+        .map_err(|e| e.to_string())
 }
 
 fn tick_scheduled(
@@ -247,18 +238,14 @@ fn tick_scheduled(
             cron,
             timezone,
             misfire,
-        } => {
-            let expr = CronExpr::parse(cron)?;
-            let tz = load_timezone(timezone)?;
-            evaluate_cron(
-                &expr,
-                &tz,
-                watermark,
-                now_ms,
-                *misfire,
-                DEFAULT_ON_TIME_GRACE_MS,
-            )
-        }
+        } => evaluate_cron(
+            &CronExpr::parse(cron)?,
+            &load_timezone(timezone)?,
+            watermark,
+            now_ms,
+            *misfire,
+            DEFAULT_ON_TIME_GRACE_MS,
+        ),
         TriggerSpec::Interval {
             every_secs,
             anchor_ms,
@@ -274,30 +261,29 @@ fn tick_scheduled(
         _ => return Ok(false),
     };
     if eval.to_fire.is_empty() {
-        if !eval.skipped_slots.is_empty() || eval.next_due_ms != auto.next_due_ms {
-            let _ = store
-                .advance_automation_watermark(
-                    auto.id,
-                    auto.generation,
-                    eval.new_watermark_ms,
-                    eval.next_due_ms,
-                    now_ms,
-                )
-                .map_err(|error| error.to_string())?;
-            if !eval.skipped_slots.is_empty() {
-                lines.push(format!(
-                    "automation {} skipped {} missed slot(s) under {}",
-                    auto.id,
-                    eval.skipped_slots.len(),
-                    auto.misfire_policy.as_str()
-                ));
-            }
-            return Ok(true);
+        if eval.skipped_slots.is_empty() && eval.next_due_ms == auto.next_due_ms {
+            return Ok(false);
         }
-        return Ok(false);
+        let _ = store
+            .advance_automation_watermark(
+                auto.id,
+                auto.generation,
+                eval.new_watermark_ms,
+                eval.next_due_ms,
+                now_ms,
+            )
+            .map_err(|e| e.to_string())?;
+        if !eval.skipped_slots.is_empty() {
+            lines.push(format!(
+                "automation {} skipped {} missed slot(s) under {}",
+                auto.id,
+                eval.skipped_slots.len(),
+                auto.misfire_policy.as_str()
+            ));
+        }
+        return Ok(true);
     }
     let slot = &eval.to_fire[0];
-    let dedup_key = schedule_dedup_key(auto.id, &slot.slot_key);
     let mode = build_dispatch_mode(
         store,
         auto,
@@ -308,22 +294,15 @@ fn tick_scheduled(
         ),
         now_ms,
     )?;
-    let outcome = store
-        .admit_automation_run(&AdmitRunRequest {
-            automation_id: auto.id,
-            expected_generation: auto.generation,
-            expected_auth_epoch: auto.auth_epoch,
-            dedup_key,
-            slot_label: Some(slot.slot_key.clone()),
-            event_source: None,
-            event_id: None,
-            new_last_slot_ms: Some(eval.new_watermark_ms),
-            new_next_due_ms: eval.next_due_ms,
-            now_ms,
-            mode,
-        })
-        .map_err(|error| error.to_string())?;
-    if let AdmitRunOutcome::Admitted { run_id, task_id } = outcome {
+    if let AdmitRunOutcome::Admitted { run_id, task_id } = admit_run(
+        store,
+        auto,
+        schedule_dedup_key(auto.id, &slot.slot_key),
+        slot.slot_key.clone(),
+        None,
+        (Some(eval.new_watermark_ms), eval.next_due_ms, now_ms),
+        mode,
+    )? {
         lines.push(format!(
             "automation {} fired slot {} -> run {} (task {:?})",
             auto.id, slot.slot_key, run_id, task_id
@@ -350,7 +329,7 @@ fn tick_long_running(
     ) {
         if store
             .stop_automation_guardrail(auto.id, auto.generation, stop_reason.as_str(), now_ms)
-            .map_err(|error| error.to_string())?
+            .map_err(|e| e.to_string())?
         {
             lines.push(format!(
                 "automation {} stopped by guardrail: {}",
@@ -360,14 +339,10 @@ fn tick_long_running(
         }
         return Ok(true);
     }
-    if let Some(due) = auto.next_due_ms
-        && now_ms < due
-    {
+    if auto.next_due_ms.is_some_and(|due| now_ms < due) {
         return Ok(false);
     }
     let next_round = auto.rounds_completed.saturating_add(1);
-    let dedup_key = long_run_dedup_key(auto.id, next_round);
-    let next_due = now_ms.saturating_add(limits.progress_check_every_ms);
     let mode = build_dispatch_mode(
         store,
         auto,
@@ -378,22 +353,19 @@ fn tick_long_running(
         ),
         now_ms,
     )?;
-    let outcome = store
-        .admit_automation_run(&AdmitRunRequest {
-            automation_id: auto.id,
-            expected_generation: auto.generation,
-            expected_auth_epoch: auto.auth_epoch,
-            dedup_key,
-            slot_label: Some(format!("round:{next_round}/{}", limits.max_rounds)),
-            event_source: None,
-            event_id: None,
-            new_last_slot_ms: Some(now_ms),
-            new_next_due_ms: Some(next_due),
+    if let AdmitRunOutcome::Admitted { run_id, task_id } = admit_run(
+        store,
+        auto,
+        long_run_dedup_key(auto.id, next_round),
+        format!("round:{next_round}/{}", limits.max_rounds),
+        None,
+        (
+            Some(now_ms),
+            Some(now_ms.saturating_add(limits.progress_check_every_ms)),
             now_ms,
-            mode,
-        })
-        .map_err(|error| error.to_string())?;
-    if let AdmitRunOutcome::Admitted { run_id, task_id } = outcome {
+        ),
+        mode,
+    )? {
         lines.push(format!(
             "automation {} started long-run round {} -> run {} (task {:?})",
             auto.id, next_round, run_id, task_id
@@ -402,8 +374,6 @@ fn tick_long_running(
     Ok(true)
 }
 
-/// Ingest an event trigger, deduplicating strictly by `(source, event_id)` and
-/// re-checking project boundary + paid authorization on every matched automation.
 pub(crate) fn ingest_event(
     store: &PostgresStore,
     req: &EventIngestRequest,
@@ -411,9 +381,7 @@ pub(crate) fn ingest_event(
     if req.source.trim().is_empty() || req.event_id.trim().is_empty() {
         return Err("event source and event_id must be non-empty".to_string());
     }
-    let autos = store
-        .list_automations(None)
-        .map_err(|error| error.to_string())?;
+    let autos = store.list_automations(None).map_err(|e| e.to_string())?;
     let billing = match req.estimated_paid_usd_micros {
         Some(usd) if usd > 0 => UsageBillingMode::Paid {
             estimated_usd_micros: usd,
@@ -428,75 +396,63 @@ pub(crate) fn ingest_event(
         if source != &req.source || (event_type != "*" && event_type != &req.event_type) {
             continue;
         }
-        let dedup_key = event_dedup_key(&req.source, &req.event_id);
         let brief = format!(
             "[automation:{} event:{}/{}:{}] {} — {}",
             auto.name, req.source, req.event_type, req.event_id, auto.brief, req.summary
         );
         let mode = build_dispatch_mode(store, auto, billing, &brief, req.now_ms)?;
         let is_blocked = matches!(mode, RunDispatchMode::Blocked { .. });
-        let outcome = store
-            .admit_automation_run(&AdmitRunRequest {
-                automation_id: auto.id,
-                expected_generation: auto.generation,
-                expected_auth_epoch: auto.auth_epoch,
-                dedup_key,
-                slot_label: Some(format!("{}:{}", req.source, req.event_id)),
-                event_source: Some(req.source.clone()),
-                event_id: Some(req.event_id.clone()),
-                new_last_slot_ms: Some(req.now_ms),
-                new_next_due_ms: None,
-                now_ms: req.now_ms,
-                mode,
-            })
-            .map_err(|error| error.to_string())?;
-        results.push(match outcome {
-            AdmitRunOutcome::Admitted { run_id, task_id } => EventIngestResult {
-                automation_id: auto.id,
-                outcome: if is_blocked {
-                    "blocked".to_string()
-                } else {
-                    "admitted".to_string()
-                },
-                run_id: Some(run_id),
+        let outcome = admit_run(
+            store,
+            auto,
+            event_dedup_key(&req.source, &req.event_id),
+            format!("{}:{}", req.source, req.event_id),
+            Some((req.source.clone(), req.event_id.clone())),
+            (Some(req.now_ms), None, req.now_ms),
+            mode,
+        )?;
+        let (label, run_id, task_id, reason) = match outcome {
+            AdmitRunOutcome::Admitted { run_id, task_id } => (
+                if is_blocked { "blocked" } else { "admitted" },
+                Some(run_id),
                 task_id,
-                reason: None,
-            },
-            AdmitRunOutcome::Duplicate { existing_run_id } => EventIngestResult {
-                automation_id: auto.id,
-                outcome: "duplicate".to_string(),
-                run_id: Some(existing_run_id),
-                task_id: None,
-                reason: Some("duplicate (source, event_id)".to_string()),
-            },
-            AdmitRunOutcome::AlreadyInFlight { run_id } => EventIngestResult {
-                automation_id: auto.id,
-                outcome: "in_flight".to_string(),
-                run_id: Some(run_id),
-                task_id: None,
-                reason: Some("previous run still in flight".to_string()),
-            },
-            AdmitRunOutcome::StaleOrInactive { state, .. } => EventIngestResult {
-                automation_id: auto.id,
-                outcome: "stale".to_string(),
-                run_id: None,
-                task_id: None,
-                reason: Some(format!("automation state is {state}")),
-            },
+                None,
+            ),
+            AdmitRunOutcome::Duplicate { existing_run_id } => (
+                "duplicate",
+                Some(existing_run_id),
+                None,
+                Some("duplicate (source, event_id)".to_string()),
+            ),
+            AdmitRunOutcome::AlreadyInFlight { run_id } => (
+                "in_flight",
+                Some(run_id),
+                None,
+                Some("previous run still in flight".to_string()),
+            ),
+            AdmitRunOutcome::StaleOrInactive { state, .. } => (
+                "stale",
+                None,
+                None,
+                Some(format!("automation state is {state}")),
+            ),
+        };
+        results.push(EventIngestResult {
+            automation_id: auto.id,
+            outcome: label.to_string(),
+            run_id,
+            task_id,
+            reason,
         });
     }
     Ok(results)
 }
 
-/// Safe built-in local sandbox adapter for CLI `spawn automation deliver`:
-/// never sends to real external recipients and reports unknown outcomes for
-/// unverified external channels so callers verify before retrying.
 pub(crate) struct LocalSandboxAdapter {
     delivered: std::collections::BTreeMap<String, String>,
 }
 
 impl LocalSandboxAdapter {
-    /// Create a local sandbox adapter with no pre-recorded receipts.
     pub(crate) fn new() -> Self {
         Self {
             delivered: std::collections::BTreeMap::new(),
@@ -546,12 +502,6 @@ impl OutboundChannelAdapter for LocalSandboxAdapter {
     }
 }
 
-/// Drive one safe step of outbound delivery for `run` using `adapter`.
-///
-/// Enforces:
-/// - Draft deliverables are NEVER published without explicit `OutboundAuth::PublishAuthorized`.
-/// - When an outbound send ends with `UnknownOutcome`, it persists `OutcomeUnknown`
-///   and verifies via `adapter.verify` BEFORE retrying (never double-sending!).
 pub(crate) fn step_outbound_delivery<A: OutboundChannelAdapter>(
     store: &PostgresStore,
     auto: &AutomationRecord,
@@ -577,15 +527,15 @@ pub(crate) fn step_outbound_delivery<A: OutboundChannelAdapter>(
     );
     let (next_state, decision_note) =
         apply_outbound_decision(decision, &run.outbound_state, adapter, now_ms);
-    let updated = store
+    if !store
         .update_run_outbound_state(
             run.id,
             auto.auth_epoch,
             &next_state,
             decision_note.as_deref(),
         )
-        .map_err(|error| error.to_string())?;
-    if !updated {
+        .map_err(|e| e.to_string())?
+    {
         return Err("automation auth_epoch changed during outbound step".to_string());
     }
     Ok(next_state)
@@ -695,8 +645,6 @@ fn bump_verify_attempts(state: &OutboundState) -> OutboundState {
     }
 }
 
-/// Build the unified automations + timeline + overnight summary JSON payload
-/// shared by `GET /api/automations` and `spawn automation timeline --json`.
 pub(crate) fn timeline_json(
     store: &PostgresStore,
     automation_id: Option<i64>,
@@ -705,20 +653,16 @@ pub(crate) fn timeline_json(
 ) -> Result<Value, String> {
     let automations = store
         .list_automations(mission_id)
-        .map_err(|error| error.to_string())?;
-    let filtered_autos: Vec<_> = match automation_id {
+        .map_err(|e| e.to_string())?;
+    let filtered: Vec<_> = match automation_id {
         Some(id) => automations.into_iter().filter(|a| a.id == id).collect(),
         None => automations,
     };
     let timeline = store
         .list_automation_timeline(automation_id, mission_id, limit)
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     let summary = summarize_overnight_timeline(&timeline);
-    Ok(json!({
-        "automations": filtered_autos,
-        "timeline": timeline,
-        "summary": summary,
-    }))
+    Ok(json!({ "automations": filtered, "timeline": timeline, "summary": summary }))
 }
 
 #[cfg(test)]
@@ -733,7 +677,7 @@ fn build_dispatch_mode(
 ) -> Result<RunDispatchMode, String> {
     let Some(snapshot) = store
         .mission_boundary_snapshot(auto.mission_id, &auto.project_boundary)
-        .map_err(|error| error.to_string())?
+        .map_err(|e| e.to_string())?
     else {
         return Ok(RunDispatchMode::Blocked {
             reason: format!("mission {} missing", auto.mission_id),
@@ -751,17 +695,15 @@ fn build_dispatch_mode(
         billing,
         now_ms,
     ) {
-        BoundaryVerdict::Allowed {} => {
-            let billing_str = match billing {
+        BoundaryVerdict::Allowed {} => Ok(RunDispatchMode::DispatchTask {
+            worker_label: format!("auto-{}", auto.id),
+            task_brief: task_brief.to_string(),
+            billing: match billing {
                 UsageBillingMode::Subscription => "subscription",
                 UsageBillingMode::Paid { .. } => "paid",
-            };
-            Ok(RunDispatchMode::DispatchTask {
-                worker_label: format!("auto-{}", auto.id),
-                task_brief: task_brief.to_string(),
-                billing: billing_str.to_string(),
-            })
-        }
+            }
+            .to_string(),
+        }),
         BoundaryVerdict::Denied { code, reason } => Ok(RunDispatchMode::Blocked {
             reason: format!("{code}: {reason}"),
             decision_needed: Some(format!("[{code}] {reason}")),

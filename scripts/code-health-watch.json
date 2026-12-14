@@ -32,7 +32,7 @@
     "crates/spawn-cli/src/objectives.rs": 1704,
     "crates/spawn-cli/src/provenance/index.rs": 2616,
     "crates/spawn-cli/src/remote_agent.rs": 1523,
-    "crates/spawn-cli/src/remote_main_sync.rs": 2174,
+    "crates/spawn-cli/src/remote_main_sync.rs": 1336,
     "crates/spawn-cli/src/runtime.rs": 1924,
     "crates/spawn-cli/src/scorecard/tests.rs": 972,
     "crates/spawn-cli/src/serve.rs": 6891,
@@ -100,7 +100,7 @@
   },
   "rust_ratchets": {
     "dead_or_unused": 0,
-    "too_many_lines": 8,
+    "too_many_lines": 5,
     "too_many_arguments": 13,
     "tagged_unit_variant": 0,
     "bool_cartesian_struct": 4

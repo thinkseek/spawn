@@ -1,10 +1,4 @@
-//! A coordinator view's bytes ([`render`]): a header, then each section
-//! within its own byte budget, then the counts of what was left out. The
-//! budgets and the frame sum to less than [`WAKE_CAP`] (checked at compile
-//! time), and every line is cut to [`LINE`] bytes, so no input, however
-//! large, renders past the cap. Within a section, items are ordered by a
-//! key of their own (tasks that need the supervisor first, then by id), so
-//! the bytes depend only on the inputs.
+//! Bounded, deterministic coordinator view renderer (<= [`WAKE_CAP`] bytes).
 
 use std::fmt::Write as _;
 
@@ -12,22 +6,16 @@ use spawn_core::coord::{Outcome, WAKE_CAP};
 
 use super::{DECISIONS, MISSIONS, OWNER_NOTES, ViewDecision, ViewInputs, ViewMission, ViewTask};
 
-/// Most bytes of one line.
 const LINE: usize = 320;
-
-/// The sections' budgets, each heading included.
 const TASKS: usize = 5200;
 const GRAPH: usize = 800;
 const REVIEWS: usize = 800;
 const ESCALATIONS: usize = 500;
 const DECISION_BYTES: usize = 2500;
 const MISSION_BYTES: usize = 1000;
-/// The `Already told the owner` section: the last [`OWNER_NOTES`] lines
-/// the supervisor already told the owner, each cut to [`LINE`].
 const OWNER_NOTE_BYTES: usize = 800;
-
-/// What the header and the line of left-out counts may take.
 const FRAME: usize = 600;
+const HEADING: usize = 64;
 
 const _: () = assert!(
     TASKS
@@ -42,11 +30,6 @@ const _: () = assert!(
     "the sections and the frame fit in a wake"
 );
 
-/// Room kept for a section's heading: its title and two counts.
-const HEADING: usize = 64;
-
-/// `text` on one line, cut to at most `room` bytes on a character
-/// boundary (an ellipsis marking a cut).
 fn cut(text: &str, room: usize) -> String {
     let flat = crate::text_util::one_line(text, usize::MAX);
     if flat.len() <= room {
@@ -59,12 +42,8 @@ fn cut(text: &str, room: usize) -> String {
     format!("{}…", &flat[..end])
 }
 
-/// A section: `title`, then as many of `lines` as fit in `budget` bytes
-/// (each cut to [`LINE`]), and how many were left out.
 fn section(title: &str, budget: usize, lines: &[String]) -> (String, usize) {
-    let mut body = String::new();
-    let mut used = HEADING;
-    let mut shown = 0;
+    let (mut body, mut used, mut shown) = (String::new(), HEADING, 0);
     for line in lines {
         let line = cut(line, LINE);
         if used + line.len() + 1 > budget {
@@ -84,8 +63,6 @@ fn section(title: &str, budget: usize, lines: &[String]) -> (String, usize) {
     (out, lines.len() - shown)
 }
 
-/// How much a task needs the supervisor, most first: a replan, another
-/// drift, a blocked or failed handoff, a report waiting, then the rest.
 fn urgency(task: &ViewTask) -> u8 {
     match (
         task.pending_drift(),
@@ -99,7 +76,6 @@ fn urgency(task: &ViewTask) -> u8 {
     }
 }
 
-/// A handoff's outcome in a word.
 fn outcome_word(outcome: &Outcome) -> &'static str {
     match outcome {
         Outcome::Done {} => "done",
@@ -108,44 +84,29 @@ fn outcome_word(outcome: &Outcome) -> &'static str {
     }
 }
 
-/// One open task's line.
 fn task_line(task: &ViewTask) -> String {
     let mut line = format!(
         "#{} m{} {} r{} {}",
         task.id, task.mission, task.state, task.revisions, task.session_id
     );
     match &task.contract {
-        Some(contract) => {
-            let _ = write!(
-                line,
-                " | contract r{} {}",
-                contract.revision, contract.digest
-            );
+        Some(c) => {
+            let _ = write!(line, " | contract r{} {}", c.revision, c.digest);
         }
         None => line.push_str(" | brief only"),
     }
-    if !task.leases.is_empty() {
-        let exclusive = task
-            .leases
-            .iter()
-            .filter(|lease| lease.mode == "exclusive")
-            .count();
-        let first = &task.leases[0];
+    if let Some(first) = task.leases.first() {
+        let excl = task.leases.iter().filter(|l| l.mode == "exclusive").count();
         let _ = write!(
             line,
-            " | leases {} ({exclusive} excl; {} {})",
+            " | leases {} ({excl} excl; {} {})",
             task.leases.len(),
             first.kind,
             cut(&first.path, 60)
         );
     }
-    if let Some(handoff) = &task.handoff {
-        let _ = write!(
-            line,
-            " | handoff {} {}",
-            outcome_word(&handoff.outcome),
-            handoff.digest
-        );
+    if let Some(h) = &task.handoff {
+        let _ = write!(line, " | handoff {} {}", outcome_word(&h.outcome), h.digest);
     }
     if let Some(drift) = task.pending_drift() {
         let _ = write!(line, " | drift {drift}");
@@ -153,8 +114,6 @@ fn task_line(task: &ViewTask) -> String {
     line
 }
 
-/// The task graph's edges among open tasks: lineage, then dependencies, plus a
-/// summary of the live DAG wave schedule and critical path when available.
 fn edges(tasks: &[&ViewTask], inputs: &ViewInputs) -> Vec<String> {
     let mut lines = Vec::new();
     for task in tasks {
@@ -202,13 +161,7 @@ fn edges(tasks: &[&ViewTask], inputs: &ViewInputs) -> Vec<String> {
 fn review_line(task: &ViewTask) -> String {
     let body = task.handoff.as_ref().map_or_else(
         || "a prose report".to_string(),
-        |handoff| {
-            format!(
-                "handoff {} {}",
-                outcome_word(&handoff.outcome),
-                handoff.digest
-            )
-        },
+        |h| format!("handoff {} {}", outcome_word(&h.outcome), h.digest),
     );
     format!(
         "#{} revision {} (m{}): {body}",
@@ -216,88 +169,78 @@ fn review_line(task: &ViewTask) -> String {
     )
 }
 
-fn decision_line(decision: &ViewDecision) -> String {
-    let about = decision.about_id.map_or_else(
-        || decision.about.clone(),
-        |id| format!("{}:{id}", decision.about),
-    );
-    format!("{} {about}: «{}»", decision.digest, cut(&decision.text, 60))
+fn decision_line(d: &ViewDecision) -> String {
+    let about = d
+        .about_id
+        .map_or_else(|| d.about.clone(), |id| format!("{}:{id}", d.about));
+    format!("{} {about}: «{}»", d.digest, cut(&d.text, 60))
 }
 
-fn mission_line(mission: &ViewMission) -> String {
-    format!(
-        "#{} {}: «{}»",
-        mission.id,
-        mission.state,
-        cut(&mission.text, 90)
-    )
+fn mission_line(m: &ViewMission) -> String {
+    format!("#{} {}: «{}»", m.id, m.state, cut(&m.text, 90))
 }
 
-/// The view of `inputs`, at most [`WAKE_CAP`] bytes.
 pub(crate) fn render(inputs: &ViewInputs) -> String {
     let mut tasks: Vec<&ViewTask> = inputs.tasks.iter().collect();
-    tasks.sort_by_key(|task| (urgency(task), task.id));
+    tasks.sort_by_key(|t| (urgency(t), t.id));
     let mut by_id = tasks.clone();
-    by_id.sort_by_key(|task| task.id);
+    by_id.sort_by_key(|t| t.id);
     let mut decisions: Vec<&ViewDecision> = inputs.decisions.iter().collect();
-    decisions.sort_by_key(|decision| std::cmp::Reverse(decision.event));
+    decisions.sort_by_key(|d| std::cmp::Reverse(d.event));
     let mut missions: Vec<&ViewMission> = inputs.missions.iter().collect();
-    missions.sort_by_key(|mission| std::cmp::Reverse(mission.id));
+    missions.sort_by_key(|m| std::cmp::Reverse(m.id));
     let mut escalations = inputs.escalations.clone();
     escalations.sort();
     escalations.dedup();
 
-    // The owner notes arrive newest-first from the attention extraction;
-    // deduplicate in that order (a repeated telling keeps its newest
-    // position, never an alphabetical sort) and keep the last N the
-    // supervisor told. The render-level dedup also makes any JSON input
-    // (a restarted or hand-written fold) obey the same contract.
-    let mut owner_note_lines: Vec<String> = Vec::new();
+    let mut owner_notes: Vec<String> = Vec::new();
     for note in &inputs.owner_notes {
-        if !owner_note_lines.contains(note) {
-            owner_note_lines.push(note.clone());
+        if !owner_notes.contains(note) {
+            owner_notes.push(note.clone());
         }
     }
-    let owner_notes_deduped = owner_note_lines.len();
-    owner_note_lines.truncate(OWNER_NOTES);
+    let owner_deduped = owner_notes.len();
+    owner_notes.truncate(OWNER_NOTES);
 
-    let task_lines: Vec<String> = tasks.iter().map(|task| task_line(task)).collect();
-    let edge_lines = edges(&by_id, inputs);
-    let review_lines: Vec<String> = by_id
-        .iter()
-        .filter(|task| task.state == "reported")
-        .map(|task| review_line(task))
-        .collect();
-    let decision_lines: Vec<String> = decisions
-        .iter()
-        .take(DECISIONS)
-        .map(|d| decision_line(d))
-        .collect();
-    let mission_lines: Vec<String> = missions
-        .iter()
-        .take(MISSIONS)
-        .map(|m| mission_line(m))
-        .collect();
-
-    let (task_text, tasks_left) = section("Open tasks", TASKS, &task_lines);
-    let (edge_text, edges_left) = section("Task graph", GRAPH, &edge_lines);
-    let (review_text, reviews_left) = section("Reviews waiting", REVIEWS, &review_lines);
-    let (escalation_text, escalations_left) =
-        section("Escalations not acknowledged", ESCALATIONS, &escalations);
-    let (decision_text, decisions_left) =
-        section("Decisions in force", DECISION_BYTES, &decision_lines);
-    let (mission_text, missions_left) = section("Missions", MISSION_BYTES, &mission_lines);
-    let (owner_note_text, owner_notes_section_left) = section(
-        "Already told the owner",
-        OWNER_NOTE_BYTES,
-        &owner_note_lines,
+    let (task_text, tasks_left) = section(
+        "Open tasks",
+        TASKS,
+        &tasks.iter().map(|t| task_line(t)).collect::<Vec<_>>(),
     );
-    let decisions_left = decisions_left + decisions.len().saturating_sub(DECISIONS);
-    let missions_left = missions_left + missions.len().saturating_sub(MISSIONS);
-    // Left out: among the capped N the byte budget could not show (the
-    // oldest of the newest N), plus every deduped note past the N cap.
-    let owner_notes_left =
-        owner_notes_section_left + owner_notes_deduped.saturating_sub(OWNER_NOTES);
+    let (edge_text, edges_left) = section("Task graph", GRAPH, &edges(&by_id, inputs));
+    let (review_text, reviews_left) = section(
+        "Reviews waiting",
+        REVIEWS,
+        &by_id
+            .iter()
+            .filter(|t| t.state == "reported")
+            .map(|t| review_line(t))
+            .collect::<Vec<_>>(),
+    );
+    let (esc_text, escs_left) = section("Escalations not acknowledged", ESCALATIONS, &escalations);
+    let (dec_text, decs_left) = section(
+        "Decisions in force",
+        DECISION_BYTES,
+        &decisions
+            .iter()
+            .take(DECISIONS)
+            .map(|d| decision_line(d))
+            .collect::<Vec<_>>(),
+    );
+    let (mis_text, mis_left) = section(
+        "Missions",
+        MISSION_BYTES,
+        &missions
+            .iter()
+            .take(MISSIONS)
+            .map(|m| mission_line(m))
+            .collect::<Vec<_>>(),
+    );
+    let (note_text, notes_sec_left) =
+        section("Already told the owner", OWNER_NOTE_BYTES, &owner_notes);
+    let decs_left = decs_left + decisions.len().saturating_sub(DECISIONS);
+    let mis_left = mis_left + missions.len().saturating_sub(MISSIONS);
+    let notes_left = notes_sec_left + owner_deduped.saturating_sub(OWNER_NOTES);
 
     let header = format!(
         "Spawn coordinator view, rebuilt from the log: {} open task(s), {} open mission(s), {} \
@@ -308,8 +251,8 @@ pub(crate) fn render(inputs: &ViewInputs) -> String {
     );
     let footer = format!(
         "Left out: {tasks_left} task(s), {edges_left} edge(s), {reviews_left} review(s), \
-         {escalations_left} escalation(s), {decisions_left} decision(s), {missions_left} \
-         mission(s), {owner_notes_left} owner note(s). `spawn mission list` and `spawn fleet` \
+         {escs_left} escalation(s), {decs_left} decision(s), {mis_left} \
+         mission(s), {notes_left} owner note(s). `spawn mission list` and `spawn fleet` \
          show the rest.\n"
     );
     let mut out = cut(&header, FRAME / 2 - 1);
@@ -318,10 +261,10 @@ pub(crate) fn render(inputs: &ViewInputs) -> String {
         task_text,
         edge_text,
         review_text,
-        escalation_text,
-        decision_text,
-        mission_text,
-        owner_note_text,
+        esc_text,
+        dec_text,
+        mis_text,
+        note_text,
     ] {
         out.push_str(&part);
     }

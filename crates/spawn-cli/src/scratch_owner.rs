@@ -1,45 +1,15 @@
-//! Scratch with an owner, an objective and a lease (objective 140):
-//! `spawn scratch claim|renew|release` writes a folder's `.spawn-owner` as
-//! one JSON line, exactly
-//! `{"agent", "objective", "created_ms", "lease_until_ms", "build"}`:
-//! - `agent`: 1 to 64 letters, digits, `.`, `_` and `-`;
-//! - `objective`: `<mission>/<NNN>`, as `spawn verify` names it;
-//! - `created_ms`, `lease_until_ms`: when it was claimed and when its lease
-//!   ends (24 h by default, 1 to 168 h);
-//! - `build`: the folder's build output, relative paths of plain parts whose
-//!   last part is `target`: the only paths a later sweep (objective 145)
-//!   may ever remove.
-//!
-//! The storage line's scratch walk (serve/core_lines/scratch.rs) reads it:
-//! a claimed folder is owned while its lease runs, and nobody's ("lease
-//! ended") after. Nothing here removes, moves or renames anything but the
-//! owner file it writes (through a temporary file renamed over it), and no
-//! symlink is followed: a folder named through one, or a build path
-//! through one, is refused. `spawn scratch sweep` (crate::scratch_sweep,
-//! objective 145) is the one that removes build paths.
-//!
-//! A folder removed whole (`rm -rf`, the usual end of a round) took its
-//! claim with it: `release` of one that is gone prints `{"gone":"<dir>"}`
-//! and exits 0, writing nothing (objective 220, [`gone`]). Gone is narrow:
-//! an absolute name with no `.` or `..` part, every part of it that exists
-//! a real directory (never followed), up to one that does not exist. Any
-//! other name is released, or refused, as before; `renew` of a gone folder
-//! is refused (a lease cannot run on nothing).
+//! Scratch folder ownership and lease CLI (`spawn scratch claim|renew|release`).
 
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Value, json};
 
-/// The owner file a folder holds (094's pid marker's name too).
 pub(crate) const OWNER_FILE: &str = ".spawn-owner";
-
 const HOUR_MS: i64 = 3_600_000;
-
-/// The lease by default, and its bounds, in hours.
 const LEASE_HOURS: i64 = 24;
 const MOST_HOURS: i64 = 168;
 
-/// The usage of `spawn scratch`, the only copy (main's help reads it).
 pub(crate) const USAGE: &str = "usage: spawn scratch claim <dir> --agent <name> --objective <mission>/<objective> \
                      [--build <path>]... [--lease-hours <h>]\n       \
                      spawn scratch renew <dir> [--lease-hours <h>]\n       \
@@ -47,11 +17,9 @@ pub(crate) const USAGE: &str = "usage: spawn scratch claim <dir> --agent <name> 
                      spawn scratch sweep [--excuse <pid>:<start ticks>]... \
                      [--apply --expect-digest <digest>]";
 
-/// A folder's claim, as its owner file holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Claim {
     pub(crate) agent: String,
-    /// `<mission>/<NNN>`.
     pub(crate) objective: String,
     pub(crate) created_ms: i64,
     pub(crate) lease_until_ms: i64,
@@ -59,18 +27,17 @@ pub(crate) struct Claim {
 }
 
 impl Claim {
-    /// The owner file's one line.
     pub(crate) fn line(&self) -> String {
         json!({
-            "agent": self.agent, "objective": self.objective, "created_ms": self.created_ms,
-            "lease_until_ms": self.lease_until_ms, "build": self.build,
+            "agent": self.agent,
+            "objective": self.objective,
+            "created_ms": self.created_ms,
+            "lease_until_ms": self.lease_until_ms,
+            "build": self.build,
         })
         .to_string()
     }
 
-    /// The claim an owner file's `text` holds: its five fields exactly,
-    /// each as the rules above say; `None` for anything else (094's
-    /// `<pid> <start ticks>` marker too).
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let Value::Object(fields) = serde_json::from_str::<Value>(text.trim_end()).ok()? else {
             return None;
@@ -88,7 +55,7 @@ impl Claim {
         {
             return None;
         }
-        let agent = fields["agent"].as_str().filter(|agent| agent_ok(agent))?;
+        let agent = fields["agent"].as_str().filter(|a| agent_ok(a))?;
         let objective = fields["objective"].as_str()?;
         let (mission, number) = crate::verify::parse_name(objective).ok()?;
         if crate::verify::name(mission, number) != objective {
@@ -97,11 +64,7 @@ impl Claim {
         let build = fields["build"]
             .as_array()?
             .iter()
-            .map(|path| {
-                path.as_str()
-                    .filter(|path| build_path_ok(path))
-                    .map(str::to_string)
-            })
+            .map(|p| p.as_str().filter(|p| build_path_ok(p)).map(str::to_string))
             .collect::<Option<Vec<_>>>()?;
         Some(Claim {
             agent: agent.to_string(),
@@ -112,47 +75,36 @@ impl Claim {
         })
     }
 
-    /// The `(mission, objective)` it names.
     pub(crate) fn pair(&self) -> Option<(i64, i64)> {
         crate::verify::parse_name(&self.objective).ok()
     }
 }
 
-/// An agent's name: 1 to 64 letters, digits, `.`, `_` and `-`.
 fn agent_ok(agent: &str) -> bool {
     (1..=64).contains(&agent.len())
         && agent
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// A build path: relative, of plain parts (no `.` or `..`), its last part
-/// `target`.
 pub(crate) fn build_path_ok(path: &str) -> bool {
     let path = Path::new(path);
     !path.as_os_str().is_empty()
-        && path
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        && path.file_name().is_some_and(|name| name == "target")
+        && path.components().all(|p| matches!(p, Component::Normal(_)))
+        && path.file_name().is_some_and(|n| n == "target")
         && !path.to_string_lossy().contains("//")
 }
 
-/// The claim `dir`'s owner file holds, read without following a symlink:
-/// `None` when it has none, or a file that is no claim (094's marker).
 pub(crate) fn claim_in(dir: &Path) -> Option<Claim> {
     let file = dir.join(OWNER_FILE);
-    let metadata = std::fs::symlink_metadata(&file).ok()?;
-    if !metadata.is_file() {
+    if !std::fs::symlink_metadata(&file).ok()?.is_file() {
         return None;
     }
     Claim::parse(&std::fs::read_to_string(&file).ok()?)
 }
 
-/// `spawn scratch claim|renew|release`: prints the owner file's line.
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
-    // The sweep (objective 145) takes no folder: it reads the claimed ones.
-    if rest.first().is_some_and(|verb| verb == "sweep") {
+    if rest.first().is_some_and(|v| v == "sweep") {
         return crate::scratch_sweep::command(&rest[1..]);
     }
     let (Some(verb), Some(dir)) = (rest.first(), rest.get(1)) else {
@@ -165,9 +117,7 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         "renew" => {
             flags.only(&["lease-hours"])?;
             let hours = flags.lease_hours()?;
-            change(Path::new(dir), |claim| {
-                claim.lease_until_ms = now + hours * HOUR_MS;
-            })?
+            change(Path::new(dir), |c| c.lease_until_ms = now + hours * HOUR_MS)?
         }
         "release" => {
             flags.only(&[])?;
@@ -175,7 +125,7 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
                 println!("{}", json!({ "gone": dir }));
                 return Ok(0);
             }
-            change(Path::new(dir), |claim| claim.lease_until_ms = now)?
+            change(Path::new(dir), |c| c.lease_until_ms = now)?
         }
         other => return Err(format!("unknown scratch command {other}\n{USAGE}")),
     };
@@ -183,7 +133,6 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-/// The flags after the folder: each `--name value`, `--build` repeatable.
 #[derive(Debug, Default)]
 struct Parsed {
     values: Vec<(String, String)>,
@@ -192,12 +141,12 @@ struct Parsed {
 impl Parsed {
     fn of(words: &[String]) -> Result<Self, String> {
         let mut parsed = Parsed::default();
-        let mut words = words.iter();
-        while let Some(word) = words.next() {
+        let mut iter = words.iter();
+        while let Some(word) = iter.next() {
             let Some(name) = word.strip_prefix("--") else {
                 return Err(format!("unexpected argument {word}\n{USAGE}"));
             };
-            let value = words
+            let value = iter
                 .next()
                 .ok_or_else(|| format!("--{name} needs a value\n{USAGE}"))?;
             parsed.values.push((name.to_string(), value.clone()));
@@ -205,13 +154,12 @@ impl Parsed {
         Ok(parsed)
     }
 
-    /// Refuses any flag but `allowed`, and any but `--build` given twice.
     fn only(&self, allowed: &[&str]) -> Result<(), String> {
-        for (index, (name, _)) in self.values.iter().enumerate() {
+        for (idx, (name, _)) in self.values.iter().enumerate() {
             if !allowed.contains(&name.as_str()) {
                 return Err(format!("unknown flag --{name}\n{USAGE}"));
             }
-            if name != "build" && self.values[..index].iter().any(|(seen, _)| seen == name) {
+            if name != "build" && self.values[..idx].iter().any(|(s, _)| s == name) {
                 return Err(format!("--{name} is given twice"));
             }
         }
@@ -221,34 +169,31 @@ impl Parsed {
     fn get(&self, name: &str) -> Option<&str> {
         self.values
             .iter()
-            .find(|(seen, _)| seen == name)
-            .map(|(_, value)| value.as_str())
+            .find(|(s, _)| s == name)
+            .map(|(_, v)| v.as_str())
     }
 
     fn all(&self, name: &str) -> Vec<&str> {
         self.values
             .iter()
-            .filter(|(seen, _)| seen == name)
-            .map(|(_, value)| value.as_str())
+            .filter(|(s, _)| s == name)
+            .map(|(_, v)| v.as_str())
             .collect()
     }
 
-    /// `--lease-hours`, 24 by default, 1 to 168.
     fn lease_hours(&self) -> Result<i64, String> {
         let Some(text) = self.get("lease-hours") else {
             return Ok(LEASE_HOURS);
         };
         text.parse::<i64>()
             .ok()
-            .filter(|hours| (1..=MOST_HOURS).contains(hours))
+            .filter(|h| (1..=MOST_HOURS).contains(h))
             .ok_or_else(|| {
                 format!("--lease-hours is a whole number from 1 to {MOST_HOURS}, not '{text}'")
             })
     }
 }
 
-/// Why `dir` cannot be claimed as named: not absolute, not its resolved
-/// path, a symlink at it or above it, or not a directory.
 fn folder_refused(dir: &Path) -> Option<String> {
     if !dir.is_absolute() {
         return Some(format!(
@@ -258,31 +203,28 @@ fn folder_refused(dir: &Path) -> Option<String> {
     }
     for part in dir.ancestors() {
         match std::fs::symlink_metadata(part) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(m) if m.file_type().is_symlink() => {
                 return Some(format!(
                     "{} is a symlink: a folder is never claimed through one",
                     part.display()
                 ));
             }
             Ok(_) => {}
-            Err(error) => return Some(format!("{}: {error}", part.display())),
+            Err(e) => return Some(format!("{}: {e}", part.display())),
         }
     }
     match std::fs::canonicalize(dir) {
-        Ok(resolved) if resolved == dir && resolved.is_dir() => None,
-        Ok(resolved) if resolved == dir => Some(format!("{} is not a directory", dir.display())),
-        Ok(resolved) => Some(format!(
+        Ok(r) if r == dir && r.is_dir() => None,
+        Ok(r) if r == dir => Some(format!("{} is not a directory", dir.display())),
+        Ok(r) => Some(format!(
             "{} resolves to {}: name the folder by its absolute, resolved path",
             dir.display(),
-            resolved.display()
+            r.display()
         )),
-        Err(error) => Some(format!("{}: {error}", dir.display())),
+        Err(e) => Some(format!("{}: {e}", dir.display())),
     }
 }
 
-/// Why the build path `path` under `dir` is refused: not relative plain
-/// parts ending in `target`, or a part that exists and is a symlink or not
-/// a directory (one not made yet is taken).
 fn build_refused(dir: &Path, path: &str) -> Option<String> {
     if !build_path_ok(path) {
         return Some(format!(
@@ -293,10 +235,10 @@ fn build_refused(dir: &Path, path: &str) -> Option<String> {
     for part in Path::new(path).components() {
         at.push(part);
         match std::fs::symlink_metadata(&at) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(m) if m.file_type().is_symlink() => {
                 return Some(format!("--build {path}: {} is a symlink", at.display()));
             }
-            Ok(metadata) if !metadata.is_dir() => {
+            Ok(m) if !m.is_dir() => {
                 return Some(format!(
                     "--build {path}: {} is not a directory",
                     at.display()
@@ -309,24 +251,20 @@ fn build_refused(dir: &Path, path: &str) -> Option<String> {
     None
 }
 
-/// What `dir`'s owner file is now: `Ok(None)` none, `Ok(Some)` a claim;
-/// refused when it is not a regular file or holds no claim.
 fn owner_now(dir: &Path) -> Result<Option<Claim>, String> {
     let file = dir.join(OWNER_FILE);
-    let Ok(metadata) = std::fs::symlink_metadata(&file) else {
+    let Ok(meta) = std::fs::symlink_metadata(&file) else {
         return Ok(None);
     };
-    if !metadata.is_file() {
+    if !meta.is_file() {
         return Err(format!("{} is not a regular file", file.display()));
     }
-    let text =
-        std::fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     Claim::parse(&text)
         .map(Some)
         .ok_or_else(|| format!("{} does not hold a claim", file.display()))
 }
 
-/// `claim`: checked, then written.
 fn claim(dir: &Path, flags: &Parsed, now: i64) -> Result<Claim, String> {
     flags.only(&["agent", "objective", "build", "lease-hours"])?;
     let hours = flags.lease_hours()?;
@@ -345,16 +283,16 @@ fn claim(dir: &Path, flags: &Parsed, now: i64) -> Result<Claim, String> {
     if let Some(why) = folder_refused(dir) {
         return Err(why);
     }
-    let mut build: Vec<String> = Vec::new();
+    let mut build = Vec::new();
     for path in flags.all("build") {
         if let Some(why) = build_refused(dir, path) {
             return Err(why);
         }
-        if !build.iter().any(|seen| seen == path) {
+        if !build.iter().any(|s| s == path) {
             build.push(path.to_string());
         }
     }
-    if let Some(running) = owner_now(dir)?.filter(|claim| claim.lease_until_ms > now) {
+    if let Some(running) = owner_now(dir)?.filter(|c| c.lease_until_ms > now) {
         return Err(format!(
             "{} is claimed by {} for {} until {}: renew or release it",
             dir.display(),
@@ -374,16 +312,11 @@ fn claim(dir: &Path, flags: &Parsed, now: i64) -> Result<Claim, String> {
     Ok(claim)
 }
 
-/// Whether `dir` is gone, its claim with it (objective 220): absolute, no
-/// `.` or `..` part, and walking it from `/`, every part that exists is a
-/// real directory (lstat, never followed), until one part does not exist
-/// (`NotFound`). A symlink or a file on the way, a folder still there, or
-/// any other error (a directory that cannot be searched) is not gone.
 pub(crate) fn gone(dir: &Path) -> bool {
     let Some(text) = dir.to_str() else {
         return false;
     };
-    if !dir.is_absolute() || text.split('/').any(|part| part == "." || part == "..") {
+    if !dir.is_absolute() || text.split('/').any(|p| p == "." || p == "..") {
         return false;
     }
     let mut at = PathBuf::from("/");
@@ -394,15 +327,14 @@ pub(crate) fn gone(dir: &Path) -> bool {
             _ => return false,
         }
         match std::fs::symlink_metadata(&at) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(m) if m.file_type().is_dir() => {}
             Ok(_) => return false,
-            Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
         }
     }
     false
 }
 
-/// `renew` and `release`: `dir`'s claim, changed and written again.
 fn change(dir: &Path, apply: impl FnOnce(&mut Claim)) -> Result<Claim, String> {
     if let Some(why) = folder_refused(dir) {
         return Err(why);
@@ -413,23 +345,19 @@ fn change(dir: &Path, apply: impl FnOnce(&mut Claim)) -> Result<Claim, String> {
     Ok(claim)
 }
 
-/// The owner file, written through a temporary file renamed over it. The
-/// temporary file is made new (objective 145's (7)): a symlink or a file
-/// already at its name is never followed or overwritten.
 fn write(dir: &Path, claim: &Claim) -> Result<(), String> {
-    use std::io::Write;
     let file = dir.join(OWNER_FILE);
-    let temporary: PathBuf = dir.join(format!("{OWNER_FILE}.{}.tmp", std::process::id()));
+    let tmp = dir.join(format!("{OWNER_FILE}.{}.tmp", std::process::id()));
     let mut made = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&temporary)
-        .map_err(|error| format!("{}: {error}", temporary.display()))?;
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
     made.write_all(format!("{}\n", claim.line()).as_bytes())
-        .and_then(|()| std::fs::rename(&temporary, &file))
-        .map_err(|error| {
-            let _ = std::fs::remove_file(&temporary);
-            format!("{}: {error}", file.display())
+        .and_then(|()| std::fs::rename(&tmp, &file))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{}: {e}", file.display())
         })
 }
 

@@ -3,7 +3,9 @@
 //! payload builder for deterministic resource routing (#737).
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use spawn_core::control::{ControlRecordKind, EpisodeOutcome, TaskEpisode};
 use spawn_core::grading::resource_replay::{
@@ -12,7 +14,7 @@ use spawn_core::grading::resource_replay::{
 };
 use spawn_core::grading::resource_router::{
     BillingSpec, BudgetConstraint, BusyNodePolicy, DataScope, ModelCapabilities, NodeHealthState,
-    NodeIsolation, NodeResourceSnapshot, PaidMode, PeerOutcome, PeerTaskObservation,
+    NodeIsolation, NodeResourceSnapshot, PaidMode, PeerOutcome, PeerTaskObservation, PeerTaskStats,
     PermissionState, QuotaGuard, ResourceCandidate, ResourceLock, ResourceRoutingRequest,
     ResourceSelectionDecision, RoutingPolicy, SandboxRequirement, SharedQuotaPool, WarmBaseState,
     aggregate_peer_evidence, format_bps, format_usd, select_resource,
@@ -26,11 +28,7 @@ use spawn_postgres::{DEFAULT_NODE_LOST_MS, NodeStatus, NodeV1, PostgresStore};
 use crate::model_prices::Prices;
 use crate::{Flags, open_store};
 
-/// Reference token footprint for one standard coding-task pass
-/// (`[input, output, cache_write, cache_read]`) used to estimate per-pass cash
-/// spend from `SPAWN_MODEL_PRICES`.
 const STANDARD_PASS_TOKENS: [u64; 4] = [40_000, 8_000, 20_000, 120_000];
-
 const ROUTE_FLAGS: &[&str] = &[
     "input",
     "policy",
@@ -49,6 +47,7 @@ const ROUTE_FLAGS: &[&str] = &[
     "max-queue-secs",
     "quota-ttl-secs",
 ];
+const REPLAY_FLAGS: &[&str] = &["policy", "input"];
 
 #[derive(serde::Deserialize)]
 struct FixedRouteSnapshot {
@@ -59,9 +58,6 @@ struct FixedRouteSnapshot {
     now_ms: Option<i64>,
 }
 
-const REPLAY_FLAGS: &[&str] = &["policy", "input"];
-
-/// `spawn grade route [--input <snapshot.json>] [--policy ...] [--difficulty ...] [--json]`
 pub(crate) fn route_command(rest: &[String]) -> Result<(), String> {
     let flags = Flags::parse_with_switches(
         rest,
@@ -75,15 +71,17 @@ pub(crate) fn route_command(rest: &[String]) -> Result<(), String> {
     super::only(&flags, ROUTE_FLAGS)?;
     let request = parse_route_request(&flags)?;
     let decision = if let Some(path) = flags.get("input") {
-        let text =
-            std::fs::read_to_string(&path).map_err(|error| format!("read {path}: {error}"))?;
-        let snap: FixedRouteSnapshot = serde_json::from_str(&text)
-            .map_err(|error| format!("parse route snapshot {path}: {error}"))?;
-        let now_ms = snap.now_ms.unwrap_or_else(super::now_ms);
-        select_resource(&request, &snap.candidates, &snap.pools, now_ms)
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
+        let snap: FixedRouteSnapshot =
+            serde_json::from_str(&text).map_err(|e| format!("parse route snapshot {path}: {e}"))?;
+        select_resource(
+            &request,
+            &snap.candidates,
+            &snap.pools,
+            snap.now_ms.unwrap_or_else(super::now_ms),
+        )
     } else {
-        let store = open_store()?;
-        evaluate_live_route(&store, &request, super::now_ms())?
+        evaluate_live_route(&open_store()?, &request, super::now_ms())?
     };
     if flags.switch("json") {
         super::print(&json!(decision));
@@ -93,19 +91,16 @@ pub(crate) fn route_command(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `spawn grade replay [--policy ...] [--input <sanitized.json>] [--json]`
 pub(crate) fn replay_command(rest: &[String]) -> Result<(), String> {
     let flags = Flags::parse_with_switches(rest, &["json"])?;
     super::only(&flags, REPLAY_FLAGS)?;
     let policy = parse_policy_flag(&flags)?;
     let records = if let Some(path) = flags.get("input") {
-        let text =
-            std::fs::read_to_string(&path).map_err(|error| format!("read {path}: {error}"))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
         serde_json::from_str::<Vec<SanitizedReplayRecord>>(&text)
-            .map_err(|error| format!("parse sanitized replay {path}: {error}"))?
+            .map_err(|e| format!("parse sanitized replay {path}: {e}"))?
     } else {
-        let store = open_store()?;
-        let live = load_live_routing_inputs(&store, true)?;
+        let live = load_live_routing_inputs(&open_store()?, true)?;
         build_sanitized_replay(&live.catalog, &live.nodes, &live.episodes, &live.prices)
     };
     let report = evaluate_replay(&records, policy);
@@ -132,39 +127,35 @@ fn load_live_routing_inputs(
     let nodes = store.nodes_v1().unwrap_or_default();
     let episodes = match store.episode_parity_report(None, false) {
         Ok((eps, _, _, _)) => eps,
-        Err(error) if strict_episodes => return Err(error.to_string()),
+        Err(e) if strict_episodes => return Err(e.to_string()),
         Err(_) => Vec::new(),
     };
-    let prices = Prices::from_env()?;
     Ok(LiveRoutingInputs {
         catalog,
         nodes,
         episodes,
-        prices,
+        prices: Prices::from_env()?,
     })
 }
 
-/// Evaluate a live routing request against PostgreSQL catalog, nodes, prices,
-/// and historical episodes.
 pub(crate) fn evaluate_live_route(
     store: &PostgresStore,
     request: &ResourceRoutingRequest,
     now_ms: i64,
 ) -> Result<ResourceSelectionDecision, String> {
     let live = load_live_routing_inputs(store, false)?;
-    let routed_difficulty = request.difficulty.for_rework(request.quality_rejections);
+    let routed = request.difficulty.for_rework(request.quality_rejections);
     let (candidates, pools) = build_live_candidates(
         &live.catalog,
         &live.nodes,
         &live.episodes,
         &live.prices,
-        routed_difficulty,
+        routed,
         now_ms,
     );
     Ok(select_resource(request, &candidates, &pools, now_ms))
 }
 
-/// Wire policy-driven resource routing directly into `spawn task assign --policy`.
 pub(crate) fn route_for_assignment(
     store: &PostgresStore,
     difficulty: TaskDifficulty,
@@ -176,8 +167,8 @@ pub(crate) fn route_for_assignment(
     let request = ResourceRoutingRequest {
         difficulty,
         policy,
-        lock: explicit_preset.map(|preset_id| ResourceLock::Preset {
-            preset_id: preset_id.to_string(),
+        lock: explicit_preset.map(|p| ResourceLock::Preset {
+            preset_id: p.to_string(),
         }),
         ..ResourceRoutingRequest::default()
     };
@@ -219,9 +210,6 @@ pub(crate) fn route_for_assignment(
     Ok((decision, selection))
 }
 
-/// Additive `resource_routing` block attached to `GET /api/grading`:
-/// deterministic selection across all 3 difficulties x 4 policies plus sanitized
-/// historical replay reports across all 4 policies.
 pub(crate) fn api_resource_routing(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
@@ -233,28 +221,27 @@ pub(crate) fn api_resource_routing(
     for difficulty in TaskDifficulty::ALL {
         let (candidates, pools) =
             build_live_candidates(catalog, nodes, episodes, prices, difficulty, now_ms);
-        let mut by_policy = serde_json::Map::new();
-        for policy in RoutingPolicy::ALL {
-            let req = ResourceRoutingRequest {
-                difficulty,
-                policy,
-                ..ResourceRoutingRequest::default()
-            };
-            let decision = select_resource(&req, &candidates, &pools, now_ms);
-            by_policy.insert(policy.as_str().to_string(), json!(decision));
-        }
+        let by_policy: serde_json::Map<String, Value> = RoutingPolicy::ALL
+            .iter()
+            .map(|&policy| {
+                let req = ResourceRoutingRequest {
+                    difficulty,
+                    policy,
+                    ..ResourceRoutingRequest::default()
+                };
+                (
+                    policy.as_str().to_string(),
+                    json!(select_resource(&req, &candidates, &pools, now_ms)),
+                )
+            })
+            .collect();
         by_difficulty.insert(difficulty.as_str().to_string(), Value::Object(by_policy));
     }
-
     let records = build_sanitized_replay(catalog, nodes, episodes, prices);
-    let mut replay_by_policy = serde_json::Map::new();
-    for policy in RoutingPolicy::ALL {
-        replay_by_policy.insert(
-            policy.as_str().to_string(),
-            json!(evaluate_replay(&records, policy)),
-        );
-    }
-
+    let replay_by_policy: serde_json::Map<String, Value> = RoutingPolicy::ALL
+        .iter()
+        .map(|&p| (p.as_str().to_string(), json!(evaluate_replay(&records, p))))
+        .collect();
     json!({
         "policies": RoutingPolicy::ALL.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
         "decisions": Value::Object(by_difficulty),
@@ -262,8 +249,6 @@ pub(crate) fn api_resource_routing(
     })
 }
 
-/// Build live [`ResourceCandidate`]s and [`SharedQuotaPool`]s from the catalog,
-/// enrolled nodes, historical episodes, and price registry.
 pub(crate) fn build_live_candidates(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
@@ -272,13 +257,13 @@ pub(crate) fn build_live_candidates(
     difficulty: TaskDifficulty,
     now_ms: i64,
 ) -> (Vec<ResourceCandidate>, Vec<SharedQuotaPool>) {
-    let observations: Vec<PeerTaskObservation> = episodes
+    let observations: Vec<_> = episodes
         .iter()
         .filter_map(observation_from_episode)
         .collect();
     let peer_map = aggregate_peer_evidence(&observations);
-    let pools = pools_from_env();
-    let preset_pools = preset_pools_from_env();
+    let pools: Vec<SharedQuotaPool> = json_env("SPAWN_QUOTA_POOLS");
+    let preset_pools: BTreeMap<String, String> = json_env("SPAWN_PRESET_POOLS");
     let candidates = assemble_candidates(
         catalog,
         nodes,
@@ -291,9 +276,6 @@ pub(crate) fn build_live_candidates(
     (candidates, pools)
 }
 
-/// Build chronologically causal, sanitized replay records from closed
-/// [`TaskEpisode`]s. Each record only sees peer evidence from episodes strictly
-/// prior to it (zero look-ahead leakage) and replaces task IDs with `task-NNNN`.
 pub(crate) fn build_sanitized_replay(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
@@ -305,12 +287,9 @@ pub(crate) fn build_sanitized_replay(
         .filter(|ep| ep.first_preset_id.is_some() && ep.outcome != EpisodeOutcome::InFlight)
         .collect();
     closed.sort_by_key(|ep| (ep.assigned_at_ms, ep.task_id));
-
-    let mut prior_obs = Vec::new();
-    let mut records = Vec::with_capacity(closed.len());
-    let pools = pools_from_env();
-    let preset_pools = preset_pools_from_env();
-
+    let (mut prior_obs, mut records) = (Vec::new(), Vec::with_capacity(closed.len()));
+    let pools: Vec<SharedQuotaPool> = json_env("SPAWN_QUOTA_POOLS");
+    let preset_pools: BTreeMap<String, String> = json_env("SPAWN_PRESET_POOLS");
     for (idx, ep) in closed.iter().enumerate() {
         let difficulty =
             TaskDifficulty::from_rank(i64::from(ep.difficulty.rank())).unwrap_or_default();
@@ -337,7 +316,6 @@ pub(crate) fn build_sanitized_replay(
             candidates,
             pools: pools.clone(),
         });
-
         if let Some(obs) = observation_from_episode(ep) {
             prior_obs.push(obs);
         }
@@ -348,16 +326,17 @@ pub(crate) fn build_sanitized_replay(
 fn assemble_candidates(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
-    peer_map: &BTreeMap<
-        (String, TaskDifficulty),
-        spawn_core::grading::resource_router::PeerTaskStats,
-    >,
+    peer_map: &BTreeMap<(String, TaskDifficulty), PeerTaskStats>,
     preset_pools: &BTreeMap<String, String>,
     prices: &Prices,
     difficulty: TaskDifficulty,
     (now_ms, estimate_busy_wait): (i64, bool),
 ) -> Vec<ResourceCandidate> {
-    let node_snaps = build_node_snapshots(nodes, now_ms);
+    let node_snaps = if nodes.is_empty() {
+        vec![local_node_snapshot()]
+    } else {
+        nodes.iter().map(|n| snapshot_from_v1(n, now_ms)).collect()
+    };
     let mut candidates = Vec::new();
     for preset in catalog {
         let engine = preset.driver_id().driver;
@@ -383,7 +362,7 @@ fn assemble_candidates(
                 preset: preset.clone(),
                 permission: PermissionState::Authorized {},
                 capabilities: ModelCapabilities {
-                    tags: vec!["tool_use".to_string(), "reasoning".to_string()],
+                    tags: vec!["tool_use".into(), "reasoning".into()],
                     max_context_tokens: 200_000,
                 },
                 allowed_data_scopes: vec![DataScope::Public, DataScope::Internal],
@@ -444,10 +423,7 @@ fn classify_episode_verdict(ep: &TaskEpisode) -> ReplayVerdict {
         EpisodeOutcome::Aborted => ReplayVerdict::InfraFault {
             bucket: FrictionBucket::ControllerHostFault {},
         },
-        EpisodeOutcome::Rejected
-        | EpisodeOutcome::OverBudget
-        | EpisodeOutcome::Cancelled
-        | EpisodeOutcome::InFlight => ReplayVerdict::Unjudged {},
+        _ => ReplayVerdict::Unjudged {},
     }
 }
 
@@ -456,16 +432,16 @@ fn observed_outcome_from_episode(
     catalog: &[GradedPreset],
     prices: &Prices,
 ) -> ObservedTaskOutcome {
-    let delivery_secs = ep.closed_at_ms.map(|closed| {
-        u64::try_from(closed.saturating_sub(ep.assigned_at_ms).max(0)).unwrap_or(0) / 1000
-    });
+    let delivery_secs = ep
+        .closed_at_ms
+        .map(|c| u64::try_from(c.saturating_sub(ep.assigned_at_ms).max(0)).unwrap_or(0) / 1000);
     let passes = u64::from(ep.rework.saturating_add(1));
     let incremental_cash_micro_usd = ep
         .first_preset_id
         .as_deref()
         .and_then(|id| catalog.iter().find(|p| p.preset_id == id))
-        .and_then(|preset| per_pass_micro_usd(prices, &preset.model_label))
-        .map(|per_pass| per_pass.saturating_mul(passes));
+        .and_then(|p| per_pass_micro_usd(prices, &p.model_label))
+        .map(|pp| pp.saturating_mul(passes));
     ObservedTaskOutcome {
         verdict: classify_episode_verdict(ep),
         delivery_secs,
@@ -477,7 +453,6 @@ fn phase_timings_secs(ep: &TaskEpisode) -> (u64, u64, u64, u64) {
     let ms_diff =
         |end: i64, start: i64| u64::try_from(end.saturating_sub(start).max(0)).unwrap_or(0) / 1000;
     let delivered = ep.delivered_at_ms.unwrap_or(ep.assigned_at_ms);
-    let queue_secs = ms_diff(delivered, ep.assigned_at_ms);
     let first_reported = ep
         .stages
         .iter()
@@ -505,29 +480,24 @@ fn phase_timings_secs(ep: &TaskEpisode) -> (u64, u64, u64, u64) {
     } else {
         0
     };
-    (queue_secs, exec_secs, verify_secs, rework_secs)
-}
-
-fn build_node_snapshots(nodes: &[NodeV1], now_ms: i64) -> Vec<NodeResourceSnapshot> {
-    if nodes.is_empty() {
-        return vec![local_node_snapshot()];
-    }
-    nodes.iter().map(|n| snapshot_from_v1(n, now_ms)).collect()
+    (
+        ms_diff(delivered, ep.assigned_at_ms),
+        exec_secs,
+        verify_secs,
+        rework_secs,
+    )
 }
 
 fn local_node_snapshot() -> NodeResourceSnapshot {
     NodeResourceSnapshot {
-        node_id: "local".to_string(),
-        node_name: "local".to_string(),
+        node_id: "local".into(),
+        node_name: "local".into(),
         health: NodeHealthState::Ready {},
         isolation: NodeIsolation::Namespace {},
-        supported_engines: vec![
-            "claude".to_string(),
-            "agy".to_string(),
-            "codex".to_string(),
-            "gemini".to_string(),
-        ],
-        labels: vec!["local".to_string()],
+        supported_engines: ["claude", "agy", "codex", "gemini"]
+            .map(str::to_string)
+            .to_vec(),
+        labels: vec!["local".into()],
         capacity_slots: 1,
         free_slots: 1,
         active_queue_depth: 0,
@@ -542,7 +512,7 @@ fn snapshot_from_v1(node: &NodeV1, now_ms: i64) -> NodeResourceSnapshot {
     let lost = node.status == NodeStatus::Active
         && node
             .last_beat_ms
-            .is_none_or(|beat| now_ms.saturating_sub(beat) > DEFAULT_NODE_LOST_MS);
+            .is_none_or(|b| now_ms.saturating_sub(b) > DEFAULT_NODE_LOST_MS);
     let health = if node.status != NodeStatus::Active || lost {
         NodeHealthState::Offline {}
     } else if node.drained {
@@ -552,37 +522,26 @@ fn snapshot_from_v1(node: &NodeV1, now_ms: i64) -> NodeResourceSnapshot {
     } else {
         NodeHealthState::Ready {}
     };
-    let labels: Vec<String> = node
-        .spec
-        .as_ref()
+    let spec = node.spec.as_ref();
+    let labels: Vec<String> = spec
         .and_then(|s| s.get("labels"))
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
+        .map(|a| {
+            a.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect()
         })
         .unwrap_or_default();
-    let has_jail = node
-        .spec
-        .as_ref()
-        .and_then(|s| s.get("versions"))
-        .and_then(|v| v.get("agent-jail"))
+    let has_jail = spec
+        .and_then(|s| s.get("versions")?.get("agent-jail"))
         .and_then(Value::as_str)
         .is_some_and(|v| !v.is_empty());
-    let isolation = if has_jail && labels.iter().any(|l| l == "sandbox:namespace") {
-        NodeIsolation::Namespace {}
-    } else {
-        NodeIsolation::Unisolated {}
-    };
-    let supported_engines = node
-        .spec
-        .as_ref()
+    let supported_engines = spec
         .and_then(|s| s.get("capacities_total"))
         .and_then(Value::as_object)
-        .map(|map| {
-            map.iter()
+        .map(|m| {
+            m.iter()
                 .filter_map(|(k, v)| {
                     (v.as_u64().unwrap_or(0) > 0)
                         .then(|| k.strip_prefix("agent_").map(str::to_string))
@@ -591,15 +550,15 @@ fn snapshot_from_v1(node: &NodeV1, now_ms: i64) -> NodeResourceSnapshot {
                 .collect()
         })
         .unwrap_or_default();
-    let mem_available_mb = node
-        .mem_available_mb
-        .or_else(|| node.mem_avail_bytes.map(|b| b / (1024 * 1024)))
-        .unwrap_or(0);
     NodeResourceSnapshot {
         node_id: node.node_id.clone().unwrap_or_else(|| node.name.clone()),
         node_name: node.name.clone(),
         health,
-        isolation,
+        isolation: if has_jail && labels.iter().any(|l| l == "sandbox:namespace") {
+            NodeIsolation::Namespace {}
+        } else {
+            NodeIsolation::Unisolated {}
+        },
         supported_engines,
         labels,
         capacity_slots: 0,
@@ -607,7 +566,10 @@ fn snapshot_from_v1(node: &NodeV1, now_ms: i64) -> NodeResourceSnapshot {
         active_queue_depth: 0,
         estimated_queue_wait_secs: 0,
         load1_milli: node.load1_milli.unwrap_or(0),
-        mem_available_mb,
+        mem_available_mb: node
+            .mem_available_mb
+            .or_else(|| node.mem_avail_bytes.map(|b| b / (1024 * 1024)))
+            .unwrap_or(0),
         warm_base: if node.warm_bases.is_empty() {
             WarmBaseState::Cold {}
         } else {
@@ -624,15 +586,12 @@ fn node_engine_slots(nodes: &[NodeV1], node_name: &str, engine: &str) -> (u64, u
     let cap = node
         .spec
         .as_ref()
-        .and_then(|s| s.get("capacities_total"))
-        .and_then(|c| c.get(&pool_key))
-        .and_then(Value::as_u64)
+        .and_then(|s| s.get("capacities_total")?.get(&pool_key)?.as_u64())
         .unwrap_or(0);
     let free = node
         .capacities
         .as_ref()
-        .and_then(|c| c.get(&pool_key))
-        .and_then(Value::as_u64)
+        .and_then(|c| c.get(&pool_key)?.as_u64())
         .unwrap_or(cap);
     (cap, free)
 }
@@ -642,13 +601,12 @@ fn per_pass_micro_usd(prices: &Prices, model_label: &str) -> Option<u64> {
     if !usd.is_finite() || usd < 0.0 {
         return None;
     }
-    let scaled = (usd * 1_000_000.0).round();
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "nonnegative finite micro-USD"
     )]
-    Some(scaled as u64)
+    Some((usd * 1_000_000.0).round() as u64)
 }
 
 fn billing_for_preset(
@@ -656,15 +614,14 @@ fn billing_for_preset(
     prices: &Prices,
     preset_pools: &BTreeMap<String, String>,
 ) -> BillingSpec {
+    let cash = per_pass_micro_usd(prices, &preset.model_label);
     if let Some(pool_id) = preset_pools.get(&preset.preset_id) {
-        let base_opp = per_pass_micro_usd(prices, &preset.model_label).unwrap_or(100_000);
         return BillingSpec::Subscription {
             pool_id: pool_id.clone(),
             unit_cost_units: 1,
-            base_opportunity_micro_usd: base_opp,
+            base_opportunity_micro_usd: cash.unwrap_or(100_000),
         };
     }
-    let cash = per_pass_micro_usd(prices, &preset.model_label);
     if cash == Some(0) {
         BillingSpec::Subscription {
             pool_id: format!("included:{}", preset.preset_id),
@@ -678,27 +635,29 @@ fn billing_for_preset(
     }
 }
 
-fn pools_from_env() -> Vec<SharedQuotaPool> {
-    crate::config::env_value("SPAWN_QUOTA_POOLS")
-        .and_then(|raw| serde_json::from_str::<Vec<SharedQuotaPool>>(&raw).ok())
-        .unwrap_or_default()
-}
-
-fn preset_pools_from_env() -> BTreeMap<String, String> {
-    crate::config::env_value("SPAWN_PRESET_POOLS")
-        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+fn json_env<T: DeserializeOwned + Default>(key: &str) -> T {
+    crate::config::env_value(key)
+        .and_then(|raw| serde_json::from_str::<T>(&raw).ok())
         .unwrap_or_default()
 }
 
 fn parse_policy_flag(flags: &Flags) -> Result<RoutingPolicy, String> {
-    let Some(raw) = flags.get("policy") else {
-        return Ok(RoutingPolicy::Auto);
-    };
-    RoutingPolicy::parse(&raw).ok_or_else(|| {
-        format!(
-            "--policy must be auto, subscription-first, quality-first, or speed-first, not {raw}"
-        )
-    })
+    match flags.get("policy") {
+        None => Ok(RoutingPolicy::Auto),
+        Some(raw) => RoutingPolicy::parse(&raw).ok_or_else(|| {
+            format!("--policy must be auto, subscription-first, quality-first, or speed-first, not {raw}")
+        }),
+    }
+}
+
+fn parse_int_flag<T: FromStr>(flags: &Flags, name: &str) -> Result<Option<T>, String> {
+    flags
+        .get(name)
+        .map(|raw| {
+            raw.parse::<T>()
+                .map_err(|_| format!("--{name} must be a non-negative integer, not {raw}"))
+        })
+        .transpose()
 }
 
 fn parse_route_request(flags: &Flags) -> Result<ResourceRoutingRequest, String> {
@@ -711,8 +670,6 @@ fn parse_route_request(flags: &Flags) -> Result<ResourceRoutingRequest, String> 
     } else {
         TaskDifficulty::L2
     };
-    let quality_rejections = parse_u32_flag(flags, "rework")?.unwrap_or(0);
-    let lock = parse_lock_flags(flags)?;
     let data_scope = match flags.get("data-scope") {
         None => DataScope::Internal,
         Some(raw) => DataScope::parse(&raw).ok_or_else(|| {
@@ -743,48 +700,7 @@ fn parse_route_request(flags: &Flags) -> Result<ResourceRoutingRequest, String> 
     } else {
         PaidMode::AllowPaidUnbounded {}
     };
-    let required_capabilities = flags
-        .get("require-cap")
-        .map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(ResourceRoutingRequest {
-        difficulty,
-        quality_rejections,
-        policy,
-        lock,
-        required_capabilities,
-        min_context_tokens: parse_u32_flag(flags, "min-context")?.unwrap_or(0),
-        data_scope,
-        budget: BudgetConstraint {
-            paid_mode,
-            max_incremental_cash_micro_usd,
-        },
-        min_node_mem_mb: parse_u64_flag(flags, "min-mem-mb")?.unwrap_or(0),
-        sandbox: SandboxRequirement::Any {},
-        required_node_labels: Vec::new(),
-        max_queue_wait_secs: parse_u64_flag(flags, "max-queue-secs")?,
-        busy_node_policy: if flags.switch("require-free-slot") {
-            BusyNodePolicy::RequireFreeSlot {}
-        } else {
-            BusyNodePolicy::QueueWithWait {}
-        },
-        quota_ttl_secs: parse_u64_flag(flags, "quota-ttl-secs")?.unwrap_or(300),
-        quota_guard: if flags.switch("require-fresh-quota") {
-            QuotaGuard::RequireFreshQuota {}
-        } else {
-            QuotaGuard::AllowUnknownConservative {}
-        },
-    })
-}
-
-fn parse_lock_flags(flags: &Flags) -> Result<Option<ResourceLock>, String> {
-    let locks = [
+    let locks: Vec<ResourceLock> = [
         flags
             .get("lock-preset")
             .map(|preset_id| ResourceLock::Preset { preset_id }),
@@ -797,35 +713,53 @@ fn parse_lock_flags(flags: &Flags) -> Result<Option<ResourceLock>, String> {
         flags
             .get("lock-node")
             .map(|node| ResourceLock::Node { node }),
-    ];
-    let present: Vec<ResourceLock> = locks.into_iter().flatten().collect();
-    if present.len() > 1 {
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if locks.len() > 1 {
         return Err(
-            "specify at most one of --lock-preset, --lock-model, --lock-engine, --lock-node"
-                .to_string(),
+            "specify at most one of --lock-preset, --lock-model, --lock-engine, --lock-node".into(),
         );
     }
-    Ok(present.into_iter().next())
-}
-
-fn parse_u32_flag(flags: &Flags, name: &str) -> Result<Option<u32>, String> {
-    flags
-        .get(name)
-        .map(|raw| {
-            raw.parse::<u32>()
-                .map_err(|_| format!("--{name} must be a non-negative integer, not {raw}"))
+    let required_capabilities = flags
+        .get("require-cap")
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .collect()
         })
-        .transpose()
-}
-
-fn parse_u64_flag(flags: &Flags, name: &str) -> Result<Option<u64>, String> {
-    flags
-        .get(name)
-        .map(|raw| {
-            raw.parse::<u64>()
-                .map_err(|_| format!("--{name} must be a non-negative integer, not {raw}"))
-        })
-        .transpose()
+        .unwrap_or_default();
+    Ok(ResourceRoutingRequest {
+        difficulty,
+        quality_rejections: parse_int_flag(flags, "rework")?.unwrap_or(0),
+        policy,
+        lock: locks.into_iter().next(),
+        required_capabilities,
+        min_context_tokens: parse_int_flag(flags, "min-context")?.unwrap_or(0),
+        data_scope,
+        budget: BudgetConstraint {
+            paid_mode,
+            max_incremental_cash_micro_usd,
+        },
+        min_node_mem_mb: parse_int_flag(flags, "min-mem-mb")?.unwrap_or(0),
+        sandbox: SandboxRequirement::Any {},
+        required_node_labels: Vec::new(),
+        max_queue_wait_secs: parse_int_flag(flags, "max-queue-secs")?,
+        busy_node_policy: if flags.switch("require-free-slot") {
+            BusyNodePolicy::RequireFreeSlot {}
+        } else {
+            BusyNodePolicy::QueueWithWait {}
+        },
+        quota_ttl_secs: parse_int_flag(flags, "quota-ttl-secs")?.unwrap_or(300),
+        quota_guard: if flags.switch("require-fresh-quota") {
+            QuotaGuard::RequireFreshQuota {}
+        } else {
+            QuotaGuard::AllowUnknownConservative {}
+        },
+    })
 }
 
 fn format_decision_text(decision: &ResourceSelectionDecision) -> String {
@@ -846,9 +780,7 @@ fn format_decision_text(decision: &ResourceSelectionDecision) -> String {
             sel.summary.estimate.time.total_expected_secs,
             format_bps(sel.summary.estimate.first_pass_bps)
         ));
-        for reason in &sel.reasons {
-            out.push(format!("  why: {reason}"));
-        }
+        out.extend(sel.reasons.iter().map(|r| format!("  why: {r}")));
     } else {
         out.push(format!(
             "selected: none ({})",
@@ -858,22 +790,27 @@ fn format_decision_text(decision: &ResourceSelectionDecision) -> String {
                 .unwrap_or("no eligible candidate")
         ));
     }
-    for alt in &decision.alternatives {
-        out.push(format!(
-            "  alt {}: {}",
-            alt.summary.candidate_id, alt.not_chosen_reason
-        ));
-    }
-    for rej in &decision.rejected {
-        out.push(format!("  rejected {}: {}", rej.candidate_id, rej.summary));
-    }
+    out.extend(
+        decision
+            .alternatives
+            .iter()
+            .map(|a| format!("  alt {}: {}", a.summary.candidate_id, a.not_chosen_reason)),
+    );
+    out.extend(
+        decision
+            .rejected
+            .iter()
+            .map(|r| format!("  rejected {}: {}", r.candidate_id, r.summary)),
+    );
     out.join("\n")
 }
 
 fn format_replay_text(report: &ReplayEvaluationReport) -> String {
-    let cov = &report.sample_coverage;
-    let base = &report.baseline_observed;
-    let cf = &report.counterfactual_estimates;
+    let (cov, base, cf) = (
+        &report.sample_coverage,
+        &report.baseline_observed,
+        &report.counterfactual_estimates,
+    );
     let fp = |opt: Option<u32>| opt.map_or_else(|| "n/a".to_string(), format_bps);
     let q_str = |opt: Option<spawn_core::grading::resource_replay::TimeQuantiles>| {
         opt.map_or_else(

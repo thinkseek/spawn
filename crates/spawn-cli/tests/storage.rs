@@ -100,18 +100,24 @@ impl TestPgRefLedger {
         }
     }
     fn parse(r: SnapshotRow) -> Result<LedgerSnapshot, D6StoreError> {
+        let parents = r
+            .parents
+            .iter()
+            .map(|s| Digest::parse(s))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(LedgerSnapshot {
             id: Digest::parse(&r.id)?,
             git_oid: GitOid::parse_hex(&r.git_oid)?,
             tree: Digest::parse(&r.tree)?,
-            parents: r
-                .parents
-                .iter()
-                .map(|s| Digest::parse(s))
-                .collect::<Result<Vec<_>, _>>()?,
+            parents,
             project: r.project,
             created_at_ms: r.created_at_ms,
         })
+    }
+    fn map_rows(rows: Vec<SnapshotRow>) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        rows.into_iter()
+            .map(|r| Self::parse(r).map(|s| (s.id.clone(), s)))
+            .collect()
     }
 }
 impl RefLedger for TestPgRefLedger {
@@ -124,17 +130,11 @@ impl RefLedger for TestPgRefLedger {
         proj: &str,
         ms: i64,
     ) -> Result<Digest, D6StoreError> {
+        let (is, os, ts, ps) = (id.to_string(), oid.to_hex(), tree.to_string(), ds(parents));
         Ok(Digest::parse(
             &self
                 .0
-                .record_snapshot(
-                    &id.to_string(),
-                    &oid.to_hex(),
-                    &tree.to_string(),
-                    &ds(parents),
-                    proj,
-                    ms,
-                )
+                .record_snapshot(&is, &os, &ts, &ps, proj, ms)
                 .map_err(le)?,
         )?)
     }
@@ -156,12 +156,7 @@ impl RefLedger for TestPgRefLedger {
         &self,
         ids: &[Digest],
     ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        self.0
-            .snapshots_by_ids(&ds(ids))
-            .map_err(le)?
-            .into_iter()
-            .map(|r| Self::parse(r).map(|s| (s.id.clone(), s)))
-            .collect()
+        Self::map_rows(self.0.snapshots_by_ids(&ds(ids)).map_err(le)?)
     }
     fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
         self.0
@@ -180,12 +175,7 @@ impl RefLedger for TestPgRefLedger {
         &self,
         roots: &[Digest],
     ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        self.0
-            .reachable_snapshot_rows(&ds(roots))
-            .map_err(le)?
-            .into_iter()
-            .map(|r| Self::parse(r).map(|s| (s.id.clone(), s)))
-            .collect()
+        Self::map_rows(self.0.reachable_snapshot_rows(&ds(roots)).map_err(le)?)
     }
     fn cas_ref(
         &self,
@@ -196,17 +186,10 @@ impl RefLedger for TestPgRefLedger {
         new_s: &Digest,
         reason: &str,
     ) -> Result<u64, D6StoreError> {
-        let e = exp.map(Digest::to_string);
+        let (e, ns) = (exp.map(Digest::to_string), new_s.to_string());
         u64::try_from(
             self.0
-                .cas_ref(
-                    proj,
-                    name,
-                    Self::to_pg(kind),
-                    e.as_deref(),
-                    &new_s.to_string(),
-                    reason,
-                )
+                .cas_ref(proj, name, Self::to_pg(kind), e.as_deref(), &ns, reason)
                 .map_err(le)?,
         )
         .map_err(|_| le("neg"))
@@ -220,10 +203,10 @@ impl RefLedger for TestPgRefLedger {
         task: Option<i64>,
         reason: &str,
     ) -> Result<u64, D6StoreError> {
-        let e = exp.map(Digest::to_string);
+        let (e, ns) = (exp.map(Digest::to_string), new_s.to_string());
         u64::try_from(
             self.0
-                .land_main_ref(proj, name, e.as_deref(), &new_s.to_string(), task, reason)
+                .land_main_ref(proj, name, e.as_deref(), &ns, task, reason)
                 .map_err(le)?,
         )
         .map_err(|_| le("neg"))
@@ -266,48 +249,6 @@ fn bind_fence(cas: &CasMerkleStore, pg: &PostgresStore) {
     .unwrap();
 }
 
-fn bind_and_seed(root: &Path, pg: &Arc<PostgresStore>, project: &str) {
-    fs::create_dir_all(root).unwrap();
-    claim_root(root, WorkspaceBackend::D6).unwrap();
-    assert_eq!(
-        fs::read_to_string(root.join(BACKEND_MARKER)).unwrap(),
-        "d6\n"
-    );
-    let cas_dir = root.join(".d6/cas");
-    let cas = CasMerkleStore::open(&cas_dir).unwrap();
-    assert!(cas_dir.join(CAS_MARKER).is_file());
-    bind_fence(&cas, pg);
-    let (bd, bsz) = cas
-        .put_bytes_blob(b"pub fn hello() -> i32 { 42 }\n")
-        .unwrap();
-    let tree = cas
-        .put_tree_cached(
-            &Tree::from_entries(vec![TreeEntry::file(b"lib.rs".to_vec(), &bd, bsz)]).unwrap(),
-        )
-        .unwrap();
-    let body = format_commit_body(
-        "Spawn <s@example.invalid> 1700000000 +0000",
-        "Spawn <s@example.invalid> 1700000000 +0000",
-        "init",
-    );
-    cas.publish_snapshot(
-        &TestPgRefLedger(Arc::clone(pg)),
-        &PublishRequest {
-            project,
-            ref_name: "main",
-            kind: D6RefKind::Main,
-            expected_ref: None,
-            tree: &tree,
-            parents: &[],
-            commit_body: &body,
-            created_at_ms: 1_700_000_000_000,
-            reason: "test:seed",
-            landing_task_id: None,
-        },
-    )
-    .unwrap();
-}
-
 fn copy_cas_without_fence(src: &Path, dst: &Path) {
     fs::create_dir_all(dst).unwrap();
     for e in fs::read_dir(src).unwrap() {
@@ -324,6 +265,48 @@ fn copy_cas_without_fence(src: &Path, dst: &Path) {
     }
 }
 
+fn seed_d6_root(root_a: &Path, pg_a: &Arc<PostgresStore>) {
+    fs::create_dir_all(root_a).unwrap();
+    claim_root(root_a, WorkspaceBackend::D6).unwrap();
+    assert_eq!(
+        fs::read_to_string(root_a.join(BACKEND_MARKER)).unwrap(),
+        "d6\n"
+    );
+    let cas_dir = root_a.join(".d6/cas");
+    let cas = CasMerkleStore::open(&cas_dir).unwrap();
+    assert!(cas_dir.join(CAS_MARKER).is_file());
+    bind_fence(&cas, pg_a);
+    let (bd, bsz) = cas
+        .put_bytes_blob(b"pub fn hello() -> i32 { 42 }\n")
+        .unwrap();
+    let tree = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![TreeEntry::file(b"lib.rs".to_vec(), &bd, bsz)]).unwrap(),
+        )
+        .unwrap();
+    let body = format_commit_body(
+        "Spawn <s@example.invalid> 1700000000 +0000",
+        "Spawn <s@example.invalid> 1700000000 +0000",
+        "init",
+    );
+    cas.publish_snapshot(
+        &TestPgRefLedger(Arc::clone(pg_a)),
+        &PublishRequest {
+            project: "proj-pure-d6",
+            ref_name: "main",
+            kind: D6RefKind::Main,
+            expected_ref: None,
+            tree: &tree,
+            parents: &[],
+            commit_body: &body,
+            created_at_ms: 1_700_000_000_000,
+            reason: "test:seed",
+            landing_task_id: None,
+        },
+    )
+    .unwrap();
+}
+
 #[test]
 fn pure_d6_verify_bundle_reconcile_gc_and_fail_closed_fence_e2e() {
     let (s_a, s_b, s_rest) = (
@@ -335,9 +318,9 @@ fn pure_d6_verify_bundle_reconcile_gc_and_fail_closed_fence_e2e() {
     let (pg_a, _pg_b, pg_rest) = (Arc::new(s_a.store()), s_b.store(), Arc::new(s_rest.store()));
     let sc = Scratch::new("e2e");
     let root_a = sc.join("root-a");
-    bind_and_seed(&root_a, &pg_a, "proj-pure-d6");
-    let root_a_s = root_a.to_string_lossy().into_owned();
+    seed_d6_root(&root_a, &pg_a);
 
+    let root_a_s = root_a.to_string_lossy().into_owned();
     let bundle = sc.join("backup/verify.bundle");
     let vj = st_json(
         &[

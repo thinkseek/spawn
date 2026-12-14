@@ -1,6 +1,7 @@
 //! `spawn storage`: pure-D6 operational CLI (`reconcile`, `gc`, `verify-bundle`) and `.gc-fence` binding.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 #[cfg(unix)]
@@ -10,162 +11,72 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::Serialize;
+use serde_json::{Value, json};
 use spawn_cas::{CAS_MARKER, DEFAULT_PERSISTENT_GC_GRACE, GcFenceBinding};
 use spawn_host::{
-    BundleDrillReport, CasMerkleStore, D6RefKind, GcFenceStatus, GitBorderAdapter,
-    LocalOnlyLargeFile, ReconcileReport, RefLedger, bind_store_gc_fence, check_gc_fence,
-    reconcile_refs_journal, run_persistent_gc_for_ledger, verify_bundle_snapshot_roundtrip,
+    CasMerkleStore, D6RefKind, GcFenceStatus, GitBorderAdapter, LocalOnlyLargeFile, RefLedger,
+    bind_store_gc_fence, check_gc_fence, reconcile_refs_journal, run_persistent_gc_for_ledger,
+    verify_bundle_snapshot_roundtrip,
 };
 use spawn_postgres::PostgresStore;
 
 use crate::config::{D6RuntimeConfig, Flags, env_value, open_store};
 use crate::sources::PostgresRefLedger;
 
-/// Usage lines for `spawn storage` (`main`'s help tests check these verbatim).
 pub(crate) const USAGE: &str = "\
 usage: spawn storage reconcile [--root <dir>] [--cas-dir <dir>] [--reason <prefix>] [--json]
        spawn storage gc [--root <dir>] [--cas-dir <dir>] [--grace-secs <secs>] [--json]
        spawn storage verify-bundle --bundle <output-path> [--project <name>] [--repo <bare repo>] [--root <dir>] [--cas-dir <dir>] [--json]";
 
-const JSON_ONLY_SWITCHES: &[&str] = &["json"];
-const RECONCILE_ALLOWED_FLAGS: &[&str] = &["root", "cas-dir", "reason", "json"];
-const GC_ALLOWED_FLAGS: &[&str] = &["root", "cas-dir", "grace-secs", "json"];
-const VERIFY_BUNDLE_ALLOWED_FLAGS: &[&str] =
-    &["bundle", "project", "repo", "root", "cas-dir", "json"];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StorageCommand {
-    Reconcile(ReconcileArgs),
-    Gc(GcArgs),
-    VerifyBundle(VerifyBundleArgs),
+    Reconcile {
+        cas_dir: PathBuf,
+        reason_prefix: String,
+        json: bool,
+    },
+    Gc {
+        cas_dir: PathBuf,
+        grace: Duration,
+        json: bool,
+    },
+    VerifyBundle {
+        cas_dir: PathBuf,
+        bundle_path: PathBuf,
+        project: Option<String>,
+        repo: Option<PathBuf>,
+        json: bool,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ReconcileArgs {
-    cas_dir: PathBuf,
-    reason_prefix: String,
-    json: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct GcArgs {
-    cas_dir: PathBuf,
-    grace: Duration,
-    json: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum BundleRepoArg {
-    None,
-    FromEnv(PathBuf),
-    Explicit(PathBuf),
-}
-
-impl BundleRepoArg {
-    fn path(&self) -> Option<&Path> {
-        match self {
-            Self::None => None,
-            Self::FromEnv(path) | Self::Explicit(path) => Some(path.as_path()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct VerifyBundleArgs {
-    cas_dir: PathBuf,
-    bundle_path: PathBuf,
-    project: Option<String>,
-    repo: BundleRepoArg,
-    json: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct ReconcileCliReport {
-    schema_version: u32,
-    action: &'static str,
-    cas_dir: String,
-    reason_prefix: String,
-    entries_considered: usize,
-    entries_replayed: usize,
-    already_applied: usize,
-    last_journal_seq: u64,
-    pg_latest_ref_seq_before: u64,
-    pg_latest_ref_seq_after: u64,
-    last_ledger_seq: u64,
-    gc_fence_aligned: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct GcCliReport {
-    schema_version: u32,
-    action: &'static str,
-    cas_dir: String,
-    grace_secs: u64,
-    pg_latest_ref_seq: u64,
-    roots: usize,
-    reachable_objects: usize,
-    deleted_objects: Vec<String>,
-    deleted_object_count: usize,
-    deleted_chunk_indices: Vec<String>,
-    deleted_chunk_index_count: usize,
-    deferred_objects: usize,
-    deferred_chunk_indices: usize,
-    freed_bytes: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct BundleRefView {
-    snapshot: String,
-    git_oid: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct LocalOnlyLargeFileView {
-    snapshot: String,
-    path: String,
-    digest: String,
-    size: u64,
-}
-
-impl From<&LocalOnlyLargeFile> for LocalOnlyLargeFileView {
-    fn from(item: &LocalOnlyLargeFile) -> Self {
-        Self {
-            snapshot: item.snapshot.to_string(),
-            path: item.path.shown(),
-            digest: item.digest.to_string(),
-            size: item.size,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct VerifyBundleCliReport {
-    schema_version: u32,
-    action: &'static str,
-    ok: bool,
-    project: String,
-    cas_dir: String,
-    bundle_path: String,
-    bundle_bytes: u64,
-    snapshots_verified: usize,
-    refs_verified_count: usize,
-    refs_verified: BTreeMap<String, BundleRefView>,
-    local_only_large_files: Vec<LocalOnlyLargeFileView>,
-    missing_local_only_large_files: Vec<LocalOnlyLargeFileView>,
-}
-
-/// Entrypoint for `spawn storage ...`.
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     match parse_storage_command(rest)? {
-        StorageCommand::Reconcile(args) => run_reconcile(&args),
-        StorageCommand::Gc(args) => run_gc(&args),
-        StorageCommand::VerifyBundle(args) => run_verify_bundle(&args),
+        StorageCommand::Reconcile {
+            cas_dir,
+            reason_prefix,
+            json,
+        } => run_reconcile(&cas_dir, &reason_prefix, json),
+        StorageCommand::Gc {
+            cas_dir,
+            grace,
+            json,
+        } => run_gc(&cas_dir, grace, json),
+        StorageCommand::VerifyBundle {
+            cas_dir,
+            bundle_path,
+            project,
+            repo,
+            json,
+        } => run_verify_bundle(
+            &cas_dir,
+            &bundle_path,
+            project.as_deref(),
+            repo.as_deref(),
+            json,
+        ),
     }
 }
 
-/// Bind `<cas_root>/.gc-fence` on fresh D6 roots (idempotent for matching DB identity)
-/// and assert PostgreSQL ref log sequence is not behind `refs.journal`.
 pub(crate) fn ensure_store_gc_fence_bound(
     store: &CasMerkleStore,
     pg: &PostgresStore,
@@ -175,48 +86,93 @@ pub(crate) fn ensure_store_gc_fence_bound(
     check_gc_fence(store, &live_binding, pg_seq).map_err(|e| format!("GC fence check failed: {e}"))
 }
 
+fn parse_allowed_flags(args: &[String], allowed: &[&str]) -> Result<Flags, String> {
+    let flags = Flags::parse_with_switches(args, &["json"]).map_err(|e| format!("{e}\n{USAGE}"))?;
+    if let Some(bad) = flags.names().find(|n| !allowed.contains(n)) {
+        return Err(format!("unknown flag --{bad}\n{USAGE}"));
+    }
+    Ok(flags)
+}
+
+fn non_empty_flag(flags: &Flags, name: &str) -> Result<Option<String>, String> {
+    match flags.get(name) {
+        Some(v) if v.trim().is_empty() => Err(format!("--{name} must not be empty")),
+        other => Ok(other),
+    }
+}
+
 fn parse_storage_command(rest: &[String]) -> Result<StorageCommand, String> {
     let Some((sub, tail)) = rest.split_first() else {
         return Err(USAGE.to_string());
     };
     match sub.as_str() {
-        "reconcile" => parse_reconcile_args(tail).map(StorageCommand::Reconcile),
-        "gc" => parse_gc_args(tail).map(StorageCommand::Gc),
-        "verify-bundle" => parse_verify_bundle_args(tail).map(StorageCommand::VerifyBundle),
+        "reconcile" => {
+            let flags = parse_allowed_flags(tail, &["root", "cas-dir", "reason", "json"])?;
+            Ok(StorageCommand::Reconcile {
+                cas_dir: resolve_cas_dir_from_flags(&flags)?,
+                reason_prefix: non_empty_flag(&flags, "reason")?
+                    .unwrap_or_else(|| "cli:reconcile".into()),
+                json: flags.switch("json"),
+            })
+        }
+        "gc" => {
+            let flags = parse_allowed_flags(tail, &["root", "cas-dir", "grace-secs", "json"])?;
+            let grace = match non_empty_flag(&flags, "grace-secs")? {
+                Some(raw) => match raw.trim().parse::<u64>() {
+                    Ok(0) => {
+                        return Err(
+                            "--grace-secs must be at least 1 (0 risks deleting objects before ref update)"
+                                .into(),
+                        );
+                    }
+                    Ok(secs) => Duration::from_secs(secs),
+                    Err(_) => {
+                        return Err(format!(
+                            "--grace-secs must be a non-negative integer, got {raw:?}"
+                        ));
+                    }
+                },
+                None => DEFAULT_PERSISTENT_GC_GRACE,
+            };
+            Ok(StorageCommand::Gc {
+                cas_dir: resolve_cas_dir_from_flags(&flags)?,
+                grace,
+                json: flags.switch("json"),
+            })
+        }
+        "verify-bundle" => {
+            let flags = parse_allowed_flags(
+                tail,
+                &["bundle", "project", "repo", "root", "cas-dir", "json"],
+            )?;
+            let cas_dir = resolve_cas_dir_from_flags(&flags)?;
+            let bundle_raw = non_empty_flag(&flags, "bundle")?
+                .ok_or_else(|| format!("--bundle <output-path> is required\n{USAGE}"))?;
+            let project = non_empty_flag(&flags, "project")?;
+            let raw_repo = match non_empty_flag(&flags, "repo")? {
+                Some(v) => Some(v),
+                None if project.is_none() => match env_value("SPAWN_REPO") {
+                    Some(v) if v.trim().is_empty() => return Err("--repo must not be empty".into()),
+                    other => other,
+                },
+                None => None,
+            };
+            let repo = raw_repo
+                .map(|v| normalize_non_symlink_path(Path::new(&v), "bare repo path", false))
+                .transpose()?;
+            let forbidden: Vec<&Path> = repo.as_deref().into_iter().collect();
+            let bundle_path =
+                validate_bundle_output_path(Path::new(&bundle_raw), &cas_dir, &forbidden)?;
+            Ok(StorageCommand::VerifyBundle {
+                cas_dir,
+                bundle_path,
+                project,
+                repo,
+                json: flags.switch("json"),
+            })
+        }
         _ => Err(format!("unknown storage subcommand {sub}\n{USAGE}")),
     }
-}
-
-fn parse_allowed_flags(
-    args: &[String],
-    switches: &[&str],
-    allowed: &[&str],
-) -> Result<Flags, String> {
-    let flags = Flags::parse_with_switches(args, switches).map_err(|e| format!("{e}\n{USAGE}"))?;
-    for name in flags.names() {
-        if !allowed.contains(&name) {
-            return Err(format!("unknown flag --{name}\n{USAGE}"));
-        }
-    }
-    Ok(flags)
-}
-
-fn parse_non_empty_flag(flags: &Flags, name: &str) -> Result<Option<String>, String> {
-    match flags.get(name) {
-        Some(value) if value.trim().is_empty() => Err(format!("--{name} must not be empty")),
-        other => Ok(other),
-    }
-}
-
-fn parse_u64_flag(flags: &Flags, name: &str) -> Result<Option<u64>, String> {
-    let Some(raw) = parse_non_empty_flag(flags, name)? else {
-        return Ok(None);
-    };
-    let value = raw
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| format!("--{name} must be a non-negative integer, got {raw:?}"))?;
-    Ok(Some(value))
 }
 
 fn ensure_existing_dir_not_symlink(path: &Path, label: &str) -> Result<(), String> {
@@ -231,77 +187,61 @@ fn ensure_existing_dir_not_symlink(path: &Path, label: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn normalize_cas_dir(path: &Path) -> Result<PathBuf, String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!("cas dir must not be a symlink: {}", path.display()));
-            }
-            if !meta.is_dir() {
-                return Err(format!("cas dir is not a directory: {}", path.display()));
-            }
-            fs::canonicalize(path).map_err(|e| format!("resolve cas dir {}: {e}", path.display()))
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if path.is_absolute() {
-                Ok(path.to_path_buf())
-            } else {
-                let cwd =
-                    std::env::current_dir().map_err(|e| format!("read current directory: {e}"))?;
-                Ok(cwd.join(path))
-            }
-        }
-        Err(err) => Err(format!("stat cas dir {}: {err}", path.display())),
-    }
-}
-
-fn normalize_repo_path(path: &Path) -> Result<PathBuf, String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "bare repo path must not be a symlink: {}",
-                path.display()
-            ));
-        }
-        return fs::canonicalize(path)
-            .map_err(|e| format!("resolve bare repo {}: {e}", path.display()));
-    }
+fn absolutize(path: &Path) -> Result<PathBuf, String> {
     if path.is_absolute() {
         Ok(path.to_path_buf())
     } else {
-        let cwd = std::env::current_dir().map_err(|e| format!("read current directory: {e}"))?;
-        Ok(cwd.join(path))
+        Ok(std::env::current_dir()
+            .map_err(|e| format!("read current directory: {e}"))?
+            .join(path))
+    }
+}
+
+fn normalize_non_symlink_path(
+    path: &Path,
+    label: &str,
+    require_dir: bool,
+) -> Result<PathBuf, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{label} must not be a symlink: {}", path.display()))
+        }
+        Ok(meta) if require_dir && !meta.is_dir() => {
+            Err(format!("{label} is not a directory: {}", path.display()))
+        }
+        Ok(_) => {
+            fs::canonicalize(path).map_err(|e| format!("resolve {label} {}: {e}", path.display()))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => absolutize(path),
+        Err(err) => Err(format!("stat {label} {}: {err}", path.display())),
     }
 }
 
 fn resolve_cas_dir_from_flags(flags: &Flags) -> Result<PathBuf, String> {
-    let validated_root = if let Some(root_raw) = parse_non_empty_flag(flags, "root")? {
-        let root_path = PathBuf::from(&root_raw);
-        ensure_existing_dir_not_symlink(&root_path, "workspace root")?;
-        Some(spawn_host::canonical_root(&root_path))
-    } else {
-        None
-    };
-
-    if let Some(explicit) = parse_non_empty_flag(flags, "cas-dir")? {
-        return normalize_cas_dir(Path::new(&explicit));
+    let validated_root = non_empty_flag(flags, "root")?
+        .map(|raw| {
+            let p = PathBuf::from(raw);
+            ensure_existing_dir_not_symlink(&p, "workspace root")?;
+            Ok::<_, String>(spawn_host::canonical_root(&p))
+        })
+        .transpose()?;
+    if let Some(explicit) = non_empty_flag(flags, "cas-dir")? {
+        return normalize_non_symlink_path(Path::new(&explicit), "cas dir", true);
     }
-
     let cfg = D6RuntimeConfig::from_env()?;
     if let Some(env_cas) = cfg.cas_dir {
-        return normalize_cas_dir(&env_cas);
+        return normalize_non_symlink_path(&env_cas, "cas dir", true);
     }
-
     let root = if let Some(root) = validated_root {
         root
     } else if let Some(env_root) = env_value("SPAWN_WORKSPACE_ROOT") {
-        let root_path = PathBuf::from(&env_root);
-        ensure_existing_dir_not_symlink(&root_path, "workspace root")?;
-        spawn_host::canonical_root(&root_path)
+        let p = PathBuf::from(&env_root);
+        ensure_existing_dir_not_symlink(&p, "workspace root")?;
+        spawn_host::canonical_root(&p)
     } else {
         return Err(
             "missing CAS location: pass --cas-dir <dir>, --root <dir>, or set SPAWN_D6_CAS_DIR / SPAWN_WORKSPACE_ROOT"
-                .to_string(),
+                .into(),
         );
     };
     Ok(cfg.effective_cas_dir(&root))
@@ -309,35 +249,25 @@ fn resolve_cas_dir_from_flags(flags: &Flags) -> Result<PathBuf, String> {
 
 fn is_macos_root_system_symlink(cur: &Path) -> bool {
     #[cfg(target_os = "macos")]
-    {
-        let expected = match cur.to_str() {
-            Some("/var") => Some("private/var"),
-            Some("/tmp") => Some("private/tmp"),
-            Some("/etc") => Some("private/etc"),
-            _ => None,
-        };
-        if let Some(target) = expected {
-            return fs::read_link(cur)
-                .ok()
-                .is_some_and(|link| link == Path::new(target));
-        }
+    if let Some(target) = match cur.to_str() {
+        Some("/var") => Some("private/var"),
+        Some("/tmp") => Some("private/tmp"),
+        Some("/etc") => Some("private/etc"),
+        _ => None,
+    } {
+        return fs::read_link(cur)
+            .ok()
+            .is_some_and(|l| l == Path::new(target));
     }
     let _ = cur;
     false
 }
 
-fn absolutize_and_normalize_existing(path: &Path) -> Result<PathBuf, String> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("read current directory: {e}"))?
-            .join(path)
-    };
+fn resolve_path_via_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
     let mut normalized = PathBuf::new();
-    for comp in abs.components() {
+    for comp in absolutize(path)?.components() {
         match comp {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
             Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
@@ -346,13 +276,7 @@ fn absolutize_and_normalize_existing(path: &Path) -> Result<PathBuf, String> {
             Component::Normal(part) => normalized.push(part),
         }
     }
-    Ok(normalized)
-}
-
-fn resolve_path_via_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
-    let normalized = absolutize_and_normalize_existing(path)?;
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = normalized.as_path();
+    let (mut suffix, mut cursor) = (Vec::new(), normalized.as_path());
     loop {
         match fs::symlink_metadata(cursor) {
             Ok(_) => {
@@ -364,13 +288,10 @@ fn resolve_path_via_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
                 return Ok(resolved);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let Some(name) = cursor.file_name() else {
+                let (Some(name), Some(parent)) = (cursor.file_name(), cursor.parent()) else {
                     return Ok(normalized);
                 };
                 suffix.push(name.to_os_string());
-                let Some(parent) = cursor.parent() else {
-                    return Ok(normalized);
-                };
                 cursor = parent;
             }
             Err(err) => return Err(format!("stat {}: {err}", cursor.display())),
@@ -378,29 +299,24 @@ fn resolve_path_via_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn walk_bundle_components_no_symlink(abs: &Path) -> Result<PathBuf, String> {
-    walk_bundle_components_no_symlink_with(abs, is_macos_root_system_symlink)
-}
-
 fn walk_bundle_components_no_symlink_with(
     abs: &Path,
     is_allowed_system_symlink: impl Fn(&Path) -> bool,
 ) -> Result<PathBuf, String> {
     let components: Vec<Component<'_>> = abs.components().collect();
-    let mut cur = PathBuf::new();
-    let mut missing_seen = false;
+    let (mut cur, mut missing_seen) = (PathBuf::new(), false);
     for (idx, comp) in components.iter().enumerate() {
         match comp {
-            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+            Component::Prefix(p) => cur.push(p.as_os_str()),
             Component::RootDir => cur.push(Component::RootDir.as_os_str()),
             Component::CurDir => {}
+            Component::ParentDir if missing_seen => {
+                return Err(format!(
+                    "bundle output path must not traverse '..' through non-existent directory: {}",
+                    abs.display()
+                ));
+            }
             Component::ParentDir => {
-                if missing_seen {
-                    return Err(format!(
-                        "bundle output path must not traverse '..' through non-existent directory: {}",
-                        abs.display()
-                    ));
-                }
                 if !cur.pop() {
                     return Err(format!(
                         "invalid bundle output parent path: {}",
@@ -413,39 +329,33 @@ fn walk_bundle_components_no_symlink_with(
                 if missing_seen {
                     continue;
                 }
+                let has_more = idx + 1 < components.len();
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
-                        let has_more = idx + 1 < components.len();
-                        if meta.file_type().is_symlink() {
+                        let is_dir = if meta.file_type().is_symlink() {
                             if !is_allowed_system_symlink(&cur) {
                                 return Err(format!(
                                     "bundle output path must not traverse or point to a symlink: {}",
                                     cur.display()
                                 ));
                             }
-                            if has_more {
-                                let target_meta = fs::metadata(&cur).map_err(|err| {
-                                    format!("stat bundle path {}: {err}", cur.display())
-                                })?;
-                                if !target_meta.is_dir() {
-                                    return Err(format!(
-                                        "bundle parent is not a directory: {}",
-                                        cur.display()
-                                    ));
-                                }
-                            }
-                            continue;
-                        }
-                        if has_more && !meta.is_dir() {
+                            !has_more
+                                || fs::metadata(&cur)
+                                    .map_err(|e| {
+                                        format!("stat bundle path {}: {e}", cur.display())
+                                    })?
+                                    .is_dir()
+                        } else {
+                            meta.is_dir()
+                        };
+                        if has_more && !is_dir {
                             return Err(format!(
                                 "bundle parent is not a directory: {}",
                                 cur.display()
                             ));
                         }
                     }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        missing_seen = true;
-                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => missing_seen = true,
                     Err(err) => return Err(format!("stat bundle path {}: {err}", cur.display())),
                 }
             }
@@ -456,24 +366,30 @@ fn walk_bundle_components_no_symlink_with(
 
 fn reject_bundle_target_if_exists(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                Err(format!(
-                    "bundle path must not be a symlink: {}",
-                    path.display()
-                ))
-            } else if meta.is_dir() {
-                Err(format!("bundle path is a directory: {}", path.display()))
-            } else {
-                Err(format!(
-                    "bundle output path already exists (refusing to overwrite): {}",
-                    path.display()
-                ))
-            }
-        }
+        Ok(m) if m.file_type().is_symlink() => Err(format!(
+            "bundle path must not be a symlink: {}",
+            path.display()
+        )),
+        Ok(m) if m.is_dir() => Err(format!("bundle path is a directory: {}", path.display())),
+        Ok(_) => Err(format!(
+            "bundle output path already exists (refusing to overwrite): {}",
+            path.display()
+        )),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(format!("stat bundle path {}: {err}", path.display())),
     }
+}
+
+fn reject_under(resolved: &Path, root: &Path, label: &str) -> Result<(), String> {
+    let resolved_root = resolve_path_via_existing_ancestor(root)?;
+    if resolved == resolved_root || resolved.starts_with(&resolved_root) {
+        return Err(format!(
+            "refusing to write bundle inside {label} {}: {}",
+            resolved_root.display(),
+            resolved.display()
+        ));
+    }
+    Ok(())
 }
 
 fn validate_bundle_output_path(
@@ -481,11 +397,11 @@ fn validate_bundle_output_path(
     cas_dir: &Path,
     forbidden_repos: &[&Path],
 ) -> Result<PathBuf, String> {
-    let raw_bytes = raw.as_os_str().as_encoded_bytes();
+    let bytes = raw.as_os_str().as_encoded_bytes();
     if raw.as_os_str().is_empty()
-        || raw_bytes.contains(&0)
-        || raw_bytes.ends_with(b"/")
-        || raw_bytes.ends_with(b"\\")
+        || bytes.contains(&0)
+        || bytes.ends_with(b"/")
+        || bytes.ends_with(b"\\")
         || !matches!(raw.components().next_back(), Some(Component::Normal(_)))
     {
         return Err(format!(
@@ -493,137 +409,46 @@ fn validate_bundle_output_path(
             raw.display()
         ));
     }
-
-    let abs = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("read current directory: {e}"))?
-            .join(raw)
-    };
-    let walked = walk_bundle_components_no_symlink(&abs)?;
+    let walked =
+        walk_bundle_components_no_symlink_with(&absolutize(raw)?, is_macos_root_system_symlink)?;
     let resolved = resolve_path_via_existing_ancestor(&walked)?;
     reject_bundle_target_if_exists(&resolved)?;
-
-    let resolved_cas = resolve_path_via_existing_ancestor(cas_dir)?;
-    if resolved == resolved_cas || resolved.starts_with(&resolved_cas) {
-        return Err(format!(
-            "refusing to write bundle inside CAS directory {}: {}",
-            resolved_cas.display(),
-            resolved.display()
-        ));
-    }
+    reject_under(&resolved, cas_dir, "CAS directory")?;
     for repo in forbidden_repos {
-        let resolved_repo = resolve_path_via_existing_ancestor(repo)?;
-        if resolved == resolved_repo || resolved.starts_with(&resolved_repo) {
-            return Err(format!(
-                "refusing to write bundle inside bare repo {}: {}",
-                resolved_repo.display(),
-                resolved.display()
-            ));
-        }
+        reject_under(&resolved, repo, "bare repo")?;
     }
-
     Ok(resolved)
-}
-
-fn parse_reconcile_args(args: &[String]) -> Result<ReconcileArgs, String> {
-    let flags = parse_allowed_flags(args, JSON_ONLY_SWITCHES, RECONCILE_ALLOWED_FLAGS)?;
-    let cas_dir = resolve_cas_dir_from_flags(&flags)?;
-    let reason_prefix =
-        parse_non_empty_flag(&flags, "reason")?.unwrap_or_else(|| "cli:reconcile".to_string());
-    Ok(ReconcileArgs {
-        cas_dir,
-        reason_prefix,
-        json: flags.switch("json"),
-    })
-}
-
-fn parse_gc_args(args: &[String]) -> Result<GcArgs, String> {
-    let flags = parse_allowed_flags(args, JSON_ONLY_SWITCHES, GC_ALLOWED_FLAGS)?;
-    let cas_dir = resolve_cas_dir_from_flags(&flags)?;
-    let grace = match parse_u64_flag(&flags, "grace-secs")? {
-        Some(0) => {
-            return Err(
-                "--grace-secs must be at least 1 (0 risks deleting objects before ref update)"
-                    .to_string(),
-            );
-        }
-        Some(secs) => Duration::from_secs(secs),
-        None => DEFAULT_PERSISTENT_GC_GRACE,
-    };
-    Ok(GcArgs {
-        cas_dir,
-        grace,
-        json: flags.switch("json"),
-    })
-}
-
-fn parse_verify_bundle_args(args: &[String]) -> Result<VerifyBundleArgs, String> {
-    let flags = parse_allowed_flags(args, JSON_ONLY_SWITCHES, VERIFY_BUNDLE_ALLOWED_FLAGS)?;
-    let cas_dir = resolve_cas_dir_from_flags(&flags)?;
-    let bundle_raw = parse_non_empty_flag(&flags, "bundle")?
-        .ok_or_else(|| format!("--bundle <output-path> is required\n{USAGE}"))?;
-    let project = parse_non_empty_flag(&flags, "project")?;
-    let explicit_repo = parse_non_empty_flag(&flags, "repo")?;
-    let repo = match explicit_repo {
-        Some(value) => BundleRepoArg::Explicit(normalize_repo_path(Path::new(&value))?),
-        None if project.is_none() => match env_value("SPAWN_REPO") {
-            Some(value) if value.trim().is_empty() => {
-                return Err("--repo must not be empty".to_string());
-            }
-            Some(value) => BundleRepoArg::FromEnv(normalize_repo_path(Path::new(&value))?),
-            None => BundleRepoArg::None,
-        },
-        None => BundleRepoArg::None,
-    };
-    let forbidden_repos: Vec<&Path> = repo.path().into_iter().collect();
-    let bundle_path =
-        validate_bundle_output_path(Path::new(&bundle_raw), &cas_dir, &forbidden_repos)?;
-
-    Ok(VerifyBundleArgs {
-        cas_dir,
-        bundle_path,
-        project,
-        repo,
-        json: flags.switch("json"),
-    })
 }
 
 fn cas_is_initialized(cas_dir: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(cas_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "cas dir must not be a symlink: {}",
-                    cas_dir.display()
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(format!("cas dir is not a directory: {}", cas_dir.display()));
-            }
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!(
+                "cas dir must not be a symlink: {}",
+                cas_dir.display()
+            ));
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(format!("stat cas dir {}: {err}", cas_dir.display())),
+        Ok(m) if !m.is_dir() => {
+            return Err(format!("cas dir is not a directory: {}", cas_dir.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("stat cas dir {}: {e}", cas_dir.display())),
     }
     let marker = cas_dir.join(CAS_MARKER);
     match fs::symlink_metadata(&marker) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "CAS marker must not be a symlink: {}",
-                    marker.display()
-                ));
-            }
-            Ok(meta.is_file())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(format!("stat CAS marker {}: {err}", marker.display())),
+        Ok(m) if m.file_type().is_symlink() => Err(format!(
+            "CAS marker must not be a symlink: {}",
+            marker.display()
+        )),
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("stat CAS marker {}: {e}", marker.display())),
     }
 }
 
 fn live_gc_binding(pg: &PostgresStore) -> Result<(GcFenceBinding, u64), String> {
-    let ident = pg
+    let id = pg
         .database_identity()
         .map_err(|e| format!("query PostgreSQL database identity: {e}"))?;
     let seq = pg
@@ -631,18 +456,19 @@ fn live_gc_binding(pg: &PostgresStore) -> Result<(GcFenceBinding, u64), String> 
         .map_err(|e| format!("query latest spawn_ref_log seq: {e}"))?;
     Ok((
         GcFenceBinding {
-            db_system_id: ident.db_system_id,
-            db_oid: ident.db_oid,
-            schema_name: ident.schema_name,
+            db_system_id: id.db_system_id,
+            db_oid: id.db_oid,
+            schema_name: id.schema_name,
         },
         seq,
     ))
 }
 
-fn require_bound_cas_identity(
+fn open_bound_cas(
     cas_dir: &Path,
     pg: &PostgresStore,
     action: &str,
+    check_seq: bool,
 ) -> Result<(CasMerkleStore, GcFenceBinding, u64), String> {
     if !cas_is_initialized(cas_dir)? {
         return Err(format!(
@@ -650,7 +476,7 @@ fn require_bound_cas_identity(
             cas_dir.display()
         ));
     }
-    let (live_binding, pg_latest_ref_seq) = live_gc_binding(pg)?;
+    let (live, pg_seq) = live_gc_binding(pg)?;
     let store = CasMerkleStore::open(cas_dir)
         .map_err(|e| format!("open CAS store {}: {e}", cas_dir.display()))?;
     let Some(bound) = store
@@ -663,207 +489,133 @@ fn require_bound_cas_identity(
             cas_dir.display()
         ));
     };
-    if bound != live_binding {
+    if bound != live {
         return Err(format!(
             "GC fence check failed before {action}: CAS .gc-fence ({}:{}:{}) does not match live PostgreSQL ({}:{}:{})",
             bound.db_system_id,
             bound.db_oid,
             bound.schema_name,
-            live_binding.db_system_id,
-            live_binding.db_oid,
-            live_binding.schema_name
+            live.db_system_id,
+            live.db_oid,
+            live.schema_name
         ));
     }
-    Ok((store, live_binding, pg_latest_ref_seq))
+    if check_seq {
+        check_gc_fence(&store, &live, pg_seq)
+            .map_err(|e| format!("GC fence check failed before {action}: {e}"))?;
+    }
+    Ok((store, live, pg_seq))
 }
 
-fn require_bound_checked_cas_for(
-    cas_dir: &Path,
-    pg: &PostgresStore,
-    action: &str,
-) -> Result<(CasMerkleStore, GcFenceBinding, u64), String> {
-    let (store, live_binding, pg_latest_ref_seq) = require_bound_cas_identity(cas_dir, pg, action)?;
-    check_gc_fence(&store, &live_binding, pg_latest_ref_seq)
-        .map_err(|e| format!("GC fence check failed before {action}: {e}"))?;
-    Ok((store, live_binding, pg_latest_ref_seq))
-}
-
-fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
-    let text =
-        serde_json::to_string_pretty(value).map_err(|e| format!("serialize JSON report: {e}"))?;
-    println!("{text}");
+fn emit_report(as_json: bool, report: &Value, human: &str) -> Result<(), String> {
+    if as_json {
+        let text = serde_json::to_string_pretty(report)
+            .map_err(|e| format!("serialize JSON report: {e}"))?;
+        println!("{text}");
+    } else {
+        println!("{human}");
+    }
     Ok(())
 }
 
-fn execute_reconcile(
-    args: &ReconcileArgs,
-    pg: &Arc<PostgresStore>,
-) -> Result<ReconcileCliReport, String> {
-    let (store, _, pg_latest_ref_seq_before) =
-        require_bound_cas_identity(&args.cas_dir, pg, "reconcile")?;
-    let ledger = PostgresRefLedger::new(Arc::clone(pg));
-    let report: ReconcileReport = reconcile_refs_journal(
-        &store,
-        &ledger,
-        pg_latest_ref_seq_before,
-        &args.reason_prefix,
-    )
-    .map_err(|e| format!("reconcile refs.journal failed: {e}"))?;
-    let (_, pg_latest_ref_seq_after) = live_gc_binding(pg)?;
-    Ok(ReconcileCliReport {
-        schema_version: 1,
-        action: "reconcile",
-        cas_dir: args.cas_dir.to_string_lossy().into_owned(),
-        reason_prefix: args.reason_prefix.clone(),
-        entries_considered: report.entries_considered,
-        entries_replayed: report.entries_replayed,
-        already_applied: report.already_applied,
-        last_journal_seq: report.last_journal_seq,
-        pg_latest_ref_seq_before,
-        pg_latest_ref_seq_after,
-        last_ledger_seq: report.last_ledger_seq,
-        gc_fence_aligned: pg_latest_ref_seq_after >= report.last_journal_seq,
-    })
-}
-
-fn reconcile_exit_code_and_error(report: &ReconcileCliReport) -> (i32, Option<String>) {
-    if report.gc_fence_aligned {
-        (0, None)
-    } else {
-        (
-            1,
-            Some(format!(
-                "reconcile incomplete: PostgreSQL ref log seq {} still trails refs.journal seq {} (gc_fence_aligned=false); GC will refuse until PG catches up",
-                report.pg_latest_ref_seq_after, report.last_journal_seq
-            )),
-        )
-    }
-}
-
-fn run_reconcile(args: &ReconcileArgs) -> Result<i32, String> {
+fn run_reconcile(cas_dir: &Path, reason_prefix: &str, as_json: bool) -> Result<i32, String> {
     let pg = Arc::new(open_store()?);
-    let report = execute_reconcile(args, &pg)?;
-    if args.json {
-        print_json(&report)?;
-    } else {
-        println!(
-            "spawn storage reconcile: cas_dir={} replayed={}/{} already_applied={} pg_seq={}->{} journal_seq={} aligned={}",
-            report.cas_dir,
-            report.entries_replayed,
-            report.entries_considered,
-            report.already_applied,
-            report.pg_latest_ref_seq_before,
-            report.pg_latest_ref_seq_after,
-            report.last_journal_seq,
-            report.gc_fence_aligned
+    let (store, _, pg_before) = open_bound_cas(cas_dir, &pg, "reconcile", false)?;
+    let ledger = PostgresRefLedger::new(Arc::clone(&pg));
+    let r = reconcile_refs_journal(&store, &ledger, pg_before, reason_prefix)
+        .map_err(|e| format!("reconcile refs.journal failed: {e}"))?;
+    let (_, pg_after) = live_gc_binding(&pg)?;
+    let aligned = pg_after >= r.last_journal_seq;
+    let cas_s = cas_dir.to_string_lossy();
+    let payload = json!({
+        "schema_version": 1, "action": "reconcile", "cas_dir": cas_s,
+        "reason_prefix": reason_prefix, "entries_considered": r.entries_considered,
+        "entries_replayed": r.entries_replayed, "already_applied": r.already_applied,
+        "last_journal_seq": r.last_journal_seq, "pg_latest_ref_seq_before": pg_before,
+        "pg_latest_ref_seq_after": pg_after, "last_ledger_seq": r.last_ledger_seq,
+        "gc_fence_aligned": aligned,
+    });
+    let human = format!(
+        "spawn storage reconcile: cas_dir={cas_s} replayed={}/{} already_applied={} pg_seq={pg_before}->{pg_after} journal_seq={} aligned={aligned}",
+        r.entries_replayed, r.entries_considered, r.already_applied, r.last_journal_seq
+    );
+    emit_report(as_json, &payload, &human)?;
+    if !aligned {
+        eprintln!(
+            "spawn storage reconcile: reconcile incomplete: PostgreSQL ref log seq {pg_after} still trails refs.journal seq {} (gc_fence_aligned=false); GC will refuse until PG catches up",
+            r.last_journal_seq
         );
-    }
-    let (code, err_msg) = reconcile_exit_code_and_error(&report);
-    if let Some(msg) = err_msg {
-        eprintln!("spawn storage reconcile: {msg}");
-    }
-    Ok(code)
-}
-
-fn execute_gc(args: &GcArgs, pg: &Arc<PostgresStore>) -> Result<GcCliReport, String> {
-    if args.grace < Duration::from_secs(1) {
-        return Err("--grace-secs must be at least 1".to_string());
-    }
-    let (store, live_binding, pg_latest_ref_seq) =
-        require_bound_checked_cas_for(&args.cas_dir, pg, "gc")?;
-    let ledger = PostgresRefLedger::new(Arc::clone(pg));
-    let report = run_persistent_gc_for_ledger(
-        &store,
-        &ledger,
-        &live_binding,
-        pg_latest_ref_seq,
-        args.grace,
-    )
-    .map_err(|e| format!("persistent GC failed: {e}"))?;
-    let deleted_objects: Vec<String> = report
-        .deleted_objects
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    let deleted_chunk_indices: Vec<String> = report
-        .deleted_chunk_indices
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    Ok(GcCliReport {
-        schema_version: 1,
-        action: "gc",
-        cas_dir: args.cas_dir.to_string_lossy().into_owned(),
-        grace_secs: args.grace.as_secs(),
-        pg_latest_ref_seq,
-        roots: report.roots,
-        reachable_objects: report.reachable_objects,
-        deleted_object_count: deleted_objects.len(),
-        deleted_objects,
-        deleted_chunk_index_count: deleted_chunk_indices.len(),
-        deleted_chunk_indices,
-        deferred_objects: report.deferred_objects,
-        deferred_chunk_indices: report.deferred_chunk_indices,
-        freed_bytes: report.freed_bytes,
-    })
-}
-
-fn run_gc(args: &GcArgs) -> Result<i32, String> {
-    let pg = Arc::new(open_store()?);
-    let report = execute_gc(args, &pg)?;
-    if args.json {
-        print_json(&report)?;
-    } else {
-        println!(
-            "spawn storage gc: cas_dir={} roots={} reachable={} deleted_objects={} deleted_chunk_indices={} deferred_objects={} deferred_chunk_indices={} freed_bytes={} grace_secs={}",
-            report.cas_dir,
-            report.roots,
-            report.reachable_objects,
-            report.deleted_object_count,
-            report.deleted_chunk_index_count,
-            report.deferred_objects,
-            report.deferred_chunk_indices,
-            report.freed_bytes,
-            report.grace_secs
-        );
+        return Ok(1);
     }
     Ok(0)
 }
 
-struct StagedBundleDirGuard(PathBuf);
+fn run_gc(cas_dir: &Path, grace: Duration, as_json: bool) -> Result<i32, String> {
+    if grace < Duration::from_secs(1) {
+        return Err("--grace-secs must be at least 1".into());
+    }
+    let pg = Arc::new(open_store()?);
+    let (store, live, pg_seq) = open_bound_cas(cas_dir, &pg, "gc", true)?;
+    let ledger = PostgresRefLedger::new(Arc::clone(&pg));
+    let r = run_persistent_gc_for_ledger(&store, &ledger, &live, pg_seq, grace)
+        .map_err(|e| format!("persistent GC failed: {e}"))?;
+    let del_objs: Vec<String> = r.deleted_objects.iter().map(ToString::to_string).collect();
+    let del_idx: Vec<String> = r
+        .deleted_chunk_indices
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let cas_s = cas_dir.to_string_lossy();
+    let grace_secs = grace.as_secs();
+    let payload = json!({
+        "schema_version": 1, "action": "gc", "cas_dir": cas_s, "grace_secs": grace_secs,
+        "pg_latest_ref_seq": pg_seq, "roots": r.roots, "reachable_objects": r.reachable_objects,
+        "deleted_objects": del_objs, "deleted_object_count": del_objs.len(),
+        "deleted_chunk_indices": del_idx, "deleted_chunk_index_count": del_idx.len(),
+        "deferred_objects": r.deferred_objects, "deferred_chunk_indices": r.deferred_chunk_indices,
+        "freed_bytes": r.freed_bytes,
+    });
+    let human = format!(
+        "spawn storage gc: cas_dir={cas_s} roots={} reachable={} deleted_objects={} deleted_chunk_indices={} deferred_objects={} deferred_chunk_indices={} freed_bytes={} grace_secs={grace_secs}",
+        r.roots,
+        r.reachable_objects,
+        del_objs.len(),
+        del_idx.len(),
+        r.deferred_objects,
+        r.deferred_chunk_indices,
+        r.freed_bytes
+    );
+    emit_report(as_json, &payload, &human)?;
+    Ok(0)
+}
 
-impl Drop for StagedBundleDirGuard {
+struct DirGuard(PathBuf);
+impl Drop for DirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-fn create_private_bundle_stage_dir(
-    parent: &Path,
-) -> Result<(StagedBundleDirGuard, PathBuf), String> {
-    let rng = SystemRandom::new();
-    let pid = std::process::id();
-    for _attempt in 0..16 {
+fn create_private_bundle_stage_dir(parent: &Path) -> Result<(DirGuard, PathBuf), String> {
+    let (rng, pid) = (SystemRandom::new(), std::process::id());
+    for _ in 0..16 {
         let mut nonce = [0_u8; 16];
         rng.fill(&mut nonce)
             .map_err(|_| "generate random nonce for verify-bundle staging directory".to_string())?;
-        let mut hex = String::with_capacity(32);
-        for byte in nonce {
-            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
-        }
+        let hex = nonce.iter().fold(String::with_capacity(32), |mut acc, b| {
+            let _ = write!(acc, "{b:02x}");
+            acc
+        });
         let stage_dir = parent.join(format!(".verify-bundle-{pid}-{hex}.d"));
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
         match builder.create(&stage_dir) {
-            Ok(()) => {
-                let staged_bundle = stage_dir.join("bundle.tmp");
-                return Ok((StagedBundleDirGuard(stage_dir), staged_bundle));
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => {
+            Ok(()) => return Ok((DirGuard(stage_dir.clone()), stage_dir.join("bundle.tmp"))),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
                 return Err(format!(
-                    "create exclusive bundle staging directory {}: {err}",
+                    "create exclusive bundle staging directory {}: {e}",
                     stage_dir.display()
                 ));
             }
@@ -876,79 +628,73 @@ fn create_private_bundle_stage_dir(
 }
 
 fn resolve_bundle_project_and_repos(
-    args: &VerifyBundleArgs,
+    project: Option<&str>,
+    repo: Option<&Path>,
     ledger: &PostgresRefLedger,
 ) -> Result<(String, Vec<PathBuf>), String> {
-    let mut forbidden: Vec<PathBuf> = args
-        .repo
-        .path()
-        .into_iter()
-        .map(Path::to_path_buf)
-        .collect();
-    if let Some(project) = &args.project {
-        let proj_path = Path::new(project);
-        if proj_path.join("HEAD").is_file()
-            && proj_path.join("objects").is_dir()
-            && !forbidden.iter().any(|p| p == proj_path)
+    let mut forbidden: Vec<PathBuf> = repo.into_iter().map(Path::to_path_buf).collect();
+    if let Some(proj) = project {
+        let p = Path::new(proj);
+        if p.join("HEAD").is_file()
+            && p.join("objects").is_dir()
+            && !forbidden.iter().any(|f| f == p)
         {
-            forbidden.push(proj_path.to_path_buf());
+            forbidden.push(p.to_path_buf());
         }
-        return Ok((project.clone(), forbidden));
+        return Ok((proj.to_string(), forbidden));
     }
-    if let Some(repo) = args.repo.path() {
-        return Ok((repo.to_string_lossy().into_owned(), forbidden));
+    if let Some(r) = repo {
+        return Ok((r.to_string_lossy().into_owned(), forbidden));
     }
-    let rows = ledger
+    let projects: BTreeSet<String> = ledger
         .list_refs(None)
-        .map_err(|e| format!("list ledger refs for verify-bundle: {e}"))?;
-    let mut projects = BTreeSet::new();
-    for row in rows {
-        if row.kind != D6RefKind::Wip {
-            projects.insert(row.project);
-        }
-    }
-    let project_count = projects.len();
-    if project_count == 1
-        && let Some(only) = projects.into_iter().next()
+        .map_err(|e| format!("list ledger refs for verify-bundle: {e}"))?
+        .into_iter()
+        .filter(|r| r.kind != D6RefKind::Wip)
+        .map(|r| r.project)
+        .collect();
+    if projects.len() == 1
+        && let Some(only) = projects.iter().next().cloned()
     {
         return Ok((only, forbidden));
     }
     Err(format!(
-        "missing --project <name> (or --repo <bare repo>; found {project_count} non-WIP project(s) in RefLedger)",
+        "missing --project <name> (or --repo <bare repo>; found {} non-WIP project(s) in RefLedger)",
+        projects.len()
     ))
 }
 
 fn publish_bundle_create_new(staged: &Path, dest: &Path) -> Result<(), String> {
     match fs::hard_link(staged, dest) {
         Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(format!(
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!(
             "bundle output path already exists (refusing to overwrite): {}",
             dest.display()
         )),
         Err(link_err) => {
             reject_bundle_target_if_exists(dest)?;
-            let mut out_file = OpenOptions::new()
+            let mut out = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(dest)
-                .map_err(|open_err| {
-                    if open_err.kind() == io::ErrorKind::AlreadyExists {
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
                         format!(
                             "bundle output path already exists (refusing to overwrite): {}",
                             dest.display()
                         )
                     } else {
                         format!(
-                            "publish bundle {} (hard_link failed: {link_err}): {open_err}",
+                            "publish bundle {} (hard_link failed: {link_err}): {e}",
                             dest.display()
                         )
                     }
                 })?;
-            let copy_res = File::open(staged)
-                .and_then(|mut src| io::copy(&mut src, &mut out_file))
-                .and_then(|_| out_file.sync_all());
-            drop(out_file);
-            if let Err(err) = copy_res {
+            let res = File::open(staged)
+                .and_then(|mut src| io::copy(&mut src, &mut out))
+                .and_then(|_| out.sync_all());
+            drop(out);
+            if let Err(err) = res {
                 let _ = fs::remove_file(dest);
                 return Err(format!("copy verified bundle to {}: {err}", dest.display()));
             }
@@ -957,67 +703,38 @@ fn publish_bundle_create_new(staged: &Path, dest: &Path) -> Result<(), String> {
     }
 }
 
-fn build_verify_bundle_cli_report(
-    cas_dir: &Path,
-    report: BundleDrillReport,
-) -> VerifyBundleCliReport {
-    let refs_verified: BTreeMap<String, BundleRefView> = report
-        .refs_verified
-        .iter()
-        .map(|(git_ref, (snap, oid))| {
-            (
-                git_ref.clone(),
-                BundleRefView {
-                    snapshot: snap.to_string(),
-                    git_oid: oid.to_hex(),
-                },
-            )
-        })
-        .collect();
-    VerifyBundleCliReport {
-        schema_version: 1,
-        action: "verify_bundle",
-        ok: true,
-        project: report.project,
-        cas_dir: cas_dir.to_string_lossy().into_owned(),
-        bundle_path: report.bundle_path.to_string_lossy().into_owned(),
-        bundle_bytes: report.bundle_bytes,
-        snapshots_verified: report.snapshots_verified,
-        refs_verified_count: refs_verified.len(),
-        refs_verified,
-        local_only_large_files: report
-            .local_only_large_files
-            .iter()
-            .map(LocalOnlyLargeFileView::from)
-            .collect(),
-        missing_local_only_large_files: report
-            .missing_local_only_large_files
-            .iter()
-            .map(LocalOnlyLargeFileView::from)
-            .collect(),
-    }
+fn large_file_json(item: &LocalOnlyLargeFile) -> Value {
+    json!({
+        "snapshot": item.snapshot.to_string(),
+        "path": item.path.shown(),
+        "digest": item.digest.to_string(),
+        "size": item.size,
+    })
 }
 
-fn execute_verify_bundle(
-    args: &VerifyBundleArgs,
-    pg: &Arc<PostgresStore>,
-) -> Result<VerifyBundleCliReport, String> {
-    let (store, _, _) = require_bound_checked_cas_for(&args.cas_dir, pg, "verify-bundle")?;
-    let ledger = PostgresRefLedger::new(Arc::clone(pg));
-    let (project, forbidden_repos) = resolve_bundle_project_and_repos(args, &ledger)?;
-    let forbidden_refs: Vec<&Path> = forbidden_repos.iter().map(PathBuf::as_path).collect();
-    let validated_target =
-        validate_bundle_output_path(&args.bundle_path, &args.cas_dir, &forbidden_refs)?;
-    let parent = validated_target.parent().ok_or_else(|| {
+fn run_verify_bundle(
+    cas_dir: &Path,
+    bundle_path: &Path,
+    project: Option<&str>,
+    repo: Option<&Path>,
+    as_json: bool,
+) -> Result<i32, String> {
+    let pg = Arc::new(open_store()?);
+    let (store, _, _) = open_bound_cas(cas_dir, &pg, "verify-bundle", true)?;
+    let ledger = PostgresRefLedger::new(Arc::clone(&pg));
+    let (project, forbidden_repos) = resolve_bundle_project_and_repos(project, repo, &ledger)?;
+    let forbidden: Vec<&Path> = forbidden_repos.iter().map(PathBuf::as_path).collect();
+    let validated = validate_bundle_output_path(bundle_path, cas_dir, &forbidden)?;
+    let parent = validated.parent().ok_or_else(|| {
         format!(
             "bundle output path has no parent directory: {}",
-            validated_target.display()
+            validated.display()
         )
     })?;
-    let file_name = validated_target.file_name().ok_or_else(|| {
+    let file_name = validated.file_name().ok_or_else(|| {
         format!(
             "bundle output path has no file name: {}",
-            validated_target.display()
+            validated.display()
         )
     })?;
     fs::create_dir_all(parent)
@@ -1026,44 +743,63 @@ fn execute_verify_bundle(
     let canon_parent = fs::canonicalize(parent)
         .map_err(|e| format!("canonicalize bundle parent {}: {e}", parent.display()))?;
     let final_bundle = canon_parent.join(file_name);
-    let _ = validate_bundle_output_path(&final_bundle, &args.cas_dir, &forbidden_refs)?;
-
-    let (_staged_guard, staged_bundle) = create_private_bundle_stage_dir(&canon_parent)?;
-
-    let adapter = GitBorderAdapter::new();
-    let mut report =
-        verify_bundle_snapshot_roundtrip(&store, &ledger, &adapter, &project, &staged_bundle)
-            .map_err(|e| format!("verify-bundle roundtrip failed: {e}"))?;
-    let staged_meta = fs::symlink_metadata(&staged_bundle)
-        .map_err(|e| format!("stat staged bundle {}: {e}", staged_bundle.display()))?;
-    if !staged_meta.is_file() || staged_meta.file_type().is_symlink() {
+    let _ = validate_bundle_output_path(&final_bundle, cas_dir, &forbidden)?;
+    let (_guard, staged) = create_private_bundle_stage_dir(&canon_parent)?;
+    let r = verify_bundle_snapshot_roundtrip(
+        &store,
+        &ledger,
+        &GitBorderAdapter::new(),
+        &project,
+        &staged,
+    )
+    .map_err(|e| format!("verify-bundle roundtrip failed: {e}"))?;
+    let meta = fs::symlink_metadata(&staged)
+        .map_err(|e| format!("stat staged bundle {}: {e}", staged.display()))?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(format!(
             "staged bundle path is not a regular file: {}",
-            staged_bundle.display()
+            staged.display()
         ));
     }
-    publish_bundle_create_new(&staged_bundle, &final_bundle)?;
-    report.bundle_path = final_bundle;
-    Ok(build_verify_bundle_cli_report(&args.cas_dir, report))
-}
-
-fn run_verify_bundle(args: &VerifyBundleArgs) -> Result<i32, String> {
-    let pg = Arc::new(open_store()?);
-    let report = execute_verify_bundle(args, &pg)?;
-    if args.json {
-        print_json(&report)?;
-    } else {
-        println!(
-            "spawn storage verify-bundle: PASS project={} bundle={} bytes={} snapshots_verified={} refs_verified={} local_only_large_files={} missing_local_only_large_files={}",
-            report.project,
-            report.bundle_path,
-            report.bundle_bytes,
-            report.snapshots_verified,
-            report.refs_verified_count,
-            report.local_only_large_files.len(),
-            report.missing_local_only_large_files.len()
-        );
-    }
+    publish_bundle_create_new(&staged, &final_bundle)?;
+    let refs: BTreeMap<_, _> = r
+        .refs_verified
+        .iter()
+        .map(|(k, (s, o))| {
+            (
+                k.clone(),
+                json!({ "snapshot": s.to_string(), "git_oid": o.to_hex() }),
+            )
+        })
+        .collect();
+    let large: Vec<_> = r
+        .local_only_large_files
+        .iter()
+        .map(large_file_json)
+        .collect();
+    let missing: Vec<_> = r
+        .missing_local_only_large_files
+        .iter()
+        .map(large_file_json)
+        .collect();
+    let bundle_s = final_bundle.to_string_lossy();
+    let payload = json!({
+        "schema_version": 1, "action": "verify_bundle", "ok": true, "project": r.project,
+        "cas_dir": cas_dir.to_string_lossy(), "bundle_path": bundle_s,
+        "bundle_bytes": r.bundle_bytes, "snapshots_verified": r.snapshots_verified,
+        "refs_verified_count": refs.len(), "refs_verified": refs,
+        "local_only_large_files": large, "missing_local_only_large_files": missing,
+    });
+    let human = format!(
+        "spawn storage verify-bundle: PASS project={} bundle={bundle_s} bytes={} snapshots_verified={} refs_verified={} local_only_large_files={} missing_local_only_large_files={}",
+        r.project,
+        r.bundle_bytes,
+        r.snapshots_verified,
+        refs.len(),
+        large.len(),
+        missing.len()
+    );
+    emit_report(as_json, &payload, &human)?;
     Ok(0)
 }
 
@@ -1073,148 +809,129 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
+    fn temp_dir(tag: &str) -> DirGuard {
+        let d = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "spawn-d6-ops-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        DirGuard(d)
+    }
+
     #[test]
     fn storage_subcommands_parse_pure_d6_and_refuse_retired_cutover() {
-        let dir = std::env::temp_dir().join(format!("spawn-d6-ops-parse-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let cas = dir.join("cas");
-        fs::create_dir_all(&cas).expect("mkdir cas");
+        let dir = temp_dir("parse");
+        let cas = dir.0.join("cas");
+        fs::create_dir_all(&cas).unwrap();
         let cas_s = cas.to_string_lossy().into_owned();
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
 
-        let err = parse_storage_command(&["cutover".to_string()]).expect_err("reject cutover");
-        assert!(err.contains("unknown storage subcommand"), "{err}");
-
-        let rec = parse_storage_command(&[
-            "reconcile".to_string(),
-            "--cas-dir".to_string(),
-            cas_s.clone(),
-            "--reason".to_string(),
-            "restore".to_string(),
-            "--json".to_string(),
-        ])
-        .expect("parse reconcile");
+        assert!(
+            parse_storage_command(&args(&["cutover"]))
+                .unwrap_err()
+                .contains("unknown storage subcommand")
+        );
+        let rec = parse_storage_command(&args(&[
+            "reconcile",
+            "--cas-dir",
+            &cas_s,
+            "--reason",
+            "restore",
+            "--json",
+        ]))
+        .unwrap();
         assert!(matches!(
             rec,
-            StorageCommand::Reconcile(ReconcileArgs {
-                ref reason_prefix,
-                json: true,
-                ..
-            }) if reason_prefix == "restore"
+            StorageCommand::Reconcile { ref reason_prefix, json: true, .. } if reason_prefix == "restore"
         ));
-
-        let gc_zero = parse_storage_command(&[
-            "gc".to_string(),
-            "--cas-dir".to_string(),
-            cas_s.clone(),
-            "--grace-secs".to_string(),
-            "0".to_string(),
-        ])
-        .expect_err("reject grace-secs 0");
-        assert!(gc_zero.contains("at least 1"), "{gc_zero}");
-
-        let bundle_in_cas = cas.join("out.bundle").to_string_lossy().into_owned();
-        let in_cas_err = parse_storage_command(&[
-            "verify-bundle".to_string(),
-            "--cas-dir".to_string(),
-            cas_s,
-            "--bundle".to_string(),
-            bundle_in_cas,
-            "--project".to_string(),
-            "p1".to_string(),
-        ])
-        .expect_err("refuse bundle inside cas dir");
-        assert!(in_cas_err.contains("inside CAS directory"), "{in_cas_err}");
-
+        assert!(
+            parse_storage_command(&args(&["gc", "--cas-dir", &cas_s, "--grace-secs", "0"]))
+                .unwrap_err()
+                .contains("at least 1")
+        );
+        let in_cas = cas.join("out.bundle").to_string_lossy().into_owned();
+        assert!(
+            parse_storage_command(&args(&[
+                "verify-bundle",
+                "--cas-dir",
+                &cas_s,
+                "--bundle",
+                &in_cas,
+                "--project",
+                "p1"
+            ]))
+            .unwrap_err()
+            .contains("inside CAS directory")
+        );
         #[cfg(unix)]
         {
-            let real_dir = dir.join("real");
-            fs::create_dir_all(&real_dir).expect("mkdir real");
-            let sym_cas = dir.join("sym-cas");
-            symlink(&real_dir, &sym_cas).expect("symlink cas");
-            let sym_err = parse_storage_command(&[
-                "reconcile".to_string(),
-                "--cas-dir".to_string(),
-                sym_cas.to_string_lossy().into_owned(),
-            ])
-            .expect_err("refuse symlink cas");
-            assert!(sym_err.contains("must not be a symlink"), "{sym_err}");
+            let real = dir.0.join("real");
+            fs::create_dir_all(&real).unwrap();
+            let sym = dir.0.join("sym-cas");
+            symlink(&real, &sym).unwrap();
+            assert!(
+                parse_storage_command(&args(&["reconcile", "--cas-dir", &sym.to_string_lossy()]))
+                    .unwrap_err()
+                    .contains("must not be a symlink")
+            );
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn ensure_store_gc_fence_bound_binds_fresh_cas_and_fails_closed_on_wrong_db() {
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-d6-ops-fence-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let cas_dir = dir.join("cas");
-        let cas = CasMerkleStore::open(&cas_dir).expect("open cas");
-
+        let dir = temp_dir("fence");
+        let cas = CasMerkleStore::open(dir.0.join("cas")).unwrap();
         let schema_a = spawn_postgres::testing::TestSchema::new("d6_ops_fence_a");
         let pg_a = schema_a.store();
-        let status = ensure_store_gc_fence_bound(&cas, &pg_a).expect("bind fresh root");
-        assert_eq!(status.binding.schema_name, schema_a.name());
-        // Calling a second time on the same schema is idempotent.
-        ensure_store_gc_fence_bound(&cas, &pg_a).expect("idempotent recheck");
-
+        assert_eq!(
+            ensure_store_gc_fence_bound(&cas, &pg_a)
+                .unwrap()
+                .binding
+                .schema_name,
+            schema_a.name()
+        );
+        ensure_store_gc_fence_bound(&cas, &pg_a).unwrap();
         let schema_b = spawn_postgres::testing::TestSchema::new("d6_ops_fence_b");
         let pg_b = schema_b.store();
-        let err = ensure_store_gc_fence_bound(&cas, &pg_b).expect_err("wrong schema must fail");
+        let err = ensure_store_gc_fence_bound(&cas, &pg_b).unwrap_err();
         assert!(
             err.contains("GC fence") || err.contains("mismatch"),
             "{err}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn walk_bundle_allows_exempted_system_symlink_parent_and_rejects_non_dir_or_user_symlink() {
-        let base_tmp = fs::canonicalize(std::env::temp_dir()).expect("canonicalize temp_dir");
-        let dir = base_tmp.join(format!(
-            "spawn-d6-ops-syslink-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let real_root = dir.join("private_tmp");
-        let sub_dir = real_root.join("sub");
-        fs::create_dir_all(&sub_dir).expect("mkdir sub_dir");
-        let sys_link_dir = dir.join("fake_tmp");
-        symlink(&real_root, &sys_link_dir).expect("symlink fake_tmp");
-
+        let dir = temp_dir("syslink");
+        let real_root = dir.0.join("private_tmp");
+        fs::create_dir_all(real_root.join("sub")).unwrap();
+        let sys_link_dir = dir.0.join("fake_tmp");
+        symlink(&real_root, &sys_link_dir).unwrap();
         let ok_bundle = sys_link_dir.join("sub/out.bundle");
-        let walked = walk_bundle_components_no_symlink_with(&ok_bundle, |p| p == sys_link_dir)
-            .expect("exempted system symlink-to-dir parent must succeed");
-        assert_eq!(walked, ok_bundle);
-
-        // User/unexempted symlinks still fail closed even when pointing to a directory.
-        let user_err = walk_bundle_components_no_symlink_with(&ok_bundle, |_| false)
-            .expect_err("unexempted symlink parent must fail closed");
+        assert_eq!(
+            walk_bundle_components_no_symlink_with(&ok_bundle, |p| p == sys_link_dir).unwrap(),
+            ok_bundle
+        );
         assert!(
-            user_err.contains("must not traverse or point to a symlink"),
-            "{user_err}"
+            walk_bundle_components_no_symlink_with(&ok_bundle, |_| false)
+                .unwrap_err()
+                .contains("must not traverse or point to a symlink")
         );
 
-        // An exempted symlink pointing to a regular file still fails closed when used as a parent.
-        let plain_file = dir.join("plain_file");
-        fs::write(&plain_file, b"not a dir").expect("write plain_file");
-        let sys_link_file = dir.join("fake_file_tmp");
-        symlink(&plain_file, &sys_link_file).expect("symlink fake_file_tmp");
-        let bad_bundle = sys_link_file.join("out.bundle");
-        let not_dir_err =
-            walk_bundle_components_no_symlink_with(&bad_bundle, |p| p == sys_link_file)
-                .expect_err("exempted symlink to non-directory parent must fail closed");
+        let plain_file = dir.0.join("plain_file");
+        fs::write(&plain_file, b"not a dir").unwrap();
+        let sys_link_file = dir.0.join("fake_file_tmp");
+        symlink(&plain_file, &sys_link_file).unwrap();
         assert!(
-            not_dir_err.contains("bundle parent is not a directory"),
-            "{not_dir_err}"
+            walk_bundle_components_no_symlink_with(&sys_link_file.join("out.bundle"), |p| p
+                == sys_link_file)
+            .unwrap_err()
+            .contains("bundle parent is not a directory")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

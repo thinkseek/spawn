@@ -1,16 +1,4 @@
-//! Drift when main moves ([`main_moved`]): the integrator's hook after a
-//! recorded `task.landed` and after the owner's `source.moved`, inside the
-//! landing hold.
-//!
-//! For each open contracted task on the source (but the one that landed):
-//! the paths main changed (`Δmain`, a Merkle diff of `from` and `to`), the
-//! paths the task changed from its effective base, the files the facts of
-//! its bundle cite (`cited_by`) and, only where `Δmain` meets what it
-//! touched, the write-free merge probe of (effective base, `to`, head);
-//! then `coord::classify`. No overlap records nothing; otherwise one
-//! `task.drifted` keyed `drift-<task>-main-<to>`. Nothing here ever fails
-//! or delays the landing: what goes wrong is said, and no drift is
-//! recorded for it.
+//! Drift judgement when `main` moves ([`main_moved`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,9 +11,6 @@ use spawn_postgres::{DriftTarget, PostgresStore};
 use super::{Measured, cited_by, may_conflict, open_d6};
 use crate::deliver::D6Tree;
 
-/// Judge the move of `source`'s main from `from` to `to`, recorded as
-/// event `event`, for every open contracted task there but `except`, and
-/// record each drift. Returns log lines; never an error.
 pub(crate) fn main_moved(
     store: &PostgresStore,
     source: &str,
@@ -53,7 +38,7 @@ fn judge(
 ) -> Result<Vec<String>, String> {
     let targets = store
         .drift_targets(Some(source), except)
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     if targets.is_empty() {
         return Ok(Vec::new());
     }
@@ -62,15 +47,15 @@ fn judge(
     let main_to = D6Tree::of_commit(&cas, store, to)?;
     let delta = main_from.touched(&main_to)?;
     let cause = DriftCause::MainMoved {
-        from: CommitId::new(from).map_err(|error| error.to_string())?,
-        to: CommitId::new(to).map_err(|error| error.to_string())?,
+        from: CommitId::new(from).map_err(|e| e.to_string())?,
+        to: CommitId::new(to).map_err(|e| e.to_string())?,
         event,
     };
     let mut lines = Vec::new();
     for target in &targets {
-        let judged = action(store, &cas, target, &delta, &main_to).and_then(|action| {
-            action.map_or(Ok(None), |action| {
-                record(store, target, cause.clone(), action).map(Some)
+        let judged = action(store, &cas, target, &delta, &main_to).and_then(|act| {
+            act.map_or(Ok(None), |act| {
+                record(store, target, cause.clone(), act).map(Some)
             })
         });
         match judged {
@@ -85,10 +70,6 @@ fn judge(
     Ok(lines)
 }
 
-/// What the move `delta` (main now at `main_to`) asks of `target`: its
-/// cited facts are those of the bundle its worker was delivered
-/// ([`cited_by`]), judged from the same context store as the trees, with a
-/// fresh fold as the fallback when that delivered bundle is gone.
 pub(super) fn action(
     store: &PostgresStore,
     cas: &CasMerkleStore,
@@ -117,7 +98,6 @@ pub(super) fn action(
     ))
 }
 
-/// Record `action` for `target`, caused by `cause`; the log line.
 pub(super) fn record(
     store: &PostgresStore,
     target: &DriftTarget,
@@ -125,23 +105,21 @@ pub(super) fn record(
     action: DriftAction,
 ) -> Result<String, String> {
     let word = word(&action);
-    let drift = TaskDriftedRecord {
-        id: target.task,
-        contract: target.held.digest,
-        cause,
-        action,
-        extra: BTreeMap::new(),
-    };
     let event = store
-        .task_drifted(&drift)
-        .map_err(|error| error.to_string())?;
+        .task_drifted(&TaskDriftedRecord {
+            id: target.task,
+            contract: target.held.digest,
+            cause,
+            action,
+            extra: BTreeMap::new(),
+        })
+        .map_err(|e| e.to_string())?;
     Ok(format!(
         "drift: task #{} {word} (task.drifted event {event})",
         target.task
     ))
 }
 
-/// A drift action's wire word.
 pub(super) const fn word(action: &DriftAction) -> &'static str {
     match action {
         DriftAction::RefreshFacts { .. } => "refresh_facts",

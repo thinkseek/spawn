@@ -1,11 +1,4 @@
-//! The feature map's live snapshot (`mission_feature_maps`): each open Git
-//! mission's registry, coverage and relative backlog at its local main, and a
-//! sync task when main has none or one leaving files wild or stale. Run under
-//! `spawn integrate`'s lock (I7). Missions sharing a source share one sync
-//! owner, a gated one when any of them is gated (I8). A head syncs once (I1),
-//! never beside a task in flight on its source (I2); clean resets the attempts
-//! (I3), [`MAX_ATTEMPTS`] alert and stop (I4); nothing in scope (I5) or a
-//! halted, paused mission (I6) waits.
+//! Live `mission_feature_maps` snapshots and sync-task dispatch (invariants I1–I8).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,10 +14,8 @@ use crate::feature_inventory::DEFAULT_REGISTRY_REL as REGISTRY;
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 
-/// Unclean syncs in a row after which no sync task is dispatched (I4).
 const MAX_ATTEMPTS: i32 = 3;
 
-/// Sync each watched source's missions: land, snapshot and dispatch.
 pub(crate) fn sync(store: &PostgresStore) {
     if let Err(error) = sync_all(store) {
         eprintln!("integrate: feature sync: {error}");
@@ -53,11 +44,11 @@ fn sync_all(store: &PostgresStore) -> Fallible<()> {
             .flatten()
             .find(|b| b["id"] == *id)
             .is_some_and(|b| b["halt"].is_object() || b["paused"].is_object());
-        let row = rows[id.to_string()].clone();
-        by_source
-            .entry(source)
-            .or_default()
-            .push((mission.clone(), row, blocked));
+        by_source.entry(source).or_default().push((
+            mission.clone(),
+            rows[id.to_string()].clone(),
+            blocked,
+        ));
     }
     for (source, members) in by_source {
         if let Err(error) = sync_source(store, source, &members) {
@@ -67,13 +58,9 @@ fn sync_all(store: &PostgresStore) -> Fallible<()> {
     Ok(())
 }
 
-/// State of a member mission's pending feature-map sync task.
 enum PendingSync<'a> {
     None,
-    /// Task exists and is no longer in flight (`landed`, `cancelled`, or
-    /// `accepted` on an ungated mission).
     Settled(&'a Value),
-    /// Task is still running (or `accepted` awaiting a gate).
     InFlight(&'a Value),
 }
 
@@ -81,7 +68,7 @@ impl<'a> PendingSync<'a> {
     const fn task(&self) -> Option<&'a Value> {
         match *self {
             Self::None => None,
-            Self::Settled(task) | Self::InFlight(task) => Some(task),
+            Self::Settled(t) | Self::InFlight(t) => Some(t),
         }
     }
 
@@ -90,7 +77,6 @@ impl<'a> PendingSync<'a> {
     }
 }
 
-/// One mission on a source: its row, snapshot row, and pending sync task state.
 struct Member<'a> {
     id: i64,
     mission: &'a Value,
@@ -100,19 +86,12 @@ struct Member<'a> {
     pending: PendingSync<'a>,
 }
 
-/// Sync the `members` (mission, snapshot row, blocked) whose source is
-/// `source`: settle each one's pending task (landing an accepted one only
-/// when no mission on the source is gated: a gated one lands through its
-/// gate), snapshot a new main, and dispatch for the one sync owner when due.
 fn sync_source(
     store: &PostgresStore,
     source: &str,
     members: &[(Value, Value, bool)],
 ) -> Fallible<()> {
-    let members: Vec<Member> = members
-        .iter()
-        .map(|(mission, row, blocked)| member(mission, row, *blocked))
-        .collect();
+    let members: Vec<Member> = members.iter().map(|(m, r, b)| member(m, r, *b)).collect();
     let source_has_gated = members.iter().any(|m| m.gated);
     for m in members.iter().filter(|m| !m.blocked) {
         let Some(task) = m.pending.task() else {
@@ -152,7 +131,7 @@ fn sync_source(
     for (m, dir) in due {
         let backlog = dir
             .as_deref()
-            .map(|dir| backlog_snapshot(source, dir))
+            .map(|d| backlog_snapshot(source, d))
             .transpose()?;
         store.feature_map_upsert(
             m.id,
@@ -164,24 +143,22 @@ fn sync_source(
             backlog.as_ref(),
         )?;
     }
-    let source_in_flight = members.iter().any(|m| m.pending.is_in_flight());
-    let source_synced_head = members
+    let in_flight = members.iter().any(|m| m.pending.is_in_flight());
+    let synced_head = members
         .iter()
         .any(|m| m.row["sync_commit"].as_str() == Some(&head));
-    // One owner per source, gated whenever any mission on it is (I8).
     let owner = members.iter().find(|m| {
         !m.blocked
             && owns_source_map(m.mission)
             && !own_map(m.mission)
             && (m.gated || !source_has_gated)
     });
-    let Some(owner) = owner else {
-        return Ok(());
-    };
-    if clean || counts.in_scope == 0 || source_in_flight || source_synced_head {
-        return Ok(());
+    match owner {
+        Some(owner) if !clean && counts.in_scope > 0 && !in_flight && !synced_head => {
+            dispatch(store, owner, &head, &counts)
+        }
+        _ => Ok(()),
     }
-    dispatch(store, owner, &head, &counts)
 }
 
 fn member<'a>(mission: &'a Value, row: &'a Value, blocked: bool) -> Member<'a> {
@@ -190,7 +167,6 @@ fn member<'a>(mission: &'a Value, row: &'a Value, blocked: bool) -> Member<'a> {
     let pending = match tasks.iter().find(|t| t["id"] == row["sync_task"]) {
         None => PendingSync::None,
         Some(task) => {
-            // In flight until landed or cancelled; accepted work waits only for a gate.
             let status = task["state"].as_str().unwrap_or("cancelled");
             let in_flight = !matches!(status, "landed" | "cancelled" | "accepted")
                 || (gated && status == "accepted");
@@ -201,9 +177,8 @@ fn member<'a>(mission: &'a Value, row: &'a Value, blocked: bool) -> Member<'a> {
             }
         }
     };
-    let id = mission["id"].as_i64().unwrap_or_default();
     Member {
-        id,
+        id: mission["id"].as_i64().unwrap_or_default(),
         mission,
         row,
         blocked,
@@ -216,20 +191,12 @@ fn attempts(row: &Value) -> Fallible<i32> {
     Ok(i32::try_from(row["sync_attempts"].as_i64().unwrap_or(0))?)
 }
 
-/// Whether `mission` names a registry of its own, which no sync writes.
 fn own_map(mission: &Value) -> bool {
-    let feats = mission["objectives"]["features"].as_str();
-    feats.is_some_and(|f| !Path::new(f).ends_with(REGISTRY))
+    mission["objectives"]["features"]
+        .as_str()
+        .is_some_and(|f| !Path::new(f).ends_with(REGISTRY))
 }
 
-/// Whether the source's [`REGISTRY`] at its main is `mission`'s feature map
-/// at all (docs/feature-map.md): always, without objectives; of an objectives
-/// mission, only when its backlog is a directory of the source (as
-/// `spawn project up` provisions) or it names `REGISTRY` itself. A mission
-/// pursuing an absolute backlog elsewhere reads that controller's objectives,
-/// and a sync task beside them would take its one objective slot (e2e: the
-/// mission got its objective's task and a sync task beside it, no objective
-/// assigned again).
 fn owns_source_map(mission: &Value) -> bool {
     let Some(backlog) = mission["objectives"]["backlog"].as_str() else {
         return true;
@@ -237,29 +204,24 @@ fn owns_source_map(mission: &Value) -> bool {
     !Path::new(backlog).is_absolute()
         || mission["objectives"]["features"]
             .as_str()
-            .is_some_and(|features| Path::new(features).ends_with(REGISTRY))
+            .is_some_and(|f| Path::new(f).ends_with(REGISTRY))
 }
 
-/// `mission`'s backlog when it is a directory of its source's main.
 fn relative_backlog(mission: &Value) -> Option<String> {
     let backlog = mission["objectives"]["backlog"].as_str()?;
-    if Path::new(backlog).is_absolute() {
-        return None;
-    }
-    crate::objectives::mirror_directory(backlog).ok()
+    (!Path::new(backlog).is_absolute())
+        .then(|| crate::objectives::mirror_directory(backlog).ok())
+        .flatten()
 }
 
-/// The backlog directory `dir` as main holds it: `{path, files: [{path, text}]}`.
 fn backlog_snapshot(source: &str, dir: &str) -> Fallible<Value> {
-    let blobs = crate::sources::main_blobs(Path::new(source), dir, ".json")?;
-    let files: Vec<Value> = blobs
+    let files: Vec<Value> = crate::sources::main_blobs(Path::new(source), dir, ".json")?
         .into_iter()
         .map(|(path, text)| json!({"path": path, "text": text}))
         .collect();
     Ok(json!({"path": dir, "files": files}))
 }
 
-/// Dispatch a sync task for `owner` at `head`, or alert past the cap (I4).
 fn dispatch(
     store: &PostgresStore,
     owner: &Member,
@@ -275,7 +237,7 @@ fn dispatch(
             "subject": format!("mission #{id}"), "text": format!("mission {id}: {REGISTRY} is \
                 still not clean at {head} after {attempts} sync tasks; none is dispatched")});
         return match store.alert_record(&alert) {
-            Err(error) if !error.to_string().contains("was already fired") => Err(error.into()),
+            Err(e) if !e.to_string().contains("was already fired") => Err(e.into()),
             _ => Ok(()),
         };
     }
@@ -295,7 +257,6 @@ fn dispatch(
     Ok(())
 }
 
-/// Coverage at `head`; no registry is the generic boundary, every file wild.
 fn coverage(source: &str, head: &str, registry: Option<&FeatureRegistry>) -> Fallible<ScanCounts> {
     let listed = crate::sources::git(&["--git-dir", source, "ls-tree", "-r", "-l", "-z", head])?;
     let inventory: Vec<InventoryEntry> = listed
@@ -306,7 +267,7 @@ fn coverage(source: &str, head: &str, registry: Option<&FeatureRegistry>) -> Fal
             (fields.get(1) == Some(&"blob")).then(|| InventoryEntry {
                 path: path.to_string(),
                 tracked: true,
-                size_bytes: fields.get(3).map_or(0, |size| size.parse().unwrap_or(0)),
+                size_bytes: fields.get(3).map_or(0, |s| s.parse().unwrap_or(0)),
                 sha256: None,
             })
         })
@@ -322,11 +283,6 @@ fn coverage(source: &str, head: &str, registry: Option<&FeatureRegistry>) -> Fal
     Ok(scan_coverage(registry.unwrap_or(&generic), &inventory, now).counts)
 }
 
-/// Land an ungated mission's accepted sync `task`, fail-closed: only a branch
-/// changing the registry alone to one clean at it, merged by CAS onto the
-/// main it was dispatched at (`expected_base`) and recorded as the source's
-/// move, so no mission's baseline is left behind. A main already clean is
-/// left as it is.
 fn land(
     store: &PostgresStore,
     source: &str,
@@ -335,31 +291,33 @@ fn land(
 ) -> Fallible<String> {
     let agent = task["agent_id"].as_str().ok_or("the task names no agent")?;
     let _hold = crate::sources::hold_safe_mirror(Path::new(source))?;
-    let git = |arguments: &[&str]| {
-        crate::sources::git(&[&["--git-dir", source][..], arguments].concat())
+    let git = |args: &[&str]| {
+        crate::sources::git(&[&["--git-dir", source][..], args].concat())
             .map(|out| out.trim().to_string())
     };
     let main = git(&["rev-parse", "--verify", "refs/heads/main^{commit}"])?;
-    // Read under this hold: `sources::main_blob` would take the mirror's lock again.
     let at_main = format!("{main}:{REGISTRY}");
-    let main_registry: Option<FeatureRegistry> = git(&["cat-file", "-e", &at_main])
+    let main_reg: Option<FeatureRegistry> = git(&["cat-file", "-e", &at_main])
         .ok()
         .and_then(|_| git(&["cat-file", "blob", &at_main]).ok())
-        .and_then(|text| serde_json::from_str(&text).ok());
-    if main_registry.is_some() {
-        let counts = coverage(source, &main, main_registry.as_ref())?;
+        .and_then(|t| serde_json::from_str(&t).ok());
+    if main_reg.is_some() {
+        let counts = coverage(source, &main, main_reg.as_ref())?;
         if counts.unassociated_wild + counts.stale_references + counts.invalid_relations == 0 {
             return Ok("skipped: main is already clean".into());
         }
     }
-    let branch = format!("refs/heads/spawn/{agent}^{{commit}}");
-    let commit = git(&["rev-parse", "--verify", &branch])?;
-    if expected_base.is_some_and(|base| base != main)
+    let commit = git(&[
+        "rev-parse",
+        "--verify",
+        &format!("refs/heads/spawn/{agent}^{{commit}}"),
+    ])?;
+    if expected_base.is_some_and(|b| b != main)
         || git(&["merge-base", "--is-ancestor", &main, &commit]).is_err()
     {
-        let was = expected_base.unwrap_or("?");
         return Err(format!(
-            "stale: main moved from {was} to {main}; refusing to overwrite newer main"
+            "stale: main moved from {} to {main}; refusing to overwrite newer main",
+            expected_base.unwrap_or("?")
         )
         .into());
     }
@@ -376,8 +334,10 @@ fn land(
     }
     let tree = git(&["rev-parse", &format!("{commit}^{{tree}}")])?;
     let message = format!("feature map: land task {} ({REGISTRY})", task["id"]);
-    let arguments = [&*tree, "-p", &main, "-p", &commit, "-m", &message];
-    let landed = crate::integrate::commit_landing(source, &arguments)?;
+    let landed = crate::integrate::commit_landing(
+        source,
+        &[&*tree, "-p", &main, "-p", &commit, "-m", &message],
+    )?;
     git(&["update-ref", "refs/heads/main", &landed, &main])?;
     store.source_moved(source, &main, &landed)?;
     Ok(format!("landed {REGISTRY} as {landed}"))
