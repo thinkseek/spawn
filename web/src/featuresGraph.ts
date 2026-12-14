@@ -8,7 +8,7 @@
 
 import { RELATION_KINDS, type RelationKind } from "./features.ts";
 import { buildRelationCurve, createSameColumnLaneTracker } from "./features-graph/layout.ts";
-import { isHierarchyRedundantRelation, searchMindMap } from "./features-graph/tree.ts";
+import { ancestorsOf, isHierarchyRedundantRelation, searchMindMap } from "./features-graph/tree.ts";
 import {
   type FeatureMindMapTree,
   type LayoutOptions,
@@ -154,6 +154,15 @@ export function layoutMindMap(
   const searchQuery = options.searchQuery?.trim() ?? "";
   const { matchedIds, ancestorIds } = searchMindMap(tree, searchQuery);
   const hasSearch = searchQuery.length > 0;
+  const highlightIds = options.highlightIds ?? null;
+  const hasHighlight = highlightIds !== null;
+  const highlightAncestors = new Set<string>();
+  if (highlightIds) {
+    for (const id of highlightIds) {
+      if (!tree.nodes[id]) continue;
+      for (const anc of ancestorsOf(tree, id)) highlightAncestors.add(anc);
+    }
+  }
 
   const effectiveExpanded = new Set<string>(options.expandedIds);
   for (const ancestorId of ancestorIds) {
@@ -206,12 +215,16 @@ export function layoutMindMap(
     };
   }
 
-  // A folded map on a tall screen branches down a central spine. Once a
-  // branch opens, use the normal tree so descendants have room to grow.
-  const portrait = options.portrait && effectiveExpanded.has(tree.rootId) && canUseLeafGrid(root, tree, effectiveExpanded);
-  const compactCard = { width: 224, height: 78 };
+  // On portrait screens keep the whole map flowing vertically: a folded map
+  // uses a symmetrical two-column spine, and opening any branch switches to
+  // a bounded vertical tree instead of snapping into a wide horizontal strip.
+  const usePortrait = Boolean(options.portrait) && effectiveExpanded.has(tree.rootId) && root.children.length > 0;
+  const portraitOverview = usePortrait && canUseLeafGrid(root, tree, effectiveExpanded);
+  const compactCard = { width: 224, height: 84 };
   const halfGutter = 16;
-  const totalTreeHeight = portrait ? 0 : measure(tree.rootId);
+  const portraitSpan = compactCard.width * 2 + halfGutter * 2;
+  const portraitRight = PADDING + portraitSpan;
+  const totalTreeHeight = usePortrait ? 0 : measure(tree.rootId);
   const positioned: PositionedMindMapNode[] = [];
   const nodeMap: Record<string, PositionedMindMapNode> = {};
   const hierarchyEdges: MindMapHierarchyEdge[] = [];
@@ -219,17 +232,23 @@ export function layoutMindMap(
   let maxY = PADDING;
   let totalVisibleFeatures = 0;
 
-  function place(nodeId: string, x: number, topY: number): void {
+  function recordNode(
+    nodeId: string,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    compact: boolean,
+  ): { node: MindMapTreeNode; expanded: boolean } {
     const node = tree.nodes[nodeId];
-    const compact = portrait && nodeId !== tree.rootId;
-    const dim = compact ? compactCard : NODE_DIMENSIONS[node.nodeKind];
-    const bandHeight = subtreeHeights.get(nodeId) ?? dim.height;
-    const y = topY + (bandHeight - dim.height) / 2;
     const hasChildren = node.children.length > 0;
     const expanded = hasChildren && effectiveExpanded.has(nodeId);
     const collapsedCount = hasChildren && !expanded ? node.descendantCount : 0;
-    const isMatch = matchedIds.has(nodeId);
-    const isDimmed = hasSearch && !isMatch && !ancestorIds.has(nodeId);
+    const inSearch = !hasSearch || matchedIds.has(nodeId) || ancestorIds.has(nodeId);
+    const inHighlight =
+      !hasHighlight || nodeId === tree.rootId || highlightIds.has(nodeId) || highlightAncestors.has(nodeId);
+    const isMatch = (hasSearch && matchedIds.has(nodeId)) || (hasHighlight && highlightIds.has(nodeId));
+    const isDimmed = !inSearch || !inHighlight;
 
     const entry: PositionedMindMapNode = {
       id: nodeId,
@@ -237,8 +256,8 @@ export function layoutMindMap(
       node,
       x,
       y,
-      width: dim.width,
-      height: dim.height,
+      width,
+      height,
       expanded,
       hasChildren,
       collapsedCount,
@@ -247,14 +266,74 @@ export function layoutMindMap(
     };
     positioned.push(entry);
     nodeMap[nodeId] = entry;
+    if (node.nodeKind === "feature") totalVisibleFeatures += 1;
+    maxX = Math.max(maxX, x + width);
+    maxY = Math.max(maxY, y + height);
+    return { node, expanded };
+  }
 
-    if (node.nodeKind === "feature") {
-      totalVisibleFeatures += 1;
+  function placePortrait(nodeId: string, x: number, topY: number, width: number): number {
+    const isRoot = nodeId === tree.rootId;
+    const h = isRoot ? NODE_DIMENSIONS.mission.height : compactCard.height;
+    const { node, expanded } = recordNode(nodeId, x, topY, width, h, !isRoot);
+    const bottom = topY + h;
+    if (!expanded) return bottom;
+
+    const allChildrenFolded =
+      node.children.length >= 2 &&
+      width >= 380 &&
+      node.children.every((cid) => {
+        const c = tree.nodes[cid];
+        return c !== undefined && (!effectiveExpanded.has(cid) || c.children.length === 0);
+      });
+    if (allChildrenFolded) {
+      const subGutter = 12;
+      const colW = Math.floor((width - subGutter) / 2);
+      const center = x + width / 2;
+      let subBottom = bottom;
+      node.children.forEach((cid, index) => {
+        const rowY = bottom + 16 + Math.floor(index / 2) * (compactCard.height + ROW_GAP);
+        const isRight = index % 2 === 1;
+        const edgeX = isRight ? x + colW + subGutter : x + colW;
+        const cardX = isRight ? edgeX : x;
+        subBottom = Math.max(subBottom, placePortrait(cid, cardX, rowY, colW));
+        hierarchyEdges.push({
+          id: `hier:${nodeId}->${cid}`,
+          sourceId: nodeId,
+          targetId: cid,
+          path: `M ${center} ${bottom} V ${rowY + compactCard.height / 2} H ${edgeX}`,
+        });
+      });
+      return subBottom;
     }
-    maxX = Math.max(maxX, x + dim.width);
-    maxY = Math.max(maxY, y + dim.height);
 
-    if (expanded && portrait) {
+    const railX = x + 14;
+    const childX = x + 32;
+    const childW = Math.max(compactCard.width, portraitRight - childX);
+    let cursorY = bottom + ROW_GAP;
+    for (const cid of node.children) {
+      const childMidY = cursorY + compactCard.height / 2;
+      const nextBottom = placePortrait(cid, childX, cursorY, childW);
+      hierarchyEdges.push({
+        id: `hier:${nodeId}->${cid}`,
+        sourceId: nodeId,
+        targetId: cid,
+        path: `M ${railX} ${bottom} V ${childMidY} H ${childX}`,
+      });
+      cursorY = nextBottom + ROW_GAP;
+    }
+    return cursorY - ROW_GAP;
+  }
+
+  function place(nodeId: string, x: number, topY: number): void {
+    const node = tree.nodes[nodeId];
+    const compact = portraitOverview && nodeId !== tree.rootId;
+    const dim = compact ? compactCard : NODE_DIMENSIONS[node.nodeKind];
+    const bandHeight = subtreeHeights.get(nodeId) ?? dim.height;
+    const y = topY + (bandHeight - dim.height) / 2;
+    const { expanded } = recordNode(nodeId, x, y, dim.width, dim.height, compact);
+
+    if (expanded && portraitOverview) {
       const center = x + dim.width / 2;
       const bottom = y + dim.height;
       node.children.forEach((id, index) => {
@@ -355,8 +434,12 @@ export function layoutMindMap(
     }
   }
 
-  const rootOffset = portrait ? compactCard.width + halfGutter - NODE_DIMENSIONS.mission.width / 2 : 0;
-  place(tree.rootId, PADDING + rootOffset, PADDING);
+  if (usePortrait && !portraitOverview) {
+    placePortrait(tree.rootId, PADDING, PADDING, portraitSpan);
+  } else {
+    const rootOffset = portraitOverview ? compactCard.width + halfGutter - NODE_DIMENSIONS.mission.width / 2 : 0;
+    place(tree.rootId, PADDING + rootOffset, PADDING);
+  }
 
   // Build curved directed typed-relation overlay edges between visible feature nodes,
   // excluding `contains` links that already duplicate the hierarchy tree trunk.

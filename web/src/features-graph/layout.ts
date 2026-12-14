@@ -54,7 +54,8 @@ export function buildRelationCurve(
 ): { path: string; labelX: number; labelY: number; maxX: number } {
   const y1 = src.y + src.height / 2;
   const y2 = dst.y + dst.height / 2;
-  if (Math.abs(src.x - dst.x) < 20) {
+  const overlapsX = src.x < dst.x + dst.width && dst.x < src.x + src.width;
+  if (Math.abs(src.x - dst.x) < 20 || overlapsX) {
     const x1 = src.x + src.width;
     const x2 = dst.x + dst.width;
     const baseRight = Math.max(x1, x2);

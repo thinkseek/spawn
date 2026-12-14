@@ -101,8 +101,8 @@ export function PageHeader(p: {
   children?: ReactNode;
 }) {
   return (
-    <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b border-surface-border bg-page-canvas px-4 py-2 sm:px-5">
-      <div className={cx("min-w-0 items-center gap-2.5", p.repeatsNav ? "hidden md:flex" : "flex")}>
+    <header className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-surface-border bg-page-canvas px-3 py-1.5 sm:px-5">
+      <div className={cx("min-w-0 items-center gap-2.5", p.repeatsNav ? "sr-only md:not-sr-only md:flex" : "flex")}>
         {p.title}
       </div>
       {p.leading}
